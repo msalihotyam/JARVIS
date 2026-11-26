@@ -80,6 +80,8 @@ BOARD_IMPORTS = {"dataclasses", "datetime", "json", "pathlib", "re", "stat"}
 SERVICE_CONFIG_IMPORTS = {"__future__", "ipaddress", "json", "os", "unicodedata", "dataclasses"}
 # FACELOCAL1 local pairing only: pure logic over the injected registry and key store; no network, no ctypes.
 LOCAL_PAIR_IMPORTS = {"__future__", "dataclasses", "jarvis.face.devices", "jarvis.face.keystore"}
+MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", "struct", "tempfile",
+               "threading", "wave"}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -97,6 +99,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in KEYSTORE_IMPORTS and (module != "ctypes" or names == {"ctypes"})
     if file_name == "local_pair.py":
         return module in LOCAL_PAIR_IMPORTS
+    if file_name == "mic.py":
+        return module in MIC_IMPORTS
     if module == "urllib.parse" and module in names:  # "import urllib.parse" binds urllib, whose .request may be loaded
         return False
     return module in SHELL_IMPORTS | PURE_IMPORTS \
@@ -104,6 +108,20 @@ def _import_ok(file_name: str, module, names: set) -> bool:
 
 
 class StaticTests(unittest.TestCase):
+    def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
+        used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
+        self.assertEqual(used, MIC_IMPORTS)
+        for path in FACE.glob("*.py"):
+            if path.name != "mic.py":
+                for module in ("stat", "struct", "wave"):
+                    with self.subTest(file=path.name, module=module):
+                        self.assertFalse(_import_ok(path.name, module, {module}))
+        for module in ("socket", "http", "http.client", "urllib", "urllib.parse", "urllib.request", "ssl",
+                       "subprocess", "PySide6.QtMultimedia"):
+            for source in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=source):
+                    self.assertFalse(all(_import_ok("mic.py", m, n) for m, n in _imports(source)))
+
     def test_python_imports_nothing_from_the_old_window_backend_or_io(self) -> None:
         for path in FACE.glob("*.py"):
             for module, names in _imports(path.read_text(encoding="utf-8")):
