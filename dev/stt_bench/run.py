@@ -1,0 +1,144 @@
+"""Run real STT engines offline over the bench corpus and write one markdown table.
+
+Usage: python -m dev.stt_bench.run --audio DIR --engines faster-whisper:<model-dir>,... --out build/stt_bench/<name>.md
+"""
+
+import argparse
+import gc
+import math
+import os
+import re
+import statistics
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+
+from dev.stt_bench import bench, engines  # noqa: E402
+from jarvis.talk_glossary import Glossary  # noqa: E402
+
+OUT_DIR = ROOT / "build" / "stt_bench"
+_OUT_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\.md")
+_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{kind}{n}" for kind in ("COM", "LPT") for n in range(10)}
+COLUMNS = ("engine", "status", "WER", "terms", "terms+glossary", "median s", "p90 s",
+           "ok", "missing", "failed", "peak GPU MB")
+
+
+class OutRefused(ValueError):
+    """The output path is outside build/stt_bench or not a plain markdown name."""
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def check_out(out: str) -> Path:
+    """Return the output path, or raise OutRefused for anything but build/stt_bench/<plain-name>.md."""
+    try:
+        raw = Path(out)
+        path = raw if raw.is_absolute() else ROOT / raw
+        if not _OUT_NAME.fullmatch(raw.name) or raw.stem.upper() in _RESERVED:
+            raise OutRefused("output name must be a plain <name>.md")
+        if _is_link(OUT_DIR.parent) or _is_link(OUT_DIR):
+            raise OutRefused("output folder is a link")
+        resolved = path.resolve()
+        expected = OUT_DIR.resolve()
+    except (OSError, ValueError) as error:
+        raise OutRefused(str(error)) from error
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(expected / raw.name)) or _is_link(path):
+        raise OutRefused("output must be directly under build/stt_bench")
+    return expected / raw.name
+
+
+def _mean(values):
+    return statistics.fmean(values) if values else None
+
+
+def _p90(values):
+    return sorted(values)[math.ceil(0.9 * len(values)) - 1] if values else None
+
+
+def _cell(value) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.3f}"
+    text = "".join(char if char.isprintable() else "?" for char in str(value))
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _row(name, status, results=(), peak=None):
+    ok = [row for row in results if row.status == "ok"]
+    seconds = [row.seconds for row in ok]
+    counts = [sum(row.status == kind for row in results) for kind in ("ok", "missing", "failed")]
+    return (name, status, _mean([row.word_error_rate for row in ok]), _mean([row.term_hit_rate for row in ok]),
+            _mean([row.corrected_term_hit_rate for row in ok if row.corrected_term_hit_rate is not None]),
+            statistics.median(seconds) if seconds else None, _p90(seconds), *counts, peak)
+
+
+def _run_one(name, index, factory, phrases, audio_dir, out, corrector):
+    wavs = [audio_dir / f"{phrase.id}.wav" for phrase in phrases]
+    if not any(wav.is_file() for wav in wavs):
+        return _row(name, "missing")[:7] + (0, len(phrases), 0, None)  # no audio: never load the model
+    try:
+        engine = factory(name)
+    except (engines.EngineNotInstalled, ImportError):
+        return _row(name, "not installed")
+    except engines.EngineRefused:
+        return _row(name, "refused")
+    except Exception:  # A model that fails to load gets its row; the next engine still runs.
+        return _row(name, "load failed")
+    try:
+        first = next(phrase for phrase, wav in zip(phrases, wavs) if wav.is_file())
+        try:
+            engine.transcribe(audio_dir / f"{first.id}.wav", first.terms)  # warm-up, never timed
+        except Exception:
+            pass
+        results = bench.run_benchmark(engine, phrases, audio_dir, out.with_name(f"{out.stem}-{index}.csv"),
+                                      corrector=corrector)
+        peak = getattr(engine, "peak_gpu_mb", lambda: None)()
+        return _row(name, "ok", results, peak)
+    finally:
+        close = getattr(engine, "close", None)
+        if close is not None:
+            close()
+        del engine
+        gc.collect()
+
+
+def run(audio_dir, names, out, *, factory=None, corrector=None) -> str:
+    """Run each engine in turn, releasing it before the next; write and return the table."""
+    target = check_out(str(out))
+    factory = factory or engines.create
+    if corrector is None:
+        glossary = Glossary.load()
+        corrector = lambda text: glossary.correct(text)[0]  # noqa: E731
+    phrases = bench.load_phrases()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rows = [_run_one(name, index, factory, phrases, Path(audio_dir), target, corrector)
+            for index, name in enumerate(names, start=1)]
+    lines = ["| " + " | ".join(COLUMNS) + " |", "|" + "---|" * len(COLUMNS)]
+    lines += ["| " + " | ".join(map(_cell, row)) + " |" for row in rows]
+    table = "\n".join(lines) + "\n"
+    target.write_text(table, encoding="utf-8", newline="\n")
+    return table
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audio", required=True)
+    parser.add_argument("--engines", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+    try:
+        print(run(args.audio, [name for name in args.engines.split(",") if name], args.out), end="")
+    except OutRefused as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
