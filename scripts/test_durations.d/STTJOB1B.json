@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_talk_stt.TranscriberTests": 1.4
+  }
+}
