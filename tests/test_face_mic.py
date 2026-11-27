@@ -104,6 +104,9 @@ class MicSessionTests(unittest.TestCase):
             self.session.start()
             delay, expire = timer.call_args.args
             self.assertEqual(delay, 1800)
+            self.assertEqual(expire, self.session._expire)
+            timer.return_value.start.assert_called_once_with()
+            self.assertIs(timer.return_value.daemon, True)
             pcm = bytes(9600) + b"\x20\x00" * 800 + bytes(9600)
             self.source.feed(pcm)
             self.now = 1799
@@ -202,9 +205,13 @@ class MicSessionTests(unittest.TestCase):
         outside.mkdir()
         parts = ("PROGRA~1", "x:stream", "NUL.png", "LPT9", "DATA", ".Jarvis", "..", "a.")
         self.assertTrue(set(parts) <= set(HOSTILE_PATH_PARTS))
+        parts += ("CLAUDE~1", "x::$DATA", "con", "Aux.txt", "COM¹", "a ", "data", "a<b", "a|b", "a?b", "a*b", 'a"b',
+                  "DATA/mic", ".jarvis/mic")
         paths = [str(self.root) + "/" + p for p in parts]
         paths += [outside, self.root, r"\\host\share\talk\mic", r"\\?\C:\talk\mic"]
-        with patch.object(mic, "TemporaryDirectory") as spool:
+        # Every ancestor looks like a plain directory, so only the syntactic guard can refuse.
+        plain = SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0)
+        with patch.object(mic, "TemporaryDirectory") as spool, patch.object(mic.os, "lstat", return_value=plain):
             each(self, paths, lambda p: self.assertEqual(self.make_session(temp_dir=p).start(),
                                                         mic.Refusal("bad_temp_dir")))
             spool.assert_not_called()
@@ -219,6 +226,29 @@ class MicSessionTests(unittest.TestCase):
             with patch.object(mic.os, "lstat", side_effect=lstat):
                 self.assertEqual(self.make_session().start(), mic.Refusal("bad_temp_dir"))
             self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_later_stop_retries_failed_spool_cleanup(self):
+        self.session.start()
+        self.source.feed(b"\x01\x00" * 4800)
+        with patch.object(self.session._scratch, "cleanup", side_effect=OSError("locked")):
+            self.assertEqual(self.session.cancel(), mic.Refusal("spool_error"))
+        self.assertNotEqual(list(self.spool.iterdir()), [])
+        self.assertEqual(self.session.stop(), mic.Refusal("spool_error"))
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_failed_source_stop_is_retried_on_close(self):
+        with patch.object(self.source, "stop", side_effect=[OSError("busy"), OSError("busy"), None]) as stop:
+            self.session.start()
+            self.source.feed(b"\x01\x00" * 4800)
+            self.assertEqual(self.session.stop(), mic.Refusal("source_error"))
+            self.assertEqual(stop.call_count, 1)
+            self.assertEqual(self.session.stop(), mic.Refusal("source_error"))
+            self.assertEqual(stop.call_count, 2)
+            self.assertEqual(self.session.close(), mic.Refusal("source_error"))
+            self.assertEqual(stop.call_count, 3)
+            self.session.close()
+            self.assertEqual(stop.call_count, 3)
+        self.assertEqual(list(self.spool.iterdir()), [])
 
     def test_float_nan_payload_is_rejected_by_format(self):
         self.source.format = (16000, 1, "f32le")

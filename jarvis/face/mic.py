@@ -172,6 +172,7 @@ class MicSession:
             try:
                 self._source.stop()
             except Exception:
+                self._source_active = True  # close() retries; cleared first so re-entry skips stop()
                 self._failure = self._failure or "source_error"
         if self._failure:
             return self._discard()
@@ -260,12 +261,14 @@ class MicSession:
     def stop(self) -> Wav | Refusal:
         """Stop the source, hand over at most one WAV, and delete the spool."""
         with self._lock:
-            if self.state == "recording":
+            recording = self.state == "recording"
+            if recording:
                 self._check_deadline()
                 if self.state == "recording":
                     self._halt()
             if self._failure:
-                return Refusal(self._failure)
+                # A later stop retries a failed source stop and leftover spool cleanup.
+                return Refusal(self._failure) if recording else self._halt()
             if self._wave is None:
                 return Refusal("not_recording")
             if self._frames < _MIN_FRAMES:
