@@ -112,7 +112,8 @@ class StaticTests(unittest.TestCase):
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
         # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS).
-        own = {"tempfile": {"mic.py", "devices.py", "keystore.py"}, "threading": {"mic.py", "devices.py"}}
+        own = {"tempfile": {"mic.py", "devices.py", "keystore.py"}, "threading": {"mic.py", "devices.py"},
+               "stat": {"mic.py", "board.py"}}  # BOARD_IMPORTS names stat too
         for path in FACE.glob("*.py"):
             for module in ("stat", "struct", "wave", "tempfile", "threading"):
                 if path.name not in own.get(module, {"mic.py"}):
@@ -164,6 +165,8 @@ class StaticTests(unittest.TestCase):
             if file.name == "board.py":
                 continue
             for module in BOARD_IMPORTS - SHELL_IMPORTS - PURE_IMPORTS:
+                if file.name == "mic.py" and module in MIC_IMPORTS:  # mic.py's own exact allowance (stat)
+                    continue
                 with self.subTest(file=file.name, module=module):
                     self.assertFalse(_import_ok(file.name, module, imports[module]))
         for module in ("socket", "http", "http.client", "urllib", "urllib.parse", "urllib.request", "ssl", "subprocess"):
