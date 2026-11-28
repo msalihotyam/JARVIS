@@ -35,6 +35,12 @@ RING = {"box": 120, "outer_r": 54, "outer_w": 1.5, "dash_r": 46, "dash_w": 2, "d
 TYPE_EXTRA = {"label_weight": 600, "label_caps": 1, "label_spacing_em": 0.04, "num_weight": 600,
               "num_unit_weight": 500, "mono_weight": 500}
 SIZE_EXTRA = {"pane_header": 56, "tab": 36, "bar": 8, "tick_w": 2, "tick_h": 16}
+#: EK4 (right pane table, Konular rail). size.rail 320 already existed; spec "small" 12.5/18 is pane_small.
+EK4_TYPE = {"pane_title": (17, 26), "table": (14, 22), "pane_small": (12.5, 18),
+            "rail_title": (15, 22), "rail_title_selected": (15, 22)}
+EK4_WEIGHT = {"pane_title_weight": 600, "table_weight": 400, "pane_small_weight": 400,
+              "rail_title_weight": 500, "rail_title_selected_weight": 600}
+EK4_SIZE = {"col_part": 170, "col_status": 150, "mark": 28, "badge": 8}
 #: EK3 spec names that main already holds under its own name (main's name wins, no duplicate).
 EK3_SAME = {
     "pane": ("surface3", "#0E1218"), "tile": ("surface1", "#11161D"), "ok": ("ok", "#6FD3A3"),
@@ -97,12 +103,14 @@ class AcceptanceTest(unittest.TestCase):
             "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20),
             "family_sans": "Inter", "family_mono": "JetBrains Mono",
             "num": (28, 34), "num_unit": (17, 26), "mono": (13, 20), **TYPE_EXTRA,
+            **EK4_TYPE, **EK4_WEIGHT,
         })
         self.assertEqual(dict(TOKENS["radius"]), RADIUS)
         self.assertEqual(dict(TOKENS["space"]), {str(n): n for n in SPACE})
         self.assertEqual(dict(TOKENS["size"]), {
             "ring": 72, "control_min": 44, "reading_col": (640, 660), "reader_width": 880,
             "rail": 320, "pane": 600, "composer_radius": 16, "mini_box": 460, **SIZE_EXTRA,
+            **EK4_SIZE,
         })
         self.assertEqual(dict(TOKENS["motion"]), {
             "fast": 120, "medium": 200, "slow": 320, "curve": (0.2, 0.0, 0.0, 1.0), **DURATIONS,
@@ -136,6 +144,8 @@ class AcceptanceTest(unittest.TestCase):
                                            "pane", "composer_radius", "mini_box")}
         expected |= {f"type_{n}" for n in TYPE_EXTRA} | {f"size_{n}" for n in SIZE_EXTRA}
         expected |= {f"motion_{n}" for n in DURATIONS} | {f"ring_{n}" for n in RING}
+        expected |= {f"type_{n}_{p}" for n in EK4_TYPE for p in ("size", "line")}
+        expected |= {f"type_{n}" for n in EK4_WEIGHT} | {f"size_{n}" for n in EK4_SIZE}
         self.assertEqual(set(flat), expected)
         self.assertEqual((flat["type_code_size"], flat["size_reading_col_max"]), (14.5, 660))
         self.assertEqual((flat["type_turn_line"], flat["radius_pill"], flat["space_24"],
@@ -163,6 +173,22 @@ class AcceptanceTest(unittest.TestCase):
                          {"type_label_size": 12.5, "type_label_line": 16, "type_num_size": 28,
                           "type_num_line": 34, "type_num_unit_size": 17, "type_num_unit_line": 26,
                           "type_mono_size": 13, "type_mono_line": 20, "size_pane": 600})
+
+    def test_ek4_exact_values(self):
+        flat = as_qml_dict()
+        self.assertEqual({k: v for k, v in flat.items() if k.startswith(("type_pane_", "type_table_",
+                                                                            "type_rail_"))}, {
+            "type_pane_title_size": 17, "type_pane_title_line": 26, "type_pane_title_weight": 600,
+            "type_table_size": 14, "type_table_line": 22, "type_table_weight": 400,
+            "type_pane_small_size": 12.5, "type_pane_small_line": 18, "type_pane_small_weight": 400,
+            "type_rail_title_size": 15, "type_rail_title_line": 22, "type_rail_title_weight": 500,
+            "type_rail_title_selected_size": 15, "type_rail_title_selected_line": 22,
+            "type_rail_title_selected_weight": 600,
+        })
+        self.assertEqual({k: flat[f"size_{k}"] for k in ("rail", "col_part", "col_status", "mark", "badge")},
+                         {"rail": 320, "col_part": 170, "col_status": 150, "mark": 28, "badge": 8})
+        self.assertEqual((flat["type_small_size"], flat["type_small_line"]), (13, 20))  # older small kept
+        self.assertEqual(len(PAIRS), 52)  # no new colour pair
 
 
 class ContrastTest(unittest.TestCase):
