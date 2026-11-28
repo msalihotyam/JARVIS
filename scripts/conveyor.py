@@ -3138,7 +3138,9 @@ class Conveyor:
         _, u, line, r = self.pace_raw
         claude = {n: ln for n, ln in lanes.items() if ln.get("worker") not in ("codex", "jules")}
         since = self.now() - r["ramp_window_min"] * 60
-        if sum(self.started_ts(ln) >= since for ln in claude.values()) >= r["ramp_starts"]:
+        starts = [self.started_ts(ln) for ln in claude.values()]
+        starts += [t for ln in lanes.values() for t in ln.get("prev_starts", ())]  # replaced entries (record())
+        if sum(t >= since for t in starts) >= r["ramp_starts"]:
             return f"paced: ramp {r['ramp_starts']}/{r['ramp_window_min']:g} dk"
         if u is None or line is None or u > line + PACE_MARGIN:
             # "unknown" band: no projection, the ramp above still holds; the ahead band limits by itself
@@ -3374,7 +3376,12 @@ class Conveyor:
                worker=None, **trial):
         old = lanes.get(name)  # a same-name earlier lane: its sessions stay known for cleanup
         prev = [*old.get("prev_ids", []), old["id"]] if old and "cleanup" not in old and "preserved" not in old else []
-        lanes[name] = {"id": sid, "prev_ids": prev, "model": model, "effort": effort, "base": base,
+        # PACERAMP1FIX3: earlier Claude starts of this name stay in the ramp count (pace_gate);
+        # the newest ramp_starts-max are enough to fill any ramp
+        starts = [*old.get("prev_starts", []), *([self.started_ts(old)] if old.get("worker") not in (
+            "codex", "jules") else [])] if old else []
+        lanes[name] = {"id": sid, "prev_ids": prev, "prev_starts": starts[-RAMP_KEYS["ramp_starts"][2]:],
+                       "model": model, "effort": effort, "base": base,
                        "started_at": iso(self.now()), "started_ts": self.now(),
                        "updated_at": iso(self.now()), "state": "working",
                        "prompt": str(prompt.relative_to(self.base)), "files": files or [],

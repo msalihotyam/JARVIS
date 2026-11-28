@@ -12795,6 +12795,44 @@ class TestPaceRamp(Base):
         self.c.dispatch(lanes, [])
         self.assertEqual(sorted(set(lanes) - before), ["INT9"])  # ramp full twice over; INT still goes
 
+    def relaunched(self, lanes, *runs, ramp=2):  # PACERAMP1FIX3: record() each (name, worker), 1 min apart
+        self.paced_at(50, max_lanes=8, ramp_starts=ramp)
+        self.ledger(6)
+        self.c.pass_once()
+        for name, worker in runs:
+            self.c.record(lanes, name, f"s{len(runs)}", "opus", "high", "main", self.c.base / "p.md",
+                          worker=worker)
+            lanes[name].update(state="done", finished=True)
+            self.t += 60
+        self.backlog({"id": "CL1"})
+        before = set(lanes)
+        self.c.dispatch(lanes, [])
+        return sorted(set(lanes) - before)
+
+    def test_same_name_restart_counts_both_starts(self):  # CDX-PACERAMP1FIX2 F1
+        self.assertEqual(self.relaunched({}, ("X", None), ("X", None)), [])
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 2/15 dk")
+
+    def test_claude_start_survives_a_codex_relaunch(self):
+        self.assertEqual(self.relaunched({}, ("X", None), ("X", "codex"), ramp=1), [])
+
+    def test_codex_start_never_counts_after_a_claude_relaunch(self):
+        self.assertEqual(self.relaunched({}, ("X", "codex"), ("X", None)), ["CL1"])
+
+    def test_every_generation_counts_legacy_and_cleanup_too(self):
+        lanes = {"X": {"id": "x0", "started_at": conveyor.iso(self.t), "cleanup": True}}
+        self.assertEqual(self.relaunched(lanes, ("X", None), ("X", None), ramp=3), [])
+        self.assertEqual(len(lanes["X"]["prev_starts"]), 2)
+
+    def test_start_outside_the_window_does_not_hold(self):
+        lanes = {"X": {"id": "x0", "finished": True, "started_ts": self.t - 16 * 60}}
+        self.assertEqual(self.relaunched(lanes, ("X", None)), ["CL1"])
+
+    def test_prev_starts_stay_bounded(self):
+        lanes = {}
+        self.relaunched(lanes, *[("X", None)] * 12, ramp=8)
+        self.assertEqual(len(lanes["X"]["prev_starts"]), 8)
+
 
 if __name__ == "__main__":
     unittest.main()
