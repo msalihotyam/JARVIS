@@ -35,7 +35,7 @@ MEGA = "x" * (1 << 20)                            # one 1 MB word
 
 FULL = {
     "state": "ok", "updatedLabel": "2 dk önce",
-    "lanesRunning": 3, "lanesMax": 4, "readyLabel": "1 hazır", "waiting": 2,
+    "lanesRunning": "3", "lanesMax": 4, "readyLabel": "1 hazır", "waiting": "2",   # contract 12: text; numbers also accepted
     "usagePct": 40, "planPct": 55, "limitPct": 95,
     "usageLabel": "%40", "usageDetail": "plan %55", "resetLabel": "Pzt 09:00 sıfırlanır",
     "todayCount": 5, "todayDetail": "son: 14:20",
@@ -255,6 +255,7 @@ class BoardTabTests(unittest.TestCase):
         tx, ty, tw, th = self.rect(track)
         for name, at, colour in (("tickPlan", 0.55, "text1"), ("tickLimit", 0.95, "needs_you")):
             tick = self.one(name)
+            self.assertTrue(tick.isVisible(), name)
             x, y, w, h = self.rect(tick)
             self.assertEqual((w, h), (TOKENS["size_tick_w"], TOKENS["size_tick_h"]))
             self.assertAlmostEqual(x + w / 2, tx + tw * at, places=3)
@@ -313,7 +314,7 @@ class BoardTabTests(unittest.TestCase):
     def test_hidden_then_filled_shows_values(self):  # FIX F1: a hidden value or summary must not latch hidden
         starts = {"ok empty": {"state": "ok"}, "unknown": {"state": "unknown"}, "missing": {},
                   "unknown full": {**FULL, "state": "unknown"},
-                  "empty values": {**FULL, "lanesRunning": None, "waiting": "2", "todayCount": float("nan"), "summary": ""}}
+                  "empty values": {**FULL, "lanesRunning": None, "waiting": "  ", "todayCount": float("nan"), "summary": ""}}
         for name, start in starts.items():
             with self.subTest(name):
                 self.load(start)
@@ -393,9 +394,70 @@ class BoardTabTests(unittest.TestCase):
             self.assertGreaterEqual(fx, tx)
             self.assertLessEqual(fx + fw, tx + tw)
             for name in ("tickPlan", "tickLimit"):
+                self.assertTrue(self.one(name).isVisible(), (name, edge))
                 x, _, w, _ = self.rect(self.one(name))
                 self.assertGreaterEqual(x, tx)
                 self.assertLessEqual(x + w, tx + tw)
+
+    def fresh(self, board):                       # a new view per case, so no destroyed delegate is counted
+        if self.view is not None:
+            self.view.close()
+            self.view.deleteLater()
+            self.view = None
+            pump(10)
+        self.load(board)
+
+    def tile_texts(self, name):
+        return sorted(t for t in (i.property("text") for i in shown(self.one(name)) if i.inherits("QQuickText")) if t)
+
+    def test_counts_take_text_or_finite_number(self):   # FIX2 F1: contract 12 sends counts as text
+        good = {"7": "7", 7: "7", "7 hat": "7 hat", 0: "0", "0": "0", 2.5: "2.5"}
+        bad = ("", "   ", None, True, False, float("nan"), float("inf"), [], {})
+        self.load(FULL)
+        cases = (("waiting", "tileWaiting", lambda v: [v]),
+                 ("lanesRunning", "tileHat", lambda v: [v, " / 4"]),
+                 ("lanesMax", "tileHat", lambda v: [" / " + v]),
+                 ("todayCount", "tileToday", lambda v: [v, " yeni dilim"]))
+        for key, tile, adds in cases:
+            self.face.set_board({**FULL, key: ""})
+            pump(20)
+            base = self.tile_texts(tile)          # the tile with this value empty: labels and the other value only
+            self.assertTrue(base, key)
+            for value, shown_as in good.items():
+                with self.subTest(key=key, value=value):
+                    self.face.set_board({**FULL, key: value})
+                    pump(20)
+                    self.assertEqual(self.tile_texts(tile), sorted(base + adds(shown_as)))
+            for value in bad:
+                with self.subTest(key=key, value=value):
+                    self.face.set_board({**FULL, key: value})
+                    pump(20)
+                    self.assertEqual(self.tile_texts(tile), sorted(base))
+
+    def test_plan_drops_label_less_entries(self):     # FIX2 F2: no stray arrow, no bare Plan heading
+        cases = (([{"label": ""}, {"label": "X"}], ["X"]),
+                 ([None, "bad", {}, {"label": "A"}, {"label": "  "}, {"label": 5}, {"label": "B", "current": True}],
+                  ["A", "B"]),
+                 ([{"label": ""}, {"label": " "}, None, "bad", {}, {"label": None}, {"label": 5}], []))
+        for plan, labels in cases:
+            with self.subTest(labels=labels):
+                self.fresh({**FULL, "plan": plan})
+                chips = self.items("planChip")
+                self.assertEqual([self.ev(c.childItems()[0], "text") for c in chips], labels)
+                self.assertEqual(len(self.drawn("→")), max(0, len(labels) - 1))
+                self.assertEqual(self.one("sectionPlan").isVisible(), bool(labels))
+                self.assertEqual("Plan" in self.texts(), bool(labels))
+
+    def test_lanes_drop_text_less_entries(self):      # FIX2 F3: no blank row with a divider
+        junk = [None, "bad", 5, {}, {"id": "", "doing": " ", "age": ""}, {"id": None, "doing": 3}]
+        cases = ((junk + [{"id": "A"}, {"age": "3 dk"}, {"doing": "koşuyor"}], "1 hat boşta", 3),
+                 (junk, "1 hat boşta", 0),
+                 (junk, "", 0))
+        for lanes, idle, rows in cases:
+            with self.subTest(rows=rows, idle=idle):
+                self.fresh({**FULL, "lanes": lanes, "idleLabel": idle})
+                self.assertEqual(len(self.items("laneRow")), rows)
+                self.assertEqual(self.one("sectionNow").isVisible(), bool(rows or idle))
 
     def test_long_text_never_widens(self):        # negative 3
         lanes = [{"id": MEGA, "doing": MEGA, "age": MEGA} for _ in range(8)]

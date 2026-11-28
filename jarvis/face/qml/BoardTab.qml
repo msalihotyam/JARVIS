@@ -14,14 +14,18 @@ Flickable {
 
     readonly property var board: (face.board && typeof face.board === "object") ? face.board : ({})
     readonly property string state_: board.state === "ok" || board.state === "stale" ? board.state : "unknown"
-    readonly property var lanes: tab.list(board.lanes)
-    readonly property var plan: tab.list(board.plan)
+    // entries with nothing to draw are dropped here, so no blank row, stray arrow or bare heading appears
+    readonly property var lanes: tab.list(board.lanes).filter(function (e) {
+        return ["id", "doing", "age"].some(function (k) { return tab.has(tab.field(e, k)) }) })
+    readonly property var plan: tab.list(board.plan).filter(function (e) { return tab.has(tab.field(e, "label")) })
     readonly property real usage: tab.pct(board.usagePct)
     readonly property real planAt: tab.pct(board.planPct)
     readonly property real limitAt: tab.pct(board.limitPct)
 
     function str(v) { return typeof v === "string" ? v : "" }
-    function count(v) { return typeof v === "number" && isFinite(v) ? String(v) : "" }
+    function has(v) { return typeof v === "string" && v.trim() !== "" }
+    // contract 12 sends counts as text; a finite number is accepted too
+    function count(v) { return typeof v === "number" && isFinite(v) ? String(v) : tab.has(v) ? v : "" }
     function pct(v) { return typeof v === "number" && isFinite(v) && v >= 0 && v <= full ? v : -1 }
     function field(o, k) { return o && typeof o === "object" ? o[k] : undefined }
     // a Python list arrives as a sequence, not a JS Array; the producer caps lanes at 8 and plan at 6
@@ -321,7 +325,6 @@ Flickable {
                         required property var modelData
                         required property int index
                         readonly property string label: tab.str(tab.field(modelData, "label"))
-                        visible: label !== ""
                         spacing: tab.tk.space_8
                         Line {
                             id: arrow
