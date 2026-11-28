@@ -33,7 +33,8 @@ def insert(text: str, cursor: int, sel_end: int, addition: str, limit: int = 400
     sel_end = min(size, max(0, _as_int(sel_end, size)))
     if cursor > sel_end:
         cursor, sel_end = sel_end, cursor
-    limit = _as_int(limit, 4000)
+    # Rule 9 excludes bool only for the offsets; a bool limit is the int it is.
+    limit = int.__int__(limit) if issubclass(type(limit), int) else 4000
     if limit <= 0:
         limit = 4000
     if not addition:
