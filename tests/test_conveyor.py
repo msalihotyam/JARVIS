@@ -12577,5 +12577,104 @@ class ProtAlias1Test(unittest.TestCase):
         self.assertEqual([(f, conveyor._alias_suspect(f)) for f in files if conveyor._alias_suspect(f)], [])
 
 
+class TestPaceRamp(Base):
+    """PACERAMP1: in paced mode a new Claude lane waits on the projected cost and the start ramp."""
+    ledger, pace, go, CX = TestUsageGuard.ledger, TestPaceGovernor.pace, TestConvCap.go, TestConvCap.CX
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(self.c, "start_codex", side_effect=lambda n, b, t: "cx-" + n)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def paced_at(self, line, **kw):  # pace line `line` % on the fixed clock
+        self.pace(mode="paced", window_start=conveyor.iso(self.t - line * 7 / 100 * 86400), **kw)
+
+    def gate_events(self):
+        return [e for e in self.events() if e["event"] == "pace_gate"]
+
+    def seeded(self, n, model="opus", ago=3600):
+        return {f"R{i}": {"id": f"r{i}", "state": "working", "model": model,
+                          "started_ts": self.t - ago} for i in range(n)}
+
+    def test_ramp_lets_two_claude_starts_per_window(self):
+        self.paced_at(9.3, max_lanes=8)
+        self.ledger(6)
+        self.backlog(*[{"id": f"S{i:02d}"} for i in range(22)])
+        self.c.pass_once()
+        self.assertEqual(len(self.fake.bg_calls()), 2)
+        self.assertEqual(self.status()["pace"]["gate"], "paced: ramp 2/15 dk")
+        self.t += 5 * 60
+        self.ledger(6)
+        self.c.pass_once()
+        self.assertEqual(len(self.fake.bg_calls()), 2)  # still inside the 15 min window
+        self.t += 11 * 60
+        self.ledger(6)
+        self.c.pass_once()
+        self.assertEqual(len(self.fake.bg_calls()), 4)
+        self.assertEqual([e["reason"] for e in self.gate_events()], ["paced: ramp 2/15 dk"])
+
+    def dispatch(self, lanes, *backlog):
+        self.c.pass_once()
+        self.backlog(*backlog)
+        before = set(lanes)
+        self.c.dispatch(lanes, [])
+        return sorted(set(lanes) - before)
+
+    def test_projection_counts_running_lanes(self):
+        op = {"id": "OP1", "model": "opus", "effort": "high"}
+        self.paced_at(10, max_lanes=8)
+        self.ledger(9)
+        self.assertEqual(self.dispatch(self.seeded(3), op), ["OP1"])  # 9+3*.35+.35 = 10.4 <= 11
+        self.fresh()
+        self.paced_at(10, max_lanes=8)
+        self.ledger(9)
+        self.assertEqual(self.dispatch(self.seeded(6), op), [])  # 9+6*.35+.35 = 11.45 > 11
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: projected 11.45 > line+1")
+        self.assertEqual(self.c.ramp_conf({}), {"ramp_starts": 2, "ramp_window_min": 15,
+                                                 "ramp_margin_pct": 1.0})
+
+    fresh = TestPaceGovernor.fresh
+
+    def ramp_full(self, mode="paced"):  # one Claude lane started just now; ramp_starts 1 is full
+        if mode == "paced":
+            self.paced_at(50, max_lanes=8, ramp_starts=1)
+        else:
+            self.pace(mode=mode, max_lanes=8, ramp_starts=1)
+        self.ledger(6)
+        return self.seeded(1, ago=0)
+
+    def test_codex_slice_starts_while_claude_waits(self):
+        self.assertEqual(self.dispatch(self.ramp_full(), {"id": "CL1"}, self.CX), ["CX1"])
+        self.assertEqual([c.args[0] for c in self.c.start_codex.call_args_list], ["CX1"])
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+
+    def test_full_burn_is_unchanged(self):
+        self.assertEqual(self.dispatch(self.ramp_full("full_burn"), {"id": "CL1"}), ["CL1"])
+        self.assertFalse(self.gate_events())
+
+    def test_int_lane_is_never_held(self):
+        self.assertEqual(self.dispatch(self.ramp_full(), {"id": "CL1"}, {"id": "INT9"}), ["INT9"])
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+
+    def test_bad_ramp_keys_fall_back_to_defaults(self):
+        dflt = {k: v[0] for k, v in conveyor.RAMP_KEYS.items()}
+        for k in dflt:
+            for v in (-1, 99, "2", True, float("nan"), 10 ** 400):
+                if (k, v) == ("ramp_window_min", 99):
+                    continue  # 99 is inside 5..120
+                with self.subTest(key=k, value=v):
+                    self.assertEqual(self.c.ramp_conf({k: v}), dflt)
+        def bad():
+            return [e for e in self.events() if e["event"] == "pace_ramp_invalid"]
+        n0 = len(bad())
+        self.paced_at(50, ramp_starts=float("nan"), ramp_margin_pct=True)
+        self.ledger(6)
+        self.c.pass_once()
+        self.c.pass_once()
+        self.assertEqual(len(bad()), n0 + 1)  # one note per change, not per pass
+        self.assertIn("ramp_starts=nan", bad()[-1]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

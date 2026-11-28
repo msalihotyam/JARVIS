@@ -288,6 +288,12 @@ SESSION_EXE = "claude.exe"  # a lane's session pid is touched only when it is th
 COMMIT_PCT_RANGE = (80, 97)  # pace.json max_commit_pct (memory guard: no new lane above it) clamp
 PACED_LIMIT = 97  # paced mode: no new lanes at or above this % of the weekly plan
 PACE_MARGIN = 2  # paced: usage <= pace_line + this -> max lanes, else min_lanes (Salih 2026-10-12)
+# PACERAMP1: pace.json key -> (default, low, high, int only); out of range / wrong type -> default
+RAMP_KEYS = {"ramp_starts": (2, 1, 8, True), "ramp_window_min": (15, 5, 120, False),
+             "ramp_margin_pct": (1.0, 0, 5, False)}
+# PACERAMP1: weekly-% cost of one finished lane by model family. Defaults: the ledger's seven_day
+# span covers every lane that overlapped, so it is not a per-lane cost. Unknown family -> the max.
+EST_COST = {"opus": 0.35, "sonnet": 0.15, "fable": 1.0}
 # ponytail: fixed UTC+3 (Turkey has no DST since 2016); zoneinfo needs tzdata, absent on Windows
 IST = timezone(timedelta(hours=3))  # PHONECMD3: plan_targets.json dates are Europe/Istanbul
 TR_DAYS = ("Pzt", "Sal", "Çrş", "Prş", "Cum", "Cmt", "Paz")  # DURUM6: by datetime.weekday()
@@ -3105,6 +3111,46 @@ class Conveyor:
         return sum((k if k in ("codex", "jules") else None) == w  # any other value: a Claude lane
                    for k in kinds) >= cap
 
+    pace_raw = None  # PACERAMP1: (mode, usage, raw pace line, ramp config) from the last govern()
+
+    def ramp_conf(self, p):
+        """PACERAMP1: pace.json ramp keys; a bad value -> its default, one event per distinct error."""
+        out, bad = {}, []
+        for k, (dflt, lo, hi, whole) in RAMP_KEYS.items():
+            v = p.get(k, dflt)
+            ok = not isinstance(v, bool) and isinstance(v, int if whole else (int, float)) \
+                and lo <= v <= hi  # NaN / inf fail here; math.isfinite() raises on a huge int
+            out[k] = v if ok else dflt
+            bad += [] if ok else [f"{k}={v!r}"]
+        err = ", ".join(bad) or False
+        if (self.pager_flag("pace_ramp_invalid") or False) != err:
+            self.pager_flag("pace_ramp_invalid", err)
+            if err:
+                self.event("pace_ramp_invalid", error=f"default used: {err}")
+        return out
+
+    def pace_gate(self, lanes, model):
+        """PACERAMP1: why a new Claude lane waits in paced mode, else None. B: at most ramp_starts
+        Claude starts per ramp_window_min (started_ts persists in lanes.json: a restart keeps it).
+        A: usage + est() of the running Claude lanes + est(new) <= raw line + ramp_margin_pct."""
+        if not self.pace_raw or self.pace_raw[0] != "paced":
+            return None
+        _, u, line, r = self.pace_raw
+        claude = {n: ln for n, ln in lanes.items() if ln.get("worker") not in ("codex", "jules")}
+        since = self.now() - r["ramp_window_min"] * 60
+        if sum(self.started_ts(ln) >= since for ln in claude.values()) >= r["ramp_starts"]:
+            return f"paced: ramp {r['ramp_starts']}/{r['ramp_window_min']:g} dk"
+        if u is None or line is None or u > line:
+            # "unknown" band: no projection, the ramp above still holds; over the line the bands limit
+            return None
+
+        def est(m):  # an unknown model family costs the most (fail closed)
+            return next((c for f, c in EST_COST.items() if f in str(m).lower()), max(EST_COST.values()))
+        proj = u + sum(est(claude[n].get("model")) for n in self.running(claude)) + est(model)
+        if round(proj, 6) > round(line + r["ramp_margin_pct"], 6):
+            return f"paced: projected {proj:.2f} > line+{r['ramp_margin_pct']:g}"
+        return None
+
     def int_blocked(self, name, lanes):
         """An integration lane waits while another one runs (they share the main checkout
         and run the full suite), whatever max_lanes allows."""
@@ -3861,6 +3907,7 @@ class Conveyor:
                      "usage_source": self.usage_source, "pace_line": line if line is None else round(line, 1),
                      "max_lanes": self.max_lanes, "band": band, "limit_pct": limit, "error": err,
                      "presence": self.presence}
+        self.pace_raw = (p["mode"], u, line, self.ramp_conf(p))  # PACERAMP1: read by pace_gate()
         # the first full_burn pass is the pre-governor state: no event for it
         if (self.pager_flag("pace_band") or ["full_burn", "full_burn", MAX_LANES]) \
                 != [p["mode"], band, self.max_lanes]:
@@ -4461,7 +4508,7 @@ class Conveyor:
 
     def dispatch_backlog(self, lanes, busy):
         slices, errors = self.load_backlog()
-        started, first_pick, capped = False, True, set()
+        started, first_pick, capped, gate_why = False, True, set(), None
         while True:
             s, view = self.pick_slice(slices, lanes, busy, capped)
             self.backlog_view = [{"id": k, "state": v} for k, v in view.items()] + \
@@ -4471,6 +4518,11 @@ class Conveyor:
                 self.note_backlog_errors(errors + [f"slice {k}: {v}" for k, v in view.items()
                                                    if v.startswith("held: ")])
             if s is None:
+                old = self.pager_flag("pace_gate") or None
+                if old != gate_why:  # PACERAMP1: status keeps the text; one event per change of kind
+                    self.pager_flag("pace_gate", gate_why or False)
+                    if (old or "").split(" ")[:2] != (gate_why or "").split(" ")[:2]:
+                        self.event("pace_gate", reason=gate_why)
                 return started
             name = s["id"]
             try:
@@ -4484,6 +4536,12 @@ class Conveyor:
             if s.get("worker") == "auto" and worker == "codex" and self.cap_full(lanes, "codex"):
                 worker, why = "claude", "codex cap full"  # CONVCAP: auto never waits on a full codex cap
             if self.cap_full(lanes, worker):  # CONVCAP: its worker's cap; the next ready slice may go
+                capped.add(name)
+                continue
+            # PACERAMP1: codex / jules workers and INT lanes never wait on the paced ramp / projection
+            wait = None if worker in ("codex", "jules") or INT_RE.match(name) else self.pace_gate(lanes, s["model"])
+            if wait:
+                gate_why = gate_why or wait
                 capped.add(name)
                 continue
             with self.n6_claim() as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
@@ -4722,7 +4780,7 @@ class Conveyor:
             "last_error": self.last_error,
             "usage_pct": self.usage,
             "usage_hold": self.usage_hold,
-            "pace": self.pace,
+            "pace": {**self.pace, "gate": self.pager_flag("pace_gate") or None},  # PACERAMP1: why a start waits
             "disk_hold": self.disk_hold(),
             "disk_free_gb": self.free_gb and round(self.free_gb, 1),
             "memory_hold": self.mem_hold,
