@@ -44,7 +44,16 @@ class DraftTests(unittest.TestCase):
             ("A   Z", 2, 2, "B", "A B  Z", 3),
             ("A", 0, 0, "(B!)", "(B!) A", 4),
             ("A", 1, 1, ".B", "A .B", 4),
+            (")(", 1, 1, "X", ") X (", 3),
+            ("](", 1, 1, "X", "] X (", 3),
+            ("}{", 1, 1, "X", "} X {", 3),
+            ("”“", 1, 1, "X", "” X “", 3),
+            ("’‘", 1, 1, "X", "’ X ‘", 3),
+            ("…[", 1, 1, "X", "… X [", 3),
         )
+        # Closing delimiters before the join and opening ones after it still get a space (literal sets, not imported).
+        cases += tuple((c, 1, 1, "X", c + " X", 3) for c in ".,;:!?)]}”’…")
+        cases += tuple((c, 0, 0, "X", "X " + c, 1) for c in "([{“‘")
         for text, cursor, end, addition, expected, new_cursor in cases:
             with self.subTest(text=text, cursor=cursor, end=end, addition=addition):
                 self.assertEqual(insert(text, cursor, end, addition), Draft(expected, new_cursor, 0))
@@ -66,24 +75,33 @@ class DraftTests(unittest.TestCase):
             addition = "\t" + "".join(rng.choices(alphabet, k=rng.randrange(20))) + " "
             cursor, end = (rng.randint(-5, len(text) + 5) for _ in range(2))
             with self.subTest(case=case):
-                result = insert(text, cursor, end, addition)
-                left, right = sorted(min(len(text), max(0, n)) for n in (cursor, end))
-                stripped = addition.strip()
-                if not stripped:
-                    self.assertEqual(result, Draft(text, left, 0))
-                    continue
-                prefix, suffix = text[:left], text[right:]
-                start = result.cursor - len(stripped)
-                self.assertIn(stripped, result.text)
-                self.assertEqual(result.text[start:result.cursor], stripped)
-                self.assertEqual(result.text[:left], prefix)
-                self.assertTrue(result.text.endswith(suffix))
-                self.assertIn(len(result.text) - (len(text) - (right - left) + len(stripped)), (0, 1, 2))
-                self.assertIn(result.text[left:start], ("", " "))
-                suffix_start = len(result.text) - len(suffix)
-                self.assertIn(result.text[result.cursor:suffix_start], ("", " "))
-                self.assertNotIn("  ", prefix[-1:] + result.text[left:start] + stripped[:1])
-                self.assertNotIn("  ", stripped[-1:] + result.text[result.cursor:suffix_start] + suffix[:1])
+                self._check_join(text, cursor, end, addition, insert(text, cursor, end, addition))
+
+    def _check_join(self, text, cursor, end, addition, result):
+        left, right = sorted(min(len(text), max(0, n)) for n in (cursor, end))
+        stripped = addition.strip()
+        if not stripped:
+            self.assertEqual(result, Draft(text, left, 0))
+            return
+        prefix, suffix = text[:left], text[right:]
+        start = result.cursor - len(stripped)
+        suffix_start = len(result.text) - len(suffix)
+        # Order first: a backwards slice would let the prefix pose as the addition.
+        self.assertTrue(0 <= left <= start <= result.cursor <= suffix_start <= len(result.text))
+        self.assertEqual(result.text[start:result.cursor], stripped)
+        self.assertEqual(result.text[:left], prefix)
+        self.assertEqual(result.text[suffix_start:], suffix)
+        self.assertIn(result.text[left:start], ("", " "))
+        self.assertIn(result.text[result.cursor:suffix_start], ("", " "))
+        self.assertEqual(result.text, prefix + result.text[left:start] + stripped + result.text[result.cursor:suffix_start] + suffix)
+        self.assertNotIn("  ", prefix[-1:] + result.text[left:start] + stripped[:1])
+        self.assertNotIn("  ", stripped[-1:] + result.text[result.cursor:suffix_start] + suffix[:1])
+
+    def test_join_checker_rejects_wrong_drafts(self):
+        self._check_join("aB", 1, 1, "\ta ", insert("aB", 1, 1, "\ta "))
+        for wrong in (Draft("a B", 1, 0), Draft("a a B", 1, 0), Draft("a a B", 4, 0), Draft("a  a B", 4, 0)):
+            with self.subTest(wrong=wrong), self.assertRaises(AssertionError):
+                self._check_join("aB", 1, 1, "\ta ", wrong)
 
     def test_hostile_text_is_kept_verbatim(self):
         each(self, HOSTILE_TEXT, lambda value: self.assertEqual(
@@ -101,7 +119,7 @@ class DraftTests(unittest.TestCase):
             def __int__(self):
                 raise AssertionError("overridden int")
 
-            __index__ = __lt__ = __gt__ = __int__
+            __index__ = __lt__ = __gt__ = __le__ = __sub__ = __rsub__ = __int__
 
         class Impostor:
             @property
@@ -115,10 +133,15 @@ class DraftTests(unittest.TestCase):
                 self.assertEqual(insert("ABC", value, value, "B"), Draft("ABC B", 5, 0))
                 self.assertEqual(insert("ABC", 1, value, "B"), Draft("A B", 3, 0))
                 self.assertEqual(insert("ABC", value, 1, "B"), Draft("A B", 3, 0))
-                self.assertEqual(append("ABC", "D", value), Draft("ABC D", 5, 0))
-        for value in (*HOSTILE_NUMBERS, -1, 0, Text("ABC")):
-            with self.subTest(limit=value):
-                self.assertEqual(append("ABC", "D", value), Draft("ABC D", 5, 0))
+        # 4102-char result: a 4000 fallback gives over=102, so any other fallback shows. Pairs, not a dict: True == 1.0.
+        long = "A" * 4100
+        self.assertEqual(HOSTILE_NUMBERS[:2], (True, False))
+        self.assertEqual(HOSTILE_NUMBERS[6], 10**400)
+        limits = [(True, 4101), (10**400, 0), (Index(4001), 101), (5000, 0), (4000, 102), (1, 4101)]
+        limits += [(v, 102) for v in (*HOSTILE_NUMBERS[1:6], *HOSTILE_NUMBERS[7:], -1, 0, b"A", 1.0, Impostor(), Text("ABC"))]
+        for value, over in limits:
+            with self.subTest(limit=repr(value)[:40]):
+                self.assertEqual(append(long, "D", value), Draft(long + " D", 4102, over))
         self.assertEqual(insert(Text("ABC"), Index(1), Index(2), Text("  d "), Index(1)), Draft("A d C", 3, 4))
         self.assertEqual(append(Text("ABC"), Text("d")), Draft("ABC d", 5, 0))
 
