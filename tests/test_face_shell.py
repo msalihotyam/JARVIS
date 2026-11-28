@@ -82,6 +82,8 @@ SERVICE_CONFIG_IMPORTS = {"__future__", "ipaddress", "json", "os", "unicodedata"
 LOCAL_PAIR_IMPORTS = {"__future__", "dataclasses", "jarvis.face.devices", "jarvis.face.keystore"}
 MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", "struct", "tempfile",
                "threading", "wave"}
+# FACEWIRE1C pure wire codec: bytes <-> port records; no socket, no HTTP, no file, no process.
+WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -101,6 +103,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in LOCAL_PAIR_IMPORTS
     if file_name == "mic.py":
         return module in MIC_IMPORTS
+    if file_name == "wire.py":
+        return module in WIRE_IMPORTS
     if module == "urllib.parse" and module in names:  # "import urllib.parse" binds urllib, whose .request may be loaded
         return False
     return module in SHELL_IMPORTS | PURE_IMPORTS \
@@ -259,6 +263,15 @@ class StaticTests(unittest.TestCase):
         for source in refused:
             with self.subTest(source=source):
                 self.assertFalse(all(_import_ok("local_pair.py", m, n) for m, n in _imports(source)))
+    def test_the_wire_branch_allows_exactly_its_imports(self) -> None:
+        used = {m for m, _ in _imports((FACE / "wire.py").read_text(encoding="utf-8"))}
+        self.assertEqual(used, WIRE_IMPORTS)
+        self.assertFalse(_import_ok("geometry.py", "jarvis.face.port", {"jarvis.face.port"}))
+        for module in ("socket", "http", "http.client", "urllib", "urllib.request", "urllib.parse", "ssl",
+                       "subprocess", "os", "threading", "pathlib", "jarvis.core"):
+            for denied in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=denied):
+                    self.assertFalse(any(_import_ok("wire.py", m, n) for m, n in _imports(denied)))
 
     def test_qml_has_no_file_network_microphone_clipboard_or_screen_access(self) -> None:
         banned = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|" \

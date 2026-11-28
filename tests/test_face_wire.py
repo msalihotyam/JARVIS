@@ -1,0 +1,462 @@
+"""FACEWIRE1C: wire form between the face service and a window (pure bytes <-> port records)."""
+import ast
+import json
+import random
+import re
+import unittest
+from pathlib import Path
+
+from jarvis.face import port, wire
+from jarvis.face.wire import WireError
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
+
+SOURCE = Path(wire.__file__)
+ENTRIES = [
+    {"id": 1, "kind": "text", "who": "salih", "source": "telegram", "text": "Merhaba\nsatir",
+     "attachments": [{"name": "rapor.pdf", "size": 10}], "ts": "2026-11-28T10:15:00"},
+    {"id": "e2", "kind": "approval_card", "who": "jarvis", "card_id": "card-1", "text": "Onay?"},
+    {"id": 3, "kind": "transcript", "who": "jarvis", "text": "duydum"},
+    {"kind": "bogus"},
+]
+VIEW = port.present(ENTRIES, {"ring": "idle"}, "Odak", "sesli", "large", "ok")
+PAIR = {"code": "12345678", "expires_in": 300}
+
+
+def body(**data):
+    return json.dumps({"wire": 1, **data}, ensure_ascii=False).encode("utf-8")
+
+
+def text_command(text):
+    return body(name="send_text", fields={"text": text})
+
+
+def raw_command(value_json):
+    return b'{"wire":1,"name":"send_text","fields":{"text":' + value_json + b"}}"
+
+
+class WireCase(unittest.TestCase):
+    def assertReason(self, reason, fn, *args, **kwargs):
+        with self.assertRaises(WireError) as caught:
+            fn(*args, **kwargs)
+        self.assertEqual(caught.exception.reason, reason)
+
+    def assertOnlyWireError(self, fn, *args):
+        try:
+            fn(*args)
+        except WireError as error:
+            self.assertRegex(error.reason, wire.WIRE_ID_RE)
+
+
+class JsonRulesTests(WireCase):
+    """Contract a, c, g, i (command side)."""
+
+    def test_wire_version_is_the_exact_int_one(self) -> None:
+        for data in ({"name": "talk_start", "fields": {}}, {"wire": 2, "name": "talk_start", "fields": {}},
+                     {"wire": "1", "name": "talk_start", "fields": {}}, {"wire": True, "name": "talk_start", "fields": {}},
+                     {"wire": 1.0, "name": "talk_start", "fields": {}}, {"wire": 0, "name": "talk_start", "fields": {}}):
+            with self.subTest(data=data):
+                self.assertReason("wire_version", wire.decode_command, json.dumps(data).encode())
+        self.assertEqual(wire.decode_command(body(name="talk_start", fields={})), port.Command("talk_start"))
+
+    def test_duplicate_and_unknown_keys_are_refused(self) -> None:
+        self.assertReason("duplicate_key", wire.decode_command, b'{"wire":1,"wire":1,"name":"talk_start","fields":{}}')
+        self.assertReason("duplicate_key", wire.decode_command, raw_command(b'"a","text":"b"'))
+        self.assertReason("shape", wire.decode_command, body(name="talk_start", fields={}, extra=1))
+        self.assertReason("fields", wire.decode_command, body(name="send_text", fields={"text": "a", "path": "b"}))
+        self.assertReason("name", wire.decode_command, body(name="format_disk", fields={}))
+        self.assertReason("shape", wire.decode_command, b"[1]")
+
+    def test_numbers_nan_and_int_range(self) -> None:
+        for literal in (b"NaN", b"Infinity", b"-Infinity", b"1.5", b"1e400"):
+            with self.subTest(literal=literal):
+                self.assertReason("number", wire.decode_command, raw_command(literal))
+        phone = b'{"wire":1,"name":"send_to_phone","fields":{"entry_id":%d}}'
+        self.assertReason("int_range", wire.decode_command, phone % (2**53 + 1))
+        self.assertReason("int_range", wire.decode_command, phone % -(2**53 + 1))
+        self.assertReason("int_range", wire.decode_command, raw_command(b"1" + b"0" * 400))
+        self.assertEqual(wire.decode_command(phone % 2**53), port.Command("send_to_phone", entry_id=2**53))
+        self.assertReason("fields", wire.decode_command, b'{"wire":1,"name":"send_to_phone","fields":{"entry_id":true}}')
+        self.assertReason("fields", wire.decode_command, raw_command(b"1"))
+
+    def test_depth_is_capped_at_sixteen(self) -> None:
+        self.assertReason("depth", wire.decode_command, raw_command(deep_json(15).encode()))
+        self.assertReason("fields", wire.decode_command, raw_command(deep_json(14).encode()))
+        self.assertOnlyWireError(wire.decode_command, raw_command(deep_json(5000).encode()))
+        with self.assertRaises(WireError):
+            wire.decode_command(raw_command(deep_json(5000).encode()))
+
+    def test_utf8_only(self) -> None:
+        self.assertReason("utf8", wire.decode_command, raw_command(b'"a\xffb"'))
+        self.assertReason("utf8", wire.decode_command, b"\xef\xbb\xbf" + text_command("a"))
+        self.assertReason("utf8", wire.decode_command, text_command("a").decode().encode("utf-16"))
+        self.assertReason("utf8", wire.decode_command, raw_command(b'"a\\ud800b"'))
+        self.assertReason("utf8", wire.decode_command, b'{"wire":1,"name":"send_text","fields":{"\\udfff":"a"}}')
+        self.assertReason("json", wire.decode_command, b"")
+        self.assertReason("body", wire.decode_command, text_command("a").decode())
+        self.assertEqual(wire.decode_command(text_command("ş€😀")).text, "ş€😀")
+
+    def test_command_size_is_checked_before_parsing(self) -> None:
+        exact = text_command("a")
+        exact += b" " * (wire.MAX_COMMAND_BYTES - len(exact))
+        self.assertEqual(len(exact), 65536)
+        self.assertEqual(wire.decode_command(exact), port.Command("send_text", text="a"))
+        self.assertReason("too_large", wire.decode_command, exact + b" ")
+        self.assertReason("too_large", wire.decode_command, b"\xff" * 65537)  # not even decoded
+
+    def test_hostile_json_corpus(self) -> None:
+        def check(text):
+            for case in (text.encode(), raw_command(text.encode())):
+                with self.assertRaises(WireError):
+                    wire.decode_command(case)
+        each(self, HOSTILE_JSON, check)
+
+
+class ViewTests(WireCase):
+    """Contract b, h, i (view side)."""
+
+    def test_round_trip_is_equal_and_byte_identical(self) -> None:
+        out = wire.encode_view("boot-1", 7, VIEW)
+        self.assertEqual(wire.decode_view(out), ("boot-1", 7, VIEW))
+        self.assertEqual(wire.encode_view(*wire.decode_view(out)), out)
+        self.assertEqual(set(json.loads(out)), {"wire", "boot", "version", "view"})
+        self.assertEqual(VIEW.open_cards, frozenset({"card-1"}))
+
+    def test_view_query(self) -> None:
+        self.assertEqual(wire.parse_view_query("since=0"), (0, None))
+        self.assertEqual(wire.parse_view_query("since=5&boot=abc"), (5, "abc"))
+        self.assertEqual(wire.parse_view_query("boot=a.b_c-1&since=%d" % 2**53), (2**53, "a.b_c-1"))
+        bad = ["", "since=-1", "since=1&since=2", "boot=x", "since=1&x=2", "since=1e3", "since=%31", "since=" + "1" * 17,
+               "since=%d" % (2**53 + 1), "since=1&", "since=1&boot=a b", "since=1&boot=" + "a" * 129, None, b"since=1"]
+        for query in bad:
+            with self.subTest(query=query):
+                self.assertReason("query", wire.parse_view_query, query)
+
+    def test_transcripts_key_is_refused_at_every_level(self) -> None:
+        data = json.loads(wire.encode_view("b", 1, VIEW))
+        for target in (data, data["view"], data["view"]["rows"][0], data["view"]["rows"][0]["chips"][0]):
+            target["transcripts"] = []
+            with self.subTest(keys=sorted(target)):
+                self.assertReason("transcripts", wire.decode_view, json.dumps(data).encode())
+            del target["transcripts"]
+        self.assertReason("transcripts", wire.decode_command, body(name="talk_start", fields={"transcripts": 1}))
+        self.assertNotIn("transcripts", SOURCE.read_text(encoding="utf-8").replace('"transcripts"', ""))
+
+    def test_every_view_value_is_checked(self) -> None:
+        def mutate(change):
+            data = json.loads(wire.encode_view("b", 1, VIEW))
+            change(data)
+            return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+        cases = [
+            ("view", lambda d: d["view"].update(ring="html")),
+            ("view", lambda d: d["view"].update(extra=1)),
+            ("view", lambda d: d["view"].update(window="ring")),
+            ("view", lambda d: d["view"].update(link="maybe")),
+            ("view", lambda d: d["view"].update(focus_label="a\u202eb")),
+            ("view", lambda d: d["view"].update(open_cards=["card-1", "card-1"])),
+            ("open_cards", lambda d: d["view"].update(open_cards=[])),
+            ("open_cards", lambda d: d["view"]["rows"][1].update(buttons=[])),
+            ("row", lambda d: d["view"]["rows"][0].update(kind="html")),
+            ("row", lambda d: d["view"]["rows"][0].update(text="a\u202eb")),
+            ("row", lambda d: d["view"]["rows"][0].update(label="a\nb")),
+            ("row", lambda d: d["view"]["rows"][0].update(time="25:00")),
+            ("row", lambda d: d["view"]["rows"][0].update(who="root")),
+            ("row", lambda d: d["view"]["rows"][0].update(entry_id="")),
+            ("row", lambda d: d["view"]["rows"][0].update(card_id="card-9")),
+            ("row", lambda d: d["view"]["rows"][0].update(buttons=[list(b) for b in port.BUTTONS])),
+            ("row", lambda d: d["view"]["rows"][1].update(card_id="card 1")),
+            ("row", lambda d: d["view"]["rows"][1].update(buttons=[["approve", "Sil"]])),
+            ("chip", lambda d: d["view"]["rows"][0]["chips"][0].update(name="../x")),
+            ("chip", lambda d: d["view"]["rows"][0]["chips"][0].update(size=-1)),
+            ("chip", lambda d: d["view"]["rows"][0]["chips"][0].update(kind="exe")),
+            ("boot", lambda d: d.update(boot="a b")),
+            ("version", lambda d: d.update(version=-1)),
+            ("version", lambda d: d.update(version=True)),
+        ]
+        for reason, change in cases:
+            with self.subTest(reason=reason):
+                self.assertReason(reason, wire.decode_view, mutate(change))
+
+    def test_view_size_limit_on_encode_and_decode(self) -> None:
+        out = wire.encode_view("b", 1, VIEW)
+        exact = out + b" " * (wire.MAX_VIEW_BYTES - len(out))
+        self.assertEqual(wire.decode_view(exact), ("b", 1, VIEW))
+        self.assertReason("too_large", wire.decode_view, exact + b" ")
+        self.assertReason("too_large", wire.decode_view, b" " * (wire.MAX_VIEW_BYTES + 1))
+        big = port.present([{"id": n, "kind": "text", "who": "jarvis", "text": "\u20ac" * 4000} for n in range(200)],
+                           {"ring": "idle"}, "", "sesli", "full")
+        self.assertEqual(len(big.rows[-1].text), 4000)  # wire never truncates: it refuses
+        self.assertReason("too_large", wire.encode_view, "b", 1, big)
+
+    def test_hostile_ids_that_present_passes_through_fail_closed(self) -> None:
+        for entry_id in ("a\u202eb", "", 10**400, 2**53 + 1):
+            view = port.present([{"id": entry_id, "kind": "text", "who": "jarvis"}], {"ring": "idle"}, "", "sesli", "small")
+            with self.subTest(entry_id=repr(entry_id)[:20]):
+                with self.assertRaises(WireError):
+                    wire.encode_view("b", 1, view)
+        self.assertReason("view", wire.encode_view, "b", 1, port.Refusal("link"))
+        self.assertReason("boot", wire.encode_view, "a/b", 1, VIEW)
+
+
+class CommandTests(WireCase):
+    """Contract c and R2 / R3."""
+
+    def test_decode_is_shape_only_and_validate_still_refuses(self) -> None:
+        command = wire.decode_command(text_command(""))
+        self.assertEqual(command, port.Command("send_text", text=""))
+        self.assertIsInstance(port.validate({"name": "send_text", "text": command.text}), port.Refusal)
+        tap = wire.decode_command(body(name="card_tap", fields={"card_id": "card-9", "choice": "approve"}))
+        self.assertIsInstance(port.validate({"name": "card_tap", "card_id": tap.card_id, "choice": tap.choice}, VIEW),
+                              port.Refusal)
+
+    def test_every_command_round_trips(self) -> None:
+        values = {"text": "merhaba", "path": "C:\\x\\y.txt", "mode": "yazili", "card_id": "card-1", "choice": "reject",
+                  "size": "large", "entry_id": 3}
+        for name, fields in port.COMMANDS.items():
+            command = port.Command(name, **{f: values[f] for f in fields})
+            out = wire.encode_command(command)
+            with self.subTest(name=name):
+                self.assertEqual(wire.decode_command(out), command)
+                self.assertEqual(wire.encode_command(wire.decode_command(out)), out)
+        self.assertReason("int_range", wire.encode_command, port.Command("send_to_phone", entry_id=2**53 + 1))
+        self.assertReason("fields", wire.encode_command, port.Command("send_text"))
+        self.assertReason("command", wire.encode_command, {"name": "send_text", "text": "a"})
+
+    def test_pair_code_result_is_local_only(self) -> None:
+        pair = port.Command("pair_code")
+        self.assertEqual(wire.encode_command_response(pair, "remote", "pair_code", PAIR), b'{"ok":true,"wire":1}')
+        self.assertEqual(wire.encode_command_response(pair, "remote", "pair_code", {"bad": 1}), b'{"ok":true,"wire":1}')
+        self.assertEqual(wire.encode_command_response(pair, "local", "pair_code"), b'{"ok":true,"wire":1}')
+        out = wire.encode_command_response(pair, "local", "pair_code", PAIR)
+        self.assertEqual(out, b'{"ok":true,"result":{"code":"12345678","expires_in":300},"wire":1}')
+        self.assertEqual(wire.decode_command_response(out, pair_code=True), (None, PAIR))
+        self.assertReason("bad_result", wire.decode_command_response, out)
+        self.assertReason("bad_result", wire.decode_command_response, out, pair_code=1)
+        self.assertEqual(wire.encode_command_response(port.Command("talk_start"), "local", "talk_start", PAIR),
+                         b'{"ok":true,"wire":1}')
+        for result in ({"code": "\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668", "expires_in": 30},
+                       {"code": "1234567", "expires_in": 30}, {"code": "12345678", "expires_in": 0},
+                       {"code": "12345678", "expires_in": 301}, {"code": "12345678", "expires_in": True},
+                       {"code": "12345678", "expires_in": 30, "x": 1}, {"code": 12345678, "expires_in": 30}, "12345678"):
+            with self.subTest(result=result):
+                self.assertReason("bad_result", wire.encode_command_response, pair, "local", "pair_code", result)
+                self.assertReason("bad_result", wire.decode_command_response, body(ok=True, result=result), pair_code=True)
+
+    def test_ok_and_refused_responses(self) -> None:
+        self.assertEqual(wire.decode_command_response(b'{"ok":true,"wire":1}'), (None, None))
+        self.assertReason("shape", wire.decode_command_response, body(ok=False))
+        self.assertReason("shape", wire.decode_command_response, body(ok=1))
+        self.assertReason("shape", wire.decode_command_response, body(ok=True, refused="x"))
+        refused = wire.encode_command_response(port.Refusal("link"), "remote", "send_text")
+        self.assertEqual(refused, b'{"refused":"link","wire":1}')
+        self.assertEqual(wire.decode_command_response(refused), (port.Refusal("link"), None))
+        self.assertReason("refused", wire.decode_command_response, body(refused="a\u202eb"))
+        self.assertReason("refused", wire.decode_command_response, body(refused=""))
+        self.assertReason("refused", wire.encode_command_response, port.Refusal("a\nb"), "local", "send_text")
+        self.assertReason("outcome", wire.encode_command_response, None, "local", "send_text")
+
+
+class BlobTests(WireCase):
+    """Contract e."""
+
+    def headers(self, name, kind="file"):
+        return {"X-Face-Kind": kind, "X-Face-Name": name}
+
+    def test_names(self) -> None:
+        self.assertEqual(wire.decode_blob_headers(self.headers("rapor%20son.pdf")), ("file", "rapor son.pdf"))
+        self.assertEqual(wire.decode_blob_headers(self.headers("%C5%9Fey.ogg", "audio")), ("audio", "şey.ogg"))
+        self.assertEqual(wire.decode_blob_headers(self.headers("a" * 120))[1], "a" * 120)
+        bad = ["a" * 121, "%61" * 121, "%2E%2E%2Fx", "../x", "a:b", "a\\b", "a%5Cb", "%E2%80%AE", "%E2%80%8B", "%G1",
+               "%4", "%", "%C0%AF", "%00", "%0D%0Ax", "", ".", "..", "%20", "a b", "ş", None, 1]
+        for name in bad:
+            with self.subTest(name=name):
+                self.assertReason("name", wire.decode_blob_headers, self.headers(name))
+        self.assertReason("name", wire.decode_blob_headers, {"X-Face-Kind": "file"})
+
+    def test_kinds_and_query(self) -> None:
+        for kind in ("Audio", "FILE", "image", "", None):
+            with self.subTest(kind=kind):
+                self.assertReason("kind", wire.decode_blob_headers, self.headers("a.txt", kind))
+        self.assertReason("kind", wire.decode_blob_headers, {"X-Face-Name": "a.txt"})
+        self.assertReason("query", wire.decode_blob_headers, self.headers("a.txt"), "x=1")
+        self.assertReason("query", wire.decode_blob_headers, self.headers("a.txt"), None)
+
+    def test_encode_round_trips_or_refuses(self) -> None:
+        def check(name):
+            try:
+                headers = wire.encode_blob_headers("file", name)
+            except WireError:
+                return
+            self.assertRegex(headers["X-Face-Name"], r"\A[!-~]+\Z")
+            self.assertEqual(wire.decode_blob_headers(headers), ("file", name))
+        each(self, HOSTILE_TEXT + HOSTILE_PATH_PARTS + ("rapor son.pdf", "şey.ogg", "%41"), check)
+        self.assertEqual(wire.encode_blob_headers("audio", "%41"), {"X-Face-Kind": "audio", "X-Face-Name": "%2541"})
+
+    def test_blob_response(self) -> None:
+        out = wire.encode_blob_response("blob-1")
+        self.assertEqual(out, b'{"id":"blob-1","wire":1}')
+        self.assertEqual(wire.decode_blob_response(out), (None, "blob-1"))
+        self.assertEqual(wire.decode_blob_response(wire.encode_blob_response(port.Refusal("full"))),
+                         (port.Refusal("full"), None))
+        for bad in ("", "a b", "../x", "a" * 129, 1, None):
+            with self.subTest(id=bad):
+                self.assertReason("id", wire.encode_blob_response, bad)
+                self.assertReason("id", wire.decode_blob_response, body(id=bad))
+
+
+class PairTests(WireCase):
+    """Contract f."""
+
+    def test_round_trips(self) -> None:
+        out = wire.encode_pair_request("12345678", "Salih PC")
+        self.assertEqual(out, '{"code":"12345678","name":"Salih PC","wire":1}'.encode())
+        self.assertEqual(wire.decode_pair_request(out), ("12345678", "Salih PC"))
+        out = wire.encode_pair_response("0123456789abcdef", "A" * 52)
+        self.assertEqual(wire.decode_pair_response(out), ("0123456789abcdef", "A" * 52))
+        self.assertIn(wire.STATUS_UNAUTHORIZED, wire.EMPTY_BODY)
+
+    def test_bad_values(self) -> None:
+        for code, name in (("1234567", "PC"), ("123456789", "PC"), ("1234567a", "PC"), (12345678, "PC"),
+                           ("\u0661" * 8, "PC"), ("12345678", ""), ("12345678", "  "), ("12345678", "a\u202eb"),
+                           ("12345678", "a\nb"), ("12345678", "a" * 129), ("12345678", None)):
+            with self.subTest(code=code, name=name):
+                self.assertReason("pair", wire.encode_pair_request, code, name)
+                self.assertReason("pair", wire.decode_pair_request, body(code=code, name=name))
+        for device_id, key in (("", "k"), ("d", ""), ("a b", "k"), ("d", "k/../x"), ("d", "k" * 129), (1, "k")):
+            with self.subTest(device_id=device_id, key=key):
+                self.assertReason("pair", wire.encode_pair_response, device_id, key)
+                self.assertReason("pair", wire.decode_pair_response, body(device_id=device_id, key=key))
+        self.assertReason("shape", wire.decode_pair_request, body(code="12345678", name="PC", key="x"))
+
+
+class ContractTests(WireCase):
+    """Contract d, j; typed error; fuzz and round-trip properties."""
+
+    def test_status_constants(self) -> None:
+        self.assertEqual((wire.STATUS_OK, wire.STATUS_REFUSED, wire.STATUS_NO_CHANGE, wire.STATUS_MALFORMED,
+                          wire.STATUS_UNAUTHORIZED, wire.STATUS_NOT_FOUND, wire.STATUS_SERVER_ERROR),
+                         (200, 200, 204, 400, 401, 404, 500))
+        self.assertEqual(wire.EMPTY_BODY, frozenset({204, 400, 401, 404, 500}))
+        self.assertEqual((wire.WIRE, wire.VIEW_WAIT_SECONDS, wire.MAX_COMMAND_BYTES, wire.MAX_VIEW_BYTES),
+                         (1, 25, 65536, 2097152))
+
+    def test_wire_id_matches_the_talk_boundary_id(self) -> None:
+        from jarvis.talk_boundary import ID_RE
+        self.assertEqual((wire.WIRE_ID_RE.pattern, wire.WIRE_ID_RE.flags), (ID_RE.pattern, ID_RE.flags))
+
+    def test_wire_error_reason_is_an_id(self) -> None:
+        self.assertEqual(WireError("bad reason!").reason, "wire")
+        self.assertEqual(WireError(None).reason, "wire")
+        self.assertEqual(WireError("too_large").reason, "too_large")
+        reasons = []
+        for node in ast.walk(ast.parse(SOURCE.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("WireError", "_check"):
+                arg = node.args[-1]
+                if isinstance(arg, ast.Constant):
+                    reasons.append(arg.value)
+        self.assertGreater(len(reasons), 20)
+        for reason in reasons:
+            self.assertRegex(reason, re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z"))
+
+    def test_static_imports_and_names(self) -> None:
+        source = SOURCE.read_text(encoding="utf-8")
+        imported = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                imported |= {a.name for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                imported.add("." * node.level + (node.module or ""))
+        self.assertEqual(imported, {"json", "re", "jarvis.face.port"})
+        self.assertNotIn("def heartbeat", source)
+        self.assertNotIn("talk" + "_card", source)
+        self.assertNotIn("talk_boundary", source)
+
+    def test_decoders_raise_only_wire_error(self) -> None:
+        rng = random.Random(1)
+        decoders = (wire.decode_view, wire.decode_command, wire.decode_command_response, wire.decode_blob_response,
+                    wire.decode_pair_request, wire.decode_pair_response)
+        valid = [wire.encode_view("b", 1, VIEW), wire.encode_command(port.Command("send_text", text="a")),
+                 b'{"ok":true,"wire":1}',
+                 wire.encode_blob_response("x"), wire.encode_pair_request("12345678", "PC"),
+                 wire.encode_pair_response("d", "k")]
+        for decode, good in zip(decoders, valid):
+            self.assertEqual(json.loads(good)["wire"], 1)
+            self.assertReason("wire_version", decode, good.replace(b'"wire":1', b'"wire":2'))
+        for _ in range(300):
+            good = bytearray(rng.choice(valid))
+            for _ in range(rng.randint(1, 4)):
+                good[rng.randrange(len(good))] = rng.randrange(256)
+            noise = bytes(rng.randrange(256) for _ in range(rng.randint(0, 64)))
+            for decode in decoders:
+                self.assertOnlyWireError(decode, bytes(good))
+                self.assertOnlyWireError(decode, noise)
+            text = noise.decode("latin-1")
+            self.assertOnlyWireError(wire.parse_view_query, text)
+            self.assertOnlyWireError(wire.decode_blob_headers, {"X-Face-Kind": "file", "X-Face-Name": text})
+        for odd in (None, 1, [], "x", bytearray(b"{}"), object()):
+            for decode in decoders + (wire.parse_view_query, wire.decode_blob_headers):
+                self.assertOnlyWireError(decode, odd)
+
+    def test_hostile_numbers_into_encoders(self) -> None:
+        def check(n):
+            with self.assertRaises(WireError):
+                wire.encode_view("b", n, VIEW)
+            with self.assertRaises(WireError):
+                wire.encode_pair_request(n, "PC")
+            if type(n) is not str:  # "1" is a valid blob id
+                with self.assertRaises(WireError):
+                    wire.encode_blob_response(n)
+            with self.assertRaises(WireError):
+                wire.encode_command_response(port.Command("pair_code"), "local", "pair_code",
+                                             {"code": "12345678", "expires_in": n})
+            self.assertOnlyWireError(wire.encode_command, port.Command("send_to_phone", entry_id=n))
+            self.assertOnlyWireError(wire.encode_blob_headers, "file", n)
+        each(self, HOSTILE_NUMBERS, check)
+
+    def test_view_round_trip_property(self) -> None:
+        rng = random.Random(7)
+        texts = HOSTILE_TEXT + HOSTILE_PATH_PARTS + ("", "Merhaba\ndünya", None, 5)
+        for case in range(40):
+            entries = []
+            for n in range(rng.randint(0, 40)):
+                kind = rng.choice(port.KINDS + ("bogus",))
+                entry = {"id": rng.choice([n, f"e{n}", None, 2**53]), "kind": kind,
+                         "who": rng.choice(tuple(port.WHO) + ("root",)), "text": rng.choice(texts),
+                         "ts": rng.choice(["2026-11-28T10:15:00", "2026-11-28 23:59:59", "bad", None]),
+                         "source": rng.choice(["telegram", None]),
+                         "attachments": [{"name": rng.choice(texts), "size": rng.choice([None, 0, 10, 2**53, -1, True]),
+                                          "kind": rng.choice(["pdf", "exe", None])} for _ in range(rng.randint(0, 3))]}
+                if kind == "approval_card":
+                    entry.update(card_id=rng.choice([f"card-{n}", "card 1", None]), state=rng.choice(["PENDING", "DONE"]))
+                entries.append(entry)
+            view = port.present(entries, {"ring": rng.choice(port.RING_STATES)}, rng.choice(HOSTILE_TEXT + ("", None)),
+                                rng.choice(port.MODES), rng.choice(tuple(port.WINDOW_ROWS)), rng.choice(port.LINK_STATES))
+            with self.subTest(case=case):
+                self.assertIsInstance(view, port.ViewModel)
+                out = wire.encode_view(f"boot-{case}", case, view)
+                self.assertEqual(wire.decode_view(out), (f"boot-{case}", case, view))
+                self.assertEqual(wire.encode_view(*wire.decode_view(out)), out)
+
+    def test_command_round_trip_property(self) -> None:
+        rng = random.Random(11)
+        ok = 0
+        for name, fields in sorted(port.COMMANDS.items()):
+            for _ in range(15):
+                values = {f: (rng.choice([0, 7, 2**53, 2**53 + 1, "e1", "a\u202eb"]) if f == "entry_id"
+                              else rng.choice(HOSTILE_TEXT + ("x", "card-1", "approve", "large"))) for f in fields}
+                command = port.Command(name, **values)
+                try:
+                    out = wire.encode_command(command)
+                except WireError:
+                    risky = [v for v in values.values() if (type(v) is int and v > 2**53)
+                             or (type(v) is str and (re.search("[\ud800-\udfff]", v) or len(v) > 60000))]
+                    self.assertTrue(risky, values)
+                    continue
+                ok += 1
+                self.assertEqual(wire.decode_command(out), command)
+                self.assertEqual(wire.encode_command(wire.decode_command(out)), out)
+        self.assertGreaterEqual(ok, len(port.COMMANDS))
+
+
+if __name__ == "__main__":
+    unittest.main()

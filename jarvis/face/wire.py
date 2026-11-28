@@ -1,0 +1,389 @@
+"""FACEWIRE1C: wire form between the face service (server) and a window (client).
+
+Pure: port records <-> bytes; no socket, no HTTP code. Only WireError leaves a public
+function. The window never assumes a local service, so every decode checks every value
+against the port's own constants and clean(); the encoders run the same checks.
+
+GET /view?since=<n>&boot=<id> waiting rule (server note only): boot missing or different
+-> answer at once; same boot -> answer when version > since, else 204 after 25 s.
+No "transcripts" key is ever written and every decoder rejects one. A blob POST carries
+raw bytes, X-Face-Kind audio|file, X-Face-Name percent-encoded UTF-8, no query string.
+"""
+import json
+import re
+
+import jarvis.face.port as port
+
+WIRE = 1
+WIRE_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}", re.ASCII)  # same as the talk boundary id
+MAX_COMMAND_BYTES = 64 * 1024
+MAX_VIEW_BYTES = 2 * 1024 * 1024
+MAX_DEPTH = 16
+MAX_INT = 2**53
+MAX_NAME_CHARS = 120
+BLOB_KINDS = ("audio", "file")
+VIEW_WAIT_SECONDS = 25
+STATUS_OK = 200
+STATUS_REFUSED = 200
+STATUS_NO_CHANGE = 204
+STATUS_MALFORMED = 400
+STATUS_UNAUTHORIZED = 401  # also every pairing error
+STATUS_NOT_FOUND = 404
+STATUS_SERVER_ERROR = 500
+EMPTY_BODY = frozenset({204, 400, 401, 404, 500})
+
+_CODE_RE = re.compile(r"[0-9]{8}", re.ASCII)
+_TIME_RE = re.compile(r"(?:(?:[01][0-9]|2[0-3]):[0-5][0-9])?", re.ASCII)
+_NAME_RE = re.compile(r"(?:[!-$&-~]|%[0-9A-Fa-f]{2})+", re.ASCII)  # printable ASCII, no space, % only as %HH
+_HEX_RE = re.compile(rb"%([0-9A-Fa-f]{2})")
+_QUERY_RE = re.compile(r"(since|boot)=([A-Za-z0-9_.-]{1,128})", re.ASCII)
+_SINCE_RE = re.compile(r"[0-9]{1,16}", re.ASCII)
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_SAFE = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_ROW_KINDS = (*port.KINDS, "unsupported")
+_CHIP_KINDS = (*port.CHIP_KINDS, "file")
+_WHO = tuple(port.WHO.values())
+
+
+class WireError(Exception):
+    """Typed wire failure; reason is a token in the port id charset."""
+
+    def __init__(self, reason):
+        self.reason = reason if type(reason) is str and WIRE_ID_RE.fullmatch(reason) else "wire"
+        super().__init__(self.reason)
+
+
+def _public(fn):
+    """Only WireError leaves: any other failure becomes WireError(encode|decode|parse)."""
+    token = fn.__name__.split("_", 1)[0]
+
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except WireError:
+            raise
+        except Exception:
+            raise WireError(token) from None
+
+    wrapper.__name__, wrapper.__qualname__, wrapper.__doc__ = fn.__name__, fn.__qualname__, fn.__doc__
+    return wrapper
+
+
+def _check(ok, reason):
+    if not ok:
+        raise WireError(reason)
+
+
+def _pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        _check(key not in out, "duplicate_key")
+        out[key] = value
+    return out
+
+
+def _int(text):
+    _check(len(text.lstrip("-")) <= 16 and -MAX_INT <= int(text) <= MAX_INT, "int_range")
+    return int(text)
+
+
+def _constant(text):
+    raise WireError("number")
+
+
+def _load(body, limit):
+    _check(type(body) is bytes, "body")
+    _check(len(body) <= limit, "too_large")  # before any parsing
+    _check(not body.startswith(b"\xef\xbb\xbf"), "utf8")
+    try:
+        text = body.decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        raise WireError("utf8") from None
+    try:
+        return json.loads(text, object_pairs_hook=_pairs, parse_int=_int, parse_constant=_constant)
+    except (ValueError, RecursionError):
+        raise WireError("json") from None
+
+
+def _walk(value, depth=1):
+    if type(value) is float:
+        raise WireError("number")
+    if type(value) is str:
+        _check(not _SURROGATE_RE.search(value), "utf8")
+    elif type(value) is dict or type(value) is list:
+        _check(depth <= MAX_DEPTH, "depth")
+        if type(value) is dict:
+            _check("transcripts" not in value, "transcripts")
+        for item in (*value, *value.values()) if type(value) is dict else value:
+            _walk(item, depth + 1)
+
+
+def _message(body, limit, *shapes):
+    """Parsed object whose keys besides "wire" are exactly one of shapes."""
+    data = _load(body, limit)
+    _check(type(data) is dict, "shape")
+    _check(type(data.get("wire")) is int and data["wire"] == WIRE, "wire_version")
+    _walk(data)
+    keys = set(data) - {"wire"}
+    _check(any(keys == shape for shape in shapes), "shape")
+    return data
+
+
+def _dumps(data):
+    text = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return text.encode("utf-8")
+
+
+def _one(value, choices):
+    return type(value) is str and value in choices
+
+
+def _shown(value, limit, newlines):
+    return type(value) is str and port.clean(value, limit, newlines) == value
+
+
+def _id(value):
+    return type(value) is str and WIRE_ID_RE.fullmatch(value) is not None
+
+
+def _fields(data, record):
+    return type(data) is dict and set(data) == set(record.__slots__)
+
+
+def _record(record):
+    return {name: getattr(record, name) for name in type(record).__slots__}
+
+
+def _refused(data):
+    reason = data["refused"]
+    _check(_shown(reason, port.MAX_LABEL_CHARS, False) and reason != "", "refused")
+    return port.Refusal(reason)
+
+
+def _refused_body(refusal):
+    return _dumps({"wire": WIRE, "refused": _refused({"refused": refusal.reason}).reason})
+
+
+def _chip(data):
+    _check(_fields(data, port.Chip), "chip")
+    name, size = data["name"], data["size"]
+    ok = (
+        _shown(name, port.MAX_LABEL_CHARS, False) and name != "" and not any(c in name for c in "/\\:")
+        and (size is None or type(size) is int and 0 <= size <= port.MAX_SIZE)
+        and _one(data["kind"], _CHIP_KINDS)
+    )
+    _check(ok, "chip")
+    return port.Chip(**data)
+
+
+def _row(data):
+    _check(_fields(data, port.Row), "row")
+    entry_id, card, time = data["entry_id"], data["card_id"], data["time"]
+    ok = (
+        (entry_id is None or type(entry_id) is int or _shown(entry_id, port.MAX_LABEL_CHARS, False) and entry_id != "")
+        and _one(data["kind"], _ROW_KINDS) and _one(data["who"], _WHO)
+        and _shown(data["label"], port.MAX_LABEL_CHARS, False) and _shown(data["text"], port.MAX_TEXT_CHARS, True)
+        and type(time) is str and _TIME_RE.fullmatch(time) is not None
+        and (type(card) is str and port._card_id(card) == card if data["kind"] == "approval_card" else card is None)
+        and type(data["chips"]) is list and type(data["buttons"]) is list
+    )
+    _check(ok, "row")
+    buttons = tuple(tuple(b) if type(b) is list else b for b in data["buttons"])
+    _check(buttons in ((), port.BUTTONS) and (card is not None or not buttons), "row")
+    return port.Row(**{**data, "chips": tuple(_chip(c) for c in data["chips"]), "buttons": buttons})
+
+
+def _view(data):
+    _check(_fields(data, port.ViewModel), "view")
+    rows, cards, window = data["rows"], data["open_cards"], data["window"]
+    ok = (
+        type(rows) is list and _one(data["ring"], port.RING_STATES) and _one(data["mode"], port.MODES)
+        and _one(window, tuple(port.WINDOW_ROWS)) and _one(data["link"], port.LINK_STATES)
+        and _shown(data["focus_label"], port.MAX_LABEL_CHARS, False)
+        and len(rows) <= port.WINDOW_ROWS[window]
+        and type(cards) is list and all(type(c) is str for c in cards) and cards == sorted(set(cards))
+    )
+    _check(ok, "view")
+    rows = tuple(_row(r) for r in rows)
+    _check(set(cards) == {r.card_id for r in rows if r.buttons}, "open_cards")
+    return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards)})
+
+
+@_public
+def decode_view(body):
+    """(boot, version, ViewModel) from a view envelope, or WireError."""
+    data = _message(body, MAX_VIEW_BYTES, {"boot", "version", "view"})
+    _check(_id(data["boot"]), "boot")
+    _check(type(data["version"]) is int and data["version"] >= 0, "version")
+    return data["boot"], data["version"], _view(data["view"])
+
+
+@_public
+def encode_view(boot, version, view):
+    """Canonical view envelope; WireError("too_large") past MAX_VIEW_BYTES (server answers 500)."""
+    _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
+    _check(all(type(r) is port.Row and type(r.chips) is tuple for r in view.rows), "view")
+    _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
+    data = _record(view)
+    data["rows"] = [
+        {**_record(r), "chips": [_record(c) for c in r.chips], "buttons": [list(b) for b in r.buttons]}
+        for r in view.rows
+    ]
+    data["open_cards"] = sorted(view.open_cards)
+    out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})
+    _check(decode_view(out) == (boot, version, view), "view")  # the server never sends what a window refuses
+    return out
+
+
+@_public
+def parse_view_query(query):
+    """(since, boot or None) from a GET /view query string, or WireError("query")."""
+    _check(type(query) is str, "query")
+    found = {}
+    for part in query.split("&"):
+        match = _QUERY_RE.fullmatch(part)
+        _check(match is not None and match[1] not in found, "query")
+        found[match[1]] = match[2]
+    since = found.get("since")
+    _check(since is not None and _SINCE_RE.fullmatch(since) and int(since) <= MAX_INT, "query")
+    return int(since), found.get("boot")
+
+
+@_public
+def decode_command(body):
+    """Command from request bytes, shape only (the server runs port.validate next), or WireError (400)."""
+    data = _message(body, MAX_COMMAND_BYTES, {"name", "fields"})
+    name, fields = data["name"], data["fields"]
+    _check(_one(name, tuple(port.COMMANDS)), "name")
+    _check(type(fields) is dict and set(fields) == set(port.COMMANDS[name]), "fields")
+    _check(all(type(v) is str or (f == "entry_id" and type(v) is int) for f, v in fields.items()), "fields")
+    try:
+        return port.Command(name, **fields)
+    except TypeError:
+        raise WireError("fields") from None
+
+
+@_public
+def encode_command(command):
+    """Canonical request bytes for one port Command (window side)."""
+    _check(type(command) is port.Command and _one(command.name, tuple(port.COMMANDS)), "command")
+    fields = {f: getattr(command, f) for f in port.COMMANDS[command.name]}
+    out = _dumps({"wire": WIRE, "name": command.name, "fields": fields})
+    _check(decode_command(out) == command, "command")
+    return out
+
+
+def _result(value):
+    return (
+        type(value) is dict and set(value) == {"code", "expires_in"}
+        and type(value["code"]) is str and _CODE_RE.fullmatch(value["code"]) is not None
+        and type(value["expires_in"]) is int and 1 <= value["expires_in"] <= 300
+    )
+
+
+@_public
+def encode_command_response(outcome, origin, name, result=None):
+    """200 body for a validated Command or a Refusal; result only for a local pair_code."""
+    if type(outcome) is port.Refusal:
+        return _refused_body(outcome)
+    _check(type(outcome) is port.Command, "outcome")
+    data = {"wire": WIRE, "ok": True}
+    if _one(origin, ("local",)) and _one(name, ("pair_code",)) and result is not None:
+        _check(_result(result), "bad_result")
+        data["result"] = {"code": result["code"], "expires_in": result["expires_in"]}
+    return _dumps(data)
+
+
+@_public
+def decode_command_response(body, pair_code=False):
+    """(Refusal, None), (None, None) or (None, result); a result only when the request was pair_code."""
+    data = _message(body, MAX_COMMAND_BYTES, {"refused"}, {"ok"}, {"ok", "result"})
+    if "refused" in data:
+        return _refused(data), None
+    _check(data["ok"] is True, "shape")
+    if "result" not in data:
+        return None, None
+    _check(pair_code is True and _result(data["result"]), "bad_result")
+    return None, data["result"]
+
+
+@_public
+def decode_blob_headers(headers, query=""):
+    """(kind, name) from blob upload headers (the server's case-insensitive mapping), or WireError."""
+    _check(type(query) is str and query == "", "query")
+    kind, raw = headers.get("X-Face-Kind"), headers.get("X-Face-Name")
+    _check(_one(kind, BLOB_KINDS), "kind")
+    _check(type(raw) is str and _NAME_RE.fullmatch(raw) is not None, "name")
+    try:
+        name = _HEX_RE.sub(lambda m: bytes.fromhex(m[1].decode("ascii")), raw.encode("ascii")).decode("utf-8")
+    except UnicodeDecodeError:
+        raise WireError("name") from None
+    ok = (
+        len(name) <= MAX_NAME_CHARS and _shown(name, MAX_NAME_CHARS, False)
+        and not any(c in name for c in "/\\:") and name.strip(" .") != ""
+    )
+    _check(ok, "name")
+    return kind, name
+
+
+@_public
+def encode_blob_headers(kind, name):
+    """{"X-Face-Kind", "X-Face-Name"} for one blob upload (window side)."""
+    raw = "".join(chr(b) if b in _SAFE else f"%{b:02X}" for b in name.encode("utf-8"))
+    headers = {"X-Face-Kind": kind, "X-Face-Name": raw}
+    _check(decode_blob_headers(headers) == (kind, name), "name")
+    return headers
+
+
+@_public
+def encode_blob_response(outcome):
+    """Body for a stored blob id or a Refusal."""
+    if type(outcome) is port.Refusal:
+        return _refused_body(outcome)
+    _check(_id(outcome), "id")
+    return _dumps({"wire": WIRE, "id": outcome})
+
+
+@_public
+def decode_blob_response(body):
+    """(Refusal, None) or (None, blob id)."""
+    data = _message(body, MAX_COMMAND_BYTES, {"refused"}, {"id"})
+    if "refused" in data:
+        return _refused(data), None
+    _check(_id(data["id"]), "id")
+    return None, data["id"]
+
+
+def _pair_request(code, name):
+    ok = type(code) is str and _CODE_RE.fullmatch(code) and _shown(name, port.MAX_LABEL_CHARS, False)
+    _check(ok and name.strip() != "", "pair")
+
+
+@_public
+def decode_pair_request(body):
+    """(code, name) from a pair request, or WireError (server answers 401, empty body)."""
+    data = _message(body, MAX_COMMAND_BYTES, {"code", "name"})
+    _pair_request(data["code"], data["name"])
+    return data["code"], data["name"]
+
+
+@_public
+def encode_pair_request(code, name):
+    """Pair request bytes (window side)."""
+    _pair_request(code, name)
+    return _dumps({"wire": WIRE, "code": code, "name": name})
+
+
+@_public
+def decode_pair_response(body):
+    """(device_id, key) from a pair response, or WireError."""
+    data = _message(body, MAX_COMMAND_BYTES, {"device_id", "key"})
+    _check(_id(data["device_id"]) and _id(data["key"]), "pair")
+    return data["device_id"], data["key"]
+
+
+@_public
+def encode_pair_response(device_id, key):
+    """Pair response bytes (server side)."""
+    _check(_id(device_id) and _id(key), "pair")
+    return _dumps({"wire": WIRE, "device_id": device_id, "key": key})
