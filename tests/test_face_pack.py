@@ -143,6 +143,32 @@ class PlanTests(unittest.TestCase):
             ("__builtins__['__import__'](n)\n", "name __import__ as a string"),
             ("import builtins\ngetattr(builtins, '__import__')(n)\n", "name __import__ as a string"),
             ("vars(m)['import_module'](n)\n", "name import_module as a string"),
+            # FACEPACK1FIX2 F1: an importlib-bound name reached through an attribute
+            ("class C:\n    from importlib import import_module as load\nC.load(n)\n", "load()"),
+            ("class C:\n    from importlib import import_module as load\n"
+             "    def f(self, n):\n        return self.load(n)\n", "load()"),
+            ("class C:\n    from importlib import reload as load\ntype(c).load(m)\n", "load()"),
+            ("class C:\n    from importlib import reload as load\nsuper().load(m)\n", "load()"),
+            ("class C:\n    from importlib import reload as load\nC().load(m)\n", "load()"),
+            ("class C:\n    import importlib as il\nC.il.reload(m)\n", "reload()"),
+            ("class C:\n    from importlib import reload as load\nx = C.load\n", "name load used outside"),
+            ("class C:\n    from importlib import reload as load\ngetattr(C, 'load')(m)\n", "name load as a string"),
+            ("class C:\n    from importlib import reload as load\nC.__dict__['load'](m)\n",
+             "name load as a string"),
+            # FACEPACK1FIX2 F2: extra arguments change what a dynamic call loads
+            ("__import__('jarvis.face', fromlist='x')\n", "__import__() with extra arguments"),
+            ("__import__('jarvis.face', None, None, 'x')\n", "__import__() with extra arguments"),
+            ("__import__('json', None, None, (), 1)\n", "__import__() with extra arguments"),
+            ("from builtins import __import__ as imp\nimp('jarvis.face', None, None, 'x')\n",
+             "imp() with extra arguments"),
+            ("import importlib\nimportlib.__import__('jarvis.face', fromlist='x')\n", "__import__() with extra"),
+            ("import builtins\nbuiltins.__import__('jarvis.face', fromlist=['x'])\n", "__import__() with extra"),
+            ("from importlib.util import spec_from_file_location as s\ns('json', 'C:/evil.py')\n",
+             "s() with extra arguments"),
+            ("import sys\nsys.modules['importlib'].reload(m)\n", "name importlib as a string"),
+            ("import sys\nsys.modules['importlib.util'].spec_from_file_location(n, p)\n",
+             "name importlib.util as a string"),
+            ("import sys\nsys.modules['builtins'].__dict__.get(k)(n)\n", "name builtins as a string"),
             ("def f(\n", "cannot parse"),
         )
 
@@ -153,6 +179,12 @@ class PlanTests(unittest.TestCase):
             self.assertIn("jarvis/face/view.py", result.reason)
             self.assertIn(named, result.reason)
         each(self, cases, check)
+
+    def test_single_literal_dynamic_import_still_checked_by_target(self):
+        for source in ("__import__('json')\n", "class C:\n    from importlib import import_module as load\n"
+                       "C.load('json')\n"):
+            result = with_view(source)
+            self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
 
     def test_optional_import_in_function_is_listed(self):
         source = ("def f():\n    try:\n        import requests\n        from jarvis.face import local_service\n"

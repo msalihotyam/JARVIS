@@ -193,14 +193,18 @@ def _imports(tree, package):
             else:
                 yield base, optional, None
         elif isinstance(node, ast.Call):
-            chain, root = _chain(node.func)
+            chain, _ = _chain(node.func)
             callee.update(map(id, chain))
             fn = node.func
             name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else None
-            if name in _DYNAMIC or (root is not None and root.id in dynamic):
+            # any link counts: C.load(n) / self.load(n) where a class body bound load from importlib
+            if {n.id if isinstance(n, ast.Name) else n.attr for n in chain} & dynamic:
                 arg = node.args[0] if node.args else None
-                if not (_literal_args(node) and isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-                        and not arg.value.startswith(".")):
+                if len(node.args) > 1 or node.keywords:
+                    # __import__ fromlist/level, import_module package, spec_from_file_location path
+                    yield None, False, f"dynamic {name}() with extra arguments"
+                elif not (_literal_args(node) and isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                          and not arg.value.startswith(".")):
                     yield None, False, f"dynamic {name}() with a non-literal argument"
                 elif _is_importlib(arg.value) or arg.value == "builtins":
                     yield None, False, f"dynamic {name}() of {arg.value}"
@@ -209,9 +213,11 @@ def _imports(tree, package):
         elif isinstance(node, (ast.Name, ast.Attribute)) and id(node) not in callee:
             # a Call is visited before its func, so a callee chain is already marked here
             name = node.id if isinstance(node, ast.Name) else node.attr
-            if name in _DYNAMIC or (isinstance(node, ast.Name) and name in dynamic):
+            if name in dynamic:
                 yield None, False, f"dynamic import name {name} used outside a call"
-        elif isinstance(node, ast.Constant) and node.value in _DYNAMIC:
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+                node.value in dynamic or _is_importlib(node.value) or node.value == "builtins"):
+            # also sys.modules['importlib'].reload(n), sys.modules['builtins'].__dict__[...]
             # globals()['__import__'], getattr(builtins, '__import__'), vars(m)['import_module']
             yield None, False, f"dynamic import name {node.value} as a string"
 
