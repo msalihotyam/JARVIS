@@ -1864,7 +1864,8 @@ class TestPaceGovernor(TestUsageGuard):
         self.ledger(pct)
         for n in "XYZ":
             self.drop(f"{n}.md", HDR.format(n))
-        self.c.pass_once()
+        with mock.patch.object(self.c, "pace_gate", return_value=None):  # PACERAMP1FIX: bands only; gate in TestPaceRamp
+            self.c.pass_once()
         return len(self.fake.bg_calls())
 
     def test_missing_written_with_full_burn_defaults(self):
@@ -2249,7 +2250,8 @@ class TestPaceGovernor(TestUsageGuard):
         self.ledger(pct)
         for n in "ABCDEFGH":
             self.drop(f"{n}.md", HDR.format(n))
-        self.c.pass_once()
+        with mock.patch.object(self.c, "pace_gate", return_value=None):  # PACERAMP1FIX: bands only; gate in TestPaceRamp
+            self.c.pass_once()
         return len(self.fake.bg_calls())
 
     def test_max_lanes_clamp(self):
@@ -2297,7 +2299,8 @@ class TestPaceGovernor(TestUsageGuard):
         self.pace(mode="paced", window_start=conveyor.iso(self.t - 3.5 * 86400), max_lanes=6)
         for n in "ABCDEFGH":
             self.drop(f"{n}.md", HDR.format(n))
-        self.c.pass_once()
+        with mock.patch.object(self.c, "pace_gate", return_value=None):  # PACERAMP1FIX: bands only; gate in TestPaceRamp
+            self.c.pass_once()
         self.assertEqual(len(self.fake.bg_calls()), 3)
         self.assertEqual(self.status()["pace"]["band"], "unknown")
 
@@ -2368,7 +2371,8 @@ class TestPaceGovernor(TestUsageGuard):
         self.paced_min_max(0, 6)  # no reading: today's behaviour (at most 3)
         for n in "ABCDEFGH":
             self.drop(f"{n}.md", HDR.format(n))
-        self.c.pass_once()
+        with mock.patch.object(self.c, "pace_gate", return_value=None):  # PACERAMP1FIX: bands only; gate in TestPaceRamp
+            self.c.pass_once()
         self.assertEqual(len(self.fake.bg_calls()), 3)
         self.fresh()
         self.paced_min_max(0, 3)
@@ -12580,6 +12584,7 @@ class ProtAlias1Test(unittest.TestCase):
 class TestPaceRamp(Base):
     """PACERAMP1: in paced mode a new Claude lane waits on the projected cost and the start ramp."""
     ledger, pace, go, CX = TestUsageGuard.ledger, TestPaceGovernor.pace, TestConvCap.go, TestConvCap.CX
+    pace_file = TestPaceGovernor.pace_file
 
     def setUp(self):
         super().setUp()
@@ -12674,6 +12679,43 @@ class TestPaceRamp(Base):
         self.c.pass_once()
         self.assertEqual(len(bad()), n0 + 1)  # one note per change, not per pass
         self.assertIn("ramp_starts=nan", bad()[-1]["error"])
+
+    def test_projection_holds_just_over_the_line(self):  # PACERAMP1FIX F1
+        self.paced_at(9.3, max_lanes=8)
+        self.ledger(10.5)  # over the line but inside line+PACE_MARGIN: the bands give max lanes
+        self.assertEqual(self.dispatch({}, {"id": "SN1", "model": "sonnet", "effort": "high"}), [])
+        self.assertTrue(self.c.pager_flag("pace_gate").startswith("paced: projected"))
+
+    def test_inbox_prompt_waits_on_the_ramp(self):  # PACERAMP1FIX F2
+        lanes = self.ramp_full()
+        self.c.pass_once()
+        self.drop("a.md", "@jarvis lane=SN1 model=sonnet effort=high base=main\nx\n")
+        self.drop("b.md", "@jarvis lane=INT9 model=opus effort=high base=main\nx\n")
+        before = set(lanes)
+        self.c.dispatch(lanes, [])
+        self.assertEqual(sorted(set(lanes) - before), ["INT9"])
+        self.assertTrue((self.base / "inbox" / "a.md").exists())
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+
+    def test_reset_keeps_ramp_keys(self):  # PACERAMP1FIX F3
+        self.pace(ramp_starts=3, ramp_window_min=30, ramp_margin_pct=0.5)
+        self.ledger(96)
+        self.c.pass_once()
+        self.t += 3600
+        self.ledger(56)
+        self.c.pass_once()
+        self.assertEqual(self.pace_file(), {**conveyor.PACE_DEFAULTS, "mode": "paced",
+                                            "window_start": conveyor.iso(self.t), "ramp_starts": 3,
+                                            "ramp_window_min": 30, "ramp_margin_pct": 0.5})
+
+    def test_hold_clears_the_gate_reason(self):  # PACERAMP1FIX F4
+        lanes = self.ramp_full()
+        self.assertEqual(self.dispatch(lanes, {"id": "CL1"}), [])
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+        (self.base / "PAUSE").write_text("", encoding="utf-8")
+        self.c.dispatch(lanes, [])
+        self.assertFalse(self.c.pager_flag("pace_gate"))
+        self.assertEqual(self.gate_events()[-1]["reason"], None)
 
 
 if __name__ == "__main__":

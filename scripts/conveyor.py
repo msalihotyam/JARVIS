@@ -3140,8 +3140,8 @@ class Conveyor:
         since = self.now() - r["ramp_window_min"] * 60
         if sum(self.started_ts(ln) >= since for ln in claude.values()) >= r["ramp_starts"]:
             return f"paced: ramp {r['ramp_starts']}/{r['ramp_window_min']:g} dk"
-        if u is None or line is None or u > line:
-            # "unknown" band: no projection, the ramp above still holds; over the line the bands limit
+        if u is None or line is None or u > line + PACE_MARGIN:
+            # "unknown" band: no projection, the ramp above still holds; the ahead band limits by itself
             return None
 
         def est(m):  # an unknown model family costs the most (fail closed)
@@ -3829,7 +3829,7 @@ class Conveyor:
                 p.pop("salih_keep_pct", None)  # CONVRESERVE: the keep expires with the window
                 p.pop("salih_keep_window", None)
                 keep =[*PACE_DEFAULTS, *(k for k in ("max_lanes", "min_lanes", "test_pool_tokens",
-                                                      "claude_version", "autofix_fable") if k in p)]
+                                                      "claude_version", "autofix_fable", *RAMP_KEYS) if k in p)]
                 (self.base / "pace.json").write_text(
                     json.dumps({k: p[k] for k in keep}, indent=2), encoding="utf-8")
                 self.event("quota_reset", before=prev, after=u, window_start=p["window_start"])
@@ -4061,9 +4061,10 @@ class Conveyor:
         self.n6_live = live
         self.n6_skipped = getattr(self, "n6_skipped", set()) & live
         if self.hold():
+            self.pace_note(None)  # PACERAMP1FIX F4: a hold is not a pace wait; no stale reason
             return
         busy = self.busy_names(lanes, agents)
-        started, held = self.n6_take(lanes, busy), set()  # N6-WIRE2FIX2: N6's claim first
+        started, held, inbox_why = self.n6_take(lanes, busy), set(), None  # N6-WIRE2FIX2: N6's claim first
         files = sorted(self.inbox.glob("*.md"), key=mtime_or_0)
         for f in files:
             try:
@@ -4086,6 +4087,12 @@ class Conveyor:
                 held.add(f)  # breaker open: no new product lane; integration/fix lanes go on
                 continue
             if self.cap_full(lanes):  # CONVCAP: waits for a Claude slot; codex/jules backlog lanes go on
+                held.add(f)
+                continue
+            # PACERAMP1FIX F2: an inbox prompt has no worker field, so it is a Claude lane; INT never waits
+            wait = None if INT_RE.match(name) else self.pace_gate(lanes, hdr["model"])
+            if wait:
+                inbox_why = inbox_why or wait
                 held.add(f)
                 continue
             if name in busy or self.int_blocked(name, lanes):
@@ -4112,7 +4119,9 @@ class Conveyor:
                        effort=hdr["effort"], file=dest.name)
         waiting = list(self.inbox.glob("*.md"))
         if not set(waiting) - held:  # a breaker-held or stuck prompt does not keep the backlog waiting
-            started = self.dispatch_backlog(lanes, busy) or started
+            started = self.dispatch_backlog(lanes, busy, inbox_why) or started
+        else:
+            self.pace_note(inbox_why)  # PACERAMP1FIX F4: the backlog is skipped; status shows this pass's reason
         if started or waiting or self.running(lanes) or any(
                 ln.get("status") == CI_PENDING for ln in lanes.values()):  # a CI wait is work too
             self.pager_flag("dry", False)
@@ -4506,9 +4515,17 @@ class Conveyor:
         elif not text and cur:
             self.pager_flag("backlog_invalid", False)
 
-    def dispatch_backlog(self, lanes, busy):
+    def pace_note(self, why):
+        """PACERAMP1: status keeps the text; one pace_gate event per change of kind."""
+        old = self.pager_flag("pace_gate") or None
+        if old != why:
+            self.pager_flag("pace_gate", why or False)
+            if (old or "").split(" ")[:2] != (why or "").split(" ")[:2]:
+                self.event("pace_gate", reason=why)
+
+    def dispatch_backlog(self, lanes, busy, gate_why=None):
         slices, errors = self.load_backlog()
-        started, first_pick, capped, gate_why = False, True, set(), None
+        started, first_pick, capped = False, True, set()
         while True:
             s, view = self.pick_slice(slices, lanes, busy, capped)
             self.backlog_view = [{"id": k, "state": v} for k, v in view.items()] + \
@@ -4518,11 +4535,7 @@ class Conveyor:
                 self.note_backlog_errors(errors + [f"slice {k}: {v}" for k, v in view.items()
                                                    if v.startswith("held: ")])
             if s is None:
-                old = self.pager_flag("pace_gate") or None
-                if old != gate_why:  # PACERAMP1: status keeps the text; one event per change of kind
-                    self.pager_flag("pace_gate", gate_why or False)
-                    if (old or "").split(" ")[:2] != (gate_why or "").split(" ")[:2]:
-                        self.event("pace_gate", reason=gate_why)
+                self.pace_note(gate_why)
                 return started
             name = s["id"]
             try:
