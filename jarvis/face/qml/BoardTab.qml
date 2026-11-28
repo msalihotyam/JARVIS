@@ -118,8 +118,9 @@ Flickable {
         property string value
         property string unit
         width: parent ? parent.width : 0
-        height: num.visible ? num.height : 0
-        visible: num.visible
+        // bound to the data, not num.visible: that stays false once an ancestor hid this item
+        height: value !== "" ? num.height : 0
+        visible: value !== ""
         Line {
             id: num
             role: "num"
@@ -129,7 +130,7 @@ Flickable {
         }
         Line {
             role: "num_unit"
-            text: num.visible ? parent.unit : ""
+            text: parent.value !== "" ? parent.unit : ""
             color: tab.tk.color_text3
             font.weight: tab.tk.type_num_unit_weight
             anchors.left: num.right
@@ -354,7 +355,7 @@ Flickable {
         Column {
             objectName: "sectionSummary"
             width: content.width
-            visible: summaryText.visible
+            visible: tab.str(tab.board.summary) !== ""   // not summaryText.visible: that is false while this is hidden
             spacing: tab.tk.space_8
             Caption { text: "Özet" }
             Line {

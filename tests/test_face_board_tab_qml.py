@@ -310,6 +310,29 @@ class BoardTabTests(unittest.TestCase):
         self.assertEqual(self.ev(line[0], "font.pixelSize"), TOKENS["type_cell_size"])
         self.assertEqual(self.ev(line[0], "wrapMode"), 4)                # Text.Wrap
 
+    def test_hidden_then_filled_shows_values(self):  # FIX F1: a hidden value or summary must not latch hidden
+        starts = {"ok empty": {"state": "ok"}, "unknown": {"state": "unknown"}, "missing": {},
+                  "unknown full": {**FULL, "state": "unknown"},
+                  "empty values": {**FULL, "lanesRunning": None, "waiting": "2", "todayCount": float("nan"), "summary": ""}}
+        for name, start in starts.items():
+            with self.subTest(name):
+                self.load(start)
+                for board in (FULL, {**FULL, "state": "unknown"}, FULL):   # also hide again after showing
+                    self.face.set_board(board)
+                    pump(30)
+                self.assertTrue(self.one("sectionSummary").isVisible())
+                texts = self.texts()
+                for want in ("3", " / 4", "2", "5", " yeni dilim", FULL["summary"]):
+                    self.assertIn(want, texts)
+                self.face.set_board({**FULL, "lanesRunning": None, "summary": ""})   # and data going away still hides
+                pump(30)
+                self.assertFalse(self.one("sectionSummary").isVisible())
+                self.assertNotIn(" / 4", self.texts())
+                self.view.close()
+                self.view.deleteLater()
+                self.view = None
+                pump(10)
+
     def test_hiding_rule(self):                   # acceptance 8
         self.load({"state": "ok"})
         for name in ("sectionNow", "sectionPlan", "sectionSummary", "quotaFill", "tickPlan", "tickLimit"):
