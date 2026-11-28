@@ -51,6 +51,11 @@ Item {
             ('import "local"', "ACCESS"),
             ("textFormat: Text.RichText", "RICH"),
             ("textFormat: Text.PlainText + other", "RICH"),
+            ("Text { textFormat: Text.RichText }", "RICH"),
+            ("Text { text: x; textFormat: Text.StyledText }", "RICH"),
+            ("Text { textFormat: Text.PlainTextX }", "RICH"),
+            ("Text { textFormat: rich ? Text.RichText : Text.PlainText }", "RICH"),
+            ("label.textFormat: Text.MarkdownText", "RICH"),
             ("Timer { interval: delay }", "TIMER"),
         )
 
@@ -63,6 +68,19 @@ Item {
 
         each(self, cases, assert_rule)
         self.assertEqual(check("Item {}", ("action",)), [Finding("NAME", 0, "action")])
+
+    def test_plain_text_format_followed_by_other_properties_is_clean(self):
+        clean = (
+            "textFormat: Text.PlainText; elide: Text.ElideRight",
+            "Text { textFormat: Text.PlainText }",
+            "Text { text: x; textFormat: Text.PlainText; elide: Text.ElideRight }",
+            "Text { textFormat : Text.PlainText ;}",
+            "\ttextFormat:Text.PlainText\t",
+            "textFormat: Text.PlainText // note",
+            "mytextFormat: Text.RichText",
+            'Text { text: "textFormat: Text.RichText" }',
+        )
+        each(self, clean, lambda line: self.assertEqual(check(line), []))
 
     def test_comments_and_double_quoted_strings(self):
         text = """// color: "#abc"

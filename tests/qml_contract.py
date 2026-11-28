@@ -24,12 +24,13 @@ ACCESS = re.compile(
     r"|^\s*import\s+(?!QtQuick(?:\.(?:Controls|Layouts|Window|Shapes|Effects))?"
     r"(?=\s|;|$))\S+"
 )
-RICH = re.compile(r"^\s*textFormat\s*:(?!\s*Text\.PlainText\s*(?:;\s*)?$)\s*\S.*")
+RICH = re.compile(r"\btextFormat\s*:(?!\s*Text\.PlainText\s*(?:[;}]|$))\s*\S.*")
 TIMER = re.compile(r"\bTimer\s*\{")
 NAME = re.compile(r'\bobjectName\s*:\s*"([^"]*)"')
 
 _COMMENT_OR_STRING = re.compile(r'//|/\*|"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)')
-_BARE_EXEMPTION = re.compile(r"// contract-ok:\s*\S.*$")
+_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)')
+_BARE_EXEMPTION =re.compile(r"// contract-ok:\s*\S.*$")
 _RULES = (
     ("HEX", HEX),
     ("BARE", BARE),
@@ -91,7 +92,8 @@ def check(text, clickable_names=()) -> list[Finding]:
         if missing_names:
             missing_names.difference_update(NAME.findall(line))
         for rule, pattern in _RULES:
-            match = pattern.search(line)
+            # RICH is unanchored, so a "textFormat:" inside a string must not count.
+            match = pattern.search(_STRING.sub('""', line) if rule == "RICH" else line)
             if match is None or (rule == "BARE" and _BARE_EXEMPTION.search(original)):
                 continue
             findings.append(Finding(rule, number, match.group().strip()))
