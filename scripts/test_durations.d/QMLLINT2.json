@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_qml_contract.QmlContractTests": 1.0
+  }
+}
