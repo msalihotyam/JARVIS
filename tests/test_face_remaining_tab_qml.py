@@ -1,0 +1,410 @@
+"""FACEKALAN1B: canvas frame 4, the Kalanlar tab - a read-only three-column list drawn from face.remaining.
+
+* Title, "JARVIS günceller" meta line, then a Parça / Kalan iş / Durum table, one row per entry, at most 20.
+* Nothing is clickable; it runs against a fake `face` (no backend). Bad input draws as normal or is skipped.
+* One QML warning fails a test; huge values elide or wrap and never widen the tab.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
+
+from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, qInstallMessageHandler  # noqa: E402
+from PySide6.QtGui import QFont, QGuiApplication, QImage  # noqa: E402
+from PySide6.QtQuick import QQuickView  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+
+from jarvis.face.tokens import as_qml_dict  # noqa: E402
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
+
+_APP = QGuiApplication.instance() or QGuiApplication([])
+
+ROOT = Path(__file__).resolve().parents[1]
+QML = ROOT / "jarvis" / "face" / "qml" / "RemainingTab.qml"
+TK = as_qml_dict()
+W, H = 900, 700
+PART, STATUS = TK["size_col_part"], TK["size_col_status"]
+CELL = TK["space_8"] + 1                          # cell padding top and bottom
+SAMPLE = {"title": "Kalanlar", "updatedLabel": "bugün 09:40", "rows": [
+    {"part": "Yeni yüz", "work": "Kalanlar sekmesi ve sağ bölme", "status": "sürüyor", "tone": "normal"},
+    {"part": "Mikrofon", "work": "Cihaz seçimini onayla", "status": "senden bekliyor", "tone": "needs_you"},
+    {"part": "Telegram", "work": "Sesli mesaj akışı", "status": "sonra", "tone": "later"},
+    {"part": "needs_you", "work": "needs_you yazısı renk değildir", "status": "sürüyor", "tone": "normal"},
+    {"part": "Bellek", "work": "Eski notları taşı; uzun bir açıklama satırı " * 3, "status": "onay", "tone": "needs_you"},
+    {"part": "Rapor", "work": "Haftalık özet", "status": "bitti", "tone": "normal"},
+]}
+SOFT = {"normal": TK["color_text_soft"], "needs_you": TK["color_needs_you"], "later": TK["color_text3"]}
+
+
+class Face(QObject):
+    """The fake `face`: the locked tokens and one face.remaining value."""
+
+    def __init__(self, remaining) -> None:
+        super().__init__()
+        self._remaining = remaining
+
+    tokens = Property("QVariantMap", lambda self: TK, constant=True)
+    remaining = Property("QVariant", lambda self: self._remaining, constant=True)
+
+
+class Bare(QObject):
+    """A `face` with no remaining property at all: face.remaining is undefined."""
+
+    tokens = Property("QVariantMap", lambda self: TK, constant=True)
+
+
+_SEEN: list = []                                  # network, process or live-database events seen while a view is up
+_RECORD = [False]
+_WATCH = ("socket.", "urllib.", "subprocess.", "os.system", "os.exec", "os.spawn", "os.startfile", "webbrowser.")
+
+
+def _audit(event, args):
+    if _RECORD[0] and (event.startswith(_WATCH) or (event == "open" and "jarvis.db" in str(args[0] if args else ""))):
+        _SEEN.append(event)
+
+
+sys.addaudithook(_audit)
+_NOISE: list = []
+
+
+def _qt_message(mode, context, message):          # a QML message reaching Qt's log fails the running test
+    if mode != QtMsgType.QtInfoMsg and re.search(r"\.qml|QML|Binding loop|Polish loop|Layout", message):
+        _NOISE.append(message)
+
+
+def pump(ms=30):
+    QTest.qWait(ms)
+
+
+def walk(item):
+    yield item
+    for child in item.childItems():
+        yield from walk(child)
+
+
+def num(value):
+    return getattr(value, "value", value)
+
+
+def no_comments(text):
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def code_only(text):                              # comments and string literals removed
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', no_comments(text))
+
+
+def convertible(value):                           # PySide cannot hand lone surrogates or a 400-digit int to QML
+    if isinstance(value, str):
+        try:
+            value.encode("utf-16")
+        except UnicodeEncodeError:
+            return False
+    return not (isinstance(value, int) and not isinstance(value, bool) and abs(value) > 2**53)
+
+
+class StaticContractTests(unittest.TestCase):
+    """The QML contract read from the source."""
+
+    def setUp(self):
+        self.text = QML.read_text(encoding="utf-8")
+
+    def test_imports_and_no_outside_world(self):
+        imports = {line.strip() for line in self.text.splitlines() if line.strip().startswith("import ")}
+        self.assertEqual(imports, {"import QtQuick"})
+        banned = re.compile(r"openUrlExternally|XMLHttpRequest|LocalStorage|FileDialog|WebSocket|"
+                            r"\bQt\.(?:include|createComponent|createQmlObject|resolvedUrl)\b|\bsource\s*:|\bfetch\s*\(")
+        self.assertIsNone(banned.search(code_only(self.text)))
+        contexts = set(re.findall(r"\b([a-z]\w*)\.(?:tokens|remaining)\b", code_only(self.text)))
+        self.assertEqual(contexts, {"face"})
+
+    def test_nothing_clickable_or_hoverable(self):
+        self.assertIsNone(re.search(r"MouseArea|TapHandler|Button|HoverHandler|hoverEnabled|containsMouse|"
+                                    r"DragHandler|onClicked", self.text))
+
+    def test_colours_and_sizes_come_from_tokens(self):
+        text = no_comments(self.text)
+        self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", text))
+        self.assertIsNone(re.search(r"\bQt\.(?:rgba|hsla|hsva|lighter|darker|tint|color)\b", text))
+        self.assertIsNone(re.search(r'\bcolor\s*:\s*"(?!transparent")', text))
+        named = {"readonly property int maxRows: 20", "readonly property int longRun: 64"}
+        for line in code_only(self.text).splitlines():
+            if line.strip() in named:
+                continue
+            self.assertLessEqual(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", line)), {"0", "1", "2"}, line)
+
+    def test_every_text_is_plain(self):
+        text = code_only(self.text)
+        self.assertEqual(len(re.findall(r"\bText\s*\{", text)), len(re.findall(r"textFormat:\s*Text\.PlainText\b", text)))
+        self.assertIsNone(re.search(r"RichText|StyledText|MarkdownText|AutoText|onLinkActivated", text))
+
+    def test_no_timer_motion_or_press_and_hold(self):
+        banned = re.compile(r"\b(?:Timer|onPressAndHold|pressAndHold|Behavior|Transition|transitions|states|\w*Animation)\b")
+        self.assertIsNone(banned.search(code_only(self.text)))
+
+    def test_row_is_one_accessible_item(self):
+        text = no_comments(self.text)
+        self.assertEqual(len(re.findall(r"Accessible\.name:\s*accessibleName\b", text)), 1)
+        self.assertEqual(len(re.findall(r"Accessible\.ignored:\s*true\b", text)), 3)   # the three cells
+
+    def test_left_aligned_and_vertical_only(self):   # PySide has no converter for these enums
+        text = no_comments(self.text)
+        self.assertIn("horizontalAlignment: Text.AlignLeft", text)
+        self.assertEqual(re.findall(r"flickableDirection:\s*([\w.]+)", text), ["Flickable.VerticalFlick"])
+        self.assertIn("contentWidth: width", text)
+
+
+class RemainingTabTests(unittest.TestCase):
+    """The tab against the fake face: layout, type, colour, accessibility, refusal and huge values."""
+
+    def setUp(self):
+        self.warnings, self.view, self.face = [], None, None
+        _NOISE.clear()
+        _SEEN.clear()
+        _RECORD[0] = True
+        self.addCleanup(qInstallMessageHandler, qInstallMessageHandler(_qt_message))
+
+    def tearDown(self):
+        _RECORD[0] = False
+        self._close()
+        self.assertEqual(self.warnings + _NOISE, [])
+        self.assertEqual(_SEEN, [])
+
+    def _close(self):                             # the view goes first: a face freed under it logs a TypeError
+        if self.view is not None:
+            self.view.close()
+            self.view.deleteLater()
+            self.view = None
+            pump(10)
+
+    def load(self, remaining=None, bare=False, width=W):
+        self._close()
+        self.face = Bare() if bare else Face(remaining)
+        self.view = QQuickView()
+        self.view.engine().warnings.connect(lambda found: self.warnings.extend(w.toString() for w in found))
+        self.view.rootContext().setContextProperty("face", self.face)
+        self.view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        self.view.resize(width, H)
+        self.view.setSource(QUrl.fromLocalFile(str(QML)))
+        self.assertEqual(self.view.status(), QQuickView.Status.Ready, [e.toString() for e in self.view.errors()])
+        self.view.show()
+        pump(80)
+        self.root = self.view.rootObject()
+
+    def items(self, name):
+        return [i for i in walk(self.root) if i.objectName() == name]
+
+    def one(self, name):
+        found = self.items(name)
+        self.assertEqual(len(found), 1, name)
+        return found[0]
+
+    def rows(self):
+        return [r for r in self.items("remainingRow") if r.isVisible()]
+
+    def cells(self, row):
+        return {c.objectName(): c for c in row.childItems()}
+
+    def at(self, item):
+        p = item.mapToScene(QPointF(0, 0))
+        return p.x(), p.y(), item.width(), item.height()
+
+    def color(self, item):
+        return item.property("color").name().upper()
+
+    def font(self, item):
+        return item.property("font")
+
+    def assertNear(self, a, b):
+        self.assertAlmostEqual(a, b, delta=0.5)
+
+    def assertTypeOf(self, item, kind, colour):
+        f = self.font(item)
+        self.assertEqual(f.pixelSize(), TK[f"type_{kind}_size"] if float(TK[f"type_{kind}_size"]).is_integer() else -1)
+        self.assertNear(item.property("lineHeight"), TK[f"type_{kind}_line"])
+        self.assertEqual(self.color(item), colour)
+
+    def test_header_title_and_meta(self):                         # acceptance 1
+        self.load(SAMPLE)
+        body, title, updated = self.one("remainingBody"), self.one("remainingTitle"), self.one("remainingUpdated")
+        x, y, w, _ = self.at(body)
+        self.assertEqual((x, y, w), (TK["space_24"], TK["space_20"], W - 2 * TK["space_24"]))
+        self.assertEqual(title.property("text"), "Kalanlar")
+        self.assertTypeOf(title, "pane_title", TK["color_text1"])
+        self.assertEqual(num(self.font(title).weight()), TK["type_pane_title_weight"])
+        self.assertNear(self.at(updated)[1], y + title.height())
+        self.assertEqual(updated.property("topPadding"), 2)
+        self.assertEqual(updated.property("text"), "JARVIS günceller · bugün 09:40")
+        self.assertTypeOf(updated, "meta", TK["color_text3"])
+        self.load({**SAMPLE, "updatedLabel": ""})
+        self.assertEqual(self.one("remainingUpdated").property("text"), "JARVIS günceller")
+
+    def test_table_columns_and_header_cells(self):                # acceptance 2 and 7
+        for width in (W, 1300):
+            with self.subTest(width=width):
+                self.load(SAMPLE, width=width)
+                table, updated = self.one("remainingTable"), self.one("remainingUpdated")
+                self.assertTrue(table.isVisible())
+                self.assertFalse(self.one("remainingEmpty").isVisible())
+                self.assertEqual(table.property("topPadding"), TK["space_12"])
+                _, uy, _, uh = self.at(updated)
+                heads = self.items("remainingHead")
+                self.assertEqual([h.property("text") for h in heads], ["Parça", "Kalan iş", "Durum"])
+                body = width - 2 * TK["space_24"]
+                self.assertEqual([h.width() for h in heads], [PART, body - PART - STATUS, STATUS])
+                self.assertNear(self.at(heads[0])[1], uy + uh + TK["space_12"])
+                for h in heads:
+                    self.assertEqual((h.property("topPadding"), h.property("bottomPadding"), h.property("rightPadding")),
+                                     (TK["space_8"], TK["space_8"], TK["space_12"]))
+                    self.assertEqual(self.color(h), TK["color_text3"])
+                    self.assertEqual(num(self.font(h).weight()), TK["type_label_weight"])
+                    self.assertEqual(self.font(h).capitalization(), QFont.Capitalization.AllUppercase)
+                    self.assertNear(h.property("lineHeight"), TK["type_label_line"])
+                flick = self.one("remainingScroll")
+                self.assertEqual(flick.property("contentWidth"), flick.width())
+
+    def test_rows_cells_and_tone_colours(self):                   # acceptance 3, 4, 5
+        self.load(SAMPLE)
+        rows, body_x = self.rows(), TK["space_24"]
+        self.assertEqual(len(rows), 6)
+        work_w = W - 2 * TK["space_24"] - PART - STATUS
+        below = self.at(self.items("remainingHead")[0])
+        y = below[1] + below[3]
+        for row, entry in zip(rows, SAMPLE["rows"]):
+            with self.subTest(part=entry["part"]):
+                c = self.cells(row)
+                rule, part, work, status = c["remainingRule"], c["remainingPart"], c["remainingWork"], c["remainingStatus"]
+                self.assertNear(self.at(row)[1], y)
+                self.assertEqual((rule.height(), rule.width(), self.color(rule)), (1, row.width(), TK["color_line1"]))
+                for cell, x, w in ((part, body_x, PART), (work, body_x + PART, work_w), (status, body_x + PART + work_w, STATUS)):
+                    cx, cy, cw, _ = self.at(cell)
+                    self.assertEqual((cx, cy, cw), (x, y + 1, w))
+                    self.assertEqual((cell.property("topPadding"), cell.property("bottomPadding"),
+                                      cell.property("rightPadding")), (CELL, CELL, TK["space_12"]))
+                    self.assertEqual(self.font(cell).pixelSize(), TK["type_table_size"])
+                    self.assertNear(cell.property("lineHeight"), TK["type_table_line"])
+                self.assertEqual(num(self.font(part).weight()), 500)
+                self.assertEqual(self.color(part), TK["color_text1"])
+                self.assertEqual(self.color(work), TK["color_text_soft"])
+                self.assertEqual(num(self.font(work).weight()), TK["type_table_weight"])
+                self.assertEqual(self.color(status), SOFT[entry["tone"]])
+                self.assertEqual((part.property("text"), work.property("text"), status.property("text")),
+                                 (entry["part"], entry["work"], entry["status"]))
+                name = f"{entry['part']}: {entry['work']}, {entry['status']}"
+                self.assertEqual(row.property("accessibleName"), name + (", senden bekliyor" if entry["tone"] == "needs_you" else ""))
+                y += row.height()
+        long_work = self.cells(rows[4])["remainingWork"]
+        self.assertGreater(long_work.property("lineCount"), 1)                          # work wraps
+        self.assertNear(rows[4].height(), 1 + long_work.height())
+
+    def test_no_rows_missing_keys_and_undefined(self):            # acceptance 6, negative 1
+        cases = {"no rows": dict(remaining={"title": "Liste", "updatedLabel": "dün", "rows": []}),
+                 "missing keys": dict(remaining={}), "not a map": dict(remaining="metin"),
+                 "null": dict(remaining=None), "undefined": dict(bare=True),
+                 "empty title": dict(remaining={"title": "", "rows": [None, 5, "x"]})}
+        for label, kw in cases.items():
+            with self.subTest(label):
+                self.load(**kw)
+                empty, updated = self.one("remainingEmpty"), self.one("remainingUpdated")
+                self.assertFalse(self.one("remainingTable").isVisible())
+                self.assertTrue(empty.isVisible())
+                self.assertEqual(empty.property("text"), "Henüz liste yok")
+                self.assertTypeOf(empty, "meta", TK["color_text3"])
+                self.assertNear(self.at(empty)[1], sum(self.at(updated)[1::2]))
+                title = kw.get("remaining", {}).get("title") if isinstance(kw.get("remaining"), dict) else None
+                self.assertEqual(self.one("remainingTitle").property("text"), title or "Kalanlar")
+                self.assertEqual(self.warnings + _NOISE, [])
+
+    def test_twenty_first_row_not_drawn(self):                    # negative 3
+        self.load({"rows": [{"part": f"p{i}", "work": "w", "status": "s", "tone": "normal"} for i in range(21)]})
+        parts = [self.cells(r)["remainingPart"].property("text") for r in self.rows()]
+        self.assertEqual(parts, [f"p{i}" for i in range(20)])
+
+    def test_hostile_values_draw_as_normal_or_are_skipped(self):  # negative 4
+        bad = [v for v in (*HOSTILE_NUMBERS, [], {}, ["x"]) if convertible(v)]
+        texts = [v for v in HOSTILE_TEXT if convertible(v)]
+        chunks = [[{"part": v, "work": v, "status": v, "tone": v} for v in bad]]
+        chunks += [[{"part": t, "work": t, "status": t, "tone": t} for t in texts[i:i + 18]] for i in range(0, len(texts), 18)]
+        chunks += [[None, 7, "satır", [], {"part": "a", "work": "b", "status": "c", "tone": "NEEDS_YOU"}, {}]]
+
+        def check(rows):
+            self.load({"title": 5, "updatedLabel": [], "rows": rows})
+            kept = [r for r in rows if isinstance(r, dict)]
+            drawn = self.rows()
+            self.assertEqual(len(drawn), len(kept))
+            for row, entry in zip(drawn, kept):
+                c = self.cells(row)
+                for key in ("part", "work", "status"):
+                    want = entry.get(key) if isinstance(entry.get(key), str) else ""
+                    got = c[f"remaining{key.title()}"].property("text")
+                    self.assertEqual(got.lstrip("﻿"), want.lstrip("﻿"))   # Qt drops a leading BOM
+                self.assertEqual(self.color(c["remainingStatus"]), TK["color_text_soft"])
+                self.assertFalse(row.property("accessibleName").endswith(", senden bekliyor"))
+            self.assertEqual(self.one("remainingTitle").property("text"), "Kalanlar")
+            self.assertEqual(self.one("remainingUpdated").property("text"), "JARVIS günceller")
+            self.assertEqual(self.warnings + _NOISE, [])
+
+        each(self, chunks, check)
+
+    def grab(self):
+        image = self.view.grabWindow().convertToFormat(QImage.Format.Format_RGB888)
+        return image, image.width() / self.view.width(), bytes(image.constBits())
+
+    def test_needs_you_colour_only_in_needs_you_status(self):     # negative 6
+        self.load(SAMPLE)
+        image, scale, data = self.grab()
+        stride = image.bytesPerLine()
+        boxes = []
+        for row in self.rows():
+            if row.property("needsYou"):
+                x, y, w, h = self.at(self.cells(row)["remainingStatus"])
+                boxes.append([(x - 1) * scale, (y - 1) * scale, (x + w + 1) * scale, (y + h + 1) * scale, 0])
+        self.assertEqual(len(boxes), 2)
+        stray = 0
+        for py in range(image.height()):
+            line = data[py * stride:py * stride + 3 * image.width()]
+            for px in range(image.width()):
+                if line[3 * px] - line[3 * px + 2] > 40:          # warm: only needs_you has red well above blue
+                    box = next((b for b in boxes if b[0] <= px <= b[2] and b[1] <= py <= b[3]), None)
+                    if box is None:
+                        stray += 1
+                    else:
+                        box[4] += 1
+        self.assertEqual(stray, 0)
+        self.assertTrue(all(b[4] > 0 for b in boxes), boxes)
+
+    def test_huge_values_elide_wrap_and_stay_inside(self):        # negative 2 and acceptance 7
+        huge = "x" * 2**20
+        self.load({"title": "Kalanlar", "rows": [{"part": huge, "work": huge, "status": huge, "tone": "normal"}] * 20})
+        rows = self.rows()
+        self.assertEqual(len(rows), 20)
+        right = W - TK["space_24"]
+        for row in rows[:3]:
+            c = self.cells(row)
+            for key in ("remainingPart", "remainingStatus"):
+                self.assertEqual(c[key].property("lineCount"), 1)
+                self.assertTrue(c[key].property("truncated"))
+                self.assertEqual(c[key].height(), 2 * CELL + TK["type_table_line"])
+            self.assertGreater(c["remainingWork"].property("lineCount"), 1)
+            for cell in c.values():
+                x, _, w, _ = self.at(cell)
+                self.assertLessEqual(x + w, right)
+        flick = self.one("remainingScroll")
+        self.assertEqual(flick.property("contentWidth"), flick.width())
+        self.assertGreater(flick.property("contentHeight"), flick.height())             # it scrolls, vertically only
+        image, scale, data = self.grab()
+        stride, bg = image.bytesPerLine(), bytes.fromhex(TK["color_surface3"][1:])
+        first = int(right * scale) + 1
+        for py in range(image.height()):
+            strip = data[py * stride + 3 * first:py * stride + 3 * image.width()]
+            self.assertEqual(strip, bg * (len(strip) // 3), py)
+
+
+if __name__ == "__main__":
+    unittest.main()
