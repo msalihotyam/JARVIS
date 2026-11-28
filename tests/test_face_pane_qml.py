@@ -15,7 +15,7 @@ from PySide6.QtCore import (Property, QCoreApplication, QEvent, QMetaObject, QOb
                             QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler)
 from PySide6.QtGui import QFont, QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
-from PySide6.QtQuick import QQuickItem  # noqa: E402
+import PySide6.QtQuick  # noqa: E402,F401  -- side effect: comp.create() must return a QQuickWindow (contentItem)
 from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
@@ -330,7 +330,20 @@ class Status(Rig):
                             ({"state": "weird"}, "color_disabled_glyph"), ({}, "color_disabled_glyph")):
             self.set(board=board)
             self.assertEqual(self.color("paneStatusDot"), T[want], board)
-            self.assertTrue(dot.isVisible())
+            self.assertEqual(dot.isVisible(), "updatedLabel" in board, board)
+
+    def test_blank_label_hides_dot_and_label(self) -> None:
+        dot, label = self.item("paneStatusDot"), self.item("paneStatusLabel")
+        for board in ({}, {"state": "ok"}, {"state": "ok", "updatedLabel": None}, {"state": "ok", "updatedLabel": ""},
+                      {"state": "stale", "updatedLabel": " "}, {"state": "ok", "updatedLabel": "\t\n"},
+                      {"state": "ok", "updatedLabel": "​"}):
+            self.set(board={"state": "ok", "updatedLabel": "2 dk önce güncellendi"})
+            self.assertTrue(dot.isVisible() and label.isVisible())
+            self.set(board=board)
+            self.assertFalse(dot.isVisible(), board)
+            self.assertFalse(label.isVisible(), board)
+        self.set(board={"state": "ok", "updatedLabel": "0"})
+        self.assertTrue(dot.isVisible() and label.isVisible())
 
     def test_label_beside_dot(self) -> None:
         label = self.item("paneStatusLabel")

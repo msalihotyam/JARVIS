@@ -109,7 +109,8 @@ Rectangle {
             Text {
                 id: status
                 objectName: "paneStatusLabel"
-                visible: pane.active === "konveyor"
+                // A blank label hides the dot too: the dot is never the only cue (implicitWidth catches zero-width text).
+                visible: pane.active === "konveyor" && pane.updatedLabel.trim() !== "" && implicitWidth > 0
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.min(implicitWidth, Math.max(0, parent.width - dot.width - t.space_8))
