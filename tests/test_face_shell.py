@@ -98,6 +98,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in BOARD_IMPORTS
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
+    if file_name == "hotkey_msg.py":
+        return module in {"sys", "ctypes.wintypes"} and names == {module}
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
@@ -258,6 +260,18 @@ class StaticTests(unittest.TestCase):
                 with self.subTest(source=denied):
                     self.assertFalse(any(_import_ok("hotkey.py", m, n) for m, n in _imports(denied)))
         self.assertFalse(_import_ok("hotkey.py", "ctypes", {"wintypes"}))
+
+    def test_the_hotkey_msg_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "hotkey_msg.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, {"sys": {"sys"}, "ctypes.wintypes": {"ctypes.wintypes"}})
+        for path in FACE.rglob("*.py"):
+            if path.name != "hotkey_msg.py":
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, "ctypes.wintypes", {"ctypes.wintypes"}))
+        for module, names in (("ctypes", {"ctypes"}), ("ctypes", {"wintypes"}),
+                              ("ctypes.wintypes", {"MSG"}), ("socket", {"socket"})):
+            with self.subTest(module=module, names=names):
+                self.assertFalse(_import_ok("hotkey_msg.py", module, names))
 
     def test_the_service_config_branch_allows_exactly_its_own_stdlib_and_nothing_else(self) -> None:
         used = {m for m, _ in _imports((FACE / "service_config.py").read_text(encoding="utf-8"))}
