@@ -58,7 +58,7 @@ class Segment:
     """The last transcript as appended: text == prefix + final while unedited."""
     prefix: str
     final: str
-    raw: str
+    raw: str | None  # None: corrections ambiguous, undo refused
 
 
 @dataclass(frozen=True)
@@ -185,6 +185,15 @@ def _raw_form(final, corrections):
     return "".join(out) + final[pos:]
 
 
+def _ambiguous(final, corrections):
+    """True when a fixed form occurs (overlaps and inside other words counted) more often than corrections list it.
+
+    The glossary leaves already-canonical spans alone, so an extra occurrence makes the undo position a guess.
+    """
+    fixed = [f for _, f in corrections]
+    return any(sum(final.startswith(f, i) for i in range(len(final))) != fixed.count(f) for f in set(fixed))
+
+
 def _transcript(c, text, corrections):
     if c.state != TRANSCRIBING or c.before is None:
         return _refuse(c, "not_transcribing")  # late or duplicate
@@ -201,6 +210,8 @@ def _transcript(c, text, corrections):
         return _restore(c), ()
     # separator rule: one space between old text and transcript unless the old text is empty or ends in whitespace
     prefix = c.text + SEPARATOR if c.text and not c.text[-1].isspace() else c.text
+    if _ambiguous(final, pairs):
+        raw = None  # keep the transcript, refuse undo
     return replace(c, state=UNDERSTOOD, text=prefix + final, corrections=pairs,
                    segment=Segment(prefix, final, raw), before=None), ()
 
@@ -217,6 +228,8 @@ def _undo_corrections(c):
     s = c.segment
     if c.state in BUSY or s is None or not c.corrections or c.text != s.prefix + s.final:
         return _refuse(c, "nothing_to_undo")
+    if s.raw is None:
+        return _refuse(c, "ambiguous_corrections")
     return replace(c, text=s.prefix + s.raw, corrections=(), segment=None), ()
 
 
