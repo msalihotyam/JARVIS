@@ -26,6 +26,20 @@ def wav(frames=4800, rate=16000, channels=1, bits=16, encoding=1, claim=None, ma
     ) + pcm
 
 
+def extensible(channels=1, frames=4800):
+    pcm = bytes(frames * 2)
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, channels, 16000, 32000, 2, 16, 22, 16, 0)
+    body = (b"WAVE" + b"fmt " + struct.pack("<I", 40) + fmt + stt._EXTENSIBLE_PCM
+            + b"data" + struct.pack("<I", len(pcm)) + pcm)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def channels_field_only(value):
+    raw = bytearray(wav())
+    raw[22:24] = struct.pack("<H", value)  # mono byte rate/block align kept
+    return bytes(raw)
+
+
 def identity(text):
     return text, []
 
@@ -63,17 +77,40 @@ class TranscriberTests(unittest.TestCase):
 
     def test_wav_matrix_and_size_cap(self):
         engine = self.start(limits=stt.Limits(max_wav_bytes=10000))
-        for label, value in {
-            "rate": wav(rate=44100), "stereo": wav(channels=2), "8-bit": wav(bits=8),
-            "float": wav(encoding=3), "header": wav()[:40], "truncated": wav()[:-2],
-            "empty_pcm": wav(frames=0), "huge_claim": wav(claim=10**9),
-            "too_short": wav(frames=4799), "over_cap": wav(frames=5000),
-            "not_bytes": bytearray(wav()), "empty_bytes": b"", "null": None,
+        for label, (value, reason) in {
+            "rate": (wav(rate=44100), "invalid_wav"), "8-bit": (wav(bits=8), "invalid_wav"),
+            "float": (wav(encoding=3), "invalid_wav"), "header": (wav()[:40], "invalid_wav"),
+            "truncated": (wav()[:-2], "invalid_wav"), "empty_pcm": (wav(frames=0), "wav_duration"),
+            "huge_claim": (wav(claim=10**9), "invalid_wav"),
+            "too_short": (wav(frames=4799), "wav_duration"),
+            "over_cap": (wav(frames=5000), "wav_too_large"),
+            "not_bytes": (bytearray(wav()), "not_bytes"), "empty_bytes": (b"", "invalid_wav"),
+            "null": (None, "not_bytes"),
         }.items():
             with self.subTest(label=label), patch.object(stt, "_write_audio") as write:
-                self.assertIsInstance(engine.submit(value), stt.Refusal)
+                self.refused(engine.submit(value), reason)
                 write.assert_not_called()
         self.assertEqual(self.terminal(engine, engine.submit(wav())).status, "done")
+        self.assert_no_audio()
+
+    def test_wav_channels_and_max_duration_under_default_cap(self):
+        engine = self.start()
+        self.assertEqual(stt._MAX_FRAMES, 30 * 60 * 16000)
+        # 2400 stereo frames = 4800 samples, so only the mono check can refuse it
+        stereo = {
+            "stereo": wav(channels=2), "stereo_min": wav(frames=2400, channels=2),
+            "channels_field": channels_field_only(2), "extensible_stereo": extensible(2),
+        }
+        for label, value in stereo.items():
+            with self.subTest(label=label), patch.object(stt, "_write_audio") as write:
+                self.refused(engine.submit(value), "invalid_wav")
+                write.assert_not_called()
+        self.assertEqual(self.terminal(engine, engine.submit(extensible())).status, "done")
+        with patch.object(stt, "_MAX_FRAMES", 4800):
+            with patch.object(stt, "_write_audio") as write:
+                self.refused(engine.submit(wav(frames=4801)), "wav_duration")
+                write.assert_not_called()
+            self.assertEqual(self.terminal(engine, engine.submit(wav(frames=4800))).status, "done")
         self.assert_no_audio()
 
     def test_start_refuses_unsafe_spool_paths(self):
