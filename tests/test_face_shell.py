@@ -111,8 +111,9 @@ class StaticTests(unittest.TestCase):
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
-        # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS).
-        own = {"tempfile": {"mic.py", "devices.py", "keystore.py"}, "threading": {"mic.py", "devices.py"}}
+        # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS).
+        own = {"tempfile": {"mic.py", "devices.py", "keystore.py"}, "threading": {"mic.py", "devices.py"},
+               "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
             for module in ("stat", "struct", "wave", "tempfile", "threading"):
                 if path.name not in own.get(module, {"mic.py"}):
@@ -164,6 +165,8 @@ class StaticTests(unittest.TestCase):
             if file.name == "board.py":
                 continue
             for module in BOARD_IMPORTS - SHELL_IMPORTS - PURE_IMPORTS:
+                if (file.name, module) == ("mic.py", "stat"):  # MIC_IMPORTS names stat itself
+                    continue
                 with self.subTest(file=file.name, module=module):
                     self.assertFalse(_import_ok(file.name, module, imports[module]))
         for module in ("socket", "http", "http.client", "urllib", "urllib.parse", "urllib.request", "ssl", "subprocess"):
