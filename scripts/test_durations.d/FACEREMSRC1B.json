@@ -1,0 +1,8 @@
+{"version": 1, "classes": {
+  "tests.test_face_remaining.ReadTests": 1.0,
+  "tests.test_face_remaining.SizeTests": 1.0,
+  "tests.test_face_remaining.ShapeTests": 1.0,
+  "tests.test_face_remaining.PathTests": 1.0,
+  "tests.test_face_remaining.CleanTests": 1.0,
+  "tests.test_face_remaining.StaticTests": 1.0
+}}

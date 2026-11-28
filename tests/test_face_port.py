@@ -409,7 +409,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_nothing_in_the_app_imports_port(self):
         def unexpected_imports(source, parts):
-            if parts == ("jarvis", "face", "pair_form"):
+            if parts in (("jarvis", "face", "pair_form"), ("jarvis", "face", "remaining")):
                 return []
             if parts == ("jarvis", "face", "board_view"):
                 return []
@@ -427,6 +427,10 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(unexpected_imports(source, parts), [1])
         for parts in (("jarvis", "board_view"), ("jarvis", "work", "board_view"),
                       ("jarvis", "face", "sub", "board_view"), ("jarvis", "work", "face", "board_view")):
+            with self.subTest(parts=parts):
+                self.assertEqual(unexpected_imports(source, parts), [1])
+        for parts in (("jarvis", "remaining"), ("jarvis", "work", "remaining"),
+                      ("jarvis", "face", "sub", "remaining"), ("jarvis", "work", "face", "remaining")):
             with self.subTest(parts=parts):
                 self.assertEqual(unexpected_imports(source, parts), [1])
 

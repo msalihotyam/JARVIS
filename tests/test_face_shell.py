@@ -85,6 +85,8 @@ MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", 
 # FACEWIRE1C pure wire codec: bytes <-> port records; no socket, no HTTP, no file, no process.
 WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
 TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
+# FACEREMSRC1B "what is left" reader: port.clean and timefmt only, on top of SHELL | PURE.
+REMAINING_FACE_NAMES = {"port", "timefmt"}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -117,6 +119,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in MIC_IMPORTS
     if file_name == "wire.py":
         return module in WIRE_IMPORTS
+    if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
+        return True
     if module == "urllib.parse" and module in names:  # "import urllib.parse" binds urllib, whose .request may be loaded
         return False
     return module in SHELL_IMPORTS | PURE_IMPORTS \
@@ -160,6 +164,23 @@ class StaticTests(unittest.TestCase):
                     self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
                 if file.name not in {"keystore.py", "service_config.py"}:
                     self.assertFalse(_import_ok(file.name, "ipaddress", {"IPv4Address"}))
+
+    def test_remaining_allowance_is_exact_and_scoped(self) -> None:
+        source = (FACE / "remaining.py").read_text(encoding="utf-8")
+        extra = [(m, n) for m, n in _imports(source) if m not in SHELL_IMPORTS | PURE_IMPORTS]
+        self.assertEqual(extra, [("jarvis.face", REMAINING_FACE_NAMES)])
+        for file in FACE.glob("*.py"):
+            if file.name != "remaining.py":
+                with self.subTest(file=file.name):
+                    self.assertFalse(_import_ok(file.name, "jarvis.face", {"port", "timefmt"}))
+        for module, names in (("jarvis.face", {"port"}), ("jarvis.face", {"port", "timefmt", "shell"}),
+                              ("jarvis.face.port", {"clean"})):
+            with self.subTest(module=module, names=names):
+                self.assertFalse(_import_ok("remaining.py", module, names))
+        for module in ("socket", "subprocess", "urllib.request", "http.client", "ctypes", "threading"):
+            for text in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=text):
+                    self.assertFalse(all(_import_ok("remaining.py", m, n) for m, n in _imports(text)))
 
     def test_python_imports_nothing_from_the_old_window_backend_or_io(self) -> None:
         for path in FACE.glob("*.py"):
