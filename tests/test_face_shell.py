@@ -101,6 +101,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "board_view.py":
         return (module == "collections.abc" and names == {"Mapping"}) or (
             module == "jarvis.face" and names == {"port", "timefmt"})
+    if file_name == "pair_show.py":
+        return module == "math" and names == {"math"}
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -365,6 +367,19 @@ class StaticTests(unittest.TestCase):
             for source in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=source):
                     self.assertFalse(all(_import_ok("timefmt.py", m, n) for m, n in _imports(source)))
+
+    def test_pair_show_import_allowance_is_exact_and_keeps_other_files_restricted(self) -> None:
+        used = list(_imports((FACE / "pair_show.py").read_text(encoding="utf-8")))
+        self.assertEqual([("math", {"math"})], used)
+        self.assertTrue(_import_ok("pair_show.py", "math", {"math"}))
+        for module in ("dataclasses", "os", "sys", "pathlib", "jarvis.face.port"):
+            with self.subTest(module=module):
+                self.assertFalse(_import_ok("pair_show.py", module, {module}))
+        # Math already has a general allowance, so this branch grants no extra imports.
+        for path in FACE.glob("*.py"):
+            for module in ("socket", "subprocess", "jarvis.face.port"):
+                with self.subTest(file=path.name, module=module):
+                    self.assertFalse(_import_ok(path.name, module, {module}))
 
     def test_qml_has_no_file_network_microphone_clipboard_or_screen_access(self) -> None:
         banned = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|" \
