@@ -1,0 +1,16 @@
+{"version": 1, "classes": {
+  "tests.test_face_port.PresentTests": 1.0,
+  "tests.test_face_port.CommandTests": 1.0,
+  "tests.test_face_port.FakeServiceTests": 1.0,
+  "tests.test_face_port.SafetyTests": 1.0,
+  "tests.test_face_port_gap.FacePortGapTests": 1.0,
+  "tests.test_face_port_gap.TranscriptTests": 1.0,
+  "tests.test_face_wire.WireCase": 1.0,
+  "tests.test_face_wire.JsonRulesTests": 1.0,
+  "tests.test_face_wire.ViewTests": 1.0,
+  "tests.test_face_wire.CommandTests": 1.0,
+  "tests.test_face_wire.BlobTests": 1.0,
+  "tests.test_face_wire.PairTests": 1.0,
+  "tests.test_face_wire.ContractTests": 1.0,
+  "tests.test_face_wire.TranscriptWireTests": 1.0
+}}

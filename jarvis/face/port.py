@@ -22,6 +22,12 @@ MAX_TEXT_CHARS = 4000
 MAX_LABEL_CHARS = 128
 MAX_PATH_CHARS = 32767
 MAX_SIZE = 2**53
+TRANSCRIPT_STATES = ("pending", "done", "failed")
+MAX_TRANSCRIPTS = 8
+MAX_TRANSCRIPT_CHARS = 32000
+MAX_REASON_CHARS = 32
+_HEX = "0123456789abcdef"
+_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 COMMANDS = {
     "send_text": ("text",),
     "talk_start": (),
@@ -34,7 +40,9 @@ COMMANDS = {
     "talk_cancel": (),
     "send_to_phone": ("entry_id",),
     "pair_code": (),
+    "transcript_clear": ("blob_id",),
 }
+DROPPED = {"transcripts": 0}  # bad transcript entries present() dropped; the cap trim is not counted
 # same invisible set as the talk card module;category C* covers bidi, zero-width and control chars
 _INVISIBLE = frozenset(
     [0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5]
@@ -89,14 +97,19 @@ class Row(_Record):
     _defaults = {"chips": (), "card_id": None, "buttons": ()}
 
 
+class Transcript(_Record):
+    __slots__ = ("blob_id", "state", "text", "truncated", "reason")
+    _defaults = {"text": "", "truncated": False, "reason": ""}
+
+
 class ViewModel(_Record):
-    __slots__ = ("rows", "ring", "focus_label", "mode", "window", "open_cards", "link")
-    _defaults = {"open_cards": frozenset(), "link": "unknown"}
+    __slots__ = ("rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts")
+    _defaults = {"open_cards": frozenset(), "link": "unknown", "transcripts": ()}
 
 
 class Command(_Record):
-    __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id")
-    _defaults = dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id"))
+    __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")
+    _defaults = dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id"))
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -186,7 +199,45 @@ def _safe_row(entry):
     return Row(None, "unsupported", WHO["system"], "", UNSUPPORTED, "")
 
 
-def present(entries, status, focus, mode, window, link="unknown"):
+def _blob_id(value):
+    """Exactly 32 lowercase hex chars; checked per char because this module imports nothing."""
+    return type(value) is str and len(value) == 32 and all(ch in _HEX for ch in value)
+
+
+def _transcript(item):
+    """Transcript from an exact dict or Transcript, checked as given (never repaired), else None."""
+    if type(item) is Transcript:
+        item = dict(zip(Transcript.__slots__, item._key()))
+    if not _plain(item) or set(item) != set(Transcript.__slots__):
+        return None
+    blob_id, state, text, truncated, reason = (item[f] for f in Transcript.__slots__)
+    if not (_blob_id(blob_id) and _known(state, TRANSCRIPT_STATES) and type(text) is str
+            and type(truncated) is bool and type(reason) is str):
+        return None
+    if state == "done":
+        ok = reason == "" and len(text) <= MAX_TRANSCRIPT_CHARS and clean(text, MAX_TRANSCRIPT_CHARS) == text
+    elif state == "failed":
+        ok = text == "" and truncated is False and 0 < len(reason) <= MAX_REASON_CHARS and set(reason) <= _ID_CHARS
+    else:
+        ok = text == "" and truncated is False and reason == ""
+    return Transcript(blob_id, state, text, truncated, reason) if ok else None
+
+
+def _transcripts(items):
+    kept = []
+    for item in items:
+        try:
+            one = _transcript(item)
+        except Exception:  # a hostile entry is dropped like any bad one
+            one = None
+        if one is None:
+            DROPPED["transcripts"] += 1
+        else:
+            kept.append(one)
+    return tuple(kept[-MAX_TRANSCRIPTS:])  # a ninth drops the oldest
+
+
+def present(entries, status, focus, mode, window, link="unknown", transcripts=()):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
@@ -201,12 +252,14 @@ def present(entries, status, focus, mode, window, link="unknown"):
             return Refusal("unknown window size")
         if not _known(link, LINK_STATES):
             return Refusal("link")
+        if not (type(transcripts) is list or type(transcripts) is tuple):
+            return Refusal("transcripts must be a list")
         count = WINDOW_ROWS[window]
         rows = tuple(_safe_row(e) for e in entries[-count:]) if count else ()
         open_cards = frozenset(r.card_id for r in rows if r.buttons)
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
-            open_cards, link,
+            open_cards, link, _transcripts(transcripts),
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -255,6 +308,8 @@ def _command(command, view, origin):
         return Refusal("unknown window size")
     if name == "send_to_phone" and not _phone_entry(args["entry_id"], view):
         return Refusal("entry is not a sendable JARVIS row in the view")
+    if name == "transcript_clear" and not _blob_id(args["blob_id"]):
+        return Refusal("blob id must be 32 lowercase hex chars")
     if name == "card_tap":
         if args["choice"] not in CHOICES:
             return Refusal("unknown card choice")
@@ -278,8 +333,9 @@ def validate(command, view=None, origin="local"):
 class FakeService:
     """UI-test stand-in: records commands, replays scripted view models in order."""
 
-    def __init__(self, views=()):
+    def __init__(self, views=(), transcripts=()):
         self.views = list(views)
+        self.transcripts = list(transcripts)
         self.current = None
         self.commands = []
         self.refused = []

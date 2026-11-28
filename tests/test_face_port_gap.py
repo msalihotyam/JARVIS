@@ -1,4 +1,4 @@
-"""FACEPORTGAP1C: window states, connection gating and command boundaries."""
+"""FACEPORTGAP1C: window states, connection gating and command boundaries; FACEPORTGAP2 transcripts."""
 import unittest
 
 from jarvis.face import port
@@ -115,3 +115,97 @@ class FacePortGapTests(unittest.TestCase):
             self.assertIsInstance(port.validate(command, vm), port.Refusal)
         with self.assertRaises(TypeError):
             port.Command("send_to_phone", entry_id=1, extra=True)
+
+
+BLOB = "0123456789abcdef" * 2
+
+
+def done(**fields):
+    return {"blob_id": BLOB, "state": "done", "text": "metin", "truncated": False, "reason": "", **fields}
+
+
+class Sub(str):
+    pass
+
+
+class TranscriptTests(unittest.TestCase):
+    """FACEPORTGAP2: dictation results in the view model and transcript_clear."""
+
+    def present(self, items, link="ok"):
+        return port.present([], STATUS, None, "yazili", "reader", link, items)
+
+    def test_each_state_is_kept_as_given(self):
+        items = [done(text="a\nb\tc", truncated=True), done(state="pending", text=""),
+                 done(state="failed", text="", reason="stt_timeout"), done(text="x" * port.MAX_TRANSCRIPT_CHARS)]
+        vm = self.present(items)
+        self.assertEqual(vm.transcripts, tuple(port.Transcript(**i) for i in items))
+        self.assertEqual(self.present(vm.transcripts).transcripts, vm.transcripts)
+
+    def test_shape_matrix_drops_and_counts_each_bad_entry(self):
+        per_field = {
+            "blob_id": (BLOB.upper(), BLOB[:-1], BLOB + "0", "g" * 32, "../" + BLOB[3:], Sub(BLOB), Liar(BLOB),
+                        "", 1, None, b"x" * 32, *HOSTILE_TEXT, *HOSTILE_NUMBERS),
+            "state": ("Done", "lost", "", Sub("done"), Liar("done"), None, *HOSTILE_NUMBERS),
+            "text": (1, None, b"x", Sub("x"), "x" * (port.MAX_TRANSCRIPT_CHARS + 1), "x" * 2**20, "a\u202eb",
+                     "a\x00b", "a\u200bb", *(t for t in HOSTILE_TEXT if port.clean(t, port.MAX_TRANSCRIPT_CHARS) != t)),
+            "truncated": (1, 0, "true", None, 1.0),
+            "reason": (1, None, Sub(""), Liar(""), "x", *HOSTILE_TEXT),
+        }
+        whole = (
+            done(state="pending"), done(state="pending", text="", truncated=True),
+            done(state="pending", text="", reason="x"), done(state="failed", text="", reason=""),
+            done(state="failed", text="x", reason="r"), done(state="failed", text="", truncated=True, reason="r"),
+            done(state="failed", text="", reason="r" * 33), done(state="failed", text="", reason="a b"),
+            done(state="failed", text="", reason="a/b"), done(state="failed", text="", reason=Sub("r")),
+            {"blob_id": BLOB, "state": "done"}, {**done(), "extra": 1}, {**done(), 1: 1}, {**done(), Sub("x"): 1},
+            type("D", (dict,), {})(done()), [*done().values()], tuple(done().values()), None, "x", 7,
+        )
+        cases = [done(**{f: v}) for f, values in per_field.items() for v in values] + list(whole)
+
+        def check(item):
+            before = port.DROPPED["transcripts"]
+            vm = self.present([done(), item])
+            self.assertEqual(vm.transcripts, (port.Transcript(**done()),))
+            self.assertEqual(port.DROPPED["transcripts"] - before, 1)
+
+        each(self, cases, check)
+
+    def test_ninth_drops_the_oldest(self):
+        ids = [f"{i:032x}" for i in range(9)]
+        before = port.DROPPED["transcripts"]
+        vm = self.present([done(blob_id=i) for i in ids])
+        self.assertEqual([t.blob_id for t in vm.transcripts], ids[1:])
+        self.assertEqual(port.DROPPED["transcripts"], before)
+
+    def test_transcripts_must_be_a_list(self):
+        each(self, ("x", {}, None, done(), iter([]), Sub("x"), *HOSTILE_NUMBERS),
+             lambda value: self.assertIsInstance(self.present(value), port.Refusal))
+
+    def test_old_style_view_equals_one_with_no_transcripts(self):
+        vm = self.present([])
+        fields = dict(zip(port.ViewModel.__slots__, vm._key()))
+        del fields["transcripts"]
+        self.assertEqual(port.ViewModel(**fields), vm)
+        self.assertEqual(port.ViewModel(**fields, transcripts=()), vm)
+        self.assertEqual(vm.transcripts, ())
+        self.assertEqual(port.present([], STATUS, None, "yazili", "reader"), self.present((), link="unknown"))
+        self.assertIsNone(port.Command("talk_start").blob_id)
+
+    def test_transcript_clear_checks_shape_only(self):
+        self.assertEqual(port.validate({"name": "transcript_clear", "blob_id": BLOB}, self.present([])),
+                         port.Command("transcript_clear", blob_id=BLOB))
+
+        def check(blob_id):
+            self.assertIsInstance(port.validate({"name": "transcript_clear", "blob_id": blob_id}), port.Refusal)
+
+        each(self, ("", "a" * 33, "a" * 31, BLOB.upper(), "../" + BLOB[3:], "C:\\x", "..\\" + BLOB[4:], " " + BLOB[1:],
+                    Sub(BLOB), Liar(BLOB), None, 1, b"x", [BLOB], *HOSTILE_TEXT, *HOSTILE_NUMBERS), check)
+        for extra in ({}, {"blob_id": BLOB, "text": ""}, {"blob_id": BLOB, "path": None}):
+            self.assertIsInstance(port.validate({"name": "transcript_clear", **extra}), port.Refusal)
+        self.assertEqual(port.validate({"name": "transcript_clear", "blob_id": BLOB}, self.present([], "unreachable")),
+                         port.Refusal("link"))
+
+    def test_fake_service_holds_transcripts(self):
+        held = [port.Transcript(BLOB, "pending")]
+        self.assertEqual(port.FakeService(transcripts=held).transcripts, held)
+        self.assertEqual(port.FakeService().transcripts, [])
