@@ -70,11 +70,10 @@ def _inside(path, rel, root):
 
 
 def _excluded(rel):
-    parts = rel.split("/")
-    if any(p.casefold() in EXCLUDED_DIRS for p in parts[:-1]):
+    parts = [p.casefold() for p in rel.split("/")]
+    if any(p in EXCLUDED_DIRS for p in parts[:-1]):
         return True
-    name = parts[-1].casefold()
-    return any(fnmatch.fnmatchcase(name, pat) for pat in EXCLUDED_NAMES)
+    return any(fnmatch.fnmatchcase(p, pat) for p in parts for pat in EXCLUDED_NAMES)
 
 
 def _walk(root, rel, out):
@@ -109,6 +108,48 @@ def _try_catches_import_error(node):
 
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _TRIES = (ast.Try, ast.TryStar)
+_DYNAMIC = ("__import__", "import_module")
+
+
+def _is_importlib(module):
+    return module == "importlib" or (module or "").startswith("importlib.")
+
+
+def _dynamic_names(tree):
+    """(names bound to importlib or a dynamic-import function, problem text).
+
+    Scope-blind on purpose: any binding anywhere in the module counts.
+    """
+    names = set(_DYNAMIC)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _is_importlib(alias.name):
+                    names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            for alias in node.names:
+                if alias.name == "*" and (_is_importlib(node.module) or node.module == "builtins"):
+                    return names, f"star import from {node.module}"
+                if _is_importlib(node.module) or alias.name in _DYNAMIC:
+                    names.add(alias.asname or alias.name)
+    return names, None
+
+
+def _chain(func):
+    """The callee's attribute chain nodes and its root Name (or None)."""
+    nodes = []
+    while isinstance(func, ast.Attribute):
+        nodes.append(func)
+        func = func.value
+    if isinstance(func, ast.Name):
+        nodes.append(func)
+        return nodes, func
+    return nodes, None
+
+
+def _literal_args(call):
+    return all(isinstance(a, ast.Constant) for a in call.args) and all(
+        k.arg is not None and isinstance(k.value, ast.Constant) for k in call.keywords)
 
 
 def _imports(tree, package):
@@ -152,15 +193,33 @@ def _imports(tree, package):
             else:
                 yield base, optional, None
         elif isinstance(node, ast.Call):
+            chain, root = _chain(node.func)
+            callee.update(map(id, chain))
             fn = node.func
             name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else None
-            if name in ("__import__", "import_module"):
+            if name in _DYNAMIC or (root is not None and root.id in dynamic):
                 arg = node.args[0] if node.args else None
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and not arg.value.startswith("."):
-                    yield arg.value, optional, None
-                else:
+                if not (_literal_args(node) and isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                        and not arg.value.startswith(".")):
                     yield None, False, f"dynamic {name}() with a non-literal argument"
+                elif _is_importlib(arg.value) or arg.value == "builtins":
+                    yield None, False, f"dynamic {name}() of {arg.value}"
+                else:
+                    yield arg.value, optional, None
+        elif isinstance(node, (ast.Name, ast.Attribute)) and id(node) not in callee:
+            # a Call is visited before its func, so a callee chain is already marked here
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            if name in _DYNAMIC or (isinstance(node, ast.Name) and name in dynamic):
+                yield None, False, f"dynamic import name {name} used outside a call"
+        elif isinstance(node, ast.Constant) and node.value in _DYNAMIC:
+            # globals()['__import__'], getattr(builtins, '__import__'), vars(m)['import_module']
+            yield None, False, f"dynamic import name {node.value} as a string"
 
+    dynamic, problem = _dynamic_names(tree)
+    if problem:
+        yield None, False, problem
+        return
+    callee = set()
     yield from step(tree, False, False)
 
 

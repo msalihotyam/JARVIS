@@ -117,6 +117,32 @@ class PlanTests(unittest.TestCase):
             ("from importlib import import_module\nimport_module('requests')\n", "requests"),
             ("__import__(n)\n", "__import__"),
             ("__import__('.x')\n", "__import__"),
+            ("from importlib import import_module as load\nload(n)\n", "load()"),
+            ("from importlib import reload\nreload(m)\n", "reload()"),
+            ("import importlib\nimportlib.reload(m)\n", "reload()"),
+            ("import importlib as il\nil.reload(m)\n", "reload()"),
+            ("import importlib.util\nimportlib.util.spec_from_file_location(x, p)\n", "spec_from_file_location()"),
+            ("import importlib.util\nimportlib.util.spec_from_file_location('x', p)\n",
+             "spec_from_file_location()"),
+            ("import importlib.util as u\nu.spec_from_file_location(n, p)\n", "spec_from_file_location()"),
+            ("from importlib import util\nutil.spec_from_file_location(n, p)\n", "spec_from_file_location()"),
+            ("from importlib.util import spec_from_file_location as s\ns(n, p)\n", "s()"),
+            ("from builtins import __import__ as imp\nimp(n)\n", "imp()"),
+            ("import builtins\nbuiltins.__import__(n)\n", "__import__()"),
+            ("import importlib\nimportlib.import_module(*a)\n", "import_module()"),
+            ("import importlib\nimportlib.import_module('x', **kw)\n", "import_module()"),
+            ("import importlib\nimportlib.import_module('x', package=p)\n", "import_module()"),
+            ("import importlib\nf = importlib.import_module\n", "name import_module used outside"),
+            ("g = __import__\n", "name __import__ used outside"),
+            ("import importlib\ngetattr(importlib, 'reload')(m)\n", "name importlib used outside"),
+            ("import importlib\n[importlib][0].reload(m)\n", "name importlib used outside"),
+            ("from importlib import *\n", "star import from importlib"),
+            ("from builtins import *\n", "star import from builtins"),
+            ("__import__('importlib').reload(m)\n", "__import__() of importlib"),
+            ("globals()['__import__'](n)\n", "name __import__ as a string"),
+            ("__builtins__['__import__'](n)\n", "name __import__ as a string"),
+            ("import builtins\ngetattr(builtins, '__import__')(n)\n", "name __import__ as a string"),
+            ("vars(m)['import_module'](n)\n", "name import_module as a string"),
             ("def f(\n", "cannot parse"),
         )
 
@@ -180,7 +206,9 @@ class ExclusionTests(unittest.TestCase):
     def test_excluded_names_and_dirs_refused(self):
         cases = ("qml/.env", "qml/.env.local", "fonts/x.db", "fonts/k.KEY", "fonts/c.pem",
                  "qml/s.sqlite3", "qml/data/X.qml", "qml/Tests/X.qml", "qml/talk/X.qml",
-                 "fonts/build/F.ttf", "qml/.git/HEAD", "qml/.Claude/X.qml")
+                 "fonts/build/F.ttf", "qml/.git/HEAD", "qml/.Claude/X.qml",
+                 "qml/.env/x.qml", "qml/.ENV/x.qml", "qml/.env.local/sub/x.qml", "fonts/a.db/F.ttf",
+                 "fonts/k.Pem/F.ttf", "qml/s.sqlite3/X.qml")
 
         def check(rel):
             self.refused(lambda tmp, root: write(root, "jarvis/face/" + rel, "x"),
