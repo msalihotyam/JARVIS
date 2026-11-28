@@ -1,0 +1,13 @@
+{"version": 1, "classes": {
+  "tests.test_face_pane_qml.StaticContract": 1.0,
+  "tests.test_face_pane_qml.Frame": 1.0,
+  "tests.test_face_pane_qml.TabSource": 1.0,
+  "tests.test_face_pane_qml.UnknownAtStart": 1.0,
+  "tests.test_face_pane_qml.Status": 1.0,
+  "tests.test_face_pane_qml.Body": 1.0,
+  "tests.test_face_pane_qml.NullSlots": 1.0,
+  "tests.test_face_pane_qml.Footer": 1.0,
+  "tests.test_face_pane_qml.Access": 1.0,
+  "tests.test_face_pane_qml.Negatives": 1.0,
+  "tests.test_face_pane_qml.NullSlotWarnings": 1.0
+}}
