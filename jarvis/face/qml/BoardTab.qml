@@ -1,0 +1,371 @@
+import QtQuick
+
+// FACEBOARDTAB1: canvas frame 6, the Konveyör tab. A read-only summary drawn from face.board; nothing is clickable.
+// Spec colour names map to main's names: tile=surface1, muted=text3, faint=disabled_glyph,
+// chip_now_fill=accent_surface, chip_now_line=accent_line.
+Flickable {
+    id: tab
+    objectName: "boardTab"
+    readonly property var tk: face.tokens
+    // shortcut: col_status (150) is not a token on this base, so 2 x ring + 6; switch to size_col_status when it lands
+    readonly property int idWidth: tk.size_ring * 2 + tk.space_6
+    readonly property real staleOpacity: (1 + 2) / (1 + 2 + 2)   // design: stale content is drawn at 60%
+    readonly property int full: tk.space_10 * tk.space_10        // the percentage scale (100); bare numbers stop at 2
+
+    readonly property var board: (face.board && typeof face.board === "object") ? face.board : ({})
+    readonly property string state_: board.state === "ok" || board.state === "stale" ? board.state : "unknown"
+    readonly property var lanes: tab.list(board.lanes)
+    readonly property var plan: tab.list(board.plan)
+    readonly property real usage: tab.pct(board.usagePct)
+    readonly property real planAt: tab.pct(board.planPct)
+    readonly property real limitAt: tab.pct(board.limitPct)
+
+    function str(v) { return typeof v === "string" ? v : "" }
+    function count(v) { return typeof v === "number" && isFinite(v) ? String(v) : "" }
+    function pct(v) { return typeof v === "number" && isFinite(v) && v >= 0 && v <= full ? v : -1 }
+    function field(o, k) { return o && typeof o === "object" ? o[k] : undefined }
+    // a Python list arrives as a sequence, not a JS Array; the producer caps lanes at 8 and plan at 6
+    function list(v) { return v && typeof v === "object" && typeof v.length === "number" ? Array.prototype.slice.call(v) : [] }
+    function joined(a, b) { return [a, b].filter(function (s) { return s !== "" }).join(" · ") }
+
+    contentWidth: width
+    contentHeight: tab.state_ === "unknown" ? unknownText.height + tk.space_20 * 2 : content.height + tk.space_20 * 2
+    flickableDirection: Flickable.VerticalFlick
+    boundsBehavior: Flickable.StopAtBounds
+    clip: true
+
+    component Line: Text {
+        property string role: "cell"            // a type token name: type_<role>_size / _line
+        textFormat: Text.PlainText
+        font.family: tab.tk.type_family_sans
+        font.pixelSize: tab.tk["type_" + role + "_size"]
+        lineHeight: tab.tk["type_" + role + "_line"]
+        lineHeightMode: Text.FixedHeight
+        color: tab.tk.color_text1
+        elide: Text.ElideRight
+        visible: text !== ""
+    }
+    component Caption: Line {
+        role: "label"
+        color: tab.tk.color_text3
+        font.weight: tab.tk.type_label_weight
+        font.capitalization: tab.tk.type_label_caps
+        font.letterSpacing: tab.tk.type_label_spacing_em * tab.tk.type_label_size
+    }
+    component Mono: Line {
+        role: "mono"
+        font.family: tab.tk.type_family_mono
+        font.weight: tab.tk.type_mono_weight
+    }
+    component Rule: Rectangle {
+        width: parent ? parent.width : 0
+        height: 1
+        color: tab.tk.color_line1
+    }
+    component Tile: Rectangle {
+        id: tile
+        property string caption
+        property string side
+        property string sub
+        default property alias body: slot.data
+        color: tab.tk.color_surface1
+        border.color: tab.tk.color_line1
+        border.width: 1
+        radius: tab.tk.radius_panel
+        height: inner.height + tab.tk.space_14 * 2
+        Column {
+            id: inner
+            x: tab.tk.space_16
+            y: tab.tk.space_14
+            width: tile.width - tab.tk.space_16 * 2
+            spacing: tab.tk.space_4
+            Item {
+                width: inner.width
+                height: cap.height
+                Caption {
+                    id: cap
+                    visible: true
+                    text: tile.caption
+                    width: parent.width - (sideText.visible ? sideText.width + tab.tk.space_8 : 0)
+                }
+                Line {
+                    id: sideText
+                    role: "meta"
+                    text: tile.side
+                    color: tab.tk.color_text3
+                    anchors.right: parent.right
+                    anchors.baseline: cap.baseline
+                    width: Math.min(implicitWidth, parent.width / 2)
+                    horizontalAlignment: Text.AlignRight
+                }
+            }
+            Item {
+                id: slot
+                width: inner.width
+                height: childrenRect.height
+            }
+            Line {
+                role: "meta"
+                text: tile.sub
+                color: tab.tk.color_text2
+                width: inner.width
+                elide: Text.ElideNone
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+    component Value: Item {
+        property string value
+        property string unit
+        width: parent ? parent.width : 0
+        height: num.visible ? num.height : 0
+        visible: num.visible
+        Line {
+            id: num
+            role: "num"
+            text: parent.value
+            font.weight: tab.tk.type_num_weight
+            width: Math.min(implicitWidth, parent.width)
+        }
+        Line {
+            role: "num_unit"
+            text: num.visible ? parent.unit : ""
+            color: tab.tk.color_text3
+            font.weight: tab.tk.type_num_unit_weight
+            anchors.left: num.right
+            anchors.baseline: num.baseline
+            width: Math.max(0, parent.width - num.width)
+        }
+    }
+    component Tick: Rectangle {
+        property real at: -1
+        visible: at >= 0
+        width: tab.tk.size_tick_w
+        height: tab.tk.size_tick_h
+        x: Math.max(0, Math.min(parent.width - width, parent.width * at / tab.full - width / 2))
+        anchors.verticalCenter: parent.verticalCenter
+    }
+
+    Line {
+        id: unknownText
+        objectName: "boardUnknown"
+        visible: tab.state_ === "unknown"
+        text: "Konveyör verisi okunamadı"
+        color: tab.tk.color_text2
+        x: tab.tk.space_24
+        y: tab.tk.space_20
+        width: tab.width - tab.tk.space_24 * 2
+    }
+
+    Column {
+        id: content
+        objectName: "boardContent"
+        visible: tab.state_ !== "unknown"
+        opacity: tab.state_ === "stale" ? tab.staleOpacity : 1
+        x: tab.tk.space_24
+        y: tab.tk.space_20
+        width: tab.width - tab.tk.space_24 * 2
+        spacing: tab.tk.space_20
+
+        Column {
+            id: grid
+            width: content.width
+            spacing: tab.tk.space_12
+            readonly property real half: (width - tab.tk.space_12) / 2
+            Row {
+                spacing: tab.tk.space_12
+                Tile {
+                    objectName: "tileHat"
+                    width: grid.half
+                    caption: "Hat"
+                    sub: tab.str(tab.board.readyLabel)
+                    Value { value: tab.count(tab.board.lanesRunning); unit: tab.count(tab.board.lanesMax) === "" ? "" : " / " + tab.count(tab.board.lanesMax) }
+                }
+                Tile {
+                    objectName: "tileWaiting"
+                    width: grid.half
+                    caption: "Senden bekleyen"
+                    sub: "olunca halka kehribara döner"
+                    Value { value: tab.count(tab.board.waiting) }
+                }
+            }
+            Tile {
+                objectName: "tileQuota"
+                width: grid.width
+                caption: "Haftalık kota"
+                side: tab.str(tab.board.resetLabel)
+                Column {
+                    width: parent.width
+                    spacing: tab.tk.space_8
+                    Line {
+                        role: "turn"
+                        color: tab.tk.color_text2
+                        width: parent.width
+                        text: tab.joined(tab.str(tab.board.usageLabel), tab.str(tab.board.usageDetail))
+                    }
+                    Item {
+                        objectName: "quotaBar"
+                        width: parent.width
+                        height: tab.tk.size_tick_h
+                        Rectangle {
+                            id: track
+                            objectName: "quotaTrack"
+                            width: parent.width
+                            height: tab.tk.size_bar
+                            radius: tab.tk.radius_pill
+                            color: tab.tk.color_line1
+                            anchors.verticalCenter: parent.verticalCenter
+                            Rectangle {
+                                objectName: "quotaFill"
+                                visible: tab.usage >= 0
+                                width: parent.width * Math.max(0, tab.usage) / tab.full
+                                height: parent.height
+                                radius: tab.tk.radius_pill
+                                color: tab.tk.color_accent
+                            }
+                        }
+                        Tick { objectName: "tickPlan"; at: tab.planAt; color: tab.tk.color_text1 }
+                        Tick { objectName: "tickLimit"; at: tab.limitAt; color: tab.tk.color_needs_you }
+                    }
+                    Line {
+                        role: "meta"
+                        color: tab.tk.color_text3
+                        width: parent.width
+                        text: "Beyaz çizgi: plan · kehribar çizgi: %95 sınırı"
+                    }
+                }
+            }
+            Tile {
+                objectName: "tileToday"
+                width: grid.width
+                caption: "Bugün main'e giren"
+                side: tab.str(tab.board.todayDetail)
+                Value { value: tab.count(tab.board.todayCount); unit: " yeni dilim" }
+            }
+        }
+
+        Column {
+            id: now
+            objectName: "sectionNow"
+            width: content.width
+            visible: tab.lanes.length > 0 || idleText.text !== ""   // not idle.visible: that is false while this is hidden
+            spacing: tab.tk.space_8
+            Caption { text: "Şu an" }
+            Column {
+                width: now.width
+                Repeater {
+                    model: tab.lanes
+                    delegate: Item {
+                        required property var modelData
+                        objectName: "laneRow"
+                        width: now.width
+                        height: tab.tk.size_control_min
+                        Rule {}
+                        Mono {
+                            id: laneId
+                            text: tab.str(tab.field(parent.modelData, "id"))
+                            width: tab.idWidth
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Mono {
+                            id: laneAge
+                            text: tab.str(tab.field(parent.modelData, "age"))
+                            color: tab.tk.color_text3
+                            width: Math.min(implicitWidth, tab.idWidth)
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Line {
+                            text: tab.str(tab.field(parent.modelData, "doing"))
+                            color: tab.tk.color_text_soft
+                            x: tab.idWidth + tab.tk.space_12
+                            width: Math.max(0, parent.width - x - laneAge.width - tab.tk.space_12)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                }
+                Item {
+                    id: idle
+                    objectName: "idleRow"
+                    width: now.width
+                    height: tab.tk.size_control_min
+                    visible: idleText.text !== ""
+                    Rule {}
+                    Line {
+                        id: idleText
+                        text: tab.str(tab.board.idleLabel)
+                        color: tab.tk.color_text3
+                        width: parent.width
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
+                    Rule { anchors.bottom: parent.bottom }
+                }
+            }
+        }
+
+        Column {
+            objectName: "sectionPlan"
+            width: content.width
+            visible: tab.plan.length > 0
+            spacing: tab.tk.space_8
+            Caption { text: "Plan" }
+            Flow {
+                id: flow
+                width: content.width
+                spacing: tab.tk.space_8
+                Repeater {
+                    model: tab.plan
+                    delegate: Row {
+                        id: step
+                        required property var modelData
+                        required property int index
+                        readonly property string label: tab.str(tab.field(modelData, "label"))
+                        visible: label !== ""
+                        spacing: tab.tk.space_8
+                        Line {
+                            id: arrow
+                            text: step.index > 0 ? "→" : ""
+                            color: tab.tk.color_disabled_glyph
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Rectangle {
+                            objectName: "planChip"
+                            readonly property bool current: tab.field(step.modelData, "current") === true
+                            width: Math.min(chipText.implicitWidth + tab.tk.space_10 * 2,
+                                            flow.width - (arrow.visible ? arrow.width + step.spacing : 0))
+                            height: chipText.height + tab.tk.space_4 * 2
+                            radius: tab.tk.radius_code
+                            color: current ? tab.tk.color_accent_surface : tab.tk.color_surface1
+                            border.color: current ? tab.tk.color_accent_line : tab.tk.color_line2
+                            border.width: 1
+                            Mono {
+                                id: chipText
+                                text: step.label
+                                x: tab.tk.space_10
+                                y: tab.tk.space_4
+                                width: parent.width - tab.tk.space_10 * 2
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Column {
+            objectName: "sectionSummary"
+            width: content.width
+            visible: summaryText.visible
+            spacing: tab.tk.space_8
+            Caption { text: "Özet" }
+            Line {
+                id: summaryText
+                role: "cell"
+                text: tab.str(tab.board.summary)
+                color: tab.tk.color_text_soft
+                width: content.width
+                elide: Text.ElideNone
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+}

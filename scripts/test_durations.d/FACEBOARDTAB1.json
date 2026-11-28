@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_board_tab_qml.BoardTabTests": 11.6,
+  "tests.test_face_board_tab_qml.StaticContractTests": 1.0
+ }
+}
