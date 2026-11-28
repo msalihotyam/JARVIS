@@ -1,0 +1,338 @@
+"""TALKREMAIN1: the Kalanlar file writer (jarvis/talk_remaining.py)."""
+
+import ast
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import talk_remaining as tr
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+
+NOW = 1_780_000_000
+OLD = b'{"old":true}\n'
+REMOVED = set(range(0x00, 0x20)) | set(range(0x7F, 0xA0)) | set(range(0x202A, 0x202F)) \
+    | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x200B, 0x200C, 0x200D, 0xFEFF}
+
+
+class StrSub(str):
+    pass
+
+
+def row(**over):
+    base = {"part": "Beyin", "work": "Kalanlar dosyası", "status": "sürüyor", "tone": "normal"}
+    base.update(over)
+    return base
+
+
+def tree(root):
+    """Every path under root with its bytes (None for a directory)."""
+    out = {}
+    for dirpath, dirs, files in os.walk(root):
+        for d in dirs:
+            out[os.path.join(dirpath, d)] = None
+        for f in files:
+            p = os.path.join(dirpath, f)
+            out[p] = Path(p).read_bytes()
+    return out
+
+
+class _Dir(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name).resolve()  # TEMP may be an 8.3 short name
+        self.state = self.base / "talk" / "state"
+        self.state.mkdir(parents=True)
+        self.target = self.state / tr.NAME
+
+    def write(self, title="Kalanlar", rows=..., now=NOW, state=None):
+        return tr.write(self.state if state is None else state, title, [row()] if rows is ... else rows, now)
+
+    def doc(self):
+        return json.loads(self.target.read_bytes().decode("utf-8"))
+
+
+class WriteTests(_Dir):
+    """A1, A2, A6, N4 (first half)."""
+
+    def test_written_bytes_and_exact_format(self):
+        got = self.write(rows=[row(), row(part="Yüz", work="", status="", tone="needs_you")])
+        data = self.target.read_bytes()
+        self.assertEqual(got, tr.Written(len(data)))
+        doc = json.loads(data.decode("utf-8"))
+        self.assertEqual(data, (json.dumps(doc, ensure_ascii=False, sort_keys=True,
+                                           separators=(",", ":")) + "\n").encode("utf-8"))
+        self.assertTrue(data.endswith(b"}\n") and not data.endswith(b"\n\n"))
+        self.assertIn("dosyası".encode("utf-8"), data)  # ensure_ascii off
+        self.assertEqual(doc, {"v": 1, "title": "Kalanlar", "updated": NOW, "rows": [
+            row(), {"part": "Yüz", "work": "", "status": "", "tone": "needs_you"}]})
+
+    def test_round_trip_schema_no_duplicate_keys(self):
+        def no_dupes(pairs):
+            keys = [k for k, _ in pairs]
+            self.assertEqual(len(keys), len(set(keys)))
+            return dict(pairs)
+
+        self.write(rows=[row(tone=t) for t in sorted(tr.TONES)])
+        doc = json.loads(self.target.read_bytes().decode("utf-8"), object_pairs_hook=no_dupes)
+        self.assertEqual(set(doc), {"v", "title", "updated", "rows"})
+        self.assertIs(type(doc["updated"]), int)
+        for r in doc["rows"]:
+            self.assertEqual(set(r), tr.ROW_KEYS)
+            self.assertTrue(all(type(v) is str for v in r.values()))
+
+    def test_limits_at_the_edge_are_accepted(self):
+        got = self.write("t" * 60, [row(part="p" * 40, work="w" * 160, status="s" * 24)] * 20, 4102444800)
+        self.assertIsInstance(got, tr.Written)
+        doc = self.doc()
+        self.assertEqual((len(doc["rows"]), doc["updated"], doc["title"]), (20, 4102444800, "t" * 60))
+        self.assertIsInstance(self.write(rows=[], now=0), tr.Written)
+        self.assertEqual(self.doc()["rows"], [])
+
+    def test_float_now_is_int_and_negative_zero_is_zero(self):
+        self.write(now=12.9)
+        self.assertEqual(self.doc()["updated"], 12)
+        self.write(now=-0.0)
+        self.assertEqual(self.doc()["updated"], 0)
+
+    def test_replaces_old_file_and_writes_only_the_target(self):
+        self.target.write_bytes(OLD)
+        self.assertIsInstance(self.write(), tr.Written)
+        self.assertEqual(sorted(os.listdir(self.state)), [tr.NAME])
+        self.assertEqual(sorted(os.listdir(self.base)), ["talk"])
+        self.assertEqual(self.doc()["title"], "Kalanlar")
+
+    def test_pathlike_and_str_dir_both_work(self):
+        self.assertIsInstance(self.write(state=str(self.state)), tr.Written)
+        self.assertIsInstance(self.write(state=self.state), tr.Written)
+
+    def test_mapping_rows_other_than_dict_are_copied(self):
+        from types import MappingProxyType
+
+        self.assertIsInstance(self.write(rows=[MappingProxyType(row())]), tr.Written)
+
+
+class CleanTests(_Dir):
+    """A3, N5."""
+
+    def test_clean_rules(self):
+        self.assertEqual(tr.clean("  a‮\x00b\r\n\tc   d​﻿ \x85 "), "ab c d")
+        self.assertEqual(tr.clean("x⁦y⁩‎z‏"), "xyz")
+        self.assertEqual(tr.clean("a\x1b[31mb\x7f"), "a[31mb")
+
+    def test_every_text_field_is_cleaned_in_the_file(self):
+        dirty = " a‮b\x00c\nd\te‍ "
+        self.write(dirty, [row(part=dirty, work=dirty, status=dirty, tone="‮normal\x00\n")])
+        doc = self.doc()
+        self.assertEqual(doc["title"], "abc d e")
+        self.assertEqual(doc["rows"], [{"part": "abc d e", "work": "abc d e", "status": "abc d e",
+                                        "tone": "normal"}])
+
+    def test_hostile_text_is_cleaned_or_refused_by_name(self):
+        def check(text):
+            for field in ("title", "part", "work", "status"):
+                got = self.write(text, [row()]) if field == "title" else self.write(rows=[row(**{field: text})])
+                if isinstance(got, tr.Refused):
+                    self.assertEqual(got, tr.Refused(field))
+                    continue
+                data = self.target.read_bytes().decode("utf-8")
+                self.assertFalse(REMOVED & {ord(c) for c in data[:-1]}, field)
+
+        each(self, HOSTILE_TEXT, check)
+
+    def test_lone_surrogate_is_refused_not_raised(self):
+        self.assertEqual(self.write("a\ud800b"), tr.Refused("title"))
+        self.assertEqual(self.write(rows=[row(work="a\udfffb")]), tr.Refused("work"))
+
+
+class RefuseTests(_Dir):
+    """A4, N1: every bad field is a named Refused and the target bytes do not change."""
+
+    def setUp(self):
+        super().setUp()
+        self.target.write_bytes(OLD)
+
+    def assertRefused(self, reason, **kw):
+        before = tree(self.base)
+        self.assertEqual(self.write(**kw), tr.Refused(reason))
+        self.assertEqual(tree(self.base), before)
+        self.assertEqual(self.target.read_bytes(), OLD)
+
+    def test_title(self):
+        each(self, ("", " \n\t​", "t" * 61, 5, True, StrSub("x"), None, b"x"),
+             lambda v: self.assertRefused("title", title=v))
+
+    def test_text_fields(self):
+        bad = {"part": ("", "‮", "p" * 41), "work": ("w" * 161,), "status": ("s" * 25,)}
+        for field, values in bad.items():
+            each(self, values + (3, True, StrSub("x"), None),
+                 lambda v, f=field: self.assertRefused(f, rows=[row(**{f: v})]))
+
+    def test_tone(self):
+        each(self, ("urgent", "", "Normal", "needs you", True, None, StrSub("normal")),
+             lambda v: self.assertRefused("tone", rows=[row(tone=v)]))
+
+    def test_rows(self):
+        each(self, ([row()] * 21, (row(),), None, "x", row(), True),
+             lambda v: self.assertRefused("rows", rows=v))
+
+    def test_row_shape(self):
+        extra, missing = row(more="x"), row()
+        del missing["tone"]
+        odd_key = {**row(), 1: "x"}
+        del odd_key["tone"]
+        each(self, (extra, missing, odd_key, {StrSub("part"): "x", "work": "", "status": "", "tone": "normal"},
+                    ["part"], "row", None, 1),
+             lambda v: self.assertRefused("row", rows=[row(), v]))
+
+    def test_row_whose_items_raise(self):
+        class Bad(dict):
+            def items(self):
+                raise RuntimeError("boom")
+
+        self.assertRefused("row", rows=[Bad(row())])
+
+    def test_now(self):
+        values = [v for v in HOSTILE_NUMBERS if not (type(v) is float and v == 0)]
+        each(self, values + [-1, 4102444801, 4102444800.5, -0.5, 1j],
+             lambda v: self.assertRefused("now", now=v))
+
+    def test_too_large(self):
+        with mock.patch.object(tr, "MAX_BYTES", 100):
+            self.assertRefused("too_large", rows=[row()] * 3)
+
+
+class PathTests(unittest.TestCase):
+    """A1 path rule, N2: hostile state_dir is Refused("path") and creates nothing."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name).resolve()
+        (self.base / "other" / "state").mkdir(parents=True)
+        (self.base / "f" / "talk").mkdir(parents=True)
+        (self.base / "f" / "talk" / "state").write_bytes(b"")
+        (self.base / "good" / "talk" / "state").mkdir(parents=True)
+
+    def assertPath(self, state_dir):
+        before = tree(self.base)
+        self.assertEqual(tr.write(state_dir, "t", [row()], NOW), tr.Refused("path"))
+        self.assertEqual(tree(self.base), before)
+
+    def test_hostile_corpus(self):
+        def check(part):
+            self.assertPath(part)
+            self.assertPath(f"{self.base}\\{part}\\talk\\state")
+            self.assertPath(f"{self.base}\\good\\{part}\\talk\\state")
+
+        each(self, HOSTILE_PATH_PARTS, check)
+
+    def test_named_cases(self):
+        good = self.base / "good" / "talk" / "state"
+        each(self, (
+            str(self.base / "other" / "state"),  # outside talk/state
+            str(self.base / "f" / "talk" / "state"),  # a file, not a directory
+            str(self.base / "good" / "talk"),  # one part short
+            str(good / "x"),  # missing directory: never created
+            str(good) + ":stream",  # ADS
+            str(good).replace("good", "GOOD~1"),  # short name
+            str(good).replace("good", "CON"),  # reserved name
+            str(good).replace("good", "com1.txt"),  # reserved name with extension
+            "\\\\localhost\\C$\\talk\\state",  # UNC
+            "\\\\?\\" + str(good),  # extended-length prefix
+            "\\\\.\\" + str(good),  # device namespace
+            str(good)[2:],  # root-relative, no drive
+            str(good)[:2] + "talk\\state",  # drive-relative
+            "talk\\state",  # relative
+            str(good).encode(), None, 5, str(good) + "\x00",
+        ), self.assertPath)
+
+    def test_hostile_pathlike(self):
+        class Bad:
+            def __fspath__(self):
+                raise RuntimeError("boom")
+
+        os.PathLike.register(Bad)
+        self.assertPath(Bad())
+
+    def test_good_dir_is_accepted(self):
+        self.assertIsInstance(tr.write(self.base / "good" / "talk" / "state", "t", [row()], NOW), tr.Written)
+
+
+class IoTests(_Dir):
+    """A5, N3: a failed write leaves no temp file and the old target intact."""
+
+    def setUp(self):
+        super().setUp()
+        self.target.write_bytes(OLD)
+
+    def assertIo(self, name):
+        with mock.patch.object(tr.os, name, side_effect=OSError("boom")):
+            self.assertEqual(self.write(), tr.Refused("io"))
+        self.assertEqual(os.listdir(self.state), [tr.NAME])
+        self.assertEqual(self.target.read_bytes(), OLD)
+
+    def test_replace_fails(self):
+        self.assertIo("replace")
+
+    def test_fsync_fails(self):
+        self.assertIo("fsync")
+
+    def test_temp_name_and_same_dir(self):
+        seen = []
+        real = os.replace
+
+        def spy(src, dst):
+            seen.append((Path(src), Path(dst)))
+            return real(src, dst)
+
+        with mock.patch.object(tr.os, "replace", side_effect=spy):
+            self.assertIsInstance(self.write(), tr.Written)
+        (src, dst), = seen
+        self.assertEqual((src.parent, dst), (self.state, self.target))
+        prefix, hexpart, suffix = src.name[:len(tr.NAME) + 1], src.name[len(tr.NAME) + 1:-4], src.name[-4:]
+        self.assertEqual((prefix, suffix), (tr.NAME + ".", ".tmp"))
+        int(hexpart, 16)
+        self.assertEqual(os.listdir(self.state), [tr.NAME])
+
+
+class StaticTests(unittest.TestCase):
+    """N6 and the common rules, by AST over the module source."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.src = Path(tr.__file__).read_text(encoding="utf-8")
+        cls.tree = ast.parse(cls.src)
+
+    def test_imports(self):
+        names = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                names |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                names.add((node.module or "").split(".")[0])
+        self.assertLessEqual(names, {"json", "math", "os", "re", "secrets", "collections", "dataclasses",
+                                     "pathlib"})
+
+    def test_no_forbidden_names(self):
+        for word in ("rmtree", "subprocess", "socket", "urllib", "environ", "getenv", "project_folders",
+                     "def heartbeat", "face.port", "talk_" + "card", "unlink", "rmdir", "mkdir"):
+            self.assertNotIn(word, self.src, word)
+
+    def test_remove_only_the_temp_path(self):
+        calls = [n for n in ast.walk(self.tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and n.func.attr in ("remove", "unlink")]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([ast.unparse(a) for a in calls[0].args], ["tmp"])
+
+    def test_records_are_frozen(self):
+        for rec in (tr.Written(1), tr.Refused("x")):
+            with self.assertRaises(Exception):
+                rec.reason = "y"
+
+
+if __name__ == "__main__":
+    unittest.main()

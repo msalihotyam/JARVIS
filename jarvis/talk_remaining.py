@@ -1,0 +1,165 @@
+"""Kalanlar dosyası yazıcısı (the "what is left" file writer, TALKREMAIN1).
+
+write(state_dir, title, rows, now) -> Written(bytes) | Refused(reason); it never raises.
+The target is <state_dir>/remaining.json, written atomically through a
+remaining.json.<hex>.tmp file in the same directory. Text fields are cleaned
+first, then checked; a value over a limit is refused, never cut. The module
+reads no file and deletes nothing but its own temp file.
+"""
+
+import json
+import math
+import os
+import re
+import secrets
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+NAME = "remaining.json"
+MAX_BYTES = 64 * 1024
+MAX_ROWS = 20
+MAX_NOW = 4102444800
+TONES = frozenset({"normal", "needs_you", "later"})
+ROW_KEYS = frozenset({"part", "work", "status", "tone"})
+LIMITS = {"part": (1, 40), "work": (0, 160), "status": (0, 24)}
+
+_NEWLINES = re.compile("[\r\n\t\u2028\u2029]")
+_DROP = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u200b-\u200d\ufeff]")
+_SPACES = re.compile(" {2,}")
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_SHORT = re.compile(r"~\d")
+_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
+
+
+@dataclass(frozen=True)
+class Written:
+    bytes: int  # size of the file written
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+def clean(text):
+    """Newlines/tabs -> space, controls/bidi/zero-width removed, spaces collapsed, ends stripped."""
+    return _SPACES.sub(" ", _DROP.sub("", _NEWLINES.sub(" ", text))).strip()
+
+
+def _text(value, field, low, high):
+    if type(value) is not str:
+        return Refused(field)
+    value = clean(value)
+    # lone surrogates cannot be written as UTF-8: refused, not dropped
+    if not low <= len(value) <= high or _SURROGATE.search(value):
+        return Refused(field)
+    return value
+
+
+def _now(now):
+    if type(now) is int:
+        return now if 0 <= now <= MAX_NOW else None
+    if type(now) is float and math.isfinite(now) and 0 <= now <= MAX_NOW:
+        return int(now)
+    return None
+
+
+def _row(raw):
+    if not isinstance(raw, Mapping):
+        return Refused("row")
+    try:
+        row = dict(raw.items())
+    except Exception:
+        return Refused("row")
+    if len(row) != len(ROW_KEYS) or any(type(k) is not str for k in row) or set(row) != ROW_KEYS:
+        return Refused("row")
+    out = {}
+    for key, (low, high) in LIMITS.items():
+        out[key] = _text(row[key], key, low, high)
+        if isinstance(out[key], Refused):
+            return out[key]
+    tone = _text(row["tone"], "tone", 0, 16)
+    if isinstance(tone, Refused) or tone not in TONES:
+        return Refused("tone")
+    out["tone"] = tone
+    return out
+
+
+def _directory(state_dir):
+    """The resolved state directory, or None. Lexical checks run before any file system call."""
+    if not isinstance(state_dir, (str, os.PathLike)):
+        return None
+    try:
+        raw = os.fspath(state_dir)
+        if type(raw) is not str or "\x00" in raw:
+            return None
+        path = Path(raw)
+        if not (len(path.drive) == 2 and path.drive[1] == ":" and path.root) or ":" in raw[2:]:
+            return None  # only X:\... paths: no UNC, device, \\?\ or drive-relative form
+        if str(path) != raw or ".." in path.parts:
+            return None  # canonical form only: no ".", "..", "/", doubled or trailing separator
+        for part in path.parts[1:]:
+            if _SHORT.search(part) or part[-1] in ". " or part.split(".")[0].upper().rstrip(" ") in _RESERVED:
+                return None
+        resolved = path.resolve(strict=True)
+        if str(resolved).startswith(("\\\\", "//")) or not resolved.is_dir():
+            return None
+        return resolved if resolved.parts[-2:] == ("talk", "state") else None
+    except Exception:  # a hostile __fspath__, a bad path, a loop: all refused as "path"
+        return None
+
+
+def _encode(title, rows, now):
+    """The checked file bytes, or a Refused naming the first bad field."""
+    updated = _now(now)
+    if updated is None:
+        return Refused("now")
+    title = _text(title, "title", 1, 60)
+    if isinstance(title, Refused):
+        return title
+    if type(rows) is not list or len(rows) > MAX_ROWS:
+        return Refused("rows")
+    cleaned = []
+    for raw in rows:
+        row = _row(raw)
+        if isinstance(row, Refused):
+            return row
+        cleaned.append(row)
+    doc = {"v": 1, "title": title, "updated": updated, "rows": cleaned}
+    data = (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    return Refused("too_large") if len(data) > MAX_BYTES else data
+
+
+def _replace(data, folder):
+    tmp = folder / f"{NAME}.{secrets.token_hex(8)}.tmp"
+    created = False
+    try:
+        with open(tmp, "xb") as handle:
+            created = True
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, folder / NAME)
+        return Written(len(data))
+    except Exception:
+        if created:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        return Refused("io")
+
+
+def write(state_dir, title, rows, now):
+    """Write <state_dir>/remaining.json atomically. Never raises."""
+    try:
+        data = _encode(title, rows, now)
+        if isinstance(data, Refused):
+            return data
+        folder = _directory(state_dir)
+        if folder is None:
+            return Refused("path")
+        return _replace(data, folder)
+    except Exception:
+        return Refused("io")
