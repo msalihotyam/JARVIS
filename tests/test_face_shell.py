@@ -90,6 +90,8 @@ TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
 def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "pair_form.py":
         return module in {"dataclasses", "ipaddress", "jarvis.face.port"}
+    if file_name == "status_word.py":
+        return False
     if file_name == "devices.py":
         return module in DEVICES_IMPORTS
     if file_name == "board.py":
@@ -117,6 +119,16 @@ def _import_ok(file_name: str, module, names: set) -> bool:
 
 
 class StaticTests(unittest.TestCase):
+    def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
+        for source in ("import math", "from math import sqrt", "from . import shell"):
+            for module, names in _imports(source):
+                with self.subTest(source=source):
+                    self.assertFalse(_import_ok("status_word.py", module, names))
+        self.assertTrue(_import_ok("geometry.py", "math", {"math"}))
+        for file in FACE.glob("*.py"):
+            with self.subTest(file=file.name):
+                self.assertFalse(_import_ok(file.name, "jarvis.face.status_word", {"word"}))
+
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
