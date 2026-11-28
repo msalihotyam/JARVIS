@@ -118,6 +118,22 @@ class AcceptanceTest(unittest.TestCase):
         bad, _ = run(Composer(), toggle(), toggle())
         self.assertEqual(cm.step(bad, heard("abc", [("a", "zzz")]))[1], Refusal("bad_corrections"))
 
+    def test_a7_undo_refuses_when_a_fixed_form_occurs_more_often_than_listed(self):
+        # CDX-FACECOMP1R2 F1: Glossary.correct("Jarvis met Carvis") -> "Jarvis met Jarvis", [("Carvis", "Jarvis")]
+        cases = (("Jarvis met Jarvis", [("Carvis", "Jarvis")]),            # canonical span before the fixed one
+                 ("Jarvis Jarvis Jarvis", [("a", "Jarvis"), ("b", "Jarvis")]),  # one extra of two
+                 ("JarvisJarvis", [("Carvis", "Jarvis")]),                 # adjacent, no separator
+                 ("Jarvis'e Jarvis", [("Carvis", "Jarvis")]),              # Turkish suffix on the canonical one
+                 ("aaa", [("b", "aa")]),                                   # overlapping occurrences
+                 ("ab abc", [("x", "ab"), ("y", "abc")]))                # fixed form nested in another
+        for text, pairs in cases:
+            with self.subTest(text=text):
+                c, _ = run(Composer(), event("text_edited", "not:"), toggle(), toggle(), heard(text, pairs))
+                self.assertEqual((c.state, c.text), ("understood", "not: " + text))
+                self.assertEqual(cm.step(c, event("undo_corrections")), (c, Refusal("ambiguous_corrections")))
+        exact, _ = run(Composer(), toggle(), toggle(), heard("jarvis met Jarvis", [("Carvis", "Jarvis")]))
+        self.assertEqual(run(exact, event("undo_corrections"))[0].text, "jarvis met Carvis")  # case differs: not ambiguous
+
     def test_a8_view_model(self):
         v = cm.view(Composer())
         self.assertEqual((v.can_send, v.send_reason, v.talk_label, v.elapsed_seconds),
