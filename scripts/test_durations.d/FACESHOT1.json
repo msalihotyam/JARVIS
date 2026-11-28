@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_shot_compare.CompareTests": 1.0,
+    "tests.test_face_shot_compare.InputRefusalTests": 1.0,
+    "tests.test_face_shot_compare.DiffImageTests": 1.0,
+    "tests.test_face_shot_compare.CliTests": 1.0,
+    "tests.test_face_shot_compare.StaticTests": 1.0
+  }
+}
