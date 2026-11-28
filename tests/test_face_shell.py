@@ -96,6 +96,9 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in DEVICES_IMPORTS
     if file_name == "board.py":
         return module in BOARD_IMPORTS
+    if file_name == "board_view.py":
+        return (module == "collections.abc" and names == {"Mapping"}) or (
+            module == "jarvis.face" and names == {"port", "timefmt"})
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -206,6 +209,17 @@ class StaticTests(unittest.TestCase):
             for source in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=source):
                     self.assertFalse(any(_import_ok("board.py", m, n) for m, n in _imports(source)))
+
+    def test_board_view_import_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "board_view.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, {"collections.abc": {"Mapping"}, "jarvis.face": {"port", "timefmt"}})
+        for path in FACE.glob("*.py"):
+            if path.name != "board_view.py":
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, "jarvis.face", {"port", "timefmt"}))
+                    for name in ("port", "timefmt"):
+                        self.assertFalse(_import_ok(path.name, "jarvis.face", {name}))
+        self.assertFalse(_import_ok("board_view.py", "jarvis.face", {"port", "timefmt", "board"}))
 
     def test_only_urllib_parse_is_allowed_from_the_url_and_network_modules(self) -> None:
         refused = ["import urllib", "import urllib.request", "from urllib import request", "from urllib import parse",

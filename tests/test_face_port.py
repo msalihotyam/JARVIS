@@ -411,6 +411,8 @@ class SafetyTests(unittest.TestCase):
         def unexpected_imports(source, parts):
             if parts == ("jarvis", "face", "pair_form"):
                 return []
+            if parts == ("jarvis", "face", "board_view"):
+                return []
             return guarded_port_imports(source, parts)
 
         for path in (ROOT / "jarvis").rglob("*.py"):
@@ -421,6 +423,10 @@ class SafetyTests(unittest.TestCase):
         source = "from jarvis.face.port import clean"
         for parts in (("jarvis", "pair_form"), ("jarvis", "work", "pair_form"),
                       ("jarvis", "face", "sub", "pair_form"), ("jarvis", "work", "face", "pair_form")):
+            with self.subTest(parts=parts):
+                self.assertEqual(unexpected_imports(source, parts), [1])
+        for parts in (("jarvis", "board_view"), ("jarvis", "work", "board_view"),
+                      ("jarvis", "face", "sub", "board_view"), ("jarvis", "work", "face", "board_view")):
             with self.subTest(parts=parts):
                 self.assertEqual(unexpected_imports(source, parts), [1])
 
