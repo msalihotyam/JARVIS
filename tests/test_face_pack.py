@@ -2,6 +2,8 @@
 
 Every test works in its own tempfile.TemporaryDirectory; the real repo is only
 read (one plan() call). No child process, no network, no wall clock.
+
+Non-goal: detecting deliberately hidden dynamic imports. The closure check is a build-correctness aid; confidentiality rests on the allow-list and the hard exclusions.
 """
 
 import ast
@@ -25,7 +27,7 @@ BASE_FILES = {
     "jarvis/face/shell.py": "def run():\n    try:\n        import PySide6.QtCore\n    except ImportError:\n        return None\n",
     "jarvis/face/port.py": "from __future__ import annotations\nfrom dataclasses import dataclass\nx = 1\n",
     "jarvis/face/geometry.py": "from . import port\nfrom .port import x\nfrom jarvis.face import port as p2\nfrom jarvis import face\n",
-    "jarvis/face/view.py": "import json\nimport importlib\nimportlib.import_module('json')\n",
+    "jarvis/face/view.py": "import json\njson.loads('1')\n",
     "jarvis/face/talk_flow.py": "import os\n",
     "jarvis/face/local_service.py": "import socket\n",
     "jarvis/face/qml/A.qml": "Item {}\n",
@@ -180,9 +182,41 @@ class PlanTests(unittest.TestCase):
             self.assertIn(named, result.reason)
         each(self, cases, check)
 
-    def test_single_literal_dynamic_import_still_checked_by_target(self):
-        for source in ("__import__('json')\n", "class C:\n    from importlib import import_module as load\n"
-                       "C.load('json')\n"):
+    def test_loader_module_or_dunder_import_not_packed(self):
+        # FACEPACK1FIX3 rule 2; CDX F5: the literal class-alias case is now refused outright
+        cases = (
+            ("import importlib\n", "imports importlib, not packed"),
+            ("import importlib.util\n", "imports importlib, not packed"),
+            ("from importlib import reload\n", "imports importlib, not packed"),
+            ("import pkgutil\n", "imports pkgutil, not packed"),
+            ("import pkgutil as p\n", "imports pkgutil, not packed"),
+            ("from pkgutil import resolve_name\n", "imports pkgutil, not packed"),
+            ("import runpy\n", "imports runpy, not packed"),
+            ("from runpy import run_path\n", "imports runpy, not packed"),
+            ("import os, runpy.x\n", "imports runpy, not packed"),
+            ("def f():\n    try:\n        import pkgutil\n    except ImportError:\n        pass\n",
+             "imports pkgutil, not packed"),
+            ("__import__('json')\n", "uses the name __import__, not packed"),
+            ("from json import __import__\n", "uses the name __import__, not packed"),
+            ("import json\nif 0:\n    json.__import__('json')\n", "uses the name __import__, not packed"),
+            ("def __import__():\n    pass\n", "uses the name __import__, not packed"),
+            ("def f(__import__):\n    pass\n", "uses the name __import__, not packed"),
+            ("def f():\n    global __import__\n", "uses the name __import__, not packed"),
+            ("match 1:\n    case {**__import__}:\n        pass\n", "uses the name __import__, not packed"),
+            ("class C:\n    from importlib import import_module as load\nC.load('json')\n",
+             "imports importlib, not packed"),
+        )
+
+        def check(case):
+            source, named = case
+            result = with_view(source)
+            self.assertIsInstance(result, fp.Refusal)
+            self.assertIn("jarvis/face/view.py", result.reason)
+            self.assertIn(named, result.reason)
+        each(self, cases, check)
+
+    def test_module_without_loaders_still_packs(self):
+        for source in ("import json\njson.loads('1')\n", "x = 'runpy pkgutil'\n", "from . import port\n"):
             result = with_view(source)
             self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
 

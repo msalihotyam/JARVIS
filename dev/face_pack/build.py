@@ -4,6 +4,8 @@ Only the window's client modules, QML and fonts enter; never the repo, never
 data. Deterministic: same inputs give a byte-identical zip. Development tool:
 no product code imports it; no child process, no network, no environment
 reads; git is never called (the commit is taken as text).
+
+Non-goal: detecting deliberately hidden dynamic imports. The closure check is a build-correctness aid; confidentiality rests on the allow-list and the hard exclusions.
 """
 
 from __future__ import annotations
@@ -135,6 +137,28 @@ def _dynamic_names(tree):
     return names, None
 
 
+_LOADERS = frozenset({"importlib", "pkgutil", "runpy"})
+
+
+def _loader_use(tree):
+    """Why a module is not packed: it imports a loader module or names __import__; else None."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            mods = [node.module or ""]
+        else:
+            mods = []
+        for mod in mods:
+            if mod.split(".")[0] in _LOADERS:
+                return f"imports {mod.split('.')[0]}, not packed"
+        # Name, Attribute, alias, def/class, arg, keyword, except-as, match capture/rest, global/nonlocal
+        if any(getattr(node, f, None) == "__import__" for f in ("id", "attr", "name", "asname", "arg", "rest")) or (
+                isinstance(node, (ast.Global, ast.Nonlocal)) and "__import__" in node.names):
+            return "uses the name __import__, not packed"
+    return None
+
+
 def _chain(func):
     """The callee's attribute chain nodes and its root Name (or None)."""
     nodes = []
@@ -255,6 +279,9 @@ def _closure(sources, included):
                 optional.append(f"{rel}: {target}")
                 continue
             return f"{rel}: import {target} is not allowed"
+        loader = _loader_use(tree)
+        if loader:
+            return f"{rel}: {loader}"
     return tuple(sorted(set(optional)))
 
 
