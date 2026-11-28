@@ -376,8 +376,13 @@ class StaticTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertFalse(_import_ok("pair_show.py", module, {module}))
         # Math already has a general allowance, so this branch grants no extra imports.
+        port_granted = {"pair_form.py", "wire.py"}        # their own branches grant jarvis.face.port on main
+        for name in port_granted & {p.name for p in FACE.glob("*.py")}:  # a stale skip must not hide a later change
+            self.assertTrue(_import_ok(name, "jarvis.face.port", {"jarvis.face.port"}))
         for path in FACE.glob("*.py"):
             for module in ("socket", "subprocess", "jarvis.face.port"):
+                if module == "jarvis.face.port" and path.name in port_granted:
+                    continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
 
