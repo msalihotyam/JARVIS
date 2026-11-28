@@ -87,6 +87,8 @@ WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
+    if file_name == "pair_form.py":
+        return module in {"dataclasses", "ipaddress", "jarvis.face.port"}
     if file_name == "devices.py":
         return module in DEVICES_IMPORTS
     if file_name == "board.py":
@@ -128,6 +130,16 @@ class StaticTests(unittest.TestCase):
             for source in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=source):
                     self.assertFalse(all(_import_ok("mic.py", m, n) for m, n in _imports(source)))
+
+    def test_pair_form_allowance_keeps_other_face_files_restricted(self) -> None:
+        for file in FACE.glob("*.py"):
+            if file.name == "pair_form.py":
+                continue
+            with self.subTest(file=file.name):
+                if file.name != "wire.py":  # wire.py has its own port allowance (test_face_port)
+                    self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
+                if file.name not in {"keystore.py", "service_config.py"}:
+                    self.assertFalse(_import_ok(file.name, "ipaddress", {"IPv4Address"}))
 
     def test_python_imports_nothing_from_the_old_window_backend_or_io(self) -> None:
         for path in FACE.glob("*.py"):

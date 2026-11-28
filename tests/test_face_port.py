@@ -408,11 +408,21 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(any("Qt" in n or "talk_" in n for n in names))
 
     def test_nothing_in_the_app_imports_port(self):
+        def unexpected_imports(source, parts):
+            if parts == ("jarvis", "face", "pair_form"):
+                return []
+            return guarded_port_imports(source, parts)
+
         for path in (ROOT / "jarvis").rglob("*.py"):
             if path.name == "port.py" and path.parent.name == "face":
                 continue
             parts = path.relative_to(ROOT).with_suffix("").parts
-            self.assertEqual(guarded_port_imports(path.read_text(encoding="utf-8"), parts), [], path)
+            self.assertEqual(unexpected_imports(path.read_text(encoding="utf-8"), parts), [], path)
+        source = "from jarvis.face.port import clean"
+        for parts in (("jarvis", "pair_form"), ("jarvis", "work", "pair_form"),
+                      ("jarvis", "face", "sub", "pair_form"), ("jarvis", "work", "face", "pair_form")):
+            with self.subTest(parts=parts):
+                self.assertEqual(unexpected_imports(source, parts), [1])
 
     def test_only_face_wire_may_import_port(self):
         source = "import jarvis.face.port"
