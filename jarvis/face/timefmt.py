@@ -14,15 +14,14 @@ _DAYS = ("Pzt", "Sal", "Çar", "Prş", "Cum", "Cmt", "Paz")
 
 def _num(value, high):
     """The value when it is a finite int/float in 0 .. high, else None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    if isinstance(value, float) and not math.isfinite(value):
+    # exact type: a subclass (bool, IntEnum, hostile operators) never reaches a comparison
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
         return None
     return value if 0 <= value <= high else None
 
 
 def _tz(tz) -> int:
-    return tz if isinstance(tz, int) and not isinstance(tz, bool) and -720 <= tz <= 840 else 180
+    return tz if type(tz) is int and -720 <= tz <= 840 else 180
 
 
 def _local(ts, tz: int) -> datetime:

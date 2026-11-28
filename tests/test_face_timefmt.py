@@ -5,6 +5,9 @@ Fixed epochs only; the wall clock is never read. N = 2026-01-01 00:00 UTC (Thurs
 import ast
 import math
 import unittest
+from decimal import Decimal
+from enum import IntEnum
+from fractions import Fraction
 from pathlib import Path
 
 from jarvis.face import timefmt
@@ -19,6 +22,34 @@ SOURCE = Path(timefmt.__file__).read_text(encoding="utf-8")
 
 class _Str(str):
     pass
+
+
+def _boom(*_):
+    raise ZeroDivisionError("operator ran")
+
+
+_OPS = ("__ge__", "__le__", "__lt__", "__gt__", "__eq__", "__ne__", "__sub__", "__rsub__", "__add__", "__radd__",
+        "__mul__", "__floordiv__", "__mod__", "__divmod__", "__floor__", "__int__", "__float__", "__index__", "__bool__")
+_HostileInt = type("_HostileInt", (int,), {**dict.fromkeys(_OPS, _boom), "__hash__": int.__hash__})
+_HostileFloat = type("_HostileFloat", (float,), {**dict.fromkeys(_OPS, _boom), "__hash__": float.__hash__})
+_PlainInt = type("_PlainInt", (int,), {})
+_PlainFloat = type("_PlainFloat", (float,), {})
+_Level = IntEnum("_Level", {"ONE": 1, "SIXTY": 60})
+
+
+class _LiarInt:  # isinstance(x, int) is True through __class__; type(x) is not
+    __class__ = property(lambda _self: int)
+    __ge__ = __le__ = __lt__ = __gt__ = __sub__ = __rsub__ = _boom
+
+
+class _LiarFloat:
+    __class__ = property(lambda _self: float)
+    __ge__ = __le__ = __lt__ = __gt__ = __sub__ = __rsub__ = _boom
+
+
+# numeric look-alikes: each must be refused before any of its own operators runs
+SUBCLASSES = [_HostileInt(1), _HostileFloat(1.0), _PlainInt(1), _PlainFloat(1.0), _Level.ONE, _LiarInt(),
+              _LiarFloat(), Decimal(1), Fraction(1)]
 
 
 # (call, expected): every branch edge of the spec
@@ -93,6 +124,7 @@ TABLE = [
 
 # Rule 6 for every parameter except tz; -0.0 is a valid zero, so it is left out of the hostile corpus here.
 BAD = [v for v in HOSTILE_NUMBERS if not (isinstance(v, float) and v == 0)] + [-1, -0.5, _Str("1"), [], 1j]
+BAD += SUBCLASSES
 BAD_TS = BAD + [4102444801, 4102444800.5]
 BAD_SPAN = BAD + [8640001, 8640000.5]
 CALLS = [  # (name, call with the probed value in one non-tz position, extra out-of-range values)
@@ -105,7 +137,23 @@ CALLS = [  # (name, call with the probed value in one non-tz position, extra out
     ("elapsed.seconds", elapsed, BAD_SPAN),
     ("age.seconds", age, BAD_SPAN),
 ]
-BAD_TZ = [None, "60", _Str("60"), True, False, math.nan, math.inf, -math.inf, 10**400, -721, 841, 60.0, []]
+BAD_TZ = [None, "60", _Str("60"), True, False, math.nan, math.inf, -math.inf, 10**400, -721, 841, 60.0, [],
+          _HostileInt(60), _PlainInt(60), _Level.SIXTY, _LiarInt(), _HostileFloat(60.0)]
+M = 4102444800  # the largest accepted timestamp
+# each pair puts the out-of-range value next to its bound, so no other branch (d < -60, date text) can hide a lost bound
+BOUND_PAIRS = [
+    (lambda: ago(M + 1, M), ""), (lambda: ago(M + 0.5, M), ""), (lambda: ago(M, M + 1), ""),
+    (lambda: ago(M, M + 0.5), ""), (lambda: ago(0, -1), ""), (lambda: ago(0, -0.5), ""),
+    (lambda: ago(-1, 0), ""), (lambda: ago(-0.5, 0), ""),
+    (lambda: left(M + 1, M), ""), (lambda: left(M, M + 1), ""), (lambda: left(0, -1), ""), (lambda: left(-1, 0), ""),
+    (lambda: ago(M, M), "az önce"), (lambda: ago(0, 0), "az önce"), (lambda: left(M, M), "süresi doldu"),
+    (lambda: left(0, 0), "süresi doldu"),
+]
+# names whose call or attribute would read the wall clock, the locale or the environment
+CLOCK_NAMES = {"now", "utcnow", "today", "time", "time_ns", "monotonic", "perf_counter", "localtime", "gmtime",
+               "fromtimestamp", "utcfromtimestamp", "astimezone", "tzname", "environ", "getenv", "getattr",
+               "__import__", "import_module", "open", "locale", "setlocale", "eval", "exec", "vars", "globals",
+               "__dict__", "__getattribute__", "attrgetter", "methodcaller"}
 
 
 class TimefmtTableTests(unittest.TestCase):
@@ -128,6 +176,21 @@ class TimefmtRefusalTests(unittest.TestCase):
                      lambda tz: day_clock(MID - 1, tz), lambda tz: ago(N - 2 * H, N + 5 * H, tz)):
             each(self, BAD_TZ, lambda tz, call=call: self.assertEqual(call(tz), call(180)))
 
+    def test_numeric_subclasses_are_refused_before_their_operators_run(self) -> None:
+        for name, call, _values in CALLS:
+            with self.subTest(param=name):
+                each(self, SUBCLASSES, lambda v, call=call: self.assertEqual(call(v), ""))
+        for value in (_HostileInt(60), _LiarInt(), _Level.SIXTY):
+            with self.subTest(tz=type(value).__name__):
+                self.assertEqual(clock(0, value), "03:00")
+                self.assertEqual(day_clock(0, value), "Prş 03:00")
+                self.assertEqual(ago(0, N, value), "01.01.1970")
+
+    def test_an_out_of_range_value_next_to_its_bound_still_gives_empty_text(self) -> None:
+        for i, (call, expected) in enumerate(BOUND_PAIRS):
+            with self.subTest(i=i, expected=expected):
+                self.assertEqual(call(), expected)
+
 
 class TimefmtStaticTests(unittest.TestCase):
     def test_imports_only_datetime_and_math_and_reads_no_clock_locale_or_environment(self) -> None:
@@ -138,3 +201,19 @@ class TimefmtStaticTests(unittest.TestCase):
         for banned in ("locale", "time.time", "environ", "getenv", "now(", "today(", "fromtimestamp",
                        "def heartbeat", "project_folders", "subprocess", "socket", "open("):
             self.assertNotIn(banned, SOURCE)
+
+    def test_no_name_or_attribute_reaches_the_clock_locale_or_environment(self) -> None:
+        # AST, not text: "datetime.now ()" or "datetime . now" still names the attribute now
+        def names(source: str) -> set:
+            tree = ast.parse(source)
+            found = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+            # a called bare name; "now" stays a fine parameter name
+            found |= {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            found |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            return found | {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+
+        self.assertEqual(names(SOURCE) & CLOCK_NAMES, set())
+        for probe in ("datetime.now ()", "datetime . today()", "x = getattr(datetime, 'now')", "from time import time",
+                      "vars(datetime)['now']()", "datetime.__dict__['today']", "from datetime import datetime as d\nd.now()"):
+            with self.subTest(probe=probe):
+                self.assertTrue(names(probe) & CLOCK_NAMES, probe)
