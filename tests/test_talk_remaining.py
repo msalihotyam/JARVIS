@@ -195,6 +195,27 @@ class RefuseTests(_Dir):
 
         self.assertRefused("row", rows=[Bad(row())])
 
+    def test_rows_changed_during_the_check(self):
+        """TALKREMAIN1FIX: a row whose items() edits the caller's list is refused as "rows", never written."""
+        class Edits(dict):
+            def items(self):
+                self.change(self.rows)
+                return super().items()
+
+        cases = {
+            "grow past 20": (20, lambda rs: rs.extend([row()] * 10)),
+            "grow under 20": (1, lambda rs: rs.append(row())),
+            "append bad row": (2, lambda rs: rs.append("bad")),
+            "shrink": (3, lambda rs: rs.clear()),
+            "replace in place": (3, lambda rs: rs.__setitem__(1, row())),
+        }
+        for name, (count, change) in cases.items():
+            with self.subTest(name):
+                first = Edits(row())
+                rows = [first] + [row() for _ in range(count - 1)]
+                first.rows, first.change = rows, change
+                self.assertRefused("rows", rows=rows)
+
     def test_now(self):
         values = [v for v in HOSTILE_NUMBERS if not (type(v) is float and v == 0)]
         each(self, values + [-1, 4102444801, 4102444800.5, -0.5, 1j],

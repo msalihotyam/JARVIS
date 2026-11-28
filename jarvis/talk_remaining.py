@@ -118,14 +118,19 @@ def _encode(title, rows, now):
     title = _text(title, "title", 1, 60)
     if isinstance(title, Refused):
         return title
-    if type(rows) is not list or len(rows) > MAX_ROWS:
+    if type(rows) is not list:
+        return Refused("rows")
+    snapshot = list(rows)  # a row's items() may change the caller's list while it is checked
+    if len(snapshot) > MAX_ROWS:
         return Refused("rows")
     cleaned = []
-    for raw in rows:
+    for raw in snapshot:
         row = _row(raw)
         if isinstance(row, Refused):
             return row
         cleaned.append(row)
+    if len(rows) != len(snapshot) or any(a is not b for a, b in zip(rows, snapshot)):
+        return Refused("rows")  # the list changed during the check: refused, not written stale
     doc = {"v": 1, "title": title, "updated": updated, "rows": cleaned}
     data = (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     return Refused("too_large") if len(data) > MAX_BYTES else data
