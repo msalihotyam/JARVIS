@@ -412,7 +412,15 @@ class SafetyTests(unittest.TestCase):
             if path.name == "port.py" and path.parent.name == "face":
                 continue
             parts = path.relative_to(ROOT).with_suffix("").parts
-            self.assertEqual(port_imports(path.read_text(encoding="utf-8"), parts), [], path)
+            self.assertEqual(guarded_port_imports(path.read_text(encoding="utf-8"), parts), [], path)
+
+    def test_only_face_wire_may_import_port(self):
+        source = "import jarvis.face.port"
+        self.assertEqual(guarded_port_imports(source, ("jarvis", "face", "wire")), [])
+        for parts in (("jarvis", "x", "wire"), ("jarvis", "face", "sub", "wire"), ("jarvis", "wire"),
+                      ("jarvis", "face", "wire2"), ("jarvis", "face", "Wire")):
+            with self.subTest(parts=parts):
+                self.assertEqual(guarded_port_imports(source, parts), [1])
 
     def test_import_guard_sees_every_form(self):
         sub, face, work = ("jarvis", "face", "sub", "x"), ("jarvis", "face", "x"), ("jarvis", "work", "x")
@@ -455,6 +463,11 @@ def port_imports(source, parts):
         if any(m == "jarvis.face.port" or m.startswith("jarvis.face.port.") or m.endswith("face.port") for m in mods):
             found.append(node.lineno)
     return found
+
+
+def guarded_port_imports(source, parts):
+    """port_imports, except the one app module allowed to import the port: jarvis/face/wire.py (FRONT 1050 item j)."""
+    return [] if parts == ("jarvis", "face", "wire") else port_imports(source, parts)
 
 if __name__ == "__main__":
     unittest.main()

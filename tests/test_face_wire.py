@@ -194,6 +194,13 @@ class ViewTests(WireCase):
             with self.subTest(entry_id=repr(entry_id)[:20]):
                 with self.assertRaises(WireError):
                     wire.encode_view("b", 1, view)
+        # documented, kept: a present() view wire would refuse raises a typed WireError (the server answers 500);
+        # wire never repairs or drops a row to make it sendable (contract item i)
+        for entry_id, reason in (("a‮b", "row"), ("", "row"), (10**400, "int_range"), (2**53 + 1, "int_range")):
+            view = port.present([{"id": entry_id, "kind": "text", "who": "jarvis"}], {"ring": "idle"}, "", "sesli", "small")
+            with self.subTest(entry_id=repr(entry_id)[:20]):
+                self.assertEqual(view.rows[0].entry_id, entry_id)
+                self.assertReason(reason, wire.encode_view, "b", 1, view)
         self.assertReason("view", wire.encode_view, "b", 1, port.Refusal("link"))
         self.assertReason("boot", wire.encode_view, "a/b", 1, VIEW)
 
@@ -280,6 +287,27 @@ class BlobTests(WireCase):
         self.assertReason("kind", wire.decode_blob_headers, {"X-Face-Name": "a.txt"})
         self.assertReason("query", wire.decode_blob_headers, self.headers("a.txt"), "x=1")
         self.assertReason("query", wire.decode_blob_headers, self.headers("a.txt"), None)
+
+    def test_header_names_match_ascii_case_insensitively(self) -> None:
+        for kind_key, name_key in (("x-face-kind", "x-face-name"), ("X-FACE-KIND", "X-FACE-NAME"),
+                                   ("x-FaCe-KiNd", "X-fAcE-nAmE")):
+            with self.subTest(key=kind_key):
+                self.assertEqual(wire.decode_blob_headers({kind_key: "file", name_key: "a.txt"}), ("file", "a.txt"))
+        two = {"X-Face-Kind": "file", "x-face-kind": "file", "X-Face-Name": "a.txt"}
+        self.assertReason("kind", wire.decode_blob_headers, two)
+        self.assertReason("name", wire.decode_blob_headers,
+                          {"X-Face-Kind": "file", "X-Face-Name": "a.txt", "X-FACE-NAME": "b.txt"})
+
+        class Repeated:  # http.server's HTTPMessage: the same header twice, both in items()
+            def items(self):
+                return [("X-Face-Kind", "file"), ("X-Face-Name", "a.txt"), ("X-Face-Name", "a.txt")]
+        self.assertReason("name", wire.decode_blob_headers, Repeated())
+        # lookalikes that str.lower() maps onto ASCII, whitespace and non-str keys are not the header
+        for key in ("X-Face-Kind", "X-Face-Kİnd", " X-Face-Kind", "X-Face-Kind ", b"X-Face-Kind", 1):
+            with self.subTest(key=repr(key)):
+                self.assertReason("kind", wire.decode_blob_headers, {key: "file", "X-Face-Name": "a.txt"})
+        self.assertReason("name", wire.decode_blob_headers, {"X-Face-Kind": "file", "X-Faſe-Name": "a.txt"})
+        self.assertReason("decode", wire.decode_blob_headers, None)
 
     def test_encode_round_trips_or_refuses(self) -> None:
         def check(name):

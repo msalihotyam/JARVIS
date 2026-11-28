@@ -307,11 +307,18 @@ def decode_command_response(body, pair_code=False):
     return None, data["result"]
 
 
+def _header(headers, wanted, reason):
+    # isascii first: str.lower maps lookalikes (Kelvin sign U+212A -> "k") onto ASCII header names
+    found = [v for k, v in headers.items() if type(k) is str and k.isascii() and k.lower() == wanted]
+    _check(len(found) <= 1, reason)  # two spellings (or a repeated header) are ambiguous: refuse
+    return found[0] if found else None
+
+
 @_public
 def decode_blob_headers(headers, query=""):
-    """(kind, name) from blob upload headers (the server's case-insensitive mapping), or WireError."""
+    """(kind, name) from blob upload headers (any mapping with .items(); names match ASCII-case-insensitively), or WireError."""
     _check(type(query) is str and query == "", "query")
-    kind, raw = headers.get("X-Face-Kind"), headers.get("X-Face-Name")
+    kind, raw = _header(headers, "x-face-kind", "kind"), _header(headers, "x-face-name", "name")
     _check(_one(kind, BLOB_KINDS), "kind")
     _check(type(raw) is str and _NAME_RE.fullmatch(raw) is not None, "name")
     try:
