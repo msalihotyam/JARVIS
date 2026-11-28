@@ -112,6 +112,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module == "math" and names == {"math"}
     if file_name == "topics_view.py":  # FACETOPICSVIEW1B: regex + the age phrase only
         return (module == "re" and names == {"re"}) or (module == "jarvis.face.timefmt" and names == {"ago"})
+    if file_name == "draft_insert.py":
+        return module == "dataclasses"
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -163,6 +165,16 @@ class StaticTests(unittest.TestCase):
         for file in FACE.glob("*.py"):
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.status_word", {"word"}))
+    def test_draft_insert_import_guard_stays_file_specific(self) -> None:
+        for module in ("dataclasses", "math"):
+            with self.subTest(module=module):
+                self.assertTrue(_import_ok("geometry.py", module, {module}))
+        self.assertTrue(_import_ok("draft_insert.py", "dataclasses", {"dataclass"}))
+        self.assertFalse(_import_ok("draft_insert.py", "math", {"math"}))
+        for path in FACE.glob("*.py"):
+            for module in ("socket", "subprocess", "sqlite3", "jarvis.face.port"):
+                with self.subTest(file=path.name, module=module):
+                    self.assertFalse(_import_ok(path.name, module, {module}))
 
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
