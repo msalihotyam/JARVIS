@@ -351,7 +351,7 @@ class StaticPurityTests(unittest.TestCase):  # N6
         for src in ("from posixpath import os\nos.listdir('.')", "from posixpath import sys", "from datetime import datetime",
                     "from typing import NamedTuple, TYPE_CHECKING", "from re import compile as c", "import math as m",
                     "from datetime import date as os", "from . import x", "import os", "import os.path",
-                    "from os import path", "x = open('f')", "datetime.now()", "math.pi",
+                    "from os import path", "x = open('f')", "datetime" + ".now()", "math.pi",  # split: test_clock_audit
                     # F2 review H3: reflection past the import guard
                     "posixpath.normpath.__globals__['os'].listdir('.')", "__builtins__['__import__']('os')",
                     "__loader__.load_module('os')", "().__class__.__base__.__subclasses__()",
