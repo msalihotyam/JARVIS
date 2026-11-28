@@ -1,0 +1,368 @@
+"""FACEPACK1: the Nitro face package builder (dev/face_pack/build.py).
+
+Every test works in its own tempfile.TemporaryDirectory; the real repo is only
+read (one plan() call). No child process, no network, no wall clock.
+"""
+
+import ast
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from dev.face_pack import build as fp
+from tests.adversarial import HOSTILE_PATH_PARTS, each, narrow_stdout
+
+COMMIT = "0123456789abcdef" * 2 + "01234567"
+REPO = Path(__file__).resolve().parents[1]
+BASE_FILES = {
+    "jarvis/__init__.py": "SECRET = 1\n",
+    "jarvis/face/__init__.py": "SECRET = 2\n",
+    "jarvis/face/shell.py": "def run():\n    try:\n        import PySide6.QtCore\n    except ImportError:\n        return None\n",
+    "jarvis/face/port.py": "from __future__ import annotations\nfrom dataclasses import dataclass\nx = 1\n",
+    "jarvis/face/geometry.py": "from . import port\nfrom .port import x\nfrom jarvis.face import port as p2\nfrom jarvis import face\n",
+    "jarvis/face/view.py": "import json\nimport importlib\nimportlib.import_module('json')\n",
+    "jarvis/face/talk_flow.py": "import os\n",
+    "jarvis/face/local_service.py": "import socket\n",
+    "jarvis/face/qml/A.qml": "Item {}\n",
+    "jarvis/face/qml/sub/B.qml": "Item { id: b }\n",
+    "jarvis/face/fonts/F.ttf": b"\x00\x01\x02",
+    "jarvis/face/fonts/OFL.txt": "license\n",
+    "jarvis/talk_core.py": "x = 1\n",
+    "data/jarvis.db": b"db",
+    ".env": "TOKEN=x\n",
+    "tests/test_x.py": "x = 1\n",
+}
+PACKED = sorted(k for k in BASE_FILES if k.startswith("jarvis/face/") and not k.endswith(
+    ("__init__.py", "local_service.py")))
+PRESENT_MODULES = {"shell", "port", "geometry", "view", "talk_flow"}
+
+
+def write(root, rel, data):
+    path = Path(root) / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+    return path
+
+
+def make_repo(base, name="repo", **changes):
+    root = Path(base) / name
+    for rel, data in {**BASE_FILES, **{k.replace("__", "/"): v for k, v in changes.items()}}.items():
+        write(root, rel, data)
+    return root
+
+
+def with_view(source):
+    """A fresh temp repo whose view.py holds source; returns plan()."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = make_repo(tmp)
+        write(root, "jarvis/face/view.py", source)
+        return fp.plan(root, COMMIT)
+
+
+class PlanTests(unittest.TestCase):
+    def test_real_repo_plan_is_client_only(self):
+        result = fp.plan(REPO, COMMIT)
+        self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
+        for rel, _ in result.files:
+            self.assertTrue(rel.startswith("jarvis/face/"), rel)
+            self.assertNotIn(rel, fp.STUBS)
+
+    def test_client_modules_is_the_exact_tuple(self):
+        self.assertEqual(fp.CLIENT_MODULES, (
+            "shell", "view", "port", "wire", "net_client", "keystore", "connect", "geometry",
+            "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt"))
+
+    def test_temp_plan_holds_only_the_allow_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fp.plan(make_repo(tmp), COMMIT)
+        self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
+        self.assertEqual([rel for rel, _ in result.files], PACKED)
+        want_missing = sorted(fp._mod_path(n) for n in fp.CLIENT_MODULES if n not in PRESENT_MODULES)
+        self.assertEqual(list(result.missing), want_missing)
+        self.assertEqual(result.optional, ())
+
+    def test_missing_trees_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            write(root, "jarvis/face/port.py", "x = 1\n")
+            result = fp.plan(root, COMMIT)
+        self.assertIn("jarvis/face/qml", result.missing)
+        self.assertIn("jarvis/face/fonts", result.missing)
+
+    def test_bad_commit_refused(self):
+        each(self, ("A" * 40, "a" * 39, "a" * 41, "g" * 40, " " + "a" * 39, "", None, 12),
+             lambda c: self.assertIsInstance(fp.plan(REPO, c), fp.Refusal))
+
+    def test_refused_imports_name_the_module(self):
+        cases = (
+            ("import jarvis.talk_core\n", "jarvis.talk_core"),
+            ("from jarvis import talk_core\n", "jarvis.talk_core"),
+            ("from jarvis.face import local_service\n", "jarvis.face.local_service"),
+            ("import jarvis.face.local_service\n", "jarvis.face.local_service"),
+            ("from jarvis.face.local_service import X\n", "jarvis.face.local_service"),
+            ("from .. import talk_core\n", "jarvis.talk_core"),
+            ("from ..talk_core import x\n", "jarvis.talk_core"),
+            ("from .local_service import x\n", "jarvis.face.local_service"),
+            ("from ... import x\n", "beyond top level"),
+            ("import requests\n", "requests"),
+            ("try:\n    import requests\nexcept ImportError:\n    pass\n", "requests"),
+            ("def f():\n    try:\n        import requests\n    except Exception:\n        pass\n", "requests"),
+            ("def f():\n    try:\n        pass\n    except ImportError:\n        import requests\n", "requests"),
+            ("import importlib\ndef f(name):\n    return importlib.import_module(name)\n", "import_module"),
+            ("from importlib import import_module\nimport_module('requests')\n", "requests"),
+            ("__import__(n)\n", "__import__"),
+            ("__import__('.x')\n", "__import__"),
+            ("def f(\n", "cannot parse"),
+        )
+
+        def check(case):
+            source, named = case
+            result = with_view(source)
+            self.assertIsInstance(result, fp.Refusal)
+            self.assertIn("jarvis/face/view.py", result.reason)
+            self.assertIn(named, result.reason)
+        each(self, cases, check)
+
+    def test_optional_import_in_function_is_listed(self):
+        source = ("def f():\n    try:\n        import requests\n        from jarvis.face import local_service\n"
+                  "    except (OSError, ImportError):\n        return None\n")
+        result = with_view(source)
+        self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
+        self.assertEqual(result.optional, ("jarvis/face/view.py: jarvis.face.local_service",
+                                           "jarvis/face/view.py: requests"))
+
+    def test_public_functions_never_raise(self):
+        self.assertIsInstance(fp.plan(None, COMMIT), fp.Refusal)
+        self.assertIsInstance(fp.build("not a plan", "build/face_pack"), fp.Refusal)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsInstance(fp.plan(Path(tmp) / "absent", COMMIT), fp.Refusal)
+
+
+class ExclusionTests(unittest.TestCase):
+    def refused(self, mutate, named):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            mutate(Path(tmp), root)
+            result = fp.plan(root, COMMIT)
+        self.assertIsInstance(result, fp.Refusal)
+        self.assertIn(named, result.reason)
+
+    def test_symlinked_font_refused(self):
+        def mutate(tmp, root):
+            os.symlink(write(tmp, "outside/evil.ttf", b"x"), root / "jarvis/face/fonts/L.ttf")
+        self.refused(mutate, "link refused: jarvis/face/fonts/L.ttf")
+
+    def test_symlinked_module_and_tree_refused(self):
+        def module(tmp, root):
+            (root / "jarvis/face/wire.py").symlink_to(root / "jarvis/talk_core.py")
+        self.refused(module, "link refused: jarvis/face/wire.py")
+
+        def tree(tmp, root):
+            (tmp / "elsewhere").mkdir()
+            os.rename(root / "jarvis/face/fonts", tmp / "elsewhere/fonts")
+            os.symlink(tmp / "elsewhere/fonts", root / "jarvis/face/fonts", target_is_directory=True)
+        self.refused(tree, "link refused: jarvis/face/fonts")
+
+    def test_qml_junction_out_of_repo_refused(self):
+        import _winapi
+
+        def mutate(tmp, root):
+            write(tmp, "outside/Evil.qml", "Item {}\n")
+            _winapi.CreateJunction(str(tmp / "outside"), str(root / "jarvis/face/qml/J"))
+            self.assertTrue((root / "jarvis/face/qml/J").is_junction())
+        self.refused(mutate, "link refused: jarvis/face/qml/J")
+
+    def test_excluded_names_and_dirs_refused(self):
+        cases = ("qml/.env", "qml/.env.local", "fonts/x.db", "fonts/k.KEY", "fonts/c.pem",
+                 "qml/s.sqlite3", "qml/data/X.qml", "qml/Tests/X.qml", "qml/talk/X.qml",
+                 "fonts/build/F.ttf", "qml/.git/HEAD", "qml/.Claude/X.qml")
+
+        def check(rel):
+            self.refused(lambda tmp, root: write(root, "jarvis/face/" + rel, "x"),
+                         "excluded path: jarvis/face/" + rel)
+        each(self, cases, check)
+
+    def test_python_outside_modules_refused(self):
+        each(self, ("qml/helper.py", "fonts/x.pyc", "qml/sub/m.PYW"), lambda rel: self.refused(
+            lambda tmp, root: write(root, "jarvis/face/" + rel, "x"), "python file outside"))
+
+    def test_size_cap_refused(self):
+        def mutate(tmp, root):
+            big = root / "jarvis/face/fonts/Big.ttf"
+            big.touch()
+            os.truncate(big, fp.SIZE_CAP + 1)  # sparse: nothing is written
+        self.refused(mutate, "30 MB size cap")
+
+
+def built(root, out="build/face_pack"):
+    result = fp.plan(root, COMMIT)
+    assert isinstance(result, fp.Plan), result
+    target = fp.build(result, out)
+    assert isinstance(target, Path), target
+    return target.read_bytes()
+
+
+def manifest_of(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        return json.loads(zf.read("manifest.json"))
+
+
+class DeterminismTests(unittest.TestCase):
+    def test_two_builds_are_byte_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            first = built(root, "build/face_pack/a")
+            second = built(root, "build/face_pack/b")
+            again = built(root, "build/face_pack/a")
+        self.assertEqual(first, second)
+        self.assertEqual(first, again)
+
+    def test_one_byte_change_moves_only_that_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            before = built(root)
+            write(root, "jarvis/face/qml/A.qml", "Item {]\n")
+            after = built(root)
+        self.assertNotEqual(hashlib.sha256(before).digest(), hashlib.sha256(after).digest())
+        old = {f["path"]: f for f in manifest_of(before)["files"]}
+        new = {f["path"]: f for f in manifest_of(after)["files"]}
+        self.assertEqual(old.keys(), new.keys())
+        changed = [p for p in old if old[p] != new[p]]
+        self.assertEqual(changed, ["jarvis/face/qml/A.qml"])
+        self.assertEqual(new[changed[0]]["sha256"], hashlib.sha256(b"Item {]\n").hexdigest())
+
+    def test_entries_have_fixed_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = built(make_repo(tmp))
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+        self.assertEqual([i.filename for i in infos], sorted(i.filename for i in infos))
+        for info in infos:
+            self.assertEqual(info.date_time, fp.ZIP_DATE)
+            self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+            self.assertEqual(info.external_attr, 0o100644 << 16)
+
+
+class ZipEntryTests(unittest.TestCase):
+    def test_entries_match_the_allow_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = built(make_repo(tmp))
+        allowed = sorted([*PACKED, *fp.STUBS, "manifest.json"])
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = zf.namelist()
+            self.assertEqual(names, allowed)
+            for name in names:
+                self.assertFalse(name.startswith(("/", "\\")) or ":" in name or "\\" in name, name)
+                self.assertNotIn("..", name.split("/"), name)
+            for stub in fp.STUBS:
+                self.assertEqual(zf.read(stub), b"", stub)
+            for rel in PACKED:
+                want = BASE_FILES[rel]
+                self.assertEqual(zf.read(rel), want if isinstance(want, bytes) else want.encode())
+            manifest = json.loads(zf.read("manifest.json"))
+        self.assertEqual(manifest["v"], 1)
+        self.assertEqual(manifest["commit"], COMMIT)
+        self.assertEqual([f["path"] for f in manifest["files"]], sorted([*PACKED, *fp.STUBS]))
+        self.assertEqual(manifest["missing"], sorted(
+            fp._mod_path(n) for n in fp.CLIENT_MODULES if n not in PRESENT_MODULES))
+        self.assertEqual(manifest["optional"], [])
+        self.assertNotIn(b"SECRET", data)
+        self.assertNotIn(b"TOKEN", data)
+
+
+def snapshot(base):
+    return sorted(str(p) for p in Path(base).rglob("*"))
+
+
+class CliTests(unittest.TestCase):
+    def run_main(self, argv, root):
+        with narrow_stdout() as stream:
+            code = fp.main(argv, root=root)
+            stream.flush()
+        return code, stream.buffer.getvalue().decode("cp1252").strip()
+
+    def test_ok_prints_the_zip_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            for out in ("build/face_pack", str(root / "build" / "face_pack" / "x")):
+                code, text = self.run_main(["--commit", COMMIT, "--out", out], root)
+                self.assertEqual(code, 0, text)
+                self.assertEqual(Path(text).name, f"face_pack_{COMMIT[:12]}.zip")
+                self.assertTrue(Path(text).is_file(), text)
+
+    def assert_refused(self, argv):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            before = snapshot(tmp)
+            code, text = self.run_main(argv, root)
+            self.assertEqual(code, 2, text)
+            self.assertEqual(snapshot(tmp), before)
+
+    def test_hostile_out_refused(self):
+        each(self, HOSTILE_PATH_PARTS, lambda part: self.assert_refused(
+            ["--commit", COMMIT, "--out", part]))
+
+    def test_bad_out_under_base_refused(self):
+        cases = ("build/face_pack/x:stream", "build/face_pack/x::$DATA", "build/face_pack/CON",
+                 "build/face_pack/nul.txt", "build/face_pack/COM\u00b9", "build/face_pack/a.",
+                 "build/face_pack/a ", "build/face_pack/../x", "build/face_pack/../../x",
+                 "build", "build/face_packx", "\\\\host\\share\\build\\face_pack",
+                 "\\\\?\\C:\\build\\face_pack", "\\\\.\\C:\\build\\face_pack",
+                 "//localhost/C$/build/face_pack", "C:build/face_pack", "", "a\x00b")
+        each(self, cases, lambda out: self.assert_refused(["--commit", COMMIT, "--out", out]))
+
+    def test_unc_form_of_the_real_base_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            base = (root / "build" / "face_pack").resolve()
+            for out in ("\\\\?\\" + str(base), "\\\\localhost\\" + str(base).replace(":", "$", 1)):
+                with self.subTest(out=out):
+                    code, _ = self.run_main(["--commit", COMMIT, "--out", out], root)
+                    self.assertEqual(code, 2)
+                    self.assertFalse((root / "build").exists())
+
+    def test_bad_commit_exit_2(self):
+        cases = (["--commit", "A" * 40], ["--commit", "a" * 39], ["--commit", "a" * 41],
+                 ["--commit", "z" * 40], ["--commit", COMMIT[:12]], [])
+        each(self, cases, lambda argv: self.assert_refused([*argv, "--out", "build/face_pack"]))
+
+    def test_missing_out_exit_2(self):
+        self.assert_refused(["--commit", COMMIT])
+
+
+BANNED_IMPORTS = {"subprocess", "socket", "http", "urllib", "ssl", "requests", "asyncio",
+                  "ftplib", "smtplib", "multiprocessing", "tempfile", "ctypes", "_winapi"}
+
+
+def imported(path):
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module)
+    return tree, names
+
+
+class StaticTests(unittest.TestCase):
+    def test_builder_has_no_process_network_or_env(self):
+        src = REPO / "dev" / "face_pack" / "build.py"
+        tree, names = imported(src)
+        self.assertFalse({n.split(".")[0] for n in names} & BANNED_IMPORTS, names)
+        self.assertFalse(any("project_folders" in n or n.startswith("jarvis") for n in names), names)
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        calls = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        self.assertFalse({"environ", "getenv", "putenv", "system", "popen", "startfile"} & (attrs | calls))
+        text = src.read_text(encoding="utf-8")
+        self.assertNotIn("def heartbeat", text)
+        self.assertNotIn("subprocess", text)
+
+    def test_tests_use_no_process_or_network(self):
+        _, names = imported(__file__)
+        self.assertFalse({n.split(".")[0] for n in names} & (BANNED_IMPORTS - {"tempfile", "_winapi"}), names)
