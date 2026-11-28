@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "about": "FACETIME1B: CI duration record for tests.test_face_timefmt (seconds, same schema as scripts/test_durations.json).",
+  "classes": {
+    "tests.test_face_timefmt.TimefmtTableTests": 1.0,
+    "tests.test_face_timefmt.TimefmtRefusalTests": 1.0,
+    "tests.test_face_timefmt.TimefmtStaticTests": 1.0
+  },
+  "tests": {}
+}

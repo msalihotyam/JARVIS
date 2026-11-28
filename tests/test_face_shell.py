@@ -84,6 +84,7 @@ MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", 
                "threading", "wave"}
 # FACEWIRE1C pure wire codec: bytes <-> port records; no socket, no HTTP, no file, no process.
 WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
+TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -97,6 +98,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
+    if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
+        return module == "math" or (module == "datetime" and names == TIMEFMT_DATETIME_NAMES)
     if file_name == "capture.py" and module == "PySide6.QtCore":  # FACECAP1 grabber's PNG buffer only
         return names == {"QBuffer", "QIODevice"}
     if file_name == "keystore.py":
@@ -284,6 +287,22 @@ class StaticTests(unittest.TestCase):
             for denied in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=denied):
                     self.assertFalse(any(_import_ok("wire.py", m, n) for m, n in _imports(denied)))
+
+    def test_the_timefmt_branch_allows_exactly_math_and_two_datetime_names(self) -> None:
+        used = dict(_imports((FACE / "timefmt.py").read_text(encoding="utf-8")))
+        self.assertEqual(used, {"math": {"math"}, "datetime": TIMEFMT_DATETIME_NAMES})
+        for file in FACE.glob("*.py"):  # datetime stays refused for every other face file except board.py
+            if file.name not in {"timefmt.py", "board.py"}:
+                with self.subTest(file=file.name):
+                    self.assertFalse(_import_ok(file.name, "datetime", TIMEFMT_DATETIME_NAMES))
+                    self.assertFalse(_import_ok(file.name, "datetime", {"datetime"}))
+        for names in ({"datetime", "timedelta", "timezone"}, {"timezone"}, {"datetime"}, {"date"}, {"x"}):
+            self.assertFalse(_import_ok("timefmt.py", "datetime", names), names)
+        for module in ("socket", "http", "http.client", "urllib", "urllib.parse", "urllib.request", "ssl", "subprocess",
+                       "os", "sys", "time", "locale", "ctypes", "json", "re", "typing", "__future__", "jarvis.face.port"):
+            for source in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=source):
+                    self.assertFalse(all(_import_ok("timefmt.py", m, n) for m, n in _imports(source)))
 
     def test_qml_has_no_file_network_microphone_clipboard_or_screen_access(self) -> None:
         banned = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|" \
