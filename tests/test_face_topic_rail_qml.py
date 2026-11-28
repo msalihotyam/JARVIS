@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Property, QObject, QPoint, QPointF, Qt, QUrl, Slot, qInstallMessageHandler
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtQml import QQmlExpression
-from PySide6.QtQuick import QQuickItem, QQuickView
+from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 
 from tests.adversarial import HOSTILE_TEXT
@@ -178,7 +178,7 @@ class LayoutTest(RailCase):
     def test_frame_header_and_footer(self):
         self.load(FakeFace(SAMPLE))
         self.assertEqual((self.rail.width(), self.rail.height()), (320, 800))
-        self.assertEqual(self.color(self.rail), TOKENS["color_surface1"].lower())
+        self.assertEqual(self.color(self.rail), TOKENS["color_surface3"].lower())
         line = self.one("rightLine")
         self.assertEqual((self.at(line)[0], line.width(), line.height()), (319, 1, 800))
         self.assertEqual(self.color(line), TOKENS["color_line1"].lower())

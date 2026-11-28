@@ -49,7 +49,7 @@ Rectangle {
 
     width: t("size_rail")
     height: parent ? parent.height : 0
-    color: c("color_surface1")
+    color: c("color_surface3")
 
     Rectangle {
         objectName: "rightLine"
