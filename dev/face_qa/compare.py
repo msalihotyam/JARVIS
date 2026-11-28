@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -161,15 +162,22 @@ def diff_image(a, b, tolerance=8):
 
 def out_path(raw, root=None):
     """--diff target -> resolved Path inside root (build/face_qa), or None."""
-    base = Path(ROOT if root is None else root).resolve()
-    if not isinstance(raw, str) or not raw or "\0" in raw or raw.startswith(("\\\\", "//")):
-        return None  # UNC and device prefixes are refused before any resolve()
+    given = Path(ROOT if root is None else root)
+    base = given.resolve()
+    if not isinstance(raw, str) or not raw or any(c < " " for c in raw):
+        return None
     path = Path(raw)
+    if path.drive.startswith(("\\", "/")):
+        return None  # UNC/device anchor in any separator mix, refused before any resolve()
     for part in path.parts[1 if path.anchor else 0 :]:
-        if ":" in part or "~" in part or (part != part.rstrip(". ") and part not in (".", "..")):
+        if any(c in part for c in ':*?"<>|~') or (part != part.rstrip(". ") and part not in (".", "..")):
             return None
         if _RESERVED.match(part.split(".")[0].rstrip(" ")):
             return None
+    # Lexical containment (abspath is string-only): another or mapped drive (Z:\) never reaches resolve().
+    lexical = os.path.normcase(os.path.abspath(raw))
+    if not any(lexical.startswith(os.path.normcase(str(b)).rstrip("\\/") + os.sep) for b in (os.path.abspath(given), base)):
+        return None
     resolved = path.resolve()
     if resolved == base or not resolved.is_relative_to(base):
         return None
@@ -229,6 +237,8 @@ def _main(args):
 
 def main(argv=None):
     """CLI entry -> exit code 0, 1 or 2; never raises."""
+    if argv is not None and not (isinstance(argv, (list, tuple)) and all(isinstance(x, str) for x in argv)):
+        return _refuse("bad arguments")  # argparse would split a str and take None as a --diff value
     parser = argparse.ArgumentParser(prog="python -m dev.face_qa.compare")
     parser.add_argument("a")
     parser.add_argument("b")
