@@ -14,8 +14,9 @@ _DAYS = ("Pzt", "Sal", "Çar", "Prş", "Cum", "Cmt", "Paz")
 
 def _num(value, high):
     """The value when it is a finite int/float in 0 .. high, else None."""
-    # exact type: a subclass (bool, IntEnum, hostile operators) never reaches a comparison
-    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+    # exact type by identity: `in (int, float)` would call a metaclass __eq__; no subclass reaches a comparison
+    kind = type(value)
+    if (kind is not int and kind is not float) or (kind is float and not math.isfinite(value)):
         return None
     return value if 0 <= value <= high else None
 

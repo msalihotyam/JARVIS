@@ -47,9 +47,15 @@ class _LiarFloat:
     __ge__ = __le__ = __lt__ = __gt__ = __sub__ = __rsub__ = _boom
 
 
-# numeric look-alikes: each must be refused before any of its own operators runs
+_EqTrue = type("_EqTrue", (type,), {"__eq__": lambda *_: True, "__hash__": type.__hash__})  # type(x) == int is True
+_EqBoom = type("_EqBoom", (type,), {"__eq__": _boom, "__ne__": _boom, "__hash__": type.__hash__})
+_MetaInt = _EqTrue("_MetaInt", (int,), {**dict.fromkeys(_OPS, _boom), "__hash__": int.__hash__})
+_MetaFloat = _EqTrue("_MetaFloat", (float,), {**dict.fromkeys(_OPS, _boom), "__hash__": float.__hash__})
+_MetaBoomInt = _EqBoom("_MetaBoomInt", (int,), {**dict.fromkeys(_OPS, _boom), "__hash__": int.__hash__})
+
+# numeric look-alikes: each must be refused before any of its own operators (or its metaclass's) runs
 SUBCLASSES = [_HostileInt(1), _HostileFloat(1.0), _PlainInt(1), _PlainFloat(1.0), _Level.ONE, _LiarInt(),
-              _LiarFloat(), Decimal(1), Fraction(1)]
+              _LiarFloat(), Decimal(1), Fraction(1), _MetaInt(1), _MetaFloat(1.0), _MetaBoomInt(1)]
 
 
 # (call, expected): every branch edge of the spec
@@ -180,7 +186,7 @@ class TimefmtRefusalTests(unittest.TestCase):
         for name, call, _values in CALLS:
             with self.subTest(param=name):
                 each(self, SUBCLASSES, lambda v, call=call: self.assertEqual(call(v), ""))
-        for value in (_HostileInt(60), _LiarInt(), _Level.SIXTY):
+        for value in (_HostileInt(60), _LiarInt(), _Level.SIXTY, _MetaInt(60), _MetaBoomInt(60)):
             with self.subTest(tz=type(value).__name__):
                 self.assertEqual(clock(0, value), "03:00")
                 self.assertEqual(day_clock(0, value), "Prş 03:00")
