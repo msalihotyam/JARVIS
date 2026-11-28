@@ -131,15 +131,16 @@ class ViewTests(WireCase):
             with self.subTest(query=query):
                 self.assertReason("query", wire.parse_view_query, query)
 
-    def test_transcripts_key_is_refused_at_every_level(self) -> None:
+    def test_transcripts_key_is_carried_only_by_the_view(self) -> None:
         data = json.loads(wire.encode_view("b", 1, VIEW))
-        for target in (data, data["view"], data["view"]["rows"][0], data["view"]["rows"][0]["chips"][0]):
+        targets = ((data, "shape"), (data["view"]["rows"][0], "row"), (data["view"]["rows"][0]["chips"][0], "chip"),
+                   (data["view"], "transcripts"))
+        for target, reason in targets:
             target["transcripts"] = []
-            with self.subTest(keys=sorted(target)):
-                self.assertReason("transcripts", wire.decode_view, json.dumps(data).encode())
+            with self.subTest(reason=reason):
+                self.assertReason(reason, wire.decode_view, json.dumps(data).encode())
             del target["transcripts"]
-        self.assertReason("transcripts", wire.decode_command, body(name="talk_start", fields={"transcripts": 1}))
-        self.assertNotIn("transcripts", SOURCE.read_text(encoding="utf-8").replace('"transcripts"', ""))
+        self.assertReason("fields", wire.decode_command, body(name="talk_start", fields={"transcripts": 1}))
 
     def test_every_view_value_is_checked(self) -> None:
         def mutate(change):
@@ -218,7 +219,7 @@ class CommandTests(WireCase):
 
     def test_every_command_round_trips(self) -> None:
         values = {"text": "merhaba", "path": "C:\\x\\y.txt", "mode": "yazili", "card_id": "card-1", "choice": "reject",
-                  "size": "large", "entry_id": 3}
+                  "size": "large", "entry_id": 3, "blob_id": "0" * 32}
         for name, fields in port.COMMANDS.items():
             command = port.Command(name, **{f: values[f] for f in fields})
             out = wire.encode_command(command)
@@ -484,6 +485,57 @@ class ContractTests(WireCase):
                 self.assertEqual(wire.decode_command(out), command)
                 self.assertEqual(wire.encode_command(wire.decode_command(out)), out)
         self.assertGreaterEqual(ok, len(port.COMMANDS))
+
+
+BLOB = "0123456789abcdef" * 2
+DONE = {"blob_id": BLOB, "state": "done", "text": "Merhaba\ndünya", "truncated": True, "reason": ""}
+
+
+class TranscriptWireTests(WireCase):
+    """FACEPORTGAP2: view.transcripts on the wire; a bad entry is a WireError, never repaired."""
+
+    def view(self, items):
+        return port.present(ENTRIES, {"ring": "idle"}, "Odak", "sesli", "large", "ok", items)
+
+    def test_view_with_transcripts_round_trips_byte_identically(self) -> None:
+        items = [DONE, {**DONE, "blob_id": "a" * 32, "state": "pending", "text": "", "truncated": False},
+                 {**DONE, "blob_id": "b" * 32, "state": "failed", "text": "", "truncated": False, "reason": "stt.timeout-1"}]
+        view = self.view(items)
+        self.assertEqual(len(view.transcripts), 3)
+        out = wire.encode_view("b", 2, view)
+        self.assertEqual(wire.decode_view(out), ("b", 2, view))
+        self.assertEqual(wire.encode_view("b", 2, wire.decode_view(out)[2]), out)
+        self.assertEqual(json.loads(out)["view"]["transcripts"], items)
+
+    def test_empty_transcripts_are_omitted(self) -> None:
+        self.assertNotIn(b"transcripts", wire.encode_view("b", 1, VIEW))
+        self.assertEqual(wire.encode_view("b", 1, self.view([])), wire.encode_view("b", 1, VIEW))
+
+    def test_malformed_entry_is_refused_not_repaired(self) -> None:
+        data = json.loads(wire.encode_view("b", 1, self.view([DONE])))
+        bad = ([], [DONE] * 9, {"a": 1}, "x", [1], [[DONE]], [{**DONE, "text": "a\u202eb"}], [{**DONE, "text": "a\x00"}],
+               [{**DONE, "text": "x" * (port.MAX_TRANSCRIPT_CHARS + 1)}], [{**DONE, "truncated": 1}],
+               [{**DONE, "state": "lost"}], [{**DONE, "extra": 1}], [{"blob_id": BLOB, "state": "pending"}],
+               [{**DONE, "blob_id": BLOB.upper()}], [{**DONE, "state": "failed"}], [{**DONE, "reason": "x"}],
+               [DONE, {**DONE, "state": "pending"}])
+        for items in bad:
+            data["view"]["transcripts"] = items
+            with self.subTest(items=repr(items)[:60]):
+                self.assertReason("transcripts", wire.decode_view, json.dumps(data).encode())
+
+    def test_encoder_refuses_a_bad_transcript(self) -> None:
+        fields = dict(zip(port.ViewModel.__slots__, VIEW._key()))
+        for transcripts, reason in (((port.Transcript("x", "done"),), "transcripts"),
+                                    ([port.Transcript(BLOB, "done")], "view"), ((DONE,), "view")):
+            view = port.ViewModel(**{**fields, "transcripts": transcripts})
+            with self.subTest(transcripts=repr(transcripts)[:60]):
+                self.assertReason(reason, wire.encode_view, "b", 1, view)
+
+    def test_transcript_clear_round_trips_shape_only(self) -> None:
+        command = port.Command("transcript_clear", blob_id=BLOB)
+        self.assertEqual(wire.decode_command(wire.encode_command(command)), command)
+        loose = wire.decode_command(body(name="transcript_clear", fields={"blob_id": "../x"}))
+        self.assertIsInstance(port.validate({"name": "transcript_clear", "blob_id": loose.blob_id}), port.Refusal)
 
 
 if __name__ == "__main__":

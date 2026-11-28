@@ -6,7 +6,8 @@ against the port's own constants and clean(); the encoders run the same checks.
 
 GET /view?since=<n>&boot=<id> waiting rule (server note only): boot missing or different
 -> answer at once; same boot -> answer when version > since, else 204 after 25 s.
-No "transcripts" key is ever written and every decoder rejects one. A blob POST carries
+A view carries "transcripts" (port.Transcript dicts) only when it has any; a bad entry is a
+WireError("transcripts"), the wire never repairs one. A blob POST carries
 raw bytes, X-Face-Kind audio|file, X-Face-Name percent-encoded UTF-8, no query string.
 """
 import json
@@ -112,8 +113,6 @@ def _walk(value, depth=1):
         _check(not _SURROGATE_RE.search(value), "utf8")
     elif type(value) is dict or type(value) is list:
         _check(depth <= MAX_DEPTH, "depth")
-        if type(value) is dict:
-            _check("transcripts" not in value, "transcripts")
         for item in (*value, *value.values()) if type(value) is dict else value:
             _walk(item, depth + 1)
 
@@ -193,8 +192,20 @@ def _row(data):
     return port.Row(**{**data, "chips": tuple(_chip(c) for c in data["chips"]), "buttons": buttons})
 
 
+def _transcripts(items):
+    """Exact Transcripts, rebuilt through port.present(); anything it would drop is refused."""
+    _check(type(items) is list and 0 < len(items) <= port.MAX_TRANSCRIPTS, "transcripts")
+    _check(all(_fields(t, port.Transcript) for t in items), "transcripts")
+    exact = tuple(port.Transcript(**t) for t in items)
+    built = port.present([], {"ring": "idle"}, None, port.MODES[0], "ring", "unknown", items)
+    _check(type(built) is port.ViewModel and built.transcripts == exact, "transcripts")
+    return exact
+
+
 def _view(data):
-    _check(_fields(data, port.ViewModel), "view")
+    slots = set(port.ViewModel.__slots__)
+    _check(type(data) is dict and set(data) in (slots, slots - {"transcripts"}), "view")
+    transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     rows, cards, window = data["rows"], data["open_cards"], data["window"]
     ok = (
         type(rows) is list and _one(data["ring"], port.RING_STATES) and _one(data["mode"], port.MODES)
@@ -206,7 +217,7 @@ def _view(data):
     _check(ok, "view")
     rows = tuple(_row(r) for r in rows)
     _check(set(cards) == {r.card_id for r in rows if r.buttons}, "open_cards")
-    return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards)})
+    return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards), "transcripts": transcripts})
 
 
 @_public
@@ -224,7 +235,11 @@ def encode_view(boot, version, view):
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
     _check(all(type(r) is port.Row and type(r.chips) is tuple for r in view.rows), "view")
     _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
+    _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")
     data = _record(view)
+    data["transcripts"] = [_record(t) for t in view.transcripts]
+    if not data["transcripts"]:
+        del data["transcripts"]  # omitted when empty: views without transcripts stay byte-identical
     data["rows"] = [
         {**_record(r), "chips": [_record(c) for c in r.chips], "buttons": [list(b) for b in r.buttons]}
         for r in view.rows
