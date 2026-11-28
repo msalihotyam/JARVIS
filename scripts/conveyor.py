@@ -4055,6 +4055,7 @@ class Conveyor:
             if not self.pager_flag("n6_lease_held"):
                 self.pager_flag("n6_lease_held", self.now())
                 self.event("n6_lease_held")
+            self.pace_note(None)  # PACERAMP1FIX2: an N6 hold is not a pace wait; no stale reason
             return
         if self.pager_flag("n6_lease_held"):
             self.pager_flag("n6_lease_held", False)
@@ -4064,7 +4065,9 @@ class Conveyor:
             self.pace_note(None)  # PACERAMP1FIX F4: a hold is not a pace wait; no stale reason
             return
         busy = self.busy_names(lanes, agents)
-        started, held, inbox_why = self.n6_take(lanes, busy), set(), None  # N6-WIRE2FIX2: N6's claim first
+        self.n6_wait = None  # PACERAMP1FIX2: set by n6_take when N6's claim waits on pace_gate
+        started, held = self.n6_take(lanes, busy), set()  # N6-WIRE2FIX2: N6's claim first
+        inbox_why = self.n6_wait
         files = sorted(self.inbox.glob("*.md"), key=mtime_or_0)
         for f in files:
             try:
@@ -4089,14 +4092,15 @@ class Conveyor:
             if self.cap_full(lanes):  # CONVCAP: waits for a Claude slot; codex/jules backlog lanes go on
                 held.add(f)
                 continue
+            if name in busy or self.int_blocked(name, lanes):
+                continue  # same-name lane still working, or another integration lane; wait
             # PACERAMP1FIX F2: an inbox prompt has no worker field, so it is a Claude lane; INT never waits
+            # PACERAMP1FIX2 F3: after the busy check, so a busy prompt still keeps the backlog waiting
             wait = None if INT_RE.match(name) else self.pace_gate(lanes, hdr["model"])
             if wait:
                 inbox_why = inbox_why or wait
                 held.add(f)
                 continue
-            if name in busy or self.int_blocked(name, lanes):
-                continue  # same-name lane still working, or another integration lane; wait
             with self.n6_claim() as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
                 if not ok or self.n6_fresh(name):  # N6-08FIX F4: a lease taken earlier in this pass
                     held.add(f)
@@ -4252,6 +4256,11 @@ class Conveyor:
                 return False
             if self.cap_full(lanes, "claude"):
                 return False
+            # PACERAMP1FIX2: a claim is a new Claude start (INT and other routes were refused above)
+            wait = self.pace_gate(lanes, s["model"])
+            if wait:
+                self.n6_wait = wait  # dispatch shows it as this pass's reason
+                return False  # wait like cap_full; an unanswered claim expires with its lease
             trial = {k: s[k] for k in ("advisor", "subagent_model") if k in s}
             try:
                 text, base = self.slice_text(s, lanes)  # BASEAUTO1: the base slice_hold accepted

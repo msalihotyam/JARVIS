@@ -12717,6 +12717,84 @@ class TestPaceRamp(Base):
         self.assertFalse(self.c.pager_flag("pace_gate"))
         self.assertEqual(self.gate_events()[-1]["reason"], None)
 
+    n6_claim, lease, n6_result = TestN6Lease.n6_claim, TestN6Lease.lease, TestN6Lease.n6_result
+
+    def claim(self, lanes):  # PACERAMP1FIX2: N6 claims T1 slice A (LIMITED_ON) after the pass that reads pace
+        self.c.pass_once()
+        self.backlog({"id": "A", "tier": "T1"})
+        self.n6_claim("A")
+        self.c.dispatch(lanes, [])
+        return self.fake.bg_names()
+
+    def no_answer(self):
+        return not (self.root / "build" / "n6" / "claim_result.json").exists()
+
+    def test_n6_claim_waits_on_the_ramp(self):  # PACERAMP1FIX2 F1
+        self.assertEqual(self.claim(self.ramp_full()), [])
+        self.assertTrue(self.no_answer())  # waits like cap_full; not refused
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+
+    def test_n6_claim_waits_on_the_projection(self):  # PACERAMP1FIX2 F1
+        self.paced_at(10, max_lanes=8)
+        self.ledger(9)
+        self.assertEqual(self.claim(self.seeded(6)), [])
+        self.assertTrue(self.no_answer())
+        self.assertTrue(self.c.pager_flag("pace_gate").startswith("paced: projected"))
+
+    def test_n6_claim_starts_when_the_gate_passes(self):  # PACERAMP1FIX2 F1
+        self.paced_at(50, max_lanes=8)
+        self.ledger(6)
+        self.assertEqual(self.claim(self.seeded(1)), ["A"])
+        self.assertEqual(self.n6_result()["state"], "started")
+
+    def test_n6_held_all_clears_the_gate_reason(self):  # PACERAMP1FIX2 F2
+        lanes = self.ramp_full()
+        self.assertEqual(self.dispatch(lanes, {"id": "CL1"}), [])
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+        self.lease("garbage")
+        self.c.dispatch(lanes, [])
+        self.assertTrue(self.c.pager_flag("n6_lease_held"))
+        self.assertFalse(self.c.pager_flag("pace_gate"))
+        self.assertIsNone(self.gate_events()[-1]["reason"])
+
+    def test_busy_inbox_prompt_keeps_the_backlog_waiting(self):  # PACERAMP1FIX2 F3
+        lanes = self.ramp_full()
+        lanes["SN1"] = {"id": "sn1", "state": "working", "model": "sonnet", "started_ts": self.t - 3600}
+        self.c.pass_once()
+        self.drop("a.md", "@jarvis lane=SN1 model=sonnet effort=high base=main\nx\n")
+        self.backlog(self.CX)
+        self.c.dispatch(lanes, [])
+        self.assertFalse(self.c.start_codex.called)  # CX1 waits behind the busy SN1 prompt
+
+    def test_unknown_band_keeps_the_ramp_not_the_projection(self):  # PACERAMP1FIX2 F4
+        self.paced_at(50, max_lanes=8)  # no ledger: usage unknown
+        self.assertEqual(len(self.dispatch({}, *[{"id": f"S{i}"} for i in range(4)])), 2)
+        self.assertEqual(self.status()["pace"]["band"], "unknown")
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 2/15 dk")
+
+    def test_finished_recent_lane_counts_toward_the_ramp(self):  # PACERAMP1FIX2 F4
+        self.paced_at(50, max_lanes=8, ramp_starts=1)
+        self.ledger(6)
+        lanes = {"R0": {"id": "r0", "state": "done", "finished": True, "model": "opus",
+                        "started_ts": self.t - 60}}
+        self.assertEqual(self.dispatch(lanes, {"id": "CL1"}), [])
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+
+    def test_codex_slice_starts_while_the_projection_blocks(self):  # PACERAMP1FIX2 F5
+        self.paced_at(10, max_lanes=8)
+        self.ledger(9)
+        op = {"id": "OP1", "model": "opus", "effort": "high"}
+        self.assertEqual(self.dispatch(self.seeded(6), op, self.CX), ["CX1"])
+        self.assertTrue(self.c.pager_flag("pace_gate").startswith("paced: projected"))
+
+    def test_int_train_is_never_paced(self):  # PACERAMP1FIX2 F5
+        lanes = self.ramp_full()
+        self.assertEqual(self.dispatch(lanes, {"id": "INT8"}, {"id": "INT9"}), ["INT8"])  # one INT at a time
+        lanes["INT8"]["finished"] = True
+        before = set(lanes)
+        self.c.dispatch(lanes, [])
+        self.assertEqual(sorted(set(lanes) - before), ["INT9"])  # ramp full twice over; INT still goes
+
 
 if __name__ == "__main__":
     unittest.main()
