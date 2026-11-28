@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+  "tests.test_face_topic_rail_qml.StaticContractTest": 1.0,
+  "tests.test_face_topic_rail_qml.LayoutTest": 1.0,
+  "tests.test_face_topic_rail_qml.BehaviourTest": 2.5,
+  "tests.test_face_topic_rail_qml.ImageTest": 2.6
+}}
