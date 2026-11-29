@@ -73,7 +73,11 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(cache.get(), {"t": 0})
         clock.error = RuntimeError("x")
         self.assertEqual(cache.get(), {"t": 0})  # value unchanged
-        clock.error, clock.now = None, 5
+        self.assertEqual(cache.get(), {"t": 0})  # a second failure in a row
+        clock.error, clock.now = None, 4
+        self.assertEqual(cache.get(), {"t": 0})  # below the edge: the failures did not clear last_attempt
+        self.assertEqual(source.calls, [0])
+        clock.now = 5
         self.assertEqual(cache.get(), {"t": 5})  # last_attempt stayed at 0
         self.assertEqual(source.calls, [0, 5])
 
@@ -161,14 +165,16 @@ class ThreadTests(unittest.TestCase):
     def test_sixteen_threads_at_an_interval_edge_cause_one_load(self) -> None:
         clock = Clock()
         started, release, loaders, calls = threading.Event(), threading.Event(), [], []
+        self.addCleanup(release.set)  # a failed assert must not leave the loader parked
 
         def load():
-            calls.append(clock.now)
-            if clock.now == 5:
+            now = clock.now
+            calls.append(now)
+            if now == 5:
                 loaders.append(threading.current_thread())
                 started.set()
                 release.wait(10)
-            return {"t": clock.now}
+            return {"t": now}
 
         cache = make(load, clock, 5, FALLBACK)
         self.assertEqual(cache.get(), {"t": 0})
@@ -188,6 +194,19 @@ class ThreadTests(unittest.TestCase):
                 t.join(10)
                 self.assertFalse(t.is_alive())
         self.assertEqual(results, [{"t": 0}] * 15)  # a get during a load returns the current value at once
+        # while the loader is held, contenders that would be due (past the next edge, or the clock gone back) still wait
+        for now in (10, 3):
+            with self.subTest(now=now):
+                clock.now, late = now, []
+                more = [threading.Thread(target=lambda: late.append(cache.get())) for _ in range(15)]
+                for t in more:
+                    t.start()
+                for t in more:
+                    t.join(10)
+                    self.assertFalse(t.is_alive())
+                self.assertEqual(late, [{"t": 0}] * 15)
+                self.assertEqual(calls, [0, 5])
+        self.assertTrue(loaders[0].is_alive())
         release.set()
         for t in threads:
             t.join(10)
