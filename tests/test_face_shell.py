@@ -141,6 +141,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in WIRE_IMPORTS
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
+    if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
+        return module in {"threading", "copy", "dataclasses"}
     if module == "urllib.parse" and module in names:  # "import urllib.parse" binds urllib, whose .request may be loaded
         return False
     return module in SHELL_IMPORTS | PURE_IMPORTS \
@@ -177,7 +179,7 @@ class StaticTests(unittest.TestCase):
         # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS,
         # LOCAL_SERVICE_IMPORTS).
         own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
-               "threading": {"mic.py", "devices.py", "local_service.py"},
+               "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py"},
                "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
             if path.name == "net_server.py":  # net_server.py holds its own exact allowance
