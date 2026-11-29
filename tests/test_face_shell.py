@@ -101,6 +101,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in DEVICES_IMPORTS
     if file_name == "board.py":
         return module in BOARD_IMPORTS
+    if file_name == "pane_values.py":
+        return module in {"math", "re"} or (module == "collections.abc" and names == {"Container", "Mapping"})
     if file_name == "board_view.py":
         return (module == "collections.abc" and names == {"Mapping"}) or (
             module == "jarvis.face" and names == {"port", "timefmt"})
@@ -137,6 +139,19 @@ def _import_ok(file_name: str, module, names: set) -> bool:
 
 
 class StaticTests(unittest.TestCase):
+    def test_pane_values_import_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "pane_values.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, {"math": {"math"}, "re": {"re"}, "collections.abc": {"Container", "Mapping"}})
+        # This branch needs no imports beyond the shared pure allowance.
+        self.assertFalse(imports.keys() - PURE_IMPORTS)
+        for file in FACE.glob("*.py"):
+            if file.name in {"pair_form.py", "wire.py", "board_view.py"}:
+                continue
+            with self.subTest(file=file.name):
+                self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
+        for module in ("json", "os", "socket", "subprocess"):
+            self.assertFalse(_import_ok("pane_values.py", module, {module}))
+
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
             for module, names in _imports(source):
