@@ -63,6 +63,56 @@ class ShapeTests(unittest.TestCase):
                 self.assertNotRegex(t["title"], "[\x00\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
         each(self, HOSTILE_TEXT + ("x" * (1 << 20), "a\x00" * 1000), check)
 
+    def test_hostile_group_is_cleaned(self):
+        def check(text):
+            out = view(Focus(text, "t"))
+            self.assert_shape(out)
+            self.assertNotRegex(out["group"], "[\x00-\x1f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\ud800-\udfff]")
+        each(self, HOSTILE_TEXT + ("a\x00" * 1000,), check)
+        self.assertEqual(view(Focus("\u202ePr\u200boj\x00 \n\t x\ufeff", "t"))["group"], "Proj x")
+
+    # FACETOPICSRC1FIX: group/title are data, not the PC-title display form.
+    def test_separators_come_back_unchanged(self):
+        for text in ("jarvis.ai/v1:x", "a\\b@c", "C:\\dev\\JARVIS", "user@host:22/path"):
+            with self.subTest(text=text):
+                out = view(Focus(text, text))
+                self.assertEqual(out["group"], text)
+                self.assertEqual(out["topics"][0]["title"], text)
+
+    def test_long_text_is_whole_no_ellipsis(self):
+        for n in (41, 60, 399, 400):
+            with self.subTest(n=n):
+                out = view(Focus("p" * n, "a" * n))
+                self.assertEqual(out["topics"][0]["title"], "a" * n)
+                self.assertEqual(out["group"], "p" * n)
+                self.assertNotIn("\u2026", out["group"] + out["topics"][0]["title"])
+
+    def test_title_over_400_dropped(self):
+        for n in (401, 1000):
+            with self.subTest(n=n):
+                self.assertEqual(view(Focus("p", "a" * n))["topics"], [])
+
+    def test_length_counts_after_cleaning(self):
+        padded = "\u200b" * 50 + "a" * 400 + "  \n " + "\ufeff" * 50
+        self.assertEqual(view(Focus(None, padded))["topics"][0]["title"], "a" * 400)
+        self.assertEqual(view(Focus(None, "a" * 200 + " " + "b" * 200))["topics"], [])
+
+    def test_nfc_whitespace_and_case(self):
+        out = view(Focus("İstanbul  Proje", "Bu\u0308tc\u0327e \t PLANI\n"))
+        self.assertEqual(out["group"], "İstanbul Proje")
+        self.assertEqual(out["topics"][0]["title"], "Bütçe PLANI")
+
+    def test_hostile_str_subclass_is_read_as_plain_text(self):
+        class Evil(str):
+            def __iter__(self): raise RuntimeError("iter")
+            def __len__(self): raise RuntimeError("len")
+            def split(self, *a): raise RuntimeError("split")
+            def encode(self, *a, **k): raise RuntimeError("encode")
+        out = view(Focus(Evil("a.b"), Evil("c:d")))
+        self.assertEqual(out["group"], "a.b")
+        self.assertEqual(out["topics"][0]["title"], "c:d")
+        self.assertEqual(out["topics"][0]["id"], view(Focus(None, "c:d"))["topics"][0]["id"])
+
     def test_bad_focus_shapes(self):
         for focus in (None, object(), "text", {"project": "p", "topic": "t"}, Focus(["p"], {"t": 1})):
             with self.subTest(focus=repr(focus)[:80]):

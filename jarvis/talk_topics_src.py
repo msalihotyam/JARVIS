@@ -23,11 +23,13 @@ class Refused:
 
 
 def _text(value):
-    """Cleaned one-line text from talk_label, or "" when it refuses."""
-    if not isinstance(value, str):
+    """Data text, not display text: NFC, controls/bidi/ignorables dropped, spaces
+    collapsed; no lookalike swap, no length cap. "" when nothing is left."""
+    try:
+        # talk_label's own cleaning step, before its PC-title display formatting.
+        return talk_label._clean(value)
+    except talk_label._Refused:
         return ""
-    out = talk_label.pc_title({"topic": value})
-    return out if isinstance(out, str) else ""
 
 
 def _topic_id(topic):
@@ -37,8 +39,9 @@ def _topic_id(topic):
 
 def _view(state):
     focus = state.focus  # a store error propagates: the caller's cache counts it
-    project = getattr(focus, "project", None)
-    topic = getattr(focus, "topic", None)
+    # str.__str__ copies a str subclass to a plain str, so its overridden methods never run.
+    project, topic = (str.__str__(v) if isinstance(v, str) else None
+                      for v in (getattr(focus, "project", None), getattr(focus, "topic", None)))
     topics = []
     title = _text(topic)
     if title:
