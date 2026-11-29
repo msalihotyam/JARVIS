@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_shot_samples.NegativeTests": 1.0,
+  "tests.test_face_shot_samples.ShapeTests": 1.0
+ }
+}
