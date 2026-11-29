@@ -10,6 +10,7 @@ MAX_SHARDS = 64
 MAX_FAILED = 2000
 MAX_KNOWN_RED = 200
 STATUSES = ("pass", "fail", "cancelled", "missing")
+_SHARD_KEYS = {"id", "status", "failed"}
 _TEST_ID = re.compile(r"[A-Za-z0-9_.:\[\]/-]{1,200}")
 # shortcut: k and n capped at 4 digits (anything longer is "shape"); enough for MAX_SHARDS.
 _SHARD_ID = re.compile(r"([1-9][0-9]{0,3})/([1-9][0-9]{0,3})")
@@ -35,6 +36,11 @@ def _is_finite(value):
     return type(value) is float and value == value and value not in (_INF, -_INF)
 
 
+def _exact_keys(value, names):
+    """Exact dict with exactly these exact-str keys; key type is checked before any key compare or lookup."""
+    return type(value) is dict and all(type(k) is str for k in value) and value.keys() == names
+
+
 def _is_test_id(value):
     return type(value) is str and len(value) <= 200 and _TEST_ID.fullmatch(value) is not None
 
@@ -47,8 +53,7 @@ def _known_entries(known_red, problems):
     entries = []
     for entry in known_red:
         if (
-            type(entry) is dict
-            and entry.keys() == {"test", "until", "reason"}
+            _exact_keys(entry, {"test", "until", "reason"})
             and _is_test_id(entry["test"])
             and _is_finite(entry["until"])
             and type(entry["reason"]) is str
@@ -62,8 +67,7 @@ def _known_entries(known_red, problems):
 def _check_run(run, causes):
     """Failed test ids of failing shards, or None when the run is unknown (causes filled)."""
     if not (
-        type(run) is dict
-        and run.keys() == {"expected_shards", "shards"}
+        _exact_keys(run, {"expected_shards", "shards"})
         and _is_int(run["expected_shards"])
         and 1 <= run["expected_shards"] <= MAX_SHARDS
         and type(run["shards"]) is list
@@ -74,7 +78,7 @@ def _check_run(run, causes):
     expected, shards = run["expected_shards"], run["shards"]
     total = 0
     for shard in shards:
-        if type(shard) is dict and type(shard.get("failed")) is list:
+        if _exact_keys(shard, _SHARD_KEYS) and type(shard["failed"]) is list:
             total += len(shard["failed"])
     if total > MAX_FAILED:  # size guard first: no per-id work on an oversized run
         causes.add("shape")
@@ -84,8 +88,7 @@ def _check_run(run, causes):
     seen, failed = set(), set()
     for shard in shards:
         if not (
-            type(shard) is dict
-            and shard.keys() == {"id", "status", "failed"}
+            _exact_keys(shard, _SHARD_KEYS)
             and type(shard["id"]) is str
             and type(shard["status"]) is str
             and shard["status"] in STATUSES

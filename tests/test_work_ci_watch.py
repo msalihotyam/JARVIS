@@ -180,6 +180,44 @@ class CiWatchTests(unittest.TestCase):
         for bad in (BadDict(entry(A)), entry(BadStr(A)), entry(A, BadInt(NOW + 9))):
             self.assertEqual(w.decide(failing, [bad], NOW), w.Decision("red", (A,), (), (), ("bad_known_red",)))
 
+    def test_hostile_keys_never_raise(self):
+        class EqStr(str):  # hashes like the real key name, raises on compare
+            def __eq__(self, other):
+                raise RuntimeError("boom")
+
+            __hash__ = str.__hash__
+
+        class EqObj:  # not a str at all, same trap
+            def __init__(self, name):
+                self.name = name
+
+            def __hash__(self):
+                return hash(self.name)
+
+            def __eq__(self, other):
+                raise RuntimeError("boom")
+
+        def swap(d, name, key):
+            return {(key if k == name else k): v for k, v in d.items()}
+
+        failing = run(shard(1, 1, "fail", [A]))
+        for make in (EqStr, EqObj):
+            for name in ("expected_shards", "shards"):
+                with self.subTest(make=make.__name__, level="run", key=name):
+                    self.assertUnknown(w.decide(swap(run(shard(1, 1)), name, make(name)), [], NOW), "shape")
+            for name in ("id", "status", "failed"):
+                with self.subTest(make=make.__name__, level="shard", key=name):
+                    bad = swap(shard(1, 1, "fail", [A]), name, make(name))
+                    self.assertUnknown(w.decide(run(bad), [], NOW), "shape")
+                    self.assertUnknown(w.decide(run(bad, shard(2, 2)), [], NOW), "shape")
+            for name in ("test", "until", "reason"):
+                with self.subTest(make=make.__name__, level="known_red", key=name):
+                    self.assertEqual(w.decide(failing, [swap(entry(A), name, make(name))], NOW),
+                                     w.Decision("red", (A,), (), (), ("bad_known_red",)))
+        for key in (1, ("id",), None):
+            with self.subTest(key=key):
+                self.assertUnknown(w.decide(run({key: "1/1", "status": "pass", "failed": []}), [], NOW), "shape")
+
     def test_inputs_not_mutated(self):
         r, known = run(shard(1, 1, "fail", [B, A])), [entry(A, NOW - 1)]
         snapshot = repr((r, known))
