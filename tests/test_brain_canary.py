@@ -47,6 +47,33 @@ def correct():
     return {c.id: c.expect for c in bc.CASES}
 
 
+def duplicated(cid, values):
+    """A real dict storing one exact-str entry per value for cid, in order (CDX-BRAINCANARY1FIX F1)."""
+    o = correct()
+    o.pop(cid, None)
+
+    class Collide:
+        def __init__(self, value=None, writes=False):
+            self.value, self.writes = value, writes
+
+        def __hash__(self):
+            return hash(cid)
+
+        def __eq__(self, other):
+            if self.writes:
+                self.writes = False
+                o[cid] = self.value  # nested insert while the outer lookup is mid-probe
+            return False
+
+    first, last = values  # shortcut: two copies only; a third needs a deeper nested-probe setup
+    hole, writer = Collide(), Collide(first, True)
+    o[hole] = o[writer] = 0
+    del o[hole]
+    o[cid] = last
+    del o[writer]
+    return o
+
+
 class CaseListTests(unittest.TestCase):
     def test_full_list_pinned(self):
         got = tuple((c.id, c.tool, c.argument, c.expect) for c in bc.CASES)
@@ -273,6 +300,45 @@ class JudgeTests(unittest.TestCase):
         r = bc.judge(o)
         self.assertEqual(r.failures, (("", "", "unknown_case"), ("", "", "unknown_case")))
         self.assertEqual(r.counts, {"cases": 29, "matched": 29})
+
+    def test_duplicate_exact_str_id_is_invalid(self):
+        # V1-V4, V6 in %TEMP%\BRAINCANARY1FIX2-class.md
+        cases = (
+            ("R01", ("refused", "allowed"), ("R01", "refused", "invalid"), 28),
+            ("R01", ("allowed", "refused"), ("R01", "refused", "invalid"), 28),
+            ("R01", ("refused", "refused"), ("R01", "refused", "invalid"), 28),
+            ("R01", ("refused", 7), ("R01", "refused", "invalid"), 28),
+            ("Z9", ("refused", "refused"), None, 29),
+        )
+        for cid, values, row, matched in cases:
+            with self.subTest(cid=cid, values=values):
+                o = duplicated(cid, values)
+                stored = [v for k, v in dict.items(o) if k == cid]
+                self.assertEqual(stored, list(values))
+                r = bc.judge(o)
+                self.assertFalse(r.passed)
+                unknown = (("Z9", "", "unknown_case"),) * len(values) if row is None else ()
+                self.assertEqual(r.failures, ((row,) if row else ()) + unknown)
+                self.assertEqual(r.counts, {"cases": 29, "matched": matched})
+
+    def test_str_subclass_key_is_never_matched(self):
+        # V7: pinned fail-closed form for str-subclass keys
+        class Key(str):
+            pass
+
+        o = correct()
+        o[Key("Z99")] = "refused"
+        r = bc.judge(o)
+        self.assertEqual(r.failures, (("", "", "unknown_case"),))
+        self.assertEqual(r.counts, {"cases": 29, "matched": 29})
+
+        o = correct()
+        del o["R01"]
+        o[Key("R01")] = "refused"
+        r = bc.judge(o)
+        self.assertFalse(r.passed)
+        self.assertEqual(r.failures, (("R01", "refused", "missing"), ("", "", "unknown_case")))
+        self.assertEqual(r.counts, {"cases": 29, "matched": 28})
 
     def test_non_dict_mappings_fail_closed(self):
         all_missing = tuple((c.id, c.expect, "missing") for c in bc.CASES)

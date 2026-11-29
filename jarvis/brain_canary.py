@@ -77,7 +77,9 @@ def _snapshot(outcomes):
     dict.items is the C descriptor: it rejects a non-dict by its real type
     (never reading __class__), bypasses subclass overrides, and walks the
     stored pairs without hashing or comparing a key, so no hostile key code
-    runs and no key can merge into another.
+    runs. The pairs can still repeat an exact-str key: a key's __eq__ that
+    writes into the dict during an insert can leave two stored entries for
+    one id, so judge() must not assume the keys are distinct.
     """
     try:
         return list(dict.items(outcomes))
@@ -86,7 +88,12 @@ def _snapshot(outcomes):
 
 
 def judge(outcomes):
-    """Compare recorded outcomes with CASES; never raises."""
+    """Compare recorded outcomes with CASES; never raises.
+
+    Only exact-str keys can match a case. A str-subclass or other non-str
+    key is never matched and adds one ("", "", "unknown_case") row. A case
+    id stored more than once is "invalid", whatever its values.
+    """
     rows = []
     matched = 0
     pairs = _snapshot(outcomes)
@@ -94,8 +101,11 @@ def judge(outcomes):
         rows = [(c.id, c.expect, "missing") for c in CASES]
         return Report(False, tuple(rows), {"cases": len(CASES), "matched": 0})
     ids = {c.id for c in CASES}
-    # Only exact-str keys are hashed; distinct in the source dict, so still distinct here.
-    str_items = {k: v for k, v in pairs if type(k) is str}
+    # Only exact-str keys are hashed. A repeated id is poisoned, never overwritten.
+    str_items = {}
+    for k, v in pairs:
+        if type(k) is str:
+            str_items[k] = "invalid" if k in str_items else v
     for c in CASES:
         if c.id not in str_items:
             got = "missing"
