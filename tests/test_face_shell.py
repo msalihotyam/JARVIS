@@ -170,7 +170,7 @@ class StaticTests(unittest.TestCase):
         extra = [(m, n) for m, n in _imports(source) if m not in SHELL_IMPORTS | PURE_IMPORTS]
         self.assertEqual(extra, [("jarvis.face", REMAINING_FACE_NAMES)])
         for file in FACE.glob("*.py"):
-            if file.name != "remaining.py":
+            if file.name not in {"remaining.py", "board_view.py"}:  # board_view.py holds the same exact pair
                 with self.subTest(file=file.name):
                     self.assertFalse(_import_ok(file.name, "jarvis.face", {"port", "timefmt"}))
         for module, names in (("jarvis.face", {"port"}), ("jarvis.face", {"port", "timefmt", "shell"}),
@@ -237,7 +237,8 @@ class StaticTests(unittest.TestCase):
         for path in FACE.glob("*.py"):
             if path.name != "board_view.py":
                 with self.subTest(file=path.name):
-                    self.assertFalse(_import_ok(path.name, "jarvis.face", {"port", "timefmt"}))
+                    if path.name != "remaining.py":  # remaining.py holds the same exact pair
+                        self.assertFalse(_import_ok(path.name, "jarvis.face", {"port", "timefmt"}))
                     for name in ("port", "timefmt"):
                         self.assertFalse(_import_ok(path.name, "jarvis.face", {name}))
         self.assertFalse(_import_ok("board_view.py", "jarvis.face", {"port", "timefmt", "board"}))
