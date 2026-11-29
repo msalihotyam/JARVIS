@@ -145,7 +145,7 @@ class StaticTests(unittest.TestCase):
         # This branch needs no imports beyond the shared pure allowance.
         self.assertFalse(imports.keys() - PURE_IMPORTS)
         for file in FACE.glob("*.py"):
-            if file.name in {"pair_form.py", "wire.py", "board_view.py"}:
+            if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py"}:  # FACEBIND1 grant
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
