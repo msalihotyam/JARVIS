@@ -358,10 +358,22 @@ class RepoTests(unittest.TestCase):
         bad = r"expanduser|Path\.home|\.environ|getenv|realpath|\.resolve\(|jarvis\.db|^\s*(from|import) jarvis"
         self.assertIsNone(re.search(bad, src, re.M))
 
+    @staticmethod
+    def _users(root):
+        return sorted(p.relative_to(root).as_posix() for p in root.rglob("*.py")
+                      if p.relative_to(root).as_posix() != "talk_home.py"
+                      and "talk_home" in p.read_text(encoding="utf-8"))
+
     def test_nothing_in_the_app_imports_the_module(self):
-        users = [p for p in (REPO / "jarvis").rglob("*.py")
-                 if p.name != "talk_home.py" and "talk_home" in p.read_text(encoding="utf-8")]
-        self.assertEqual(users, [])
+        # talk_stt reuses talk_home's path and lock guards; it is the only allowed consumer
+        self.assertEqual(self._users(REPO / "jarvis"), ["talk_stt.py"])
+
+    def test_a_second_consumer_fails_the_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("talk_home.py", "talk_stt.py", "other.py"):
+                (root / name).write_text("from jarvis import talk_home\n", encoding="utf-8")
+            self.assertNotEqual(self._users(root), ["talk_stt.py"])
 
     def test_durations_cover_every_test_class(self):
         data = json.loads((REPO / "scripts" / "test_durations.d" / "TALKHOME1.json").read_text())
