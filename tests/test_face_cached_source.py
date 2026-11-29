@@ -81,6 +81,15 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(cache.get(), {"t": 5})  # last_attempt stayed at 0
         self.assertEqual(source.calls, [0, 5])
 
+    def test_a_clock_failure_with_max_age_set_falls_back(self) -> None:
+        cache, clock, source = build(min_interval=1, max_age=3)
+        self.assertEqual(cache.get(), {"t": 0})
+        clock.error = OSError("gone")
+        self.assertEqual(cache.get(), FALLBACK)  # freshness unprovable: the old value is not served
+        clock.error, clock.now = None, 0.5
+        self.assertEqual(cache.get(), {"t": 0})  # readable again and fresh: the good value is back
+        self.assertEqual(source.calls, [0])
+
     def test_a_non_number_clock_counts_as_a_failure(self) -> None:
         cache, clock, source = build()
         self.assertEqual(cache.get(), {"t": 0})
@@ -206,6 +215,8 @@ class ThreadTests(unittest.TestCase):
                     self.assertFalse(t.is_alive())
                 self.assertEqual(late, [{"t": 0}] * 15)
                 self.assertEqual(calls, [0, 5])
+        late[0]["t"] = 99  # a busy get hands out a copy: mutating it does not reach the cache
+        self.assertEqual(cache.get(), {"t": 0})
         self.assertTrue(loaders[0].is_alive())
         release.set()
         for t in threads:
@@ -213,6 +224,71 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(calls, [0, 5])
         self.assertEqual(results[-1], {"t": 5})
         self.assertEqual(cache.counters()["loads"], 2)
+
+    def test_a_get_during_the_first_load_returns_the_fallback(self) -> None:
+        clock, started, release = Clock(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def load():
+            started.set()
+            release.wait(10)
+            return {"t": 0}
+
+        cache = make(load, clock, 5, FALLBACK)
+        first = threading.Thread(target=cache.get)
+        first.start()
+        self.assertTrue(started.wait(10))
+        got = cache.get()
+        self.assertEqual(got, FALLBACK)
+        got["x"] = 1
+        self.assertEqual(cache.get(), FALLBACK)
+        release.set()
+        first.join(10)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(cache.get(), {"t": 0})
+
+    def test_a_busy_get_applies_max_age_to_the_good_value(self) -> None:
+        # good load at 0, max_age 10; the loader is held from `start`; busy gets read the clock themselves
+        cases = [  # (hold at, busy clock, max_age, want)
+            (11, 11, 10, FALLBACK),               # the review case: 11 - 0 > 10
+            (10, 10, 10, {"t": 0}),               # on the age edge: == max_age is still good
+            (11, OSError("gone"), 10, FALLBACK),  # unreadable clock with max_age: cannot prove fresh
+            (11, OSError("gone"), None, {"t": 0}),  # no max_age: nothing is ever stale
+            (11, float("nan"), 10, FALLBACK),
+            (11, True, 10, FALLBACK),
+            (11, "11", 10, FALLBACK),
+            (11, -5, 10, {"t": 0}),               # clock rewound below good_at: not stale (as the gated path)
+            (11, 10**400, 10, FALLBACK),          # huge int against good_at 0
+        ]
+        for start, busy, max_age, want in cases:
+            with self.subTest(start=start, busy=busy, max_age=max_age):
+                clock, started, release = Clock(), threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+
+                def load(clock=clock, started=started, release=release):
+                    if clock.now == start:
+                        started.set()
+                        release.wait(10)
+                    return {"t": clock.now}
+
+                cache = make(load, clock, 5, FALLBACK, max_age)
+                self.assertEqual(cache.get(), {"t": 0})
+                clock.now = start
+                held = threading.Thread(target=cache.get)
+                held.start()
+                self.assertTrue(started.wait(10))
+                if isinstance(busy, BaseException):
+                    clock.error = busy
+                else:
+                    clock.bad = busy
+                before = cache.counters()
+                self.assertEqual(cache.get(), want)
+                self.assertEqual(cache.counters(), before)  # a busy get changes no counter
+                clock.error, clock.bad = None, NOW
+                release.set()
+                held.join(10)
+                self.assertFalse(held.is_alive())
+                self.assertEqual(cache.get(), {"t": start})
 
 
 class ArgumentTests(unittest.TestCase):
