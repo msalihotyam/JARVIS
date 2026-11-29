@@ -119,10 +119,73 @@ class SizeTests(_Dir):
         self.put(data.ljust(remaining.MAX_BYTES + 1, b" "))
         self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
 
-    def test_sparse_huge_file_is_too_large_without_reading_it(self):
+    def test_cap_is_the_spec_64kb(self):
+        self.assertEqual(remaining.MAX_BYTES, 65536)
+
+    def test_file_one_byte_over_the_cap_is_too_large(self):
         self.put(doc())
-        os.truncate(self.file, 10 * 1024 * 1024 * 1024)  # sparse: no disk cost
+        os.truncate(self.file, 65537)  # C11: cap + 1, never a large file on disk
         self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+
+    def reported(self, size):
+        """Make fstat report `size` for the real file: no large file on disk (C11)."""
+        real = os.fstat
+
+        def fstat(fd):
+            st = list(real(fd))
+            st[6] = size  # st_size
+            return os.stat_result(st)
+
+        return mock.patch.object(remaining.os, "fstat", fstat)
+
+    def spied(self):
+        """Wrap open so every handle.read(...) call's arguments are recorded."""
+        reads, real_open = [], open
+
+        class Spy:
+            def __init__(self, *a, **k):
+                self.h = real_open(*a, **k)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.h.close()
+
+            def fileno(self):
+                return self.h.fileno()
+
+            def read(self, *a):
+                reads.append(a)
+                return self.h.read(*a)
+
+        return reads, mock.patch.object(remaining, "open", Spy, create=True)
+
+    def test_huge_reported_size_is_too_large_without_reading_it(self):
+        self.put(doc())  # small and valid: only the fstat gate can refuse it
+        reads, spy = self.spied()
+        with self.reported(10 * 1024 * 1024 * 1024), spy:
+            self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+        self.assertEqual(reads, [])
+
+    def test_fstat_gate_is_at_the_cap(self):
+        self.put(doc())
+        with self.reported(65537):
+            self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+        with self.reported(65536):
+            self.assertEqual(self.read().problem, "")
+
+    def test_read_is_bounded_to_cap_plus_one(self):
+        self.put(doc())
+        reads, spy = self.spied()
+        with spy:
+            self.assertEqual(self.read().problem, "")
+        self.assertEqual(reads, [(65537,)])
+
+    def test_file_grown_after_fstat_is_too_large(self):
+        self.put(json.dumps(doc()).encode().ljust(65537, b" "))
+        with self.reported(10):  # fstat saw a small file; the bounded read sees cap + 1
+            self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
 
 
 class ShapeTests(_Dir):
