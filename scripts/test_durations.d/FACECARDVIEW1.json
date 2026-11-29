@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_card_view.ScenarioTable": 1.0,
+  "tests.test_face_card_view.AttributeMatrix": 1.0,
+  "tests.test_face_card_view.Properties": 1.0,
+  "tests.test_face_card_view.StaticShape": 1.0
+ }
+}
