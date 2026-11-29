@@ -24,7 +24,6 @@ BACKOFF_MAX = 30
 _CHUNK = 64 * 1024
 _AUTH_HEADER = "Authorization"
 _AUTH_SCHEME = "Bearer "
-_ERRORS = (OSError, http.client.HTTPException, ValueError)  # URLError and socket timeouts are OSError
 
 
 class ServiceUnavailable(Exception):
@@ -81,7 +80,7 @@ def _read(resp, cap, deadline):
 def _decoded(decode, *args, **kwargs):
     try:
         return decode(*args, **kwargs)
-    except wire.WireError:
+    except Exception:  # WireError, or anything else a hostile body provokes: ServiceUnavailable only
         raise ServiceUnavailable("malformed") from None
 
 
@@ -123,7 +122,7 @@ class RemoteService:
                 return resp.status, _read(resp, cap, time.monotonic() + timeout)
         except ServiceUnavailable:
             raise
-        except _ERRORS:
+        except Exception:  # OSError, HTTPException, ValueError, OverflowError (negative chunk size), ...
             raise ServiceUnavailable("unreachable") from None
 
     def _unpair(self, refused):
@@ -196,14 +195,14 @@ class RemoteService:
         return refusal or blob_id
 
     def pair(self, code, name):
-        """(device_id, key) and the service is paired, Refusal("pair_refused"), or ServiceUnavailable."""
+        """(device_id, key) and the service is paired, Refusal("unpaired") on a refused code, or ServiceUnavailable."""
         try:
             body = wire.encode_pair_request(code, name)
         except wire.WireError:
             return face_port.Refusal("malformed")
         data = self._post("/pair", body, "application/json", None)
         if data is None:
-            return face_port.Refusal("pair_refused")  # every pairing error is 401 with an empty body
+            return face_port.Refusal("unpaired")  # every pairing error is 401 with an empty body; pair_form keys on it
         device_id, key = _decoded(wire.decode_pair_response, data)
         if not keystore._valid_key(key):
             raise ServiceUnavailable("malformed")
@@ -233,18 +232,25 @@ class RemoteService:
         return True
 
     def _poll(self):
+        try:
+            self._poll_loop()
+        finally:  # any exit, even an unexpected one, lets the next view() start a fresh poll
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+
+    def _poll_loop(self):
         failures = 0
         while not self._stop.is_set():
             with self._lock:
                 key = self._key
-                if key is None:  # 401: no retry until pair() succeeds; view() starts a new poll then
-                    self._thread = None
-                    return
+            if key is None:  # 401: no retry until pair() succeeds; view() starts a new poll then
+                return
             try:
                 if self._fetch(key) is None:
                     self._unpair(key)
                     continue
-            except ServiceUnavailable:
+            except Exception:  # ServiceUnavailable, or anything unexpected: a failure with backoff, never a dead poll
                 with self._lock:
                     self._failed = True
                 self._sleep(self._jitter(min(BACKOFF_MAX, 2 ** min(failures, 5))))
@@ -253,5 +259,3 @@ class RemoteService:
             failures = 0
             with self._lock:
                 self._failed = False
-        with self._lock:
-            self._thread = None

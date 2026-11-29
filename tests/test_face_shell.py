@@ -455,11 +455,18 @@ class StaticTests(unittest.TestCase):
     def test_the_net_client_branch_allows_exactly_its_imports(self) -> None:
         used = {m for m, _ in _imports((FACE / "net_client.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, NET_CLIENT_IMPORTS)
-        for module in ("socket", "ssl", "http.server", "urllib.parse", "subprocess", "os", "json", "logging",
-                       "jarvis.core", "jarvis.project_folders", "PySide6.QtNetwork"):
+        for module in ("http", "urllib", "socket", "ssl", "http.server", "urllib.parse", "subprocess", "os", "json",
+                       "logging", "jarvis.core", "jarvis.project_folders", "PySide6.QtNetwork"):
             for denied in (f"import {module}", f"from {module} import x"):
-                with self.subTest(source=denied):
-                    self.assertFalse(all(_import_ok("net_client.py", m, n) for m, n in _imports(denied)))
+                for m, n in _imports(denied):
+                    with self.subTest(source=denied):
+                        self.assertFalse(_import_ok("net_client.py", m, n))
+        for file in FACE.glob("*.py"):  # the HTTP client modules stay refused for every other face file
+            if file.name == "net_client.py":
+                continue
+            for m, n in _imports("import urllib.request\nimport http.client"):
+                with self.subTest(file=file.name, module=m):
+                    self.assertFalse(_import_ok(file.name, m, n))
 
     def test_the_timefmt_branch_allows_exactly_math_and_two_datetime_names(self) -> None:
         used = dict(_imports((FACE / "timefmt.py").read_text(encoding="utf-8")))
