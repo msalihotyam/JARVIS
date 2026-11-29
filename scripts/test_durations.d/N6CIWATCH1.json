@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_ci_watch.CiWatchTests": 1.0
+  }
+}
