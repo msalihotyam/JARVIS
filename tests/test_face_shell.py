@@ -171,8 +171,13 @@ class StaticTests(unittest.TestCase):
                 self.assertTrue(_import_ok("geometry.py", module, {module}))
         self.assertTrue(_import_ok("draft_insert.py", "dataclasses", {"dataclass"}))
         self.assertFalse(_import_ok("draft_insert.py", "math", {"math"}))
+        self.assertFalse(_import_ok("draft_insert.py", "jarvis.face.port", {"jarvis.face.port"}))
+        # Files whose own allowance already names jarvis.face.port (pair_form.py branch, WIRE_IMPORTS, LOCAL_SERVICE_IMPORTS).
+        port_owners = {"pair_form.py", "wire.py", "local_service.py"}
         for path in FACE.glob("*.py"):
             for module in ("socket", "subprocess", "sqlite3", "jarvis.face.port"):
+                if module == "jarvis.face.port" and path.name in port_owners:
+                    continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
 
