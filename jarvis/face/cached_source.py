@@ -28,21 +28,17 @@ class Cached:
     fallback: dict
     max_age: object = None
     _gate: object = dataclasses.field(default_factory=threading.Lock, init=False, repr=False)
-    _good: object = dataclasses.field(default=None, init=False, repr=False)  # last good dict (own copy)
-    _good_at: object = dataclasses.field(default=None, init=False, repr=False)
+    # (last good dict as own copy, its clock time): one tuple swapped whole, so a busy get never sees a torn pair
+    _good: object = dataclasses.field(default=None, init=False, repr=False)
     _last_attempt: object = dataclasses.field(default=None, init=False, repr=False)
-    _shown: object = dataclasses.field(default=None, init=False, repr=False)  # current value, swapped whole
     _loads: int = dataclasses.field(default=0, init=False, repr=False)
     _failures: int = dataclasses.field(default=0, init=False, repr=False)
     _last_error: str = dataclasses.field(default="", init=False, repr=False)
 
-    def __post_init__(self) -> None:
-        self._shown = self.fallback
-
     def get(self) -> dict:
         try:
-            if not self._gate.acquire(blocking=False):
-                return copy.deepcopy(self._shown)
+            if not self._gate.acquire(blocking=False):  # busy: read only, no counters (they belong to the gate holder)
+                return copy.deepcopy(self._current(self._now()))
             try:
                 return copy.deepcopy(self._refresh())
             finally:
@@ -60,6 +56,14 @@ class Cached:
         self._failures += 1
         self._last_error = error
 
+    def _now(self):
+        """The clock reading, or None when it raises or is not a finite number."""
+        try:
+            now = self.clock()
+        except Exception:
+            return None
+        return now if _number(now) else None
+
     def _refresh(self) -> dict:
         try:
             now = self.clock()
@@ -69,7 +73,7 @@ class Cached:
             due = last is None or now < last or now - last >= self.min_interval
         except Exception as exc:  # a failed clock read is an attempt: no load, last_attempt stays
             self._fail(type(exc).__name__)
-            return self._shown
+            return self._current(None)
         if due:
             self._last_attempt = now
             self._loads += 1
@@ -82,21 +86,22 @@ class Cached:
                     self._fail("not_a_dict")
                 else:
                     try:
-                        self._good, self._good_at = copy.deepcopy(value), now
+                        self._good = (copy.deepcopy(value), now)
                     except Exception as exc:  # an uncopyable value: failure, this get hands out the fallback
                         self._fail(type(exc).__name__)
-                        self._shown = self._current(now)
                         return self.fallback
-        self._shown = self._current(now)
-        return self._shown
+        return self._current(now)
 
     def _current(self, now) -> dict:
+        """The good value unless there is none or it is older than max_age; now=None (no clock) is stale only
+        when max_age is set."""
+        good = self._good  # read once: the tuple is swapped whole
         try:
-            if self._good_at is None or (self.max_age is not None and now - self._good_at > self.max_age):
+            if good is None or (self.max_age is not None and (now is None or now - good[1] > self.max_age)):
                 return self.fallback
         except Exception:  # e.g. a huge int clock against a float good_at: stale is the safe answer
             return self.fallback
-        return self._good
+        return good[0]
 
 
 def make(load, clock, min_interval, fallback, max_age=None):
