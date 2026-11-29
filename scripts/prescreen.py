@@ -1,0 +1,176 @@
+"""Haiku pre-review (PRESCREEN1): a cheap mechanical check between the deterministic precheck and
+the expensive review. build() makes the request, parse() reads a strict verdict, run() sends it
+inside the "prescreen" envelope. Sending is injected; this module has no network, no subprocess and
+reads no environment. No public function raises; any fault is Refused / Skipped, never a gate.
+"""
+
+import json
+import threading
+from collections import Counter
+from dataclasses import dataclass
+
+MODEL = "claude-haiku-5-5"
+TEMPERATURE = 0
+MAX_TOKENS = 1200
+ENVELOPE = "prescreen"  # APIBROKER2's envelope name for the pre-review (scripts/conveyor_api.py)
+PRICE_IN, PRICE_OUT = 0.10, 0.50  # USD per Mtok, the Haiku row of conveyor_api.PRICES
+TIMEOUT_S = 30
+CUT = "[kırpıldı]"
+CAPS = {"spec": 24_000, "report": 16_000, "diff_stat": 8_000, "precheck": 8_000}
+REPLY_MAX = 16_000  # a maximal valid verdict is ~5 KB; anything longer is refused unparsed
+MAX_ITEMS = 12
+CHECK_MAX, DETAIL_MAX = 40, 300
+COUNTERS = Counter()  # the only thing this module records: calls, skipped:<reason>, tokens_in/out, usd
+
+SYSTEM = """You are a mechanical pre-review of one software slice. You get four texts: the slice spec, the lane's report, the git diff --stat and the deterministic precheck output.
+Check only these five things:
+1. Each acceptance item in the spec has a named test in the report.
+2. Each negative test in the spec exists in the report.
+3. The spec's owned_files and the changed files in the diff stat match.
+4. A test durations file is present in the diff stat.
+5. The report's test counts are numbers, not words.
+Do not judge design, style, naming, readability or code quality. Do not suggest improvements.
+Reply with JSON only: exactly one JSON object, no prose before or after it, no code fences, no comments.
+Shape: {"status": "pass", "items": []} when all five checks hold, otherwise {"status": "fix", "items": [{"check": "...", "detail": "..."}]}.
+"fix" needs at least one item and at most 12 items. Each item has exactly the keys "check" (at most 40 characters) and "detail" (at most 300 characters)."""
+
+_TEMPLATE = "<spec>\n{spec}\n</spec>\n<report>\n{report}\n</report>\n<diff_stat>\n{diff_stat}\n</diff_stat>\n<precheck>\n{precheck}\n</precheck>"
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+@dataclass(frozen=True)
+class Skipped:
+    reason: str  # one of: input, envelope, send, timeout, bad_reply, ledger
+
+
+@dataclass(frozen=True)
+class Request:
+    model: str
+    system: str
+    messages: tuple  # ({"role": "user", "content": str},): the broker's text-message shape
+    max_tokens: int
+    temperature: int
+
+
+@dataclass(frozen=True)
+class Verdict:
+    status: str  # "pass" | "fix"
+    items: tuple  # ((check, detail), ...)
+
+
+def _cut(text, cap):
+    return text if len(text) <= cap else text[:cap - len(CUT)] + CUT
+
+
+def build(spec_text, report_text, diff_stat, precheck):
+    """Request for the four texts, each cut to its cap (marker included), or Refused("bad_input")."""
+    texts = {"spec": spec_text, "report": report_text, "diff_stat": diff_stat, "precheck": precheck}
+    if not all(type(t) is str for t in texts.values()):
+        return Refused("bad_input")
+    user = _TEMPLATE.format(**{k: _cut(t, CAPS[k]) for k, t in texts.items()})
+    return Request(MODEL, SYSTEM, ({"role": "user", "content": user},), MAX_TOKENS, TEMPERATURE)
+
+
+def _pairs(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError("non-finite number")
+
+
+def _item(x):
+    if type(x) is not dict or set(x) != {"check", "detail"}:
+        return None
+    c, d = x["check"], x["detail"]
+    if type(c) is not str or type(d) is not str or not 0 < len(c) <= CHECK_MAX or len(d) > DETAIL_MAX:
+        return None
+    return c, d
+
+
+def parse(text):
+    """Verdict from exactly one JSON object {"status", "items"}; anything else is Refused("bad_reply")."""
+    bad = Refused("bad_reply")
+    if type(text) is not str or len(text) > REPLY_MAX:
+        return bad
+    try:
+        obj = json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
+    except (ValueError, TypeError, RecursionError):
+        return bad
+    if type(obj) is not dict or set(obj) != {"status", "items"} or type(obj["items"]) is not list:
+        return bad
+    status, raw = obj["status"], obj["items"]
+    if status not in ("pass", "fix") or type(status) is not str or len(raw) > MAX_ITEMS:
+        return bad
+    if (status == "fix") != bool(raw):
+        return bad
+    items = tuple(_item(x) for x in raw)
+    return bad if None in items else Verdict(status, items)
+
+
+def _usd(tokens_in, tokens_out):
+    return (tokens_in * PRICE_IN + tokens_out * PRICE_OUT) / 1e6
+
+
+def _send(send, req, timeout):
+    """(reply, failure): send(req) once in a daemon thread; a hang past `timeout` is abandoned."""
+    box = []
+
+    def target():
+        try:
+            box.append(send(req))
+        except BaseException:  # noqa: BLE001 - no traceback may reach stderr (nothing logged but counters)
+            pass
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return None, "timeout"
+    if not box or type(box[0]) is not str:
+        return None, "send"
+    return box[0], ""
+
+
+def _skip(reason):
+    COUNTERS["skipped:" + reason] += 1
+    return Skipped(reason)
+
+
+def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TIMEOUT_S):
+    """Verdict, or Skipped(reason) whenever the pre-review cannot run cleanly: the normal review then
+    runs as today. ledger.allows(ENVELOPE, worst_usd) must return True before sending;
+    ledger.charge(ENVELOPE, tokens_in, tokens_out, usd) books every attempt after it."""
+    req = build(spec_text, report_text, diff_stat, precheck)
+    if isinstance(req, Refused):
+        return _skip("input")
+    # upper bounds, the broker's rule: a request byte is never less than a token, nor a reply char
+    tokens_in = len(json.dumps([req.system, list(req.messages)]).encode("utf-8"))
+    try:
+        allowed = ledger.allows(ENVELOPE, _usd(tokens_in, MAX_TOKENS)) is True
+    except Exception:
+        allowed = False
+    if not allowed:
+        return _skip("envelope")
+    COUNTERS["calls"] += 1
+    reply, failure = _send(send, req, timeout)
+    tokens_out = min(len(reply), MAX_TOKENS) if reply is not None else MAX_TOKENS
+    usd = _usd(tokens_in, tokens_out)
+    COUNTERS["tokens_in"] += tokens_in
+    COUNTERS["tokens_out"] += tokens_out
+    COUNTERS["usd"] += usd
+    try:
+        ledger.charge(ENVELOPE, tokens_in, tokens_out, usd)
+    except Exception:
+        return _skip("ledger")
+    if failure:
+        return _skip(failure)
+    verdict = parse(reply)
+    return _skip("bad_reply") if isinstance(verdict, Refused) else verdict
