@@ -224,5 +224,54 @@ class Runs(_Stage):
         self.assertFalse(result.timed_out)
 
 
+class PrecheckGateTests(unittest.TestCase):
+    """N6 G06: the precheck port decides hand-off; anything but a clean typed ok refuses."""
+
+    def gate(self, answer):
+        def port(slice_id, spec_text, changed_files):
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        return work_checks.precheck_gate(port, "S1", "spec", ["a.py"])
+
+    def test_ok_hands_off(self):
+        self.assertEqual(self.gate(work_checks.PrecheckResult(True)), work_checks.Handoff("S1"))
+
+    def test_failed_refuses_with_names_only(self):
+        out = self.gate(work_checks.PrecheckResult(False, ("DURATION", "SCOPE")))
+        self.assertIsInstance(out, CheckRefused)
+        self.assertEqual((out.code, out.detail), ("precheck", "DURATION,SCOPE"))
+
+    def test_raise_or_junk_is_precheck_error(self):
+        from tests.adversarial import HOSTILE_TEXT, each
+        junk = [RuntimeError("boom"), KeyboardInterrupt(), None, True, "ok", ("SCOPE",),
+                work_checks.PrecheckResult(True, ("SCOPE",)), work_checks.PrecheckResult(False),
+                work_checks.PrecheckResult(False, ["SCOPE"]), work_checks.PrecheckResult(1, ()),
+                *(work_checks.PrecheckResult(False, (t,)) for t in HOSTILE_TEXT)]
+        for answer in junk[1:2]:  # BaseException that is not Exception propagates: not a port failure
+            with self.assertRaises(KeyboardInterrupt):
+                self.gate(answer)
+
+        def check(answer):
+            out = self.gate(answer)
+            self.assertIsInstance(out, CheckRefused)
+            self.assertEqual(out.code, "precheck_error")
+        each(self, junk[:1] + junk[2:], check)
+
+    def test_bad_slice_id_is_precheck_error_without_calling_port(self):
+        def port(*_a):
+            raise AssertionError("called")
+        for sid in (None, "", b"S1", 1):
+            self.assertEqual(work_checks.precheck_gate(port, sid, "spec", []).code, "precheck_error")
+
+    def test_gate_body_names_no_subprocess(self):
+        import ast
+        import inspect
+        tree = ast.parse(inspect.getsource(work_checks.precheck_gate))
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        names |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        self.assertFalse({"subprocess", "Popen", "run_check", "_spawn"} & names)
+
+
 if __name__ == "__main__":
     unittest.main()
