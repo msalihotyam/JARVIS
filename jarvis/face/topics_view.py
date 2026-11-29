@@ -11,10 +11,11 @@ _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _SPACE = re.compile(r"[\t\n\r]")
 _DROP = re.compile("[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _RUNS = re.compile(" {2,}")
+# type(x), never isinstance(x): isinstance reads x.__class__, which a hostile object can forge or make raise
 
 
 def clean(s, limit) -> str:
-    if not isinstance(s, str) or type(limit) is not int or limit < 0:
+    if not issubclass(type(s), str) or type(limit) is not int or limit < 0:
         return ""
     s = _RUNS.sub(" ", _DROP.sub("", _SPACE.sub(" ", str.__str__(s))))
     return s.strip(" ")[:limit]
@@ -38,15 +39,15 @@ def _valid_ts(value) -> bool:
 
 
 def to_face(values, now, tz=180) -> dict:
-    if not isinstance(values, dict):
+    if not issubclass(type(values), dict):
         return {"groupLabel": "", "items": []}
     out = {"groupLabel": clean(_get(values, "group"), 40), "items": []}
     topics = _get(values, "topics")
-    if not isinstance(topics, list):
+    if not issubclass(type(topics), list):
         return out
     seen, dated, undated = set(), [], []
     for topic in list.copy(topics):
-        if not isinstance(topic, dict):
+        if not issubclass(type(topic), dict):
             continue
         tid, title = _get(topic, "id"), clean(_get(topic, "title"), 60)
         if type(tid) is not str or not _ID.fullmatch(tid) or not title or tid in seen:

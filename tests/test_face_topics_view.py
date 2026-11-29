@@ -20,6 +20,22 @@ class _Text(str):
         return "hijacked"
 
 
+class _Forged:
+    """Not a str/dict/list, but its __class__ claims one (isinstance reads __class__)."""
+    def __init__(self, cls):
+        self._cls = cls
+
+    @property
+    def __class__(self):
+        return self._cls
+
+
+class _RaisingClass:
+    @property
+    def __class__(self):
+        raise ValueError("boom")
+
+
 def topic(tid="t1", title="Başlık", last_at=NOW - 60, **extra):
     return {"id": tid, "title": title, "last_at": last_at, **extra}
 
@@ -88,6 +104,16 @@ class ToFaceTests(unittest.TestCase):
         each(self, bad, check)
         each(self, HOSTILE_NUMBERS, lambda v: self.assertEqual(len(view(topic(last_at=v))["items"]), 1))
 
+    def test_invalid_last_at_never_sorted_by_its_number(self):
+        # each pair is in input order but reversed numeric order: a value wrongly treated as valid would swap them
+        pairs = [(False, True), (float("-inf"), float("inf")), (-(10**400), 10**400)]
+        def check(pair):
+            items = view(topic("first", last_at=pair[0]), topic("second", last_at=pair[1]))["items"]
+            self.assertEqual([i["topicId"] for i in items], ["first", "second"])
+        each(self, pairs, check)
+        each(self, [True, float("inf"), 10**400], lambda bad: self.assertEqual(
+            [i["topicId"] for i in view(topic("bad", last_at=bad), topic("neg", last_at=-5))["items"]], ["neg", "bad"]))
+
     def test_only_first_current_in_output_order(self):
         out = view(topic("old", last_at=NOW - 99, current=True), topic("new", last_at=NOW, current=True))
         self.assertEqual([(i["topicId"], i["current"]) for i in out["items"]], [("new", True), ("old", False)])
@@ -103,6 +129,12 @@ class ToFaceTests(unittest.TestCase):
     def test_ago_result_used_as_is(self):
         self.assertEqual(view(topic(last_at=NOW - 86400 * 3), tz="bad")["items"][0]["ageLabel"],
                          ago(NOW - 86400 * 3, NOW, "bad"))
+
+    def test_tz_is_forwarded(self):
+        then = NOW - 12 * 3600  # crosses local midnight under tz 180 but not under -600
+        self.assertNotEqual(ago(then, NOW, 180), ago(then, NOW, -600))
+        for tz in (180, -600):
+            self.assertEqual(view(topic(last_at=then), tz=tz)["items"][0]["ageLabel"], ago(then, NOW, tz), tz)
 
 
 class NegativeTests(unittest.TestCase):
@@ -141,6 +173,25 @@ class NegativeTests(unittest.TestCase):
                     self.assertEqual(len(out["items"]), 1)
         self.assertEqual(view(topic(title="a\u202eb\x00"))["items"][0]["title"], "ab")
         self.assertEqual(view(topic(summary=_Text("S")))["items"][0]["summary"], "S")
+
+    def test_raising_or_forged_class_never_raises(self):
+        def check(fake):
+            self.assertEqual(topics_view.clean(fake, 9), "")
+            self.assertEqual(topics_view.to_face(fake, NOW), EMPTY)
+            self.assertEqual(topics_view.to_face({"group": fake, "topics": fake}, NOW), EMPTY)
+            out = topics_view.to_face({"group": "G", "topics": [fake, topic("ok", title=fake), topic("ok", summary=fake)]}, NOW)
+            self.assertEqual([(i["topicId"], i["summary"]) for i in out["items"]], [("ok", "")])
+        each(self, [_Forged(cls) for cls in (str, dict, list, int, 5, None)] + [_RaisingClass()], check)
+
+    def test_forged_class_on_real_subclass_uses_true_type(self):
+        class Text(str):
+            __class__ = property(lambda self: int)
+        class Topic(dict):
+            __class__ = property(lambda self: str)
+        class Topics(list):
+            __class__ = property(lambda self: dict)
+        out = topics_view.to_face(Topic(group=Text("G"), topics=Topics([Topic(topic("ok", Text("T")))])), NOW)
+        self.assertEqual((out["groupLabel"], [(i["topicId"], i["title"]) for i in out["items"]]), ("G", [("ok", "T")]))
 
     def test_bad_ids_skipped(self):
         bad = ["", "a b", "a/b", "a\\b", "x" * 65, " a", "ş", None, 1, ["a"]]
