@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_port.CommandTests": 1.0,
+    "tests.test_face_port.FakeServiceTests": 1.0,
+    "tests.test_face_port.PresentTests": 1.0,
+    "tests.test_face_port.SafetyTests": 1.2,
+    "tests.test_face_shell.ShellWindowTests": 3.0,
+    "tests.test_face_shell.StartTests": 1.0,
+    "tests.test_face_shell.StaticTests": 1.0,
+    "tests.test_face_topics_view.CleanTests": 1.0,
+    "tests.test_face_topics_view.NegativeTests": 1.0,
+    "tests.test_face_topics_view.ToFaceTests": 1.0
+  }
+}

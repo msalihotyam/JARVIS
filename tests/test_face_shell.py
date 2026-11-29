@@ -110,6 +110,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module == "jarvis.face" and names == {"board"}
     if file_name == "pair_show.py":
         return module == "math" and names == {"math"}
+    if file_name == "topics_view.py":  # FACETOPICSVIEW1B: regex + the age phrase only
+        return (module == "re" and names == {"re"}) or (module == "jarvis.face.timefmt" and names == {"ago"})
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -298,6 +300,16 @@ class StaticTests(unittest.TestCase):
             for source in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=source):
                     self.assertFalse(all(_import_ok("local_service.py", m, n) for m, n in _imports(source)))
+    def test_topics_view_import_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "topics_view.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, {"re": {"re"}, "jarvis.face.timefmt": {"ago"}})
+        for path in FACE.glob("*.py"):
+            if path.name not in {"topics_view.py", "timefmt.py", "board_view.py"}:
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, "jarvis.face.timefmt", {"ago"}))
+        for module, names in (("jarvis.face.timefmt", {"ago", "x"}), ("jarvis.face", {"timefmt"}), ("math", {"math"}),
+                              ("dataclasses", {"dataclass"}), ("socket", {"socket"})):
+            self.assertFalse(_import_ok("topics_view.py", module, names), module)
 
     def test_only_urllib_parse_is_allowed_from_the_url_and_network_modules(self) -> None:
         refused = ["import urllib", "import urllib.request", "from urllib import request", "from urllib import parse",
