@@ -92,7 +92,14 @@ TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
 REMAINING_FACE_NAMES = {"port", "timefmt"}
 
 
+NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
+NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
+
+
 def _import_ok(file_name: str, module, names: set) -> bool:
+    if file_name == "net_server.py":  # FACENET1 gap-only: plain stdlib imports plus three face siblings
+        return (module in NET_SERVER_IMPORTS and names == {module}) or (
+            module == "jarvis.face" and names == NET_SERVER_FACE_NAMES)
     if file_name == "pair_form.py":
         return module in {"dataclasses", "ipaddress", "jarvis.face.port"}
     if file_name == "status_word.py":
@@ -173,6 +180,8 @@ class StaticTests(unittest.TestCase):
                "threading": {"mic.py", "devices.py", "local_service.py"},
                "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
+            if path.name == "net_server.py":  # net_server.py holds its own exact allowance
+                continue
             for module in ("stat", "struct", "wave", "tempfile", "threading"):
                 if path.name not in own.get(module, {"mic.py"}):
                     with self.subTest(file=path.name, module=module):
@@ -418,6 +427,24 @@ class StaticTests(unittest.TestCase):
                 with self.subTest(source=denied):
                     self.assertFalse(any(_import_ok("wire.py", m, n) for m, n in _imports(denied)))
 
+    def test_the_net_server_branch_allows_exactly_its_imports(self) -> None:
+        used = list(_imports((FACE / "net_server.py").read_text(encoding="utf-8")))
+        self.assertTrue(all(_import_ok("net_server.py", m, n) for m, n in used))
+        self.assertEqual({m for m, _ in used}, NET_SERVER_IMPORTS | {"jarvis.face"})
+        for module in ("subprocess", "os", "sys", "pathlib", "http", "http.server", "http.client", "urllib",
+                       "urllib.request", "ssl", "json", "socketserver", "hmac", "ctypes", "jarvis.core"):
+            for denied in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=denied):
+                    self.assertFalse(any(_import_ok("net_server.py", m, n) for m, n in _imports(denied)))
+        for names in ({"local_pair"}, {"local_service"}, NET_SERVER_FACE_NAMES | {"keystore"}, {"port"}):
+            self.assertFalse(_import_ok("net_server.py", "jarvis.face", names), names)
+        for path in FACE.glob("*.py"):  # the extra modules stay refused for every other face file
+            if path.name in {"net_server.py", "pair_form.py", "wire.py", "board_view.py"}:
+                continue
+            for module, names in (("socket", {"socket"}), ("jarvis.face", NET_SERVER_FACE_NAMES)):
+                with self.subTest(file=path.name, module=module):
+                    self.assertFalse(_import_ok(path.name, module, names))
+
     def test_the_timefmt_branch_allows_exactly_math_and_two_datetime_names(self) -> None:
         used = dict(_imports((FACE / "timefmt.py").read_text(encoding="utf-8")))
         self.assertEqual(used, {"math": {"math"}, "datetime": TIMEFMT_DATETIME_NAMES})
@@ -446,6 +473,8 @@ class StaticTests(unittest.TestCase):
         for name in port_granted & {p.name for p in FACE.glob("*.py")}:  # a stale skip must not hide a later change
             self.assertTrue(_import_ok(name, "jarvis.face.port", {"jarvis.face.port"}))
         for path in FACE.glob("*.py"):
+            if path.name == "net_server.py":  # net_server.py holds its own exact allowance
+                continue
             for module in ("socket", "subprocess", "jarvis.face.port"):
                 if module == "jarvis.face.port" and path.name in port_granted:
                     continue

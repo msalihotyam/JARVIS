@@ -1,0 +1,389 @@
+"""FACENET1: the face port's network end. Fake connections drive handle_connection; one real loopback socket."""
+import ast
+import ipaddress
+import re
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from jarvis.face import devices, net_server, port, wire
+from tests.adversarial import HOSTILE_JSON, deep_json, each
+
+NOW = 1_000_000.0
+VIEW = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok")
+TAIL = "100.64.0.7"
+LINE = re.compile(r"face_net route=\S+ device=\S+ status=\d+ bytes=\d+ ms=\d+")
+SOURCE = Path(net_server.__file__)
+
+
+class FakeConn:
+    """recv hands out data; when slow is the fake monotonic list, an empty buffer times out and moves it 1 s."""
+
+    def __init__(self, data=b"", slow=None):
+        self.data, self.slow, self.sent, self.closed = data, slow, b"", False
+
+    def settimeout(self, _seconds):
+        pass
+
+    def recv(self, size):
+        if not self.data and self.slow is not None:
+            self.slow[0] += 1.0
+            raise socket.timeout()
+        piece, self.data = self.data[:size], self.data[size:]
+        return piece
+
+    def sendall(self, data):
+        self.sent += data
+
+    def close(self):
+        self.closed = True
+
+
+class BrokenService:
+    def view(self):
+        raise RuntimeError("view")
+
+    def send(self, _command):
+        raise RuntimeError("send")
+
+
+def req(method, target, body=b"", key=None, ctype="application/json", extra=""):
+    lines = [f"{method} {target} HTTP/1.1", "Host: x"]
+    if key is not None:
+        lines.append(f"Authorization: Bearer {key}")
+    if method == "POST":
+        lines += [f"Content-Type: {ctype}", f"Content-Length: {len(body)}"]
+    return ("\r\n".join(lines) + "\r\n" + extra + "\r\n").encode("latin-1") + body
+
+
+def cmd(name, **fields):
+    return wire.encode_command(port.validate({"name": name, **fields}, VIEW))
+
+
+D2 = {"send_text": {"text": "hi"}, "set_mode": {"mode": "sesli"}, "talk_start": {}, "talk_stop": {},
+      "talk_cancel": {}, "transcript_clear": {"blob_id": "0" * 32}}
+
+
+class Harness:
+    def __init__(self, case, local=False, service=None, sink=None, **options):
+        tmp = tempfile.TemporaryDirectory()
+        case.addCleanup(tmp.cleanup)
+        self.registry = devices.Registry(tmp.name)
+        self.service = service or port.FakeService((VIEW,))
+        self.mono, self.sleeps, self.lines, self.blobs = [0.0], [], [], []
+        self.local = self.pair(net_server_local_name()) if local else None
+        options = {"view_wait": 0, "poll": 0, "clock": lambda: NOW, "monotonic": lambda: self.mono[0],
+                   "sleep": self.sleeps.append, "log": self.lines.append, **options}
+        self.server = net_server.Server(self.service, self.registry, net_server.LOOPBACK, 0, (),
+                                        sink or self.sink, self.local[0] if local else None, **options)
+
+    def sink(self, kind, name, body):
+        self.blobs.append((kind, name, body))
+        return "b1"
+
+    def pair(self, name="phone"):
+        paired = self.registry.pair(self.registry.issue_code(NOW), name, NOW)
+        return paired.device.id, paired.key
+
+    def ask(self, raw, peer=TAIL, slow=False):
+        conn = FakeConn(raw, self.mono if slow else None)
+        self.server.handle_connection(conn, peer)
+        assert conn.closed
+        head, _, body = conn.sent.partition(b"\r\n\r\n")
+        return (int(head.split(b" ")[1]) if head else 0), body
+
+
+def net_server_local_name():
+    return "local window"  # local_pair.LOCAL_NAME; the server never imports local_pair
+
+
+class RouteTests(unittest.TestCase):
+    def test_the_four_routes_answer(self):
+        h = Harness(self)
+        code = h.registry.issue_code(NOW)
+        status, body = h.ask(req("POST", "/pair", wire.encode_pair_request(code, "phone")))
+        self.assertEqual(status, 200)
+        device, key = wire.decode_pair_response(body)
+        self.assertEqual(h.registry.check(key, NOW), device)
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        _boot, version, view = wire.decode_view(body)
+        self.assertEqual((version, view), (1, VIEW))
+        self.assertEqual(h.ask(req("GET", f"/view?since={version}", key=key)), (204, b""))
+        status, body = h.ask(req("POST", "/command", cmd("send_text", text="hi"), key=key))
+        self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)))
+        self.assertEqual(len(h.service.commands), 1)
+        extra = "".join(f"{k}: {v}\r\n" for k, v in wire.encode_blob_headers("audio", "a.wav").items())
+        status, body = h.ask(req("POST", "/blob", b"abc", key, net_server.BLOB_TYPE, extra))
+        self.assertEqual((status, wire.decode_blob_response(body)), (200, (None, "b1")))
+        self.assertEqual(h.blobs, [("audio", "a.wav", b"abc")])
+        self.assertEqual(len(h.lines), 5)
+        for line in h.lines:
+            self.assertRegex(line, LINE)
+            self.assertNotIn(key, line)
+            self.assertNotIn(code, line)
+
+    def test_remote_d2_names_reach_the_service(self):
+        h = Harness(self)
+        _device, key = h.pair()
+        for name, fields in D2.items():
+            status, body = h.ask(req("POST", "/command", cmd(name, **fields), key=key))
+            self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)), name)
+        self.assertEqual([c.name for c in h.service.commands], list(D2))
+
+    def test_remote_forbidden_names_never_reach_the_service(self):
+        h = Harness(self, local=True)
+        _device, key = h.pair()
+        for peer in (TAIL, net_server.LOOPBACK):  # a remote device on 127.0.0.1 stays remote
+            for name in ("attach_screenshot", "pair_code"):
+                status, body = h.ask(req("POST", "/command", cmd(name), key=key), peer)
+                refusal, result = wire.decode_command_response(body)
+                self.assertEqual((status, refusal, result), (200, port.Refusal("local_only"), None))
+        self.assertEqual((h.service.commands, h.service.refused), ([], []))
+        self.assertIsNone(h.registry._code)
+
+    def test_local_window_may_ask_a_pair_code_that_is_never_logged(self):
+        h = Harness(self, local=True)
+        status, body = h.ask(req("POST", "/command", cmd("pair_code"), key=h.local[1]), net_server.LOOPBACK)
+        refusal, result = wire.decode_command_response(body, pair_code=True)
+        self.assertEqual((status, refusal), (200, None))
+        self.assertIsNotNone(result)
+        self.assertIsNotNone(h.registry._code)
+        self.assertEqual(h.service.commands, [])
+        for line in h.lines:
+            self.assertRegex(line, LINE)
+            self.assertNotRegex(line, r"\d{8}")
+
+    def test_local_key_from_a_tailnet_peer_is_401(self):
+        h = Harness(self, local=True)
+        self.assertEqual(h.ask(req("POST", "/command", cmd("pair_code"), key=h.local[1]), TAIL), (401, b""))
+        self.assertEqual((h.sleeps, h.service.commands, h.server.counts["unauthorized"]), ([0.25], [], 1))
+        self.assertIsNone(h.registry._code)
+
+    def test_without_a_local_device_nobody_is_local(self):
+        h = Harness(self)
+        _device, key = h.pair(net_server_local_name())
+        status, body = h.ask(req("POST", "/command", cmd("pair_code"), key=key), net_server.LOOPBACK)
+        self.assertEqual((status, wire.decode_command_response(body)[0]), (200, port.Refusal("local_only")))
+        self.assertIsNone(h.registry._code)
+
+
+class BindTests(unittest.TestCase):
+    def test_bind_matrix(self):
+        never = ("0.0.0.0", "::", "8.8.8.8", "10.0.0.5", "172.16.0.1", "192.168.1.2", "localhost", "127.0.0.2",
+                 "::ffff:100.64.0.7", "100.128.0.1", "100.064.0.7", " 100.64.0.7", None, 1)
+        each(self, never, lambda bind: self.assertEqual(net_server.bind_check(bind, [bind]), "bind"))
+        self.assertEqual(net_server.bind_check("", [TAIL]), "disabled")
+        self.assertIsNone(net_server.bind_check(net_server.LOOPBACK, []))
+        self.assertIsNone(net_server.bind_check(TAIL, [TAIL]))
+        self.assertEqual(net_server.bind_check(TAIL, []), "absent")
+        self.assertEqual(net_server.bind_check(TAIL, lambda: 1 / 0), "absent")
+        wide = (ipaddress.ip_network("0.0.0.0/0"),)
+        self.assertEqual(net_server.bind_check("8.8.8.8", ["8.8.8.8"], wide), "bind")
+        self.assertEqual(net_server.bind_check(TAIL, [TAIL], wide), "bind")
+
+    def test_serve_refusals_never_open_a_socket(self):
+        opened = []
+        cases = (("0.0.0.0", 0, {}, "bind"), ("", 0, {}, "disabled"), (net_server.LOOPBACK, 70000, {}, "port"),
+                 (net_server.LOOPBACK, 0, {"bogus": 1}, "options"))
+        for bind, number, extra, why in cases:
+            got = net_server.serve(port.FakeService((VIEW,)), None, bind, number, (), None,
+                                   socket_factory=lambda: opened.append(1), **extra)
+            self.assertEqual(got, port.Refusal(why), bind)
+        self.assertEqual(opened, [])
+
+    def test_an_absent_tailnet_address_retries_the_same_address(self):
+        seen, bound = [], []
+
+        def interfaces():
+            seen.append(1)
+            return [TAIL] if len(seen) > 2 else []  # serve()'s own check, one absent retry, then up
+
+        class Listener:
+            def bind(self, address):
+                bound.append(address)
+
+            def listen(self, _n):
+                pass
+
+            def settimeout(self, _s):
+                pass
+
+            def getsockname(self):
+                return bound[-1]
+
+            def accept(self):
+                time.sleep(0.01)
+                raise socket.timeout()
+
+            def close(self):
+                pass
+
+        server = net_server.serve(port.FakeService((VIEW,)), None, TAIL, net_server.PORT, interfaces, None,
+                                  socket_factory=Listener)
+        self.assertTrue(server.listening.wait(10))
+        self.assertEqual(server.stop(), "stopped")
+        self.assertEqual((bound, server.counts["bind_retries"]), ([(TAIL, net_server.PORT)], 1))
+
+
+class RequestMatrixTests(unittest.TestCase):
+    def test_bad_requests_answer_empty_and_the_server_keeps_serving(self):
+        h = Harness(self)
+        _device, key = h.pair()
+        good = cmd("send_text", text="hi")
+        not_found = [req("PUT", "/view"), req("GET", "/command"), req("POST", "/view", b"{}"),
+                     req("GET", "/view/../x"), req("GET", "//view"), req("GET", "/%2e%2e/view"),
+                     req("GET", "/VIEW"), req("GET", "/")]
+        bad = [req("POST", "/command?x=1", good, key), req("GET", "/view", key=key, extra="X-A: " + "a" * 9000 + "\r\n"),
+               req("POST", "/command", good, key) + b"x", req("POST", "/command", good, key, extra="Transfer-Encoding: chunked\r\n"),
+               req("POST", "/command", good, key, extra="Content-Encoding: gzip\r\n"), req("POST", "/command", good, key, ctype=""),
+               req("POST", "/command", b"\xff\xfe", key), req("POST", "/command", deep_json(1000).encode(), key),
+               req("POST", "/blob", b"x" * 9, key, net_server.BLOB_TYPE), b"GET /view\r\n\r\n", b"GET /view HTTP/1.1\r\n\xff: x\r\n\r\n"]
+        bad += [req("POST", "/command", text.encode(), key) for text in HOSTILE_JSON]
+        cases = [(404, raw) for raw in not_found] + [(400, raw) for raw in bad]
+
+        def check(case):
+            self.assertEqual(h.ask(case[1]), (case[0], b""))
+            self.assertEqual(h.ask(req("GET", "/view?since=0", key=key))[0], 200)
+
+        each(self, cases, check)
+        self.assertEqual((h.service.commands, h.blobs, h.server.counts["crashes"]), ([], [], 0))
+
+    def test_short_body_is_unanswered_and_slow_sender_gets_400(self):
+        h = Harness(self)
+        _device, key = h.pair()
+        self.assertEqual(h.ask(req("POST", "/command", cmd("send_text", text="hi"), key)[:-3]), (0, b""))
+        self.assertIn("status=0", h.lines[-1])
+        self.assertEqual(h.ask(b"GET /view HTTP/1.1\r\n", slow=True), (400, b""))
+        self.assertGreaterEqual(h.mono[0], net_server.READ_TIMEOUT)
+        self.assertEqual(h.service.commands, [])
+
+    def test_a_crash_answers_500_and_the_next_request_is_served(self):
+        h = Harness(self, service=BrokenService(), sink=lambda *_: 42)
+        _device, key = h.pair()
+        self.assertEqual(h.ask(req("GET", "/view?since=0", key=key)), (500, b""))
+        extra = "".join(f"{k}: {v}\r\n" for k, v in wire.encode_blob_headers("audio", "a.wav").items())
+        self.assertEqual(h.ask(req("POST", "/blob", b"abc", key, net_server.BLOB_TYPE, extra)), (500, b""))
+        self.assertEqual(h.server.counts["crashes"], 2)
+        code = h.registry.issue_code(NOW)
+        self.assertEqual(h.ask(req("POST", "/pair", wire.encode_pair_request(code, "tab")))[0], 200)
+
+
+class AuthTests(unittest.TestCase):
+    def test_every_bad_key_is_one_401_with_the_same_delay(self):
+        h = Harness(self)
+        _device, key = h.pair()
+        gone_id, gone = h.pair("old")
+        h.registry.revoke(gone_id)
+        wrong = key[:-1] + ("0" if key[-1] != "0" else "1")
+        headers = ["", "Authorization: Basic abc\r\n", "Authorization: Bearer \r\n", "Authorization: bearer " + key + "\r\n",
+                   "Authorization: Bearer " + wrong + "\r\n", "Authorization: Bearer " + gone + "\r\n"]  # a non-ascii head is a 400 before auth
+        for i, extra in enumerate(headers):
+            peer = f"100.64.1.{i}"
+            self.assertEqual(h.ask(req("GET", "/view?since=0", extra=extra), peer), (401, b""), i)
+            self.assertEqual(h.ask(req("POST", "/command", cmd("send_text", text="hi"), extra=extra), peer), (401, b""), i)
+        self.assertEqual(h.sleeps, [net_server.AUTH_DELAY] * (2 * len(headers)))
+        self.assertEqual(h.service.commands, [])
+        for line in h.lines:
+            self.assertIn("device=- status=401", line)
+
+    def test_a_locked_address_is_refused_even_with_the_right_key(self):
+        h = Harness(self)
+        _device, key = h.pair()
+        for _ in range(net_server.MAX_FAILURES):
+            self.assertEqual(h.ask(req("GET", "/view?since=0", key="0" * len(key)))[0], 401)
+        self.assertEqual(h.ask(req("GET", "/view?since=0", key=key), "100.64.0.8")[0], 200)
+        self.assertEqual(h.ask(req("GET", "/view?since=0", key=key)), (401, b""))
+        self.assertEqual(len(set(h.sleeps)), 1)
+        h.mono[0] += net_server.LOCK_SECONDS + 1
+        self.assertEqual(h.ask(req("GET", "/view?since=0", key=key))[0], 200)
+
+    def test_pair_flood_burns_the_code_and_caps_devices(self):
+        h = Harness(self)
+        code = h.registry.issue_code(NOW)
+        miss = "1" * 8 if code != "1" * 8 else "2" * 8
+        for i in range(5):
+            self.assertEqual(h.ask(req("POST", "/pair", wire.encode_pair_request(miss, "x")), f"100.64.2.{i}"), (401, b""))
+        self.assertEqual(h.ask(req("POST", "/pair", wire.encode_pair_request(code, "x")), "100.64.2.9"), (401, b""))
+        self.assertEqual(h.registry.list(), ())
+        for i in range(devices.MAX_DEVICES):
+            h.pair(f"d{i}")
+        code = h.registry.issue_code(NOW)
+        if type(code) is str:
+            self.assertEqual(h.ask(req("POST", "/pair", wire.encode_pair_request(code, "five")))[0], 401)
+        self.assertEqual(sum(not d.revoked for d in h.registry.list()), devices.MAX_DEVICES)
+
+
+class WaiterTests(unittest.TestCase):
+    def test_a_third_wait_releases_the_oldest_and_stop_releases_the_rest(self):
+        h = Harness(self, view_wait=60, poll=0.01)
+        device, key = h.pair()
+        results = {}
+
+        def wait(n):
+            results[n] = h.ask(req("GET", "/view?since=1", key=key))
+
+        threads = [threading.Thread(target=wait, args=(n,), daemon=True) for n in range(3)]
+        for n, thread in enumerate(threads):
+            thread.start()
+            for _ in range(500):
+                if n == 2 or len(h.server._waiters.get(device, [])) == n + 1:
+                    break
+                time.sleep(0.01)
+        threads[0].join(5)
+        self.assertEqual(results.get(0), (204, b""))
+        self.assertEqual(h.server.stop(), "stopped")
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(results, {0: (204, b""), 1: (204, b""), 2: (204, b"")})
+
+
+class SocketTests(unittest.TestCase):
+    def test_one_real_loopback_socket_and_a_busy_second_connection(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        lines = []
+        server = net_server.serve(port.FakeService((VIEW,)), devices.Registry(tmp.name), net_server.LOOPBACK, 0, (),
+                                  None, max_connections=1, auth_delay=0, read_timeout=3, clock=lambda: NOW,
+                                  log=lines.append)
+        self.addCleanup(server.stop)
+        self.assertTrue(server.listening.wait(5))
+        first = socket.create_connection((net_server.LOOPBACK, server.port), timeout=5)
+        self.addCleanup(first.close)
+        for _ in range(500):
+            if server._active == 1:
+                break
+            time.sleep(0.01)
+        second = socket.create_connection((net_server.LOOPBACK, server.port), timeout=5)
+        self.addCleanup(second.close)
+        try:
+            self.assertEqual(second.recv(1), b"")
+        except (ConnectionResetError, ConnectionAbortedError):
+            pass
+        first.sendall(req("GET", "/view?since=0"))
+        answer = b""
+        while chunk := first.recv(4096):
+            answer += chunk
+        self.assertTrue(answer.startswith(b"HTTP/1.1 401 "), answer[:40])
+        self.assertEqual(server.counts["busy"], 1)
+        self.assertEqual(server.stop(), "stopped")
+        self.assertRegex(lines[0], LINE)
+
+
+class StaticTests(unittest.TestCase):
+    def test_stdlib_only_and_no_file_or_process_surface(self):
+        text = SOURCE.read_text(encoding="utf-8")
+        plain, froms = set(), set()
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Import):
+                plain |= {a.name for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                froms.add((node.module, tuple(a.name for a in node.names)))
+        self.assertEqual(plain, {"hashlib", "ipaddress", "socket", "threading", "time"})
+        self.assertEqual(froms, {("jarvis.face", ("devices", "port", "wire"))})
+        for word in ("subprocess", "os.system", "http.server", "SimpleHTTPRequestHandler", "open(", "environ",
+                     "local_service", "local_pair", "talk_card", "def heartbeat", "project_folders"):
+            self.assertNotIn(word, text, word)
