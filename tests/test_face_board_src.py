@@ -1,0 +1,226 @@
+"""FACEBOARDSRC1: plain board values for the conveyor pane, taken from board.read only (fixtures, injected clock)."""
+from __future__ import annotations
+
+import ast
+import dataclasses
+import json
+import re
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from jarvis.face import board, board_src, board_view
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+
+SOURCE = Path(board_src.__file__)
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+NOW = datetime.fromisoformat("2026-11-27T00:35:00+03:00")
+UPDATED = datetime.fromisoformat("2026-11-27T00:30:01+03:00")
+RESET = datetime.fromisoformat("2026-12-03T22:00:00+03:00")
+KEYS = {"lanes_running", "lanes_max", "waiting_for_salih", "ready_count", "today_passed", "usage_pct", "plan_pct",
+        "projected_pct", "reset_at", "updated", "stale", "lanes", "queue_head"}
+FULL = board.Board(lanes_running=2, lanes_max=8, waiting_for_salih=1, usage_pct=63, plan_pct=60.0, reset_at=RESET,
+                   projected_pct=105.5, today_finished=9, today_passed=7,
+                   lanes=(board.Lane("A1", "Örnek iş", "Kontrol"), board.Lane("A2", "Örnek iki", "Hazırlık")),
+                   queue_head=("Sonraki iş", None), updated=UPDATED, stale=False)
+FULL_VALUES = {"lanes_running": 2, "lanes_max": 8, "waiting_for_salih": 1, "today_passed": 7, "usage_pct": 63,
+               "plan_pct": 60.0, "projected_pct": 105.5, "reset_at": RESET.timestamp(), "updated": UPDATED.timestamp(),
+               "stale": False, "lanes": [{"id": "A1", "doing": "Kontrol"}, {"id": "A2", "doing": "Hazırlık"}],
+               "queue_head": ["Sonraki iş", None]}
+GOOD = {"v": 1, "updated": "2026-11-27T00:30:01+03:00", "conveyor": {"lanes_max": 8},
+        "usage": {"pct": 63, "plan_pct": 60.0, "reset_at": "2026-12-03T22:00:00+03:00", "projected_pct_at_reset": 105.5},
+        "lanes": [{"id": "A1", "title": "Örnek iş", "activity": "Kontrol"},
+                  {"id": "A2", "title": "Örnek iki", "activity": "Hazırlık"}],
+        "queue": [{"title": "Sonraki iş"}],
+        "attention": [{"id": "A3", "reason": "Örnek karar", "since": "2026-11-27T00:00:00+03:00"}],
+        "today": {"finished": 9, "passed": 7}}
+
+_SEEN: list[str] = []
+_RECORD = [False]
+
+
+def _audit(event: str, args: tuple) -> None:
+    if not _RECORD[0]:
+        return
+    if event == "open" and ("jarvis.db" in str(args[0]) or re.search(r"[wax+]", str(args[1] or ""))):
+        _SEEN.append(f"open {args[0]} {args[1]}")
+    elif event.split(".")[0] in ("socket", "sqlite3", "subprocess", "urllib", "http", "winreg") or event in (
+            "os.mkdir", "os.rmdir", "os.remove", "os.rename", "os.replace", "os.truncate", "os.chmod", "os.link",
+            "os.symlink", "os.utime", "os.system", "os.startfile", "shutil.rmtree", "msvcrt.locking"):
+        _SEEN.append(event)
+
+
+sys.addaudithook(_audit)
+
+
+class Clock:
+    def __init__(self, now: object = NOW) -> None:
+        self.now, self.calls = now, 0
+
+    def __call__(self) -> object:
+        self.calls += 1
+        return self.now
+
+
+class Watched(unittest.TestCase):
+    def watch(self, call):
+        _SEEN.clear()
+        _RECORD[0] = True
+        try:
+            return call()
+        finally:
+            _RECORD[0] = False
+            self.assertEqual(_SEEN, [], "a write, lock, network or process event")
+
+
+class ValuesTests(Watched):
+    def test_a2_full_board_maps_to_the_board_view_keys_only(self) -> None:
+        result = board_src.values(FULL)
+        self.assertEqual(result, FULL_VALUES)
+        self.assertLessEqual(result.keys(), KEYS)
+
+    def test_n2_full_shape_and_types_match_board_view_input(self) -> None:
+        result = board_src.values(FULL)
+        self.assertEqual(KEYS - result.keys(), {"ready_count"})  # no board source
+        for key in ("lanes_running", "lanes_max", "waiting_for_salih", "today_passed"):
+            self.assertIs(type(result[key]), int, key)
+        for key in ("usage_pct", "plan_pct", "projected_pct"):
+            self.assertIn(type(result[key]), (int, float), key)
+            self.assertTrue(0 <= result[key] <= 200, key)
+        for key in ("reset_at", "updated"):
+            self.assertIs(type(result[key]), float, key)
+        self.assertIs(type(result["stale"]), bool)
+        self.assertIs(type(result["lanes"]), list)
+        self.assertIs(type(result["queue_head"]), list)
+        for lane in result["lanes"]:
+            self.assertIs(type(lane), dict)
+            self.assertLessEqual(lane.keys(), {"id", "doing", "since"})
+            self.assertNotIn("since", lane)  # board.Lane has no start time
+        face = board_view.to_face(result, NOW.timestamp())
+        self.assertEqual((face["state"], face["lanesRunning"], face["lanesMax"], face["waiting"], face["todayCount"]),
+                         ("ok", "2", "8", "1", "7"))
+        self.assertEqual([(r["id"], r["doing"]) for r in face["lanes"]], [("A1", "Kontrol"), ("A2", "Hazırlık")])
+        self.assertIn("sıradaki: Sonraki iş", face["idleLabel"])
+        self.assertTrue(face["resetLabel"])
+
+    def test_n1_empty_board_gives_only_stale(self) -> None:
+        self.assertEqual(board_src.values(board.Board()), {"stale": True})
+
+    def test_n1_each_missing_source_field_drops_only_its_key(self) -> None:
+        emitted = {f.name: f.name for f in dataclasses.fields(board.Board)}
+        emitted["today_finished"] = None  # not a board_view key
+        for field in dataclasses.fields(board.Board):
+            if field.name == "stale":
+                continue
+            with self.subTest(field=field.name):
+                result = board_src.values(dataclasses.replace(FULL, **{field.name: None}))
+                expected = dict(FULL_VALUES)
+                if emitted[field.name] is not None:
+                    del expected[emitted[field.name]]
+                self.assertEqual(result, expected)
+
+    def test_n1_lane_without_id_or_doing_keeps_its_row_without_that_key(self) -> None:
+        lanes = (board.Lane(None, "t", "Kontrol"), board.Lane("A2", "t", None), board.Lane(None, None, None))
+        result = board_src.values(dataclasses.replace(FULL, lanes=lanes, queue_head=()))
+        self.assertEqual(result["lanes"], [{"doing": "Kontrol"}, {"id": "A2"}, {}])
+        self.assertEqual(result["queue_head"], [])
+        self.assertEqual(board_src.values(dataclasses.replace(FULL, lanes=()))["lanes"], [])
+
+    def test_a4_times_are_epoch_seconds_and_unconvertible_times_are_left_out(self) -> None:
+        result = board_src.values(FULL)
+        self.assertEqual(result["updated"], 1795728601.0)
+        self.assertEqual(result["reset_at"], RESET.timestamp())
+
+        class Broken:
+            def timestamp(self):
+                raise OverflowError
+
+        each(self, (Broken(), "2026-11-27T00:30:01+03:00", 1795728601.0, object()) + HOSTILE_NUMBERS,
+             lambda value: self.assertNotIn("updated", board_src.values(dataclasses.replace(FULL, updated=value))))
+
+    def test_a5_hostile_inputs_never_raise_or_write(self) -> None:
+        class Exploding:
+            def __getattr__(self, name):
+                raise RecursionError(name)
+
+        def check(value: object) -> None:
+            result = self.watch(lambda: board_src.values(value))
+            self.assertIs(type(result), dict)
+            self.assertLessEqual(result.keys(), KEYS)
+        each(self, (None, object(), Exploding(), {}, [], FULL_VALUES) + HOSTILE_NUMBERS + HOSTILE_TEXT[:5], check)
+        self.assertEqual(board_src.values(Exploding()), {})
+        each(self, HOSTILE_NUMBERS, lambda value: self.watch(
+            lambda: board_src.values(dataclasses.replace(FULL, lanes=(value, Exploding()), queue_head=(value,)))))
+
+
+class LoaderTests(Watched):
+    def setUp(self) -> None:
+        # Inside tests/ so board.read's resolve check sees no 8.3 TEMP name.
+        self.scratch = Path(self.enterContext(tempfile.TemporaryDirectory(dir=FIXTURES)))
+        self.pano = self.scratch / "build" / "pano"
+        self.pano.mkdir(parents=True)
+        self.path = self.pano / "conveyor_board.json"
+        self.path.write_text(json.dumps(GOOD), encoding="utf-8")
+
+    def test_a1_loader_returns_a_no_arg_callable_that_reads_through_board_read(self) -> None:
+        clock = Clock()
+        load = board_src.loader(self.path, clock, pano_dir=self.pano)
+        self.assertTrue(callable(load))
+        self.assertEqual(clock.calls, 0)
+        result = self.watch(load)
+        self.assertEqual(result, board_src.values(board.read(self.path, NOW, pano_dir=self.pano)))
+        expected = dict(FULL_VALUES, queue_head=["Sonraki iş"])
+        self.assertEqual(result, expected)
+        self.watch(load)
+        self.assertEqual(clock.calls, 2)  # a fresh time on every call
+
+    def test_a1_the_clock_decides_stale_on_each_call(self) -> None:
+        clock = Clock()
+        load = board_src.loader(self.path, clock, pano_dir=self.pano)
+        self.assertIs(load()["stale"], False)
+        clock.now = datetime.fromisoformat("2026-11-28T00:35:00+03:00")
+        self.assertIs(load()["stale"], True)
+
+    def test_a5_missing_file_bad_clock_and_hostile_paths_give_stale_only(self) -> None:
+        self.assertEqual(board_src.loader(self.pano / "none.json", Clock(), pano_dir=self.pano)(), {"stale": True})
+        self.assertEqual(board_src.loader(self.path, Clock(), pano_dir=self.scratch / "x")(), {"stale": True})
+
+        def raising():
+            raise RecursionError
+
+        def clock_check(clock: object) -> None:
+            result = self.watch(board_src.loader(self.path, clock, pano_dir=self.pano))
+            self.assertIs(result["stale"], True)
+            self.assertEqual(result["lanes_max"], 8)
+        each(self, (raising, lambda: None, lambda: "2026-11-27", lambda: 1795728901.0) +
+             tuple((lambda v=v: v) for v in HOSTILE_NUMBERS), clock_check)
+        self.assertIs(self.watch(board_src.loader(self.path, None, pano_dir=self.pano))["stale"], True)
+
+        local = tuple(p for p in HOSTILE_PATH_PARTS if not p.startswith(("\\\\", "//")))  # no UNC / network path
+        each(self, local, lambda part: self.assertEqual(
+            self.watch(board_src.loader(self.pano / part, Clock(), pano_dir=self.pano)), {"stale": True}))
+
+
+class StaticTests(unittest.TestCase):
+    def test_n3_no_write_mode_no_network_or_process_import(self) -> None:
+        text = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                for name in names:
+                    self.assertNotRegex(name, r"^(socket|subprocess|os|shutil|urllib|http|ssl|sqlite3|asyncio|"
+                                              r"threading|multiprocessing|pathlib|json|tempfile|io|msvcrt|jarvis\.face\.port)")
+            if isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
+                called = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+                self.assertNotIn(called, {"open", "write", "write_text", "write_bytes", "mkdir", "touch", "unlink",
+                                          "rename", "replace", "locking", "remove", "exec", "eval"})
+        self.assertNotRegex(text, r"['\"][rwax]?[wax+]b?['\"]")
+        self.assertNotIn("environ", text)
+        self.assertNotIn("getenv", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,6 +104,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "board_view.py":
         return (module == "collections.abc" and names == {"Mapping"}) or (
             module == "jarvis.face" and names == {"port", "timefmt"})
+    if file_name == "board_src.py":  # FACEBOARDSRC1: the board reader only
+        return module == "jarvis.face" and names == {"board"}
     if file_name == "pair_show.py":
         return module == "math" and names == {"math"}
     if file_name == "hotkey.py":
@@ -252,6 +254,20 @@ class StaticTests(unittest.TestCase):
                     for name in ("port", "timefmt"):
                         self.assertFalse(_import_ok(path.name, "jarvis.face", {name}))
         self.assertFalse(_import_ok("board_view.py", "jarvis.face", {"port", "timefmt", "board"}))
+
+    def test_board_src_import_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "board_src.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, {"jarvis.face": {"board"}})
+        for path in FACE.glob("*.py"):
+            if path.name != "board_src.py":
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, "jarvis.face", {"board"}))
+        for module, names in (("jarvis.face", {"board", "port"}), ("jarvis.face", {"port"}),
+                              ("jarvis.face", {"timefmt"}), ("jarvis.face.port", {"clean"}),
+                              ("datetime", {"datetime"}), ("json", {"json"}), ("pathlib", {"Path"}),
+                              ("socket", {"socket"}), ("subprocess", {"subprocess"}), ("os", {"os"})):
+            with self.subTest(module=module, names=names):
+                self.assertFalse(_import_ok("board_src.py", module, names))
 
     def test_the_local_service_allowance_is_for_local_service_py_only(self) -> None:
         for module in sorted(LOCAL_SERVICE_IMPORTS - SHELL_IMPORTS - PURE_IMPORTS):
