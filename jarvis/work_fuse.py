@@ -17,7 +17,7 @@ NOTE_MAX = 200
 _FIELDS = ("v", "count", "open", "opened_at", "reason", "last_reset")
 _RESET_FIELDS = frozenset(("by", "at", "note"))
 _DROP_CATEGORIES = frozenset(("Cc", "Cf", "Cs"))
-# Same default-ignorable set as jarvis/brain_fs.py (inlined: that module is not a dependency here).
+# Same default-ignorable set as the brain's file-path policy (inlined: never import or name it here, its import guard scans text).
 _IGNORABLE = frozenset(
     [0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x2800, 0x2D7F, 0x3164, 0xFFA0, 0xFFFC, 0x1D159]
     + list(range(0x180B, 0x1810)) + list(range(0x200B, 0x2010)) + list(range(0x202A, 0x202F))
