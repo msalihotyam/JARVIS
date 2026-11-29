@@ -113,6 +113,62 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(out["topics"][0]["title"], "c:d")
         self.assertEqual(out["topics"][0]["id"], view(Focus(None, "c:d"))["topics"][0]["id"])
 
+    # FACETOPICSRC1FIX2: isinstance trusts __class__; type() does not.
+    def test_class_spoofing_value_is_not_text(self):
+        class Pretender:
+            __class__ = str
+
+        class Raising:
+            @property
+            def __class__(self):
+                raise RuntimeError("class")
+
+        class SubAsInt(str):
+            __class__ = int
+
+        for value in (Pretender(), Raising(), b"bytes", 5):
+            with self.subTest(value=type(value).__name__):
+                out = view(Focus(value, value))
+                self.assert_shape(out)
+                self.assertEqual((out["group"], out["topics"]), ("", []))
+        out = view(Focus(SubAsInt("p"), SubAsInt("t")))
+        self.assertEqual((out["group"], out["topics"][0]["title"]), ("p", "t"))
+
+    def test_hostile_focus_field_reads_as_missing(self):
+        class Field:
+            def __init__(self, bad):
+                self.bad = bad
+
+            @property
+            def project(self):
+                if self.bad == "project":
+                    raise ValueError("project")
+                return "p"
+
+            @property
+            def topic(self):
+                if self.bad == "topic":
+                    raise RuntimeError("topic")
+                return "t"
+
+        self.assertEqual(view(Field("project"))["group"], "")
+        self.assertEqual(view(Field("project"))["topics"][0]["title"], "t")
+        self.assertEqual(view(Field("topic")), {"group": "p", "topics": []})
+
+    def test_nfc_after_dropped_char(self):
+        for gap in ("​", "‮", "﻿", "⁦"):
+            with self.subTest(gap=repr(gap)):
+                out = view(Focus("e" + gap + "́", "Bu" + gap + "̈tc" + gap + "̧e"))
+                self.assertEqual(out["group"], "é")
+                self.assertEqual(out["topics"][0]["title"], "Bütçe")
+        hangul = view(Focus(None, "ᄀ​ᅡ"))["topics"][0]["title"]
+        self.assertEqual(hangul, "가")
+
+    def test_cap_counts_nfc_form(self):
+        kept = view(Focus(None, "x" * 399 + "e​́"))["topics"]
+        self.assertEqual(kept[0]["title"], "x" * 399 + "é")
+        self.assertEqual(view(Focus(None, "x" * 400 + "e​́"))["topics"], [])
+
     def test_bad_focus_shapes(self):
         for focus in (None, object(), "text", {"project": "p", "topic": "t"}, Focus(["p"], {"t": 1})):
             with self.subTest(focus=repr(focus)[:80]):
@@ -162,7 +218,7 @@ class StaticTests(unittest.TestCase):
                 self.assertNotIn(node.func.id, {"open", "print", "exec", "eval"})
             elif isinstance(node, ast.FunctionDef):
                 self.assertNotEqual(node.name, "heartbeat")
-        self.assertEqual(mods, {"dataclasses.dataclass", "hashlib", "re", "jarvis.talk_label"})
+        self.assertEqual(mods, {"dataclasses.dataclass", "hashlib", "re", "unicodedata", "jarvis.talk_label"})
         for word in ("project_folders", "subprocess", "socket", "logging", "environ", "write"):
             self.assertNotIn(word, text)
 

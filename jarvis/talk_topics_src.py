@@ -9,6 +9,7 @@ stay empty / False (nothing invented).
 from dataclasses import dataclass
 import hashlib
 import re
+import unicodedata
 
 from jarvis import talk_label
 
@@ -27,9 +28,21 @@ def _text(value):
     collapsed; no lookalike swap, no length cap. "" when nothing is left."""
     try:
         # talk_label's own cleaning step, before its PC-title display formatting.
-        return talk_label._clean(value)
+        cleaned = talk_label._clean(value)
     except talk_label._Refused:
         return ""
+    # _clean normalizes before dropping, so a mark after a dropped char needs this pass.
+    return unicodedata.normalize("NFC", cleaned)
+
+
+def _field(focus, name):
+    try:
+        value = getattr(focus, name, None)
+    except Exception:  # a hostile focus object's field, not the store read
+        return None
+    # type() cannot be spoofed by a __class__ attribute; str.__str__ copies a str
+    # subclass to a plain str, so its overridden methods never run.
+    return str.__str__(value) if issubclass(type(value), str) else None
 
 
 def _topic_id(topic):
@@ -39,9 +52,7 @@ def _topic_id(topic):
 
 def _view(state):
     focus = state.focus  # a store error propagates: the caller's cache counts it
-    # str.__str__ copies a str subclass to a plain str, so its overridden methods never run.
-    project, topic = (str.__str__(v) if isinstance(v, str) else None
-                      for v in (getattr(focus, "project", None), getattr(focus, "topic", None)))
+    project, topic = _field(focus, "project"), _field(focus, "topic")
     topics = []
     title = _text(topic)
     if title:
