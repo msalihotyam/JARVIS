@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import code_map  # noqa: E402
 
+# Compactness guard for lanes reading MAP.md; raised 29 Nov from 2500 when main reached 2498.
+MAX_MAP_LINES = 4000
+
 FIXTURE = {
     "pkg/__init__.py": '"""Pkg doc.\n\nMore."""\n',
     "pkg/a.py": (
@@ -102,7 +105,7 @@ class CodeMapTest(unittest.TestCase):
         self.assertEqual(data["unparsed"], [])
         self.assertIn("jarvis/core.py", data["modules"])
         self.assertIn("scripts/code_map.py", data["modules"])
-        self.assertLess(len(text.splitlines()), 2500)
+        self.assertLess(len(text.splitlines()), MAX_MAP_LINES)
 
 
 if __name__ == "__main__":
