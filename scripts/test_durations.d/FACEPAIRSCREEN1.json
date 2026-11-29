@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_pair_screen_qml.PairScreenTests": 7.9,
+    "tests.test_face_pair_screen_qml.StaticContractTests": 1.0
+  }
+}
