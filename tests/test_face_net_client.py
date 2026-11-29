@@ -1,0 +1,481 @@
+"""FACENETC1C: the window's remote service against a fake face-port server on 127.0.0.1.
+
+The only network is a fake http.server bound to 127.0.0.1 on an ephemeral port that
+answers wire-encoded bodies; hostile answers come from tests.adversarial. No real
+talk/ directory, no database, no connector or model call.
+"""
+
+import ast
+import http.server
+import json
+import os
+import socket
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import jarvis.face.net_client as net_client
+import jarvis.face.port as face_port
+import jarvis.face.wire as wire
+from tests import adversarial
+
+KEY = "K" * 32
+KEY2 = "Nitro-key_" + "7" * 22
+CODE = "12345678"
+TEXT = {"name": "send_text", "text": "gizli mesaj 4711"}
+VIEW = face_port.ViewModel(rows=(), ring="idle", focus_label="", mode="sesli", window="ring", link="ok")
+Unavailable = net_client.ServiceUnavailable
+
+
+def answers(*items):
+    """Route answering items in order; the last one repeats; a callable item gets the request."""
+    items = list(items)
+
+    def route(seen):
+        item = items.pop(0) if len(items) > 1 else items[0]
+        return item(seen) if callable(item) else item
+    return route
+
+
+def held(hold):
+    """A long-poll answer the server holds until the test ends."""
+    def answer(seen):
+        hold.wait(10)
+        return 204, {}, b""
+    return answer
+
+
+def stream(data, pause=0.0):
+    """Body writer without Content-Length (read to EOF), optionally trickling."""
+    def write(out):
+        step = 1 if pause else 64 * 1024
+        for i in range(0, len(data), step):
+            out.write(data[i:i + step])
+            out.flush()
+            if pause:
+                time.sleep(pause)
+    return write
+
+
+def auth(seen):
+    return [v for k, v in seen["headers"].items() if k.lower() == "authorization"]
+
+
+class _Fake:
+    """Scriptable face-port server: routes map a path to (status, headers, body) or a route function."""
+
+    def __init__(self, case):
+        self.requests, self.routes = [], {}
+        self.changed = threading.Condition()
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _answer(self):
+                path, _, query = self.path.partition("?")
+                size = int(self.headers.get("Content-Length") or 0)
+                seen = {"method": self.command, "path": path, "query": query,
+                        "headers": dict(self.headers.items()), "body": self.rfile.read(size)}
+                with fake.changed:
+                    fake.requests.append(seen)
+                    fake.changed.notify_all()
+                answer = fake.routes.get(path, (404, {}, b""))
+                status, headers, body = answer(seen) if callable(answer) else answer
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                if type(body) is bytes:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if type(body) is bytes:
+                    self.wfile.write(body)
+                else:
+                    body(self.wfile)
+
+            do_GET = do_POST = _answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.handle_error = lambda request, address: None  # client hang-ups on capped bodies are expected
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        case.addCleanup(self.server.server_close)
+        case.addCleanup(self.server.shutdown)
+
+    def seen(self, path):
+        return [r for r in self.requests if r["path"] == path]
+
+    def wait(self, path, count):
+        with self.changed:
+            assert self.changed.wait_for(lambda: len(self.seen(path)) >= count, timeout=10)
+
+
+class _Spy:
+    """The real opener, recording each request's URL, method and timeout."""
+
+    def __init__(self):
+        self.inner, self.calls = net_client.build_opener(), []
+
+    def open(self, req, timeout):
+        self.calls.append((req.full_url, req.get_method(), timeout))
+        return self.inner.open(req, timeout=timeout)
+
+
+class _Base(unittest.TestCase):
+    def service(self, fake, key=KEY, **kwargs):
+        svc = net_client.RemoteService("127.0.0.1", fake.port, key, **kwargs)
+        self.addCleanup(svc.close)
+        return svc
+
+    def closer(self, svc):
+        """Route answer that stops the long poll after this request."""
+        def answer(seen):
+            svc.close()
+            return 204, {}, b""
+        return answer
+
+    def refused(self, *args):
+        with self.assertRaises(net_client.RemoteRefused) as caught:
+            net_client.RemoteService(*args)
+        return caught.exception.refusal
+
+    def assertRefusal(self, value, reason):
+        self.assertIs(type(value), face_port.Refusal)
+        self.assertEqual(value.reason, reason)
+
+
+class ConstructionTests(_Base):
+    def test_only_loopback_or_tailscale_ipv4_with_a_valid_port_is_accepted(self):
+        bad = (("8.8.8.8", 8765), ("192.168.1.5", 8765), ("localhost", 8765), ("nitro.local", 8765),
+               ("::1", 8765), ("[::1]", 8765), ("127.000.000.001", 8765), ("127.0.0.1 ", 8765),
+               ("127.0.0.1", 0), ("127.0.0.1", 80), ("127.0.0.1", 70000), ("127.0.0.1", "8765"),
+               ("127.0.0.1", True), (None, 8765))
+        adversarial.each(self, bad, lambda server: self.assertRefusal(self.refused(*server), "bad_server"))
+        self.assertIn("http://127.0.0.1:8765", repr(net_client.RemoteService("127.0.0.1", 8765)))
+        self.assertIn("100.64.0.1", repr(net_client.RemoteService("100.64.0.1", 8765)))
+
+    def test_a_bad_key_refuses_construction_and_no_key_appears_in_repr(self):
+        adversarial.each(self, ("short", "K" * 15, "K" * 513, KEY + " ", KEY + "/", 1, b"K" * 32), lambda key: (
+            self.assertRefusal(self.refused("127.0.0.1", 8765, key), "bad_key")))
+        self.assertNotIn(KEY, repr(net_client.RemoteService("127.0.0.1", 8765, KEY)))
+
+    def test_the_opener_has_no_proxy_redirect_or_error_handler(self):
+        handlers = net_client.build_opener().handlers
+        self.assertEqual([type(h) for h in handlers], [net_client._Handler])
+        for kind in (urllib_request.ProxyHandler, urllib_request.HTTPRedirectHandler,
+                     urllib_request.HTTPErrorProcessor, urllib_request.HTTPSHandler):
+            self.assertFalse(any(isinstance(h, kind) for h in handlers))
+
+    def test_connect_gets_three_seconds_then_the_route_timeout(self):
+        for route_timeout in (net_client.VIEW_TIMEOUT, net_client.CALL_TIMEOUT):
+            conn, sock = net_client._Conn("127.0.0.1", 8765, timeout=route_timeout), mock.Mock()
+            conn._create_connection = mock.Mock(return_value=sock)
+            conn.connect()
+            self.assertEqual(conn._create_connection.call_args.args[1], 3)
+            sock.settimeout.assert_called_with(route_timeout)
+        self.assertEqual((net_client.CONNECT_TIMEOUT, net_client.VIEW_TIMEOUT, net_client.CALL_TIMEOUT), (3, 30, 10))
+
+
+class CallTests(_Base):
+    def test_pair_then_submit_upload_and_view_carry_the_key_only_after_pairing(self):
+        fake, spy = _Fake(self), _Spy()
+        fake.routes = {"/pair": (200, {}, wire.encode_pair_response("dev1", KEY2)),
+                       "/command": (200, {}, wire.encode_command_response(face_port.Command("talk_cancel"),
+                                                                          "remote", "talk_cancel")),
+                       "/blob": (200, {}, wire.encode_blob_response("blob1")),
+                       "/view": (200, {}, wire.encode_view("b1", 2, VIEW))}
+        svc = self.service(fake, key=None, opener=spy)
+        self.assertEqual(svc.pair(CODE, "Nitro"), ("dev1", KEY2))
+        self.assertEqual(svc.submit({"name": "talk_cancel"}), face_port.Command("talk_cancel"))
+        self.assertEqual(svc.upload("file", "not 1.txt", b"\x00data"), "blob1")
+        self.assertTrue(svc._fetch(KEY2))
+        pair, command, blob, view = fake.requests
+        self.assertEqual(auth(pair), [])
+        self.assertEqual(wire.decode_pair_request(pair["body"]), (CODE, "Nitro"))
+        for seen in (command, blob, view):
+            self.assertEqual(auth(seen), ["Bearer " + KEY2])
+        self.assertEqual(wire.decode_command(command["body"]), face_port.Command("talk_cancel"))
+        self.assertEqual(wire.decode_blob_headers(blob["headers"]), ("file", "not 1.txt"))
+        self.assertEqual(blob["body"], b"\x00data")
+        base = "http://127.0.0.1:%d/" % fake.port
+        self.assertEqual([(url.split("?")[0], method, t) for url, method, t in spy.calls],
+                         [(base + "pair", "POST", 10), (base + "command", "POST", 10),
+                          (base + "blob", "POST", 10), (base + "view", "GET", 30)])
+
+    def test_without_a_key_only_pair_sends_anything(self):
+        fake = _Fake(self)
+        fake.routes["/pair"] = (401, {}, b"")
+        svc = self.service(fake, key=None)
+        self.assertRefusal(svc.view(), "unpaired")
+        self.assertRefusal(svc.submit(TEXT), "unpaired")
+        self.assertRefusal(svc.upload("file", "a.txt", b"x"), "unpaired")
+        self.assertIsNone(svc._thread)
+        self.assertEqual(fake.requests, [])
+        self.assertRefusal(svc.pair(CODE, "Nitro"), "pair_refused")
+        self.assertEqual([r["path"] for r in fake.requests], ["/pair"])
+        self.assertRefusal(svc.pair("123", "Nitro"), "malformed")
+        self.assertEqual(len(fake.requests), 1)
+
+    def test_a_pair_key_outside_the_keystore_rule_is_unavailable_and_leaves_it_unpaired(self):
+        fake = _Fake(self)
+        fake.routes["/pair"] = (200, {}, wire.encode_pair_response("dev1", "short"))
+        svc = self.service(fake, key=None)
+        self.assertRaises(Unavailable, svc.pair, CODE, "Nitro")
+        self.assertRefusal(svc.submit(TEXT), "unpaired")
+
+    def test_a_401_for_an_older_key_keeps_the_key_a_concurrent_pair_stored(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+
+        def pair_meanwhile(seen):
+            self.assertEqual(svc.pair(CODE, "Nitro"), ("dev1", KEY2))
+            return 401, {}, b""
+        fake.routes = {"/command": answers(pair_meanwhile), "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
+        self.assertRefusal(svc.submit(TEXT), "unpaired")
+        self.assertIsNot(type(svc.view()), face_port.Refusal)  # still paired with KEY2
+
+    def test_401_unpairs_and_nothing_is_retried_until_pair_succeeds(self):
+        fake = _Fake(self)
+        fake.routes = {"/command": (401, {}, b""), "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
+        svc = self.service(fake)
+        self.assertRefusal(svc.submit(TEXT), "unpaired")
+        self.assertRefusal(svc.submit(TEXT), "unpaired")
+        self.assertRefusal(svc.view(), "unpaired")
+        self.assertEqual([r["path"] for r in fake.requests], ["/command"])
+        svc.pair(CODE, "Nitro")
+        fake.routes["/command"] = (200, {}, wire.encode_command_response(face_port.Command("send_text", text="x"),
+                                                                         "remote", "send_text"))
+        self.assertEqual(svc.submit(TEXT).name, "send_text")
+        self.assertEqual(auth(fake.requests[-1]), ["Bearer " + KEY2])
+
+    def test_refusals_are_typed_port_refusals(self):
+        fake = _Fake(self)
+        fake.routes = {"/command": (200, {}, wire.encode_command_response(face_port.Refusal("busy"), "remote", "x")),
+                       "/blob": (200, {}, wire.encode_blob_response(face_port.Refusal("too big")))}
+        svc = self.service(fake)
+        self.assertRefusal(svc.submit(TEXT), "busy")
+        self.assertRefusal(svc.upload("audio", "a.wav", b"x"), "too big")
+        self.assertRefusal(svc.submit({"name": "pair_code"}), "local_only")  # port.validate, never sent
+        self.assertRefusal(svc.submit({"name": "nope"}), "unknown command")
+        self.assertRefusal(svc.upload("exe", "a.txt", b"x"), "malformed")
+        self.assertRefusal(svc.upload("file", "a.txt", "text"), "malformed")
+        self.assertEqual(len(fake.requests), 2)
+
+    def test_connection_errors_and_non_200_statuses_are_unavailable(self):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        closed = probe.getsockname()[1]
+        probe.close()
+        self.assertRaises(Unavailable, net_client.RemoteService("127.0.0.1", closed, KEY).submit, TEXT)
+        fake = _Fake(self)
+        svc = self.service(fake)
+        for status in (500, 502, 503, 400, 404, 204, 418):
+            with self.subTest(status=status):
+                fake.routes = {p: (status, {}, b"") for p in ("/command", "/blob", "/pair", "/view")}
+                self.assertRaises(Unavailable, svc.submit, TEXT)
+                self.assertRaises(Unavailable, svc.upload, "file", "a.txt", b"x")
+                self.assertRaises(Unavailable, svc.pair, CODE, "Nitro")
+                if status != 204:
+                    self.assertRaises(Unavailable, svc._fetch, KEY)
+
+    def test_no_key_and_no_message_text_in_logs_or_errors(self):
+        fake = _Fake(self)
+        fake.routes = {"/pair": (200, {}, wire.encode_pair_response("dev1", KEY2)), "/command": (500, {}, b""),
+                       "/view": (200, {}, b"{" + KEY2.encode()), "/blob": (200, {}, wire.encode_blob_response("b"))}
+        svc = self.service(fake, key=None)
+        with self.assertNoLogs(level="DEBUG"):
+            svc.pair(CODE, "Nitro")
+            errors = []
+            for call, arg in ((svc.submit, TEXT), (svc._fetch, KEY2)):
+                with self.assertRaises(Unavailable) as caught:
+                    call(arg)
+                errors.append(caught.exception)
+            svc.upload("file", "a.txt", b"x")
+        for text in (*map(str, errors), *map(repr, errors), repr(svc)):
+            self.assertNotIn(KEY2, text)
+            self.assertNotIn(TEXT["text"], text)
+        self.assertTrue(all(e.__cause__ is None for e in errors))
+
+
+class ViewPollTests(_Base):
+    def test_view_returns_the_latest_view_from_the_background_long_poll(self):
+        fake, hold = _Fake(self), threading.Event()
+        self.addCleanup(hold.set)
+        fake.routes["/view"] = answers((200, {}, wire.encode_view("b1", 3, VIEW)), held(hold))
+        svc = self.service(fake)
+        self.assertIsNone(svc.view())
+        fake.wait("/view", 2)
+        self.assertEqual(svc.view(), VIEW)
+        self.assertEqual([wire.parse_view_query(r["query"]) for r in fake.seen("/view")], [(0, None), (3, "b1")])
+        self.assertEqual([r["method"] for r in fake.seen("/view")], ["GET", "GET"])
+
+    def test_204_keeps_the_view_and_the_query_tracks_boot_and_version(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes["/view"] = answers((200, {}, wire.encode_view("boot.2", 7, VIEW)), (204, {}, b""),
+                                       self.closer(svc))
+        svc._poll()
+        self.assertEqual(svc.view(), VIEW)
+        self.assertEqual([wire.parse_view_query(r["query"]) for r in fake.seen("/view")],
+                         [(0, None), (7, "boot.2"), (7, "boot.2")])
+
+    def test_failures_back_off_1_2_4_to_30_seconds_with_injected_jitter(self):
+        fake, delays, jittered = _Fake(self), [], []
+        fake.routes["/view"] = (500, {}, b"")
+
+        def clock(delay):
+            delays.append(delay)
+            if len(delays) == 8:
+                svc.close()
+        svc = self.service(fake, clock=clock, jitter=lambda d: jittered.append(d) or d + 0.25)
+        svc._poll()
+        self.assertEqual(jittered, [1, 2, 4, 8, 16, 30, 30, 30])
+        self.assertEqual(delays, [d + 0.25 for d in jittered])
+        self.assertRaises(Unavailable, svc.view)
+
+    def test_a_success_clears_the_failure_and_resets_the_backoff(self):
+        fake, delays = _Fake(self), []
+        svc = self.service(fake, clock=delays.append)
+        fake.routes["/view"] = answers((500, {}, b""), (500, {}, b""), (200, {}, wire.encode_view("b", 1, VIEW)),
+                                       (503, {}, b""), self.closer(svc))
+        svc._poll()
+        self.assertEqual(delays, [1, 2, 1])
+        self.assertEqual(svc.view(), VIEW)
+
+    def test_view_401_unpairs_and_stops_the_poll_until_pair(self):
+        fake = _Fake(self)
+        svc = self.service(fake, clock=lambda d: self.fail("401 must not be retried"))
+        fake.routes = {"/view": (401, {}, b""), "/pair": (200, {}, wire.encode_pair_response("dev1", KEY2))}
+        svc._poll()
+        self.assertRefusal(svc.view(), "unpaired")
+        self.assertEqual(len(fake.seen("/view")), 1)
+        svc.pair(CODE, "Nitro")
+        fake.routes["/view"] = answers((200, {}, wire.encode_view("b", 1, VIEW)), self.closer(svc))
+        svc._poll()
+        self.assertEqual(svc.view(), VIEW)
+        self.assertEqual(auth(fake.seen("/view")[-1]), ["Bearer " + KEY2])
+
+
+class HostileAnswerTests(_Base):
+    def test_redirects_are_never_followed_and_count_as_failure(self):
+        fake, other = _Fake(self), _Fake(self)
+        svc = self.service(fake)
+        targets = ("http://127.0.0.1:%d/command" % other.port, "https://127.0.0.1:%d/command" % fake.port,
+                   "/elsewhere", "http://example.invalid/view")
+        for status in (301, 302, 303, 307, 308):
+            for location in targets:
+                with self.subTest(status=status, location=location):
+                    fake.routes = {p: (status, {"Location": location}, b"") for p in ("/command", "/view", "/pair", "/blob")}
+                    before = len(fake.requests)
+                    self.assertRaises(Unavailable, svc.submit, TEXT)
+                    self.assertRaises(Unavailable, svc._fetch, KEY)
+                    self.assertRaises(Unavailable, svc.upload, "file", "a.txt", b"x")
+                    self.assertRaises(Unavailable, svc.pair, CODE, "Nitro")
+                    self.assertEqual([r["path"] for r in fake.requests[before:]], ["/command", "/view", "/blob", "/pair"])
+        self.assertEqual(other.requests, [])
+
+    def test_environment_proxies_are_ignored(self):
+        fake, proxy = _Fake(self), _Fake(self)
+        fake.routes["/command"] = (200, {}, wire.encode_command_response(face_port.Command("talk_cancel"),
+                                                                         "remote", "talk_cancel"))
+        url = "http://127.0.0.1:%d" % proxy.port
+        env = {n: url for n in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")}
+        with mock.patch.dict(os.environ, {**env, "NO_PROXY": "", "no_proxy": ""}):
+            svc = self.service(fake)
+            self.assertEqual(svc.submit({"name": "talk_cancel"}).name, "talk_cancel")
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(proxy.requests, [])
+
+    def test_huge_bodies_declared_or_streamed_are_unavailable(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        cases = (("/command", wire.MAX_COMMAND_BYTES, lambda: svc.submit(TEXT)),
+                 ("/view", wire.MAX_VIEW_BYTES, lambda: svc._fetch(KEY)),
+                 ("/pair", wire.MAX_COMMAND_BYTES, lambda: svc.pair(CODE, "Nitro")))
+        for path, cap, call in cases:
+            for answer in ((200, {"Content-Length": str(cap + 1)}, stream(b"")),
+                           (200, {"Content-Length": "1e9"}, stream(b"")),
+                           (200, {}, stream(b" " * (cap + 1)))):
+                with self.subTest(path=path, headers=answer[1]):
+                    fake.routes[path] = answer
+                    self.assertRaises(Unavailable, call)
+
+    def test_a_slow_body_cannot_hold_the_call_past_its_timeout(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        fake.routes = {p: (200, {}, stream(b" " * 40, pause=0.1)) for p in ("/command", "/view")}
+        with mock.patch.object(net_client, "CALL_TIMEOUT", 0.5), mock.patch.object(net_client, "VIEW_TIMEOUT", 0.5):
+            self.assertRaises(Unavailable, svc.submit, TEXT)
+            self.assertRaises(Unavailable, svc._fetch, KEY)
+
+    def test_bad_utf8_bad_or_deep_json_is_unavailable_on_every_route(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        bodies = (b"", b"{", b"\xff\xfe", b'\xef\xbb\xbf{"wire":1,"ok":true}', b'{"wire":1,"ok":true,"x":"\xc3"}',
+                  b'{"wire":1,"ok":' + b"[" * 20 + b"true" + b"]" * 20 + b"}", adversarial.deep_json().encode(),
+                  b'{"wire":2,"ok":true}', b'{"wire":1,"ok":1.5}', b"[]",
+                  *(text.encode() for text in adversarial.HOSTILE_JSON))
+        calls = {"/command": lambda: svc.submit(TEXT), "/view": lambda: svc._fetch(KEY),
+                 "/blob": lambda: svc.upload("file", "a.txt", b"x"), "/pair": lambda: svc.pair(CODE, "Nitro")}
+
+        def check(body):
+            for path, call in calls.items():
+                fake.routes[path] = (200, {}, body)
+                self.assertRaises(Unavailable, call)
+        adversarial.each(self, bodies, check)
+
+    def test_every_view_field_with_a_wrong_shape_is_unavailable_only(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        current = [b""]
+        fake.routes["/view"] = lambda seen: (200, {}, current[0])
+        good = json.loads(wire.encode_view("b1", 1, VIEW))
+        shapes = {
+            "rows": (None, "x", {}, [{}], [1], [None], [[]]),
+            "ring": (None, 1, "", "asleep", ["idle"], "IDLE"),
+            "focus_label": (None, 1, ["x"], "a‮b", "x" * 10000, "a\x00b"),
+            "mode": (None, 0, "", "loud", ["sesli"]),
+            "window": (None, 1, "", "huge", ["ring"]),
+            "open_cards": (None, "x", {}, ["a"], [1], ["b", "a"]),
+            "link": (None, 1, "", "down", ["ok"]),
+            "transcripts": (None, "x", [], [{}], [1], {}),
+        }
+        self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
+        cases = []
+        for field, values in shapes.items():
+            cases += [{**good, "view": {**good["view"], field: v}} for v in values]
+            if field != "transcripts":  # transcripts is the one optional key
+                cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
+        cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
+                  {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]
+        cases += [{**good, "boot": b} for b in ("", "a b", None, 1, "x" * 129)]
+        cases += [{**good, "version": v} for v in (-1, None, "1", True, 2**54)]
+
+        def check(case):
+            current[0] = json.dumps(case).encode()
+            self.assertRaises(Unavailable, svc._fetch, KEY)
+        adversarial.each(self, cases, check)
+        current[0] = json.dumps(good).encode()
+        self.assertTrue(svc._fetch(KEY))  # the matrix is not vacuous: the untouched envelope parses
+
+
+class StaticTests(unittest.TestCase):
+    def test_only_the_allowed_imports_and_no_subprocess(self):
+        source = Path(net_client.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        self.assertEqual(imported, {"http.client", "threading", "time", "urllib.request",
+                                    "jarvis.face.keystore", "jarvis.face.port", "jarvis.face.wire"})
+        self.assertFalse(any(isinstance(n, ast.ImportFrom) for n in ast.walk(tree)))
+        self.assertFalse(any(part.startswith(("talk", "brain")) for name in imported for part in name.split(".")))
+        for word in ("subprocess", "project_folders", "def heartbeat", "jarvis.db", "logging", "print("):
+            self.assertNotIn(word, source)
+
+
+urllib_request = net_client.urllib.request
+
+if __name__ == "__main__":
+    unittest.main()
