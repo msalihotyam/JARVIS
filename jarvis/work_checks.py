@@ -52,8 +52,8 @@ from jarvis.trusted_exec import (
 from jarvis.work_evidence import InvocationRecord
 from jarvis.work_plan import _CHECK_ARG, _target_refusal
 
-__all__ = ["CHECK_TEMPLATES", "CheckRefused", "CheckResult", "DEAD_PROXY",
-           "invocation_record", "run_check"]
+__all__ = ["CHECK_TEMPLATES", "CheckRefused", "CheckResult", "DEAD_PROXY", "Handoff",
+           "PrecheckResult", "invocation_record", "precheck_gate", "run_check"]
 
 #: template -> (placeholder kind, PM17 runner label). ``module``: a dotted
 #: test module under tests/ or test/; ``path``: a literal stage path; ``None``:
@@ -324,3 +324,46 @@ def invocation_record(check_id: str, requested_argv: Sequence[str], result: Chec
         return InvocationRecord(check_id, requested, commit_sha, exit_code).sign(key)
     except ValueError as exc:
         raise CheckRefused("record_invalid", str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class PrecheckResult:
+    """One slice precheck verdict (N6 G06): ok, or failed with check names only, never file text."""
+
+    ok: bool
+    names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Handoff:
+    """The precheck passed: this slice may be handed on."""
+
+    slice_id: str
+
+
+_CHECK_NAME = re.compile(r"[A-Za-z0-9_]{1,64}")
+
+
+def precheck_gate(port: Callable[..., object], slice_id: object,
+                  spec_text: object, changed_files: object) -> Handoff | CheckRefused:
+    """Ask the precheck port before a slice is handed on (N6 G06). Never raises.
+
+    ``Handoff`` only for an exact ok result with no names. A failed result is the
+    returned refusal ``precheck`` naming the checks; a port that raises, returns
+    anything but a well-formed ``PrecheckResult``, or gets a non-text id is
+    ``precheck_error``. Either refusal means the slice is not handed on.
+    """
+    if type(slice_id) is not str or not slice_id:
+        return CheckRefused("precheck_error", "slice id is not text")
+    try:
+        result = port(slice_id, spec_text, changed_files)
+    except Exception as exc:  # any port failure is a refusal, never a hand-off
+        return CheckRefused("precheck_error", f"port raised {type(exc).__name__}")
+    if type(result) is not PrecheckResult or type(result.ok) is not bool \
+            or type(result.names) is not tuple \
+            or not all(type(n) is str and _CHECK_NAME.fullmatch(n) for n in result.names) \
+            or result.ok == bool(result.names):
+        return CheckRefused("precheck_error", "port returned no well-formed PrecheckResult")
+    if result.ok:
+        return Handoff(slice_id)
+    return CheckRefused("precheck", ",".join(result.names))

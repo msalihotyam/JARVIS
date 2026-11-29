@@ -1288,3 +1288,58 @@ class RebaseTests(ApplyBase):
         self.assertNotIn(REF, self.git(self.repo, "worktree", "list", "--porcelain"))
         with self.assertRaisesRegex(StageError, "checked out"):
             work_ports._refuse_checked_out(self.repo, REF)
+
+
+class PrecheckPortTests(unittest.TestCase):
+    """N6 G06: the default precheck port runs slice_precheck in-process on two fixture slices."""
+
+    SPEC = ("@jarvis lane=FIX1 base=" + "a" * 40 + "\n"
+            "Owned files: tests/test_x.py, scripts/test_durations.d/FIX1.json (new). Anything else is a STOP.\n"
+            "Run: python -m unittest tests.test_x\n")
+    DUR = "scripts/test_durations.d/FIX1.json"
+
+    def run_port(self, with_durations=True, slice_id="FIX1", spec=SPEC):
+        changes = [("A", "tests/test_x.py")]
+        texts = {"tests/test_x.py": "import unittest\n"}
+        if with_durations:
+            changes.append(("A", self.DUR))
+            texts[self.DUR] = '{"version": 1, "classes": {"tests.test_x.T": 1.0}}'
+        facts = {"parent": "a" * 40, "head_files": [], "sources": {
+            "scripts/conveyor.py": 'PROTECTED_DIRS = ("data/",)\nPROTECTED_FILES = ("uv.lock",)\n'}}
+        report = "STATUS: PASS\nCOMMIT: " + "b" * 40 + "\nRUNS: 1 tests, 0 failures, exit 0\n"
+        return work_ports.precheck(slice_id, spec, changes, texts=texts, report=report, facts=facts)
+
+    def test_clean_slice_is_ok_and_hands_off(self):
+        from jarvis.work_checks import Handoff, PrecheckResult, precheck_gate
+        self.assertEqual(self.run_port(), PrecheckResult(True, ()))
+        port = lambda s, t, c: self.run_port()  # noqa: E731
+        self.assertEqual(precheck_gate(port, "FIX1", self.SPEC, []), Handoff("FIX1"))
+
+    def test_missing_durations_file_fails_by_name_and_is_not_handed_off(self):
+        from jarvis.work_checks import CheckRefused, PrecheckResult, precheck_gate
+        self.assertEqual(self.run_port(with_durations=False), PrecheckResult(False, ("DURATION",)))
+        out = precheck_gate(lambda s, t, c: self.run_port(with_durations=False), "FIX1", self.SPEC, [])
+        self.assertIsInstance(out, CheckRefused)
+        self.assertEqual((out.code, out.detail), ("precheck", "DURATION"))
+
+    def test_junk_spec_or_other_lane_fails_spec(self):
+        from tests.adversarial import HOSTILE_TEXT, each
+        each(self, [None, "", "no header", *HOSTILE_TEXT],
+             lambda spec: self.assertEqual(self.run_port(spec=spec).names, ("SPEC",)))
+        self.assertEqual(self.run_port(slice_id="OTHER").names, ("SPEC",))
+
+    def test_missing_report_and_facts_fail_closed(self):
+        out = work_ports.precheck("FIX1", self.SPEC, [("A", "tests/test_x.py")])
+        self.assertFalse(out.ok)
+        self.assertIn("REPORT", out.names)
+
+    def test_unloadable_checker_is_none(self):
+        with mock.patch.object(work_ports.importlib, "import_module", side_effect=ImportError("gone")):
+            self.assertIsNone(self.run_port())
+
+    def test_port_module_imports_no_process_spawner(self):
+        import ast
+        tree = ast.parse(inspect.getsource(work_ports))
+        mods = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        mods |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        self.assertFalse({"subprocess", "multiprocessing", "os.system"} & mods)

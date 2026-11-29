@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from jarvis import stage_git, write_scope
 from jarvis.notify import NotificationCore
-from jarvis.work_checks import CheckResult, run_check as _run_check
+from jarvis.work_checks import CheckResult, PrecheckResult, run_check as _run_check
 from jarvis.work_evidence import EvidenceReceipt
 from jarvis.work_ledger import EventKind, WorkEvent, WorkStep, event_payload_json
 from jarvis.work_regress import RegressionVerdict, TestResult, compare_results, parse_output
@@ -499,3 +500,28 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         needs_input=needs_input, link_rescan=link_rescan, scope_check=scope_check,
         run_checks=run_checks, regress=regress, review=review_port, evidence=evidence,
         tree_hash=tree_hash, apply=apply, apply_intent=apply_intent, applied=applied, undo=undo)
+
+
+def precheck(slice_id: str, spec_text: str, changed_files: Sequence[object], *,
+             texts: Mapping[str, object] | None = None, report: str | None = None,
+             facts: Mapping[str, object] | None = None) -> PrecheckResult | None:
+    """Default precheck port (N6 G06): scripts/slice_precheck's pure check, in-process.
+
+    Every finding code counts; nothing is excluded, so a caller that omits the
+    report or the git facts gets REPORT / BASE / SCOPE names (fail closed). An
+    unparsable spec, or one for another lane, fails as SPEC. None when the checker cannot be loaded or
+    answers junk; precheck_gate turns that into precheck_error. Never raises.
+    """
+    try:
+        # Lazy: the packaged app has no scripts/ tree, so a missing checker is a refusal.
+        checker = importlib.import_module("scripts.slice_precheck")
+        spec, bad = checker.parse_spec(spec_text)
+        if bad is not None or spec is None or spec.lane != slice_id:
+            return PrecheckResult(False, ("SPEC",))
+        findings = checker.check(spec, list(changed_files), dict(texts or {}), report, dict(facts or {}))
+        names = {f.code for f in findings}
+        if not all(type(n) is str for n in names):
+            return None
+        return PrecheckResult(not names, tuple(sorted(names)))
+    except Exception:  # the port contract is a typed result, never an exception
+        return None

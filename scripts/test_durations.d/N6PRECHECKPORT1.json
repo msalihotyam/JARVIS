@@ -1,0 +1,22 @@
+{"version": 1, "classes": {
+  "tests.test_work_checks._Stage": 1.0,
+  "tests.test_work_checks.Refusals": 5.0,
+  "tests.test_work_checks.Runs": 10.0,
+  "tests.test_work_checks.PrecheckGateTests": 1.0,
+  "tests.test_work_ports.Base": 1.0,
+  "tests.test_work_ports.ScopeTests": 5.0,
+  "tests.test_work_ports.StageRefTests": 5.0,
+  "tests.test_work_ports.PinTests": 5.0,
+  "tests.test_work_ports.ExportTests": 5.0,
+  "tests.test_work_ports.WiringTests": 5.0,
+  "tests.test_work_ports.ApplyBase": 1.0,
+  "tests.test_work_ports.ApplyTests": 15.0,
+  "tests.test_work_ports.ResumeTests": 10.0,
+  "tests.test_work_ports.ApplyFixTests": 5.0,
+  "tests.test_work_ports.BrokenRefTests": 10.0,
+  "tests.test_work_ports.SliceChainTests": 10.0,
+  "tests.test_work_ports.RunIdTests": 5.0,
+  "tests.test_work_ports.RefExactTests": 5.0,
+  "tests.test_work_ports.RebaseTests": 5.0,
+  "tests.test_work_ports.PrecheckPortTests": 1.0
+}}
