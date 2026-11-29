@@ -218,8 +218,12 @@ class SameRuleTests(TempBox):
 class NegativeTests(TempBox):
     def test_compare_reports_the_one_differing_row(self):
         table = [("r1", "a"), ("r2", "b"), ("r3", "c")]
-        fake_a = lambda r: ("accept", "") if r != "b" else ("refuse", "x")
-        fake_b = lambda r: ("accept", "")
+        def fake_a(r):
+            return ("accept", "") if r != "b" else ("refuse", "x")
+
+        def fake_b(r):
+            return ("accept", "")
+
         self.assertEqual(compare(table, fake_a, fake_b), [("r2", ("refuse", "x"), ("accept", ""))])
         self.assertEqual(compare(table, fake_b, fake_b), [])
 
