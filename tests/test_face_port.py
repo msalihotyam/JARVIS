@@ -415,11 +415,15 @@ class SafetyTests(unittest.TestCase):
                 return []
             return guarded_port_imports(source, parts)
 
+        # FACEBIND1: only the window's local service speaks the port; nothing in the app imports that service yet
+        service = ROOT / "jarvis" / "face" / "local_service.py"
+        self.assertTrue(port_imports(service.read_text(encoding="utf-8"), ("jarvis", "face", "local_service")))
         for path in (ROOT / "jarvis").rglob("*.py"):
-            if path.name == "port.py" and path.parent.name == "face":
+            if guard_exempt(path):
                 continue
             parts = path.relative_to(ROOT).with_suffix("").parts
             self.assertEqual(unexpected_imports(path.read_text(encoding="utf-8"), parts), [], path)
+            self.assertNotIn("local_service", path.read_text(encoding="utf-8"), path)
         source = "from jarvis.face.port import clean"
         for parts in (("jarvis", "pair_form"), ("jarvis", "work", "pair_form"),
                       ("jarvis", "face", "sub", "pair_form"), ("jarvis", "work", "face", "pair_form")):
@@ -442,6 +446,12 @@ class SafetyTests(unittest.TestCase):
             with self.subTest(parts=parts):
                 self.assertEqual(guarded_port_imports(source, parts), [1])
 
+    def test_only_the_window_service_is_exempt_from_the_guard(self):
+        self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "local_service.py"))
+        self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "port.py"))
+        self.assertFalse(guard_exempt(ROOT / "jarvis" / "work" / "face" / "local_service.py"))
+        self.assertFalse(guard_exempt(ROOT / "jarvis" / "face" / "sub" / "local_service.py"))
+
     def test_import_guard_sees_every_form(self):
         sub, face, work = ("jarvis", "face", "sub", "x"), ("jarvis", "face", "x"), ("jarvis", "work", "x")
         hits = [
@@ -459,6 +469,12 @@ class SafetyTests(unittest.TestCase):
                   ("from .. import shell", sub), ("importlib.import_module('jarvis.face.shell')", work)]
         for source, parts in misses:
             self.assertEqual(port_imports(source, parts), [], source)
+
+
+def guard_exempt(path):
+    """Only jarvis/face/port.py (any face/port.py, as before) and the one window service."""
+    return path == ROOT / "jarvis" / "face" / "local_service.py" or (
+        path.name == "port.py" and path.parent.name == "face")
 
 
 def port_imports(source, parts):

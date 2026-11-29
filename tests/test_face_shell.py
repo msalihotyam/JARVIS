@@ -62,6 +62,9 @@ PURE_IMPORTS = {"math", "fractions", "decimal", "typing", "dataclasses", "enum",
 # FACEDEV1 device registry: exactly what devices.py imports (one state file, hashes, codes); no network.
 DEVICES_IMPORTS = {"__future__", "argparse", "base64", "contextlib", "dataclasses", "hashlib", "hmac", "json", "os",
                    "pathlib", "re", "secrets", "sys", "tempfile", "threading", "time", "unicodedata"}
+# FACEBIND1 local service: exactly what local_service.py imports (one log file, one lock file, one thread); no network.
+LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "secrets", "threading", "time", "pathlib", "msvcrt", "fcntl",
+                         "jarvis.brain_port", "jarvis.face.port", "jarvis.talk_boundary", "jarvis.talk_core"}
 
 
 def _imports(source: str):
@@ -111,6 +114,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
         return module == "math" or (module == "datetime" and names == TIMEFMT_DATETIME_NAMES)
+    if file_name == "local_service.py":
+        return module in LOCAL_SERVICE_IMPORTS
     if file_name == "capture.py" and module == "PySide6.QtCore":  # FACECAP1 grabber's PNG buffer only
         return names == {"QBuffer", "QIODevice"}
     if file_name == "keystore.py":
@@ -143,8 +148,10 @@ class StaticTests(unittest.TestCase):
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
-        # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS).
-        own = {"tempfile": {"mic.py", "devices.py", "keystore.py"}, "threading": {"mic.py", "devices.py"},
+        # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS,
+        # LOCAL_SERVICE_IMPORTS).
+        own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
+               "threading": {"mic.py", "devices.py", "local_service.py"},
                "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
             for module in ("stat", "struct", "wave", "tempfile", "threading"):
@@ -162,7 +169,8 @@ class StaticTests(unittest.TestCase):
             if file.name == "pair_form.py":
                 continue
             with self.subTest(file=file.name):
-                if file.name != "wire.py":  # wire.py has its own port allowance (test_face_port)
+                # wire.py and local_service.py have their own port allowance (LOCAL_SERVICE_IMPORTS, test_face_port)
+                if file.name not in {"wire.py", "local_service.py"}:
                     self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
                 if file.name not in {"keystore.py", "service_config.py"}:
                     self.assertFalse(_import_ok(file.name, "ipaddress", {"IPv4Address"}))
@@ -244,6 +252,21 @@ class StaticTests(unittest.TestCase):
                     for name in ("port", "timefmt"):
                         self.assertFalse(_import_ok(path.name, "jarvis.face", {name}))
         self.assertFalse(_import_ok("board_view.py", "jarvis.face", {"port", "timefmt", "board"}))
+
+    def test_the_local_service_allowance_is_for_local_service_py_only(self) -> None:
+        for module in sorted(LOCAL_SERVICE_IMPORTS - SHELL_IMPORTS - PURE_IMPORTS):
+            for source in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=source):
+                    self.assertTrue(all(_import_ok("local_service.py", m, n) for m, n in _imports(source)))
+                    for other in ("geometry.py", "capture.py", "devices.py", "port.py"):
+                        if other == "devices.py" and module in DEVICES_IMPORTS:
+                            continue
+                        self.assertFalse(all(_import_ok(other, m, n) for m, n in _imports(source)), other)
+        for module in ("socket", "http", "http.client", "urllib", "urllib.parse", "urllib.request", "ssl",
+                       "subprocess", "requests", "asyncio", "sqlite3", "PySide6.QtCore", "jarvis.connectors.base"):
+            for source in (f"import {module}", f"from {module} import x"):
+                with self.subTest(source=source):
+                    self.assertFalse(all(_import_ok("local_service.py", m, n) for m, n in _imports(source)))
 
     def test_only_urllib_parse_is_allowed_from_the_url_and_network_modules(self) -> None:
         refused = ["import urllib", "import urllib.request", "from urllib import request", "from urllib import parse",
@@ -376,7 +399,7 @@ class StaticTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertFalse(_import_ok("pair_show.py", module, {module}))
         # Math already has a general allowance, so this branch grants no extra imports.
-        port_granted = {"pair_form.py", "wire.py"}        # their own branches grant jarvis.face.port on main
+        port_granted = {"pair_form.py", "wire.py", "local_service.py"}  # own branches grant jarvis.face.port
         for name in port_granted & {p.name for p in FACE.glob("*.py")}:  # a stale skip must not hide a later change
             self.assertTrue(_import_ok(name, "jarvis.face.port", {"jarvis.face.port"}))
         for path in FACE.glob("*.py"):

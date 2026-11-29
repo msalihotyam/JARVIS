@@ -1,0 +1,412 @@
+"""FACEBIND1: the window's local service (stage A): the conversation core runs in the window process.
+
+The window sees the same shape as port.FakeService: view() and send(command). A send_text
+becomes one PC inbox item ("<boot>-<n>", never the user's text); one worker thread runs the
+core steps of jarvis.talk_core through jarvis.talk_boundary and publishes the latest
+ViewModel. set_mode / resize stay local; every other command is refused, never dropped.
+One service per log directory: an OS file lock under <root>/talk/state, released by the OS
+when its process dies. No network, no process start: the brain port is injected.
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import threading
+import time
+from pathlib import Path
+
+from jarvis.brain_port import Reply
+from jarvis.face.port import Refusal, ViewModel, present, validate
+from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
+from jarvis.talk_core import start
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+POLL_SECONDS = 0.05  # items still in the inbox: look again soon, never spin
+IDLE_SECONDS = 1.0  # nothing to do: sleep until a send wakes the worker
+BACKOFF_SECONDS = 0.5  # after a step raised
+LOG_NAME = "pc_keyed.jsonl"
+LOCK_NAME = "local_service.lock"
+LOCK_OFFSET = 1 << 20  # the locked byte lies past the pid / boot text (msvcrt locks are mandatory)
+MAX_AFTER_MS = 2**50  # a larger stored time has no exact successor through float seconds: refuse to start
+
+
+class Inbox:
+    """In-memory PC inbox: take() never removes an item, only ack(id) does."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items = []
+
+    def put(self, item):
+        with self._lock:
+            self._items.append(dict(item))
+
+    def take(self, limit):
+        with self._lock:
+            return [dict(item) for item in self._items[:limit]]
+
+    def ack(self, item_id):
+        with self._lock:
+            self._items = [item for item in self._items if item["id"] != item_id]
+
+
+class KeyedFile:
+    """Keyed JSONL log: one ASCII JSON object per line, the first line under a key wins.
+
+    Single writer (the instance lock), so the key index is loaded once and kept in memory.
+    Stage A limit: when fsync fails after a flush, append answers "unknown" but a reload may
+    still see the page-cached line, so the core can treat it as stored; the inbox is in memory,
+    so holding the item would only allow an in-process retry, not durability.
+    """
+
+    def __init__(self, path):
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        self._lines = None  # key -> line, in file order
+        self._newline = False  # the file ends mid-line: start the next write on a new line
+
+    def _load(self):
+        if self._lines is None:
+            try:
+                data = self._path.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            lines = {}
+            for raw in data.split(b"\n"):
+                try:
+                    line = json.loads(raw.decode("ascii"))
+                except (ValueError, RecursionError):  # one bad record never makes the whole log unreadable
+                    continue
+                if type(line) is dict and type(line.get("key")) is str:
+                    lines.setdefault(line["key"], line)
+            self._lines, self._newline = lines, bool(data) and not data.endswith(b"\n")
+        return self._lines
+
+    def read(self):
+        with self._lock:
+            return [dict(line) for line in self._load().values()]
+
+    def get(self, key):
+        with self._lock:
+            line = self._load().get(key)
+            return "absent" if line is None else dict(line)
+
+    def append(self, key, line):
+        with self._lock:
+            lines = self._load()
+            if key in lines:
+                return "exists"
+            blob = ("\n" if self._newline else "") + json.dumps(line) + "\n"  # ensure_ascii: lone surrogates escaped
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                with self._path.open("a", encoding="ascii", newline="\n") as handle:
+                    handle.write(blob)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+            except OSError:
+                self._lines = None  # a partial write may have landed: reload before the next answer
+                return "unknown"
+            lines[key], self._newline = dict(line), False
+            return "ok"
+
+
+class InstanceLock:
+    """One service per log: an OS lock on one byte, held for the service's lifetime."""
+
+    def __init__(self, fd):
+        self._fd = fd
+
+    @classmethod
+    def take(cls, state_dir, boot):
+        """An InstanceLock, or Refusal("busy") while another live service holds it."""
+        state_dir = Path(state_dir)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(state_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)  # past the pid / boot text, which stays readable
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return Refusal("busy")
+        # a dead holder's lock was released by the OS: its pid / boot are simply overwritten
+        data = json.dumps({"pid": os.getpid(), "boot": boot}).encode("ascii")
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, data)
+            os.ftruncate(fd, len(data))
+        except OSError:
+            os.close(fd)  # closing releases the lock: never leak a held lock
+            raise
+        return cls(fd)
+
+    def release(self):
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                os.lseek(fd, LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass  # nosec B110 - closing the handle releases the lock anyway
+        os.close(fd)
+
+
+class _BrainFailed(Exception):
+    """The brain port answered a Failure: the boundary turns this into a failed reply."""
+
+
+class _PortBrain:
+    """Raw brain over a jarvis.brain_port.BrainPort: ask(text) -> the reply text."""
+
+    def __init__(self, port):
+        self._port = port
+
+    def ask(self, text):
+        got = self._port.ask(text)
+        if type(got) is Reply:
+            return got.text
+        raise _BrainFailed()
+
+
+class _Clock:
+    """Raw clock in seconds that continues after the log: the first read lies past after_ms.
+
+    A monotonic clock restarts near 0 at an OS boot; the core sorts turns by stored time, so
+    without the offset new turns would sort before the persisted history.
+    """
+
+    def __init__(self, now, after_ms=0):
+        self._now, self._start = now, now()
+        self._base = (after_ms + 2) / 1000  # +2 ms: float rounding still ticks past after_ms
+
+    def now(self):
+        return self._base + (self._now() - self._start)
+
+
+def _entries(model):
+    """The core's turns as port.present entries: ids and roles only, the text as data."""
+    rows = []
+    for turn in model.get("turns", ()):
+        ident, kind = turn["id"], turn["kind"]
+        who = "system" if kind == "refused" else "salih"
+        rows.append({"id": "in:pc:" + ident, "kind": "text", "who": who, "text": turn["text"]})
+        if turn["state"] not in ("pending", "refused") and kind != "refused":
+            who = "jarvis" if turn["state"] == "reply" else "system"
+            rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"]})
+    return rows
+
+
+class LocalService:
+    """view() / send(command) for the window; the core steps in one worker thread."""
+
+    def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100):
+        self._inbox, self._brain, self._show, self._lock = inbox, brain, view, lock
+        self._boot = boot or secrets.token_hex(8)
+        self._n = 0
+        self._send_lock, self._vlock, self._count_lock = threading.Lock(), threading.Lock(), threading.Lock()
+        self._wake, self._stop = threading.Event(), threading.Event()
+        self._busy, self._took = False, 0
+        self._mode, self._window, self._model = "yazili", "small", {"turns": []}
+        self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
+        self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok")
+        cfg = config(max_pc, budget)
+        if cfg.refused:
+            raise ValueError("bad max_pc / budget")
+        self._core = start(wrap(_Taking(self), log, _Thinking(self), _Sink(self), clock), cfg)
+        self._thread = threading.Thread(target=self._run, name="face-local-service", daemon=True)
+        self._thread.start()
+
+    @classmethod
+    def default(cls, root, brain, clock=time.monotonic, view=None):
+        """The real ports under <root>/talk, or a Refusal with the lock released.
+
+        Refusal("busy") while another service holds them; "log_unavailable" when the log cannot
+        be read (the clock would restart below the stored history); "log_time" when a stored
+        time is past MAX_AFTER_MS. brain is a built jarvis.brain_port.BrainPort: building one
+        starts processes, not here.
+        """
+        talk, boot = Path(root) / "talk", secrets.token_hex(8)
+        lock = InstanceLock.take(talk / "state", boot)
+        if type(lock) is Refusal:
+            return lock
+        try:
+            log = KeyedFile(talk / LOG_NAME)
+            lines = KeyedLog(log).read()  # only the lines the core sorts: a malformed time never counts
+            if type(lines) is not tuple:
+                lock.release()
+                return Refusal("log_unavailable")
+            after = max((line.time for line in lines), default=0)
+            if after > MAX_AFTER_MS:
+                lock.release()
+                return Refusal("log_time")
+            return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
+                       view=view, lock=lock, boot=boot)
+        except BaseException:
+            lock.release()
+            raise
+
+    def view(self):
+        """The latest ViewModel: one reference read, never blocks."""
+        return self._view
+
+    def counters(self):
+        """Counts and the last error class name; never message text."""
+        with self._count_lock:
+            return dict(self._counts)
+
+    def send(self, command):
+        """The typed Command once handled, else a Refusal; never raises, never drops."""
+        if self._stop.is_set():  # before validate: a stopped view's link is "unknown"
+            return self._refuse(Refusal("stopped"))
+        result = validate(command, self._view)
+        if type(result) is Refusal:
+            return self._refuse(result)
+        if result.name == "send_text":
+            return self._send_text(result)
+        if result.name in ("set_mode", "resize"):
+            with self._vlock:
+                if result.name == "set_mode":
+                    self._mode = result.mode
+                else:
+                    self._window = result.size
+                self._rebuild()
+            return result
+        return self._refuse(Refusal("not_available"))
+
+    def _send_text(self, command):
+        try:
+            command.text.encode("utf-8")
+        except UnicodeError:
+            return self._refuse(Refusal("text must be valid unicode"))
+        with self._send_lock:  # stop() sets its flag under this lock: never between the check and the put
+            if self._stop.is_set():
+                return self._refuse(Refusal("stopped"))
+            self._n += 1
+            item = {"id": f"{self._boot}-{self._n:09d}", "kind": "text", "text": command.text}
+            try:
+                self._inbox.put(item)
+            except Exception:
+                item = None
+        if item is None:
+            return self._refuse(Refusal("inbox_unavailable"))
+        self._wake.set()
+        return command
+
+    def _refuse(self, refusal):
+        self._count("refusals")
+        return refusal
+
+    def _count(self, name, exc=None):
+        with self._count_lock:  # senders and the worker both count
+            self._counts[name] += 1
+            if exc is not None:
+                self._counts["last_error"] = type(exc).__name__
+
+    def stop(self, timeout=2.0):
+        """Ask the worker to stop between steps: "stopped" or "still_running"; never kills it.
+
+        Stage A limit: the inbox is in memory, so every unacknowledged item (accepted but not yet
+        taken, or taken but not acked, for example after a failed reply append) ends with the
+        process; their sends returned the Command. A send after stop is refused.
+        """
+        with self._send_lock:  # a send in progress finishes its put first; later sends see the flag
+            self._stop.set()
+        with self._vlock:
+            self._rebuild()  # the link is "unknown" from now on
+        self._wake.set()
+        self._thread.join(timeout)
+        return "still_running" if self._thread.is_alive() else "stopped"
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                self._wake.clear()
+                failed = False
+                try:
+                    self._core.step()
+                    self._count("steps")
+                except Exception as exc:
+                    self._count("errors", exc)
+                    failed = True
+                if self._stop.is_set():
+                    break
+                self._wake.wait(BACKOFF_SECONDS if failed else POLL_SECONDS if self._took else IDLE_SECONDS)
+        finally:
+            if self._lock is not None:
+                self._lock.release()
+
+    def _rebuild(self):
+        """Under _vlock: present the last core model; swap only a ViewModel.
+
+        This in-window service is the service: its link is "ok" while it runs, "unknown" once stopped.
+        """
+        ring = "thinking" if self._busy else "idle"
+        link = "unknown" if self._stop.is_set() else "ok"
+        vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link)
+        if type(vm) is ViewModel:
+            self._view = vm
+        return vm
+
+    def _publish(self, model):
+        with self._vlock:
+            self._model = model
+            vm = self._rebuild()
+        if self._show is not None and type(vm) is ViewModel:
+            try:
+                self._show.show(vm)
+            except Exception as exc:  # a window that cannot draw never fails a turn
+                self._count("errors", exc)
+
+
+class _Taking:
+    """Raw inbox for the boundary: remembers how many items the last take saw."""
+
+    def __init__(self, service):
+        self._s = service
+
+    def take(self, limit):
+        got = self._s._inbox.take(limit)
+        self._s._took = len(got) if type(got) is list else 0
+        return got
+
+    def ack(self, item_id):
+        return self._s._inbox.ack(item_id)
+
+
+class _Thinking:
+    """Raw brain for the boundary: the ring shows "thinking" while the brain is asked."""
+
+    def __init__(self, service):
+        self._s = service
+
+    def ask(self, text):
+        s = self._s
+        s._busy = True
+        try:
+            s._publish(s._core.model())
+            got = s._brain.ask(text)
+        except Exception as exc:
+            s._count("brain_failures", exc)
+            raise
+        finally:
+            s._busy = False
+        if not (type(got) is str and len(got) <= REPLY_CAP and "\x00" not in got and got.strip()):
+            s._count("brain_failures")  # the same answers talk_boundary.Brain refuses
+        return got
+
+
+class _Sink:
+    def __init__(self, service):
+        self._s = service
+
+    def show(self, model):
+        self._s._publish(model)

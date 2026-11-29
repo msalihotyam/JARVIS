@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_local_service.HostileTests": 1.0, "tests.test_face_local_service.RestartTests": 1.0, "tests.test_face_local_service.SendTests": 1.0, "tests.test_face_local_service.StaticTests": 1.0, "tests.test_face_local_service.StopAndLockTests": 1.0, "tests.test_face_local_service.WorkerTests": 1.0}}

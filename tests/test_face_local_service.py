@@ -1,0 +1,499 @@
+"""FACEBIND1: the window's local service runs the conversation core in one worker thread."""
+from __future__ import annotations
+
+import ast
+import collections
+import itertools
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis.brain_port import Counters, Failure, Reply
+from jarvis.face import local_service as ls
+from jarvis.face.local_service import Inbox, KeyedFile, LocalService
+from jarvis.face.port import Command, Refusal, ViewModel, validate
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
+
+SOURCE = Path(ls.__file__)
+
+
+def until(pred, rounds=2000):
+    """Bounded poll: True as soon as pred() holds, False after rounds * 10 ms."""
+    for _ in range(rounds):
+        if pred():
+            return True
+        threading.Event().wait(0.01)
+    return False
+
+
+def text(value):
+    return {"name": "send_text", "text": value}
+
+
+class Tick:
+    """Injected clock: whole seconds, one more per read."""
+
+    def __init__(self, start=1):
+        self._next, self._lock = start, threading.Lock()
+
+    def now(self):
+        with self._lock:
+            self._next += 1
+            return self._next
+
+
+class Brain:
+    """Raw brain: records each question; may block on a gate or fail."""
+
+    def __init__(self, gate=None, answer=lambda q: "ok:" + q):
+        self.asked, self.gate, self.answer = [], gate, answer
+
+    def ask(self, question):
+        self.asked.append(question)
+        if self.gate is not None:
+            self.gate.wait(30)
+        return self.answer(question)
+
+
+class Port:
+    """Stand-in for a built BrainPort: Reply, or Failure when told to fail."""
+
+    def __init__(self, fail=False, gate=None):
+        self.asked, self.fail, self.gate = [], fail, gate
+
+    def ask(self, packet):
+        self.asked.append(packet)
+        if self.gate is not None:
+            self.gate.wait(30)
+        counters = Counters(1, 0.0, 0, 0)
+        return Failure("exit", "x", counters) if self.fail else Reply("ok:" + packet, False, counters)
+
+
+class Case(unittest.TestCase):
+    def tmp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        return Path(handle.name)
+
+    def service(self, brain=None, inbox=None, log=None, clock=None, **kw):
+        log = log if log is not None else KeyedFile(self.tmp() / "log.jsonl")
+        svc = LocalService(inbox or Inbox(), log, brain or Brain(), clock or Tick(), **kw)
+        self.addCleanup(svc.stop)
+        return svc
+
+    def default(self, root, port, start=1):
+        svc = LocalService.default(root, port, clock=itertools.count(start).__next__)
+        if type(svc) is LocalService:
+            self.addCleanup(svc.stop)
+        return svc
+
+    def unblock(self, gate):
+        self.addCleanup(gate.set)  # runs before the stop cleanups registered earlier
+
+    @staticmethod
+    def texts(svc):
+        return [row.text for row in svc.view().rows]
+
+
+def file_keys(path):
+    path = Path(path)
+    raws = path.read_text("ascii").splitlines() if path.exists() else []
+    return collections.Counter(json.loads(raw)["key"] for raw in raws)
+
+
+class SendTests(Case):
+    def test_send_text_is_one_inbox_item_with_a_boot_counter_id(self):
+        gate = threading.Event()
+        inbox = Inbox()
+        svc = self.service(Brain(gate), inbox=inbox, boot="b00t")
+        self.unblock(gate)
+        self.assertEqual(svc.send(text("secret words")), Command("send_text", text="secret words"))
+        items = inbox.take(10)
+        self.assertEqual(items, [{"id": "b00t-000000001", "kind": "text", "text": "secret words"}])
+        self.assertNotIn("secret", items[0]["id"])
+
+    def test_concurrent_sends_are_neither_lost_nor_duplicated(self):
+        tmp = self.tmp()
+        brain = Brain()
+        svc = self.service(brain, log=KeyedFile(tmp / "log.jsonl"))
+        sent = [f"t{n}-{i}" for n in range(4) for i in range(25)]
+
+        def sender(n):
+            for i in range(25):
+                self.assertEqual(type(svc.send(text(f"t{n}-{i}"))), Command)
+
+        threads = [threading.Thread(target=sender, args=(n,)) for n in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertTrue(until(lambda: sum(k.startswith("reply:") for k in file_keys(tmp / "log.jsonl")) == 100))
+        keys = file_keys(tmp / "log.jsonl")
+        self.assertEqual(set(keys.values()), {1})  # one line per key: one "in" line per id
+        self.assertEqual(sum(k.startswith("in:pc:") for k in keys), 100)
+        self.assertEqual(sorted(brain.asked), sorted(sent))
+
+    def test_set_mode_and_resize_are_local_everything_else_is_not_available(self):
+        svc = self.service()
+        self.assertEqual(svc.send({"name": "set_mode", "mode": "sesli"}).mode, "sesli")
+        self.assertEqual(svc.view().mode, "sesli")
+        self.assertEqual(svc.send({"name": "resize", "size": "large"}).size, "large")
+        self.assertEqual(svc.view().window, "large")
+        others = [{"name": "talk_start"}, {"name": "talk_stop"}, {"name": "attach_screenshot"},
+                  {"name": "attach_file", "path": "C:\\x.txt"}]
+        for command in others:
+            self.assertEqual(svc.send(command), Refusal("not_available"), command)
+        tap = svc.send({"name": "card_tap", "card_id": "card-1", "choice": "approve"})
+        self.assertIs(type(tap), Refusal)
+        self.assertEqual(svc.counters()["refusals"], 5)
+
+    def test_a_running_view_has_link_ok_and_a_stopped_one_refuses_send_text(self):
+        svc = self.service()
+        self.assertEqual(svc.view().link, "ok")
+        self.assertEqual(svc.send(text("hi")), Command("send_text", text="hi"))
+        self.assertTrue(until(lambda: "ok:hi" in self.texts(svc)))
+        self.assertEqual(svc.view().link, "ok")
+        self.assertEqual(svc.stop(5), "stopped")
+        self.assertEqual(svc.view().link, "unknown")
+        self.assertEqual(validate(text("late"), svc.view()), Refusal("link"))
+        self.assertEqual(svc.send(text("late")), Refusal("stopped"))
+
+
+class Raising:
+    """Inbox / clock whose named methods raise forever; the rest pass through."""
+
+    def __init__(self, inner, *names):
+        self._inner, self._names = inner, names
+
+    def __getattr__(self, name):
+        if name in self._names:
+            def boom(*_):
+                raise RuntimeError("secret port text")
+            return boom
+        return getattr(self._inner, name)
+
+
+class UnknownLog:
+    def read(self):
+        return "unknown"
+
+    def get(self, key):
+        return "unknown"
+
+    def append(self, key, line):
+        return "unknown"
+
+
+def raises(_):
+    raise RuntimeError("secret brain text")
+
+
+class WorkerTests(Case):
+    def test_view_starts_as_an_empty_model(self):
+        gate = threading.Event()
+        svc = self.service(Brain(gate))
+        self.unblock(gate)
+        view = svc.view()
+        self.assertIs(type(view), ViewModel)
+        self.assertEqual((view.rows, view.ring, view.mode, view.window), ((), "idle", "yazili", "small"))
+
+    def test_thinking_while_the_brain_is_asked_and_new_sends_queue_in_order(self):
+        gate = threading.Event()
+        brain = Brain(gate)
+        svc = self.service(brain)
+        self.unblock(gate)
+        svc.send(text("one"))
+        self.assertTrue(until(lambda: svc.view().ring == "thinking"))
+        self.assertEqual(self.texts(svc), ["one"])
+        self.assertIs(type(svc.send(text("two"))), Command)  # accepted while the brain is busy
+        gate.set()
+        self.assertTrue(until(lambda: self.texts(svc) == ["one", "ok:one", "two", "ok:two"]), self.texts(svc))
+        self.assertTrue(until(lambda: svc.view().ring == "idle"))
+        self.assertEqual(brain.asked, ["one", "two"])
+        self.assertEqual([r.who for r in svc.view().rows], ["Salih", "JARVIS", "Salih", "JARVIS"])
+
+    def test_a_step_exception_is_counted_and_the_loop_goes_on(self):
+        svc = self.service()
+
+        class Once:
+            def __init__(self, inner):
+                self.inner, self.raised = inner, False
+
+            def step(self):
+                if not self.raised:
+                    self.raised = True
+                    raise RuntimeError("secret step text")
+                return self.inner.step()
+
+            def model(self):
+                return self.inner.model()
+
+        svc._core = Once(svc._core)
+        svc.send(text("hello"))
+        self.assertTrue(until(lambda: "ok:hello" in self.texts(svc)))
+        counts = svc.counters()
+        self.assertEqual((counts["errors"], counts["last_error"]), (1, "RuntimeError"))
+
+    def test_ports_that_fail_forever_keep_view_and_send_responsive(self):
+        cases = {
+            "inbox.take": dict(inbox=Raising(Inbox(), "take")),
+            "inbox.put": dict(inbox=Raising(Inbox(), "put")),
+            "log unknown": dict(log=UnknownLog()),
+            "clock": dict(clock=Raising(Tick(), "now")),
+            "brain refused": dict(brain=Brain(answer=lambda _: "")),
+            "brain raises": dict(brain=Brain(answer=raises)),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                svc = self.service(**kw)
+                for n in range(3):
+                    self.assertIn(type(svc.send(text(f"x{n}"))), (Command, Refusal))
+                    self.assertIs(type(svc.view()), ViewModel)
+                self.assertTrue(until(lambda: svc.counters()["steps"] + svc.counters()["errors"] >= 2))
+                self.assertIs(type(svc.view()), ViewModel)
+                self.assertEqual(svc.stop(5), "stopped")
+                self.assertNotIn("secret", json.dumps(svc.counters()))
+                self.assertEqual(svc.send(text("late")), Refusal("stopped"))
+        self.assertEqual(self.service(inbox=Raising(Inbox(), "put")).send(text("a")), Refusal("inbox_unavailable"))
+
+    def test_a_failed_brain_shows_a_system_row_and_is_counted(self):
+        svc = self.service(Brain(answer=raises))
+        svc.send(text("hi"))
+        self.assertTrue(until(lambda: len(svc.view().rows) == 2))
+        self.assertEqual([r.who for r in svc.view().rows], ["Salih", "Sistem"])
+        self.assertEqual(svc.counters()["brain_failures"], 1)
+        self.assertEqual(svc.counters()["last_error"], "RuntimeError")
+
+    def test_answers_the_boundary_refuses_are_brain_failures(self):
+        for answer, failures in (("a\x00b", 1), ("x" * 8001, 1), ("x" * 8000, 0)):
+            with self.subTest(size=len(answer)):
+                svc = self.service(Brain(answer=lambda q, a=answer: a))
+                svc.send(text("hi"))
+                self.assertTrue(until(lambda: len(svc.view().rows) == 2))
+                self.assertEqual(svc.counters()["brain_failures"], failures)
+
+    def test_a_stop_during_the_put_waits_for_the_send_which_is_accepted(self):
+        gate = threading.Event()
+        seen = []
+
+        class StopInPut(Inbox):
+            svc = None
+
+            def put(self, item):
+                super().put(item)
+                if self.svc is not None:
+                    stopper = threading.Thread(target=self.svc.stop, kwargs={"timeout": 0.1})
+                    stopper.start()
+                    stopper.join(0.2)  # stop() waits for the send lock: its flag is not set yet
+                    seen.append(self.svc._stop.is_set())
+
+        inbox, brain = StopInPut(), Brain(gate)
+        svc = self.service(brain, inbox=inbox, boot="b00t")
+        self.unblock(gate)  # after service(): cleanups run LIFO, so the gate opens before stop
+        svc.send(text("a"))
+        self.assertTrue(until(lambda: brain.asked == ["a"]))  # the worker is busy: it cannot take "b"
+        inbox.svc = svc
+        self.assertEqual(svc.send(text("b")), Command("send_text", text="b"))
+        self.assertEqual(seen, [False])
+        self.assertTrue(until(svc._stop.is_set))
+        self.assertEqual([i["id"] for i in inbox.take(10)], ["b00t-000000001", "b00t-000000002"])
+        self.assertEqual(svc.send(text("c")), Refusal("stopped"))
+
+    def test_counters_hold_no_message_text(self):
+        svc = self.service()
+        svc.send(text("SECRET-xyz-123"))
+        self.assertTrue(until(lambda: "ok:SECRET-xyz-123" in self.texts(svc)))
+        self.assertNotIn("SECRET", json.dumps(svc.counters()))
+        self.assertEqual(set(svc.counters()), {"steps", "errors", "refusals", "brain_failures", "last_error"})
+
+
+class StopAndLockTests(Case):
+    def test_stop_while_the_brain_blocks_is_still_running_and_a_second_service_is_refused(self):
+        root, gate = self.tmp(), threading.Event()
+        port = Port(gate=gate)
+        svc = self.default(root, port)
+        self.unblock(gate)
+        self.assertIs(type(svc), LocalService)
+        svc.send(text("slow"))
+        self.assertTrue(until(lambda: port.asked == ["slow"]))
+        self.assertEqual(svc.stop(timeout=0.1), "still_running")
+        self.assertEqual(self.default(root, Port()), Refusal("busy"))
+        self.assertIs(type(svc.view()), ViewModel)
+        gate.set()
+        self.assertEqual(svc.stop(timeout=10), "stopped")
+        again = self.default(root, Port())
+        self.assertIs(type(again), LocalService)
+        self.assertEqual(again.stop(), "stopped")
+
+    def test_a_dead_process_lock_is_taken_over(self):
+        root = self.tmp()
+        state = root / "talk" / "state"
+        state.mkdir(parents=True)
+        (state / ls.LOCK_NAME).write_text(json.dumps({"pid": 4000000, "boot": "dead-boot-with-a-long-tail"}))
+        svc = self.default(root, Port())
+        self.assertIs(type(svc), LocalService)
+        self.assertEqual(svc.stop(), "stopped")
+        self.assertEqual(json.loads((state / ls.LOCK_NAME).read_text()), {"pid": os.getpid(), "boot": svc._boot})
+
+    def test_a_brain_port_failure_is_a_failed_reply_row(self):
+        svc = self.default(self.tmp(), Port(fail=True))
+        svc.send(text("x"))
+        self.assertTrue(until(lambda: len(svc.view().rows) == 2))
+        self.assertEqual([r.who for r in svc.view().rows], ["Salih", "Sistem"])
+
+
+class HostileTests(Case):
+    def test_hostile_command_text_is_data_or_a_refusal_never_an_exception(self):
+        inbox = Inbox()
+        svc = self.service(inbox=inbox)
+        each(self, HOSTILE_TEXT + HOSTILE_JSON, lambda v: self.assertIn(type(svc.send(text(v))), (Command, Refusal)))
+        self.assertEqual(svc.send(text("a\ud800b")), Refusal("text must be valid unicode"))
+        self.assertIs(type(svc.send(text("A" * 100000))), Refusal)
+        not_text = tuple(v for v in HOSTILE_NUMBERS if type(v) is not str)  # the set also holds numeric strings
+        each(self, not_text, lambda v: self.assertIs(type(svc.send(text(v))), Refusal))
+        each(self, HOSTILE_NUMBERS + (None, [], "send_text", 1, {"name": "send_text"}),
+             lambda v: self.assertIs(type(svc.send(v)), Refusal))
+        self.assertTrue(until(lambda: inbox.take(1000) == []))
+        self.assertEqual(svc.counters()["errors"], 0)
+        self.assertIs(type(svc.view()), ViewModel)
+
+
+class RestartTests(Case):
+    def test_a_restart_never_asks_twice_nor_writes_a_second_reply(self):
+        root = self.tmp()
+        log = root / "talk" / ls.LOG_NAME
+        port1 = Port()
+        svc1 = self.default(root, port1)
+        svc1.send(text("first"))
+        self.assertTrue(until(lambda: "ok:first" in self.texts(svc1)))
+        self.assertEqual(svc1.stop(), "stopped")
+
+        port2 = Port()
+        svc2 = self.default(root, port2, start=1000)
+        self.assertIs(type(svc2), LocalService)
+        self.assertTrue(until(lambda: "ok:first" in self.texts(svc2)))
+        svc2.send(text("second"))
+        self.assertTrue(until(lambda: "ok:second" in self.texts(svc2)))
+        self.assertEqual(port2.asked, ["second"])
+        self.assertEqual(svc2.stop(), "stopped")
+
+        inbox, brain3 = Inbox(), Brain()  # the first item delivered again, as after a crash before its ack
+        inbox.put({"id": f"{svc1._boot}-000000001", "kind": "text", "text": "first"})
+        svc3 = self.service(brain3, inbox=inbox, log=KeyedFile(log), clock=Tick(10**6))
+        self.assertTrue(until(lambda: inbox.take(10) == []))
+        self.assertEqual(brain3.asked, [])
+        self.assertEqual(svc3.stop(), "stopped")
+        self.assertEqual(port1.asked, ["first"])
+        keys = file_keys(log)
+        self.assertEqual(set(keys.values()), {1})
+        self.assertEqual(sum(k.startswith("reply:") for k in keys), 2)
+
+
+    def test_a_clock_that_restarts_below_the_log_still_shows_new_turns(self):
+        root = self.tmp()
+        svc1 = self.default(root, Port(), start=10**6)  # long uptime before the reboot
+        for n in range(20):  # 40 rows: more than the window holds
+            svc1.send(text(f"m{n}"))
+        self.assertTrue(until(lambda: "ok:m19" in self.texts(svc1)))
+        self.assertEqual(svc1.stop(), "stopped")
+
+        svc2 = self.default(root, Port(), start=1)  # a monotonic clock restarts near 0 after a reboot
+        svc2.send(text("late"))
+        self.assertTrue(until(lambda: "ok:late" in self.texts(svc2)))
+        self.assertEqual(self.texts(svc2)[-2:], ["late", "ok:late"])
+
+    def test_a_malformed_huge_time_in_the_log_is_not_a_watermark(self):
+        root = self.tmp()
+        log = root / "talk" / ls.LOG_NAME
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({"key": "reply:x", "kind": "reply", "text": "t", "time": 2**70}) + "\n", "ascii")
+        svc = self.default(root, Port())
+        svc.send(text("hi"))
+        self.assertTrue(until(lambda: "ok:hi" in self.texts(svc)))
+
+    def test_an_unreadable_log_at_start_refuses_and_releases_the_lock(self):
+        root = self.tmp()
+        svc1 = self.default(root, Port(), start=10**6)
+        for n in range(20):  # a history larger than the window, far above a fresh clock
+            svc1.send(text(f"m{n}"))
+        self.assertTrue(until(lambda: "ok:m19" in self.texts(svc1)))
+        self.assertEqual(svc1.stop(), "stopped")
+
+        with mock.patch.object(KeyedFile, "read", side_effect=PermissionError):  # a sharing violation
+            self.assertEqual(self.default(root, Port(), start=1), Refusal("log_unavailable"))
+        svc2 = self.default(root, Port(), start=1)  # the lock was released: a retry starts
+        self.assertIs(type(svc2), LocalService)
+        svc2.send(text("late"))
+        self.assertTrue(until(lambda: "ok:late" in self.texts(svc2)))
+        self.assertEqual(self.texts(svc2)[-2:], ["late", "ok:late"])
+
+    def write_log(self, root, *raws):
+        log = root / "talk" / ls.LOG_NAME
+        log.parent.mkdir(parents=True)
+        log.write_text("".join(raw + "\n" for raw in raws), "ascii")
+        return log
+
+    def test_a_stored_time_up_to_the_cap_still_orders_new_turns_after_it(self):
+        root = self.tmp()
+        log = self.write_log(root, json.dumps({"key": "reply:x", "kind": "reply", "text": "t", "time": ls.MAX_AFTER_MS}))
+        svc = self.default(root, Port(), start=1)
+        self.assertIs(type(svc), LocalService)
+        svc.send(text("hi"))
+        self.assertTrue(until(lambda: "ok:hi" in self.texts(svc)))
+        times = [json.loads(raw)["time"] for raw in log.read_text("ascii").splitlines()[1:]]
+        self.assertEqual(len(times), 2)
+        self.assertTrue(all(t > ls.MAX_AFTER_MS for t in times), times)
+
+    def test_a_stored_time_past_the_cap_refuses_and_releases_the_lock(self):
+        for time_ms in (ls.MAX_AFTER_MS + 1, 2**63 - 1):
+            with self.subTest(time=time_ms):
+                root = self.tmp()
+                self.write_log(root, json.dumps({"key": "reply:x", "kind": "reply", "text": "t", "time": time_ms}))
+                self.assertEqual(self.default(root, Port()), Refusal("log_time"))
+                self.assertEqual(self.default(root, Port()), Refusal("log_time"))  # not "busy"
+
+    def test_a_deeply_nested_record_is_skipped_not_the_whole_log(self):
+        root = self.tmp()
+        good = {"key": "reply:x", "kind": "reply", "text": "t", "time": 5}
+        log = self.write_log(root, "[" * 10000, json.dumps(good))
+        self.assertEqual(KeyedFile(log).get("reply:x"), good)
+        svc = self.default(root, Port())
+        self.assertIs(type(svc), LocalService)
+        svc.send(text("hi"))
+        self.assertTrue(until(lambda: "ok:hi" in self.texts(svc)))
+
+
+class StaticTests(unittest.TestCase):
+    def test_no_network_or_process_imports(self):
+        banned = {"socket", "http", "urllib", "ssl", "subprocess"}
+        found = set()
+        for node in ast.walk(ast.parse(SOURCE.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                found |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                found.add((node.module or "").split(".")[0])
+        self.assertTrue(found)
+        self.assertFalse(found & banned, found & banned)
+
+
+class CleanupOrderTests(unittest.TestCase):
+    def test_every_gate_opens_after_the_service_it_blocks_is_made(self):
+        # cleanups run LIFO: unblock() before service()/default() lets stop() run first and leak the worker
+        def calls(node, names):
+            return [c.lineno for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                    and isinstance(c.func.value, ast.Name) and c.func.value.id == "self" and c.func.attr in names]
+
+        tree = ast.parse(Path(__file__).read_text("utf-8"))
+        tests = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name.startswith("test_")]
+        early = [f"{f.name}:{line}" for f in tests for line in calls(f, {"unblock"})
+                 if not any(made < line for made in calls(f, {"service", "default"}))]
+        self.assertTrue(any(calls(f, {"unblock"}) for f in tests))
+        self.assertEqual(early, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
