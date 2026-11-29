@@ -40,15 +40,23 @@ def full_width(name: str) -> str:
     return head + dot + wide
 
 
+def is_under(path: str, base: str) -> bool:
+    """path is base or inside it; another drive is never inside (CI: checkout on D:, temp on C:)."""
+    path, base = (os.path.normcase(os.path.normpath(p)) for p in (path, base))
+    try:
+        return os.path.commonpath([path, base]) == base
+    except ValueError:  # another drive, or one relative and one absolute
+        return False
+
+
 def build(case, names, data=PLAIN):
     """A temp root with each name at the top level and under jarvis/sub/."""
     tmp = tempfile.TemporaryDirectory()
     case.addCleanup(tmp.cleanup)
     root = os.path.join(tmp.name, "repo")
     real = os.path.realpath(tmp.name)
-    case.assertEqual(os.path.commonpath([real, os.path.realpath(tempfile.gettempdir())]),
-                     os.path.realpath(tempfile.gettempdir()))
-    case.assertNotEqual(os.path.commonpath([real, REPO]), REPO)
+    case.assertTrue(is_under(real, os.path.realpath(tempfile.gettempdir())))
+    case.assertFalse(is_under(real, REPO))
     for loc in LOCATIONS:
         for name in names:
             path = os.path.join(root, *(loc + name).split("/"))
@@ -154,6 +162,28 @@ class ContentRuleTests(unittest.TestCase):
                         result = fs.read_file(loc + name)
                         self.assertIsInstance(result, Refusal)
                         self.assertEqual(result.code, "secret_header")
+
+
+class IsUnderTests(unittest.TestCase):
+    """BRAINFSTABLE1FIX: the containment check answers instead of raising."""
+
+    def test_variants(self):
+        rows = (
+            (r"C:\Temp\tmpab\repo", r"D:\a\JARVIS\JARVIS", False),  # another drive
+            (r"D:\a\JARVIS\JARVIS\tests", r"C:\Temp", False),
+            (r"C:\Temp\tmpab", r"C:\Temp", True),
+            (r"C:\Temp", r"C:\Temp", True),
+            (r"c:\temp\TMPAB", r"C:\Temp", True),  # case
+            (r"C:\Temp\tmpab", "C:\\Temp\\", True),  # trailing separator on base
+            ("C:/Temp/tmpab", r"C:\Temp", True),  # forward slashes
+            (r"C:\Temp2\tmpab", r"C:\Temp", False),  # sibling prefix
+            (r"C:\Temp\..\Temp2", r"C:\Temp", False),  # dot-dot out
+            (r"C:\Temp", r"C:\Temp\tmpab", False),  # parent is not inside
+            (r"tmpab", r"C:\Temp", False),  # relative vs absolute
+        )
+        for path, base, expected in rows:
+            with self.subTest(path=path, base=base):
+                self.assertIs(is_under(path, base), expected)
 
 
 if __name__ == "__main__":
