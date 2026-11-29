@@ -214,7 +214,7 @@ class CallTests(_Base):
         self.assertRefusal(svc.upload("file", "a.txt", b"x"), "unpaired")
         self.assertIsNone(svc._thread)
         self.assertEqual(fake.requests, [])
-        self.assertRefusal(svc.pair(CODE, "Nitro"), "pair_refused")
+        self.assertRefusal(svc.pair(CODE, "Nitro"), "unpaired")  # pair_form keys the wrong-code message on it
         self.assertEqual([r["path"] for r in fake.requests], ["/pair"])
         self.assertRefusal(svc.pair("123", "Nitro"), "malformed")
         self.assertEqual(len(fake.requests), 1)
@@ -389,27 +389,92 @@ class HostileAnswerTests(_Base):
         self.assertEqual(len(fake.requests), 1)
         self.assertEqual(proxy.requests, [])
 
-    def test_huge_bodies_declared_or_streamed_are_unavailable(self):
+    def valid_cases(self, svc):
+        """(path, cap, valid wire body, call) per route; a body that passes wire alone isolates net_client's checks."""
+        return (("/command", wire.MAX_COMMAND_BYTES,
+                 wire.encode_command_response(face_port.Command("talk_cancel"), "remote", "talk_cancel"),
+                 lambda: svc.submit({"name": "talk_cancel"})),
+                ("/view", wire.MAX_VIEW_BYTES, wire.encode_view("b1", 1, VIEW), lambda: svc._fetch(KEY)),
+                ("/pair", wire.MAX_COMMAND_BYTES, wire.encode_pair_response("dev1", KEY2),
+                 lambda: svc.pair(CODE, "Nitro")))
+
+    def reason(self, call):
+        with self.assertRaises(Unavailable) as caught:
+            call()
+        return str(caught.exception)
+
+    def test_huge_bodies_declared_or_streamed_are_too_large(self):
         fake = _Fake(self)
         svc = self.service(fake)
-        cases = (("/command", wire.MAX_COMMAND_BYTES, lambda: svc.submit(TEXT)),
-                 ("/view", wire.MAX_VIEW_BYTES, lambda: svc._fetch(KEY)),
-                 ("/pair", wire.MAX_COMMAND_BYTES, lambda: svc.pair(CODE, "Nitro")))
-        for path, cap, call in cases:
+        for path, cap, body, call in self.valid_cases(svc):
+            with self.subTest(path=path, control=True):  # the same valid body, lightly padded, is accepted
+                fake.routes[path] = (200, {}, stream(b" " * 16 + body))
+                self.assertNotIsInstance(call(), face_port.Refusal)
             for answer in ((200, {"Content-Length": str(cap + 1)}, stream(b"")),
                            (200, {"Content-Length": "1e9"}, stream(b"")),
-                           (200, {}, stream(b" " * (cap + 1)))):
+                           (200, {}, stream(b" " * cap + body))):
                 with self.subTest(path=path, headers=answer[1]):
                     fake.routes[path] = answer
-                    self.assertRaises(Unavailable, call)
+                    self.assertEqual(self.reason(call), "too_large")
 
     def test_a_slow_body_cannot_hold_the_call_past_its_timeout(self):
         fake = _Fake(self)
         svc = self.service(fake)
-        fake.routes = {p: (200, {}, stream(b" " * 40, pause=0.1)) for p in ("/command", "/view")}
+
+        def slow(body):
+            def write(out):
+                stream(b" " * 10, pause=0.1)(out)  # about 1 s of valid padding, then the whole valid body
+                out.write(body)
+            return write
         with mock.patch.object(net_client, "CALL_TIMEOUT", 0.5), mock.patch.object(net_client, "VIEW_TIMEOUT", 0.5):
-            self.assertRaises(Unavailable, svc.submit, TEXT)
-            self.assertRaises(Unavailable, svc._fetch, KEY)
+            for path, _, body, call in self.valid_cases(svc)[:2]:
+                with self.subTest(path=path):
+                    fake.routes[path] = (200, {}, slow(body))
+                    self.assertEqual(self.reason(call), "slow")
+
+    def test_a_bad_chunk_size_line_is_unavailable_on_every_route(self):
+        fake = _Fake(self)
+        svc = self.service(fake)
+        calls = {"/command": lambda: svc.submit({"name": "talk_cancel"}), "/view": lambda: svc._fetch(KEY),
+                 "/blob": lambda: svc.upload("file", "a.txt", b"x"), "/pair": lambda: svc.pair(CODE, "Nitro")}
+        for line in (b"-100000000000000000000", b"-1", b"ffffffffffffffffffffffff", b"zz", b""):
+            for path, call in calls.items():
+                with self.subTest(path=path, line=line):  # OverflowError, ValueError, IncompleteRead: never escape
+                    fake.routes[path] = (200, {"Transfer-Encoding": "chunked"},
+                                         stream(line + b"\r\n" + b"{}" * 8 + b"\r\n"))
+                    self.assertRaises(Unavailable, call)
+
+    def test_an_unexpected_poll_exit_lets_the_next_view_start_a_fresh_poll(self):
+        fake = _Fake(self)
+        fake.routes["/view"], go = (500, {}, b""), threading.Event()
+        self.addCleanup(go.set)
+
+        def jitter(delay):
+            go.wait(10)  # holds the poll alive until the test has its thread
+            raise RuntimeError("unexpected")
+        svc = self.service(fake, clock=lambda d: None, jitter=jitter)
+        with mock.patch.object(threading, "excepthook", lambda args: None):
+            self.assertIsNone(svc.view())
+            first = svc._thread
+            go.set()
+            first.join(10)
+        self.assertFalse(first.is_alive())
+        self.assertIsNone(svc._thread)
+        svc._jitter = lambda d: d
+        fake.routes["/view"] = self.closer(svc)
+        self.assertRaises(Unavailable, svc.view)  # still failed, and a new poll starts
+        fake.wait("/view", 2)
+
+    def test_an_unexpected_fetch_error_is_a_failure_with_backoff(self):
+        fake, delays = _Fake(self), []
+        svc = self.service(fake, clock=delays.append)
+        fake.routes["/view"] = answers((200, {}, wire.encode_view("b", 1, VIEW)), self.closer(svc))
+        real = svc._fetch
+        errors = [OverflowError("x"), RuntimeError("y")]
+        svc._fetch = lambda key: (_ for _ in ()).throw(errors.pop(0)) if errors else real(key)
+        svc._poll()
+        self.assertEqual(delays, [1, 2])
+        self.assertEqual(svc.view(), VIEW)
 
     def test_bad_utf8_bad_or_deep_json_is_unavailable_on_every_route(self):
         fake = _Fake(self)
