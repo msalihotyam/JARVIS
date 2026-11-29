@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_cached_source.ScheduleTests": 1.0, "tests.test_face_cached_source.FailureTests": 1.0, "tests.test_face_cached_source.CopyTests": 1.0, "tests.test_face_cached_source.ThreadTests": 1.0, "tests.test_face_cached_source.ArgumentTests": 1.0, "tests.test_face_cached_source.StaticTests": 1.0}}
