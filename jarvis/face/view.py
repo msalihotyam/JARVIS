@@ -1,0 +1,327 @@
+"""FACEVIEW1: FaceView, the window's one QML adapter (the context object `face`).
+
+It turns the port view model, md_blocks blocks, the tokens and the composer machine into
+Qt properties and a list model, and forwards user actions to an injected service with the
+port shape: view() -> ViewModel and send(command_dict) -> Command | Refusal. Nothing that
+the service does (raise, stall past the limit, None, a Refusal, a wrong type) crosses into
+Qt: the link turns unreachable, the rows keep their last good content and Send is disabled.
+"""
+
+import math
+
+from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, Signal, Slot
+
+from jarvis.face import composer, md_blocks, port, tokens
+
+ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
+ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
+EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay unique
+TIMEOUT_SECONDS = 5.0
+WORDS_PER_MINUTE, READ_AFTER_WORDS = 200, 120
+WHO = {"Salih": "salih", "JARVIS": "jarvis", "Sistem": "jarvis"}
+_EMPTY_BLOCK = {"t": "p", "level": 0, "spans": [], "items": [], "head": [], "rows": [], "align": [],
+                "lang": "", "text": ""}
+
+
+def _spans(inlines):
+    out = []
+    for x in inlines:
+        href = x.href if x.kind in ("link", "image") and x.href.startswith(("http://", "https://")) else ""
+        out.append({"s": x.text, "b": x.kind == "bold", "i": x.kind == "italic", "c": x.kind == "code",
+                    "href": href})
+    return out
+
+
+def _item(item):
+    spans = _spans(item.inlines)
+    kids = [_spans(k.inlines) for lst in item.lists for k in lst.items]
+    return {"spans": spans, "items": kids} if kids else spans
+
+
+def _block(b):
+    out = dict(_EMPTY_BLOCK)
+    if b.kind == "heading":
+        out.update(t="h", level=b.level, spans=_spans(b.inlines))
+    elif b.kind == "list":
+        out.update(t="ol" if b.ordered else "ul", items=[_item(i) for i in b.items])
+    elif b.kind == "table":
+        out.update(t="table", head=[_spans(c) for c in b.header], rows=[[_spans(c) for c in r] for r in b.rows],
+                   align=[a if a in ("center", "right") else "left" for a in b.align])
+    elif b.kind == "code":
+        out.update(t="code", lang=b.language, text=b.text)
+    elif b.kind == "quote":
+        out.update(t="note", spans=_spans(b.inlines), text=b.note)
+    elif b.kind == "rule":
+        out.update(t="rule")
+    else:
+        out.update(spans=_spans(b.inlines))
+    return out
+
+
+def blocks_of(who, text):
+    """QML blocks: Salih text is one plain p block (never markdown), JARVIS text goes through md_blocks."""
+    if who == "salih":
+        return [dict(_EMPTY_BLOCK, spans=[{"s": text, "b": False, "i": False, "c": False, "href": ""}])]
+    return [_block(b) for b in md_blocks.parse(text[:md_blocks.MAX_INPUT_CHARS]).blocks]
+
+
+def row_dict(row):
+    """A port Row as the face.rows roles, or None for a malformed record."""
+    if type(row) is not port.Row or row.entry_id == EARLIER_ID or not all(type(getattr(row, f)) is str for f in ("entry_id", "kind", "who", "label", "text", "time")):
+        return None
+    who = WHO.get(row.who, "jarvis")
+    words = len(row.text.split()) if who == "jarvis" else 0
+    chips = [{"name": c.name, "size": c.size, "kind": c.kind} for c in row.chips if type(c) is port.Chip] \
+        if type(row.chips) in (tuple, list) else []
+    return {"entryId": row.entry_id, "kind": row.kind, "who": who, "sourceLabel": row.label, "time": row.time,
+            "voiceSeconds": -1, "readMinutes": math.ceil(words / WORDS_PER_MINUTE) if words > READ_AFTER_WORDS else 0,
+            "blocks": blocks_of(who, row.text), "cardId": row.card_id if type(row.card_id) is str else "",
+            "chips": chips}
+
+
+def fold(records, convert, cap=ROW_CAP):
+    """Row dicts, at most cap: over it, one leading "earlier" row (readMinutes = how many hidden, time = first – last).
+
+    Hidden records are never converted, so a long history costs only the shown rows.
+    """
+    if len(records) <= cap:
+        return [d for d in map(convert, records) if d is not None]
+    hidden = records[:len(records) - cap + 1]
+    times = [r.time if type(r) is port.Row and type(r.time) is str else "" for r in (hidden[0], hidden[-1])]
+    earlier = {"entryId": EARLIER_ID, "kind": "earlier", "who": "jarvis", "sourceLabel": "",
+               "time": f"{times[0]} – {times[1]}", "voiceSeconds": -1,
+               "readMinutes": len(hidden), "blocks": [], "cardId": "", "chips": []}
+    return [earlier] + [d for d in map(convert, records[len(hidden):]) if d is not None]
+
+
+class Rows(QAbstractListModel):
+    """face.rows: diff-applied; an unchanged row keeps its dict and emits nothing, never a reset."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows = []
+
+    def roleNames(self):
+        return {Qt.ItemDataRole.UserRole + 1 + i: QByteArray(n.encode()) for i, n in enumerate(ROLES)}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        r, k = index.row(), int(role) - int(Qt.ItemDataRole.UserRole) - 1
+        if not index.isValid() or not 0 <= r < len(self.rows) or not 0 <= k < len(ROLES):
+            return None
+        return self.rows[r][ROLES[k]]
+
+    def apply(self, new):
+        old, top = self.rows, QModelIndex()
+        m, n, p, s = len(old), min(len(old), len(new)), 0, 0
+        while p < n and old[p]["entryId"] == new[p]["entryId"]:
+            p += 1
+        while s < n - p and old[-1 - s]["entryId"] == new[-1 - s]["entryId"]:
+            s += 1
+        if m - s > p:
+            self.beginRemoveRows(top, p, m - s - 1)
+            del self.rows[p:m - s]
+            self.endRemoveRows()
+        if len(new) - s > p:
+            self.beginInsertRows(top, p, len(new) - s - 1)
+            self.rows[p:p] = new[p:len(new) - s]
+            self.endInsertRows()
+        for i, row in enumerate(new):
+            if self.rows[i] is not row and self.rows[i] != row:
+                self.rows[i] = row
+                at = self.index(i, 0)
+                self.dataChanged.emit(at, at)
+
+
+def _command(effect):
+    """A composer Effect as a port command dict (attachments are not offered: attachAvailable is False)."""
+    if effect.name == composer.SEND_TEXT:
+        return {"name": "send_text", "text": effect.value[0]}
+    if effect.name == composer.SET_MODE:
+        return {"name": "set_mode", "mode": effect.value}
+    return {"name": effect.name}
+
+
+class FaceView(QObject):
+    """The context object `face`. Every public method returns; failures land in last_refusal."""
+
+    linkChanged = Signal()
+    composerChanged = Signal()
+    lastRefusalChanged = Signal()
+    linkRequested = Signal(str)  # http(s) only; this object opens nothing
+
+    def __init__(self, service, now, parent=None):
+        super().__init__(parent)
+        self._service, self._now = service, now
+        self._tokens = tokens.as_qml_dict()
+        self._rows = Rows(self)
+        self._c = composer.Composer(link="unreachable")
+        self._vm, self._link, self._t0 = None, "unknown", None
+        self._cache, self._texts = {}, {}
+        self.last_refusal = None
+        self.refresh()
+
+    # --- service -> view ---------------------------------------------------------------------------------
+
+    def _clock(self):
+        try:
+            t = self._now()
+            return float(t) if type(t) in (int, float) and math.isfinite(t) else None
+        except Exception:
+            return None
+
+    def _convert(self, row):
+        hit = self._cache.get(row.entry_id) if type(row) is port.Row and type(row.entry_id) is str else None
+        if hit is not None and hit[0] == row:
+            return hit[1]
+        out = row_dict(row)
+        if out is not None:
+            self._cache[row.entry_id] = (row, out)
+        return out
+
+    @Slot()
+    def refresh(self):
+        """Pull one ViewModel; a raise, a late answer or a wrong type marks the link unreachable, rows kept."""
+        t0 = self._clock()
+        try:
+            vm = self._service.view()
+        except Exception:
+            vm = None
+        t1 = self._clock()
+        late = t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS
+        try:
+            if late or type(vm) is not port.ViewModel or type(vm.rows) not in (tuple, list):
+                return self._set_link("unreachable")
+            new = fold(list(vm.rows), self._convert)
+            self._rows.apply(new)
+            self._cache = {d["entryId"]: self._cache[d["entryId"]] for d in new if d["entryId"] in self._cache}
+            self._texts = {r.entry_id: r.text for r in vm.rows if type(r) is port.Row and r.entry_id in self._cache}
+            self._vm = vm
+            if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
+                self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
+            self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
+        except Exception:
+            self._set_link("unreachable")
+
+    def _set_link(self, link):
+        if link != self._link:
+            self._link = link
+            self.linkChanged.emit()
+        want = "ok" if link == "ok" else "unreachable"
+        if want != self._c.link:
+            self._commit(composer.step(self._c, composer.event("link_changed", want))[0])
+
+    def _commit(self, c):
+        if c != self._c:
+            self._c = c
+            self.composerChanged.emit()
+
+    def _refuse(self, reason):
+        self.last_refusal = port.Refusal(reason)
+        self.lastRefusalChanged.emit()
+        return self.last_refusal
+
+    # --- view -> service ---------------------------------------------------------------------------------
+
+    def _step(self, name, *args):
+        """Run one composer event; its effects go out only if all validate, and state commits only if all send."""
+        try:
+            c, out = composer.step(self._c, composer.event(name, *args))
+            if type(out) is composer.Refusal:
+                return self._refuse(out.reason)
+            commands = [_command(e) for e in out]
+            for d in commands:
+                checked = port.validate(d, self._vm)
+                if type(checked) is port.Refusal:
+                    return self._refuse(checked.reason)
+            for d in commands:
+                try:
+                    answer = self._service.send(d)
+                except Exception:
+                    return self._refuse("service")
+                if type(answer) is port.Refusal:
+                    return self._refuse(answer.reason)
+            if any(d["name"] == "talk_start" for d in commands):
+                self._t0 = self._clock()
+            self._commit(c)
+            return None
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def textEdited(self, text):
+        self._step("text_edited", text)
+
+    @Slot()
+    def send(self):
+        self._step("send")
+
+    @Slot(str)
+    def talkToggle(self, source):
+        self._step("talk_toggle", source)
+
+    @Slot()
+    def talkCancel(self):
+        self._step("talk_cancel")
+
+    @Slot(str)
+    def modeSet(self, mode):
+        self._step("mode_set", mode)
+
+    @Slot()
+    def undoCorrections(self):
+        self._step("undo_corrections")
+
+    def copy_text(self, entry_id):
+        """The shown row's plain text, or a Refusal (the id is an opaque key)."""
+        try:
+            if type(entry_id) is not str:
+                return self._refuse("bad_entry")
+            if entry_id == EARLIER_ID:
+                return self._refuse("not_text")
+            text = self._texts.get(entry_id)
+            return text if type(text) is str else self._refuse("unknown_entry")
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str, result=str)
+    def copyText(self, entry_id):
+        out = self.copy_text(entry_id)
+        return out if type(out) is str else ""
+
+    @Slot(str)
+    def linkActivated(self, url):
+        """Only re-emits an http(s) URL as linkRequested; QML and this object open nothing."""
+        try:
+            if type(url) is str and url.startswith(("http://", "https://")):
+                self.linkRequested.emit(url)
+            else:
+                self._refuse("bad_link")
+        except Exception:
+            self._refuse("internal")
+
+    # --- properties --------------------------------------------------------------------------------------
+
+    def _composer_map(self):
+        try:
+            c, now = self._c, self._clock()
+            listening = c.state == composer.LISTENING and self._t0 is not None and now is not None
+            v = composer.view(c, now - self._t0 if listening else None)
+            return {"state": c.state, "text": c.text, "canSend": v.can_send, "sendReason": v.send_reason,
+                    "talkLabel": v.talk_label, "elapsed": -1 if v.elapsed_seconds is None else v.elapsed_seconds,
+                    "mode": c.mode, "corrections": [list(p) for p in c.corrections]}
+        except Exception:
+            return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
+                    "elapsed": -1, "mode": "yazili", "corrections": []}
+
+    tokens = Property("QVariantMap", lambda self: self._tokens, constant=True)
+    rows = Property(QObject, lambda self: self._rows, constant=True)
+    composer = Property("QVariantMap", _composer_map, notify=composerChanged)
+    link = Property(str, lambda self: self._link, notify=linkChanged)
+    talkAvailable = Property(bool, lambda self: False, constant=True)
+    attachAvailable = Property(bool, lambda self: False, constant=True)
+    levels = Property("QVariantList", lambda self: [], constant=True)
+    lastRefusal = Property(str, lambda self: self.last_refusal.reason if self.last_refusal else "",
+                           notify=lastRefusalChanged)

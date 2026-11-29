@@ -1,0 +1,218 @@
+"""FACEVIEW1: FaceView, the window's one QML adapter, over port.FakeService with an injected clock."""
+
+import os
+import time
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
+
+from jarvis.face import port, tokens, view  # noqa: E402
+from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+
+APP = QGuiApplication.instance() or QGuiApplication([])
+SOURCE = Path(view.__file__).read_text(encoding="utf-8")
+
+
+def row(i, who="JARVIS", text="merhaba", **kw):
+    return port.Row(entry_id=str(i), kind="turn", who=who, label="Masaüstü", text=text, time=f"t{i}", **kw)
+
+
+def vm(*rows, link="ok", mode="yazili"):
+    return port.ViewModel(rows=tuple(rows), ring="idle", focus_label="", mode=mode, window="normal", link=link)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+class Script:
+    """A service whose view() answers come from a list of callables."""
+
+    def __init__(self, *answers, clock=None):
+        self.answers, self.clock, self.sent = list(answers), clock, []
+
+    def view(self):
+        return self.answers.pop(0)() if len(self.answers) > 1 else self.answers[0]()
+
+    def send(self, d):
+        self.sent.append(d)
+        return port.validate(d, port.ViewModel((), "idle", "", "yazili", "normal", link="ok"))
+
+
+def signals(face):
+    seen = []
+    m = face.rows
+    for name in ("modelReset", "rowsInserted", "rowsRemoved", "dataChanged"):
+        getattr(m, name).connect(lambda *a, n=name: seen.append((n, a[0].row() if a and hasattr(a[0], "row") else None)))
+    return seen
+
+
+class FaceViewTest(unittest.TestCase):
+    def test_service_shape_only_and_static_imports(self):  # acceptance 1, negative 6
+        for banned in ("QtWidgets", "QtNetwork", "QtMultimedia", "QtGui", "socket", "subprocess", " open(",
+                       "local_" + "service", "talk_" + "card", "def heartbeat", "project_folders", "environ"):
+            self.assertNotIn(banned, SOURCE, banned)
+        imports = [ln for ln in SOURCE.splitlines() if ln.startswith(("import ", "from "))]
+        self.assertEqual(len(imports), 3)
+        self.assertFalse([ln for ln in imports if "talk_" in ln or "brain_" in ln])
+
+    def test_roles_blocks_and_salih_plain(self):  # acceptance 2, contract 7-8
+        face = view.FaceView(port.FakeService(views=(vm(row(1, "Salih", "**a**"), row(2, text="# B\n\n- x")),)), Clock())
+        m = face.rows
+        self.assertEqual([bytes(v).decode() for v in m.roleNames().values()], list(view.ROLES))
+        salih, jarvis = m.rows
+        self.assertEqual(salih["who"], "salih")
+        self.assertEqual([b["t"] for b in salih["blocks"]], ["p"])
+        self.assertEqual(salih["blocks"][0]["spans"][0]["s"], "**a**")
+        self.assertEqual([b["t"] for b in jarvis["blocks"]], ["h", "ul"])
+        self.assertEqual(set(jarvis["blocks"][0]), {"t", "level", "spans", "items", "head", "rows", "align", "lang", "text"})
+        self.assertEqual(m.data(m.index(1, 0), view.Qt.ItemDataRole.UserRole + 1), "2")
+        self.assertIsNone(m.data(m.index(9, 0), view.Qt.ItemDataRole.UserRole + 1))
+
+    def test_diff_keeps_identity_and_growth_is_one_data_changed(self):  # acceptance 3, negative 5
+        views = [vm(row(1), row(2, text="a")), vm(row(1), row(2, text="a")), vm(row(1), row(2, text="a b"))]
+        face = view.FaceView(port.FakeService(views=views), Clock())
+        first, seen = face.rows.rows[0], signals(face)
+        face.refresh()
+        self.assertEqual(seen, [])
+        face.refresh()
+        self.assertEqual(seen, [("dataChanged", 1)])
+        self.assertIs(face.rows.rows[0], first)
+
+    def test_insert_and_remove_without_reset(self):
+        face = view.FaceView(port.FakeService(views=[vm(row(1), row(2)), vm(row(1), row(3), row(2)), vm(row(2))]), Clock())
+        seen = signals(face)
+        face.refresh()
+        face.refresh()
+        self.assertEqual([n for n, _ in seen], ["rowsInserted", "rowsRemoved"])
+        self.assertEqual([r["entryId"] for r in face.rows.rows], ["2"])
+
+    def test_composer_send_goes_through_step_and_service(self):  # acceptance 4
+        s = port.FakeService(views=(vm(),))
+        face = view.FaceView(s, Clock())
+        face.send()
+        self.assertEqual(face.lastRefusal, "nothing_to_send")
+        face.textEdited("selam")
+        self.assertTrue(face.composer["canSend"])
+        face.send()
+        self.assertEqual([c.name for c in s.commands], ["send_text"])
+        self.assertEqual(face.composer["text"], "")
+        face.modeSet("sesli")
+        face.modeSet("bogus")
+        self.assertEqual(face.lastRefusal, "bad_mode")
+        self.assertEqual(face.composer["mode"], "sesli")
+
+    def test_failing_service_keeps_rows_and_disables_send(self):  # acceptance 5, negative 1
+        clock = Clock()
+
+        def late():
+            clock.t += view.TIMEOUT_SECONDS + 1
+            return vm(row(9))
+
+        def boom():
+            raise RuntimeError("x")
+        good = lambda: vm(row(1))  # noqa: E731
+        for bad in (boom, late, lambda: None, lambda: port.Refusal("no"), lambda: port.Command("talk_start"),
+                    lambda: vm(row(1)).rows):
+            with self.subTest(bad=bad):
+                face = view.FaceView(Script(good, bad, good), clock)
+                face.textEdited("selam")
+                face.refresh()
+                self.assertEqual((face.link, [r["entryId"] for r in face.rows.rows]), ("unreachable", ["1"]))
+                self.assertFalse(face.composer["canSend"])
+                face.send()
+                self.assertEqual(face.lastRefusal, "link_unreachable")
+                face.refresh()
+                self.assertEqual(face.link, "ok")
+                self.assertTrue(face.composer["canSend"])
+
+    def test_wrong_record_inside_rows_is_dropped(self):  # negative 1
+        face = view.FaceView(Script(lambda: vm(row(1), "x", None, port.Chip("a", "1", "file"))), Clock())
+        self.assertEqual([r["entryId"] for r in face.rows.rows], ["1"])
+
+    def test_read_minutes(self):  # acceptance 6
+        words = lambda n: " ".join(["k"] * n)  # noqa: E731
+        face = view.FaceView(Script(lambda: vm(row(1, text=words(120)), row(2, text=words(121)),
+                                              row(3, text=words(401)), row(4, "Salih", words(500)))), Clock())
+        self.assertEqual([r["readMinutes"] for r in face.rows.rows], [0, 1, 3, 0])
+
+    def test_copy_text_and_opaque_ids(self):  # acceptance 7, negative 4
+        each(self, HOSTILE_TEXT, lambda i: self._copy(i))
+        face = view.FaceView(Script(lambda: vm(row(1, text="# a"))), Clock())
+        self.assertEqual(face.copyText("missing"), "")
+        self.assertEqual(face.copy_text("missing"), port.Refusal("unknown_entry"))
+        self.assertEqual(face.copy_text(None), port.Refusal("bad_entry"))
+
+    def _copy(self, entry_id):
+        face = view.FaceView(Script(lambda: vm(port.Row(entry_id, "turn", "JARVIS", "x", "metin", "t"))), Clock())
+        if entry_id == view.EARLIER_ID:
+            return
+        self.assertEqual(face.copy_text(entry_id), "metin")
+
+    def test_fold_and_size_bound(self):  # acceptance 8, negative 3
+        rows = [row(i) for i in range(10_000)] + [row("big", text="ş " * 500_000)]
+        start = time.perf_counter()  # cost measurement only; FaceView itself runs on the injected clock
+        face = view.FaceView(Script(lambda: vm(*rows)), Clock())
+        self.assertLess(time.perf_counter() - start, 30)
+        got = face.rows.rows
+        self.assertEqual(len(got), view.ROW_CAP)
+        self.assertEqual((got[0]["kind"], got[0]["readMinutes"], got[0]["time"]), ("earlier", 9_502, "t0 – t9501"))
+        self.assertEqual(face.copy_text(view.EARLIER_ID), port.Refusal("not_text"))
+
+    def test_tokens_fixed(self):  # acceptance 9
+        face = view.FaceView(Script(lambda: vm()), Clock())
+        self.assertEqual(face.tokens, tokens.as_qml_dict())
+        self.assertEqual((face.talkAvailable, face.attachAvailable, face.levels), (False, False, []))
+
+    def test_hostile_text_is_data_and_links_are_http_only(self):  # negative 2
+        text = "<b>x</b> [j](javascript:alert(1)) [h](https://ok.example) ‮abc​"
+        face = view.FaceView(Script(lambda: vm(row(1, text=text), row(2, "Salih", text))), Clock())
+        spans = [s for r in face.rows.rows for b in r["blocks"] for s in b["spans"]]
+        self.assertEqual({s["href"] for s in spans}, {"", "https://ok.example"})
+        self.assertIn("<b>x</b>", "".join(s["s"] for s in spans))
+        got = []
+        face.linkRequested.connect(got.append)
+        face.linkActivated("javascript:alert(1)")
+        self.assertEqual(face.lastRefusal, "bad_link")
+        face.linkActivated("https://ok.example")
+        self.assertEqual(got, ["https://ok.example"])
+
+    def test_slots_never_raise_on_hostile_input(self):  # negative 1
+        face = view.FaceView(Script(lambda: vm()), Clock())
+        each(self, HOSTILE_TEXT, lambda t: (face.textEdited(t), face.modeSet(t), face.talkToggle(t),
+                                            face.linkActivated(t), face.copyText(t)))
+        face.talkCancel()
+        face.undoCorrections()
+
+
+class QmlSmokeTest(unittest.TestCase):  # negative 7
+    def test_reading_view_and_composer_load_without_warnings(self):
+        from PySide6.QtQuick import QQuickView
+        face = view.FaceView(port.FakeService(views=(vm(row(1, "Salih", "selam"), row(2, text="# B\n\n| a |\n|---|\n| 1 |")),)),
+                             Clock())
+        for name in ("ReadingView.qml", "Composer.qml"):
+            with self.subTest(name=name):
+                qml = next(Path(view.__file__).parent.rglob(name))
+                v, warnings = QQuickView(), []
+                v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+                v.rootContext().setContextProperty("face", face)
+                v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+                v.resize(900, 700)
+                v.setSource(QUrl.fromLocalFile(str(qml)))
+                APP.processEvents()
+                self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
+                self.assertEqual(warnings, [])
+                v.close()
+                v.deleteLater()
+
+
+if __name__ == "__main__":
+    unittest.main()

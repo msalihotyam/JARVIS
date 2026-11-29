@@ -97,9 +97,15 @@ REMAINING_FACE_NAMES = {"port", "timefmt"}
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
 NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
+# FACEVIEW1 the window's one QML adapter: QtCore plus four pure face siblings, nothing else.
+VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
+                "jarvis.face.tokens"}
+VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens"}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
+    if file_name == "view.py":  # FACEVIEW1 gap-only
+        return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "net_server.py":  # FACENET1 gap-only: plain stdlib imports plus three face siblings
         return (module in NET_SERVER_IMPORTS and names == {module}) or (
             module == "jarvis.face" and names == NET_SERVER_FACE_NAMES)
@@ -180,12 +186,34 @@ class StaticTests(unittest.TestCase):
         # This branch needs no imports beyond the shared pure allowance.
         self.assertFalse(imports.keys() - PURE_IMPORTS)
         for file in FACE.glob("*.py"):
-            if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py", "net_client.py"}:  # FACEBIND1 grant
+            if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py", "net_client.py", "view.py"}:  # FACEBIND1 grant
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
         for module in ("json", "os", "socket", "subprocess"):
             self.assertFalse(_import_ok("pane_values.py", module, {module}))
+
+    def test_view_import_allowance_is_exact_and_scoped(self) -> None:  # FACEVIEW1
+        used = dict(_imports((FACE / "view.py").read_text(encoding="utf-8")))
+        self.assertEqual(set(used), {"math", "PySide6.QtCore", "jarvis.face"})
+        self.assertEqual(used["jarvis.face"], VIEW_FACE_NAMES)
+        for module in ("socket", "subprocess", "os", "PySide6.QtWidgets", "PySide6.QtNetwork", "PySide6.QtGui",
+                       "PySide6.QtMultimedia", "jarvis.face.net_server", "jarvis.face.wire"):
+            self.assertFalse(_import_ok("view.py", module, {module}), module)
+        self.assertFalse(_import_ok("view.py", "jarvis.face", {"port", "wire"}))
+        extra = (VIEW_IMPORTS - SHELL_IMPORTS - PURE_IMPORTS) - {"jarvis.face.port"}  # port: own skip sets
+        for file in FACE.glob("*.py"):  # the extra modules stay refused for every other face file
+            if file.name == "view.py":
+                continue
+            for module in sorted(extra):
+                if module == "PySide6.QtCore" and file.name == "capture.py":
+                    names = {"QObject"}  # capture.py holds its own exact QtCore pair
+                else:
+                    names = {module}
+                with self.subTest(file=file.name, module=module):
+                    self.assertFalse(_import_ok(file.name, module, names))
+            with self.subTest(file=file.name, names="face"):
+                self.assertFalse(_import_ok(file.name, "jarvis.face", {"composer", "md_blocks", "tokens"}))
 
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
@@ -242,7 +270,7 @@ class StaticTests(unittest.TestCase):
                 continue
             with self.subTest(file=file.name):
                 # wire.py and local_service.py have their own port allowance (LOCAL_SERVICE_IMPORTS, test_face_port)
-                if file.name not in {"wire.py", "local_service.py", "net_client.py"}:
+                if file.name not in {"wire.py", "local_service.py", "net_client.py", "view.py"}:
                     self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
                 if file.name not in {"keystore.py", "service_config.py"}:
                     self.assertFalse(_import_ok(file.name, "ipaddress", {"IPv4Address"}))
@@ -321,7 +349,7 @@ class StaticTests(unittest.TestCase):
                 with self.subTest(file=path.name):
                     if path.name != "remaining.py":  # remaining.py holds the same exact pair
                         self.assertFalse(_import_ok(path.name, "jarvis.face", {"port", "timefmt"}))
-                    for name in ("port", "timefmt"):
+                    for name in ("port", "timefmt") if path.name != "view.py" else ("timefmt",):  # view.py: VIEW_IMPORTS
                         self.assertFalse(_import_ok(path.name, "jarvis.face", {name}))
         self.assertFalse(_import_ok("board_view.py", "jarvis.face", {"port", "timefmt", "board"}))
 
@@ -483,7 +511,7 @@ class StaticTests(unittest.TestCase):
         for names in ({"local_pair"}, {"local_service"}, NET_SERVER_FACE_NAMES | {"keystore"}, {"port"}):
             self.assertFalse(_import_ok("net_server.py", "jarvis.face", names), names)
         for path in FACE.glob("*.py"):  # the extra modules stay refused for every other face file
-            if path.name in {"net_server.py", "pair_form.py", "wire.py", "board_view.py"}:
+            if path.name in {"net_server.py", "pair_form.py", "wire.py", "board_view.py", "view.py"}:
                 continue
             for module, names in (("socket", {"socket"}), ("jarvis.face", NET_SERVER_FACE_NAMES)):
                 with self.subTest(file=path.name, module=module):
@@ -529,7 +557,7 @@ class StaticTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertFalse(_import_ok("pair_show.py", module, {module}))
         # Math already has a general allowance, so this branch grants no extra imports.
-        port_granted = {"pair_form.py", "wire.py", "local_service.py", "net_client.py"}  # own branches grant jarvis.face.port
+        port_granted = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py"}  # own branches grant jarvis.face.port
         for name in port_granted & {p.name for p in FACE.glob("*.py")}:  # a stale skip must not hide a later change
             self.assertTrue(_import_ok(name, "jarvis.face.port", {"jarvis.face.port"}))
         for path in FACE.glob("*.py"):

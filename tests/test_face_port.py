@@ -413,6 +413,8 @@ class SafetyTests(unittest.TestCase):
                 return []
             if parts == ("jarvis", "face", "board_view"):
                 return []
+            if parts == ("jarvis", "face", "view"):  # FACEVIEW1: the window's one QML adapter
+                return []
             return guarded_port_imports(source, parts)
 
         # FACEBIND1: only the window's local service speaks the port; nothing in the app imports that service yet
@@ -435,6 +437,10 @@ class SafetyTests(unittest.TestCase):
                 self.assertEqual(unexpected_imports(source, parts), [1])
         for parts in (("jarvis", "remaining"), ("jarvis", "work", "remaining"),
                       ("jarvis", "face", "sub", "remaining"), ("jarvis", "work", "face", "remaining")):
+            with self.subTest(parts=parts):
+                self.assertEqual(unexpected_imports(source, parts), [1])
+        for parts in (("jarvis", "view"), ("jarvis", "work", "view"),
+                      ("jarvis", "face", "sub", "view"), ("jarvis", "work", "face", "view")):
             with self.subTest(parts=parts):
                 self.assertEqual(unexpected_imports(source, parts), [1])
 
