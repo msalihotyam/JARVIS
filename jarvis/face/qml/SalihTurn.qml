@@ -1,11 +1,13 @@
 import QtQuick
 
 // Salih's turn: a thin panel. Its text arrives as one plain "p" block and is never parsed as markdown.
-Rectangle {
+// A notice for the row sits below the panel, outside it.
+Item {
     id: turn
-    objectName: "salihTurn"
     readonly property var tk: face.tokens
     property int hitMin
+    property string entryId                     // a key into face.notices; never drawn
+    readonly property var notice: pick(face.notices, entryId)
     property string sourceLabel
     property string time
     property int voiceSeconds: -1               // -1: not a voice turn
@@ -19,12 +21,31 @@ Rectangle {
             return d.getUTCHours() + ":" + ("0" + d.getUTCMinutes()).slice(-2) + ":" + ss
         return d.getUTCMinutes() + ":" + ss
     }
+    function pick(map, key) {                   // a map that is not an object, or a missing key, reads as none
+        return map !== null && typeof map === "object" && typeof key === "string" && key !== ""
+            && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined
+    }
 
-    color: tk.color_surface1
-    border.color: tk.color_line1
-    border.width: 1
-    radius: tk.radius_panel
-    implicitHeight: content.y + content.height + tk.space_12
+    implicitHeight: panel.height + (noticeLoader.active ? noticeLoader.y - panel.height + noticeLoader.height : 0)
+
+    Rectangle {                                 // drawn first, so the content above lies on it
+        id: panel
+        objectName: "salihTurn"
+        width: turn.width
+        height: content.y + content.height + turn.tk.space_12
+        color: turn.tk.color_surface1
+        border.color: turn.tk.color_line1
+        border.width: 1
+        radius: turn.tk.radius_panel
+    }
+
+    Loader {
+        id: noticeLoader
+        y: panel.height + turn.tk.space_12
+        width: turn.width
+        active: turn.notice !== undefined       // no notice, no NoticeBar object at all
+        sourceComponent: NoticeBar { notice: turn.notice }
+    }
 
     Column {
         id: content

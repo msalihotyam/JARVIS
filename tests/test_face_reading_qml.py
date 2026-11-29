@@ -23,6 +23,9 @@ from PySide6.QtQml import QQmlExpression  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from tests import qml_contract  # noqa: E402
+from tests.adversarial import HOSTILE_TEXT  # noqa: E402
+
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +47,13 @@ TOKENS.update({f"type_{k}_line": line for k, (_, line) in TYPE.items()})
 TOKENS.update({"radius_panel": 12, "radius_composer": 16, "radius_control": 12, "radius_code": 8, "radius_pill": 999})
 TOKENS.update({f"space_{n}": n for n in (4, 6, 8, 10, 12, 14, 16, 20, 24)})
 TOKENS.update({"motion_fast": 120, "motion_base": 200, "motion_slow": 320, "motion_curve": [0.2, 0, 0, 1]})
+TOKENS.update({"size_chip": 24, "size_control_min": 44, "size_glyph": 16, "ring_outer_w": 2, "radius_button": 8,
+               "color_needs_you_line": "#5A4520", "color_needs_you_surface": "#1E1A12",
+               "color_danger_surface": "#22141A", "color_danger_line": "#4A2229", "color_danger_strong": "#F59AA0",
+               "color_danger_text": "#E8C4C7", "type_family_mono": "monospace",
+               "type_pane_title_size": 15, "type_pane_title_line": 22, "type_pane_title_weight": 600,
+               "type_mono_size": 13, "type_mono_line": 20, "type_mono_weight": 400,
+               "type_table_size": 14, "type_table_line": 22, "type_table_weight": 400})   # the card and notice set
 COMPOSER = {"state": "idle", "text": "", "canSend": False, "sendReason": "", "talkLabel": "", "elapsed": 0,
             "mode": "text", "corrections": []}
 
@@ -140,6 +150,40 @@ class Face(QObject):
     @Slot(str)
     def linkActivated(self, url: str) -> None:
         self.calls.append(("linkActivated", url))
+
+
+CARD = {"cardId": "c1", "title": "Dosyayı sil", "body": "Bir dosya silinecek.", "classLabel": "Onay", "waiting": True,
+        "leftLabel": "2 dk", "canDecide": True, "lockNote": "", "basisAvailable": True, "resultLabel": ""}
+NOTICE = {"kind": "error", "strong": "Hata", "text": "Cevap alınamadı.", "actionLabel": "Yeniden dene", "actionId": "a1"}
+
+
+class CardFace(Face):
+    """The fake face with the two row maps; None leaves a map out, as an older face does."""
+
+    mapsChanged = Signal()
+
+    def __init__(self, rows: Rows, talk: bool = False) -> None:
+        super().__init__(rows, talk)
+        self._cards = self._notices = None
+
+    def set_maps(self, cards, notices) -> None:
+        self._cards, self._notices = cards, notices
+        self.mapsChanged.emit()
+
+    cards = Property("QVariant", lambda self: self._cards, notify=mapsChanged)
+    notices = Property("QVariant", lambda self: self._notices, notify=mapsChanged)
+
+    @Slot(str, str)
+    def cardTap(self, card: str, choice: str) -> None:
+        self.calls.append(("cardTap", card, choice))
+
+    @Slot(str)
+    def cardBasis(self, card: str) -> None:
+        self.calls.append(("cardBasis", card))
+
+    @Slot(str)
+    def noticeAction(self, action: str) -> None:
+        self.calls.append(("noticeAction", action))
 
 
 _SEEN: list = []                                  # network, process or live-database events seen while a view is up
@@ -324,9 +368,9 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual(self.warnings + _NOISE, [])
         self.assertEqual(_SEEN, [])
 
-    def load(self, rows=(), talk=False):
+    def load(self, rows=(), talk=False, face=Face):
         self.rows, self.view = Rows(rows), QQuickView()
-        self.face = Face(self.rows, talk)
+        self.face = face(self.rows, talk)
         self.view.engine().warnings.connect(lambda found: self.warnings.extend(w.toString() for w in found))
         self.view.rootContext().setContextProperty("face", self.face)
         self.view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
@@ -712,6 +756,107 @@ class ReadingViewTests(unittest.TestCase):
             self.assertGreaterEqual(min(bar.width(), bar.height()), HIT)
         for text in self.items(kind="QQuickText") + self.items(kind="QQuickTextEdit"):
             self.assertEqual(self.js(text, "Number(textFormat)"), 0)
+
+    # FACETURNCARD1B: a row's approval card and notice, drawn by ApprovalCard and NoticeBar where the row is.
+
+    def load_maps(self, rows, cards, notices):
+        self.load(rows, face=CardFace)
+        self.face.set_maps(cards, notices)
+        pump(80)
+
+    def made(self, name):                         # every instance, on screen or not
+        return [i for i in walk(self.root) if i.objectName() == name]
+
+    def drawn(self):
+        return sorted(t for t in (i.property("text") for i in walk(self.root)) if isinstance(t, str))
+
+    def test_card_and_notice_sit_in_the_row_at_column_width(self):
+        self.load_maps([salih("s0", "Soru"), jarvis("j0", [para("Cevap.")], cardId="c1")],
+                       {"c1": CARD}, {"s0": NOTICE, "j0": NOTICE})
+        panel, blocks = self.one("salihTurn"), self.one("answerBlocks")
+        card, actions = self.one("approvalCard"), self.one("answerActions")
+        first, second = self.items("noticeBar")
+        bottom = lambda item: self.at(item)[1] + self.at(item)[3]   # noqa: E731
+        self.assertAlmostEqual(self.at(first)[1], bottom(panel) + TOKENS["space_12"], delta=0.01)
+        self.assertAlmostEqual(self.at(card)[1], bottom(blocks) + TOKENS["space_16"], delta=0.01)
+        self.assertAlmostEqual(self.at(second)[1], bottom(card) + TOKENS["space_12"], delta=0.01)
+        self.assertAlmostEqual(self.at(actions)[1], bottom(second) + TOKENS["space_8"], delta=0.01)
+        for item in (first, card, second):
+            self.assertEqual((self.at(item)[0], self.at(item)[2]), (LEFT, COLUMN))
+            for part in spread(item):
+                x, _, w, _ = self.at(part)
+                self.assertTrue(LEFT - 0.5 <= x and x + w <= LEFT + COLUMN + 0.5, part.objectName())
+
+    def test_taps_reach_the_face_through_the_components_only(self):
+        self.load_maps([jarvis("j0", [para("Cevap.")], cardId="c1")], {"c1": CARD}, {"j0": NOTICE})
+        for name in ("cardApproveArea", "cardRejectArea", "cardBasisArea", "noticeActionArea"):
+            self.click(self.one(name))
+        self.assertEqual(self.face.calls, [("cardTap", "c1", "approve"), ("cardTap", "c1", "reject"),
+                                           ("cardBasis", "c1"), ("noticeAction", "a1")])
+        for name in ("JarvisTurn.qml", "SalihTurn.qml"):
+            for slot in ("cardTap", "cardBasis", "noticeAction"):
+                self.assertNotIn(slot, code_only(source(name)), name)
+
+    def test_collapse_keeps_the_card_and_the_notice(self):
+        self.load_maps([jarvis("j0", [para("Bir."), para("İki.")], cardId="c1")], {"c1": CARD}, {"j0": NOTICE})
+        self.click(self.one("collapseButton"))
+        self.assertEqual(len(self.shown(self.one("answerBlocks"))), 1)
+        self.one("approvalCard")
+        self.one("noticeBar")
+
+    def test_maps_that_are_not_objects_or_missing_keys_draw_nothing(self):
+        rows = [salih("s0", "Soru"), jarvis("j0", [para("Cevap.")], cardId="c1"),
+                jarvis("j1", [para("Yok.")], cardId="yok"), jarvis("j2", [para("Boş.")])]
+        for value in (None, "metin", ["c1", "j0"], 7):
+            with self.subTest(value=value):
+                self.load_maps(rows, value, value)
+                self.assertEqual(self.made("approvalCard") + self.made("noticeBar"), [])
+                self._close()
+        self.load(rows)                           # the plain face has no maps at all
+        self.assertEqual(self.made("approvalCard") + self.made("noticeBar"), [])
+        self._close()
+        self.load_maps(rows, {"c1": CARD, "": CARD}, {"j1": NOTICE})
+        self.assertEqual((len(self.made("approvalCard")), len(self.made("noticeBar"))), (1, 1))
+
+    def test_fifty_cards_in_three_hundred_rows_and_an_empty_map_removes_them(self):
+        rows = [jarvis(f"j{i}", [para("x")], cardId=f"c{i}") for i in range(300)]
+        self.load_maps(rows, {f"c{i}": dict(CARD, cardId=f"c{i}") for i in range(0, 300, 6)}, {})
+        def sweep():                              # the list makes only nearby delegates: scroll top to end, collect
+            rows, cards, y = set(), set(), self.flick.property("originY") - self.flick.property("topMargin")
+            for _ in range(2000):
+                self.flick.setProperty("contentY", y)
+                pump(1)
+                rows.update(r.property("entryId") for r in self.made("readingRow"))
+                for card in self.made("approvalCard"):
+                    item = card
+                    while item.objectName() != "readingRow":
+                        item = item.parentItem()
+                    cards.add(item.property("entryId"))
+                if self.flick.property("atYEnd"):
+                    return rows, cards
+                y += self.flick.property("height") / 2
+            self.fail("the list never reached its end")
+        rows_seen, cards_seen = sweep()
+        self.assertEqual((len(rows_seen), cards_seen), (300, {f"j{i}" for i in range(0, 300, 6)}))
+        self.face.set_maps({}, {})
+        pump(80)
+        self.assertEqual(sweep()[1], set())
+
+    def test_hostile_keys_are_only_looked_up_never_drawn(self):
+        def texts(key):
+            self.load_maps([salih(key, "Soru"), jarvis(key, [para("Cevap.")], cardId=key)],
+                           {key: CARD}, {key: NOTICE})
+            found = self.drawn()
+            self._close()
+            return found
+        for key in HOSTILE_TEXT:
+            with self.subTest(key=repr(key)):
+                found = texts(key)
+                self.assertTrue(key == "" or key not in found, found)   # no Text is the key; zero warnings: tearDown
+
+    def test_turns_pass_the_qml_contract(self):
+        for name in ("JarvisTurn.qml", "SalihTurn.qml"):
+            self.assertEqual(qml_contract.check_file(QML / name), [], name)
 
 
 if __name__ == "__main__":

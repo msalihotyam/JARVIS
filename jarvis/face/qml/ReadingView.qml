@@ -100,6 +100,7 @@ Item {
             required property int voiceSeconds
             required property int readMinutes
             required property var blocks
+            required property string cardId
             readonly property int gap: index === 0 ? 0
                 : who === "jarvis" && kind !== "earlier" ? view.tk.space_24 : view.tk.space_12
             width: ListView.view.width
@@ -118,6 +119,7 @@ Item {
                 id: salih
                 SalihTurn {
                     hitMin: view.hitMin
+                    entryId: row.entryId
                     sourceLabel: row.sourceLabel
                     time: row.time
                     voiceSeconds: row.voiceSeconds
@@ -129,6 +131,7 @@ Item {
                 JarvisTurn {
                     hitMin: view.hitMin
                     entryId: row.entryId
+                    cardId: row.cardId
                     time: row.time
                     readMinutes: row.readMinutes
                     blocks: row.blocks

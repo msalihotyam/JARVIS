@@ -12,7 +12,15 @@ Item {
     property var blocks: []
     property bool collapsed: false              // set by the view: the answer shows its first block
     signal collapseToggled()                    // the view keeps the state per entryId; the delegate may be destroyed
+    property string cardId                      // a key into face.cards; never drawn
+    readonly property var card: pick(face.cards, cardId)
+    readonly property var notice: pick(face.notices, entryId)
     implicitHeight: content.height
+
+    function pick(map, key) {                   // a map that is not an object, or a missing key, reads as none
+        return map !== null && typeof map === "object" && typeof key === "string" && key !== ""
+            && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined
+    }
 
     Column {
         id: content
@@ -60,6 +68,34 @@ Item {
             blocks: turn.blocks
             collapsed: turn.collapsed
             hitMin: turn.hitMin
+        }
+
+        Item {                                  // the Column's spacing plus the offset makes the design gap
+            objectName: "cardSlot"
+            visible: cardLoader.active
+            width: content.width
+            height: cardLoader.y + cardLoader.height
+            Loader {
+                id: cardLoader
+                y: turn.tk.space_16 - content.spacing
+                width: parent.width
+                active: turn.card !== undefined     // no card, no ApprovalCard object at all
+                sourceComponent: ApprovalCard { card: turn.card }
+            }
+        }
+
+        Item {
+            objectName: "noticeSlot"
+            visible: noticeLoader.active
+            width: content.width
+            height: noticeLoader.y + noticeLoader.height
+            Loader {
+                id: noticeLoader
+                y: turn.tk.space_12 - content.spacing
+                width: parent.width
+                active: turn.notice !== undefined
+                sourceComponent: NoticeBar { notice: turn.notice }
+            }
         }
 
         Row {
