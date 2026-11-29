@@ -209,6 +209,32 @@ class PaneValuesTests(unittest.TestCase):
         self.assertEqual(panes.topics(non_plain), non_plain)
         self.assertFalse(panes.is_canonical_topics(non_plain))
 
+    def test_lookalike_leaves_are_not_canonical(self):
+        class AlwaysEqual:
+            def __eq__(self, other):
+                return True
+
+            __hash__ = None
+
+        class EmptyText(str):
+            pass
+
+        def topics_with(**changes):
+            return {"group": "", "topics": [{**TOPIC, **changes}]}
+
+        self.assertTrue(panes.is_canonical_topics(topics_with()))
+        self.assertTrue(panes.is_canonical_board({"lanes": [LANE]}))
+        for leaf in (AlwaysEqual(), EmptyText("")):
+            with self.subTest(leaf=type(leaf).__name__):
+                self.assertFalse(panes.is_canonical_topics(topics_with(summary=leaf)))
+                self.assertFalse(panes.is_canonical_topics({"group": leaf, "topics": []}))
+                self.assertFalse(panes.is_canonical_board({"lanes": [{**LANE, "doing": leaf}]}))
+        for key in ("current", "needs_you"):
+            for leaf in (0, 0.0, 1, 1.0, AlwaysEqual()):
+                with self.subTest(key=key, leaf=leaf):
+                    self.assertFalse(panes.is_canonical_topics(topics_with(**{key: leaf})))
+        self.assertFalse(panes.is_canonical_board({"usage_pct": True}))
+
     def test_large_lists_respect_caps_within_five_seconds(self):
         examples = (
             (panes.board, {"lanes": [LANE] * 100_000}, "lanes", [LANE] * 16),

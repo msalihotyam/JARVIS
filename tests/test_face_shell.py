@@ -102,7 +102,7 @@ def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "board.py":
         return module in BOARD_IMPORTS
     if file_name == "pane_values.py":
-        return module in {"math", "re"} or (module == "collections.abc" and names == {"Container", "Mapping"})
+        return module in {"math", "re"} or (module == "collections.abc" and names == {"Mapping"})
     if file_name == "board_view.py":
         return (module == "collections.abc" and names == {"Mapping"}) or (
             module == "jarvis.face" and names == {"port", "timefmt"})
@@ -141,7 +141,7 @@ def _import_ok(file_name: str, module, names: set) -> bool:
 class StaticTests(unittest.TestCase):
     def test_pane_values_import_allowance_is_exact_and_scoped(self) -> None:
         imports = dict(_imports((FACE / "pane_values.py").read_text(encoding="utf-8")))
-        self.assertEqual(imports, {"math": {"math"}, "re": {"re"}, "collections.abc": {"Container", "Mapping"}})
+        self.assertEqual(imports, {"math": {"math"}, "re": {"re"}, "collections.abc": {"Mapping"}})
         # This branch needs no imports beyond the shared pure allowance.
         self.assertFalse(imports.keys() - PURE_IMPORTS)
         for file in FACE.glob("*.py"):

@@ -2,7 +2,7 @@
 
 import math
 import re
-from collections.abc import Container, Mapping
+from collections.abc import Mapping
 
 _COUNTS = ("lanes_running", "lanes_max", "waiting_for_salih", "ready_count", "today_passed")
 _PERCENTS = ("usage_pct", "plan_pct", "projected_pct")
@@ -167,7 +167,8 @@ def _same_plain_shape(expected, value):
         return value_type is list and len(expected) == len(value) and all(
             _same_plain_shape(item, original) for item, original in zip(expected, value)
         )
-    return (value_type is str or not isinstance(value, Container)) and bool(expected == value)
+    # Exact type first: a lookalike leaf (0 for False, an always-equal object) is not the plain form.
+    return value_type is type(expected) and bool(expected == value)
 
 
 def _is_canonical(value, normalize):
