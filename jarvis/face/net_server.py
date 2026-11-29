@@ -1,0 +1,480 @@
+"""FACENET1: the network end of the face port, for remote windows; off unless a bind address is given.
+
+One small HTTP/1.1 endpoint, one request per connection, exactly four routes (POST /pair, GET /view,
+POST /command, POST /blob); everything else is 404 with an empty body. It listens only on 127.0.0.1
+or on a Tailscale address (100.64.0.0/10) that the injected interface list shows: never 0.0.0.0, ::,
+a LAN or public address, or a host name. Every route but /pair needs "Authorization: Bearer <key>",
+checked by the device registry. The service is only asked view() and send(); blobs go to the sink.
+The log gets one line per request (route, device, status, bytes, ms): never headers, bodies, keys,
+codes or text. Bodies are parsed only by the wire module.
+"""
+import hashlib
+import ipaddress
+import socket
+import threading
+import time
+
+from jarvis.face import devices, port, wire
+
+PORT = 48117
+LOOPBACK = "127.0.0.1"
+TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+MAX_HEADER_BYTES = 8 * 1024
+MAX_CONNECTIONS = 4
+MAX_VIEW_WAITERS = 2  # per device; a third releases the oldest
+READ_TIMEOUT = 10.0
+AUTH_DELAY = 0.25  # every 401 waits the same
+MAX_FAILURES = 5  # per peer address, then LOCK_SECONDS of 401 without a registry check
+LOCK_SECONDS = 300.0
+BLOB_LIMIT = 8 * 1024 * 1024
+RETRY_FIRST, RETRY_MAX = 1.0, 60.0
+POLL = 0.1
+REMOTE_COMMANDS = frozenset({"send_text", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear"})
+ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), ("POST", "/blob")})
+JSON_TYPES = frozenset({"application/json", "application/json; charset=utf-8", "application/json;charset=utf-8"})
+BLOB_TYPE = "application/octet-stream"
+_BEARER = "Bearer "
+_TCHAR = frozenset("abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
+_REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
+            500: "Internal Server Error"}
+
+
+class _Bad(Exception):
+    """Ends one request with an empty-body status."""
+
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+class _Closed(Exception):
+    """The peer went away or the server is stopping: no answer is sent."""
+
+
+def _bearer(headers):
+    """The key after "Bearer ", or None; the registry checks its shape."""
+    value = headers.get("authorization")
+    if type(value) is not str or not value.startswith(_BEARER):
+        return None
+    key = value[len(_BEARER):]
+    return key if key and key.isascii() and key.isalnum() else None
+
+
+def _present(interfaces):
+    try:
+        found = interfaces() if callable(interfaces) else interfaces
+        return {a for a in found if type(a) is str}
+    except Exception:
+        return set()
+
+
+def bind_check(bind, interfaces, allowed=(TAILSCALE,)):
+    """None when bind may listen now, else "disabled", "bind" (never) or "absent" (retry later)."""
+    if bind == "":
+        return "disabled"
+    if type(bind) is not str:
+        return "bind"
+    try:
+        address = ipaddress.ip_address(bind)  # a name never resolves: it is not an address
+    except ValueError:
+        return "bind"
+    if address.version != 4 or str(address) != bind:
+        return "bind"
+    if bind == LOOPBACK:
+        return None
+    nets = tuple(allowed) if type(allowed) in (tuple, list) else ()
+    if not nets or not all(type(n) is ipaddress.IPv4Network and n.subnet_of(TAILSCALE) for n in nets):
+        return "bind"  # an injected prefix can narrow the tailnet range, never widen it
+    if not any(address in n for n in nets):
+        return "bind"
+    return None if bind in _present(interfaces) else "absent"
+
+
+def serve(service, devices, bind, port, interfaces, blob_sink, local_device=None, **options):
+    """A started Server, or port.Refusal ("disabled", "bind", "port", "options"); never raises."""
+    return _start(service, devices, bind, port, interfaces, blob_sink, local_device, options)
+
+
+def _start(service, registry, bind, port_number, interfaces, blob_sink, local_device, options):
+    try:
+        why = bind_check(bind, interfaces, options.get("allowed", (TAILSCALE,)))
+        if why in ("disabled", "bind"):
+            return port.Refusal(why)
+        if type(port_number) is not int or not 0 <= port_number <= 65535:
+            return port.Refusal("port")
+        if local_device is not None and type(local_device) is not str:
+            return port.Refusal("local_device")
+        server = Server(service, registry, bind, port_number, interfaces, blob_sink, local_device, **options)
+    except TypeError:
+        return port.Refusal("options")
+    except Exception:
+        return port.Refusal("start")
+    server.start()
+    return server
+
+
+def _tcp():
+    return socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+
+def _quiet(_line):
+    pass
+
+
+def _head(head):
+    """(method, target, headers) from the request head; header names lowercased, duplicates refused."""
+    try:
+        text = head.decode("ascii")
+    except UnicodeDecodeError:
+        raise _Bad(400) from None
+    lines = text.split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) != 3 or parts[2] not in ("HTTP/1.1", "HTTP/1.0") or not parts[1].startswith("/"):
+        raise _Bad(400)
+    headers = {}
+    for line in lines[1:]:
+        name, sep, value = line.partition(":")
+        name = name.lower()
+        value = value.strip(" \t")
+        if not sep or not name or not set(name) <= _TCHAR or name in headers \
+                or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise _Bad(400)
+        headers[name] = value
+    return parts[0], parts[1], headers
+
+
+class Server:
+    """A running endpoint. stop(timeout) -> "stopped" or "still_running". counts holds plain tallies."""
+
+    def __init__(self, service, registry, bind, port_number, interfaces, blob_sink, local_device, *,
+                 allowed=(TAILSCALE,), view_wait=wire.VIEW_WAIT_SECONDS, auth_delay=AUTH_DELAY,
+                 max_failures=MAX_FAILURES, lock_seconds=LOCK_SECONDS, read_timeout=READ_TIMEOUT,
+                 blob_limit=BLOB_LIMIT, max_connections=MAX_CONNECTIONS, clock=time.time,
+                 monotonic=time.monotonic, sleep=time.sleep, socket_factory=_tcp, log=_quiet, poll=POLL):
+        self._service, self._registry, self._sink, self._local = service, registry, blob_sink, local_device
+        self.address, self.port, self._interfaces, self._allowed = bind, port_number, interfaces, allowed
+        self._view_wait, self._auth_delay, self._read_timeout = view_wait, auth_delay, read_timeout
+        self._max_failures, self._lock_seconds, self._blob_limit = max_failures, lock_seconds, blob_limit
+        self._max_connections, self._poll = max_connections, poll
+        self._clock, self._monotonic, self._sleep, self._factory, self._log = clock, monotonic, sleep, socket_factory, log
+        self._lock = threading.Lock()
+        self._view_lock = threading.Lock()
+        self._stop = threading.Event()
+        self.listening = threading.Event()
+        self._threads, self._active, self._failures, self._locked_until, self._waiters = [], 0, {}, {}, {}
+        self._version, self._last = 0, None
+        self._boot = hashlib.sha256(f"{time.time_ns()}-{id(self)}".encode("ascii")).hexdigest()[:16]
+        self.counts = {"requests": 0, "crashes": 0, "busy": 0, "unauthorized": 0, "bind_retries": 0}
+        self._sock = None
+        self._main = threading.Thread(target=self._run, name="face-net", daemon=True)
+
+    def start(self):
+        self._main.start()
+
+    def stop(self, timeout=5.0):
+        self._stop.set()
+        deadline = time.monotonic() + timeout
+        for thread in [self._main, *list(self._threads)]:
+            if thread.ident is not None:  # a thread never started cannot be joined
+                thread.join(max(0.0, deadline - time.monotonic()))
+        alive = self._main.is_alive() or any(t.is_alive() for t in list(self._threads))
+        return "still_running" if alive else "stopped"
+
+    def _run(self):
+        wait = RETRY_FIRST
+        while not self._stop.is_set():
+            if bind_check(self.address, self._interfaces, self._allowed) is None and self._listen():
+                break
+            self.counts["bind_retries"] += 1  # the address is not up yet: same address later, never a wider one
+            self._stop.wait(wait)
+            wait = min(wait * 2, RETRY_MAX)
+        if self._sock is None:
+            return
+        try:
+            self._accept_loop()
+        finally:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def _listen(self):
+        sock = None
+        try:
+            sock = self._factory()
+            sock.bind((self.address, self.port))
+            sock.listen(8)
+            sock.settimeout(0.5)
+            self.port = sock.getsockname()[1]
+        except (OSError, TypeError, ValueError):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            return False
+        self._sock = sock
+        self.listening.set()
+        return True
+
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                conn, peer = self._sock.accept()
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                if self._stop.wait(0.05):
+                    break
+                continue
+            with self._lock:
+                busy = self._active >= self._max_connections
+                if not busy:
+                    self._active += 1
+                self._threads = [t for t in self._threads if t.is_alive()]
+            if busy:
+                self.counts["busy"] += 1
+                self._close(conn)  # a fifth connection is closed at once, unanswered
+                continue
+            thread = threading.Thread(target=self._served, args=(conn, peer), daemon=True)
+            with self._lock:
+                self._threads.append(thread)
+            thread.start()
+
+    def _served(self, conn, peer):
+        try:
+            self.handle_connection(conn, peer[0] if type(peer) is tuple and peer else "")
+        finally:
+            with self._lock:
+                self._active -= 1
+
+    @staticmethod
+    def _close(conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _count(self, name):
+        with self._lock:
+            self.counts[name] += 1
+
+    def handle_connection(self, conn, peer):
+        """Read one request, answer it, close; never raises. Exposed so tests drive fake connections."""
+        started = self._monotonic()
+        route, device, status, sent = "-", "-", 0, 0
+        try:
+            self._count("requests")
+            try:
+                deadline = self._monotonic() + self._read_timeout
+                method, path, query, headers, rest = self._request(conn, deadline)
+                route = path[1:]
+                status, body, device = self._route(conn, deadline, method, path, query, headers, rest, peer)
+            except _Bad as bad:
+                status, body = bad.status, b""
+            except _Closed:
+                status, body = 0, None
+            except Exception:  # a crash answers 500 and is counted; the server keeps serving
+                self._count("crashes")
+                status, body = wire.STATUS_SERVER_ERROR, b""
+            if status == wire.STATUS_UNAUTHORIZED:
+                device = "-"
+            if body is not None:
+                sent = self._send(conn, status, body)
+        except Exception:
+            self._count("crashes")
+        finally:
+            self._close(conn)
+            ms = int(max(0.0, self._monotonic() - started) * 1000)
+            try:
+                self._log(f"face_net route={route} device={device} status={status} bytes={sent} ms={ms}")
+            except Exception:
+                pass
+
+    def _recv(self, conn, deadline, size):
+        while True:
+            if self._stop.is_set():
+                raise _Closed()
+            left = deadline - self._monotonic()
+            if left <= 0:
+                raise _Bad(wire.STATUS_MALFORMED)  # a slow sender gets 10 s in all, then 400
+            conn.settimeout(min(left, 0.5))
+            try:
+                chunk = conn.recv(size)
+            except (socket.timeout, TimeoutError):
+                continue
+            if not chunk:
+                raise _Closed()
+            return chunk
+
+    def _request(self, conn, deadline):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            if len(data) > MAX_HEADER_BYTES:
+                raise _Bad(wire.STATUS_MALFORMED)
+            data += self._recv(conn, deadline, 4096)
+        head, _, rest = data.partition(b"\r\n\r\n")
+        if len(head) > MAX_HEADER_BYTES:
+            raise _Bad(wire.STATUS_MALFORMED)
+        method, target, headers = _head(head)
+        path, has_query, query = target.partition("?")
+        if (method, path) not in ROUTES:
+            raise _Bad(wire.STATUS_NOT_FOUND)  # exact routes only: no prefixes, no dot segments, no decoding
+        if method == "POST" and has_query:
+            raise _Bad(wire.STATUS_MALFORMED)
+        if "transfer-encoding" in headers or "content-encoding" in headers:
+            raise _Bad(wire.STATUS_MALFORMED)  # no chunked bodies, no compression
+        return method, path, query, headers, rest
+
+    def _body(self, conn, deadline, path, headers, rest):
+        kind, length = headers.get("content-type", ""), headers.get("content-length")
+        if path == "/blob":
+            ok_type, limit = kind.lower() == BLOB_TYPE, self._blob_limit
+        else:
+            ok_type, limit = kind.lower() in JSON_TYPES, wire.MAX_COMMAND_BYTES
+        if not ok_type or length is None or not length.isascii() or not length.isdigit() or len(length) > 12:
+            raise _Bad(wire.STATUS_MALFORMED)
+        size = int(length)
+        if size > limit or len(rest) > size:
+            raise _Bad(wire.STATUS_MALFORMED)  # over the cap, or more bytes than Content-Length said
+        body = rest
+        while len(body) < size:
+            body += self._recv(conn, deadline, min(65536, size - len(body)))
+        return body
+
+    def _send(self, conn, status, body):
+        if status in wire.EMPTY_BODY:
+            body = b""
+        head = (f"HTTP/1.1 {status} {_REASONS.get(status, 'Error')}\r\nContent-Length: {len(body)}\r\n"
+                + ("Content-Type: application/json\r\n" if body else "") + "Connection: close\r\n\r\n")
+        try:
+            conn.settimeout(max(0.1, min(self._read_timeout, 10.0)))
+            conn.sendall(head.encode("ascii") + body)
+        except Exception:
+            return 0
+        return len(body)
+
+    def _route(self, conn, deadline, method, path, query, headers, rest, peer):
+        """(status, body, device id) for one request already matched to a route."""
+        if path == "/pair":
+            return self._pair(conn, deadline, headers, rest, peer)
+        found = self._auth(headers, peer)  # before any body byte is read
+        local = self._local is not None and peer == LOOPBACK and found == self._local
+        if method == "GET":
+            if headers.get("content-length", "0") != "0" or rest:
+                raise _Bad(wire.STATUS_MALFORMED)
+            return (*self._view(query, found), found)
+        body = self._body(conn, deadline, path, headers, rest)
+        if path == "/command":
+            return wire.STATUS_OK, self._command(body, "local" if local else "remote"), found
+        return wire.STATUS_OK, self._blob(headers, body), found
+
+    def _is_locked(self, peer):
+        with self._lock:
+            return self._locked_until.get(peer, float("-inf")) > self._monotonic()
+
+    def _fail(self, peer):
+        """Count one failure for peer, lock it out past max_failures, wait the fixed delay, answer 401."""
+        with self._lock:
+            # shortcut: failure tallies per peer are unbounded, cap them when peers are not limited to the tailnet
+            tally = self._failures.get(peer, 0) + 1
+            self._failures[peer] = tally
+            if tally >= self._max_failures:
+                self._locked_until[peer], self._failures[peer] = self._monotonic() + self._lock_seconds, 0
+            self.counts["unauthorized"] += 1
+        self._sleep(self._auth_delay)
+        raise _Bad(wire.STATUS_UNAUTHORIZED)
+
+    def _auth(self, headers, peer):
+        """The device id behind a valid bearer key, or a 401 after the fixed delay."""
+        if self._is_locked(peer):
+            self._fail(peer)  # a locked address is refused even with the right key; the registry is not asked
+        key, found = _bearer(headers), None
+        if key is not None:
+            try:
+                found = self._registry.check(key, self._clock())
+            except Exception:
+                found = None
+        if type(found) is not str or (self._local is not None and found == self._local and peer != LOOPBACK):
+            self._fail(peer)  # the local window's key is only good from 127.0.0.1
+        with self._lock:
+            self._failures.pop(peer, None)
+        return found
+
+    def _pair(self, conn, deadline, headers, rest, peer):
+        if self._is_locked(peer):
+            self._fail(peer)
+        body = self._body(conn, deadline, "/pair", headers, rest)
+        try:
+            code, name = wire.decode_pair_request(body)
+            paired = self._registry.pair(code, name, self._clock())
+        except Exception:
+            paired = None
+        if not isinstance(paired, devices.Paired):
+            self._fail(peer)  # every pairing error is one 401; the registry burns the code after its attempt cap
+        return wire.STATUS_OK, wire.encode_pair_response(paired.device.id, paired.key), paired.device.id
+
+    def _current(self):
+        with self._view_lock:
+            view = self._service.view()
+            if type(view) is not port.ViewModel:
+                raise TypeError("view")
+            if view != self._last:
+                self._version, self._last = self._version + 1, view
+            return self._version, view
+
+    def _view(self, query, device):
+        try:
+            since, boot = wire.parse_view_query(query)
+        except wire.WireError:
+            raise _Bad(wire.STATUS_MALFORMED) from None
+        if boot is not None and boot != self._boot:
+            since = -1  # versions from another server run mean nothing here: send the view now
+        waiter = {"released": False}
+        with self._lock:
+            queue = self._waiters.setdefault(device, [])
+            queue.append(waiter)
+            while len(queue) > MAX_VIEW_WAITERS:
+                queue.pop(0)["released"] = True  # the older wait of this device answers 204 now
+        try:
+            end = self._monotonic() + self._view_wait
+            while True:
+                version, view = self._current()
+                if version > since:
+                    return wire.STATUS_OK, wire.encode_view(self._boot, version, view)
+                if waiter["released"] or self._stop.is_set() or self._monotonic() >= end:
+                    return wire.STATUS_NO_CHANGE, b""
+                self._stop.wait(self._poll)
+        finally:
+            with self._lock:
+                queue[:] = [w for w in queue if w is not waiter]
+
+    def _command(self, body, origin):
+        try:
+            command = wire.decode_command(body)
+        except wire.WireError:
+            raise _Bad(wire.STATUS_MALFORMED) from None
+        name, result = command.name, None
+        mapping = {"name": name, **{f: getattr(command, f) for f in port.COMMANDS[name]}}
+        if origin != "local" and name not in REMOTE_COMMANDS:
+            outcome = port.Refusal("local_only")  # no service call for a name a remote window may not send
+        else:
+            outcome = port.validate(mapping, self._service.view(), origin)
+            if type(outcome) is port.Command and name == "pair_code":
+                # the window service refuses pair_code; only this process's registry can issue a code
+                result = {"code": self._registry.issue_code(self._clock()), "expires_in": devices.CODE_TTL}
+            elif type(outcome) is port.Command:
+                outcome = self._service.send(mapping)
+        if type(outcome) not in (port.Command, port.Refusal):
+            raise TypeError("outcome")
+        return wire.encode_command_response(outcome, origin, name, result)
+
+    def _blob(self, headers, body):
+        try:
+            kind, name = wire.decode_blob_headers(headers, "")
+        except wire.WireError:
+            raise _Bad(wire.STATUS_MALFORMED) from None
+        outcome = self._sink(kind, name, body)
+        if type(outcome) is not port.Refusal and (type(outcome) is not str or not wire.WIRE_ID_RE.fullmatch(outcome)):
+            raise TypeError("blob id")
+        return wire.encode_blob_response(outcome)
