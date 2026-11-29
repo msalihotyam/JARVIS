@@ -26,7 +26,17 @@ COLORS = {
     "needs_you_ink": "#2A1C03", "error": "#F2777F", "ok": "#6FD3A3", "disabled_glyph": "#5E6978",
     "link": "#7FD4F7", "link_hover": "#B5E6FB", "text_soft": "#C5CED8",
 }
-RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999}
+#: EK5 (approval card, notice): name -> (value, role). danger_glyph #F2777F is error; control 44 is size.control_min.
+EK5_COLORS = {
+    "needs_you_surface": ("#2A210F", "surface"), "needs_you_line": ("#3A2F18", "line"),
+    "danger_surface": ("#1B1114", "surface"), "danger_line": ("#4A262B", "line"),
+    "danger_text": ("#F2B5BA", "text"), "danger_strong": ("#FFD9DC", "text"),
+}
+EK5_SIZE = {"chip": 24, "glyph": 18}
+EK5_PAIRS = (("needs_you", "needs_you_surface"), ("danger_text", "danger_surface"),
+             ("danger_strong", "danger_surface"))
+COLORS.update({n: v for n, (v, _) in EK5_COLORS.items()})
+RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "button": 10}
 SPACE = (4, 6, 8, 10, 12, 14, 16, 20, 24)
 DURATIONS = {"breathe": 4000, "swell": 700, "arc": 1200, "arc2": 2400, "arc3": 3200,
              "ripple": 1600, "ask": 1600}
@@ -110,7 +120,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(dict(TOKENS["size"]), {
             "ring": 72, "control_min": 44, "reading_col": (640, 660), "reader_width": 880,
             "rail": 320, "pane": 600, "composer_radius": 16, "mini_box": 460, **SIZE_EXTRA,
-            **EK4_SIZE,
+            **EK4_SIZE, **EK5_SIZE,
         })
         self.assertEqual(dict(TOKENS["motion"]), {
             "fast": 120, "medium": 200, "slow": 320, "curve": (0.2, 0.0, 0.0, 1.0), **DURATIONS,
@@ -146,6 +156,7 @@ class AcceptanceTest(unittest.TestCase):
         expected |= {f"motion_{n}" for n in DURATIONS} | {f"ring_{n}" for n in RING}
         expected |= {f"type_{n}_{p}" for n in EK4_TYPE for p in ("size", "line")}
         expected |= {f"type_{n}" for n in EK4_WEIGHT} | {f"size_{n}" for n in EK4_SIZE}
+        expected |= {f"size_{n}" for n in EK5_SIZE}
         self.assertEqual(set(flat), expected)
         self.assertEqual((flat["type_code_size"], flat["size_reading_col_max"]), (14.5, 660))
         self.assertEqual((flat["type_turn_line"], flat["radius_pill"], flat["space_24"],
@@ -188,7 +199,25 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual({k: flat[f"size_{k}"] for k in ("rail", "col_part", "col_status", "mark", "badge")},
                          {"rail": 320, "col_part": 170, "col_status": 150, "mark": 28, "badge": 8})
         self.assertEqual((flat["type_small_size"], flat["type_small_line"]), (13, 20))  # older small kept
-        self.assertEqual(len(PAIRS), 52)  # no new colour pair
+        self.assertEqual(len(PAIRS), 55)  # EK4 added no pair; EK5 adds exactly three
+
+    def test_ek5_exact_values(self):
+        flat = as_qml_dict()
+        for name, (value, role) in EK5_COLORS.items():
+            self.assertEqual((flat[f"color_{name}"], ROLES[name]), (value, role), name)
+        self.assertEqual((flat["radius_button"], flat["size_chip"], flat["size_glyph"]), (10, 24, 18))
+        # Same value as an existing token: mapped, not added.
+        self.assertEqual((flat["color_error"], flat["size_control_min"]), ("#F2777F", 44))
+        self.assertNotIn("color_danger_glyph", flat)
+        self.assertNotIn("size_control", flat)
+
+    def test_ek5_pairs(self):
+        self.assertEqual(PAIRS[-3:], EK5_PAIRS)
+        self.assertEqual(len(PAIRS), len(set(PAIRS)))
+        for bg in ("needs_you_surface", "danger_surface"):  # card surfaces carry only their own text
+            self.assertEqual({p for p in PAIRS if p[1] == bg}, {p for p in EK5_PAIRS if p[1] == bg}, bg)
+        for (fg, bg), want in zip(EK5_PAIRS, (8.56, 10.64, 14.26)):
+            self.assertAlmostEqual(contrast(COLORS[fg], COLORS[bg]), want, delta=0.01)
 
 
 class ContrastTest(unittest.TestCase):
@@ -201,8 +230,8 @@ class ContrastTest(unittest.TestCase):
 
     def test_every_pair_passes_aa(self):
         self.assertGreater(len(PAIRS), 30)
-        surfaces = [k for k, r in ROLES.items() if r == "surface"]
-        for fg in ("link", "link_hover", "text_soft"):  # new text colours: every surface
+        surfaces = [k for k, r in ROLES.items() if r == "surface" and k not in ("needs_you_surface", "danger_surface")]
+        for fg in ("link", "link_hover", "text_soft"):  # new text colours: every general surface
             self.assertEqual({bg for f, bg in PAIRS if f == fg}, set(surfaces), fg)
         for fg, bg in PAIRS:
             ratio = contrast(COLORS[fg], COLORS[bg])

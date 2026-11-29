@@ -36,6 +36,12 @@ TOKENS = MappingProxyType({
         "link": "#7FD4F7",
         "link_hover": "#B5E6FB",
         "text_soft": "#C5CED8",
+        "needs_you_surface": "#2A210F",
+        "needs_you_line": "#3A2F18",
+        "danger_surface": "#1B1114",
+        "danger_line": "#4A262B",
+        "danger_text": "#F2B5BA",
+        "danger_strong": "#FFD9DC",
     }),
     "type": MappingProxyType({
         # (pixel size, line height)
@@ -89,6 +95,8 @@ TOKENS = MappingProxyType({
         "col_status": 150,
         "mark": 28,
         "badge": 8,
+        "chip": 24,
+        "glyph": 18,
     }),
     "motion": MappingProxyType({
         "fast": 120,
@@ -123,6 +131,7 @@ TOKENS = MappingProxyType({
         "control": 12,
         "code": 8,
         "pill": 999,
+        "button": 10,
     }),
     # The spacing scale, keyed by its own value: QML reads ``space_8``.
     "space": MappingProxyType({str(n): n for n in (4, 6, 8, 10, 12, 14, 16, 20, 24)}),
@@ -132,19 +141,24 @@ TOKENS = MappingProxyType({
 #: is a non-text glyph and is exempt from the 4.5 text contrast rule.
 ROLES = MappingProxyType({
     "base": "surface", "surface1": "surface", "surface2": "surface", "surface3": "surface",
-    "accent_surface": "surface",
+    "accent_surface": "surface", "needs_you_surface": "surface", "danger_surface": "surface",
     "line1": "line", "line2": "line", "accent_line": "line",
+    "needs_you_line": "line", "danger_line": "line",
     "text1": "text", "text2": "text", "text3": "text", "accent": "text", "accent_ink": "text",
     "needs_you": "text", "needs_you_ink": "text", "error": "text", "ok": "text",
     "link": "text", "link_hover": "text", "text_soft": "text",
+    "danger_text": "text", "danger_strong": "text",
     "disabled_glyph": "non_text",
 })
 
 _SURFACES = ("base", "surface1", "surface2", "surface3", "accent_surface")
 _ON_SURFACES = ("text1", "text2", "text3", "accent", "needs_you", "error", "ok",
                 "link", "link_hover", "text_soft")
-#: Every (foreground, background) colour-name pair the design puts text on.
-PAIRS = tuple((fg, bg) for fg in _ON_SURFACES for bg in _SURFACES) + (("accent_ink", "accent"), ("needs_you_ink", "needs_you"))
+#: Every (foreground, background) colour-name pair the design puts text on. The EK5 card
+#: surfaces (needs_you_surface, danger_surface) carry only their own text, so not in _SURFACES.
+PAIRS = tuple((fg, bg) for fg in _ON_SURFACES for bg in _SURFACES) + (
+    ("accent_ink", "accent"), ("needs_you_ink", "needs_you"),
+    ("needs_you", "needs_you_surface"), ("danger_text", "danger_surface"), ("danger_strong", "danger_surface"))
 MIN_TEXT_CONTRAST = 4.5
 
 
