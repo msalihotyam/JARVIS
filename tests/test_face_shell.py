@@ -188,6 +188,8 @@ class StaticTests(unittest.TestCase):
             for module in ("socket", "subprocess", "sqlite3", "jarvis.face.port"):
                 if module == "jarvis.face.port" and path.name in port_owners:
                     continue
+                if module == "socket" and path.name == "net_server.py":  # FACENET1 grant on main
+                    continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
 
