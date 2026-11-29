@@ -110,6 +110,43 @@ class FaceViewTest(unittest.TestCase):
         self.assertEqual(face.lastRefusal, "bad_mode")
         self.assertEqual(face.composer["mode"], "sesli")
 
+    def test_service_refusal_or_raise_on_send_lands_in_last_refusal(self):  # acceptance 4, service clause
+        class Failing(Script):
+            def __init__(self, answer):
+                super().__init__(lambda: vm())
+                self.answer = answer
+
+            def send(self, d):
+                self.sent.append(d)
+                if isinstance(self.answer, BaseException):
+                    raise self.answer
+                return self.answer
+
+        class Custom(Exception):
+            pass
+
+        answers = ((port.Refusal("x"), "x"), (port.Refusal("kötü‮<b>"), "kötü‮<b>"),
+                   (RuntimeError("x"), "service"), (ValueError(), "service"), (TypeError(), "service"),
+                   (Custom(), "service"))
+        actions = (("send", lambda f: f.send(), "send_text"), ("talk", lambda f: f.talkToggle("button"), "talk_start"),
+                   ("mode", lambda f: f.modeSet("sesli"), "set_mode"))
+        for answer, reason in answers:
+            for label, act, command in actions:
+                with self.subTest(answer=repr(answer), action=label):
+                    s = Failing(answer)
+                    face = view.FaceView(s, Clock())
+                    face.textEdited("selam")
+                    before, seen = face.composer, []
+                    face.lastRefusalChanged.connect(lambda: seen.append(face.lastRefusal))
+                    act(face)  # nothing escapes
+                    self.assertEqual([d["name"] for d in s.sent], [command])
+                    self.assertEqual((face.lastRefusal, seen), (reason, [reason]))
+                    self.assertEqual(face.composer, before)  # state not committed: text, state and mode kept
+                    self.assertEqual((face.composer["text"], face.composer["state"], face.composer["mode"]),
+                                     ("selam", "typing", "yazili"))
+                    self.assertTrue(face.composer["canSend"])
+                    self.assertIsNone(face._t0)
+
     def test_failing_service_keeps_rows_and_disables_send(self):  # acceptance 5, negative 1
         clock = Clock()
 
