@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -418,10 +419,25 @@ class StaticTests(unittest.TestCase):
 
     def test_nothing_in_the_app_imports_it(self):
         for folder in ("jarvis", "scripts"):
-            for path in (ROOT / folder).rglob("*.py"):
-                if path != SOURCE:
-                    self.assertNotIn("brain_tools", path.read_text(encoding="utf-8", errors="replace"),
-                                     str(path))
+            self.assertEqual(mentions((ROOT / folder).rglob("*.py")), [])
+
+    def test_only_brain_session_is_exempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            twin = Path(tmp) / "jarvis" / "brain_session.py"  # same name, other path: not exempt
+            second = Path(tmp) / "second.py"
+            twin.parent.mkdir()
+            for path in (twin, second):
+                path.write_text("from jarvis.brain_tools import TOOL_NAMES\n", encoding="utf-8")
+            self.assertEqual(mentions([SOURCE, SESSION, twin, second]), [str(twin), str(second)])
+
+
+SESSION = ROOT / "jarvis" / "brain_session.py"  # BRAINALIGN1B: imports TOOL_NAMES only (pinned in its test)
+
+
+def mentions(paths):
+    """Paths that name brain_tools, except the module itself and the one exempt session file."""
+    return [str(p) for p in paths if p not in (SOURCE, SESSION)
+            and "brain_tools" in p.read_text(encoding="utf-8", errors="replace")]
 
 
 class FakeFs:

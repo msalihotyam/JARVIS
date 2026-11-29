@@ -1,7 +1,7 @@
 """Brain session command builder (BRAINRUN1): no built-in tools, one tool server.
 
 The brain is a Claude Code session that sees the repo read-only through our
-own tool server (``read_file``, ``list_dir``, ``search``, ``write_proposal``).
+own tool server (``brain_tools.TOOL_NAMES``).
 This module only builds the argv / env / tool-server config and runs it
 through an injected runner; nothing in the running app imports it, and it
 has no default runner, so it can never spawn a real process by itself.
@@ -21,12 +21,12 @@ import subprocess  # nosec B404 - only for TimeoutExpired; spawning is the injec
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
+from jarvis.brain_tools import TOOL_NAMES  # single source: the tool server's own names
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
 from jarvis.settings import validate_claude_effort, validate_claude_model
 from jarvis.workers.claude import scrubbed_env
 
 TOOL_SERVER_NAME = "jarvis_brain"
-TOOL_NAMES = ("read_file", "list_dir", "search", "write_proposal")
 # Claude Code's permission name for an MCP tool is mcp__<server>__<tool>.
 ALLOWED_TOOLS = tuple(f"mcp__{TOOL_SERVER_NAME}__{name}" for name in TOOL_NAMES)
 MAX_PACKET_BYTES = 1024 * 1024

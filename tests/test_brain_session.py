@@ -62,7 +62,7 @@ class AcceptanceTest(Base):
         argv = self.built().argv
         self.assertEqual(self.flag(argv, "--tools"), "")
         allowed = self.flag(argv, "--allowedTools").split(",")
-        self.assertEqual(allowed, [f"mcp__jarvis_brain__{n}" for n in ("read_file", "list_dir", "search", "write_proposal")])
+        self.assertEqual(allowed, [f"mcp__jarvis_brain__{n}" for n in ("read_file", "list_dir", "search", "propose")])
         self.assertEqual(argv.count("--allowedTools"), 1)
         self.assertEqual(self.flag(argv, "--permission-mode"), "dontAsk")
         for bad in ("--dangerously-skip-permissions", "--add-dir", "--disallowedTools", "--settings"):
