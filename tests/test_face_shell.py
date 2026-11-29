@@ -110,6 +110,9 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in BOARD_IMPORTS
     if file_name == "pane_values.py":
         return module in {"math", "re"} or (module == "collections.abc" and names == {"Mapping"})
+    if file_name == "pane_feed.py":
+        return (module in {"os", "dataclasses"} and names == {module}) or (
+            module == "jarvis.face" and names == {"cached_source", "pane_values", "remaining"})
     if file_name == "board_view.py":
         return (module == "collections.abc" and names == {"Mapping"}) or (
             module == "jarvis.face" and names == {"port", "timefmt"})
@@ -152,6 +155,20 @@ def _import_ok(file_name: str, module, names: set) -> bool:
 
 
 class StaticTests(unittest.TestCase):
+    def test_pane_feed_import_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "pane_feed.py").read_text(encoding="utf-8")))
+        siblings = {"cached_source", "pane_values", "remaining"}
+        self.assertEqual(imports, {"os": {"os"}, "dataclasses": {"dataclasses"}, "jarvis.face": siblings})
+        for path in FACE.glob("*.py"):
+            if path.name == "pane_feed.py":
+                continue
+            with self.subTest(file=path.name):
+                self.assertFalse(_import_ok(path.name, "jarvis.face", siblings))
+        for names in ({"cached_source"}, siblings | {"board"}):
+            self.assertFalse(_import_ok("pane_feed.py", "jarvis.face", names))
+        for module in ("socket", "subprocess", "pathlib"):
+            self.assertFalse(_import_ok("pane_feed.py", module, {module}))
+
     def test_pane_values_import_allowance_is_exact_and_scoped(self) -> None:
         imports = dict(_imports((FACE / "pane_values.py").read_text(encoding="utf-8")))
         self.assertEqual(imports, {"math": {"math"}, "re": {"re"}, "collections.abc": {"Mapping"}})
