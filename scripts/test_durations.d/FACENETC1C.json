@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_net_client.ConstructionTests": 1.0, "tests.test_face_net_client.CallTests": 2.6, "tests.test_face_net_client.ViewPollTests": 1.0, "tests.test_face_net_client.HostileAnswerTests": 2.0, "tests.test_face_net_client.StaticTests": 1.0}}

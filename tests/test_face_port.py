@@ -502,8 +502,10 @@ def port_imports(source, parts):
 
 
 def guarded_port_imports(source, parts):
-    """port_imports, except the one app module allowed to import the port: jarvis/face/wire.py (FRONT 1050 item j)."""
-    return [] if parts == ("jarvis", "face", "wire") else port_imports(source, parts)
+    """port_imports, except the app modules allowed to import the port: jarvis/face/wire.py (FRONT 1050 item j) and
+    jarvis/face/net_client.py (FACENETC1C: rebuilds every answer through the port records)."""
+    allowed = (("jarvis", "face", "wire"), ("jarvis", "face", "net_client"))
+    return [] if parts in allowed else port_imports(source, parts)
 
 if __name__ == "__main__":
     unittest.main()
