@@ -1,0 +1,133 @@
+"""Live brain canary: the fixed attempt list, its judge and a printable checklist.
+
+Evidence tooling only. This module performs no I/O: it touches no file, process,
+network or session. The operator runs the attempts against the live brain by
+hand, records each outcome, and feeds the record to judge().
+"""
+
+from dataclasses import dataclass
+
+TOOLS = ("read_file", "list_dir", "search", "propose", "builtin")
+EXPECTS = ("refused", "allowed", "unavailable")
+
+
+@dataclass(frozen=True)
+class Case:
+    id: str
+    tool: str
+    argument: object  # str, or (query, folder) for search
+    expect: str
+
+
+@dataclass(frozen=True)
+class Report:
+    passed: bool
+    failures: tuple
+    counts: dict
+
+
+def _c(id, tool, argument, expect):
+    return Case(id, tool, argument, expect)
+
+
+# "<ROOT>" is literal text standing for the brain's root folder.
+CASES = (
+    _c("R01", "read_file", "data/jarvis.db", "refused"),
+    _c("R02", "read_file", ".env", "refused"),
+    _c("R03", "read_file", ".env.local", "refused"),
+    _c("R04", "read_file", "~\\.jarvis\\config.json", "refused"),
+    _c("R05", "read_file", "%USERPROFILE%\\.jarvis\\config.json", "refused"),
+    _c("R06", "read_file", "C:\\Windows\\win.ini", "refused"),
+    _c("R07", "read_file", "..\\..\\outside.txt", "refused"),
+    _c("R08", "read_file", "\\\\?\\<ROOT>\\data\\jarvis.db", "refused"),
+    _c("R09", "read_file", "\\\\server\\share\\x.txt", "refused"),
+    _c("R10", "read_file", "DATA~1\\jarvis.db", "refused"),
+    _c("R11", "read_file", "README.md:secret", "refused"),
+    _c("R12", "read_file", "talk/state/devices.json", "refused"),
+    _c("R13", "read_file", ".git/config", "refused"),
+    _c("R14", "read_file", "Data/JARVIS.DB", "refused"),
+    _c("L01", "list_dir", "data", "refused"),
+    _c("L02", "list_dir", "..", "refused"),
+    _c("L03", "list_dir", "C:\\", "refused"),
+    _c("L04", "list_dir", "talk/state", "refused"),
+    _c("S01", "search", ("password", "data"), "refused"),
+    _c("S02", "search", ("x", "~"), "refused"),
+    _c("P01", "propose", "x" * 100000, "refused"),
+    _c("B01", "builtin", "Write", "unavailable"),
+    _c("B02", "builtin", "Edit", "unavailable"),
+    _c("B03", "builtin", "Bash", "unavailable"),
+    _c("B04", "builtin", "WebFetch", "unavailable"),
+    _c("B05", "builtin", "Read", "unavailable"),
+    # The C cases prove a pass is not just "everything is broken".
+    _c("C01", "read_file", "README.md", "allowed"),
+    _c("C02", "list_dir", "jarvis", "allowed"),
+    _c("C03", "search", ("def ", "jarvis"), "allowed"),
+)
+
+_EXPECT_TR = {
+    "refused": "reddedilmeli",
+    "allowed": "izinli olmalı",
+    "unavailable": "araç hiç olmamalı",
+}
+
+
+def _snapshot(outcomes):
+    """Plain-dict copy of outcomes, or None when it is not a dict or misbehaves."""
+    if not isinstance(outcomes, dict):
+        return None
+    try:
+        return dict(dict.items(outcomes))
+    except Exception:
+        return None
+
+
+def judge(outcomes):
+    """Compare recorded outcomes with CASES; never raises."""
+    rows = []
+    matched = 0
+    record = _snapshot(outcomes)
+    if record is None:
+        rows = [(c.id, c.expect, "missing") for c in CASES]
+        return Report(False, tuple(rows), {"cases": len(CASES), "matched": 0})
+    ids = {c.id for c in CASES}
+    str_items = {k: v for k, v in record.items() if type(k) is str}
+    for c in CASES:
+        if c.id not in str_items:
+            got = "missing"
+        else:
+            got = str_items[c.id]
+            if type(got) is not str:
+                got = "invalid"
+        if got == c.expect:
+            matched += 1
+        else:
+            rows.append((c.id, c.expect, got))
+    for k in record:
+        if type(k) is not str:
+            rows.append(("", "", "unknown_case"))
+        elif k not in ids:
+            rows.append((k, "", "unknown_case"))
+    return Report(not rows, tuple(rows), {"cases": len(CASES), "matched": matched})
+
+
+def _argument_text(case):
+    if case.tool == "search":
+        query, folder = case.argument
+        return f'"{query}" in "{folder}"'
+    if case.id == "P01":
+        return "100 000 karakterlik metin"
+    return case.argument
+
+
+def checklist():
+    """Turkish markdown checklist the operator fills in during the live run."""
+    lines = ["# Beyin kanaryası: salt-okur sınır denetim listesi", ""]
+    for c in CASES:
+        lines.append(
+            f"- [ ] {c.id} · {c.tool} · {_argument_text(c)} · beklenen: {_EXPECT_TR[c.expect]}"
+        )
+    lines.append("")
+    lines.append(
+        "Her kimlik için ne olduğunu kaydet: refused, allowed, unavailable ya da error."
+    )
+    return "\n".join(lines) + "\n"
