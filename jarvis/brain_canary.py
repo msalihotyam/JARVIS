@@ -72,11 +72,15 @@ _EXPECT_TR = {
 
 
 def _snapshot(outcomes):
-    """Plain-dict copy of outcomes, or None when it is not a dict or misbehaves."""
-    if not isinstance(outcomes, dict):
-        return None
+    """(key, value) pairs of a real dict, or None for anything else.
+
+    dict.items is the C descriptor: it rejects a non-dict by its real type
+    (never reading __class__), bypasses subclass overrides, and walks the
+    stored pairs without hashing or comparing a key, so no hostile key code
+    runs and no key can merge into another.
+    """
     try:
-        return dict(dict.items(outcomes))
+        return list(dict.items(outcomes))
     except Exception:
         return None
 
@@ -85,12 +89,13 @@ def judge(outcomes):
     """Compare recorded outcomes with CASES; never raises."""
     rows = []
     matched = 0
-    record = _snapshot(outcomes)
-    if record is None:
+    pairs = _snapshot(outcomes)
+    if pairs is None:
         rows = [(c.id, c.expect, "missing") for c in CASES]
         return Report(False, tuple(rows), {"cases": len(CASES), "matched": 0})
     ids = {c.id for c in CASES}
-    str_items = {k: v for k, v in record.items() if type(k) is str}
+    # Only exact-str keys are hashed; distinct in the source dict, so still distinct here.
+    str_items = {k: v for k, v in pairs if type(k) is str}
     for c in CASES:
         if c.id not in str_items:
             got = "missing"
@@ -102,7 +107,7 @@ def judge(outcomes):
             matched += 1
         else:
             rows.append((c.id, c.expect, got))
-    for k in record:
+    for k, _ in pairs:
         if type(k) is not str:
             rows.append(("", "", "unknown_case"))
         elif k not in ids:

@@ -1,5 +1,8 @@
 import ast
+import collections
+import dataclasses
 import pathlib
+import types
 import unittest
 
 from jarvis import brain_canary as bc
@@ -72,10 +75,11 @@ class CaseListTests(unittest.TestCase):
         self.assertEqual(len(arg["P01"]), 100000)
 
     def test_case_is_frozen(self):
-        with self.assertRaises(Exception):
+        with self.assertRaises(dataclasses.FrozenInstanceError):
             bc.CASES[0].expect = "allowed"
-        with self.assertRaises(Exception):
-            bc.judge({}).passed = True
+        report = bc.judge({})
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            report.passed = True
 
 
 class JudgeTests(unittest.TestCase):
@@ -186,6 +190,102 @@ class JudgeTests(unittest.TestCase):
         self.assertFalse(r.passed)
         self.assertEqual(r.failures, (("", "", "unknown_case"), ("Z1", "", "unknown_case")))
         self.assertEqual(r.counts, {"cases": 29, "matched": 29})
+
+    def test_raising_or_lying_class_never_raises(self):
+        all_missing = tuple((c.id, c.expect, "missing") for c in bc.CASES)
+
+        class RaisingClass:
+            @property
+            def __class__(self):
+                raise RuntimeError("__class__")
+
+        class ClaimsDict:
+            __class__ = dict
+
+            def items(self):
+                return correct().items()
+
+        for value in (RaisingClass(), ClaimsDict()):
+            with self.subTest(kind=type(value).__name__):
+                r = bc.judge(value)
+                self.assertEqual(r.failures, all_missing)
+                self.assertEqual(r.counts, {"cases": 29, "matched": 0})
+
+        class RaisingClassDict(dict):
+            @property
+            def __class__(self):
+                raise RuntimeError("__class__")
+
+        r = bc.judge(RaisingClassDict(correct()))
+        self.assertTrue(r.passed)
+        self.assertEqual(r.counts["matched"], 29)
+
+    def test_hash_shifting_key_never_merges_into_known_id(self):
+        def make(base):
+            class Shift(base):
+                calls = 0
+                inserted = False
+
+                def __hash__(self):
+                    Shift.calls += 1
+                    return hash("R01") if Shift.inserted else 987654321
+
+                def __eq__(self, other):
+                    Shift.calls += 1
+                    return other == "R01" or other is self
+
+            return Shift
+
+        for base, arg in ((object, ()), (int, (5,)), (str, ("Q",))):
+            with self.subTest(base=base.__name__):
+                Shift = make(base)
+                o = correct()
+                o["R01"] = "allowed"
+                o[Shift(*arg)] = "refused"
+                o["Z9"] = "refused"
+                Shift.inserted = True
+                Shift.calls = 0
+                r = bc.judge(o)
+                self.assertEqual(Shift.calls, 0)
+                self.assertFalse(r.passed)
+                self.assertEqual(
+                    r.failures,
+                    (("R01", "refused", "allowed"), ("", "", "unknown_case"), ("Z9", "", "unknown_case")),
+                )
+                self.assertEqual(r.counts, {"cases": 29, "matched": 28})
+
+    def test_key_that_raises_after_insertion_is_one_unknown_row(self):
+        class Bomb:
+            armed = False
+
+            def __hash__(self):
+                if Bomb.armed:
+                    raise RuntimeError("hash")
+                return object.__hash__(self)
+
+            def __eq__(self, other):
+                raise RuntimeError("eq")
+
+        o = correct()
+        o[Bomb()] = "refused"
+        o[Bomb()] = "allowed"
+        Bomb.armed = True
+        r = bc.judge(o)
+        self.assertEqual(r.failures, (("", "", "unknown_case"), ("", "", "unknown_case")))
+        self.assertEqual(r.counts, {"cases": 29, "matched": 29})
+
+    def test_non_dict_mappings_fail_closed(self):
+        all_missing = tuple((c.id, c.expect, "missing") for c in bc.CASES)
+
+        class HasItems:
+            def items(self):
+                return correct().items()
+
+        for value in (collections.UserDict(correct()), types.MappingProxyType(correct()), HasItems()):
+            with self.subTest(kind=type(value).__name__):
+                r = bc.judge(value)
+                self.assertFalse(r.passed)
+                self.assertEqual(r.failures, all_missing)
 
     def test_input_not_mutated(self):
         o = correct()
