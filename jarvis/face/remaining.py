@@ -1,6 +1,8 @@
 """FACEREMSRC1B: the face's reader of the "what is left" file (QML contract item 13).
 
 read(state_dir, now, tz=180) -> Remaining(view, problem); it never raises.
+load_doc(state_dir) returns the raw, validated document and its problem string.
+to_view(doc, now, tz=180) builds the view with the caller's clock and opens no file.
 view is always {"title", "updatedLabel", "rows": [{"part", "work", "status", "tone"}]} (at most 20 rows);
 problem is "" or one of "path", "missing", "too_large", "malformed" (then view is empty).
 <state_dir>/remaining.json is opened read-only, once per call; nothing is written, created or locked.
@@ -85,15 +87,19 @@ def _stamp(value):
     return value if 0 <= value <= MAX_TS else None
 
 
+def _has_keys(value, keys) -> bool:
+    return type(value) is dict and all(type(key) is str for key in value) and value.keys() == keys
+
+
 def _valid(doc) -> bool:
-    if type(doc) is not dict or doc.keys() != TOP_KEYS:
+    if not _has_keys(doc, TOP_KEYS):
         return False
     if type(doc["v"]) is not int or doc["v"] != 1 or type(doc["title"]) is not str:
         return False
     if _stamp(doc["updated"]) is None or type(doc["rows"]) is not list:
         return False
     for row in doc["rows"]:  # every row is checked, also those after the first 20
-        if type(row) is not dict or row.keys() != ROW_KEYS or any(type(v) is not str for v in row.values()):
+        if not _has_keys(row, ROW_KEYS) or any(type(v) is not str for v in row.values()):
             return False
         if row["tone"] not in TONES:
             return False
@@ -122,6 +128,20 @@ def _load(folder):
     except Exception:  # bad UTF-8, bad JSON, duplicate keys, NaN, deep nesting (RecursionError)
         return port.Refusal(reason="malformed")
     return doc if _valid(doc) else port.Refusal(reason="malformed")
+
+
+def load_doc(state_dir) -> tuple[dict | None, str]:
+    """Read the complete document from <state_dir>/remaining.json. Never raises."""
+    try:
+        folder = _directory(state_dir)
+        if folder is None:
+            return None, "path"
+        doc = _load(folder)
+        if isinstance(doc, port.Refusal):
+            return None, doc.reason
+        return doc, ""
+    except Exception:
+        return None, "malformed"
 
 
 def _text(value, limit):
@@ -155,15 +175,17 @@ def _view(doc, now, tz):
             "rows": rows}
 
 
+def to_view(doc, now, tz=180) -> dict:
+    """Build a display mapping from a valid file-format document. Never raises."""
+    try:
+        if _valid(doc):
+            return _view(doc, now, tz)
+    except Exception:
+        pass
+    return empty()
+
+
 def read(state_dir, now, tz=180) -> Remaining:
     """The display mapping for <state_dir>/remaining.json. Never raises."""
-    try:
-        folder = _directory(state_dir)
-        if folder is None:
-            return Remaining(empty(), "path")
-        doc = _load(folder)
-        if isinstance(doc, port.Refusal):
-            return Remaining(empty(), doc.reason)
-        return Remaining(_view(doc, now, tz), "")
-    except Exception:
-        return Remaining(empty(), "malformed")
+    doc, problem = load_doc(state_dir)
+    return Remaining(to_view(doc, now, tz), problem)

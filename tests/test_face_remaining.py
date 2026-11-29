@@ -44,6 +44,12 @@ class _Dir(unittest.TestCase):
     def read(self, now=NOW, tz=180):
         return remaining.read(self.state, now, tz)
 
+    def assert_split(self, got, now=NOW, tz=180, *, state_dir=...):
+        loaded, problem = remaining.load_doc(self.state if state_dir is ... else state_dir)
+        self.assertEqual(got, remaining.Remaining(remaining.to_view(loaded, now, tz), problem))
+        if problem:
+            self.assertIsNone(loaded)
+
 
 class ReadTests(_Dir):
     """A1, A3, A4: the view, its labels, the row cap and the missing file."""
@@ -53,9 +59,11 @@ class ReadTests(_Dir):
         got = self.read()
         self.assertEqual(got.problem, "")
         self.assertEqual(got.view, {"title": "Kalanlar", "updatedLabel": "son güncelleme 23:16", "rows": [row()]})
+        self.assert_split(got)
 
     def test_missing_file_gives_empty_view(self):
         self.assertEqual(self.read(), remaining.Remaining(EMPTY, "missing"))
+        self.assert_split(self.read())
 
     def test_updated_label_same_day_is_clock_else_ago(self):
         for updated, tz, label in ((NOW - 84000, 180, "son güncelleme 00:06"), (NOW - 84000, 0, "dün"),
@@ -67,8 +75,10 @@ class ReadTests(_Dir):
                 same = label.startswith("son")
                 self.assertEqual(got, "son güncelleme " + timefmt.clock(updated, tz) if same
                                  else timefmt.ago(updated, NOW, tz))
+                self.assert_split(self.read(tz=tz), tz=tz)
         self.put(doc(updated=float(NOW - 600) + 0.5))
         self.assertEqual(self.read().view["updatedLabel"], "son güncelleme 23:16")
+        self.assert_split(self.read())
 
     def test_hostile_now_and_tz_never_raise(self):
         self.put(doc())
@@ -76,12 +86,17 @@ class ReadTests(_Dir):
             (self.read(now=now).problem, self.read(now=now).view["updatedLabel"]), ("", "")))
         expected = self.read().view
         each(self, HOSTILE_NUMBERS + (-721, 841, 1j, 1.0), lambda tz: self.assertEqual(self.read(tz=tz).view, expected))
+        each(self, HOSTILE_NUMBERS + (-1, 4102444801, 1j, "x"),
+             lambda now: self.assert_split(self.read(now=now), now=now))
+        each(self, HOSTILE_NUMBERS + (-721, 841, 1j, 1.0),
+             lambda tz: self.assert_split(self.read(tz=tz), tz=tz))
 
     def test_text_limits(self):
         self.put(doc(title="t" * 100, rows=[row(part="p" * 50, work="w" * 200, status="s" * 30)]))
         view = self.read().view
         self.assertEqual(view["title"], "t" * 60)
         self.assertEqual(view["rows"], [row(part="p" * 40, work="w" * 160, status="s" * 24)])
+        self.assert_split(self.read())
 
     def test_first_twenty_rows_after_skipping_empty_parts(self):
         rows = [row(part=p) for p in ("", "   ", "‮​", "\n\t")]
@@ -90,6 +105,7 @@ class ReadTests(_Dir):
         got = self.read()
         self.assertEqual(got.problem, "")
         self.assertEqual(got.view["rows"], rows[4:24])
+        self.assert_split(got)
 
     def test_round_trip_with_the_writer(self):
         rows = [row(part=f"Parça {i}", tone=("normal", "needs_you", "later")[i % 3]) for i in range(20)]
@@ -97,6 +113,29 @@ class ReadTests(_Dir):
         got = self.read()
         self.assertEqual(got.problem, "")
         self.assertEqual(got.view, {"title": "Kalanlar", "updatedLabel": "son güncelleme 23:26", "rows": rows})
+        self.assert_split(got)
+
+    def test_load_is_raw_and_fresh_and_to_view_leaves_it_unchanged(self):
+        original = doc(title="t\u202e" + "x" * 70, rows=[row(part="\u200b")] + [row()] * 25)
+        self.put(original)
+        first, problem = remaining.load_doc(self.state)
+        second, second_problem = remaining.load_doc(self.state)
+        self.assertEqual((first, problem), (original, ""))
+        self.assertEqual((second, second_problem), (original, ""))
+        self.assertIs(type(first), dict)
+        self.assertIsNot(first, second)
+        self.assertIsNot(first["rows"], second["rows"])
+        self.assertIsNot(first["rows"][0], second["rows"][0])
+
+        with mock.patch.object(remaining, "open", create=True, side_effect=AssertionError) as spy:
+            today = remaining.to_view(first, NOW)
+            tomorrow = remaining.to_view(first, NOW + 86400)
+        spy.assert_not_called()
+        self.assertEqual(today, {"title": "t" + "x" * 59, "updatedLabel": "son güncelleme 23:16",
+                                 "rows": [row()] * 20})
+        self.assertEqual(tomorrow["updatedLabel"], "dün")
+        today["rows"][0]["work"] = "changed"
+        self.assertEqual(first, original)
 
 
 class SizeTests(_Dir):
@@ -116,8 +155,10 @@ class SizeTests(_Dir):
         got = self.read()
         self.assertEqual(got.problem, "")
         self.assertEqual(len(got.view["rows"]), 20)
+        self.assert_split(got)
         self.put(data.ljust(remaining.MAX_BYTES + 1, b" "))
         self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+        self.assert_split(self.read())
 
     def test_cap_is_the_spec_64kb(self):
         self.assertEqual(remaining.MAX_BYTES, 65536)
@@ -126,6 +167,7 @@ class SizeTests(_Dir):
         self.put(doc())
         os.truncate(self.file, 65537)  # C11: cap + 1, never a large file on disk
         self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+        self.assert_split(self.read())
 
     def reported(self, size):
         """Make fstat report `size` for the real file: no large file on disk (C11)."""
@@ -166,14 +208,17 @@ class SizeTests(_Dir):
         reads, spy = self.spied()
         with self.reported(10 * 1024 * 1024 * 1024), spy:
             self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+            self.assert_split(self.read())
         self.assertEqual(reads, [])
 
     def test_fstat_gate_is_at_the_cap(self):
         self.put(doc())
         with self.reported(65537):
             self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+            self.assert_split(self.read())
         with self.reported(65536):
             self.assertEqual(self.read().problem, "")
+            self.assert_split(self.read())
 
     def test_read_is_bounded_to_cap_plus_one(self):
         self.put(doc())
@@ -181,11 +226,13 @@ class SizeTests(_Dir):
         with spy:
             self.assertEqual(self.read().problem, "")
         self.assertEqual(reads, [(65537,)])
+        self.assert_split(self.read())
 
     def test_file_grown_after_fstat_is_too_large(self):
         self.put(json.dumps(doc()).encode().ljust(65537, b" "))
         with self.reported(10):  # fstat saw a small file; the bounded read sees cap + 1
             self.assertEqual(self.read(), remaining.Remaining(EMPTY, "too_large"))
+            self.assert_split(self.read())
 
 
 class ShapeTests(_Dir):
@@ -215,11 +262,25 @@ class ShapeTests(_Dir):
         def check(value):
             self.put(value)
             self.assertEqual(self.read(), remaining.Remaining(EMPTY, "malformed"))
+            self.assert_split(self.read())
         each(self, self.cases(), check)
+
+    def test_to_view_refuses_malformed_documents(self):
+        values = [value for value in self.cases() if not isinstance(value, bytes)]
+        values += [doc(updated=u) for u in (float("nan"), float("inf"), float("-inf"))]
+        each(self, values, lambda value: self.assertEqual(remaining.to_view(value, NOW), EMPTY))
+
+    def test_to_view_refuses_non_plain_keys(self):
+        class Key(str):
+            pass
+
+        values = [{Key(k): v for k, v in doc().items()}, doc(rows=[{Key(k): v for k, v in row().items()}])]
+        each(self, values, lambda value: self.assertEqual(remaining.to_view(value, NOW), EMPTY))
 
     def test_a_directory_named_like_the_file_is_malformed(self):
         self.file.mkdir()
         self.assertEqual(self.read(), remaining.Remaining(EMPTY, "malformed"))
+        self.assert_split(self.read())
 
     def test_file_opened_once_read_only_and_nothing_changes(self):
         self.put(doc())
@@ -228,9 +289,12 @@ class ShapeTests(_Dir):
             self.assertEqual(self.read().problem, "")
         spy.assert_called_once_with(self.file, "rb")
         self.assertEqual((tree(self.base), self.file.read_bytes()), before)
+        self.assert_split(self.read())
         with mock.patch.object(remaining, "open", create=True, side_effect=PermissionError) as spy:
             self.assertEqual(self.read(), remaining.Remaining(EMPTY, "malformed"))  # a locked file
         spy.assert_called_once()
+        with mock.patch.object(remaining, "open", create=True, side_effect=PermissionError):
+            self.assert_split(self.read())
 
 
 class PathTests(_Dir):
@@ -249,6 +313,7 @@ class PathTests(_Dir):
         before = tree(self.base)
         with mock.patch.object(remaining, "open", create=True, wraps=open) as spy:
             self.assertEqual(remaining.read(state_dir, NOW), remaining.Remaining(EMPTY, "path"))
+            self.assert_split(remaining.read(state_dir, NOW), state_dir=state_dir)
         spy.assert_not_called()
         self.assertEqual(tree(self.base), before)
 
@@ -283,6 +348,8 @@ class PathTests(_Dir):
     def test_the_good_state_dirs_read(self):
         self.assertEqual(remaining.read(self.base / "good" / "talk" / "state", NOW).problem, "")
         self.assertEqual(remaining.read(str(self.state), NOW).problem, "")
+        for state_dir in (self.base / "good" / "talk" / "state", str(self.state)):
+            self.assert_split(remaining.read(state_dir, NOW), state_dir=state_dir)
 
 
 class CleanTests(_Dir):
@@ -301,11 +368,19 @@ class CleanTests(_Dir):
             for value in fields:
                 self.assertFalse(bad & set(value), repr(value))
                 self.assertTrue(value.isprintable(), repr(value))
+            self.assert_split(got)
         each(self, HOSTILE_TEXT + ("a\nb\tc", "a b", "x\x00\x00y"), check)
 
 
 class StaticTests(unittest.TestCase):
     """N5, COMMON: read-only, no network, no process, no environment, no heartbeat."""
+
+    def test_to_view_body_has_no_open_call(self):
+        source = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        view = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "to_view")
+        calls = {node.func.id for node in ast.walk(view) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name)}
+        self.assertNotIn("open", calls)
 
     def test_source_is_read_only_and_offline(self):
         text = SOURCE.read_text(encoding="utf-8")
