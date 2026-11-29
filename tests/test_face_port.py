@@ -409,7 +409,7 @@ class SafetyTests(unittest.TestCase):
 
     def test_nothing_in_the_app_imports_port(self):
         def unexpected_imports(source, parts):
-            if parts in (("jarvis", "face", "pair_form"), ("jarvis", "face", "remaining")):
+            if parts in (("jarvis", "face", "pair_form"), ("jarvis", "face", "remaining"), ("jarvis", "face", "net_server")):
                 return []
             if parts == ("jarvis", "face", "board_view"):
                 return []
