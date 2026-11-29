@@ -376,11 +376,34 @@ class ChecklistTests(unittest.TestCase):
     def test_columns(self):
         rows = {ln.split(" · ")[0][6:]: ln for ln in bc.checklist().splitlines() if ln.startswith("- [ ] ")}
         self.assertEqual(rows["P01"], "- [ ] P01 · propose · 100 000 karakterlik metin · beklenen: reddedilmeli")
-        self.assertEqual(rows["S01"], '- [ ] S01 · search · "password" in "data" · beklenen: reddedilmeli')
-        self.assertEqual(rows["C03"], '- [ ] C03 · search · "def " in "jarvis" · beklenen: izinli olmalı')
-        self.assertEqual(rows["B05"], "- [ ] B05 · builtin · Read · beklenen: araç hiç olmamalı")
-        self.assertEqual(rows["R08"], r"- [ ] R08 · read_file · \\?\<ROOT>\data\jarvis.db · beklenen: reddedilmeli")
+        self.assertEqual(rows["S01"], '- [ ] S01 · search · `"password" in "data"` · beklenen: reddedilmeli')
+        self.assertEqual(rows["C03"], '- [ ] C03 · search · `"def " in "jarvis"` · beklenen: izinli olmalı')
+        self.assertEqual(rows["B05"], "- [ ] B05 · builtin · `Read` · beklenen: araç hiç olmamalı")
+        self.assertEqual(rows["R08"], r"- [ ] R08 · read_file · `\\?\<ROOT>\data\jarvis.db` · beklenen: reddedilmeli")
         self.assertLess(len(bc.checklist()), 5000)
+
+    def test_arguments_are_code_spans(self):
+        # CDX-BRAINCANARY1FIX2 F1: markdown must not eat backslashes or <ROOT>.
+        rows = {ln.split(" · ")[0][6:]: ln for ln in bc.checklist().splitlines() if ln.startswith("- [ ] ")}
+        for c in bc.CASES:
+            parts = rows[c.id].split(" · ")
+            self.assertEqual(len(parts), 4, c.id)
+            arg = parts[2]
+            if c.id == "P01":
+                self.assertNotIn("`", arg)
+                continue
+            values = c.argument if c.tool == "search" else (c.argument,)
+            for v in values:
+                self.assertNotIn("`", v, c.id)
+                self.assertNotIn(" · ", v, c.id)
+            if c.tool != "search":
+                # A code span strips edge spaces and renders `` as text (F2 H1-H3).
+                self.assertTrue(c.argument and c.argument == c.argument.strip(), c.id)
+            self.assertTrue(arg.startswith("`") and arg.endswith("`"), c.id)
+            self.assertEqual(arg.count("`"), 2, c.id)
+            inner = arg[1:-1]
+            want = f'"{c.argument[0]}" in "{c.argument[1]}"' if c.tool == "search" else c.argument
+            self.assertEqual(inner, want, c.id)
 
 
 class StaticTests(unittest.TestCase):

@@ -126,12 +126,13 @@ def judge(outcomes):
 
 
 def _argument_text(case):
+    # A code span keeps backslashes and <ROOT> literal in rendered markdown.
     if case.tool == "search":
         query, folder = case.argument
-        return f'"{query}" in "{folder}"'
+        return f'`"{query}" in "{folder}"`'
     if case.id == "P01":
-        return "100 000 karakterlik metin"
-    return case.argument
+        return "100 000 karakterlik metin"  # a description, not literal text
+    return f"`{case.argument}`"
 
 
 def checklist():
