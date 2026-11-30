@@ -507,12 +507,18 @@ class HostileAnswerTests(_Base):
             "open_cards": (None, "x", {}, ["a"], [1], ["b", "a"]),
             "link": (None, 1, "", "down", ["ok"]),
             "transcripts": (None, "x", [], [{}], [1], {}),
+            "board": (None, "x", [], {"bogus": 1}, {"lanes_running": -1}),
+            "remaining": ("x", [], {}, {"v": 2, "title": "", "updated": 0, "rows": []},
+                          {"v": 1, "title": "", "updated": 0,
+                           "rows": [{"part": "p", "work": "w", "status": "s", "tone": "normal"}] * 21}),
+            "topics": (None, "x", [], {"group": "", "topics": [{"id": "a", "title": "t", "summary": "",
+                                                              "current": False, "needs_you": False}] * 2}),
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
         cases = []
         for field, values in shapes.items():
             cases += [{**good, "view": {**good["view"], field: v}} for v in values]
-            if field != "transcripts":  # transcripts is the one optional key
+            if field not in ("transcripts", "board", "remaining", "topics"):  # the optional keys (FACEPORTGAP3)
                 cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
         cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
                   {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]

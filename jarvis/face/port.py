@@ -1,10 +1,18 @@
 """FACEPORT1: the data contract between the PC window and the conversation service.
 
 Pure: entries and status are plain mappings, the result is frozen data. No Qt, no talk_*,
-no I/O. Nothing in the running app imports this module; it grants nothing. Builtins only,
-because the FACESHELL1 static test caps what any jarvis/face module may import.
+no I/O. Nothing in the running app imports this module; it grants nothing. Builtins plus
+the pure pane cleaners (FACEPORTGAP3), because the FACESHELL1 static test caps what any
+jarvis/face module may import.
 """
 from __future__ import annotations
+
+from jarvis.face import pane_values
+
+# wire reaches the pane checks through port (FACEPORTGAP3): thin aliases, same functions
+is_canonical_board = pane_values.is_canonical_board
+is_canonical_remaining = pane_values.is_canonical_remaining
+is_canonical_topics = pane_values.is_canonical_topics
 
 RING_STATES = ("idle", "listening", "understanding", "thinking", "speaking", "needs_you")
 MODES = ("sesli", "yazili")
@@ -43,6 +51,12 @@ COMMANDS = {
     "transcript_clear": ("blob_id",),
 }
 DROPPED = {"transcripts": 0}  # bad transcript entries present() dropped; the cap trim is not counted
+DROPPED.update(board=0, remaining=0, topics=0)  # pane values present() had to clean (FACEPORTGAP3)
+_PANES = (
+    ("board", pane_values.board, pane_values.is_canonical_board),
+    ("remaining", pane_values.remaining, pane_values.is_canonical_remaining),
+    ("topics", pane_values.topics, pane_values.is_canonical_topics),
+)
 # same invisible set as the talk card module;category C* covers bidi, zero-width and control chars
 _INVISIBLE = frozenset(
     [0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5]
@@ -103,8 +117,23 @@ class Transcript(_Record):
 
 
 class ViewModel(_Record):
-    __slots__ = ("rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts")
-    _defaults = {"open_cards": frozenset(), "link": "unknown", "transcripts": ()}
+    __slots__ = (
+        "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
+        "board", "remaining", "topics",
+    )
+    _defaults = {
+        "open_cards": frozenset(), "link": "unknown", "transcripts": (),
+        "board": {}, "remaining": None, "topics": {"group": "", "topics": []},
+    }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name, normalize, _ in _PANES:  # a default is a fresh plain value, never the shared one
+            if getattr(self, name) is self._defaults[name]:
+                object.__setattr__(self, name, normalize(None))
+
+    def __hash__(self):  # pane values are plain dicts: hash the frozen fields only (equal views stay equal)
+        return hash(self._key()[:8])
 
 
 class Command(_Record):
@@ -237,7 +266,15 @@ def _transcripts(items):
     return tuple(kept[-MAX_TRANSCRIPTS:])  # a ninth drops the oldest
 
 
-def present(entries, status, focus, mode, window, link="unknown", transcripts=()):
+def _pane(name, value, normalize, canonical):
+    """The pane value cleaned by pane_values; a value cleaning changed is counted. None is absent."""
+    if value is not None and not canonical(value):
+        DROPPED[name] += 1
+    return normalize(value)
+
+
+def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
+            board=None, remaining=None, topics=None):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
@@ -257,9 +294,11 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
         count = WINDOW_ROWS[window]
         rows = tuple(_safe_row(e) for e in entries[-count:]) if count else ()
         open_cards = frozenset(r.card_id for r in rows if r.buttons)
+        given = {"board": board, "remaining": remaining, "topics": topics}
+        panes = [_pane(name, given[name], normalize, canonical) for name, normalize, canonical in _PANES]
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
-            open_cards, link, _transcripts(transcripts),
+            open_cards, link, _transcripts(transcripts), *panes,
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -333,9 +372,12 @@ def validate(command, view=None, origin="local"):
 class FakeService:
     """UI-test stand-in: records commands, replays scripted view models in order."""
 
-    def __init__(self, views=(), transcripts=()):
+    def __init__(self, views=(), transcripts=(), board=None, remaining=None, topics=None):
         self.views = list(views)
         self.transcripts = list(transcripts)
+        self.board = {} if board is None else board  # FACEPORTGAP3: the three pane feeds, held as given
+        self.remaining = remaining
+        self.topics = {"group": "", "topics": []} if topics is None else topics
         self.current = None
         self.commands = []
         self.refused = []

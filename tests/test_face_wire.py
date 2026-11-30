@@ -538,5 +538,66 @@ class TranscriptWireTests(WireCase):
         self.assertIsInstance(port.validate({"name": "transcript_clear", "blob_id": loose.blob_id}), port.Refusal)
 
 
+PANE_ROW = {"part": "Yuz", "work": "tel", "status": "acik", "tone": "needs_you"}
+PANES = {"board": {"lanes_running": 1, "lanes_max": 3},
+         "remaining": {"v": 1, "title": "Kalan", "updated": 1700000000, "rows": [PANE_ROW]},
+         "topics": {"group": "is", "topics": [{"id": "a", "title": "A", "summary": "", "current": True,
+                                               "needs_you": False}]}}
+
+
+def pane_view(**panes):
+    return port.present(ENTRIES, {"ring": "idle"}, "Odak", "sesli", "large", "ok", **panes)
+
+
+class PaneWireTests(WireCase):
+    """FACEPORTGAP3: pane data on the wire; default panes are omitted so old views stay byte-identical."""
+
+    def test_round_trip_is_byte_stable_with_and_without_panes(self) -> None:
+        rng = random.Random(3)
+        for i in range(40):
+            entries = [{"id": n, "kind": "text", "who": rng.choice(("salih", "jarvis")), "text": "t" * rng.randrange(5)}
+                       for n in range(rng.randrange(4))]
+            panes = {name: value for name, value in PANES.items() if rng.random() < 0.5}
+            view = port.present(entries, {"ring": "idle"}, rng.choice((None, "Odak")), "sesli", "large", **panes)
+            with self.subTest(i=i, panes=sorted(panes)):
+                out = wire.encode_view("b", i, view)
+                self.assertEqual(wire.decode_view(out), ("b", i, view))
+                self.assertEqual(wire.encode_view("b", i, wire.decode_view(out)[2]), out)
+                self.assertEqual(set(panes) & set(json.loads(out)["view"]), set(panes))
+
+    def test_bad_pane_on_the_wire_is_a_typed_refusal(self) -> None:
+        data = json.loads(wire.encode_view("b", 1, pane_view(**PANES)))
+        dup = {"group": "is", "topics": [PANES["topics"]["topics"][0], {**PANES["topics"]["topics"][0], "title": "B"}]}
+        bad = [("board", {"bogus": 1}), ("board", {"lanes_running": -1}), ("board", None), ("board", []),
+               ("remaining", {**PANES["remaining"], "rows": [PANE_ROW] * 21}), ("remaining", {"v": 2}),
+               ("remaining", "x"), ("topics", dup), ("topics", None), ("topics", {"group": "is"})]
+        for name, value in bad:
+            with self.subTest(name=name, value=repr(value)[:60]):
+                self.assertReason("view", wire.decode_view,
+                                  json.dumps({**data, "view": {**data["view"], name: value}}).encode())
+
+    def test_pre_slice_views_decode_to_the_defaults(self) -> None:
+        out = wire.encode_view("b", 1, VIEW)
+        self.assertFalse({"board", "remaining", "topics"} & set(json.loads(out)["view"]))
+        self.assertEqual(wire.encode_view("b", 1, pane_view(board={}, topics={"group": "", "topics": []})), out)
+        _, _, got = wire.decode_view(out)
+        self.assertEqual((got.board, got.remaining, got.topics), ({}, None, {"group": "", "topics": []}))
+        self.assertEqual(got, VIEW)
+
+    def test_encoder_refuses_a_non_canonical_pane(self) -> None:
+        fields = dict(zip(port.ViewModel.__slots__, VIEW._key()))
+        for name, value in (("board", {"bogus": 1}), ("remaining", "x"), ("topics", [])):
+            with self.subTest(name=name):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, name: value}))
+
+    def test_view_size_limit_holds_with_pane_data(self) -> None:
+        view = pane_view(**PANES)
+        out = wire.encode_view("b", 1, view)
+        exact = out + b" " * (wire.MAX_VIEW_BYTES - len(out))
+        self.assertEqual(len(exact), wire.MAX_VIEW_BYTES)
+        self.assertEqual(wire.decode_view(exact), ("b", 1, view))
+        self.assertReason("too_large", wire.decode_view, exact + b" ")
+
+
 if __name__ == "__main__":
     unittest.main()

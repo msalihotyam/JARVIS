@@ -147,6 +147,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in BOARD_IMPORTS
     if file_name == "pane_values.py":
         return module in {"math", "re"} or (module == "collections.abc" and names == {"Mapping"})
+    if file_name == "port.py" and module == "jarvis.face":  # FACEPORTGAP3 gap-only: the pane cleaners only
+        return names == {"pane_values"}
     if file_name == "pane_feed.py":
         return (module in {"os", "dataclasses"} and names == {module}) or (
             module == "jarvis.face" and names == {"cached_source", "pane_values", "remaining"})
@@ -227,6 +229,15 @@ class StaticTests(unittest.TestCase):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
         for module in ("json", "os", "socket", "subprocess"):
             self.assertFalse(_import_ok("pane_values.py", module, {module}))
+        # FACEPORTGAP3: port.py alone may import exactly {"pane_values"} from jarvis.face
+        self.assertEqual(dict(_imports((FACE / "port.py").read_text(encoding="utf-8")))["jarvis.face"], {"pane_values"})
+        self.assertTrue(_import_ok("port.py", "jarvis.face", {"pane_values"}))
+        for names in ({"pane_values", "board"}, {"board"}, {"remaining"}, {"pane_feed"}):
+            self.assertFalse(_import_ok("port.py", "jarvis.face", names))
+        for file in FACE.glob("*.py"):
+            if file.name != "port.py":
+                with self.subTest(file=file.name):
+                    self.assertFalse(_import_ok(file.name, "jarvis.face", {"pane_values"}))
 
     def test_view_import_allowance_is_exact_and_scoped(self) -> None:  # FACEVIEW1
         used = dict(_imports((FACE / "view.py").read_text(encoding="utf-8")))

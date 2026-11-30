@@ -549,5 +549,73 @@ def guarded_port_imports(source, parts):
                ("jarvis", "face", "talk_flow"))  # FACETALK1: the dictation flow reads port records
     return [] if parts in allowed else port_imports(source, parts)
 
+
+BOARD = {"lanes_running": 2, "lanes_max": 4}
+ROW = {"part": "Yuz", "work": "kapi", "status": "acik", "tone": "normal"}
+REMAINING = {"v": 1, "title": "Kalan", "updated": 1700000000, "rows": [ROW]}
+TOPICS = {"group": "is", "topics": [{"id": "a", "title": "A", "summary": "", "current": False, "needs_you": False}]}
+PANE_DEFAULTS = {"board": {}, "remaining": None, "topics": {"group": "", "topics": []}}
+
+
+class PanePresentTests(unittest.TestCase):
+    """FACEPORTGAP3: board / remaining / topics through the view model and present()."""
+
+    def test_old_view_model_equals_one_with_explicit_defaults(self) -> None:
+        old = view([entry()])
+        self.assertEqual({name: getattr(old, name) for name in PANE_DEFAULTS}, PANE_DEFAULTS)
+        fields = dict(zip(port.ViewModel.__slots__, old._key()))
+        self.assertEqual(port.ViewModel(**{**fields, **PANE_DEFAULTS}), old)
+        self.assertEqual(hash(port.ViewModel(**{**fields, **PANE_DEFAULTS})), hash(old))
+        self.assertIsNot(view([]).board, view([]).board)  # no shared mutable default
+
+    def test_canonical_panes_pass_unchanged_and_count_nothing(self) -> None:
+        before = dict(port.DROPPED)
+        got = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok",
+                           board=BOARD, remaining=REMAINING, topics=TOPICS)
+        self.assertEqual((got.board, got.remaining, got.topics), (BOARD, REMAINING, TOPICS))
+        self.assertEqual(port.DROPPED, before)
+        hash(got)
+
+    def test_shape_matrix_is_cleaned_or_defaulted_and_counted(self) -> None:
+        baseline = view([entry()])
+        many = {**REMAINING, "rows": [ROW] * 21}
+        dup = {"group": "is", "topics": [TOPICS["topics"][0], {"id": "a", "title": "B"}]}
+        cases = [("board", value) for value in ("x", [], {"bogus": 1}, {"lanes_running": -1}, {**BOARD, "x": 1})]
+        cases += [("remaining", value) for value in ("x", [], {}, {**REMAINING, "v": 2}, many)]
+        cases += [("topics", value) for value in ("x", [], {"group": 5}, dup)]
+        cases += [(name, value) for name in PANE_DEFAULTS for value in (*HOSTILE_TEXT[:5], *HOSTILE_NUMBERS[:5])]
+
+        def check(case):
+            name, value = case
+            before = port.DROPPED[name]
+            got = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", **{name: value})
+            self.assertIsInstance(got, port.ViewModel)
+            expected = {"board": port.pane_values.board, "remaining": port.pane_values.remaining,
+                        "topics": port.pane_values.topics}[name](value)
+            self.assertEqual(getattr(got, name), expected)
+            self.assertTrue(getattr(port, "is_canonical_" + name)(getattr(got, name)))
+            self.assertEqual(got._key()[:8], baseline._key()[:8])  # other fields untouched
+            for other in PANE_DEFAULTS:
+                if other != name:
+                    self.assertEqual(getattr(got, other), PANE_DEFAULTS[other])
+            self.assertEqual(port.DROPPED[name], before + 1)
+        each(self, cases, check)
+        self.assertEqual(port.present([], STATUS, None, "yazili", "small", remaining=many).remaining["rows"], [ROW] * 20)
+        self.assertEqual(len(port.present([], STATUS, None, "yazili", "small", topics=dup).topics["topics"]), 1)
+
+    def test_hostile_pane_values_never_raise(self) -> None:
+        def check(value):
+            got = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok",
+                               board=value, remaining=value, topics=value)
+            self.assertIsInstance(got, port.ViewModel)
+        each(self, (*HOSTILE_TEXT, *HOSTILE_NUMBERS, deep_json(), {"rows": deep_json()}), check)
+
+    def test_fake_service_holds_pane_values(self) -> None:
+        empty = port.FakeService()
+        self.assertEqual((empty.board, empty.remaining, empty.topics), ({}, None, {"group": "", "topics": []}))
+        full = port.FakeService(board=BOARD, remaining=REMAINING, topics=TOPICS)
+        self.assertEqual((full.board, full.remaining, full.topics), (BOARD, REMAINING, TOPICS))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -202,9 +202,32 @@ def _transcripts(items):
     return exact
 
 
+_PANES = (
+    ("board", port.is_canonical_board),
+    ("remaining", port.is_canonical_remaining),
+    ("topics", port.is_canonical_topics),
+)
+_OPTIONAL = frozenset({"transcripts", *(name for name, _ in _PANES)})  # absent means the default
+
+
+def _panes(data):
+    """Exact pane values, rebuilt through port.present(); a non-canonical one is refused."""
+    given = {}
+    for name, canonical in _PANES:
+        if name in data:
+            _check(canonical(data[name]), "view")
+            given[name] = data[name]
+    if not given:
+        return {}
+    built = port.present([], {"ring": "idle"}, None, port.MODES[0], "ring", **given)
+    _check(type(built) is port.ViewModel and all(getattr(built, n) == v for n, v in given.items()), "view")
+    return {name: getattr(built, name) for name in given}
+
+
 def _view(data):
     slots = set(port.ViewModel.__slots__)
-    _check(type(data) is dict and set(data) in (slots, slots - {"transcripts"}), "view")
+    _check(type(data) is dict and slots - _OPTIONAL <= set(data) <= slots, "view")
+    panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     rows, cards, window = data["rows"], data["open_cards"], data["window"]
     ok = (
@@ -217,7 +240,8 @@ def _view(data):
     _check(ok, "view")
     rows = tuple(_row(r) for r in rows)
     _check(set(cards) == {r.card_id for r in rows if r.buttons}, "open_cards")
-    return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards), "transcripts": transcripts})
+    return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards), "transcripts": transcripts,
+                             **panes})
 
 
 @_public
@@ -236,7 +260,11 @@ def encode_view(boot, version, view):
     _check(all(type(r) is port.Row and type(r.chips) is tuple for r in view.rows), "view")
     _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
     _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")
+    _check(all(canonical(getattr(view, name)) for name, canonical in _PANES), "view")
     data = _record(view)
+    for name, value in port.ViewModel._defaults.items():
+        if name in _OPTIONAL and name != "transcripts" and data[name] == value:
+            del data[name]  # omitted at the default: views without pane data stay byte-identical
     data["transcripts"] = [_record(t) for t in view.transcripts]
     if not data["transcripts"]:
         del data["transcripts"]  # omitted when empty: views without transcripts stay byte-identical
