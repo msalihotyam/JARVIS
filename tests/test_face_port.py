@@ -420,12 +420,18 @@ class SafetyTests(unittest.TestCase):
         # FACEBIND1: only the window's local service speaks the port; nothing in the app imports that service yet
         service = ROOT / "jarvis" / "face" / "local_service.py"
         self.assertTrue(port_imports(service.read_text(encoding="utf-8"), ("jarvis", "face", "local_service")))
+        host = ROOT / "jarvis" / "face" / "service_host.py"  # FACEHOST1 grant: the host runs the window's service
         for path in (ROOT / "jarvis").rglob("*.py"):
             if guard_exempt(path):
                 continue
             parts = path.relative_to(ROOT).with_suffix("").parts
             self.assertEqual(unexpected_imports(path.read_text(encoding="utf-8"), parts), [], path)
-            self.assertNotIn("local_service", path.read_text(encoding="utf-8"), path)
+            if path != host:
+                self.assertNotIn("local_service", path.read_text(encoding="utf-8"), path)
+        for other in (ROOT / "jarvis" / "service_host.py", ROOT / "jarvis" / "work" / "service_host.py",
+                      ROOT / "jarvis" / "face" / "sub" / "service_host.py"):
+            with self.subTest(other=str(other)):
+                self.assertNotEqual(other, host)
         source = "from jarvis.face.port import clean"
         for parts in (("jarvis", "pair_form"), ("jarvis", "work", "pair_form"),
                       ("jarvis", "face", "sub", "pair_form"), ("jarvis", "work", "face", "pair_form")):

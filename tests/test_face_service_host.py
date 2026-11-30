@@ -1,0 +1,277 @@
+"""FACEHOST1: the service host process - start order, unwind, phone-copy loop, stop, status, CLI."""
+import ast
+import http.client
+import socket
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+from jarvis import brain_port
+from jarvis.face import local_service, port, service_config, service_host, wire
+from tests.adversarial import each, narrow_stdout
+
+DEVICE = NS(device_id="a" * 16)
+REMOTE = "100.64.0.1"
+
+
+class Server:
+    def __init__(self, log, name, listening=True, result="stopped"):
+        self.log, self.name, self.result, self.listening = log, name, result, threading.Event()
+        if listening:
+            self.listening.set()
+
+    def stop(self, _timeout):
+        self.log.append("stop " + self.name)
+        self.listening.clear()
+        return self.result
+
+
+class Lock:
+    def __init__(self, log):
+        self.log, self.released = log, False
+
+    def release(self):
+        self.released = True
+        self.log.append("release lock")
+
+
+class Service:
+    def __init__(self, log, lock, result):
+        self.log, self.lock, self.result = log, lock, result
+        log.append("service")
+
+    def counters(self):
+        return {"steps": 0, "errors": 0, "last_error": "never shown"}
+
+    def stop(self, _timeout):
+        self.log.append("stop service")
+        self.lock.release()
+        return self.result
+
+
+def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped", **extra):
+    where, how = fault
+    state = {"lock": Lock(log), "serves": [], "servers": []}
+
+    def piece(name, value):
+        if where == name and how == "raise":
+            raise RuntimeError("boom")
+        return port.Refusal("x") if where == name and how == "refuse" else value
+
+    def take(_path, _boot):
+        log.append("lock")
+        return piece("lock", state["lock"])
+
+    def serve(_service, _registry, bind, _port, _interfaces, _blob, local_device=None, **_options):
+        name = "loopback" if bind == "127.0.0.1" else "remote"
+        state["serves"].append((bind, local_device))
+        got = piece(name, None)
+        if got is None:
+            got = Server(log, name, listening=name == "remote" and remote_listening
+                         or name == "loopback" and how != "deaf")
+            state["servers"].append(got)
+            log.append(name)
+        return got
+
+    parts = {"lock": take, "registry": lambda _root: NS(list=lambda: piece("registry", (NS(revoked=False),))),
+             "store": lambda: piece("store", object()), "pair": lambda *_a: piece("pair", DEVICE),
+             "service": lambda *_a, lock=None, **_k: piece("service", None) or Service(log, lock, stop_result),
+             "serve": serve, "brain": object, "listen_wait": 0.05, **extra}
+    return parts, state
+
+
+def config(**kw):
+    return service_config.ServiceConfig(**kw)
+
+
+class HostTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root, self.log = Path(self.tmp.name), []
+
+    def host(self, cfg=None, **kw):
+        parts, state = fakes(self.log, **kw)
+        return service_host.build(self.root, cfg or config(remote_bind=REMOTE), parts), state
+
+    def test_start_fault_matrix_unwinds_in_reverse(self):
+        steps = {"lock": "lock", "registry": "registry", "store": "local_pair", "pair": "local_pair",
+                 "service": "local_service", "loopback": "loopback", "remote": "remote"}
+        cases = [(s, h) for s in steps for h in ("refuse", "raise") if (s, h) != ("service", "refuse")]
+
+        def check(case):
+            self.log.clear()
+            host, state = self.host(fault=case)
+            got = host.start()
+            self.assertEqual(type(got), service_host.StartFailure)
+            self.assertEqual(got.step, steps[case[0]])
+            started = [e for e in self.log if e in ("service", "loopback", "remote")]
+            stops = [e for e in self.log if e.startswith(("stop", "release"))]
+            want = ["stop " + e for e in reversed(started)] + (["release lock"] if "lock" != case[0] else [])
+            self.assertEqual(stops, want)
+            self.assertFalse(any(s.listening.is_set() for s in state["servers"]))
+            self.assertEqual(state["lock"].released, case[0] != "lock")
+            self.assertEqual(host.status()["loopback"], "off")
+        each(self, cases + [("loopback", "deaf")], check)
+
+    def test_local_pair_refusal_fails_closed_before_any_server(self):
+        host, state = self.host(fault=("pair", "refuse"))
+        self.assertEqual(host.start(), service_host.StartFailure("local_pair", "x"))
+        self.assertEqual(state["serves"], [])
+
+    def test_order_binds_and_stop(self):
+        host, state = self.host()
+        self.assertIsNone(host.start())
+        self.assertEqual(self.log, ["lock", "service", "loopback", "remote"])
+        self.assertEqual(state["serves"], [("127.0.0.1", DEVICE.device_id), (REMOTE, None)])
+        self.assertEqual(host.start(), service_host.StartFailure("lock", "already_running"))
+        status = host.status()
+        self.assertEqual((status["loopback"], status["remote"], status["telegram"], status["devices"]),
+                         ("on", "on", "off", 1))
+        self.assertNotIn("last_error", status["counters"])
+        self.assertEqual(host.stop(1.0), "stopped")
+        self.assertEqual(self.log[4:], ["stop remote", "stop loopback", "stop service", "release lock"])
+
+    def test_loopback_only_without_remote_bind(self):
+        host, state = self.host(cfg=config())
+        self.assertIsNone(host.start())
+        self.assertEqual(state["serves"], [("127.0.0.1", DEVICE.device_id)])
+        self.assertEqual(host.status()["remote"], "off")
+        self.assertEqual(host.stop(1.0), "stopped")
+
+    def test_absent_remote_address_waits_and_does_not_block(self):
+        host, _ = self.host(remote_listening=False)
+        self.assertIsNone(host.start())
+        self.assertEqual((host.status()["loopback"], host.status()["remote"]), ("on", "waiting"))
+        self.assertEqual(host.stop(1.0), "stopped")
+
+    def test_telegram_enabled_without_factory_is_off_and_counted(self):
+        host, _ = self.host(cfg=config(telegram_enabled=True))
+        self.assertIsNone(host.start())
+        status = host.status()
+        self.assertEqual((status["telegram"], status["counters"]["telegram_no_client"]), ("off", 1))
+        self.assertEqual(status["counters"]["phone_steps"], 0)
+        self.assertEqual(host.stop(1.0), "stopped")
+
+    def test_blob_sink_refuses_every_blob(self):
+        each(self, [(), (b"x",), (b"x", "image/png")],
+             lambda a: self.assertEqual(service_host._no_blob(*a).reason, "not_available"))
+
+    def test_stop_with_a_blocked_brain_is_still_running_after_servers_close(self):
+        host, state = self.host(stop_result="still_running")
+        self.assertIsNone(host.start())
+        self.assertEqual(host.stop(0.2), "still_running")
+        self.assertEqual(self.log[4:7], ["stop remote", "stop loopback", "stop service"])
+        self.assertFalse(any(s.listening.is_set() for s in state["servers"]))
+
+    def test_phone_step_that_always_raises_is_counted_and_backed_off(self):
+        hit = threading.Event()
+
+        def boom(*_a, **_k):
+            hit.set()
+            raise RuntimeError("never shown")
+        tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        tg["redact"] = None
+        host, _ = self.host(cfg=config(telegram_enabled=True), telegram=lambda *_a: tg,
+                            phone_step=boom, phone_interval=0.01)
+        self.assertIsNone(host.start())
+        self.assertTrue(hit.wait(5))
+        for _ in range(200):
+            if host.status()["counters"]["phone_errors"] >= 1:
+                break
+            threading.Event().wait(0.01)
+        status = host.status()
+        self.assertEqual((status["telegram"], status["loopback"]), ("on", "on"))
+        self.assertGreaterEqual(status["counters"]["phone_errors"], 1)
+        self.assertEqual((service_host.backoff(0), service_host.backoff(1e9)), (0.5, 30.0))
+        self.assertEqual(host.stop(2.0), "stopped")
+
+    def run_main(self, **kw):
+        parts, _ = fakes(self.log, **kw)
+        quit = threading.Event()
+        quit.set()
+        with narrow_stdout() as out:
+            code = service_host.main(["--root", str(self.root)], parts=parts, quit=quit)
+            out.flush()
+        return code, out.buffer.getvalue().decode("cp1252").splitlines()
+
+    def test_main_exit_codes_and_lines(self):
+        code, lines = self.run_main()
+        self.assertEqual((code, lines[-1]), (0, "stopped"))
+        self.assertIn("running", lines)
+        code, lines = self.run_main(lock=lambda *_a: port.Refusal("busy"))
+        self.assertEqual((code, lines[-1]), (2, "start_failure: lock already_running"))
+        code, lines = self.run_main(stop_result="still_running")
+        self.assertEqual((code, lines[-1]), (3, "still_running"))
+
+
+class Brain:
+    def ask(self, *_a, **_k):
+        return brain_port.Reply("pong", False, brain_port.Counters(0, 0.0, 0, 0))
+
+
+class EndToEndTest(unittest.TestCase):
+    def test_real_loopback_round_trip_with_fake_brain_and_store(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        keys, ticks = [], [1000.0]
+
+        def clock():
+            ticks[0] += 0.01
+            return ticks[0]
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda key: keys.append(key), save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": Brain, "clock": clock, "wall": lambda: 1_700_000_000,
+                 "server_options": {"auth_delay": 0}}
+        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(port=free), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+
+        def call(method, path, key, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", free, timeout=5)
+            try:
+                head = {"Authorization": "Bearer " + key}
+                if body is not None:
+                    head["Content-Type"] = "application/json"
+                conn.request(method, path, body=body, headers=head)
+                reply = conn.getresponse()
+                return reply.status, reply.read()
+            finally:
+                conn.close()
+        self.assertEqual(len(keys), 1)
+        status, _ = call("POST", "/command", keys[0], wire.encode_command(port.Command(name="send_text", text="hi")))
+        self.assertEqual(status, 200)
+        texts = []
+        for _ in range(200):
+            status, body = call("GET", "/view?since=0", keys[0])
+            texts = [row.text for row in wire.decode_view(body)[2].rows]
+            if "pong" in texts:
+                break
+            threading.Event().wait(0.05)
+        self.assertIn("pong", texts)
+        self.assertEqual(call("GET", "/view?since=0", "A" * 52)[0], 401)
+        self.assertEqual(host.stop(5.0), "stopped")
+
+
+class StaticTest(unittest.TestCase):
+    def test_imports_and_forbidden_text(self):
+        source = Path(service_host.__file__).read_text(encoding="utf-8")
+        used = {}
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                used.update({a.name: used.get(a.name, set()) | {a.name} for a in node.names})
+            elif isinstance(node, ast.ImportFrom):
+                used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
+        self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
+                                     "dataclasses", "pathlib", "jarvis", "jarvis.face"})
+        self.assertEqual(used["jarvis"], {"talk_boundary", "talk_tg_in", "talk_tg_out"})
+        self.assertEqual(used["jarvis.face"], {"devices", "keystore", "local_pair", "local_service",
+                                               "net_server", "service_config"})
+        each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],
+             lambda word: self.assertNotIn(word, source))
+        self.assertIsNotNone(local_service.LocalService)

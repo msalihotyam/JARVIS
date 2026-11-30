@@ -101,11 +101,20 @@ NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
 VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
                 "jarvis.face.tokens"}
 VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens"}
+# FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
+SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
+                        "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
+                        "dataclasses": {"dataclass"}, "pathlib": {"Path"},
+                        "jarvis": {"talk_boundary", "talk_tg_in", "talk_tg_out"},
+                        "jarvis.face": {"devices", "keystore", "local_pair", "local_service", "net_server",
+                                        "service_config"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
+    if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
+        return SERVICE_HOST_IMPORTS.get(module) == names
     if file_name == "net_server.py":  # FACENET1 gap-only: plain stdlib imports plus three face siblings
         return (module in NET_SERVER_IMPORTS and names == {module}) or (
             module == "jarvis.face" and names == NET_SERVER_FACE_NAMES)
@@ -249,7 +258,7 @@ class StaticTests(unittest.TestCase):
         # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS,
         # LOCAL_SERVICE_IMPORTS).
         own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
-               "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py"},
+               "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py", "service_host.py"},
                "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
             if path.name == "net_server.py":  # net_server.py holds its own exact allowance
@@ -381,6 +390,25 @@ class StaticTests(unittest.TestCase):
             for source in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=source):
                     self.assertFalse(all(_import_ok("local_service.py", m, n) for m, n in _imports(source)))
+
+    def test_the_service_host_allowance_is_exact_and_for_service_host_py_only(self) -> None:
+        used = {}
+        for module, names in _imports((FACE / "service_host.py").read_text(encoding="utf-8")):
+            used[module] = used.get(module, set()) | names
+        self.assertEqual(used, SERVICE_HOST_IMPORTS)
+        extra = [("signal", {"signal"})] + [("jarvis", {n}) for n in SERVICE_HOST_IMPORTS["jarvis"]] \
+            + [("jarvis.face", {n}) for n in ("local_service", "local_pair", "net_server", "keystore")]
+        for file in FACE.glob("*.py"):
+            if file.name == "service_host.py":
+                continue
+            for module, names in extra:
+                with self.subTest(file=file.name, module=module, names=names):
+                    self.assertFalse(_import_ok(file.name, module, names))
+        for module in ("socket", "subprocess", "os", "jarvis.face.port", "http.client", "jarvis.talk_tg_out"):
+            with self.subTest(module=module):
+                self.assertFalse(_import_ok("service_host.py", module, {module}))
+        self.assertFalse(_import_ok("service_host.py", "jarvis.face", {"port"}))
+
     def test_topics_view_import_allowance_is_exact_and_scoped(self) -> None:
         imports = dict(_imports((FACE / "topics_view.py").read_text(encoding="utf-8")))
         self.assertEqual(imports, {"re": {"re"}, "jarvis.face.timefmt": {"ago"}})

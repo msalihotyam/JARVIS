@@ -1,0 +1,335 @@
+"""FACEHOST1: the service host process (locked design, Salih 2026-11-26).
+
+One process holds the conversation core (LocalService), the merged inbox, the phone-copy
+step and the port's network end. Start order: LocalService's single-instance lock -> device
+registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, local device set)
+-> the remote server when net.remote_bind is set (never a local device). A failed step stops
+what started, in reverse order, and returns StartFailure(step, reason).
+This slice makes no Telegram client and reads no phone secret: the client factory is None by default.
+Every piece comes from parts, so tests inject fakes. Lines printed carry no keys, codes or text.
+"""
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from jarvis import talk_boundary, talk_tg_in, talk_tg_out
+from jarvis.face import devices, keystore, local_pair, local_service, net_server, service_config
+
+LOOPBACK = "127.0.0.1"
+PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wakes on this interval
+PHONE_BUDGET = 100
+BACKOFF_START, BACKOFF_MAX = 0.5, 30.0
+LISTEN_WAIT = 2.0
+TELEGRAM_KEYS = ("client", "tg_inbox", "delivery_log", "chat_id", "redact")
+
+
+@dataclass(frozen=True)
+class StartFailure:
+    step: str
+    reason: str
+
+
+def _refused(value) -> bool:
+    return type(getattr(value, "reason", None)) is str
+
+
+class _NoBrain:
+    """shortcut: no brain is wired here (BrainPort needs a runner and env); every turn fails, wire it in its slice."""
+
+    def ask(self, _packet):
+        return None
+
+
+class _Wake:
+    """LocalService's view push: a new view version wakes the phone-copy loop."""
+
+    def __init__(self):
+        self.event = threading.Event()
+
+    def show(self, _model):
+        self.event.set()
+
+
+class _Inbox:
+    """put goes to the PC inbox; take / ack go through the merged one."""
+
+    def __init__(self, pc, merged):
+        self.put, self.take, self.ack = pc.put, merged.take, merged.ack
+
+
+class _Now:
+    def __init__(self, fn):
+        self.now = fn
+
+
+def _no_blob(*_args, **_kwargs):
+    return net_server.port.Refusal("not_available")  # this slice stores no blob
+
+
+def default_parts() -> dict:
+    return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
+            "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
+            "brain": _NoBrain, "telegram": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
+            "wall": time.time, "interfaces": (), "server_options": {}, "phone_interval": PHONE_INTERVAL,
+            "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT}
+
+
+def build(root, config, parts=None) -> Host:
+    """A Host that has not started; parts overrides the default pieces by name."""
+    return Host(root, config, {**default_parts(), **(parts if type(parts) is dict else {})})
+
+
+class Host:
+    def __init__(self, root, config, parts):
+        self._root, self._config, self._p = root, config, parts
+        self._mutex = threading.Lock()
+        self._running, self._step = False, ""
+        self._lock = self._service = self._log = self._tg = self._thread = self._registry = None
+        self._boot = ""
+        self._servers = {}
+        self._wake, self._halt = _Wake(), threading.Event()
+        self._devices = 0
+        self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
+                        "telegram_failed": 0}
+
+    def start(self, say=None):
+        """None once everything listed above runs, else StartFailure; nothing stays half-running."""
+        with self._mutex:
+            if self._running:
+                return StartFailure("lock", "already_running")
+            say = say if callable(say) else (lambda _line: None)
+            try:
+                got = self._start(say)
+            except Exception:
+                got = StartFailure(self._step or "config", "raised")
+            if got is not None:
+                self._unwind()
+                return got
+            self._running = True
+            return None
+
+    def _begin(self, step, say):
+        self._step = step
+        say("start: " + step)
+
+    def _start(self, say):
+        p, cfg = self._p, self._config
+        if type(cfg) is not service_config.ServiceConfig:
+            return StartFailure("config", "bad_config")
+        root = Path(self._root)
+        self._halt.clear()
+        self._begin("lock", say)
+        self._boot = f"{time.time_ns() & (2**64 - 1):016x}"  # a per-start id, not a secret
+        lock = p["lock"](root / "talk" / "state", self._boot)
+        if _refused(lock):
+            return StartFailure("lock", "already_running" if lock.reason == "busy" else lock.reason)
+        self._lock = lock
+        self._begin("registry", say)
+        registry = self._registry = p["registry"](root)
+        listed = registry.list()
+        if type(listed) is not tuple:
+            return StartFailure("registry", "unreadable")
+        self._devices = sum(1 for d in listed if d.revoked is False)
+        self._begin("local_pair", say)
+        store = p["store"]()
+        if _refused(store):
+            return StartFailure("local_pair", "store_unavailable")
+        device = p["pair"](registry, store, cfg.port, p["wall"]())
+        if _refused(device):
+            return StartFailure("local_pair", device.reason)
+        if type(getattr(device, "device_id", None)) is not str:
+            return StartFailure("local_pair", "bad_device")
+        self._begin("local_service", say)
+        got = self._make_service(root)
+        if got is not None:
+            return got
+        self._begin("loopback", say)
+        server = self._serve(LOOPBACK, cfg.port, device.device_id)
+        if _refused(server):
+            return StartFailure("loopback", server.reason)
+        self._servers["loopback"] = server
+        if not server.listening.wait(p["listen_wait"]):
+            return StartFailure("loopback", "bind")
+        if cfg.remote_bind:
+            self._begin("remote", say)
+            server = self._serve(cfg.remote_bind, cfg.port, None)  # an absent address retries, it never blocks
+            if _refused(server):
+                return StartFailure("remote", server.reason)
+            self._servers["remote"] = server
+        if self._tg is not None:
+            self._begin("phone_copy", say)
+            self._thread = threading.Thread(target=self._phone, name="face-phone-copy", daemon=True)
+            self._thread.start()
+        return None
+
+    def _make_service(self, root):
+        p, talk = self._p, root / "talk"
+        log = local_service.KeyedFile(talk / local_service.LOG_NAME)
+        lines = talk_boundary.KeyedLog(log).read()  # as LocalService.default(): a bad log refuses to start
+        if type(lines) is not tuple:
+            return StartFailure("local_service", "log_unavailable")
+        after = max((line.time for line in lines), default=0)
+        if after > local_service.MAX_AFTER_MS:
+            return StartFailure("local_service", "log_time")
+        self._log, self._tg = log, self._telegram()
+        pc = local_service.Inbox()
+        inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
+        # the lock passes to the service here: its worker releases it when it stops
+        self._service = p["service"](inbox, log, local_service._PortBrain(p["brain"]()),
+                                     local_service._Clock(p["clock"], after),
+                                     view=self._wake, lock=self._lock, boot=self._boot)
+        return None
+
+    def _telegram(self):
+        """The phone pieces from the injected factory, or None (off). This slice never makes a client."""
+        if self._config.telegram_enabled is not True:
+            return None
+        factory = self._p["telegram"]
+        if factory is None:
+            self._counts["telegram_no_client"] += 1
+            return None
+        try:
+            got = factory(self._root, self._config)
+        except Exception:
+            got = None
+        if type(got) is not dict or set(got) != set(TELEGRAM_KEYS) or got["client"] is None:
+            self._counts["telegram_failed"] += 1
+            return None
+        return got
+
+    def _serve(self, bind, port, device):
+        p = self._p
+        return p["serve"](self._service, self._registry, bind, port, p["interfaces"], _no_blob,
+                          local_device=device, **p["server_options"])
+
+    def _phone(self):
+        p, tg, delay = self._p, self._tg, 0.0
+        while not self._halt.is_set():
+            if delay:
+                self._halt.wait(delay)
+            else:
+                self._wake.event.wait(p["phone_interval"])
+                self._wake.event.clear()  # cleared before the step: a view pushed during it wakes the next one
+            if self._halt.is_set():
+                return
+            try:
+                got = p["phone_step"](self._log.read(), tg["delivery_log"], tg["client"], _Now(p["wall"]),
+                                      {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
+                                      redact=tg["redact"])
+                self._counts["phone_steps"] += 1
+                if getattr(got, "ok", None) is not True:
+                    self._counts["phone_refusals"] += 1
+                delay = 0.0
+            except Exception:
+                self._counts["phone_errors"] += 1
+                delay = backoff(delay)
+
+    def _quiet_stop(self, piece, timeout):
+        try:
+            return piece.stop(timeout) == "stopped"
+        except Exception:
+            return False
+
+    def _stop_all(self, timeout):
+        end, ok = time.monotonic() + timeout, True
+        for name in ("remote", "loopback"):  # servers first: no new request reaches a stopping core
+            server = self._servers.pop(name, None)
+            if server is not None:
+                ok = self._quiet_stop(server, max(0.0, end - time.monotonic())) and ok
+        self._halt.set()
+        self._wake.event.set()
+        if self._thread is not None:
+            self._thread.join(max(0.0, end - time.monotonic()))
+            ok = ok and not self._thread.is_alive()
+        if self._service is not None:
+            ok = self._quiet_stop(self._service, max(0.0, end - time.monotonic())) and ok
+        return "stopped" if ok else "still_running"
+
+    def _unwind(self):
+        try:
+            self._stop_all(LISTEN_WAIT)
+        finally:
+            if self._service is None and self._lock is not None:
+                self._lock.release()  # never handed to a service: release it here
+            self._lock = self._service = self._thread = self._tg = None
+
+    def stop(self, timeout=5.0):
+        """Servers, then the phone-copy loop, then the core: "stopped" or "still_running"."""
+        if type(timeout) not in (int, float) or not 0 <= timeout <= 3600:
+            timeout = 5.0
+        with self._mutex:
+            try:
+                got = self._stop_all(timeout)
+            except Exception:
+                got = "still_running"
+            if got == "stopped":
+                self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
+            return got
+
+    def status(self):
+        """Counters and on / off states; no text, no keys."""
+        try:
+            raw = self._service.counters() if self._service is not None else {}
+            counters = {k: v for k, v in raw.items() if type(v) is int}
+            counters.update(self._counts)
+            loop, remote = self._servers.get("loopback"), self._servers.get("remote")
+            phone = self._thread is not None and self._thread.is_alive()
+            return {"counters": counters,
+                    "loopback": "on" if loop is not None and loop.listening.is_set() else "off",
+                    "remote": "off" if remote is None else ("on" if remote.listening.is_set() else "waiting"),
+                    "telegram": "on" if phone else "off", "devices": self._devices}
+        except Exception:
+            return {"counters": {}, "loopback": "off", "remote": "off", "telegram": "off", "devices": 0}
+
+
+def backoff(delay):
+    """The next wait after a failed phone-copy step: doubles from BACKOFF_START, capped at BACKOFF_MAX."""
+    return min(BACKOFF_MAX, max(BACKOFF_START, delay * 2))
+
+
+def main(argv=None, parts=None, quit=None) -> int:
+    """Run until Ctrl+C or console close. 0 stopped, 2 start failure, 3 still running after the timeout."""
+    parser = argparse.ArgumentParser(prog="python -m jarvis.face.service_host")
+    parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
+    root = Path(parser.parse_args(argv).root)
+    config = service_config.load(str(root / "talk" / "state" / "service.json"))
+    if _refused(config):
+        print("start_failure: config", flush=True)
+        return 2
+    host = build(root, config, parts)
+    failed = host.start(say=lambda line: print(line, flush=True))
+    if failed is not None:
+        print(f"start_failure: {failed.step} {failed.reason}", flush=True)
+        return 2
+    print("running", flush=True)
+    quit = quit if quit is not None else threading.Event()
+    old = {}
+    for name in ("SIGINT", "SIGBREAK"):  # SIGBREAK: Ctrl+Break and console close on Windows
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                old[sig] = signal.signal(sig, lambda *_: quit.set())
+            except ValueError:  # not the main thread: the caller's quit event still works
+                pass
+    try:
+        while not quit.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
+    print("stopping", flush=True)
+    got = host.stop()
+    print(got, flush=True)
+    return 0 if got == "stopped" else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
