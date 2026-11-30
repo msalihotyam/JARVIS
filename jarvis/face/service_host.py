@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis import talk_boundary, talk_tg_in, talk_tg_out
-from jarvis.face import devices, keystore, local_pair, local_service, net_server, service_config
+from jarvis.face import devices, dictation, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
 PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wakes on this interval
@@ -77,7 +77,7 @@ def default_parts() -> dict:
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": _NoBrain, "telegram": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
-            "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT}
+            "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber}
 
 
 def build(root, config, parts=None) -> Host:
@@ -184,9 +184,11 @@ class Host:
         pc = local_service.Inbox()
         inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
         # the lock passes to the service here: its worker releases it when it stops
-        self._service = p["service"](inbox, log, local_service._PortBrain(p["brain"]()),
-                                     local_service._Clock(p["clock"], after),
-                                     view=self._wake, lock=self._lock, boot=self._boot)
+        inner = self._service = p["service"](inbox, log, local_service._PortBrain(p["brain"]()),
+                                             local_service._Clock(p["clock"], after),
+                                             view=self._wake, lock=self._lock, boot=self._boot)
+        # made after the service, so a failed service leaves no queue; no engine -> uploads refused "no_engine"
+        self._service = dictation.DictationService(inner, p["dictation"](talk))
         return None
 
     def _telegram(self):
@@ -211,7 +213,7 @@ class Host:
         # None: the bind itself counts as present; bind_check still keeps it tailnet-only and an address
         # that is not up yet fails sock.bind inside the server's retry/backoff
         interfaces = (bind,) if p["interfaces"] is None else p["interfaces"]
-        return p["serve"](self._service, self._registry, bind, port, interfaces, _no_blob,
+        return p["serve"](self._service, self._registry, bind, port, interfaces, self._service.sink,
                           local_device=device, **p["server_options"])
 
     def _phone(self):

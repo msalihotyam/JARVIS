@@ -97,6 +97,8 @@ TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
 REMAINING_FACE_NAMES = {"port", "timefmt"}
 CARD_VIEW_NAMES = {"clock", "left"}  # FACECARDVIEW1FIX: no file may use this pair for card_view
 TALK_FLOW_FACE_NAMES = {"mic", "port"}  # FACETALK1: the dictation flow's two face siblings, nothing else
+# FACEDICT1 service-side dictation: the port, the offline transcription queue and two stdlib modules; nothing else.
+DICTATION_IMPORTS = {"collections", "time", "jarvis.face.port", "jarvis.talk_stt"}
 
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
@@ -110,7 +112,7 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                         "jarvis": {"talk_boundary", "talk_tg_in", "talk_tg_out"},
-                        "jarvis.face": {"devices", "keystore", "local_pair", "local_service", "net_server",
+                        "jarvis.face": {"devices", "dictation", "keystore", "local_pair", "local_service", "net_server",
                                         "service_config"}}
 
 
@@ -191,6 +193,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in CONNECT_IMPORTS and names == {module}
     if file_name == "talk_flow.py":  # FACETALK1 gap-only: mic + port from jarvis.face, plus pure stdlib
         return (module == "jarvis.face" and names == TALK_FLOW_FACE_NAMES) or module in PURE_IMPORTS
+    if file_name == "dictation.py":  # FACEDICT1: exactly "import <module>" / "import <module> as ..." of four modules
+        return module in DICTATION_IMPORTS and names == {module}
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
@@ -223,7 +227,7 @@ class StaticTests(unittest.TestCase):
         self.assertFalse(imports.keys() - PURE_IMPORTS)
         for file in FACE.glob("*.py"):
             if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py", "net_client.py", "view.py",
-                             "connect.py", "talk_flow.py"}:  # FACEBIND1 grant; FACETALK1
+                             "connect.py", "talk_flow.py", "dictation.py"}:  # FACEBIND1 grant; FACETALK1; FACEDICT1
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
@@ -293,6 +297,22 @@ class StaticTests(unittest.TestCase):
                        "jarvis.face.net_client", "jarvis.face.port"):
             self.assertFalse(_import_ok("talk_flow.py", module, {module}), module)
 
+    def test_dictation_import_allowance_is_exact_and_scoped(self) -> None:  # FACEDICT1
+        used = dict(_imports((FACE / "dictation.py").read_text(encoding="utf-8")))
+        self.assertEqual(used, {m: {m} for m in DICTATION_IMPORTS})
+        for file in FACE.glob("*.py"):  # the offline queue stays refused for every other face file
+            if file.name == "dictation.py":
+                continue
+            with self.subTest(file=file.name):
+                self.assertFalse(_import_ok(file.name, "jarvis.talk_stt", {"jarvis.talk_stt"}))
+        for name in ("geometry.py", "view.py", "talk_flow.py", "pane_values.py", "wire.py"):  # no own time grant
+            self.assertFalse(_import_ok(name, "time", {"time"}), name)
+        for module in ("socket", "subprocess", "os", "threading", "urllib.request", "http.client",
+                       "jarvis.face.local_service", "jarvis.face.net_server", "jarvis.face.mic", "jarvis.talk_tg_out"):
+            self.assertFalse(_import_ok("dictation.py", module, {module}), module)
+        self.assertFalse(_import_ok("dictation.py", "jarvis.face", {"port"}))
+        self.assertFalse(_import_ok("dictation.py", "jarvis.talk_stt", {"Transcriber"}))
+
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
             for module, names in _imports(source):
@@ -314,7 +334,8 @@ class StaticTests(unittest.TestCase):
         self.assertFalse(_import_ok("draft_insert.py", "jarvis.face.port", {"jarvis.face.port"}))
         # Files whose own allowance already names jarvis.face.port (pair_form.py branch, WIRE_IMPORTS, LOCAL_SERVICE_IMPORTS, NET_CLIENT_IMPORTS, VIEW_IMPORTS,
         # CONNECT_IMPORTS).
-        port_owners = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py", "connect.py", "talk_flow.py"}
+        port_owners = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py", "connect.py", "talk_flow.py",
+                       "dictation.py"}  # FACEDICT1
         for path in FACE.glob("*.py"):
             for module in ("socket", "subprocess", "sqlite3", "jarvis.face.port"):
                 if module == "jarvis.face.port" and path.name in port_owners:
@@ -676,7 +697,7 @@ class StaticTests(unittest.TestCase):
                 self.assertFalse(_import_ok("pair_show.py", module, {module}))
         # Math already has a general allowance, so this branch grants no extra imports.
         port_granted = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py",
-                        "connect.py"}  # own branches grant jarvis.face.port
+                        "connect.py", "dictation.py"}  # own branches grant jarvis.face.port (FACEDICT1: dictation.py)
         for name in port_granted & {p.name for p in FACE.glob("*.py")}:  # a stale skip must not hide a later change
             self.assertTrue(_import_ok(name, "jarvis.face.port", {"jarvis.face.port"}))
         for path in FACE.glob("*.py"):

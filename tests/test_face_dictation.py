@@ -1,13 +1,19 @@
 """FACEDICT1C: the dictation wrapper of the service process (fakes only; no engine, no network)."""
 
 import ast
+import random
+import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
 
 import jarvis.face.dictation as dictation
+import jarvis.face.net_server as net_server
 import jarvis.face.port as port
+from jarvis.face import service_config, service_host
 from tests.adversarial import each
+from tests.test_face_service_host import REMOTE, fakes
 
 ROOT = Path(__file__).resolve().parents[1]
 UNKNOWN = "a" * 32
@@ -126,6 +132,44 @@ class DictationTest(unittest.TestCase):
             many.sink("audio", "", b"x")
         self.assertLessEqual(len(many.view().transcripts), port.MAX_TRANSCRIPTS)
 
+    def current(self, server):
+        return net_server.Server._current(server)  # the server's own versioning, run on a stand-in
+
+    def test_transcript_change_releases_a_waiting_view(self):  # ACC4
+        server = types.SimpleNamespace(_view_lock=threading.Lock(), _service=self.svc, _version=0, _last=None)
+        since, _ = self.current(server)
+        job = self.svc.sink("audio", "", b"1")
+        steps = [lambda: None, lambda: self.t.jobs.__setitem__(job, result("done", "merhaba")),
+                 lambda: self.svc.send({"name": "transcript_clear", "blob_id": job})]
+        for step in steps:
+            step()
+            version, view = self.current(server)
+            self.assertGreater(version, since)  # the waiting /view loop answers at its next poll
+            self.assertEqual(self.current(server), (version, view))  # no change, no new version
+            since = version
+
+    def test_version_never_goes_backwards(self):  # NEG5 property: seeded random changes
+        server = types.SimpleNamespace(_view_lock=threading.Lock(), _service=self.svc, _version=0, _last=None)
+        rng, other = random.Random(0x1D1C), port.present([], {"ring": "idle"}, None, "yazili", "ring", link="ok")
+        version, view = self.current(server)
+        for _ in range(400):
+            ids = list(self.svc.sink.ids) + [UNKNOWN]
+            pick = rng.randrange(5)
+            if pick == 0:
+                self.svc.sink("audio", "", rng.choice([b"x", b"bad"]))
+            elif pick == 1:
+                self.t.jobs[rng.choice(ids)] = rng.choice([result("pending"), result("done", rng.choice("ab")),
+                                                           result("failed", reason="empty")])
+            elif pick == 2:
+                self.svc.send({"name": "transcript_clear", "blob_id": rng.choice(ids)})
+            elif pick == 3:
+                self.inner.answer = rng.choice([None, other])
+            else:
+                self.t.jobs.pop(rng.choice(ids), None)
+            got, seen = self.current(server)
+            self.assertEqual(got, version + (seen != view))
+            version, view = got, seen
+
     def test_static_imports_and_forbidden_text(self):
         text = (ROOT / "jarvis" / "face" / "dictation.py").read_text(encoding="utf-8")
         tree = ast.parse(text)
@@ -135,6 +179,25 @@ class DictationTest(unittest.TestCase):
         for bad in ("send_text", "inbox", "local_service", "socket", "urllib", "http", "subprocess",
                     "environ", "def heartbeat", "project_folders", "whisper", "vosk", "torch"):
             self.assertNotIn(bad, text)
+
+
+class HostWiringTest(unittest.TestCase):  # ACC6: the real default queue, fake servers, a temp root
+    def test_host_starts_without_an_engine_and_refuses_uploads(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log, sinks = [], []
+        parts, _state = fakes(log)
+        serve = parts["serve"]
+        parts["serve"] = lambda *a, **k: sinks.append(a[5]) or serve(*a, **k)
+        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(remote_bind=REMOTE), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop)
+        self.assertEqual(len(sinks), 2)
+        self.assertIs(sinks[0], sinks[1])
+        each(self, sinks, lambda sink: self.assertEqual(sink("audio", "a.wav", b"RIFF").reason, "no_engine"))
+        self.assertEqual(sinks[0]("file", "a.txt", b"x").reason, "not_available")
+        self.assertIs(type(sinks[0].transcriber), dictation.talk_stt.Transcriber)
+        self.assertEqual(log, ["lock", "service", "loopback", "remote"])
 
 
 if __name__ == "__main__":

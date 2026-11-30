@@ -496,6 +496,17 @@ class SafetyTests(unittest.TestCase):
         text = (ROOT / "jarvis" / "face" / "talk_flow.py").read_text(encoding="utf-8")
         self.assertNotIn("local_service", text)
 
+    def test_only_face_dictation_may_import_port(self):  # FACEDICT1
+        source = "import jarvis.face.port as port"
+        self.assertEqual(guarded_port_imports(source, ("jarvis", "face", "dictation")), [])
+        for parts in (("jarvis", "dictation"), ("jarvis", "work", "dictation"), ("jarvis", "face", "sub", "dictation"),
+                      ("jarvis", "work", "face", "dictation"), ("jarvis", "face", "dictation2"),
+                      ("jarvis", "face", "Dictation")):
+            with self.subTest(parts=parts):
+                self.assertEqual(guarded_port_imports(source, parts), [1])
+        text = (ROOT / "jarvis" / "face" / "dictation.py").read_text(encoding="utf-8")
+        self.assertNotIn("local_service", text)
+
     def test_only_the_window_service_is_exempt_from_the_guard(self):
         self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "local_service.py"))
         self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "port.py"))
@@ -556,7 +567,8 @@ def guarded_port_imports(source, parts):
     jarvis/face/net_client.py (FACENETC1C: rebuilds every answer through the port records) and
     jarvis/face/connect.py (FACECONNECT1: the unpaired service's empty view and refusals)."""
     allowed = (("jarvis", "face", "wire"), ("jarvis", "face", "net_client"), ("jarvis", "face", "connect"),
-               ("jarvis", "face", "talk_flow"))  # FACETALK1: the dictation flow reads port records
+               ("jarvis", "face", "talk_flow"),  # FACETALK1: the dictation flow reads port records
+               ("jarvis", "face", "dictation"))  # FACEDICT1: the service wrapper rebuilds the view through the port
     return [] if parts in allowed else port_imports(source, parts)
 
 

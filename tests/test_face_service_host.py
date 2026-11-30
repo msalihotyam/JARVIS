@@ -366,7 +366,7 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
         self.assertEqual(used["jarvis"], {"talk_boundary", "talk_tg_in", "talk_tg_out"})
-        self.assertEqual(used["jarvis.face"], {"devices", "keystore", "local_pair", "local_service",
+        self.assertEqual(used["jarvis.face"], {"devices", "dictation", "keystore", "local_pair", "local_service",
                                                "net_server", "service_config"})
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],
              lambda word: self.assertNotIn(word, source))
