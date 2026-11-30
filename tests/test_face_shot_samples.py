@@ -13,7 +13,7 @@ SOURCE = ROOT / "jarvis" / "face" / "shot_samples.py"
 NAMES = {"card_plan_local", "card_security_remote", "card_decided", "notice_error", "notice_secret",
          "pair_start", "pair_failed", "pair_done", "pair_code", "pane_kalanlar", "pane_konveyor",
          "rail_four_topics", "status_each_tone"}
-LEAKS = re.compile(r"[A-Za-z]:\\|100\.|\d{8,}")   # Windows path, tailnet address, long digit run
+LEAKS = re.compile(r"[A-Za-z]:[\\/]|[\\/]{2}[\w.?]|100\.|\d{8,}")   # Windows/UNC path, tailnet address, long digit run
 
 
 def fixture(stem, name):
@@ -43,18 +43,105 @@ def pair_values(form):
             "status": form.status, "message": form.message, "errors": form.errors, "canSubmit": form.can_submit}
 
 
+def contract_shapes():
+    """name -> the exact face shape of that sample, built from the fixtures the QML tests on main use."""
+    plan, start = fixture("approval_card", "PLAN"), fixture("pair_screen", "START")
+    rail = fixture("topic_rail", "SAMPLE")
+    item = {key: value for topic in rail["items"] for key, value in topic.items()}   # items carry current or needsYou
+    # board FULL notes "contract 12: text; numbers also accepted"; board_view.to_face emits text, so text is the shape.
+    board = dict(fixture("board_tab", "FULL"), lanesMax="", todayCount="")
+    return {
+        "card_plan_local": {"cards": {"c1": plan}}, "card_security_remote": {"cards": {"c2": plan}},
+        "card_decided": {"cards": {"c3": plan}},
+        "notice_error": {"notices": {"n1": fixture("notice_bar", "ERROR")}},
+        "notice_secret": {"notices": {"n2": fixture("notice_bar", "SECRET")}},
+        "pair_start": {"pair": start}, "pair_failed": {"pair": start}, "pair_done": {"pair": start},
+        "pair_code": {"pairCode": fixture("pair_code_card", "SHOWN")},
+        "pane_kalanlar": {"pane": {"tab": ""},
+                          "remaining": dict(remaining.empty(), rows=[{key: "" for key in remaining.ROW_KEYS}])},
+        "pane_konveyor": {"pane": {"tab": ""}, "board": board},
+        "rail_four_topics": {"topics": dict(rail, items=[item])},
+        "status_each_tone": {"statuses": [status_word.word("", "ok", "idle")]},
+    }
+
+
 class ShapeTests(unittest.TestCase):
     def setUp(self):
         self.s = shot_samples.samples()
 
-    def same_types(self, expected, value):
-        self.assertEqual(set(expected), set(value))
-        for key, item in expected.items():
-            self.assertIs(type(value[key]), type(item), key)
+    def same_types(self, expected, value, path="sample"):
+        """Exact shape: the same type at every node, the same key set in every dict, each list item like the first."""
+        self.assertIs(type(value), type(expected), path)
+        if isinstance(expected, dict):
+            self.assertEqual(set(value), set(expected), path)
+            for key, item in expected.items():
+                self.same_types(item, value[key], f"{path}.{key}")
+        elif isinstance(expected, list) and expected:
+            for index, item in enumerate(value):
+                self.same_types(expected[0], item, f"{path}[{index}]")
+
+    def check_waiting(self, s):
+        for name, card_id in (("card_plan_local", "c1"), ("card_security_remote", "c2")):
+            card = s[name]["cards"][card_id]
+            self.assertIs(card["waiting"], True, card_id)
+            self.assertRegex(card["leftLabel"], r"^\d+ dk kaldı$", card_id)   # K10
+
+    def check_kinds(self, s):   # K9: one error, one secret, no connection warning
+        self.assertEqual({key: n["kind"] for key, n in s["notice_error"]["notices"].items()}, {"n1": "error"})
+        self.assertEqual({key: n["kind"] for key, n in s["notice_secret"]["notices"].items()}, {"n2": "secret"})
 
     def test_names(self):
         self.assertEqual(set(self.s), NAMES)
         each(self, sorted(NAMES), lambda name: self.assertIs(type(self.s[name]), dict))
+
+    def test_every_sample_has_the_contract_shape(self):
+        shapes = contract_shapes()
+        self.assertEqual(set(shapes), NAMES)
+        each(self, sorted(NAMES), lambda name: self.same_types(shapes[name], self.s[name], name))
+
+    def test_shape_check_catches_each_drift(self):
+        shapes = contract_shapes()
+
+        def drift(case):
+            name, change = case
+            value = shot_samples.samples()[name]
+            change(value)
+            with self.assertRaises(AssertionError):
+                self.same_types(shapes[name], value, name)
+        each(self, [
+            ("pair_start", lambda v: v["pair"].update(canSubmit=0)),
+            ("pair_code", lambda v: v["pairCode"].update(visible=1)),
+            ("card_plan_local", lambda v: v.update(extra="")),
+            ("card_decided", lambda v: v["cards"]["c3"].update(waiting=0)),
+            ("card_security_remote", lambda v: v["cards"].update(c9=v["cards"].pop("c2"))),
+            ("notice_error", lambda v: v["notices"]["n1"].pop("actionId")),
+            ("pane_kalanlar", lambda v: v["remaining"].update(title=1)),
+            ("pane_kalanlar", lambda v: v["remaining"]["rows"][3].update(extra="")),
+            ("pane_kalanlar", lambda v: v["pane"].update(tab=None)),
+            ("pane_konveyor", lambda v: v["board"]["lanes"][1].update(age=4)),
+            ("pane_konveyor", lambda v: v["board"].update(usagePct="42")),
+            ("rail_four_topics", lambda v: v["topics"].pop("groupLabel")),
+            ("rail_four_topics", lambda v: v["topics"]["items"][2].update(title=1)),
+            ("rail_four_topics", lambda v: v["topics"]["items"][0].update(ageLabel=None)),
+            ("status_each_tone", lambda v: v["statuses"][3].update(tone=None)),
+        ], drift)
+
+    def test_waiting_and_kind_checks_catch_flips(self):
+        def flip(case):
+            name, group, key, field, value, check = case
+            s = shot_samples.samples()
+            s[name][group][key][field] = value
+            with self.assertRaises(AssertionError):
+                check(s)
+        each(self, [("card_plan_local", "cards", "c1", "waiting", False, self.check_waiting),
+                    ("card_security_remote", "cards", "c2", "waiting", False, self.check_waiting),
+                    ("notice_error", "notices", "n1", "kind", "connection", self.check_kinds),
+                    ("notice_secret", "notices", "n2", "kind", "connection", self.check_kinds)], flip)
+
+    def test_statuses_key_is_a_named_placeholder(self):
+        lines = SOURCE.read_text(encoding="utf-8").splitlines()
+        at = next(i for i, line in enumerate(lines) if '{"statuses":' in line)
+        self.assertIn('"statuses" is a placeholder key', lines[at - 1])
 
     def test_cards_match_fixture_and_decisions(self):
         plan = fixture("approval_card", "PLAN")
@@ -65,8 +152,7 @@ class ShapeTests(unittest.TestCase):
                 self.same_types(plan, card)
                 self.assertEqual(card_id, card["cardId"])            # K5
                 self.assertIs(card["basisAvailable"], False)         # K7
-                if card["waiting"]:
-                    self.assertRegex(card["leftLabel"], r"^\d+ dk kaldı$")   # K10
+        self.check_waiting(self.s)
         plan_card = self.s["card_plan_local"]["cards"]["c1"]
         self.assertEqual(plan_card["title"], "Sırayı değiştir: önce yüz ve beyin, N6 yanında sürsün")
         self.assertEqual(plan_card["body"], "Dayanak: 00:51 ve 00:55'teki sözlerin. Onaylarsan karar kaydına "
@@ -89,7 +175,7 @@ class ShapeTests(unittest.TestCase):
         self.same_types(fixture("notice_bar", "SECRET"), secret)
         self.assertEqual((secret["text"], secret["mono"], secret["tail"]),
                          ("Telefona giden kopya: ", "[gizli içerik var; PC'de bak]", " · asıl metin yalnız burada."))
-        self.assertEqual(len(self.s["notice_error"]["notices"]) + len(self.s["notice_secret"]["notices"]), 2)  # K9
+        self.check_kinds(self.s)
 
     def test_pair_states_follow_the_form(self):
         start = fixture("pair_screen", "START")
@@ -161,7 +247,8 @@ class NegativeTests(unittest.TestCase):
         self.assertEqual(used & banned, set())
 
     def test_no_path_address_or_long_digits(self):
-        each(self, ["C:\\x", "d:\\data", "100.64.0.7", "12345678", "kod 123456789"],
+        each(self, ["C:\\x", "d:\\data", "C:/x", "c:/Users", "\\\\host\\share", "//host/share", "100.64.0.7",
+                    "12345678", "kod 123456789", "\\\\.\\pipe\\x", "\\\\?\\UNC\\host\\share"],
              lambda bad: self.assertRegex(bad, LEAKS))                # the scan can fail
         each(self, sorted(set(strings(shot_samples.samples()))), lambda text: self.assertNotRegex(text, LEAKS))
 

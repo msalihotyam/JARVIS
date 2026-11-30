@@ -74,6 +74,7 @@ def samples() -> dict:
             _topic("t3", "Mikrofon", "3 gün", "Ses seviyesi."),
             _topic("t4", "Kurulum", "1 hf", "Paket."),
         ]}},
+        # "statuses" is a placeholder key: main has no header-status face binding yet; rename it to that binding's name when it lands.
         "status_each_tone": {"statuses": [
             {"word": "Hazır", "tone": "ok"},
             {"word": "Düşünüyor", "tone": "busy"},
