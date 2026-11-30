@@ -40,12 +40,14 @@ Item {
             var dx = mouse.x - ring.pressX, dy = mouse.y - ring.pressY
             if (!ring.dragging && Math.abs(dx) + Math.abs(dy) < ring.slop)
                 return
-            ring.dragging = true
+            ring.dragging = true                  // still a drag, never a click, even while animating
+            if (ring.win.animating)               // the state animation owns x/y: no move, no save
+                return
             ring.win.x += dx
             ring.win.y += dy
         }
         onReleased: (mouse) => {
-            if (ring.dragging && ring.win !== null)
+            if (ring.dragging && ring.win !== null && !ring.win.animating)
                 ring.moved(ring.win.x, ring.win.y)
         }
         onClicked: (mouse) => {
@@ -57,13 +59,13 @@ Item {
         }
     }
 
-    Rectangle {                                   // talk is click-toggle only, and only while it exists
-        id: mic
+    Rectangle {                                   // talk is click-toggle only, and only while it exists;
+        id: mic                                   // it sits above the ring so it never covers the ring's click area
         objectName: "ringMic"
         property string accessibleName: "Konuş"
         visible: face.talkAvailable === true
         anchors.horizontalCenter: parent.horizontalCenter
-        anchors.top: parent.top
+        anchors.bottom: parent.top
         width: ring.hit
         height: ring.hit
         radius: ring.hit / 2
@@ -91,6 +93,7 @@ Item {
             objectName: "quitItem"
             property string accessibleName: text
             text: "JARVIS'i kapat"
+            implicitHeight: ring.hit
             Accessible.name: accessibleName
             onTriggered: ring.quitAsked()
         }

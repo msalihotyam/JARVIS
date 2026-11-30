@@ -15,7 +15,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QObject, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import QLockFile, QObject, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
@@ -27,6 +27,7 @@ _APP = QApplication.instance() or QApplication([])
 ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "jarvis" / "face" / "qml"
 AREAS = [(0, 0, 1920, 1040)]
+AREAS2 = [(0, 0, 1920, 1040), (1920, 0, 1920, 1040)]                              # primary + a right screen
 CLICKABLE = {"ringArea", "ringMic", "quitItem", "fullButton", "shrinkButton"}   # every shell control
 
 
@@ -44,6 +45,22 @@ def long_service():
     return view.port.FakeService([view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")])
 
 
+def link_service():
+    """One turn with a rendered link (Blocks.qml linkArea)."""
+    rows = (view.port.Row("j1", "text", "JARVIS", "", "Bak: [örnek](https://example.invalid/a)", "09:24"),)
+    return view.port.FakeService([view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")])
+
+
+def walk(item):
+    """Every item under item; list delegates are only visual children."""
+    yield item
+    for child in item.childItems():
+        yield from walk(child)
+
+
+HOSTED = ("ReadingView", "Composer", "StatusRing")   # hosted components own their controls and their tests
+
+
 class ShellTests(unittest.TestCase):
     def setUp(self) -> None:
         self.warnings: list[str] = []
@@ -52,9 +69,9 @@ class ShellTests(unittest.TestCase):
         previous = qInstallMessageHandler(self._message)
         self.addCleanup(qInstallMessageHandler, previous)
         self.store = shell.MemoryStore()
-        self.win, self.face = shell.build(self.engine, long_service() if "scroll" in self._testMethodName
-                                          else shell.sample_service(), lambda: 0.0, self.store,
-                                          AREAS, 1.0, sample=True)
+        service = (long_service() if "scroll" in self._testMethodName
+                   else link_service() if "link" in self._testMethodName else shell.sample_service())
+        self.win, self.face = shell.build(self.engine, service, lambda: 0.0, self.store, AREAS, 1.0, sample=True)
         self.win.setProperty("reducedMotion", True)
         self.addCleanup(self._close)
         self.win.show()
@@ -70,6 +87,29 @@ class ShellTests(unittest.TestCase):
         self.win.close()
         self.engine.deleteLater()
         pump(10)
+
+    def another(self, store, areas, start):
+        """A second window from its own engine and the given store (F1, F8); closed with the test."""
+        engine = QQmlApplicationEngine()
+        engine.warnings.connect(lambda errors: self.warnings.extend(e.toString() for e in errors))
+        win, _face = shell.build(engine, shell.sample_service(), lambda: 0.0, store, areas, 1.0,
+                                 sample=True, start=start)
+        win.setProperty("reducedMotion", True)
+
+        def close():
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            pump(10)
+        self.addCleanup(close)
+        win.show()
+        self.assertTrue(QTest.qWaitForWindowExposed(win))
+        for _ in range(250):                                    # build's go(start) animated before reducedMotion
+            if not win.property("animating"):
+                break
+            pump(20)
+        pump(50)
+        return win
 
     def tearDown(self) -> None:
         self.assertEqual([], self.warnings)              # negative 1: zero QML warnings in every state
@@ -94,12 +134,26 @@ class ShellTests(unittest.TestCase):
         pump()
 
     def rect(self, name: str) -> tuple:
-        r = geometry.rect(name, AREAS, 1.0, self.store.load() if name == "ring" else None)
+        r = geometry.rect(name, AREAS, 1.0, self.store.load())           # every state follows the ring's screen
         return (r.x, r.y, r.width, r.height)
 
     def visible_controls(self) -> set:
-        return {n for n in CLICKABLE if self.win.findChild(QObject, n) is not None
-                and self.win.findChild(QObject, n).property("visible")}
+        """Nearest named owner of every visible interactive item the shell itself draws (F7)."""
+        found = set()
+
+        def visit(item):
+            if (not item.isVisible() or item.objectName() == "footer"
+                    or item.metaObject().className().split("_")[0] in HOSTED):
+                return
+            if item.inherits("QQuickMouseArea") or item.inherits("QQuickAbstractButton"):
+                owner = item
+                while owner is not None and not owner.objectName():
+                    owner = owner.parentItem()
+                found.add(owner.objectName() if owner is not None else "<unnamed>")
+            for child in item.childItems():
+                visit(child)
+        visit(self.win.contentItem())
+        return found
 
     def test_states_are_fixed_rects_and_an_outside_resize_is_put_back(self) -> None:
         for name in ("ring", "reader", "full", "reader"):
@@ -129,6 +183,40 @@ class ShellTests(unittest.TestCase):
             pump(20)
         self.assertFalse(self.win.property("animating"))
         self.assertEqual(self.rect("ring"), geo(self.win))
+
+    def test_a_ring_drag_while_animating_neither_moves_nor_saves_nor_clicks(self) -> None:
+        self.win.setProperty("reducedMotion", False)
+        self.assertTrue(self.win.go("ring"))
+        self.assertTrue(self.win.property("animating"))
+        QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
+        QTest.mouseMove(self.win, self.at("ringArea", 30))
+        pump(10)
+        QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                           self.at("ringArea", 30))
+        self.assertTrue(self.win.property("animating"))
+        self.assertIsNone(self.store.load())                    # F3: no save from a drag during the animation
+        for _ in range(250):
+            if not self.win.property("animating"):
+                break
+            pump(20)
+        self.assertEqual("ring", self.win.property("shellState"))   # the drag was not a click
+        self.assertEqual(self.rect("ring"), geo(self.win))
+
+    def test_reader_and_full_follow_the_ring_to_its_screen(self) -> None:
+        win = self.another(shell.MemoryStore((2500, 100)), AREAS2, "ring")
+        for name in ("ring", "reader", "full", "reader"):
+            with self.subTest(state=name):
+                self.assertTrue(win.go(name))
+                pump(50)
+                r = geometry.rect(name, AREAS2, 1.0, (2500, 100))
+                self.assertEqual((r.x, r.y, r.width, r.height), geo(win))
+                self.assertGreaterEqual(win.x(), 1920)           # F1: the secondary screen, not the primary
+
+    def test_the_mic_sits_above_the_ring_and_never_covers_its_click_area(self) -> None:
+        self.go("ring")
+        mic, area = self.item("ringMic"), self.item("ringArea")
+        self.assertEqual(44, mic.height())
+        self.assertLessEqual(mic.y() + mic.height(), area.y())  # F6: holds even while talk is hidden
 
     def test_reduced_motion_is_instant(self) -> None:
         self.win.go("full")
@@ -164,10 +252,9 @@ class ShellTests(unittest.TestCase):
         default = shell.rects(AREAS, 1.0, None)["ring"]
         self.assertEqual(default, shell.rects(AREAS, 1.0, (99999, -99999))["ring"])
         self.assertEqual((100, 100), tuple(shell.rects(AREAS, 1.0, (100, 100))["ring"][k] for k in "xy"))
-        self.store.save((99999, -99999))
-        self.win.setProperty("rects", shell.rects(AREAS, 1.0, self.store.load()))
-        self.go("ring")
-        self.assertEqual((default["x"], default["y"]), (self.win.x(), self.win.y()))
+        win = self.another(shell.MemoryStore((99999, -99999)), AREAS, "ring")   # F8: a fresh start, same store
+        self.assertEqual("ring", win.property("shellState"))
+        self.assertEqual((default["x"], default["y"]), (win.x(), win.y()))
 
     def composer(self):
         return self.item("footer").childItems()[0]
@@ -204,7 +291,9 @@ class ShellTests(unittest.TestCase):
 
     def test_a_link_click_copies_the_address_and_never_opens_it(self) -> None:
         QGuiApplication.clipboard().setText("")
-        self.face.linkRequested.emit("https://example.invalid/a")
+        link = next(i for i in walk(self.win.contentItem()) if i.objectName() == "linkArea" and i.isVisible())
+        QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         link.mapToScene(QPointF(link.width() / 2, link.height() / 2)).toPoint())
         pump()
         self.assertEqual("https://example.invalid/a", QGuiApplication.clipboard().text())
         self.assertEqual("Bağlantı kopyalandı", self.item("copyNotice").property("text"))
@@ -213,11 +302,7 @@ class ShellTests(unittest.TestCase):
     def test_a_kopyala_click_copies_the_turn_text(self) -> None:
         self.go("reader")
         QGuiApplication.clipboard().setText("")
-        def items(item):                                   # list delegates are only visual children
-            yield item
-            for child in item.childItems():
-                yield from items(child)
-        button = next(b for b in items(self.win.contentItem())
+        button = next(b for b in walk(self.win.contentItem())
                       if b.objectName() == "copyButton" and b.isVisible())
         turn = button
         while turn.property("entryId") is None:
@@ -290,12 +375,40 @@ class StaticTests(unittest.TestCase):
             text = (QML / name).read_text(encoding="utf-8")
             with self.subTest(file=name):
                 self.assertEqual(len(re.findall(r"\bText\s*\{", text)), text.count("Text.PlainText"))
-                for banned in ("pressAndHold", "Timer", "startSystemResize", "MaximizeButtonHint",
+                for banned in ("Timer", "startSystemResize", "MaximizeButtonHint",
                                "openUrlExternally", "Qt.resolvedUrl(\"http"):
                     self.assertNotIn(banned, text)
+                self.assertNotIn("pressandhold", text.lower())   # F10: any spelling
         face = (QML / "FaceWindow.qml").read_text(encoding="utf-8")
         self.assertIn("Easing.BezierSpline", face)
         self.assertIn("motion_window", face)
+
+    def test_every_control_is_named_for_accessibility_and_44_px(self) -> None:
+        def block(text, pos):                                   # (start, text) of the block enclosing pos
+            depth, i = 0, pos - 1
+            while i >= 0 and not (text[i] == "{" and depth == 0):
+                depth += {"}": 1, "{": -1}.get(text[i], 0)
+                i -= 1
+            depth, j = 0, i
+            while True:
+                depth += {"{": 1, "}": -1}.get(text[j], 0)
+                if depth == 0:
+                    return i, text[i:j + 1]
+                j += 1
+        for name in ("Header.qml", "RingWindow.qml"):
+            text = (QML / name).read_text(encoding="utf-8")
+            self.assertIn("readonly property int hit: 44", text)
+            for m in re.finditer(r"\bMouseArea\s*\{", text):
+                start, owner = block(text, m.start())
+                with self.subTest(file=name, at=start):
+                    self.assertIn("Accessible.name", owner)
+                    if start != text.index("{"):                 # the ring root is the 72 px ring itself
+                        self.assertRegex(owner, r"\bheight:\s*\w+\.hit\b")
+                        self.assertRegex(owner, r"\bwidth:[^\n]*\b\w+\.hit\b")
+        ring = (QML / "RingWindow.qml").read_text(encoding="utf-8")
+        _, quit_item = block(ring, ring.index('objectName: "quitItem"'))
+        self.assertIn("Accessible.name", quit_item)
+        self.assertIn("implicitHeight: ring.hit", quit_item)    # F10: the menu row is 44 px too
 
     def test_object_names_are_exactly_the_allow_list(self) -> None:
         found = set()
@@ -335,8 +448,12 @@ class ShotsTests(unittest.TestCase):
     def test_refused_targets(self) -> None:
         tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: [p.unlink() for p in Path(tmp).glob("*")])
+        bad = ("CON", "nul.txt", "NUL .txt", "COM¹", "lpt³.txt", "CONIN$", "conout$.png", "nul.", "x ", "aux  ")
         for directory, name in ((r"\\srv\share", "ring"), ("//srv/share", "ring"), (tmp + ":ads", "ring"),
-                                (os.path.join(tmp, "CON"), "ring"), (os.path.join(tmp, "nul.txt"), "ring"),
+                                (r"\/srv/share", "ring"), (r"/\srv/share", "ring"), ("CON", "ring"),
+                                *((os.path.join(tmp, b), "ring") for b in bad),
+                                (r"\??\UNC\srv\share", "ring"), ("/??/UNC/srv/share", "ring"), (":ads", "ring"),
+                                ("1:x", "ring"), (tmp + "\x00b", "ring"), (tmp, "CON"), (tmp, "nul"),
                                 (tmp, "../escape"), ("", "ring")):
             with self.subTest(directory=directory, name=name):
                 self.assertIsNone(shell.shots_target(directory, name))
@@ -345,6 +462,14 @@ class ShotsTests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.assertEqual(2, shell.main(["--shots", r"\\srv\share"]))
         self.assertIn("refused path", err.getvalue())
+
+    def test_a_failed_save_makes_shots_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(shell, "QQuickWindow") as qw:
+            qw.grabWindow.return_value.save.return_value = False
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(1, shell.main(["--shots", tmp]))  # F4: never 0 when a png was not written
+        self.assertIn("save failed", err.getvalue())
 
     def test_shots_writes_the_three_states_and_exits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -359,6 +484,28 @@ class ShotsTests(unittest.TestCase):
 
 
 class BusyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)   # a held lock file may outlive the test
+        self.addCleanup(tmp.cleanup)
+        self.lock_path = Path(tmp.name) / "face-sample.lock"
+        patcher = mock.patch.object(shell, "SAMPLE_LOCK", self.lock_path)   # never ROOT/talk/state
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_second_sample_window_exits_with_a_message(self) -> None:
+        from jarvis.face import local_service
+        held = QLockFile(str(self.lock_path))
+        self.assertTrue(held.tryLock(0))
+        self.addCleanup(held.unlock)
+        err = io.StringIO()
+        with mock.patch.object(local_service.LocalService, "default",
+                               return_value=view.port.Refusal("unavailable")), \
+                mock.patch.object(shell, "build", side_effect=AssertionError("built")) as build, \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(3, shell.main([]))                 # F5: the sample fallback holds a lock too
+        build.assert_not_called()
+        self.assertIn(shell.BUSY, err.getvalue())
+
     def test_a_second_start_exits_with_a_message(self) -> None:
         err = io.StringIO()
         from jarvis.face import local_service

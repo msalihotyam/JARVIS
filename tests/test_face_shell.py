@@ -114,6 +114,7 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
 # the local service; QtQuick only for --shots grabWindow). Every other face file stays on SHELL | PURE.
 SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sys"}, "time": {"time"},
                     "pathlib": {"Path"}, "PySide6.QtGui": {"QGuiApplication"},
+                    "PySide6.QtCore": {"QLockFile"},           # FACESHELL2FIX3 F5: the sample instance lock only
                     "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
                     "jarvis.face": {"geometry", "view"}}
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
@@ -631,7 +632,8 @@ class StaticTests(unittest.TestCase):
                               ("jarvis.face.port", {"Row"}), ("jarvis.talk_core", {"x"}),
                               ("jarvis.brain_port", {"x"}), ("jarvis.face", {"view", "port"}),
                               ("jarvis.face", {"geometry", "local_service", "view"}),
-                              ("jarvis.face", {"local_service", "view"})):
+                              ("jarvis.face", {"local_service", "view"}),
+                              ("PySide6.QtCore", {"QLockFile", "QFile"}), ("PySide6.QtCore", {"QObject"})):
             self.assertFalse(_import_ok("shell.py", module, names), (module, names))
 
 

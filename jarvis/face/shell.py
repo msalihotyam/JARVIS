@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+from PySide6.QtCore import QLockFile
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -20,7 +21,9 @@ from jarvis.face import geometry, view
 QML = Path(__file__).resolve().parent / "qml" / "FaceWindow.qml"
 ROOT = Path(__file__).resolve().parents[2]          # same default root as service_host --root
 SHOTS = ("ring", "reader", "full")
-RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
+RESERVED = ({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+            | {f"{p}{n}" for p in ("COM", "LPT") for n in (*"123456789", *"¹²³")})
+SAMPLE_LOCK = ROOT / "talk" / "state" / "face-sample.lock"   # one sample window per root, like the service lock
 LINK_NOTICE = "Bağlantı kopyalandı"
 COPY_NOTICE = "Kopyalandı"
 BUSY = "JARVIS zaten açık."
@@ -89,7 +92,7 @@ def screens():
 def rects(work_areas, scale, saved):
     out = {}
     for name in geometry.STATES:
-        r = geometry.rect(name, work_areas, scale, saved if name == "ring" else None)
+        r = geometry.rect(name, work_areas, scale, saved)   # every state follows the ring's screen
         out[name] = {"x": r.x, "y": r.y, "width": r.width, "height": r.height}
     return out
 
@@ -132,13 +135,24 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     return win, face
 
 
+def _bad(part):
+    """A Windows device name (any extension, trailing spaces) or a name Windows would trim."""
+    if part in (".", ".."):
+        return False
+    return part[-1:] in (".", " ") or part.partition(".")[0].rstrip(" ").upper() in RESERVED
+
+
 def shots_target(directory, name):
     """Return the png path inside directory, or None for UNC, ADS, reserved names or an escape."""
     raw = str(directory)
-    if raw.startswith(("\\\\", "//")) or ":" in raw[2:] or not raw:
+    drive = 2 if raw[1:2] == ":" and raw[:1].isascii() and raw[:1].isalpha() else 0
+    if (not raw or "\x00" in raw or raw.replace("/", "\\").startswith(("\\\\", "\\??\\"))
+            or ":" in raw[drive:] or _bad(name)):
         return None
     base = Path(raw).resolve()
-    if any(part.split(".")[0].upper() in RESERVED for part in base.parts[1:]):
+    if str(base).replace("/", "\\").startswith("\\\\"):
+        return None
+    if any(_bad(part) for part in Path(raw).parts[bool(Path(raw).anchor):] + base.parts[1:]):
         return None
     target = (base / f"{name}.png").resolve()
     return target if target.parent == base else None
@@ -163,11 +177,15 @@ def main(argv=None) -> int:
                            [(0, 0, 1920, 1040)], 1.0, sample=True)
         win.setProperty("reducedMotion", True)
         win.show()
+        saved = []
         for name in SHOTS:
             win.go(name)
             for _ in range(5):
                 app.processEvents()
-            QQuickWindow.grabWindow(win).save(str(targets[name]))
+            saved.append(QQuickWindow.grabWindow(win).save(str(targets[name])))
+        if not all(saved):
+            print("--shots: save failed", file=sys.stderr)
+            return 1
         return 0
     try:
         # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
@@ -179,13 +197,22 @@ def main(argv=None) -> int:
     if sample and service.reason == "busy":             # one window per process: the service lock
         print(BUSY, file=sys.stderr)
         return 3
+    lock = None
     if sample:
+        SAMPLE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(SAMPLE_LOCK))
+        if not lock.tryLock(0):
+            print(BUSY, file=sys.stderr)
+            return 3
         service = sample_service()
     win, _face = build(engine, service, time.monotonic,
                        FileStore(ROOT / "talk" / "state" / "ring.json"), sample=sample)
     engine.quit.connect(app.quit)
     win.show()
-    return app.exec()
+    code = app.exec()
+    if lock is not None:
+        lock.unlock()
+    return code
 
 
 if __name__ == "__main__":
