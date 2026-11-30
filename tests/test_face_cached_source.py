@@ -352,5 +352,5 @@ class StaticTests(unittest.TestCase):
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "copy", set()))
-                if file.name not in {"mic.py", "devices.py", "local_service.py"}:  # main already grants these threading
+                if file.name not in {"mic.py", "devices.py", "local_service.py", "net_client.py"}:  # main grants (or FACENETC1C will grant) these threading
                     self.assertFalse(_import_ok(file.name, "threading", set()))
