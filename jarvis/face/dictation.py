@@ -1,0 +1,136 @@
+"""Dictation in the service process: audio uploads go to the offline transcription queue
+and their transcripts show in the view, under the upload id, until cleared.
+
+The wrapper keeps upload ids only (no text) and no lock: deque append/remove and a
+tuple() snapshot are each one step, and a lost race only drops or re-reads an id.
+"""
+
+import collections
+import time
+
+import jarvis.face.port as port
+import jarvis.talk_stt as talk_stt
+
+_TRACKED = 2 * port.MAX_TRANSCRIPTS  # ids the queue may still answer; present() shows the last 8
+# only the blob id is checked here: the server already checked origin and link for this command
+_CLEARABLE = port.ViewModel((), "idle", "", "yazili", "ring", link="ok")
+
+
+def default_transcriber(talk):
+    """The engine-less queue on <talk>/stt (every upload refused "no_engine"), or None. Never raises."""
+    try:
+        got = talk_stt.Transcriber(None, None, time.monotonic, talk / "stt", talk_stt.Limits())
+        return got if type(got) is talk_stt.Transcriber else None
+    except Exception:
+        return None
+
+
+class AudioSink:
+    """The server's blob sink: audio goes to transcriber.submit; the job id is the upload id."""
+
+    def __init__(self, transcriber):
+        self.transcriber = transcriber
+        self.ids = collections.deque(maxlen=_TRACKED)
+
+    def __call__(self, kind, _name, body):
+        try:
+            if kind != "audio":
+                return port.Refusal("not_available")
+            submit = getattr(self.transcriber, "submit", None)
+            if not callable(submit):
+                return port.Refusal("no_engine")
+            got = submit(body)
+            if type(got) is str and len(got) == 32 and set(got) <= set("0123456789abcdef"):
+                self.ids.append(got)
+                return got
+            reason = getattr(got, "reason", None)
+            return port.Refusal(reason if type(reason) is str and reason else "sink_error")
+        except Exception:
+            return port.Refusal("sink_error")
+
+
+def _item(blob_id, result):
+    state = getattr(result, "status", None)
+    if state == "done":
+        text = result.text if type(result.text) is str else ""
+        return {"blob_id": blob_id, "state": state, "text": port.clean(text, port.MAX_TRANSCRIPT_CHARS),
+                "truncated": result.truncated is True, "reason": ""}
+    if state == "failed":
+        reason = result.reason if type(result.reason) is str and result.reason else "failed"
+        return {"blob_id": blob_id, "state": state, "text": "", "truncated": False, "reason": reason}
+    if state == "pending":
+        return {"blob_id": blob_id, "state": state, "text": "", "truncated": False, "reason": ""}
+    return None
+
+
+class DictationService:
+    """inner's service shape; view() adds the transcripts, transcript_clear is answered here."""
+
+    def __init__(self, inner, transcriber):
+        self._inner, self.sink = inner, AudioSink(transcriber)
+
+    def _transcripts(self):
+        items = []
+        for blob_id in tuple(self.sink.ids):
+            try:
+                item = _item(blob_id, self.sink.transcriber.result(blob_id))
+            except Exception:
+                item = None
+            if item is None:
+                self._drop(blob_id)  # unknown: forgotten, expired or never accepted
+            else:
+                items.append(item)
+        # present() checks each entry as given and keeps the last MAX_TRANSCRIPTS
+        return port.present([], {"ring": "idle"}, None, "yazili", "ring", transcripts=items).transcripts
+
+    def _drop(self, blob_id):
+        try:
+            self.sink.ids.remove(blob_id)
+        except Exception:
+            pass  # already gone, or a concurrent change; the next view drops it again
+
+    def view(self):
+        """inner.view() with the transcripts filled in; a Refusal from inner passes through. Never raises."""
+        try:
+            transcripts = self._transcripts()
+        except Exception:
+            transcripts = ()
+        try:
+            got = self._inner.view()
+        except Exception:
+            got = None
+        if type(got) is port.Refusal:
+            return got
+        if type(got) is not port.ViewModel:
+            return port.present([], {"ring": "idle"}, None, "yazili", "ring", transcripts=transcripts)
+        return port.ViewModel(**{**{s: getattr(got, s) for s in port.ViewModel.__slots__},
+                                 "transcripts": transcripts})
+
+    def send(self, command):
+        if type(command) is not dict or command.get("name") != "transcript_clear":
+            return self._inner.send(command)
+        try:
+            checked = port.validate(command, _CLEARABLE)
+            forget = getattr(self.sink.transcriber, "forget", None)
+            if type(checked) is port.Command and callable(forget):
+                forget(checked.blob_id)
+            if type(checked) is port.Command:
+                self._drop(checked.blob_id)
+            return checked
+        except Exception:
+            return port.Refusal("not_available")
+
+    def counters(self):
+        return self._inner.counters()
+
+    def stop(self, timeout=2.0):
+        """inner.stop(timeout), then the transcription queue closes; inner's answer is returned."""
+        try:
+            return self._inner.stop(timeout)
+        finally:
+            close = getattr(self.sink.transcriber, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass  # the queue's own close never raises; a stand-in's error must not hide inner's answer
