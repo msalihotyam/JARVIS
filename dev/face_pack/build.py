@@ -26,7 +26,7 @@ from pathlib import Path
 CLIENT_MODULES = (
     "shell", "view", "port", "pane_values", "wire", "net_client", "keystore", "connect", "geometry",
     "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt",
-    "status_word",
+    "status_word", "board_view", "remaining", "topics_view",
 )
 TREES = ("jarvis/face/qml", "jarvis/face/fonts")
 STUBS = ("jarvis/__init__.py", "jarvis/face/__init__.py")

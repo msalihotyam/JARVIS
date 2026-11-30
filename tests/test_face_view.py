@@ -526,5 +526,161 @@ class QmlSmokeTest(unittest.TestCase):  # negative 7
                 v.deleteLater()
 
 
+T0 = 1_800_000_000.0
+BOARD = {"lanes_running": 1, "lanes_max": 3, "updated": T0, "lanes": [{"id": "lane", "doing": "İş", "since": T0}]}
+DOC = {"v": 1, "title": "Kalanlar", "updated": T0,
+       "rows": [{"part": "Yüz", "work": "Bölme", "status": "açık", "tone": "normal"}]}
+TOPICS = {"group": "Konular", "topics": [{"id": "t1", "title": "Başlık", "last_at": T0, "summary": "Özet",
+                                          "current": True, "needs_you": False}]}
+PANE_SIGNALS = ("paneChanged", "boardChanged", "remainingChanged", "topicsChanged")
+
+
+def pane_vm(board=BOARD, remaining=DOC, topics=TOPICS):
+    return port.ViewModel(rows=(row(1),), ring="idle", focus_label="", mode="yazili", window="normal", link="ok",
+                          board=board, remaining=remaining, topics=topics)
+
+
+def raw_vm(**panes):
+    """A ViewModel whose pane slots hold values port never normalized."""
+    v = pane_vm()
+    for name, value in panes.items():
+        object.__setattr__(v, name, value)
+    return v
+
+
+def counts(face):
+    seen = dict.fromkeys(PANE_SIGNALS, 0)
+    for name in PANE_SIGNALS:
+        getattr(face, name).connect(lambda n=name: seen.__setitem__(n, seen[n] + 1))
+    return seen
+
+
+class Calls:
+    """A service that counts view() calls; raise_after turns it unreachable."""
+
+    def __init__(self, answer, raise_after=None):
+        self.answer, self.raise_after, self.calls = answer, raise_after, 0
+
+    def view(self):
+        self.calls += 1
+        if self.raise_after is not None and self.calls > self.raise_after:
+            raise OSError("down")
+        return self.answer
+
+
+class FacePaneTest(unittest.TestCase):  # FACEVIEWPANE1: contract 11-14
+    def setUp(self):
+        self.clock = Clock()
+        self.clock.t = T0 + 120
+
+    def test_values_come_from_the_helpers(self):  # acceptance 1
+        face = view.FaceView(port.FakeService(views=(pane_vm(),)), self.clock)
+        now = self.clock.t
+        self.assertEqual(face.pane, {"tab": "kalanlar"})
+        self.assertEqual(face.board, view.board_view.to_face(BOARD, now))
+        self.assertEqual(face.remaining, view.remaining.to_view(DOC, now))
+        self.assertEqual(face.topics, view.topics_view.to_face(TOPICS, now))
+        self.assertTrue(face.board and face.remaining and face.topics)
+        self.assertFalse(face.recapAvailable)
+        self.assertFalse(face.topicSwitchAvailable)
+        self.assertEqual(face._timer.interval(), 30_000)
+        self.assertIs(face._timer.parent(), face)
+
+    def test_pane_tab_is_local_and_flag_off_slots_count_only(self):  # acceptance 2, negative 4
+        service = Calls(pane_vm())
+        face = view.FaceView(service, self.clock)
+        seen, calls = counts(face), service.calls
+        face.paneTab("konveyor")
+        face.paneTab("konveyor")
+        self.assertEqual(face.pane, {"tab": "konveyor"})
+        self.assertEqual(seen["paneChanged"], 1)
+        each(self, HOSTILE_TEXT + (None, 1, 1.5, "Kalanlar", " kalanlar", ""), face.paneTab)
+        self.assertEqual(face.pane, {"tab": "konveyor"})
+        face.paneTab("kalanlar")
+        self.assertEqual((face.pane, seen["paneChanged"]), ({"tab": "kalanlar"}, 2))
+        face.topicOpen("t1")
+        face.recap()
+        face.recap()
+        self.assertEqual(face.unavailable, {"topicOpen": 1, "recap": 2})
+        self.assertIsNone(face.last_refusal)
+        self.assertEqual(service.calls, calls)  # nothing reached the service
+
+    def test_same_vm_fixed_clock_emits_nothing(self):  # acceptance 3, negative 2
+        face = view.FaceView(port.FakeService(views=(pane_vm(),)), self.clock)
+        seen = counts(face)
+        for _ in range(100):
+            face.refresh()
+            face._update_panes()
+        self.assertEqual(seen, dict.fromkeys(PANE_SIGNALS, 0))
+
+    def test_clock_tick_ages_labels_once_without_the_service(self):  # acceptance 3, negative 3
+        service = Calls(pane_vm())
+        face = view.FaceView(service, self.clock)
+        seen, board, topics, calls = counts(face), face.board, face.topics, service.calls
+        self.clock.t += 61
+        face._timer.timeout.emit()
+        self.assertNotEqual(face.board, board)
+        self.assertNotEqual(face.topics, topics)
+        self.assertEqual((seen["boardChanged"], seen["topicsChanged"]), (1, 1))
+        self.assertEqual(service.calls, calls)
+        face._timer.timeout.emit()
+        self.assertEqual((seen["boardChanged"], seen["topicsChanged"]), (1, 1))
+
+    def test_unreachable_keeps_last_good_values_ageing(self):  # acceptance 4
+        face = view.FaceView(Calls(pane_vm(), raise_after=1), self.clock)
+        face.refresh()
+        self.assertEqual(face.link, "unreachable")
+        self.assertEqual(face.board, view.board_view.to_face(BOARD, self.clock.t))
+        self.clock.t += 3600
+        face._timer.timeout.emit()
+        now = self.clock.t
+        self.assertEqual(face.board, view.board_view.to_face(BOARD, now))
+        self.assertEqual(face.remaining, view.remaining.to_view(DOC, now))
+        self.assertEqual(face.topics, view.topics_view.to_face(TOPICS, now))
+
+    def test_no_vm_content_raises_into_qt(self):  # negative 1
+        bad = (None, {}, [[]], [], "x" * 4096, -1, 1.5, float("nan"), object(), {"lanes": [None]},
+               {"rows": "x", "v": 1}, {"topics": [{}], "group": 3}) + HOSTILE_TEXT
+        hollow = object.__new__(port.ViewModel)  # every slot missing
+
+        def check(value):
+            face = view.FaceView(port.FakeService(views=(pane_vm(),), board=value, remaining=value, topics=value),
+                                 self.clock)
+            face.refresh()
+            for v in (raw_vm(board=value, remaining=value, topics=value), hollow, value):
+                face2 = view.FaceView(Script(lambda v=v: v), self.clock)
+                face2._timer.timeout.emit()
+                for f in (face, face2):
+                    for name in ("board", "remaining", "topics", "pane"):
+                        self.assertIs(type(getattr(f, name)), dict)
+
+        each(self, bad, check)
+        broken = view.FaceView(port.FakeService(views=(pane_vm(),)), lambda: 1 / 0)
+        broken._timer.timeout.emit()
+        self.assertEqual(broken.pane, {"tab": "kalanlar"})
+
+    def test_delete_stops_the_timer(self):  # negative 5
+        from PySide6.QtTest import QTest
+        import shiboken6
+        ticks = []
+        face = view.FaceView(port.FakeService(views=(pane_vm(),)), lambda: ticks.append(1) or T0)
+        timer = face._timer
+        timer.setInterval(1)
+        start = len(ticks)
+        QTest.qWait(30)
+        self.assertGreater(len(ticks), start)  # control: the timer does fire
+        shiboken6.delete(face)
+        self.assertFalse(shiboken6.isValid(timer))
+        before = len(ticks)
+        QTest.qWait(30)
+        self.assertEqual(len(ticks), before)
+
+    def test_static_no_file_read(self):  # acceptance 5, negative 6
+        for banned in ("remaining.read", "load_doc", "open(", "socket", "subprocess", "QTimer.singleShot"):
+            self.assertNotIn(banned, SOURCE, banned)
+        froms = [ln.split()[1] for ln in SOURCE.splitlines() if ln.startswith("from ")]
+        self.assertEqual(froms, ["PySide6.QtCore", "jarvis.face"])
+
+
 if __name__ == "__main__":
     unittest.main()

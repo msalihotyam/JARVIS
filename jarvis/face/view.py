@@ -9,14 +9,16 @@ Qt: the link turns unreachable, the rows keep their last good content and Send i
 
 import math
 
-from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, Signal, Slot
+from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QTimer, Signal, Slot
 
-from jarvis.face import composer, md_blocks, port, status_word, tokens
+from jarvis.face import board_view, composer, md_blocks, port, remaining, status_word, tokens, topics_view
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
 EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay unique
 TIMEOUT_SECONDS = 5.0
+PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
+PANE_TABS = ("kalanlar", "konveyor")
 WORDS_PER_MINUTE, READ_AFTER_WORDS = 200, 120
 WHO = {"Salih": "salih", "JARVIS": "jarvis", "Sistem": "jarvis"}
 _EMPTY_BLOCK = {"t": "p", "level": 0, "spans": [], "items": [], "head": [], "rows": [], "align": [],
@@ -188,6 +190,10 @@ class FaceView(QObject):
     composerChanged = Signal()
     lastRefusalChanged = Signal()
     statusChanged = Signal()
+    paneChanged = Signal()
+    boardChanged = Signal()
+    remainingChanged = Signal()
+    topicsChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
 
@@ -202,6 +208,12 @@ class FaceView(QObject):
         self.last_refusal = None
         self._mode = self._address = self._reason = ""  # setConnection and the last service failure
         self._status = {}
+        self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
+        self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
+        self._timer = QTimer(self)  # a child: deleting this object stops it
+        self._timer.setInterval(PANE_TICK_MS)
+        self._timer.timeout.connect(self._update_panes)
+        self._timer.start()
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -262,6 +274,46 @@ class FaceView(QObject):
         if changed:
             self.linkChanged.emit()
         self._update_status()
+        self._update_panes()
+
+    def _update_panes(self):
+        """board/remaining/topics from the last good ViewModel and this object's clock; never calls the service.
+
+        A missing clock keeps the old values; a signal fires only when its dict changes."""
+        try:
+            now = self._clock()
+            if now is None:
+                return
+            vm = self._vm if type(self._vm) is port.ViewModel else None
+            for attr, signal, value in (
+                    ("_board", self.boardChanged, board_view.to_face(getattr(vm, "board", None), now)),
+                    ("_remaining", self.remainingChanged, remaining.to_view(getattr(vm, "remaining", None), now)),
+                    ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now))):
+                if value != getattr(self, attr):
+                    setattr(self, attr, value)
+                    signal.emit()
+        except Exception:
+            pass  # labels stay as they were; nothing crosses into Qt
+
+    @Slot(str)
+    def paneTab(self, tab):
+        """Window-local tab switch; nothing goes to the service, an unknown value is ignored."""
+        try:
+            if type(tab) is str and tab in PANE_TABS and tab != self._pane["tab"]:
+                self._pane = {"tab": tab}
+                self.paneChanged.emit()
+        except Exception:
+            pass
+
+    @Slot(str)
+    def topicOpen(self, topic_id):
+        """topicSwitchAvailable is False: counted only."""
+        self.unavailable["topicOpen"] += 1
+
+    @Slot()
+    def recap(self):
+        """recapAvailable is False: counted only."""
+        self.unavailable["recap"] += 1
 
     def _update_status(self):
         """face.status from status_word's table; statusChanged only when word or tone changes."""
@@ -400,6 +452,12 @@ class FaceView(QObject):
     link = Property(str, lambda self: self._link, notify=linkChanged)
     status = Property("QVariantMap", lambda self: dict(self._status), notify=statusChanged)  # {word, tone}
     talkAvailable = Property(bool, lambda self: False, constant=True)
+    pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
+    board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
+    remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
+    topics = Property("QVariantMap", lambda self: dict(self._topics), notify=topicsChanged)
+    recapAvailable = Property(bool, lambda self: False, constant=True)
+    topicSwitchAvailable = Property(bool, lambda self: False, constant=True)
     attachAvailable = Property(bool, lambda self: False, constant=True)
     levels = Property("QVariantList", lambda self: [], constant=True)
     lastRefusal = Property(str, lambda self: self.last_refusal.reason if self.last_refusal else "",
