@@ -42,6 +42,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests load this file by path
 from conveyor_workers import JULES_MAX_S, WORKERS, CodexWorker, JulesWorker  # noqa: E402
+import prescreen  # noqa: E402 - PRESCREEN2: the Haiku pre-review before CLREV
 import conveyor_api  # noqa: E402 - CUTSWITCH1: cut_set() is the one cut switch, read in hold()
 
 ROOT =Path(__file__).resolve().parents[1]  # repo root (scripts/ -> repo)
@@ -5405,6 +5406,10 @@ class Conveyor:
             return f"{polish[0][0]} report has a finding line"
         if nid in lanes or nid in ids or self.find_report(nid):
             return f"{nid} already exists"
+        if step == "CLREV" and self.load_pace()[0].get("prescreen") is not False:  # PRESCREEN2
+            held = self.prescreen_gate(s, src, sha, ln, files, main, ap, ids, lanes)
+            if held:
+                return held
         try:
             tpl = (self.root / "scripts" / "chain_templates" / f"{step}.md").read_text(encoding="utf-8")
         except OSError:
@@ -5501,6 +5506,104 @@ class Conveyor:
         self.chain_pending.append(event)
         return None
 
+    def prescreen_gate(self, s, src, sha, ln, files, main, ap, ids, lanes):
+        """PRESCREEN2: the Haiku pre-review (scripts/prescreen.py) after the precheck, before CLREV;
+        once per src@sha. A "fix" verdict queues one FIX per series (items marked "ön tarama") and
+        holds the review; pass, Skipped, an error or a later "fix" in the series start the review as
+        today. Counters only (ap["prescreen"]): no spec or report text is kept or logged."""
+        ps = ap.setdefault("prescreen", {})
+        runs, key = ps.setdefault("runs", {}), f"{src}@{sha}"
+        if key in runs:
+            return "prescreen fix queued" if runs[key].get("fix_id") else None
+        day = ps.setdefault("days", {}).setdefault(time.strftime("%Y-%m-%d", time.gmtime(self.now())), {})
+
+        def bump(k, by=1):
+            day[k] = day.get(k, 0) + by
+
+        class Ledger:  # the broker guards and books the envelope itself; this only adds the day's cost
+            def allows(self, envelope, usd):
+                return True
+
+            def charge(self, envelope, tokens_in, tokens_out, usd):
+                bump("usd", usd)
+
+        root = self.base.parent.parent
+        spec = ""
+        try:
+            spec = (root / s["prompt"]).read_text(encoding="utf-8-sig")
+            v = prescreen.run(spec, (chain_report(ln) if ln else "") or "", "\n".join(files), "chain_verify: ok",
+                              send=lambda req: conveyor_api.send(
+                                  prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens,
+                                  reader=self.key),
+                              ledger=Ledger())
+        except Exception:  # noqa: BLE001 - any fault is Skipped("error") and the review starts
+            v = prescreen.Skipped("error")
+        verdict = v.status if isinstance(v, prescreen.Verdict) and v.status in ("pass", "fix") else None
+        bump("runs")
+        bump(verdict or f"skipped:{v.reason if isinstance(v, prescreen.Skipped) else 'error'}")
+        runs[key] = {"verdict": verdict or "skipped", "at": self.now()}
+        if verdict != "fix":
+            return None
+        series = s.get("series") or src
+        nid, prompt = f"{series}-PS", f"build/conveyor/prompts/{series}-PS.md"
+        done = ap.setdefault("autofix", {})
+        n = max(s.get("auto_fix") or 0, sum(1 for r in done.values()
+                                             if isinstance(r, dict) and r.get("series") == series and "id" in r)) + 1
+        run = re.search(r"(?m)^Run:.*$", spec)
+
+        def clean(x):
+            return re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f\x85  ]", " ", x)).strip().replace('"', "'")
+
+        data = [f"    > F{i} MAJOR ön tarama: {clean(c)[:40]}: {clean(d)[:300]}" for i, (c, d) in enumerate(v.items, 1)
+                if not clean(c).startswith("@jarvis") and not clean(d).startswith("@jarvis")]
+        why = ("series already had a prescreen FIX" if series in ps.setdefault("fixed", [])
+               else "series cap" if n > AUTOFIX_MAX
+               else "bad id" if (not AUTOFIX_ID_RE.fullmatch(nid) or INT_RE.match(nid) or re.search("CLREV|CDX", nid)
+                                 or CHAIN_SUFFIX_RE.search(nid))
+               else "id exists" if nid in ids or nid in lanes or (root / prompt).exists() or self.find_report(nid)
+               else "no Run line" if not run else "no items" if not data else None)
+        if not why:
+            stack, rep = list(s.get("stack") or []) + [sha], f"build/reports/{nid}.md"
+            files2 = [f for f in s.get("files", []) if f != f"build/reports/{src}.md"] + [rep]
+            model = "opus" if MODEL_RANK[s["model"]] < MODEL_RANK["opus"] else s["model"]
+            rb, ftext = s.get("review_base") or main, "ön tarama bulguları"
+            vals = {"ID": nid, "MODEL": model, "EFFORT": s["effort"], "TIER": s["tier"], "SHA": sha, "SRC": src,
+                    "STACK": " -> ".join(x[:7] for x in stack), "RB": rb[:7], "BRANCH": nid.lower(),
+                    "REVIEW": f"build/reports/{src}.md", "SRCREP": f"build/reports/{src}.md",
+                    "DATA": "\n".join(data), "RUN": run.group(0).rstrip(), "SCOPE": "conveyor", "TEXT": ftext,
+                    "PARENT": sha[:7], "CHAIN": "CHAIN: CLREV+CDX\n" if "CDX" in (s.get("chain") or ()) else "",
+                    "OWNED": ", ".join(f if f != rep and (root / f).exists() else f"{f} (new)" for f in files2)}
+            ptxt = re.sub(r"\{([A-Z]+)\}", lambda g: vals[g.group(1)], AUTOFIX_TPL)
+            new = {"id": nid, "title": f"{nid} {ftext}"[:120], "model": model, "effort": s["effort"],
+                   "route": "ön tarama", "tier": s["tier"], "files": files2, "depends_on": [], "approved": True,
+                   "prompt": prompt, "chain": s.get("chain"), "stack": stack, "review_base": rb, "series": series,
+                   "auto_fix": n}
+            why = (validate_slice(new) or check_header(ptxt)[1]
+                   or lint_slice(new, ptxt, lambda q: (root / q).exists(), ids | set(lanes)))
+            f = self.base / "backlog.json"
+            try:
+                blob = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"slices": []}
+            except (OSError, ValueError):
+                blob = None
+            lst = blob.get("slices") if isinstance(blob, dict) else blob
+            if not why and not isinstance(lst, list):
+                why = "backlog.json unreadable"
+            if not why:
+                lst.append(new)
+                (root / prompt).parent.mkdir(parents=True, exist_ok=True)
+                if not (self.write_atomic(root / prompt, ptxt)
+                        and self.write_atomic(f, json.dumps(blob, indent=2, ensure_ascii=False) + "\n")):
+                    why = "write failed"
+        if why:  # recorded and ignored: the review starts
+            bump("fix_ignored")
+            runs[key]["ignored"] = str(why)[:120]
+            return None
+        ps["fixed"].append(series)
+        runs[key]["fix_id"] = nid
+        done[f"PS-{key}"] = {"src": src, "id": nid, "series": series, "auto_fix": n, "at": self.now()}
+        self.event("autofix_queued", src=src, id=nid, stack=stack, model=model, route="ön tarama", auto_fix=n)
+        return "prescreen fix queued"
+
     def review_autofix(self, name, ln, ap, lanes):
         """CONVAUTOFIX: a BLOCKED chain review (CLREV-/CDX-<src>) whose report has a BLOCKER or
         MAJOR finding and exactly one 'FIX SLICE: <ID> - <text>' line queues that stacked FIX
@@ -5548,6 +5651,11 @@ class Conveyor:
             return skip("bad chain record sha", key)
         if not {"BLOCKER", "MAJOR"} & set(AUTOFIX_F_RE.findall(text)):
             return skip("no BLOCKER/MAJOR finding", key)
+        ps = (ap.get("prescreen") or {}).get("runs") or {}
+        if ps.get(f"{src}@{sha}", {}).get("verdict") == "pass" and not ps[f"{src}@{sha}"].get("major"):
+            ps[f"{src}@{sha}"]["major"] = True  # PRESCREEN2: prescreen said pass, the review still found a MAJOR
+            day = ap["prescreen"].setdefault("days", {}).setdefault(time.strftime("%Y-%m-%d", time.gmtime(self.now())), {})
+            day["pass_then_major"] = day.get("pass_then_major", 0) + 1
         # CONVAUTOFIX3 F1: every FIX SLICE: line counts, and the only one must be well-formed
         lines = re.findall(r"(?m)^[ \t>*`-]*FIX SLICE:.*$", text)
         if len(lines) != 1:

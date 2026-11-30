@@ -12859,6 +12859,89 @@ class TestPaceRamp(Base):
         self.assertEqual(len(lanes["X"]["prev_starts"]), 8)
 
 
+class TestPrescreenGate(TestReviewAutoFix):
+    """PRESCREEN2: the Haiku pre-review between the precheck and CLREV (a fake prescreen.run)."""
+
+    def screen(self, result):
+        from unittest import mock
+        self.calls = []
+
+        def run(spec, report, diff_stat, precheck, *, send, ledger):
+            self.calls.append((spec, diff_stat, callable(send)))
+            ledger.charge("prescreen", 1, 1, 0.25)
+            if isinstance(result, Exception):
+                raise result
+            return result
+        p = mock.patch.object(conveyor.prescreen, "run", run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def day(self):
+        [d] = self.state()["prescreen"]["days"].values()
+        return d
+
+    FIXV = conveyor.prescreen.Verdict("fix", (("tests", "acceptance 3 has no named test"),))
+
+    def test_pass_starts_review_and_counts(self):  # acceptance 1, 2, 5; negative 1 (pass)
+        self.screen(conveyor.prescreen.Verdict("pass", ()))
+        self.ready()
+        self.assertTrue(self.prompt("CLREV-SRC").exists())
+        [(spec, diff, has_send)] = self.calls
+        self.assertIn("Run:", spec)
+        self.assertIn("scripts/a.py", diff)
+        self.assertTrue(has_send)
+        self.assertEqual(self.day(), {"runs": 1, "pass": 1, "usd": 0.25})
+        self.assertNotIn("Run:", json.dumps(self.state()["prescreen"]))
+        self.finish("CLREV-SRC", "BLOCKED", extra=self.PICK + self.FIX)  # the review still found a MAJOR
+        self.assertEqual(self.day()["pass_then_major"], 1)
+
+    def test_fix_opens_fix_and_holds_review(self):  # acceptance 3, 5; negative 1 (fix)
+        self.screen(self.FIXV)
+        self.ready()
+        self.assertFalse(self.prompt("CLREV-SRC").exists())
+        [new] = self.entry("SRC-PS")
+        self.assertEqual((new["series"], new["auto_fix"], new["route"]), ("SRC", 1, "ön tarama"))
+        txt = self.prompt("SRC-PS").read_text(encoding="utf-8")
+        self.assertIn("    > F1 MAJOR ön tarama: tests: acceptance 3 has no named test", txt)
+        self.assertEqual([e["id"] for e in self.ev("autofix_queued")], ["SRC-PS"])
+        self.assertEqual((self.day()["runs"], self.day()["fix"]), (1, 1))
+        self.assertNotIn("Run:", json.dumps(self.state()["prescreen"]))
+
+    def test_skipped_and_raise_start_review(self):  # acceptance 2, 7; negative 1 (envelope, raise)
+        for result, reason in ((conveyor.prescreen.Skipped("envelope"), "skipped:envelope"),
+                               (RuntimeError("boom"), "skipped:error")):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.screen(result)
+                self.ready()
+                self.assertTrue(self.prompt("CLREV-SRC").exists())
+                self.assertEqual(self.day()[reason], 1)
+                self.assertEqual(self.ev("autofix_queued"), [])
+
+    def test_second_fix_in_chain_is_ignored(self):  # acceptance 4; negative 2
+        self.screen(self.FIXV)
+        self.ready()
+        [new] = self.entry("SRC-PS")
+        ap = self.state()
+        self.assertIsNone(self.c.prescreen_gate(new, "SRC-PS", "d" * 40, None, ["scripts/a.py"], "e" * 40,
+                                                ap, {"SRC", "SRC-PS"}, {}))
+        self.assertEqual((len(self.entry("SRC-PS")), len(self.ev("autofix_queued"))), (1, 1))
+        [d] = ap["prescreen"]["days"].values()
+        self.assertEqual((d["fix"], d["fix_ignored"]), (2, 1))
+
+    def test_switch_off_never_calls(self):  # acceptance 6; negative 3
+        self.screen(AssertionError("called"))
+        (self.base / "pace.json").write_text(json.dumps({"train": False, "prescreen": False}), encoding="utf-8")
+        self.ready()
+        self.assertEqual(self.calls, [])
+        self.assertTrue(self.prompt("CLREV-SRC").exists())
+        self.assertNotIn("prescreen", self.state())
+
+
+for _n in [n for n in dir(TestReviewAutoFix) if n.startswith("test")]:
+    setattr(TestPrescreenGate, _n, None)  # run only the new tests, not the inherited ones again
+
+
 class TestReportPin(TestChain):
     """KONVREPORTPIN1: the review report a decision read is pinned and re-verified at each later chain step."""
 
