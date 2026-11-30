@@ -365,8 +365,8 @@ class RepoTests(unittest.TestCase):
                       and "talk_home" in p.read_text(encoding="utf-8"))
 
     def test_nothing_in_the_app_imports_the_module(self):
-        # talk_stt reuses talk_home's path and lock guards; it is the only allowed consumer
-        self.assertEqual(self._users(REPO / "jarvis"), ["talk_stt.py"])
+        # talk_stt reuses talk_home's path and lock guards; talk_box_store (BRAINTOOLSRV1B) writes its inbox
+        self.assertEqual(self._users(REPO / "jarvis"), ["talk_box_store.py", "talk_stt.py"])
 
     def test_a_second_consumer_fails_the_guard(self):
         with tempfile.TemporaryDirectory() as tmp:

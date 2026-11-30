@@ -432,11 +432,13 @@ class StaticTests(unittest.TestCase):
 
 
 SESSION = ROOT / "jarvis" / "brain_session.py"  # BRAINALIGN1B: imports TOOL_NAMES only (pinned in its test)
+SERVE = ROOT / "jarvis" / "brain_serve.py"  # BRAINTOOLSRV1B: the server entry (serve + real_tools)
+BOX_STORE = ROOT / "jarvis" / "talk_box_store.py"  # BRAINTOOLSRV1B: reads MAX_RECORD_BYTES only
 
 
 def mentions(paths):
     """Paths that name brain_tools, except the module itself and the one exempt session file."""
-    return [str(p) for p in paths if p not in (SOURCE, SESSION)
+    return [str(p) for p in paths if p not in (SOURCE, SESSION, SERVE, BOX_STORE)
             and "brain_tools" in p.read_text(encoding="utf-8", errors="replace")]
 
 

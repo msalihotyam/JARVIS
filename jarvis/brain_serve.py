@@ -1,0 +1,89 @@
+"""Brain tool server entry (BRAINTOOLSRV1B).
+
+``python -m jarvis.brain_serve --root <brain root> --home <service root> --record <file>``
+starts the brain tool server's stdio MCP loop with the real read-only tools and
+the talk box store as its ``propose`` writer, nothing more. All three flags are
+required, once each. ``--record`` is accepted and ignored until BRAINRECORD1.
+Any refusal is exit 2 with one stderr line and no server. stdout carries only
+the server's bytes; diagnostics never include file contents. No env reads.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from jarvis import brain_tools, talk_box_store
+
+FLAGS = ("--root", "--home", "--record")
+USAGE = "brain_serve: usage: --root <brain root> --home <service root> --record <file>"
+
+
+def main(argv=None, *, stdin=None, stdout=None, stderr=None, serve=None) -> int:
+    err = sys.stderr if stderr is None else stderr
+    try:
+        return _main(sys.argv[1:] if argv is None else argv, stdin, stdout, err, serve)
+    except Exception:  # fail closed: one line, no traceback
+        _say(err, "brain_serve: internal error")
+        return 2
+
+
+def _main(argv, stdin, stdout, err, serve) -> int:
+    flags = _parse(argv)
+    if flags is None:
+        return _say(err, USAGE)
+    root = _folder(flags["--root"])
+    if root is None:
+        return _say(err, "brain_serve: --root must be an existing absolute folder")
+    home = _folder(flags["--home"])
+    if home is None:
+        return _say(err, "brain_serve: --home must be an existing absolute folder")
+    record = _lexical(flags["--record"])
+    if record is None or not record.parent.is_dir():
+        return _say(err, "brain_serve: --record parent folder must exist")
+    store = talk_box_store.open_box(str(home))
+    if type(store) is talk_box_store.Refused:
+        return _say(err, "brain_serve: home refused: " + store.reason)
+    run = brain_tools.serve if serve is None else serve
+    run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
+        brain_tools.real_tools(str(root), store))
+    return 0
+
+
+def _parse(argv):
+    if type(argv) not in (list, tuple) or len(argv) != 2 * len(FLAGS):
+        return None
+    flags = {}
+    for flag, value in zip(argv[0::2], argv[1::2]):
+        if flag not in FLAGS or flag in flags or type(value) is not str:
+            return None  # unknown, extra or repeated
+        flags[flag] = value
+    return flags
+
+
+def _lexical(text):
+    """Absolute, no "..", not UNC (or \\\\?\\ / \\\\.\\): a Path, else None. No filesystem access."""
+    if not text or "\x00" in text or text[:2] in ("\\\\", "//", "\\/", "/\\"):
+        return None
+    path = Path(text)
+    if not path.is_absolute() or ".." in path.parts:
+        return None
+    return path
+
+
+def _folder(text):
+    path = _lexical(text)
+    return path if path is not None and path.is_dir() else None
+
+
+def _say(err, line) -> int:
+    try:
+        err.write(line + "\n")
+        err.flush()
+    except Exception:
+        pass
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_serve.ArgvTests": 1.0,
+    "tests.test_brain_serve.ServeTests": 1.0,
+    "tests.test_brain_serve.SourceTests": 1.0,
+    "tests.test_talk_box_store.LayoutRefusalTests": 1.0,
+    "tests.test_talk_box_store.StoreTests": 1.0
+  }
+}
