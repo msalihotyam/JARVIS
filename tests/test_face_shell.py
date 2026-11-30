@@ -87,6 +87,8 @@ MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", 
                "threading", "wave"}
 # FACEWIRE1C pure wire codec: bytes <-> port records; no socket, no HTTP, no file, no process.
 WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
+# FACECONNECT1 service choice: decides only; the shell injects the factories (no net_client, no network here).
+CONNECT_IMPORTS = {"jarvis.face.keystore", "jarvis.face.port"}
 # FACENETC1C remote service: plain HTTP via urllib/http.client to one checked address; bytes only through wire.
 NET_CLIENT_IMPORTS = {"http.client", "threading", "time", "urllib.request", "jarvis.face.keystore",
                       "jarvis.face.port", "jarvis.face.wire"}
@@ -117,7 +119,9 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "pathlib": {"Path"}, "PySide6.QtGui": {"QGuiApplication"},
                     "PySide6.QtCore": {"QLockFile"},           # FACESHELL2FIX3 F5: the sample instance lock only
                     "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
-                    "jarvis.face": {"geometry", "view"}}
+                    "jarvis.face": {"geometry", "view"},
+                    # FACECONNECT1: the service choice and its remote factory, module level (the walk is whole-file)
+                    "jarvis.face.connect": {"jarvis.face.connect"}, "jarvis.face.net_client": {"jarvis.face.net_client"}}
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 
@@ -180,6 +184,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in WIRE_IMPORTS
     if file_name == "net_client.py":
         return module in NET_CLIENT_IMPORTS
+    if file_name == "connect.py":  # FACECONNECT1: exactly "import jarvis.face.<keystore|port> as ..."
+        return module in CONNECT_IMPORTS and names == {module}
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
@@ -211,7 +217,8 @@ class StaticTests(unittest.TestCase):
         # This branch needs no imports beyond the shared pure allowance.
         self.assertFalse(imports.keys() - PURE_IMPORTS)
         for file in FACE.glob("*.py"):
-            if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py", "net_client.py", "view.py"}:  # FACEBIND1 grant
+            if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py", "net_client.py", "view.py",
+                             "connect.py"}:  # FACEBIND1 grant
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
@@ -240,6 +247,24 @@ class StaticTests(unittest.TestCase):
             with self.subTest(file=file.name, names="face"):
                 self.assertFalse(_import_ok(file.name, "jarvis.face", {"composer", "md_blocks", "tokens"}))
 
+    def test_connect_import_allowance_is_exact_and_scoped(self) -> None:  # FACECONNECT1
+        used = dict(_imports((FACE / "connect.py").read_text(encoding="utf-8")))
+        self.assertEqual(used, {"jarvis.face.keystore": {"jarvis.face.keystore"},
+                                "jarvis.face.port": {"jarvis.face.port"}})
+        for module in ("socket", "http.client", "urllib.request", "subprocess", "threading", "os",
+                       "jarvis.face.net_client", "jarvis.face.wire", "jarvis.face.local_service"):
+            self.assertFalse(_import_ok("connect.py", module, {module}), module)
+        self.assertFalse(_import_ok("connect.py", "jarvis.face", {"keystore", "port"}))
+        self.assertFalse(_import_ok("connect.py", "jarvis.face.keystore", {"default"}))
+        keystore_owners = {"connect.py", "local_pair.py", "net_client.py"}  # their own branches name keystore
+        for file in FACE.glob("*.py"):  # connect's extra module stays refused for every other face file
+            if file.name in keystore_owners:
+                continue
+            with self.subTest(file=file.name):
+                self.assertFalse(_import_ok(file.name, "jarvis.face.keystore", {"jarvis.face.keystore"}))
+        self.assertTrue(_import_ok("shell.py", "jarvis.face.connect", {"jarvis.face.connect"}))
+        self.assertFalse(_import_ok("view.py", "jarvis.face.connect", {"jarvis.face.connect"}))
+
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
             for module, names in _imports(source):
@@ -257,8 +282,9 @@ class StaticTests(unittest.TestCase):
         self.assertTrue(_import_ok("draft_insert.py", "dataclasses", {"dataclass"}))
         self.assertFalse(_import_ok("draft_insert.py", "math", {"math"}))
         self.assertFalse(_import_ok("draft_insert.py", "jarvis.face.port", {"jarvis.face.port"}))
-        # Files whose own allowance already names jarvis.face.port (pair_form.py branch, WIRE_IMPORTS, LOCAL_SERVICE_IMPORTS, NET_CLIENT_IMPORTS, VIEW_IMPORTS).
-        port_owners = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py"}
+        # Files whose own allowance already names jarvis.face.port (pair_form.py branch, WIRE_IMPORTS, LOCAL_SERVICE_IMPORTS, NET_CLIENT_IMPORTS, VIEW_IMPORTS,
+        # CONNECT_IMPORTS).
+        port_owners = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py", "connect.py"}
         for path in FACE.glob("*.py"):
             for module in ("socket", "subprocess", "sqlite3", "jarvis.face.port"):
                 if module == "jarvis.face.port" and path.name in port_owners:
@@ -619,7 +645,8 @@ class StaticTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertFalse(_import_ok("pair_show.py", module, {module}))
         # Math already has a general allowance, so this branch grants no extra imports.
-        port_granted = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py"}  # own branches grant jarvis.face.port
+        port_granted = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py",
+                        "connect.py"}  # own branches grant jarvis.face.port
         for name in port_granted & {p.name for p in FACE.glob("*.py")}:  # a stale skip must not hide a later change
             self.assertTrue(_import_ok(name, "jarvis.face.port", {"jarvis.face.port"}))
         for path in FACE.glob("*.py"):

@@ -1,6 +1,7 @@
 """FACESHELL2: the window shell. Three fixed states (ring, reader, full); hosts components only.
 
-python -m jarvis.face.shell            reader with LocalService.default(), else FakeService + "örnek veri"
+python -m jarvis.face.shell            reader on the paired server, else LocalService.default(), else unpaired
+python -m jarvis.face.shell --sample   reader on sample data ("örnek veri") only on request
 python -m jarvis.face.shell --check    load once offscreen-safe and exit 0
 python -m jarvis.face.shell --shots D  write ring.png, reader.png, full.png from sample data into D
 """
@@ -17,6 +18,8 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 
 from jarvis.face import geometry, view
+import jarvis.face.connect as connect                # module level: the import guards walk the whole file
+import jarvis.face.net_client as net_client
 
 QML = Path(__file__).resolve().parent / "qml" / "FaceWindow.qml"
 ROOT = Path(__file__).resolve().parents[2]          # same default root as service_host --root
@@ -187,26 +190,30 @@ def main(argv=None) -> int:
             print("--shots: save failed", file=sys.stderr)
             return 1
         return 0
-    try:
-        # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
-        from jarvis.face import local_service
-        service = local_service.LocalService.default(ROOT, _NoBrain())
-    except (ImportError, Exception):                    # no local service or any build failure -> sample data
-        service = view.port.Refusal("unavailable")
-    sample = isinstance(service, view.port.Refusal)
-    if sample and service.reason == "busy":             # one window per process: the service lock
+    def local_factory():
+        try:
+            # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
+            from jarvis.face import local_service
+            return local_service.LocalService.default(ROOT, _NoBrain())
+        except (ImportError, Exception):                # no local service or any build failure -> not local
+            return None
+
+    choice = connect.choose(connect.keystore.default(), net_client.RemoteService, local_factory,
+                            sample="--sample" in argv, sample_source=sample_service)
+    if choice.mode == "unpaired" and choice.service.reason == "busy":   # one window per process: the service lock
         print(BUSY, file=sys.stderr)
         return 3
     lock = None
-    if sample:
+    if choice.mode != "local":                          # remote, unpaired and sample windows hold the window lock
         SAMPLE_LOCK.parent.mkdir(parents=True, exist_ok=True)
         lock = QLockFile(str(SAMPLE_LOCK))
         if not lock.tryLock(0):
             print(BUSY, file=sys.stderr)
             return 3
-        service = sample_service()
-    win, _face = build(engine, service, time.monotonic,
-                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=sample)
+    win, _face = build(engine, choice.service, time.monotonic,
+                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample")
+    win.setProperty("connectMode", choice.mode)
+    win.setProperty("connectAddress", choice.address)
     engine.quit.connect(app.quit)
     win.show()
     code = app.exec()

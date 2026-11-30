@@ -484,25 +484,42 @@ class ShotsTests(unittest.TestCase):
 
 
 class BusyTests(unittest.TestCase):
+    # FACECONNECT1: no flag, no key and no local service -> unpaired (sample=False); sample data only on
+    # --sample; every window except a local one holds the window lock. Never ROOT/talk, never LOCALAPPDATA.
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)   # a held lock file may outlive the test
         self.addCleanup(tmp.cleanup)
         self.lock_path = Path(tmp.name) / "face-sample.lock"
-        patcher = mock.patch.object(shell, "SAMPLE_LOCK", self.lock_path)   # never ROOT/talk/state
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (mock.patch.object(shell, "SAMPLE_LOCK", self.lock_path),   # never ROOT/talk/state
+                        mock.patch.object(shell.connect.keystore, "default", return_value=self.store())):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def test_a_second_sample_window_exits_with_a_message(self) -> None:
+    @staticmethod
+    def store(key=None, address=None):
+        store = mock.Mock()
+        store.load.return_value = shell.connect.keystore.Refusal("no key") if key is None else key
+        store.load_address.return_value = address
+        return store
+
+    def started(self, argv, **patches):
+        """main(argv) until build: (build mock, QLockFile mock); build raises Stop so nothing is shown."""
+        class Stop(Exception):
+            pass
+        with mock.patch.object(shell, "build", side_effect=Stop) as build,                 mock.patch.object(shell, "QLockFile", wraps=QLockFile) as lock:
+            with self.assertRaises(Stop):
+                shell.main(argv)
+        return build, lock
+
+    def test_a_second_unpaired_window_exits_with_a_message(self) -> None:
         from jarvis.face import local_service
         held = QLockFile(str(self.lock_path))
         self.assertTrue(held.tryLock(0))
         self.addCleanup(held.unlock)
         err = io.StringIO()
         with mock.patch.object(local_service.LocalService, "default",
-                               return_value=view.port.Refusal("unavailable")), \
-                mock.patch.object(shell, "build", side_effect=AssertionError("built")) as build, \
-                contextlib.redirect_stderr(err):
-            self.assertEqual(3, shell.main([]))                 # F5: the sample fallback holds a lock too
+                               return_value=view.port.Refusal("unavailable")),                 mock.patch.object(shell, "build", side_effect=AssertionError("built")) as build,                 contextlib.redirect_stderr(err):
+            self.assertEqual(3, shell.main([]))                 # the unpaired window holds the lock too
         build.assert_not_called()
         self.assertIn(shell.BUSY, err.getvalue())
 
@@ -514,8 +531,8 @@ class BusyTests(unittest.TestCase):
             self.assertEqual(3, shell.main([]))
         self.assertIn(shell.BUSY, err.getvalue())
 
-    def test_a_client_pack_without_local_service_starts_on_sample_data(self) -> None:
-        # FACESHELL2FIX2: the face pack has no local_service -> ImportError -> sample data, no service built
+    def test_a_client_pack_without_local_service_starts_unpaired(self) -> None:
+        # FACESHELL2FIX2 intent kept: the face pack has no local_service -> ImportError -> still starts
         import builtins
         from jarvis.face import local_service
         real_import = builtins.__import__
@@ -525,28 +542,57 @@ class BusyTests(unittest.TestCase):
                 raise ImportError("no local_service in the client pack")
             return real_import(name, globals, locals, fromlist, level)
 
-        class Stop(Exception):
-            pass
-        with mock.patch.object(local_service.LocalService, "default") as default, \
-                mock.patch.object(builtins, "__import__", no_local_service), \
-                mock.patch.object(shell, "build", side_effect=Stop) as build:
-            with self.assertRaises(Stop):
-                shell.main([])
+        with mock.patch.object(local_service.LocalService, "default") as default,                 mock.patch.object(builtins, "__import__", no_local_service):
+            build, lock = self.started([])
         default.assert_not_called()
+        self.assertIs(False, build.call_args.kwargs["sample"])
+        self.assertIs(shell.connect.UnpairedService, type(build.call_args.args[1]))
+        lock.assert_called_once_with(str(self.lock_path))
+
+    def test_a_local_service_build_failure_starts_unpaired(self) -> None:
+        from jarvis.face import local_service
+        with mock.patch.object(local_service.LocalService, "default", side_effect=RuntimeError("boom")):
+            build, _lock = self.started([])
+        self.assertIs(False, build.call_args.kwargs["sample"])
+        self.assertIs(shell.connect.UnpairedService, type(build.call_args.args[1]))
+
+    def test_sample_data_only_on_the_flag(self) -> None:
+        from jarvis.face import local_service
+        with mock.patch.object(local_service.LocalService, "default") as default:
+            build, lock = self.started(["--sample"])
+        default.assert_not_called()
+        shell.connect.keystore.default.return_value.load.assert_not_called()
         self.assertIs(True, build.call_args.kwargs["sample"])
         self.assertIs(type(shell.sample_service()), type(build.call_args.args[1]))
+        lock.assert_called_once_with(str(self.lock_path))
 
-    def test_a_local_service_build_failure_still_starts_on_sample_data(self) -> None:
-        # FACESHELL2FIX2 F2: the handler keeps "any build failure -> sample data", not only ImportError
+    def test_a_local_window_takes_no_window_lock(self) -> None:
         from jarvis.face import local_service
+        local = view.port.FakeService([])
+        with mock.patch.object(local_service.LocalService, "default", return_value=local):
+            build, lock = self.started([])
+        self.assertIs(local, build.call_args.args[1])
+        self.assertIs(False, build.call_args.kwargs["sample"])
+        lock.assert_not_called()
+
+    def test_a_paired_window_opens_remote_and_names_mode_and_address(self) -> None:
+        keystore = shell.connect.keystore
+        shell.connect.keystore.default.return_value = self.store(keystore.DeviceKey("k" * 32), ("127.0.0.1", 8765))
+        remote = view.port.FakeService([])
 
         class Stop(Exception):
             pass
-        with mock.patch.object(local_service.LocalService, "default", side_effect=RuntimeError("boom")), \
-                mock.patch.object(shell, "build", side_effect=Stop) as build:
+        win = mock.MagicMock()
+        win.show.side_effect = Stop
+        with mock.patch.object(shell.net_client, "RemoteService", return_value=remote) as factory,                 mock.patch.object(shell, "build", return_value=(win, None)) as build,                 mock.patch.object(shell, "QLockFile", wraps=QLockFile) as lock:
             with self.assertRaises(Stop):
                 shell.main([])
-        self.assertIs(True, build.call_args.kwargs["sample"])
+        factory.assert_called_once_with("127.0.0.1", 8765, "k" * 32)
+        self.assertIs(remote, build.call_args.args[1])
+        self.assertIs(False, build.call_args.kwargs["sample"])
+        win.setProperty.assert_any_call("connectMode", "remote")
+        win.setProperty.assert_any_call("connectAddress", "127.0.0.1")
+        lock.assert_called_once_with(str(self.lock_path))
 
 
 if __name__ == "__main__":

@@ -466,6 +466,15 @@ class SafetyTests(unittest.TestCase):
             with self.subTest(parts=parts):
                 self.assertEqual(guarded_port_imports(source, parts), [1])
 
+    def test_face_connect_may_import_port_only_at_its_exact_path(self):  # FACECONNECT1
+        source = "import jarvis.face.port as face_port"
+        self.assertEqual(guarded_port_imports(source, ("jarvis", "face", "connect")), [])
+        for parts in (("jarvis", "connect"), ("jarvis", "work", "connect"), ("jarvis", "face", "sub", "connect"),
+                      ("jarvis", "work", "face", "connect"), ("jarvis", "face", "connect2"),
+                      ("jarvis", "face", "Connect")):
+            with self.subTest(parts=parts):
+                self.assertEqual(guarded_port_imports(source, parts), [1])
+
     def test_only_the_window_service_is_exempt_from_the_guard(self):
         self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "local_service.py"))
         self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "port.py"))
@@ -523,8 +532,9 @@ def port_imports(source, parts):
 
 def guarded_port_imports(source, parts):
     """port_imports, except the app modules allowed to import the port: jarvis/face/wire.py (FRONT 1050 item j) and
-    jarvis/face/net_client.py (FACENETC1C: rebuilds every answer through the port records)."""
-    allowed = (("jarvis", "face", "wire"), ("jarvis", "face", "net_client"))
+    jarvis/face/net_client.py (FACENETC1C: rebuilds every answer through the port records) and
+    jarvis/face/connect.py (FACECONNECT1: the unpaired service's empty view and refusals)."""
+    allowed = (("jarvis", "face", "wire"), ("jarvis", "face", "net_client"), ("jarvis", "face", "connect"))
     return [] if parts in allowed else port_imports(source, parts)
 
 if __name__ == "__main__":
