@@ -29,7 +29,7 @@ import re
 import tempfile
 import types
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from jarvis import stage_git, write_scope
 from jarvis.notify import NotificationCore
@@ -519,13 +519,17 @@ def precheck(slice_id: str, spec_text: str, changed_files: Sequence[object], *,
         spec, bad = checker.parse_spec(spec_text)
         if bad is not None or spec is None or spec.lane != slice_id:
             return PrecheckResult(False, ("SPEC",))
-        findings = checker.check(spec, list(changed_files), dict(texts or {}), report, dict(facts or {}))
-        if type(findings) is not list:  # an empty non-list answer must not read as ok
+        answer: object = checker.check(spec, list(changed_files), dict(texts or {}), report, dict(facts or {}))
+        if type(answer) is not list:  # an empty non-list answer must not read as ok
             return None
-        names = {f.code for f in findings}
-        # CHECKER_ERROR is the checker failing (slice_precheck exit 2), not the slice.
-        if not all(type(n) is str for n in names) or "CHECKER_ERROR" in names:
-            return None
+        findings = cast("list[object]", answer)  # items are untrusted; each code is checked below
+        names: set[str] = set()
+        for finding in findings:
+            code: object = getattr(finding, "code", None)
+            # CHECKER_ERROR is the checker failing (slice_precheck exit 2), not the slice.
+            if type(code) is not str or code == "CHECKER_ERROR":
+                return None
+            names.add(code)
         return PrecheckResult(not names, tuple(sorted(names)))
     except Exception:  # the port contract is a typed result, never an exception
         return None

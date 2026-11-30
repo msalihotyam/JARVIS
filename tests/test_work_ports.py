@@ -1358,6 +1358,18 @@ class PrecheckPortTests(unittest.TestCase):
             self.assertIsNone(self.checked(answer), repr(answer))
         self.assertEqual(self.checked([F(code="SCOPE")]).names, ("SCOPE",))
 
+    def test_str_subclass_code_is_none_in_any_order(self):
+        # A set used to dedupe S("SCOPE") into an earlier plain "SCOPE", so the
+        # type check depended on finding order; every code is checked now.
+        from types import SimpleNamespace as F
+
+        class S(str):
+            pass
+        for answer in ([F(code="SCOPE"), F(code=S("SCOPE"))], [F(code=S("SCOPE")), F(code="SCOPE")],
+                       [F(code="SCOPE"), F(code=None)], [F(code="SCOPE"), object()]):
+            self.assertIsNone(self.checked(answer), repr(answer))
+        self.assertEqual(self.checked([F(code="SCOPE"), F(code="SCOPE")]).names, ("SCOPE",))
+
     def test_checker_error_reaches_gate_as_precheck_error(self):
         from types import SimpleNamespace as F
 
