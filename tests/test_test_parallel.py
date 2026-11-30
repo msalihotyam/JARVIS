@@ -209,5 +209,162 @@ class SliceDurationsTest(unittest.TestCase):
         self.assertEqual([u.seconds for shard in tp.shard_plan(units, 2) for u in shard], [42.5])
 
 
+class AggregateAttemptTest(unittest.TestCase):
+    """CIFLAKE1: --aggregate keeps one report per shard, from its highest run attempt (ci-shard-<n>-a<attempt>)."""
+
+    N = 16
+    NAMES = [f"tests.m{i:02d}" for i in range(1, N + 1)]
+    DISCOVERY = {"modules": {n.split(".")[1]: {"split": False, "classes": {"C": [f"{n}.C.t"]}} for n in NAMES},
+                 "errors": [], "serial": [f"{n}.C.t" for n in NAMES]}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plan = tp.shard_plan(tp.build_units(self.DISCOVERY, set(), {}), self.N)
+
+    def report(self, index, green=True, total=N):
+        ids = [t for u in self.plan[index - 1] for t in u.ids]
+        return {"shard": [index, total], "green": green, "wall": 1.0, "units": [u.label for u in self.plan[index - 1]],
+                "dispatched": ids, "ran": len(ids), "skipped": 0, "skips": [], "failures": 0 if green else 1,
+                "errors": 0, "accounted": True, "rule_d": "", "durations": [], "discovered": len(ids)}
+
+    def put(self, folder, data):
+        path = self.root / folder / "shard-report.json" if folder else self.root / "shard-report.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+
+    def others(self, suffix="-a1", skip=(7,)):
+        for i in range(1, self.N + 1):
+            if i not in skip:
+                self.put(f"ci-shard-{i}{suffix}", self.report(i))
+
+    def run_aggregate(self):
+        args = argparse.Namespace(aggregate=str(self.root), shards=self.N, python=sys.executable, durations=30,
+                                  write_durations="")
+        out = io.StringIO()
+        with mock.patch.object(tp, "discover", lambda _: self.NAMES), \
+                mock.patch.object(tp, "discover_tests", lambda *a, **k: self.DISCOVERY), \
+                mock.patch.object(tp, "ui_modules", lambda _: set()), \
+                mock.patch.object(tp, "load_durations", lambda *a, **k: {}), contextlib.redirect_stdout(out):
+            code = tp.aggregate(args)
+        return code, out.getvalue().splitlines()
+
+    def shard7(self, lines):
+        return [ln for ln in lines if ln.startswith("shard 7/16:")]
+
+    def test_later_attempt_green_wins_and_attempt_1_red_does_not_leak(self):
+        self.others()
+        self.put("ci-shard-7-a1", self.report(7, green=False))
+        self.put("ci-shard-7-a2", self.report(7))
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (0, "OK"), lines)
+        self.assertTrue(self.shard7(lines)[0].endswith(", attempt 2"), lines)
+        self.assertIn("Ran 16 tests over 16 shards", "\n".join(lines))
+        self.assertFalse([ln for ln in lines if ln.startswith("PROBLEM")])
+
+    def test_attempts_compare_as_numbers_not_path_order(self):
+        self.others()
+        self.put("ci-shard-7-a9", self.report(7))
+        self.put("ci-shard-7-a10", self.report(7, green=False))  # "a10" sorts before "a9"
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (1, "FAILED"))
+        self.assertIn("PROBLEM: shard 7/16: red", lines)
+        self.assertTrue(self.shard7(lines)[0].endswith(", attempt 10"), lines)
+
+    def test_success_lists_the_attempt_used_per_shard(self):
+        self.others(suffix="-a3", skip=())
+        code, lines = self.run_aggregate()
+        self.assertEqual(code, 0, lines)
+        per_shard = [ln for ln in lines if ln.startswith("shard ")]
+        self.assertEqual(len(per_shard), 16)
+        self.assertTrue(all(ln.endswith(", attempt 3") for ln in per_shard), per_shard)
+
+    def test_old_names_without_suffix_are_attempt_1(self):
+        self.others(suffix="", skip=())
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (0, "OK"), lines)
+        self.assertTrue(self.shard7(lines)[0].endswith(", attempt 1"))
+        self.put("ci-shard-7-a2", self.report(7, green=False))  # an old-name attempt 1 loses to a suffixed attempt 2
+        self.assertEqual(self.run_aggregate()[0], 1)
+
+    def test_report_at_the_root_is_attempt_1(self):
+        self.others()
+        self.put("", self.report(7))
+        code, lines = self.run_aggregate()
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(self.shard7(lines)[0].endswith(", attempt 1"))
+
+    def test_missing_shard_fails_naming_it(self):
+        self.others()
+        code, lines = self.run_aggregate()
+        self.assertEqual((code, lines[-1]), (1, "FAILED"))
+        self.assertIn("PROBLEM: shard 7/16: no report", lines)
+
+    def test_duplicate_within_one_attempt_fails(self):
+        self.others()
+        self.put("ci-shard-7", self.report(7))
+        self.put("ci-shard-7-a1", self.report(7))
+        code, lines = self.run_aggregate()
+        self.assertEqual(code, 1)
+        self.assertIn("PROBLEM: shard 7/16: 2 reports in attempt 1", lines)
+
+    def test_reports_for_another_shard_count_fail(self):
+        for total, index in ((15, 15), (17, 17), (17, 3)):
+            with self.subTest(total=total, index=index):
+                self.setUp()
+                self.others(skip=())
+                report = self.report(min(index, 16), total=total)
+                report["shard"] = [index, total]
+                self.put(f"ci-shard-{index}-a2", report)
+                code, lines = self.run_aggregate()
+                self.assertEqual(code, 1)
+                self.assertIn(f"PROBLEM: 1 shard reports do not fit the plan's 16 shards: {index}/{total}", lines)
+
+    def test_hostile_reports_are_skipped_never_raised(self):
+        from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, deep_json, each
+
+        def check(value):
+            self.setUp()
+            self.others()
+            if isinstance(value, str) and value not in HOSTILE_NUMBERS:
+                self.put("ci-shard-7-a2", value)
+            else:
+                report = self.report(7)
+                report["shard"] = [value, 16]
+                self.put("ci-shard-7-a2", json.dumps(report, allow_nan=True))
+            code, lines = self.run_aggregate()
+            self.assertEqual(code, 1)
+            self.assertTrue([ln for ln in lines if ln.startswith("PROBLEM: ")], lines)
+
+        each(self, HOSTILE_JSON + (deep_json(), "{not json", "[]") + HOSTILE_NUMBERS, check)
+
+
+class WorkflowArtifactNameTest(unittest.TestCase):
+    """CIFLAKE1: the shard artifact carries the run attempt; nothing else in the workflow moved."""
+
+    TEXT = (SCRIPT.parents[1] / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+
+    def test_shard_artifact_name_has_the_attempt(self):
+        self.assertIn("name: ci-shard-${{ matrix.shard }}-a${{ github.run_attempt }}\n", self.TEXT)
+        self.assertNotIn("name: ci-shard-${{ matrix.shard }}\n", self.TEXT)
+        try:
+            import yaml
+        except ImportError:
+            return
+        doc = yaml.safe_load(self.TEXT)
+        upload = [s for s in doc["jobs"]["shard"]["steps"] if "upload-artifact" in s.get("uses", "")]
+        self.assertEqual(upload[0]["with"]["name"], "ci-shard-${{ matrix.shard }}-a${{ github.run_attempt }}")
+
+    def test_the_rest_is_unchanged(self):
+        for needle in ('branches: ["ci/**"]', "workflow_dispatch:", "pattern: ci-shard-*", "path: shards",
+                       "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]",
+                       "--aggregate shards --shards 16", "cache-dependency-path: build/ci-pins.txt",
+                       "name: ci-os-shadow\n"):
+            self.assertIn(needle, self.TEXT)
+        import re
+        self.assertEqual([int(n) for n in re.findall(r"timeout-minutes: (\d+)", self.TEXT)], [90, 30, 15, 60])
+
+
 if __name__ == "__main__":
     unittest.main()

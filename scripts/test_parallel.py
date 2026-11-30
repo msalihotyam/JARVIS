@@ -1242,6 +1242,15 @@ def _gate_skips(shard: str, report: dict) -> list[str]:
     return problems
 
 
+_ARTIFACT = re.compile(r"ci-shard-(\d+)(?:-a(\d+))?")
+
+
+def _attempt(file: Path, directory: Path) -> int:
+    """CIFLAKE1: the run attempt from the artifact folder ci-shard-<n>-a<attempt>; an old name or none is attempt 1."""
+    match = _ARTIFACT.fullmatch(file.relative_to(directory).parts[0])
+    return int(match.group(2)) if match and match.group(2) else 1
+
+
 def aggregate(args) -> int:
     """CI's final job: every shard's report against a fresh discovery and the same plan; one result."""
     directory = Path(args.aggregate)
@@ -1251,15 +1260,30 @@ def aggregate(args) -> int:
     expected = discovered_ids(discovery)
     units = build_units(discovery, ui_modules(names), load_durations(), load_durations(key="tests"))
     plan = shard_plan(units, shards) if shards > 0 else []
-    reports = {}
+    # CIFLAKE1: one report per shard, from its highest run attempt (compared as numbers, never by path order).
+    found: dict = collections.defaultdict(lambda: collections.defaultdict(list))  # index -> attempt -> reports
+    outside = []
     for file in sorted(directory.rglob("*.json")):
         try:
             report = json.loads(file.read_text(encoding="utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        if isinstance(report, dict) and isinstance(report.get("shard"), list):
-            reports[tuple(report["shard"])] = report
+        shard = report.get("shard") if isinstance(report, dict) else None
+        if not (isinstance(shard, list) and len(shard) == 2 and all(type(n) is int for n in shard)):
+            continue
+        if shard[1] != shards or not 1 <= shard[0] <= shards:
+            outside.append(f"{shard[0]}/{shard[1]}")
+        else:
+            found[shard[0]][_attempt(file, directory)].append(report)
     problems = []
+    if outside:
+        problems.append(f"{len(outside)} shard reports do not fit the plan's {shards} shards: " + ", ".join(outside))
+    reports, used = {}, {}
+    for index, attempts in sorted(found.items()):
+        used[index] = max(attempts)
+        reports[index] = attempts[used[index]][0]
+        problems += [f"shard {index}/{shards}: {len(same)} reports in attempt {attempt}"
+                     for attempt, same in sorted(attempts.items()) if len(same) > 1]
     if discovery["errors"]:
         problems.append("discovery errors: " + "; ".join(discovery["errors"]))
     if collections.Counter(discovery["serial"]) != expected:
@@ -1269,7 +1293,7 @@ def aggregate(args) -> int:
     dispatched: collections.Counter = collections.Counter()
     print(f"{sum(expected.values())} tests discovered; {len(units)} units over {shards} shards")
     for index in range(1, shards + 1):
-        report = reports.get((index, shards))
+        report = reports.get(index)
         if report is None:
             problems.append(f"shard {index}/{shards}: no report")
             print(f"shard {index}/{shards}: NO REPORT")
@@ -1287,7 +1311,7 @@ def aggregate(args) -> int:
         print(f"shard {index}/{shards}: {'green' if report['green'] else 'RED'}, {report['ran']} tests in {report['wall']:.0f}s"
               f" (planned UI {planned_ui:.0f}s / other {planned_other:.0f}s;"
               f" skipped={report['skipped']}, failures={report['failures']}, errors={report['errors']})"
-              + (f", rule D: {report['rule_d']}" if report["rule_d"] else ""))
+              + (f", rule D: {report['rule_d']}" if report["rule_d"] else "") + f", attempt {used[index]}")
         problems += _gate_skips(f"shard {index}/{shards}", report)
     if dispatched != expected:
         _print_set_difference("the shards' dispatched ids", dispatched, expected)

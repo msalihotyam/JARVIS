@@ -91,7 +91,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ci-shard-${{ matrix.shard }}
+          name: ci-shard-${{ matrix.shard }}-a${{ github.run_attempt }}
           path: |
             shard-summary.txt
             shard-report.json
