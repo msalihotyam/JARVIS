@@ -357,8 +357,8 @@ def precheck_gate(port: Callable[..., object], slice_id: object,
         return CheckRefused("precheck_error", "slice id is not text")
     try:
         result = port(slice_id, spec_text, changed_files)
-    except Exception as exc:  # any port failure is a refusal, never a hand-off
-        return CheckRefused("precheck_error", f"port raised {type(exc).__name__}")
+    except Exception:  # any port failure is a refusal; read nothing off the hostile exception
+        return CheckRefused("precheck_error", "port raised")
     # getattr default: an instance made with __new__ has unset slots (AttributeError).
     ok = getattr(result, "ok", None) if type(result) is PrecheckResult else None
     names = getattr(result, "names", None) if type(result) is PrecheckResult else None

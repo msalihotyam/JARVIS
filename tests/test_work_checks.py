@@ -258,6 +258,34 @@ class PrecheckGateTests(unittest.TestCase):
             self.assertEqual(out.code, "precheck_error")
         each(self, junk[:1] + junk[2:], check)
 
+    def test_hostile_exception_is_fixed_precheck_error(self):
+        class Meta(type):
+            @property
+            def __name__(cls):
+                raise RuntimeError("meta")
+
+        class MetaErr(Exception, metaclass=Meta):
+            pass
+
+        class BadStr(Exception):
+            def __str__(self):
+                raise RuntimeError("str")
+            __repr__ = __str__
+
+            @property
+            def __class__(self):
+                raise RuntimeError("class")
+
+        secret = type("SECRET_FILE_TEXT_password\n\u0130", (ValueError,), {})
+        for exc in (MetaErr(), BadStr(), secret("token=abc"), OSError("C:\\secret")):
+            with self.subTest(exc=type(exc).__mro__[1].__name__):
+                out = self.gate(exc)
+                self.assertIsInstance(out, CheckRefused)
+                self.assertEqual((out.code, out.detail), ("precheck_error", "port raised"))
+        for exc in (KeyboardInterrupt(), SystemExit(3)):
+            with self.assertRaises(type(exc)):
+                self.gate(exc)
+
     def test_uninitialized_result_is_precheck_error(self):
         cls = work_checks.PrecheckResult
         bare, only_ok, only_names = cls.__new__(cls), cls.__new__(cls), cls.__new__(cls)
