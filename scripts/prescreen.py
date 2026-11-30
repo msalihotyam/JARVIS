@@ -149,9 +149,10 @@ def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TI
     runs as today. ledger.allows(ENVELOPE, worst_usd) must return True before sending;
     ledger.charge(ENVELOPE, tokens_in, tokens_out, usd) books every attempt after it."""
     req = build(spec_text, report_text, diff_stat, precheck)
-    if isinstance(req, Refused):
+    # bool, str, complex, nan, +-inf, 0 and anything over TIMEOUT_S are refused before any send
+    if isinstance(req, Refused) or type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_S:
         return _skip("input")
-    # upper bounds, the broker's rule: a request byte is never less than a token, nor a reply char
+    # upper bounds, the broker's rule: a token is never less than one UTF-8 byte (request or reply)
     tokens_in = len(json.dumps([req.system, list(req.messages)]).encode("utf-8"))
     try:
         allowed = ledger.allows(ENVELOPE, _usd(tokens_in, MAX_TOKENS)) is True
@@ -160,8 +161,15 @@ def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TI
     if not allowed:
         return _skip("envelope")
     COUNTERS["calls"] += 1
-    reply, failure = _send(send, req, timeout)
-    tokens_out = min(len(reply), MAX_TOKENS) if reply is not None else MAX_TOKENS
+    try:
+        reply, failure = _send(send, req, timeout)
+    except Exception:  # noqa: BLE001 - e.g. no thread could start; the attempt is still charged below
+        reply, failure = None, "send"
+    # bytes >= chars, so a long reply is capped without copying it; surrogatepass: a lone surrogate counts 3 bytes
+    if reply is None or len(reply) >= MAX_TOKENS:
+        tokens_out = MAX_TOKENS
+    else:
+        tokens_out = min(len(reply.encode("utf-8", "surrogatepass")), MAX_TOKENS)
     usd = _usd(tokens_in, tokens_out)
     COUNTERS["tokens_in"] += tokens_in
     COUNTERS["tokens_out"] += tokens_out

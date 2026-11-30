@@ -213,6 +213,51 @@ class RunTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(ledger.charged[0][2], 1200)
 
+    def test_bad_timeout_skipped_input_no_send_no_charge(self):
+        # PRESCREEN1FIX F1: an unusable timeout is refused before the ledger, so no send goes uncharged
+        bad = ("x", None, b"1", [1], True, False, 1j, float("nan"), float("inf"), float("-inf"),
+               0, 0.0, -1, 30.0001, 31, 10 ** 400)
+        for timeout in bad:
+            with self.subTest(timeout=repr(timeout)[:40]):
+                ps.COUNTERS.clear()
+                send, ledger = FakeSend(), FakeLedger()
+                self.assertEqual(self._run(send, ledger, timeout=timeout), ps.Skipped("input"))
+                self.assertEqual((send.calls, ledger.asked, ledger.charged), ([], [], []))
+                self.assertEqual(ps.COUNTERS["calls"], 0)
+        for timeout in (30, 30.0, 0.5, 1):
+            self.assertEqual(self._run(FakeSend(), FakeLedger(), timeout=timeout).status, "pass")
+
+    def test_send_machinery_error_skipped_and_charged_worst_case(self):
+        # PRESCREEN1FIX F1: a fault inside _send after calls++ still charges the worst case
+        class NoThread:
+            def __init__(self, *a, **k):
+                raise RuntimeError("can't start new thread")
+
+        real = ps.threading.Thread
+        ps.threading.Thread = NoThread
+        try:
+            ledger = FakeLedger()
+            self.assertEqual(self._run(FakeSend(), ledger), ps.Skipped("send"))
+        finally:
+            ps.threading.Thread = real
+        self.assertEqual(ledger.charged[0][2], 1200)
+        self.assertEqual(ps.COUNTERS["calls"], 1)
+
+    def test_non_ascii_reply_charged_by_utf8_bytes(self):
+        # PRESCREEN1FIX F2: a token is never less than a byte, a character can be several tokens
+        for detail in ("\U0001F600" * 300, "漢" * 300, "ışğüöç" * 50, "é" * 150, "\ud800" * 100):
+            with self.subTest(detail=detail[:4]):
+                reply = json.dumps({"status": "fix", "items": [{"check": "c", "detail": detail}]},
+                                   ensure_ascii=False)
+                ledger = FakeLedger()
+                self._run(FakeSend(reply), ledger)
+                want = min(len(reply.encode("utf-8", "surrogatepass")), 1200)
+                self.assertGreater(want, len(reply) if len(reply) < 1200 else 0)
+                self.assertEqual(ledger.charged[0][2], want)
+        ledger = FakeLedger()
+        self._run(FakeSend(PASS), ledger)
+        self.assertEqual(ledger.charged[0][2], len(PASS))  # ASCII unchanged
+
     def test_bad_reply_skipped(self):
         for reply in ("Sure! " + PASS, PASS + PASS, '{"status": "fix", "items": []}'):
             self.assertEqual(self._run(FakeSend(reply), FakeLedger()), ps.Skipped("bad_reply"))
