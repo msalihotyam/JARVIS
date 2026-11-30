@@ -421,9 +421,10 @@ class SafetyTests(unittest.TestCase):
         service = ROOT / "jarvis" / "face" / "local_service.py"
         self.assertTrue(port_imports(service.read_text(encoding="utf-8"), ("jarvis", "face", "local_service")))
         host = ROOT / "jarvis" / "face" / "service_host.py"  # FACEHOST1 grant: the host runs the window's service
+        shell = ROOT / "jarvis" / "face" / "shell.py"  # FACESHELL2 grant: the window shell builds the local service
 
         def names_service(path, text):  # the exact-path exception, the same predicate the scan uses
-            return path != host and "local_service" in text
+            return path not in (host, shell) and "local_service" in text
         for path in (ROOT / "jarvis").rglob("*.py"):
             if guard_exempt(path):
                 continue
@@ -433,8 +434,10 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(names_service(path, text), path)
         text = "from jarvis.face import local_service"
         self.assertFalse(names_service(ROOT / "jarvis" / "face" / "service_host.py", text))
+        self.assertFalse(names_service(ROOT / "jarvis" / "face" / "shell.py", text))
         for other in (ROOT / "jarvis" / "service_host.py", ROOT / "jarvis" / "work" / "service_host.py",
-                      ROOT / "jarvis" / "face" / "sub" / "service_host.py"):
+                      ROOT / "jarvis" / "face" / "sub" / "service_host.py", ROOT / "jarvis" / "shell.py",
+                      ROOT / "jarvis" / "work" / "shell.py", ROOT / "jarvis" / "face" / "sub" / "shell.py"):
             with self.subTest(other=str(other)):
                 self.assertTrue(names_service(other, text))
         source = "from jarvis.face.port import clean"

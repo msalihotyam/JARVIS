@@ -1,0 +1,328 @@
+"""FACESHELL2: the window shell - three fixed states, ring, reader, full; hosts components only."""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import re
+import subprocess  # nosec B404 - runs `python -m jarvis.face.shell --shots` offscreen
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
+
+from PySide6.QtCore import QObject, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtGui import QGuiApplication  # noqa: E402
+from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from jarvis.face import geometry, shell, view  # noqa: E402
+
+_APP = QApplication.instance() or QApplication([])
+ROOT = Path(__file__).resolve().parents[1]
+QML = ROOT / "jarvis" / "face" / "qml"
+AREAS = [(0, 0, 1920, 1040)]
+CLICKABLE = {"ringArea", "ringMic", "quitItem", "fullButton", "shrinkButton"}   # every shell control
+
+
+def pump(ms: int = 30) -> None:
+    QTest.qWait(ms)
+
+
+def geo(win) -> tuple:
+    return (win.x(), win.y(), win.width(), win.height())
+
+
+def long_service():
+    """Enough rows that the reading view can really scroll."""
+    rows = tuple(view.port.Row(f"r{i}", "text", "JARVIS", "", f"Satır {i} " * 20, "09:24") for i in range(40))
+    return view.port.FakeService([view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")])
+
+
+class ShellTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.warnings: list[str] = []
+        self.engine = QQmlApplicationEngine()
+        self.engine.warnings.connect(lambda errors: self.warnings.extend(e.toString() for e in errors))
+        previous = qInstallMessageHandler(self._message)
+        self.addCleanup(qInstallMessageHandler, previous)
+        self.store = shell.MemoryStore()
+        self.win, self.face = shell.build(self.engine, long_service() if "scroll" in self._testMethodName
+                                          else shell.sample_service(), lambda: 0.0, self.store,
+                                          AREAS, 1.0, sample=True)
+        self.win.setProperty("reducedMotion", True)
+        self.addCleanup(self._close)
+        self.win.show()
+        self.assertTrue(QTest.qWaitForWindowExposed(self.win))
+        pump(50)
+
+    def _message(self, kind, _context, text) -> None:
+        if kind != QtMsgType.QtDebugMsg and re.search(r"\.qml|QML|Binding loop|Polish loop|Layout", text):
+            self.warnings.append(text)
+
+    def _close(self) -> None:
+        self.win.setProperty("quitting", True)
+        self.win.close()
+        self.engine.deleteLater()
+        pump(10)
+
+    def tearDown(self) -> None:
+        self.assertEqual([], self.warnings)              # negative 1: zero QML warnings in every state
+
+    def item(self, name: str):
+        found = self.win.findChild(QObject, name)
+        self.assertIsNotNone(found, name)
+        return found
+
+    def go(self, name: str) -> None:
+        self.assertTrue(self.win.go(name))
+        pump(50)
+        self.assertEqual(name, self.win.property("shellState"))
+
+    def at(self, name: str, dx: int = 0):
+        item = self.item(name)
+        return item.mapToScene(QPointF(item.width() / 2 + dx, item.height() / 2)).toPoint()
+
+    def click(self, name: str, button=Qt.MouseButton.LeftButton) -> None:
+        self.assertTrue(self.item(name).isVisible(), name)
+        QTest.mouseClick(self.win, button, Qt.KeyboardModifier.NoModifier, self.at(name))
+        pump()
+
+    def rect(self, name: str) -> tuple:
+        r = geometry.rect(name, AREAS, 1.0, self.store.load() if name == "ring" else None)
+        return (r.x, r.y, r.width, r.height)
+
+    def visible_controls(self) -> set:
+        return {n for n in CLICKABLE if self.win.findChild(QObject, n) is not None
+                and self.win.findChild(QObject, n).property("visible")}
+
+    def test_states_are_fixed_rects_and_an_outside_resize_is_put_back(self) -> None:
+        for name in ("ring", "reader", "full", "reader"):
+            with self.subTest(state=name):
+                self.go(name)
+                self.assertEqual(self.rect(name), geo(self.win))
+                self.assertEqual(self.win.minimumWidth(), self.win.maximumWidth())
+                self.assertEqual(self.win.minimumHeight(), self.win.maximumHeight())
+                self.assertTrue(self.win.flags() & Qt.WindowType.FramelessWindowHint)
+                self.assertFalse(self.win.flags() & Qt.WindowType.WindowMaximizeButtonHint)
+                self.win.setProperty("width", self.win.width() + 50)
+                pump(50)
+                self.assertEqual(self.rect(name), geo(self.win))
+        self.assertFalse(self.win.go("bogus"))           # negative 3: an unknown state is refused
+        self.assertEqual("reader", self.win.property("shellState"))
+
+    def test_a_change_while_animating_is_queued(self) -> None:
+        self.win.setProperty("reducedMotion", False)
+        self.assertTrue(self.win.go("full"))
+        self.assertTrue(self.win.property("animating"))
+        self.assertTrue(self.win.go("ring"))
+        self.assertEqual("ring", self.win.property("pending"))
+        self.assertEqual("full", self.win.property("shellState"))
+        for _ in range(250):
+            if self.win.property("shellState") == "ring" and not self.win.property("animating"):
+                break
+            pump(20)
+        self.assertFalse(self.win.property("animating"))
+        self.assertEqual(self.rect("ring"), geo(self.win))
+
+    def test_reduced_motion_is_instant(self) -> None:
+        self.win.go("full")
+        self.assertFalse(self.win.property("animating"))
+        self.assertEqual(self.rect("full"), geo(self.win))
+
+    def test_only_the_ring_is_on_top(self) -> None:
+        for name, on_top in (("ring", True), ("reader", False), ("full", False), ("ring", True)):
+            with self.subTest(state=name):
+                self.go(name)
+                self.assertEqual(on_top, bool(self.win.flags() & Qt.WindowType.WindowStaysOnTopHint))
+
+    def test_ring_click_opens_the_reader_and_a_drag_moves_and_saves(self) -> None:
+        self.go("ring")
+        self.assertEqual(72, self.win.width())
+        self.assertTrue(self.item("statusRing").isVisible())
+        self.assertFalse(self.item("ringMic").isVisible())     # face.talkAvailable is False
+        self.assertEqual("JARVIS'i kapat", self.item("quitItem").property("text"))
+        start = self.at("ringArea")
+        QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+        for step in (4, 12, 30):
+            QTest.mouseMove(self.win, self.at("ringArea", step - 0))
+            pump(10)
+        QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
+        pump(50)
+        self.assertEqual("ring", self.win.property("shellState"))   # a drag is not a click
+        self.assertIsNotNone(self.store.load())
+        self.assertEqual(self.rect("ring"), geo(self.win))
+        self.click("ringArea")
+        self.assertEqual("reader", self.win.property("shellState"))
+
+    def test_a_ring_saved_off_every_screen_comes_back_at_the_default_corner(self) -> None:
+        default = shell.rects(AREAS, 1.0, None)["ring"]
+        self.assertEqual(default, shell.rects(AREAS, 1.0, (99999, -99999))["ring"])
+        self.assertEqual((100, 100), tuple(shell.rects(AREAS, 1.0, (100, 100))["ring"][k] for k in "xy"))
+        self.store.save((99999, -99999))
+        self.win.setProperty("rects", shell.rects(AREAS, 1.0, self.store.load()))
+        self.go("ring")
+        self.assertEqual((default["x"], default["y"]), (self.win.x(), self.win.y()))
+
+    def composer(self):
+        return self.item("footer").childItems()[0]
+
+    def test_reader_layout(self) -> None:
+        self.assertEqual(self.rect("reader"), geo(self.win))
+        self.assertEqual(880, self.win.width())
+        self.assertEqual(56, self.item("header").height())
+        self.assertEqual(14, self.item("panel").property("radius"))
+        self.assertEqual((640, 8), (self.composer().width(), self.composer().y()))
+        self.assertEqual(20, self.item("footer").height() - self.composer().height() - 8)
+        self.assertTrue(self.item("sampleTag").isVisible())
+        for name in ("headerMark", "focusLabel", "statusDot", "statusWord"):
+            self.assertTrue(self.item(name).isVisible(), name)
+
+    def test_full_layout(self) -> None:
+        self.go("full")
+        self.assertEqual(self.rect("full"), geo(self.win))
+        self.assertEqual(660, self.composer().width())
+        self.assertEqual(0, self.item("panel").property("radius"))
+        self.assertEqual("Pencereye dön", self.item("fullButton").property("label"))
+        for name in ("railSlot", "paneSlot"):
+            self.assertFalse(self.item(name).property("active"), name)
+            self.assertIsNone(self.item(name).property("item"), name)
+
+    def test_closing_reader_or_full_returns_to_the_ring(self) -> None:
+        for name in ("reader", "full"):
+            with self.subTest(state=name):
+                self.go(name)
+                self.win.close()
+                pump(50)
+                self.assertEqual("ring", self.win.property("shellState"))
+                self.assertTrue(self.win.isVisible())
+
+    def test_a_link_click_copies_the_address_and_never_opens_it(self) -> None:
+        QGuiApplication.clipboard().setText("")
+        self.face.linkRequested.emit("https://example.invalid/a")
+        pump()
+        self.assertEqual("https://example.invalid/a", QGuiApplication.clipboard().text())
+        self.assertEqual("Bağlantı kopyalandı", self.item("copyNotice").property("text"))
+        self.assertTrue(self.item("copyNotice").isVisible())
+
+    def find(self, item, kinds):
+        if item.metaObject().className().split("_")[0] in kinds:
+            return item
+        for child in item.childItems():
+            hit = self.find(child, kinds)
+            if hit is not None:
+                return hit
+        return None
+
+    def test_full_then_ring_then_click_gives_the_reader_back_with_scroll_and_draft(self) -> None:
+        field = self.find(self.composer(), {"QQuickTextArea", "QQuickTextEdit", "QQuickTextField"})
+        flick = self.find(self.item("panel"), {"QQuickListView", "QQuickFlickable"})
+        self.assertIsNotNone(field)
+        self.assertIsNotNone(flick)
+        field.setProperty("text", "taslak metin")
+        flick.setProperty("contentY", flick.property("contentY") - 300.0)   # up: the view stops following the end
+        pump()
+        scrolled = flick.property("contentY")
+        self.click("fullButton")
+        self.click("shrinkButton")
+        self.assertEqual("ring", self.win.property("shellState"))
+        self.click("ringArea")
+        self.assertEqual("reader", self.win.property("shellState"))
+        self.assertEqual("taslak metin", field.property("text"))
+        self.assertEqual(scrolled, flick.property("contentY"))
+
+    def test_only_allow_listed_controls_are_visible(self) -> None:
+        for name, allowed in (("reader", {"fullButton", "shrinkButton"}), ("ring", {"ringArea"}),
+                              ("full", {"fullButton", "shrinkButton"})):
+            with self.subTest(state=name):
+                self.go(name)
+                self.assertEqual(allowed, self.visible_controls())
+
+
+SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml")
+NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView", "statusRing",
+         "ringArea", "ringMic", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
+         "statusWord", "sampleTag", "fullButton", "shrinkButton"}
+
+
+class StaticTests(unittest.TestCase):
+    def test_qml_contract(self) -> None:
+        for name in SHELL_QML:
+            text = (QML / name).read_text(encoding="utf-8")
+            with self.subTest(file=name):
+                self.assertEqual(len(re.findall(r"\bText\s*\{", text)), text.count("Text.PlainText"))
+                for banned in ("pressAndHold", "Timer", "startSystemResize", "MaximizeButtonHint",
+                               "openUrlExternally", "Qt.resolvedUrl(\"http"):
+                    self.assertNotIn(banned, text)
+        face = (QML / "FaceWindow.qml").read_text(encoding="utf-8")
+        self.assertIn("Easing.BezierSpline", face)
+        self.assertIn("motion_window", face)
+
+    def test_object_names_are_exactly_the_allow_list(self) -> None:
+        found = set()
+        for name in SHELL_QML:
+            found |= set(re.findall(r'objectName:\s*"(\w+)"', (QML / name).read_text(encoding="utf-8")))
+        self.assertEqual(NAMES, found)
+        self.assertLessEqual(CLICKABLE, NAMES)
+
+    def test_shell_py_reaches_talk_brain_and_network_only_through_local_service(self) -> None:
+        import ast
+        tree = ast.parse((ROOT / "jarvis" / "face" / "shell.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                for mod in mods:
+                    self.assertNotRegex(mod, r"talk_|brain_|socket|urllib|http|requests|subprocess")
+                if isinstance(node, ast.ImportFrom) and node.module == "jarvis.face":
+                    self.assertEqual({"geometry", "local_service", "view"}, {a.name for a in node.names})
+
+    def test_only_the_shell_writes_the_clipboard(self) -> None:
+        face = ROOT / "jarvis" / "face"
+        writers = {p.name for p in face.rglob("*") if p.suffix in (".py", ".qml")
+                   and "clipboard" in p.read_text(encoding="utf-8").lower()}
+        self.assertEqual({"shell.py"}, writers)
+
+
+class ShotsTests(unittest.TestCase):
+    def test_refused_targets(self) -> None:
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: [p.unlink() for p in Path(tmp).glob("*")])
+        for directory, name in ((r"\\srv\share", "ring"), ("//srv/share", "ring"), (tmp + ":ads", "ring"),
+                                (os.path.join(tmp, "CON"), "ring"), (os.path.join(tmp, "nul.txt"), "ring"),
+                                (tmp, "../escape"), ("", "ring")):
+            with self.subTest(directory=directory, name=name):
+                self.assertIsNone(shell.shots_target(directory, name))
+        self.assertEqual(Path(tmp).resolve() / "ring.png", shell.shots_target(tmp, "ring"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(2, shell.main(["--shots", r"\\srv\share"]))
+        self.assertIn("refused path", err.getvalue())
+
+    def test_shots_writes_the_three_states_and_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_CONTROLS_STYLE="Basic")
+            done = subprocess.run([sys.executable, "-m", "jarvis.face.shell", "--shots", tmp],  # nosec B603
+                                  cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(0, done.returncode, done.stderr)
+            self.assertNotRegex(done.stderr, r"\.qml:\d+")
+            self.assertEqual(["full.png", "reader.png", "ring.png"], sorted(p.name for p in Path(tmp).iterdir()))
+            for p in Path(tmp).iterdir():
+                self.assertGreater(p.stat().st_size, 1000, p.name)
+
+
+class BusyTests(unittest.TestCase):
+    def test_a_second_start_exits_with_a_message(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(shell.local_service.LocalService, "default",
+                               return_value=view.port.Refusal("busy")), contextlib.redirect_stderr(err):
+            self.assertEqual(3, shell.main([]))
+        self.assertIn(shell.BUSY, err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

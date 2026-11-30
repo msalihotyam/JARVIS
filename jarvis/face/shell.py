@@ -1,43 +1,184 @@
-"""FACESHELL1: clickable empty shell of the new PC window, for Salih to look at.
+"""FACESHELL2: the window shell. Three fixed states (ring, reader, full); hosts components only.
 
-Sample data only: no backend, no file, network, microphone, clipboard or
-screen access; buttons change visual state only. The old JARVIS window
-(jarvis.ui) is neither imported nor touched.
-
-Run: python -m jarvis.face.shell        (--check loads, reports and exits)
+python -m jarvis.face.shell            reader with LocalService.default(), else FakeService + "örnek veri"
+python -m jarvis.face.shell --check    load once offscreen-safe and exit 0
+python -m jarvis.face.shell --shots D  write ring.png, reader.png, full.png from sample data into D
 """
 from __future__ import annotations
 
-import os
+import json
 import sys
+import time
 from pathlib import Path
 
-QML = Path(__file__).with_name("qml") / "FaceWindow.qml"
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickWindow
+
+from jarvis.face import geometry, local_service, view
+
+QML = Path(__file__).resolve().parent / "qml" / "FaceWindow.qml"
+ROOT = Path(__file__).resolve().parents[2]          # same default root as service_host --root
+SHOTS = ("ring", "reader", "full")
+RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
+LINK_NOTICE = "Bağlantı kopyalandı"
+BUSY = "JARVIS zaten açık."
 
 
-def build(engine=None):
-    """Load FaceWindow.qml into ``engine`` (a new QQmlApplicationEngine when None)."""
-    os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")  # same style as the old window; customizable controls
-    from PySide6.QtQml import QQmlApplicationEngine
-
-    engine = engine or QQmlApplicationEngine()
-    engine.load(str(QML))
-    return engine
+class _NoBrain:
+    def ask(self, _packet):
+        return None
 
 
-def main(argv: list[str] | None = None) -> int:
-    from PySide6.QtGui import QGuiApplication
+class MemoryStore:
+    """Ring position store for tests and --shots: nothing touches the disk."""
 
-    argv = sys.argv if argv is None else argv
-    app = QGuiApplication.instance() or QGuiApplication(argv)
-    engine = build()
-    if not engine.rootObjects():
-        print("FaceWindow.qml did not load", file=sys.stderr)
-        return 1
+    def __init__(self, pos=None):
+        self.pos = pos
+
+    def load(self):
+        return self.pos
+
+    def save(self, pos):
+        self.pos = pos
+
+
+class FileStore:
+    """Ring position as JSON under <root>/talk/state; a broken file means no saved position."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def load(self):
+        try:
+            x, y = json.loads(self.path.read_text(encoding="utf-8"))
+            return (int(x), int(y)) if type(x) is int and type(y) is int else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def save(self, pos):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps([int(pos[0]), int(pos[1])]), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def sample_service():
+    rows = (
+        view.port.Row("s1", "text", "Salih", "", "Bugünkü işleri özetler misin?", "09:24"),
+        view.port.Row("j1", "text", "JARVIS", "", "Üç iş açık: pencere kabuğu, kira çiti ve rapor.", "09:24"),
+    )
+    return view.port.FakeService([view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")])
+
+
+def screens():
+    """Work areas in device px (primary first) and the primary scale."""
+    app = QGuiApplication.instance()
+    primary = app.primaryScreen()
+    ordered = [primary] + [s for s in app.screens() if s is not primary]
+    areas = []
+    for s in ordered:
+        g, d = s.availableGeometry(), s.devicePixelRatio()
+        areas.append((round(g.x() * d), round(g.y() * d), round(g.width() * d), round(g.height() * d)))
+    # shortcut: one scale for all screens (the primary's), per-screen scale when mixed-DPI matters
+    return areas, primary.devicePixelRatio()
+
+
+def rects(work_areas, scale, saved):
+    out = {}
+    for name in geometry.STATES:
+        r = geometry.rect(name, work_areas, scale, saved if name == "ring" else None)
+        out[name] = {"x": r.x, "y": r.y, "width": r.width, "height": r.height}
+    return out
+
+
+def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start="reader"):
+    """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
+    if work_areas is None or scale is None:
+        work_areas, scale = screens()
+    face = view.FaceView(service, clock, engine)
+    engine.rootContext().setContextProperty("face", face)
+    engine.load(QML)
+    roots = engine.rootObjects()
+    if not roots:
+        raise RuntimeError("FaceWindow.qml did not load")
+    win = roots[-1]
+
+    def place():
+        win.setProperty("rects", rects(work_areas, scale, store.load()))
+        win.snap()
+
+    def ring_moved(x, y):
+        store.save((x, y))
+        place()
+
+    def link(url):
+        QGuiApplication.clipboard().setText(url)       # decision 2: a link click copies, never opens
+        win.setProperty("notice", LINK_NOTICE)
+
+    place()
+    win.setProperty("sample", bool(sample))
+    win.go(start)
+    win.ringMoved.connect(ring_moved)
+    face.linkRequested.connect(link)
+    win._face, win._store = face, store                 # keep Python owners alive with the window
+    return win, face
+
+
+def shots_target(directory, name):
+    """Return the png path inside directory, or None for UNC, ADS, reserved names or an escape."""
+    raw = str(directory)
+    if raw.startswith(("\\\\", "//")) or ":" in raw[2:] or not raw:
+        return None
+    base = Path(raw).resolve()
+    if any(part.split(".")[0].upper() in RESERVED for part in base.parts[1:]):
+        return None
+    target = (base / f"{name}.png").resolve()
+    return target if target.parent == base else None
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    engine = QQmlApplicationEngine()
     if "--check" in argv:
+        build(engine, sample_service(), lambda: 0.0, MemoryStore(), sample=True)
         return 0
+    if "--shots" in argv:
+        i = argv.index("--shots")
+        directory = argv[i + 1] if i + 1 < len(argv) else ""
+        targets = {name: shots_target(directory, name) for name in SHOTS}
+        if not directory or None in targets.values():
+            print("--shots: refused path", file=sys.stderr)
+            return 2
+        targets["ring"].parent.mkdir(parents=True, exist_ok=True)
+        win, _face = build(engine, sample_service(), lambda: 0.0, MemoryStore(),
+                           [(0, 0, 1920, 1040)], 1.0, sample=True)
+        win.setProperty("reducedMotion", True)
+        win.show()
+        for name in SHOTS:
+            win.go(name)
+            for _ in range(5):
+                app.processEvents()
+            QQuickWindow.grabWindow(win).save(str(targets[name]))
+        return 0
+    try:
+        service = local_service.LocalService.default(ROOT, _NoBrain())
+    except Exception:                                   # any build failure falls back to sample data
+        service = view.port.Refusal("unavailable")
+    sample = isinstance(service, view.port.Refusal)
+    if sample and service.reason == "busy":             # one window per process: the service lock
+        print(BUSY, file=sys.stderr)
+        return 3
+    if sample:
+        service = sample_service()
+    win, _face = build(engine, service, time.monotonic,
+                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=sample)
+    engine.quit.connect(app.quit)
+    win.show()
     return app.exec()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

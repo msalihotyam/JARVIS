@@ -110,7 +110,17 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                                         "service_config"}}
 
 
+# FACESHELL2 window shell: exactly what shell.py imports, module -> imported names (one FaceView, geometry,
+# the local service; QtQuick only for --shots grabWindow). Every other face file stays on SHELL | PURE.
+SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sys"}, "time": {"time"},
+                    "pathlib": {"Path"}, "PySide6.QtGui": {"QGuiApplication"},
+                    "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
+                    "jarvis.face": {"geometry", "local_service", "view"}}
+
+
 def _import_ok(file_name: str, module, names: set) -> bool:
+    if file_name == "shell.py":  # FACESHELL2: the exact import lines, nothing else
+        return SHELL_PY_IMPORTS.get(module) == names
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
@@ -605,8 +615,22 @@ class StaticTests(unittest.TestCase):
             with self.subTest(file=path.name):
                 self.assertNotRegex(path.read_text(encoding="utf-8"), banned)
 
+    def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
+        for module, names in SHELL_PY_IMPORTS.items():
+            self.assertTrue(_import_ok("shell.py", module, set(names)), module)
+        for module, names in (("jarvis.face", {"local_service"}), ("jarvis.face", {"view"}),
+                              ("jarvis.face", {"geometry", "local_service", "view"}),
+                              ("PySide6.QtQuick", {"QQuickWindow"})):
+            self.assertFalse(_import_ok("other.py", module, names), (module, names))
+        for module, names in (("socket", {"socket"}), ("subprocess", {"subprocess"}), ("os", {"os"}),
+                              ("jarvis.face.port", {"Row"}), ("jarvis.talk_core", {"x"}),
+                              ("jarvis.brain_port", {"x"}), ("jarvis.face", {"view", "port"})):
+            self.assertFalse(_import_ok("shell.py", module, names), (module, names))
+
 
 class ShellWindowTests(unittest.TestCase):
+    """FACESHELL2 replaces the FACESHELL1 small/large window; the full behaviour is in test_face_shell2."""
+
     def setUp(self) -> None:
         self.warnings: list[str] = []
         self.engine = QQmlApplicationEngine()
@@ -616,9 +640,9 @@ class ShellWindowTests(unittest.TestCase):
         _SEEN.clear()
         _RECORD[0] = True
         self.addCleanup(_RECORD.__setitem__, 0, False)
-        shell.build(self.engine)
-        self.assertEqual(1, len(self.engine.rootObjects()), self.warnings)
-        self.win = self.engine.rootObjects()[0]
+        self.win, self.face = shell.build(self.engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
+                                          [(0, 0, 1920, 1040)], 1.0, sample=True)
+        self.win.setProperty("reducedMotion", True)
         self.addCleanup(self._close)
         self.win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(self.win))
@@ -629,6 +653,7 @@ class ShellWindowTests(unittest.TestCase):
             self.warnings.append(text)
 
     def _close(self) -> None:
+        self.win.setProperty("quitting", True)
         self.win.close()
         self.engine.deleteLater()
         pump(10)
@@ -649,102 +674,23 @@ class ShellWindowTests(unittest.TestCase):
         QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
         pump()
 
-    def assert_on_screen(self) -> None:
-        avail = self.win.screen().availableGeometry()
-        self.assertLessEqual(self.win.width(), avail.width())
-        self.assertLessEqual(self.win.height(), avail.height())
+    def test_the_shell_starts_in_the_reader_with_the_header_and_two_window_buttons(self) -> None:
+        self.assertEqual("reader", self.win.property("shellState"))
+        self.assertEqual("Tam ekran", self.item("fullButton").property("label"))
+        self.assertEqual("Halkaya küçült", self.item("shrinkButton").property("label"))
+        self.assertEqual("Proje · Konu", self.item("focusLabel").property("text"))
+        self.assertTrue(self.item("sampleTag").isVisible())
 
-    def test_default_is_small_with_focus_turns_and_the_bottom_row_in_order(self) -> None:
-        self.assertEqual("small", self.win.property("mode"))
-        self.assertEqual(420, self.win.width())
-        self.assertLessEqual(self.win.height(), 560)
-        self.assert_on_screen()
-        y = lambda n: self.item(n).mapToScene(QPointF(0, 0)).y()  # noqa: E731
-        self.assertLess(y("focusLabel"), y("turns"))
-        self.assertLess(y("turns"), y("bottomRow"))
-        self.assertTrue(self.item("focusLabel").property("text"))
-        turns = self.win.property("turns").toVariant()
-        texts, whos = [t["text"] for t in turns], [t["who"] for t in turns]
-        self.assertTrue(any(t.startswith("Anladığım: ") for t in texts))
-        self.assertIn("Telefon", whos)
-        xs = []
-        for name in BOTTOM:                               # every control visible, inside the 420 window
-            item = self.item(name)
-            left = item.mapToScene(QPointF(0, 0)).x()
-            self.assertTrue(item.isVisible() and item.width() > 0, name)
-            self.assertGreaterEqual(left, 0, name)
-            self.assertLessEqual(left + item.width(), self.win.width(), name)
-            xs.append(left)
-        self.assertEqual(sorted(xs), xs)
-        self.assertEqual(["Sesli", "Yazılı"], [self.item(n).property("text") for n in BOTTOM[3:]])
-
-    def test_clicking_the_ring_switches_ring_only_and_small(self) -> None:
-        self.click("statusRing")
-        self.assertEqual("ring", self.win.property("mode"))
-        self.assertTrue(self.win.flags() & Qt.WindowType.WindowStaysOnTopHint)
-        self.assertTrue(self.item("ringOnly").isVisible())
-        self.assertLessEqual(max(self.win.width(), self.win.height()), 120)
-        self.assert_on_screen()
-        self.click("ringOnly")
-        self.assertEqual("small", self.win.property("mode"))
-        self.assertFalse(self.win.flags() & Qt.WindowType.WindowStaysOnTopHint)
-        self.assertEqual(420, self.win.width())
-
-    def test_the_grow_button_switches_small_and_large_with_a_content_pane(self) -> None:
-        self.assertFalse(self.item("contentPane").isVisible())
-        self.click("growButton")
-        self.assertEqual("large", self.win.property("mode"))
-        self.assertTrue(self.item("contentPane").isVisible())
-        self.assertGreater(self.win.width(), 420)
-        self.assert_on_screen()
-        pane = self.item("contentPane")
-        self.assertGreaterEqual(pane.mapToScene(QPointF(0, 0)).x(), self.item("bottomRow").width())
-        self.click("growButton")
-        self.assertEqual("small", self.win.property("mode"))
-        self.assertFalse(self.item("contentPane").isVisible())
-
-    def test_the_demo_button_cycles_the_six_ring_states(self) -> None:
-        ring = self.item("statusRing")
-        self.assertEqual(MOODS, ring.property("moods").toVariant())
-        seen = [ring.property("mood")]
-        for _ in MOODS:
-            self.click("stateDemo")
-            seen.append(ring.property("mood"))
-        self.assertEqual(MOODS + ["idle"], seen)
-        labels = ring.property("labels").toVariant()
-        self.assertEqual(6, len({labels[m] for m in MOODS}))
-
-    def test_push_to_talk_is_press_and_hold(self) -> None:
-        ptt, ring = self.item("pttButton"), self.item("statusRing")
-        point = ptt.mapToScene(QPointF(ptt.width() / 2, ptt.height() / 2)).toPoint()
-        QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
-        pump()
-        self.assertEqual("listening", ring.property("mood"))
-        QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
-        pump()
-        self.assertEqual("understanding", ring.property("mood"))
-
-    def test_attach_menu_items_show_a_placeholder_only(self) -> None:
-        for name, label in (("attachPaste", "Yapıştır"), ("attachFile", "Dosya"), ("attachShot", "Ekran görüntüsü")):
-            with self.subTest(item=name):
-                self.click("attachButton")
-                pump(150)                                 # the menu's open transition
-                self.assertTrue(self.item("attachMenu").property("opened"))
-                self.click(name)
-                pump(150)
-                self.assertFalse(self.item("attachMenu").property("visible"))
-                self.assertTrue(self.item("placeholder").isVisible())
-                self.assertIn(label, self.win.property("placeholder"))
-                self.assertIn("yer tutucu", self.win.property("placeholder"))
-
-    def test_reply_mode_switch_is_sesli_or_yazili(self) -> None:
-        self.assertEqual("voice", self.win.property("replyMode"))
-        self.click("replyText")
-        self.assertEqual("text", self.win.property("replyMode"))
-        self.assertTrue(self.item("replyText").property("checked"))
-        self.assertFalse(self.item("replyVoice").property("checked"))
-        self.click("replyVoice")
-        self.assertEqual("voice", self.win.property("replyMode"))
+    def test_the_header_buttons_and_the_ring_move_between_the_three_states(self) -> None:
+        self.click("fullButton")
+        self.assertEqual("full", self.win.property("shellState"))
+        self.assertEqual("Pencereye dön", self.item("fullButton").property("label"))
+        self.click("fullButton")
+        self.assertEqual("reader", self.win.property("shellState"))
+        self.click("shrinkButton")
+        self.assertEqual("ring", self.win.property("shellState"))
+        self.click("ringArea")
+        self.assertEqual("reader", self.win.property("shellState"))
 
 
 class StartTests(unittest.TestCase):
