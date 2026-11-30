@@ -179,11 +179,23 @@ class StaticShape(unittest.TestCase):
         tree = ast.parse(SOURCE)
         self.assertEqual([n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))], [])
 
+    BANNED = "talk" + "_card"  # the card guard's scanned substring; split so no literal here holds it
+
     def test_card_module_name_absent(self) -> None:
-        banned = "talk_card" + "_source"  # split so this file never holds the name
         for path in (Path(card_view.__file__), Path(__file__)):
             with self.subTest(path=path.name):
-                self.assertNotIn(banned, path.read_text(encoding="utf-8"))
+                self.assertNotIn(self.BANNED, path.read_text(encoding="utf-8"))
+
+    def test_card_module_name_check_rejects_every_spelling(self) -> None:
+        for text in ("from jarvis import " + self.BANNED, "import jarvis." + self.BANNED,
+                     "x = " + self.BANNED + "_source.CARD_CLASSES"):
+            with self.subTest(text=text):
+                self.assertIn(self.BANNED, text)
+        # BANNED is exactly what the card guard scans for, so it cannot drift to another spelling
+        guard = (Path(__file__).parent / ("test_" + self.BANNED + ".py")).read_text(encoding="utf-8")
+        self.assertIn('"' + self.BANNED + '" in p.read_text', guard)
+        # the FIX2 value missed the bare import, which is why the shorter name is banned
+        self.assertNotIn(self.BANNED + "_source", "from jarvis import " + self.BANNED)
 
     def test_no_port_clock_env_or_process(self) -> None:
         for word in ("face.port", "face import", "time.time", "datetime", "os.environ", "getenv",
