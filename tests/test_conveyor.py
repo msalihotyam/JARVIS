@@ -1,6 +1,7 @@
 """Konveyor v1 (scripts/conveyor.py) with a fake claude runner; no network, no model calls."""
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import io
 import itertools
@@ -16,6 +17,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from tests import adversarial
 
 _SPEC = importlib.util.spec_from_file_location(
     "conveyor", Path(__file__).resolve().parents[1] / "scripts" / "conveyor.py")
@@ -12832,6 +12835,135 @@ class TestPaceRamp(Base):
         lanes = {}
         self.relaunched(lanes, *[("X", None)] * 12, ramp=8)
         self.assertEqual(len(lanes["X"]["prev_starts"]), 8)
+
+
+class TestReportPin(TestChain):
+    """KONVREPORTPIN1: the review report a decision read is pinned and re-verified at each later chain step."""
+
+    def flow(self, mutate=None):
+        real, done = self.c.finish, []
+
+        def fin(name, ln, *a, **k):
+            r = real(name, ln, *a, **k)
+            if mutate and name == "CLREV-SRC" and not done and ln.get("report"):
+                done.append(1)
+                mutate(Path(ln["report"]), ln)
+            return r
+        self.c.finish = fin
+        self.start()
+        self.finish("SRC", "PASS", self.PICK)
+        self.finish("CLREV-SRC", "PASS", self.REVPICK)
+        return self.lanes()["CLREV-SRC"]
+
+    def rewrite(self, text):
+        def go(p, ln):
+            for q in (p, self.root / ".claude/worktrees/wt/build/reports/CLREV-SRC.md"):
+                if q.is_file():
+                    q.write_text(text, encoding="utf-8")
+                    os.utime(q, (self.t + 1, self.t + 1))
+        return go
+
+    def test_pin_recorded_with_decision_no_text(self):
+        ln = self.flow()
+        pin = ln["report_pin"]
+        self.assertEqual(set(pin), {"sha256", "size", "mtime", "decision"})
+        self.assertEqual(pin["decision"], "PASS")
+        self.assertEqual(pin["sha256"], hashlib.sha256(Path(ln["report"]).read_bytes()).hexdigest())
+        self.assertIn("INT-SRC", self.ids())
+        self.assertEqual(self.ev("report_changed"), [])
+
+    def test_pin_pass_to_blocked_holds_then_fix(self):
+        seen, real = [], self.c.review_autofix
+
+        def rec(name, *a, **k):
+            seen.append(name)
+            return real(name, *a, **k)
+        self.c.review_autofix = rec
+        ln = self.flow(self.rewrite("STATUS: BLOCKED\nFINDINGS: x\n"))
+        self.assertNotIn("INT-SRC", self.ids())
+        self.assertEqual(len(self.ev("report_changed")), 1)
+        self.assertEqual(ln.get("hold"), "report_changed")
+        for _ in range(2):
+            self.c.pass_once()
+            self.t += 60
+        ln = self.lanes()["CLREV-SRC"]
+        self.assertEqual((ln.get("status"), ln.get("hold")), ("BLOCKED", None))
+        self.assertIn("CLREV-SRC", seen)
+        self.assertNotIn("INT-SRC", self.ids())
+        self.assertEqual(len(self.ev("report_changed")), 1)
+
+    def test_pin_same_bytes_rewritten_proceeds(self):
+        def same(p, ln):
+            p.write_bytes(p.read_bytes())
+            os.utime(p, (self.t + 1, self.t + 1))
+        self.flow(same)
+        self.assertIn("INT-SRC", self.ids())
+        self.assertEqual(self.ev("report_changed"), [])
+
+    def test_pin_deleted_report_holds(self):
+        ln = self.flow(lambda p, ln: p.unlink())
+        self.assertNotIn("INT-SRC", self.ids())
+        self.assertEqual(len(self.ev("report_changed")), 1)
+        self.assertEqual(ln.get("hold"), "report_changed")
+
+    def test_pin_legacy_record_adopted(self):
+        ln = self.flow(lambda p, ln: ln.pop("report_pin", None))
+        self.assertIn("INT-SRC", self.ids())
+        self.assertEqual(self.ev("report_changed"), [])
+        self.assertIn("report_pin", ln)
+
+    def test_pin_malformed_reports_not_finished(self):
+        def sparse(p):
+            p.write_text("STATUS: PASS\n", encoding="utf-8")
+            os.truncate(p, 50 << 20)
+        cases = ((sparse, False), (lambda p: p.mkdir(), False),
+                 (lambda p: p.write_bytes(b"STATUS: PASS\n\xff"), False),
+                 (lambda p: p.write_text("STATUS: PASS\nSTATUS: BLOCKED\n", encoding="utf-8"), True),
+                 (lambda p: p.write_text("x\nSTATUS: PASS\n", encoding="utf-8"), True))
+        self.c.reports.mkdir(parents=True, exist_ok=True)
+        n = iter(range(len(cases)))
+
+        def check(case):
+            make, readable = case
+            name = f"CLREV-X{next(n)}"
+            p = self.c.reports / f"{name}.md"
+            make(p)
+            os.utime(p, (self.t, self.t))
+            self.assertIsNone(self.c.find_report(name, 0.0))
+            self.assertIs(conveyor.report_pin(p) is not None, readable)
+            self.assertFalse(conveyor.report_strict(p))
+        adversarial.each(self, cases, check)
+
+    def test_pin_hostile_text_no_raise(self):
+        p = self.root / "h.md"
+
+        def check(v):
+            p.write_bytes(("STATUS: PASS\n" + v).encode("utf-8", "surrogatepass"))
+            self.assertIsInstance(conveyor.report_strict(p), bool)
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+
+    def test_pin_train_intake_refused_on_changed_report(self):
+        (self.base / "pace.json").write_text(json.dumps({"train": True}), encoding="utf-8")
+        self.c.chain_pending = []
+        p = self.root / "CLREV-A.md"
+        p.write_text("STATUS: PASS\n", encoding="utf-8")
+        ln = {"finished": True, "status": "PASS", "report": str(p),
+              "report_pin": {"sha256": "0" * 64, "size": 13, "mtime": 1.0, "decision": "PASS"}}
+        key = "A@" + "1" * 40
+        m = {"key": key, "src": "A", "sha": "1" * 40, "picks": ["1" * 40], "files": ["scripts/a.py"],
+             "tier": "T1", "approved": True, "g3": None, "reports": [], "last": "CLREV-A", "at": 1,
+             "pins": [{"lane": "CLREV-A", "path": str(p), "sha256": "0" * 64}]}
+        ap = {"train_ready": [m], "chain": {key: {"steps": ["CLREV-A", "INT-A"]}}}
+        self.c.chain_train({"CLREV-A": ln}, ap, set())
+        self.assertEqual((ap["train_ready"], ap["chain"][key]["steps"]), ([], ["CLREV-A"]))
+        self.assertFalse(ap.get("train_open"))
+        self.assertEqual(ln.get("hold"), "report_changed")
+        self.assertNotIn("status", ln)
+
+
+for _n in dir(TestChain):  # only the pin tests run here; TestChain runs on its own
+    if _n.startswith("test_"):
+        setattr(TestReportPin, _n, None)
 
 
 if __name__ == "__main__":

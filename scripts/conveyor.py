@@ -1343,6 +1343,34 @@ def chain_review_pass(text):
     """CONVCHAIN1FIXD: the first non-empty line is exactly "STATUS: PASS" and no other line starts "STATUS:"."""
     return text is not None and text.lstrip().startswith("STATUS: PASS") and chain_labelled(text, "STATUS:") == ["STATUS: PASS"]
 
+REPORT_PIN_MAX = 1 << 20  # KONVREPORTPIN1: a review report over 1 MiB is never read whole
+
+
+def report_pin(path):
+    """KONVREPORTPIN1: (text, {"sha256", "size", "mtime"}) of a regular file of at most REPORT_PIN_MAX bytes
+    in strict UTF-8, else None; never raises. The hash is over the very bytes decoded; the pin holds no text."""
+    try:
+        p = Path(path)
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > REPORT_PIN_MAX:
+            return None
+        with p.open("rb") as f:
+            raw = f.read(REPORT_PIN_MAX + 1)
+        if len(raw) > REPORT_PIN_MAX:
+            return None
+        return raw.decode("utf-8-sig"), {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw),
+                                         "mtime": st.st_mtime}
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def report_strict(path):
+    """KONVREPORTPIN1: a review report is finished only when its first non-empty line is its one STATUS line."""
+    got = report_pin(path)
+    lines = [x for x in (y.strip(" \t>#*`﻿") for y in got[0].splitlines()) if x] if got else []
+    return (bool(lines) and STATUS_RE.match(lines[0]) is not None
+            and sum(x.upper().startswith("STATUS:") for x in lines) == 1)
+
 def chain_findings(text):
     """CONVCHAIN1FIXD: the review report has a finding line, or is absent. Only a line's start counts.
     ponytail: a prose finding, a numbered "1. F1: x" or a homoglyph severity passes; the orchestrator's key 1 is the check."""
@@ -1754,15 +1782,23 @@ class Conveyor:
         cands += (self.root / ".claude" / "worktrees").glob(f"*/build/reports/{name}.md")
         if cwd:
             cands.append(Path(cwd) / "build" / "reports" / f"{name}.md")
-        best = None
+        strict = name.startswith(("CLREV-", "CDX-"))  # KONVREPORTPIN1: a review report must be well formed
+        best = bad = None
         for c in cands:
             try:
                 mt = c.stat().st_mtime
             except OSError:
                 continue
-            st = report_status(c) if mt >= since else None
+            if mt < since:
+                continue
+            if strict and not report_strict(c):
+                bad = mt if bad is None else max(bad, mt)
+                continue
+            st = report_status(c)
             if st and (best is None or mt > best[1]):
                 best = (c, mt, st)
+        if best and bad is not None and bad > best[1]:
+            return None  # the newest copy is malformed: not finished, no fallback to an older copy
         return best and (best[0], best[2])
 
     def collect(self, name, src):
@@ -2277,6 +2313,12 @@ class Conveyor:
         ln["finished"] = True
         ln["status"] = status
         ln["report"] = str(self.collect(name, report))
+        ln.pop("hold", None)  # KONVREPORTPIN1: a fresh finish ends a report_changed hold
+        got = report_pin(ln["report"])  # KONVREPORTPIN1: pin the report this decision read (hash, no text)
+        if got:
+            ln["report_pin"] = dict(got[1], decision=status)
+        else:
+            ln.pop("report_pin", None)
         self.event("finish", lane=name, id=ln["id"], status=status, report=ln["report"], **why)
         self.n6_due = True
         if quiet:
@@ -5128,6 +5170,17 @@ class Conveyor:
                                                    and isinstance(m.get("picks"), list) for m in ready)
                 or not isinstance(open_, (dict, type(None))) or not isinstance(failed, list)):
             raise ValueError("malformed train state in autopilot.json")
+        boarded = (open_ or {}).get("members") or []
+        for m in [m for m in ready if isinstance(m, dict) and isinstance(m.get("pins"), list)
+                  and m.get("key") not in boarded and not self.pins_ok(m["pins"])]:
+            ready.remove(m)  # KONVREPORTPIN1: a review report changed after intake: out of the train, lanes held
+            rec = (ap.get("chain") or {}).get(m.get("key"))
+            if isinstance(rec, dict) and isinstance(rec.get("steps"), list) and rec["steps"]:
+                rec["steps"].pop()  # chain_step takes it in again after a fresh finish
+            for p in m["pins"]:
+                lane = lanes.get(p.get("lane")) if isinstance(p, dict) else None
+                if isinstance(lane, dict):
+                    self.pin_ok(p["lane"], lane)
         if not ready and not open_:
             return
         rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])
@@ -5320,8 +5373,8 @@ class Conveyor:
         polish = []  # U1RULE1: (step, MINOR/NIT line) of a T1 chain, checked against its files below
         for d in done:  # every earlier step, so the INT stands on all of its reviews
             prev = lanes.get(d)
-            if not prev or not prev.get("finished"):
-                return None  # not dispatched yet, or still running
+            if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
+                return None  # not dispatched yet, still running, or its report changed after the decision
             if prev.get("status") != "PASS":
                 return f"{d} did not PASS naming {sha[:7]}"
             text = chain_report(prev)
@@ -5430,7 +5483,10 @@ class Conveyor:
             member = {"key": key, "src": src, "sha": sha, "picks": [*(stack or []), sha], "files": list(files),
                       "tier": s["tier"], "approved": s.get("approved") is True, "g3": record.get("g3"),
                       "reports": [f"build/reports/{d}.md" for d in done], "last": done[-1] if done else src,
-                      "at": self.now()}
+                      "at": self.now(),
+                      "pins": [{"lane": d, "path": (lanes.get(d) or {}).get("report"),  # KONVREPORTPIN1
+                                "sha256": ((lanes.get(d) or {}).get("report_pin") or {}).get("sha256")}
+                               for d in done]}
             ap["train_ready"] = [m for m in ap.get("train_ready", []) if m.get("key") != key] + [member]
             event["step"] = "TRAIN-READY"
         else:
@@ -5666,10 +5722,38 @@ class Conveyor:
                                         f"{', '.join(files) or '?'}; orchestrator decides")
             lanes[owner]["chain_failed"] = fin
 
+    def pin_ok(self, name, ln):
+        """KONVREPORTPIN1: True when the report the lane's decision read is unchanged. A record without a pin
+        for its current status (written by an older version, or a status set elsewhere) adopts one now. A
+        changed, missing or unreadable report holds the lane ("report_changed", one event) and drops its
+        status, so the next track round re-reads it as a fresh finish. Never raises."""
+        pin = ln.get("report_pin")
+        got = report_pin(ln.get("report") or "")
+        if not isinstance(pin, dict) or pin.get("decision") != ln.get("status"):
+            if got:
+                ln["report_pin"] = dict(got[1], decision=ln.get("status"))
+            return True
+        if got and got[1]["sha256"] == pin.get("sha256"):
+            return True
+        self.event("report_changed", lane=name, id=ln.get("id"), report=ln.get("report"))
+        ln["hold"] = "report_changed"
+        ln.pop("status", None)
+        ln.pop("report_pin", None)
+        return False
+
+    @staticmethod
+    def pins_ok(pins):
+        """KONVREPORTPIN1: every train-member pin with a hash still matches its report file."""
+        return all(not isinstance(p, dict) or not p.get("sha256")
+                   or (report_pin(p.get("path") or "") or (None, {}))[1].get("sha256") == p["sha256"]
+                   for p in pins)
+
     def auto_approve(self, name, ln, lanes, ap):
         """Key 1 written by the conveyor for a GREEN integration report: the approval file
         push-<sha40>-<ci>, only when approval_for finds no reason to refuse. A refusal is an
         attention item on the lane; push_gate still runs every key-2 check before a push."""
+        if not self.pin_ok(name, ln):
+            return  # KONVREPORTPIN1: the INT report changed after its decision: no key 1 this round
         try:
             why, approval, url = self.approval_for(name, ln, lanes, ap)
             if why is None:  # KEY1PATH1: the same header writer key1_check --write uses
