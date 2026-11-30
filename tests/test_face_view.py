@@ -1,13 +1,14 @@
 """FACEVIEW1: FaceView, the window's one QML adapter, over port.FakeService with an injected clock."""
 
+import itertools
 import os
 import time
 import unittest
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
-from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtCore import QPersistentModelIndex, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import port, tokens, view  # noqa: E402
@@ -95,6 +96,30 @@ class FaceViewTest(unittest.TestCase):
         self.assertEqual([n for n, _ in seen], ["rowsInserted", "rowsRemoved"])
         self.assertEqual([r["entryId"] for r in face.rows.rows], ["2"])
 
+    def test_cap_rollover_keeps_persistent_indexes(self):  # acceptance 3 past ROW_CAP (CDX F2)
+        rows = [row(i) for i in range(view.ROW_CAP + 2)]
+        face = view.FaceView(Script(*(lambda n=n: vm(*rows[:n]) for n in (500, 501, 502))), Clock())
+        m, role = face.rows, view.Qt.ItemDataRole.UserRole + 1
+        keep = {i: (QPersistentModelIndex(m.index(i, 0)), m.rows[i]) for i in (5, 250, 499)}
+        seen = signals(face)
+        for _ in range(2):
+            face.refresh()
+            for i, (idx, d) in keep.items():
+                self.assertTrue(idx.isValid(), i)
+                self.assertEqual(m.data(m.index(idx.row(), 0), role), str(i))
+                self.assertIs(m.rows[idx.row()], d)
+        self.assertEqual([n for n, _ in seen], ["rowsRemoved", "rowsInserted", "rowsInserted",
+                                                "rowsRemoved", "dataChanged", "rowsInserted"])
+        self.assertEqual((m.rows[0]["entryId"], m.rows[1]["entryId"], len(m.rows)), (view.EARLIER_ID, "3", view.ROW_CAP))
+
+    def test_apply_reaches_any_order(self):  # every old -> new pair over ordered subsets of abcd
+        m = view.Rows()
+        orders = [p for k in range(5) for p in itertools.permutations("abcd", k)]
+        for old, new in itertools.product(orders, orders):
+            m.apply([{"entryId": x} for x in old])
+            m.apply([{"entryId": x, "v": 1} for x in new])
+            self.assertEqual([r["entryId"] for r in m.rows], list(new), (old, new))
+
     def test_composer_send_goes_through_step_and_service(self):  # acceptance 4
         s = port.FakeService(views=(vm(),))
         face = view.FaceView(s, Clock())
@@ -127,10 +152,12 @@ class FaceViewTest(unittest.TestCase):
 
         answers = ((port.Refusal("x"), "x"), (port.Refusal("kötü‮<b>"), "kötü‮<b>"),
                    (RuntimeError("x"), "service"), (ValueError(), "service"), (TypeError(), "service"),
-                   (Custom(), "service"))
+                   (Custom(), "service"), (None, "service"), (vm(), "service"), ("x", "service"),
+                   (port.Chip("a", "1", "file"), "service"))
         actions = (("send", lambda f: f.send(), "send_text"), ("talk", lambda f: f.talkToggle("button"), "talk_start"),
                    ("mode", lambda f: f.modeSet("sesli"), "set_mode"))
         for answer, reason in answers:
+            refused = type(answer) is port.Refusal  # the service said no; anything else is a service not answering
             for label, act, command in actions:
                 with self.subTest(answer=repr(answer), action=label):
                     s = Failing(answer)
@@ -141,11 +168,42 @@ class FaceViewTest(unittest.TestCase):
                     act(face)  # nothing escapes
                     self.assertEqual([d["name"] for d in s.sent], [command])
                     self.assertEqual((face.lastRefusal, seen), (reason, [reason]))
-                    self.assertEqual(face.composer, before)  # state not committed: text, state and mode kept
+                    if refused:
+                        self.assertEqual(face.composer, before)  # state not committed
                     self.assertEqual((face.composer["text"], face.composer["state"], face.composer["mode"]),
                                      ("selam", "typing", "yazili"))
-                    self.assertTrue(face.composer["canSend"])
+                    self.assertEqual((face.link, face.composer["canSend"]),
+                                     ("ok", True) if refused else ("unreachable", False))
                     self.assertIsNone(face._t0)
+                    face.refresh()  # the next good view brings Send back
+                    self.assertEqual((face.link, face.composer["canSend"]), ("ok", True))
+
+    def test_commands_follow_the_current_link(self):  # CDX F4: a stale ok view never lets a command out
+        for views in ((lambda: vm(), lambda: None), (lambda: vm(link="unknown"),)):
+            with self.subTest(n=len(views)):
+                s = Script(*views)
+                face = view.FaceView(s, Clock())
+                face.refresh()
+                face.modeSet("sesli")
+                self.assertEqual((face.lastRefusal, s.sent, face.composer["mode"]), ("link_unreachable", [], "yazili"))
+
+    def test_link_change_commits_composer_first(self):  # CDX F8
+        face = view.FaceView(Script(lambda: vm(), lambda: None, lambda: vm()), Clock())
+        face.textEdited("selam")
+        got = []
+        for name in ("composerChanged", "linkChanged"):
+            getattr(face, name).connect(lambda name=name: got.append((name, face.link, face.composer["canSend"])))
+        face.refresh()  # drop
+        face.refresh()  # restore
+        self.assertEqual(got, [("composerChanged", "unreachable", False), ("linkChanged", "unreachable", False),
+                               ("composerChanged", "ok", True), ("linkChanged", "ok", True)])
+
+    def test_odd_and_duplicate_ids(self):  # CDX F5-F7: ids are str-only, first of a repeat wins
+        odd = (port.Row(["x"], "turn", "JARVIS", "x", "liste", "t"), port.Row(7, "turn", "JARVIS", "x", "yedi", "t"))
+        face = view.FaceView(Script(lambda: vm(row(1, text="a"), *odd, row(2), row(1, text="b"))), Clock())
+        self.assertEqual(([r["entryId"] for r in face.rows.rows], face.link), (["1", "2"], "ok"))
+        self.assertEqual(face.copy_text("1"), "a")
+        self.assertEqual(face.copy_text("7"), port.Refusal("unknown_entry"))
 
     def test_failing_service_keeps_rows_and_disables_send(self):  # acceptance 5, negative 1
         clock = Clock()
@@ -207,14 +265,17 @@ class FaceViewTest(unittest.TestCase):
     def test_tokens_fixed(self):  # acceptance 9
         face = view.FaceView(Script(lambda: vm()), Clock())
         self.assertEqual(face.tokens, tokens.as_qml_dict())
+        face.tokens.clear()  # a caller's copy only
+        self.assertEqual(face.tokens, tokens.as_qml_dict())
         self.assertEqual((face.talkAvailable, face.attachAvailable, face.levels), (False, False, []))
 
     def test_hostile_text_is_data_and_links_are_http_only(self):  # negative 2
         text = "<b>x</b> [j](javascript:alert(1)) [h](https://ok.example) ‮abc​"
         face = view.FaceView(Script(lambda: vm(row(1, text=text), row(2, "Salih", text))), Clock())
-        spans = [s for r in face.rows.rows for b in r["blocks"] for s in b["spans"]]
-        self.assertEqual({s["href"] for s in spans}, {"", "https://ok.example"})
-        self.assertIn("<b>x</b>", "".join(s["s"] for s in spans))
+        for r, hrefs in zip(face.rows.rows, ({"", "https://ok.example"}, {""})):  # per speaker, never pooled
+            spans = [s for b in r["blocks"] for s in b["spans"]]
+            self.assertEqual({s["href"] for s in spans}, hrefs, r["who"])
+            self.assertIn("<b>x</b>", "".join(s["s"] for s in spans), r["who"])
         got = []
         face.linkRequested.connect(got.append)
         face.linkActivated("javascript:alert(1)")

@@ -66,7 +66,10 @@ def blocks_of(who, text):
 
 
 def row_dict(row):
-    """A port Row as the face.rows roles, or None for a malformed record."""
+    """A port Row as the face.rows roles, or None for a malformed record.
+
+    Entry ids are str-only here: an int id (port accepts one) is dropped, since str(7) would alias the id "7".
+    """
     if type(row) is not port.Row or row.entry_id == EARLIER_ID or not all(type(getattr(row, f)) is str for f in ("entry_id", "kind", "who", "label", "text", "time")):
         return None
     who = WHO.get(row.who, "jarvis")
@@ -113,26 +116,43 @@ class Rows(QAbstractListModel):
             return None
         return self.rows[r][ROLES[k]]
 
+    def _remove(self, i, j):
+        self.beginRemoveRows(QModelIndex(), i, j - 1)
+        del self.rows[i:j]
+        self.endRemoveRows()
+
     def apply(self, new):
-        old, top = self.rows, QModelIndex()
-        m, n, p, s = len(old), min(len(old), len(new)), 0, 0
-        while p < n and old[p]["entryId"] == new[p]["entryId"]:
-            p += 1
-        while s < n - p and old[-1 - s]["entryId"] == new[-1 - s]["entryId"]:
-            s += 1
-        if m - s > p:
-            self.beginRemoveRows(top, p, m - s - 1)
-            del self.rows[p:m - s]
-            self.endRemoveRows()
-        if len(new) - s > p:
-            self.beginInsertRows(top, p, len(new) - s - 1)
-            self.rows[p:p] = new[p:len(new) - s]
-            self.endInsertRows()
-        for i, row in enumerate(new):
-            if self.rows[i] is not row and self.rows[i] != row:
-                self.rows[i] = row
-                at = self.index(i, 0)
-                self.dataChanged.emit(at, at)
+        """Remove runs of gone rows, insert runs of fresh ones, replace changed ones: survivors keep their slot."""
+        want, i = {d["entryId"] for d in new}, 0
+        while i < len(self.rows):
+            j = i
+            while j < len(self.rows) and self.rows[j]["entryId"] not in want:
+                j += 1
+            if j > i:
+                self._remove(i, j)
+            else:
+                i += 1
+        left, i = {d["entryId"] for d in self.rows}, 0  # ids still waiting in self.rows[i:]
+        while i < len(new):
+            row = new[i]
+            if i < len(self.rows) and self.rows[i]["entryId"] == row["entryId"]:
+                left.discard(row["entryId"])
+                if self.rows[i] is not row and self.rows[i] != row:
+                    self.rows[i] = row
+                    at = self.index(i, 0)
+                    self.dataChanged.emit(at, at)
+                i += 1
+            elif row["entryId"] in left:  # moved up: the row standing here goes, it comes back as fresh
+                left.discard(self.rows[i]["entryId"])
+                self._remove(i, i + 1)
+            else:
+                j = i
+                while j < len(new) and new[j]["entryId"] not in left:
+                    j += 1
+                self.beginInsertRows(QModelIndex(), i, j - 1)
+                self.rows[i:i] = new[i:j]
+                self.endInsertRows()
+                i = j
 
 
 def _command(effect):
@@ -194,11 +214,17 @@ class FaceView(QObject):
         try:
             if late or type(vm) is not port.ViewModel or type(vm.rows) not in (tuple, list):
                 return self._set_link("unreachable")
-            new = fold(list(vm.rows), self._convert)
+            seen, records = set(), []
+            for r in vm.rows:  # a repeated str id keeps its first record only
+                key = r.entry_id if type(r) is port.Row and type(r.entry_id) is str else None
+                if key is None or key not in seen:
+                    seen.add(key)
+                    records.append(r)
+            new = fold(records, self._convert)
+            cache = {d["entryId"]: self._cache[d["entryId"]] for d in new if d["entryId"] in self._cache}
+            texts = {k: v[0].text for k, v in cache.items()}
             self._rows.apply(new)
-            self._cache = {d["entryId"]: self._cache[d["entryId"]] for d in new if d["entryId"] in self._cache}
-            self._texts = {r.entry_id: r.text for r in vm.rows if type(r) is port.Row and r.entry_id in self._cache}
-            self._vm = vm
+            self._cache, self._texts, self._vm = cache, texts, vm
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
@@ -206,12 +232,12 @@ class FaceView(QObject):
             self._set_link("unreachable")
 
     def _set_link(self, link):
-        if link != self._link:
-            self._link = link
-            self.linkChanged.emit()
-        want = "ok" if link == "ok" else "unreachable"
+        want, changed = "ok" if link == "ok" else "unreachable", link != self._link
+        self._link = link  # link, then composer, then linkChanged: no handler sees unreachable with Send on
         if want != self._c.link:
             self._commit(composer.step(self._c, composer.event("link_changed", want))[0])
+        if changed:
+            self.linkChanged.emit()
 
     def _commit(self, c):
         if c != self._c:
@@ -232,6 +258,8 @@ class FaceView(QObject):
             if type(out) is composer.Refusal:
                 return self._refuse(out.reason)
             commands = [_command(e) for e in out]
+            if commands and self._link != "ok":  # the last view, not a stale good one, decides
+                return self._refuse("link_unreachable")
             for d in commands:
                 checked = port.validate(d, self._vm)
                 if type(checked) is port.Refusal:
@@ -240,9 +268,12 @@ class FaceView(QObject):
                 try:
                     answer = self._service.send(d)
                 except Exception:
-                    return self._refuse("service")
+                    answer = None
                 if type(answer) is port.Refusal:
                     return self._refuse(answer.reason)
+                if type(answer) is not port.Command:  # a raise or a wrong type: the service is not answering
+                    self._set_link("unreachable")
+                    return self._refuse("service")
             if any(d["name"] == "talk_start" for d in commands):
                 self._t0 = self._clock()
             self._commit(c)
@@ -316,7 +347,7 @@ class FaceView(QObject):
             return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
                     "elapsed": -1, "mode": "yazili", "corrections": []}
 
-    tokens = Property("QVariantMap", lambda self: self._tokens, constant=True)
+    tokens = Property("QVariantMap", lambda self: dict(self._tokens), constant=True)  # flat: a copy suffices
     rows = Property(QObject, lambda self: self._rows, constant=True)
     composer = Property("QVariantMap", _composer_map, notify=composerChanged)
     link = Property(str, lambda self: self._link, notify=linkChanged)
