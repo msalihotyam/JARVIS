@@ -49,10 +49,13 @@ class Script:
 
 
 def signals(face):
+    """(name, first, last): the inserted/removed range, or dataChanged's top-left and bottom-right rows."""
     seen = []
     m = face.rows
-    for name in ("modelReset", "rowsInserted", "rowsRemoved", "dataChanged"):
-        getattr(m, name).connect(lambda *a, n=name: seen.append((n, a[0].row() if a and hasattr(a[0], "row") else None)))
+    m.modelReset.connect(lambda: seen.append(("modelReset", None, None)))
+    for name in ("rowsInserted", "rowsRemoved"):
+        getattr(m, name).connect(lambda parent, first, last, n=name: seen.append((n, first, last)))
+    m.dataChanged.connect(lambda top, bottom, *roles: seen.append(("dataChanged", top.row(), bottom.row())))
     return seen
 
 
@@ -85,7 +88,7 @@ class FaceViewTest(unittest.TestCase):
         face.refresh()
         self.assertEqual(seen, [])
         face.refresh()
-        self.assertEqual(seen, [("dataChanged", 1)])
+        self.assertEqual(seen, [("dataChanged", 1, 1)])
         self.assertIs(face.rows.rows[0], first)
 
     def test_insert_and_remove_without_reset(self):
@@ -93,7 +96,7 @@ class FaceViewTest(unittest.TestCase):
         seen = signals(face)
         face.refresh()
         face.refresh()
-        self.assertEqual([n for n, _ in seen], ["rowsInserted", "rowsRemoved"])
+        self.assertEqual(seen, [("rowsInserted", 1, 1), ("rowsRemoved", 0, 1)])
         self.assertEqual([r["entryId"] for r in face.rows.rows], ["2"])
 
     def test_cap_rollover_keeps_persistent_indexes(self):  # acceptance 3 past ROW_CAP (CDX F2)
@@ -108,8 +111,9 @@ class FaceViewTest(unittest.TestCase):
                 self.assertTrue(idx.isValid(), i)
                 self.assertEqual(m.data(m.index(idx.row(), 0), role), str(i))
                 self.assertIs(m.rows[idx.row()], d)
-        self.assertEqual([n for n, _ in seen], ["rowsRemoved", "rowsInserted", "rowsInserted",
-                                                "rowsRemoved", "dataChanged", "rowsInserted"])
+        last = view.ROW_CAP - 1
+        self.assertEqual(seen, [("rowsRemoved", 0, 1), ("rowsInserted", 0, 0), ("rowsInserted", last, last),
+                                ("rowsRemoved", 1, 1), ("dataChanged", 0, 0), ("rowsInserted", last, last)])
         self.assertEqual((m.rows[0]["entryId"], m.rows[1]["entryId"], len(m.rows)), (view.EARLIER_ID, "3", view.ROW_CAP))
 
     def test_apply_reaches_any_order(self):  # every old -> new pair over ordered subsets of abcd
@@ -150,14 +154,15 @@ class FaceViewTest(unittest.TestCase):
         class Custom(Exception):
             pass
 
-        answers = ((port.Refusal("x"), "x"), (port.Refusal("kötü‮<b>"), "kötü‮<b>"),
+        answers = ((port.Refusal("x"), "x"), (port.Refusal("kötü\u202e<b>"), "kötü\u202e<b>"),
                    (RuntimeError("x"), "service"), (ValueError(), "service"), (TypeError(), "service"),
                    (Custom(), "service"), (None, "service"), (vm(), "service"), ("x", "service"),
-                   (port.Chip("a", "1", "file"), "service"))
+                   (port.Chip("a", "1", "file"), "service"), (port.Refusal(""), "service"),
+                   (port.Refusal("  "), "service"), (port.Refusal(None), "service"), (port.Refusal(7), "service"))
         actions = (("send", lambda f: f.send(), "send_text"), ("talk", lambda f: f.talkToggle("button"), "talk_start"),
                    ("mode", lambda f: f.modeSet("sesli"), "set_mode"))
         for answer, reason in answers:
-            refused = type(answer) is port.Refusal  # the service said no; anything else is a service not answering
+            refused = reason != "service"  # the service said no; anything else is a service not answering
             for label, act, command in actions:
                 with self.subTest(answer=repr(answer), action=label):
                     s = Failing(answer)
@@ -177,6 +182,74 @@ class FaceViewTest(unittest.TestCase):
                     self.assertIsNone(face._t0)
                     face.refresh()  # the next good view brings Send back
                     self.assertEqual((face.link, face.composer["canSend"]), ("ok", True))
+
+    def test_late_or_unclocked_send_is_a_service_not_answering(self):  # CDX-FACEVIEW1FIX2 F1
+        clock = Clock()
+
+        def advance(dt):
+            return lambda: setattr(clock, "t", clock.t + dt)
+
+        def lose():
+            clock.t = None
+
+        def restore():
+            clock.t = 0.0
+
+        command = lambda d: port.validate(d, vm())  # noqa: E731
+        cases = (("late command", None, advance(view.TIMEOUT_SECONDS + 1), command, "service"),
+                 ("late refusal", None, advance(view.TIMEOUT_SECONDS + 0.5), lambda d: port.Refusal("x"), "service"),
+                 ("clock lost during send", None, lose, command, "service"),
+                 ("clock lost before send", lose, restore, command, "service"),
+                 ("exactly the timeout", None, advance(view.TIMEOUT_SECONDS), command, ""))
+
+        class Slow(Script):
+            def __init__(self, during, answer):
+                super().__init__(lambda: vm())
+                self.during, self.answer = during, answer
+
+            def send(self, d):
+                self.sent.append(d)
+                self.during()
+                return self.answer(d)
+
+        for label, before, during, answer, reason in cases:
+            for action in ("send", "talk"):
+                with self.subTest(case=label, action=action):
+                    clock.t = 0.0
+                    face = view.FaceView(Slow(during, answer), clock)
+                    face.textEdited("selam")
+                    if before:
+                        before()
+                    face.send() if action == "send" else face.talkToggle("button")
+                    late = reason == "service"
+                    self.assertEqual((face.lastRefusal, face.link), (reason, "unreachable" if late else "ok"))
+                    if late:
+                        self.assertEqual((face.composer["text"], face.composer["state"], face._t0), ("selam", "typing", None))
+                    elif action == "send":
+                        self.assertEqual(face.composer["text"], "")
+                    else:
+                        self.assertEqual(face._t0, view.TIMEOUT_SECONDS)
+                    clock.t = 0.0
+                    face.refresh()  # a later good answer restores ok
+                    self.assertEqual((face.link, face.composer["canSend"]), ("ok", True) if late else ("ok", False))
+
+    def test_row_signals_see_the_new_text(self):  # CDX-FACEVIEW1FIX2 F2
+        face = view.FaceView(Script(lambda: vm(row(1, text="a")), lambda: vm(row(1, text="b"), row(2, text="c"))), Clock())
+        m, got = face.rows, []
+        m.dataChanged.connect(lambda top, bottom, *roles: got.append(face.copy_text(m.rows[top.row()]["entryId"])))
+        m.rowsInserted.connect(lambda parent, first, last: got.append(face.copy_text(m.rows[first]["entryId"])))
+        face.refresh()
+        self.assertEqual(got, ["b", "c"])
+
+    def test_malformed_records_are_not_counted(self):  # CDX-FACEVIEW1FIX2 F4
+        bad = (None, "x", port.Row(7, "turn", "JARVIS", "x", "yedi", "t"), port.Row("e", "turn", "JARVIS", "x", None, "t"))
+        rows = [row(i) for i in range(view.ROW_CAP + 2)]
+        under = view.FaceView(Script(lambda: vm(*rows[:250], bad[0], bad[3], *rows[250:view.ROW_CAP - 1])), Clock())
+        self.assertEqual([r["entryId"] for r in under.rows.rows], [str(i) for i in range(view.ROW_CAP - 1)])
+        over = view.FaceView(Script(lambda: vm(*bad, *rows[:2], *bad, *rows[2:])), Clock())
+        got = over.rows.rows
+        self.assertEqual((len(got), got[0]["readMinutes"], got[0]["time"], got[1]["entryId"]),
+                         (view.ROW_CAP, 3, "t0 – t2", "3"))
 
     def test_commands_follow_the_current_link(self):  # CDX F4: a stale ok view never lets a command out
         for views in ((lambda: vm(), lambda: None), (lambda: vm(link="unknown"),)):
@@ -270,12 +343,16 @@ class FaceViewTest(unittest.TestCase):
         self.assertEqual((face.talkAvailable, face.attachAvailable, face.levels), (False, False, []))
 
     def test_hostile_text_is_data_and_links_are_http_only(self):  # negative 2
-        text = "<b>x</b> [j](javascript:alert(1)) [h](https://ok.example) ‮abc​"
+        text = "<b>x</b> [j](javascript:alert(1)) [h](https://ok.example) \u202eabc​"
         face = view.FaceView(Script(lambda: vm(row(1, text=text), row(2, "Salih", text))), Clock())
-        for r, hrefs in zip(face.rows.rows, ({"", "https://ok.example"}, {""})):  # per speaker, never pooled
+        rows = face.rows.rows
+        self.assertEqual([r["who"] for r in rows], ["jarvis", "salih"])  # two rows, in order, before the zip
+        for r, hrefs in zip(rows, ({"", "https://ok.example"}, {""})):  # per speaker, never pooled
             spans = [s for b in r["blocks"] for s in b["spans"]]
             self.assertEqual({s["href"] for s in spans}, hrefs, r["who"])
-            self.assertIn("<b>x</b>", "".join(s["s"] for s in spans), r["who"])
+            joined = "".join(s["s"] for s in spans)
+            self.assertIn("<b>x</b>", joined, r["who"])
+            self.assertIn("\u202eabc​", joined, r["who"])  # RLO and zero-width stay plain text
         got = []
         face.linkRequested.connect(got.append)
         face.linkActivated("javascript:alert(1)")

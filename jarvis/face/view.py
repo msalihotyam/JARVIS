@@ -65,12 +65,18 @@ def blocks_of(who, text):
     return [_block(b) for b in md_blocks.parse(text[:md_blocks.MAX_INPUT_CHARS]).blocks]
 
 
+def _valid(row):
+    """The cheap shape check row_dict needs: an exact port Row with str fields and not the earlier id."""
+    return type(row) is port.Row and row.entry_id != EARLIER_ID and all(
+        type(getattr(row, f)) is str for f in ("entry_id", "kind", "who", "label", "text", "time"))
+
+
 def row_dict(row):
     """A port Row as the face.rows roles, or None for a malformed record.
 
     Entry ids are str-only here: an int id (port accepts one) is dropped, since str(7) would alias the id "7".
     """
-    if type(row) is not port.Row or row.entry_id == EARLIER_ID or not all(type(getattr(row, f)) is str for f in ("entry_id", "kind", "who", "label", "text", "time")):
+    if not _valid(row):
         return None
     who = WHO.get(row.who, "jarvis")
     words = len(row.text.split()) if who == "jarvis" else 0
@@ -85,14 +91,15 @@ def row_dict(row):
 def fold(records, convert, cap=ROW_CAP):
     """Row dicts, at most cap: over it, one leading "earlier" row (readMinutes = how many hidden, time = first – last).
 
-    Hidden records are never converted, so a long history costs only the shown rows.
+    Hidden records are never converted, so a long history costs only the shown rows. Malformed records are
+    dropped before counting, so they never push valid rows into the fold or into readMinutes.
     """
+    records = [r for r in records if _valid(r)]
     if len(records) <= cap:
         return [d for d in map(convert, records) if d is not None]
     hidden = records[:len(records) - cap + 1]
-    times = [r.time if type(r) is port.Row and type(r.time) is str else "" for r in (hidden[0], hidden[-1])]
     earlier = {"entryId": EARLIER_ID, "kind": "earlier", "who": "jarvis", "sourceLabel": "",
-               "time": f"{times[0]} – {times[1]}", "voiceSeconds": -1,
+               "time": f"{hidden[0].time} – {hidden[-1].time}", "voiceSeconds": -1,
                "readMinutes": len(hidden), "blocks": [], "cardId": "", "chips": []}
     return [earlier] + [d for d in map(convert, records[len(hidden):]) if d is not None]
 
@@ -223,8 +230,9 @@ class FaceView(QObject):
             new = fold(records, self._convert)
             cache = {d["entryId"]: self._cache[d["entryId"]] for d in new if d["entryId"] in self._cache}
             texts = {k: v[0].text for k, v in cache.items()}
+            self._cache, self._texts = cache, texts  # before apply: a row-signal handler's copyText sees the new rows
             self._rows.apply(new)
-            self._cache, self._texts, self._vm = cache, texts, vm
+            self._vm = vm
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
@@ -265,13 +273,17 @@ class FaceView(QObject):
                 if type(checked) is port.Refusal:
                     return self._refuse(checked.reason)
             for d in commands:
+                t0 = self._clock()
                 try:
                     answer = self._service.send(d)
                 except Exception:
                     answer = None
-                if type(answer) is port.Refusal:
+                t1 = self._clock()
+                if t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS:
+                    answer = None  # late or unclocked, like refresh: the service did not answer in time
+                if type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
                     return self._refuse(answer.reason)
-                if type(answer) is not port.Command:  # a raise or a wrong type: the service is not answering
+                if type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
                     self._set_link("unreachable")
                     return self._refuse("service")
             if any(d["name"] == "talk_start" for d in commands):
