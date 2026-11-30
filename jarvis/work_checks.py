@@ -359,11 +359,13 @@ def precheck_gate(port: Callable[..., object], slice_id: object,
         result = port(slice_id, spec_text, changed_files)
     except Exception as exc:  # any port failure is a refusal, never a hand-off
         return CheckRefused("precheck_error", f"port raised {type(exc).__name__}")
-    if type(result) is not PrecheckResult or type(result.ok) is not bool \
-            or type(result.names) is not tuple \
-            or not all(type(n) is str and _CHECK_NAME.fullmatch(n) for n in result.names) \
-            or result.ok == bool(result.names):
+    # getattr default: an instance made with __new__ has unset slots (AttributeError).
+    ok = getattr(result, "ok", None) if type(result) is PrecheckResult else None
+    names = getattr(result, "names", None) if type(result) is PrecheckResult else None
+    if type(ok) is not bool or type(names) is not tuple \
+            or not all(type(n) is str and _CHECK_NAME.fullmatch(n) for n in names) \
+            or ok == bool(names):
         return CheckRefused("precheck_error", "port returned no well-formed PrecheckResult")
-    if result.ok:
+    if ok:
         return Handoff(slice_id)
-    return CheckRefused("precheck", ",".join(result.names))
+    return CheckRefused("precheck", ",".join(names))
