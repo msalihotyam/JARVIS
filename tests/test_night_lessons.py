@@ -66,6 +66,11 @@ class RaisingMap(dict):
         return super().__getitem__(key)
 
 
+class Liar(int):
+    """An int whose comparisons always pass: _window must not trust a subclass."""
+    __lt__ = __le__ = __gt__ = __ge__ = lambda self, other: True
+
+
 class _Tmp(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -296,6 +301,29 @@ class RunTest(_Tmp):
         self.assertEqual(nl.run(empty, self.out, SINCE, UNTIL, boom, boom, lambda: NOW).reason,
                          "no_findings")
         self.assertFalse(os.path.exists(self.out))
+
+    def test_unrepresentable_window_refused_before_send_or_charge(self):
+        bad = [(-1e18, UNTIL), (SINCE, 1e300), (-1, UNTIL), (SINCE, nl.TS_MAX + 1),
+               (10 ** 400, 10 ** 401), (SINCE, 10 ** 400), (float("-inf"), UNTIL),
+               (SINCE, float("inf")), (float("nan"), UNTIL), (True, UNTIL), ("1", UNTIL), (None, UNTIL),
+               (SINCE, Liar(10 ** 30)), (Liar(-1), UNTIL)]
+        for since, until in bad:
+            with self.subTest(since=repr(since)[:20], until=repr(until)[:20]):
+                send, ledger = Sender({}), Ledger()
+                s = nl.run(self.reports, self.out, since, until, send, ledger, lambda: NOW)
+                self.assertEqual(s.reason, "bad_window")
+                self.assertEqual((send.calls, ledger.calls), ([], []))
+                self.assertEqual(nl.collect(self.reports, since, until), [])
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_window_edges_are_representable(self):
+        self.assertTrue(nl._window(0, nl.TS_MAX))
+        put(os.path.join(self.reports, "CLREV-S3.md"), report("F1 MAJOR: c.py:1 - d - f"), nl.TS_MAX - 10)
+        send = Sender({"r0": reply(("L", ["S1"], "H")), "r1": reply(("L", ["S2"], "H"))})
+        s = nl.run(self.reports, self.out, 0, nl.TS_MAX, send, Ledger(), lambda: NOW)
+        self.assertEqual((s.reason, s.findings), ("written", 4))
+        with open(s.path, encoding="utf-8") as f:
+            self.assertIn("1970-01-01T00:00Z - 3000-01-01T00:00Z", f.readline())
 
 
 class StaticTest(unittest.TestCase):
