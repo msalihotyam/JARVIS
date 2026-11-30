@@ -147,6 +147,17 @@ class HostTest(unittest.TestCase):
         self.assertEqual((host.status()["loopback"], host.status()["remote"]), ("on", "waiting"))
         self.assertEqual(host.stop(1.0), "stopped")
 
+    def test_first_run_counts_the_device_ensure_just_paired(self):
+        rows = []
+
+        def pair(*_a):
+            rows.extend([NS(revoked=False), NS(revoked=True)])
+            return DEVICE
+        host, _ = self.host(registry=lambda _root: NS(list=lambda: tuple(rows)), pair=pair)
+        self.assertIsNone(host.start())
+        self.assertEqual(host.status()["devices"], 1)
+        self.assertEqual(host.stop(1.0), "stopped")
+
     def test_telegram_enabled_without_factory_is_off_and_counted(self):
         host, _ = self.host(cfg=config(telegram_enabled=True))
         self.assertIsNone(host.start())
@@ -256,6 +267,91 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("pong", texts)
         self.assertEqual(call("GET", "/view?since=0", "A" * 52)[0], 401)
         self.assertEqual(host.stop(5.0), "stopped")
+
+
+class TailnetSocket:
+    """A socket whose bind succeeds only for addresses in up; no real socket is opened."""
+
+    def __init__(self, binds, up):
+        self.binds, self.up, self.address = binds, up, None
+
+    def bind(self, address):
+        self.binds.append(address[0])
+        if address[0] not in self.up:
+            raise OSError("address not up")
+        self.address = address
+
+    def listen(self, _n):
+        pass
+
+    def settimeout(self, _t):
+        pass
+
+    def getsockname(self):
+        return self.address
+
+    def accept(self):
+        threading.Event().wait(0.02)
+        raise socket.timeout
+
+    def close(self):
+        pass
+
+
+def until(check):
+    for _ in range(500):
+        if check():
+            return True
+        threading.Event().wait(0.01)
+    return False
+
+
+class RemoteServeTest(unittest.TestCase):
+    """The default parts with the real net_server.serve: a set remote_bind can listen (F1)."""
+
+    def host(self, bind, up, **extra):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        binds = []
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": Brain, "wall": lambda: 1_700_000_000,
+                 "server_options": {"auth_delay": 0, "socket_factory": lambda: TailnetSocket(binds, up)}, **extra}
+        return service_host.build(Path(tmp.name), service_config.ServiceConfig(remote_bind=bind), parts), binds
+
+    def test_tailnet_address_that_is_up_listens(self):
+        host, binds = self.host(REMOTE, {"127.0.0.1", REMOTE})
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+        self.assertTrue(until(lambda: host.status()["remote"] == "on"))
+        self.assertIn(REMOTE, binds)
+        self.assertEqual(host.stop(5.0), "stopped")
+
+    def test_tailnet_address_not_up_yet_retries_the_bind(self):
+        host, binds = self.host(REMOTE, {"127.0.0.1"})
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+        self.assertTrue(until(lambda: REMOTE in binds))  # tried at the socket, not refused as absent
+        self.assertEqual(host.status()["remote"], "waiting")
+        self.assertEqual(host.stop(5.0), "stopped")
+
+    def test_explicit_interfaces_part_is_still_honoured(self):
+        host, binds = self.host(REMOTE, {"127.0.0.1", REMOTE}, interfaces=())
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+        self.assertEqual(host.status()["remote"], "waiting")
+        self.assertNotIn(REMOTE, binds)
+        self.assertEqual(host.stop(5.0), "stopped")
+
+    def test_outside_the_tailnet_is_refused_and_never_bound(self):
+        def check(bind):
+            host, binds = self.host(bind, {"127.0.0.1", bind})
+            got = host.start()
+            self.assertEqual((type(got), got.step, got.reason), (service_host.StartFailure, "remote", "bind"))
+            self.assertNotIn(bind, binds)
+            self.assertEqual(host.status()["loopback"], "off")
+        each(self, ["192.168.1.5", "10.0.0.1", "100.128.0.1", "100.63.255.255", "100.064.0.1", " 100.64.0.1",
+                    "::1", "::ffff:100.64.0.1", "host.ts.net", "0.0.0.0"], check)  # nosec B104
 
 
 class StaticTest(unittest.TestCase):

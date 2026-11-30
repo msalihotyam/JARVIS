@@ -76,7 +76,7 @@ def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": _NoBrain, "telegram": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
-            "wall": time.time, "interfaces": (), "server_options": {}, "phone_interval": PHONE_INTERVAL,
+            "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT}
 
 
@@ -145,6 +145,9 @@ class Host:
             return StartFailure("local_pair", device.reason)
         if type(getattr(device, "device_id", None)) is not str:
             return StartFailure("local_pair", "bad_device")
+        listed = registry.list()  # recount: ensure may just have paired the local device
+        if type(listed) is tuple:
+            self._devices = sum(1 for d in listed if d.revoked is False)
         self._begin("local_service", say)
         got = self._make_service(root)
         if got is not None:
@@ -205,7 +208,10 @@ class Host:
 
     def _serve(self, bind, port, device):
         p = self._p
-        return p["serve"](self._service, self._registry, bind, port, p["interfaces"], _no_blob,
+        # None: the bind itself counts as present; bind_check still keeps it tailnet-only and an address
+        # that is not up yet fails sock.bind inside the server's retry/backoff
+        interfaces = (bind,) if p["interfaces"] is None else p["interfaces"]
+        return p["serve"](self._service, self._registry, bind, port, interfaces, _no_blob,
                           local_device=device, **p["server_options"])
 
     def _phone(self):

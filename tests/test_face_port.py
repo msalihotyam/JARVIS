@@ -421,17 +421,22 @@ class SafetyTests(unittest.TestCase):
         service = ROOT / "jarvis" / "face" / "local_service.py"
         self.assertTrue(port_imports(service.read_text(encoding="utf-8"), ("jarvis", "face", "local_service")))
         host = ROOT / "jarvis" / "face" / "service_host.py"  # FACEHOST1 grant: the host runs the window's service
+
+        def names_service(path, text):  # the exact-path exception, the same predicate the scan uses
+            return path != host and "local_service" in text
         for path in (ROOT / "jarvis").rglob("*.py"):
             if guard_exempt(path):
                 continue
             parts = path.relative_to(ROOT).with_suffix("").parts
-            self.assertEqual(unexpected_imports(path.read_text(encoding="utf-8"), parts), [], path)
-            if path != host:
-                self.assertNotIn("local_service", path.read_text(encoding="utf-8"), path)
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(unexpected_imports(text, parts), [], path)
+            self.assertFalse(names_service(path, text), path)
+        text = "from jarvis.face import local_service"
+        self.assertFalse(names_service(ROOT / "jarvis" / "face" / "service_host.py", text))
         for other in (ROOT / "jarvis" / "service_host.py", ROOT / "jarvis" / "work" / "service_host.py",
                       ROOT / "jarvis" / "face" / "sub" / "service_host.py"):
             with self.subTest(other=str(other)):
-                self.assertNotEqual(other, host)
+                self.assertTrue(names_service(other, text))
         source = "from jarvis.face.port import clean"
         for parts in (("jarvis", "pair_form"), ("jarvis", "work", "pair_form"),
                       ("jarvis", "face", "sub", "pair_form"), ("jarvis", "work", "face", "pair_form")):
