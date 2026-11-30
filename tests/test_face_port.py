@@ -8,6 +8,7 @@ nothing in jarvis/ imports it.
 from __future__ import annotations
 
 import ast
+import json
 import unicodedata
 import unittest
 from pathlib import Path
@@ -611,6 +612,33 @@ class PanePresentTests(unittest.TestCase):
         each(self, cases, check)
         self.assertEqual(port.present([], STATUS, None, "yazili", "small", remaining=many).remaining["rows"], [ROW] * 20)
         self.assertEqual(len(port.present([], STATUS, None, "yazili", "small", topics=dup).topics["topics"]), 1)
+
+    def test_float_pane_numbers_become_round_ints_and_count_nothing(self) -> None:
+        # FACEPORTGAP3CFIX: the wire has no floats, so present() rounds (half even) every pane float
+        lane = {"id": "l", "doing": "", "since": 1700000000.5}
+        topic = {**TOPICS["topics"][0], "last_at": 1.5}
+        cases = [
+            ("board", {"usage_pct": 42.5, "plan_pct": 43.5, "projected_pct": 199.6, "reset_at": 0.4, "updated": -0.0,
+                       "stale": True, "lanes_running": 1, "lanes": [lane]},
+             {"usage_pct": 42, "plan_pct": 44, "projected_pct": 200, "reset_at": 0, "updated": 0,
+              "stale": True, "lanes_running": 1, "lanes": [{**lane, "since": 1700000000}]}),
+            ("board", {"usage_pct": 200.0, "updated": 4102444800.0}, {"usage_pct": 200, "updated": 4102444800}),
+            ("remaining", {**REMAINING, "updated": 42.0}, {**REMAINING, "updated": 42}),
+            ("topics", {"group": "is", "topics": [topic]}, {"group": "is", "topics": [{**topic, "last_at": 2}]}),
+        ]
+
+        def exact(value):  # json tells 42 from 42.0 and true from 1; key order is not the point
+            return json.dumps(value, sort_keys=True)
+
+        for name, given, expected in cases:
+            with self.subTest(name=name, given=repr(given)[:80]):
+                self.assertTrue(getattr(port.pane_values, "is_canonical_" + name)(given))
+                self.assertFalse(getattr(port, "is_canonical_" + name)(given))
+                before = dict(port.DROPPED)
+                got = getattr(port.present([], STATUS, None, "yazili", "small", **{name: given}), name)
+                self.assertEqual(port.DROPPED, before)  # normalisation, not a drop
+                self.assertEqual(exact(got), exact(expected))
+                self.assertTrue(getattr(port, "is_canonical_" + name)(got))
 
     def test_hostile_pane_values_never_raise(self) -> None:
         def check(value):

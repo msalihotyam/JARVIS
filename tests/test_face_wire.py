@@ -590,6 +590,42 @@ class PaneWireTests(WireCase):
             with self.subTest(name=name):
                 self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, name: value}))
 
+    def test_float_pane_numbers_go_out_as_round_ints(self) -> None:
+        # FACEPORTGAP3CFIX: pane_values keeps finite floats, the wire has none; present() rounds half even
+        topic = {**PANES["topics"]["topics"][0], "last_at": 1700000000.5}
+        cases = [({"board": {"usage_pct": 42.5}}, "board", {"usage_pct": 42}),
+                 ({"board": {"usage_pct": 43.5, "updated": 1700000001.5}}, "board",
+                  {"usage_pct": 44, "updated": 1700000002}),
+                 ({"remaining": {**PANES["remaining"], "updated": 1700000000.25}}, "remaining",
+                  {**PANES["remaining"], "updated": 1700000000}),
+                 ({"topics": {"group": "is", "topics": [topic]}}, "topics",
+                  {"group": "is", "topics": [{**topic, "last_at": 1700000000}]})]
+        for panes, name, expected in cases:
+            with self.subTest(panes=repr(panes)[:80]):
+                view = pane_view(**panes)
+                out = wire.encode_view("b", 1, view)
+                self.assertEqual(wire.decode_view(out), ("b", 1, view))
+                sent = json.loads(out)["view"][name]
+                self.assertEqual(json.dumps(sent, sort_keys=True), json.dumps(expected, sort_keys=True))
+
+    def test_decoder_still_refuses_a_float_pane_number(self) -> None:
+        data = json.loads(wire.encode_view("b", 1, pane_view(**PANES)))
+        topic = {**PANES["topics"]["topics"][0], "last_at": "@"}
+        places = [("board", {"usage_pct": "@"}), ("board", {"updated": "@"}),
+                  ("remaining", {**PANES["remaining"], "updated": "@"}), ("topics", {"group": "is", "topics": [topic]})]
+        for name, value in places:
+            for number in ("42.5", "42.0", "1e3", "-0.0"):
+                with self.subTest(name=name, number=number):
+                    body = json.dumps({**data, "view": {**data["view"], name: value}}).replace('"@"', number)
+                    self.assertReason("number", wire.decode_view, body.encode())
+
+    def test_encoder_refuses_a_float_pane_built_past_present(self) -> None:
+        fields = dict(zip(port.ViewModel.__slots__, VIEW._key()))
+        for name, value in (("board", {"usage_pct": 42.5}), ("board", {"updated": 42.0}),
+                            ("remaining", {**PANES["remaining"], "updated": 42.0})):
+            with self.subTest(name=name, value=value):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, name: value}))
+
     def test_view_size_limit_holds_with_pane_data(self) -> None:
         view = pane_view(**PANES)
         out = wire.encode_view("b", 1, view)

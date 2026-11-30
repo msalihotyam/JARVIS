@@ -9,10 +9,36 @@ from __future__ import annotations
 
 from jarvis.face import pane_values
 
-# wire reaches the pane checks through port (FACEPORTGAP3): thin aliases, same functions
-is_canonical_board = pane_values.is_canonical_board
-is_canonical_remaining = pane_values.is_canonical_remaining
-is_canonical_topics = pane_values.is_canonical_topics
+
+def _wire_safe(value):
+    """A cleaned pane value with every float as round() int: the wire carries no floats (FACEPORTGAP3CFIX)."""
+    if type(value) is dict:
+        return {key: _wire_safe(item) for key, item in value.items()}
+    if type(value) is list:
+        return [_wire_safe(item) for item in value]
+    return round(value) if type(value) is float else value  # bool and int pass as they are
+
+
+def _floatless(value):
+    if type(value) is dict:
+        return all(_floatless(item) for item in value.values())
+    if type(value) is list:
+        return all(_floatless(item) for item in value)
+    return type(value) is not float
+
+
+# wire reaches the pane checks through port (FACEPORTGAP3): pane-canonical and float free, the form present() builds
+def is_canonical_board(value) -> bool:
+    return pane_values.is_canonical_board(value) and _floatless(value)
+
+
+def is_canonical_remaining(value) -> bool:
+    return pane_values.is_canonical_remaining(value) and _floatless(value)
+
+
+def is_canonical_topics(value) -> bool:
+    return pane_values.is_canonical_topics(value) and _floatless(value)
+
 
 RING_STATES = ("idle", "listening", "understanding", "thinking", "speaking", "needs_you")
 MODES = ("sesli", "yazili")
@@ -267,10 +293,10 @@ def _transcripts(items):
 
 
 def _pane(name, value, normalize, canonical):
-    """The pane value cleaned by pane_values; a value cleaning changed is counted. None is absent."""
+    """The pane value cleaned by pane_values, then wire-safe; a value cleaning changed is counted (rounding is not). None is absent."""
     if value is not None and not canonical(value):
         DROPPED[name] += 1
-    return normalize(value)
+    return _wire_safe(normalize(value))
 
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
