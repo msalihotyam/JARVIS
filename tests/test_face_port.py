@@ -404,8 +404,17 @@ class SafetyTests(unittest.TestCase):
         tree = ast.parse((ROOT / "jarvis" / "face" / "port.py").read_text(encoding="utf-8"))
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertEqual(names, {"__future__"})
+        self.assertEqual(names, {"__future__", "jarvis.face"})
         self.assertFalse(any("Qt" in n or "talk_" in n for n in names))
+        face_names = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "jarvis.face"
+                      for a in n.names}
+        self.assertEqual(face_names, {"pane_values"})
+        # ORCH-FACEPORTGAP3 F1: port stays pure transitively through its one jarvis.face import
+        pane = ast.parse((ROOT / "jarvis" / "face" / "pane_values.py").read_text(encoding="utf-8"))
+        pane_names = {a.name for n in ast.walk(pane) if isinstance(n, ast.Import) for a in n.names}
+        pane_names |= {n.module for n in ast.walk(pane) if isinstance(n, ast.ImportFrom)}
+        self.assertLessEqual(pane_names, {"math", "re", "collections.abc"})
+        self.assertFalse([n for t in (tree, pane) for n in ast.walk(t) if isinstance(n, ast.ImportFrom) and n.level])
 
     def test_nothing_in_the_app_imports_port(self):
         def unexpected_imports(source, parts):
