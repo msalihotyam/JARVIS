@@ -258,6 +258,16 @@ class PrecheckGateTests(unittest.TestCase):
             self.assertEqual(out.code, "precheck_error")
         each(self, junk[:1] + junk[2:], check)
 
+    def test_uninitialized_result_is_precheck_error(self):
+        cls = work_checks.PrecheckResult
+        bare, only_ok, only_names = cls.__new__(cls), cls.__new__(cls), cls.__new__(cls)
+        object.__setattr__(only_ok, "ok", True)
+        object.__setattr__(only_names, "names", ())
+        for answer in (bare, only_ok, only_names):
+            out = self.gate(answer)
+            self.assertIsInstance(out, CheckRefused)
+            self.assertEqual(out.code, "precheck_error")
+
     def test_bad_slice_id_is_precheck_error_without_calling_port(self):
         def port(*_a):
             raise AssertionError("called")

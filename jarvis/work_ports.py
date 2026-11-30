@@ -508,9 +508,10 @@ def precheck(slice_id: str, spec_text: str, changed_files: Sequence[object], *,
     """Default precheck port (N6 G06): scripts/slice_precheck's pure check, in-process.
 
     Every finding code counts; nothing is excluded, so a caller that omits the
-    report or the git facts gets REPORT / BASE / SCOPE names (fail closed). An
-    unparsable spec, or one for another lane, fails as SPEC. None when the checker cannot be loaded or
-    answers junk; precheck_gate turns that into precheck_error. Never raises.
+    report gets a REPORT name (fail closed). An unparsable spec, or one for another
+    lane, fails as SPEC. None when the checker cannot be loaded, answers junk or
+    reports CHECKER_ERROR (e.g. no git facts); precheck_gate turns that into
+    precheck_error. Never raises.
     """
     try:
         # Lazy: the packaged app has no scripts/ tree, so a missing checker is a refusal.
@@ -519,8 +520,11 @@ def precheck(slice_id: str, spec_text: str, changed_files: Sequence[object], *,
         if bad is not None or spec is None or spec.lane != slice_id:
             return PrecheckResult(False, ("SPEC",))
         findings = checker.check(spec, list(changed_files), dict(texts or {}), report, dict(facts or {}))
+        if type(findings) is not list:  # an empty non-list answer must not read as ok
+            return None
         names = {f.code for f in findings}
-        if not all(type(n) is str for n in names):
+        # CHECKER_ERROR is the checker failing (slice_precheck exit 2), not the slice.
+        if not all(type(n) is str for n in names) or "CHECKER_ERROR" in names:
             return None
         return PrecheckResult(not names, tuple(sorted(names)))
     except Exception:  # the port contract is a typed result, never an exception

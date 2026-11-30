@@ -1329,9 +1329,41 @@ class PrecheckPortTests(unittest.TestCase):
         self.assertEqual(self.run_port(slice_id="OTHER").names, ("SPEC",))
 
     def test_missing_report_and_facts_fail_closed(self):
-        out = work_ports.precheck("FIX1", self.SPEC, [("A", "tests/test_x.py")])
+        from jarvis.work_checks import precheck_gate
+        facts = {"parent": "a" * 40, "head_files": [], "sources": {
+            "scripts/conveyor.py": 'PROTECTED_DIRS = ("data/",)\nPROTECTED_FILES = ("uv.lock",)\n'}}
+        out = work_ports.precheck("FIX1", self.SPEC, [("A", "tests/test_x.py")], facts=facts)
         self.assertFalse(out.ok)
         self.assertIn("REPORT", out.names)
+        # No git facts: the checker answers CHECKER_ERROR, so the port gives None -> precheck_error.
+        self.assertIsNone(work_ports.precheck("FIX1", self.SPEC, [("A", "tests/test_x.py")]))
+        out = precheck_gate(lambda s, t, c: work_ports.precheck(s, t, c), "FIX1", self.SPEC, [("A", "tests/test_x.py")])
+        self.assertEqual(out.code, "precheck_error")
+
+    def checked(self, answer):
+        import scripts.slice_precheck as checker
+        with mock.patch.object(checker, "check", return_value=answer):
+            return self.run_port()
+
+    def test_non_list_checker_answer_is_none(self):
+        class Items(list):
+            pass
+        for answer in ("", {}, (), None, set(), iter([]), Items()):
+            self.assertIsNone(self.checked(answer), repr(answer))
+
+    def test_checker_error_or_codeless_finding_is_none(self):
+        from types import SimpleNamespace as F
+        for answer in ([F(code="CHECKER_ERROR")], [F(code="SCOPE"), F(code="CHECKER_ERROR")],
+                       [object()], [F(code=1)]):
+            self.assertIsNone(self.checked(answer), repr(answer))
+        self.assertEqual(self.checked([F(code="SCOPE")]).names, ("SCOPE",))
+
+    def test_checker_error_reaches_gate_as_precheck_error(self):
+        from types import SimpleNamespace as F
+
+        from jarvis.work_checks import precheck_gate
+        out = precheck_gate(lambda s, t, c: self.checked([F(code="CHECKER_ERROR")]), "FIX1", self.SPEC, [])
+        self.assertEqual(out.code, "precheck_error")
 
     def test_unloadable_checker_is_none(self):
         with mock.patch.object(work_ports.importlib, "import_module", side_effect=ImportError("gone")):
