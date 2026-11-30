@@ -11,12 +11,32 @@ from jarvis.face import pane_values
 
 
 def _wire_safe(value):
-    """A cleaned pane value with every float as round() int: the wire carries no floats (FACEPORTGAP3CFIX)."""
+    """A cleaned pane value with every float as round() int and no lone surrogate (category Cs) in any
+    string: the wire carries no floats and encodes UTF-8 (FACEPORTGAP3CFIX, FACEPORTGAP3CFIX2)."""
     if type(value) is dict:
         return {key: _wire_safe(item) for key, item in value.items()}
     if type(value) is list:
         return [_wire_safe(item) for item in value]
+    if type(value) is str:
+        return value if _encodes(value) else "".join(ch for ch in value if not 0xD800 <= ord(ch) <= 0xDFFF)
     return round(value) if type(value) is float else value  # bool and int pass as they are
+
+
+def _encodes(text):
+    """True unless text holds a lone surrogate (category Cs), the only str UTF-8 refuses; one C-speed pass."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _has_surrogate(value):
+    if type(value) is dict:
+        return any(_has_surrogate(item) for item in value.values())
+    if type(value) is list:
+        return any(_has_surrogate(item) for item in value)
+    return type(value) is str and not _encodes(value)
 
 
 def _floatless(value):
@@ -293,10 +313,15 @@ def _transcripts(items):
 
 
 def _pane(name, value, normalize, canonical):
-    """The pane value cleaned by pane_values, then wire-safe; a value cleaning changed is counted (rounding is not). None is absent."""
-    if value is not None and not canonical(value):
+    """The pane value cleaned by pane_values, then wire-safe; a value cleaning changed is counted (rounding is not,
+    a stripped surrogate is). None is absent."""
+    normal = normalize(value)
+    stripped = _has_surrogate(normal)
+    if value is not None and (stripped or not canonical(value)):
         DROPPED[name] += 1
-    return _wire_safe(normalize(value))
+    if stripped:  # a required text the strip emptied drops its item; caps, dedupe and lengths ran before the strip
+        normal = normalize(_wire_safe(normal))
+    return _wire_safe(normal)
 
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),

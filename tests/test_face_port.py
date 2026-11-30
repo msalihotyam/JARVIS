@@ -640,6 +640,28 @@ class PanePresentTests(unittest.TestCase):
                 self.assertEqual(exact(got), exact(expected))
                 self.assertTrue(getattr(port, "is_canonical_" + name)(got))
 
+    def test_pane_text_never_keeps_a_lone_surrogate(self) -> None:
+        # FACEPORTGAP3CFIX2: pane_values checks text by type and length only, so present() strips category Cs
+        def no_cs(value):
+            text = json.dumps(value, ensure_ascii=False)
+            return not any(unicodedata.category(ch) == "Cs" for ch in text)
+
+        variants = ("\ud800", "\udfff", "\udc00\ud800", "x\ud800y", "\ud800x", "x\udbff")
+        for bad in variants:
+            cases = [("board", {"lanes": [{"id": bad, "doing": bad}], "queue_head": [bad]}),
+                     ("remaining", {**REMAINING, "title": bad, "rows": [{**ROW, "status": bad}]}),
+                     ("topics", {"group": bad, "topics": [{"id": "a", "title": bad, "summary": bad}]})]
+            for name, given in cases:
+                with self.subTest(bad=ascii(bad), name=name):
+                    before = dict(port.DROPPED)
+                    got = getattr(port.present([], STATUS, None, "yazili", "small", **{name: given}), name)
+                    self.assertTrue(no_cs(got))
+                    self.assertTrue(getattr(port, "is_canonical_" + name)(got))
+                    self.assertEqual(port.DROPPED, {**before, name: before[name] + 1})
+                    json.dumps(got, ensure_ascii=False).encode("utf-8")  # the wire's own encoding
+        ok = {**REMAINING, "title": "K\U0001F600"}  # a valid astral pair is not a surrogate in Python
+        self.assertEqual(port.present([], STATUS, None, "yazili", "small", remaining=ok).remaining, ok)
+
     def test_hostile_pane_values_never_raise(self) -> None:
         def check(value):
             got = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok",

@@ -608,6 +608,33 @@ class PaneWireTests(WireCase):
                 sent = json.loads(out)["view"][name]
                 self.assertEqual(json.dumps(sent, sort_keys=True), json.dumps(expected, sort_keys=True))
 
+    def test_lone_surrogate_pane_text_is_stripped_so_the_view_encodes(self) -> None:
+        # FACEPORTGAP3CFIX2: pane files are JSON on disk; "\ud800" there loads as a lone surrogate (category Cs)
+        def loaded(value):
+            return json.loads(json.dumps(value))  # ensure_ascii escapes it, json.loads turns it back into one
+
+        lane = {"id": "l1", "doing": "a\ud800b"}
+        row = {**PANE_ROW, "work": "\udfffte\udc00\ud800l"}
+        topic = {**PANES["topics"]["topics"][0], "title": "A\ud800", "summary": "\ud800s\udfff"}
+        astral = "\U0001F600"  # a valid pair stays
+        cases = [
+            ({"board": {"lanes": [lane, {"id": "\ud800", "doing": ""}], "queue_head": ["q\udfff", "\udc00"]}}, "board",
+             {"lanes": [{"id": "l1", "doing": "ab"}], "queue_head": ["q"]}),
+            ({"remaining": {**PANES["remaining"], "title": "K\ud800" + astral, "rows": [row]}}, "remaining",
+             {**PANES["remaining"], "title": "K" + astral, "rows": [{**PANE_ROW, "work": "tel"}]}),
+            ({"topics": {"group": "\ud800is", "topics": [topic, {**topic, "id": "b", "title": "\ud800"}]}}, "topics",
+             {"group": "is", "topics": [{**topic, "title": "A", "summary": "s"}]}),
+        ]
+        for panes, name, expected in cases:
+            with self.subTest(name=name):
+                before = port.DROPPED[name]
+                view = pane_view(**loaded(panes))
+                self.assertIsInstance(view, port.ViewModel)
+                self.assertEqual(port.DROPPED[name], before + 1)  # cleaned, so counted like other cleaned values
+                out = wire.encode_view("b", 1, view)
+                self.assertEqual(wire.decode_view(out), ("b", 1, view))
+                self.assertEqual(json.loads(out)["view"][name], expected)
+
     def test_decoder_still_refuses_a_float_pane_number(self) -> None:
         data = json.loads(wire.encode_view("b", 1, pane_view(**PANES)))
         topic = {**PANES["topics"]["topics"][0], "last_at": "@"}
