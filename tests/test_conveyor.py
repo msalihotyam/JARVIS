@@ -13050,6 +13050,30 @@ class TestReportPin(TestChain):
         self.assertEqual(ln.get("hold"), "report_changed")
         self.assertNotIn("status", ln)
 
+    def test_pin_fix2_train_member_pin_carries_src(self):
+        """KONVREPORTPIN1FIX2: the producer side - chain_step's TRAIN-READY member pin carries the lane's
+        report_src, so a worktree-only rewrite after TRAIN-READY is refused at chain_train intake."""
+        (self.base / "pace.json").write_text(json.dumps({"train": True}), encoding="utf-8")
+        ln = self.flow()
+        self.assertTrue(ln["report_src"].replace("\\", "/").endswith(self.WT))
+        self.assertNotIn("INT-SRC", self.ids())
+        ap = self.state()
+        m = next(m for m in ap["train_ready"] if m["src"] == "SRC")
+        self.assertIsNone(ap.get("train_open"))
+        self.assertEqual(m["pins"], [{"lane": "CLREV-SRC", "path": ln["report"], "src": ln["report_src"],
+                                      "sha256": ln["report_pin"]["sha256"]}])
+        steps = list(ap["chain"][m["key"]]["steps"])
+        q = self.root / self.WT
+        q.write_text("STATUS: BLOCKED\nFINDINGS: x\n", encoding="utf-8")
+        os.utime(q, (self.t + 1, self.t + 1))
+        lanes = self.lanes()
+        self.c.chain_train(lanes, ap, set())
+        self.assertEqual(ap["train_ready"], [])
+        self.assertEqual(ap["chain"][m["key"]]["steps"], steps[:-1])
+        self.assertFalse(ap.get("train_open"))
+        self.assertEqual(lanes["CLREV-SRC"].get("hold"), "report_changed")
+        self.assertNotIn("status", lanes["CLREV-SRC"])
+
 
 for _n in dir(TestChain):  # only the pin tests run here; TestChain runs on its own
     if _n.startswith("test_"):
