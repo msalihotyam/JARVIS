@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis.brain_port import Counters, Failure, Reply
+from jarvis.face import pane_feed, pane_values, wire
 from jarvis.face import local_service as ls
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from jarvis.face.port import Command, Refusal, ViewModel, validate
@@ -493,6 +494,148 @@ class CleanupOrderTests(unittest.TestCase):
                  if not any(made < line for made in calls(f, {"service", "default"}))]
         self.assertTrue(any(calls(f, {"unblock"}) for f in tests))
         self.assertEqual(early, [])
+
+
+RAISE = object()
+SNAP_A = {"board": pane_values.board({"stale": True}), "remaining": None,
+          "topics": pane_values.topics({"group": "g", "topics": [{"id": "t1", "title": "One"}]})}
+SNAP_B = dict(SNAP_A, board=pane_values.board({"stale": False}))
+DEFAULT_PANES = ({}, None, {"group": "", "topics": []})
+
+
+class FakeFeed:
+    """Stand-in for pane_feed.Feed: returns .snap, or raises when .snap is RAISE."""
+
+    def __init__(self, snap):
+        self.snap, self.calls = snap, 0
+
+    def snapshot(self):
+        self.calls += 1
+        if self.snap is RAISE:
+            raise RuntimeError("feed down")
+        return self.snap
+
+
+def bumps(views):
+    """What net_server's version does: one bump per view unequal to the last presented one."""
+    return sum(1 for last, view in zip(views, views[1:]) if view != last)
+
+
+def panes(view):
+    return view.board, view.remaining, view.topics
+
+
+class FeedTests(Case):
+    """FACEPANEHOOK1: pane values from the feed; the view changes only when they change."""
+
+    def fed(self, snap):
+        feed, clock = FakeFeed(snap), [0.0]
+        svc = self.service(feed=feed, feed_clock=lambda: clock[0])
+        done = lambda: svc.feed_counters()["changes"] + svc.feed_counters()["failures"] >= 1
+        self.assertTrue(until(done))  # the worker's first poll ran to its end
+        return svc, feed, clock
+
+    @staticmethod
+    def poll(svc, clock, step=ls.FEED_SECONDS):
+        clock[0] += step
+        svc._poll_feed()
+
+    def test_the_same_snapshot_100_times_keeps_the_view_one_change_bumps_once(self):
+        self.assertTrue(SNAP_A["topics"]["topics"])
+        svc, feed, clock = self.fed(SNAP_A)
+        self.assertEqual(panes(svc.view()), (SNAP_A["board"], None, SNAP_A["topics"]))
+        views = [svc.view()]
+        for _ in range(100):
+            self.poll(svc, clock)
+            views.append(svc.view())
+        self.assertGreaterEqual(feed.calls, 101)
+        self.assertEqual(0, bumps(views))
+        feed.snap = {key: (dict(value) if type(value) is dict else value) for key, value in SNAP_A.items()}
+        self.poll(svc, clock)  # equal content, new objects: still no bump
+        views.append(svc.view())
+        self.assertEqual(0, bumps(views))
+        before = len(views)
+        feed.snap = SNAP_B
+        self.poll(svc, clock)
+        self.assertTrue(until(lambda: svc.view().board == SNAP_B["board"]))
+        views.append(svc.view())
+        for _ in range(10):
+            self.poll(svc, clock)
+            views.append(svc.view())
+        self.assertEqual(1, bumps(views[before - 1:]))
+
+    def test_the_feed_is_read_at_most_every_feed_seconds(self):
+        svc, feed, clock = self.fed(SNAP_A)
+        calls = feed.calls
+        clock[0] += ls.FEED_SECONDS - 0.5
+        for _ in range(50):
+            svc._poll_feed()
+        self.assertEqual(calls, feed.calls)
+        self.poll(svc, clock, 0.5)
+        self.assertIn(feed.calls, (calls + 1, calls + 2))  # this poll, maybe the worker's too
+
+    def test_a_feed_that_always_raises_still_serves_views_with_default_panes(self):
+        svc, feed, clock = self.fed(RAISE)
+        for _ in range(5):
+            self.poll(svc, clock)
+        self.assertGreaterEqual(svc.feed_counters()["failures"], 6)
+        self.assertEqual(0, svc.feed_counters()["changes"])
+        self.assertIs(type(svc.view()), ViewModel)
+        self.assertEqual(DEFAULT_PANES, panes(svc.view()))
+        self.assertEqual({"steps", "errors", "refusals", "brain_failures", "last_error"}, set(svc.counters()))
+        self.assertIs(type(svc.send(text("hi"))), Command)
+        self.assertTrue(until(lambda: "hi" in self.texts(svc)))
+        self.assertEqual(DEFAULT_PANES, panes(svc.view()))
+
+    def test_raises_and_junk_after_a_good_snapshot_keep_the_last_good_one(self):
+        svc, feed, clock = self.fed(SNAP_A)
+        good = svc.view()
+        junk = (RAISE, None, [], "x", 1.5, {}, {"board": {}}, dict(SNAP_A, extra=1), *HOSTILE_JSON[:5])
+        for value in junk:
+            failures = svc.feed_counters()["failures"]
+            feed.snap = value
+            self.poll(svc, clock)
+            self.assertGreater(svc.feed_counters()["failures"], failures, repr(value))
+            self.assertEqual(good, svc.view())
+        feed.snap = SNAP_A
+        self.poll(svc, clock)
+        self.assertEqual(good, svc.view())
+
+    def test_the_remote_origin_gets_the_same_pane_values_through_the_view_json(self):
+        svc, feed, clock = self.fed(SNAP_B)
+        local = svc.view()
+        boot, version, remote = wire.decode_view(wire.encode_view(svc._boot, 7, local))
+        self.assertEqual((svc._boot, 7), (boot, version))
+        self.assertEqual(local, remote)
+        self.assertEqual((SNAP_B["board"], None, SNAP_B["topics"]), panes(remote))
+
+    def test_no_feed_keeps_default_panes(self):
+        svc = self.service()
+        self.assertEqual(DEFAULT_PANES, panes(svc.view()))
+        self.assertEqual({"polls": 0, "changes": 0, "failures": 0}, svc.feed_counters())
+
+    def test_default_builds_one_feed_under_its_own_root(self):
+        root = self.tmp()
+        with mock.patch.object(ls.board_src, "loader", wraps=ls.board_src.loader) as loader, \
+                mock.patch.object(ls.pane_feed, "make", wraps=ls.pane_feed.make) as make:
+            svc = self.default(root, Port())
+        self.assertIs(type(svc), LocalService)
+        self.assertEqual(1, make.call_count)
+        self.assertEqual(root / "talk" / "state", make.call_args.args[2])
+        self.assertEqual(root / "build" / "pano" / ls.BOARD_NAME, loader.call_args.args[0])
+        self.assertEqual(root / "build" / "pano", loader.call_args.kwargs["pano_dir"])
+        self.assertIs(type(svc._feed), pane_feed.Feed)
+        self.assertTrue(until(lambda: svc.feed_counters()["polls"] >= 1))
+        self.assertEqual(0, svc.feed_counters()["failures"])
+        self.assertIsNone(svc.view().remaining)
+        self.assertEqual({"group": "", "topics": []}, svc.view().topics)
+
+    def test_default_takes_an_injected_feed(self):
+        feed = FakeFeed(SNAP_A)
+        svc = LocalService.default(self.tmp(), Port(), clock=itertools.count(1).__next__, feed=feed)
+        self.addCleanup(svc.stop)
+        self.assertIs(feed, svc._feed)
+        self.assertTrue(until(lambda: svc.view().topics == SNAP_A["topics"]))
 
 
 if __name__ == "__main__":

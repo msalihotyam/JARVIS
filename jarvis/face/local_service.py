@@ -16,6 +16,9 @@ import threading
 import time
 from pathlib import Path
 
+import jarvis.face.board_src as board_src
+import jarvis.face.pane_feed as pane_feed
+import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
 from jarvis.face.port import Refusal, ViewModel, present, validate
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -33,6 +36,18 @@ LOG_NAME = "pc_keyed.jsonl"
 LOCK_NAME = "local_service.lock"
 LOCK_OFFSET = 1 << 20  # the locked byte lies past the pid / boot text (msvcrt locks are mandatory)
 MAX_AFTER_MS = 2**50  # a larger stored time has no exact successor through float seconds: refuse to start
+FEED_SECONDS = 5.0  # FACEPANEHOOK1: the pane feed is read at most this often
+PANE_KEYS = frozenset({"board", "remaining", "topics"})
+BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
+
+
+class _NoFocus:
+    """Topics holder until a focus store is wired in: an empty topics pane."""
+    focus = None
+
+
+def _no_time():
+    return None  # no datetime clock here: the board pane shows its values flagged stale
 
 
 class Inbox:
@@ -208,8 +223,11 @@ def _entries(model):
 class LocalService:
     """view() / send(command) for the window; the core steps in one worker thread."""
 
-    def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100):
+    def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
+                 feed=None, feed_clock=time.monotonic):
         self._inbox, self._brain, self._show, self._lock = inbox, brain, view, lock
+        self._feed, self._feed_clock, self._pane, self._fed_at = feed, feed_clock, None, None
+        self._feed_counts = {"polls": 0, "changes": 0, "failures": 0}
         self._boot = boot or secrets.token_hex(8)
         self._n = 0
         self._send_lock, self._vlock, self._count_lock = threading.Lock(), threading.Lock(), threading.Lock()
@@ -226,7 +244,7 @@ class LocalService:
         self._thread.start()
 
     @classmethod
-    def default(cls, root, brain, clock=time.monotonic, view=None):
+    def default(cls, root, brain, clock=time.monotonic, view=None, feed=None):
         """The real ports under <root>/talk, or a Refusal with the lock released.
 
         Refusal("busy") while another service holds them; "log_unavailable" when the log cannot
@@ -248,8 +266,13 @@ class LocalService:
             if after > MAX_AFTER_MS:
                 lock.release()
                 return Refusal("log_time")
+            if feed is None:  # FACEPANEHOOK1: one feed over the board file, topics and <root>/talk/state
+                pano = Path(root) / "build" / "pano"
+                feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
+                                      talk_topics_src.loader(_NoFocus()), talk / "state", clock)
+                feed = feed if type(feed) is pane_feed.Feed else None
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
-                       view=view, lock=lock, boot=boot)
+                       view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock)
         except BaseException:
             lock.release()
             raise
@@ -262,6 +285,11 @@ class LocalService:
         """Counts and the last error class name; never message text."""
         with self._count_lock:
             return dict(self._counts)
+
+    def feed_counters(self):
+        """Pane feed polls, changed snapshots shown, and failures (raised, junk or refused values)."""
+        with self._count_lock:
+            return dict(self._feed_counts)
 
     def send(self, command):
         """The typed Command once handled, else a Refusal; never raises, never drops."""
@@ -330,6 +358,7 @@ class LocalService:
         try:
             while not self._stop.is_set():
                 self._wake.clear()
+                self._poll_feed()
                 failed = False
                 try:
                     self._core.step()
@@ -351,15 +380,55 @@ class LocalService:
         """
         ring = "thinking" if self._busy else "idle"
         link = "unknown" if self._stop.is_set() else "ok"
-        vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link)
+        pane = self._pane or {}
+        vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link,
+                     board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"))
         if type(vm) is ViewModel:
             self._view = vm
         return vm
+
+    def _poll_feed(self):
+        """Worker only, never raises: at most every FEED_SECONDS, show a changed pane snapshot.
+
+        A raising feed, a junk snapshot or values present() refuses keep the last good snapshot.
+        An equal snapshot rebuilds nothing, so the view (and the server's version) stays put.
+        """
+        if self._feed is None:
+            return
+        try:
+            now = self._feed_clock()
+            if self._fed_at is not None and now - self._fed_at < FEED_SECONDS:
+                return
+            self._fed_at = now
+            self._feed_count("polls")
+            snap = self._feed.snapshot()
+            if type(snap) is not dict or set(snap) != PANE_KEYS:
+                raise ValueError("pane snapshot")
+            if snap == self._pane:
+                return
+            with self._vlock:
+                last, self._pane = self._pane, snap
+                vm = self._rebuild()
+                if type(vm) is not ViewModel:
+                    self._pane = last
+            if type(vm) is not ViewModel:
+                raise ValueError("pane values")
+            self._feed_count("changes")
+            self._draw(vm)
+        except Exception:
+            self._feed_count("failures")
+
+    def _feed_count(self, name):
+        with self._count_lock:
+            self._feed_counts[name] += 1
 
     def _publish(self, model):
         with self._vlock:
             self._model = model
             vm = self._rebuild()
+        self._draw(vm)
+
+    def _draw(self, vm):
         if self._show is not None and type(vm) is ViewModel:
             try:
                 self._show.show(vm)
