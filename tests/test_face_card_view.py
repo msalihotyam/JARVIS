@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from jarvis import talk_card_source
 from jarvis.face import card_view
-from jarvis.face.card_view import CLASS_LABELS, LOCK_NOTE, to_face
+from jarvis.face.card_view import CLASS_LABELS, to_face
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 NOW = 1_700_000_000
+LOCK = "Bu onay yalnız Predator'daki pencereden verilir."  # K6 contract text, literal on purpose
 KEYS = {"cardId", "title", "body", "classLabel", "waiting", "leftLabel", "canDecide", "lockNote",
         "basisAvailable", "resultLabel"}
 SOURCE = Path(card_view.__file__).read_text(encoding="utf-8")
@@ -64,11 +64,11 @@ class ScenarioTable(unittest.TestCase):
         rows = (
             ("open local", Row(), True,
              dict(waiting=True, canDecide=True, lockNote="", body="Plan: haftalık özet")),
-            ("open remote", Row(), False, dict(waiting=True, canDecide=False, lockNote=LOCK_NOTE)),
+            ("open remote", Row(), False, dict(waiting=True, canDecide=False, lockNote=LOCK)),
             ("closed local", Row(buttons=()), True, dict(waiting=False, canDecide=False, lockNote="")),
             ("closed remote", Row(buttons=()), False, dict(waiting=False, canDecide=False, lockNote="")),
             ("security remote", ClassedRow(card_class="reset_right"), False,
-             dict(classLabel="Güvenlik", waiting=True, canDecide=False, lockNote=LOCK_NOTE)),
+             dict(classLabel="Güvenlik", waiting=True, canDecide=False, lockNote=LOCK)),
             ("plan class", ClassedRow(card_class="lane_count"), True, dict(classLabel="Plan")),
             ("no class field on main", Row(), True, dict(classLabel="")),
         )
@@ -100,7 +100,7 @@ class ScenarioTable(unittest.TestCase):
             with self.subTest(local=local):
                 out = to_face(Row(), local, NOW)
                 self.assertFalse(out["canDecide"])
-                self.assertEqual(out["lockNote"], LOCK_NOTE)
+                self.assertEqual(out["lockNote"], LOCK)
 
     def test_text_is_cut(self) -> None:
         self.assertEqual(to_face(Row(text="b" * 5000), True, NOW)["body"], "b" * 2000)
@@ -108,8 +108,9 @@ class ScenarioTable(unittest.TestCase):
 
 class ClassNames(unittest.TestCase):
     def test_table_covers_every_card_class_name_on_main(self) -> None:
-        want = {**{n: "Plan" for n in talk_card_source.CARD_CLASSES[talk_card_source.PLAN]},
-                **{n: "Güvenlik" for n in talk_card_source.CARD_CLASSES[talk_card_source.SECURITY]}}
+        want = {**dict.fromkeys(("scope", "priority", "plan", "lane_count", "pause_resume", "design_choice"), "Plan"),
+                **dict.fromkeys(("protected_file_key", "permission_profile", "allowlist", "destination_list",
+                                 "irreversible_deletion", "reset_right"), "Güvenlik")}
         self.assertEqual(CLASS_LABELS, want)
         for name, word in want.items():
             with self.subTest(name=name):
@@ -170,13 +171,19 @@ class Properties(unittest.TestCase):
                     out = to_face(ClassedRow(buttons=buttons, card_class=cls), local, NOW)
                     self.assertFalse(out["canDecide"], (buttons, cls, local))
                     if out["waiting"]:
-                        self.assertEqual(out["lockNote"], LOCK_NOTE)
+                        self.assertEqual(out["lockNote"], LOCK)
 
 
 class StaticShape(unittest.TestCase):
     def test_imports_nothing(self) -> None:
         tree = ast.parse(SOURCE)
         self.assertEqual([n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))], [])
+
+    def test_card_module_name_absent(self) -> None:
+        banned = "talk_card" + "_source"  # split so this file never holds the name
+        for path in (Path(card_view.__file__), Path(__file__)):
+            with self.subTest(path=path.name):
+                self.assertNotIn(banned, path.read_text(encoding="utf-8"))
 
     def test_no_port_clock_env_or_process(self) -> None:
         for word in ("face.port", "face import", "time.time", "datetime", "os.environ", "getenv",
