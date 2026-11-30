@@ -11,7 +11,7 @@ import math
 
 from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, Signal, Slot
 
-from jarvis.face import composer, md_blocks, port, tokens
+from jarvis.face import composer, md_blocks, port, status_word, tokens
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
@@ -171,12 +171,23 @@ def _command(effect):
     return {"name": effect.name}
 
 
+def _wire_reason(failure):
+    """"wire_version" when a service failure (a Refusal or a raise) carried that reason, else ""."""
+    try:
+        why = (failure.reason if type(failure) is port.Refusal
+               else failure.args[0] if isinstance(failure, Exception) and failure.args else None)
+        return "wire_version" if type(why) is str and why == "wire_version" else ""
+    except Exception:
+        return ""
+
+
 class FaceView(QObject):
     """The context object `face`. Every public method returns; failures land in last_refusal."""
 
     linkChanged = Signal()
     composerChanged = Signal()
     lastRefusalChanged = Signal()
+    statusChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
 
@@ -189,6 +200,8 @@ class FaceView(QObject):
         self._vm, self._link, self._t0 = None, "unknown", None
         self._cache, self._texts = {}, {}
         self.last_refusal = None
+        self._mode = self._address = self._reason = ""  # setConnection and the last service failure
+        self._status = {}
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -215,12 +228,13 @@ class FaceView(QObject):
         t0 = self._clock()
         try:
             vm = self._service.view()
-        except Exception:
-            vm = None
+        except Exception as exc:
+            vm = exc
         t1 = self._clock()
         late = t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS
         try:
             if late or type(vm) is not port.ViewModel or type(vm.rows) not in (tuple, list):
+                self._reason = _wire_reason(vm)
                 return self._set_link("unreachable")
             seen, records = set(), []
             for r in vm.rows:  # a repeated str id keeps its first record only
@@ -247,6 +261,20 @@ class FaceView(QObject):
             self._commit(composer.step(self._c, composer.event("link_changed", want))[0])
         if changed:
             self.linkChanged.emit()
+        self._update_status()
+
+    def _update_status(self):
+        """face.status from status_word's table; statusChanged only when word or tone changes."""
+        ring = self._vm.ring if type(self._vm) is port.ViewModel else ""
+        status = status_word.word(self._mode, self._link, ring, self._address, self._reason)
+        if status != self._status:
+            self._status = status
+            self.statusChanged.emit()
+
+    def setConnection(self, mode, address):
+        """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
+        self._mode, self._address = mode, address
+        self._update_status()
 
     def _commit(self, c):
         if c != self._c:
@@ -277,14 +305,17 @@ class FaceView(QObject):
                 t0 = self._clock()
                 try:
                     answer = self._service.send(d)
-                except Exception:
-                    answer = None
+                except Exception as exc:
+                    answer = exc  # not a Command: handled as not answering below
                 t1 = self._clock()
                 if t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS:
                     answer = None  # late or unclocked, like refresh: the service did not answer in time
                 if type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
+                    self._reason = _wire_reason(answer)
+                    self._update_status()
                     return self._refuse(answer.reason)
                 if type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
+                    self._reason = _wire_reason(answer)
                     self._set_link("unreachable")
                     return self._refuse("service")
             if any(d["name"] == "talk_start" for d in commands):
@@ -367,6 +398,7 @@ class FaceView(QObject):
     rows = Property(QObject, lambda self: self._rows, constant=True)
     composer = Property("QVariantMap", _composer_map, notify=composerChanged)
     link = Property(str, lambda self: self._link, notify=linkChanged)
+    status = Property("QVariantMap", lambda self: dict(self._status), notify=statusChanged)  # {word, tone}
     talkAvailable = Property(bool, lambda self: False, constant=True)
     attachAvailable = Property(bool, lambda self: False, constant=True)
     levels = Property("QVariantList", lambda self: [], constant=True)

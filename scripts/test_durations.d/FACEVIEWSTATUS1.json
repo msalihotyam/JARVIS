@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_pack.CliTests": 1.0,
+    "tests.test_face_pack.DeterminismTests": 1.0,
+    "tests.test_face_pack.ExclusionTests": 1.0,
+    "tests.test_face_pack.PlanTests": 1.0,
+    "tests.test_face_pack.StaticTests": 1.0,
+    "tests.test_face_pack.ZipEntryTests": 1.0,
+    "tests.test_face_shell.ShellWindowTests": 1.0,
+    "tests.test_face_shell.StartTests": 1.0,
+    "tests.test_face_shell.StaticTests": 1.0,
+    "tests.test_face_shell2.BusyTests": 1.0,
+    "tests.test_face_shell2.ShellTests": 1.0,
+    "tests.test_face_shell2.ShotsTests": 1.0,
+    "tests.test_face_shell2.StaticTests": 1.0,
+    "tests.test_face_view.FaceStatusTest": 1.0,
+    "tests.test_face_view.FaceViewTest": 1.0,
+    "tests.test_face_view.HeaderStatusTest": 1.0,
+    "tests.test_face_view.QmlSmokeTest": 1.0
+  }
+}

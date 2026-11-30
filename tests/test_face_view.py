@@ -8,10 +8,10 @@ from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
-from PySide6.QtCore import QPersistentModelIndex, QUrl  # noqa: E402
+from PySide6.QtCore import Property, QObject, QPersistentModelIndex, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import port, tokens, view  # noqa: E402
+from jarvis.face import port, status_word, tokens, view  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
@@ -366,6 +366,143 @@ class FaceViewTest(unittest.TestCase):
                                             face.linkActivated(t), face.copyText(t)))
         face.talkCancel()
         face.undoCorrections()
+
+
+def ringed(ring, link="ok"):
+    return port.ViewModel(rows=(), ring=ring, focus_label="", mode="yazili", window="normal", link=link)
+
+
+def boom(reason):
+    def raise_():
+        raise RuntimeError(reason)  # like net_client.ServiceUnavailable: the reason is args[0]
+    return raise_
+
+
+class StatusService:
+    """view() answers from a settable callable; send() answers a fixed value."""
+
+    def __init__(self, answer, sent=None):
+        self.answer, self.sent = answer, sent
+
+    def view(self):
+        return self.answer()
+
+    def send(self, _d):
+        return self.sent
+
+
+class Junk(str):
+    def __str__(self):
+        raise RuntimeError("junk")
+
+    def __eq__(self, other):
+        raise RuntimeError("junk")
+
+    __hash__ = str.__hash__
+
+
+class FaceStatusTest(unittest.TestCase):  # FACEVIEWSTATUS1
+    ROWS = (  # (mode, address, view answer, word): every status_word row through FaceView
+        ("sample", "", lambda: ringed("idle"), "Örnek veri"),
+        ("unpaired", "", lambda: ringed("idle"), "Eşleştirilmedi"),
+        ("remote", "10.0.0.2", boom("wire_version"), "Sürüm uyuşmuyor"),
+        ("local", "127.0.0.1", boom("unreachable"), "Servis çalışmıyor"),
+        ("remote", "10.0.0.2", boom("unreachable"), "Predator'a ulaşılamıyor"),
+        ("remote", "10.0.0.2", lambda: ringed("idle", link="bogus"), "Bağlanıyor"),
+        ("remote", "10.0.0.2", lambda: ringed("needs_you"), "Senden bekliyor"),
+        ("remote", "10.0.0.2", lambda: ringed("thinking"), "Düşünüyor"),
+        ("remote", "10.0.0.2", lambda: ringed("understanding"), "Düşünüyor"),
+        ("remote", "10.0.0.2", lambda: ringed("listening"), "Dinliyor"),
+        ("remote", "10.0.0.2", lambda: ringed("speaking"), "Konuşuyor"),
+        ("local", "127.0.0.1", lambda: ringed("idle"), "Hazır"),
+        ("remote", "10.0.0.2", lambda: ringed("weird"), "Bilinmiyor"),
+    )
+
+    def test_table_walk_every_row_reachable(self):  # acceptance 1, negative 1
+        shown = set()
+        for mode, address, answer, word in self.ROWS:
+            with self.subTest(word=word, mode=mode):
+                face = view.FaceView(StatusService(answer), Clock())
+                face.setConnection(mode, address)
+                ring = face._vm.ring if face._vm is not None else ""
+                reason = "wire_version" if word == "Sürüm uyuşmuyor" else ""
+                self.assertEqual(face.status, status_word.word(mode, face.link, ring, address, reason))
+                self.assertEqual(face.status["word"], word)
+                self.assertEqual(set(face.status), {"word", "tone"})
+                shown.add(word)
+        self.assertEqual(shown, set(status_word.WORDS))
+
+    def test_wire_version_from_a_send_refusal_and_cleared_by_another_failure(self):  # acceptance 1
+        s = StatusService(lambda: ringed("idle"), sent=port.Refusal("wire_version"))
+        face = view.FaceView(s, Clock())
+        face.setConnection("remote", "10.0.0.2")
+        self.assertEqual(face.status["word"], "Hazır")
+        face.textEdited("selam")
+        face.send()
+        self.assertEqual(face.status, {"word": "Sürüm uyuşmuyor", "tone": "down"})
+        s.answer = boom("unreachable")
+        face.refresh()
+        self.assertEqual(face.status["word"], "Predator'a ulaşılamıyor")
+
+    def test_junk_connection_falls_through_and_raises_nothing(self):  # negative 2
+        face = view.FaceView(StatusService(lambda: ringed("weird")), Clock())
+
+        def check(junk):
+            face.setConnection(junk, junk)
+            self.assertEqual(face.status, {"word": "Bilinmiyor", "tone": "busy"})
+        each(self, (None, "x" * 1_000_000, 42, 1.5, Junk("sample")), check)
+
+    def test_unchanged_refreshes_emit_nothing_and_changes_emit_once(self):  # acceptance 3, negative 3
+        s = StatusService(lambda: ringed("idle"))
+        face = view.FaceView(s, Clock())
+        face.setConnection("remote", "10.0.0.2")
+        seen = []
+        face.statusChanged.connect(lambda: seen.append("status"))
+        face.linkChanged.connect(lambda: seen.append("link"))
+        for _ in range(100):
+            face.refresh()
+        face.setConnection("remote", "10.0.0.3")  # same word and tone: still no signal
+        self.assertEqual(seen, [])
+        s.answer = lambda: ringed("thinking")
+        face.refresh()
+        face.refresh()
+        self.assertEqual(seen, ["status"])
+
+
+class FallbackFace(QObject):
+    """A face without status: Header must show its old computed word."""
+
+    def __init__(self):
+        super().__init__()
+        self._tokens = dict(view.FaceView(port.FakeService(views=(vm(),)), Clock()).tokens)
+
+    tokens = Property("QVariantMap", lambda self: self._tokens, constant=True)
+    link = Property(str, lambda self: "unreachable", constant=True)
+
+
+class HeaderStatusTest(unittest.TestCase):  # negative 4
+    def shown(self, face):
+        from PySide6.QtQuick import QQuickView
+        v, warnings = QQuickView(), []
+        v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+        v.rootContext().setContextProperty("face", face)
+        v.setSource(QUrl.fromLocalFile(str(Path(view.__file__).parent / "qml" / "Header.qml")))
+        APP.processEvents()
+        self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
+        word = v.rootObject().findChild(QObject, "statusWord").property("text")
+        self.assertEqual(warnings, [])
+        v.close()
+        v.deleteLater()
+        return word
+
+    def test_header_shows_face_status_word(self):
+        face = view.FaceView(port.FakeService(views=(vm(),)), Clock())
+        face.setConnection("sample", "")
+        self.assertEqual(self.shown(face), face.status["word"])
+        self.assertEqual(self.shown(face), "Örnek veri")
+
+    def test_header_falls_back_to_old_word_without_status(self):
+        self.assertEqual(self.shown(FallbackFace()), "Predator'a ulaşılamıyor")
 
 
 class QmlSmokeTest(unittest.TestCase):  # negative 7

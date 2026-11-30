@@ -29,6 +29,7 @@ BASE_FILES = {
     "jarvis/face/geometry.py": "from . import port\nfrom .port import x\nfrom jarvis.face import port as p2\nfrom jarvis import face\n",
     "jarvis/face/view.py": "import json\njson.loads('1')\n",
     "jarvis/face/talk_flow.py": "import os\n",
+    "jarvis/face/status_word.py": "x = 1\n",
     "jarvis/face/local_service.py": "import socket\n",
     "jarvis/face/qml/A.qml": "Item {}\n",
     "jarvis/face/qml/sub/B.qml": "Item { id: b }\n",
@@ -41,7 +42,7 @@ BASE_FILES = {
 }
 PACKED = sorted(k for k in BASE_FILES if k.startswith("jarvis/face/") and not k.endswith(
     ("__init__.py", "local_service.py")))
-PRESENT_MODULES = {"shell", "port", "geometry", "view", "talk_flow"}
+PRESENT_MODULES = {"shell", "port", "geometry", "view", "talk_flow", "status_word"}
 
 
 def write(root, rel, data):
@@ -77,7 +78,7 @@ class PlanTests(unittest.TestCase):
     def test_client_modules_is_the_exact_tuple(self):
         self.assertEqual(fp.CLIENT_MODULES, (
             "shell", "view", "port", "pane_values", "wire", "net_client", "keystore", "connect", "geometry",
-            "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt"))
+            "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt", "status_word"))
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:

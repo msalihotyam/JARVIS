@@ -81,7 +81,7 @@ Item {
         Text {
             objectName: "statusWord"
             anchors.verticalCenter: parent.verticalCenter
-            text: head.word
+            text: face.status !== undefined ? face.status.word : head.word
             textFormat: Text.PlainText
             color: head.t.color_text2
             font.pixelSize: head.t.type_small_size

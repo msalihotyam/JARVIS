@@ -103,8 +103,8 @@ NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # 
 NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
 # FACEVIEW1 the window's one QML adapter: QtCore plus four pure face siblings, nothing else.
 VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
-                "jarvis.face.tokens"}
-VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens"}
+                "jarvis.face.tokens", "jarvis.face.status_word"}
+VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word"}
 # FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
@@ -300,6 +300,8 @@ class StaticTests(unittest.TestCase):
                     self.assertFalse(_import_ok("status_word.py", module, names))
         self.assertTrue(_import_ok("geometry.py", "math", {"math"}))
         for file in FACE.glob("*.py"):
+            if file.name == "view.py":  # FACEVIEWSTATUS1: view.py alone imports status_word (VIEW_IMPORTS)
+                continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.status_word", {"word"}))
 

@@ -214,6 +214,8 @@ def main(argv=None) -> int:
                        FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample")
     win.setProperty("connectMode", choice.mode)
     win.setProperty("connectAddress", choice.address)
+    if _face is not None:                               # build always returns a face; a stubbed build may not
+        _face.setConnection(choice.mode, choice.address)
     engine.quit.connect(app.quit)
     win.show()
     code = app.exec()
