@@ -1,0 +1,193 @@
+"""FACEFULLLAYOUT1B: the full layout - TopicRail | reading column | RightPane; the rail only when it fits."""
+from __future__ import annotations
+
+import os
+import re
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
+
+from PySide6.QtCore import Property, QObject, QtMsgType, Signal, Slot, qInstallMessageHandler  # noqa: E402
+from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from jarvis.face import shell, view  # noqa: E402
+from tests import qml_contract  # noqa: E402
+
+_APP = QApplication.instance() or QApplication([])
+SOURCE = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml" / "FaceWindow.qml"
+SIZES = [(1920, 1080), (1600, 900), (1280, 800)]
+_SEEN: list[str] = []
+_RECORD = [False]
+
+
+def _audit(event: str, args: tuple) -> None:
+    if _RECORD[0] and (event.split(".")[0] in ("socket", "sqlite3", "subprocess", "urllib", "http")
+                       or (event == "open" and "jarvis.db" in str(args[0]))):
+        _SEEN.append(event)
+
+
+sys.addaudithook(_audit)
+
+
+class FullFace(view.FaceView):
+    """The sample face plus contract items 11-14 (pane, board, remaining, topics)."""
+    paneChanged = Signal()
+    boardChanged = Signal()
+    remainingChanged = Signal()
+    topicsChanged = Signal()
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self.values = {"pane": {"tab": "kalanlar"}, "board": {"state": "ok", "updatedLabel": "şimdi"},
+                       "remaining": {"rows": []}, "topics": {"groupLabel": "Konular", "items": []}}
+
+    def put(self, **kw) -> None:
+        for key, value in kw.items():
+            self.values[key] = value
+            getattr(self, key + "Changed").emit()
+
+    pane = Property("QVariantMap", lambda s: s.values["pane"], notify=paneChanged)
+    board = Property("QVariantMap", lambda s: s.values["board"], notify=boardChanged)
+    remaining = Property("QVariantMap", lambda s: s.values["remaining"], notify=remainingChanged)
+    topics = Property("QVariantMap", lambda s: s.values["topics"], notify=topicsChanged)
+    recapAvailable = Property(bool, lambda s: False, constant=True)
+    topicSwitchAvailable = Property(bool, lambda s: False, constant=True)
+
+    @Slot(str)
+    def paneTab(self, name: str) -> None:
+        self.put(pane={"tab": name})
+
+    @Slot(str)
+    def topicOpen(self, _key: str) -> None:
+        pass
+
+    @Slot()
+    def recap(self) -> None:
+        pass
+
+
+class FullLayoutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.warnings: list[str] = []
+        previous = qInstallMessageHandler(self._message)
+        self.addCleanup(qInstallMessageHandler, previous)
+        _SEEN.clear()
+        _RECORD[0] = True
+        self.addCleanup(_RECORD.__setitem__, 0, False)
+
+    def tearDown(self) -> None:
+        self.assertEqual([], self.warnings)
+        self.assertEqual([], _SEEN)                  # no network, database or subprocess
+
+    def _message(self, kind, _context, text) -> None:
+        if kind != QtMsgType.QtDebugMsg and re.search(r"\.qml|QML|Binding loop|Polish loop|Layout", text):
+            self.warnings.append(text)
+
+    def open(self, width: int, height: int, full_face: bool):
+        engine = QQmlApplicationEngine()
+        engine.warnings.connect(lambda errors: self.warnings.extend(e.toString() for e in errors))
+        patch = mock.patch.object(shell.view, "FaceView", FullFace) if full_face else mock.patch.object(
+            shell.view, "FaceView", view.FaceView)
+        with patch:
+            win, face = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
+                                    [(0, 0, width, height)], 1.0, sample=True, start="full")
+        win.setProperty("reducedMotion", True)
+
+        def close():
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            QTest.qWait(10)
+        self.addCleanup(close)
+        win.show()
+        self.assertTrue(QTest.qWaitForWindowExposed(win))
+        for _ in range(250):
+            if not win.property("animating"):
+                break
+            QTest.qWait(20)
+        QTest.qWait(50)
+        self.assertEqual("full", win.property("shellState"))
+        return win, face
+
+    def test_zero_warnings_at_every_size_with_and_without_items_11_to_14(self) -> None:   # negative 1
+        for width, height in SIZES:
+            for full_face in (True, False):
+                with self.subTest(size=(width, height), full_face=full_face):
+                    win, _face = self.open(width, height, full_face)
+                    self.assertTrue(win.findChild(QObject, "paneSlot").property("active"))
+                    self.assertIsNotNone(win.findChild(QObject, "paneTabs"))
+
+    def test_columns_at_1920_rail_rest_pane(self) -> None:                                  # acc 1, negative 2
+        win, _face = self.open(1920, 1080, True)
+        panel = win.findChild(QObject, "panel")
+        rail = win.findChild(QObject, "railSlot")
+        pane = win.findChild(QObject, "paneSlot")
+        footer = win.findChild(QObject, "footer")
+        width = panel.property("width")
+        self.assertTrue(rail.property("active"))
+        self.assertIsNotNone(win.findChild(QObject, "topicRail"))
+        self.assertEqual((0.0, 320.0), (rail.property("x"), rail.property("width")))
+        self.assertEqual((width - 600, 600.0), (pane.property("x"), pane.property("width")))
+        self.assertEqual((320.0, width - 920), (footer.property("x"), footer.property("width")))
+        composer = footer.childItems()[0]
+        self.assertEqual(660.0, composer.width())                                          # fullBar unchanged
+        self.assertAlmostEqual(320 + (width - 920) / 2, footer.property("x") + composer.x() + composer.width() / 2)
+
+    def test_rail_not_created_below_threshold_pane_stays(self) -> None:                     # acc 3, negative 2
+        for width, rail_on in ((1280, False), (1600, False), (1628, True), (1920, True)):
+            with self.subTest(width=width):
+                win, _face = self.open(width, 900, True)
+                self.assertEqual(rail_on, win.findChild(QObject, "railSlot").property("active"))
+                self.assertEqual(rail_on, win.findChild(QObject, "topicRail") is not None)
+                self.assertTrue(win.findChild(QObject, "paneSlot").property("active"))
+                if not rail_on:
+                    self.assertEqual(0.0, win.findChild(QObject, "footer").property("x"))
+
+    def test_pane_wiring_remaining_and_board(self) -> None:                                 # acc 2
+        win, face = self.open(1920, 1080, True)
+        self.assertIsNotNone(win.findChild(QObject, "remainingTab"))
+        face.put(pane={"tab": "konveyor"})
+        QTest.qWait(20)
+        self.assertIsNone(win.findChild(QObject, "remainingTab"))
+        self.assertTrue(win.findChild(QObject, "paneBodyKonveyor").property("active"))
+        self.assertIsNotNone(win.findChild(QObject, "paneBodyKonveyor").property("item"))
+
+    def test_1000_tab_switches_do_not_grow_objects(self) -> None:                           # negative 3
+        win, face = self.open(1920, 1080, True)
+        for tab in ("konveyor", "kalanlar"):                                               # warm-up
+            face.paneTab(tab)
+            QTest.qWait(5)
+        before = len(win.findChildren(QObject))
+        for i in range(1000):
+            face.paneTab("konveyor" if i % 2 == 0 else "kalanlar")
+            if i % 50 == 0:
+                QTest.qWait(1)
+        QTest.qWait(50)
+        self.assertEqual(before, len(win.findChildren(QObject)))
+
+    def test_reader_unchanged(self) -> None:                                                 # acc 4
+        win, _face = self.open(1920, 1080, True)
+        self.assertTrue(win.go("reader"))
+        QTest.qWait(50)
+        self.assertEqual("reader", win.property("shellState"))
+        self.assertEqual(880, win.width())
+        for name in ("railSlot", "paneSlot"):
+            self.assertFalse(win.findChild(QObject, name).property("active"), name)
+        footer = win.findChild(QObject, "footer")
+        self.assertEqual((0.0, 880.0), (footer.property("x"), footer.property("width")))
+
+    def test_static_contract(self) -> None:                                                 # negative 4
+        text = SOURCE.read_text(encoding="utf-8")
+        self.assertEqual([], qml_contract.check_file(SOURCE))
+        for banned in ("console.log", "Timer", "onPressAndHold"):
+            self.assertNotIn(banned, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

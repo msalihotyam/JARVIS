@@ -58,7 +58,7 @@ def walk(item):
         yield from walk(child)
 
 
-HOSTED = ("ReadingView", "Composer", "StatusRing")   # hosted components own their controls and their tests
+HOSTED = ("ReadingView", "Composer", "StatusRing", "RightPane", "TopicRail")   # hosted components own their controls and their tests
 
 
 class ShellTests(unittest.TestCase):
@@ -276,9 +276,13 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(660, self.composer().width())
         self.assertEqual(0, self.item("panel").property("radius"))
         self.assertEqual("Pencereye dön", self.item("fullButton").property("label"))
-        for name in ("railSlot", "paneSlot"):
-            self.assertFalse(self.item(name).property("active"), name)
-            self.assertIsNone(self.item(name).property("item"), name)
+        for name in ("railSlot", "paneSlot"):                              # 1920 wide: rail and pane both fit
+            self.assertTrue(self.item(name).property("active"), name)
+            self.assertIsNotNone(self.item(name).property("item"), name)
+        narrow = self.another(shell.MemoryStore(), [(0, 0, 1280, 800)], "full")   # below 1628: no rail, pane stays
+        self.assertFalse(narrow.findChild(QObject, "railSlot").property("active"))
+        self.assertIsNone(narrow.findChild(QObject, "railSlot").property("item"))
+        self.assertTrue(narrow.findChild(QObject, "paneSlot").property("active"))
 
     def test_closing_reader_or_full_returns_to_the_ring(self) -> None:
         for name in ("reader", "full"):

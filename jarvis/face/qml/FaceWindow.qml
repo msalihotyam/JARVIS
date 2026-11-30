@@ -12,8 +12,10 @@ Window {
     readonly property int corner: 14
     readonly property int readerBar: 640
     readonly property int fullBar: 660
-    readonly property int railWidth: 320
-    readonly property int paneWidth: 600
+    readonly property int railWidth: t.size_rail
+    readonly property int paneWidth: t.size_pane
+    // the only responsive rule: in full the rail is created only when rail + reading column + pane fit
+    readonly property bool railFits: panel.width >= railWidth + paneWidth + fullBar + 2 * t.space_24
     readonly property int barTop: 8
     readonly property int barBottom: 20
     property var rects: ({})
@@ -141,36 +143,52 @@ Window {
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
             onShrink: win.go("ring")
         }
-        Loader {                                           // left rail: empty until its slice exists
+        Loader {                                           // left rail (full only, when it fits)
+            id: rail
             objectName: "railSlot"
-            active: false
-            visible: false
+            active: win.shellState === "full" && win.railFits
+            visible: active
             width: win.railWidth
             anchors.top: header.bottom
             anchors.bottom: parent.bottom
             anchors.left: parent.left
+            sourceComponent: Component { TopicRail {} }
         }
-        Loader {                                           // right pane: empty until its slice exists
+        Loader {                                           // right pane (full only); RightPane picks the tab body
+            id: pane
             objectName: "paneSlot"
-            active: false
-            visible: false
+            active: win.shellState === "full"
+            visible: active
             width: win.paneWidth
             anchors.top: header.bottom
             anchors.bottom: parent.bottom
             anchors.right: parent.right
+            sourceComponent: Component {
+                RightPane {
+                    kalanlarItem: Component { RemainingTab {} }
+                    konveyorItem: Component { BoardTab {} }
+                }
+            }
+        }
+        Item {                                             // middle column: what the rail and the pane leave
+            id: middle
+            x: rail.active ? rail.width : 0
+            width: parent.width - x - (pane.active ? pane.width : 0)
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
         }
         ReadingView {
             id: reading
             anchors.top: header.bottom
             anchors.bottom: footer.top
-            anchors.horizontalCenter: parent.horizontalCenter
-            width: Math.min(parent.width - 2, win.t.size_reader_width - 2)
+            anchors.horizontalCenter: middle.horizontalCenter
+            width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
         }
         Text {
             objectName: "copyNotice"
             visible: win.notice !== ""
             anchors.bottom: footer.top
-            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.horizontalCenter: middle.horizontalCenter
             text: win.notice
             textFormat: Text.PlainText
             color: win.t.color_text2
@@ -179,8 +197,8 @@ Window {
         Item {
             id: footer
             objectName: "footer"
-            anchors.left: parent.left
-            anchors.right: parent.right
+            anchors.left: middle.left
+            anchors.right: middle.right
             anchors.bottom: parent.bottom
             height: composer.implicitHeight + win.barTop + win.barBottom
             Composer {
