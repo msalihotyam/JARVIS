@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_chain_templates.CheckerNegativeTests": 1.0,
+  "tests.test_chain_templates.TemplateBlockTests": 1.0
+ }
+}
