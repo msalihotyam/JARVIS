@@ -49,6 +49,17 @@ def correct():
 
 def duplicated(cid, values):
     """A real dict storing one exact-str entry per value for cid, in order (CDX-BRAINCANARY1FIX F1)."""
+    # The outer o[cid] probe can revisit the slot the nested insert took and overwrite it,
+    # depending on the str hash; live walls move that slot along the probe path, and each
+    # rebuild is verified (CDX-BRAINCANARY1FIX3 F1).
+    for walls in range(8):
+        o = _duplicated_once(cid, values, walls)
+        if [v for k, v in dict.items(o) if k == cid] == list(values):
+            return o
+    raise AssertionError(f"duplicated({cid!r}) collapsed in every layout")
+
+
+def _duplicated_once(cid, values, walls):
     o = correct()
     o.pop(cid, None)
 
@@ -66,11 +77,16 @@ def duplicated(cid, values):
             return False
 
     first, last = values  # shortcut: two copies only; a third needs a deeper nested-probe setup
+    wall = [Collide() for _ in range(walls)]
     hole, writer = Collide(), Collide(first, True)
+    for w in wall:
+        o[w] = 0
     o[hole] = o[writer] = 0
     del o[hole]
     o[cid] = last
     del o[writer]
+    for w in wall:
+        del o[w]
     return o
 
 
@@ -300,6 +316,15 @@ class JudgeTests(unittest.TestCase):
         r = bc.judge(o)
         self.assertEqual(r.failures, (("", "", "unknown_case"), ("", "", "unknown_case")))
         self.assertEqual(r.counts, {"cases": 29, "matched": 29})
+
+    def test_duplicated_fixture_stores_both_entries(self):
+        # CDX-BRAINCANARY1FIX3 F1: ~1% of ids collapsed under a given str hash seed
+        for i in range(2000):
+            cid = f"Z{i}"
+            with self.subTest(cid=cid):
+                o = duplicated(cid, ("refused", 7))
+                self.assertEqual([v for k, v in dict.items(o) if k == cid], ["refused", 7])
+                self.assertEqual(len(o), 31)
 
     def test_duplicate_exact_str_id_is_invalid(self):
         # V1-V4, V6 in %TEMP%\BRAINCANARY1FIX2-class.md
