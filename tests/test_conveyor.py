@@ -12960,6 +12960,96 @@ class TestReportPin(TestChain):
         self.assertEqual(ln.get("hold"), "report_changed")
         self.assertNotIn("status", ln)
 
+    WT = ".claude/worktrees/wt/build/reports/CLREV-SRC.md"
+
+    def wt_only(self, op):
+        def go(p, ln):
+            q = self.root / self.WT
+            self.assertNotEqual(q.resolve(), p.resolve())
+            op(q)
+        return go
+
+    def test_pin_fix_worktree_only_rewrite_holds_then_fix(self):
+        seen, real = [], self.c.review_autofix
+
+        def rec(name, *a, **k):
+            seen.append(name)
+            return real(name, *a, **k)
+        self.c.review_autofix = rec
+
+        def blocked(q):
+            q.write_text("STATUS: BLOCKED\nFINDINGS: x\n", encoding="utf-8")
+            os.utime(q, (self.t + 1, self.t + 1))
+        ln = self.flow(self.wt_only(blocked))
+        self.assertNotIn("INT-SRC", self.ids())
+        self.assertEqual(len(self.ev("report_changed")), 1)
+        self.assertEqual(ln.get("hold"), "report_changed")
+        for _ in range(2):
+            self.c.pass_once()
+            self.t += 60
+        ln = self.lanes()["CLREV-SRC"]
+        self.assertEqual((ln.get("status"), ln.get("hold")), ("BLOCKED", None))
+        self.assertIn("CLREV-SRC", seen)
+        self.assertNotIn("INT-SRC", self.ids())
+
+    def test_pin_fix_worktree_same_bytes_proceeds(self):
+        def same(q):
+            q.write_bytes(q.read_bytes())
+            os.utime(q, (self.t + 1, self.t + 1))
+        ln = self.flow(self.wt_only(same))
+        self.assertTrue(ln["report_src"].replace("\\", "/").endswith(self.WT))
+        self.assertIn("INT-SRC", self.ids())
+        self.assertEqual(self.ev("report_changed"), [])
+
+    def test_pin_fix_worktree_copy_deleted_holds(self):
+        ln = self.flow(self.wt_only(lambda q: q.unlink()))
+        self.assertNotIn("INT-SRC", self.ids())
+        self.assertEqual(ln.get("hold"), "report_changed")
+
+    def test_pin_fix_canonical_finish_drops_src(self):
+        ln = self.flow()
+        self.assertIn("report_src", ln)
+        self.c.finish("CLREV-SRC", ln, self.c.reports / "CLREV-SRC.md", "PASS")
+        self.assertNotIn("report_src", ln)
+        self.assertEqual(set(ln["report_pin"]), {"sha256", "size", "mtime", "decision"})
+
+    def test_pin_fix_adoption_checks_src(self):
+        p, s = self.root / "CLREV-B.md", self.root / "wt-CLREV-B.md"
+        p.write_text("STATUS: PASS\n", encoding="utf-8")
+        s.write_text("STATUS: PASS\n", encoding="utf-8")
+        ln = {"finished": True, "status": "PASS", "report": str(p), "report_src": str(s)}  # missing pin
+        self.assertTrue(self.c.pin_ok("CLREV-B", ln))
+        self.assertEqual(ln["report_pin"]["decision"], "PASS")
+        s.write_text("STATUS: BLOCKED\n", encoding="utf-8")
+        ln = {"finished": True, "status": "PASS", "report": str(p), "report_src": str(s)}
+        self.assertFalse(self.c.pin_ok("CLREV-B", ln))
+        self.assertEqual((ln.get("hold"), ln.get("status")), ("report_changed", None))
+        # a status set elsewhere (ci_done reads the canonical copy): re-based on it, the stale source dropped
+        ln = {"finished": True, "status": "GREEN", "report": str(p), "report_src": str(s),
+              "report_pin": {"sha256": "0" * 64, "decision": "CI_PENDING"}}
+        self.assertTrue(self.c.pin_ok("CLREV-B", ln))
+        self.assertEqual((ln["report_pin"]["decision"], ln.get("report_src")), ("GREEN", None))
+
+    def test_pin_fix_train_intake_refused_on_changed_src(self):
+        (self.base / "pace.json").write_text(json.dumps({"train": True}), encoding="utf-8")
+        self.c.chain_pending = []
+        p, s = self.root / "CLREV-A.md", self.root / "wt-CLREV-A.md"
+        p.write_text("STATUS: PASS\n", encoding="utf-8")
+        s.write_text("STATUS: BLOCKED\n", encoding="utf-8")
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        ln = {"finished": True, "status": "PASS", "report": str(p), "report_src": str(s),
+              "report_pin": {"sha256": h, "size": 13, "mtime": 1.0, "decision": "PASS"}}
+        key = "A@" + "1" * 40
+        m = {"key": key, "src": "A", "sha": "1" * 40, "picks": ["1" * 40], "files": ["scripts/a.py"],
+             "tier": "T1", "approved": True, "g3": None, "reports": [], "last": "CLREV-A", "at": 1,
+             "pins": [{"lane": "CLREV-A", "path": str(p), "src": str(s), "sha256": h}]}
+        self.assertTrue(self.c.pins_ok([dict(m["pins"][0], src=None)]))
+        ap = {"train_ready": [m], "chain": {key: {"steps": ["CLREV-A", "INT-A"]}}}
+        self.c.chain_train({"CLREV-A": ln}, ap, set())
+        self.assertEqual((ap["train_ready"], ap["chain"][key]["steps"]), ([], ["CLREV-A"]))
+        self.assertEqual(ln.get("hold"), "report_changed")
+        self.assertNotIn("status", ln)
+
 
 for _n in dir(TestChain):  # only the pin tests run here; TestChain runs on its own
     if _n.startswith("test_"):

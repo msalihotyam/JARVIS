@@ -2314,6 +2314,11 @@ class Conveyor:
         ln["status"] = status
         ln["report"] = str(self.collect(name, report))
         ln.pop("hold", None)  # KONVREPORTPIN1: a fresh finish ends a report_changed hold
+        # KONVREPORTPIN1FIX: the copy find_report read (often a worktree's) is re-verified too, not only the collected one
+        if Path(report).resolve() == Path(ln["report"]).resolve():
+            ln.pop("report_src", None)
+        else:
+            ln["report_src"] = str(report)
         got = report_pin(ln["report"])  # KONVREPORTPIN1: pin the report this decision read (hash, no text)
         if got:
             ln["report_pin"] = dict(got[1], decision=status)
@@ -5485,7 +5490,8 @@ class Conveyor:
                       "reports": [f"build/reports/{d}.md" for d in done], "last": done[-1] if done else src,
                       "at": self.now(),
                       "pins": [{"lane": d, "path": (lanes.get(d) or {}).get("report"),  # KONVREPORTPIN1
-                                "sha256": ((lanes.get(d) or {}).get("report_pin") or {}).get("sha256")}
+                                "src": (lanes.get(d) or {}).get("report_src"),  # KONVREPORTPIN1FIX
+                                "sha256":((lanes.get(d) or {}).get("report_pin") or {}).get("sha256")}
                                for d in done]}
             ap["train_ready"] = [m for m in ap.get("train_ready", []) if m.get("key") != key] + [member]
             event["step"] = "TRAIN-READY"
@@ -5729,11 +5735,19 @@ class Conveyor:
         status, so the next track round re-reads it as a fresh finish. Never raises."""
         pin = ln.get("report_pin")
         got = report_pin(ln.get("report") or "")
+        src = ln.get("report_src")  # KONVREPORTPIN1FIX: the copy the decision read must match as well
+        src_sha = (report_pin(src) or (None, {}))[1].get("sha256") if src else None
+        if isinstance(pin, dict) and pin.get("decision") != ln.get("status"):
+            # a status set elsewhere (ci_done appends to and reads the canonical copy): the source no longer applies
+            ln.pop("report_src", None)
+            src = None
         if not isinstance(pin, dict) or pin.get("decision") != ln.get("status"):
-            if got:
+            if not got:
+                return True
+            if not src or src_sha == got[1]["sha256"]:
                 ln["report_pin"] = dict(got[1], decision=ln.get("status"))
-            return True
-        if got and got[1]["sha256"] == pin.get("sha256"):
+                return True
+        elif got and got[1]["sha256"] == pin.get("sha256") and (not src or src_sha == pin.get("sha256")):
             return True
         self.event("report_changed", lane=name, id=ln.get("id"), report=ln.get("report"))
         ln["hold"] = "report_changed"
@@ -5745,7 +5759,8 @@ class Conveyor:
     def pins_ok(pins):
         """KONVREPORTPIN1: every train-member pin with a hash still matches its report file."""
         return all(not isinstance(p, dict) or not p.get("sha256")
-                   or (report_pin(p.get("path") or "") or (None, {}))[1].get("sha256") == p["sha256"]
+                   or all((report_pin(q) or (None, {}))[1].get("sha256") == p["sha256"]
+                          for q in (p.get("path") or "", *([p["src"]] if p.get("src") else [])))
                    for p in pins)
 
     def auto_approve(self, name, ln, lanes, ap):
