@@ -250,6 +250,120 @@ def apply_event(path: Path | str, lease: Lease, event_id: str, now: float) -> bo
         return True
 
 
+@dataclass(frozen=True)
+class Refused:
+    """A typed refusal from Manager (G08): held, unreadable, stale_generation, expired,
+    not_holder, bad_ttl, bad_now, bad_owner or write_failed. Manager never raises; it
+    returns this instead. Falsy, so ``if mgr.write(...):`` never reads a refusal as success."""
+    reason: str
+
+    def __bool__(self) -> bool:
+        return False
+
+
+def _finite(now: object) -> bool:
+    try:
+        return type(now) in (int, float) and math.isfinite(cast("float", now))
+    except OverflowError:
+        return False
+
+
+def _refusal(state: dict[str, object] | None | _Held, lease: Lease | None,
+             now: float) -> Refused | None:
+    """Why ``lease`` may not act on ``state`` now; None while it is the file's live lease."""
+    if not _finite(now):
+        return Refused("bad_now")
+    if lease is None:
+        return Refused("not_holder")
+    if isinstance(state, _Held):
+        return Refused("unreadable")
+    if state is None:
+        return Refused("not_holder")
+    held = _lease(state)
+    if held.epoch > lease.epoch:
+        return Refused("stale_generation")
+    # the whole lease, expiry included: a file deleted and re-taken restarts at epoch 1,
+    # so the take's own expiry is what tells that take from an older one with the same epoch.
+    # shortcut: two takes at the same now+ttl around a deletion still collide; persist a
+    # generation high-water mark outside the lease file if deletion becomes a repair path.
+    if held != lease:
+        return Refused("not_holder")
+    if not held.expires > now:  # written so that a NaN ``now`` fails closed too
+        return Refused("expired")
+    return None
+
+
+class Manager:
+    """One N6 manager's handle on the lease file (G08). Two instances over one file stand
+    for two processes; the OS byte lock makes them exclusive across threads and processes.
+    Every state-changing write carries the generation (epoch) this manager took."""
+
+    def __init__(self, path: Path | str, owner: str, slice_id: str = "manager") -> None:
+        self.path = Path(path)
+        self.owner = owner
+        self.slice_id = slice_id
+        self.lease: Lease | None = None
+
+    def take(self, ttl_s: float, now: float) -> int | Refused:
+        """The new generation (file epoch + 1, so it grows on every take), or a Refused."""
+        try:
+            expires = float(now + ttl_s)
+            if not (math.isfinite(float(now)) and math.isfinite(expires) and expires > now):
+                return Refused("bad_ttl")
+        except (OverflowError, TypeError, ValueError):
+            return Refused("bad_ttl")
+        if not (isinstance(self.owner, str) and isinstance(self.slice_id, str)):
+            return Refused("bad_owner")  # the file would otherwise fail its own _valid check
+        try:
+            with _locked(self.path) as got:
+                if not got:  # checked before any read: a reader would block the holder's replace
+                    return Refused("held")
+                state = _read(self.path)
+                if isinstance(state, _Held):
+                    return Refused("unreadable")
+                if state is not None and _lease(state).expires > now:
+                    return Refused("held")
+                epoch = 0 if state is None else _lease(state).epoch
+                lease = Lease(self.owner, self.slice_id, epoch + 1, expires)
+                _write(self.path, lease, [])
+        except (OSError, ValueError):
+            return Refused("write_failed")
+        self.lease = lease
+        return lease.epoch
+
+    def write(self, now: float, write: Callable[[], object]) -> bool | Refused:
+        """Run ``write`` under the lock while this manager's generation is the file's live
+        one; a lower generation is Refused("stale_generation") and ``write`` never runs."""
+        try:
+            with _locked(self.path) as got:
+                if not got:
+                    return Refused("held")
+                refused = _refusal(_read(self.path), self.lease, now)
+                if refused is not None:
+                    return refused
+                _ = write()
+                return True
+        except Exception:  # the caller's write too: this API never raises
+            return Refused("write_failed")
+
+    def release(self, now: float) -> bool | Refused:
+        """End the lease (the epoch stays); only the live holder can, a stale one changes nothing."""
+        try:
+            with _locked(self.path) as got:
+                if not got:
+                    return Refused("held")
+                state = _read(self.path)
+                refused = _refusal(state, self.lease, now)
+                if refused is not None:
+                    return refused
+                held = _lease(cast("dict[str, object]", state))
+                _write(self.path, replace(held, expires=float(now)), _applied(cast("dict[str, object]", state), held.epoch))
+        except (OSError, TypeError, ValueError):
+            return Refused("write_failed")
+        self.lease = None
+        return True
+
+
 def live_slices(path: Path | str, now: float) -> frozenset[str] | _Held:
     """Slice ids under a live lease; HELD_ALL when the file is malformed or unreadable."""
     state = _read(Path(path))

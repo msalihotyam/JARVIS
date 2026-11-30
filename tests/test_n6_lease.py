@@ -5,12 +5,15 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from jarvis import n6_lease
 from jarvis.n6_lease import HELD_ALL, Fenced, acquire, apply_event, live_slices, release, renew
+from jarvis.n6_lease import Manager, Refused
+from tests import adversarial
 
 NOW = 1_000_000.0
 
@@ -258,6 +261,159 @@ class N6LeaseTest(unittest.TestCase):
         src = Path(n6_lease.__file__).read_text(encoding="utf-8")
         self.assertNotIn("sqlite3", src)
         self.assertNotIn("jarvis.db", src)
+
+
+class ManagerLeaseTest(unittest.TestCase):
+    """N6LEASE2 (G08): generations, typed refusals, two racing managers (explicit clocks)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "n6" / "lease.json"
+        patcher = mock.patch.object(sqlite3, "connect", side_effect=AssertionError("db opened"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_take_generation_grows_on_every_take(self):
+        a, b = Manager(self.path, "mgr-a"), Manager(self.path, "mgr-b")
+        self.assertEqual(a.take(10, NOW), 1)
+        self.assertIs(a.release(NOW + 1), True)
+        self.assertEqual(b.take(10, NOW + 2), 2)
+        self.assertEqual(a.take(10, NOW + 13), 3)  # b's lease expired, never released
+        self.assertEqual(json.loads(self.path.read_text())["epoch"], 3)
+
+    def test_neg_paused_holder_resumes_after_takeover_write_refused(self):
+        a, b = Manager(self.path, "mgr-a"), Manager(self.path, "mgr-b")
+        self.assertEqual(a.take(10, NOW), 1)
+        self.assertEqual(b.take(10, NOW + 11), 2)  # a paused past its expiry; b took over
+        before = self.path.read_bytes()
+        ran = []
+        self.assertEqual(a.write(NOW + 12, lambda: ran.append("a")), Refused("stale_generation"))
+        self.assertEqual(ran, [])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertIs(b.write(NOW + 12, lambda: ran.append("b")), True)
+        self.assertEqual(ran, ["b"])
+
+    def test_neg_only_holder_releases_stale_release_does_nothing(self):
+        a, b = Manager(self.path, "mgr-a"), Manager(self.path, "mgr-b")
+        self.assertEqual(a.take(10, NOW), 1)
+        self.assertEqual(b.take(10, NOW + 11), 2)
+        before = self.path.read_bytes()
+        self.assertEqual(a.release(NOW + 12), Refused("stale_generation"))
+        self.assertEqual(Manager(self.path, "mgr-b").release(NOW + 12), Refused("not_holder"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertIs(b.write(NOW + 12, lambda: None), True)
+        self.assertIs(b.release(NOW + 12), True)
+        self.assertEqual(b.release(NOW + 12), Refused("not_holder"))
+        self.assertEqual(b.write(NOW + 12, lambda: None), Refused("not_holder"))
+
+    def test_neg_two_instances_one_file_second_is_held(self):
+        a, b = Manager(self.path, "mgr-a"), Manager(self.path, "mgr-b")
+        self.assertEqual(a.take(60, NOW), 1)
+        self.assertEqual(b.take(60, NOW + 1), Refused("held"))
+        self.assertEqual(b.write(NOW + 1, lambda: None), Refused("not_holder"))
+        self.assertEqual(a.write(NOW + 61, lambda: None), Refused("expired"))
+        with n6_lease._locked(self.path) as got:  # the other process is mid-operation
+            self.assertTrue(got)
+            self.assertEqual(b.take(60, NOW + 100), Refused("held"))
+        self.assertEqual(b.take(60, NOW + 100), 2)
+
+        def boom():
+            raise RuntimeError("caller write failed")
+        self.assertEqual(b.write(NOW + 101, boom), Refused("write_failed"))
+
+    def test_neg_fifty_rounds_racing_takers_never_two_holders(self):
+        holders, peak, guard = [0], [0], threading.Lock()
+        for rnd in range(50):
+            now = NOW + rnd * 100
+            managers = [Manager(self.path, f"mgr-{i}") for i in range(2)]
+            results = [None, None]
+            barrier = threading.Barrier(2)
+
+            def run(i, now=now, managers=managers, results=results, barrier=barrier):
+                barrier.wait(10)
+                results[i] = managers[i].take(30, now)
+                if isinstance(results[i], int):
+                    with guard:
+                        holders[0] += 1
+                        peak[0] = max(peak[0], holders[0])
+            threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+            with self.subTest(round=rnd):
+                self.assertEqual(sorted(results, key=repr), sorted([rnd + 1, Refused("held")], key=repr))
+                self.assertEqual(holders[0], 1)
+            winner = managers[results.index(rnd + 1)] if rnd + 1 in results else managers[0]
+            self.assertIs(winner.release(now + 1), True)
+            holders[0] = 0
+        self.assertEqual(peak[0], 1)
+
+    def test_neg_unreadable_lease_file_take_refused_typed(self):
+        counter = iter(range(10_000))
+
+        def file_with(raw):
+            path = self.root / f"c{next(counter)}" / "lease.json"
+            path.parent.mkdir(parents=True)
+            if isinstance(raw, bytes):
+                path.write_bytes(raw)
+            else:
+                path.write_text(raw, encoding="utf-8")
+            return path
+
+        def refused_unreadable(path):
+            before = path.read_bytes() if path.is_file() else None
+            self.assertEqual(Manager(path, "mgr-a").take(60, NOW), Refused("unreadable"))
+            self.assertEqual(path.read_bytes() if path.is_file() else None, before)
+
+        shaped = '{"epoch": %s, "owner": "o", "slice_id": "s", "expires": %s, "applied": []}'
+        corpus = ["", "{", "null", "[]", '{"epoch": 1}', adversarial.deep_json(),
+                  shaped % ("true", "1"), shaped % ("-1", "1"), shaped % ("1", "1e400"),
+                  shaped % ("1", "NaN"), shaped % ("1", "1" + "0" * 400),
+                  *adversarial.HOSTILE_JSON]
+        adversarial.each(self, corpus, lambda raw: refused_unreadable(file_with(raw)))
+        refused_unreadable(file_with(b"\xff\xfe\x00"))
+        directory = self.root / "dir" / "lease.json"
+        directory.mkdir(parents=True)
+        refused_unreadable(directory)
+        blocked = self.root / "file-parent"
+        blocked.write_text("x", encoding="utf-8")
+        self.assertEqual(Manager(blocked / "lease.json", "mgr-a").take(60, NOW), Refused("write_failed"))
+        for ttl in (0, -1, float("nan"), float("inf"), None, "60"):
+            with self.subTest(ttl=ttl):
+                self.assertEqual(Manager(self.path, "mgr-a").take(ttl, NOW), Refused("bad_ttl"))
+        self.assertFalse(self.path.exists())
+
+
+    def test_neg_deleted_file_retake_same_owner_fences_old_manager(self):
+        old, new = Manager(self.path, "n6"), Manager(self.path, "n6")
+        self.assertEqual(old.take(10, NOW), 1)
+        self.path.unlink()  # an operator "repair" restarts the epoch at 1
+        self.assertEqual(new.take(10, NOW + 1), 1)
+        before, ran = self.path.read_bytes(), []
+        self.assertEqual(old.write(NOW + 2, lambda: ran.append("old")), Refused("not_holder"))
+        self.assertEqual(old.release(NOW + 2), Refused("not_holder"))
+        self.assertEqual((ran, self.path.read_bytes()), ([], before))
+        self.assertIs(new.write(NOW + 2, lambda: ran.append("new")), True)
+
+    def test_neg_hostile_now_and_owner_refused_typed_file_unchanged(self):
+        m = Manager(self.path, "mgr-a")
+        self.assertEqual(m.take(10, NOW), 1)
+        before, ran = self.path.read_bytes(), []
+
+        def check(now):
+            self.assertEqual(m.write(now, lambda: ran.append(now)), Refused("bad_now"))
+            self.assertEqual(m.release(now), Refused("bad_now"))
+            self.assertEqual((ran, self.path.read_bytes()), ([], before))
+
+        adversarial.each(self, (True, float("nan"), float("inf"), float("-inf"), -10**400, None, "1"), check)
+        self.assertIs(m.release(NOW + 1), True)
+        self.assertEqual(Manager(self.path, None).take(10, NOW + 2), Refused("bad_owner"))
+        self.assertEqual(Manager(self.path, "x", 7).take(10, NOW + 2), Refused("bad_owner"))
+        self.assertEqual(Manager(self.path, "mgr-b").take(10, NOW + 2), 2)  # file still valid
+        self.assertFalse(Refused("held"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_lease.ManagerLeaseTest": 1.0,
+  "tests.test_n6_lease.N6LeaseTest": 1.0
+ }
+}
