@@ -203,10 +203,25 @@ class RefusalTest(Base):
         for name in foreign:
             self.assertNotIn(name.upper(), env)
 
+    @staticmethod
+    def mentions(paths):
+        # BRAINRUNTIME1C grant: the runtime adapter is the one app user, exempt by its exact path only.
+        runtime = Path(bs.__file__).parent / "brain_runtime.py"
+        return [p for p in paths if p.name != "brain_session.py" and p != runtime and "brain_session" in p.read_text(encoding="utf-8", errors="replace")]
+
     def test_nothing_in_app_imports_module(self):
         package = Path(bs.__file__).parent
-        users = [p for p in package.rglob("*.py") if p.name != "brain_session.py" and "brain_session" in p.read_text(encoding="utf-8", errors="replace")]
+        users = self.mentions(package.rglob("*.py"))
         self.assertEqual(users, [])
+
+    def test_exemption_is_the_runtime_path_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "jarvis")
+            fake.mkdir()
+            paths = [fake / "brain_runtime.py", fake / "other.py"]
+            for path in paths:
+                path.write_text("from jarvis import brain_session\n", encoding="utf-8")
+            self.assertEqual(self.mentions(paths), paths)
 
 
 class RunTest(Base):
