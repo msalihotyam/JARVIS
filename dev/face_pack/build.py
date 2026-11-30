@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CLIENT_MODULES = (
-    "shell", "view", "port", "wire", "net_client", "keystore", "connect", "geometry",
+    "shell", "view", "port", "pane_values", "wire", "net_client", "keystore", "connect", "geometry",
     "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt",
 )
 TREES = ("jarvis/face/qml", "jarvis/face/fonts")

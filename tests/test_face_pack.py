@@ -76,7 +76,7 @@ class PlanTests(unittest.TestCase):
 
     def test_client_modules_is_the_exact_tuple(self):
         self.assertEqual(fp.CLIENT_MODULES, (
-            "shell", "view", "port", "wire", "net_client", "keystore", "connect", "geometry",
+            "shell", "view", "port", "pane_values", "wire", "net_client", "keystore", "connect", "geometry",
             "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt"))
 
     def test_temp_plan_holds_only_the_allow_list(self):
