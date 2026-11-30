@@ -23,6 +23,22 @@ BLOCK = ('REPORT WRITE: write the whole report to "<report>.part" first; do not 
          'before the end; as the very last command of the run, move "<report>.part" onto "<report>" in one step '
          '(Move-Item -Force on PowerShell, mv -f on bash); after that move, never touch the report again; '
          'if the run must stop early, finish "<report>.part" with the blocked verdict and still make that one move.')
+THREAT = "\n".join((
+    "THREAT MODEL (ÖN FRONT_20261130-0850; severity rule for findings):",
+    "- Internal API (callers are only JARVIS's own code: work_*, n6_*, conveyor helpers, pure jarvis/face modules). "
+    "IN scope: wrong type, None, bool for a number, NaN / inf, huge numbers (10**400, above 2**53), str / dict subclasses, "
+    "broken / missing / empty / directory files, two-process or two-thread races, symlink and path tricks, "
+    "Windows-specific path forms. OUT of scope: objects whose metaclass raises; classes that deliberately break dunders "
+    "(__eq__, __hash__, __name__, __len__, __iter__, __index__ ...); __new__ tricks leaving slots unset; corrupting the "
+    "runtime with gc / sys.settrace / monkeypatch. An out-of-scope finding is a NIT: it opens no FIX and does not block.",
+    "- External boundary (anything that takes bytes or text from outside: wire / port decoding, network requests, files "
+    "written by another process or the user, brain tool server inputs, Telegram, model answers): additionally IN scope: "
+    "any byte sequence, broken JSON / UTF-8, duplicate keys, depth and size attacks. Hostile Python objects cannot arise "
+    "there (data arrives as bytes), so that class is out of scope there too.",
+    "- Security invariants are NOT narrowed by this model: the read-only boundary, allow-lists, no leak of secret content "
+    "and the ban on unauthorised live calls can always be MAJOR / BLOCKER.",
+))
+THREAT_TEMPLATES = ("CLREV", "CDX", "INT")
 DEFINITION = "<report> = build/reports/{ID}.md"
 SAMPLE = {"SRC": "N6-04", "ID": "CDX-N6-04", "SHA": "a" * 40, "MAIN": "b" * 40, "TIER": "T2",
           "BRANCH": "cdx-n6-04", "FILES": "jarvis/x.py, tests/test_x.py"}
@@ -57,6 +73,19 @@ def problems(text):
     if BLOCK not in rendered.splitlines():
         out.append("fixed block lost after fill")
     return out
+
+
+def threat_problems(text):
+    """[] when text carries THREAT exactly once, as consecutive lines, directly after the REPORT WRITE line."""
+    if not isinstance(text, str):
+        return ["not text"]
+    lines, want = text.splitlines(), THREAT.split("\n")
+    at = [i for i in range(len(lines) - len(want) + 1) if lines[i:i + len(want)] == want]
+    if len(at) != 1:
+        return [f"threat block present {len(at)} times, want exactly 1"]
+    if at[0] == 0 or lines[at[0] - 1] != BLOCK:
+        return ["threat block does not directly follow the REPORT WRITE line"]
+    return []
 
 
 class TemplateBlockTests(unittest.TestCase):
@@ -115,6 +144,51 @@ class CheckerNegativeTests(unittest.TestCase):
 
     def test_left_placeholder_fails(self):
         self.assertIn("a placeholder is left after fill", self.broken(self.text + "{UNKNOWN}\n"))
+
+
+class ThreatModelTests(unittest.TestCase):
+    def test_each_chain_template_carries_threat_after_report_write(self):
+        for name in THREAT_TEMPLATES:
+            with self.subTest(template=name):
+                text = (TEMPLATES / f"{name}.md").read_text(encoding="utf-8")
+                self.assertEqual(threat_problems(text), [])
+                self.assertEqual(text.count(THREAT), 1)
+                self.assertIn(THREAT, conveyor.fill(text, **SAMPLE))
+
+    def test_block_has_no_tab_or_trailing_space(self):
+        for i, line in enumerate(THREAT.split("\n")):
+            with self.subTest(line=i):
+                self.assertNotIn("\t", line)
+                self.assertEqual(line, line.rstrip())
+        self.assertEqual(len(THREAT.split("\n")), 4)
+
+    def test_checker_never_raises(self):
+        adversarial.each(self, adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS + (b"x", ["x"]),
+                         lambda v: self.assertIsInstance(threat_problems(v), list))
+
+
+class ThreatNegativeTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (TEMPLATES / "CDX.md").read_text(encoding="utf-8")
+        self.assertEqual(threat_problems(self.text), [])
+
+    def test_one_character_changed_fails(self):
+        positions = sorted({0, len(THREAT) - 1, THREAT.index("NIT"), THREAT.index("BLOCKER"), THREAT.index("Ö")})
+        for pos in positions:
+            with self.subTest(pos=pos):
+                changed = THREAT[:pos] + ("x" if THREAT[pos] != "x" else "y") + THREAT[pos + 1:]
+                self.assertTrue(threat_problems(self.text.replace(THREAT, changed)))
+
+    def test_block_twice_fails(self):
+        self.assertTrue(threat_problems(self.text.replace(THREAT, THREAT + "\n" + THREAT)))
+
+    def test_block_missing_fails(self):
+        self.assertTrue(threat_problems(self.text.replace(THREAT + "\n", "")))
+
+    def test_block_not_after_report_write_fails(self):
+        moved = self.text.replace(THREAT + "\n", "").replace(BLOCK + "\n", BLOCK + "\nextra line\n" + THREAT + "\n")
+        self.assertIn("threat block does not directly follow the REPORT WRITE line", threat_problems(moved))
+        self.assertIn("does not directly follow", threat_problems(THREAT + "\n" + BLOCK + "\n")[0])
 
 
 if __name__ == "__main__":
