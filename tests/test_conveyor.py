@@ -5888,6 +5888,28 @@ class TestAutoApproval(AutopilotBase):
         self.assertEqual((d / "done" / f"push-{MAIN}-p2b").read_text(encoding="utf-8"), mine)
         self.assertEqual(len(self.git.pushes()), 1)
 
+    def test_pin_fix3_changed_green_report_no_key1(self):
+        """KONVREPORTPIN1FIX3: a pinned GREEN INT report rewritten (still a valid GREEN) between its finish
+        and auto_approve holds the lane: no key 1, no push, one report_changed event."""
+        real = self.c.finish
+
+        def fin(name, ln, *a, **k):
+            r = real(name, ln, *a, **k)
+            if name == "INT9" and ln.get("report_pin"):
+                p = Path(ln["report"])  # same size and mtime: only the hash can tell
+                b, st = p.read_bytes(), p.stat()
+                self.assertEqual(b.count(b"(local,"), 1)
+                p.write_bytes(b.replace(b"(local,", b"(LOCAL,"))  # free text: still earns key 1 without the guard
+                os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return r
+        self.c.finish = fin
+        self.int_lane()
+        self.finish("INT9", "GREEN", GREEN)
+        ln = self.lanes()["INT9"]
+        self.assertEqual((ln.get("hold"), ln.get("status")), ("report_changed", None))
+        self.assertEqual(len(self.ev("report_changed")), 1)
+        self.assertEqual((self.approvals(), self.ev("auto_approve"), self.git.pushes()), ([], [], []))
+
     def test_pause_holds_auto_approval_and_an_orchestrator_key(self):
         self.int_lane()
         (self.base / "PAUSE").write_text("")
@@ -12925,14 +12947,36 @@ class TestReportPin(TestChain):
 
         def check(case):
             make, readable = case
-            name = f"CLREV-X{next(n)}"
-            p = self.c.reports / f"{name}.md"
-            make(p)
-            os.utime(p, (self.t, self.t))
-            self.assertIsNone(self.c.find_report(name, 0.0))
-            self.assertIs(conveyor.report_pin(p) is not None, readable)
-            self.assertFalse(conveyor.report_strict(p))
+            i = next(n)
+            for pre in ("CLREV-", "CDX-"):  # KONVREPORTPIN1FIX3: both strict prefixes
+                name = f"{pre}X{i}"
+                p = self.c.reports / f"{name}.md"
+                make(p)
+                os.utime(p, (self.t, self.t))
+                self.assertIsNone(self.c.find_report(name, 0.0), name)
+                self.assertIs(conveyor.report_pin(p) is not None, readable, name)
+                self.assertFalse(conveyor.report_strict(p), name)
         adversarial.each(self, cases, check)
+
+    def test_pin_fix3_size_cap_boundary(self):
+        """KONVREPORTPIN1FIX3: exactly 1 MiB is read and finished; 1 MiB + 1 byte is not (both prefixes)."""
+        cap = 1 << 20  # the spec's cap, not conveyor.REPORT_PIN_MAX, so raising the constant fails here
+        self.c.reports.mkdir(parents=True, exist_ok=True)
+        head = b"STATUS: PASS\n"
+        for pre in ("CLREV-", "CDX-"):
+            for size, ok in ((cap, True), (cap + 1, False)):
+                name = f"{pre}CAP{size}"
+                p = self.c.reports / f"{name}.md"
+                p.write_bytes(head + b"x" * (size - len(head)))
+                os.utime(p, (self.t, self.t))
+                self.assertEqual(p.stat().st_size, size)
+                got = conveyor.report_pin(p)
+                self.assertIs(got is not None, ok, name)
+                if ok:  # the pin covers every byte, not a truncated read
+                    self.assertEqual((got[1]["size"], got[1]["sha256"]),
+                                     (size, hashlib.sha256(p.read_bytes()).hexdigest()), name)
+                self.assertIs(conveyor.report_strict(p), ok, name)
+                self.assertEqual(self.c.find_report(name, 0.0), (p, "PASS") if ok else None, name)
 
     def test_pin_hostile_text_no_raise(self):
         p = self.root / "h.md"
