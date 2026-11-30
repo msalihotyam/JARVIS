@@ -96,6 +96,7 @@ TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
 # FACEREMSRC1B "what is left" reader: port.clean and timefmt only, on top of SHELL | PURE.
 REMAINING_FACE_NAMES = {"port", "timefmt"}
 CARD_VIEW_NAMES = {"clock", "left"}  # FACECARDVIEW1FIX: no file may use this pair for card_view
+TALK_FLOW_FACE_NAMES = {"mic", "port"}  # FACETALK1: the dictation flow's two face siblings, nothing else
 
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
@@ -186,6 +187,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in NET_CLIENT_IMPORTS
     if file_name == "connect.py":  # FACECONNECT1: exactly "import jarvis.face.<keystore|port> as ..."
         return module in CONNECT_IMPORTS and names == {module}
+    if file_name == "talk_flow.py":  # FACETALK1 gap-only: mic + port from jarvis.face, plus pure stdlib
+        return (module == "jarvis.face" and names == TALK_FLOW_FACE_NAMES) or module in PURE_IMPORTS
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
@@ -218,7 +221,7 @@ class StaticTests(unittest.TestCase):
         self.assertFalse(imports.keys() - PURE_IMPORTS)
         for file in FACE.glob("*.py"):
             if file.name in {"pair_form.py", "wire.py", "board_view.py", "local_service.py", "net_client.py", "view.py",
-                             "connect.py"}:  # FACEBIND1 grant
+                             "connect.py", "talk_flow.py"}:  # FACEBIND1 grant; FACETALK1
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.port", {"clean"}))
@@ -265,6 +268,20 @@ class StaticTests(unittest.TestCase):
         self.assertTrue(_import_ok("shell.py", "jarvis.face.connect", {"jarvis.face.connect"}))
         self.assertFalse(_import_ok("view.py", "jarvis.face.connect", {"jarvis.face.connect"}))
 
+    def test_talk_flow_import_allowance_is_exact_and_scoped(self) -> None:  # FACETALK1
+        used = dict(_imports((FACE / "talk_flow.py").read_text(encoding="utf-8")))
+        self.assertEqual(used, {"jarvis.face": TALK_FLOW_FACE_NAMES})
+        for file in FACE.glob("*.py"):  # the extra face siblings stay refused for every other face file
+            if file.name == "talk_flow.py":
+                continue
+            with self.subTest(file=file.name):
+                self.assertFalse(_import_ok(file.name, "jarvis.face", TALK_FLOW_FACE_NAMES))
+        for names in ({"port", "wire"}, {"mic"}, {"mic", "port", "net_client"}, {"local_service"}):
+            self.assertFalse(_import_ok("talk_flow.py", "jarvis.face", names), names)
+        for module in ("socket", "subprocess", "os", "urllib.request", "http.client", "PySide6.QtMultimedia",
+                       "jarvis.face.net_client", "jarvis.face.port"):
+            self.assertFalse(_import_ok("talk_flow.py", module, {module}), module)
+
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
             for module, names in _imports(source):
@@ -284,7 +301,7 @@ class StaticTests(unittest.TestCase):
         self.assertFalse(_import_ok("draft_insert.py", "jarvis.face.port", {"jarvis.face.port"}))
         # Files whose own allowance already names jarvis.face.port (pair_form.py branch, WIRE_IMPORTS, LOCAL_SERVICE_IMPORTS, NET_CLIENT_IMPORTS, VIEW_IMPORTS,
         # CONNECT_IMPORTS).
-        port_owners = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py", "connect.py"}
+        port_owners = {"pair_form.py", "wire.py", "local_service.py", "net_client.py", "view.py", "connect.py", "talk_flow.py"}
         for path in FACE.glob("*.py"):
             for module in ("socket", "subprocess", "sqlite3", "jarvis.face.port"):
                 if module == "jarvis.face.port" and path.name in port_owners:

@@ -475,6 +475,17 @@ class SafetyTests(unittest.TestCase):
             with self.subTest(parts=parts):
                 self.assertEqual(guarded_port_imports(source, parts), [1])
 
+    def test_only_face_talk_flow_may_import_port(self):  # FACETALK1
+        source = "from jarvis.face import mic, port"
+        self.assertEqual(guarded_port_imports(source, ("jarvis", "face", "talk_flow")), [])
+        for parts in (("jarvis", "talk_flow"), ("jarvis", "work", "talk_flow"), ("jarvis", "face", "sub", "talk_flow"),
+                      ("jarvis", "work", "face", "talk_flow"), ("jarvis", "face", "talk_flow2"),
+                      ("jarvis", "face", "Talk_flow")):
+            with self.subTest(parts=parts):
+                self.assertEqual(guarded_port_imports(source, parts), [1])
+        text = (ROOT / "jarvis" / "face" / "talk_flow.py").read_text(encoding="utf-8")
+        self.assertNotIn("local_service", text)
+
     def test_only_the_window_service_is_exempt_from_the_guard(self):
         self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "local_service.py"))
         self.assertTrue(guard_exempt(ROOT / "jarvis" / "face" / "port.py"))
@@ -534,7 +545,8 @@ def guarded_port_imports(source, parts):
     """port_imports, except the app modules allowed to import the port: jarvis/face/wire.py (FRONT 1050 item j) and
     jarvis/face/net_client.py (FACENETC1C: rebuilds every answer through the port records) and
     jarvis/face/connect.py (FACECONNECT1: the unpaired service's empty view and refusals)."""
-    allowed = (("jarvis", "face", "wire"), ("jarvis", "face", "net_client"), ("jarvis", "face", "connect"))
+    allowed = (("jarvis", "face", "wire"), ("jarvis", "face", "net_client"), ("jarvis", "face", "connect"),
+               ("jarvis", "face", "talk_flow"))  # FACETALK1: the dictation flow reads port records
     return [] if parts in allowed else port_imports(source, parts)
 
 if __name__ == "__main__":
