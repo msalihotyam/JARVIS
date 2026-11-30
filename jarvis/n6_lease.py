@@ -72,7 +72,8 @@ def _locked(path: Path) -> Generator[bool]:
                 with contextlib.suppress(OSError):
                     _os_lock(fd, unlock=True)
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):  # the replace may already be committed: never report it as failed
+            os.close(fd)
 
 
 def _valid(data: object) -> dict[str, object] | None:
@@ -253,7 +254,7 @@ def apply_event(path: Path | str, lease: Lease, event_id: str, now: float) -> bo
 @dataclass(frozen=True)
 class Refused:
     """A typed refusal from Manager (G08): held, unreadable, stale_generation, expired,
-    not_holder, bad_ttl, bad_now, bad_owner or write_failed. Manager never raises; it
+    not_holder, bad_ttl, bad_now, bad_owner, bad_path or write_failed. Manager never raises; it
     returns this instead. Falsy, so ``if mgr.write(...):`` never reads a refusal as success."""
     reason: str
 
@@ -262,8 +263,9 @@ class Refused:
 
 
 def _finite(now: object) -> bool:
+    kind = type(now)  # by identity: "in (int, float)" would call a hostile metaclass __eq__
     try:
-        return type(now) in (int, float) and math.isfinite(cast("float", now))
+        return (kind is int or kind is float) and math.isfinite(cast("float", now))
     except OverflowError:
         return False
 
@@ -296,20 +298,31 @@ def _refusal(state: dict[str, object] | None | _Held, lease: Lease | None,
 class Manager:
     """One N6 manager's handle on the lease file (G08). Two instances over one file stand
     for two processes; the OS byte lock makes them exclusive across threads and processes.
+    One instance belongs to one thread of control: threads sharing an instance share its
+    generation (a take by one replaces the lease the other's write/release acts under).
     Every state-changing write carries the generation (epoch) this manager took."""
 
     def __init__(self, path: Path | str, owner: str, slice_id: str = "manager") -> None:
-        self.path = Path(path)
+        # resolved: a symlink to the lease file must derive the same <path>.lock as the file.
+        # shortcut: a hard link still derives its own lock; refuse links if one ever appears.
+        self.path: Path | None
+        try:
+            self.path = Path(path).resolve()
+        except Exception:  # None, int, a raising __fspath__, a symlink loop: every method refuses bad_path
+            self.path = None
         self.owner = owner
         self.slice_id = slice_id
         self.lease: Lease | None = None
 
     def take(self, ttl_s: float, now: float) -> int | Refused:
         """The new generation (file epoch + 1, so it grows on every take), or a Refused."""
+        path = self.path
+        if path is None:
+            return Refused("bad_path")
         # by type before any arithmetic: bool, Decimal (sNaN raises), None and str never reach "+"
         if not _finite(now):
             return Refused("bad_now")
-        if not _finite(ttl_s):
+        if not (_finite(ttl_s) and ttl_s > 0):  # explicit: now + a tiny ttl can round back to now
             return Refused("bad_ttl")
         expires = float(now) + float(ttl_s)
         if not (math.isfinite(expires) and expires > now):
@@ -317,18 +330,18 @@ class Manager:
         if not (type(self.owner) is str and type(self.slice_id) is str):
             return Refused("bad_owner")  # a str look-alike would make json.dump raise TypeError
         try:
-            with _locked(self.path) as got:
+            with _locked(path) as got:
                 if not got:  # checked before any read: a reader would block the holder's replace
                     return Refused("held")
-                state = _read(self.path)
+                state = _read(path)
                 if isinstance(state, _Held):
                     return Refused("unreadable")
                 if state is not None and _lease(state).expires > now:
                     return Refused("held")
                 epoch = 0 if state is None else _lease(state).epoch
                 lease = Lease(self.owner, self.slice_id, epoch + 1, expires)
-                _write(self.path, lease, [])
-                self.lease = lease  # under the lock: a thread sharing this Manager cannot interleave
+                _write(path, lease, [])
+                self.lease = lease  # under the lock, but a shared instance still shares it (class doc)
         except (OSError, ValueError):
             return Refused("write_failed")
         return lease.epoch
@@ -336,13 +349,16 @@ class Manager:
     def renew(self, ttl_s: float, now: float) -> bool | Refused:
         """Extend the live lease to max(expiry, now + ttl_s), keeping this manager's copy equal
         to the file (the module-level renew would leave it behind and fence this manager)."""
+        path = self.path
+        if path is None:
+            return Refused("bad_path")
         if not _finite(ttl_s):
             return Refused("bad_ttl")
         try:
-            with _locked(self.path) as got:
+            with _locked(path) as got:
                 if not got:
                     return Refused("held")
-                state = _read(self.path)
+                state = _read(path)
                 refused = _refusal(state, self.lease, now)
                 if refused is not None:
                     return refused
@@ -351,7 +367,7 @@ class Manager:
                 if not (math.isfinite(new) and ttl_s > 0):
                     return Refused("bad_ttl")
                 renewed = replace(held, expires=max(held.expires, new))
-                _write(self.path, renewed, _applied(cast("dict[str, object]", state), held.epoch))
+                _write(path, renewed, _applied(cast("dict[str, object]", state), held.epoch))
                 self.lease = renewed
         except (OSError, ValueError):
             return Refused("write_failed")
@@ -360,11 +376,14 @@ class Manager:
     def write(self, now: float, write: Callable[[], object]) -> bool | Refused:
         """Run ``write`` under the lock while this manager's generation is the file's live
         one; a lower generation is Refused("stale_generation") and ``write`` never runs."""
+        path = self.path
+        if path is None:
+            return Refused("bad_path")
         try:
-            with _locked(self.path) as got:
+            with _locked(path) as got:
                 if not got:
                     return Refused("held")
-                refused = _refusal(_read(self.path), self.lease, now)
+                refused = _refusal(_read(path), self.lease, now)
                 if refused is not None:
                     return refused
                 _ = write()
@@ -374,16 +393,19 @@ class Manager:
 
     def release(self, now: float) -> bool | Refused:
         """End the lease (the epoch stays); only the live holder can, a stale one changes nothing."""
+        path = self.path
+        if path is None:
+            return Refused("bad_path")
         try:
-            with _locked(self.path) as got:
+            with _locked(path) as got:
                 if not got:
                     return Refused("held")
-                state = _read(self.path)
+                state = _read(path)
                 refused = _refusal(state, self.lease, now)
                 if refused is not None:
                     return refused
                 held = _lease(cast("dict[str, object]", state))
-                _write(self.path, replace(held, expires=float(now)), _applied(cast("dict[str, object]", state), held.epoch))
+                _write(path, replace(held, expires=float(now)), _applied(cast("dict[str, object]", state), held.epoch))
                 self.lease = None
         except (OSError, TypeError, ValueError):
             return Refused("write_failed")

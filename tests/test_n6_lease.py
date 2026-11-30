@@ -326,20 +326,29 @@ class ManagerLeaseTest(unittest.TestCase):
 
     def test_neg_fifty_rounds_racing_takers_never_two_holders(self):
         holders, peak, guard = [0], [0], threading.Lock()
+        loser_done, real_write = [threading.Event()], n6_lease._write
+
+        def held_write(*args):  # the taker inside the lock waits for the other's attempt: forced overlap
+            loser_done[0].wait(120)
+            real_write(*args)
+        self.enterContext(mock.patch.object(n6_lease, "_write", held_write))
         for rnd in range(50):
             now = NOW + rnd * 100
             managers = [Manager(self.path, f"mgr-{i}") for i in range(2)]
             results = [None, None]
             barrier = threading.Barrier(2)
+            loser_done[0] = threading.Event()
 
-            def run(i, now=now, managers=managers, results=results, barrier=barrier):
+            def run(i, now=now, managers=managers, results=results, barrier=barrier, done=loser_done[0]):
                 barrier.wait(120)
                 results[i] = managers[i].take(30, now)
                 if isinstance(results[i], int):
                     with guard:
                         holders[0] += 1
                         peak[0] = max(peak[0], holders[0])
-            threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+                else:
+                    done.set()
+            threads = [threading.Thread(target=run, args=(i,), daemon=True) for i in range(2)]
             for t in threads:
                 t.start()
             for t in threads:
@@ -454,6 +463,63 @@ class ManagerLeaseTest(unittest.TestCase):
         self.assertEqual(b.take(10, NOW + 36), 2)
         self.assertEqual(a.renew(10, NOW + 37), Refused("stale_generation"))
         self.assertEqual(b.renew(10, NOW + 37), True)
+
+    def test_neg_hostile_metaclass_and_absorbed_ttl_refused_never_raise(self):
+        class Meta(type):
+            def __eq__(cls, other):
+                raise RuntimeError("meta eq")
+            __hash__ = type.__hash__
+
+        class Hostile(metaclass=Meta):
+            pass
+        evil = Hostile()
+        m = Manager(self.path, "mgr-a")
+        # float(2**53 + 3) rounds up, so now + 0 used to pass "expires > now"
+        for ttl, now in ((evil, NOW), (0, 2**53 + 3), (-0.0, 2**53 + 3), (-1, 2**53 + 3), (5e-324, NOW)):
+            with self.subTest(ttl=repr(ttl), now=now):
+                self.assertEqual(m.take(ttl, now), Refused("bad_ttl"))
+        self.assertEqual(m.take(10, evil), Refused("bad_now"))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(m.take(10, NOW), 1)
+        before, ran = self.path.read_bytes(), []
+        self.assertEqual(m.renew(evil, NOW + 1), Refused("bad_ttl"))
+        self.assertEqual(m.write(evil, lambda: ran.append(1)), Refused("bad_now"))
+        self.assertEqual(m.release(evil), Refused("bad_now"))
+        self.assertEqual((ran, self.path.read_bytes()), ([], before))
+        self.assertIs(m.release(NOW + 1), True)
+
+    def test_neg_bad_path_refused_symlink_alias_shares_the_lock(self):
+        class Fspath:
+            def __fspath__(self):
+                raise RuntimeError("fspath")
+        for path in (None, 7, b"lease.json", Fspath()):
+            with self.subTest(path=type(path).__name__):
+                m = Manager(path, "mgr-a")
+                self.assertEqual(
+                    [m.take(10, NOW), m.renew(10, NOW), m.write(NOW, lambda: None), m.release(NOW)],
+                    [Refused("bad_path")] * 4)
+        self.assertEqual(Manager(self.path, "mgr-a").path, self.path.resolve())
+        self.path.parent.mkdir(parents=True)
+        alias = self.root / "alias.json"
+        try:
+            alias.symlink_to(self.path)
+        except OSError:  # no symlink privilege on this machine: the resolve() equality above still holds
+            return
+        self.assertEqual(Manager(alias, "mgr-b").path, self.path.resolve())
+        with n6_lease._locked(self.path.resolve()):
+            self.assertEqual(Manager(alias, "mgr-b").take(10, NOW), Refused("held"))
+
+    def test_neg_lock_close_oserror_after_replace_keeps_the_committed_take(self):
+        real_close = os.close
+
+        def close_then_fail(fd):
+            real_close(fd)
+            raise OSError("close failed")
+        m = Manager(self.path, "mgr-a")
+        with mock.patch.object(n6_lease.os, "close", close_then_fail):
+            self.assertEqual(m.take(10, NOW), 1)
+            self.assertIs(m.write(NOW + 1, lambda: None), True)
+        self.assertEqual(json.loads(self.path.read_text())["epoch"], 1)
 
 
 if __name__ == "__main__":
