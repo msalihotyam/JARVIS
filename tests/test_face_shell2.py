@@ -210,6 +210,40 @@ class ShellTests(unittest.TestCase):
         self.assertEqual("Bağlantı kopyalandı", self.item("copyNotice").property("text"))
         self.assertTrue(self.item("copyNotice").isVisible())
 
+    def test_a_kopyala_click_copies_the_turn_text(self) -> None:
+        self.go("reader")
+        QGuiApplication.clipboard().setText("")
+        def items(item):                                   # list delegates are only visual children
+            yield item
+            for child in item.childItems():
+                yield from items(child)
+        button = next(b for b in items(self.win.contentItem())
+                      if b.objectName() == "copyButton" and b.isVisible())
+        turn = button
+        while turn.property("entryId") is None:
+            turn = turn.parentItem()
+        text = self.face.copy_text(turn.property("entryId"))
+        self.assertIsInstance(text, str)
+        QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint())
+        pump()
+        self.assertEqual(text, QGuiApplication.clipboard().text())
+        self.assertEqual("Kopyalandı", self.item("copyNotice").property("text"))
+        self.assertTrue(self.item("copyNotice").isVisible())
+        self.assertEqual(text, self.face.copyText(turn.property("entryId")))  # the slot still returns the text
+
+    def test_an_unknown_or_earlier_entry_copies_nothing(self) -> None:
+        self.go("reader")
+        self.face._texts["empty"] = ""                     # a known turn with no text copies nothing either
+        for entry in ("empty", "missing", "", view.EARLIER_ID, "j1 ", "J1", "j1\x00", "ｊ1"):
+            with self.subTest(entry=entry):
+                QGuiApplication.clipboard().setText("keep")
+                self.win.setProperty("notice", "")
+                self.assertEqual("", self.face.copyText(entry))
+                pump()
+                self.assertEqual("keep", QGuiApplication.clipboard().text())
+                self.assertEqual("", self.win.property("notice"))
+
     def find(self, item, kinds):
         if item.metaObject().className().split("_")[0] in kinds:
             return item

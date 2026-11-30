@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]          # same default root as servi
 SHOTS = ("ring", "reader", "full")
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
 LINK_NOTICE = "Bağlantı kopyalandı"
+COPY_NOTICE = "Kopyalandı"
 BUSY = "JARVIS zaten açık."
 
 
@@ -117,11 +118,16 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         QGuiApplication.clipboard().setText(url)       # decision 2: a link click copies, never opens
         win.setProperty("notice", LINK_NOTICE)
 
+    def copy(text):
+        QGuiApplication.clipboard().setText(text)      # Kopyala: the turn text, only from a known entry
+        win.setProperty("notice", COPY_NOTICE)
+
     place()
     win.setProperty("sample", bool(sample))
     win.go(start)
     win.ringMoved.connect(ring_moved)
     face.linkRequested.connect(link)
+    face.copyRequested.connect(copy)
     win._face, win._store = face, store                 # keep Python owners alive with the window
     return win, face
 

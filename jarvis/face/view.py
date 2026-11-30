@@ -178,6 +178,7 @@ class FaceView(QObject):
     composerChanged = Signal()
     lastRefusalChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
+    copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
 
     def __init__(self, service, now, parent=None):
         super().__init__(parent)
@@ -332,7 +333,10 @@ class FaceView(QObject):
     @Slot(str, result=str)
     def copyText(self, entry_id):
         out = self.copy_text(entry_id)
-        return out if type(out) is str else ""
+        if type(out) is not str or not out:
+            return ""                                    # an empty text never overwrites what the user copied
+        self.copyRequested.emit(out)
+        return out
 
     @Slot(str)
     def linkActivated(self, url):
