@@ -1,7 +1,8 @@
 """FACECARDVIEW1: one approval card record -> the display-ready card dict (contract item 15).
 
-Records are local stand-ins with the same field names and status words as the card state
-machine's Card; the real card log, talk/ and data/ are never touched, and no clock is read.
+Records are port-shaped: the attribute names of the view model's approval_card Row (entry_id, kind,
+who, label, text, time, chips, card_id, buttons), built locally without importing the port; the real
+card log, talk/ and data/ are never touched, and no clock is read.
 """
 import ast
 import unittest
@@ -9,34 +10,50 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+from jarvis import talk_card_source
 from jarvis.face import card_view
-from jarvis.face.card_view import LOCK_NOTE, to_face
-from jarvis.face.timefmt import clock, left
+from jarvis.face.card_view import CLASS_LABELS, LOCK_NOTE, to_face
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 NOW = 1_700_000_000
 KEYS = {"cardId", "title", "body", "classLabel", "waiting", "leftLabel", "canDecide", "lockNote",
         "basisAvailable", "resultLabel"}
 SOURCE = Path(card_view.__file__).read_text(encoding="utf-8")
+OPEN = (("approve", "Onayla"), ("reject", "Reddet"))  # what the port puts on a PENDING card
 
 
 @dataclass(frozen=True)
-class Rec:
+class Row:
+    entry_id: object = 7
+    kind: object = "approval_card"
+    who: object = "JARVIS"
+    label: object = ""
+    text: object = "Plan: haftalık özet"
+    time: object = "12:00"
+    chips: object = ()
     card_id: object = "card-" + "a" * 32
-    status: object = "PENDING"
-    expires_at: object = NOW + 600
-    title: object = "Plan: haftalık özet"
-    body: object = "Ayrıntı"
-    action_class: object = "plan"
-    decided_at: object = None
+    buttons: object = OPEN
+
+
+@dataclass(frozen=True)
+class ClassedRow(Row):
+    card_class: object = "plan"
+
+
+class OldCard:
+    """The card state machine's field names on a closed Row: none of them may be read."""
+    card_id = "card-x"
+    buttons = ()
+    status = "PENDING"
+    expires_at = NOW + 600
+    title = "eski başlık"
+    body = "eski gövde"
+    action_class = "plan"
+    decided_at = NOW - 60
 
 
 class Hostile:
     card_id = "card-x"
-
-    @property
-    def status(self):
-        raise RuntimeError("boom")
 
     def __getattr__(self, name):
         raise ValueError(name)
@@ -44,63 +61,66 @@ class Hostile:
 
 class ScenarioTable(unittest.TestCase):
     def test_table(self) -> None:
-        done = NOW - 60
         rows = (
-            ("plan pending local", Rec(), True,
-             dict(classLabel="Plan", waiting=True, leftLabel=left(NOW + 600, NOW), canDecide=True,
-                  lockNote="", resultLabel="")),
-            ("plan pending remote", Rec(), False,
-             dict(classLabel="Plan", waiting=True, canDecide=False, lockNote=LOCK_NOTE, resultLabel="")),
-            ("security pending remote", Rec(action_class="security"), False,
+            ("open local", Row(), True,
+             dict(waiting=True, canDecide=True, lockNote="", body="Plan: haftalık özet")),
+            ("open remote", Row(), False, dict(waiting=True, canDecide=False, lockNote=LOCK_NOTE)),
+            ("closed local", Row(buttons=()), True, dict(waiting=False, canDecide=False, lockNote="")),
+            ("closed remote", Row(buttons=()), False, dict(waiting=False, canDecide=False, lockNote="")),
+            ("security remote", ClassedRow(card_class="reset_right"), False,
              dict(classLabel="Güvenlik", waiting=True, canDecide=False, lockNote=LOCK_NOTE)),
-            ("approved", Rec(status="APPROVED", decided_at=done), True,
-             dict(waiting=False, canDecide=False, lockNote="", leftLabel="",
-                  resultLabel="Onaylandı · " + clock(done, 180))),
-            ("rejected", Rec(status="REJECTED", decided_at=done), False,
-             dict(waiting=False, canDecide=False, lockNote="", resultLabel="Reddedildi · " + clock(done, 180))),
-            ("expired", Rec(status="EXPIRED"), True,
-             dict(waiting=False, canDecide=False, resultLabel="Süresi doldu, ret sayıldı")),
-            ("pending past expiry", Rec(expires_at=NOW - 1), True,
-             dict(waiting=False, canDecide=False, lockNote="", resultLabel="Süresi doldu, ret sayıldı")),
-            ("expiry equal to now", Rec(expires_at=NOW), True, dict(waiting=False, canDecide=False)),
-            ("no expiry", Rec(expires_at=None), True,
-             dict(waiting=True, leftLabel="", canDecide=True, resultLabel="")),
-            ("unknown outcome", Rec(status="LOST"), True, dict(waiting=False, resultLabel="")),
-            ("unknown class", Rec(action_class="nope"), True, dict(classLabel="")),
-            ("message class", Rec(action_class="send_message"), True, dict(classLabel="Mesaj")),
+            ("plan class", ClassedRow(card_class="lane_count"), True, dict(classLabel="Plan")),
+            ("no class field on main", Row(), True, dict(classLabel="")),
         )
         for name, rec, local, want in rows:
             with self.subTest(name):
                 out = to_face(rec, local, NOW)
                 self.assertEqual(set(out), KEYS)
-                self.assertIs(out["basisAvailable"], False)
                 self.assertEqual(out["cardId"], rec.card_id)
+                # no source on the Row (K3)
+                self.assertEqual((out["title"], out["leftLabel"], out["resultLabel"]), ("", "", ""))
+                self.assertIs(out["basisAvailable"], False)
                 for key, value in want.items():
                     self.assertEqual(out[key], value, key)
 
-    def test_tz_is_used_and_bad_tz_does_not_raise(self) -> None:
-        rec = Rec(status="APPROVED", decided_at=0)
-        self.assertEqual(to_face(rec, True, NOW, tz=0)["resultLabel"], "Onaylandı · 00:00")
-        self.assertEqual(to_face(rec, True, NOW)["resultLabel"], "Onaylandı · 03:00")
-        self.assertIsInstance(to_face(rec, True, NOW, tz=float("nan")), dict)
+    def test_old_card_names_are_not_read(self) -> None:
+        out = to_face(OldCard(), True, NOW)
+        self.assertEqual((out["waiting"], out["canDecide"], out["title"], out["body"], out["classLabel"],
+                          out["resultLabel"], out["leftLabel"]), (False, False, "", "", "", "", ""))
+
+    def test_now_and_tz_change_nothing(self) -> None:
+        want = to_face(Row(), True, NOW)
+        for now, tz in ((None, 180), (0, 0), (float("nan"), float("nan")), ("x", None)):
+            with self.subTest(now=now, tz=tz):
+                self.assertEqual(to_face(Row(), True, now, tz), want)
+        self.assertEqual(to_face(Row(), True), want)
 
     def test_local_must_be_exactly_true(self) -> None:
         for local in (1, "True", 1.0, [1], None):
             with self.subTest(local=local):
-                out = to_face(Rec(), local, NOW)
+                out = to_face(Row(), local, NOW)
                 self.assertFalse(out["canDecide"])
                 self.assertEqual(out["lockNote"], LOCK_NOTE)
 
-    def test_unknown_now_with_known_expiry_is_not_waiting(self) -> None:
-        out = to_face(Rec(), True, None)
-        self.assertFalse(out["waiting"])
-        self.assertFalse(out["canDecide"])
-        self.assertEqual(out["resultLabel"], "")
-
     def test_text_is_cut(self) -> None:
-        out = to_face(Rec(title="t" * 500, body="b" * 5000), True, NOW)
-        self.assertEqual(out["title"], "t" * 200)
-        self.assertEqual(out["body"], "b" * 2000)
+        self.assertEqual(to_face(Row(text="b" * 5000), True, NOW)["body"], "b" * 2000)
+
+
+class ClassNames(unittest.TestCase):
+    def test_table_covers_every_card_class_name_on_main(self) -> None:
+        want = {**{n: "Plan" for n in talk_card_source.CARD_CLASSES[talk_card_source.PLAN]},
+                **{n: "Güvenlik" for n in talk_card_source.CARD_CLASSES[talk_card_source.SECURITY]}}
+        self.assertEqual(CLASS_LABELS, want)
+        for name, word in want.items():
+            with self.subTest(name=name):
+                self.assertEqual(to_face(ClassedRow(card_class=name), True, NOW)["classLabel"], word)
+
+    def test_other_names_give_empty(self) -> None:
+        class Sub(str):
+            pass
+        each(self, ("security", "send_message", "Plan", " plan", "plan ", "PLAN", "plаn", "reset-right",
+                    "", Sub("plan"), None, 1, ["plan"]) + HOSTILE_TEXT,
+             lambda v: self.assertEqual(to_face(ClassedRow(card_class=v), True, NOW)["classLabel"], ""))
 
 
 class AttributeMatrix(unittest.TestCase):
@@ -116,32 +136,27 @@ class AttributeMatrix(unittest.TestCase):
         class Sub(str):
             pass
         each(self, (None, "", 7, True, b"card", Sub("card-x"), ["card"]),
-             lambda v: self.assertIsNone(to_face(Rec(card_id=v), True, NOW)))
+             lambda v: self.assertIsNone(to_face(Row(card_id=v), True, NOW)))
         for rec in (None, object(), SimpleNamespace(), 42, "card-x"):
             with self.subTest(rec=repr(rec)):
                 self.assertIsNone(to_face(rec, True, NOW))
 
-    def test_hostile_times_never_raise(self) -> None:
-        values = HOSTILE_NUMBERS + (10**400, -1, 4102444801, float("inf"))
-        each(self, values, lambda v: self.check(Rec(expires_at=v)))
-        each(self, values, lambda v: self.check(Rec(status="APPROVED", decided_at=v)))
-        each(self, values, lambda v: self.check(Rec(), now=v))
-        for flag in (True, False):
-            with self.subTest(bool_time=flag):
-                self.assertEqual(self.check(Rec(status="APPROVED", decided_at=flag))["resultLabel"], "Onaylandı")
-                self.assertEqual(self.check(Rec(expires_at=flag))["leftLabel"], "")
+    def test_non_tuple_buttons_are_not_pending(self) -> None:
+        each(self, (None, [], list(OPEN), "approve", {"approve": 1}, 1, True, (), b"x") + HOSTILE_NUMBERS,
+             lambda v: self.assertEqual(
+                 (self.check(Row(buttons=v))["waiting"], self.check(Row(buttons=v))["canDecide"]), (False, False)))
 
     def test_hostile_text_never_raises(self) -> None:
         big = "x" * 1_000_000
-        each(self, HOSTILE_TEXT + (big,), lambda v: self.check(Rec(title=v, body=v, action_class=v, status=v)))
-        out = self.check(Rec(title=big, body=big))
-        self.assertEqual((len(out["title"]), len(out["body"])), (200, 2000))
-        each(self, HOSTILE_NUMBERS + ([], {}), lambda v: self.assertEqual(
-            self.check(Rec(title=v, body=v, action_class=v))["title"], "" if type(v) is not str else v[:200]))
+        each(self, HOSTILE_TEXT + (big,), lambda v: self.assertEqual(self.check(Row(text=v))["body"], v[:2000]))
+        class Sub(str):
+            pass
+        each(self, tuple(v for v in HOSTILE_NUMBERS if type(v) is not str) + ([], {}, b"t", Sub("t")),
+             lambda v: self.assertEqual(self.check(Row(text=v))["body"], ""))
 
     def test_missing_and_raising_attributes(self) -> None:
         out = self.check(SimpleNamespace(card_id="card-x"))
-        self.assertEqual((out["waiting"], out["resultLabel"], out["title"]), (False, "", ""))
+        self.assertEqual((out["waiting"], out["body"], out["classLabel"]), (False, "", ""))
         out = self.check(Hostile())
         self.assertEqual(out["cardId"], "card-x")
         self.assertFalse(out["waiting"])
@@ -149,29 +164,24 @@ class AttributeMatrix(unittest.TestCase):
 
 class Properties(unittest.TestCase):
     def test_can_decide_never_true_when_not_local(self) -> None:
-        for status in ("PENDING", "APPROVED", "REJECTED", "EXPIRED", "", None):
-            for expiry in (None, NOW - 5, NOW, NOW + 5, float("nan"), True):
-                for now in (NOW, None, 0, 4102444800):
-                    for local in (False, None, 1, "yes", 0):
-                        out = to_face(Rec(status=status, expires_at=expiry), local, now)
-                        self.assertFalse(out["canDecide"], (status, expiry, now, local))
-                        if out["waiting"]:
-                            self.assertEqual(out["lockNote"], LOCK_NOTE)
+        for buttons in (OPEN, (), None, list(OPEN), ("x",)):
+            for cls in ("plan", "reset_right", None):
+                for local in (False, None, 1, "yes", 0):
+                    out = to_face(ClassedRow(buttons=buttons, card_class=cls), local, NOW)
+                    self.assertFalse(out["canDecide"], (buttons, cls, local))
+                    if out["waiting"]:
+                        self.assertEqual(out["lockNote"], LOCK_NOTE)
 
 
 class StaticShape(unittest.TestCase):
-    def test_imports_only_timefmt(self) -> None:
-        found = []
-        for node in ast.walk(ast.parse(SOURCE)):
-            if isinstance(node, ast.Import):
-                found += [(a.name, None) for a in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                found.append((node.module, {a.name for a in node.names}))
-        self.assertEqual(found, [("jarvis.face.timefmt", {"clock", "left"})])
+    def test_imports_nothing(self) -> None:
+        tree = ast.parse(SOURCE)
+        self.assertEqual([n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))], [])
 
     def test_no_port_clock_env_or_process(self) -> None:
         for word in ("face.port", "face import", "time.time", "datetime", "os.environ", "getenv",
-                     "subprocess", "socket", "def heartbeat", "project_folders", "open("):
+                     "subprocess", "socket", "def heartbeat", "project_folders", "open(", "action_class",
+                     "send_message", "expires_at", "decided_at"):
             with self.subTest(word=word):
                 self.assertNotIn(word, SOURCE)
 

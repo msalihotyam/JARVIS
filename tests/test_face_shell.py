@@ -93,7 +93,7 @@ NET_CLIENT_IMPORTS = {"http.client", "threading", "time", "urllib.request", "jar
 TIMEFMT_DATETIME_NAMES = {"datetime", "timedelta"}
 # FACEREMSRC1B "what is left" reader: port.clean and timefmt only, on top of SHELL | PURE.
 REMAINING_FACE_NAMES = {"port", "timefmt"}
-CARD_VIEW_NAMES = {"clock", "left"}
+CARD_VIEW_NAMES = {"clock", "left"}  # FACECARDVIEW1FIX: no file may use this pair for card_view
 
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
@@ -150,8 +150,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
             module == "jarvis.face" and names == {"port", "timefmt"})
     if file_name == "board_src.py":  # FACEBOARDSRC1: the board reader only
         return module == "jarvis.face" and names == {"board"}
-    if file_name == "card_view.py":  # FACECARDVIEW1: the two time phrases only
-        return module == "jarvis.face.timefmt" and names == CARD_VIEW_NAMES
+    if file_name == "card_view.py":  # FACECARDVIEW1FIX: maps the port Row as is, imports nothing
+        return False
     if file_name == "pair_show.py":
         return module == "math" and names == {"math"}
     if file_name == "topics_view.py":  # FACETOPICSVIEW1B: regex + the age phrase only
@@ -319,7 +319,7 @@ class StaticTests(unittest.TestCase):
 
     def test_card_view_allowance_is_exact_and_scoped(self) -> None:
         source = (FACE / "card_view.py").read_text(encoding="utf-8")
-        self.assertEqual(list(_imports(source)), [("jarvis.face.timefmt", CARD_VIEW_NAMES)])
+        self.assertEqual(list(_imports(source)), [])
         for file in FACE.glob("*.py"):
             if file.name in {"card_view.py", "pair_form.py", "wire.py", "board_view.py", "remaining.py",
                              "local_service.py"}:
@@ -328,6 +328,7 @@ class StaticTests(unittest.TestCase):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.timefmt", CARD_VIEW_NAMES))
         for module, names in (("jarvis.face.port", {"clean"}), ("jarvis.face", {"port"}),
                               ("jarvis.face.timefmt", {"clock", "left", "ago"}), ("math", {"math"}),
+                              ("jarvis.face.timefmt", CARD_VIEW_NAMES),
                               ("time", {"time"}), ("datetime", {"datetime"}), ("socket", {"socket"})):
             with self.subTest(module=module, names=names):
                 self.assertFalse(_import_ok("card_view.py", module, names))
