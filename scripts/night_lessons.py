@@ -82,10 +82,13 @@ class Collected(list):
     skipped = 0
 
 
+TS_MAX = 32_503_680_000  # 3000-01-01Z, below Windows gmtime's limit, so run()'s header _utc never raises
+
+
 def _window(since, until):
-    ok = all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
-             for x in (since, until))
-    return ok and since < until
+    # exact types (no bool, no subclass with lying comparisons); comparisons, not math.isfinite,
+    # since a huge int would raise there; nan and inf fail the range
+    return all(type(x) in (int, float) and 0 <= x <= TS_MAX for x in (since, until)) and since < until
 
 
 def collect(reports_dir, since, until):
