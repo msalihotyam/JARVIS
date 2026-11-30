@@ -115,12 +115,14 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
 SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sys"}, "time": {"time"},
                     "pathlib": {"Path"}, "PySide6.QtGui": {"QGuiApplication"},
                     "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
-                    "jarvis.face": {"geometry", "local_service", "view"}}
+                    "jarvis.face": {"geometry", "view"}}
+# FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
+SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
     if file_name == "shell.py":  # FACESHELL2: the exact import lines, nothing else
-        return SHELL_PY_IMPORTS.get(module) == names
+        return SHELL_PY_IMPORTS.get(module) == names or (module, names) == SHELL_PY_LAZY
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
@@ -413,7 +415,9 @@ class StaticTests(unittest.TestCase):
                 continue
             for module, names in extra:
                 with self.subTest(file=file.name, module=module, names=names):
-                    self.assertFalse(_import_ok(file.name, module, names))
+                    # FACESHELL2FIX2: shell.py's own lazy local_service line (SHELL_PY_LAZY) is the one exception
+                    lazy = file.name == "shell.py" and (module, names) == SHELL_PY_LAZY
+                    self.assertEqual(lazy, _import_ok(file.name, module, names))
         for module in ("socket", "subprocess", "os", "jarvis.face.port", "http.client", "jarvis.talk_tg_out"):
             with self.subTest(module=module):
                 self.assertFalse(_import_ok("service_host.py", module, {module}))
@@ -618,13 +622,16 @@ class StaticTests(unittest.TestCase):
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():
             self.assertTrue(_import_ok("shell.py", module, set(names)), module)
+        self.assertTrue(_import_ok("shell.py", SHELL_PY_LAZY[0], set(SHELL_PY_LAZY[1])))
         for module, names in (("jarvis.face", {"local_service"}), ("jarvis.face", {"view"}),
                               ("jarvis.face", {"geometry", "local_service", "view"}),
                               ("PySide6.QtQuick", {"QQuickWindow"})):
             self.assertFalse(_import_ok("other.py", module, names), (module, names))
         for module, names in (("socket", {"socket"}), ("subprocess", {"subprocess"}), ("os", {"os"}),
                               ("jarvis.face.port", {"Row"}), ("jarvis.talk_core", {"x"}),
-                              ("jarvis.brain_port", {"x"}), ("jarvis.face", {"view", "port"})):
+                              ("jarvis.brain_port", {"x"}), ("jarvis.face", {"view", "port"}),
+                              ("jarvis.face", {"geometry", "local_service", "view"}),
+                              ("jarvis.face", {"local_service", "view"})):
             self.assertFalse(_import_ok("shell.py", module, names), (module, names))
 
 

@@ -15,7 +15,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 
-from jarvis.face import geometry, local_service, view
+from jarvis.face import geometry, view
 
 QML = Path(__file__).resolve().parent / "qml" / "FaceWindow.qml"
 ROOT = Path(__file__).resolve().parents[2]          # same default root as service_host --root
@@ -170,8 +170,10 @@ def main(argv=None) -> int:
             QQuickWindow.grabWindow(win).save(str(targets[name]))
         return 0
     try:
+        # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
+        from jarvis.face import local_service
         service = local_service.LocalService.default(ROOT, _NoBrain())
-    except Exception:                                   # any build failure falls back to sample data
+    except (ImportError, Exception):                    # no local service or any build failure -> sample data
         service = view.port.Refusal("unavailable")
     sample = isinstance(service, view.port.Refusal)
     if sample and service.reason == "busy":             # one window per process: the service lock

@@ -313,7 +313,16 @@ class StaticTests(unittest.TestCase):
                 for mod in mods:
                     self.assertNotRegex(mod, r"talk_|brain_|socket|urllib|http|requests|subprocess")
                 if isinstance(node, ast.ImportFrom) and node.module == "jarvis.face":
-                    self.assertEqual({"geometry", "local_service", "view"}, {a.name for a in node.names})
+                    self.assertIn({a.name for a in node.names}, ({"geometry", "view"}, {"local_service"}))
+
+    def test_local_service_is_an_optional_import_for_the_client_pack(self) -> None:
+        # FACESHELL2FIX2: only inside main() under a try naming ImportError, so dev/face_pack can plan shell.py
+        import ast
+        from dev.face_pack import build as fp
+        tree = ast.parse((ROOT / "jarvis" / "face" / "shell.py").read_text(encoding="utf-8"))
+        found = [(t, opt) for t, opt, _ in fp._imports(tree, "jarvis.face") if t and "local_service" in t]
+        self.assertEqual([("jarvis.face.local_service", True)], found)
+        self.assertNotIn("local_service", vars(shell))
 
     def test_only_the_shell_writes_the_clipboard(self) -> None:
         face = ROOT / "jarvis" / "face"
@@ -352,10 +361,45 @@ class ShotsTests(unittest.TestCase):
 class BusyTests(unittest.TestCase):
     def test_a_second_start_exits_with_a_message(self) -> None:
         err = io.StringIO()
-        with mock.patch.object(shell.local_service.LocalService, "default",
+        from jarvis.face import local_service
+        with mock.patch.object(local_service.LocalService, "default",
                                return_value=view.port.Refusal("busy")), contextlib.redirect_stderr(err):
             self.assertEqual(3, shell.main([]))
         self.assertIn(shell.BUSY, err.getvalue())
+
+    def test_a_client_pack_without_local_service_starts_on_sample_data(self) -> None:
+        # FACESHELL2FIX2: the face pack has no local_service -> ImportError -> sample data, no service built
+        import builtins
+        from jarvis.face import local_service
+        real_import = builtins.__import__
+
+        def no_local_service(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "jarvis.face" and "local_service" in (fromlist or ()):
+                raise ImportError("no local_service in the client pack")
+            return real_import(name, globals, locals, fromlist, level)
+
+        class Stop(Exception):
+            pass
+        with mock.patch.object(local_service.LocalService, "default") as default, \
+                mock.patch.object(builtins, "__import__", no_local_service), \
+                mock.patch.object(shell, "build", side_effect=Stop) as build:
+            with self.assertRaises(Stop):
+                shell.main([])
+        default.assert_not_called()
+        self.assertIs(True, build.call_args.kwargs["sample"])
+        self.assertIs(type(shell.sample_service()), type(build.call_args.args[1]))
+
+    def test_a_local_service_build_failure_still_starts_on_sample_data(self) -> None:
+        # FACESHELL2FIX2 F2: the handler keeps "any build failure -> sample data", not only ImportError
+        from jarvis.face import local_service
+
+        class Stop(Exception):
+            pass
+        with mock.patch.object(local_service.LocalService, "default", side_effect=RuntimeError("boom")), \
+                mock.patch.object(shell, "build", side_effect=Stop) as build:
+            with self.assertRaises(Stop):
+                shell.main([])
+        self.assertIs(True, build.call_args.kwargs["sample"])
 
 
 if __name__ == "__main__":
