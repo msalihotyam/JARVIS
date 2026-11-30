@@ -306,14 +306,16 @@ class Manager:
 
     def take(self, ttl_s: float, now: float) -> int | Refused:
         """The new generation (file epoch + 1, so it grows on every take), or a Refused."""
-        try:
-            expires = float(now + ttl_s)
-            if not (math.isfinite(float(now)) and math.isfinite(expires) and expires > now):
-                return Refused("bad_ttl")
-        except (OverflowError, TypeError, ValueError):
+        # by type before any arithmetic: bool, Decimal (sNaN raises), None and str never reach "+"
+        if not _finite(now):
+            return Refused("bad_now")
+        if not _finite(ttl_s):
             return Refused("bad_ttl")
-        if not (isinstance(self.owner, str) and isinstance(self.slice_id, str)):
-            return Refused("bad_owner")  # the file would otherwise fail its own _valid check
+        expires = float(now) + float(ttl_s)
+        if not (math.isfinite(expires) and expires > now):
+            return Refused("bad_ttl")
+        if not (type(self.owner) is str and type(self.slice_id) is str):
+            return Refused("bad_owner")  # a str look-alike would make json.dump raise TypeError
         try:
             with _locked(self.path) as got:
                 if not got:  # checked before any read: a reader would block the holder's replace
@@ -326,10 +328,34 @@ class Manager:
                 epoch = 0 if state is None else _lease(state).epoch
                 lease = Lease(self.owner, self.slice_id, epoch + 1, expires)
                 _write(self.path, lease, [])
+                self.lease = lease  # under the lock: a thread sharing this Manager cannot interleave
         except (OSError, ValueError):
             return Refused("write_failed")
-        self.lease = lease
         return lease.epoch
+
+    def renew(self, ttl_s: float, now: float) -> bool | Refused:
+        """Extend the live lease to max(expiry, now + ttl_s), keeping this manager's copy equal
+        to the file (the module-level renew would leave it behind and fence this manager)."""
+        if not _finite(ttl_s):
+            return Refused("bad_ttl")
+        try:
+            with _locked(self.path) as got:
+                if not got:
+                    return Refused("held")
+                state = _read(self.path)
+                refused = _refusal(state, self.lease, now)
+                if refused is not None:
+                    return refused
+                held = _lease(cast("dict[str, object]", state))
+                new = float(now) + float(ttl_s)
+                if not (math.isfinite(new) and ttl_s > 0):
+                    return Refused("bad_ttl")
+                renewed = replace(held, expires=max(held.expires, new))
+                _write(self.path, renewed, _applied(cast("dict[str, object]", state), held.epoch))
+                self.lease = renewed
+        except (OSError, ValueError):
+            return Refused("write_failed")
+        return True
 
     def write(self, now: float, write: Callable[[], object]) -> bool | Refused:
         """Run ``write`` under the lock while this manager's generation is the file's live
@@ -358,9 +384,9 @@ class Manager:
                     return refused
                 held = _lease(cast("dict[str, object]", state))
                 _write(self.path, replace(held, expires=float(now)), _applied(cast("dict[str, object]", state), held.epoch))
+                self.lease = None
         except (OSError, TypeError, ValueError):
             return Refused("write_failed")
-        self.lease = None
         return True
 
 

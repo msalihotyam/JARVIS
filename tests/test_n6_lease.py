@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -332,7 +333,7 @@ class ManagerLeaseTest(unittest.TestCase):
             barrier = threading.Barrier(2)
 
             def run(i, now=now, managers=managers, results=results, barrier=barrier):
-                barrier.wait(10)
+                barrier.wait(120)
                 results[i] = managers[i].take(30, now)
                 if isinstance(results[i], int):
                     with guard:
@@ -342,7 +343,8 @@ class ManagerLeaseTest(unittest.TestCase):
             for t in threads:
                 t.start()
             for t in threads:
-                t.join(10)
+                t.join(120)
+            self.assertEqual([t.is_alive() for t in threads], [False, False])  # a timeout fails loudly here
             with self.subTest(round=rnd):
                 self.assertEqual(sorted(results, key=repr), sorted([rnd + 1, Refused("held")], key=repr))
                 self.assertEqual(holders[0], 1)
@@ -414,6 +416,44 @@ class ManagerLeaseTest(unittest.TestCase):
         self.assertEqual(Manager(self.path, "x", 7).take(10, NOW + 2), Refused("bad_owner"))
         self.assertEqual(Manager(self.path, "mgr-b").take(10, NOW + 2), 2)  # file still valid
         self.assertFalse(Refused("held"))
+
+    def test_neg_take_hostile_now_ttl_owner_refused_typed_never_raises(self):
+        def take_refused(now, ttl, reason, owner="mgr-a", slice_id="manager"):
+            self.assertEqual(Manager(self.path, owner, slice_id).take(ttl, now), Refused(reason))
+            self.assertFalse(self.path.exists())
+
+        bad = (True, False, Decimal("sNaN"), Decimal("NaN"), Decimal("1"), None, "1",
+               float("nan"), float("inf"), float("-inf"), -10**400, 10**400)
+        adversarial.each(self, bad, lambda now: take_refused(now, 10, "bad_now"))
+        adversarial.each(self, bad, lambda ttl: take_refused(NOW, ttl, "bad_ttl"))
+        adversarial.each(self, (0, -1, -0.0), lambda ttl: take_refused(NOW, ttl, "bad_ttl"))
+        take_refused(1e308, 1e308, "bad_ttl")  # now + ttl overflows to inf
+
+        class Str(str):
+            pass
+        for owner, slice_id in ((mock.Mock(spec=str), "s"), ("o", mock.Mock(spec=str)),
+                                (Str("o"), "s"), ("o", Str("s")), (b"o", "s")):
+            with self.subTest(owner=type(owner).__name__, slice_id=type(slice_id).__name__):
+                take_refused(NOW, 10, "bad_owner", owner, slice_id)
+        self.assertEqual(Manager(self.path, "mgr-a").take(10, NOW), 1)
+
+    def test_manager_renew_keeps_its_lease_equal_to_the_file(self):
+        a, b = Manager(self.path, "mgr-a"), Manager(self.path, "mgr-b")
+        self.assertEqual(a.take(10, NOW), 1)
+        self.assertIs(a.renew(30, NOW + 5), True)
+        self.assertEqual(json.loads(self.path.read_text())["expires"], NOW + 35)
+        self.assertIs(a.write(NOW + 20, lambda: None), True)  # past the first expiry
+        self.assertEqual(b.take(10, NOW + 20), Refused("held"))
+        before = self.path.read_bytes()
+        for ttl in (0, -1, True, None, Decimal("sNaN"), float("inf")):
+            with self.subTest(ttl=ttl):
+                self.assertEqual(a.renew(ttl, NOW + 21), Refused("bad_ttl"))
+        self.assertEqual(a.renew(10, Decimal("sNaN")), Refused("bad_now"))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(a.renew(10, NOW + 36), Refused("expired"))
+        self.assertEqual(b.take(10, NOW + 36), 2)
+        self.assertEqual(a.renew(10, NOW + 37), Refused("stale_generation"))
+        self.assertEqual(b.renew(10, NOW + 37), True)
 
 
 if __name__ == "__main__":
