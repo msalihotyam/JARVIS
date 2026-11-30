@@ -20,7 +20,7 @@ from typing import Mapping, NamedTuple
 
 from pathlib import Path
 
-from jarvis import n6_breaker
+from jarvis import n6_breaker, n6_usage, work_planline
 from jarvis.work_controls import read_pause
 
 
@@ -33,6 +33,7 @@ CONSTRAINTS = ("any", "non_claude_only", "none")   # loosest -> strictest worker
 FIX_CAP = 2                 # O5/O15: no third fix on one target
 # DEFAULT_POLICY values (Salih's setting this week); callers pass their own Policy.
 QUOTA_LIMIT_PCT = 100.0     # O23: weekly hard stop
+RESERVE_PCT = 5.0           # E6: no new work at usage >= limit - this
 CLAUDE_AT_NIGHT = True      # Claude workers allowed during NIGHT
 AHEAD_PP = 3.0              # quota points over the pacing line that count as ahead
 NIGHT = (2, 8)              # local hours [start, end)
@@ -229,6 +230,50 @@ def quota_pacing(policy: Policy, used_pct, line_pct, hour, rate_pct_h=None,
     if not policy.claude_at_night and start <= hour < end:
         return Decision("non_claude_only", "pace.night", f"night hour {hour}")
     return Decision("dispatch", "pace.on_line", f"quota {used:g}% vs line {line:g}%")
+
+
+@dataclass(frozen=True)
+class Refused:
+    """No new work may start; reason is one of the e6_gate reason codes."""
+    reason: str
+
+
+class E6State(NamedTuple):
+    state: str          # above_line | on_line | below_line
+    usage_pct: float
+    line_pct: float
+
+
+_LINE_STATES = {"over": "above_line", "on": "on_line", "under": "below_line"}
+
+
+def e6_gate(readings, now, *, limit_pct=QUOTA_LIMIT_PCT, reader=n6_usage.resolve):
+    """G03/E6: may new work start in the weekly window ending at the reset
+    (work_planline: Thu 22:00 Europe/Istanbul, fixed +03:00)? Usage is read only
+    through the G04 reader. Refused at usage >= limit - RESERVE_PCT and on any
+    unknown or invalid input; otherwise the usage state against the plan line.
+    Never raises."""
+    try:
+        if type(limit_pct) not in (int, float) or not 0 < limit_pct <= 100:
+            return Refused("limit")
+        if type(work_planline.line(now)) is not float:
+            return Refused("now")
+        usage = reader(readings, now=now)
+        if type(usage) is not n6_usage.Usage:
+            return Refused("usage_error")
+        pct = usage.pct
+        # Validate before comparing: NaN >= x is False and would pass the reserve.
+        if type(pct) not in (int, float) or not isfinite(pct) or pct < 0:
+            return Refused("usage_unknown")
+        if pct >= limit_pct - RESERVE_PCT:
+            return Refused("reserve")
+        status = work_planline.status(pct, now)
+        state = _LINE_STATES.get(status.get("band")) if type(status) is dict else None
+        if state is None:
+            return Refused("usage_unknown")
+        return E6State(state, float(pct), status["line"])
+    except Exception:
+        return Refused("usage_error")
 
 
 def memory_hold(policy: Policy, free_gb, held: bool, ok_for_s=0, *,

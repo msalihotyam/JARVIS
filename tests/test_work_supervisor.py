@@ -13,6 +13,12 @@ from jarvis.work_supervisor import (
     Policy, Situation, filter_alarms, fix_chain, gate_proposal, memory_hold,
     plan_integration, quota_pacing, supervise,
 )
+from datetime import datetime, timedelta
+
+from jarvis import n6_usage, work_planline, work_supervisor
+from jarvis.work_controls import ISTANBUL
+from jarvis.work_supervisor import QUOTA_LIMIT_PCT, RESERVE_PCT, E6State, Refused, e6_gate
+from tests.adversarial import HOSTILE_NUMBERS, each
 
 # The policy in force when the fixture was recorded (limit 90, no Claude at night).
 THEN = Policy(90.0, 3.0, (2, 8), False, 3.0, 1.5)
@@ -765,6 +771,72 @@ class ShapeTests(unittest.TestCase):
         d = supervise(Situation.from_dict({1: "x", "y": 2, "unknown": (), **NEUTRAL}))
         self.assertEqual((d.action, d.rule_id), ("needs_input", "D8.unknown"))
         self.assertIn("'unknown'", d.reason)
+
+
+# Thursday 2026-11-26 22:00 Europe/Istanbul (fixed +03:00, no DST since 2016).
+RESET = datetime(2026, 11, 26, 22, 0, tzinfo=ISTANBUL)
+
+
+def _at(pct):
+    """A G04-shaped reader that returns pct; frozen, no clock."""
+    return lambda readings, *, now: n6_usage.Usage(pct, None, "test")
+
+
+class E6GateTests(unittest.TestCase):
+    def test_window_flips_exactly_at_thursday_22_local(self):
+        self.assertEqual((RESET.weekday(), RESET.utcoffset()), (3, timedelta(hours=3)))
+        reset = int(RESET.timestamp())
+        for minute, start, state, line in ((-1, reset - 604800, "below_line", 95.0),
+                                           (0, reset, "above_line", 0.0),
+                                           (1, reset, "above_line", 0.0)):
+            now = reset + 60 * minute
+            with self.subTest(minute=minute):
+                self.assertEqual(work_planline.window_start(now), start)
+                self.assertEqual(e6_gate((), now, reader=_at(50.0)), E6State(state, 50.0, line))
+        self.assertEqual(e6_gate((), reset, reader=_at(0)).state, "on_line")
+
+    def test_reserve_refuses_at_limit_minus_five(self):
+        now = int(RESET.timestamp()) + 86400
+        for limit in (QUOTA_LIMIT_PCT, 90.0):
+            for delta, allowed in ((5.01, True), (5, False), (4.99, False)):
+                with self.subTest(limit=limit, delta=delta):
+                    got = e6_gate((), now, limit_pct=limit, reader=_at(limit - delta))
+                    if allowed:
+                        self.assertIsInstance(got, E6State)
+                    else:
+                        self.assertEqual(got, Refused("reserve"))
+        self.assertEqual(RESERVE_PCT, 5.0)
+
+    def test_bad_reader_never_starts_work(self):
+        now = int(RESET.timestamp())
+
+        def boom(readings, *, now):
+            raise RuntimeError("reader down")
+
+        cases = [(boom, "usage_error"), (lambda r, *, now: None, "usage_error"),
+                 (lambda r, *, now: {"pct": 10}, "usage_error"),
+                 (lambda r, *, now: 10.0, "usage_error"),
+                 (_at(-1), "usage_unknown"), (_at(500), "reserve")]
+        cases += [(_at(v), "usage_unknown") for v in HOSTILE_NUMBERS
+                  if v != 0 and not (type(v) is int and v > 100)]
+
+        def check(case):
+            got = e6_gate((), now, reader=case[0])
+            self.assertIs(type(got), work_supervisor.Refused)
+            self.assertEqual(got.reason, case[1])
+
+        each(self, cases, check)
+        # The default reader is G04's resolve: no readings means unknown usage.
+        self.assertEqual(e6_gate((), now), Refused("usage_unknown"))
+
+    def test_hostile_now_and_limit_refuse(self):
+        # -0.0 is a valid epoch (1970-01-01), so it is not a hostile now.
+        bad_now = [v for v in HOSTILE_NUMBERS if repr(v) != "-0.0"] + [-1, 4102444801]
+        each(self, bad_now, lambda v: self.assertEqual(
+            e6_gate((), v, reader=_at(1)), Refused("now")))
+        each(self, HOSTILE_NUMBERS + (0, 101, -5), lambda v: self.assertEqual(
+            e6_gate((), int(RESET.timestamp()), limit_pct=v, reader=_at(1)), Refused("limit")))
+        self.assertIsNot(Refused, work_planline.Refused)
 
 
 if __name__ == "__main__":
