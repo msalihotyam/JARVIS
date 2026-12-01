@@ -63,7 +63,9 @@ def build_opener():
 
 def _read(resp, cap, deadline):
     length = resp.getheader("Content-Length")
-    if length is not None and (not length.isascii() or not length.isdigit() or int(length) > cap):
+    # a value longer than the cap's digits is over the cap: int() is never asked to parse it (4300-digit limit)
+    if length is not None and (not length.isascii() or not length.isdigit() or len(length) > len(str(cap))
+                               or int(length) > cap):
         raise ServiceUnavailable("too_large")
     parts, size = [], 0
     while True:

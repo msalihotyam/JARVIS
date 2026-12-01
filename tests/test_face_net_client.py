@@ -414,6 +414,8 @@ class HostileAnswerTests(_Base):
                 self.assertNotIsInstance(call(), face_port.Refusal)
             for answer in ((200, {"Content-Length": str(cap + 1)}, stream(b"")),
                            (200, {"Content-Length": "1e9"}, stream(b"")),
+                           (200, {"Content-Length": "9" * 5000}, stream(b"")),  # past int()'s 4300-digit limit
+                           (200, {"Content-Length": "0" * 5000 + "1"}, stream(b"")),
                            (200, {}, stream(b" " * cap + body))):
                 with self.subTest(path=path, headers=answer[1]):
                     fake.routes[path] = answer
@@ -574,6 +576,13 @@ class PairCodeLoopbackTests(_Base):
         bodies += [b" " * (wire.MAX_COMMAND_BYTES + 1), stream(b"x" * (wire.MAX_COMMAND_BYTES + 1))]
         adversarial.each(self, bodies, lambda body: self.assertRefusal(
             self.pair_code_answer(fake, (200, {}, body)), "malformed"))
+
+    def test_any_over_cap_or_unparsable_content_length_is_a_malformed_refusal(self):
+        fake = _Fake(self)
+        lengths = ["9" * 5000, "0" * 5000 + "1", "9" * 4301, "9" * 4300, str(wire.MAX_COMMAND_BYTES + 1),
+                   "1e9", "-1", "", "²"]  # header values are latin-1: wider unicode never reaches the client
+        adversarial.each(self, lengths, lambda length: self.assertRefusal(
+            self.pair_code_answer(fake, (200, {"Content-Length": length}, stream(b""))), "malformed"))
 
     def test_transport_failures_stay_unavailable_and_other_commands_are_unchanged(self):
         fake = _Fake(self)
