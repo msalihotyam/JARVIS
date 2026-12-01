@@ -13473,6 +13473,83 @@ class TestN6ManagerLease(Base):
             self.c.pass_once()
         rel.assert_not_called()
 
+    # N6LEASECONV1FIX2 (CDX F1): the kept Manager and the literal lease.json must name one file.
+    def lstat_as(self, result):
+        real, lit = os.lstat, os.fspath(self.path)
+
+        def fake(p, *a, **k):
+            if os.fspath(p) != lit:
+                return real(p, *a, **k)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        return mock.patch.object(conveyor.os, "lstat", side_effect=fake)
+
+    def assert_refused(self, why):
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertTrue((self.c.inbox / "a.md").exists())
+        self.assertEqual(self.c.lease_hold, "lease_error")
+        self.assertIsNone(self.c.mgr)
+        notes = [e["message"] for e in self.events() if e["event"] == "error" and why in e["message"]]
+        self.assertEqual(len(notes), 1, notes[:2])
+
+    def test_neg_symlinked_lease_file_is_lease_error_and_never_replaced(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        target = self.path.parent / "elsewhere.json"
+        try:  # a real symlink where the OS allows one; else lstat reports one (same branch)
+            os.symlink(target, self.path)
+            real_link, patch = True, contextlib.nullcontext()
+        except OSError:
+            real_link = False
+            patch = self.lstat_as(types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o777))
+        self.drop("a.md", HDR.format("A") + "x")
+        with patch:
+            self.c.pass_once()
+            self.c.pass_once()
+        self.assert_refused("lease_link")
+        if real_link:
+            self.assertTrue(self.path.is_symlink())
+            self.assertFalse(target.exists())
+        else:
+            self.assertFalse(self.path.exists())
+
+    def test_neg_reparse_point_lease_file_is_lease_error(self):
+        self.drop("a.md", HDR.format("A") + "x")
+        st = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_file_attributes=0x400)
+        with self.lstat_as(st):
+            self.c.pass_once()
+        self.assert_refused("lease_link")
+
+    def test_neg_unreadable_lease_path_is_lease_error(self):
+        self.drop("a.md", HDR.format("A") + "x")
+        with self.lstat_as(PermissionError("denied")):
+            self.c.pass_once()
+        self.assert_refused("lease_path_unreadable")
+
+    def test_neg_kept_manager_on_another_file_is_dropped_then_rebuilt_on_the_literal(self):
+        self.c.lease_round()  # the Manager is made and holds the lease
+        self.assertTrue(self.c.lease_live)
+        self.c.mgr.path = self.path.parent.resolve() / "old_target.json"  # tick replaced the link
+        self.drop("a.md", HDR.format("A") + "x")
+        self.c.pass_once()
+        self.assert_refused("lease_path_split")
+        self.steal()  # N6's lease lives on the literal file
+        self.c.pass_once()  # rebuilt on the literal path: sees N6, still starts nothing
+        self.assertEqual(self.c.mgr.path, self.path.resolve())
+        self.assertEqual(self.c.lease_hold, "lease_held")
+        self.assertEqual(self.fake.bg_calls(), [])
+
+    def test_neg_path_split_mid_round_starts_nothing(self):
+        def split(*_a, **_k):
+            self.c.mgr.path = self.path.parent.resolve() / "old_target.json"
+        self.drop("a.md", HDR.format("A") + "x")
+        with mock.patch.object(self.c, "codex_track", side_effect=split), \
+                mock.patch.object(self.c, "autopilot") as ap:
+            self.c.pass_once()
+        ap.assert_not_called()
+        self.assert_refused("lease_path_split")
+        self.assertEqual(self.c.load_lanes(), {})
+
 
 if __name__ == "__main__":
     unittest.main()

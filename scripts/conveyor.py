@@ -4232,7 +4232,12 @@ class Conveyor:
                 self.mgr = self.lease(self.root / "build" / "n6" / "lease.json", LEASE_OWNER)
             now = self.now()
             lim = getattr(self, "n6_lim_proc", None)
-            if lim and lim[0].poll() is None:  # FIX F1a: N6's tick runs; its lease, not ours
+            split = self.lease_split()
+            if split:  # FIX2: drop the Manager; a later round rebuilds it on the literal path
+                self.mgr = None
+                reason = "lease_error"
+                self.lease_note(f"lease_error ({split})")
+            elif lim and lim[0].poll() is None:  # FIX F1a: N6's tick runs; its lease, not ours
                 reason = "lease_n6_tick"
             else:
                 got = self.mgr.renew(LEASE_TTL_S, now) if self.mgr.lease is not None else False
@@ -4269,6 +4274,26 @@ class Conveyor:
             pass
         return "lease_held"
 
+    def lease_split(self):
+        """N6LEASECONV1FIX2: None while the kept Manager and the literal build/n6/lease.json (what
+        the tick, n6_fresh, n6_claim and lease_holder use) name one file; else why not. A symlink
+        or reparse point would be replaced by the tick's os.replace while the Manager stays on the
+        old target, so both could act. Never raises."""
+        lit = self.root / "build" / "n6" / "lease.json"
+        try:
+            try:
+                st = os.lstat(lit)
+            except FileNotFoundError:
+                st = None
+            if st is not None and (stat.S_ISLNK(st.st_mode)
+                                   or getattr(st, "st_file_attributes", 0) & 0x400):  # REPARSE_POINT
+                return "lease_link"
+            if self.mgr is not None and getattr(self.mgr, "path", None) != lit.resolve():
+                return "lease_path_split"
+        except Exception:
+            return "lease_path_unreadable"
+        return None
+
     def lease_note(self, msg):
         if self.lease_last != "lease_error":  # one log line per change, not one per round
             self.error(f"n6 lease: {msg}; no new work")
@@ -4298,6 +4323,12 @@ class Conveyor:
                     fn(*args)
             except BaseException as e:  # Manager.write would swallow it as write_failed
                 box.append(e)
+        split = self.lease_split()
+        if split:  # FIX2: the path split mid-round; start nothing, a later round rebuilds
+            self.mgr, self.lease_live = None, False
+            self.lease_note(f"lease_error ({split})")
+            self.lease_set("lease_error")
+            return False
         try:
             got = self.mgr.write(self.now(), run)
         except Exception:
