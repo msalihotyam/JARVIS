@@ -1474,8 +1474,14 @@ class Conveyor:
                  post=anthropic_post, key=reader_key, cmd=real_cmd, disk=shutil.disk_usage,
                  projects=None, mem=real_mem, idle=real_idle, procs=None, net=real_net,
                  popen=subprocess.Popen, codex=None, jules=None, prune=None, temp_watch=None,
-                 instance_lock=real_instance_lock, fetch=None, spawn=None):
+                 instance_lock=real_instance_lock, fetch=None, spawn=None, lease=None):
         self.root = Path(root)
+        # N6LEASECONV1 (G08): n6_manager on the real loop only; None -> lease off, n6_lease never called
+        self.lease = lease
+        self.mgr = None  # the n6_lease.Manager, made on the first round that uses it
+        self.lease_live = False  # True while this round holds the lease: lane starts are fenced
+        self.lease_hold = None  # "lease_held" / "lease_error" / "lease_fenced": no new work this round
+        self.lease_last = None  # the hold last recorded: recorded once per change
         self.fetch = fetch  # PHONECMD: ntfy_poll on the real loop only; None -> phone commands off
         self.spawn = spawn  # PHONECMDFIX4: restart_task on the real loop only; None -> restart refused
         self.restart_pending = False  # set by "yeniden"; restart_go spawns after the tick's writes
@@ -1861,6 +1867,7 @@ class Conveyor:
             return True
         for f in (self.auto_file, self.push_file):  # STATEBAK1: restored, or PAUSE before any dispatch
             self.load_state(f, None)
+        self.lease_round()  # N6LEASECONV1: before any new work; running lanes are tracked either way
         try:
             agents = self.agents()
         except Exception as e:  # keep going, report it
@@ -1881,9 +1888,10 @@ class Conveyor:
         self.codex_track(lanes)
         self.jules_track(lanes)
         self.ci_wait(lanes)  # before the autopilot: a CI result is acted on in the same pass
-        self.autopilot(lanes)  # before dispatch: a new fix lane or an open breaker counts now
+        if self.lease_fence():  # N6LEASECONV1: no train, key1 or chain step without the lease
+            self.autopilot(lanes)  # before dispatch: a new fix lane or an open breaker counts now
         self.beat()
-        if agents is not None:
+        if agents is not None and not self.lease_hold:  # held: no new lane; n6_claim fences each start
             self.dispatch(lanes, agents)
             self.prioritize(lanes, agents)
         self.save_lanes(lanes)  # before cleanup's slow CLI calls: dispatches are never lost
@@ -4201,11 +4209,74 @@ class Conveyor:
             return True
         return False
 
+    def lease_round(self):
+        """N6LEASECONV1 (G08): take or renew the N6 manager lease under LEASE_OWNER before any
+        new work. Off (no factory, or autopilot.json "n6_lease": false): exactly today's pass and
+        n6_lease is never called. Another live holder -> "lease_held"; unreadable/corrupt or a
+        failed write -> "lease_error" (the file is never deleted or rewritten here). Never raises."""
+        self.lease_live, self.lease_hold, reason = False, None, None
+        try:
+            if self.lease is None:
+                return
+            ap = self.auto_state()
+            if isinstance(ap, dict) and ap.get("n6_lease") is False:
+                return
+            if self.mgr is None:
+                self.mgr = self.lease(self.root / "build" / "n6" / "lease.json", LEASE_OWNER)
+            now = self.now()
+            got = self.mgr.renew(LEASE_TTL_S, now) if self.mgr.lease is not None else False
+            if not got:  # first round, or ours expired / was taken over: a take never steals a live one
+                got = self.mgr.take(LEASE_TTL_S, now)
+            if got is False or got is None:
+                reason = "lease_error"
+            elif not got:
+                reason = "lease_held" if got.reason == "held" else "lease_error"
+                if reason == "lease_error":
+                    self.lease_note(f"lease_error ({got.reason})")
+        except Exception as e:
+            reason = "lease_error"
+            self.lease_note(f"lease_error ({type(e).__name__})")
+        self.lease_live = reason is None
+        self.lease_set(reason)
+
+    def lease_note(self, msg):
+        if self.lease_last != "lease_error":  # one log line per change, not one per round
+            self.error(f"n6 lease: {msg}; no new work")
+
+    def lease_set(self, reason):
+        self.lease_hold = reason
+        if reason != self.lease_last:
+            self.lease_last = reason
+            self.event("lease_hold", reason=reason)
+
+    def lease_fence(self):
+        """N6LEASECONV1: True = new work may go on. While this round holds the lease, every new
+        start first proves the held generation is still the file's live one; a stale/fenced
+        refusal stops new work for the rest of the round (no retry). Never raises."""
+        if self.lease_hold:
+            return False
+        if not self.lease_live:
+            return True  # lease off: today's behaviour
+        try:
+            got = self.mgr.write(self.now(), lambda: None)
+        except Exception:
+            got = False
+        if got is True:
+            return True
+        if getattr(got, "reason", None) != "held":  # the lock merely busy: defer this start only
+            self.lease_live = False
+            self.lease_set("lease_fenced")
+        return False
+
     @contextlib.contextmanager
     def n6_claim(self):
         """N6-WIRE2FIX F5: hold the N6 lease's OS lock from the fresh check until the started
         file exists, so an N6 tick can neither acquire nor mark in between. False = N6 holds
-        the lock now: do not start. No build/n6 dir: True and nothing is created."""
+        the lock now: do not start. No build/n6 dir: True and nothing is created.
+        N6LEASECONV1: the manager-lease fence runs first, before the OS lock is held."""
+        if not self.lease_fence():
+            yield False
+            return
         n6 = self.root / "build" / "n6"
         if not n6.is_dir():
             yield True
@@ -7309,8 +7380,23 @@ def archive_cli(c, dry_run):
     return 0
 
 
+LEASE_OWNER = "conveyor"  # N6LEASECONV1: the conveyor's own manager name on build/n6/lease.json
+LEASE_TTL_S = 300.0  # renewed every round; after a restart a take waits out the old live lease
+
+
+def n6_manager(path, owner):
+    """N6LEASECONV1: the real n6_lease.Manager, imported lazily so a lease-off conveyor never
+    loads n6_lease."""
+    if str(ROOT) not in sys.path:
+        sys.path.append(str(ROOT))
+    from jarvis import n6_lease
+    return n6_lease.Manager(path, owner)
+
+
 if __name__ == "__main__":
     if "--archive-sessions" in sys.argv:
         sys.exit(archive_cli(Conveyor(), "--dry-run" in sys.argv))
-    sys.exit(Conveyor(prune=start_detached, temp_watch=os.environ.get("TEMP"),
-                      fetch=ntfy_poll, spawn=restart_task).loop(once="--once" in sys.argv))
+    main_conveyor = Conveyor(prune=start_detached, temp_watch=os.environ.get("TEMP"),
+                      fetch=ntfy_poll, spawn=restart_task)
+    main_conveyor.lease = n6_manager  # N6LEASECONV1: the production loop takes the N6 manager lease
+    sys.exit(main_conveyor.loop(once="--once" in sys.argv))

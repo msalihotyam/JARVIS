@@ -13225,5 +13225,141 @@ for _n in dir(TestChain):  # only the pin tests run here; TestChain runs on its 
         setattr(TestReportPin, _n, None)
 
 
+class TestN6ManagerLease(Base):
+    """N6LEASECONV1 (G08): the conveyor takes/renews the N6 manager lease through the real
+    jarvis.n6_lease.Manager on build/n6/lease.json in the temp root."""
+
+    def setUp(self):
+        super().setUp()
+        self.c.lease = conveyor.n6_manager
+        self.path = self.root / "build" / "n6" / "lease.json"
+
+    def put(self, raw):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        self.path.write_bytes(raw)
+        return raw
+
+    def steal(self, *_a, **_k):  # N6 takes the lease over with a newer generation
+        lease = json.loads(self.path.read_text(encoding="utf-8"))
+        self.put(json.dumps({"epoch": lease["epoch"] + 1, "owner": "n6", "slice_id": "X",
+                             "expires": self.t + 600, "applied": []}))
+
+    def holds(self):
+        return [e.get("reason") for e in self.events() if e["event"] == "lease_hold"]
+
+    def test_missing_file_is_taken_then_renewed_under_own_name(self):
+        self.drop("a.md", HDR.format("A") + "x")
+        self.assertTrue(self.c.pass_once())
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        lease = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual((lease["owner"], lease["epoch"]), ("conveyor", 1))
+        self.t += 10
+        self.c.pass_once()
+        renewed = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual((renewed["owner"], renewed["epoch"]), ("conveyor", 1))
+        self.assertGreater(renewed["expires"], lease["expires"])
+        self.assertEqual(self.holds(), [])
+
+    def test_neg_lease_held_by_n6_starts_nothing_running_lanes_continue(self):
+        self.drop("a.md", HDR.format("A") + "x")
+        self.c.pass_once()  # A starts under the conveyor's lease
+        lane = self.c.load_lanes()["A"]
+        self.steal()
+        before = self.path.read_bytes()
+        self.drop("b.md", HDR.format("B") + "y")
+        with mock.patch.object(self.c, "autopilot") as ap:  # train / key1 / chain live in here
+            self.c.pass_once()
+            self.c.pass_once()
+        ap.assert_not_called()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertTrue((self.c.inbox / "b.md").exists())
+        now = self.c.load_lanes()["A"]  # still tracked (track adds its fields), never stopped
+        self.assertEqual((now["id"], now["state"]), (lane["id"], "working"))
+        self.assertEqual(self.fake.stops if hasattr(self.fake, "stops") else [], [])
+        self.assertEqual(self.holds(), ["lease_held"])  # once per change, not once per round
+        self.assertEqual(self.path.read_bytes(), before)
+        self.t += 601  # n6's lease expires: the conveyor takes it and B goes out
+        self.c.pass_once()
+        self.assertEqual(sorted(self.fake.bg_names()), ["A", "B"])
+        self.assertEqual(self.holds(), ["lease_held", None])
+
+    def test_neg_fenced_mid_round_stops_and_nothing_half_written(self):
+        self.drop("a.md", HDR.format("A") + "x")
+        auto = self.c.auto_file
+        with mock.patch.object(self.c, "codex_track", side_effect=self.steal), \
+                mock.patch.object(self.c, "autopilot") as ap:
+            self.assertTrue(self.c.pass_once())
+        ap.assert_not_called()
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertTrue((self.c.inbox / "a.md").exists())
+        self.assertEqual(self.c.load_lanes(), {})
+        self.assertFalse(auto.exists())
+        self.assertEqual(self.holds(), ["lease_fenced"])
+        self.assertEqual(self.c.lease_hold, "lease_fenced")
+
+    def test_neg_fence_refusal_in_claim_is_not_retried_in_the_round(self):
+        self.c.lease_round()
+        self.assertTrue(self.c.lease_live)
+        self.steal()
+        with mock.patch.object(self.c.mgr, "write", wraps=self.c.mgr.write) as w:
+            with self.c.n6_claim() as ok:
+                self.assertFalse(ok)
+            with self.c.n6_claim() as ok:
+                self.assertFalse(ok)
+        self.assertEqual(w.call_count, 1)
+        self.assertEqual(self.c.lease_hold, "lease_fenced")
+
+    def test_neg_corrupt_lease_no_new_work_bytes_unchanged(self):
+        def check(raw):
+            raw = self.put(raw)
+            self.c.mgr, self.c.lease_last = None, None
+            self.drop("a.md", HDR.format("A") + "x")
+            self.assertTrue(self.c.pass_once())
+            self.c.pass_once()
+            self.assertEqual(self.fake.bg_calls(), [])
+            self.assertEqual(self.path.read_bytes(), raw)
+            self.assertEqual(self.c.lease_hold, "lease_error")
+        for raw in ("{not json", b"\xff\xfe\x00", "", '{"epoch": "x"}', adversarial.deep_json()):
+            with self.subTest(raw=raw[:20]):
+                before = len(self.holds())
+                check(raw)
+                self.assertEqual(self.holds()[before:], ["lease_error"])
+        errors = [e for e in self.events() if e["event"] == "error" and "n6 lease" in e["message"]]
+        self.assertEqual(len(errors), 5)  # one log line per change, none per repeated round
+
+    def test_neg_factory_raising_never_escapes_the_round(self):
+        self.c.lease = mock.Mock(side_effect=RuntimeError("boom"))
+        self.drop("a.md", HDR.format("A") + "x")
+        self.assertTrue(self.c.pass_once())
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertEqual(self.holds(), ["lease_error"])
+
+    def test_neg_setting_off_never_calls_n6_lease(self):
+        self.c.lease = mock.Mock(side_effect=AssertionError("n6_lease called"))
+        self.c.auto_file.parent.mkdir(parents=True, exist_ok=True)
+        self.c.auto_file.write_text(json.dumps({"since": self.t - 1, "n6_lease": False}),
+                                    encoding="utf-8")
+        self.drop("a.md", HDR.format("A") + "x")
+        self.c.pass_once()
+        self.c.pass_once()
+        self.c.lease.assert_not_called()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertEqual(self.holds(), [])
+        self.assertFalse(self.path.exists())
+
+    def test_production_loop_wires_the_real_manager(self):
+        from jarvis import n6_lease
+        mgr = conveyor.n6_manager(self.path, conveyor.LEASE_OWNER)
+        self.assertIsInstance(mgr, n6_lease.Manager)
+        self.assertEqual(mgr.owner, "conveyor")
+        self.assertFalse(self.path.exists())  # made lazily, nothing written until a take
+        src = Path(conveyor.__file__).read_text(encoding="utf-8")
+        main = src[src.index('if __name__ == "__main__":'):]
+        self.assertIn("main_conveyor.lease = n6_manager", main)
+        self.assertIsNone(conveyor.Conveyor.__init__.__defaults__[-1])  # tests/other callers: off
+
+
 if __name__ == "__main__":
     unittest.main()
