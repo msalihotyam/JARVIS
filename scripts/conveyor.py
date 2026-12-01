@@ -1888,10 +1888,11 @@ class Conveyor:
         self.codex_track(lanes)
         self.jules_track(lanes)
         self.ci_wait(lanes)  # before the autopilot: a CI result is acted on in the same pass
-        if self.lease_fence():  # N6LEASECONV1: no train, key1 or chain step without the lease
-            self.autopilot(lanes)  # before dispatch: a new fix lane or an open breaker counts now
+        # N6LEASECONV1: no train, key1 or chain step without the lease; FIX F4: under its lock
+        self.lease_fence(self.autopilot, lanes)  # before dispatch: a new fix lane or an open breaker counts now
         self.beat()
-        if agents is not None and not self.lease_hold:  # held: no new lane; n6_claim fences each start
+        # held: no new lane; N6's live matching claim is still answered (FIX F1b)
+        if agents is not None and self.lease_hold in (None, LEASE_CLAIM):
             self.dispatch(lanes, agents)
             self.prioritize(lanes, agents)
         self.save_lanes(lanes)  # before cleanup's slow CLI calls: dispatches are never lost
@@ -4131,6 +4132,9 @@ class Conveyor:
         self.n6_wait = None  # PACERAMP1FIX2: set by n6_take when N6's claim waits on pace_gate
         started, held = self.n6_take(lanes, busy), set()  # N6-WIRE2FIX2: N6's claim first
         inbox_why = self.n6_wait
+        if self.lease_hold:  # N6LEASECONV1FIX: claim mode answers N6 only; no lane of our own
+            self.pace_note(inbox_why)
+            return
         files = sorted(self.inbox.glob("*.md"), key=mtime_or_0)
         for f in files:
             try:
@@ -4220,24 +4224,50 @@ class Conveyor:
                 return
             ap = self.auto_state()
             if isinstance(ap, dict) and ap.get("n6_lease") is False:
+                if self.mgr is not None and self.mgr.lease is not None:  # FIX F6: release once
+                    with contextlib.suppress(Exception):
+                        self.mgr.release(self.now())
                 return
             if self.mgr is None:
                 self.mgr = self.lease(self.root / "build" / "n6" / "lease.json", LEASE_OWNER)
             now = self.now()
-            got = self.mgr.renew(LEASE_TTL_S, now) if self.mgr.lease is not None else False
-            if not got:  # first round, or ours expired / was taken over: a take never steals a live one
-                got = self.mgr.take(LEASE_TTL_S, now)
-            if got is False or got is None:
-                reason = "lease_error"
-            elif not got:
-                reason = "lease_held" if got.reason == "held" else "lease_error"
-                if reason == "lease_error":
-                    self.lease_note(f"lease_error ({got.reason})")
+            lim = getattr(self, "n6_lim_proc", None)
+            if lim and lim[0].poll() is None:  # FIX F1a: N6's tick runs; its lease, not ours
+                reason = "lease_n6_tick"
+            else:
+                got = self.mgr.renew(LEASE_TTL_S, now) if self.mgr.lease is not None else False
+                if not got:  # first round, or ours expired / was taken over: a take never steals a live one
+                    got = self.mgr.take(LEASE_TTL_S, now)
+                if got is False or got is None:
+                    reason = "lease_error"
+                elif not got:
+                    reason = self.lease_holder(now) if got.reason == "held" else "lease_error"
+                    if reason == "lease_error":
+                        self.lease_note(f"lease_error ({got.reason})")
         except Exception as e:
             reason = "lease_error"
             self.lease_note(f"lease_error ({type(e).__name__})")
         self.lease_live = reason is None
         self.lease_set(reason)
+
+    def lease_holder(self, now):
+        """N6LEASECONV1FIX: who holds the live lease. Our own pre-restart lease ->
+        "lease_self_wait" (F3); N6 LIMITED's slice lease matching claim.json's epoch and
+        slice_id -> LEASE_CLAIM (answer that claim only, F1b); anything else "lease_held"."""
+        try:
+            n6 = self.root / "build" / "n6"
+            cur = json.loads((n6 / "lease.json").read_text(encoding="utf-8"))
+            if not cur["expires"] > now:
+                return "lease_held"
+            if cur["owner"] == LEASE_OWNER:
+                return "lease_self_wait"
+            claim = json.loads((n6 / "claim.json").read_text(encoding="utf-8"))
+            if (cur["owner"] == N6_LIMITED_OWNER and claim["epoch"] == cur["epoch"]
+                    and claim["slice_id"] == cur["slice_id"]):
+                return LEASE_CLAIM
+        except Exception:
+            pass
+        return "lease_held"
 
     def lease_note(self, msg):
         if self.lease_last != "lease_error":  # one log line per change, not one per round
@@ -4249,32 +4279,51 @@ class Conveyor:
             self.lease_last = reason
             self.event("lease_hold", reason=reason)
 
-    def lease_fence(self):
+    def lease_fence(self, fn=None, *args):
         """N6LEASECONV1: True = new work may go on. While this round holds the lease, every new
         start first proves the held generation is still the file's live one; a stale/fenced
-        refusal stops new work for the rest of the round (no retry). Never raises."""
+        refusal stops new work for the rest of the round (no retry). Never raises, except
+        what fn raises. FIX F4: fn (the autopilot) runs under the lease lock itself."""
         if self.lease_hold:
             return False
         if not self.lease_live:
+            if fn is not None:
+                fn(*args)
             return True  # lease off: today's behaviour
+        box = []
+
+        def run():
+            try:
+                if fn is not None:
+                    fn(*args)
+            except BaseException as e:  # Manager.write would swallow it as write_failed
+                box.append(e)
         try:
-            got = self.mgr.write(self.now(), lambda: None)
+            got = self.mgr.write(self.now(), run)
         except Exception:
             got = False
+        if box:
+            raise box[0]
         if got is True:
             return True
-        if getattr(got, "reason", None) != "held":  # the lock merely busy: defer this start only
+        why = getattr(got, "reason", None)
+        if why == "unreadable":  # FIX F5: corrupt mid-round is an error, noted once
+            self.lease_live = False
+            self.lease_note("lease_error (unreadable)")
+            self.lease_set("lease_error")
+        elif why != "held":  # the lock merely busy: defer this start only
             self.lease_live = False
             self.lease_set("lease_fenced")
         return False
 
     @contextlib.contextmanager
-    def n6_claim(self):
+    def n6_claim(self, answer=False):
         """N6-WIRE2FIX F5: hold the N6 lease's OS lock from the fresh check until the started
         file exists, so an N6 tick can neither acquire nor mark in between. False = N6 holds
         the lock now: do not start. No build/n6 dir: True and nothing is created.
-        N6LEASECONV1: the manager-lease fence runs first, before the OS lock is held."""
-        if not self.lease_fence():
+        N6LEASECONV1: the manager-lease fence runs first, before the OS lock is held;
+        FIX F1b: answering N6's own live claim needs N6's lease, not ours (n6_take checks it)."""
+        if not (answer and self.lease_hold == LEASE_CLAIM) and not self.lease_fence():
             yield False
             return
         n6 = self.root / "build" / "n6"
@@ -4322,7 +4371,7 @@ class Conveyor:
             return False
         if self.breaker or self.cap_full(lanes):
             return False  # wait; an unanswered claim expires with its lease and N6 hands it back
-        with self.n6_claim() as ok:
+        with self.n6_claim(answer=True) as ok:
             if not ok:
                 return False
             try:
@@ -5068,6 +5117,9 @@ class Conveyor:
             if self.n6_lim_ts is not None and self.now() - self.n6_lim_ts < N6_LIMITED_S:
                 return
             self.n6_lim_ts = self.now()
+            if self.mgr is not None and self.mgr.lease is not None:  # FIX F1a: yield so the tick
+                with contextlib.suppress(Exception):  # can take its slice lease; lease_round waits
+                    self.mgr.release(self.now())
             proc = self.popen([sys.executable, str(self.root / "scripts" / "n6_limited_run.py")], cwd=self.root,
                               env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -7382,6 +7434,8 @@ def archive_cli(c, dry_run):
 
 LEASE_OWNER = "conveyor"  # N6LEASECONV1: the conveyor's own manager name on build/n6/lease.json
 LEASE_TTL_S = 300.0  # renewed every round; after a restart a take waits out the old live lease
+N6_LIMITED_OWNER = "n6-limited"  # N6LEASECONV1FIX: n6_limited_run.OWNER (that file is read only here)
+LEASE_CLAIM = "lease_n6_claim"  # N6 LIMITED holds its slice lease: answer its matching claim only
 
 
 def n6_manager(path, owner):

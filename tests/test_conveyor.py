@@ -13360,6 +13360,119 @@ class TestN6ManagerLease(Base):
         self.assertIn("main_conveyor.lease = n6_manager", main)
         self.assertIsNone(conveyor.Conveyor.__init__.__defaults__[-1])  # tests/other callers: off
 
+    # N6LEASECONV1FIX: the manager lease and N6 LIMITED's claim protocol coexist
+    def under_n6(self, claim_epoch=2):  # N6's tick holds slice A's lease and has claimed it
+        n6 = self.path.parent
+        self.lease = lambda raw: TestN6Lease.lease(self, raw)
+        TestN6Lease.n6_claim(self, "A")
+        self.put(json.dumps({"epoch": 2, "owner": "n6-limited", "slice_id": "A",
+                             "expires": self.t + 900, "applied": []}))
+        (n6 / "claim.json").write_text(json.dumps({"epoch": claim_epoch, "slice_id": "A"}),
+                                       encoding="utf-8")
+        return n6 / "claim_result.json"
+
+    def test_live_n6_claim_is_answered_and_nothing_else_starts(self):  # F1b / CDX F2
+        self.backlog({"id": "A", "tier": "T1"})
+        result = self.under_n6()
+        self.drop("b.md", HDR.format("B") + "y")
+        with mock.patch.object(self.c, "autopilot") as ap:
+            self.c.pass_once()
+        ap.assert_not_called()
+        self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["state"], "started")
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertTrue((self.c.inbox / "b.md").exists())  # the conveyor's own new lane waits
+        self.assertEqual(self.holds(), ["lease_n6_claim"])
+
+    def test_neg_mismatched_claim_under_n6_lease_stays_held(self):
+        self.backlog({"id": "A", "tier": "T1"})
+        result = self.under_n6(claim_epoch=3)  # a claim from another generation
+        self.c.pass_once()
+        self.assertFalse(result.exists())
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertEqual(self.holds(), ["lease_held"])
+
+    def test_real_n6_tick_claims_against_a_lease_holding_conveyor(self):  # F1a / CDX F1
+        from jarvis import n6_lease
+        from tests.test_n6_limited_run import _sit, lr
+        n6 = self.path.parent
+        self.backlog({"id": "A-1", "tier": "T1", "n6": True})
+        n6.mkdir(parents=True, exist_ok=True)
+        (n6 / "LIMITED_ON").write_text("", encoding="utf-8")
+        ports = lr.Ports(now=lambda: self.t, verify=lambda sha: True, tier=lambda s: "T1",
+                         situation=lambda sid: _sit(),
+                         run=lambda sid, lease: lr.write_claim(n6, lease), ttl_s=900.0)
+        self.c.pass_once()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["owner"], "conveyor")
+        self.c.n6_limited()  # the tick subprocess starts: the conveyor yields its lease
+        self.assertEqual(n6_lease.live_slices(self.path, self.t), frozenset())
+        self.t += 10
+        self.c.pass_once()  # tick in flight: no retake
+        self.assertEqual(self.holds(), ["lease_n6_tick"])
+        notes = lr.tick(self.root, ports)
+        self.assertIn("A-1: claimed for the conveyor", notes)
+        self.ledger_procs[0].rc = 0
+        self.t += 10
+        self.c.pass_once()  # the claim is answered; nothing else starts
+        result = json.loads((n6 / "claim_result.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["state"], "started")
+        self.assertEqual(self.fake.bg_names(), ["A-1"])
+        self.t += 10
+        lr.tick(self.root, ports)  # settles: N6 releases its slice lease
+        self.c.pass_once()
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["owner"], "conveyor")
+        self.assertEqual(self.holds(), ["lease_n6_tick", "lease_n6_claim", None])
+
+    def test_neg_own_lease_after_restart_is_a_distinct_self_wait(self):  # CDX F3
+        self.put(json.dumps({"epoch": 1, "owner": "conveyor", "slice_id": "manager",
+                             "expires": self.t + 300, "applied": []}))
+        self.drop("a.md", HDR.format("A") + "x")
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertEqual(self.holds(), ["lease_self_wait"])
+
+    def test_autopilot_runs_under_the_lease_lock(self):  # CDX F4
+        held = []
+
+        def probe(_lanes):
+            fd = os.open(f"{self.path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                conveyor.real_instance_lock(fd)
+                held.append(False)
+                conveyor.real_instance_lock(fd, unlock=True)
+            except OSError:
+                held.append(True)
+            finally:
+                os.close(fd)
+
+        with mock.patch.object(self.c, "autopilot", side_effect=probe):
+            self.c.pass_once()
+        self.assertEqual(held, [True])
+        with mock.patch.object(self.c, "autopilot", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):  # a raising autopilot is not swallowed
+                self.c.pass_once()
+
+    def test_neg_unreadable_mid_round_is_lease_error_with_one_note(self):  # CDX F5
+        self.c.lease_round()
+        self.put("{not json")
+        self.assertFalse(self.c.lease_fence())
+        self.assertEqual(self.c.lease_hold, "lease_error")
+        errors = [e for e in self.events() if e["event"] == "error" and "n6 lease" in e["message"]]
+        self.assertEqual(len(errors), 1)
+
+    def test_setting_off_releases_the_held_lease_once(self):  # CDX F6
+        from jarvis import n6_lease
+        self.c.lease_round()
+        self.assertTrue(self.c.lease_live)
+        self.c.auto_file.parent.mkdir(parents=True, exist_ok=True)
+        self.c.auto_file.write_text(json.dumps({"since": self.t - 1, "n6_lease": False}),
+                                    encoding="utf-8")
+        self.c.pass_once()
+        self.assertEqual(n6_lease.live_slices(self.path, self.t), frozenset())
+        self.assertIsNone(self.c.mgr.lease)
+        with mock.patch.object(self.c.mgr, "release") as rel:
+            self.c.pass_once()
+        rel.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
