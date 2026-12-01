@@ -3,7 +3,9 @@
 ``python -m jarvis.brain_serve --root <brain root> --home <service root> --record <file>``
 starts the brain tool server's stdio MCP loop with the real read-only tools and
 the talk box store as its ``propose`` writer, nothing more. All three flags are
-required, once each. ``--record`` is accepted and ignored until BRAINRECORD1.
+required, once each. ``--record`` is the session's tool call record (BRAINRECORD1):
+one JSON line per tool call, appended; a record that cannot be written is
+counted and never stops the server.
 Any refusal is exit 2 with one stderr line and no server. stdout carries only
 the server's bytes; diagnostics never include file contents. No env reads.
 """
@@ -13,7 +15,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from jarvis import brain_tools, talk_box_store
+from jarvis import brain_record, brain_tools, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
 USAGE = "brain_serve: usage: --root <brain root> --home <service root> --record <file>"
@@ -45,8 +47,12 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     if type(store) is talk_box_store.Refused:
         return _say(err, "brain_serve: home refused: " + store.reason)
     run = brain_tools.serve if serve is None else serve
-    run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-        brain_tools.real_tools(str(root), store))
+    hook = brain_record.Writer(str(record))  # opens on the first call; failures counted, never raised
+    try:
+        run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
+            brain_tools.real_tools(str(root), store), hook)
+    finally:
+        hook.close()
     return 0
 
 

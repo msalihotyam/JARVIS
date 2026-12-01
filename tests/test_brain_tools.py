@@ -522,5 +522,83 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(stored, [good.encode()])
 
 
+def serve_bytes(messages, hook, fake=None):
+    data = line(INIT) + b"".join(line(m) for m in messages)
+    out = io.BytesIO()
+    bt.serve(io.BytesIO(data), out, (fake or Fake()).tools(), hook)
+    return out.getvalue()
+
+
+class RecordHookTests(unittest.TestCase):
+    """BRAINRECORD1: each counted tool call's outcome goes to the hook; replies never change."""
+
+    def hooked(self, messages, fake=None):
+        seen = []
+        serve_bytes(messages, lambda *a: seen.append(a), fake)
+        return seen
+
+    def test_outcome_reason_and_target_per_call(self):
+        refusing = Fake(text=bt.Refused("path_outside"))
+        self.assertEqual(self.hooked([call("read_file", path="note.md")]), [("read_file", "ok", "", "note.md")])
+        self.assertEqual(self.hooked([call("list_dir", path="x")], refusing), [("list_dir", "refused", "path_outside", "x")])
+        self.assertEqual(self.hooked([call("read_file", path="x")], Fake(text=RuntimeError("boom"))),
+                         [("read_file", "error", "tool_failed", "x")])
+        self.assertEqual(self.hooked([call("read_file", path=5)]), [("read_file", "error", "bad_arguments", "")])
+        self.assertEqual(self.hooked([call("search", query="secret", path="d"), call("search", 2, query="secret")]),
+                         [("search", "ok", "", "d"), ("search", "ok", "", "")])  # never the query
+        self.assertEqual(self.hooked([call("propose", record="text")], Fake(verdict=bt.Refused("bad_kind"))),
+                         [("propose", "refused", "bad_kind", "")])  # never the record
+
+    def test_no_hook_call_for_non_calls(self):
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        listing = {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}
+        self.assertEqual(self.hooked([call("nope", path="x"), ping, listing, dict(call("read_file", path="x"), id=1)]),
+                         [])  # unknown tool, ping, tools/list, duplicate id
+
+    def test_replies_identical_with_no_hook_a_raising_hook_or_a_failing_writer(self):
+        from jarvis import brain_record
+
+        def boom(*a):
+            raise OSError(28, "No space left on device")
+
+        messages = [call("read_file", 1, path="note.md"), call("search", 2, query="q"), call("read_file", 3, path=5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            failing = brain_record.Writer(tmp)  # a folder: every open fails
+            self.addCleanup(failing.close)
+            plain = serve_bytes(messages, None)
+            for hook in (boom, failing):
+                self.assertEqual(serve_bytes(messages, hook), plain)
+            self.assertEqual((failing.failures, failing.lines), (3, 0))
+
+    def test_full_session_through_a_real_writer(self):
+        from jarvis import brain_record
+
+        calls = [call("read_file", i, path="p%d" % i) for i in range(1, bt.MAX_REQUESTS)]  # init uses one id
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "rec.jsonl")
+            writer = brain_record.Writer(path)
+            self.addCleanup(writer.close)
+            serve_bytes(calls, writer)
+            writer.close()
+            records = brain_record.read(path)
+        self.assertEqual((len(records), records.skipped, writer.failures), (bt.MAX_REQUESTS - 1, 0, 0))
+        self.assertEqual([r["seq"] for r in records], list(range(1, bt.MAX_REQUESTS)))
+        self.assertEqual(records[-1]["target"], "p%d" % (bt.MAX_REQUESTS - 1))
+
+    def test_hostile_paths_give_one_valid_line_each(self):
+        from jarvis import brain_record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "rec.jsonl")
+            writer = brain_record.Writer(path)
+            self.addCleanup(writer.close)
+            parts = [p for p in HOSTILE_PATH_PARTS if type(p) is str]
+            serve_bytes([call("read_file", i + 1, path=p) for i, p in enumerate(parts)], writer)
+            writer.close()
+            records = brain_record.read(path)
+        self.assertEqual((len(records), records.skipped), (len(parts), 0))
+        self.assertEqual([r["target"] for r in records], [p[:brain_record.MAX_TARGET] for p in parts])
+
+
 if __name__ == "__main__":
     unittest.main()

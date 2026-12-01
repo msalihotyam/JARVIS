@@ -126,7 +126,27 @@ class ServeTests(Case):
         self.assertEqual(files[0].suffix, ".json")
         self.assertEqual(files[0].read_bytes(), record.encode())
         self.assertIn("stored: " + files[0].stem, json.dumps(self.replies(out)[1]["result"]))
-        self.assertFalse((self.tmp / "rec.jsonl").exists())  # --record is ignored until BRAINRECORD1
+        lines = (self.tmp / "rec.jsonl").read_bytes().splitlines()  # BRAINRECORD1: one line per call
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        self.assertEqual((rec["seq"], rec["tool"], rec["outcome"], rec["target"]), (1, "propose", "ok", ""))
+        self.assertNotIn("why", lines[0].decode())  # the record never holds the proposal text
+
+    def test_unopenable_record_still_serves_and_counts_the_failure(self):
+        (self.tmp / "recdir").mkdir()  # a folder: passes the argv gate, opening it fails
+        hooks = []
+
+        def run(reader, writer, tools, hook):
+            hooks.append(hook)
+            return brain_tools.serve(reader, writer, tools, hook)
+
+        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": "note.md"}}}
+        code, out, err = self.run_main(self.args(record=str(self.tmp / "recdir")), frame(INIT, call), serve=run)
+        _, plain, _ = self.run_main(self.args(), frame(INIT, call))
+        self.assertEqual((code, err, out), (0, "", plain))
+        self.assertEqual((hooks[0].failures, hooks[0].lines), (1, 0))
+        self.assertEqual(list((self.tmp / "recdir").iterdir()), [])
 
     def test_read_file_uses_the_real_root(self):
         call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",

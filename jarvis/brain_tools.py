@@ -157,8 +157,10 @@ def encode(message):
 class Session:
     """State of one stdio session: initialize flag, seen ids, counters."""
 
-    def __init__(self, tools):
+    def __init__(self, tools, hook=None):
         self._tools = tools
+        self._hook = hook  # BRAINRECORD1: hook(tool, outcome, reason, target) after each counted call
+        self._code = ""
         self._initialized = False
         self._seen = set()
         self._proposals = 0
@@ -222,7 +224,24 @@ class Session:
             return _error(rid, NOT_INITIALIZED, "not initialized")
         if method == "tools/list":
             return _result(rid, {"tools": tool_list()})
-        return self._call(rid, params)
+        return self._recorded(rid, params)
+
+    def _recorded(self, rid, params):
+        """_call, then the call's outcome to the hook; the reply never depends on the hook."""
+        before = (sum(self._calls.values()), self._refusals, self._errors)
+        self._code = ""
+        reply = self._call(rid, params)
+        if self._hook is None or sum(self._calls.values()) == before[0]:
+            return reply  # no hook, or an unknown tool (not a call)
+        outcome = ("refused" if self._refusals > before[1]
+                   else "error" if self._errors > before[2] else "ok")
+        args = params.get("arguments")
+        path = args.get("path") if type(args) is dict else None
+        try:
+            self._hook(params["name"], outcome, self._code, path if type(path) is str else "")
+        except Exception:  # a failing record never changes the answer
+            pass
+        return reply
 
     def _initialize(self, rid, params):
         if self._initialized:
@@ -297,16 +316,18 @@ class Session:
     def _refuse(self, refusal):
         self._refusals += 1
         code = refusal.code
-        return _tool_error(code if type(code) is str and _CODE.fullmatch(code) else "refused")
+        self._code = code if type(code) is str and _CODE.fullmatch(code) else "refused"
+        return _tool_error(self._code)
 
     def _fail(self, code):
         self._errors += 1
+        self._code = code
         return _tool_error(code)
 
 
-def serve(reader, writer, tools):
+def serve(reader, writer, tools, hook=None):
     """Serve binary streams (sys.stdin.buffer / sys.stdout.buffer) until EOF; returns the Session."""
-    session = Session(tools)
+    session = Session(tools, hook)
     while True:
         line = reader.readline(MAX_LINE_BYTES + 1)
         if line == b"":

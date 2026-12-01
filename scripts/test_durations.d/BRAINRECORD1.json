@@ -1,0 +1,19 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_record.JudgeTests": 1.0,
+  "tests.test_brain_record.ReadTests": 1.0,
+  "tests.test_brain_record.SourceTests": 1.0,
+  "tests.test_brain_record.WriterTests": 1.0,
+  "tests.test_brain_serve.ArgvTests": 1.0,
+  "tests.test_brain_serve.ServeTests": 1.0,
+  "tests.test_brain_serve.SourceTests": 1.0,
+  "tests.test_brain_tools.FramingTests": 1.0,
+  "tests.test_brain_tools.ProposeTests": 1.0,
+  "tests.test_brain_tools.ProtocolTests": 1.0,
+  "tests.test_brain_tools.RecordHookTests": 1.0,
+  "tests.test_brain_tools.StaticTests": 1.0,
+  "tests.test_brain_tools.ToolCallTests": 1.0,
+  "tests.test_brain_tools.WiringTests": 1.0
+ }
+}
