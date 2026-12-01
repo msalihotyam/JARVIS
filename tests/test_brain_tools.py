@@ -576,7 +576,7 @@ class RecordHookTests(unittest.TestCase):
         calls = [call("read_file", i, path="p%d" % i) for i in range(1, bt.MAX_REQUESTS)]  # init uses one id
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "rec.jsonl")
-            writer = brain_record.Writer(path)
+            writer = brain_record.Writer(path, clock=lambda: 1.5)
             self.addCleanup(writer.close)
             serve_bytes(calls, writer)
             writer.close()
@@ -590,14 +590,26 @@ class RecordHookTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "rec.jsonl")
-            writer = brain_record.Writer(path)
+            writer = brain_record.Writer(path, clock=lambda: 1.5)
             self.addCleanup(writer.close)
             parts = [p for p in HOSTILE_PATH_PARTS if type(p) is str]
             serve_bytes([call("read_file", i + 1, path=p) for i, p in enumerate(parts)], writer)
             writer.close()
             records = brain_record.read(path)
         self.assertEqual((len(records), records.skipped), (len(parts), 0))
-        self.assertEqual([r["target"] for r in records], [p[:brain_record.MAX_TARGET] for p in parts])
+        self.assertEqual([r["target"] for r in records],
+                         [p[:brain_record.MAX_TARGET] if bt._record_target(p) == p else "" for p in parts])
+        self.assertIn("", [r["target"] for r in records])  # some hostile parts are not root-relative
+
+    def test_only_a_root_relative_target_is_recorded(self):
+        outside = ["C:/Users/x/private.txt", "C:\\Users\\x\\private.txt", "/etc/passwd", "../x", "a/../b",
+                   "\\\\h\\s", "//h/s", "C:x", ".env", "x\x00y", "con"]
+        for path in outside:
+            with self.subTest(path=path):
+                self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", "")])
+        for path in ("note.md", "a/b", ""):
+            with self.subTest(path=path):
+                self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", path)])
 
 
 if __name__ == "__main__":

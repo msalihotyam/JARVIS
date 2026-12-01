@@ -31,6 +31,19 @@ MAX_ID_CHARS = 128
 
 TOOL_NAMES = ("read_file", "list_dir", "search", "propose")
 
+
+def _record_target(path):
+    """The requested path as the record keeps it: only a root-relative form the BRAINFS1 policy
+    accepts, else "" (an absolute, drive, UNC, escaping or refused path never reaches the record)."""
+    if type(path) is not str:
+        return ""
+    from jarvis import brain_fs  # lexical check only: no file is opened
+    try:
+        brain_fs._check_request(path)
+    except Exception:
+        return ""
+    return path
+
 # per tool: argument -> (type, required)
 _ARGS = {
     "read_file": {"path": (str, True), "offset": (int, False)},
@@ -238,7 +251,7 @@ class Session:
         args = params.get("arguments")
         path = args.get("path") if type(args) is dict else None
         try:
-            self._hook(params["name"], outcome, self._code, path if type(path) is str else "")
+            self._hook(params["name"], outcome, self._code, _record_target(path))
         except Exception:  # a failing record never changes the answer
             pass
         return reply
