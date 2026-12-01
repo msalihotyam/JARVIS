@@ -1,0 +1,225 @@
+"""N6ROWG24: two-key main push gate (G24 / R19), rehearsed against a temp remote only.
+
+Key 1 is the approval record (a ``KEY1 v1`` header, the format of
+``scripts/conveyor.py`` ``key1_validated``); key 2 is the deterministic
+re-check of the exact commit right before the push: the candidate ref still
+names the approved sha, the remote main fast-forwards to it, CI succeeded for
+that sha, no ``uv.lock`` in the diff, ``SCHEMA_VERSION = 10`` at both
+revisions, and the path decision of ``jarvis.n6_pushpaths``. Guard, deny,
+hook and policy paths need Salih's manual key 1 (``by=manual|hands``).
+
+The push is the last git call: ``push <absolute remote path> <sha>:refs/heads/main``,
+never ``--force``, never a ``+`` refspec, never a named remote such as
+origin. Every failure, exception included, is a refusal or a block and
+nothing is pushed. Git runs through an injected runner; this module starts
+no process and reads no file or environment. It has no caller: the conveyor
+gate stays the only live main push path (R19 rollback clause).
+"""
+# pyright: strict
+
+from __future__ import annotations
+
+import calendar
+import math
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from jarvis import n6_pushpaths
+from jarvis.n6_ffrehearse import Git
+
+Status = Literal["pushed", "refused", "blocked"]
+
+SCHEMA_LINE = "SCHEMA_VERSION = 10"  # jarvis/memory.py; rollback targets read schema 10
+MAX_KEY1_BYTES = 1024
+NEVER = ("uv.lock",)
+# conveyor PROTECTED_DIRS/FILES, its skip/allow/load-sensitive lists and the state doc, at any depth
+MANUAL_KEY = (
+    ".github/workflows/", ".claude/", "/scripts/test_parallel.py", "/scripts/ci.ps1",
+    "/scripts/quality.ps1", "/scripts/conveyor.py", "/JARVIS_ACTIVE_STATE.md",
+    *(f"*{w}{j}{x}*" for w, x in (("skip", "list"), ("allow", "list"), ("load", "sensitive"))
+      for j in ("", "_", "-")),
+)
+
+_APPROVAL_RE = re.compile(r"push-([0-9a-f]{40})-([A-Za-z0-9._-]+)")
+_KEY1_REASON = r"[\x21-\x3c\x3e-\x7e](?:[\x20-\x3c\x3e-\x7e]{0,118}[\x21-\x3c\x3e-\x7e])?"
+_KEY1_HEADER_RE = re.compile(
+    r"KEY1 v1 sha=(?P<sha>[0-9a-f]{40}) ci=(?P<ci>ci/[A-Za-z0-9._-]+) lane=(?P<lane>[A-Za-z0-9._-]+) "
+    rf"by=(?:(?P<by>key1_check|conveyor)|(?P<manual>manual|hands) reason=(?P<reason>{_KEY1_REASON})) "
+    r"checks=(?P<checks>[a-z0-9-]+(?:,[a-z0-9-]+)*) at=(?P<at>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)")
+_REF_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}")
+_LANE_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
+_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class Verdict:
+    status: Status
+    reason: str
+    sha: str | None = None
+
+
+class _Stop(Exception):
+    def __init__(self, status: Status, reason: str) -> None:
+        super().__init__(reason)
+        self.status: Status = status
+        self.reason = reason
+
+
+def _refuse(reason: str) -> _Stop:
+    return _Stop("refused", reason)
+
+
+def _block(reason: str) -> _Stop:
+    return _Stop("blocked", reason)
+
+
+def key1_refusal(name: object, record: object) -> tuple[str | None, re.Match[str] | None]:
+    """-> (None, header) for a valid key 1 record, else (why, None). Never raises."""
+    if record is None:
+        return "key 1 missing", None
+    if type(name) is not str or type(record) is not bytes:
+        return "key 1 name or record has the wrong type", None
+    m = _APPROVAL_RE.fullmatch(name)
+    if not m:
+        return "approval name is not push-<sha40>-<ci>", None
+    first, nl, _ = record[:MAX_KEY1_BYTES].partition(b"\n")
+    if not nl and len(record) >= MAX_KEY1_BYTES:  # the whole first line is validated, never a prefix
+        return "first line too long for a KEY1 v1 header", None
+    try:
+        line = first.decode("ascii").removesuffix("\r")
+    except UnicodeDecodeError:
+        return "key 1 not ascii", None
+    h = _KEY1_HEADER_RE.fullmatch(line)
+    if not h:
+        return "first line is not a KEY1 v1 header (a worker or template key is refused)", None
+    if h["sha"] != m.group(1) or h["ci"] != f"ci/{m.group(2)}":
+        return "header sha/ci do not match the approval name", None
+    return None, h
+
+
+def push_main(git: Git, repo: object, remote: object, candidate: object, approval_name: object,
+              approval: object, author_lane: object, ci_state: Callable[[str, str], object],
+              now: Callable[[], object]) -> Verdict:
+    """Push ``candidate`` to ``remote`` main only when key 1 and key 2 both hold. Never raises.
+
+    ``remote`` is an absolute local path (the temp rehearsal remote), never a
+    named remote or URL. ``ci_state(sha, ci_branch)`` must return exactly
+    ``"success"``; ``now()`` is the clock in epoch seconds.
+    """
+    try:
+        sha = _push_main(git, repo, remote, candidate, approval_name, approval, author_lane, ci_state, now)
+    except _Stop as stop:
+        return Verdict(stop.status, stop.reason)
+    except Exception as exc:  # noqa: BLE001 - fail closed; the push is the last call and is wrapped
+        return Verdict("blocked", "gate error: " + type(exc).__name__)
+    return Verdict("pushed", "key 1 and key 2 held", sha)
+
+
+def _at_epoch(at: str) -> int | None:
+    try:
+        return calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _run(git: Git, repo: Path, *args: str) -> tuple[int, str]:
+    rc, out = git(repo, *args)
+    if type(rc) is not int or type(out) is not str:
+        raise _block("git runner gave the wrong type")
+    return rc, out
+
+
+def _ok(git: Git, repo: Path, *args: str) -> str:
+    rc, out = _run(git, repo, *args)
+    if rc != 0:
+        raise _block(f"git {args[0]} failed")
+    return out
+
+
+def _rev(git: Git, repo: Path, ref: str) -> str:
+    out = _ok(git, repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+    if not _SHA_RE.fullmatch(out):
+        raise _block("rev-parse gave no sha")
+    return out
+
+
+def _z(out: str) -> bytes:
+    if "�" in out:  # the runner decodes lossily; never decide on a replaced path
+        raise _block("git output is not valid UTF-8")
+    return out.encode("utf-8")
+
+
+def _schema_ok(git: Git, repo: Path, rev: str) -> bool:
+    rc, out = _run(git, repo, "show", rev + ":jarvis/memory.py")
+    lines = [x.rstrip() for x in out.splitlines() if x.lstrip().startswith("SCHEMA_VERSION")]
+    return rc == 0 and lines == [SCHEMA_LINE]
+
+
+def _push_main(git: Git, repo: object, remote: object, candidate: object, approval_name: object,
+               approval: object, author_lane: object, ci_state: Callable[[str, str], object],
+               now: Callable[[], object]) -> str:
+    if not isinstance(repo, Path) or not isinstance(remote, Path) \
+            or not repo.is_absolute() or not remote.is_absolute():
+        raise _refuse("repo and remote must be absolute local paths; a named remote is refused")
+    if str(remote).replace("\\", "/").startswith("//"):
+        raise _refuse("network remote refused")
+    if type(candidate) is not str or not _REF_RE.fullmatch(candidate) or ".." in candidate:
+        raise _refuse("candidate ref malformed")
+    if type(author_lane) is not str or not _LANE_RE.fullmatch(author_lane):
+        raise _refuse("author lane malformed")
+    # key 1: the approval record
+    why, h = key1_refusal(approval_name, approval)
+    if h is None:
+        raise _refuse(why or "key 1 invalid")
+    if h["lane"] == author_lane:
+        raise _refuse("key 1 lane is the author lane: a lane cannot approve its own commit")
+    at, clock = _at_epoch(h["at"]), now()
+    if at is None:
+        raise _refuse("key 1 at= is not a real time")
+    if not isinstance(clock, (int, float)) or isinstance(clock, bool) or not math.isfinite(clock):
+        raise _block("clock gave no time")
+    if at > clock:
+        raise _refuse("key 1 at= is in the future")
+    sha = _rev(git, repo, candidate)
+    if sha != h["sha"]:
+        raise _refuse("key 1 is stale: it approves another commit")
+    ct = _ok(git, repo, "show", "-s", "--format=%ct", sha)
+    if not re.fullmatch(r"[0-9]{1,12}", ct):
+        raise _block("commit time unreadable")
+    if at < int(ct):
+        raise _refuse("key 1 is stale: written before the commit")
+    # key 2: deterministic checks on the exact commit
+    if _run(git, repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0] != 0:
+        raise _block("fetch of remote main failed")
+    om = _rev(git, repo, "FETCH_HEAD")
+    if om == sha:
+        raise _block("candidate is already remote main")
+    rc = _run(git, repo, "merge-base", "--is-ancestor", om, sha)[0]
+    if rc != 0:
+        raise _block("not a fast-forward of remote main" if rc == 1 else "merge-base failed")
+    state = ci_state(sha, h["ci"])
+    if type(state) is not str or state != "success":
+        raise _block("CI is not success for this sha")
+    diff = _z(_ok(git, repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", om, sha))
+    tree = _z(_ok(git, repo, "ls-tree", "-r", "-z", sha))
+    paths = n6_pushpaths.decide(diff, tree, NEVER, MANUAL_KEY)
+    if paths.verdict == n6_pushpaths.NEEDS_MANUAL_KEY:
+        if not h["manual"]:
+            raise _refuse("needs Salih's manual key 1: " + "; ".join(paths.reasons[:3]))
+    elif paths.verdict != n6_pushpaths.ALLOW:
+        raise _block("path check: " + "; ".join(paths.reasons[:3]))
+    if not (_schema_ok(git, repo, om) and _schema_ok(git, repo, sha)):
+        raise _block("not exactly one " + SCHEMA_LINE + " line in jarvis/memory.py")
+    if _rev(git, repo, candidate) != sha:  # race: the ref moved after the checks
+        raise _refuse("candidate changed after the checks")
+    try:
+        rc = _run(git, repo, "push", str(remote), sha + ":refs/heads/main")[0]
+    except Exception as exc:  # noqa: BLE001 - the outcome is unknown, never reported as pushed
+        raise _block("push outcome unknown: " + type(exc).__name__) from exc
+    if rc != 0:
+        raise _block("push refused by the remote")
+    return sha
