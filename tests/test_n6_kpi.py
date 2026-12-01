@@ -1,5 +1,6 @@
 """N6-02: KPI rows for the E8 measures, an additive table inside a schema-10 database."""
 
+import contextlib
 import dataclasses
 import os
 import sqlite3
@@ -11,6 +12,7 @@ from unittest import mock
 
 from jarvis import memory, n6_kpi
 from jarvis.memory import SQLiteMemoryStore
+from tests.adversarial import HOSTILE_NUMBERS, each
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE_DB = (ROOT / "data" / "jarvis.db").resolve()
@@ -178,6 +180,117 @@ class N6KpiTests(unittest.TestCase):
         n6_kpi.record(self.db, _row(quota_tokens=0, finish_seconds=0, salih_interventions=0))
         stored = n6_kpi.rows(self.db)[0]
         self.assertEqual((stored.quota_tokens, stored.finish_seconds), (0, 0.0))
+
+
+class _Sid(str):
+    pass
+
+
+class SliceEndTests(unittest.TestCase):
+    """N6KPIROW1B (G07/R32): one end row per slice; NULL means missing, never 0."""
+
+    setUp, tearDown = N6KpiTests.setUp, N6KpiTests.tearDown
+
+    def connect(self):
+        connection = sqlite3.connect(self.db)
+        self.addCleanup(connection.close)
+        return connection
+
+    def test_acc_round_trip_and_missing_fields_read_none_not_zero(self):
+        c = self.connect()
+        full = dict(started_at=10.5, ended_at=70, lane_count=1, fix_rounds=0, verdict="PASS", tokens=0)
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="B", **full), n6_kpi.SliceEndResult("written"))
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="A"), n6_kpi.SliceEndResult("written"))
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A"), n6_kpi.SliceEnd("B", **full)))
+        self.assertEqual(c.execute("SELECT tokens, lane_count FROM n6_slice_end WHERE slice_id = 'A'")
+                         .fetchone(), (None, None))  # stored NULL, not 0
+
+    def test_neg_duplicate_end_changes_nothing_and_is_typed(self):
+        c = self.connect()
+        n6_kpi.record_slice_end(c, slice_id="A", verdict="PASS", tokens=5)
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="A", verdict="FAIL", tokens=None),
+                         n6_kpi.SliceEndResult("duplicate"))
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A", verdict="PASS", tokens=5),))
+
+    def test_neg_megabyte_verdict_is_cut(self):
+        c = self.connect()
+        n6_kpi.record_slice_end(c, slice_id="A", verdict="x" * 1_000_000)
+        self.assertEqual(n6_kpi.slice_ends(c)[0].verdict, "x" * n6_kpi.VERDICT_MAX)
+
+    def test_neg_bad_slice_id_is_refused_and_writes_nothing(self):
+        c = self.connect()
+        each(self, (None, 1, True, b"A", "", " ", "a b", "x" * 65, ["A"]), lambda sid: self.assertEqual(
+            n6_kpi.record_slice_end(c, slice_id=sid, verdict="PASS"), n6_kpi.SliceEndResult("refused")))
+        self.assertEqual(n6_kpi.record_slice_end(c, verdict="PASS"), n6_kpi.SliceEndResult("refused"))
+        self.assertEqual(_schema(self.db), {})
+
+    def test_str_subclass_slice_id_is_stored_as_plain_str(self):
+        c = self.connect()
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id=_Sid("A")).status, "written")
+        self.assertIs(type(n6_kpi.slice_ends(c)[0].slice_id), str)
+
+    def test_neg_hostile_values_become_null_and_are_counted(self):
+        c = self.connect()
+        bad = (*HOSTILE_NUMBERS, -1, -0.5, 10**30, 2**63, "PASS", ["x"])
+
+        def check(value):
+            for name in n6_kpi.SLICE_END_FIELDS:
+                sid = f"S{len(n6_kpi.slice_ends(c))}"
+                result = n6_kpi.record_slice_end(c, slice_id=sid, **{name: value})
+                stored = getattr(next(e for e in n6_kpi.slice_ends(c) if e.slice_id == sid), name)
+                if name in ("started_at", "ended_at") and value == 0 and type(value) is float:
+                    self.assertEqual((result, stored), (n6_kpi.SliceEndResult("written"), 0.0))
+                elif name == "verdict" and isinstance(value, str):
+                    self.assertEqual(stored, value)
+                elif value is None:
+                    self.assertEqual((result, stored), (n6_kpi.SliceEndResult("written"), None))
+                else:
+                    self.assertEqual((result, stored), (n6_kpi.SliceEndResult("written", (name,)), None))
+
+        each(self, bad, check)
+
+    def test_unknown_field_is_ignored_and_counted(self):
+        c = self.connect()
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="A", lanes=3),
+                         n6_kpi.SliceEndResult("written", ("lanes",)))
+
+    def test_neg_closed_connection_is_an_error_result_not_an_exception(self):
+        c = sqlite3.connect(self.db)
+        c.close()
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="A").status, "error")
+        self.assertEqual(n6_kpi.record_slice_end(object(), slice_id="A").status, "error")
+
+    def test_fresh_db_gets_the_table_and_slice_ends_is_a_pure_read(self):
+        c = self.connect()
+        self.assertEqual(n6_kpi.slice_ends(c), ())
+        self.assertEqual(_schema(self.db), {})  # reading created nothing
+        n6_kpi.record_slice_end(c, slice_id="A")
+        self.assertEqual(set(_schema(self.db)), {"n6_slice_end"})
+        self.assertEqual(n6_kpi.slice_ends(c), n6_kpi.slice_ends(c))
+
+    def test_neg_existing_db_keeps_every_old_row_and_table(self):
+        SQLiteMemoryStore(self.db)
+        n6_kpi.record(self.db, _row())
+        n6_kpi.record_limited(self.db, n6_kpi.LimitedEvent("A", "7", T0, T0, "PASS", "abcd1234"))
+        before = _schema(self.db)
+
+        def dump():  # every old table's schema and rows, as SQL text
+            with contextlib.closing(sqlite3.connect(self.db)) as connection:
+                return [line for line in connection.iterdump() if "n6_slice_end" not in line]
+
+        old = dump()
+        c = self.connect()
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="A", verdict="PASS").status, "written")
+        after = _schema(self.db)
+        self.assertEqual(set(after) - set(before), {"n6_slice_end"})
+        self.assertEqual({k: after[k] for k in before}, before)
+        self.assertEqual(dump(), old)
+        self.assertEqual(memory.SCHEMA_VERSION, 10)
+
+    def test_static_no_alter_and_schema_version_literal_unchanged(self):
+        for path in (ROOT / "jarvis" / "n6_kpi.py", ROOT / "scripts" / "n6_limited_run.py"):
+            self.assertNotIn("alter table", path.read_text(encoding="utf-8").lower())
+        self.assertIn("\nSCHEMA_VERSION = 10\n", (ROOT / "jarvis" / "memory.py").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

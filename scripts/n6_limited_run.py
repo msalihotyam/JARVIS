@@ -95,7 +95,15 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
             sid, run_id, utc[0], utc[1], verdict, receipt))  # pyright: ignore[reportArgumentType]
     except (n6_kpi.KpiError, sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as exc:
         return [f"{sid}: n6_limited record refused ({str(exc)[:80]})"]
-    return []
+    # N6KPIROW1B (G07): the per-slice end row; lane_count, fix_rounds and tokens are not known
+    # here, so they stay NULL (missing). A writer failure never fails the run; it is one note.
+    try:
+        with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
+            status = n6_kpi.record_slice_end(connection, slice_id=sid, started_at=min(start, end),
+                                             ended_at=end, verdict=verdict).status
+    except Exception as exc:  # noqa: BLE001 - the end row is evidence only, never a run failure
+        return [f"{sid}: n6_slice_end record failed ({type(exc).__name__})"]
+    return [] if status in ("written", "duplicate") else [f"{sid}: n6_slice_end record {status}"]
 
 
 def switch_on(root: Path | str) -> bool:

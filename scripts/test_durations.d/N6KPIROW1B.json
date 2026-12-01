@@ -1,0 +1,13 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_kpi.N6KpiTests": 1.0,
+  "tests.test_n6_kpi.SliceEndTests": 1.0,
+  "tests.test_n6_limited_run.ClaimFlow": 1.0,
+  "tests.test_n6_limited_run.LimitedEvidence": 1.0,
+  "tests.test_n6_limited_run.LimitedInputs": 1.0,
+  "tests.test_n6_limited_run.LimitedRun": 1.0,
+  "tests.test_n6_limited_run.SensorWire": 1.0,
+  "tests.test_n6_limited_run.StopGate": 1.0
+ }
+}

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -519,6 +520,33 @@ class LimitedEvidence(unittest.TestCase):
         notes = lr.tick(self.root, self.ports(receipt=lambda sid: "NOT-HEX!"))
         self.assertTrue(any(n.startswith("A-1: n6_limited record refused") for n in notes))
         self.assertEqual(self.events(), ())
+
+    def ends(self):
+        with contextlib.closing(sqlite3.connect(self.n6 / "kpi.db")) as connection:
+            return n6_kpi.slice_ends(connection)
+
+    def test_g07_end_row_rides_beside_the_limited_record_unknowns_null(self):
+        self.on()
+        self.backlog(n6_deps.Item("A-1"))
+        notes = lr.tick(self.root, self.ports(run=self.fake_run, receipt=lambda sid: "abcd1234"))
+        self.assertIn("A-1: PASS", notes)
+        self.assertEqual(self.ends(), (n6_kpi.SliceEnd("A-1", 1000.0, 1060.0, None, None, "PASS", None),))
+
+    def test_g07_a_resumed_slice_keeps_its_first_end_row(self):
+        self.assertEqual(lr._emit(self.n6, "A-1", "7", 1000.0, 1060.0, "PASS", "abcd1234"), [])
+        self.assertEqual(lr._emit(self.n6, "A-1", "8", 2000.0, 2060.0, "FAIL", "abcd1235"), [])
+        self.assertEqual(self.ends(), (n6_kpi.SliceEnd("A-1", 1000.0, 1060.0, None, None, "PASS", None),))
+
+    def test_g07_neg_a_raising_writer_never_fails_the_run_and_is_counted(self):
+        self.on()
+        self.backlog(n6_deps.Item("A-1"))
+        with mock.patch.object(lr.n6_kpi, "record_slice_end", side_effect=RuntimeError("disk")):
+            notes = lr.tick(self.root, self.ports(run=self.fake_run, receipt=lambda sid: "abcd1234"))
+        self.assertIn("A-1: PASS", notes)
+        self.assertEqual(len(self.events()), 1)  # the n6_limited record is unchanged
+        self.assertEqual([n for n in notes if "n6_slice_end" in n],
+                         ["A-1: n6_slice_end record failed (RuntimeError)"])
+        self.assertEqual(self.ends(), ())
 
     def write_evidence(self):
         conv = self.root / "build" / "conveyor"

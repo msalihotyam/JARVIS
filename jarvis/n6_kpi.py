@@ -196,6 +196,108 @@ def limited_events(database_path: str | Path) -> tuple[LimitedEvent, ...]:
     )
 
 
+# N6KPIROW1B (G07/R32): one end row per slice in N6's own record. Every measure column is
+# nullable: NULL means the reading is missing, never 0. Its own additive table (schema stays 10).
+_SLICE_END_SQL = """
+CREATE TABLE IF NOT EXISTS n6_slice_end (
+    slice_id TEXT NOT NULL UNIQUE,
+    started_at REAL NULL,
+    ended_at REAL NULL,
+    lane_count INTEGER NULL,
+    fix_rounds INTEGER NULL,
+    verdict TEXT NULL,
+    tokens INTEGER NULL
+)
+"""
+SLICE_END_FIELDS = ("started_at", "ended_at", "lane_count", "fix_rounds", "verdict", "tokens")
+VERDICT_MAX = 2000
+_INT_MAX = 2**63 - 1  # SQLite INTEGER range; larger values would overflow the bind
+
+
+@dataclass(frozen=True)
+class SliceEnd:
+    slice_id: str
+    started_at: float | None = None
+    ended_at: float | None = None
+    lane_count: int | None = None
+    fix_rounds: int | None = None
+    verdict: str | None = None
+    tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class SliceEndResult:
+    """status: written | duplicate (row kept unchanged) | refused (bad slice_id) | error (db).
+    dropped: the given fields that were unusable and stored as NULL, plus unknown field names."""
+    status: str
+    dropped: tuple[str, ...] = ()
+
+
+def _real(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number + 0.0 if math.isfinite(number) and 0 <= number <= _INT_MAX else None  # -0.0 -> 0.0
+
+
+def _int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _INT_MAX:
+        return None
+    return int(value)
+
+
+def _text(value: object) -> str | None:
+    return (str.__str__(value)[:VERDICT_MAX] or None) if isinstance(value, str) else None
+
+
+_CLEAN = {"started_at": _real, "ended_at": _real, "lane_count": _int, "fix_rounds": _int,
+          "verdict": _text, "tokens": _int}
+
+
+def ensure_slice_end_table(connection: sqlite3.Connection) -> None:
+    """Idempotent and additive: only creates ``n6_slice_end`` when absent."""
+    connection.execute(_SLICE_END_SQL)
+
+
+def record_slice_end(connection: sqlite3.Connection, **fields: object) -> SliceEndResult:
+    """Append one end row; never raises. A field that is absent or None is stored NULL (missing);
+    an unusable value is stored NULL and named in ``dropped``. A second call for the same
+    slice_id changes nothing and returns "duplicate" (a resume never resets the row)."""
+    slice_id = fields.pop("slice_id", None)
+    if not isinstance(slice_id, str) or not _SLICE_ID.fullmatch(slice_id):
+        return SliceEndResult("refused")
+    values = {name: _CLEAN[name](fields.get(name)) for name in SLICE_END_FIELDS}
+    dropped = tuple(sorted(
+        [name for name in fields if name not in _CLEAN]
+        + [name for name in SLICE_END_FIELDS if fields.get(name) is not None and values[name] is None]))
+    try:
+        ensure_slice_end_table(connection)
+        with connection:
+            cursor = connection.execute(
+                f"INSERT OR IGNORE INTO n6_slice_end (slice_id, {', '.join(SLICE_END_FIELDS)})"
+                " VALUES (?,?,?,?,?,?,?)", (str.__str__(slice_id), *values.values()))
+    except Exception:  # never raises: a closed or broken connection is reported, not thrown
+        return SliceEndResult("error", dropped)
+    return SliceEndResult("written" if cursor.rowcount == 1 else "duplicate", dropped)
+
+
+def slice_ends(connection: sqlite3.Connection) -> tuple[SliceEnd, ...]:
+    """All end rows in slice order (pure read); () when the table does not exist yet."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                          " AND name = 'n6_slice_end'").fetchone() is None:
+        return ()
+    fetched = connection.execute(
+        "SELECT slice_id, started_at, ended_at, lane_count, fix_rounds, verdict, tokens"
+        " FROM n6_slice_end ORDER BY slice_id").fetchall()
+    return tuple(
+        SliceEnd(str(r[0]), _real(r[1]), _real(r[2]), _int(r[3]), _int(r[4]), _text(r[5]), _int(r[6]))
+        for r in fetched  # pyright: ignore[reportAny]
+    )
+
+
 def rows(database_path: str | Path, *, source: str | None = None) -> tuple[KpiRow, ...]:
     """All rows (optionally one source) in slice order; [] when the table does not exist yet."""
     with closing(sqlite3.connect(database_path)) as connection:
