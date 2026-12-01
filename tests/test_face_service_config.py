@@ -79,14 +79,27 @@ class AcceptanceTests(_Root):
 
     def test_brain_live_is_lenient_only_json_true_is_on(self):
         self.assertEqual(sc.ServiceConfig().brain_live, False)
-        for value in ("true", 1, None, [True], {"on": True}, False, 0, ""):
-            self.assertEqual(self.write({"brain_live": value}), sc.ServiceConfig())
+        for value in ("true", 1, None, [True], {"on": True}, False, 0, ""):  # BRAINWIRE1CFIX: + brain_live_ignored
+            self.assertEqual(self.write({"brain_live": value}), sc.ServiceConfig(brain_live_ignored=value is not False))
         self.assertEqual(self.write({"net": {"port": 50000}, "brain_live": True}),
                          sc.ServiceConfig(port=50000, brain_live=True))
         self.refused(self.write('{"brain_live": true, "brain_live": true}'), "duplicate_key", "brain_live")
         self.refused(self.write({"brain_live": True, "net": {"port": 1}}), "bad_value", "net.port")
         self.refused(self.write({"brain_live": True, "brain_root": "C:\\x"}), "unknown_key", "brain_root")
         self.refused(self.write({"brain_live": {"token": "s3cr3t"}}), "secret_in_config", "brain_live.token")
+
+    def test_a_non_bool_brain_live_is_flagged_ignored(self):  # BRAINWIRE1CFIX F1
+        self.assertIs(sc.ServiceConfig().brain_live_ignored, False)
+        for value in ("true", "TRUE", "", 1, 0, 1.0, None, [True], [], {"on": True}, {}):
+            with self.subTest(value=value):
+                got = self.write({"brain_live": value})
+                self.assertEqual((got.brain_live, got.brain_live_ignored), (False, True))
+        for raw, on in (({}, False), ({"brain_live": False}, False), ({"brain_live": True}, True),
+                        ({"net": {"port": 50000}}, False)):
+            with self.subTest(raw=raw):
+                got = self.write(raw)
+                self.assertEqual((got.brain_live, got.brain_live_ignored), (on, False))
+        self.refused(self.write({"brain_live": "x", "brain_live_ignored": True}), "unknown_key", "brain_live_ignored")
 
     def test_wrong_shapes_name_the_field(self):
         self.refused(self.write([]), "wrong_type", "(root)")

@@ -46,6 +46,7 @@ class ServiceConfig:
     blob_cap_bytes: int = 25 * MB
     telegram_enabled: bool = False
     brain_live: bool = False  # the real brain; off unless the file says JSON true
+    brain_live_ignored: bool = False  # brain_live was present but not a JSON bool: read as off, counted by the host
 
 
 def _valid_part(part: str) -> bool:
@@ -126,6 +127,7 @@ def _fields(node, schema: dict, prefix: str, out: dict) -> Refusal | None:
             return Refusal("unknown_key", field)
         if field == "brain_live":
             out[field] = value is True  # lenient: "true", 1, null, a list or an object are all off
+            out["brain_live_ignored"] = type(value) is not bool  # false is a valid off, not an ignored value
             continue
         if type(schema[key]) is dict:
             refusal = _fields(value, schema[key], field + ".", out)
@@ -161,7 +163,8 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
                          remote_bind=out.get("net.remote_bind", base.remote_bind),
                          blob_cap_bytes=out.get("net.blob_cap_bytes", base.blob_cap_bytes),
                          telegram_enabled=out.get("telegram.enabled", base.telegram_enabled),
-                         brain_live=out.get("brain_live", base.brain_live))
+                         brain_live=out.get("brain_live", base.brain_live),
+                         brain_live_ignored=out.get("brain_live_ignored", base.brain_live_ignored))
 
 
 def load(path: object) -> ServiceConfig | Refusal:

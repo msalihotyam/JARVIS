@@ -116,7 +116,8 @@ class Host:
         self._wake, self._halt = _Wake(), threading.Event()
         self._devices = 0
         self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
-                        "telegram_failed": 0}
+                        "telegram_failed": 0,
+                        "brain_live_ignored": int(getattr(config, "brain_live_ignored", False) is True)}
 
     def start(self, say=None):
         """None once everything listed above runs, else StartFailure; nothing stays half-running."""

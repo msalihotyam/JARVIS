@@ -435,6 +435,23 @@ class BrainWireTest(unittest.TestCase):
                 self.assertIn("service", self.log)
         self.assertEqual(self.ran, [])
 
+    def test_an_ignored_brain_live_is_counted_once(self):  # BRAINWIRE1CFIX F1
+        for text, want in (('{"brain_live": "true"}', 1), ('{"brain_live": 1}', 1), ('{"brain_live": null}', 1),
+                           ('{"brain_live": {}}', 1), ("{}", 0), ('{"brain_live": false}', 0),
+                           ('{"brain_live": true}', 0)):
+            with self.subTest(text=text):
+                lines = []
+                host, _state = self.host(self.settings(text), brain=None)
+                self.addCleanup(host.stop)
+                self.assertEqual(host.status()["counters"]["brain_live_ignored"], want)
+                self.assertIsNone(host.start(say=lines.append))
+                self.assertEqual(host.status()["counters"]["brain_live_ignored"], want)  # once, not per start
+                self.assertEqual(len([x for x in lines if x.startswith("beyin")]), 1)
+                self.assertEqual(host.stop(), "stopped")
+        for odd in (NS(brain_live_ignored=1), NS(brain_live_ignored="yes"), NS()):
+            self.assertEqual(service_host.Host(self.root, odd, {})._counts["brain_live_ignored"], 0)
+        self.assertEqual(self.ran, [])
+
     def test_an_injected_brain_part_skips_make_brain(self):
         lines = []
         host, _state = self.host(config(brain_live=True))
