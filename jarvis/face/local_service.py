@@ -3,7 +3,9 @@
 The window sees the same shape as port.FakeService: view() and send(command). A send_text
 becomes one PC inbox item ("<boot>-<n>", never the user's text); one worker thread runs the
 core steps of jarvis.talk_core through jarvis.talk_boundary and publishes the latest
-ViewModel. set_mode / resize stay local; every other command is refused, never dropped.
+ViewModel. set_mode / resize stay local; topic_open switches an injected focus store
+(talk_focus.FocusState.apply; recap has no summary producer on main); every other command is
+refused, never dropped.
 One service per log directory: an OS file lock under <root>/talk/state, released by the OS
 when its process dies. No network, no process start: the brain port is injected.
 """
@@ -23,6 +25,7 @@ from jarvis.brain_port import Reply
 from jarvis.face.port import Refusal, ViewModel, present, validate
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
+from jarvis.talk_focus import Action, Decision, Intent, Proposal
 
 if os.name == "nt":
     import msvcrt
@@ -45,6 +48,14 @@ BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
 class _NoFocus:
     """Topics holder until a focus store is wired in: an empty topics pane."""
     focus = None
+
+
+def _holder(focus):
+    """The focus holder (a .focus and a callable .apply), else None."""
+    try:
+        return focus if hasattr(focus, "focus") and callable(getattr(focus, "apply", None)) else None
+    except Exception:  # a hostile holder is no holder
+        return None
 
 
 def _no_time():
@@ -225,7 +236,8 @@ class LocalService:
     """view() / send(command) for the window; the core steps in one worker thread."""
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
-                 feed=None, feed_clock=time.monotonic):
+                 feed=None, feed_clock=time.monotonic, focus=None):
+        self._focus = _holder(focus)  # FACETOPICSVC1: None keeps topic_switch False
         self._inbox, self._brain, self._show, self._lock = inbox, brain, view, lock
         self._feed, self._feed_clock, self._pane, self._fed_at = feed, feed_clock, None, _NEVER_FED
         self._feed_counts = {"polls": 0, "changes": 0, "failures": 0}
@@ -236,7 +248,8 @@ class LocalService:
         self._busy, self._took = False, 0
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
-        self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok")
+        self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
+                             topic_switch=self._focus is not None)
         cfg = config(max_pc, budget)
         if cfg.refused:
             raise ValueError("bad max_pc / budget")
@@ -245,7 +258,7 @@ class LocalService:
         self._thread.start()
 
     @classmethod
-    def default(cls, root, brain, clock=time.monotonic, view=None, feed=None):
+    def default(cls, root, brain, clock=time.monotonic, view=None, feed=None, focus=None):
         """The real ports under <root>/talk, or a Refusal with the lock released.
 
         Refusal("busy") while another service holds them; "log_unavailable" when the log cannot
@@ -253,7 +266,7 @@ class LocalService:
         time is past MAX_AFTER_MS. brain is a built jarvis.brain_port.BrainPort: building one
         starts processes, not here.
         """
-        talk, boot = Path(root) / "talk", secrets.token_hex(8)
+        talk, boot, focus = Path(root) / "talk", secrets.token_hex(8), _holder(focus)
         lock = InstanceLock.take(talk / "state", boot)
         if type(lock) is Refusal:
             return lock
@@ -270,10 +283,10 @@ class LocalService:
             if feed is None:  # FACEPANEHOOK1: one feed over the board file, topics and <root>/talk/state
                 pano = Path(root) / "build" / "pano"
                 feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
-                                      talk_topics_src.loader(_NoFocus()), talk / "state", clock)
+                                      talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock)
                 feed = feed if type(feed) is pane_feed.Feed else None
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
-                       view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock)
+                       view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus)
         except BaseException:
             lock.release()
             raise
@@ -309,7 +322,39 @@ class LocalService:
                     self._window = result.size
                 self._rebuild()
             return result
-        return self._refuse(Refusal("not_available"))
+        if result.name == "topic_open":
+            return self._topic_open(result)
+        return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
+
+    def _topic_open(self, command):
+        """Switch the focus store to a topic the last view showed; refusal reasons never name it."""
+        if self._focus is None:
+            return self._refuse(Refusal("not_available"))
+        with self._vlock:
+            topics = self._view.topics or {}
+            items = topics.get("topics") or []
+            item = next((t for t in items if t.get("id") == command.topic_id), None)
+            if item is None:
+                return self._refuse(Refusal("unknown_topic"))
+            if item.get("current") is True:
+                return command  # already current: no apply, no rebuild, the same view object
+            try:
+                decision = self._focus.apply(Proposal(Intent.CHAT, topic=item["title"]), ())
+                moved = type(decision) is Decision and decision.action is not Action.ASK
+            except Exception:
+                moved = False
+            if not moved:
+                return self._refuse(Refusal("topic_switch_failed"))
+            last = self._pane
+            shown = [dict(t, current=t.get("id") == command.topic_id) for t in items]
+            self._pane = dict(last or {}, topics=dict(topics, topics=shown))
+            vm = self._rebuild()
+            if type(vm) is not ViewModel:
+                self._pane = last
+            self._fed_at = _NEVER_FED  # the next worker wake re-reads the pane from the store
+        self._wake.set()
+        self._draw(vm)
+        return command
 
     def _send_text(self, command):
         try:
@@ -383,7 +428,8 @@ class LocalService:
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
         vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link,
-                     board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"))
+                     board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
+                     topic_switch=self._focus is not None, recap=False)
         if type(vm) is ViewModel:
             self._view = vm
         return vm

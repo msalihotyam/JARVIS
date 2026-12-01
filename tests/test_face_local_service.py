@@ -17,6 +17,7 @@ from jarvis.face import pane_feed, pane_values, wire
 from jarvis.face import local_service as ls
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from jarvis.face.port import Command, Refusal, ViewModel, validate
+from jarvis.talk_focus import Action, Decision, Focus, Intent, Proposal
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 SOURCE = Path(ls.__file__)
@@ -669,6 +670,138 @@ class FeedTests(Case):
         self.addCleanup(svc.stop)
         self.assertIs(feed, svc._feed)
         self.assertTrue(until(lambda: svc.view().topics == SNAP_A["topics"]))
+
+
+TITLES = ("Alpha konu", "Beta konu", "Gamma konu")
+IDS = ("tid-a", "tid-b", "tid-c")
+
+
+class Store:
+    """Stand-in for talk_focus.FocusState: records proposals; raises or asks when told to."""
+
+    def __init__(self, mode="switch"):
+        self.focus, self.mode, self.proposals = Focus("p", TITLES[0]), mode, []
+
+    def apply(self, proposal, projects):
+        self.proposals.append((proposal, projects))
+        if self.mode == "raise":
+            raise RuntimeError(TITLES[1])
+        if self.mode == "ask":
+            return Decision(Action.ASK, self.focus, question="?")
+        self.focus = Focus(self.focus.project, proposal.topic)
+        return Decision(Action.SWITCH, self.focus)
+
+
+class StoreFeed(FakeFeed):
+    """Three topics; the current one is whatever the store holds."""
+
+    def __init__(self, store):
+        super().__init__(None)
+        self.store = store
+
+    def snapshot(self):
+        self.calls += 1
+        topics = [{"id": i, "title": t, "current": t == self.store.focus.topic} for i, t in zip(IDS, TITLES)]
+        return dict(SNAP_A, topics=pane_values.topics({"group": "g", "topics": topics}))
+
+
+def current(view):
+    return [t["id"] for t in view.topics["topics"] if t["current"]]
+
+
+def topic_open(topic_id):
+    return {"name": "topic_open", "topic_id": topic_id}
+
+
+class TopicOpenTests(Case):
+    """FACETOPICSVC1: topic_open moves the injected focus store; recap has no producer."""
+
+    def stored(self, focus):
+        store = focus if focus is not None else Store()
+        feed, clock = StoreFeed(store), [0.0]
+        self.log = self.tmp() / "log.jsonl"
+        svc = self.service(log=KeyedFile(self.log), feed=feed, feed_clock=lambda: clock[0], focus=focus)
+        self.assertTrue(until(lambda: len((svc.view().topics or {}).get("topics", [])) == 3))
+        return svc, store, feed, clock
+
+    def test_a_known_topic_moves_the_focus_and_the_next_view_shows_it_current(self):
+        svc, store, feed, clock = self.stored(Store())
+        self.assertEqual((True, False), (svc.view().topic_switch, svc.view().recap))
+        self.assertEqual([IDS[0]], current(svc.view()))
+        calls = feed.calls
+        self.assertEqual(Command("topic_open", topic_id=IDS[1]), svc.send(topic_open(IDS[1])))
+        self.assertEqual([(Proposal(Intent.CHAT, topic=TITLES[1]), ())], store.proposals)
+        self.assertEqual(TITLES[1], store.focus.topic)
+        self.assertEqual([IDS[1]], current(svc.view()))
+        self.assertTrue(until(lambda: feed.calls > calls))  # the reset gate let the worker poll
+        FeedTests.poll(svc, clock)
+        self.assertEqual([IDS[1]], current(svc.view()))
+
+    def test_an_unknown_id_and_the_current_id_do_not_apply(self):
+        svc, store, _, _ = self.stored(Store())
+        before = svc.view()
+        self.assertEqual(Refusal("unknown_topic"), svc.send(topic_open("tid-missing")))
+        self.assertEqual(Command("topic_open", topic_id=IDS[0]), svc.send(topic_open(IDS[0])))
+        self.assertIs(before, svc.view())
+        self.assertEqual([], store.proposals)
+        self.assertEqual(1, svc.counters()["refusals"])
+
+    def test_a_raising_or_asking_store_refuses_and_the_service_keeps_serving(self):
+        for mode in ("raise", "ask"):
+            with self.subTest(mode=mode):
+                svc, store, _, _ = self.stored(Store(mode))
+                before = svc.view()
+                self.assertEqual(Refusal("topic_switch_failed"), svc.send(topic_open(IDS[2])))
+                self.assertIs(before, svc.view())
+                self.assertEqual(TITLES[0], store.focus.topic)
+                self.assertEqual(Command("send_text", text="hi"), svc.send(text("hi")))
+                self.assertTrue(until(lambda: "ok:hi" in " ".join(self.texts(svc))))
+
+    def test_no_holder_or_a_holder_without_apply_has_no_topic_switch(self):
+        class FocusOnly:
+            focus = Focus("p", TITLES[0])
+
+        class BadApply(FocusOnly):
+            apply = "not callable"
+
+        for holder in (None, FocusOnly(), BadApply()):
+            with self.subTest(holder=type(holder).__name__):
+                svc, _, _, _ = self.stored(holder)
+                self.assertIs(False, svc.view().topic_switch)
+                self.assertEqual(Refusal("not_available"), svc.send(topic_open(IDS[1])))
+
+    def test_recap_is_not_available_with_or_without_a_store(self):
+        for holder in (None, Store()):
+            with self.subTest(store=holder is not None):
+                svc, _, _, _ = self.stored(holder)
+                self.assertIs(False, svc.view().recap)
+                self.assertEqual(Refusal("not_available"), svc.send({"name": "recap"}))
+
+    def test_no_title_or_id_in_counters_reprs_refusals_or_the_log(self):
+        for mode in ("switch", "raise", "ask"):
+            svc, _, _, _ = self.stored(Store(mode))
+            seen = [svc.send(topic_open(i)) for i in (IDS[1], IDS[2], "tid-missing", IDS[0])]
+            seen.append(svc.send({"name": "recap"}))
+            text_out = repr([r for r in seen if type(r) is Refusal]) + repr(svc.counters())
+            text_out += repr(svc.feed_counters()) + repr(svc)
+            text_out += self.log.read_text("utf-8") if self.log.exists() else ""
+            for secret in TITLES + IDS + ("tid-missing",):
+                self.assertNotIn(secret, text_out)
+
+    def test_default_hands_the_same_holder_to_the_topics_loader(self):
+        for holder in (Store(), None):
+            with self.subTest(store=holder is not None):
+                root = self.tmp()
+                with mock.patch.object(ls.talk_topics_src, "loader", wraps=ls.talk_topics_src.loader) as loader:
+                    svc = LocalService.default(root, Port(), clock=itertools.count(1).__next__, focus=holder)
+                self.addCleanup(svc.stop)
+                self.assertIs(LocalService, type(svc))
+                given = loader.call_args.args[0]
+                if holder is None:
+                    self.assertIs(ls._NoFocus, type(given))
+                else:
+                    self.assertIs(holder, given)
+                self.assertIs(holder is not None, svc.view().topic_switch)
 
 
 if __name__ == "__main__":
