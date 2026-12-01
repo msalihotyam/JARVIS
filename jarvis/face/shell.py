@@ -199,7 +199,8 @@ def main(argv=None) -> int:
             return None
 
     choice = connect.choose(connect.keystore.default(), net_client.RemoteService, local_factory,
-                            sample="--sample" in argv, sample_source=sample_service)
+                            sample="--sample" in argv, sample_source=sample_service,
+                            pair_factory=net_client.RemoteService)
     if choice.mode == "unpaired" and choice.service.reason == "busy":   # one window per process: the service lock
         print(BUSY, file=sys.stderr)
         return 3

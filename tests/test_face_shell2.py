@@ -560,6 +560,14 @@ class BusyTests(unittest.TestCase):
         self.assertIs(False, build.call_args.kwargs["sample"])
         self.assertIs(shell.connect.UnpairedService, type(build.call_args.args[1]))
 
+    def test_pairfactory1_unpaired_window_pairs_through_net_client_remote_service(self) -> None:
+        from jarvis.face import local_service
+        with mock.patch.object(local_service.LocalService, "default", return_value=None):
+            build, _lock = self.started([])
+        service = build.call_args.args[1]
+        self.assertIs(shell.connect.UnpairedService, type(service))
+        self.assertIs(shell.net_client.RemoteService, service._pair_factory)
+
     def test_sample_data_only_on_the_flag(self) -> None:
         from jarvis.face import local_service
         with mock.patch.object(local_service.LocalService, "default") as default:

@@ -169,10 +169,10 @@ class ChooseTests(unittest.TestCase):
 
 class PairTests(unittest.TestCase):
     def test_acc4_success_saves_key_and_address_and_calls_on_paired_once(self):
-        store, calls = Store(), []
-        service = connect.choose(store, boom, lambda: None, on_paired=lambda: calls.append(1)).service
-        pairer = Pairer(("dev-1", KEY))
-        self.assertEqual("dev-1", service.pair("100.64.0.2", 8765, "123456", "laptop", pairer))
+        store, calls, pairer = Store(), [], Pairer(("dev-1", KEY))
+        service = connect.choose(store, boom, lambda: None, on_paired=lambda: calls.append(1),
+                                 pair_factory=pairer).service
+        self.assertEqual("dev-1", service.pair("100.64.0.2", 8765, "123456", "laptop"))
         self.assertEqual({"key": KEY, "address": ("100.64.0.2", 8765)}, store.saved)
         self.assertEqual([("100.64.0.2", 8765)], pairer.built)
         self.assertEqual([1], calls)
@@ -189,7 +189,7 @@ class PairTests(unittest.TestCase):
         for address, number in bad:
             with self.subTest(address=address, port=number):
                 store, pairer = Store(), Pairer(("dev-1", KEY))
-                answer = connect.UnpairedService(store).pair(address, number, "1", "n", pairer)
+                answer = connect.UnpairedService(store, pairer).pair(address, number, "1", "n")
                 self.assertEqual(port.Refusal("bad_server"), answer)
                 self.assertEqual([], pairer.built)
                 self.assertEqual({}, store.saved)
@@ -207,8 +207,8 @@ class PairTests(unittest.TestCase):
         for name, (pairer, results) in cases.items():
             with self.subTest(case=name):
                 store, calls = Store(**results), []
-                service = connect.UnpairedService(store, on_paired=lambda: calls.append(1))
-                answer = service.pair("127.0.0.1", 8765, "1", "n", pairer)
+                service = connect.UnpairedService(store, pairer, on_paired=lambda: calls.append(1))
+                answer = service.pair("127.0.0.1", 8765, "1", "n")
                 self.assertIs(port.Refusal, type(answer))
                 self.assertEqual({}, store.saved)
                 self.assertEqual([], calls)
@@ -216,8 +216,71 @@ class PairTests(unittest.TestCase):
     def test_pair_without_a_store_refuses(self):
         pairer = Pairer(("dev-1", KEY))
         self.assertEqual(port.Refusal("unpaired"),
-                         connect.UnpairedService(None).pair("127.0.0.1", 8765, "1", "n", pairer))
+                         connect.UnpairedService(None, pairer).pair("127.0.0.1", 8765, "1", "n"))
         self.assertEqual([], pairer.built)
+
+    def test_factory_neg1_a_none_factory_is_unavailable_and_sends_nothing(self):
+        for service in (connect.UnpairedService(Store()), connect.UnpairedService(Store(), None),
+                        connect.choose(Store(), boom, lambda: None).service):
+            with self.subTest(service=service):
+                store = service.store
+                self.assertEqual(port.Refusal("unavailable"), service.pair("127.0.0.1", 8765, "1", "n"))
+                self.assertEqual({}, store.saved)
+
+    def test_factory_acc2_choose_hands_its_pair_factory_to_every_unpaired_service(self):
+        for store in (Store(), keystore.Refusal("x"), Store(RuntimeError("x"))):
+            with self.subTest(store=store):
+                pairer = Pairer(("dev-1", KEY))
+                service = connect.choose(store, boom, lambda: None, pair_factory=pairer).service
+                self.assertIs(pairer, service._pair_factory)
+
+    def test_factory_neg2_public_host_name_and_ipv6_never_reach_the_factory(self):
+        for address in ("8.8.8.8", "example.com", "localhost", "::1", "fe80::1", "[::1]", "2001:db8::1"):
+            with self.subTest(address=address):
+                store, pairer = Store(), Pairer(("dev-1", KEY))
+                answer = connect.UnpairedService(store, pairer).pair(address, 8765, "1", "n")
+                self.assertEqual(port.Refusal("bad_server"), answer)
+                self.assertEqual([], pairer.built)
+                self.assertEqual({}, store.saved)
+
+    def test_factory_acc3_neg3_raise_or_junk_is_the_unreachable_failure_and_the_store_is_unchanged(self):
+        class Unreachable(Pairer):
+            def pair(self, code, name):  # net_client.RemoteService.pair raises ServiceUnavailable("unreachable")
+                raise ConnectionError("unreachable")
+
+        def junk(value):
+            return lambda ip, port_number: value
+        factories = {"unreachable": Unreachable(None), "factory raises": Pairer(RuntimeError("x")), "boom": boom,
+                     "returns None": junk(None), "returns object": junk(object()), "returns 42": junk(42),
+                     "returns text": junk("x"), "returns refusal": junk(port.Refusal("x")),
+                     "not callable": object(), "a string": "x"}
+        for name, factory in factories.items():
+            with self.subTest(factory=name):
+                store, calls = Store(), []
+                service = connect.UnpairedService(store, factory, on_paired=lambda: calls.append(1))
+                self.assertEqual(port.Refusal("failed"), service.pair("127.0.0.1", 8765, "1", "n"))
+                self.assertEqual({}, store.saved)
+                self.assertEqual([], store.calls)
+                self.assertEqual([], calls)
+
+    def test_factory_neg4_the_code_never_shows_in_a_log_repr_or_failure_text(self):
+        code = "947361"
+        pairers = [Pairer(("dev-1", KEY)), Pairer(RuntimeError(code)), Pairer(port.Refusal(code)),
+                   Pairer(port.Refusal("wrong " + code)), Pairer(keystore.Refusal(code)), Pairer(code),
+                   Pairer((code, "short")), Pairer(ValueError("bad code " + code))]
+        for pairer in pairers:
+            with self.subTest(answer=type(pairer.answer).__name__):
+                store = Store()
+                choice = connect.choose(store, boom, lambda: None, pair_factory=pairer)
+                service = choice.service
+                with self.assertNoLogs(level="DEBUG"):
+                    answer = service.pair("127.0.0.1", 8765, code, "n")
+                texts = [repr(service), repr(choice), repr(answer), str(answer), str(service.reason),
+                         *map(repr, vars(service).values()), repr(store.calls)]
+                if type(answer) is port.Refusal:
+                    texts.append(answer.reason)
+                for text in texts:
+                    self.assertNotIn(code, text)
 
 
 class SourceTests(unittest.TestCase):

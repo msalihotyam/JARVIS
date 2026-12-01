@@ -1,7 +1,8 @@
 """FACECONNECT1: which service the window opens on - remote, local, unpaired or sample data.
 
-choose() only decides; it opens no connection itself. Both factories are injected: the shell passes
-net_client.RemoteService for remote and its lazy in-process service for local. A keystore refusal or
+choose() only decides; it opens no connection itself. Every factory is injected: the shell passes
+net_client.RemoteService for remote and for pairing (PAIRFACTORY1: UnpairedService keeps it from
+construction) and its lazy in-process service for local. A keystore refusal or
 failure always means "unpaired", never local and never sample; sample data only on the explicit flag.
 Nothing here raises.
 """
@@ -47,9 +48,10 @@ def _empty_view():
 class UnpairedService:
     """The window's service before pairing: an empty view; every command is refused with "unpaired"."""
 
-    def __init__(self, store=None, reason="unpaired", on_paired=None):
+    def __init__(self, store=None, pair_factory=None, reason="unpaired", on_paired=None):
         self.store = store
         self.reason = reason
+        self._pair_factory = pair_factory  # (ip, port) -> object with pair(code, name); never the code
         self._on_paired = on_paired
 
     def view(self):
@@ -60,7 +62,7 @@ class UnpairedService:
 
     send = submit
 
-    def pair(self, address, port, code, name, pair_factory):
+    def pair(self, address, port, code, name):
         """device_id once the key and address are saved, else a Refusal; the store is unchanged on failure."""
         server = keystore._check_server(address, port)  # FACEKEY1 rule, before anything is sent
         if server is None:
@@ -68,9 +70,13 @@ class UnpairedService:
         store = self.store
         if store is None or _refused(store):
             return face_port.Refusal("unpaired")
-        answer = _try(lambda: pair_factory(*server).pair(code, name))
+        factory = self._pair_factory
+        if factory is None:
+            return face_port.Refusal("unavailable")  # nothing is sent
+        answer = _try(lambda: factory(*server).pair(code, name))  # a raise or junk factory: "failed", as unreachable
         if _refused(answer):
-            return face_port.Refusal(_reason(answer, "unpaired"))
+            reason = _reason(answer, "unpaired")
+            return face_port.Refusal("unpaired" if type(code) is str and code and code in reason else reason)
         if type(answer) is not tuple or len(answer) != 2 or not keystore._valid_key(answer[1]):
             return face_port.Refusal("malformed")
         if _try(store.save, answer[1]) is not None:
@@ -83,7 +89,8 @@ class UnpairedService:
         return answer[0]
 
 
-def choose(store, remote_factory, local_factory, sample=False, sample_source=None, on_paired=None):
+def choose(store, remote_factory, local_factory, sample=False, sample_source=None, on_paired=None,
+           pair_factory=None):
     """Choice(service, mode, address); order: sample flag, stored key + address, local, unpaired."""
     if sample is True:  # first, before the store is touched
         service = _try(sample_source) if sample_source is not None else None
@@ -92,7 +99,9 @@ def choose(store, remote_factory, local_factory, sample=False, sample_source=Non
         return Choice(service, "sample", "")
 
     def unpaired(reason):
-        return Choice(UnpairedService(None if _refused(store) else store, reason, on_paired), "unpaired", "")
+        service = UnpairedService(None if _refused(store) else store, pair_factory=pair_factory, reason=reason,
+                                  on_paired=on_paired)
+        return Choice(service, "unpaired", "")
 
     if store is None or _refused(store):
         return unpaired(_reason(store, "unpaired"))
