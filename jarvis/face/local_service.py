@@ -37,6 +37,7 @@ LOCK_NAME = "local_service.lock"
 LOCK_OFFSET = 1 << 20  # the locked byte lies past the pid / boot text (msvcrt locks are mandatory)
 MAX_AFTER_MS = 2**50  # a larger stored time has no exact successor through float seconds: refuse to start
 FEED_SECONDS = 5.0  # FACEPANEHOOK1: the pane feed is read at most this often
+_NEVER_FED = object()  # not None: a clock that returns None must not reopen the gate
 PANE_KEYS = frozenset({"board", "remaining", "topics"})
 BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
 
@@ -226,7 +227,7 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic):
         self._inbox, self._brain, self._show, self._lock = inbox, brain, view, lock
-        self._feed, self._feed_clock, self._pane, self._fed_at = feed, feed_clock, None, None
+        self._feed, self._feed_clock, self._pane, self._fed_at = feed, feed_clock, None, _NEVER_FED
         self._feed_counts = {"polls": 0, "changes": 0, "failures": 0}
         self._boot = boot or secrets.token_hex(8)
         self._n = 0
@@ -397,7 +398,8 @@ class LocalService:
             return
         try:
             now = self._feed_clock()
-            if self._fed_at is not None and now - self._fed_at < FEED_SECONDS:
+            # not >=: a NaN/inf clock keeps the gate closed instead of reading on every wake
+            if self._fed_at is not _NEVER_FED and not (now - self._fed_at >= FEED_SECONDS):
                 return
             self._fed_at = now
             self._feed_count("polls")

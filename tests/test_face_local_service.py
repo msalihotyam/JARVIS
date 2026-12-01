@@ -528,10 +528,13 @@ def panes(view):
 class FeedTests(Case):
     """FACEPANEHOOK1: pane values from the feed; the view changes only when they change."""
 
-    def fed(self, snap):
-        feed, clock = FakeFeed(snap), [0.0]
+    def fed(self, snap, start=0.0):
+        feed, clock = FakeFeed(snap), [start]
         svc = self.service(feed=feed, feed_clock=lambda: clock[0])
-        done = lambda: svc.feed_counters()["changes"] + svc.feed_counters()["failures"] >= 1
+
+        def done():
+            return svc.feed_counters()["changes"] + svc.feed_counters()["failures"] >= 1
+
         self.assertTrue(until(done))  # the worker's first poll ran to its end
         return svc, feed, clock
 
@@ -573,6 +576,36 @@ class FeedTests(Case):
         self.assertEqual(calls, feed.calls)
         self.poll(svc, clock, 0.5)
         self.assertIn(feed.calls, (calls + 1, calls + 2))  # this poll, maybe the worker's too
+
+    def assert_closed(self, svc, feed, reads=0):
+        calls = feed.calls
+        for _ in range(50):
+            svc._poll_feed()
+        self.assertLessEqual(feed.calls, calls + reads)
+
+    def test_a_nan_clock_keeps_the_feed_gate_closed(self):
+        svc, feed, _ = self.fed(SNAP_A, start=float("nan"))
+        self.assert_closed(svc, feed)
+
+    def test_an_infinite_clock_keeps_the_feed_gate_closed(self):
+        for start in (float("inf"), float("-inf")):
+            with self.subTest(start=start):
+                svc, feed, _ = self.fed(SNAP_A, start=start)
+                self.assert_closed(svc, feed)
+
+    def test_a_none_clock_keeps_the_feed_gate_closed(self):
+        svc, feed, _ = self.fed(SNAP_A, start=None)
+        self.assert_closed(svc, feed)
+
+    def test_a_clock_that_turns_nan_keeps_the_feed_gate_closed(self):
+        svc, feed, clock = self.fed(SNAP_A)
+        clock[0] = float("nan")
+        self.assert_closed(svc, feed)
+
+    def test_a_clock_that_turns_infinite_reads_the_feed_once_then_stays_closed(self):
+        svc, feed, clock = self.fed(SNAP_A)
+        clock[0] = float("inf")
+        self.assert_closed(svc, feed, reads=1)
 
     def test_a_feed_that_always_raises_still_serves_views_with_default_panes(self):
         svc, feed, clock = self.fed(RAISE)
