@@ -288,6 +288,8 @@ class ReviewRecord:
     provider: str
     session_id: str
     output: str
+    #: G10: the 40-hex commit the review read; it must equal the slice's head commit.
+    commit: str = ""
 
 
 @dataclass(frozen=True)
@@ -301,7 +303,7 @@ class G3Exception:
 
 @dataclass(frozen=True)
 class RouteDecision:
-    #: accepted | blocked
+    #: accepted | blocked | review_failed (a review output that does not parse)
     outcome: str
     #: two_providers | cross_provider | g3_exception
     kind: str
@@ -314,6 +316,15 @@ def _text(value: object) -> bool:
     return type(value) is str and bool(value.strip())
 
 
+def _sha(value: object) -> bool:
+    return type(value) is str and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
+
+
+def _tier(value: object) -> str:
+    """T0/T1 as given; anything else (unknown, wrong type, str subclass) fails closed to T2."""
+    return value if type(value) is str and value in ("T0", "T1") else "T2"
+
+
 def route_reviews(
     *,
     slice_id: str,
@@ -322,7 +333,9 @@ def route_reviews(
     writer: str,
     writer_session: str,
     reviews: Sequence[ReviewRecord],
+    head_commit: str,
     exception: object = None,
+    model_tier: object = None,
 ) -> RouteDecision:
     """Decide whether the finished reviews are enough for this slice (G3).
 
@@ -332,16 +345,24 @@ def route_reviews(
       (``REVIEWER_FOR``), or, ONLY on T1 with a ``G3Exception`` record for this
       slice, a same-provider review from a separate session;
     - every review is parsed strictly: an unknown severity or verdict blocks;
-    - there is no skip: no reviews means blocked at every tier.
+    - there is no skip: no reviews means blocked at every tier;
+    - ``tier`` is the Core floor; ``model_tier`` (a model's label) can only raise
+      it, never lower it (an unknown label counts as T2);
+    - every review must be of ``head_commit``; a review of any other commit is refused;
+    - an unparsable review output is ``review_failed``.
 
-    Misuse (unknown writer/provider, own-session review, an exception that is not
-    a record or is on a T2/state-machine slice) raises ``ReviewRefused``.
+    Misuse (unknown writer/provider, own-session review, a stale-commit review, an
+    exception that is not a record or is on a T2/state-machine slice) raises ``ReviewRefused``.
     """
     if not _text(slice_id) or not _text(writer_session):
         raise ReviewRefused("input_invalid")
     if writer not in REVIEWER_FOR:
         raise ReviewRefused("writer_unknown")
-    tier = tier if type(tier) is str and tier in ("T0", "T1") else "T2"
+    if not _sha(head_commit):
+        raise ReviewRefused("input_invalid")
+    floor = tier = _tier(tier)
+    if model_tier is not None:
+        tier = max(floor, _tier(model_tier))  # "T0" < "T1" < "T2": a model label only raises the floor
     two_providers = tier == "T2" or state_machine is not False
     if exception is not None:
         if (
@@ -350,7 +371,8 @@ def route_reviews(
             or exception.slice_id != slice_id
         ):
             raise ReviewRefused("exception_unrecorded")
-        if two_providers or tier != "T1":
+        # The exception needs T1 on the Core floor too: a model label never opens it on a T0 slice.
+        if two_providers or tier != "T1" or floor != "T1":
             raise ReviewRefused("exception_not_allowed")
     if type(reviews) not in (list, tuple) or any(type(r) is not ReviewRecord for r in reviews):
         raise ReviewRefused("input_invalid")
@@ -360,6 +382,8 @@ def route_reviews(
             raise ReviewRefused("reviewer_unknown")
         if not _text(r.session_id) or r.session_id == writer_session:
             raise ReviewRefused("own_session")
+        if type(r.commit) is not str or r.commit != head_commit:
+            raise ReviewRefused("stale_commit")
     if len(set(sessions)) != len(sessions):
         raise ReviewRefused("session_reused")
 
@@ -378,7 +402,7 @@ def route_reviews(
         try:
             review = parse_review(r.output)
         except (ValueError, RecursionError):
-            return RouteDecision("blocked", kind, "unparsable")
+            return RouteDecision("review_failed", kind, "unparsable")
         findings.extend(review.findings)
         if review.verdict == "PASS":
             passed.add(r.provider)
