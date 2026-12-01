@@ -248,5 +248,226 @@ class PresenceTests(unittest.TestCase):
             self.assertNotIn(banned, names, banned)
 
 
+# --- N6ROWG28: power behind a separate approval, own-tree selection (R10) ---
+OWN = "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced)"
+BAG = "Power Scheme GUID: 9b1e4f52-2c7d-4a8e-b6f3-1d0a7c55b205  (LaptopControl - Çanta)"
+ALIEN = "Power Scheme GUID: 00000000-0000-0000-0000-000000000000  (Mine)"
+ON = dataclasses.replace(PACE, power_switch=True)
+AWAY_PROP = p.PowerProposal(p.AWAY, "JarvisFocus", True)
+
+
+def approval(ref="present->away@1", prop=AWAY_PROP):
+    return p.PowerApproval(prop, ref)
+
+
+class Fake:
+    """A fake executor: records the plan, never touches the OS."""
+
+    def __init__(self, result=0):
+        self.calls, self.result = [], result
+
+    def __call__(self, plan):
+        self.calls.append(plan)
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+class PowerGateTests(unittest.TestCase):
+    def test_power_constants_match_conveyor(self) -> None:
+        self.assertEqual(p.POWER_OWN_PLANS, tuple(conveyor.POWER_OWN_PLANS))
+        self.assertEqual(list(p.POWER_SKIP_PLANS), conveyor.PACE_DEFAULTS["power_switch_skip_plans"])
+        self.assertEqual(p.SESSION_EXE, conveyor.SESSION_EXE)
+        self.assertEqual(PACE.skip_plans, p.POWER_SKIP_PLANS)
+        self.assertEqual(p.read_pace({"power_switch_skip_plans": ["X"]}).skip_plans, ("X",))
+
+    def test_skip_reason_agrees_with_real_conveyor(self) -> None:
+        pace = {**conveyor.PACE_DEFAULTS, "power_switch": True}
+        for rc, out in ((0, OWN), (0, BAG), (0, BAG.upper()), (0, ALIEN), (0, ""), (0, "  \n"),
+                        (1, OWN), (0, None), (0, OWN + " | " + BAG)):
+            fake = SimpleNamespace(cmd=lambda args, timeout, _r=(rc, out): _r)
+            conv = conveyor.Conveyor.power_skip_reason(fake, pace)
+            mine = p.power_skip_reason(rc, out, ON)
+            self.assertEqual(mine is None, conv is None, (rc, out))
+            if conv is not None:
+                self.assertTrue(conv.startswith(mine), (conv, mine))
+
+    def test_neg_skip_reason_bad_input_never_raises(self) -> None:
+        class S(str):
+            pass
+        for rc, out in ((True, OWN), (False, OWN), ("0", OWN), (float("nan"), OWN), (10**400, OWN),
+                        (None, OWN), (0, OWN.encode()), (0, [OWN]), (0, 7)):
+            self.assertEqual(p.power_skip_reason(rc, out, ON), p.UNREADABLE, (rc, out))
+        self.assertIsNone(p.power_skip_reason(0, S(OWN), ON))  # a str subclass reads as text
+        self.assertEqual(p.power_skip_reason(0, OWN, None), "pace unknown")
+
+    def test_default_refused_without_executor(self) -> None:
+        self.assertEqual(p.PowerGate().switch(approval(), 0, OWN, ON),
+                         p.PowerResult(False, "no executor"))
+
+    def test_neg_wrong_types_refused_executor_untouched(self) -> None:
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        for bad in (None, "present->away@1", AWAY_PROP, True, {"proposal": AWAY_PROP}):
+            self.assertEqual(gate.switch(bad, 0, OWN, ON).reason, "no approval", bad)
+        for bad in (None, {}, conveyor.PACE_DEFAULTS, "pace"):
+            self.assertEqual(gate.switch(approval(), 0, OWN, bad).reason, "pace unknown", bad)
+        self.assertEqual(fake.calls, [])
+        for ref in ("", "  ", None, 7):
+            with self.assertRaises(ValueError):
+                approval(ref)
+        with self.assertRaises(ValueError):
+            p.PowerApproval("JarvisFocus", "r")
+
+    def test_neg_switch_off_by_default_refused(self) -> None:
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        self.assertEqual(gate.switch(approval("a"), 0, OWN, PACE).reason, "power_switch off")
+        prop = p.PowerProposal(p.AWAY, "JarvisFocus", False)
+        self.assertEqual(gate.switch(approval("b", prop), 0, OWN, ON).reason, "power_switch off")
+        self.assertEqual(fake.calls, [])
+
+    def test_neg_unknown_bag_or_unreadable_plan_no_switch(self) -> None:
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        for i, (rc, out, why) in enumerate(((0, ALIEN, p.UNKNOWN_PLAN), (0, BAG, p.BAG),
+                                            (1, OWN, p.UNREADABLE), (0, b"x", p.UNREADABLE))):
+            self.assertEqual(gate.switch(approval(f"r{i}"), rc, out, ON),
+                             p.PowerResult(False, why), why)
+        self.assertEqual(fake.calls, [])
+
+    def test_switch_once_with_fake_executor(self) -> None:
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        self.assertEqual(gate.switch(approval(), 0, OWN, ON), p.PowerResult(True, "switched"))
+        self.assertEqual(gate.switch(approval(), 0, OWN, ON).reason, "approval used")
+        self.assertEqual(fake.calls, ["JarvisFocus"])
+
+    def test_neg_failed_switch_attention_and_no_second_attempt(self) -> None:
+        for result in (1, OSError("boom"), None, True, "0"):
+            fake = Fake(result)
+            gate = p.PowerGate(fake)
+            res = gate.switch(approval(), 0, OWN, ON)
+            self.assertEqual((res.switched, res.attention), (False, True), result)
+            self.assertTrue(res.reason.startswith("failed"))
+            self.assertEqual(gate.switch(approval(), 0, OWN, ON).reason, "approval used")
+            self.assertEqual(len(fake.calls), 1, result)
+
+    def test_failed_switch_matches_conveyor_attention(self) -> None:
+        cmds, flags = [], []
+
+        def cmd(args, timeout):
+            cmds.append(args)
+            return (0, OWN) if args == ["q"] else (1, "denied")
+        fake = SimpleNamespace(cmd=cmd, presence="away", event=lambda *a, **k: None,
+                               error=lambda *a, **k: None, now=lambda: "T",
+                               pager_flag=lambda *a: flags.append(a))
+        fake.power_skip_reason = lambda pc: conveyor.Conveyor.power_skip_reason(fake, pc)
+        pace = {**conveyor.PACE_DEFAULTS, "power_switch": True, "power_switch_cmd": ["sw", "{plan}"],
+                "power_switch_query_cmd": ["q"]}
+        conveyor.Conveyor.power_switch(fake, pace)
+        self.assertEqual(cmds, [["q"], ["sw", "JarvisFocus"]])  # one attempt, no retry
+        self.assertEqual(flags[0][0], "power_switch_fail")
+        self.assertTrue(p.PowerGate(Fake(1)).switch(approval(), 0, OWN, ON).attention)
+
+    def test_neg_race_one_approval_many_threads_switches_once(self) -> None:
+        import threading
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        start, results = threading.Barrier(16), []
+
+        def go():
+            start.wait()
+            results.append(gate.switch(approval(), 0, OWN, ON))
+        threads = [threading.Thread(target=go) for _ in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(fake.calls, ["JarvisFocus"])
+        self.assertEqual(sum(r.switched for r in results), 1)
+        self.assertEqual(sum(r.reason == "approval used" for r in results), 15)
+
+    def test_neg_reentrant_executor_cannot_switch_twice(self) -> None:
+        inner = []
+        gate = p.PowerGate(lambda plan: inner.append(gate.switch(approval(), 0, OWN, ON)) or 0)
+        self.assertTrue(gate.switch(approval(), 0, OWN, ON).switched)
+        self.assertEqual(inner, [p.PowerResult(False, "approval used")])
+
+    def test_neg_malformed_skip_plans_refused_never_raises(self) -> None:
+        for bad in (None, (None,), (1,), ["Çanta"], "Çanta"):
+            pace = dataclasses.replace(ON, skip_plans=bad)
+            self.assertEqual(p.power_skip_reason(0, OWN, pace), "pace unknown", bad)
+            fake = Fake()
+            got = p.PowerGate(fake).switch(approval(repr(bad)), 0, OWN, pace)
+            self.assertEqual((got.switched, got.reason), (False, "pace unknown"), bad)
+            self.assertEqual(fake.calls, [])
+
+    def test_neg_truthy_non_bool_switch_flags_refused(self) -> None:
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        for i, flag in enumerate(("false", 1, "no")):
+            pace = dataclasses.replace(ON, power_switch=flag)
+            self.assertEqual(gate.switch(approval(f"p{i}"), 0, OWN, pace).reason,
+                             "power_switch off", flag)
+            prop = p.PowerProposal(p.AWAY, "JarvisFocus", flag)
+            self.assertEqual(gate.switch(approval(f"w{i}", prop), 0, OWN, ON).reason,
+                             "power_switch off", flag)
+        self.assertEqual(fake.calls, [])
+
+
+class OwnTreeTests(unittest.TestCase):
+    # pid -> (parent, image); 50 is a PID-reuse orphan: parent 11 but created before 11
+    SNAP = {10: (1, "claude.exe"), 11: (10, "node.exe"), 12: (11, "git.exe"), 50: (11, "x.exe"),
+            13: (10, "gone.exe"), 14: (13, "kid.exe"), 99: (1, "claude.exe")}
+    BORN = {10: 100.0, 11: 110.0, 12: 120.0, 50: 90.0, 13: 130.0, 14: 140.0, 99: 1.0}
+    GONE = {13}  # exits after it was listed as a child
+
+    def created(self, pid):
+        if pid not in self.BORN:
+            raise OSError("exited")
+        return self.BORN[pid]
+
+    def racy(self):
+        seen = set()
+
+        def created(pid):
+            if pid in self.GONE and pid in seen:
+                raise OSError("exited")
+            seen.add(pid)
+            return self.created(pid)
+        return created
+
+    def test_own_tree_agrees_with_real_conveyor(self) -> None:
+        for root in (10, 11, 99, 12345):
+            fake = SimpleNamespace(procs=SimpleNamespace(created=self.racy()))
+            conv = conveyor.Conveyor.own_tree(fake, root, self.SNAP)
+            self.assertEqual(sorted(p.own_tree(root, self.SNAP, self.racy())), sorted(conv), root)
+        self.assertEqual(sorted(p.own_tree(10, self.SNAP, self.racy())), [10, 11, 12, 13])
+
+    def test_neg_reused_pid_outside_own_tree_untouched(self) -> None:
+        got = p.own_tree(10, self.SNAP, self.racy())
+        self.assertNotIn(50, got)  # created before its claimed parent
+        self.assertNotIn(14, got)  # parent exited: its children are left alone
+        self.assertEqual(p.own_tree(11, self.SNAP, self.created), [])  # not a session image
+
+    def test_neg_malformed_snapshot_or_root_is_empty(self) -> None:
+        for root, snap in ((True, self.SNAP), ("10", self.SNAP), (None, self.SNAP), (10, None),
+                           (10, [(10, (1, "claude.exe"))]), (10, {10: ("claude.exe",)}),
+                           (10, {"10": (1, "claude.exe")}), (10, {10: [1, "claude.exe"]})):
+            self.assertEqual(p.own_tree(root, snap, self.created), [], (root, snap))
+        # creation times that are not comparable: the child is not taken, no raise
+        self.assertEqual(p.own_tree(10, self.SNAP, lambda pid: {10: 1.0}.get(pid)), [10])
+
+    def test_neg_snapshot_changed_during_walk_no_raise(self) -> None:
+        live = dict(self.SNAP)
+
+        def created(pid):  # the caller's dict changes mid-walk (a race)
+            live.pop(50, None)
+            live[pid + 1000] = (pid, "late.exe")
+            return self.created(pid)
+        self.assertEqual(sorted(p.own_tree(10, live, created)), [10, 11, 12, 13, 14])
+
+
 if __name__ == "__main__":
     unittest.main()

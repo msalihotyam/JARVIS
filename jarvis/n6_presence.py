@@ -17,14 +17,18 @@ without acting on anything:
   unknown here (the conveyor then paces from its defaults).
 - Lane target = pace max_lanes, else lanes_<presence> (as the conveyor's pace).
 - Power: only a PowerProposal record (plan from POWER_PLANS) that always
-  needs approval. Nothing here switches a plan, sets a priority, reads the OS,
-  writes a file, or reads the wall clock. Not wired into the conveyor.
+  needs approval. A PowerGate runs an injected executor (tests: a fake) only
+  with a one-time PowerApproval, power_switch on, and an own active plan
+  (power_skip_reason, fail closed); no executor -> refused. A failure is an
+  attention result, never retried. own_tree only selects the lane's own pids.
+  Nothing here switches a plan, sets a priority, reads the OS, writes a file,
+  or reads the wall clock. Not wired into the conveyor.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import cast
@@ -38,6 +42,12 @@ MAX_LANES_CAP = 8
 PACE_DEFAULTS: dict[str, object] = {
     "lanes_present": 3, "lanes_away": 5, "away_after_min": 10, "power_switch": False}
 POWER_PLANS = {PRESENT: "JarvisWatch", AWAY: "JarvisFocus"}  # the allowlist
+# Active plans the switch may override (GUIDs), the default bag/skip plans, the session image.
+POWER_OWN_PLANS = ("4a7c2e19-5b3d-4f81-9e26-0c8d1f3ab206", "e5d81c47-2a96-4b0f-8c13-7f4e9b62d207",
+                   "381b4222-f694-41f0-9685-ff5bb260df2e", "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+                   "a1841308-3d13-4a3e-89ab-cb1d8a2d0e9c")
+POWER_SKIP_PLANS = ("9b1e4f52-2c7d-4a8e-b6f3-1d0a7c55b205", "LaptopControl - Çanta")
+SESSION_EXE = "claude.exe"
 KEEP_MAX = 30
 POSITIVE_KEYS = ("days", "reset_alert_pct", "full_burn_limit_pct", "min_free_mem_gb",
                  "max_commit_pct", "blocked_nudge_min")
@@ -108,6 +118,7 @@ class Pace:
     away_after_min: float
     max_lanes: int | None = None
     power_switch: bool = False
+    skip_plans: tuple[str, ...] = POWER_SKIP_PLANS  # pace power_switch_skip_plans
 
 
 def read_pace(raw: object) -> Pace | None:
@@ -130,7 +141,8 @@ def read_pace(raw: object) -> Pace | None:
         floor = _lanes(low, 0 if low == 0 else 1)
         if floor is None or floor > (top if top is not None else MAX_LANES_CAP):
             return None
-    return Pace(present, gone, away, top, p["power_switch"])
+    skip = cast("list[str]", p.get("power_switch_skip_plans", list(POWER_SKIP_PLANS)))
+    return Pace(present, gone, away, top, p["power_switch"], tuple(skip))
 
 
 def lane_target(presence: str, pace: Pace | None) -> int | None:
@@ -237,6 +249,132 @@ def propose_power(signal: Signal, pace: Pace | None) -> PowerProposal | None:
     if pace is None or not signal.changed or signal.presence not in STATES:
         return None
     return PowerProposal(signal.presence, POWER_PLANS[signal.presence], pace.power_switch)
+
+
+UNREADABLE, BAG, UNKNOWN_PLAN = (
+    "active profile unreadable", "bag profile active", "unknown active profile")
+
+
+def power_skip_reason(rc: object, output: object, pace: Pace | None) -> str | None:
+    """The conveyor's power_skip_reason over its query's (rc, output): None only when the
+    active plan is an own one; else why not to switch (fail closed). Never raises."""
+    plans = cast(object, pace.skip_plans) if isinstance(pace, Pace) else None
+    if not isinstance(plans, tuple) or not all(
+            isinstance(s, str) for s in cast("tuple[object, ...]", plans)):
+        return "pace unknown"  # Pace fields are unchecked: a bad skip list fails closed
+    if isinstance(rc, bool) or not isinstance(rc, int) or rc != 0 or not isinstance(output, str):
+        return UNREADABLE
+    text = str.casefold(output)
+    if not text.strip():
+        return UNREADABLE
+    if any(s.casefold() in text for s in cast("tuple[str, ...]", plans)):
+        return BAG
+    if not any(s.casefold() in text for s in POWER_OWN_PLANS):
+        return UNKNOWN_PLAN
+    return None
+
+
+@dataclass(frozen=True)
+class PowerApproval:
+    """A human's one-time approval of one proposal; ref names that presence change."""
+
+    proposal: PowerProposal
+    ref: str
+
+    def __post_init__(self) -> None:
+        prop, ref = cast(object, self.proposal), cast(object, self.ref)  # callers pass anything
+        if not isinstance(prop, PowerProposal) or not isinstance(ref, str) or not ref.strip():
+            raise ValueError("approval needs a PowerProposal and a non-empty ref")
+
+
+@dataclass(frozen=True)
+class PowerResult:
+    """switched only when the executor reported rc 0; attention on a failed switch."""
+
+    switched: bool
+    reason: str  # "switched", "failed: ..." or why refused
+    attention: bool = False
+
+
+class PowerGate:
+    """The only path to a plan switch: default refused (no executor). An approval is spent
+    before the executor runs, so a failure, a race or a reentrant call never switches twice."""
+
+    def __init__(self, executor: Callable[[str], object] | None = None) -> None:
+        self._executor: Callable[[str], object] | None = executor
+        self._spent: dict[str, object] = {}
+
+    def switch(self, approval: object, query_rc: object, query_out: object,
+               pace: object) -> PowerResult:
+        """Never raises; query_* is the read-only active-plan query (the caller's)."""
+        execute = self._executor
+        if execute is None:
+            return PowerResult(False, "no executor")
+        if not isinstance(approval, PowerApproval):  # __post_init__ checked its fields
+            return PowerResult(False, "no approval")
+        if not isinstance(pace, Pace):
+            return PowerResult(False, "pace unknown")
+        token = object()
+        if self._spent.setdefault(str(approval.ref), token) is not token:  # atomic under the GIL
+            return PowerResult(False, "approval used")
+        # strict bool like the conveyor's load_pace: "false" or "no" is not on
+        if pace.power_switch is not True or approval.proposal.would_switch is not True:
+            return PowerResult(False, "power_switch off")
+        skip = power_skip_reason(query_rc, query_out, pace)
+        if skip:
+            return PowerResult(False, skip)
+        try:
+            rc = execute(approval.proposal.plan)
+        except Exception as e:  # the executor's own failure: attention, no retry
+            return PowerResult(False, f"failed: {type(e).__name__}", True)
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc != 0:
+            return PowerResult(False, "failed: rc", True)
+        return PowerResult(True, "switched")
+
+
+def _snap_ok(snap: object) -> bool:
+    if not isinstance(snap, Mapping):
+        return False
+    for k, v in cast("Mapping[object, object]", snap).items():
+        if isinstance(k, bool) or not isinstance(k, int) or not isinstance(v, tuple):
+            return False
+        if len(cast("tuple[object, ...]", v)) != 2:
+            return False
+    return True
+
+
+def own_tree(root: object, snap: object, created: Callable[[int], object]) -> list[int]:
+    """The conveyor's own_tree, selecting only: root (a SESSION_EXE pid) and descendants each
+    created no earlier than its parent (a PID-reuse orphan is never a child). [] when malformed.
+    created(pid) -> creation time; raising = exited. Sets nothing."""
+    if isinstance(root, bool) or not isinstance(root, int) or not isinstance(snap, Mapping):
+        return []
+    try:  # walk a private copy: a caller's live dict may change under us
+        copy = dict(cast("Mapping[object, object]", snap))
+    except Exception:
+        return []
+    if not _snap_ok(copy):
+        return []
+    tree = cast("dict[int, tuple[object, object]]", copy)
+    if tree.get(root, (None, ""))[1] != SESSION_EXE:
+        return []
+    out: list[int] = []
+    todo = [root]
+    while todo:
+        pid = todo.pop()
+        out.append(pid)
+        try:
+            born = created(pid)
+        except Exception:  # exited meanwhile: its children are left alone
+            continue
+        for c, (pp, _) in tree.items():
+            if pp == pid and c not in out and c not in todo:
+                try:
+                    if cast(float, created(c)) >= cast(float, born):
+                        todo.append(c)
+                except Exception:  # exited or an incomparable time: not taken  # noqa: S110
+                    pass
+    return out
 
 
 @dataclass(frozen=True)
