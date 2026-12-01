@@ -24,6 +24,7 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
+from jarvis.n6_ci_watch import CiVerdict
 from jarvis.work_supervisor import FIX_CAP, fix_chain
 
 NOTE = "no key1, cannot start a chain"
@@ -34,7 +35,7 @@ REASONS = (
     "no_failing_ids", "bad_failing_ids", "too_many_ids", "wait_ci_api_error",
     "wait_missing_workflow", "wait_base_red", "bad_requester", "requester_is_fix_lane",
     "ledger_unreadable", "ledger_ambiguous", "no_candidate", "sha_mismatch", "only_known_red",
-    "chain_exists", "internal_error",
+    "chain_exists", "internal_error", "ci_not_red",
 )
 _SHA = re.compile(r"[0-9a-f]{40}")
 _INT_KEY = re.compile(r"int[a-z0-9_-]{1,60}")
@@ -215,4 +216,26 @@ def decide(verdict: object, read_ledger: Callable[[], object], known_red: object
     except _Refuse as refusal:
         return _refused(refusal.reason)
     except Exception:  # noqa: BLE001 - RecursionError, TypeError, ...: any doubt, no chain
+        return _refused("internal_error")
+
+
+def decide_ci(ci: object, int_name: object, requester: object,
+              read_ledger: Callable[[], object]) -> Result:
+    """G23: a typed G22 ``CiVerdict`` for the INT's candidate sha -> ``decide``. Never raises.
+
+    Only "red" reaches ``decide`` (its test ids are the failing ids, the run is the INT's own);
+    "known-red-only" is ``only_known_red``; every other state is ``ci_not_red``. No KNOWN-RED
+    list is passed on: the G22 verdict already classified it by id AND signature.
+    """
+    try:
+        if type(ci) is not CiVerdict:
+            return _refused("bad_verdict")
+        if ci.verdict == "known-red-only":
+            return _refused("only_known_red")
+        if ci.verdict != "red":
+            return _refused("ci_not_red")
+        verdict = {"int": int_name, "sha": ci.sha, "failing": list(ci.test_ids),
+                   "source": "own_ci_run", "ci": "red", "requester": requester}
+        return decide(verdict, read_ledger)
+    except Exception:  # noqa: BLE001 - e.g. a non-iterable test_ids: any doubt, no chain
         return _refused("internal_error")

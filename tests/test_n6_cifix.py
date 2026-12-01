@@ -9,6 +9,8 @@ from pathlib import Path
 
 from jarvis import n6_cifix, work_supervisor
 from jarvis.n6_cifix import NOTE, REASONS, decide
+from jarvis.n6_cifix import decide_ci
+from jarvis.n6_ci_watch import CiVerdict
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
@@ -282,6 +284,51 @@ class FailureClassTests(_Base):
     def test_every_refusal_reason_is_declared(self) -> None:
         self.assertEqual(len(set(REASONS)), len(REASONS))
         self.refused(decide(verdict(), lambda: [CAND], known_red=iter(())), "bad_verdict")
+
+
+class TypedCiVerdictTests(_Base):
+    """N6ROWG23: a typed G22 CiVerdict reaches the same decision; only "red" proposes."""
+
+    def ci(self, state: str = "red", ids: object = (ID,), sha: str = SHA) -> CiVerdict:
+        return CiVerdict(sha, state, "r", ("shard 1/2",), ids)  # type: ignore[arg-type]
+
+    def test_red_ci_verdict_proposes_the_same_chain(self) -> None:
+        r = decide_ci(self.ci(), "INT94", "INT94", ledger(CAND))
+        self.assertEqual(r, decide(verdict(), ledger(CAND)))
+        self.assertEqual(r.record, REC)
+
+    def test_red_ci_verdict_at_the_cap_needs_a_decision(self) -> None:
+        self.assertEqual(decide_ci(self.ci(), "INT94", "INT94", ledger(CAND, REC, *fixes(2))),
+                         n6_cifix.Result("decision_needed", "fix_cap_reached"))
+        self.refused(decide_ci(self.ci(), "INT94", "INT94", ledger(CAND, REC, *fixes(1))),
+                     "chain_exists")
+
+    def test_non_red_states_never_propose(self) -> None:
+        for state in ("green", "pending", "rerun-pending", "unknown", "RED", ""):
+            with self.subTest(state=state):
+                self.refused(decide_ci(self.ci(state), "INT94", "INT94", ledger(CAND)),
+                             "ci_not_red")
+        self.refused(decide_ci(self.ci("known-red-only"), "INT94", "INT94", ledger(CAND)),
+                     "only_known_red")
+
+    def test_red_without_test_ids_or_wrong_sha_or_fix_lane_refused(self) -> None:
+        self.refused(decide_ci(self.ci(ids=()), "INT94", "INT94", ledger(CAND)),
+                     "no_failing_ids")
+        self.refused(decide_ci(self.ci(sha="b" * 40), "INT94", "INT94", ledger(CAND)),
+                     "sha_mismatch")
+        self.refused(decide_ci(self.ci(), "INT94", "INT94-fix1", ledger(CAND)),
+                     "requester_is_fix_lane")
+        self.refused(decide_ci(self.ci(ids=None), "INT94", "INT94", ledger(CAND)),
+                     "internal_error")
+
+    def test_not_a_typed_verdict_refused(self) -> None:
+
+        class Fake:
+            sha, verdict, test_ids = SHA, "red", (ID,)
+
+        for bad in (None, verdict(), Fake(), "red"):
+            with self.subTest(bad=type(bad).__name__):
+                self.refused(decide_ci(bad, "INT94", "INT94", ledger(CAND)), "bad_verdict")
 
 
 class ShadowTests(unittest.TestCase):
