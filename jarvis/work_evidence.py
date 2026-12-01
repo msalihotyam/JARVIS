@@ -377,6 +377,10 @@ class SignedReview:
         return review
 
 
+#: sha256 of an empty diff: a receipt for no judged change never binds.
+_EMPTY_DIFF_SHA = hashlib.sha256(b"").hexdigest()
+
+
 @dataclass(frozen=True)
 class ReceiptBinding:
     #: True only when the receipt, the signed checks and the review all agree.
@@ -388,19 +392,27 @@ class ReceiptBinding:
 
 def bind_receipt(receipt_json: object, review_json: object, required: object,
                  records: object, final_sha: object, head_sha: object, *, key: object,
-                 judged_diff_sha: object, worker_session: object, changed_files: object,
-                 commit_files: object, dirty_paths: object) -> ReceiptBinding:
+                 judged_diff_sha: object, check_argv: object, worker_session: object,
+                 changed_files: object, commit_files: object,
+                 dirty_paths: object) -> ReceiptBinding:
     """Bind a receipt to runner-signed records; never raises (refusal instead).
 
     ``head_sha`` is the commit about to be pushed; ``judged_diff_sha`` is the
     sha256 of that commit's judged diff, the value work_ports.evidence writes
-    as ``diff_sha``; ``worker_session`` is the session that wrote the slice
-    and may not review it. Only the signed records decide; the receipt's own
-    verdict ("passed", as work_ports.evidence writes it) must merely agree.
+    as ``diff_sha``; ``check_argv`` is the receipt check_argv the caller
+    expects (work_ports.evidence writes one " ".join(resolved argv) per check,
+    so it cannot be derived from the requested argv in ``required``), as
+    n6_boot._receipt binds it; ``worker_session`` is the session that wrote
+    the slice and may not review it. Only the signed records decide; the
+    receipt's own verdict ("passed", as work_ports.evidence writes it) must
+    merely agree.
     """
     try:
         if (not _is_sha(final_sha) or not _is_sha(head_sha)
                 or not _is_sha(judged_diff_sha) or len(judged_diff_sha) != 64  # type: ignore[arg-type]
+                or judged_diff_sha == _EMPTY_DIFF_SHA
+                or type(check_argv) is not tuple or not check_argv
+                or any(type(arg) is not str or not arg for arg in check_argv)
                 or type(worker_session) is not str or not worker_session):
             return ReceiptBinding(False, "malformed")
         if head_sha != final_sha:
@@ -417,10 +429,10 @@ def bind_receipt(receipt_json: object, review_json: object, required: object,
                                   dirty_paths=dirty_paths)  # type: ignore[arg-type]
         if verdict.verdict != PASS or type(required) is not dict:
             return ReceiptBinding(False, "not_pass", verdict)
-        argvs = [tuple(argv) for argv in required.values()]
-        if (receipt.verdict != "passed" or receipt.exit_code != 0
-                or receipt.check_argv not in argvs):
+        if receipt.verdict != "passed" or receipt.exit_code != 0:
             return ReceiptBinding(False, "receipt_mismatch", verdict)
+        if receipt.check_argv != check_argv:
+            return ReceiptBinding(False, "receipt_other_check", verdict)
         if receipt.diff_sha != judged_diff_sha:
             return ReceiptBinding(False, "receipt_other_commit", verdict)
         if review_json is None:

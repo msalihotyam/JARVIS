@@ -22,6 +22,9 @@ DIFF = hashlib.sha256(b"judged diff").hexdigest()  # work_ports.evidence diff_sh
 TESTS = ("python", "-m", "unittest", "tests.test_x")
 LINT = ("ruff", "check", "jarvis")
 REQUIRED = {"tests": TESTS, "lint": LINT}
+# work_ports.evidence shape: one " ".join(resolved argv) per check result.
+RECEIPT_ARGV = (" ".join(("C:/Python/python.exe", *TESTS[1:])), " ".join(LINT))
+EMPTY_DIFF = hashlib.sha256(b"").hexdigest()
 FILES = ("jarvis/x.py",)
 DEFAULT = object()
 
@@ -265,13 +268,13 @@ class N6ReceiptTests(unittest.TestCase):
     # --- G09 (R06 B2+): receipt bound to signed check records and a signed review.
 
     def bind(self, receipt=DEFAULT, review=DEFAULT, *, records=DEFAULT, sha=SHA, head=SHA,
-             worker="worker-session", key=KEY, dirty=(), diff=DIFF):
+             worker="worker-session", key=KEY, dirty=(), diff=DIFF, check=RECEIPT_ARGV):
         return bind_receipt(
             g09_receipt() if receipt is DEFAULT else receipt,
             g09_review() if review is DEFAULT else review,
             REQUIRED, both() if records is DEFAULT else records, sha, head, key=key,
-            judged_diff_sha=diff, worker_session=worker, changed_files=FILES, commit_files=FILES,
-            dirty_paths=dirty)
+            judged_diff_sha=diff, check_argv=check, worker_session=worker, changed_files=FILES,
+            commit_files=FILES, dirty_paths=dirty)
 
     def assert_refused(self, code, **kw):
         result = self.bind(**kw)
@@ -289,7 +292,29 @@ class N6ReceiptTests(unittest.TestCase):
             with self.subTest(claim=claim):
                 self.assert_refused("receipt_mismatch", receipt=g09_receipt(verdict=claim))
         self.assert_refused("receipt_mismatch", receipt=g09_receipt(exit_code=1))
-        self.assert_refused("receipt_mismatch", receipt=g09_receipt(check_argv=["echo", "ok"]))
+        self.assert_refused("receipt_other_check", receipt=g09_receipt(check_argv=["echo", "ok"]))
+
+    def test_neg_g09_receipt_check_argv_is_the_callers_expected_check(self):
+        # The receipt holds joined resolved argv (work_ports.evidence); only the caller's exact tuple binds.
+        for check in (list(RECEIPT_ARGV), (), RECEIPT_ARGV[0], (RECEIPT_ARGV[0], b"ruff"),
+                      (RECEIPT_ARGV[0], None), (RECEIPT_ARGV[0], 1), (RECEIPT_ARGV[0], ""),
+                      (type("Sub", (str,), {})(RECEIPT_ARGV[0]),), None):
+            with self.subTest(check=repr(check)[:60]):
+                self.assert_refused("malformed", check=check)
+        for check in (TESTS, tuple(REQUIRED), RECEIPT_ARGV[::-1], RECEIPT_ARGV[:1],
+                      RECEIPT_ARGV + ("x",), (RECEIPT_ARGV[0] + " ", RECEIPT_ARGV[1]),
+                      (RECEIPT_ARGV[0].upper(), RECEIPT_ARGV[1])):
+            with self.subTest(check=repr(check)[:60]):
+                self.assert_refused("receipt_other_check", check=check)
+        # A receipt naming another check is refused even when the caller expects that check.
+        other = ("echo ok",)
+        self.assert_refused("receipt_other_check", receipt=g09_receipt(check_argv=other))
+        self.assertTrue(self.bind(receipt=g09_receipt(check_argv=other), check=other).ok)
+
+    def test_neg_g09_empty_judged_diff_is_malformed(self):
+        self.assert_refused("malformed", diff=EMPTY_DIFF)
+        self.assert_refused("malformed", diff=EMPTY_DIFF,
+                            receipt=g09_receipt(diff_sha=EMPTY_DIFF))
 
     def test_neg_g09_self_review_is_refused(self):
         self.assert_refused("self_review", review=g09_review(session="worker-session"))
@@ -299,7 +324,8 @@ class N6ReceiptTests(unittest.TestCase):
 
     def test_neg_g09_missing_or_unsigned_second_key_is_refused(self):
         result = bind_receipt(g09_receipt(), None, REQUIRED, both(), SHA, SHA, key=KEY,
-                              judged_diff_sha=DIFF, worker_session="worker-session", changed_files=FILES,
+                              judged_diff_sha=DIFF, check_argv=RECEIPT_ARGV,
+                              worker_session="worker-session", changed_files=FILES,
                               commit_files=FILES, dirty_paths=())
         self.assertEqual((result.ok, result.code), (False, "review_missing"))
         self.assert_refused("review_invalid", review=g09_review(key=b"worker-key"))
@@ -352,12 +378,13 @@ class N6ReceiptTests(unittest.TestCase):
         for value in bad:
             with self.subTest(value=type(value).__name__):
                 for field in ("receipt", "review", "sha", "head", "worker", "key", "records",
-                              "diff"):
+                              "diff", "check"):
                     result = self.bind(**{field: value})
                     self.assertFalse(result.ok)
         for required in (None, {}, {"tests": ""}, "tests"):
             result = bind_receipt(g09_receipt(), g09_review(), required, both(), SHA, SHA,
-                                  key=KEY, judged_diff_sha=DIFF, worker_session="w", changed_files=FILES,
+                                  key=KEY, judged_diff_sha=DIFF, check_argv=RECEIPT_ARGV,
+                                  worker_session="w", changed_files=FILES,
                                   commit_files=FILES, dirty_paths=())
             self.assertFalse(result.ok)
         self.assert_refused("not_pass", dirty=("jarvis/x.py",))
@@ -370,7 +397,7 @@ class N6ReceiptTests(unittest.TestCase):
 
 
 def g09_receipt(**changes):
-    fields = {"plan_hash": "p" * 64, "diff_sha": DIFF, "check_argv": list(TESTS),
+    fields = {"plan_hash": "p" * 64, "diff_sha": DIFF, "check_argv": RECEIPT_ARGV,
               "exit_code": 0, "output_sha": "o" * 64, "base_result": {}, "verdict": "passed"}
     fields.update(changes)
     return EvidenceReceipt(**fields).to_json()
