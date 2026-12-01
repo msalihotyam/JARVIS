@@ -10,10 +10,12 @@ from unittest import mock
 from jarvis import n6_notify
 from jarvis.n6_notify import AskRefused, Event, Route, StateError, evening_summary, flush, submit
 from jarvis.notify import NotificationCore
+from tests.adversarial import HOSTILE_NUMBERS, each
 
 DAY1 = datetime(2026, 11, 8, 10, 0, tzinfo=timezone.utc)
 DAY1_LATE = datetime(2026, 11, 8, 20, 59, tzinfo=timezone.utc)  # 23:59 Istanbul
 DAY2 = datetime(2026, 11, 8, 21, 0, tzinfo=timezone.utc)  # 00:00 Istanbul, next day
+NIGHT_0300 = datetime(2026, 11, 9, 0, 0, tzinfo=timezone.utc)  # 03:00 Istanbul (conveyor NIGHT_HOURS)
 
 
 class Ledger:
@@ -284,6 +286,31 @@ class N6NotifyTests(unittest.TestCase):
     def test_neg_naive_time_refused(self):
         with self.assertRaises(ValueError):
             self.flush(at=datetime(2026, 11, 8, 10, 0))
+        self.assertEqual(self.sent, [])
+
+    def test_g18_breaker_and_api_down_page_at_night_routine_waits(self):
+        for kind in ("breaker_open", "api_down"):
+            self.assertIs(submit(self.path, Event(kind, kind, f"{kind} alarm")), Route.SALIH)
+        self.assertIs(submit(self.path, Event("slice_started", "s", "rutin dilim")), Route.DAILY)
+        page = self.flush(at=NIGHT_0300)
+        self.assertIn("breaker_open alarm", page)
+        self.assertIn("api_down alarm", page)
+        self.assertNotIn("rutin dilim", page)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_neg_g18_breaker_replay_pages_once(self):
+        for _ in range(2):
+            submit(self.path, Event("breaker_open", "b1", "breaker açık"))
+            self.flush(at=NIGHT_0300)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.ledger.events), 1)
+
+    def test_neg_g18_breaker_with_bad_key_refused_and_not_paged(self):
+        def check(value):
+            with self.assertRaises(ValueError):
+                submit(self.path, Event("breaker_open", value, "breaker açık"))
+        each(self, [v for v in HOSTILE_NUMBERS if not isinstance(v, str)], check)
+        self.assertIsNone(self.flush(at=NIGHT_0300))
         self.assertEqual(self.sent, [])
 
 
