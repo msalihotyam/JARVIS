@@ -5556,7 +5556,8 @@ class Conveyor:
 
         data = [f"    > F{i} MAJOR ön tarama: {clean(c)[:40]}: {clean(d)[:300]}" for i, (c, d) in enumerate(v.items, 1)
                 if not clean(c).startswith("@jarvis") and not clean(d).startswith("@jarvis")]
-        why = ("series already had a prescreen FIX" if series in ps.setdefault("fixed", [])
+        why = ("kill switch build/conveyor/autofix_off" if (self.base / "autofix_off").exists()  # as review_autofix
+               else "series already had a prescreen FIX" if series in ps.setdefault("fixed", [])
                else "series cap" if n > AUTOFIX_MAX
                else "bad id" if (not AUTOFIX_ID_RE.fullmatch(nid) or INT_RE.match(nid) or re.search("CLREV|CDX", nid)
                                  or CHAIN_SUFFIX_RE.search(nid))

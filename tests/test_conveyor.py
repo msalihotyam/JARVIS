@@ -12929,6 +12929,24 @@ class TestPrescreenGate(TestReviewAutoFix):
         [d] = ap["prescreen"]["days"].values()
         self.assertEqual((d["fix"], d["fix_ignored"]), (2, 1))
 
+    def test_autofix_off_ignores_fix_and_starts_review(self):  # PRESCREEN2FIX: operator kill switch
+        for kind in ("empty file", "file with text", "directory"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.screen(self.FIXV)
+                off = self.base / "autofix_off"
+                off.mkdir() if kind == "directory" else off.write_text("x" if "text" in kind else "", encoding="utf-8")
+                self.ready()
+                self.assertTrue(self.prompt("CLREV-SRC").exists())
+                self.assertEqual(self.entry("SRC-PS"), [])
+                self.assertFalse(self.prompt("SRC-PS").exists())
+                self.assertEqual(self.ev("autofix_queued"), [])
+                self.assertEqual((self.day()["fix"], self.day()["fix_ignored"]), (1, 1))
+                ps = self.state()["prescreen"]
+                [run] = ps["runs"].values()
+                self.assertEqual(run["ignored"], "kill switch build/conveyor/autofix_off")
+                self.assertNotIn("SRC", ps.get("fixed", []))  # the series may still get its FIX once the switch is off
+
     def test_switch_off_never_calls(self):  # acceptance 6; negative 3
         self.screen(AssertionError("called"))
         (self.base / "pace.json").write_text(json.dumps({"train": False, "prescreen": False}), encoding="utf-8")
