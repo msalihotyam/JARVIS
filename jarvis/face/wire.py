@@ -207,7 +207,8 @@ _PANES = (
     ("remaining", port.is_canonical_remaining),
     ("topics", port.is_canonical_topics),
 )
-_OPTIONAL = frozenset({"transcripts", *(name for name, _ in _PANES)})  # absent means the default
+_FLAGS = ("topic_switch", "recap")  # FACETOPICCMD1B view flags: written only when True
+_OPTIONAL = frozenset({"transcripts", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 def _panes(data):
@@ -227,6 +228,7 @@ def _panes(data):
 def _view(data):
     slots = set(port.ViewModel.__slots__)
     _check(type(data) is dict and slots - _OPTIONAL <= set(data) <= slots, "view")
+    _check(all(type(data[name]) is bool for name in _FLAGS if name in data), "view")
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     rows, cards, window = data["rows"], data["open_cards"], data["window"]
@@ -261,6 +263,7 @@ def encode_view(boot, version, view):
     _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
     _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")
     _check(all(canonical(getattr(view, name)) for name, canonical in _PANES), "view")
+    _check(all(type(getattr(view, name)) is bool for name in _FLAGS), "view")  # 0 == False would hide a non-bool
     data = _record(view)
     for name, value in port.ViewModel._defaults.items():
         if name in _OPTIONAL and name != "transcripts" and data[name] == value:

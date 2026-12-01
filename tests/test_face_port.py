@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import unicodedata
 import unittest
 from pathlib import Path
@@ -260,7 +261,8 @@ VALID = [
 
 class CommandTests(unittest.TestCase):
     def test_closed_set_each_valid_command_is_typed(self):
-        self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear"}, set(port.COMMANDS))
+        self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear",
+                                                         "topic_open", "recap"}, set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
             result = port.validate(command, vm)
@@ -686,6 +688,85 @@ class PanePresentTests(unittest.TestCase):
         self.assertEqual((empty.board, empty.remaining, empty.topics), ({}, None, {"group": "", "topics": []}))
         full = port.FakeService(board=BOARD, remaining=REMAINING, topics=TOPICS)
         self.assertEqual((full.board, full.remaining, full.topics), (BOARD, REMAINING, TOPICS))
+
+
+class TopicRecapTests(unittest.TestCase):
+    """FACETOPICCMD1B: topic_open / recap commands and the topic_switch / recap view flags."""
+
+    TOPIC_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+    OTHER = {"text": "x", "path": "p", "mode": "yazili", "card_id": "card-1", "choice": "approve", "size": "large",
+             "entry_id": 1, "blob_id": "0" * 32}
+
+    def assertRefused(self, command, **kwargs):
+        self.assertIsInstance(port.validate(command, **kwargs), port.Refusal)
+
+    def test_valid_topic_open_and_recap_from_both_origins(self) -> None:
+        for origin in port.ORIGINS:
+            for topic_id in ("a", "x" * 64, "is:plan-1.a_B", "0", "...", ":"):
+                with self.subTest(origin=origin, topic_id=topic_id):
+                    got = port.validate({"name": "topic_open", "topic_id": topic_id}, origin=origin)
+                    self.assertEqual(got, port.Command("topic_open", topic_id=topic_id))
+                    self.assertEqual(port.validate({"name": "topic_open", "topic_id": topic_id}, view([]), origin), got)
+            with self.subTest(origin=origin, name="recap"):
+                self.assertEqual(port.validate({"name": "recap"}, origin=origin), port.Command("recap"))
+                self.assertEqual(port.validate({"name": "recap"}, view([]), origin), port.Command("recap"))
+        self.assertEqual(port.validate({"name": "topic_open", "topic_id": "t"}, origin="remote").topic_id, "t")
+        self.assertEqual(port.Command("send_text", text="x").topic_id, "")  # the new field defaults to ""
+
+    def test_bad_topic_id_is_refused(self) -> None:
+        bad = ["", "x" * 65, "a/b", "a b", "a\x00b", "a\\b", "ç", "a\n", " a", "a​", "\U0001F600", Liar("a"),
+               b"a", 1, ["a"], {"a": 1}, *(v for v in HOSTILE_NUMBERS if type(v) is not str)]  # "1" is a valid id
+        each(self, bad, lambda value: self.assertRefused({"name": "topic_open", "topic_id": value}))
+        each(self, HOSTILE_TEXT + HOSTILE_PATH_PARTS, lambda value: self.assertIsInstance(
+            port.validate({"name": "topic_open", "topic_id": value}),
+            port.Command if type(value) is str and self.TOPIC_RE.fullmatch(value) else port.Refusal))
+
+    def test_any_other_field_is_refused(self) -> None:
+        for field, value in self.OTHER.items():
+            with self.subTest(field=field):
+                self.assertRefused({"name": "topic_open", "topic_id": "t", field: value})
+                self.assertRefused({"name": "recap", field: value})
+        self.assertRefused({"name": "recap", "topic_id": "t"})
+        self.assertRefused({"name": "recap", "topic_id": ""})
+        self.assertRefused({"name": "topic_open"})
+        self.assertRefused({"name": "topic_open", "topic_id": "t", "bogus": 1})
+
+    def test_link_gate_still_applies(self) -> None:
+        down = port.present([], STATUS, None, "yazili", "small", link="down")
+        self.assertRefused({"name": "topic_open", "topic_id": "t"}, view=down)
+        self.assertRefused({"name": "recap"}, view=down)
+
+    def test_present_takes_the_flags_and_cleans_non_bools(self) -> None:
+        base = view([])
+        self.assertEqual((base.topic_switch, base.recap), (False, False))
+        for switch in (False, True):
+            for recap in (False, True):
+                got = port.present([], STATUS, "Proje", "yazili", "small", link="ok", topic_switch=switch, recap=recap)
+                self.assertEqual((got.topic_switch, got.recap), (switch, recap))
+        hostile = [0, 1, -1, 10**400, 2**63, "True", "", None, [], 1.0, float("nan"), Liar("x")]
+        for name in ("topic_switch", "recap"):
+            def check(value, name=name):
+                before = dict(port.DROPPED)
+                got = port.present([], STATUS, "Proje", "yazili", "small", link="ok", **{name: value})
+                self.assertIsInstance(got, port.ViewModel)
+                self.assertIs(getattr(got, name), False)
+                self.assertEqual(port.DROPPED, {**before, name: before[name] + 1})
+            each(self, hostile, check)
+        before = dict(port.DROPPED)
+        port.present([], STATUS, "Proje", "yazili", "small", link="ok", topic_switch=True, recap=False)
+        self.assertEqual(port.DROPPED, before)  # a real bool is never counted
+
+    def test_fake_service_holds_flags_and_records_commands(self) -> None:
+        self.assertEqual((port.FakeService().topic_switch, port.FakeService().recap), (False, False))
+        flagged = port.present([], STATUS, "Proje", "yazili", "small", link="ok", topic_switch=True, recap=True)
+        fake = port.FakeService(views=[flagged], topic_switch=True, recap=True)
+        self.assertEqual((fake.topic_switch, fake.recap), (True, True))
+        self.assertIs(fake.view(), flagged)
+        fake.send({"name": "topic_open", "topic_id": "is:1"})
+        fake.send({"name": "recap"})
+        fake.send({"name": "topic_open", "topic_id": "a/b"})
+        self.assertEqual(fake.commands, [port.Command("topic_open", topic_id="is:1"), port.Command("recap")])
+        self.assertEqual(len(fake.refused), 1)
 
 
 if __name__ == "__main__":

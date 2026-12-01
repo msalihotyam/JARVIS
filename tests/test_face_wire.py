@@ -219,7 +219,7 @@ class CommandTests(WireCase):
 
     def test_every_command_round_trips(self) -> None:
         values = {"text": "merhaba", "path": "C:\\x\\y.txt", "mode": "yazili", "card_id": "card-1", "choice": "reject",
-                  "size": "large", "entry_id": 3, "blob_id": "0" * 32}
+                  "size": "large", "entry_id": 3, "blob_id": "0" * 32, "topic_id": "t1"}
         for name, fields in port.COMMANDS.items():
             command = port.Command(name, **{f: values[f] for f in fields})
             out = wire.encode_command(command)
@@ -660,6 +660,64 @@ class PaneWireTests(WireCase):
         self.assertEqual(len(exact), wire.MAX_VIEW_BYTES)
         self.assertEqual(wire.decode_view(exact), ("b", 1, view))
         self.assertReason("too_large", wire.decode_view, exact + b" ")
+
+
+class TopicRecapWireTests(WireCase):
+    """FACETOPICCMD1B: topic_open / recap commands and the two view flags on the wire."""
+
+    def test_both_commands_round_trip(self) -> None:
+        for command in (port.Command("topic_open", topic_id="is:plan-1.a_B"), port.Command("recap")):
+            with self.subTest(name=command.name):
+                out = wire.encode_command(command)
+                self.assertEqual(wire.decode_command(out), command)
+                self.assertEqual(wire.encode_command(wire.decode_command(out)), out)
+        self.assertEqual(wire.decode_command(body(name="recap", fields={})), port.Command("recap"))
+        self.assertReason("fields", wire.decode_command, body(name="recap", fields={"topic_id": "a"}))
+        self.assertReason("fields", wire.decode_command, body(name="topic_open", fields={}))
+        self.assertReason("fields", wire.decode_command,
+                          body(name="topic_open", fields={"topic_id": "a", "text": "x"}))
+
+    def test_flags_round_trip_true_and_false(self) -> None:
+        for switch in (False, True):
+            for recap in (False, True):
+                view = pane_view(topic_switch=switch, recap=recap)
+                with self.subTest(switch=switch, recap=recap):
+                    self.assertEqual((view.topic_switch, view.recap), (switch, recap))
+                    out = wire.encode_view("b", 2, view)
+                    self.assertEqual(wire.decode_view(out), ("b", 2, view))
+                    self.assertEqual(wire.encode_view("b", 2, wire.decode_view(out)[2]), out)
+                    sent = json.loads(out)["view"]
+                    self.assertEqual({k for k in ("topic_switch", "recap") if k in sent},
+                                     {k for k, v in (("topic_switch", switch), ("recap", recap)) if v})
+                    self.assertTrue(all(sent[k] is True for k in ("topic_switch", "recap") if k in sent))
+
+    def test_both_false_is_byte_identical_and_old_fixtures_decode_to_false(self) -> None:
+        out = wire.encode_view("b", 1, VIEW)
+        self.assertEqual(wire.encode_view("b", 1, pane_view(topic_switch=False, recap=False)), out)
+        self.assertFalse({"topic_switch", "recap"} & set(json.loads(out)["view"]))
+        old = json.loads(out)  # the pre-slice view: no flag keys at all
+        _, _, got = wire.decode_view(json.dumps(old).encode())
+        self.assertEqual((got.topic_switch, got.recap), (False, False))
+        explicit = {**old, "view": {**old["view"], "topic_switch": False, "recap": False}}
+        self.assertEqual(wire.decode_view(json.dumps(explicit).encode())[2], got)  # like a pane at its default
+
+    def test_a_non_bool_flag_on_the_wire_is_refused(self) -> None:
+        data = json.loads(wire.encode_view("b", 1, VIEW))
+        for name in ("topic_switch", "recap"):
+            for value in (None, 0, 1, "x", "true", [], {}, -1):
+                with self.subTest(name=name, value=repr(value)[:40]):
+                    self.assertReason("view", wire.decode_view,
+                                      json.dumps({**data, "view": {**data["view"], name: value}}).encode())
+            for value in (1.0, 10**30):  # the number rules may answer first; any WireError is a refusal
+                with self.subTest(name=name, value=value), self.assertRaises(WireError):
+                    wire.decode_view(json.dumps({**data, "view": {**data["view"], name: value}}).encode())
+
+    def test_encoder_refuses_a_non_bool_flag_built_past_present(self) -> None:
+        fields = dict(zip(port.ViewModel.__slots__, VIEW._key()))
+        for name in ("topic_switch", "recap"):
+            for value in (0, 1, None, "x", 10**30):
+                with self.subTest(name=name, value=repr(value)[:40]):
+                    self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, name: value}))
 
 
 if __name__ == "__main__":

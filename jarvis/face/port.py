@@ -95,9 +95,15 @@ COMMANDS = {
     "send_to_phone": ("entry_id",),
     "pair_code": (),
     "transcript_clear": ("blob_id",),
+    "topic_open": ("topic_id",),
+    "recap": (),
 }
+_TOPIC_CHARS = _ID_CHARS | {":"}
+MAX_TOPIC_ID_CHARS = 64
 DROPPED = {"transcripts": 0}  # bad transcript entries present() dropped; the cap trim is not counted
 DROPPED.update(board=0, remaining=0, topics=0)  # pane values present() had to clean (FACEPORTGAP3)
+DROPPED.update(topic_switch=0, recap=0)  # non-bool view flags present() turned into False (FACETOPICCMD1B)
+_FLAGS = ("topic_switch", "recap")
 _PANES = (
     ("board", pane_values.board, pane_values.is_canonical_board),
     ("remaining", pane_values.remaining, pane_values.is_canonical_remaining),
@@ -165,11 +171,12 @@ class Transcript(_Record):
 class ViewModel(_Record):
     __slots__ = (
         "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
-        "board", "remaining", "topics",
+        "board", "remaining", "topics", "topic_switch", "recap",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
         "board": {}, "remaining": None, "topics": {"group": "", "topics": []},
+        "topic_switch": False, "recap": False,
     }
 
     def __init__(self, *args, **kwargs):
@@ -183,8 +190,9 @@ class ViewModel(_Record):
 
 
 class Command(_Record):
-    __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")
-    _defaults = dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id"))
+    __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id")
+    _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
+                 "topic_id": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -325,7 +333,7 @@ def _pane(name, value, normalize, canonical):
 
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
-            board=None, remaining=None, topics=None):
+            board=None, remaining=None, topics=None, topic_switch=False, recap=False):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
@@ -347,9 +355,14 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
         open_cards = frozenset(r.card_id for r in rows if r.buttons)
         given = {"board": board, "remaining": remaining, "topics": topics}
         panes = [_pane(name, given[name], normalize, canonical) for name, normalize, canonical in _PANES]
+        flags = {"topic_switch": topic_switch, "recap": recap}
+        for name in _FLAGS:
+            if type(flags[name]) is not bool:  # identity: an int 1 or a bool subclass is not True
+                DROPPED[name] += 1
+                flags[name] = False
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
-            open_cards, link, _transcripts(transcripts), *panes,
+            open_cards, link, _transcripts(transcripts), *panes, **flags,
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -400,6 +413,10 @@ def _command(command, view, origin):
         return Refusal("entry is not a sendable JARVIS row in the view")
     if name == "transcript_clear" and not _blob_id(args["blob_id"]):
         return Refusal("blob id must be 32 lowercase hex chars")
+    if name == "topic_open" and not (
+        0 < len(args["topic_id"]) <= MAX_TOPIC_ID_CHARS and set(args["topic_id"]) <= _TOPIC_CHARS
+    ):
+        return Refusal("topic id must be 1-64 of A-Za-z0-9._:-")
     if name == "card_tap":
         if args["choice"] not in CHOICES:
             return Refusal("unknown card choice")
@@ -423,12 +440,15 @@ def validate(command, view=None, origin="local"):
 class FakeService:
     """UI-test stand-in: records commands, replays scripted view models in order."""
 
-    def __init__(self, views=(), transcripts=(), board=None, remaining=None, topics=None):
+    def __init__(self, views=(), transcripts=(), board=None, remaining=None, topics=None,
+                 topic_switch=False, recap=False):
         self.views = list(views)
         self.transcripts = list(transcripts)
         self.board = {} if board is None else board  # FACEPORTGAP3: the three pane feeds, held as given
         self.remaining = remaining
         self.topics = {"group": "", "topics": []} if topics is None else topics
+        self.topic_switch = topic_switch  # FACETOPICCMD1B: the two view flags, held as given
+        self.recap = recap
         self.current = None
         self.commands = []
         self.refused = []
