@@ -323,7 +323,7 @@ _REVIEW_FIELDS = frozenset({"provider", "session", "reviewed_sha", "decision"})
 
 
 @dataclass(frozen=True)
-class ReviewRecord:
+class SignedReview:
     """The second key: who reviewed which commit and what they decided.
 
     ``decision`` is APPROVE or REJECT only; PASS, COMPLETE and BLOCKED are
@@ -356,7 +356,7 @@ class ReviewRecord:
         return _canonical({"review": json.loads(self.canonical_json()), "hmac": self.tag(key)})
 
     @classmethod
-    def from_signed(cls, serialized: object, key: bytes) -> "ReviewRecord":
+    def from_signed(cls, serialized: object, key: bytes) -> "SignedReview":
         """Strictly parse and authenticate; raise ``ValueError`` otherwise."""
         key = _key(key)
         if type(serialized) is not str:
@@ -388,16 +388,19 @@ class ReceiptBinding:
 
 def bind_receipt(receipt_json: object, review_json: object, required: object,
                  records: object, final_sha: object, head_sha: object, *, key: object,
-                 worker_session: object, changed_files: object, commit_files: object,
-                 dirty_paths: object) -> ReceiptBinding:
+                 judged_diff_sha: object, worker_session: object, changed_files: object,
+                 commit_files: object, dirty_paths: object) -> ReceiptBinding:
     """Bind a receipt to runner-signed records; never raises (refusal instead).
 
-    ``head_sha`` is the commit about to be pushed; ``worker_session`` is the
-    session that wrote the slice and may not review it. Only the signed
-    records decide; the receipt's own verdict must merely agree.
+    ``head_sha`` is the commit about to be pushed; ``judged_diff_sha`` is the
+    sha256 of that commit's judged diff, the value work_ports.evidence writes
+    as ``diff_sha``; ``worker_session`` is the session that wrote the slice
+    and may not review it. Only the signed records decide; the receipt's own
+    verdict ("passed", as work_ports.evidence writes it) must merely agree.
     """
     try:
         if (not _is_sha(final_sha) or not _is_sha(head_sha)
+                or not _is_sha(judged_diff_sha) or len(judged_diff_sha) != 64  # type: ignore[arg-type]
                 or type(worker_session) is not str or not worker_session):
             return ReceiptBinding(False, "malformed")
         if head_sha != final_sha:
@@ -415,15 +418,15 @@ def bind_receipt(receipt_json: object, review_json: object, required: object,
         if verdict.verdict != PASS or type(required) is not dict:
             return ReceiptBinding(False, "not_pass", verdict)
         argvs = [tuple(argv) for argv in required.values()]
-        if (receipt.verdict != PASS or receipt.exit_code != 0
+        if (receipt.verdict != "passed" or receipt.exit_code != 0
                 or receipt.check_argv not in argvs):
             return ReceiptBinding(False, "receipt_mismatch", verdict)
-        if receipt.diff_sha != final_sha:
+        if receipt.diff_sha != judged_diff_sha:
             return ReceiptBinding(False, "receipt_other_commit", verdict)
         if review_json is None:
             return ReceiptBinding(False, "review_missing", verdict)
         try:
-            review = ReviewRecord.from_signed(review_json, key)  # type: ignore[arg-type]  # key checked above
+            review = SignedReview.from_signed(review_json, key)  # type: ignore[arg-type]  # key checked above
         except (ValueError, TypeError):
             return ReceiptBinding(False, "review_invalid", verdict)
         if review.decision != APPROVE:
