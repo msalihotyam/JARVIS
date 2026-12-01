@@ -101,6 +101,16 @@ class ConfigTest(Base):
                 self.assertEqual(br.production_config(settings, "ROOT-SENTINEL").root, "ROOT-SENTINEL")
         each(self, bad, check)
 
+    def test_mapped_drive_brain_root_falls_back_without_stat(self):
+        no_io = AssertionError("brain_root was touched before the fixed-drive check")
+        with mock.patch.object(br.shutil, "which", return_value=self.cli), \
+                mock.patch.object(bs, "_drive_type", return_value=4) as drive, \
+                mock.patch.object(bs.os, "lstat", side_effect=no_io), \
+                mock.patch.object(Path, "is_dir", side_effect=no_io):  # 4 = DRIVE_REMOTE (a mapped letter)
+            config = br.production_config({"brain_root": "Z:\\brain"}, "ROOT-SENTINEL")
+        self.assertEqual(config.root, "ROOT-SENTINEL")
+        drive.assert_called_once_with("Z:\\")
+
     def test_no_cli_is_unavailable(self):
         for found in (None, "", self.tmp / "claude.exe", OSError("boom")):
             kind = {"side_effect": found} if isinstance(found, Exception) else {"return_value": found}
@@ -114,6 +124,16 @@ class ConfigTest(Base):
 
 
 class AskTest(Base):
+    def test_packet_byte_bound(self):
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+            self.assertEqual(runner(argv_for(None, None), b"x" * bs.MAX_PACKET_BYTES, 5)[0], 0)
+            for stdin in (b"x" * (bs.MAX_PACKET_BYTES + 1), "x", None):
+                # BrainPort maps a runner exception to runner_failed
+                with self.subTest(stdin=repr(stdin)[:20]), self.assertRaises(ValueError):
+                    runner(argv_for(None, None), stdin, 5)
+        self.assertEqual(len(self.calls), 1)
+
     def test_valid_result_is_the_reply(self):
         self.outcome = (0, b'{"type":"system"}\n' + result_line("merhaba \u2028 d\u00fcnya") + b"\n")
         reply = self.port().ask(PACKET)
@@ -200,9 +220,10 @@ class AskTest(Base):
             self.assertNotIn("--resume", argv)
             self.assertIn("--no-session-persistence", argv)
             args = self.server_args(argv)
-            self.assertEqual(args[:7], ["-m", "jarvis.brain_serve", "--root", str(self.repo),
+            self.assertEqual(args[:8], ["-I", "-c", br.SERVE_CODE, "--root", str(self.repo),
                                         "--home", str(self.home), "--record"])
-            record = Path(args[7])
+            self.assertNotIn("-m", args)
+            record = Path(args[8])
             self.assertEqual(record.parent, self.records())
             self.assertRegex(record.name, r"^[0-9a-f]{32}\.jsonl$")
             records.append(record)
@@ -230,10 +251,24 @@ class ArgvTest(Base):
                 argv = argv_for("ignored-session", "ignored-server")
                 record = str(self.records() / (call_id.hex + ".jsonl"))
                 expected = bs.build(config._replace(tool_server_args=(
-                    "-m", "jarvis.brain_serve", "--root", str(self.repo), "--home", str(self.home),
+                    "-I", "-c", br.SERVE_CODE, "--root", str(self.repo), "--home", str(self.home),
                     "--record", record)))
                 self.assertEqual(argv, expected.argv)
                 self.assertEqual(env, expected.env)
+
+    def test_tool_server_never_resolves_from_the_brain_root(self):
+        self.assertEqual(Path(br.TRUSTED_ROOT, "jarvis", "brain_runtime.py"), Path(br.__file__).resolve())
+        self.assertNotIn("-m", br.SERVE_CODE)
+        _runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        args = self.server_args(argv_for(None, None))
+        self.assertEqual(args[:3], ["-I", "-c", br.SERVE_CODE])  # -I: no cwd, PYTHON* env or user site
+        shadow = str(self.repo)  # the CLI cwd; a jarvis/ folder here must never be imported
+        self.assertNotIn(shadow, br.SERVE_CODE)
+        with mock.patch.object(sys, "path", [shadow, *sys.path]), \
+                mock.patch("runpy.run_module") as run_module:
+            exec(br.SERVE_CODE, {})  # noqa: S102  # nosec B102 - the launcher text itself, runpy mocked
+            self.assertEqual(sys.path[0], br.TRUSTED_ROOT)
+        run_module.assert_called_once_with("jarvis.brain_serve", run_name="__main__", alter_sys=True)
 
     def test_refused_build_raises_and_leaves_no_command(self):
         runner, argv_for, env = br.adapter(self.config(extra_flags=("--dangerously-skip-permissions",)),
@@ -271,6 +306,34 @@ class BuildPortTest(Base):
         self.assertEqual(os.listdir(self.home), [])
         self.assertEqual(port._limit, 600)
         self.assertEqual(port._context_limit, 150000)
+
+    def test_bad_config_is_a_typed_refusal(self):
+        unavailable = bs.Refused("unavailable")
+        self.assertIs(br.build_port(unavailable, str(self.home)), unavailable)
+        self.assertIs(br.adapter(unavailable, str(self.home)), unavailable)
+        for config in (None, (), {}, SimpleNamespace(timeout_seconds=5), self.config()._asdict()):
+            with self.subTest(config=repr(config)[:40]):
+                self.assertEqual(br.build_port(config, str(self.home)), bs.Refused("config_invalid"))
+                self.assertEqual(br.adapter(config, str(self.home)), bs.Refused("config_invalid"))
+        self.assertFalse(self.records().exists())
+
+    def test_bad_service_root_is_a_typed_refusal(self):
+        class SubPath(type(Path())):
+            pass
+
+        bad = [None, "", "relative", "C:", "C:relative", str(self.home) + "\x00x", bytes(str(self.home), "utf-8"),
+               5, [str(self.home)], SubPath(self.home)]
+        for root in bad:
+            with self.subTest(root=repr(root)[:40]):
+                self.assertEqual(br.build_port(self.config(), root), bs.Refused("service_root_invalid"))
+                self.assertEqual(br.adapter(self.config(), root), bs.Refused("service_root_invalid"))
+        self.assertIs(type(br.build_port(self.config(), self.home)), brain_port.BrainPort)  # exact Path is fine
+
+    def test_hostile_service_root_never_raises(self):
+        for root in [*HOSTILE_TEXT, *HOSTILE_PATH_PARTS]:
+            with self.subTest(root=repr(root)[:40]):
+                made = br.build_port(self.config(), root)
+                self.assertIn(type(made), (bs.Refused, brain_port.BrainPort))
 
     def test_keywords_pass_through(self):
         clock = lambda: 7.0  # noqa: E731

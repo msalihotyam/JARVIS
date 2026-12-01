@@ -5,6 +5,7 @@ brain session command builder into the runner + argv builder pair BrainPort expe
 Building starts nothing: no process, no file, no directory, no CLI lookup. Only an
 ask() runs the CLI, once per call, with a fresh session and its own record file
 under ``<service root>/talk/state/brain_records``. Stderr is never read back.
+A bad config or service root is a brain_session.Refused, never an exception.
 """
 
 from __future__ import annotations
@@ -27,6 +28,12 @@ CONTEXT_LIMIT_CHARS = 150_000
 # A batch shim re-parses its arguments through cmd.exe: the JSON tool config in argv is not safe there.
 SHIM_SUFFIXES = (".cmd", ".bat")
 SERVE_MODULE = "jarvis.brain_serve"
+# The tool server inherits the CLI cwd (the brain root). "-m" would put that cwd first on sys.path, so a
+# jarvis/ folder there could replace the server: "-I" keeps cwd, PYTHON* env and user site off sys.path,
+# and the launcher imports the server from this install's package root only.
+TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
+SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
+              f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
 _FAILED = (1, b"", None, False)
 
 
@@ -40,27 +47,46 @@ def production_config(settings, root):
         return brain_session.Refused("unavailable")
     if command.lower().endswith(SHIM_SUFFIXES):
         return brain_session.Refused("unavailable")  # shim: same code, brain_session.Refused carries no reason
-    return brain_session.BrainConfig(
-        command=command, root=_brain_root(settings, root), model=MODEL,
+    config = brain_session.BrainConfig(
+        command=command, root=root, model=MODEL,
         tool_server_command=sys.executable, effort=EFFORT, resumable=False,
     )
+    return _with_brain_root(config, settings)
 
 
-def _brain_root(settings, root):
-    """settings["brain_root"] when it is an existing absolute directory, else root."""
+def _with_brain_root(config, settings):
+    """config with settings["brain_root"] when brain_session.build accepts it, else config unchanged."""
     try:
         value = settings.get("brain_root") if isinstance(settings, dict) else None
-        # No UNC or device path (\\host\share, \\?\): is_dir would probe the network, and brain_session wants a fixed drive.
-        if type(value) is str and value and not value.replace("/", "\\").startswith("\\\\") \
-                and Path(value).is_absolute() and Path(value).is_dir():
-            return value
-    except (OSError, ValueError):
-        pass
-    return root
+    except Exception:  # noqa: BLE001 - a broken settings mapping keeps the default root
+        value = None
+    if type(value) is not str or not value:
+        return config
+    # build's own root check refuses a mapped, removable or UNC drive before any stat on it; build never raises.
+    candidate = config._replace(root=value)
+    return candidate if type(brain_session.build(candidate, {})) is brain_session.BrainCommand else config
+
+
+def _refusal(config, service_root):
+    """A brain_session.Refused for a config or service root adapter cannot use, else None."""
+    if type(config) is brain_session.Refused:
+        return config  # production_config's own refusal ("unavailable") passes through unchanged
+    if type(config) is not brain_session.BrainConfig:
+        return brain_session.Refused("config_invalid")
+    if type(service_root) not in (str, type(Path())):  # exact types: a subclass's __fspath__ would run caller code
+        return brain_session.Refused("service_root_invalid")
+    text = str(service_root)
+    if not text or "\x00" in text or not Path(text).is_absolute():
+        return brain_session.Refused("service_root_invalid")
+    return None
 
 
 def adapter(config, service_root):
-    """(runner, argv_for, env) for BrainPort. env is the one scrubbed mapping both sides share."""
+    """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
+    sides share."""
+    refused = _refusal(config, service_root)
+    if refused is not None:
+        return refused
     records = Path(service_root, *RECORDS)
     env = {}
     built = []  # the BrainCommand argv_for made for the runner's next call; BrainPort's lock keeps calls in turn
@@ -70,7 +96,7 @@ def adapter(config, service_root):
         built.clear()
         record = records / (uuid.uuid4().hex + ".jsonl")
         records.mkdir(parents=True, exist_ok=True)  # the only write this module makes
-        args = ("-m", SERVE_MODULE, "--root", str(config.root), "--home", str(service_root),
+        args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
                 "--record", str(record))
         command = brain_session.build(config._replace(tool_server_args=args))
         if type(command) is not brain_session.BrainCommand:
@@ -84,9 +110,17 @@ def adapter(config, service_root):
         command = built.pop() if built else None
         if command is None or tuple(argv) != command.argv:
             raise RuntimeError("no brain command was built for this argv")
+        # Same packet bound as the session's run step (brain_session.py:265); BrainPort maps this to runner_failed.
+        if type(stdin) is not bytes or len(stdin) > brain_session.MAX_PACKET_BYTES:
+            raise ValueError("brain packet is not bytes or exceeds MAX_PACKET_BYTES")
         # Same wire line as the session's own run step (brain_session.py:267).
         line = json.dumps({"type": "user", "message": {"role": "user", "content": stdin.decode("utf-8")}},
                           ensure_ascii=False) + "\n"
+        # shortcut: capture_output buffers stdout and stderr unbounded; max_output_bytes is checked only after
+        # exit. Read stdout with a cap and send stderr to DEVNULL when a chatty CLI makes memory matter.
+        # shortcut: on Windows a timeout kills only the direct child, then run() drains the pipes with no
+        # deadline, so the MCP tool server holding them can keep ask() past its limit. Kill the process tree
+        # (job object) with a bounded pipe wait when a hung tool server is seen.
         try:
             done = subprocess.run(  # nosec B603 - list argv from brain_session.build, no shell
                 list(command.argv), cwd=str(command.cwd), env=command.env, input=line.encode("utf-8"),
@@ -129,7 +163,10 @@ def _result(out, limit):
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
                context_limit=CONTEXT_LIMIT_CHARS):
-    """A BrainPort over the brain CLI; nothing runs until ask()."""
-    runner, argv_for, env = adapter(config, service_root)
+    """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
+    made = adapter(config, service_root)
+    if type(made) is brain_session.Refused:
+        return made
+    runner, argv_for, env = made
     limit = config.timeout_seconds if limit_seconds is None else limit_seconds
     return brain_port.BrainPort(runner, argv_for, config.tool_server_command, env, clock, limit, context_limit)
