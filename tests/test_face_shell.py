@@ -87,6 +87,8 @@ SERVICE_CONFIG_IMPORTS = {"__future__", "ipaddress", "json", "os", "unicodedata"
 LOCAL_PAIR_IMPORTS = {"__future__", "dataclasses", "jarvis.face.devices", "jarvis.face.keystore"}
 MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", "struct", "tempfile",
                "threading", "wave"}
+# FACEMICQT1: mic_qt.py imports exactly these QtMultimedia names, lazily inside its default factory.
+MIC_QT_LAZY = ("PySide6.QtMultimedia", {"QAudioFormat", "QAudioSource", "QMediaDevices"})
 # FACEWIRE1C pure wire codec: bytes <-> port records; no socket, no HTTP, no file, no process.
 WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
 # FACECONNECT1 service choice: decides only; the shell injects the factories (no net_client, no network here).
@@ -207,6 +209,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
         return module in {"threading", "copy", "dataclasses"}
+    if file_name == "mic_qt.py" and (module, names) == MIC_QT_LAZY:  # FACEMICQT1 gap-only: lazy in the default factory
+        return True
     if module == "urllib.parse" and module in names:  # "import urllib.parse" binds urllib, whose .request may be loaded
         return False
     return module in SHELL_IMPORTS | PURE_IMPORTS \
@@ -402,6 +406,20 @@ class StaticTests(unittest.TestCase):
             for source in (f"import {module}", f"from {module} import x"):
                 with self.subTest(source=source):
                     self.assertFalse(all(_import_ok("mic.py", m, n) for m, n in _imports(source)))
+
+    def test_mic_qt_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "mic_qt.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, {"dataclasses": {"dataclass"}, MIC_QT_LAZY[0]: MIC_QT_LAZY[1]})
+        for path in FACE.glob("*.py"):
+            if path.name != "mic_qt.py":
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, *MIC_QT_LAZY))
+        for module, names in (("PySide6.QtMultimedia", {"QMediaPlayer"}), ("PySide6.QtMultimedia", {"QAudioSink"}),
+                              ("socket", {"socket"}), ("subprocess", {"subprocess"}), ("threading", {"threading"}),
+                              ("urllib.request", {"urllib.request"}), ("http.client", {"http.client"}),
+                              ("jarvis.face", {"port"}), ("jarvis.face.port", {"jarvis.face.port"})):
+            with self.subTest(module=module, names=names):
+                self.assertFalse(_import_ok("mic_qt.py", module, names))
 
     def test_pair_form_allowance_keeps_other_face_files_restricted(self) -> None:
         for file in FACE.glob("*.py"):

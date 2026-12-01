@@ -1,0 +1,245 @@
+import ast
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from jarvis.face import mic, mic_qt
+from jarvis.face.mic_qt import QtSource, Refused
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
+
+
+SOURCE = Path(mic_qt.__file__)
+
+
+class FakeSignal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def disconnect(self, slot):
+        self.slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
+
+
+class FakeIO:
+    def __init__(self):
+        self.readyRead = FakeSignal()
+        self.pending = b""
+
+    def readAll(self):
+        data, self.pending = self.pending, b""
+        return SimpleNamespace(data=lambda: data)
+
+
+class FakeAudio:
+    def __init__(self, error="NoError"):
+        self.io = FakeIO()
+        self.stateChanged = FakeSignal()
+        self.error_name = error
+        self.started = self.stopped = 0
+
+    def start(self):
+        self.started += 1
+        return self.io
+
+    def stop(self):
+        self.stopped += 1
+        self.stateChanged.emit("StoppedState")  # Qt emits synchronously from stop
+
+    def error(self):
+        return SimpleNamespace(name=self.error_name)
+
+    def push(self, chunk):
+        self.io.pending = chunk
+        self.io.readyRead.emit()
+
+
+class Harness:
+    def __init__(self, made="audio", fmt=mic.PCM_FORMAT, error="NoError"):
+        self.audios, self.calls, self.made, self.fmt, self.error = [], 0, made, fmt, error
+
+    def factory(self):
+        self.calls += 1
+        if isinstance(self.made, BaseException):
+            raise self.made
+        if self.made != "audio":
+            return self.made
+        self.audios.append(FakeAudio(self.error))
+        return self.audios[-1], self.fmt
+
+
+class QtSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.threads = threading.active_count()
+        self.harness = Harness()
+        self.chunks, self.errors = [], []
+
+    def tearDown(self):
+        self.assertEqual(threading.active_count(), self.threads)  # no thread left running
+
+    def started(self, harness=None):
+        source = QtSource((harness or self.harness).factory)
+        self.addCleanup(source.close)
+        return source, source.start(self.chunks.append, self.errors.append)
+
+    def test_format_matches_mic_session_and_chunks_pass_unchanged_in_order(self):
+        self.assertEqual(mic_qt._PCM, mic.PCM_FORMAT)
+        source, result = self.started()
+        self.assertIsNone(result)
+        self.assertEqual(source.format, mic.PCM_FORMAT)
+        chunks = [b"", b"x", b"abc", bytes(1 << 20)]  # the 1 MB chunk lives in memory only
+        for chunk in chunks:
+            self.harness.audios[0].push(chunk)
+        self.assertEqual(self.chunks, chunks)
+        self.assertEqual(self.errors, [])
+
+    def test_hostile_bytes_are_forwarded_as_is(self):
+        source, _ = self.started()
+        values = [text.encode("utf-8", "surrogatepass") for text in HOSTILE_TEXT if isinstance(text, str)]
+        each(self, values, self.harness.audios[0].push)
+        self.assertEqual(self.chunks, values)
+
+    def test_factory_failures_refuse_through_on_error_and_never_raise(self):
+        cases = [(None, "no_device"), (RuntimeError("boom"), "device_error"), (ImportError("qt"), "no_qtmultimedia"),
+                 ((None, mic.PCM_FORMAT), "device_error"), (5, "device_error"), (("a", "b", "c"), "device_error"),
+                 (KeyError("k"), "device_error")] + [(n, "device_error") for n in HOSTILE_NUMBERS if n is not None]
+
+        def check(case):
+            made, reason = case
+            self.errors.clear()
+            source, result = self.started(Harness(made))
+            self.assertEqual(result, Refused(reason))
+            self.assertEqual(self.errors, [Refused(reason)])
+            self.assertEqual(source.format, mic.PCM_FORMAT)  # MicSession still reaches start
+            source.close()
+        each(self, cases, check)
+
+    def test_error_at_start_or_mid_stream_refuses_and_releases(self):
+        source, result = self.started(Harness(error="OpenError"))
+        self.assertEqual(result, Refused("device_error"))
+        self.errors.clear()
+        source, result = self.started()
+        audio = self.harness.audios[0]
+        audio.push(b"ab")
+        audio.error_name = "IOError"
+        audio.stateChanged.emit("StoppedState")
+        self.assertEqual(self.errors, [Refused("device_error")])
+        self.assertEqual(audio.stopped, 1)
+        self.assertEqual((audio.io.readyRead.slots, audio.stateChanged.slots), ([], []))
+        audio.push(b"cd")  # a late chunk after release goes nowhere
+        self.assertEqual(self.chunks, [b"ab"])
+
+    def test_feed_raising_releases_the_device(self):
+        source = QtSource(self.harness.factory)
+        source.start(lambda chunk: 1 / 0, self.errors.append)
+        self.harness.audios[0].push(b"ab")
+        self.assertEqual((self.errors, self.harness.audios[0].stopped), ([Refused("device_error")], 1))
+
+    def test_start_twice_stop_before_start_and_close_twice_use_at_most_one_device(self):
+        source = QtSource(self.harness.factory)
+        source.stop()
+        source.close()
+        self.assertEqual(self.harness.calls, 0)
+        self.assertIsNone(source.start(self.chunks.append, self.errors.append))
+        self.assertIsNone(source.start(self.chunks.append, self.errors.append))
+        self.assertEqual((self.harness.calls, self.harness.audios[0].started), (1, 1))
+        source.close()
+        source.close()
+        self.assertEqual(self.harness.audios[0].stopped, 1)
+
+    def test_mic_session_records_from_the_source_and_refuses_a_bad_device(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "talk"
+        (root / "mic").mkdir(parents=True)
+        self.enterContext(patch.object(mic, "Timer"))
+
+        def session(harness):
+            return mic.MicSession(QtSource(harness.factory), lambda: 0, talk_root=root, temp_dir=root / "mic")
+        live = session(self.harness)
+        self.assertIsNone(live.start())
+        self.harness.audios[0].push(b"\x01\x00" * 8000)
+        self.assertIsInstance(live.stop(), mic.Wav)
+        self.assertEqual(self.harness.audios[0].stopped, 1)
+        for harness, reason in ((Harness(None), "source_error"), (Harness(error="OpenError"), "source_error"),
+                                (Harness(fmt=(48000, 2, "f32le")), "unsupported_format")):
+            with self.subTest(reason=reason):
+                self.assertEqual(session(harness).start(), mic.Refusal(reason))
+                self.assertTrue(all(a.started == 0 or a.stopped == 1 for a in harness.audios))
+
+
+class FakeFormat:
+    class SampleFormat:
+        Int16 = SimpleNamespace(name="Int16")
+
+    def __init__(self, rate=0, channels=0, sample=None):
+        self.rate, self.channels, self.sample = rate, channels, sample
+
+    def setSampleRate(self, rate):
+        self.rate = rate
+
+    def setChannelCount(self, channels):
+        self.channels = channels
+
+    def setSampleFormat(self, sample):
+        self.sample = sample
+
+    def sampleRate(self):
+        return self.rate
+
+    def channelCount(self):
+        return self.channels
+
+    def sampleFormat(self):
+        return self.sample
+
+
+class DefaultFactoryTests(unittest.TestCase):
+    def fake_qt(self, device):
+        return SimpleNamespace(QAudioFormat=FakeFormat, QAudioSource=lambda dev, fmt: ("source", dev, fmt),
+                               QMediaDevices=SimpleNamespace(defaultAudioInput=lambda: device))
+
+    def device(self, null=False, supported=True):
+        preferred = FakeFormat(48000, 2, SimpleNamespace(name="Float"))
+        return SimpleNamespace(isNull=lambda: null, isFormatSupported=lambda fmt: supported,
+                               preferredFormat=lambda: preferred)
+
+    def test_asks_for_16k_mono_int16_and_reports_the_preferred_format_without_resampling(self):
+        for supported, expected in ((True, mic.PCM_FORMAT), (False, (48000, 2, "f32le"))):
+            with patch.dict(sys.modules, {"PySide6.QtMultimedia": self.fake_qt(self.device(supported=supported))}):
+                audio, fmt = mic_qt._qt_factory()
+            self.assertEqual(fmt, expected)
+            self.assertEqual(audio[2].rate, expected[0])
+        with patch.dict(sys.modules, {"PySide6.QtMultimedia": self.fake_qt(self.device(null=True))}):
+            self.assertIsNone(mic_qt._qt_factory())
+
+    def test_missing_qtmultimedia_refuses_only_at_start(self):
+        with patch.dict(sys.modules, {"PySide6.QtMultimedia": None}):
+            source = QtSource()
+            errors = []
+            self.assertEqual(source.start(errors.append, errors.append), Refused("no_qtmultimedia"))
+            self.assertEqual(errors, [Refused("no_qtmultimedia")])
+
+
+class StaticTests(unittest.TestCase):
+    def test_qtmultimedia_is_lazy_and_there_is_no_network_process_env_or_file_write(self):
+        text = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(text)
+        top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+        self.assertEqual([ast.unparse(n) for n in top], ["from dataclasses import dataclass"])
+        lazy = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n not in top]
+        self.assertEqual([n.module for n in lazy], ["PySide6.QtMultimedia"])
+        for word in ("socket", "urllib", "http", "subprocess", "environ", "getenv", r"\bopen\(", "write", "unlink",
+                     "threading", "keyboard", r"jarvis\.face\.port", "wire", "heartbeat", "project_folders"):
+            self.assertNotRegex(text, word)
+
+
+if __name__ == "__main__":
+    unittest.main()
