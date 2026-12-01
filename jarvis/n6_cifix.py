@@ -24,7 +24,7 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
-from jarvis.n6_ci_watch import CiVerdict
+from jarvis.n6_ci_watch import CiVerdict, KnownRed
 from jarvis.work_supervisor import FIX_CAP, fix_chain
 
 NOTE = "no key1, cannot start a chain"
@@ -220,22 +220,32 @@ def decide(verdict: object, read_ledger: Callable[[], object], known_red: object
 
 
 def decide_ci(ci: object, int_name: object, requester: object,
-              read_ledger: Callable[[], object]) -> Result:
+              read_ledger: Callable[[], object], known_red: object) -> Result:
     """G23: a typed G22 ``CiVerdict`` for the INT's candidate sha -> ``decide``. Never raises.
 
     Only "red" reaches ``decide`` (its test ids are the failing ids, the run is the INT's own);
-    "known-red-only" is ``only_known_red``; every other state is ``ci_not_red``. No KNOWN-RED
-    list is passed on: the G22 verdict already classified it by id AND signature.
+    "known-red-only" is ``only_known_red``; every other state is ``ci_not_red``. ``known_red`` is
+    the same ``KnownRed`` list given to G22 (required): a red caused by an unparsed check
+    (timed_out, stray text) still lists every parsed id, so ``decide`` drops the KNOWN-RED ids
+    and refuses ``only_known_red`` when no novel id remains. An id-only filter can only shrink
+    the failing list or refuse, never start a chain. ``test_ids`` goes in unchanged so
+    ``_ids`` checks its exact type and size.
     """
     try:
         if type(ci) is not CiVerdict:
             return _refused("bad_verdict")
+        if type(known_red) not in (list, tuple, set, frozenset):
+            return _refused("bad_verdict")
+        entries = list(known_red)  # type: ignore[call-overload]
+        if any(type(e) is not KnownRed for e in entries):
+            return _refused("bad_verdict")
+        known = tuple(e.test_id for e in entries)  # decide's _known checks each id's form
         if ci.verdict == "known-red-only":
             return _refused("only_known_red")
         if ci.verdict != "red":
             return _refused("ci_not_red")
-        verdict = {"int": int_name, "sha": ci.sha, "failing": list(ci.test_ids),
+        verdict = {"int": int_name, "sha": ci.sha, "failing": ci.test_ids,
                    "source": "own_ci_run", "ci": "red", "requester": requester}
-        return decide(verdict, read_ledger)
-    except Exception:  # noqa: BLE001 - e.g. a non-iterable test_ids: any doubt, no chain
+        return decide(verdict, read_ledger, known)
+    except Exception:  # noqa: BLE001 - any doubt, no chain
         return _refused("internal_error")

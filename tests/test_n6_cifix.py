@@ -10,11 +10,13 @@ from pathlib import Path
 from jarvis import n6_cifix, work_supervisor
 from jarvis.n6_cifix import NOTE, REASONS, decide
 from jarvis.n6_cifix import decide_ci
-from jarvis.n6_ci_watch import CiVerdict
+from jarvis.n6_ci_watch import CiVerdict, KnownRed, ci_verdict
+from tests.test_n6_ci_watch import FAIL_TEXT, REQUIRED, X, Y, green_doc, run
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
 ID = "tests.test_alpha.AlphaTests.test_one"
+KID = "tests.test_beta.BetaTests.test_known"
 CAND = {"event": "int_candidate", "int": "INT94", "sha": SHA}
 REC = {"event": "fix_proposed", "int": "INT94", "sha": SHA, "failing": [ID], "chain": 1}
 
@@ -287,39 +289,44 @@ class FailureClassTests(_Base):
 
 
 class TypedCiVerdictTests(_Base):
-    """N6ROWG23: a typed G22 CiVerdict reaches the same decision; only "red" proposes."""
+    """N6ROWG23: a typed G22 CiVerdict reaches the same decision; only "red" proposes.
+    N6ROWG23FIX: the G22 KNOWN-RED list is required; a red with no novel id never proposes."""
 
     def ci(self, state: str = "red", ids: object = (ID,), sha: str = SHA) -> CiVerdict:
         return CiVerdict(sha, state, "r", ("shard 1/2",), ids)  # type: ignore[arg-type]
 
+    def go(self, ci: object, requester: str = "INT94", rows: tuple[object, ...] = (CAND,),
+           known: object = ()) -> n6_cifix.Result:
+        return decide_ci(ci, "INT94", requester, ledger(*rows), known)
+
     def test_red_ci_verdict_proposes_the_same_chain(self) -> None:
-        r = decide_ci(self.ci(), "INT94", "INT94", ledger(CAND))
+        r = self.go(self.ci())
         self.assertEqual(r, decide(verdict(), ledger(CAND)))
         self.assertEqual(r.record, REC)
+        self.assertEqual(self.go(self.ci(), known=[KnownRed(KID, "E: x")]), r)  # unrelated known
 
     def test_red_ci_verdict_at_the_cap_needs_a_decision(self) -> None:
-        self.assertEqual(decide_ci(self.ci(), "INT94", "INT94", ledger(CAND, REC, *fixes(2))),
+        self.assertEqual(self.go(self.ci(), rows=(CAND, REC, *fixes(2))),
                          n6_cifix.Result("decision_needed", "fix_cap_reached"))
-        self.refused(decide_ci(self.ci(), "INT94", "INT94", ledger(CAND, REC, *fixes(1))),
-                     "chain_exists")
+        self.refused(self.go(self.ci(), rows=(CAND, REC, *fixes(1))), "chain_exists")
 
     def test_non_red_states_never_propose(self) -> None:
         for state in ("green", "pending", "rerun-pending", "unknown", "RED", ""):
             with self.subTest(state=state):
-                self.refused(decide_ci(self.ci(state), "INT94", "INT94", ledger(CAND)),
-                             "ci_not_red")
-        self.refused(decide_ci(self.ci("known-red-only"), "INT94", "INT94", ledger(CAND)),
-                     "only_known_red")
+                self.refused(self.go(self.ci(state)), "ci_not_red")
+        self.refused(self.go(self.ci("known-red-only")), "only_known_red")
 
     def test_red_without_test_ids_or_wrong_sha_or_fix_lane_refused(self) -> None:
-        self.refused(decide_ci(self.ci(ids=()), "INT94", "INT94", ledger(CAND)),
-                     "no_failing_ids")
-        self.refused(decide_ci(self.ci(sha="b" * 40), "INT94", "INT94", ledger(CAND)),
-                     "sha_mismatch")
-        self.refused(decide_ci(self.ci(), "INT94", "INT94-fix1", ledger(CAND)),
-                     "requester_is_fix_lane")
-        self.refused(decide_ci(self.ci(ids=None), "INT94", "INT94", ledger(CAND)),
-                     "internal_error")
+        self.refused(self.go(self.ci(ids=())), "no_failing_ids")
+        self.refused(self.go(self.ci(sha="b" * 40)), "sha_mismatch")
+        self.refused(self.go(self.ci(), requester="INT94-fix1"), "requester_is_fix_lane")
+        self.refused(self.go(self.ci(ids=None)), "bad_failing_ids")
+
+    def test_test_ids_pass_unchanged_so_only_list_or_tuple_is_accepted(self) -> None:
+        for ids in ({ID: 1}, {ID}, frozenset({ID}), (i for i in (ID,)), ID):
+            with self.subTest(ids=type(ids).__name__):
+                self.refused(self.go(self.ci(ids=ids)), "bad_failing_ids")
+        self.refused(self.go(self.ci(ids=(ID,) * (n6_cifix.MAX_IDS * 4 + 1))), "too_many_ids")
 
     def test_not_a_typed_verdict_refused(self) -> None:
 
@@ -328,7 +335,47 @@ class TypedCiVerdictTests(_Base):
 
         for bad in (None, verdict(), Fake(), "red"):
             with self.subTest(bad=type(bad).__name__):
-                self.refused(decide_ci(bad, "INT94", "INT94", ledger(CAND)), "bad_verdict")
+                self.refused(self.go(bad), "bad_verdict")
+
+    def test_unparsed_red_with_only_known_ids_is_only_known_red(self) -> None:
+        def checks(conclusion: str, text: str) -> str:
+            return green_doc(**{"shard 1/2": run("shard 1/2", conclusion=conclusion, text=text)})
+
+        cases = {conclusion: checks(conclusion, FAIL_TEXT)
+                 for conclusion in ("timed_out", "cancelled", "neutral")}
+        cases["stray_text"] = checks("failure", "lint: 2 errors\n" + FAIL_TEXT)
+        for name, doc in cases.items():
+            with self.subTest(case=name):
+                ci = ci_verdict(SHA, required=REQUIRED, checks=doc, known_red=[X, Y])
+                self.assertEqual((ci.verdict, ci.test_ids), ("red", (X.test_id, Y.test_id)))
+                self.refused(self.go(ci, known=[X, Y]), "only_known_red")
+                self.refused(self.go(ci, known=(Y, X)), "only_known_red")
+                self.refused(self.go(ci, known={X, Y}), "only_known_red")
+
+    def test_duplicate_or_class_level_known_ids_are_only_known_red(self) -> None:
+        self.refused(self.go(self.ci(ids=(ID, ID)), known=[KnownRed(ID, "E: x")]),
+                     "only_known_red")
+        self.refused(self.go(self.ci(), known=[KnownRed(ID.rsplit(".", 1)[0], "E: x")]),
+                     "only_known_red")
+        # a known id failing with a new signature is G22 red; id-level filter refuses (no chain)
+        self.refused(self.go(self.ci(), known=[KnownRed(ID, "E: other")]), "only_known_red")
+
+    def test_mixed_red_proposes_only_the_novel_ids(self) -> None:
+        r = self.go(self.ci(ids=(KID, ID)), known=[KnownRed(KID, "E: x")])
+        self.assertEqual((r.outcome, r.proposal["failing"], r.record), ("propose", [ID], REC))
+        self.assertEqual(self.go(self.ci(ids=(KID, ID)), rows=(CAND, REC),
+                                 known=[KnownRed(KID, "E: x")]),
+                         n6_cifix.Result("propose", "proposed", r.proposal, None))
+
+    def test_bad_known_red_list_refused(self) -> None:
+        good = KnownRed(ID, "E: x")
+        for bad in (None, "x", ID, {ID: good}, (k for k in (good,)), [ID], [good, None],
+                    [good, (ID, "E: x")], [KnownRed("", "E: x")],
+                    [KnownRed("not an id!", "E: x")], [KnownRed(1, "E: x")]):  # type: ignore[arg-type]
+            with self.subTest(bad=repr(bad)[:60]):
+                self.refused(self.go(self.ci(), known=bad), "bad_verdict")
+        with self.assertRaises(TypeError):
+            decide_ci(self.ci(), "INT94", "INT94", ledger(CAND))  # type: ignore[call-arg]
 
 
 class ShadowTests(unittest.TestCase):
