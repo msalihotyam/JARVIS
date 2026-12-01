@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from jarvis import n6_ffrehearse as m
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 _AT = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 _STEPS = ["sandbox", "seed", "deploy", "fast_forward", "verify_tree", "deploy", "rollback",
@@ -425,6 +426,189 @@ class FfRehearseTests(unittest.TestCase):
         self.assertEqual("refused", box.result().status)
         self.assertEqual(["sandbox", "seed", "rollback", "verify_rollback"],
                          [r.step for r in box.result().receipts])
+
+
+def _key1(sha: str) -> tuple[str, bytes]:
+    return (f"push-{sha}-ci1",
+            f"KEY1 v1 sha={sha} ci=ci/ci1 lane=orch by=conveyor checks=ci at=2026-11-24T12:00:00Z\n"
+            .encode("ascii"))
+
+
+def _healthy(_app: Path) -> object:
+    return True
+
+
+def _ten(_app: Path) -> object:
+    return 10
+
+
+class PromoteTests(unittest.TestCase):
+    """R20 two-key deploy: one key refused; a failed health check leaves the previous version at schema 10."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(os.path.realpath(tmp.name))
+
+    def _ready(self, *, installed: bool = True, ff: bool = True) -> tuple[m.Sandbox, str, str]:
+        """v1 installed, sandbox main fast-forwarded to v2 (key 2 holds for v2)."""
+        box = m.open_sandbox(self.base, clock=_clock)
+        assert isinstance(box, m.Sandbox), box
+        seeded = box.seed()
+        assert seeded is not None, box.receipts
+        v1, v2 = seeded
+        if installed:
+            assert box.deploy(box.install, v1) == "pass", box.receipts
+        if ff:
+            assert box.fast_forward(box.repo, v2) == "pass", box.receipts
+        return box, v1, v2
+
+    def _version(self, box: m.Sandbox) -> str:
+        return (box.install / "VERSION").read_text(encoding="ascii").strip()
+
+    def _untouched(self, box: m.Sandbox, v1: str) -> None:
+        self.assertEqual(v1, self._version(box))
+        self.assertEqual({"app", "VERSION"}, {p.name for p in box.install.iterdir()})
+
+    def test_two_keys_and_a_healthy_update_promote(self) -> None:
+        box, v1, v2 = self._ready()
+        self.assertEqual("pass", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+        self.assertEqual(["promote", "deploy", "health"], [r.step for r in box.receipts[-3:]])
+        self.assertEqual(v2, self._version(box))
+        self.assertEqual(b"two\n", (box.install / "app" / "a.txt").read_bytes())
+        self.assertTrue((box.install / "previous" / "gone.txt").is_file())  # v1 kept runnable
+        self.assertEqual(f"{v1}\n", (box.install / "PREVIOUS_VERSION").read_text(encoding="ascii"))
+
+    def test_key1_missing_is_one_key_refused_and_nothing_written(self) -> None:
+        box, v1, v2 = self._ready()
+        self.assertEqual("refused", box.promote(box.install, v2, f"push-{v2}-ci1", None, _healthy, _ten))
+        self.assertIn("one key only", box.receipts[-1].detail)
+        self._untouched(box, v1)
+
+    def test_key2_missing_is_one_key_refused_and_nothing_written(self) -> None:
+        box, v1, v2 = self._ready(ff=False)  # valid key 1, but main was never fast-forwarded to v2
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+        self.assertIn("key 2", box.receipts[-1].detail)
+        self._untouched(box, v1)
+
+    def test_key2_unreadable_is_unknown(self) -> None:
+        box, v1, v2 = self._ready()
+        box.git = _no_git(box.root)
+        self.assertEqual("unknown", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+        self._untouched(box, v1)
+
+    def test_bad_key1_is_refused_never_raises(self) -> None:
+        box, v1, v2 = self._ready()
+        name, good = _key1(v2)
+
+        class S(str):
+            pass
+
+        records: list[object] = [good.decode("ascii"), bytearray(good), memoryview(good), b"", b"\xff\n",
+                                 b"KEY1 v1 sha=" + v2.encode() + b" by=worker\n", b"A" * 5000,
+                                 good.replace(b"ci=ci/ci1", b"ci=ci/other"), *HOSTILE_NUMBERS]
+        each(self, records, lambda rec: self.assertEqual(
+            "refused", box.promote(box.install, v2, name, rec, _healthy, _ten)))
+        names: list[object] = [S(name), name.upper(), f"push-{v1}-ci1", *HOSTILE_TEXT, *HOSTILE_NUMBERS]
+        each(self, names, lambda nm: self.assertEqual(
+            "refused", box.promote(box.install, v2, nm, good, _healthy, _ten)))
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v1), _healthy, _ten))
+        self.assertIn("another commit", box.receipts[-1].detail)  # key 1 for v1 never deploys v2
+        self._untouched(box, v1)
+
+    def test_failed_health_runs_previous_at_schema_10(self) -> None:
+        box, v1, v2 = self._ready()
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), lambda _a: False, _ten))
+        self.assertEqual(["promote", "deploy", "rollback", "health"], [r.step for r in box.receipts[-4:]])
+        self.assertIn("previous running, schema 10", box.receipts[-1].detail)
+        self.assertEqual(v1, self._version(box))
+        self.assertTrue((box.install / f"failed-{v2}").is_dir())  # kept, never deleted
+        self.assertEqual("pass", box.verify_rollback(box.install, v1))
+
+    def test_health_must_be_exactly_true_and_a_raising_probe_rolls_back(self) -> None:
+        def boom(_app: Path) -> object:
+            raise RuntimeError("probe crashed")
+
+        def check(probe: object) -> None:
+            box, v1, v2 = self._ready()
+            self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), probe, _ten))  # type: ignore[arg-type]
+            self.assertEqual(v1, self._version(box))
+
+        each(self, [lambda _a: 1, lambda _a: "True", lambda _a: None, boom, None], check)
+
+    def test_new_schema_not_exactly_10_rolls_back(self) -> None:
+        def check(bad: object) -> None:
+            box, v1, v2 = self._ready()
+
+            def schema(app: Path) -> object:  # v1 has gone.txt, v2 does not
+                if (app / "gone.txt").exists():
+                    return 10
+                if bad == "raise":
+                    raise ValueError("unreadable")
+                return bad
+
+            self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), _healthy, schema))
+            self.assertEqual(v1, self._version(box))
+
+        each(self, [11, True, 10.0, "10", "raise"], check)
+
+    def test_restored_version_not_at_schema_10_is_unknown(self) -> None:
+        box, v1, v2 = self._ready()  # the seeded trees carry no jarvis/memory.py: default reader -> None
+        self.assertEqual("unknown", box.promote(box.install, v2, *_key1(v2), _healthy))
+        self.assertEqual("health", box.receipts[-1].step)
+        self.assertEqual(v1, self._version(box))
+
+    def test_previous_swapped_for_a_junction_during_health_is_refused(self) -> None:
+        box, _v1, v2 = self._ready()
+        outside = self.base / "outside"
+        outside.mkdir()
+        (outside / "x.txt").write_bytes(b"keep\n")
+
+        def swap(_app: Path) -> object:
+            (box.install / "previous").rename(self.base / "moved")
+            _junction(outside, box.install / "previous")
+            return False
+
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), swap, _ten))
+        self.assertEqual("rollback", box.receipts[-1].step)
+        self.assertEqual(["x.txt"], [p.name for p in outside.iterdir()])
+        self.assertEqual(b"keep\n", (outside / "x.txt").read_bytes())
+
+    def test_nothing_installed_to_fall_back_to_is_refused(self) -> None:
+        box, _v1, v2 = self._ready(installed=False)
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+        self.assertIn("fall back", box.receipts[-1].detail)
+        self.assertEqual([], list(box.install.iterdir()))
+
+    def test_bad_target_or_sha_never_raises(self) -> None:
+        box, v1, v2 = self._ready()
+        name, rec = _key1(v2)
+        self.assertEqual("refused", box.promote(self.base, v2, name, rec, _healthy, _ten))
+        self.assertEqual("refused", box.promote(Path(m.__file__).parent, v2, name, rec, _healthy, _ten))
+        each(self, [None, 7, b"x", *HOSTILE_NUMBERS], lambda t: self.assertIn(
+            box.promote(t, v2, name, rec, _healthy, _ten), ("refused", "unknown")))  # "1" is a path: refused
+        each(self, ["x", v2.upper(), v2 + "0", *HOSTILE_NUMBERS], lambda s: self.assertEqual(
+            "unknown", box.promote(box.install, s, name, rec, _healthy, _ten)))
+        self._untouched(box, v1)
+
+    def test_schema_reader(self) -> None:
+        app = self.base / "app"
+        (app / "jarvis").mkdir(parents=True)
+        mem = app / "jarvis" / "memory.py"
+        self.assertIsNone(m.schema_version(app))  # missing
+        mem.write_text('"""x"""\nSCHEMA_VERSION = 10\n', encoding="utf-8")
+        self.assertEqual(10, m.schema_version(app))
+        for text in ["SCHEMA_VERSION = 10\nSCHEMA_VERSION = 10\n", "SCHEMA_VERSION = 1e1\n",
+                     "SCHEMA_VERSION = 10  # x\n", "x = 1\n"]:
+            mem.write_text(text, encoding="utf-8")
+            self.assertIsNone(m.schema_version(app), text)
+        mem.write_bytes(b"SCHEMA_VERSION = 10\n\xff\n")
+        self.assertIsNone(m.schema_version(app))  # not utf-8
+        mem.write_text("SCHEMA_VERSION = 10\n", encoding="utf-8")
+        link = self.base / "link"
+        _junction(app, link)
+        self.assertIsNone(m.schema_version(link))
+        each(self, [str(app), None, *HOSTILE_NUMBERS], lambda a: self.assertIsNone(m.schema_version(a)))
 
 
 if __name__ == "__main__":

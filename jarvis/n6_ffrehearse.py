@@ -8,7 +8,9 @@ conveyor's ``fast_forward`` makes (on main, clean, candidate descends from
 HEAD), verifies the tree, "deploys" by exporting the commit into
 ``install/app`` with a ``VERSION`` marker beside it, rolls back to the previous
 version by renames, and verifies the restored tree byte for byte against a
-fresh export of the previous commit.
+fresh export of the previous commit. ``promote`` is the two-key deploy: an
+approval record plus deterministic checks, then a health check whose failure
+rolls back so the previous version runs at schema 10.
 
 Fail closed: every step refuses a path whose realpath is not the sandbox's own
 repo or install dir, and a path overlapping the repo JARVIS runs from (JARVIS
@@ -175,6 +177,31 @@ def manifest(tree: Path) -> dict[str, str] | None:
 
 def _raise(exc: OSError) -> None:
     raise exc
+
+
+def schema_version(app: object) -> int | None:
+    """``SCHEMA_VERSION`` of the tree at ``app`` (one plain ``= <int>`` line in ``jarvis/memory.py``), else ``None``."""
+    if not isinstance(app, Path):
+        return None
+    try:
+        if _linked(app):
+            return None
+        text = _plain(app, "jarvis/memory.py").read_text(encoding="utf-8")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    found = re.findall(r"(?m)^SCHEMA_VERSION[ \t]*=[ \t]*([0-9]{1,6})[ \t]*\r?$", text)
+    return int(found[0]) if len(found) == 1 else None
+
+
+def _ask(probe: Callable[[Path], object], app: Path) -> object:
+    try:
+        return probe(app)
+    except Exception:  # noqa: BLE001 - an injected probe that fails is a failed check, never a crash
+        return None
+
+
+def _is_ten(value: object) -> bool:
+    return type(value) is int and value == 10
 
 
 class Sandbox:
@@ -390,6 +417,53 @@ class Sandbox:
         if have != want:
             return self._note(step, "refused", "restored tree is not byte-equal")
         return self._note(step, "pass", f"{len(want)} files byte-equal at {sha[:12]}")
+
+    def promote(self, install: object, sha: object, approval_name: object, approval: object,
+                health: Callable[[Path], object],
+                schema: Callable[[Path], object] = schema_version) -> Status:
+        """Two-key deploy of ``sha`` with a health check; a failing update leaves the previous version running.
+
+        Key 1 is a ``KEY1 v1`` approval record naming ``sha`` (``n6_pushgate.key1_refusal``);
+        key 2 is deterministic: ``sha`` is the sandbox ``main`` and HEAD's tree is its tree.
+        One key alone is refused and nothing is written. An installed version must exist to
+        fall back to. After the deploy ``health(app)`` must return exactly ``True`` and
+        ``schema(app)`` exactly ``10``; anything else, an exception included, rolls back,
+        and the restored version must read schema 10. Never raises on bad input.
+        """
+        step = "promote"
+        refusal = self._target(step, install, self.install) or self._sha(step, sha) or self._no_links(
+            step, "app", "previous", "VERSION")
+        if refusal is not None:
+            return refusal
+        assert type(sha) is str
+        from jarvis.n6_pushgate import key1_refusal  # here, not at the top: n6_pushgate imports this module
+
+        why, header = key1_refusal(approval_name, approval)
+        if header is None:
+            return self._note(step, "refused", f"one key only: {why}")
+        if header["sha"] != sha:
+            return self._note(step, "refused", "key 1 approves another commit")
+        try:
+            main, have, want = self._head(_MAIN), self._head("HEAD^{tree}"), self._head(f"{sha}^{{tree}}")
+        except GitUnavailable as exc:
+            return self._note(step, "unknown", f"key 2: {exc}")
+        if main is None or have is None or want is None:
+            return self._note(step, "unknown", "key 2: main or tree is unreadable")
+        if main != sha or have != want:
+            return self._note(step, "refused", "key 2: sha is not the fast-forwarded main tree")
+        if not ((self.install / "app").is_dir() and (self.install / "VERSION").is_file()):
+            return self._note(step, "refused", "no installed version to fall back to")
+        self._note(step, "pass", "key 1 and key 2 held")
+        if self.deploy(install, sha) != "pass":
+            return self.receipts[-1].status
+        app = self.install / "app"
+        if _ask(health, app) is True and _is_ten(_ask(schema, app)):
+            return self._note("health", "pass", f"{sha[:12]} healthy at schema 10")
+        if self.rollback(install) != "pass":
+            return self.receipts[-1].status
+        if not _is_ten(_ask(schema, app)):
+            return self._note("health", "unknown", "previous version restored but schema is not 10")
+        return self._note("health", "refused", "update failed its check: previous running, schema 10")
 
     def result(self) -> Rehearsal:
         """``pass`` only when every recorded step passed; else the first non-pass status."""
