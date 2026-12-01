@@ -173,6 +173,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module == "dataclasses"
     if file_name == "dict_bind.py":  # FACEDICTBIND1 gap-only: the draft_insert sibling plus dataclasses
         return (module == "dataclasses" and names == {"dataclass"}) or (module == "jarvis.face" and names == {"draft_insert"})
+    if file_name == "draft_split.py":  # FACEDRAFTSPLIT1B gap-only: the frozen Split record only
+        return module == "dataclasses"
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -366,6 +368,19 @@ class StaticTests(unittest.TestCase):
                     continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
+
+    def test_draft_split_import_guard_stays_file_specific(self) -> None:  # FACEDRAFTSPLIT1B
+        self.assertTrue(_import_ok("draft_split.py", "dataclasses", {"dataclass"}))
+        for module in ("math", "re", "os", "socket", "subprocess", "jarvis.face.port", "jarvis.face.wire"):
+            with self.subTest(module=module):
+                self.assertFalse(_import_ok("draft_split.py", module, {module}))
+        # The branch narrows only draft_split.py: a plain face file keeps the generic pure set, and the refused
+        # modules stay refused for other plain files too.
+        for name in ("geometry.py", "draft_splitter.py", "split.py"):
+            with self.subTest(file=name):
+                self.assertTrue(_import_ok(name, "math", {"math"}))
+                for module in ("socket", "subprocess", "jarvis.face.port"):
+                    self.assertFalse(_import_ok(name, module, {module}))
 
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
