@@ -423,10 +423,16 @@ def bind_receipt(receipt_json: object, review_json: object, required: object,
             receipt = EvidenceReceipt.from_json(receipt_json)
         except (ValueError, TypeError, RecursionError, OverflowError):
             return ReceiptBinding(False, "receipt_invalid")
+        # Snapshot then judge: bytes/memoryview/str would pass as int or char sets (fail-open).
+        paths = [tuple(p) if type(p) in (list, tuple, set, frozenset) else None
+                 for p in (changed_files, commit_files, dirty_paths)]
+        if any(p is None or any(type(f) is not str or not f for f in p) for p in paths):
+            return ReceiptBinding(False, "malformed")
+        if type(required) is dict:
+            required = dict(required)
         verdict = receipt_verdict(required, records, final_sha, key=key,  # type: ignore[arg-type]
-                                  changed_files=changed_files,  # type: ignore[arg-type]
-                                  commit_files=commit_files,  # type: ignore[arg-type]
-                                  dirty_paths=dirty_paths)  # type: ignore[arg-type]
+                                  changed_files=paths[0], commit_files=paths[1],
+                                  dirty_paths=paths[2])
         if verdict.verdict != PASS or type(required) is not dict:
             return ReceiptBinding(False, "not_pass", verdict)
         if receipt.verdict != "passed" or receipt.exit_code != 0:

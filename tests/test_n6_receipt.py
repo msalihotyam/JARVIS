@@ -268,13 +268,14 @@ class N6ReceiptTests(unittest.TestCase):
     # --- G09 (R06 B2+): receipt bound to signed check records and a signed review.
 
     def bind(self, receipt=DEFAULT, review=DEFAULT, *, records=DEFAULT, sha=SHA, head=SHA,
-             worker="worker-session", key=KEY, dirty=(), diff=DIFF, check=RECEIPT_ARGV):
+             worker="worker-session", key=KEY, dirty=(), diff=DIFF, check=RECEIPT_ARGV,
+             changed=FILES, committed=FILES):
         return bind_receipt(
             g09_receipt() if receipt is DEFAULT else receipt,
             g09_review() if review is DEFAULT else review,
             REQUIRED, both() if records is DEFAULT else records, sha, head, key=key,
-            judged_diff_sha=diff, check_argv=check, worker_session=worker, changed_files=FILES,
-            commit_files=FILES, dirty_paths=dirty)
+            judged_diff_sha=diff, check_argv=check, worker_session=worker, changed_files=changed,
+            commit_files=committed, dirty_paths=dirty)
 
     def assert_refused(self, code, **kw):
         result = self.bind(**kw)
@@ -388,6 +389,24 @@ class N6ReceiptTests(unittest.TestCase):
                                   commit_files=FILES, dirty_paths=())
             self.assertFalse(result.ok)
         self.assert_refused("not_pass", dirty=("jarvis/x.py",))
+        # CDX-N6ROWG09FIX2 F1/F2: path collections are exact containers of non-empty str.
+        self.assert_refused("malformed", changed=b"ab", committed=b"ba")
+        self.assert_refused("malformed", changed=b"x.py", committed=b"a.py,x")
+        grid = memoryview(b"abcd").cast("B", (2, 2))
+        paths = (b"x", bytearray(b"x"), memoryview(b"x"), grid, "jarvis/x.py", None, 0,
+                 {"jarvis/x.py": 1}, iter(FILES), type("L", (list,), {})(FILES),
+                 ["jarvis/x.py", b"x"], ("jarvis/x.py", None), [""], [Sub("jarvis/x.py")],
+                 {b"x"}, frozenset({1}), [["jarvis/x.py"]], (grid,))
+        for value in paths:
+            for field in ("changed", "committed", "dirty"):
+                with self.subTest(field=field, value=repr(value)[:40]):
+                    self.assert_refused("malformed", **{field: value})
+        self.assert_refused("malformed", changed=grid, committed=grid, dirty=grid)
+        for kind in (list, tuple, set, frozenset):
+            with self.subTest(kind=kind.__name__):
+                self.assertTrue(self.bind(changed=kind(FILES), committed=kind(FILES)).ok)
+                self.assert_refused("not_pass", changed=kind(FILES + ("y.py",)),
+                                    committed=kind(FILES))
 
     def test_ok_g09_receipt_bound_to_signed_checks_and_review(self):
         result = self.bind()
