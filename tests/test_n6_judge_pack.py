@@ -29,7 +29,9 @@ sys.modules["n6_judge_pack"] = pack
 _SPEC.loader.exec_module(pack)
 
 from jarvis import dora_screen  # noqa: E402
-from jarvis.n6_kpi import KpiRow, LimitedEvent, record, record_limited  # noqa: E402
+from jarvis.n6_kpi import (KpiRow, LimitedEvent, SliceEnd, ensure_slice_end_table,  # noqa: E402
+                           record, record_limited, record_slice_end)
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
 
 e8 = pack.e8
 AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -93,6 +95,7 @@ class JudgePackTest(unittest.TestCase):
         sums = (self.root / "dev" / "n6" / "acceptance" / "SHA256SUMS").read_text().split()[0]
         self.assertIn(f"PINNED SHA256: {sums} (verified against SHA256SUMS)", text)
         for header in ("## Acceptance set", "## Per-case inputs and observed verdicts",
+                       "## Per-slice end rows (n6_slice_end)",
                        "## E8 report", "## E8 measures vs N6BASE1", "## Open disagreements",
                        "## Verdicts"):
             self.assertIn(header, text)
@@ -477,6 +480,110 @@ class JudgePackTest(unittest.TestCase):
         self.assertEqual(code, 0, said)
         text = _packet(self.root).read_text(encoding="utf-8")
         self.assertIn(f"PINNED SHA256: {e8.load_set(real)[0]}", text)
+
+
+SECTION = "## Per-slice end rows (n6_slice_end)"
+T0 = 1767225600.0  # fixed epoch (2026-01-01 UTC); tests never read the wall clock
+ONE = ("SLICE `N6S1` started_at=`1.767e+09` ended_at=`1.767e+09` lane_count=`3` fix_rounds=`0`"
+       " verdict=`PASS` tokens=`1.2e+04`")
+UNKNOWN = " ".join(f"{f}=unknown" for f in pack.SLICE_END_FIELDS)
+
+
+def _ends(root: Path, *rows: dict, table: bool = True) -> None:
+    """Write n6_slice_end rows into the fixture's temp KPI db (never data/jarvis.db)."""
+    with contextlib.closing(sqlite3.connect(root / "build" / "n6" / "kpi.db")) as connection:
+        if table:
+            ensure_slice_end_table(connection)
+        for row in rows:
+            record_slice_end(connection, **row)
+        connection.commit()
+
+
+def _section(text: str) -> list[str]:
+    start = text.index(SECTION)
+    return text[start:text.index("\n\n", start)].splitlines()[1:]
+
+
+def _without_section(text: str) -> str:
+    start = text.index(SECTION)
+    return text[:start] + text[text.index("\n\n", start) + 2:]
+
+
+class SliceEndSectionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def _build(self, root: Path | None = None) -> str:
+        code, said = _main(root or self.root)
+        self.assertEqual(code, 0, said)
+        return _packet(root or self.root).read_text(encoding="utf-8")
+
+    def test_table_absent_reads_veri_yok(self) -> None:
+        _fixture(self.root)
+        self.assertEqual(_section(self._build()), ["veri yok"])
+
+    def test_empty_table_reads_veri_yok(self) -> None:
+        _fixture(self.root)
+        _ends(self.root)
+        self.assertEqual(_section(self._build()), ["veri yok"])
+
+    def test_one_row(self) -> None:
+        _fixture(self.root)
+        _ends(self.root, {"slice_id": "N6S1", "started_at": T0, "ended_at": T0 + 3600,
+                          "lane_count": 3, "fix_rounds": 0, "verdict": "PASS", "tokens": 12000})
+        self.assertEqual(_section(self._build()), [ONE])
+
+    def test_thousand_rows(self) -> None:
+        _fixture(self.root)
+        _ends(self.root, *({"slice_id": f"N6S{i:04d}", "started_at": T0 + i, "ended_at": T0 + 2 * i,
+                            "lane_count": i % 30, "fix_rounds": i % 4, "verdict": "PASS",
+                            "tokens": i * 1000} for i in range(1000)))
+        lines = _section(self._build())
+        self.assertEqual(len(lines), 1000)
+        self.assertTrue(all(line.startswith("SLICE `N6S") for line in lines))
+
+    def test_every_field_missing_reads_unknown_never_zero(self) -> None:
+        _fixture(self.root)
+        _ends(self.root, {"slice_id": "N6S1"}, {"slice_id": "N6S2", "verdict": "eksik"},
+              {"slice_id": "N6S3", "verdict": " EKSIK "})
+        self.assertEqual(_section(self._build()), [f"SLICE `N6S{i}` {UNKNOWN}" for i in (1, 2, 3)])
+
+    def test_null_and_eksik_fields_unit(self) -> None:
+        self.assertEqual(pack._end(SliceEnd("N6S1", None, None, None, None, None, None)),
+                         f"SLICE `N6S1` {UNKNOWN}")
+        self.assertEqual(pack._end(SliceEnd("N6S1", T0, T0 + 3600, 3, 0, "eksik", 12000)),
+                         ONE.replace("verdict=`PASS`", "verdict=unknown"))
+        self.assertIn("fix_rounds=`0`", pack._end(SliceEnd("N6S1", None, None, None, 0, None, None)))
+
+    def test_existing_output_unchanged_apart_from_the_section(self) -> None:
+        _fixture(self.root)
+        before = self._build()
+        _ends(self.root, {"slice_id": "N6S1", "started_at": T0, "verdict": "FAIL"})
+        after = self._build()
+        self.assertNotEqual(before, after)
+        self.assertEqual(_without_section(before), _without_section(after))
+        self.assertNotIn(SECTION, _without_section(after))
+
+    def test_hostile_numbers_read_unknown_or_a_value(self) -> None:
+        def check(value: object) -> None:
+            root = Path(tempfile.mkdtemp(dir=self.root))
+            _fixture(root)
+            _ends(root, {"slice_id": "N6S1", **{f: value for f in pack.SLICE_END_FIELDS if f != "verdict"}})
+            lines = _section(self._build(root))
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("SLICE `N6S1` "), lines[0])
+        each(self, HOSTILE_NUMBERS, check)
+
+    def test_hostile_verdict_text_never_raises(self) -> None:
+        def check(value: object) -> None:
+            root = Path(tempfile.mkdtemp(dir=self.root))
+            _fixture(root)
+            _ends(root, {"slice_id": "N6S1", "verdict": value})
+            code, said = _main(root)
+            self.assertIn(code, (0, 2), said)
+        each(self, HOSTILE_TEXT, check)
 
 
 if __name__ == "__main__":

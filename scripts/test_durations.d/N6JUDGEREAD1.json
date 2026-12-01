@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_judge_pack.JudgePackTest": 2.6,
+  "tests.test_n6_judge_pack.SliceEndSectionTest": 7.2,
+  "tests.test_n6_kpi.N6KpiTests": 1.0,
+  "tests.test_n6_kpi.SliceEndTests": 1.0
+ }
+}

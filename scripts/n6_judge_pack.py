@@ -27,6 +27,7 @@ import stat
 import sys
 import tempfile
 import unicodedata
+from contextlib import closing
 from pathlib import Path
 from typing import cast
 
@@ -35,7 +36,8 @@ sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # and the sibling E8 report
 import n6_e8_report as e8  # noqa: E402
 from jarvis.dora_screen import screen  # noqa: E402
-from jarvis.n6_kpi import KpiRow, LimitedEvent, limited_events, rows as read_rows  # noqa: E402
+from jarvis.n6_kpi import (  # noqa: E402
+    SLICE_END_FIELDS, KpiRow, LimitedEvent, SliceEnd, limited_events, rows as read_rows, slice_ends)
 
 MISSING = "missing"
 OUT_NAME = "n6_judge_packet.md"  # not N6JUDGEPACK1.md: that is the lane report
@@ -129,9 +131,9 @@ def _plain_sidecar(path: Path, root: Path) -> bool:
     return True
 
 
-def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, ...]]:
-    """Rows and limited events from a private copy of ``db``: sqlite never opens beside the source
-    (a WAL open would create or write -shm/-wal there, through any planted link)."""
+def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, ...], tuple[SliceEnd, ...]]:
+    """Rows, limited events and slice end rows from a private copy of ``db``: sqlite never opens
+    beside the source (a WAL open would create or write -shm/-wal there, through any planted link)."""
     source = _not_operator(db, root)
     if not source.is_file():
         raise PackError(f"refused: no KPI database {db.name}")
@@ -150,7 +152,9 @@ def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, 
             # -wal carries rows; -shm is an index sqlite rebuilds; an empty -journal is no journal.
             if suffix == "-wal":
                 Path(tmp, "kpi.db" + suffix).write_bytes(sidecar.read_bytes())
-        return read_rows(copy), limited_events(copy)
+        with closing(sqlite3.connect(copy)) as connection:
+            ends = slice_ends(connection)
+        return read_rows(copy), limited_events(copy), ends
 
 
 def _baseline(path: Path, root: Path) -> tuple[dict[str, dict[str, object]] | None, str]:
@@ -203,6 +207,20 @@ def _row(row: KpiRow | None) -> str:
             f" origin={_v(row.origin)}")
 
 
+def _end(end: SliceEnd) -> str:
+    """One n6_slice_end row; a NULL field or an 'eksik' verdict reads 'unknown', never 0."""
+    cells = []
+    for field in SLICE_END_FIELDS:
+        value = getattr(end, field)
+        if value is None or (field == "verdict" and str(value).strip().casefold() == "eksik"):
+            cells.append(f"{field}=unknown")
+        else:
+            # numbers as .4g: a long digit run (epoch seconds, big token counts) trips the
+            # deny screen's phone/id shapes; small counts still print exactly
+            cells.append(f"{field}={_v(value if isinstance(value, str) else f'{value:.4g}')}")
+    return f"SLICE {_v(end.slice_id)} " + " ".join(cells)
+
+
 def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str:
     """The packet text; raises PackError (nothing written) on any refused input."""
     set_path = _not_operator(acceptance_set, root)
@@ -211,7 +229,7 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str
         pinned, slice_ids = e8.load_set(set_path)
     except e8.SetError as error:
         raise PackError(f"refused: acceptance set: {error}") from error
-    rows, limited = _kpi(kpi_db, root)
+    rows, limited, ends = _kpi(kpi_db, root)
     groups, base_sha = _baseline(baseline, root)
     code, e8_text = e8.report(rows, set_path, limited)
     if code == 2:
@@ -243,6 +261,8 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str
             if n6_row is not None and (event.verdict == "PASS") != n6_row.passed:
                 notes.append(f"{_v(slice_id)}: limited run {_v(event.run_id)} verdict {_v(event.verdict)} but"
                              f" the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
+    # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
+    lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e) for e in ends] or ["veri yok"])
     lines += ["", "## E8 report (output of scripts/n6_e8_report.py, verbatim)",
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
     lines += [f"    {line}" for line in e8_text.splitlines()]
