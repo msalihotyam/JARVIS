@@ -100,12 +100,14 @@ def _os_pair(os: object) -> tuple[hotkey.Register, hotkey.Unregister] | hotkey.R
 
 def attach(app: object, on_toggle: object, os: object = None) -> Binding | Refused:
     """Bind TALK_KEY on app; a second attach returns the live binding, never a second registration."""
+    binding = None
     try:
         existing = _BOUND.get(id(app))
         if existing is not None and existing._app is app:
             return existing
-        if not all(callable(getattr(app, name, None))
-                   for name in ("installNativeEventFilter", "removeNativeEventFilter")):
+        if not (all(callable(getattr(app, name, None))
+                    for name in ("installNativeEventFilter", "removeNativeEventFilter"))
+                and callable(getattr(getattr(app, "aboutToQuit", None), "connect", None))):
             return Refused("Uygulama yerel olay süzgeci desteklemiyor.")
         if not callable(on_toggle):
             return Refused("Konuşma geçişi çağrılabilir değil.")
@@ -128,4 +130,8 @@ def attach(app: object, on_toggle: object, os: object = None) -> Binding | Refus
         _BOUND[id(app)] = binding
         return binding
     except Exception:
+        if binding is not None:  # a failure after registration must not leave the key or filter alive
+            binding.detach()
+            if binding.state != "off":  # the OS kept the key: a retry gets this binding to detach, never a second registration
+                _BOUND[id(app)] = binding
         return Refused("Konuşma kısayolu bağlanamadı.")

@@ -138,6 +138,74 @@ class BindTests(unittest.TestCase):
         os_.unregister.assert_called_once_with(hotkey._HOTKEY_ID)
         app.removeNativeEventFilter.assert_called_once()
 
+    def test_app_without_a_quit_signal_is_refused_before_registering(self):
+        no_signal = Mock(spec_set=["installNativeEventFilter", "removeNativeEventFilter"])
+        dead_signal = fake_app()
+        dead_signal.aboutToQuit = Mock(spec_set=[])
+        for app in (no_signal, dead_signal):
+            with self.subTest(app=app):
+                os_ = FakeOS()
+                self.assertIsInstance(hotkey_bind.attach(app, Mock(), os_.pair), hotkey_bind.Refused)
+                os_.register.assert_not_called()
+                app.installNativeEventFilter.assert_not_called()
+                self.assertNotIn(id(app), hotkey_bind._BOUND)
+
+    def assert_rolled_back_and_retry_registers_once(self, app, os_, toggle):
+        self.assertEqual((os_.register.call_count, os_.unregister.call_count), (1, 1))
+        self.assertNotIn(id(app), hotkey_bind._BOUND)
+        app.installNativeEventFilter.side_effect = None
+        app.aboutToQuit.connect.side_effect = None
+        app.removeNativeEventFilter.side_effect = None
+        retry = hotkey_bind.attach(app, toggle, os_.pair)
+        self.addCleanup(retry.detach)
+        self.assertEqual((retry.state, os_.register.call_count, os_.unregister.call_count), ("active", 2, 1))
+        toggle.assert_not_called()
+
+    def test_install_raising_after_register_rolls_the_key_back(self):
+        app = fake_app()
+        app.installNativeEventFilter.side_effect = RuntimeError("boom")
+        _, os_, toggle, result = self.bind(app=app)
+        self.assertIsInstance(result, hotkey_bind.Refused)
+        app.aboutToQuit.connect.assert_not_called()
+        self.assert_rolled_back_and_retry_registers_once(app, os_, toggle)
+
+    def test_quit_connect_raising_rolls_back_key_and_filter(self):
+        app = fake_app()
+        app.aboutToQuit.connect.side_effect = RuntimeError("boom")
+        _, os_, toggle, result = self.bind(app=app)
+        self.assertIsInstance(result, hotkey_bind.Refused)
+        filt = app.installNativeEventFilter.call_args.args[0]
+        app.removeNativeEventFilter.assert_called_once_with(filt)
+        self.assert_rolled_back_and_retry_registers_once(app, os_, toggle)
+
+    def test_a_filter_left_behind_after_rollback_never_toggles(self):
+        app = fake_app()
+        app.aboutToQuit.connect.side_effect = RuntimeError("boom")
+        app.removeNativeEventFilter.side_effect = RuntimeError("gone")
+        _, os_, toggle, result = self.bind(app=app)
+        self.assertIsInstance(result, hotkey_bind.Refused)
+        filt = app.installNativeEventFilter.call_args.args[0]
+        with patch.object(hotkey_msg, "from_native", return_value=hotkey._HOTKEY_ID):
+            self.assertEqual(filt.nativeEventFilter(QByteArray(GENERIC), 1234), (False, 0))
+        toggle.assert_not_called()
+        self.assert_rolled_back_and_retry_registers_once(app, os_, toggle)
+
+    def test_a_key_the_os_will_not_release_is_never_registered_twice(self):
+        for fail in ("install", "connect"):
+            with self.subTest(fail=fail):
+                app, os_ = fake_app(), FakeOS()
+                (app.installNativeEventFilter if fail == "install" else app.aboutToQuit.connect).side_effect = OSError()
+                os_.unregister.return_value = False
+                _, _, toggle, result = self.bind(app=app, os_=os_)
+                self.assertIsInstance(result, hotkey_bind.Refused)
+                kept = hotkey_bind.attach(app, toggle, os_.pair)
+                self.assertEqual((kept.state, os_.register.call_count), ("invalid", 1))
+                os_.unregister.return_value = True
+                kept.detach()
+                self.assertEqual(kept.state, "off")
+                self.assertNotIn(id(app), hotkey_bind._BOUND)
+                toggle.assert_not_called()
+
     def test_not_windows_is_off_and_installs_nothing(self):
         for injected in (None, FakeOS()):
             with self.subTest(injected=injected), patch.object(sys, "platform", "linux"):
