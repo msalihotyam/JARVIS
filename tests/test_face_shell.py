@@ -135,6 +135,11 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.connect": {"jarvis.face.connect"}, "jarvis.face.net_client": {"jarvis.face.net_client"}}
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
+# FACEHOTKEYBIND1 talk key binding: exactly what hotkey_bind.py imports (the native filter, two hotkey siblings, a log).
+HOTKEY_BIND_IMPORTS = {"__future__": {"annotations"}, "logging": {"logging"}, "sys": {"sys"},
+                       "dataclasses": {"dataclass"},
+                       "PySide6.QtCore": {"QAbstractNativeEventFilter", "QByteArray"},
+                       "jarvis.face": {"hotkey", "hotkey_msg"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -183,6 +188,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
         return module in {"sys", "ctypes.wintypes"} and names == {module}
+    if file_name == "hotkey_bind.py":  # FACEHOTKEYBIND1 gap-only: the exact import lines, nothing else
+        return HOTKEY_BIND_IMPORTS.get(module) == names
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
@@ -654,6 +661,26 @@ class StaticTests(unittest.TestCase):
                               ("ctypes.wintypes", {"MSG"}), ("socket", {"socket"})):
             with self.subTest(module=module, names=names):
                 self.assertFalse(_import_ok("hotkey_msg.py", module, names))
+
+    def test_the_hotkey_bind_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "hotkey_bind.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, HOTKEY_BIND_IMPORTS)
+        extras = (("logging", {"logging"}), ("jarvis.face", {"hotkey", "hotkey_msg"}),
+                  ("PySide6.QtCore", {"QAbstractNativeEventFilter", "QByteArray"}))
+        for path in FACE.rglob("*.py"):
+            if path.name == "hotkey_bind.py":
+                continue
+            for module, names in extras:
+                if path.name == "view.py" and module == "PySide6.QtCore":
+                    continue  # FACEVIEW1's existing allowance takes any QtCore name
+                with self.subTest(file=path.name, module=module):
+                    self.assertFalse(_import_ok(path.name, module, names))
+        for module, names in (("ctypes", {"ctypes"}), ("socket", {"socket"}), ("subprocess", {"subprocess"}),
+                              ("os", {"os"}), ("PySide6.QtCore", {"PySide6.QtCore"}), ("jarvis.face", {"port"}),
+                              ("jarvis.face", {"wire"}), ("jarvis.face.port", {"jarvis.face.port"}),
+                              ("jarvis.face", {"hotkey"}), ("PySide6.QtCore", {"QAbstractNativeEventFilter"})):
+            with self.subTest(module=module, names=names):
+                self.assertFalse(_import_ok("hotkey_bind.py", module, names))
 
     def test_the_service_config_branch_allows_exactly_its_own_stdlib_and_nothing_else(self) -> None:
         used = {m for m, _ in _imports((FACE / "service_config.py").read_text(encoding="utf-8"))}
