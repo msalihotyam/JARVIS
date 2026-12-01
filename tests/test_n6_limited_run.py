@@ -548,6 +548,24 @@ class LimitedEvidence(unittest.TestCase):
                          ["A-1: n6_slice_end record failed (RuntimeError)"])
         self.assertEqual(self.ends(), ())
 
+    def test_g07_a_slice_recorded_before_the_end_row_is_backfilled_once(self):
+        old = n6_kpi.LimitedEvent("A-0", "5", datetime.fromtimestamp(500.0, timezone.utc),
+                                  datetime.fromtimestamp(560.0, timezone.utc), "BLOCKED", "abcd1230")
+        n6_kpi.record_limited(self.n6 / "kpi.db", old)  # a live slice from before ee5e395: no end row
+        self.assertEqual(lr._emit(self.n6, "A-1", "7", 1000.0, 1060.0, "PASS", "abcd1234"), [])
+        want = (n6_kpi.SliceEnd("A-0", 500.0, 560.0, None, None, "BLOCKED", None),
+                n6_kpi.SliceEnd("A-1", 1000.0, 1060.0, None, None, "PASS", None))
+        self.assertEqual(self.ends(), want)
+        self.assertEqual(lr._emit(self.n6, "B-2", "9", 2000.0, 2060.0, "PASS", "abcd1235"), [])
+        self.assertEqual(self.ends()[:2], want)  # a later run resets nothing
+
+    def test_g07_neg_a_raising_backfill_never_fails_the_run_and_is_counted(self):
+        with mock.patch.object(lr.n6_kpi, "backfill_slice_ends", side_effect=sqlite3.DatabaseError("bad")):
+            notes = lr._emit(self.n6, "A-1", "7", 1000.0, 1060.0, "PASS", "abcd1234")
+        self.assertEqual(notes, ["A-1: n6_slice_end backfill failed (DatabaseError)"])
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual([e.slice_id for e in self.ends()], ["A-1"])  # the live end row still written
+
     def write_evidence(self):
         conv = self.root / "build" / "conveyor"
         conv.mkdir(parents=True, exist_ok=True)

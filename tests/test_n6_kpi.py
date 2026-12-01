@@ -287,6 +287,71 @@ class SliceEndTests(unittest.TestCase):
         self.assertEqual(dump(), old)
         self.assertEqual(memory.SCHEMA_VERSION, 10)
 
+    def test_neg_lone_surrogate_verdict_is_null_and_counted_row_kept(self):
+        c = self.connect()
+        self.assertEqual(n6_kpi.record_slice_end(c, slice_id="A", verdict="\ud800", tokens=3),
+                         n6_kpi.SliceEndResult("written", ("verdict",)))
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A", tokens=3),))
+
+    def seed_events(self, *events):
+        """Raw n6_limited_event rows (slice, run, started, ended, verdict), as an older build wrote them."""
+        n6_kpi.record_limited(self.db, n6_kpi.LimitedEvent("Z", "0", T0, T0, "PASS", "abcd1234"))
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("DELETE FROM n6_limited_event")
+            connection.executemany("INSERT INTO n6_limited_event VALUES (?,?,?,?,?,'abcd1234')", events)
+
+    def test_backfill_pre_seeded_event_gets_one_end_row_and_a_rerun_changes_nothing(self):
+        self.seed_events(("A-1", "7", "2026-11-15T10:00:00+00:00", "2026-11-15T10:01:00.500000+00:00", "PASS"))
+        c = self.connect()
+        self.assertEqual(n6_kpi.backfill_slice_ends(c), 1)
+        want = (n6_kpi.SliceEnd("A-1", 1794736800.0, 1794736860.5, None, None, "PASS", None),)
+        self.assertEqual(n6_kpi.slice_ends(c), want)
+        self.assertEqual(n6_kpi.backfill_slice_ends(c), 0)
+        self.assertEqual(n6_kpi.slice_ends(c), want)
+
+    def test_neg_backfill_never_resets_an_existing_end_row(self):
+        self.seed_events(("A", "7", "2026-11-15T10:00:00+00:00", "2026-11-15T10:01:00+00:00", "FAIL"))
+        c = self.connect()
+        n6_kpi.record_slice_end(c, slice_id="A", started_at=1.0, verdict="PASS", tokens=5)
+        self.assertEqual(n6_kpi.backfill_slice_ends(c), 0)
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A", 1.0, verdict="PASS", tokens=5),))
+
+    def test_neg_backfill_takes_the_first_event_by_instant_not_table_order_or_offset_text(self):
+        self.seed_events(
+            ("A", "9", "2026-11-15T10:00:00+00:00", "2026-11-15T10:05:00+00:00", "LATE"),
+            ("A", "8", "2026-11-15T12:59:00+03:00", "2026-11-15T13:00:00+03:00", "FIRST"),  # 09:59Z
+            ("A", "2", "2026-11-15T10:00:00+00:00", "2026-11-15T10:02:00+00:00", "TIE"),
+            ("B", "1", "2026-11-15T10:00:00+00:00", "2026-11-15T10:00:00+00:00", "x" * 3000))
+        c = self.connect()
+        self.assertEqual(n6_kpi.backfill_slice_ends(c), 2)
+        a, b = n6_kpi.slice_ends(c)
+        self.assertEqual((a.verdict, a.started_at, a.ended_at), ("FIRST", 1794736740.0, 1794736800.0))
+        self.assertEqual(b.verdict, "x" * n6_kpi.VERDICT_MAX)
+
+    def test_neg_backfill_skips_malformed_events_and_keeps_the_rest(self):
+        good = ("2026-11-15T10:00:00+00:00", "2026-11-15T10:01:00+00:00")
+        self.seed_events(("bad id", "1", *good, "PASS"), ("N", "1", "2026-11-15T10:00:00", good[1], "PASS"),
+                         ("J", "1", "junk", good[1], "PASS"), ("E", "1", good[0], "", "PASS"),
+                         ("K", "1", *good, "PASS"))
+        c = self.connect()
+        self.assertEqual(n6_kpi.backfill_slice_ends(c), 1)
+        self.assertEqual([e.slice_id for e in n6_kpi.slice_ends(c)], ["K"])
+
+    def test_neg_backfill_invalid_utf8_text_is_skipped_or_null_not_an_abort(self):
+        good = ("2026-11-15T10:00:00+00:00", "2026-11-15T10:01:00+00:00")
+        self.seed_events(("S", "1", "x", good[1], "PASS"), ("V", "1", *good, "PASS"), ("K", "1", *good, "PASS"))
+        with contextlib.closing(sqlite3.connect(self.db)) as connection, connection:
+            connection.execute("UPDATE n6_limited_event SET started_at = CAST(x'ff' AS TEXT) WHERE slice_id = 'S'")
+            connection.execute("UPDATE n6_limited_event SET verdict = CAST(x'ff' AS TEXT) WHERE slice_id = 'V'")
+        c = self.connect()
+        self.assertEqual(n6_kpi.backfill_slice_ends(c), 2)
+        self.assertEqual([(e.slice_id, e.verdict) for e in n6_kpi.slice_ends(c)], [("K", "PASS"), ("V", None)])
+        self.assertIs(c.text_factory, str)  # the caller's decoder is restored
+
+    def test_backfill_without_the_event_table_is_zero_and_creates_nothing(self):
+        self.assertEqual(n6_kpi.backfill_slice_ends(self.connect()), 0)
+        self.assertEqual(_schema(self.db), {})
+
     def test_static_no_alter_and_schema_version_literal_unchanged(self):
         for path in (ROOT / "jarvis" / "n6_kpi.py", ROOT / "scripts" / "n6_limited_run.py"):
             self.assertNotIn("alter table", path.read_text(encoding="utf-8").lower())

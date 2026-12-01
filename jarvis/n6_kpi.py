@@ -250,7 +250,14 @@ def _int(value: object) -> int | None:
 
 
 def _text(value: object) -> str | None:
-    return (str.__str__(value)[:VERDICT_MAX] or None) if isinstance(value, str) else None
+    if not isinstance(value, str):
+        return None
+    text = str.__str__(value)[:VERDICT_MAX]
+    try:
+        text.encode("utf-8")  # a lone surrogate cannot be bound; NULL instead of a lost row
+    except UnicodeEncodeError:
+        return None
+    return text or None
 
 
 _CLEAN = {"started_at": _real, "ended_at": _real, "lane_count": _int, "fix_rounds": _int,
@@ -282,6 +289,46 @@ def record_slice_end(connection: sqlite3.Connection, **fields: object) -> SliceE
     except Exception:  # never raises: a closed or broken connection is reported, not thrown
         return SliceEndResult("error", dropped)
     return SliceEndResult("written" if cursor.rowcount == 1 else "duplicate", dropped)
+
+
+def _epoch(text: object) -> tuple[datetime, float | None] | None:
+    try:
+        at = datetime.fromisoformat(text)  # pyright: ignore[reportArgumentType]
+    except (TypeError, ValueError):
+        return None
+    return (at, _real(at.timestamp())) if at.tzinfo is not None else None
+
+
+def backfill_slice_ends(connection: sqlite3.Connection) -> int:
+    """N6KPIROW1BFIX (G07): one end row per slice already in n6_limited_event, from its first
+    event by started_at (then run_id); lane_count, fix_rounds and tokens NULL (missing).
+    INSERT OR IGNORE: an existing end row is never reset, so a re-run adds nothing. A malformed
+    event is skipped. Returns the rows added; no n6_limited_event table -> 0, nothing created."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                          " AND name = 'n6_limited_event'").fetchone() is None:
+        return 0
+    events: list[tuple[tuple[datetime, str], str, float | None, float | None, str | None]] = []
+    factory = connection.text_factory  # pyright: ignore[reportAny]
+    # invalid UTF-8 text decodes to lone surrogates, which the slice-id/ISO/verdict checks skip or NULL
+    connection.text_factory = lambda raw: raw.decode("utf-8", "surrogateescape")  # pyright: ignore[reportUnknownLambdaType, reportUnknownMemberType]
+    try:
+        rows = connection.execute("SELECT slice_id, run_id, started_at, ended_at, verdict"
+                                  " FROM n6_limited_event").fetchall()
+    finally:
+        connection.text_factory = factory
+    for sid, run, started, ended, verdict in rows:  # pyright: ignore[reportAny]
+        start, end = _epoch(started), _epoch(ended)
+        if isinstance(sid, str) and _SLICE_ID.fullmatch(sid) and start and end:
+            events.append(((start[0], str(run)), sid, start[1], end[1], _text(verdict)))
+    first: dict[str, tuple[object, ...]] = {}
+    for _, sid, *values in sorted(events, key=lambda e: e[0]):
+        first.setdefault(sid, (sid, *values))
+    ensure_slice_end_table(connection)
+    before = connection.total_changes
+    with connection:
+        connection.executemany("INSERT OR IGNORE INTO n6_slice_end (slice_id, started_at, ended_at,"
+                               " verdict) VALUES (?,?,?,?)", list(first.values()))
+    return connection.total_changes - before
 
 
 def slice_ends(connection: sqlite3.Connection) -> tuple[SliceEnd, ...]:

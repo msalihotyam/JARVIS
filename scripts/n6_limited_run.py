@@ -103,7 +103,13 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
                                              ended_at=end, verdict=verdict).status
     except Exception as exc:  # noqa: BLE001 - the end row is evidence only, never a run failure
         return [f"{sid}: n6_slice_end record failed ({type(exc).__name__})"]
-    return [] if status in ("written", "duplicate") else [f"{sid}: n6_slice_end record {status}"]
+    notes = [] if status in ("written", "duplicate") else [f"{sid}: n6_slice_end record {status}"]
+    try:  # slices recorded before the end row existed; its own note, never a run failure
+        with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
+            n6_kpi.backfill_slice_ends(connection)
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"{sid}: n6_slice_end backfill failed ({type(exc).__name__})")
+    return notes
 
 
 def switch_on(root: Path | str) -> bool:
