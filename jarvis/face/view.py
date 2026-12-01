@@ -196,6 +196,7 @@ class FaceView(QObject):
     remainingChanged = Signal()
     topicsChanged = Signal()
     cardsChanged = Signal()
+    flagsChanged = Signal()  # topicSwitchAvailable / recapAvailable
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
 
@@ -212,6 +213,7 @@ class FaceView(QObject):
         self._status = {}
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
+        self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
         self._cards, self._inflight, self.card_basis_calls = {}, set(), 0  # cardBasis: K7, counted only
         self._timer = QTimer(self)  # a child: deleting this object stops it
         self._timer.setInterval(PANE_TICK_MS)
@@ -263,6 +265,10 @@ class FaceView(QObject):
             self._cache, self._texts = cache, texts  # before apply: a row-signal handler's copyText sees the new rows
             self._rows.apply(new)
             self._vm = vm
+            flags = {k: getattr(vm, k, False) is True for k in self._flags}  # identity: 1 or a bool subclass is off
+            if flags != self._flags:
+                self._flags = flags
+                self.flagsChanged.emit()
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
@@ -363,13 +369,45 @@ class FaceView(QObject):
 
     @Slot(str)
     def topicOpen(self, topic_id):
-        """topicSwitchAvailable is False: counted only."""
-        self.unavailable["topicOpen"] += 1
+        """A topic shown in face.topics: port topic_open, one in flight per id; flag off: counted only."""
+        try:
+            if self._flags["topic_switch"] is not True:
+                self.unavailable["topicOpen"] += 1
+                return None
+            items = self._topics.get("items")
+            known = type(topic_id) is str and type(items) is list and any(
+                type(i) is dict and i.get("topicId") == topic_id for i in items)
+            if not known:
+                return self._refuse("unknown_topic")
+            return self._submit(("topic", topic_id), {"name": "topic_open", "topic_id": topic_id}, "topic_busy")
+        except Exception:
+            return self._refuse("internal")
 
     @Slot()
     def recap(self):
-        """recapAvailable is False: counted only."""
-        self.unavailable["recap"] += 1
+        """port recap ("Neredeydik?"), one in flight; flag off: counted only."""
+        try:
+            if self._flags["recap"] is not True:
+                self.unavailable["recap"] += 1
+                return None
+            return self._submit(("recap",), {"name": "recap"}, "recap_busy")
+        except Exception:
+            return self._refuse("internal")
+
+    def _submit(self, key, d, busy):
+        """cardTap's tail: one in flight per key, link ok, validate, then _send."""
+        if key in self._inflight:
+            return self._refuse(busy)
+        if self._link != "ok":
+            return self._refuse("link_unreachable")
+        checked = port.validate(d, self._vm)
+        if type(checked) is port.Refusal:
+            return self._refuse(checked.reason)
+        self._inflight.add(key)
+        try:
+            return self._send(d)
+        finally:
+            self._inflight.discard(key)
 
     def _update_status(self):
         """face.status from status_word's table; statusChanged only when word or tone changes."""
@@ -521,8 +559,8 @@ class FaceView(QObject):
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
     topics = Property("QVariantMap", lambda self: dict(self._topics), notify=topicsChanged)
     cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)
-    recapAvailable = Property(bool, lambda self: False, constant=True)
-    topicSwitchAvailable = Property(bool, lambda self: False, constant=True)
+    recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
+    topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
     attachAvailable = Property(bool, lambda self: False, constant=True)
     levels = Property("QVariantList", lambda self: [], constant=True)
     lastRefusal = Property(str, lambda self: self.last_refusal.reason if self.last_refusal else "",

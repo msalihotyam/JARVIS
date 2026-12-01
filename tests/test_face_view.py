@@ -830,5 +830,108 @@ class FaceCardTest(unittest.TestCase):
         self.assertNotIn("talk_" + "card", SOURCE)
 
 
+class FaceTopicTest(unittest.TestCase):
+    """FACEVIEWTOPIC1: topicSwitchAvailable / recapAvailable from the view model, topicOpen and recap."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.clock.t = T0 + 120
+        self.on = raw_vm(topic_switch=True, recap=True)
+
+    def make(self, *views, service=None):
+        s = service if service is not None else port.FakeService(views=views or (self.on,))
+        return view.FaceView(s, self.clock), s
+
+    def flags(self, face):
+        return face.topicSwitchAvailable, face.recapAvailable
+
+    def test_flags_follow_the_view_model_signal_on_change_only(self):  # acceptance 1, negative 4
+        face, _ = self.make(raw_vm(), raw_vm(topic_switch=True), self.on, raw_vm(topic_switch=1, recap=True))
+        fired = []
+        face.flagsChanged.connect(lambda: fired.append(1))
+        self.assertEqual(self.flags(face), (False, False))
+        face.refresh()
+        self.assertEqual((self.flags(face), len(fired)), ((True, False), 1))
+        face.refresh()
+        self.assertEqual((self.flags(face), len(fired)), ((True, True), 2))
+        face.refresh()  # an int 1 is not True
+        self.assertEqual((self.flags(face), len(fired)), ((False, True), 3))
+        for _ in range(100):
+            face.refresh()
+            face._update_panes()
+        self.assertEqual(len(fired), 3)
+
+    def test_known_topic_and_recap_submit(self):  # acceptance 2
+        face, s = self.make()
+        self.assertIsNone(face.topicOpen("t1"))
+        self.assertIsNone(face.recap())
+        self.assertEqual([(c.name, c.topic_id) for c in s.commands[:1]], [("topic_open", "t1")])
+        self.assertEqual([c.name for c in s.commands], ["topic_open", "recap"])
+        self.assertEqual((face.lastRefusal, face.unavailable), ("", {"topicOpen": 0, "recap": 0}))
+
+    def test_flags_off_submit_nothing(self):  # acceptance 2, negative 1
+        inputs = ("t1", None, "", "x" * 1_000_000) + HOSTILE_TEXT
+        for vm in (raw_vm(), raw_vm(topic_switch=1, recap="yes")):
+            face, s = self.make(vm)
+            for x in inputs:
+                face.topicOpen(x)
+                face.recap()
+            self.assertEqual((s.commands, s.refused, face.lastRefusal), ([], [], ""))
+            self.assertEqual(face.unavailable, {"topicOpen": len(inputs), "recap": len(inputs)})
+
+    def test_unknown_ids_submit_nothing(self):  # acceptance 2, negative 2
+        face, s = self.make()
+        bad = ("t2", None, "x" * 1_000_000, "", 5, b"t1", " t1") + HOSTILE_TEXT
+        each(self, bad, lambda t: self.assertEqual(face.topicOpen(t).reason, "unknown_topic"))
+        self.assertEqual((s.commands, s.refused), ([], []))
+        self.assertLess(len(face.lastRefusal), 20)  # never echoes the input
+
+    def test_double_click_submits_once(self):  # acceptance 2, negative 3
+        inner = []
+
+        class Reentrant(port.FakeService):
+            def send(self, d):
+                inner.append((face.topicOpen("t1") if d["name"] == "topic_open" else face.recap()).reason)
+                return super().send(d)
+
+        face, s = self.make(service=Reentrant(views=(self.on,)))
+        face.topicOpen("t1")
+        face.recap()
+        self.assertEqual(([c.name for c in s.commands], inner), (["topic_open", "recap"], ["topic_busy", "recap_busy"]))
+        face.topicOpen("t1")  # the guard clears once the first submit returns
+        self.assertEqual(len(s.commands), 3)
+
+    def test_flag_turning_off_in_flight(self):  # acceptance 3
+        sent, inner = [], []
+
+        class Flip(port.FakeService):
+            def send(self, d):
+                sent.append(d["name"])
+                face.refresh()  # the next view model turns both flags off
+                inner.extend((face.topicOpen("t1"), face.recap()))
+                return port.Refusal("topic gone")
+
+        face, _ = self.make(service=Flip(views=[self.on, raw_vm()]))
+        self.assertEqual(face.topicOpen("t1").reason, "topic gone")  # the answer is still handled
+        self.assertEqual((sent, inner, face.lastRefusal), (["topic_open"], [None, None], "topic gone"))
+        self.assertEqual((self.flags(face), face.unavailable), ((False, False), {"topicOpen": 1, "recap": 1}))
+
+    def test_service_refusing_or_raising(self):  # negative 5
+        class Raising(port.FakeService):
+            def send(self, d):
+                raise RuntimeError("down")
+
+        class Refusing(port.FakeService):
+            def send(self, d):
+                return port.Refusal("topic unknown")
+
+        face, _ = self.make(service=Refusing(views=(self.on,)))
+        self.assertEqual((face.topicOpen("t1").reason, face.recap().reason), ("topic unknown", "topic unknown"))
+        self.assertEqual(face.lastRefusal, "topic unknown")
+        face, _ = self.make(service=Raising(views=(self.on,)))
+        self.assertEqual(face.topicOpen("t1").reason, "service")
+        self.assertEqual((face.recap().reason, face.lastRefusal), ("link_unreachable", "link_unreachable"))
+
+
 if __name__ == "__main__":
     unittest.main()
