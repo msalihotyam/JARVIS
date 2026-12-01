@@ -546,7 +546,26 @@ class LimitedEvidence(unittest.TestCase):
         self.assertEqual(len(self.events()), 1)  # the n6_limited record is unchanged
         self.assertEqual([n for n in notes if "n6_slice_end" in n],
                          ["A-1: n6_slice_end record failed (RuntimeError)"])
-        self.assertEqual(self.ends(), ())
+        # the backfill ran first and derived the row from the just-recorded event
+        self.assertEqual(self.ends(), (n6_kpi.SliceEnd("A-1", 1000.0, 1060.0, None, None, "PASS", None),))
+
+    def legacy(self, sid, run, start, verdict, receipt):  # a live slice from before ee5e395: no end row
+        n6_kpi.record_limited(self.n6 / "kpi.db", n6_kpi.LimitedEvent(
+            sid, run, datetime.fromtimestamp(start, timezone.utc),
+            datetime.fromtimestamp(start + 60.0, timezone.utc), verdict, receipt))
+
+    def test_g07_neg_a_legacy_slice_re_run_after_upgrade_keeps_its_first_event_row(self):
+        self.legacy("A-1", "5", 500.0, "PASS", "abcd1230")
+        self.assertEqual(lr._emit(self.n6, "A-1", "7", 1000.0, 1060.0, "FAIL", "abcd1234"), [])
+        legacy = (n6_kpi.SliceEnd("A-1", 500.0, 560.0, None, None, "PASS", None),)
+        self.assertEqual(self.ends(), legacy)
+        self.assertEqual(lr._emit(self.n6, "B-2", "9", 2000.0, 2060.0, "PASS", "abcd1235"), [])
+        self.assertEqual(self.ends()[:1], legacy)  # same row as when another slice emits first
+
+    def test_g07_neg_a_legacy_event_later_than_the_emitted_run_loses_to_the_earlier_instant(self):
+        self.legacy("A-1", "5", 3000.0, "BLOCKED", "abcd1230")
+        self.assertEqual(lr._emit(self.n6, "A-1", "7", 1000.0, 1060.0, "PASS", "abcd1234"), [])
+        self.assertEqual(self.ends(), (n6_kpi.SliceEnd("A-1", 1000.0, 1060.0, None, None, "PASS", None),))
 
     def test_g07_a_slice_recorded_before_the_end_row_is_backfilled_once(self):
         old = n6_kpi.LimitedEvent("A-0", "5", datetime.fromtimestamp(500.0, timezone.utc),

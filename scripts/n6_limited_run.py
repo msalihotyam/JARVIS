@@ -97,18 +97,23 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
         return [f"{sid}: n6_limited record refused ({str(exc)[:80]})"]
     # N6KPIROW1B (G07): the per-slice end row; lane_count, fix_rounds and tokens are not known
     # here, so they stay NULL (missing). A writer failure never fails the run; it is one note.
+    # N6KPIROW1BFIX2: backfill first, so every slice (this one included: its event is already
+    # in n6_limited_event) gets its first-by-instant row whatever slice emits first after an
+    # upgrade; the live write below is then a duplicate, or the fallback when backfill fails.
+    notes: list[str] = []
+    try:  # its own note, never a run failure
+        with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
+            n6_kpi.backfill_slice_ends(connection)
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"{sid}: n6_slice_end backfill failed ({type(exc).__name__})")
     try:
         with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
             status = n6_kpi.record_slice_end(connection, slice_id=sid, started_at=min(start, end),
                                              ended_at=end, verdict=verdict).status
     except Exception as exc:  # noqa: BLE001 - the end row is evidence only, never a run failure
-        return [f"{sid}: n6_slice_end record failed ({type(exc).__name__})"]
-    notes = [] if status in ("written", "duplicate") else [f"{sid}: n6_slice_end record {status}"]
-    try:  # slices recorded before the end row existed; its own note, never a run failure
-        with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
-            n6_kpi.backfill_slice_ends(connection)
-    except Exception as exc:  # noqa: BLE001
-        notes.append(f"{sid}: n6_slice_end backfill failed ({type(exc).__name__})")
+        return [*notes, f"{sid}: n6_slice_end record failed ({type(exc).__name__})"]
+    if status not in ("written", "duplicate"):
+        notes.append(f"{sid}: n6_slice_end record {status}")
     return notes
 
 
