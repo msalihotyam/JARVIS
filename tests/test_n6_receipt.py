@@ -13,6 +13,7 @@ from jarvis.work_evidence import (
     FAIL, INVALID, NOT_RUN, PARTIAL, PASS, EvidenceReceipt, InvocationRecord,
     receipt_verdict,
 )
+from jarvis.work_evidence import APPROVE, REJECT, ReviewRecord, bind_receipt
 
 KEY = b"runner-key-for-tests"
 SHA = "a" * 40
@@ -21,6 +22,7 @@ TESTS = ("python", "-m", "unittest", "tests.test_x")
 LINT = ("ruff", "check", "jarvis")
 REQUIRED = {"tests": TESTS, "lint": LINT}
 FILES = ("jarvis/x.py",)
+DEFAULT = object()
 
 
 def signed(check_id="tests", argv=TESTS, sha=SHA, exit_code=0, key=KEY):
@@ -258,6 +260,110 @@ class N6ReceiptTests(unittest.TestCase):
         self.assertEqual(result.checks, {"tests": PASS, "lint": PASS})
         self.assertEqual(result.reasons, ())
         self.assertEqual(InvocationRecord.from_signed(record, KEY).argv, TESTS)
+
+    # --- G09 (R06 B2+): receipt bound to signed check records and a signed review.
+
+    def bind(self, receipt=DEFAULT, review=DEFAULT, *, records=DEFAULT, sha=SHA, head=SHA,
+             worker="worker-session", key=KEY, dirty=()):
+        return bind_receipt(
+            g09_receipt() if receipt is DEFAULT else receipt,
+            g09_review() if review is DEFAULT else review,
+            REQUIRED, both() if records is DEFAULT else records, sha, head, key=key,
+            worker_session=worker, changed_files=FILES, commit_files=FILES,
+            dirty_paths=dirty)
+
+    def assert_refused(self, code, **kw):
+        result = self.bind(**kw)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, code)
+        return result
+
+    def test_neg_g09_fake_pass_receipt_is_refused(self):
+        # A worker can rebuild a self-consistent PASS receipt; without signed records it is refused.
+        self.assertTrue(EvidenceReceipt.from_json(g09_receipt()).verify())
+        self.assert_refused("not_pass", records=[])
+        self.assert_refused("not_pass", records=["STATUS: PASS"])
+        for claim in ("COMPLETE", "BLOCKED", "pass", "FAIL"):  # no conversion to PASS
+            with self.subTest(claim=claim):
+                self.assert_refused("receipt_mismatch", receipt=g09_receipt(verdict=claim))
+        self.assert_refused("receipt_mismatch", receipt=g09_receipt(exit_code=1))
+        self.assert_refused("receipt_mismatch", receipt=g09_receipt(check_argv=["echo", "ok"]))
+
+    def test_neg_g09_self_review_is_refused(self):
+        self.assert_refused("self_review", review=g09_review(session="worker-session"))
+
+    def test_neg_g09_review_of_old_commit_is_refused(self):
+        self.assert_refused("review_old_commit", review=g09_review(reviewed_sha=OTHER))
+
+    def test_neg_g09_missing_or_unsigned_second_key_is_refused(self):
+        result = bind_receipt(g09_receipt(), None, REQUIRED, both(), SHA, SHA, key=KEY,
+                              worker_session="worker-session", changed_files=FILES,
+                              commit_files=FILES, dirty_paths=())
+        self.assertEqual((result.ok, result.code), (False, "review_missing"))
+        self.assert_refused("review_invalid", review=g09_review(key=b"worker-key"))
+        self.assert_refused("review_invalid", review="APPROVE")
+        self.assert_refused("review_not_approved", review=g09_review(decision=REJECT))
+        for decision in ("PASS", "COMPLETE", "BLOCKED"):
+            with self.subTest(decision=decision):
+                with self.assertRaises(ValueError):
+                    ReviewRecord("codex", "s2", SHA, decision)
+                forged = json.dumps({"review": {"provider": "codex", "session": "s2",
+                                                "reviewed_sha": SHA, "decision": decision},
+                                     "hmac": "0" * 64})
+                self.assert_refused("review_invalid", review=forged)
+
+    def test_neg_g09_commit_changed_before_push_is_refused(self):
+        self.assert_refused("commit_changed", head=OTHER)
+        self.assert_refused("receipt_other_commit", receipt=g09_receipt(diff_sha=OTHER))
+        self.assert_refused("not_pass", records=both(sha=OTHER))
+
+    def test_neg_g09_worker_written_receipt_path_is_ignored(self):
+        import inspect
+        self.assertFalse([p for p in inspect.signature(bind_receipt).parameters if "path" in p
+                          and p != "dirty_paths"])
+        self.assert_refused("receipt_invalid", receipt="build/reports/receipt.json")
+
+    def test_neg_g09_one_changed_byte_is_refused(self):
+        receipt = g09_receipt()
+        flipped = receipt.replace('"plan_hash":"p', '"plan_hash":"q', 1)
+        self.assertNotEqual(flipped, receipt)
+        self.assert_refused("receipt_invalid", receipt=flipped)
+        review = g09_review()
+        self.assert_refused("review_invalid", review=review.replace("codex", "codey", 1))
+
+    def test_neg_g09_bad_types_never_raise(self):
+        class Sub(str):
+            pass
+        bad = (None, True, 0, 10 ** 400, float("nan"), float("inf"), b"x", [], {}, Sub(SHA))
+        for value in bad:
+            with self.subTest(value=type(value).__name__):
+                for field in ("receipt", "review", "sha", "head", "worker", "key", "records"):
+                    result = self.bind(**{field: value})
+                    self.assertFalse(result.ok)
+        for required in (None, {}, {"tests": ""}, "tests"):
+            result = bind_receipt(g09_receipt(), g09_review(), required, both(), SHA, SHA,
+                                  key=KEY, worker_session="w", changed_files=FILES,
+                                  commit_files=FILES, dirty_paths=())
+            self.assertFalse(result.ok)
+        self.assert_refused("not_pass", dirty=("jarvis/x.py",))
+
+    def test_ok_g09_receipt_bound_to_signed_checks_and_review(self):
+        result = self.bind()
+        self.assertEqual((result.ok, result.code), (True, "bound"))
+        self.assertEqual(result.verdict.verdict, PASS)
+        self.assertEqual(ReviewRecord.from_signed(g09_review(), KEY).decision, APPROVE)
+
+
+def g09_receipt(**changes):
+    fields = {"plan_hash": "p" * 64, "diff_sha": SHA, "check_argv": list(TESTS),
+              "exit_code": 0, "output_sha": "o" * 64, "base_result": {}, "verdict": PASS}
+    fields.update(changes)
+    return EvidenceReceipt(**fields).to_json()
+
+
+def g09_review(provider="codex", session="review-session", reviewed_sha=SHA,
+               decision=APPROVE, key=KEY):
+    return ReviewRecord(provider, session, reviewed_sha, decision).sign(key)
 
 
 if __name__ == "__main__":

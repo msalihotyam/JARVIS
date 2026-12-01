@@ -311,3 +311,127 @@ def receipt_verdict(required: object, records: object, final_sha: object, *,
         if _RANK[verdict] < _RANK[PARTIAL]:
             verdict = PARTIAL
     return ReceiptVerdict(verdict, checks, tuple(reasons))
+
+
+# --- G09 (R06, B2+): the receipt is bound to signed records, never trusted alone.
+# A worker can rebuild an EvidenceReceipt with a valid (unkeyed) sha256, so the
+# receipt only has to agree with what the HMAC-signed check and review records
+# say. There is no path input: a worker-written receipt file cannot be authority.
+
+APPROVE, REJECT = "APPROVE", "REJECT"
+_REVIEW_FIELDS = frozenset({"provider", "session", "reviewed_sha", "decision"})
+
+
+@dataclass(frozen=True)
+class ReviewRecord:
+    """The second key: who reviewed which commit and what they decided.
+
+    ``decision`` is APPROVE or REJECT only; PASS, COMPLETE and BLOCKED are
+    refused, never converted.
+    """
+
+    provider: str
+    session: str
+    reviewed_sha: str
+    decision: str
+
+    def __post_init__(self) -> None:
+        for value in (self.provider, self.session):
+            if type(value) is not str or not value:
+                raise ValueError("provider and session must be nonempty")
+        if not _is_sha(self.reviewed_sha):
+            raise ValueError("reviewed_sha must be lowercase hex")
+        if type(self.decision) is not str or self.decision not in (APPROVE, REJECT):
+            raise ValueError("decision must be APPROVE or REJECT")
+
+    def canonical_json(self) -> str:
+        return _canonical({"provider": self.provider, "session": self.session,
+                           "reviewed_sha": self.reviewed_sha, "decision": self.decision})
+
+    def tag(self, key: bytes) -> str:
+        return hmac.new(_key(key), self.canonical_json().encode("utf-8"),
+                        hashlib.sha256).hexdigest()
+
+    def sign(self, key: bytes) -> str:
+        return _canonical({"review": json.loads(self.canonical_json()), "hmac": self.tag(key)})
+
+    @classmethod
+    def from_signed(cls, serialized: object, key: bytes) -> "ReviewRecord":
+        """Strictly parse and authenticate; raise ``ValueError`` otherwise."""
+        key = _key(key)
+        if type(serialized) is not str:
+            raise ValueError("a review is a signed JSON string")
+        try:
+            envelope = json.loads(serialized, object_pairs_hook=_unique_object)
+        except (RecursionError, json.JSONDecodeError) as exc:
+            raise ValueError("review is not JSON") from exc
+        if type(envelope) is not dict or set(envelope) != {"review", "hmac"}:
+            raise ValueError("invalid review envelope")
+        payload, tag = envelope["review"], envelope["hmac"]
+        if (type(payload) is not dict or set(payload) != _REVIEW_FIELDS
+                or type(tag) is not str or not tag.isascii()):
+            raise ValueError("invalid review fields")
+        review = cls(**payload)
+        if not hmac.compare_digest(tag, review.tag(key)):
+            raise ValueError("review tag does not verify")
+        return review
+
+
+@dataclass(frozen=True)
+class ReceiptBinding:
+    #: True only when the receipt, the signed checks and the review all agree.
+    ok: bool
+    #: "bound" or the refusal code.
+    code: str
+    verdict: ReceiptVerdict | None = None
+
+
+def bind_receipt(receipt_json: object, review_json: object, required: object,
+                 records: object, final_sha: object, head_sha: object, *, key: object,
+                 worker_session: object, changed_files: object, commit_files: object,
+                 dirty_paths: object) -> ReceiptBinding:
+    """Bind a receipt to runner-signed records; never raises (refusal instead).
+
+    ``head_sha`` is the commit about to be pushed; ``worker_session`` is the
+    session that wrote the slice and may not review it. Only the signed
+    records decide; the receipt's own verdict must merely agree.
+    """
+    try:
+        if (not _is_sha(final_sha) or not _is_sha(head_sha)
+                or type(worker_session) is not str or not worker_session):
+            return ReceiptBinding(False, "malformed")
+        if head_sha != final_sha:
+            return ReceiptBinding(False, "commit_changed")
+        if type(receipt_json) is not str:
+            return ReceiptBinding(False, "receipt_invalid")
+        try:
+            receipt = EvidenceReceipt.from_json(receipt_json)
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            return ReceiptBinding(False, "receipt_invalid")
+        verdict = receipt_verdict(required, records, final_sha, key=key,  # type: ignore[arg-type]
+                                  changed_files=changed_files,  # type: ignore[arg-type]
+                                  commit_files=commit_files,  # type: ignore[arg-type]
+                                  dirty_paths=dirty_paths)  # type: ignore[arg-type]
+        if verdict.verdict != PASS or type(required) is not dict:
+            return ReceiptBinding(False, "not_pass", verdict)
+        argvs = [tuple(argv) for argv in required.values()]
+        if (receipt.verdict != PASS or receipt.exit_code != 0
+                or receipt.check_argv not in argvs):
+            return ReceiptBinding(False, "receipt_mismatch", verdict)
+        if receipt.diff_sha != final_sha:
+            return ReceiptBinding(False, "receipt_other_commit", verdict)
+        if review_json is None:
+            return ReceiptBinding(False, "review_missing", verdict)
+        try:
+            review = ReviewRecord.from_signed(review_json, key)  # type: ignore[arg-type]  # key checked above
+        except (ValueError, TypeError):
+            return ReceiptBinding(False, "review_invalid", verdict)
+        if review.decision != APPROVE:
+            return ReceiptBinding(False, "review_not_approved", verdict)
+        if review.reviewed_sha != final_sha:
+            return ReceiptBinding(False, "review_old_commit", verdict)
+        if review.session == worker_session:
+            return ReceiptBinding(False, "self_review", verdict)
+        return ReceiptBinding(True, "bound", verdict)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return ReceiptBinding(False, "malformed")
