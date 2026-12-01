@@ -503,14 +503,14 @@ def supervise(situation: Situation, pause_file: object = None, *,
 
     pause_file (N6-09): the durable pause, read fresh on every call (read_pause).
     Paused ORs into operator_pause, so a caller's False never lifts it, and then
-    every action, approval and push included, is held. With no pause_file and an
-    n6_dir, n6_dir/PAUSE is that file and a bad n6_dir holds (_n6_paused)."""
+    every action, approval and push included, is held. With an n6_dir, n6_dir/PAUSE
+    is read too (a bad n6_dir holds, _n6_paused); either source paused holds, so
+    neither file can lift the other."""
     if type(situation) is not Situation:
         return _needs_input("D8.not_situation",
                             "supervise takes a Situation; build it with Situation.from_dict")
-    if pause_file is not None and read_pause(pause_file):
-        situation = replace(situation, operator_pause=True)
-    elif pause_file is None and n6_dir is not None and _n6_paused(n6_dir):
+    if ((pause_file is not None and read_pause(pause_file))
+            or (n6_dir is not None and _n6_paused(n6_dir))):
         situation = replace(situation, operator_pause=True)
     try:
         decision = _decide(situation)

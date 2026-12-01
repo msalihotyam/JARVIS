@@ -230,6 +230,36 @@ class N6DispatchPauseTests(unittest.TestCase):
         write_pause(other, paused=True)
         self.assertPaused(supervise(_sit(), other, n6_dir=self.n6, slice_id="N6-77"))
 
+    # N6PAUSE1FIX: an explicit pause_file that reads running (or is missing) never lifts
+    # n6_dir/PAUSE; both sources are ORed, in either order of state.
+    def test_neg_explicit_running_pause_file_never_lifts_n6_pause(self):
+        root = os.path.dirname(os.path.dirname(self.path))
+        running = os.path.join(root, "other", "PAUSE")
+        write_pause(running, paused=False)
+        missing = os.path.join(root, "absent", "PAUSE")
+
+        def held(explicit, n6_dir=None):
+            self.assertPaused(supervise(_sit(), explicit, slice_id="N6-77",
+                                        n6_dir=self.n6 if n6_dir is None else n6_dir))
+        write_pause(self.path, paused=True)          # n6 paused
+        each(self, [running, missing, Path(running)], held)
+        with open(self.path, "wb") as f:              # n6 corrupt
+            f.write(b"\x00{not json")
+        each(self, [running, missing], held)
+        os.remove(self.path)                          # n6 a directory
+        os.makedirs(self.path)
+        each(self, [running, missing], held)
+        for bad in ("", b"build", object(), 7):       # bad n6_dir
+            held(running, bad)
+        os.rmdir(self.path)                           # control: both running/missing -> start
+        self.assertEqual(supervise(_sit(), running, n6_dir=self.n6, slice_id="N6-77").action,
+                         "dispatch")
+        write_pause(self.path, paused=False)
+        self.assertEqual(supervise(_sit(), missing, n6_dir=self.n6, slice_id="N6-77").action,
+                         "dispatch")
+        write_pause(self.path, paused=True)           # same file passed both ways
+        held(self.path)
+
     # NEG 3: concurrent pause and resume -> last call wins, always a valid flag, no temp left.
     def test_neg_concurrent_pause_and_resume(self):
         errors = []
