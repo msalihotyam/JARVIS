@@ -3,7 +3,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +16,7 @@ DAY1 = datetime(2026, 11, 8, 10, 0, tzinfo=timezone.utc)
 DAY1_LATE = datetime(2026, 11, 8, 20, 59, tzinfo=timezone.utc)  # 23:59 Istanbul
 DAY2 = datetime(2026, 11, 8, 21, 0, tzinfo=timezone.utc)  # 00:00 Istanbul, next day
 NIGHT_0300 = datetime(2026, 11, 9, 0, 0, tzinfo=timezone.utc)  # 03:00 Istanbul (conveyor NIGHT_HOURS)
+MORNING_0800 = datetime(2026, 11, 9, 5, 0, tzinfo=timezone.utc)  # 08:00 Istanbul, night over
 
 
 class Ledger:
@@ -292,11 +293,54 @@ class N6NotifyTests(unittest.TestCase):
         for kind in ("breaker_open", "api_down"):
             self.assertIs(submit(self.path, Event(kind, kind, f"{kind} alarm")), Route.SALIH)
         self.assertIs(submit(self.path, Event("slice_started", "s", "rutin dilim")), Route.DAILY)
+        submit(self.path, ask("gece"))
+        submit(self.path, Event("job_finished", "j1", "iş bitti"))
         page = self.flush(at=NIGHT_0300)
-        self.assertIn("breaker_open alarm", page)
-        self.assertIn("api_down alarm", page)
-        self.assertNotIn("rutin dilim", page)
+        self.assertEqual(page, "breaker_open alarm\napi_down alarm")
         self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.ledger.events), 2)
+        self.assertEqual(self.flush(at=MORNING_0800), "soru gece | Öneri: evet, devam et\niş bitti")
+        self.assertEqual(len(self.ledger.events), 4)
+
+    def test_neg_g18fix_ask_and_job_finished_at_0300_wait_for_morning(self):
+        submit(self.path, ask("q1"))
+        submit(self.path, Event("job_finished", "j1", "iş bitti"))
+        self.assertIsNone(self.flush(at=NIGHT_0300))
+        self.assertEqual((self.sent, self.ledger.events), ([], []))
+        self.assertEqual([e.key for e in n6_notify._load(self.path).pending], ["q1", "j1"])
+        self.assertEqual(self.flush(at=MORNING_0800), "soru q1 | Öneri: evet, devam et\niş bitti")
+
+    def test_neg_g18fix_every_non_exempt_salih_kind_waits_at_night(self):
+        kinds = [k for k in n6_notify._SALIH_POINTS if k not in n6_notify.NIGHT_KINDS]
+        self.assertEqual(set(kinds), {"ask", "job_finished", "urgent", "needs_input",
+                                      "slice_failed_after_cap"})
+        for kind in kinds:
+            submit(self.path, ask("a") if kind == "ask" else Event(kind, "k", f"{kind} metni"))
+        self.assertIsNone(self.flush(at=NIGHT_0300))
+        self.assertEqual(self.ledger.events, [])
+        self.assertEqual(self.flush(at=MORNING_0800).count("\n"), len(kinds) - 1)
+
+    def test_neg_g18fix_night_boundaries(self):
+        cases = [(datetime(2026, 11, 8, 22, 59, tzinfo=timezone.utc), True),  # 01:59 Istanbul
+                 (datetime(2026, 11, 8, 23, 0, tzinfo=timezone.utc), False),  # 02:00
+                 (datetime(2026, 11, 9, 4, 59, tzinfo=timezone.utc), False),  # 07:59
+                 (MORNING_0800, True),
+                 (datetime(2026, 11, 9, 3, 0, tzinfo=timezone(timedelta(hours=3))), False),
+                 (datetime(2026, 11, 9, 3, 0, tzinfo=timezone.utc), False)]  # 06:00 Istanbul
+        for i, (at, pages) in enumerate(cases):
+            with self.subTest(at=at.isoformat()):
+                submit(self.path, Event("job_finished", f"j{i}", f"iş {i}"))
+                self.assertEqual(self.flush(at=at) is not None, pages)
+                if not pages:  # clear the held item so the next case starts empty
+                    self.assertEqual(self.flush(at=MORNING_0800), f"iş {i}")
+
+    def test_neg_g18fix_ask_held_at_night_spends_no_cap(self):
+        for i in range(n6_notify.ASKS_PER_DAY):
+            submit(self.path, ask(f"q{i}"))
+        self.assertIsNone(self.flush(at=NIGHT_0300))
+        self.assertEqual(n6_notify._load(self.path).asks, 0)
+        page = self.flush(at=MORNING_0800)
+        self.assertEqual(page.count("soru q"), n6_notify.ASKS_PER_DAY)
 
     def test_neg_g18_breaker_replay_pages_once(self):
         for _ in range(2):

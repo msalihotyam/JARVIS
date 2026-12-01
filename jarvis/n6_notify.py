@@ -6,7 +6,9 @@ or ORCHESTRATOR (never pages; the caller routes it to the attention list, O39).
 Unknown kinds are ORCHESTRATOR, so nothing unexpected ever pages (fail closed).
 An ask without a recommendation is refused (O21). At most ``ASKS_PER_DAY`` asks
 are paged per Istanbul day; the rest stay pending for the next day's batch (O16).
-No quiet hours (O71). One ``flush`` sends at most one phone message; each item
+At night (``NIGHT_HOURS``, Istanbul) only ``NIGHT_KINDS`` page; every other SALIH
+item stays pending, in order and off the ledger, for the first flush after 08:00
+(R22). One ``flush`` sends at most one phone message; each item
 is first deduped through the NotificationCore ledger, so a replay never pages
 twice. A message whose send raised is kept and resent once by the next flush.
 
@@ -41,9 +43,10 @@ MAX_CHARS = 1000
 # N6-WIRE2: the work_driver kinds that must reach Salih in N6 mode map onto their own points.
 _SALIH_POINTS = {"ask": "needs_input", "job_finished": "done", "urgent": "interrupted",
                  "needs_input": "needs_input", "slice_failed_after_cap": "slice_failed_after_cap",
-                 # G18 (R22): these page at any hour; caller submits breaker_open only after
-                 # conveyor BREAKER_PAGE_S. No quiet hours (O71).
+                 # G18 (R22): caller submits breaker_open only after conveyor BREAKER_PAGE_S.
                  "breaker_open": "interrupted", "api_down": "interrupted"}
+NIGHT_HOURS = range(2, 8)  # Istanbul 02:00-08:00, as scripts/conveyor.py NIGHT_HOURS
+NIGHT_KINDS = frozenset({"breaker_open", "api_down"})  # by kind: urgent shares their point, waits
 _DAILY = frozenset({"status", "progress", "slice_started", "slice_accepted"})
 _LINK = re.compile(
     r"\S*://\S*|\bwww\.\S+|\b\d{1,3}(?:\.\d{1,3}){3}\b\S*|(?:[\w-]+\.)+[^\W\d_]{2,}\b(?:/\S*)?",
@@ -293,14 +296,18 @@ def flush(
         s.asks -= s.outbox_asks
         s.outbox_asks = 0
     # a partial drop frees no ask: which line was an ask is not stored (stricter cap only)
-    day = at.astimezone(ISTANBUL).date().isoformat()
+    local = at.astimezone(ISTANBUL)
+    night = local.hour in NIGHT_HOURS
+    day = local.date().isoformat()
     if day > s.ask_day:  # a clock going backwards never resets the cap
         s.ask_day, s.asks = day, s.outbox_asks  # unsent asks count against the send day
     queue, s.pending = s.pending, []
     try:
         while queue and not rest:  # deferred outbox lines are older: they go first
             ev = queue[0]
-            if ev.kind == "ask" and s.asks >= ASKS_PER_DAY:
+            # before the cap and the ledger: a held item spends no ask and is not deduped away
+            if (night and ev.kind not in NIGHT_KINDS) or (
+                    ev.kind == "ask" and s.asks >= ASKS_PER_DAY):
                 s.pending.append(queue.pop(0))
                 continue
             line = _line(ev)
