@@ -3,10 +3,12 @@
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.adversarial import HOSTILE_NUMBERS, each
 from jarvis.work_controls import N6_PAUSE_FILE, read_pause, write_pause
 from jarvis.work_supervisor import Policy, Situation, supervise
 
@@ -169,6 +171,89 @@ class N6PauseTests(unittest.TestCase):
         self.connect.assert_not_called()
         self.assertNotIn("jarvis.db", self.path)
         self.assertTrue(os.path.abspath(self.path).startswith(os.path.abspath(self.dir)))
+
+
+class N6DispatchPauseTests(unittest.TestCase):
+    """N6PAUSE1 (G12): the N6 dispatch path (supervise with n6_dir, no pause_file)
+    reads n6_dir/PAUSE before every start; a bad flag or a bad n6_dir holds."""
+    n6 = Path()
+    path = ""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.n6 = Path(tmp.name) / "build" / "n6"
+        self.path = str(self.n6 / os.path.basename(N6_PAUSE_FILE))
+        connect = mock.patch.object(sqlite3, "connect",
+                                    side_effect=AssertionError("tests never open a DB"))
+        connect.start()
+        self.addCleanup(connect.stop)
+
+    def _start(self, n6_dir=None):
+        return supervise(_sit(), n6_dir=self.n6 if n6_dir is None else n6_dir, slice_id="N6-77")
+
+    def assertPaused(self, d):
+        self.assertEqual((d.action, d.rule_id, d.constraint), ("pause", "operator.pause", "none"))
+
+    # NEG 1: pause, a new supervisor call (restart), try to start -> refused.
+    def test_neg_paused_then_restart_refuses_the_start(self):
+        write_pause(self.path, paused=True)
+        for _ in range(2):
+            self.assertPaused(self._start())
+            self.assertPaused(self._start(str(self.n6)))
+
+    # NEG 2: corrupt flag -> refused; write_pause(False) rewrites it cleanly.
+    def test_neg_corrupt_flag_refuses_and_resume_rewrites_it(self):
+        os.makedirs(self.n6)
+        with open(self.path, "wb") as f:
+            f.write(b"\x00{not json")
+        self.assertPaused(self._start())
+        write_pause(self.path, paused=False)
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), b"running")
+        self.assertEqual(self._start(), supervise(_sit()))  # control: the start goes through
+
+    def test_missing_flag_is_not_paused(self):
+        self.assertFalse(os.path.lexists(self.path))
+        self.assertEqual(self._start().action, "dispatch")
+
+    def test_neg_bad_n6_dir_holds_and_never_raises(self):
+        def check(bad):
+            self.assertPaused(self._start(bad))
+        # None means "not N6"; a non-empty str ("1") is a real relative path, so both are skipped.
+        each(self, [v for v in HOSTILE_NUMBERS if not isinstance(v, (str, type(None)))]
+             + ["", b"build", object()], check)
+
+    def test_neg_explicit_pause_file_still_wins(self):
+        write_pause(self.path, paused=False)
+        other = os.path.join(os.path.dirname(os.path.dirname(self.path)), "other", "PAUSE")
+        write_pause(other, paused=True)
+        self.assertPaused(supervise(_sit(), other, n6_dir=self.n6, slice_id="N6-77"))
+
+    # NEG 3: concurrent pause and resume -> last call wins, always a valid flag, no temp left.
+    def test_neg_concurrent_pause_and_resume(self):
+        errors = []
+
+        def hammer(paused):
+            try:
+                for _ in range(20):
+                    write_pause(self.path, paused=paused)
+            except Exception as exc:  # recorded, asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=hammer, args=(p,)) for p in (True, False)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        with open(self.path, "rb") as f:
+            self.assertIn(f.read(), (b"paused", b"running"))
+        self.assertEqual(os.listdir(self.n6), ["PAUSE"])
+        write_pause(self.path, paused=True)   # the last call wins
+        self.assertPaused(self._start())
+        write_pause(self.path, paused=False)
+        self.assertEqual(self._start().action, "dispatch")
 
 
 if __name__ == "__main__":

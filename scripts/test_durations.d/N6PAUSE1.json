@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_pause.N6DispatchPauseTests": 1.0,
+  "tests.test_n6_pause.N6PauseTests": 1.0
+ }
+}

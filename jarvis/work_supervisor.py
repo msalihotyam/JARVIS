@@ -14,6 +14,7 @@ pauses and never dispatches. Night/pacing thresholds are caller config (Policy).
 Out-of-bounds rule parameters and malformed work items raise ValueError.
 """
 
+import os
 from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Mapping, NamedTuple
@@ -21,7 +22,7 @@ from typing import Mapping, NamedTuple
 from pathlib import Path
 
 from jarvis import n6_breaker, n6_usage, work_planline
-from jarvis.work_controls import read_pause
+from jarvis.work_controls import N6_PAUSE_FILE, read_pause
 
 
 ALLOWED_PROPOSALS = frozenset({"pause", "ask_salih", "requeue", "split", "wait"})
@@ -480,6 +481,17 @@ def _decide(s: Situation) -> Decision:
     return _final(found["quota"], constraint)   # non_claude_only and no work
 
 
+def _n6_paused(n6_dir: object) -> bool:
+    """N6PAUSE1 (G12): the durable pause in n6_dir (build/n6/PAUSE), read before every
+    N6 start. A bad n6_dir, an unreadable flag or any error counts as paused."""
+    try:
+        if not isinstance(n6_dir, (str, os.PathLike)) or not os.fspath(n6_dir):
+            return True
+        return read_pause(Path(n6_dir) / os.path.basename(N6_PAUSE_FILE))
+    except Exception:
+        return True
+
+
 def supervise(situation: Situation, pause_file: object = None, *,
               n6_dir: object = None, slice_id: str | None = None) -> Decision:
     """One decision by PRECEDENCE, with its worker constraint.
@@ -491,11 +503,14 @@ def supervise(situation: Situation, pause_file: object = None, *,
 
     pause_file (N6-09): the durable pause, read fresh on every call (read_pause).
     Paused ORs into operator_pause, so a caller's False never lifts it, and then
-    every action, approval and push included, is held."""
+    every action, approval and push included, is held. With no pause_file and an
+    n6_dir, n6_dir/PAUSE is that file and a bad n6_dir holds (_n6_paused)."""
     if type(situation) is not Situation:
         return _needs_input("D8.not_situation",
                             "supervise takes a Situation; build it with Situation.from_dict")
     if pause_file is not None and read_pause(pause_file):
+        situation = replace(situation, operator_pause=True)
+    elif pause_file is None and n6_dir is not None and _n6_paused(n6_dir):
         situation = replace(situation, operator_pause=True)
     try:
         decision = _decide(situation)
