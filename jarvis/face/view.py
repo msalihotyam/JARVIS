@@ -11,7 +11,7 @@ import math
 
 from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QTimer, Signal, Slot
 
-from jarvis.face import board_view, composer, md_blocks, port, remaining, status_word, tokens, topics_view
+from jarvis.face import board_view, card_view, composer, md_blocks, port, remaining, status_word, tokens, topics_view
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
@@ -19,6 +19,7 @@ EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay uniq
 TIMEOUT_SECONDS = 5.0
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 PANE_TABS = ("kalanlar", "konveyor")
+CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
 WORDS_PER_MINUTE, READ_AFTER_WORDS = 200, 120
 WHO = {"Salih": "salih", "JARVIS": "jarvis", "Sistem": "jarvis"}
 _EMPTY_BLOCK = {"t": "p", "level": 0, "spans": [], "items": [], "head": [], "rows": [], "align": [],
@@ -194,6 +195,7 @@ class FaceView(QObject):
     boardChanged = Signal()
     remainingChanged = Signal()
     topicsChanged = Signal()
+    cardsChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
 
@@ -210,6 +212,7 @@ class FaceView(QObject):
         self._status = {}
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
+        self._cards, self._inflight, self.card_basis_calls = {}, set(), 0  # cardBasis: K7, counted only
         self._timer = QTimer(self)  # a child: deleting this object stops it
         self._timer.setInterval(PANE_TICK_MS)
         self._timer.timeout.connect(self._update_panes)
@@ -292,8 +295,61 @@ class FaceView(QObject):
                 if value != getattr(self, attr):
                     setattr(self, attr, value)
                     signal.emit()
+            cards = self._card_map(vm, now)
+            if cards != self._cards:
+                self._cards = cards
+                self.cardsChanged.emit()
         except Exception:
             pass  # labels stay as they were; nothing crosses into Qt
+
+    def _card_map(self, vm, now):
+        """cardId -> card_view.to_face for the newest CARD_CAP approval cards, in the view model's order."""
+        local = type(self._mode) is str and self._mode == "local"
+        rows = getattr(vm, "rows", ())
+        newest = {}
+        for r in reversed(rows if type(rows) in (tuple, list) else ()):
+            if len(newest) >= CARD_CAP:
+                break
+            if type(r) is not port.Row or r.kind != "approval_card":
+                continue
+            rec = card_view.to_face(r, local, now)
+            if type(rec) is dict and rec.get("cardId") not in newest:
+                newest[rec["cardId"]] = rec
+        return dict(reversed(newest.items()))
+
+    @Slot(str, str)
+    def cardTap(self, card_id, choice):
+        """Local window only, a known decidable card, approve/reject: port card_tap via validate and the service."""
+        try:
+            if type(self._mode) is not str or self._mode != "local":  # read at tap time, not from face.cards
+                return self._refuse("not_local")
+            if type(choice) is not str or choice not in port.CHOICES:
+                return self._refuse("bad_choice")
+            rec = self._cards.get(card_id) if type(card_id) is str else None
+            if rec is None:
+                return self._refuse("unknown_card")
+            if rec.get("canDecide") is not True:
+                return self._refuse("card_locked")
+            if card_id in self._inflight:
+                return self._refuse("card_busy")
+            if self._link != "ok":
+                return self._refuse("link_unreachable")
+            d = {"name": "card_tap", "card_id": card_id, "choice": choice}
+            checked = port.validate(d, self._vm)
+            if type(checked) is port.Refusal:
+                return self._refuse(checked.reason)
+            self._inflight.add(card_id)
+            try:
+                return self._send(d)
+            finally:
+                self._inflight.discard(card_id)
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def cardBasis(self, card_id):
+        """basisAvailable is False (K7): counted only."""
+        self.card_basis_calls += 1
 
     @Slot(str)
     def paneTab(self, tab):
@@ -327,6 +383,7 @@ class FaceView(QObject):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
         self._update_status()
+        self._update_panes()
 
     def _commit(self, c):
         if c != self._c:
@@ -339,6 +396,26 @@ class FaceView(QObject):
         return self.last_refusal
 
     # --- view -> service ---------------------------------------------------------------------------------
+
+    def _send(self, d):
+        """One validated command to the service; None when it was accepted, else the Refusal recorded."""
+        t0 = self._clock()
+        try:
+            answer = self._service.send(d)
+        except Exception as exc:
+            answer = exc  # not a Command: handled as not answering below
+        t1 = self._clock()
+        if t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS:
+            answer = None  # late or unclocked, like refresh: the service did not answer in time
+        if type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
+            self._reason = _wire_reason(answer)
+            self._update_status()
+            return self._refuse(answer.reason)
+        if type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
+            self._reason = _wire_reason(answer)
+            self._set_link("unreachable")
+            return self._refuse("service")
+        return None
 
     def _step(self, name, *args):
         """Run one composer event; its effects go out only if all validate, and state commits only if all send."""
@@ -354,22 +431,9 @@ class FaceView(QObject):
                 if type(checked) is port.Refusal:
                     return self._refuse(checked.reason)
             for d in commands:
-                t0 = self._clock()
-                try:
-                    answer = self._service.send(d)
-                except Exception as exc:
-                    answer = exc  # not a Command: handled as not answering below
-                t1 = self._clock()
-                if t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS:
-                    answer = None  # late or unclocked, like refresh: the service did not answer in time
-                if type(answer) is port.Refusal and type(answer.reason) is str and answer.reason.strip():
-                    self._reason = _wire_reason(answer)
-                    self._update_status()
-                    return self._refuse(answer.reason)
-                if type(answer) is not port.Command:  # a raise, a wrong type or a blank refusal: not answering
-                    self._reason = _wire_reason(answer)
-                    self._set_link("unreachable")
-                    return self._refuse("service")
+                refused = self._send(d)
+                if refused is not None:
+                    return refused
             if any(d["name"] == "talk_start" for d in commands):
                 self._t0 = self._clock()
             self._commit(c)
@@ -456,6 +520,7 @@ class FaceView(QObject):
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
     topics = Property("QVariantMap", lambda self: dict(self._topics), notify=topicsChanged)
+    cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)
     recapAvailable = Property(bool, lambda self: False, constant=True)
     topicSwitchAvailable = Property(bool, lambda self: False, constant=True)
     attachAvailable = Property(bool, lambda self: False, constant=True)

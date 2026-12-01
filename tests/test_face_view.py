@@ -5,6 +5,7 @@ import os
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
@@ -680,6 +681,153 @@ class FacePaneTest(unittest.TestCase):  # FACEVIEWPANE1: contract 11-14
             self.assertNotIn(banned, SOURCE, banned)
         froms = [ln.split()[1] for ln in SOURCE.splitlines() if ln.startswith("from ")]
         self.assertEqual(froms, ["PySide6.QtCore", "jarvis.face"])
+
+
+def card(cid, text="metin", pending=True):
+    return port.Row(entry_id="c" + cid, kind="approval_card", who="JARVIS", label="Masaüstü", text=text, time="t",
+                    card_id=cid, buttons=port.BUTTONS if pending else ())
+
+
+def cvm(*rows):
+    return port.ViewModel(rows=tuple(rows), ring="idle", focus_label="", mode="yazili", window="normal",
+                          open_cards=frozenset(r.card_id for r in rows if r.buttons), link="ok")
+
+
+PLAN, SECURITY = card("plan-1", "plan: iki lane"), card("sec-1", "güvenlik: izin listesi")
+MODES = ("local", "remote", "unpaired", "sample")
+
+
+class FaceCardTest(unittest.TestCase):
+    """FACEVIEWCARD1: face.cards (contract item 21), cardTap and cardBasis."""
+
+    def make(self, *rows, mode="local", service=None, clock=None):
+        s = service if service is not None else port.FakeService(views=(cvm(*rows),))
+        face = view.FaceView(s, clock or Clock())
+        face.setConnection(mode, "")
+        return face, s
+
+    def test_cards_are_to_face_per_card_local_only(self):  # acceptance 1
+        for mode in MODES + (None, 5):
+            face, _ = self.make(row(1), PLAN, SECURITY, card("done", pending=False), mode=mode)
+            want = {c.card_id: view.card_view.to_face(c, mode == "local", 0.0)
+                    for c in (PLAN, SECURITY, card("done", pending=False))}
+            self.assertEqual(face.cards, want, mode)
+            self.assertEqual(face.cards["plan-1"]["canDecide"], mode == "local")
+            self.assertFalse(face.cards["done"]["canDecide"])
+
+    def test_cap_keeps_the_newest_fifty(self):  # acceptance 1
+        face, _ = self.make(*(card(str(i), f"t{i}") for i in range(60)), card("5", "newest copy"))
+        self.assertEqual(set(face.cards), {str(i) for i in range(11, 60)} | {"5"})
+        self.assertEqual(len(face.cards), view.CARD_CAP)
+        self.assertEqual(face.cards["5"]["body"], "newest copy")  # a repeated id keeps its newest record
+
+    def test_recomputed_on_view_mode_and_timer_signal_only_on_change(self):  # acceptance 2, negative 4
+        clock = Clock()
+        face, _ = self.make(mode="remote", clock=clock,
+                            service=port.FakeService(views=[cvm(PLAN), cvm(PLAN), cvm(PLAN, SECURITY)]))
+        fired = []
+        face.cardsChanged.connect(lambda: fired.append(1))
+        face.setConnection("local", "")
+        self.assertEqual((len(fired), face.cards["plan-1"]["canDecide"]), (1, True))
+        face.refresh()
+        self.assertEqual(len(fired), 1)  # same cards
+        face.refresh()
+        self.assertEqual((len(fired), set(face.cards)), (2, {"plan-1", "sec-1"}))
+        for i in range(100):
+            clock.t = float(i)
+            face.refresh()
+            face._update_panes()  # the 30 s timer's slot
+            face.setConnection("local", "")
+        self.assertEqual(len(fired), 2)
+
+    def test_local_taps_submit_once_other_modes_never(self):  # negative 1, acceptance 3 and 5
+        for mode in MODES:
+            face, s = self.make(row(1), PLAN, SECURITY, mode=mode)
+            face.cardTap("plan-1", "approve")
+            face.cardTap("sec-1", "reject")
+            got = [(c.name, c.card_id, c.choice) for c in s.commands]
+            want = [("card_tap", "plan-1", "approve"), ("card_tap", "sec-1", "reject")] if mode == "local" else []
+            self.assertEqual(got, want, mode)
+            self.assertEqual(face.lastRefusal, "" if mode == "local" else "not_local")
+
+    def test_mode_is_read_again_at_tap_time(self):  # acceptance 5
+        face, s = self.make(PLAN)
+        self.assertTrue(face.cards["plan-1"]["canDecide"])
+        face._mode = "remote"  # face.cards not recomputed: it still says canDecide
+        face.cardTap("plan-1", "approve")
+        self.assertEqual((s.commands, face.lastRefusal), ([], "not_local"))
+
+    def test_hostile_taps_submit_nothing(self):  # negative 2
+        face, s = self.make(PLAN)
+        big = "x" * 1_000_000
+        bad_ids = ("unknown", None, 5, b"plan-1", big, "") + HOSTILE_TEXT
+        each(self, bad_ids, lambda cid: self.assertEqual(face.cardTap(cid, "approve").reason, "unknown_card"))
+        each(self, ("Approve", "", None, big, "approve ", 1) + HOSTILE_TEXT,
+             lambda ch: self.assertEqual(face.cardTap("plan-1", ch).reason, "bad_choice"))
+        self.assertEqual((s.commands, s.refused), ([], []))
+        self.assertLess(len(face.lastRefusal), 20)  # never echoes the input
+
+    def test_card_expiring_between_ticks_is_refused_locally(self):  # negative 3
+        clock, real, seen = Clock(), view.card_view.to_face, []
+
+        def expiring(c, local, now=None, tz=180):  # card_view has no expiry on main (K3): a stand-in that has one
+            seen.append(now)
+            rec = real(c, local, now, tz)
+            if rec is not None and now >= 100.0:
+                rec["canDecide"] = False
+            return rec
+
+        with patch.object(view.card_view, "to_face", expiring):
+            face, s = self.make(PLAN, clock=clock)
+            self.assertTrue(face.cards["plan-1"]["canDecide"])
+            clock.t = 130.0
+            face._update_panes()
+            self.assertEqual(seen[-1], 130.0)
+            self.assertFalse(face.cards["plan-1"]["canDecide"])
+            face.cardTap("plan-1", "approve")
+        self.assertEqual((s.commands, s.refused, face.lastRefusal), ([], [], "card_locked"))
+
+    def test_service_raising_or_refusing(self):  # negative 5
+        class Raising(port.FakeService):
+            def send(self, d):
+                raise RuntimeError("down")
+
+        class Refusing(port.FakeService):
+            def send(self, d):
+                return port.Refusal("card already decided")
+
+        for cls, reason in ((Refusing, "card already decided"), (Raising, "service")):
+            face, _ = self.make(PLAN, service=cls(views=(cvm(PLAN),)))
+            before = face.cards
+            self.assertEqual(face.cardTap("plan-1", "approve").reason, reason)
+            self.assertEqual((face.lastRefusal, face.cards), (reason, before))
+        self.assertEqual(face.cardTap("plan-1", "approve").reason, "link_unreachable")  # after the raise
+
+    def test_same_card_is_not_submitted_twice_in_flight(self):  # acceptance 3
+        inner = []
+
+        class Reentrant(port.FakeService):
+            def send(self, d):
+                inner.append(face.cardTap(d.get("card_id"), "approve").reason)
+                return super().send(d)
+
+        face, s = self.make(PLAN, service=Reentrant(views=(cvm(PLAN),)))
+        face.cardTap("plan-1", "approve")
+        self.assertEqual((len(s.commands), inner), (1, ["card_busy"]))
+        face.cardTap("plan-1", "reject")  # the guard clears once the first submit returns
+        self.assertEqual(len(s.commands), 2)
+
+    def test_card_basis_is_counted_only(self):  # acceptance 4
+        face, s = self.make(PLAN)
+        face.cardBasis("plan-1")
+        face.cardBasis("nope")
+        self.assertEqual((face.card_basis_calls, s.commands, face.lastRefusal), (2, [], ""))
+
+    def test_static_only_face_imports(self):  # negative 6
+        froms = [ln for ln in SOURCE.splitlines() if ln.startswith("from jarvis")]
+        self.assertEqual(froms, ["from jarvis.face import board_view, card_view, composer, md_blocks, port, remaining,"
+                                 " status_word, tokens, topics_view"])
+        self.assertNotIn("talk_" + "card", SOURCE)
 
 
 if __name__ == "__main__":
