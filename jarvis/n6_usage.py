@@ -27,11 +27,15 @@ from typing import cast
 from jarvis.work_controls import ISTANBUL, quota_window_end
 
 # Mirrors of scripts/conveyor.py (a jarvis module cannot import scripts/); keep in step.
-USAGE_FRESH_S = 7 * 86400  # CONVUSAGE: ledger / live readings older than this are ignored
-STATUS_FRESH_S = 600  # STATUS_STALE_S: a status.json older than this is stale
-RESET_DROP = 40  # a jump of this many points between two readings is a spike (rise) or reset (drop)
-SPIKE_WINDOW_S = 6 * 3600  # a RESET_DROP rise within this of the last accepted value needs confirming
-SPIKE_CONFIRM_S = 1800  # ... by another source, or by the same source again this much later
+# tests/test_n6_usage.py ConveyorParityTests reads conveyor.py as text and checks each value.
+USAGE_FRESH_S = 7 * 86400  # conveyor.py:365 USAGE_FRESH_S: ledger / live readings older are ignored
+STATUS_FRESH_S = 600  # conveyor.py:180 STATUS_STALE_S: a status.json older than this is stale
+RESET_DROP = 40  # conveyor.py:348: a jump of this many points is a spike (rise) or reset (drop)
+# conveyor.py:350 RESET_MIN_AGE_S, used by govern() at 3874-3880: a RESET_DROP fall in a window
+# younger than this is refused (quota_reset_refused); at or past it the fall is a reset
+RESET_MIN_AGE_S = 6 * 86400
+SPIKE_WINDOW_S = 6 * 3600  # conveyor.py:351: a RESET_DROP rise this soon after last_ok needs confirming
+SPIKE_CONFIRM_S = 1800  # conveyor.py:352: ... by another source, or by the same source this much later
 
 
 @dataclass(frozen=True)
@@ -69,7 +73,8 @@ def _ts(value: object, tz: tzinfo = ISTANBUL) -> float | None:
 def _pct(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not isfinite(value) or not 0 <= value <= 100:
+    # bounds first: isfinite() of a huge int (10**400) raises OverflowError; NaN fails the bounds
+    if not 0 <= value <= 100 or not isfinite(value):
         return None
     return float(value)
 
@@ -155,8 +160,10 @@ def resolve(
     ``window_start`` is pace.json's (falls back to a status reading's). ``last_ok`` is the
     conveyor's pager ``usage_ok`` ``(pct, ts, seen_at, src)``, ``spike`` its ``usage_spike``
     ``(src, ts)``. Readings from before the window, a window that has already ended, a
-    RESET_DROP+ fall inside the window (weekly % never drops) and an unconfirmed RESET_DROP+
-    rise are not current: the first two and the fall give unknown, the rise holds ``last_ok``.
+    RESET_DROP+ fall while the window is younger than RESET_MIN_AGE_S (conveyor
+    quota_reset_refused) and an unconfirmed RESET_DROP+ rise are not current: the first two and
+    the young fall give unknown, the rise holds ``last_ok``. A fall at or past RESET_MIN_AGE_S is
+    a reset and the new reading is taken; the window start is kept (the conveyor rewrites pace).
     """
     cands = [r for r in readings if r is not None]
     ws = window_start or next((r.window_start for r in cands if r.window_start), None)
@@ -170,7 +177,9 @@ def resolve(
     ok = last_ok if last_ok is not None and win[0] <= last_ok[1] <= now else None
     if ok is not None:
         if ok[0] - top.pct >= RESET_DROP:
-            return UNKNOWN  # a reset inside the window is not a reading of it
+            if now - win[0] < RESET_MIN_AGE_S:
+                return UNKNOWN  # a young window never resets: the fall is not a reading of it
+            return Usage(top.pct, ws, top.source)  # an old enough window: the fall is a reset
         if top.pct - ok[0] >= RESET_DROP and now - ok[2] < SPIKE_WINDOW_S:
             confirmed = any(
                 r.source != top.source and r.pct - ok[0] >= RESET_DROP and r.ts > ok[1]

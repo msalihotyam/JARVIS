@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_n6_usage.UsageReaderTests": 1.0, "tests.test_n6_usage.NaiveLocalTimeTests": 1.0, "tests.test_n6_usage.ParserNegativeTests": 1.0, "tests.test_n6_usage.ResetAgeGateTests": 1.0, "tests.test_n6_usage.ConveyorParityTests": 1.0, "tests.test_n6_usage.ParserPurityTests": 1.0}}
