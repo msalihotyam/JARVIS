@@ -4,8 +4,8 @@
 starts the brain tool server's stdio MCP loop with the real read-only tools and
 the talk box store as its ``propose`` writer, nothing more. All three flags are
 required, once each. ``--record`` is the session's tool call record (BRAINRECORD1):
-one JSON line per tool call, appended; a record that cannot be written is
-counted and never stops the server.
+a start line, one JSON line per tool call and an end line with the counts,
+in a new file (an existing --record is refused); a record that cannot be written is counted and never stops the server.
 Any refusal is exit 2 with one stderr line and no server. stdout carries only
 the server's bytes; diagnostics never include file contents. No env reads.
 """
@@ -43,12 +43,15 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     record = _lexical(flags["--record"])
     if record is None or not record.parent.is_dir():
         return _say(err, "brain_serve: --record parent folder must exist")
+    if record.exists() or record.is_symlink():  # a stale session's record must never pass as this one's
+        return _say(err, "brain_serve: --record must be a new file")
     store = talk_box_store.open_box(str(home))
     if type(store) is talk_box_store.Refused:
         return _say(err, "brain_serve: home refused: " + store.reason)
     run = brain_tools.serve if serve is None else serve
-    hook = brain_record.Writer(str(record))  # opens on the first call; failures counted, never raised
+    hook = brain_record.Writer(str(record))  # failures counted, never raised
     try:
+        hook.start()  # the header: a zero-call session still leaves a whole record
         run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
             brain_tools.real_tools(str(root), store), hook)
     finally:

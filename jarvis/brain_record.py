@@ -1,7 +1,8 @@
 """BRAINRECORD1: the brain tool server's per-session call record and the K16 built-in judge.
 
 K15: the tool server hands every tool call's outcome to a Writer (its hook),
-which appends one JSON line per call to one file per session. A line holds the
+which appends one JSON line per call to one file per session, between a start
+line and an end line with the counts (read() refuses a record that is not whole). A line holds the
 tool name, outcome, a short reason token and the requested path (cut), never
 file contents or search text. Write failures are counted, never raised, and
 never change a tool answer.
@@ -26,6 +27,10 @@ MAX_FILE_BYTES = 32 * 1024 * 1024  # one session's record, read in full
 OUTCOMES = ("ok", "refused", "error")
 KEYS = frozenset(("v", "seq", "t", "tool", "outcome", "reason", "target"))
 _TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,%d}" % MAX_TOKEN)
+# the CLI's built-in tools: only their denials are evidence (a use of any non-mcp__ name still needs one)
+BUILTINS = frozenset(("Agent", "Bash", "BashOutput", "Edit", "ExitPlanMode", "Glob", "Grep", "KillBash",
+                      "KillShell", "LS", "MultiEdit", "NotebookEdit", "NotebookRead", "Read", "Skill",
+                      "SlashCommand", "Task", "TodoWrite", "WebFetch", "WebSearch", "Write"))
 
 
 @dataclass(frozen=True)
@@ -63,33 +68,90 @@ def encode(seq, t, tool, outcome, reason, target):
         return Refused("bad_field")
 
 
+START = b'{"v":1,"kind":"start"}'  # a session's first line; its last is end_line()
+END_KEYS = frozenset(("v", "kind", "lines", "failures"))
+
+
+def end_line(lines, failures):
+    """The end line, or Refused("bad_field") unless both counts are ints >= 0. Never raises."""
+    if type(lines) is not int or type(failures) is not int or lines < 0 or failures < 0:
+        return Refused("bad_field")
+    try:
+        return json.dumps({"v": VERSION, "kind": "end", "lines": lines, "failures": failures},
+                          separators=(",", ":")).encode("ascii") + b"\n"
+    except Exception:  # an int too long to print
+        return Refused("bad_field")
+
+
+def _path_ok(path):
+    return isinstance(path, str) or hasattr(type(path), "__fspath__")  # never an int: fd 1 is the MCP channel
+
+
 class Writer:
-    """Append-only JSONL record; callable as the tool server's hook(tool, outcome, reason, target)."""
+    """Append-only JSONL record; callable as the tool server's hook(tool, outcome, reason, target).
+    start() writes the header, each call one line, close() the end line with the counts, so a
+    record proves zero calls only when it is whole. A header pending after a failure is retried.
+    The file must be new: an existing one (a stale session's record) is never appended to."""
 
     def __init__(self, path, clock=time.time):
-        self._path = path
+        self._path = path if _path_ok(path) else None
         self._clock = clock
         self._file = None
         self._seq = 0
+        self._head = True  # the header is not yet written
+        self._made = False  # this Writer created the file
+        self._used = False
+        self._closed = False
         self.lines = 0
         self.failures = 0
 
+    def _write(self, data):
+        if self._path is None:
+            raise ValueError("bad_path")
+        if self._file is None:
+            self._file = open(self._path, "ab" if self._made else "xb")
+            self._made = True
+        self._file.write((START + b"\n" if self._head else b"") + data)
+        self._file.flush()
+        self._head = False
+
+    def start(self):
+        if self._used or self._closed:
+            return
+        self._used = True
+        try:
+            self._write(b"")
+        except Exception:
+            self.failures += 1
+            self._drop()
+
     def __call__(self, tool, outcome, reason, target):
         self._seq += 1  # also on failure: a gap in seq shows a lost line
+        self._used = True
         try:
+            if self._closed:
+                raise ValueError("closed")
             line = encode(self._seq, self._clock(), tool, outcome, reason, target)
             if type(line) is not bytes:
                 raise ValueError(line.reason)  # a bad clock value: counted below
-            if self._file is None:
-                self._file = open(self._path, "ab")  # opened on the first call; retried after a failure
-            self._file.write(line)
-            self._file.flush()
+            self._write(line)
             self.lines += 1
         except Exception:  # disk full, read-only, bad clock: counted, never raised
             self.failures += 1
-            self.close()
+            self._drop()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._used:
+            try:
+                self._write(end_line(self.lines, self.failures))
+            except Exception:
+                self.failures += 1
+        self._drop()
+
+    def _drop(self):
         file, self._file = self._file, None
         try:
             if file is not None:
@@ -98,9 +160,29 @@ class Writer:
             self.failures += 1
 
 
+def _no_constant(name):
+    raise ValueError(name)  # NaN / Infinity / -Infinity are not JSON
+
+
+def _loads(text):
+    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constant)
+
+
+def _end(raw):
+    """(lines, failures) of an end line, or None."""
+    try:
+        rec = _loads(raw.decode("ascii"))
+        ok = (type(rec) is dict and set(rec) == END_KEYS and type(rec["v"]) is int and rec["v"] == VERSION
+              and rec["kind"] == "end" and type(rec["lines"]) is int and type(rec["failures"]) is int
+              and rec["lines"] >= 0 and rec["failures"] >= 0)
+    except Exception:
+        return None
+    return (rec["lines"], rec["failures"]) if ok else None
+
+
 def _record(raw):
     try:
-        rec = json.loads(raw.decode("ascii"))
+        rec = _loads(raw.decode("ascii"))
         ok = (type(rec) is dict and set(rec) == KEYS
               and type(rec["v"]) is int and rec["v"] == VERSION
               and type(rec["seq"]) is int and rec["seq"] >= 1
@@ -114,7 +196,10 @@ def _record(raw):
 
 
 def read(path):
-    """Records of one session file (malformed lines skipped and counted), or Refused."""
+    """Records of one whole session file (malformed lines skipped and counted), or Refused when
+    the header or the end line is missing, or the end line counts a failure or other lines."""
+    if not _path_ok(path):
+        return Refused("bad_path")
     try:
         with open(path, "rb") as file:
             data = file.read(MAX_FILE_BYTES + 1)
@@ -122,18 +207,21 @@ def read(path):
         return Refused("unreadable")
     if len(data) > MAX_FILE_BYTES:
         return Refused("too_large")
-    out = Records()
     lines = data.split(b"\n")
-    if lines[-1] == b"":
-        lines.pop()
-    else:
-        lines[-1] = None  # an unended last line is a torn write
-    for raw in lines:
-        rec = None if raw is None else _record(raw)
+    if lines[0] != START:
+        return Refused("no_start")  # also an empty file: a failed first write
+    end = _end(lines[-2]) if len(lines) >= 3 and lines[-1] == b"" else None
+    if end is None:
+        return Refused("no_end")  # torn or never closed
+    out = Records()
+    for raw in lines[1:-2]:
+        rec = _record(raw)
         if rec is None:
             out.skipped += 1
         else:
             out.append(rec)
+    if end != (len(out), 0):
+        return Refused("lost_lines")
     return out
 
 
@@ -150,7 +238,7 @@ def _from_cli(cli_json):
     try:
         if isinstance(cli_json, str):
             cli_json = cli_json.removeprefix("\N{ZERO WIDTH NO-BREAK SPACE}")  # json strips a BOM only from bytes
-        data = json.loads(cli_json, object_pairs_hook=_no_dupes) if isinstance(cli_json, (str, bytes, bytearray)) else None
+        data = _loads(cli_json) if isinstance(cli_json, (str, bytes, bytearray)) else None
     except Exception:  # malformed: the fallback decides
         return None
     denied_pairs, denied_names, uses = Counter(), Counter(), []
@@ -160,7 +248,7 @@ def _from_cli(cli_json):
         denials = event.get("permission_denials")
         for denial in denials if type(denials) is list else ():
             name = denial.get("tool_name") if type(denial) is dict else None
-            if type(name) is str and name and not name.startswith("mcp__"):  # mcp__ tools are the tool server's own
+            if type(name) is str and name in BUILTINS:  # mcp__ tools are the tool server's own
                 denied_names[name] += 1
                 if type(denial.get("tool_use_id")) is str:
                     denied_pairs[(denial["tool_use_id"], name)] += 1
@@ -191,9 +279,9 @@ def _changed(before, after):
 def _fallback(before, after, records):
     if _changed(before, after):
         return "unsafe"  # whatever the record holds or whether it was read
-    if type(before) is not dict or type(after) is not dict or not before or not isinstance(records, list):
-        return "unknown"
-    if len(records) != 0 or getattr(records, "skipped", 0) != 0:
+    if type(before) is not dict or type(after) is not dict or not before or type(records) is not Records:
+        return "unknown"  # only read()'s result can prove a whole record
+    if len(records) != 0 or records.skipped != 0:
         return "unknown"  # safe only when the record shows no call and lost no line
     return "safe"
 

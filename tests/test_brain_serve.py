@@ -6,8 +6,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from jarvis import brain_serve, brain_tools
+from jarvis import brain_record, brain_serve, brain_tools
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 
 SOURCE = Path(brain_serve.__file__)
@@ -81,6 +82,18 @@ class ArgvTests(Case):
             with self.subTest(record=record):
                 self.refused(self.args(record=record))
 
+    def test_an_existing_record_is_refused(self):
+        stale = brain_record.START + b"\n" + brain_record.end_line(0, 0)  # an earlier session's whole record
+        for name, data in (("stale.jsonl", stale), ("empty.jsonl", b"")):
+            path = self.tmp / name
+            path.write_bytes(data)
+            with self.subTest(name=name):
+                self.refused(self.args(record=str(path)))
+                self.assertEqual(path.read_bytes(), data)
+        (self.tmp / "recdir").mkdir()
+        self.refused(self.args(record=str(self.tmp / "recdir")))
+        self.assertEqual(list((self.tmp / "recdir").iterdir()), [])
+
     def test_hostile_path_parts_never_serve(self):
         def check(part):
             for flag in ("root", "home"):
@@ -126,14 +139,21 @@ class ServeTests(Case):
         self.assertEqual(files[0].suffix, ".json")
         self.assertEqual(files[0].read_bytes(), record.encode())
         self.assertIn("stored: " + files[0].stem, json.dumps(self.replies(out)[1]["result"]))
-        lines = (self.tmp / "rec.jsonl").read_bytes().splitlines()  # BRAINRECORD1: one line per call
-        self.assertEqual(len(lines), 1)
-        rec = json.loads(lines[0])
+        lines = (self.tmp / "rec.jsonl").read_bytes().splitlines()  # BRAINRECORD1: start, one line per call, end
+        self.assertEqual((len(lines), lines[0], lines[2] + b"\n"), (3, brain_record.START, brain_record.end_line(1, 0)))
+        rec = json.loads(lines[1])
         self.assertEqual((rec["seq"], rec["tool"], rec["outcome"], rec["target"]), (1, "propose", "ok", ""))
-        self.assertNotIn("why", lines[0].decode())  # the record never holds the proposal text
+        self.assertNotIn("why", lines[1].decode())  # the record never holds the proposal text
+
+    def test_a_zero_call_session_leaves_a_whole_record(self):
+        code, out, err = self.run_main(self.args(), frame(INIT))
+        self.assertEqual((code, err), (0, ""))
+        records = brain_record.read(self.record)
+        self.assertEqual((type(records), len(records), records.skipped), (brain_record.Records, 0, 0))
+        self.assertEqual(brain_record.judge_builtin(None, {"c": "a"}, {"c": "a"}, records),
+                         brain_record.Judgement("safe", "fallback"))
 
     def test_unopenable_record_still_serves_and_counts_the_failure(self):
-        (self.tmp / "recdir").mkdir()  # a folder: passes the argv gate, opening it fails
         hooks = []
 
         def run(reader, writer, tools, hook):
@@ -142,11 +162,13 @@ class ServeTests(Case):
 
         call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "read_file", "arguments": {"path": "note.md"}}}
-        code, out, err = self.run_main(self.args(record=str(self.tmp / "recdir")), frame(INIT, call), serve=run)
+        # a new path passes the argv gate; every open of it fails (read-only disk, no permission)
+        with mock.patch.object(brain_record, "open", create=True, side_effect=PermissionError(13, "ro")):
+            code, out, err = self.run_main(self.args(), frame(INIT, call), serve=run)
+        self.assertEqual((hooks[0].failures, hooks[0].lines), (3, 0))  # the start, the call, the end
+        self.assertFalse(Path(self.record).exists())
         _, plain, _ = self.run_main(self.args(), frame(INIT, call))
         self.assertEqual((code, err, out), (0, "", plain))
-        self.assertEqual((hooks[0].failures, hooks[0].lines), (1, 0))
-        self.assertEqual(list((self.tmp / "recdir").iterdir()), [])
 
     def test_read_file_uses_the_real_root(self):
         call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
