@@ -6,10 +6,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from jarvis import n6_boot, n6_lease
+from jarvis import n6_boot, n6_lease, work_evidence
 from jarvis.n6_lease import Fenced
 from jarvis.work_checks import CheckResult
-from jarvis.work_driver import drive
+from jarvis.work_driver import NOT_RUN, drive
 from jarvis.work_ledger import (
     EventKind,
     RunState,
@@ -478,6 +478,87 @@ class DriverMatrixTest(unittest.TestCase):
         self.assertNotIn(("claim", "b"), ports.log)
         self.assertIs(run.state, RunState.NEEDS_INPUT)
         self.assertEqual(ports.points(), ["slice_started", "needs_input", "slice_started", "slice_accepted"])
+
+
+def check_rows(ports):
+    """The checks-gate findings of each attempt, in order."""
+    return [e[3]["findings"] for e in ports.log
+            if e[0] == "event" and e[3].get("gate") == "checks" and "findings" in e[3]]
+
+
+class NotRunTest(unittest.TestCase):
+    """N6 G11 (R06 M4/M2): a check that never ran is NOT_RUN and blocks; partial is never PASS."""
+
+    def assert_blocked(self, ports, steps, regress=0):
+        assert_held(self, ports, steps["a"])
+        self.assertEqual(ports.count("regress"), regress)
+        self.assertNotIn("slice_accepted", ports.points())
+
+    def assert_cancelled(self, ports, steps):
+        # main is stricter: a corrupt result is a non-retriable gate_error, the step stops now
+        self.assertIs(steps["a"].state, StepState.CANCELLED)
+        self.assertEqual((ports.count("regress"), ports.count("apply")), (0, 0))
+        self.assertNotIn("slice_accepted", ports.points())
+        self.assertEqual(gates(ports)[-2:], ["checks", "non_retriable"])
+
+    def test_not_run_label_is_the_evidence_label(self):
+        self.assertEqual(NOT_RUN, work_evidence.NOT_RUN)
+
+    def test_check_that_never_ran_is_not_run_and_blocks(self):
+        ports = FakePorts({"a": [result()]}, run_checks=[[]])
+        run, steps = run_drive(ports)
+        self.assert_blocked(ports, steps)
+        self.assertEqual(check_rows(ports), [[NOT_RUN + ":no_checks"]] * 2)
+        self.assertEqual(ports.workers["a"].tasks[1]["findings"],
+                         ({"gate": "checks", "detail": NOT_RUN + ":no_checks"},))
+
+    def test_neg_timeout_keeps_its_stricter_label(self):
+        # main is stricter than the row: a hung check is FAIL-grade, never the weaker NOT_RUN
+        ports = FakePorts({"a": [result()]}, run_checks=[[HUNG]])
+        run, steps = run_drive(ports)
+        self.assert_blocked(ports, steps)
+        self.assertEqual(check_rows(ports), [["python -m unittest"]] * 2)
+
+    def test_neg_wrong_type_exit_code_blocks(self):
+        for code in (True, False, "0", 0.0, float("nan"), float("inf")):
+            with self.subTest(code=code):
+                bad = CheckResult(("python", "-m", "unittest"), "python", code, 1.0, "", "", False, False)
+                ports = FakePorts({"a": [result()]}, run_checks=[[CHECK, bad]])
+                run, steps = run_drive(ports)
+                self.assert_blocked(ports, steps)
+                self.assertEqual(check_rows(ports), [["python -m unittest"]] * 2)
+
+    def test_neg_non_check_item_blocks(self):
+        for item in (None, {"exit_code": 0, "timed_out": False}, "ok"):
+            with self.subTest(item=item):
+                ports = FakePorts({"a": [result()]}, run_checks=[[item]])
+                run, steps = run_drive(ports)
+                self.assert_cancelled(ports, steps)
+
+    def test_neg_corrupt_check_stream_blocks(self):
+        def stream():
+            yield CHECK
+            raise OSError("runner died")
+        ports = FakePorts({"a": [result()]}, run_checks=[stream(), stream()])
+        run, steps = run_drive(ports)
+        self.assert_cancelled(ports, steps)
+
+    def test_race_checks_vanish_between_attempts(self):
+        # attempt 1 ran and regressed; attempt 2 ran nothing: never accepted on attempt 1's results
+        ports = FakePorts({"a": [result()]}, run_checks=[[CHECK], []], regress=[FAIL, PASS])
+        run, steps = run_drive(ports)
+        self.assert_blocked(ports, steps, regress=1)
+        self.assertEqual(check_rows(ports)[-1], [NOT_RUN + ":no_checks"])
+
+    def test_neg_partial_worker_result_is_not_pass(self):
+        # M2: a partial result is never accepted; a partial apply is undone
+        # (test_apply_error_undoes_then_counts_a_failed_attempt).
+        ports = FakePorts({"a": [result("partial")]})
+        run, steps = run_drive(ports)
+        self.assert_blocked(ports, steps)
+        self.assertEqual(ports.count("run_checks"), 0)
+        self.assertEqual(ports.workers["a"].tasks[1]["findings"],
+                         ({"gate": "worker", "detail": "status:partial"},))
 
 
 class LeasedPorts(FakePorts):

@@ -104,6 +104,9 @@ if TYPE_CHECKING:
 _Finding = dict[str, str]
 _Findings = tuple[_Finding, ...]
 
+#: N6 G11 (M4): same label as ``work_evidence.NOT_RUN``; the driver imports no evidence code.
+NOT_RUN = "NOT_RUN"
+
 
 class _Worker(Protocol):
     # collect -> object: the driver re-checks for a WorkerResult (claims are data).
@@ -580,8 +583,10 @@ def _accept(step: WorkStep, stage: Stage, ports: Ports, held: bool = False) -> t
     def checks() -> list[str]:
         results.extend(ports.run_checks(stage))
         if not results:
-            return ["no_checks"]
-        return [" ".join(r.argv) for r in results if r.timed_out or r.exit_code is None]
+            return [NOT_RUN + ":no_checks"]  # N6 G11 (M4): a check that never ran blocks
+        # A timeout stays its argv (FAIL-grade, never relabelled the weaker NOT_RUN); a
+        # non-int exit code (bool, str, float) is a corrupt result and blocks the same way.
+        return [" ".join(r.argv) for r in results if r.timed_out or type(r.exit_code) is not int]
 
     def regression() -> list[str]:
         verdict = ports.regress(tuple(results))
