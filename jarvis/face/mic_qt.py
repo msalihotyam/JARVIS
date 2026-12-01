@@ -40,6 +40,21 @@ def _call(on_error, refused):
         pass
 
 
+def _on_owner_thread(obj, fn):
+    """Run fn now on obj's Qt thread, else queue it there without waiting (MicSession's timer calls stop)."""
+    owner = getattr(obj, "thread", None)
+    if owner is None:  # not a QObject: no thread affinity
+        return fn()
+    try:
+        from PySide6.QtCore import QThread, QTimer
+
+        if QThread.currentThread() == owner():
+            return fn()
+        QTimer.singleShot(0, obj, fn)  # dropped by Qt if obj is destroyed first
+    except Exception:  # nosec B110 - obj already deleted: nothing left to release
+        pass
+
+
 class QtSource:
     """MicSession source: `format`, `start(feed, on_error)`, `stop()`, `close()`."""
 
@@ -113,20 +128,24 @@ class QtSource:
         _call(on_error, Refused("device_error"))
 
     def stop(self):
-        # shortcut: MicSession's limit timer may call stop off the Qt thread; queue it onto the Qt thread if that bites.
         audio, io = self._audio, self._io
+        # Cleared at once on any thread, so a late readyRead/stateChanged feeds and reports nothing.
         self._audio = self._io = self._feed = self._on_error = self._format = self._refused = None
-        # Disconnect first: QAudioSource.stop emits stateChanged synchronously.
-        for signal, slot in ((getattr(io, "readyRead", None), self._read),
-                             (getattr(audio, "stateChanged", None), self._changed)):
-            try:
-                signal.disconnect(slot)
-            except Exception:  # nosec B110 - never connected, or already gone
-                pass
-        if audio is not None:
+        if audio is None:
+            return
+
+        def release():
+            # Disconnect first: QAudioSource.stop emits stateChanged synchronously.
+            for signal, slot in ((getattr(io, "readyRead", None), self._read),
+                                 (getattr(audio, "stateChanged", None), self._changed)):
+                try:
+                    signal.disconnect(slot)
+                except Exception:  # nosec B110 - never connected, or already gone
+                    pass
             try:
                 audio.stop()
             except Exception:  # nosec B110 - releasing is best effort and must not raise
                 pass
+        _on_owner_thread(audio, release)
 
     close = stop

@@ -1,4 +1,5 @@
 import ast
+import os
 import sys
 import tempfile
 import threading
@@ -6,6 +7,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import shiboken6
+from PySide6.QtCore import SIGNAL, QCoreApplication, QObject, Signal
 
 from jarvis.face import mic, mic_qt
 from jarvis.face.mic_qt import QtSource, Refused
@@ -175,6 +179,115 @@ class QtSourceTests(unittest.TestCase):
                 self.assertTrue(all(a.started == 0 or a.stopped == 1 for a in harness.audios))
 
 
+class QtIO(QObject):
+    readyRead = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.pending = b""
+
+    readAll = FakeIO.readAll
+
+
+class QtAudio(QObject):
+    """A real QObject, so QtSource sees thread affinity; stop records the thread it runs on."""
+
+    stateChanged = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.io, self.stopped_on = QtIO(), []
+
+    def start(self):
+        return self.io
+
+    def stop(self):
+        self.stopped_on.append(threading.get_ident())
+        self.stateChanged.emit("StoppedState")
+
+    def error(self):
+        return SimpleNamespace(name="NoError")
+
+    push = FakeAudio.push
+
+
+class OffThreadStopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QGuiApplication
+
+        cls.app = QGuiApplication.instance() or QGuiApplication([])
+
+    def setUp(self):
+        self.threads = threading.active_count()
+        self.audios, self.chunks, self.errors = [], [], []
+
+    def tearDown(self):
+        self.assertEqual(threading.active_count(), self.threads)
+
+    def factory(self):
+        self.audios.append(QtAudio())
+        return self.audios[-1], mic.PCM_FORMAT
+
+    def started(self):
+        source = QtSource(self.factory)
+        self.assertIsNone(source.start(self.chunks.append, self.errors.append))
+        return source, self.audios[-1]
+
+    def pump(self):
+        QCoreApplication.sendPostedEvents()
+        QCoreApplication.processEvents()
+
+    def connected(self, audio):
+        return (audio.io.receivers(SIGNAL("readyRead()")), audio.receivers(SIGNAL("stateChanged(PyObject)")))
+
+    def test_stop_from_another_thread_queues_the_release_onto_the_owner_thread(self):
+        for name in ("stop", "close"):  # MicSession's limit Timer calls stop
+            with self.subTest(name=name):
+                source, audio = self.started()
+                audio.push(b"a")
+                self.assertEqual(self.connected(audio), (1, 1))
+                worker = threading.Thread(target=getattr(source, name))
+                worker.start()
+                worker.join()
+                self.assertEqual(audio.stopped_on, [])  # nothing touched the device off its thread
+                audio.push(b"late")  # between stop and the queued release
+                audio.stateChanged.emit("StoppedState")
+                self.pump()
+                self.assertEqual(audio.stopped_on, [threading.get_ident()])
+                self.assertEqual(self.connected(audio), (0, 0))
+                source.stop()  # a second stop releases nothing more
+                self.pump()
+                audio.push(b"after")
+                self.assertEqual(audio.stopped_on, [threading.get_ident()])
+        self.assertEqual(self.chunks, [b"a", b"a"])
+        self.assertEqual(self.errors, [])
+
+    def test_stop_on_the_owner_thread_releases_at_once(self):
+        source, audio = self.started()
+        source.stop()
+        self.assertEqual(audio.stopped_on, [threading.get_ident()])
+        self.assertEqual(self.connected(audio), (0, 0))
+        audio.push(b"x")
+        self.assertEqual((self.chunks, self.errors), ([], []))
+
+    def test_deleted_object_is_not_released_and_stop_does_not_raise(self):
+        for on_thread in (True, False):
+            with self.subTest(on_thread=on_thread):
+                source, audio = self.started()
+                shiboken6.delete(audio)
+                if on_thread:
+                    source.stop()
+                else:
+                    worker = threading.Thread(target=source.stop)
+                    worker.start()
+                    worker.join()
+                self.pump()
+                source.close()
+        self.assertEqual((self.chunks, self.errors), ([], []))
+
+
 class FakeFormat:
     class SampleFormat:
         Int16 = SimpleNamespace(name="Int16")
@@ -235,7 +348,7 @@ class StaticTests(unittest.TestCase):
         top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
         self.assertEqual([ast.unparse(n) for n in top], ["from dataclasses import dataclass"])
         lazy = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n not in top]
-        self.assertEqual([n.module for n in lazy], ["PySide6.QtMultimedia"])
+        self.assertEqual([n.module for n in lazy], ["PySide6.QtMultimedia", "PySide6.QtCore"])
         for word in ("socket", "urllib", "http", "subprocess", "environ", "getenv", r"\bopen\(", "write", "unlink",
                      "threading", "keyboard", r"jarvis\.face\.port", "wire", "heartbeat", "project_folders"):
             self.assertNotRegex(text, word)
