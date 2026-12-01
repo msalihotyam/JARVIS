@@ -24,6 +24,7 @@ BACKOFF_MAX = 30
 _CHUNK = 64 * 1024
 _AUTH_HEADER = "Authorization"
 _AUTH_SCHEME = "Bearer "
+_LOOPBACK = "127.0.0.1"  # net_server.LOOPBACK, compared as the exact string: the only peer the server calls local
 
 
 class ServiceUnavailable(Exception):
@@ -94,6 +95,7 @@ class RemoteService:
         if key is not None and not keystore._valid_key(key):
             raise RemoteRefused(face_port.Refusal("bad_key"))
         self._base = "http://%s:%d" % server
+        self._origin = "local" if server[0] == _LOOPBACK else "remote"  # client-side validate only; the server decides
         self._key = key
         self._opener = opener if opener is not None else build_opener()
         self._stop = threading.Event()
@@ -161,20 +163,35 @@ class RemoteService:
             key, current = self._key, self._view
         if key is None:
             return face_port.Refusal("unpaired")
-        checked = face_port.validate(command, current, "remote")
+        checked = face_port.validate(command, current, self._origin)
         if type(checked) is face_port.Refusal:
             return checked
         try:
             body = wire.encode_command(checked)
         except wire.WireError:
             return face_port.Refusal("malformed")
+        if checked.name == "pair_code":
+            return self._pair_code(body, key)
         data = self._post("/command", body, "application/json", key)
         if data is None:
             return self._unpair(key)
-        refusal, result = _decoded(wire.decode_command_response, data, pair_code=checked.name == "pair_code")
+        refusal, result = _decoded(wire.decode_command_response, data)
         return refusal or result or checked
 
     send = submit
+
+    def _pair_code(self, body, key):
+        """{code, expires_in} as wire decodes it, the server's Refusal, or Refusal("malformed") for a hostile answer."""
+        try:
+            data = self._post("/command", body, "application/json", key)
+            if data is None:
+                return self._unpair(key)
+            refusal, result = _decoded(wire.decode_command_response, data, pair_code=True)
+        except ServiceUnavailable as exc:
+            if exc.args[0] in ("malformed", "too_large"):
+                return face_port.Refusal("malformed")
+            raise
+        return refusal or result or face_port.Refusal("malformed")  # ok without a code is not a code
 
     def upload(self, kind, name, data):
         """Stored blob id, a Refusal, or ServiceUnavailable; data is the raw bytes."""

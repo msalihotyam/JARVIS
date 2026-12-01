@@ -258,7 +258,9 @@ class CallTests(_Base):
         svc = self.service(fake)
         self.assertRefusal(svc.submit(TEXT), "busy")
         self.assertRefusal(svc.upload("audio", "a.wav", b"x"), "too big")
-        self.assertRefusal(svc.submit({"name": "pair_code"}), "local_only")  # port.validate, never sent
+        tailnet = net_client.RemoteService("100.64.0.1", fake.port, KEY, opener=_Spy())
+        self.assertRefusal(tailnet.submit({"name": "pair_code"}), "local_only")  # not loopback: port.validate, never sent
+        self.assertEqual(tailnet._opener.calls, [])
         self.assertRefusal(svc.submit({"name": "nope"}), "unknown command")
         self.assertRefusal(svc.upload("exe", "a.txt", b"x"), "malformed")
         self.assertRefusal(svc.upload("file", "a.txt", "text"), "malformed")
@@ -533,6 +535,95 @@ class HostileAnswerTests(_Base):
         adversarial.each(self, cases, check)
         current[0] = json.dumps(good).encode()
         self.assertTrue(svc._fetch(KEY))  # the matrix is not vacuous: the untouched envelope parses
+
+
+class PairCodeLoopbackTests(_Base):
+    """PAIRCODELOCAL2: pair_code is sent only from the exact loopback literal; the server still decides."""
+
+    def pair_code_answer(self, fake, *items):
+        fake.routes = {"/command": answers(*items)}
+        return self.service(fake).submit({"name": "pair_code"})
+
+    def test_the_loopback_literal_is_the_servers(self):
+        import jarvis.face.net_server as net_server
+        self.assertEqual(net_client._LOOPBACK, net_server.LOOPBACK)
+
+    def test_loopback_sends_pair_code_and_returns_the_decoded_result(self):
+        fake = _Fake(self)
+        good = {"code": CODE, "expires_in": 120}
+        body = wire.encode_command_response(face_port.Command("pair_code"), "local", "pair_code", good)
+        self.assertEqual(self.pair_code_answer(fake, (200, {}, body)), good)
+        self.assertEqual(wire.decode_command(fake.seen("/command")[0]["body"]), face_port.Command("pair_code"))
+
+    def test_a_server_local_only_refusal_is_returned_as_that_refusal(self):
+        fake = _Fake(self)
+        body = wire.encode_command_response(face_port.Refusal("local_only"), "remote", "pair_code")
+        self.assertRefusal(self.pair_code_answer(fake, (200, {}, body)), "local_only")
+        self.assertEqual(len(fake.requests), 1)
+
+    def test_a_junk_oversized_or_malformed_result_is_a_malformed_refusal(self):
+        fake = _Fake(self)
+        ok = {"wire": wire.WIRE, "ok": True}
+        results = [{"code": CODE}, {"code": CODE, "expires_in": 0}, {"code": CODE, "expires_in": 301},
+                   {"code": CODE, "expires_in": True}, {"code": "1234567", "expires_in": 60},
+                   {"code": CODE + "9", "expires_in": 60}, {"code": "abcdefgh", "expires_in": 60},
+                   {"code": CODE, "expires_in": 60, "x": 1}, [CODE, 60], None]
+        bodies = [json.dumps({**ok, "result": r}).encode() for r in results]
+        bodies += [json.dumps(ok).encode(), b"", b"\xff\xfe", adversarial.deep_json().encode()]
+        bodies += [text.encode() for text in adversarial.HOSTILE_JSON]
+        bodies += [b" " * (wire.MAX_COMMAND_BYTES + 1), stream(b"x" * (wire.MAX_COMMAND_BYTES + 1))]
+        adversarial.each(self, bodies, lambda body: self.assertRefusal(
+            self.pair_code_answer(fake, (200, {}, body)), "malformed"))
+
+    def test_transport_failures_stay_unavailable_and_other_commands_are_unchanged(self):
+        fake = _Fake(self)
+        for status in (500, 302):
+            self.assertRaises(Unavailable, self.pair_code_answer, fake, (status, {}, b""))
+        fake.routes = {"/command": (200, {}, b"junk")}
+        self.assertRaises(Unavailable, self.service(fake).submit, TEXT)  # non-pair commands raise as before
+
+    def test_non_loopback_addresses_never_send_pair_code(self):
+        fake = _Fake(self)
+        for address in ("192.168.1.5", "10.0.0.1", "localhost", "::ffff:127.0.0.1", "127.0.0.1 "):
+            with self.subTest(address=address):
+                self.assertRefusal(self.refused(address, fake.port, KEY), "bad_server")
+        for address in ("127.0.0.2", "100.64.0.1"):
+            with self.subTest(address=address):
+                svc = net_client.RemoteService(address, fake.port, KEY, opener=_Spy())
+                self.assertRefusal(svc.submit({"name": "pair_code"}), "local_only")
+                self.assertEqual(svc._opener.calls, [])
+        self.assertEqual(fake.requests, [])
+
+    def test_other_command_bodies_are_identical_on_loopback_and_remote(self):
+        fake = _Fake(self)
+        fake.routes = {"/command": (200, {}, wire.encode_command_response(face_port.Command("talk_cancel"), "remote", "x"))}
+        loopback = self.service(fake)
+        sent = []
+        tailnet = net_client.RemoteService("100.64.0.1", fake.port, KEY)
+        tailnet._post = lambda route, body, *rest: sent.append(body) or b""  # records the body, sends nothing
+        for command in (TEXT, {"name": "talk_cancel"}, {"name": "set_mode", "mode": "sesli"}):
+            with self.subTest(command=command["name"]):
+                self.assertNotIsInstance(loopback.submit(command), face_port.Refusal)
+                self.assertRaises(Unavailable, tailnet.submit, command)  # b"" decodes as malformed, as before
+                self.assertEqual(sent[-1], fake.seen("/command")[-1]["body"])
+        for command in ({"name": "nope"}, {"name": "send_text", "text": 1}):
+            with self.subTest(command=command["name"]):
+                self.assertEqual(loopback.submit(command), tailnet.submit(command))
+
+    def test_the_code_never_appears_in_reprs_refusals_or_logs(self):
+        fake = _Fake(self)
+        secret = "87654321"
+        good = wire.encode_command_response(face_port.Command("pair_code"), "local", "pair_code",
+                                            {"code": secret, "expires_in": 60})
+        junk = json.dumps({"wire": wire.WIRE, "ok": True, "result": {"code": secret, "expires_in": 999}}).encode()
+        svc = self.service(fake)
+        fake.routes = {"/command": answers((200, {}, good), (200, {}, junk))}
+        with self.assertNoLogs(level="DEBUG"):
+            self.assertEqual(svc.submit({"name": "pair_code"})["code"], secret)
+            refusal = svc.submit({"name": "pair_code"})
+        self.assertRefusal(refusal, "malformed")
+        for text in (repr(svc), str(svc), repr(refusal), refusal.reason):
+            self.assertNotIn(secret, text)
 
 
 class StaticTests(unittest.TestCase):
