@@ -22,7 +22,12 @@ Per lane the verdict is ``remove`` only when ALL hold, else ``preserve`` with th
   are trusted only as the output of ``n6_refcheck.verify_picks`` (patch-ids checked there,
   resolved to full shas); this module cannot check patch-ids. A supplied list that does not
   end at the head means the tip moved: preserved, even when the head is on main;
-* the lane finished strictly more than ``timeout`` (the N2 timeout) before ``clock()``.
+* the lane finished strictly more than ``timeout`` (an age grace; stricter than R21) before
+  ``clock()``.
+
+N2 (R21: "listing has a timeout; worktree listing hangs: timeout, kept"): the caller times the
+worktree listing and, when it hangs, passes the ``TimeoutError`` instance as ``lanes``; the plan
+is then one ``#lanes`` preserve and nothing is removed. A pure planner cannot time a call itself.
 """
 
 from __future__ import annotations
@@ -256,6 +261,8 @@ def plan(lanes: object, main_shas: object, evidence: object, *,
 
 def _plan(lanes: object, main_shas: object, evidence: object, *,
           clock: object, timeout: object, root: object) -> dict[str, Plan]:
+    if isinstance(lanes, TimeoutError):  # N2: the listing hung, so every target is kept
+        return {"#lanes": _preserve("worktree listing timed out (N2): kept")}
     if not isinstance(lanes, (list, tuple)):
         return {"#lanes": _unknown("lanes is not a list")}
     records = cast("list[object]", lanes)

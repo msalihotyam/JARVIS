@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis import n6_cleanup as c
+from tests.adversarial import HOSTILE_NUMBERS, each
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 HOUR = timedelta(hours=1)
@@ -419,6 +420,47 @@ class N6CleanupTests(unittest.TestCase):
             path = root / wired
             if path.exists():
                 self.assertNotIn("n6_cleanup", path.read_text(encoding="utf-8"), wired)
+
+
+class N6ListingTimeoutTests(unittest.TestCase):
+    """N6ROWG26: R21 N2, a hung worktree listing times out and every target is kept."""
+
+    def test_timed_out_listing_keeps_every_target(self) -> None:
+        class Hung(TimeoutError):
+            pass
+
+        for outcome in (TimeoutError("git worktree list: 30s"), Hung()):
+            out = c.plan(outcome, frozenset({A}), {"L1": ev()}, clock=lambda: NOW, timeout=HOUR,
+                         root=ROOT)
+            self.assertEqual(out, {"#lanes": c.Plan("preserve",
+                                                    "worktree listing timed out (N2): kept")})
+
+    def test_timeout_class_or_lookalikes_never_remove(self) -> None:
+        def check(value: object) -> None:
+            out = c.plan(value, frozenset({A}), {"L1": ev()}, clock=lambda: NOW, timeout=HOUR,
+                         root=ROOT)
+            self.assertEqual(out, {"#lanes": c.Plan("unknown", "malformed: lanes is not a list")})
+
+        each(self, (TimeoutError, "timeout", None, OSError("listing failed"), *HOSTILE_NUMBERS),
+             check)
+
+    def test_timed_out_listing_never_agrees_with_a_conveyor_removal(self) -> None:
+        events = [{"event": "cleanup", "lane": "L1", "result": "removed"}]
+        res = c.compare(TimeoutError(), frozenset({A}), {"L1": ev()}, events, clock=lambda: NOW,
+                        timeout=HOUR, root=ROOT)
+        self.assertEqual([r["verdict"] for r in res["records"]], ["excluded"])
+        self.assertEqual(res["records"][0]["n6"]["verdict"], "preserve")
+        self.assertIsNone(res["agreement"])
+
+    def test_timed_out_listing_reads_no_clock(self) -> None:
+        calls: list[int] = []
+
+        def clock() -> datetime:
+            calls.append(1)
+            return NOW
+
+        c.plan(TimeoutError(), frozenset({A}), {}, clock=clock, timeout=HOUR, root=ROOT)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
