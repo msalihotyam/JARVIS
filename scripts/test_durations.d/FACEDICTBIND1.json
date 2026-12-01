@@ -1,0 +1,10 @@
+{"version": 1, "classes": {
+  "tests.test_face_dict_bind.PassThroughTests": 1.0,
+  "tests.test_face_dict_bind.ComposerTests": 1.0,
+  "tests.test_face_dict_bind.DraftTests": 1.0,
+  "tests.test_face_dict_bind.NoticeTests": 1.0,
+  "tests.test_face_dict_bind.PropertyTests": 1.0,
+  "tests.test_face_dict_bind.RefusedFactoryTests": 1.0,
+  "tests.test_face_dict_bind.HostileViewTests": 1.0,
+  "tests.test_face_dict_bind.StaticTests": 1.0
+}}

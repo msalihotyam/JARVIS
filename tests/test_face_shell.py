@@ -171,6 +171,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return (module == "re" and names == {"re"}) or (module == "jarvis.face.timefmt" and names == {"ago"})
     if file_name == "draft_insert.py":
         return module == "dataclasses"
+    if file_name == "dict_bind.py":  # FACEDICTBIND1 gap-only: the draft_insert sibling plus dataclasses
+        return (module == "dataclasses" and names == {"dataclass"}) or (module == "jarvis.face" and names == {"draft_insert"})
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -328,6 +330,22 @@ class StaticTests(unittest.TestCase):
                 continue
             with self.subTest(file=file.name):
                 self.assertFalse(_import_ok(file.name, "jarvis.face.status_word", {"word"}))
+
+    def test_dict_bind_import_allowance_is_exact_and_scoped(self) -> None:  # FACEDICTBIND1
+        self.assertEqual(list(_imports((FACE / "dict_bind.py").read_text(encoding="utf-8"))),
+                         [("dataclasses", {"dataclass"}), ("jarvis.face", {"draft_insert"})])
+        for module, names in (("jarvis.face.port", {"jarvis.face.port"}), ("jarvis.face", {"port"}),
+                              ("jarvis.face.wire", {"jarvis.face.wire"}), ("jarvis.face", {"wire"}),
+                              ("jarvis.face", {"draft_insert", "port"}), ("dataclasses", {"field"}),
+                              ("socket", {"socket"}), ("subprocess", {"subprocess"}), ("sqlite3", {"sqlite3"}),
+                              ("os", {"os"}), ("copy", {"copy"}), ("threading", {"threading"}),
+                              ("PySide6.QtCore", {"QObject"}), ("PySide6.QtQml", {"QmlElement"})):
+            with self.subTest(module=module, names=sorted(names)):
+                self.assertFalse(_import_ok("dict_bind.py", module, names))
+        for path in FACE.glob("*.py"):
+            if path.name != "dict_bind.py":
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, "jarvis.face", {"draft_insert"}))
 
     def test_draft_insert_import_guard_stays_file_specific(self) -> None:
         for module in ("dataclasses", "math"):
