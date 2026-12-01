@@ -7,6 +7,7 @@ import unittest
 from typing import Any
 
 from jarvis.n6_intseq import compare_dispatch, sequence
+from tests.adversarial import HOSTILE_NUMBERS, each
 
 MAIN = "a" * 40
 OLD = "b" * 40
@@ -85,7 +86,13 @@ class N6IntSeqTests(unittest.TestCase):
         seq = sequence([cand("INT-A1", ["1.py"], age=5), cand("INT-A2", ["2.py"], age=500),
                         cand("INT-M1", ["3.py"], key="manual", age=1),
                         cand("INT-M2", ["4.py"], key="manual", age=7)], MAIN)
-        self.assertEqual(seq.ordered, ("INT-M2", "INT-M1", "INT-A2", "INT-A1"))
+        self.assertEqual(seq.ordered, ("INT-M2", "INT-M1"))  # N6ROWG27: autos never stack (O13)
+        for a in ("INT-A2", "INT-A1"):
+            self.assertEqual(seq.verdict(a),
+                             ("held", "O13: auto-key INT would stack on manual-key INT INT-M2"))
+        autos = sequence([cand("INT-A1", ["1.py"], age=5), cand("INT-A2", ["2.py"], age=500)],
+                         MAIN)
+        self.assertEqual(autos.ordered, ("INT-A2", "INT-A1"))
 
     def test_needs_rebase_never_ordered(self) -> None:
         seq = sequence([cand("INT-R", ["r.py"], base=OLD, age=999), cand("INT-S", ["s.py"])],
@@ -140,12 +147,15 @@ class N6IntSeqTests(unittest.TestCase):
         cands = [cand("INT-1", ["a.py"], age=3), cand("INT-2", ["a.py"], age=3),
                  cand("INT-3", ["b.py"], key="manual", age=1),
                  cand("INT-4", ["b.py", "c.py"], age=9), cand("INT-5", ["d.py"], age=3)]
-        first = sequence(cands, MAIN)
-        for perm in itertools.permutations(cands):
-            seq = sequence(perm, MAIN)
-            self.assertEqual(seq.ordered, first.ordered)
-            self.assertEqual(set(seq.verdicts), set(first.verdicts))
-        self.assertEqual(first.ordered, ("INT-3", "INT-1", "INT-5"))
+        no_manual = [c for c in cands if c["id"] != "INT-3"]
+        # N6ROWG27: with the manual INT-3 the autos never stack on it (O13)
+        for group, want in ((cands, ("INT-3",)), (no_manual, ("INT-4", "INT-1", "INT-5"))):
+            first = sequence(group, MAIN)
+            for perm in itertools.permutations(group):
+                seq = sequence(perm, MAIN)
+                self.assertEqual(seq.ordered, first.ordered)
+                self.assertEqual(set(seq.verdicts), set(first.verdicts))
+            self.assertEqual(first.ordered, want)
 
     def test_max_batch(self) -> None:
         cands = [cand(f"INT-{i}", [f"{i}.py"], age=100 - i) for i in range(8)]
@@ -154,6 +164,49 @@ class N6IntSeqTests(unittest.TestCase):
         self.assertEqual(seq.verdict("INT-7"), ("held", "batch is full (6)"))
         self.assertEqual(sequence(cands, MAIN, max_batch=1).ordered, ("INT-0",))
         self.assertEqual(set(verdicts(sequence(cands, MAIN, max_batch=0)).values()), {"unknown"})
+
+
+class N6IntSeqNoStackTests(unittest.TestCase):
+    """N6ROWG27 (G27, R31, O13): no auto-key INT is stacked on a manual-key INT."""
+
+    STACK = "O13: auto-key INT would stack on manual-key INT INT-M"
+
+    def test_disjoint_auto_is_held_behind_a_manual(self) -> None:
+        seq = sequence([cand("INT-A", ["z.py"], age=900), cand("INT-M", ["m.py"], key="manual")],
+                       MAIN)
+        self.assertEqual(seq.ordered, ("INT-M",))
+        self.assertEqual(seq.verdict("INT-A"), ("held", self.STACK))
+        # a ledger where the conveyor dispatched the stacked auto is a disagreement
+        shadow = compare_dispatch(seq, dispatch("INT-M", "INT-A"))
+        self.assertEqual(shadow.verdict, "disagree")
+        self.assertIn("O13", shadow.reason)
+
+    def test_own_fix_with_an_auto_key_does_not_ride_the_manual(self) -> None:
+        seq = sequence([cand("INT-M", ["m.py"], key="manual", age=9),
+                        cand("INT-MFIX", ["f.py"], age=1)], MAIN)
+        self.assertEqual(seq.ordered, ("INT-M",))
+        self.assertEqual(seq.verdict("INT-MFIX"), ("held", self.STACK))
+        # a manual-key FIX still rides its manual slice
+        seq = sequence([cand("INT-M", ["m.py"], key="manual", age=9),
+                        cand("INT-MFIX", ["m.py"], key="manual", age=1)], MAIN)
+        self.assertEqual(seq.ordered, ("INT-M", "INT-MFIX"))
+
+    def test_wrong_key_types_never_slip_an_auto_into_the_train(self) -> None:
+        class Auto(str):
+            pass
+
+        def check(key: object) -> None:
+            seq = sequence([cand("INT-M", ["m.py"], key="manual"),
+                            cand("INT-X", ["x.py"], key=key)], MAIN)
+            self.assertEqual(seq.ordered, ("INT-M",))
+            self.assertIn(seq.verdict("INT-X"), (("held", self.STACK),
+                                                 ("unknown", "key is not manual|auto")))
+
+        each(self, (*HOSTILE_NUMBERS, "Manual", "AUTO", "manual ", "", Auto("auto"), ["auto"]),
+             check)
+        seq = sequence([cand("INT-M", ["m.py"], key="manual"),
+                        cand("INT-X", ["x.py"], key=Auto("auto"))], MAIN)
+        self.assertEqual(seq.verdict("INT-X"), ("held", self.STACK))
 
 
 def dispatch(*lanes: object) -> list[dict[str, object]]:

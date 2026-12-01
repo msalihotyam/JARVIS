@@ -4,7 +4,8 @@
 ``sequence`` orders the ready INT candidates for the next INT (or train) against the current
 main sha and gives every candidate one typed verdict with a reason: ordered / held /
 needs_rebase / unknown. Rules: a manual-key INT blocks an auto-key INT that overlaps its files
-(O13), even when the manual one is not in this batch; a batch holds only disjoint file scopes
+(O13), even when the manual one is not in this batch, and no auto-key INT is stacked in a batch
+on a manual-key INT at all (O13/R31, G27); a batch holds only disjoint file scopes
 and no two members share a contract (ALLOWLIST T3, orch_gen integration); protected ranges are
 never batched with unprotected ones; oldest first within a key class (manual before auto); a
 candidate whose base is not main is needs_rebase and never ordered. ``compare_dispatch`` sets
@@ -152,6 +153,8 @@ def _clash(c: Candidate, batch: list[Candidate]) -> str | None:
     for b in batch:
         if c.protected != b.protected:
             return f"protected class differs from batch head {batch[0].int_id}"
+        if c.key == "auto" and b.key == "manual":  # O13/R31: never stacked, not even a FIX
+            return f"O13: auto-key INT would stack on manual-key INT {b.int_id}"
         if _stem(c.int_id) == _stem(b.int_id):
             continue
         shared = sorted(c.files & b.files)
