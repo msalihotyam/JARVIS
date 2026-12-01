@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+from unittest import mock
+
 from jarvis import brain_port
 from jarvis.face import local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
@@ -354,6 +356,106 @@ class RemoteServeTest(unittest.TestCase):
                     "::1", "::ffff:100.64.0.1", "host.ts.net", "0.0.0.0"], check)  # nosec B104
 
 
+class BrainWireTest(unittest.TestCase):
+    """BRAINWIRE1C: make_brain behind brain_live, off by default; brain_runtime is always a fake here."""
+
+    host = HostTest.host
+
+    def setUp(self):
+        HostTest.setUp(self)
+        self.calls, self.ran = [], []
+        self.port = brain_port.BrainPort(lambda *a: self.ran.append("runner"),
+                                         lambda *a: self.ran.append("argv_for"), "tool", {}, lambda: 0.0, 1, 100)
+        self.fake(lambda settings, root: NS(model="fake"), lambda config, root: self.port)
+
+    def fake(self, production_config, build_port):
+        def config(settings, root):
+            self.calls.append(("production_config", settings, root))
+            return production_config(settings, root)
+
+        def build(cfg, root):
+            self.calls.append(("build_port", cfg, root))
+            return build_port(cfg, root)
+        for name, value in (("production_config", config), ("build_port", build)):
+            patcher = mock.patch.object(service_host.brain_runtime, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def settings(self, text):
+        got = service_config.parse(text.encode("utf-8"))
+        self.assertIsInstance(got, service_config.ServiceConfig)
+        return got
+
+    def test_settings_matrix_only_json_true_is_on(self):
+        for text in ("{}", '{"brain_live": "true"}', '{"brain_live": 1}', '{"brain_live": null}',
+                     '{"brain_live": {"on": true}}', '{"brain_live": [true]}', '{"brain_live": false}'):
+            with self.subTest(text=text):
+                brain, state = service_host.make_brain(self.root, self.settings(text))
+                self.assertEqual((type(brain), state), (service_host._NoBrain, "off"))
+        for odd in (None, NS(brain_live=1), NS(brain_live="true"), object()):
+            self.assertEqual(service_host.make_brain(self.root, odd)[1], "off")
+        self.assertEqual(self.calls, [])
+        brain, state = service_host.make_brain(self.root, self.settings('{"brain_live": true}'))
+        self.assertEqual((brain, state), (self.port, "on"))
+        self.assertEqual([c[0] for c in self.calls], ["production_config", "build_port"])
+        self.assertEqual(self.calls[0][1:], ({}, self.root))  # no brain_root ever reaches the runtime
+        self.assertEqual(self.ran, [])  # built, never asked: no session
+
+    def test_refusals_and_raises_are_config_or_unavailable(self):
+        def boom(*_a):
+            raise RuntimeError("boom")
+        ok = lambda *_a: NS(model="fake")  # noqa: E731
+        cases = [(lambda *_a: NS(code="unavailable"), ok, "unavailable"),
+                 (lambda *_a: NS(code="config_invalid"), ok, "config"),
+                 (ok, lambda *_a: NS(code="service_root_invalid"), "config"),
+                 (ok, lambda *_a: object(), "config"), (boom, ok, "config"), (ok, boom, "config")]
+        on = config(brain_live=True)
+
+        def check(case):
+            self.fake(case[0], case[1])
+            brain, state = service_host.make_brain(self.root, on)
+            self.assertEqual((type(brain), state), (service_host._NoBrain, case[2]))
+        each(self, cases, check)
+
+    def test_host_logs_the_state_once_and_still_serves(self):
+        def boom(*_a):
+            raise RuntimeError("boom")
+        for cfg, fake, want in ((config(remote_bind=REMOTE), None, "beyin: off"),
+                                (config(brain_live=True), None, "beyin: on"),
+                                (config(brain_live=True), boom, "beyin: config")):  # last: the patch stays on
+            with self.subTest(want=want):
+                if fake:
+                    self.fake(fake, fake)
+                self.log.clear()
+                lines = []
+                host, _state = self.host(cfg, brain=None)
+                self.addCleanup(host.stop)
+                self.assertIsNone(host.start(say=lines.append))
+                self.assertEqual([x for x in lines if x.startswith("beyin")], [want])
+                self.assertIn("service", self.log)
+        self.assertEqual(self.ran, [])
+
+    def test_an_injected_brain_part_skips_make_brain(self):
+        lines = []
+        host, _state = self.host(config(brain_live=True))
+        self.addCleanup(host.stop)
+        self.assertIsNone(host.start(say=lines.append))
+        self.assertEqual(([x for x in lines if x.startswith("beyin")], self.calls), ([], []))
+
+    def test_one_construction_site_and_shell_untouched(self):
+        source = Path(service_host.__file__).read_text(encoding="utf-8")
+        body = ast.get_source_segment(source, next(n for n in ast.walk(ast.parse(source))
+                                                   if isinstance(n, ast.FunctionDef) and n.name == "make_brain"))
+        self.assertEqual(source.count("_NoBrain("), body.count("_NoBrain("))
+        self.assertEqual(source.count("make_brain("), 2)  # its def and the one call in _make_service
+        each(self, ["BrainPort", "brain_port", "brain_" + "session", "brain_" + "fs", "import socket", "http",
+                    "urllib", "subprocess"], lambda word: self.assertNotIn(word, source))
+        shell = Path(service_host.__file__).with_name("shell.py").read_text(encoding="utf-8")
+        # shell.py keeps its own pre-existing _NoBrain for its LocalService fallback; it never reaches this one
+        each(self, ["BrainPort", "brain_runtime", "make_brain", "brain_" + "session", "service_host._NoBrain"],
+             lambda word: self.assertNotIn(word, shell))
+
+
 class StaticTest(unittest.TestCase):
     def test_imports_and_forbidden_text(self):
         source = Path(service_host.__file__).read_text(encoding="utf-8")
@@ -365,7 +467,7 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"talk_boundary", "talk_tg_in", "talk_tg_out"})
+        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "keystore", "local_pair", "local_service",
                                                "net_server", "service_config"})
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],

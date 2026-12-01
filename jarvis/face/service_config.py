@@ -3,9 +3,10 @@
 * The file is <root>\\talk\\state\\service.json; load(path) opens nothing else and only reads it.
 * A missing file gives the defaults; an unreadable, oversized, non-UTF-8 or malformed file is a Refusal.
 * Fields: net.port, net.remote_bind (an IPv4 literal in 100.64.0.0/10, or "" = remote off),
-  net.blob_cap_bytes, telegram.enabled. Loopback is not a field: the service always binds it.
+  net.blob_cap_bytes, telegram.enabled, brain_live. Loopback is not a field: the service always binds it.
 * Refusals name the field, never the value. The file never holds secrets: a key that looks like one is
   refused as "secret_in_config".
+* brain_live is the one lenient field: only JSON true turns it on; any other value is read as off, never refused.
 """
 from __future__ import annotations
 
@@ -28,7 +29,8 @@ _RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
 _PROTECTED = {".claude", ".github", ".git", ".jarvis", "data"}  # the settings file never lives under these
 _BAD_CHARS = set('<>"|?*/:~')
 # field -> expected type; nested dicts are sections
-_SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool}}
+_SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool},
+           "brain_live": bool}
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class ServiceConfig:
     remote_bind: str = ""  # "" = remote off
     blob_cap_bytes: int = 25 * MB
     telegram_enabled: bool = False
+    brain_live: bool = False  # the real brain; off unless the file says JSON true
 
 
 def _valid_part(part: str) -> bool:
@@ -121,6 +124,9 @@ def _fields(node, schema: dict, prefix: str, out: dict) -> Refusal | None:
         seen.add(key)
         if key not in schema:
             return Refusal("unknown_key", field)
+        if field == "brain_live":
+            out[field] = value is True  # lenient: "true", 1, null, a list or an object are all off
+            continue
         if type(schema[key]) is dict:
             refusal = _fields(value, schema[key], field + ".", out)
         else:
@@ -154,7 +160,8 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
     return ServiceConfig(port=out.get("net.port", base.port),
                          remote_bind=out.get("net.remote_bind", base.remote_bind),
                          blob_cap_bytes=out.get("net.blob_cap_bytes", base.blob_cap_bytes),
-                         telegram_enabled=out.get("telegram.enabled", base.telegram_enabled))
+                         telegram_enabled=out.get("telegram.enabled", base.telegram_enabled),
+                         brain_live=out.get("brain_live", base.brain_live))
 
 
 def load(path: object) -> ServiceConfig | Refusal:

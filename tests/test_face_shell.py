@@ -115,7 +115,7 @@ VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "bo
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
-                        "jarvis": {"talk_boundary", "talk_tg_in", "talk_tg_out"},
+                        "jarvis": {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out"},
                         "jarvis.face": {"devices", "dictation", "keystore", "local_pair", "local_service", "net_server",
                                         "service_config"}}
 

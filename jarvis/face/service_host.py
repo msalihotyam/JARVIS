@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import talk_boundary, talk_tg_in, talk_tg_out
+from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out
 from jarvis.face import devices, dictation, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -40,10 +40,30 @@ def _refused(value) -> bool:
 
 
 class _NoBrain:
-    """shortcut: no brain is wired here (BrainPort needs a runner and env); every turn fails, wire it in its slice."""
+    """The brain when it is off or cannot be built: every turn fails as a system row."""
 
     def ask(self, _packet):
         return None
+
+
+def make_brain(root, settings):
+    """(brain, state): state is "on", "off", "config" or "unavailable"; never raises, starts no session.
+
+    The one place a brain is built. Only settings.brain_live is True turns it on; the brain's read root is
+    never taken from the settings file (no brain_root is passed on)."""
+    if getattr(settings, "brain_live", None) is not True:
+        return _NoBrain(), "off"
+    try:
+        config = brain_runtime.production_config({}, root)
+        code = getattr(config, "code", None)
+        if code is not None:
+            return _NoBrain(), "unavailable" if code == "unavailable" else "config"
+        port = brain_runtime.build_port(config, root)
+        if getattr(port, "code", None) is not None or not callable(getattr(port, "ask", None)):
+            return _NoBrain(), "config"
+        return port, "on"
+    except Exception:  # noqa: BLE001 - a broken brain is "config", the service still serves
+        return _NoBrain(), "config"
 
 
 class _Wake:
@@ -75,7 +95,7 @@ def _no_blob(*_args, **_kwargs):
 def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
-            "brain": _NoBrain, "telegram": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
+            "brain": None, "telegram": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber}
 
@@ -149,7 +169,7 @@ class Host:
         if type(listed) is tuple:
             self._devices = sum(1 for d in listed if d.revoked is False)
         self._begin("local_service", say)
-        got = self._make_service(root)
+        got = self._make_service(root, say)
         if got is not None:
             return got
         self._begin("loopback", say)
@@ -171,7 +191,7 @@ class Host:
             self._thread.start()
         return None
 
-    def _make_service(self, root):
+    def _make_service(self, root, say):
         p, talk = self._p, root / "talk"
         log = local_service.KeyedFile(talk / local_service.LOG_NAME)
         lines = talk_boundary.KeyedLog(log).read()  # as LocalService.default(): a bad log refuses to start
@@ -184,7 +204,12 @@ class Host:
         pc = local_service.Inbox()
         inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
         # the lock passes to the service here: its worker releases it when it stops
-        inner = self._service = p["service"](inbox, log, local_service._PortBrain(p["brain"]()),
+        if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
+            brain, state = make_brain(root, self._config)
+            say("beyin: " + state)
+        else:
+            brain = p["brain"]()
+        inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
                                              local_service._Clock(p["clock"], after),
                                              view=self._wake, lock=self._lock, boot=self._boot)
         # made after the service, so a failed service leaves no queue; no engine -> uploads refused "no_engine"

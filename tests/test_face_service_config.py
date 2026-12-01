@@ -75,6 +75,18 @@ class AcceptanceTests(_Root):
         self.refused(self.write({"loopback": True}), "unknown_key", "loopback")
         self.refused(self.write({"telegram": {"chat": 5}}), "unknown_key", "telegram.chat")
         self.refused(self.write({"net": {"port": 50000}, "extra": {}}), "unknown_key", "extra")
+        self.assertEqual(self.write({"brain_live": True}), sc.ServiceConfig(brain_live=True))  # BRAINWIRE1C
+
+    def test_brain_live_is_lenient_only_json_true_is_on(self):
+        self.assertEqual(sc.ServiceConfig().brain_live, False)
+        for value in ("true", 1, None, [True], {"on": True}, False, 0, ""):
+            self.assertEqual(self.write({"brain_live": value}), sc.ServiceConfig())
+        self.assertEqual(self.write({"net": {"port": 50000}, "brain_live": True}),
+                         sc.ServiceConfig(port=50000, brain_live=True))
+        self.refused(self.write('{"brain_live": true, "brain_live": true}'), "duplicate_key", "brain_live")
+        self.refused(self.write({"brain_live": True, "net": {"port": 1}}), "bad_value", "net.port")
+        self.refused(self.write({"brain_live": True, "brain_root": "C:\\x"}), "unknown_key", "brain_root")
+        self.refused(self.write({"brain_live": {"token": "s3cr3t"}}), "secret_in_config", "brain_live.token")
 
     def test_wrong_shapes_name_the_field(self):
         self.refused(self.write([]), "wrong_type", "(root)")
