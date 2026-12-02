@@ -1,11 +1,13 @@
 """TGWIRE1C: talk_tg_wire builds the phone pieces only behind K24; fake client and fake store reader only."""
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire, telegram_client, telegram_token
+from jarvis import talk_redact, talk_tg_in, talk_tg_out, talk_tg_wire, telegram_client, telegram_offset, telegram_token
 from jarvis.face import local_service
 from tests.adversarial import each, narrow_stdout
 from tests.test_talk_tg_in import CHAT, text
@@ -22,7 +24,21 @@ def no_socket(case):
         patcher = mock.patch(target, trip)
         patcher.start()
         case.addCleanup(patcher.stop)
+    case.addCleanup(trip.assert_not_called)  # runs after the patches are gone: no socket in the whole test
     return trip
+
+
+def settle(inbox):
+    """Waits for the Background fetch started by the last take (the test's stand-in for the next worker tick)."""
+    thread = getattr(inbox, "_thread", None)
+    if thread is not None:
+        thread.join(5.0)
+
+
+def drain(inbox):
+    inbox.take(4)
+    settle(inbox)
+    return inbox.take(4)
 
 
 class Reader:
@@ -102,7 +118,8 @@ class BuildTest(Base):
         self.assertEqual((reader.targets, len(made), got["client"] is made[0]), (["telegram-bot"], 1, True))
         self.assertEqual((got["chat_id"], made[0].chat, made[0].getter()), (CHAT, CHAT, SECRET))
         self.assertIs(got["redact"], talk_redact.redact)
-        self.assertIs(type(got["tg_inbox"]), talk_tg_in.TgInbox)
+        self.assertIs(type(got["tg_inbox"]), talk_tg_wire.Background)
+        self.assertIs(type(got["tg_inbox"].inner), talk_tg_in.TgInbox)
         self.assertIs(type(got["delivery_log"]), local_service.KeyedFile)
         self.assertEqual(self.build(cfg(chat=2**52))[0]["chat_id"], 2**52)
 
@@ -145,7 +162,7 @@ class BuildTest(Base):
     def test_secret_never_in_repr_or_output(self):
         with narrow_stdout() as out:
             got, made = self.build()
-            shown = repr(got) + str(got) + repr(made[0].getter) + repr(vars(got["tg_inbox"]))
+            shown = repr(got) + str(got) + repr(made[0].getter) + repr(vars(got["tg_inbox"])) + repr(vars(got["tg_inbox"].inner))
         out.flush()
         self.assertNotIn(SECRET, shown + out.buffer.getvalue().decode("cp1252"))
         self.assertTrue(telegram_token.well_formed(SECRET))
@@ -158,6 +175,43 @@ class OffsetFileTest(Base):
         self.assertTrue(store.save("7"))
         self.assertEqual(store.load(), "7")
         self.assertFalse(talk_tg_wire.OffsetFile(self.root / "nope" / "o.txt").save("7"))
+        store.close()
+        self.assertFalse(store.save("8"))
+        self.assertEqual(store.load(), "7")
+
+    def leftovers(self):
+        return sorted(p.name for p in (self.root / "talk" / "state").iterdir() if p.name.endswith(".tmp"))
+
+    def test_save_never_follows_or_leaves_a_temp_file(self):
+        state = self.root / "talk" / "state"
+        (state / "o.txt.tmp").write_text("keep", encoding="utf-8")  # the old fixed temp name
+        store = talk_tg_wire.OffsetFile(state / "o.txt")
+        self.assertTrue(store.save("9"))
+        self.assertEqual(((state / "o.txt.tmp").read_text(encoding="utf-8"), store.load()), ("keep", "9"))
+        self.assertEqual(self.leftovers(), ["o.txt.tmp"])
+        (state / "d").mkdir()
+        self.assertFalse(talk_tg_wire.OffsetFile(state / "d").save("9"))  # replace onto a folder fails
+        self.assertEqual(self.leftovers(), ["o.txt.tmp"])
+        target = state / "big.txt"
+        target.write_text("x" * 1000, encoding="utf-8")
+        try:
+            os.symlink(target, state / "link.txt")
+        except (OSError, NotImplementedError):
+            self.skipTest("no symlink right on this machine; the folder cases above still ran")
+        self.assertRaises(OSError, talk_tg_wire.OffsetFile(state / "link.txt").load)
+        self.assertTrue(talk_tg_wire.OffsetFile(state / "link.txt").save("3"))  # replaces the link itself
+        self.assertEqual((target.read_text(encoding="utf-8"), os.path.islink(state / "link.txt")), ("x" * 1000, False))
+
+    def test_load_needs_a_small_regular_file(self):
+        state = self.root / "talk" / "state"
+        (state / "d").mkdir()
+        self.assertRaises(OSError, talk_tg_wire.OffsetFile(state / "d").load)
+        limit = telegram_offset.MAX_STATE_CHARS
+        self.assertEqual(limit, 64)
+        (state / "o.txt").write_text("7" * limit, encoding="utf-8")
+        self.assertEqual(talk_tg_wire.OffsetFile(state / "o.txt").load(), "7" * limit)
+        (state / "o.txt").write_text("7" * (limit + 1), encoding="utf-8")
+        self.assertRaises(ValueError, talk_tg_wire.OffsetFile(state / "o.txt").load)
 
 
 class FlowTest(Base):
@@ -165,12 +219,16 @@ class FlowTest(Base):
         got, made = self.build(updates=[text(5, "merhaba")])
         pc = local_service.Inbox()
         merged = talk_tg_in.MergedInbox(pc, got["tg_inbox"])
+        self.assertEqual(merged.take(4), [])  # the fetch runs off this thread
+        settle(got["tg_inbox"])
         items = merged.take(4)
         self.assertEqual([(i["id"], i["text"]) for i in items], [("tg.5", "merhaba")])
         self.assertTrue(merged.ack(items[0]["id"]))
-        self.assertEqual(merged.take(4), [])  # the client still offers update 5: below the stored offset
-        again, _ = self.build(updates=[text(5, "merhaba")])  # a restart reads the stored offset
-        self.assertEqual(again["tg_inbox"].take(4), [])
+        self.assertEqual(drain(merged), [])  # the client still offers update 5: below the stored offset
+        self.assertEqual(len([c for c in made[0].calls if c[0] == "getUpdates"]), 2)
+        again, made = self.build(updates=[text(5, "merhaba")])  # a restart reads the stored offset
+        self.assertEqual(drain(again["tg_inbox"]), [])
+        self.assertEqual(made[0].calls[0][1]["offset"], 6)
 
     def test_a_reply_is_sent_once_and_a_failed_send_is_not_retried(self):
         settings = {"enabled": True, "chat_id": CHAT}
@@ -189,6 +247,7 @@ class FlowTest(Base):
         got, made = self.build()
         talk_tg_out.step([reply(1, "anahtar " + SECRET)], got["delivery_log"], got["client"], NOW,
                          {"enabled": True, "chat_id": CHAT}, redact=got["redact"])
+        self.assertEqual([b["text"] for b in made[0].sends()], [talk_tg_out.HELD_LINE])
         self.assertNotIn(SECRET, repr(made[0].calls))
 
     def test_a_client_that_always_raises_leaves_the_pc_side_working(self):
@@ -199,10 +258,54 @@ class FlowTest(Base):
         for _ in range(3):
             items = merged.take(4)
             self.assertEqual([i["id"] for i in items], ["pc1"])
+            settle(got["tg_inbox"])
         self.assertIsNone(merged.ack(items[0]["id"]))  # Inbox.ack answers None; the item is gone
         self.assertEqual(merged.take(4), [])
         self.assertGreaterEqual(got["tg_inbox"].counts["client_raised"], 3)
         self.assertNotIn(SECRET, repr(got["tg_inbox"].counts))
+
+    def test_a_hung_fetch_never_blocks_take_and_nothing_comes_after_close(self):
+        got, made = self.build(updates=[text(5, "merhaba", chat=CHAT + 1)])  # skipped update: would save offset 6
+        entered, release, real = threading.Event(), threading.Event(), made[0].call
+        self.addCleanup(release.set)
+
+        def hung(method, body):
+            entered.set()
+            release.wait(10.0)
+            return real(method, body)
+        made[0].call = hung
+        inbox = got["tg_inbox"]
+        self.assertEqual(inbox.take(4), [])
+        self.assertTrue(entered.wait(5.0))
+        self.assertEqual((inbox.take(4), inbox.take(4)), ([], []))  # no second fetch while one hangs
+        self.assertEqual(len(made[0].calls), 0)
+        inbox.close()
+        release.set()
+        settle(inbox)
+        self.assertEqual((inbox.take(4), inbox.ack("tg.5")), ([], False))
+        self.assertEqual(len(made[0].calls), 1)
+        self.assertFalse((self.root / "talk" / "state" / talk_tg_wire.OFFSET_NAME).exists())
+
+    def test_gate_refuses_every_call_after_halt(self):
+        got, made = self.build()
+        halt = threading.Event()
+        gate = talk_tg_wire.Gate(got["client"], halt)
+        self.assertEqual(gate.call("sendMessage", {"text": "a"}), telegram_client.Ok({}))
+        halt.set()
+        self.assertEqual(gate.call("sendMessage", {"text": "b"}), telegram_client.Refused("stopped"))
+        self.assertEqual([b["text"] for b in made[0].sends()], ["a"])
+
+    def test_a_halted_log_leaves_queued_replies_unsent_for_the_next_start(self):
+        got, made = self.build()
+        halt = threading.Event()
+        settings = {"enabled": True, "chat_id": CHAT}
+        halt.set()
+        talk_tg_out.step([reply(1), reply(2)], talk_tg_wire.Gate(got["delivery_log"], halt),
+                         talk_tg_wire.Gate(got["client"], halt), NOW, settings, redact=got["redact"])
+        self.assertEqual((made[0].sends(), got["delivery_log"].read()), ([], []))
+        talk_tg_out.step([reply(1), reply(2)], got["delivery_log"], got["client"], NOW, settings,
+                         redact=got["redact"])  # the next start sends both
+        self.assertEqual([b["text"] for b in made[0].sends()], ["cevap", "cevap"])
 
 
 if __name__ == "__main__":

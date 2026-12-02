@@ -256,6 +256,8 @@ class Host:
 
     def _phone(self):
         p, tg, delay = self._p, self._tg, 0.0
+        client = talk_tg_wire.Gate(tg["client"], self._halt)  # halt is checked again before each send
+        log = talk_tg_wire.Gate(tg["delivery_log"], self._halt)  # no attempt record after halt: replies wait
         while not self._halt.is_set():
             if delay:
                 self._halt.wait(delay)
@@ -265,7 +267,7 @@ class Host:
             if self._halt.is_set():
                 return
             try:
-                got = p["phone_step"](self._log.read(), tg["delivery_log"], tg["client"], _Now(p["wall"]),
+                got = p["phone_step"](self._log.read(), log, client, _Now(p["wall"]),
                                       {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
                                       redact=tg["redact"])
                 self._counts["phone_steps"] += 1
@@ -290,9 +292,16 @@ class Host:
                 ok = self._quiet_stop(server, max(0.0, end - time.monotonic())) and ok
         self._halt.set()
         self._wake.event.set()
+        close = getattr((self._tg or {}).get("tg_inbox"), "close", None)
+        if callable(close):  # before the core lets go of its lock: a late fetch then writes nothing
+            try:
+                close()
+            except Exception:
+                ok = False
         if self._thread is not None:
             self._thread.join(max(0.0, end - time.monotonic()))
-            ok = ok and not self._thread.is_alive()
+            if self._thread.is_alive():
+                return "still_running"  # the sender may be inside a send: the core keeps the lock until it exits
         if self._service is not None:
             ok = self._quiet_stop(self._service, max(0.0, end - time.monotonic())) and ok
         return "stopped" if ok else "still_running"

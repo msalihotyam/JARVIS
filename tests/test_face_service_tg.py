@@ -5,11 +5,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from jarvis import talk_tg_wire
 from jarvis.face import local_service, service_config, service_host
 from tests.adversarial import each
 from tests.test_face_service_host import Service, config, fakes
 from tests.test_talk_tg_in import CHAT
-from tests.test_talk_tg_wire import SECRET, FakeClient, Reader, no_socket
+from tests.test_talk_tg_wire import SECRET, FakeClient, Reader, no_socket, settle
 
 
 class HostTgTest(unittest.TestCase):
@@ -25,7 +26,7 @@ class HostTgTest(unittest.TestCase):
         self.made.append(FakeClient(getter, chat, broken=broken))
         return self.made[-1]
 
-    def start(self, cfg, reader, steps=None, **client_kw):
+    def start(self, cfg, reader, steps=None, block=None, **client_kw):
         def service(inbox, *_a, lock=None, **_k):
             self.seen.append(inbox)
             return Service(self.log, lock, "stopped")
@@ -33,6 +34,8 @@ class HostTgTest(unittest.TestCase):
         def phone_step(*args, **kw):
             (steps if steps is not None else []).append((args, kw))
             self.stepped.set()
+            if block is not None:
+                block.wait(10.0)
         parts, _ = fakes(self.log, service=service, secret_reader=reader, phone_step=phone_step, phone_interval=0.01)
         def make(getter, chat):
             return self.client(getter, chat, **client_kw)
@@ -47,15 +50,25 @@ class HostTgTest(unittest.TestCase):
                           (config(telegram_live=True, telegram_chat=CHAT, telegram_enabled=True), "missing")):
             with self.subTest(word=word):
                 self.seen.clear(), self.lines.clear()
-                reader = Reader(None if word == "missing" else SECRET)
-                host = self.start(cfg, reader)
+                reader, steps, made = Reader(None if word == "missing" else SECRET), [], []
+                real = local_service.Inbox
+
+                def inbox():
+                    made.append(real())
+                    return made[-1]
+                with mock.patch.object(local_service, "Inbox", inbox):
+                    host = self.start(cfg, reader, steps)
                 self.assertIs(type(self.seen[0]), local_service.Inbox)
+                self.assertEqual(len(made), 1)
+                self.assertIs(self.seen[0], made[0])
                 self.assertIn("telegram: " + word, self.lines)
                 self.assertEqual(reader.targets, ["telegram-bot"] if word == "missing" else [])
                 status = host.status()
                 self.assertEqual(status["telegram"], "off")
                 self.assertEqual(status["counters"]["telegram_failed"], int(word != "off"))
                 self.assertEqual(host.stop(1.0), "stopped")
+                self.assertEqual(steps, [])
+                self.assertFalse(self.stepped.is_set())
         self.assertEqual(self.made, [])
 
     def test_ignored_values_are_counted_and_the_service_still_starts(self):
@@ -76,19 +89,50 @@ class HostTgTest(unittest.TestCase):
         self.assertTrue(self.stepped.wait(5.0))
         self.assertEqual(host.stop(1.0), "stopped")
         args, kw = steps[0]
-        self.assertIs(args[2], self.made[0])
+        self.assertIs(type(args[2]), talk_tg_wire.Gate)
+        self.assertIs(args[2].inner, self.made[0])
         self.assertEqual((args[4]["chat_id"], args[4]["enabled"]), (CHAT, True))
         self.assertIn("redact", kw)
 
     def test_a_raising_client_never_stops_the_pc_side(self):
-        self.start(config(telegram_live=True, telegram_chat=CHAT), Reader(), broken=True)
+        host = self.start(config(telegram_live=True, telegram_chat=CHAT), Reader(), broken=True)
         inbox = self.seen[0]
         inbox.put({"id": "pc1", "kind": "text", "text": "selam"})
         for _ in range(3):
             self.assertEqual([i["id"] for i in inbox.take(4)], ["pc1"])
+            settle(host._tg["tg_inbox"])
         inbox.ack("pc1")
         self.assertEqual(inbox.take(4), [])
         self.assertGreater(len(self.made[0].calls), 0)
+
+    def test_a_hung_get_updates_never_delays_pc_items_or_stop(self):
+        host = self.start(config(telegram_live=True, telegram_chat=CHAT), Reader())
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hung(method, body):
+            entered.set()
+            release.wait(10.0)
+            return FakeClient.call(self.made[0], method, body)
+        self.made[0].call = hung
+        inbox = self.seen[0]
+        inbox.put({"id": "pc1", "kind": "text", "text": "selam"})
+        self.assertEqual([i["id"] for i in inbox.take(4)], ["pc1"])
+        self.assertTrue(entered.wait(5.0))
+        self.assertEqual([i["id"] for i in inbox.take(4)], ["pc1"])  # the fetch is still hung
+        self.assertEqual(host.stop(1.0), "stopped")
+        self.assertFalse(release.is_set())
+
+    def test_a_hung_send_keeps_the_lock_until_the_sender_exits(self):
+        block = threading.Event()
+        host = self.start(config(telegram_live=True, telegram_chat=CHAT), Reader(), block=block)
+        self.addCleanup(block.set)
+        self.assertTrue(self.stepped.wait(5.0))
+        self.assertEqual(host.stop(0.2), "still_running")
+        self.assertNotIn("stop service", self.log)
+        block.set()
+        self.assertEqual(host.stop(5.0), "stopped")
+        self.assertEqual(self.log.count("stop service"), 1)
 
 
 class ConfigTgTest(unittest.TestCase):
