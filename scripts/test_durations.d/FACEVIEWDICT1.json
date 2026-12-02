@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_view_dict.DictTest": 3.0}}
+{"version": 1, "classes": {"tests.test_face_view_dict.DictTest": 3.0, "tests.test_face_view_dict.FixTest": 3.0, "tests.test_face_view_dict.Fix3Test": 6.0}}

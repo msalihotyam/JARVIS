@@ -87,13 +87,13 @@ class FakeApp:
         self.filters.remove(f)
 
 
-def make(has_service=True, svc=None):
+def make(has_service=True, svc=None, clock=None):
     svc, mics = svc or FakeService(), []
 
     def factory():
         mics.append(FakeMic())
         return mics[-1]
-    face = FaceView(svc, Clock())
+    face = FaceView(svc, clock or Clock())
     face.setDictation(factory, has_service)
     return face, svc, mics
 
@@ -118,7 +118,7 @@ class DictTest(unittest.TestCase):
         self.assertEqual(face._dict_timer.interval(), 100)
         face.talkToggle("ring")
         self.assertEqual(face.composer["state"], "transcribing")
-        self.assertFalse(face._dict_timer.isActive())
+        self.assertTrue(face._dict_timer.isActive())  # FACEVIEWDICT1FIX3 F1: keeps refreshing until it settles
         self.assertEqual(svc.uploads[0][0], "audio")
         done(face, svc)
         self.assertEqual(face.composer["text"], "merhaba dünya")
@@ -372,6 +372,183 @@ class FixTest(unittest.TestCase):  # FACEVIEWDICT1FIX
                 face.put(ring, link)
                 APP.processEvents()
                 self.assertEqual(word.property("text"), want, (ring, link))
+            self.assertEqual(warnings, [])
+        finally:
+            v.close()
+            v.deleteLater()
+
+
+class Counting(FakeService):
+    def upload(self, kind, name, data):
+        self.uploads.append((kind, name, data))
+        return "b%d" % len(self.uploads)
+
+
+def spin(cond, rounds=150):
+    """Only the Qt event loop runs (timers included); no refresh() by hand, no clock read here."""
+    from PySide6.QtTest import QTest
+    for _ in range(rounds):
+        if cond():
+            return True
+        QTest.qWait(20)
+    return cond()
+
+
+def composer_view(face):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtQuick import QQuickView
+    v, warnings = QQuickView(), []
+    v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+    v.rootContext().setContextProperty("face", face)
+    v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+    v.resize(900, 700)
+    v.setSource(QUrl.fromLocalFile(str(ROOT / "jarvis" / "face" / "qml" / "Composer.qml")))
+    APP.processEvents()
+    return v, warnings
+
+
+class Fix3Test(unittest.TestCase):  # FACEVIEWDICT1FIX3
+    def test_c1v1_done_transcript_lands_by_the_event_loop(self):  # F1
+        for source in ("button", "ring", "hotkey"):
+            with self.subTest(source=source):
+                face, svc, mics = make()
+                face.talkToggle(source)
+                face.talkToggle(source)
+                self.assertEqual(face.composer["state"], "transcribing")
+                svc.transcripts = (port.Transcript("b1", "done", "merhaba"),)
+                self.assertTrue(spin(lambda: face.composer["text"] == "merhaba"), face.composer)
+                self.assertNotEqual(face.composer["state"], "transcribing")
+                self.assertFalse(face._dict_timer.isActive())
+                no_send_text(self, svc)
+
+    def test_c1v2_failed_transcript_reaches_the_notice_by_the_event_loop(self):  # F1
+        face, svc, mics = make()
+        face.talkToggle("button")
+        face.talkToggle("button")
+        svc.transcripts = (port.Transcript("b1", "failed", reason="busy"),)
+        self.assertTrue(spin(lambda: "dict" in face.notices))
+        self.assertFalse(face._dict_timer.isActive())
+
+    def test_c1v3_deadline_fires_by_the_event_loop(self):  # F1
+        clock = Clock()
+        face, svc, mics = make(clock=clock)
+        face.talkToggle("button")
+        face.talkToggle("button")
+        clock.t += 91.0
+        self.assertTrue(spin(lambda: "dict" in face.notices))
+        self.assertIn("retry", face.notices["dict"]["actions"])
+        self.assertFalse(face._dict_timer.isActive())
+
+    def test_c1v4_retry_restarts_refreshing(self):  # F1
+        face, svc, mics = make(True, Counting())
+        face.talkToggle("button")
+        face.talkToggle("button")
+        svc.transcripts = (port.Transcript("b1", "failed", reason="busy"),)
+        self.assertTrue(spin(lambda: "dict" in face.notices))
+        face.noticeAction("retry:dict")
+        self.assertEqual((len(svc.uploads), face.composer["state"]), (2, "transcribing"))
+        self.assertTrue(face._dict_timer.isActive())
+        svc.transcripts = (port.Transcript("b2", "done", "yeniden"),)
+        self.assertTrue(spin(lambda: face.composer["text"] == "yeniden"), face.composer)
+        self.assertFalse(face._dict_timer.isActive())
+        no_send_text(self, svc)
+
+    def test_c1v5_mic_halting_itself_is_uploaded_by_the_event_loop(self):  # F1
+        face, svc, mics = make()
+        face.talkToggle("button")
+        mics[0].state = "done"
+        self.assertTrue(spin(lambda: len(svc.uploads) == 1))
+        self.assertEqual(face.composer["state"], "transcribing")
+        self.assertTrue(face._dict_timer.isActive())
+
+    def test_c1v6_cancel_while_transcribing_stops_and_frees_the_toggle(self):  # F1
+        face, svc, mics = make()
+        face.talkToggle("button")
+        face.talkToggle("button")
+        face.talkCancel()
+        self.assertFalse(face._dict_timer.isActive())
+        self.assertNotEqual(face.composer["state"], "transcribing")
+        face.talkToggle("button")
+        self.assertEqual(face.composer["state"], "listening")
+        self.assertTrue(face._dict_timer.isActive())
+
+    def test_c2v1_v2_send_is_blocked_while_dictating(self):  # F2
+        face, svc, mics = make()
+        face.textEdited("taslak")
+        for word in ("listening", "transcribing"):
+            face.talkToggle("button")
+            self.assertEqual((face.composer["state"], face.composer["canSend"], face.composer["sendReason"]),
+                             (word, False, word))
+            face.send()
+            self.assertEqual(face.last_refusal, port.Refusal(word))
+            self.assertEqual(face.composer["text"], "taslak")
+            no_send_text(self, svc)
+
+    def test_c2v3_send_works_again_once_settled(self):  # F2
+        face, svc, mics = make()
+        face.textEdited("taslak")
+        face.talkToggle("button")
+        face.talkToggle("button")
+        svc.transcripts = (port.Transcript("b1", "done", "ek"),)
+        self.assertTrue(spin(lambda: not face._dict_timer.isActive()))
+        self.assertTrue(face.composer["canSend"])
+        face.send()
+        self.assertTrue([d for d in svc.sent if d.get("name") == "send_text"])
+
+    def test_c3_visible_caret_follows_the_dictated_insert(self):  # F3
+        from PySide6.QtCore import QObject
+        for text, at, said in (("selam dunya", 6, "evren"), ("\U0001F600 selam dunya", 9, "evren")):
+            with self.subTest(text=text):
+                face, svc, mics = make()
+                v, warnings = composer_view(face)
+                try:
+                    edit = v.rootObject().findChild(QObject, "composerText")
+                    edit.setProperty("text", text)
+                    edit.setProperty("cursorPosition", at)
+                    APP.processEvents()
+                    self.assertEqual(face._cursor, (at, at))
+                    face.talkToggle("button")
+                    face.talkToggle("button")
+                    svc.transcripts = (port.Transcript("b1", "done", said),)
+                    self.assertTrue(spin(lambda: said in face.composer["text"]))
+                    APP.processEvents()
+                    full = face.composer["text"]
+                    want = utf16(full[:full.index(said) + len(said)])
+                    self.assertEqual(edit.property("cursorPosition"), want)
+                    self.assertEqual(face._cursor, (want, want))
+                    self.assertEqual(warnings, [])
+                finally:
+                    v.close()
+                    v.deleteLater()
+
+    def test_c3v3_a_spent_dictation_caret_is_dropped_by_the_next_edit(self):  # F3, probe: stale caret
+        face, svc, mics = make()
+        face.textEdited("selam")
+        face.talkToggle("button")
+        face.talkToggle("button")
+        svc.transcripts = (port.Transcript("b1", "done", "evren"),)
+        self.assertTrue(spin(lambda: "evren" in face.composer["text"]))
+        self.assertEqual(face.composer.get("caret"), len("selam evren"))  # no QML: nothing reported it back
+        face.textEdited("x")
+        self.assertNotIn("caret", face.composer)
+        self.assertEqual(face.composer["text"], "x")
+
+    def test_c4_cancel_shows_while_transcribing(self):  # F4
+        from PySide6.QtCore import QMetaObject, QObject
+        face, svc, mics = make()
+        v, warnings = composer_view(face)
+        try:
+            cancel = v.rootObject().findChild(QObject, "cancelTalk")
+            self.assertFalse(cancel.property("visible"))
+            face.talkToggle("button")
+            face.talkToggle("button")
+            APP.processEvents()
+            self.assertEqual(face.composer["state"], "transcribing")
+            self.assertTrue(cancel.property("visible"))
+            QMetaObject.invokeMethod(cancel, "activated")
+            APP.processEvents()
+            self.assertNotEqual(face.composer["state"], "transcribing")
+            self.assertFalse(cancel.property("visible"))
             self.assertEqual(warnings, [])
         finally:
             v.close()

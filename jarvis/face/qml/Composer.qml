@@ -35,6 +35,8 @@ Item {
         syncing = true
         edit.text = given
         syncing = false
+        if (typeof c.caret === "number" && c.caret >= 0)          // after a dictated insert; caret() reports it back
+            edit.cursorPosition = Math.min(c.caret, edit.length)
     }
 
     // the caret in UTF-16 units as TextEdit counts them; the model's own writes (sync) are not the user's caret
@@ -325,8 +327,9 @@ Item {
                                 objectName: "talkButton"
                             }
                             TextButton {
+                                id: cancelTalk
                                 objectName: "cancelTalk"
-                                visible: bar.listening || bar.dictNote !== null
+                                visible: bar.listening || bar.transcribing || bar.dictNote !== null
                                 label: "Vazgeç"
                                 onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
                             }
@@ -343,7 +346,7 @@ Item {
                             }
                             ModeSwitch {
                                 objectName: "modeSwitch"
-                                visible: !(bar.variant === "mini" && bar.listening)   // 460 px: Bitir + Vazgeç + Send only
+                                visible: !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: Bitir + Vazgeç + Send only
                             }
                             SendButton {
                                 objectName: "sendButton"

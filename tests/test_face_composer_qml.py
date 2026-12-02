@@ -331,7 +331,8 @@ _LEX = re.compile(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*')
 _BANNED = re.compile(r'Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|'
                      r'openUrlExternally|QtMultimedia|MediaDevices|AudioInput|Camera|LocalStorage|Qt\.labs|'
                      r'QtWebSockets|WebSocket|https?://|jarvis\.db|import\s+"\.\./|bridge\.')
-COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections"}
+COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections",
+                   "caret"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert
 FACE_NAMES = {"tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor"}   # FACEVIEWDICT1FIX: dict notice + caret

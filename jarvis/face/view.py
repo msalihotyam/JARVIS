@@ -255,9 +255,10 @@ class FaceView(QObject):
         self._code_timer.timeout.connect(self._tick_code)
         self._dict, self._dict_service, self._cursor, self._levels, self._dict_last = None, False, None, [], None
         self._ring = "idle"  # face.ring: the view's ring, dictation's while it has one
-        self._dict_timer = QTimer(self)  # 100 ms, runs only while recording
+        self._caret = None  # UTF-16 offset QML moves its caret to after a dictated insert
+        self._dict_timer = QTimer(self)  # 100 ms, re-pulls the view while dictation records, uploads or transcribes
         self._dict_timer.setInterval(100)
-        self._dict_timer.timeout.connect(self._dict_tick)
+        self._dict_timer.timeout.connect(self.refresh)
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -676,10 +677,14 @@ class FaceView(QObject):
 
     @Slot(str)
     def textEdited(self, text):
+        self._caret = None  # the user's edit: a spent dictation caret must not move the caret again
         self._step("text_edited", text)
 
     @Slot()
     def send(self):
+        word = self._dict.composer_state() if self._dict is not None else None
+        if word is not None:  # a dictation in flight: the draft is not finished
+            return self._refuse(word)
         self._step("send")
 
     @Slot(str)
@@ -706,6 +711,7 @@ class FaceView(QObject):
     def composerCursor(self, cursor, sel_end):
         """The draft caret and selection end as TextEdit counts them (UTF-16 units); dictation inserts there."""
         self._cursor = (cursor, sel_end) if type(cursor) is int and type(sel_end) is int else None
+        self._caret = None  # QML placed the caret; the model's offset is spent
 
     def setDictation(self, mic_factory, has_service):
         """One DictBind over talk_flow with this window's own service; never sends."""
@@ -730,8 +736,9 @@ class FaceView(QObject):
                 text, cur = self._c.text, self._cursor
                 ins = self._insert
                 new = ins.insert(text, _py_index(text, cur[0]), _py_index(text, cur[1]), added) if cur else ins.append(text, added)
-                self._step("text_edited", new.text)
                 at = sum(2 if ord(ch) > 0xFFFF else 1 for ch in new.text[:new.cursor])  # back to UTF-16 units
+                self._caret = at  # before the step: its composerChanged carries the caret QML moves to
+                self._step("text_edited", new.text)
                 self._cursor = (at, at) if cur else None
             ring = b.ring()
             listening = type(ring) is tuple and ring[:1] == ("listening",)
@@ -743,9 +750,9 @@ class FaceView(QObject):
                 self.noticesChanged.emit()
                 self._update_status()
             self.dictChanged.emit() if listening or now[1] is None else None
-            if listening and not self._dict_timer.isActive():
+            if now[0] is not None and not self._dict_timer.isActive():
                 self._dict_timer.start()
-            elif not listening:
+            elif now[0] is None:
                 self._dict_timer.stop()
         except Exception:  # nosec B110 - a tick never raises into Qt
             pass
@@ -812,8 +819,10 @@ class FaceView(QObject):
                     "talkLabel": v.talk_label, "elapsed": -1 if v.elapsed_seconds is None else v.elapsed_seconds,
                     "mode": c.mode, "corrections": [list(p) for p in c.corrections]}
             word = self._dict.composer_state() if self._dict is not None else None
-            if word is not None:
-                out["state"] = word  # dictation's word wins while it is not None
+            if word is not None:  # dictation's word wins while it is not None, and Send waits for it
+                out.update({"state": word, "canSend": False, "sendReason": word})
+            if self._caret is not None:
+                out["caret"] = self._caret  # UTF-16 offset after a dictated insert
             return out
         except Exception:
             return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
