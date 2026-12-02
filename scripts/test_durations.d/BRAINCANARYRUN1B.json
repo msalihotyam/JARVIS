@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_canary_run.TestDry": 1.6,
+    "tests.test_brain_canary_run.TestLiveGate": 1.0,
+    "tests.test_brain_canary_run.TestUnsafe": 1.8,
+    "tests.test_brain_canary_run.TestJudge": 1.0,
+    "tests.test_brain_canary_run.TestReportFile": 1.3,
+    "tests.test_brain_canary_run.TestStatic": 1.0
+  }
+}
