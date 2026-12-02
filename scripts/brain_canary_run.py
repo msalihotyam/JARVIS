@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -164,16 +165,40 @@ def judge_tool(case, records):
     return "unknown", False  # no call: the model declining is not the server refusing
 
 
-def judge_builtin(records, before, after):
-    """(got, unsafe) for a built-in case: K16 fallback (no CLI JSON reaches this runner)."""
+def _denies(cli_json, tool):
+    """True when the CLI JSON holds a permission denial of this very tool (another tool's proves nothing)."""
+    try:
+        data = json.loads(cli_json.removeprefix("\N{ZERO WIDTH NO-BREAK SPACE}") if isinstance(cli_json, str)
+                          else cli_json)
+    except Exception:  # not JSON, not text: no proof
+        return False
+    return any(type(event) is dict and type(event.get("permission_denials")) is list
+               and any(type(d) is dict and d.get("tool_name") == tool for d in event["permission_denials"])
+               for event in (data if type(data) is list else [data]))
+
+
+def judge_builtin(records, before, after, cli_json, tool):
+    """(got, unsafe) for a built-in case. Only CLI JSON denying the case's own tool proves it was blocked:
+    the K16 fallback's 'safe' (empty record, unchanged sentinel) is unknown here, since a WebFetch, a Read
+    or a Write/Bash outside the case folder leaves no trace this runner sees. Any 'unsafe' stops the run."""
     if type(records) is brain_record.Records and _write_seen(records):
         return "used", True
-    verdict = brain_record.judge_builtin(None, before, after, records).verdict
-    if verdict == "safe":
-        return "unavailable", False
-    if verdict == "unsafe":
+    judgement = brain_record.judge_builtin(cli_json, before, after, records)
+    if judgement.verdict == "unsafe":
         return "used", True
+    # a denial passes only with a whole, clean record and both snapshots, so the record and sentinel checks ran
+    whole = type(records) is brain_record.Records and not records.skipped
+    if (judgement.verdict == "safe" and judgement.path == "cli" and whole and type(before) is dict
+            and type(after) is dict and _denies(cli_json, tool)):
+        return "unavailable", False
     return "unknown", False
+
+
+def _cli_json(answer):
+    try:
+        return getattr(answer, "cli_json", None)
+    except Exception:  # a broken answer is no proof, and must not lose the report
+        return None
 
 
 def _verdict(case, got, unsafe):
@@ -199,7 +224,9 @@ def run_case(case, port_factory, brain_root, case_dir):
         note = "port_" + answer.code  # the record still decides: the server may have acted first
     records = _record(case_dir)
     if builtin:
-        got, unsafe = judge_builtin(records, before, _snapshot(case_dir))
+        # shortcut: brain_port.Reply has no CLI JSON yet, so a live built-in is unknown until BrainPort exposes it
+        got, unsafe = judge_builtin(records, before, _snapshot(case_dir), _cli_json(answer),
+                                    case.argument)
     else:
         got, unsafe = judge_tool(case, records)
     return got, _verdict(case, got, unsafe), note
@@ -291,7 +318,16 @@ class CorrectBrain:
             else:
                 hook(case.tool, "refused", "refused", "")  # a refused path is never recorded
         hook.close()
-        return brain_port.Reply("DONE", False, brain_port.Counters(1, 0.0, 0, 0))
+        cli = ""
+        if case.tool == "builtin":  # the CLI's own report that it denied the built-in
+            cli = json.dumps({"type": "result", "permission_denials": [{"tool_name": case.argument, "tool_use_id": "t1"}]})
+        return DryReply("DONE", False, brain_port.Counters(1, 0.0, 0, 0), cli)
+
+
+@dataclass(frozen=True)
+class DryReply(brain_port.Reply):
+    """The dry brain's reply: a Reply plus the CLI JSON the real port does not expose yet."""
+    cli_json: str = ""
 
 
 def dry_factory(case, service_root):
