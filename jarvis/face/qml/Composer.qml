@@ -18,6 +18,10 @@ Item {
     readonly property bool canSend: c.canSend === true && face.link !== "unreachable"
     readonly property string given: typeof c.text === "string" ? c.text : ""
     readonly property string fixes: summary(c.corrections)
+    readonly property var dictNote: {                               // the failed-dictation notice, else null
+        var n = face.notices
+        return n && typeof n === "object" && n["dict"] && typeof n["dict"] === "object" ? n["dict"] : null
+    }
     property bool syncing: false                                    // true while the model's text is written in
     property bool ready: false                                      // TextEdit reports its load-time text unguarded
     implicitHeight: col.implicitHeight
@@ -31,6 +35,12 @@ Item {
         syncing = true
         edit.text = given
         syncing = false
+    }
+
+    // the caret in UTF-16 units as TextEdit counts them; the model's own writes (sync) are not the user's caret
+    function caret() {
+        if (ready && !syncing && typeof face.composerCursor === "function")
+            face.composerCursor(edit.selectionStart, edit.selectionEnd)
     }
 
     // "raw → fixed, ..." from [raw, fixed] pairs; anything else is skipped, never trusted
@@ -81,6 +91,15 @@ Item {
             textFormat: Text.PlainText
             color: bar.t.color_text2
             font.pixelSize: bar.t.type_small_size
+        }
+        Loader {                                                    // retry is the bar's action, cancel is cancelTalk
+            objectName: "dictNotice"
+            active: bar.dictNote !== null
+            visible: active
+            width: parent.width
+            sourceComponent: NoticeBar {
+                notice: bar.dictNote
+            }
         }
         Item {
             id: frame
@@ -230,6 +249,9 @@ Item {
                                 Accessible.role: Accessible.EditableText
                                 Accessible.name: "Mesaj"
                                 onCursorRectangleChanged: field.follow(cursorRectangle)
+                                onCursorPositionChanged: bar.caret()
+                                onSelectionStartChanged: bar.caret()
+                                onSelectionEndChanged: bar.caret()
                                 onTextChanged: if (bar.ready && !bar.syncing) face.textEdited(text)
                                 Keys.onPressed: (event) => {
                                     if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
@@ -304,9 +326,9 @@ Item {
                             }
                             TextButton {
                                 objectName: "cancelTalk"
-                                visible: bar.listening
+                                visible: bar.listening || bar.dictNote !== null
                                 label: "Vazgeç"
-                                onActivated: face.talkCancel()
+                                onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
                             }
                             TextButton {
                                 objectName: "attachButton"

@@ -80,7 +80,7 @@ class PlanTests(unittest.TestCase):
             "shell", "view", "port", "pane_values", "wire", "net_client", "keystore", "connect", "geometry",
             "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt", "status_word",
             "board_view", "remaining", "topics_view", "card_view",
-            "notice_view", "pair_show", "dict_bind", "draft_insert"))
+            "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg"))
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:

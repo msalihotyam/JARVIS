@@ -231,7 +231,8 @@ def main(argv=None) -> int:
             spool = talk / "mic"
             spool.mkdir(parents=True, exist_ok=True)
             return mic.MicSession(mic_qt.QtSource(), time.monotonic, talk_root=talk, temp_dir=spool)
-        _face.setDictation(_mic, choice.mode in ("local", "remote"))
+        has_upload = callable(getattr(choice.service, "upload", None))  # LocalService has none yet: local dictation stays off
+        _face.setDictation(_mic, choice.mode in ("local", "remote") and has_upload)
     engine.quit.connect(app.quit)
     win.show()
     if _face is not None and hotkey_bind is not None:

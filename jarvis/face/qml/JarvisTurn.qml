@@ -114,7 +114,7 @@ Item {
             }
             TextButton {
                 objectName: "readAloudButton"
-                visible: face.talkAvailable
+                visible: face.readAloudAvailable === true   // its own flag: talkAvailable is dictation
                 hitMin: turn.hitMin
                 label: qsTr("Sesli oku")
                 onActivated: face.talkToggle(turn.entryId)

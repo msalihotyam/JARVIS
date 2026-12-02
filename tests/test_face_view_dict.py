@@ -87,8 +87,8 @@ class FakeApp:
         self.filters.remove(f)
 
 
-def make(has_service=True):
-    svc, mics = FakeService(), []
+def make(has_service=True, svc=None):
+    svc, mics = svc or FakeService(), []
 
     def factory():
         mics.append(FakeMic())
@@ -220,6 +220,120 @@ class DictTest(unittest.TestCase):
         run, detach = src.index("app.exec()"), src.index("binding.detach()")
         self.assertLess(show, attach)
         self.assertLess(run, detach)
+
+
+
+class NoUpload(FakeService):
+    upload = None  # LocalService today: no upload at all
+
+
+class OddUpload(FakeService):
+    upload = "b1"  # an attribute, not a call
+
+
+class FailUpload(FakeService):
+    def upload(self, kind, name, data):
+        raise OSError("down")
+
+
+def utf16(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+class FixTest(unittest.TestCase):  # FACEVIEWDICT1FIX
+    def test_service_without_callable_upload_is_unavailable(self):  # F1 F6
+        from jarvis.face import local_service
+        self.assertFalse(callable(getattr(local_service.LocalService, "upload", None)))
+        for cls in (NoUpload, OddUpload):
+            for has in (True, 1, "yes"):
+                face, svc, mics = make(has, cls())
+                self.assertFalse(face.talkAvailable)
+                face.talkToggle("button")
+                self.assertEqual(mics, [])
+        self.assertTrue(make()[0].talkAvailable)
+        src = (ROOT / "jarvis" / "face" / "shell.py").read_text(encoding="utf-8")
+        self.assertIn('has_upload = callable(getattr(choice.service, "upload", None))', src)
+        self.assertIn('choice.mode in ("local", "remote") and has_upload', src)
+
+    def test_ring_follows_dictation_then_the_view(self):  # F3
+        face, svc, mics = make()
+        seen = []
+        face.ringChanged.connect(lambda: seen.append(face.ring))
+        self.assertEqual(face.ring, "idle")
+        face.talkToggle("button")
+        self.assertEqual(face.ring, "listening")
+        face.talkCancel()
+        self.assertEqual((face.ring, seen), ("idle", ["listening", "idle"]))
+
+    def test_read_aloud_is_its_own_flag_and_stays_off(self):  # F4
+        face = make()[0]
+        self.assertEqual((face.talkAvailable, face.readAloudAvailable), (True, False))
+        src = (ROOT / "jarvis" / "face" / "qml" / "JarvisTurn.qml").read_text(encoding="utf-8")
+        self.assertIn("visible: face.readAloudAvailable === true", src)
+        self.assertNotIn("visible: face.talkAvailable", src)
+
+    def test_cursor_in_utf16_units_inserts_at_the_python_index(self):  # F5 F6
+        from jarvis.face import dict_bind
+        for text, units, py in (
+                ("a\U0001F600b", (3, 3), (2, 2)),           # the emoji is two UTF-16 units
+                ("a\U0001F600b", (2, 2), (1, 1)),           # a caret inside the pair floors before it
+                ("a\U0001F600b", (3, 1), (2, 1)),           # reversed selection
+                ("\U0001F600\U0001F600", (4, 0), (2, 0)),  # whole text selected
+                ("ab", (-5, -1), (0, 0)),                    # negative
+                ("ab", (99, 2 ** 31 - 1), (2, 2)),           # past the end
+                ("", (0, 0), (0, 0))):                       # empty
+            with self.subTest(text=text, units=units):
+                face, svc, mics = make()
+                face.textEdited(text)
+                face.composerCursor(*units)
+                face.talkToggle("button")
+                face.talkToggle("button")
+                done(face, svc, "söz \U0001F3A4")
+                want = dict_bind.draft_insert.insert(text, py[0], py[1], "söz \U0001F3A4")
+                self.assertEqual(face.composer["text"], want.text)
+                self.assertEqual(face._cursor, (utf16(want.text[:want.cursor]),) * 2)
+                no_send_text(self, svc)
+        for bad in (("1", 2), (None, 0), (1.5, 2), (True, 1)):
+            face = make()[0]
+            face.composerCursor(*bad)
+            self.assertIsNone(face._cursor)
+
+    def test_composer_renders_the_dict_notice_and_reports_the_caret(self):  # F2 F5 F6
+        from PySide6.QtCore import QMetaObject, QObject, QUrl
+        from PySide6.QtQuick import QQuickView
+        face, svc, mics = make(True, FailUpload())
+        face.talkToggle("button")
+        face.talkToggle("button")
+        face.refresh()
+        self.assertEqual(face.notices["dict"]["actions"], ["retry", "cancel"])
+        v, warnings = QQuickView(), []
+        v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+        v.rootContext().setContextProperty("face", face)
+        v.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        v.resize(900, 700)
+        v.setSource(QUrl.fromLocalFile(str(ROOT / "jarvis" / "face" / "qml" / "Composer.qml")))
+        APP.processEvents()
+        try:
+            self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
+            root = v.rootObject()
+            note, cancel = root.findChild(QObject, "dictNotice"), root.findChild(QObject, "cancelTalk")
+            self.assertTrue(note.property("active"))
+            self.assertIsNotNone(note.property("item"))
+            self.assertTrue(cancel.property("visible"))
+            QMetaObject.invokeMethod(cancel, "activated")
+            APP.processEvents()
+            self.assertNotIn("dict", face.notices)
+            self.assertFalse(note.property("active"))
+            self.assertFalse(cancel.property("visible"))
+            edit = root.findChild(QObject, "composerText")
+            edit.setProperty("text", "a\U0001F600b")
+            edit.setProperty("cursorPosition", 3)
+            APP.processEvents()
+            self.assertEqual((face.composer["text"], face._cursor), ("a\U0001F600b", (3, 3)))
+            self.assertEqual(warnings, [])
+        finally:
+            v.close()
+            v.deleteLater()
 
 
 if __name__ == "__main__":

@@ -192,6 +192,15 @@ def _wire_reason(failure):
         return ""
 
 
+def _py_index(text, units):
+    """A Python index for a UTF-16 offset (TextEdit's unit), clamped to the text; inside a surrogate pair it floors."""
+    for i, ch in enumerate(text):
+        units -= 2 if ord(ch) > 0xFFFF else 1
+        if units < 0:
+            return i
+    return len(text)
+
+
 class FaceView(QObject):
     """The context object `face`. Every public method returns; failures land in last_refusal."""
 
@@ -207,6 +216,7 @@ class FaceView(QObject):
     noticesChanged = Signal()
     flagsChanged = Signal()  # topicSwitchAvailable / recapAvailable
     dictChanged = Signal()  # talkAvailable / levels
+    ringChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
     pairChanged = Signal()
@@ -244,6 +254,7 @@ class FaceView(QObject):
         self._code_timer.setInterval(CODE_TICK_MS)
         self._code_timer.timeout.connect(self._tick_code)
         self._dict, self._dict_service, self._cursor, self._levels, self._dict_last = None, False, None, [], None
+        self._ring = "idle"  # face.ring: the view's ring, dictation's while it has one
         self._dict_timer = QTimer(self)  # 100 ms, runs only while recording
         self._dict_timer.setInterval(100)
         self._dict_timer.timeout.connect(self._dict_tick)
@@ -302,8 +313,8 @@ class FaceView(QObject):
             self._rows.apply(new)
             # the cache holds exactly the shown rows: the folded "earlier" row and hidden records get no notice;
             # retry_available False: port.COMMANDS has no retry command (K8)
-            notices = {eid: n for eid, (r, _) in cache.items()
-                       if (n := notice_view.for_row({"entry_id": eid, "failed": r.failed}, False)) is not None}
+            notices = {eid: n for eid, (r, _) in cache.items()  # "dict" is the dictation notice's key, never a row's
+                       if eid != "dict" and (n := notice_view.for_row({"entry_id": eid, "failed": r.failed}, False)) is not None}
             if notices != self._notices:
                 self._notices = notices
                 self.noticesChanged.emit()
@@ -593,6 +604,10 @@ class FaceView(QObject):
         if type(dring) is tuple and dring:
             ring = dring[0]  # dictation owns the ring while it is not None
         status = status_word.word(self._mode, self._link, ring, self._address, self._reason)
+        mood = ring if type(ring) is str and ring else "idle"
+        if mood != self._ring:
+            self._ring = mood
+            self.ringChanged.emit()
         if status != self._status:
             self._status = status
             self.statusChanged.emit()
@@ -689,8 +704,8 @@ class FaceView(QObject):
 
     @Slot(int, int)
     def composerCursor(self, cursor, sel_end):
-        """The draft caret and selection end (string offsets); dictation inserts there."""
-        self._cursor = (cursor, sel_end)
+        """The draft caret and selection end as TextEdit counts them (UTF-16 units); dictation inserts there."""
+        self._cursor = (cursor, sel_end) if type(cursor) is int and type(sel_end) is int else None
 
     def setDictation(self, mic_factory, has_service):
         """One DictBind over talk_flow with this window's own service; never sends."""
@@ -698,7 +713,7 @@ class FaceView(QObject):
             self._insert = dict_bind.draft_insert  # dict_bind's own insert rules; view.py never imports it
             self._dict = dict_bind.DictBind(
                 lambda on_draft: talk_flow.TalkFlow(mic_factory, self._service, self._clock, on_draft))
-            self._dict_service = has_service is True
+            self._dict_service = has_service is True and callable(getattr(self._service, "upload", None))  # LocalService has none
             self.dictChanged.emit()
         except Exception:  # nosec B110 - the window keeps working without dictation
             pass
@@ -714,9 +729,10 @@ class FaceView(QObject):
             if type(added) is str and added:
                 text, cur = self._c.text, self._cursor
                 ins = self._insert
-                new = ins.insert(text, cur[0], cur[1], added) if cur else ins.append(text, added)
+                new = ins.insert(text, _py_index(text, cur[0]), _py_index(text, cur[1]), added) if cur else ins.append(text, added)
                 self._step("text_edited", new.text)
-                self._cursor = (new.cursor, new.cursor) if cur else None
+                at = sum(2 if ord(ch) > 0xFFFF else 1 for ch in new.text[:new.cursor])  # back to UTF-16 units
+                self._cursor = (at, at) if cur else None
             ring = b.ring()
             listening = type(ring) is tuple and ring[:1] == ("listening",)
             self._levels = list(ring[1]) if listening else []
@@ -817,6 +833,8 @@ class FaceView(QObject):
     status = Property("QVariantMap", lambda self: dict(self._status), notify=statusChanged)  # {word, tone}
     talkAvailable = Property(bool, lambda self: self._dict is not None and self._dict.available(self._dict_service),
                              notify=dictChanged)
+    readAloudAvailable = Property(bool, lambda self: False, constant=True)  # no read-aloud path yet: Sesli oku stays hidden
+    ring = Property(str, lambda self: self._ring, notify=ringChanged)
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
