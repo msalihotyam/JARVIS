@@ -429,7 +429,8 @@ class Sandbox:
         fall back to. After the deploy ``health(app)`` must return exactly ``True`` and
         ``schema(app)`` exactly ``10``; anything else, an exception included, rolls back,
         and the restored version must read schema 10. A sha whose ``failed-<sha>`` slot
-        already exists is refused before anything is written. Never raises on bad input.
+        already exists, or an installed ``VERSION`` that is not a 40-hex sha, is refused
+        before anything is written. Never raises on bad input.
         """
         step = "promote"
         refusal = self._target(step, install, self.install) or self._sha(step, sha) or self._no_links(
@@ -456,6 +457,12 @@ class Sandbox:
             return self._note(step, "refused", "key 2: sha is not the fast-forwarded main tree")
         if not ((self.install / "app").is_dir() and (self.install / "VERSION").is_file()):
             return self._note(step, "refused", "no installed version to fall back to")
+        try:  # parsed exactly as rollback parses it: a marker rollback refuses would leave the candidate live
+            installed = (self.install / "VERSION").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as exc:
+            return self._note(step, "unknown", f"installed VERSION is unreadable: {type(exc).__name__}")
+        if not _SHA_RE.fullmatch(installed):
+            return self._note(step, "refused", "installed VERSION is not a 40-hex sha: no rollback target")
         self._note(step, "pass", "key 1 and key 2 held")
         if self.deploy(install, sha) != "pass":
             return self.receipts[-1].status

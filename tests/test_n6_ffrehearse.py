@@ -576,6 +576,29 @@ class PromoteTests(unittest.TestCase):
         self.assertEqual("pass", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
         self.assertEqual(v2, self._version(box))
 
+    def test_a_broken_installed_version_is_refused_before_deploy(self) -> None:
+        def check(marker: bytes) -> None:
+            box, v1, v2 = self._ready()
+            marker = marker.replace(b"V1", v1.encode()).replace(b"UP", v1.upper().encode())
+            (box.install / "VERSION").write_bytes(marker)
+            want = "unknown" if marker.startswith(b"\xff") else "refused"
+            self.assertEqual(want, box.promote(box.install, v2, *_key1(v2), lambda _a: False, _ten))
+            self.assertEqual("promote", box.receipts[-1].step)
+            self.assertEqual({"app", "VERSION"}, {p.name for p in box.install.iterdir()})  # nothing written
+            self.assertEqual(marker, (box.install / "VERSION").read_bytes())
+            self.assertEqual(b"one\n", (box.install / "app" / "a.txt").read_bytes())  # v2 never went live
+
+        # empty, blank, garbage, 39/41 hex, upper-case hex, trailing token, two lines, NUL, non-ascii
+        each(self, [b"", b"  \r\n", b"not-a-sha\n", b"0" * 39, b"0" * 41, b"UP\n", b"V1 extra\n",
+                    b"V1\nV1\n", b"V1\x00", b"\xff" * 40], check)
+
+    def test_an_installed_version_with_surrounding_whitespace_still_promotes(self) -> None:
+        box, v1, v2 = self._ready()
+        (box.install / "VERSION").write_bytes(f"  {v1}\r\n".encode())
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), lambda _a: False, _ten))
+        self.assertIn("previous running, schema 10", box.receipts[-1].detail)  # rollback used the marker
+        self.assertEqual(v1, self._version(box))
+
     def test_health_must_be_exactly_true_and_a_raising_probe_rolls_back(self) -> None:
         def boom(_app: Path) -> object:
             raise RuntimeError("probe crashed")
