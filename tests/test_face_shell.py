@@ -113,9 +113,10 @@ NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
 VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
                 "jarvis.face.tokens", "jarvis.face.status_word", "jarvis.face.board_view", "jarvis.face.remaining",
                 "jarvis.face.topics_view", "jarvis.face.card_view", "jarvis.face.notice_view",
-                "jarvis.face.pair_form", "jarvis.face.pair_show"}
+                "jarvis.face.pair_form", "jarvis.face.pair_show", "jarvis.face.dict_bind",
+                "jarvis.face.talk_flow"}
 VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "board_view", "remaining", "topics_view",
-                   "card_view", "notice_view", "pair_form", "pair_show"}
+                   "card_view", "notice_view", "pair_form", "pair_show", "dict_bind", "talk_flow"}
 # FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
@@ -133,7 +134,9 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
                     "jarvis.face": {"geometry", "view"},
                     # FACECONNECT1: the service choice and its remote factory, module level (the walk is whole-file)
-                    "jarvis.face.connect": {"jarvis.face.connect"}, "jarvis.face.net_client": {"jarvis.face.net_client"}}
+                    "jarvis.face.connect": {"jarvis.face.connect"}, "jarvis.face.net_client": {"jarvis.face.net_client"},
+                    "jarvis.face.mic": {"jarvis.face.mic"}, "jarvis.face.mic_qt": {"jarvis.face.mic_qt"},
+                    "jarvis.face.hotkey_bind": {"jarvis.face.hotkey_bind"}}
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 # FACEHOTKEYBIND1 talk key binding: exactly what hotkey_bind.py imports (the native filter, two hotkey siblings, a log).

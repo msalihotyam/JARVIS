@@ -217,9 +217,28 @@ def main(argv=None) -> int:
     win.setProperty("connectAddress", choice.address)
     if _face is not None:                               # build always returns a face; a stubbed build may not
         _face.setConnection(choice.mode, choice.address)
+    binding, hotkey_bind = None, None
+    try:                                                # a pack without the Qt mic or the key binder keeps the button off
+        import jarvis.face.mic as mic
+        import jarvis.face.mic_qt as mic_qt
+        import jarvis.face.hotkey_bind as hotkey_bind
+    except ImportError:
+        mic = None
+    if _face is not None and mic is not None:
+        talk = ROOT / "talk"
+
+        def _mic():
+            spool = talk / "mic"
+            spool.mkdir(parents=True, exist_ok=True)
+            return mic.MicSession(mic_qt.QtSource(), time.monotonic, talk_root=talk, temp_dir=spool)
+        _face.setDictation(_mic, choice.mode in ("local", "remote"))
     engine.quit.connect(app.quit)
     win.show()
+    if _face is not None and hotkey_bind is not None:
+        binding = hotkey_bind.attach(app, _face.talkToggle)  # called with "hotkey"; "taken" is quiet
     code = app.exec()
+    if binding is not None and callable(getattr(binding, "detach", None)):
+        binding.detach()
     if lock is not None:
         lock.unlock()
     return code

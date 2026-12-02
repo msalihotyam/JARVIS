@@ -13,7 +13,7 @@ from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject
                             Signal, Slot)
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
-                         remaining, status_word, tokens, topics_view)
+                         remaining, status_word, tokens, topics_view, dict_bind, talk_flow)
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
@@ -206,6 +206,7 @@ class FaceView(QObject):
     cardsChanged = Signal()
     noticesChanged = Signal()
     flagsChanged = Signal()  # topicSwitchAvailable / recapAvailable
+    dictChanged = Signal()  # talkAvailable / levels
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
     pairChanged = Signal()
@@ -242,6 +243,10 @@ class FaceView(QObject):
         self._shown, self._code_timer = None, QTimer(self)  # the code card; the timer runs only while it is visible
         self._code_timer.setInterval(CODE_TICK_MS)
         self._code_timer.timeout.connect(self._tick_code)
+        self._dict, self._dict_service, self._cursor, self._levels, self._dict_last = None, False, None, [], None
+        self._dict_timer = QTimer(self)  # 100 ms, runs only while recording
+        self._dict_timer.setInterval(100)
+        self._dict_timer.timeout.connect(self._dict_tick)
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -265,6 +270,12 @@ class FaceView(QObject):
 
     @Slot()
     def refresh(self):
+        """Pull one ViewModel, then advance dictation on it."""
+        out = self._pull()
+        self._dict_tick()
+        return out
+
+    def _pull(self):
         """Pull one ViewModel; a raise, a late answer or a wrong type marks the link unreachable, rows kept."""
         t0 = self._clock()
         try:
@@ -391,7 +402,14 @@ class FaceView(QObject):
 
     @Slot("QVariant")
     def noticeAction(self, action_id):
-        """No retry command in port.COMMANDS: never submits, counted only (like cardBasis)."""
+        """The dictation notice goes to DictBind first; otherwise never submits, counted only (like cardBasis)."""
+        try:
+            name, _, notice_id = str(action_id).partition(":") if type(action_id) is str else ("", "", "")
+            if self._dict is not None and self._dict.action(notice_id, name) is True:
+                self._dict_tick()
+                return
+        except Exception:  # nosec B110 - falls through to the existing route
+            pass
         self.notice_action_calls += 1
 
     @Slot(str)
@@ -571,6 +589,9 @@ class FaceView(QObject):
     def _update_status(self):
         """face.status from status_word's table; statusChanged only when word or tone changes."""
         ring = self._vm.ring if type(self._vm) is port.ViewModel else ""
+        dring = self._dict.ring() if self._dict is not None else None
+        if type(dring) is tuple and dring:
+            ring = dring[0]  # dictation owns the ring while it is not None
         status = status_word.word(self._mode, self._link, ring, self._address, self._reason)
         if status != self._status:
             self._status = status
@@ -648,11 +669,70 @@ class FaceView(QObject):
 
     @Slot(str)
     def talkToggle(self, source):
-        self._step("talk_toggle", source)
+        if self._dict is None:
+            return self._step("talk_toggle", source)
+        try:
+            if self._dict.available(self._dict_service):
+                self._dict.toggle(source)
+            else:
+                self._dict.ignored += 1
+        except Exception:  # nosec B110 - a press never raises into QML
+            pass
+        self._dict_tick()
 
     @Slot()
     def talkCancel(self):
-        self._step("talk_cancel")
+        if self._dict is None:
+            return self._step("talk_cancel")
+        self._dict.cancel()
+        self._dict_tick()
+
+    @Slot(int, int)
+    def composerCursor(self, cursor, sel_end):
+        """The draft caret and selection end (string offsets); dictation inserts there."""
+        self._cursor = (cursor, sel_end)
+
+    def setDictation(self, mic_factory, has_service):
+        """One DictBind over talk_flow with this window's own service; never sends."""
+        try:
+            self._insert = dict_bind.draft_insert  # dict_bind's own insert rules; view.py never imports it
+            self._dict = dict_bind.DictBind(
+                lambda on_draft: talk_flow.TalkFlow(mic_factory, self._service, self._clock, on_draft))
+            self._dict_service = has_service is True
+            self.dictChanged.emit()
+        except Exception:  # nosec B110 - the window keeps working without dictation
+            pass
+
+    def _dict_tick(self):
+        """Advance dictation on the last view; a draft goes into the composer, never sent."""
+        b = self._dict
+        if b is None:
+            return
+        try:
+            b.tick(self._vm)
+            added = b.take_draft()
+            if type(added) is str and added:
+                text, cur = self._c.text, self._cursor
+                ins = self._insert
+                new = ins.insert(text, cur[0], cur[1], added) if cur else ins.append(text, added)
+                self._step("text_edited", new.text)
+                self._cursor = (new.cursor, new.cursor) if cur else None
+            ring = b.ring()
+            listening = type(ring) is tuple and ring[:1] == ("listening",)
+            self._levels = list(ring[1]) if listening else []
+            now = (b.composer_state(), ring, b.notice())
+            if now != self._dict_last:
+                self._dict_last = now
+                self.composerChanged.emit()
+                self.noticesChanged.emit()
+                self._update_status()
+            self.dictChanged.emit() if listening or now[1] is None else None
+            if listening and not self._dict_timer.isActive():
+                self._dict_timer.start()
+            elif not listening:
+                self._dict_timer.stop()
+        except Exception:  # nosec B110 - a tick never raises into Qt
+            pass
 
     @Slot(str)
     def modeSet(self, mode):
@@ -695,14 +775,30 @@ class FaceView(QObject):
 
     # --- properties --------------------------------------------------------------------------------------
 
+    def _notice_map(self):
+        """face.notices with the dictation notice first."""
+        out = {}
+        try:
+            shown = self._dict.notice() if self._dict is not None else None
+            if type(shown) is dict:
+                out[shown["id"]] = dict(shown)
+        except Exception:  # nosec B110 - the other notices still show
+            pass
+        out.update({k: dict(v) for k, v in self._notices.items() if k not in out})
+        return out
+
     def _composer_map(self):
         try:
             c, now = self._c, self._clock()
             listening = c.state == composer.LISTENING and self._t0 is not None and now is not None
             v = composer.view(c, now - self._t0 if listening else None)
-            return {"state": c.state, "text": c.text, "canSend": v.can_send, "sendReason": v.send_reason,
+            out = {"state": c.state, "text": c.text, "canSend": v.can_send, "sendReason": v.send_reason,
                     "talkLabel": v.talk_label, "elapsed": -1 if v.elapsed_seconds is None else v.elapsed_seconds,
                     "mode": c.mode, "corrections": [list(p) for p in c.corrections]}
+            word = self._dict.composer_state() if self._dict is not None else None
+            if word is not None:
+                out["state"] = word  # dictation's word wins while it is not None
+            return out
         except Exception:
             return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
                     "elapsed": -1, "mode": "yazili", "corrections": []}
@@ -719,17 +815,18 @@ class FaceView(QObject):
     composer = Property("QVariantMap", _composer_map, notify=composerChanged)
     link = Property(str, lambda self: self._link, notify=linkChanged)
     status = Property("QVariantMap", lambda self: dict(self._status), notify=statusChanged)  # {word, tone}
-    talkAvailable = Property(bool, lambda self: False, constant=True)
+    talkAvailable = Property(bool, lambda self: self._dict is not None and self._dict.available(self._dict_service),
+                             notify=dictChanged)
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
     topics = Property("QVariantMap", lambda self: {k: [dict(i) for i in v] if k == "items" else v for k, v in self._topics.items()},
                       notify=topicsChanged)  # items copied too: they are topicOpen's allow-list (flat dicts from to_face)
     cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)
-    notices = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._notices.items()}, notify=noticesChanged)
+    notices = Property("QVariantMap", lambda self: self._notice_map(), notify=noticesChanged)
     recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
     topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
     attachAvailable = Property(bool, lambda self: False, constant=True)
-    levels = Property("QVariantList", lambda self: [], constant=True)
+    levels = Property("QVariantList", lambda self: list(self._levels), notify=dictChanged)
     lastRefusal = Property(str, lambda self: self.last_refusal.reason if self.last_refusal else "",
                            notify=lastRefusalChanged)
