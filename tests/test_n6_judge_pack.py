@@ -721,6 +721,11 @@ class M6SectionTest(unittest.TestCase):
             self._refused("refused: M6 scenarios")
         each(self, (None, b"dir", b"\xff\xfe\x00", b"not json", b'{"sha256": NaN}', b"[]", b'{"sha256": 1}'), check)
 
+    def test_nan_beside_a_string_sha_refuses_as_not_json(self) -> None:
+        # N6ROWG21FIX3 sweep: NaN/Infinity are not JSON; without parse_constant this reads as a sha mismatch.
+        each(self, (b'{"sha256": "0", "x": NaN}', b'{"sha256": "0", "x": -Infinity}'),
+             lambda bad: (self.m6.write_bytes(bad), self._refused("refused: M6 scenarios unreadable or not JSON")))
+
     def test_bad_kpi_cells_read_unknown(self) -> None:
         bad = (*HOSTILE_NUMBERS, 2**63, -(2**63) - 1, _Str("1"), 1.0)
         each(self, bad, lambda v: self.assertEqual(pack._m6_cell("post_accept_defects", v),
@@ -824,6 +829,23 @@ class KpiCellTypeTest(unittest.TestCase):
         self._set("passed", float("inf"))
         self._refused()
 
+    def test_non_finite_refusal_names_the_non_finite_number(self) -> None:
+        # N6ROWG21FIX3 sweep: PackError is a ValueError; without the re-raise in _kpi this reads "cannot be read".
+        self._untyped()
+        self._set("finish_seconds", float("-inf"))
+        code, said = _main(self.root)
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: the KPI database holds a non-finite number", said)
+        self.assertNotIn("cannot be read", said)
+
+    def test_database_without_a_kpi_table_still_builds(self) -> None:
+        # N6ROWG21FIX3 sweep: _bad_cells must read no table as no bad cell, as n6_kpi.rows reads no rows.
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DROP TABLE n6_kpi_row")
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("not stored as a number of its type", _packet(self.root).read_text(encoding="utf-8"))
+
     def test_null_count_in_a_hand_made_table_refuses_without_a_traceback(self) -> None:
         self._untyped()
         self._set("salih_interventions", None)
@@ -844,7 +866,8 @@ class KpiCellTypeTest(unittest.TestCase):
 
 class BadRowExcludedTest(unittest.TestCase):
     """N6ROWG21FIX2: a row with an unknown cell never reaches the E8 report or the measures table.
-    Each test fails if either filter in build() is removed (the row would pair CASEA1 and count)."""
+    The _left_out tests fail if the E8 filter in build() is removed and most also if the measures-table
+    filter is (the row would pair CASEA1 and count); the rest cover the CASE lines and the notes."""
 
     setUp = KpiCellTypeTest.setUp
     _set = KpiCellTypeTest._set
@@ -915,6 +938,34 @@ class BadRowExcludedTest(unittest.TestCase):
         e8_lines, _ = self._sections()
         self.assertIn("OUTSIDE SET (not counted): A/n6 OTHER1/conveyor", e8_lines)
         self.assertIn("PAIRED: 2 CASEA1 CASEB1", e8_lines)
+
+    def _text(self) -> str:
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        return _packet(self.root).read_text(encoding="utf-8")
+
+    def _case(self, text: str, sid: str, src: str) -> str:
+        block = text.split(f"\nCASE `{sid}`\n", 1)[1].splitlines()
+        return next(line for line in block if line.startswith(f"  {src}: "))
+
+    def test_bad_passed_cell_on_a_limited_run_slice_raises_no_passed_disagreement(self) -> None:
+        # N6ROWG21FIX3 F1: CASEB1 has limited run `run1` verdict PASS; the clean fixture row
+        # (passed=0) yields the note (JudgePackTest), a REAL 0.0 reads unknown and must not.
+        self._untyped()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET passed = 0.0 WHERE slice_id = 'CASEB1' AND source = 'n6'")
+        text = self._text()
+        self.assertIn("KPI row `CASEB1`/`n6`: passed not stored as a number of its type", text)
+        self.assertIn("passed=unknown", self._case(text, "CASEB1", "n6"))
+        self.assertNotIn("but the n6 KPI row says passed=", text)
+
+    def test_real_fraction_on_the_conveyor_row_reads_unknown_on_its_case_line(self) -> None:
+        # N6ROWG21FIX3 F2: 1.5 would print post_accept_defects=1 through int()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1.5 WHERE slice_id = 'CASEA1' AND source = 'conveyor'")
+        line = self._case(self._text(), "CASEA1", "conveyor")
+        self.assertIn("post_accept_defects=unknown", line)
+        self.assertNotIn("post_accept_defects=1", line)
 
 
 if __name__ == "__main__":
