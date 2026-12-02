@@ -237,7 +237,7 @@ class Drill:
     # -- the drill -----------------------------------------------------------------------
     def preflight(self) -> None:
         """Refuse while any unfinished lane is not T1 (T2, unknown) or touches a protected path."""
-        backlog = {s["id"]: s for s in _get(self.conv / "backlog.json")["slices"]}
+        backlog = {s["id"]: s for s in reversed(_get(self.conv / "backlog.json")["slices"])}  # first wins, like the conveyor
         for sid, ln in self.lanes().items():
             if isinstance(ln, dict) and ln.get("finished"):
                 continue
@@ -305,11 +305,13 @@ class Drill:
         """N6ROWG29 (G29): N6 stops mid-run (no tick after the flip, its lease expires unrenewed);
         the fallback conveyor finishes S1 once and starts a non-n6 S3 once; S2 waits for N6 (not
         lost); N6 back records S1's PASS without re-claiming it and claims S2 on a fresh epoch."""
+        self.preflight()  # before the S3 entry below: it must not give an in-flight S3 lane a T1 tier
         backlog = _get(self.conv / "backlog.json")
         if "S3" not in self.tiers():
+            if lr._conveyor_has(self.root, "S3"):  # a lane or started marker with no tier: never whitewash it
+                raise DrillRefused("S3: the conveyor already has it without a backlog entry")
             backlog["slices"].append({"id": "S3", "tier": "T1", "n6": False, "depends_on": []})
             lr._put(self.conv / "backlog.json", backlog)
-        self.preflight()
         self.switch(True)
         _expect(self.tick(), ["S1: claimed for the conveyor"])
         epoch0 = _get(self.n6 / "claim.json")["epoch"]

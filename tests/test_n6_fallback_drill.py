@@ -123,7 +123,7 @@ class FallbackDrillTests(unittest.TestCase):
         return d
 
     def test_e_neg_corrupt_or_wrong_type_lease_starts_nothing(self):
-        for bad in ("{not json", "[]", '"S1"', "", '{"epoch": true}'):
+        for bad in ("{not json", "[]", '"S1"', "", '{"owner": "n6", "slice_id": "S1", "epoch": true, "expires": 1e18, "applied": []}'):  # CDX F3: only epoch bad
             with self.subTest(lease=bad):
                 d = self._stopped() if not self.d.claims else self.d
                 (d.n6 / "lease.json").write_text(bad, encoding="utf-8")
@@ -139,6 +139,8 @@ class FallbackDrillTests(unittest.TestCase):
         self.assertEqual(d.dispatch(), "S3")
         self.assertIsNone(d.dispatch())
         self.assertEqual(d.starts, {"S1": 1, "S3": 1})
+        d.finish("S3")
+        self.assertIsNone(d.dispatch())  # CDX F2: a finished lane still holds its slice
 
     def test_e_neg_wrong_type_claim_never_doubles(self):
         d = self._stopped()
@@ -146,6 +148,45 @@ class FallbackDrillTests(unittest.TestCase):
         self.assertEqual(d.dispatch(), "S3")
         self.assertIsNone(d.dispatch())
         self.assertEqual((d.starts, len(d.started("S1"))), ({"S1": 1, "S3": 1}, 1))
+
+    def test_e_neg_stop_refuses_an_in_flight_s3_before_touching_state(self):  # N6ROWG29FIX: CDX F1 class
+        for sid, lane in (("S3", {"status": None, "finished": False}), ("S3", "running"),
+                          ("s3", {"finished": False}), (" S3", {"finished": False})):
+            with self.subTest(sid=sid, lane=lane):
+                lr._put(self.d.conv / "lanes.json", {sid: lane})
+                backlog = (self.d.conv / "backlog.json").read_bytes()
+                with self.assertRaises(drill.DrillRefused):
+                    self.d.stop()
+                self.assertEqual((self.d.conv / "backlog.json").read_bytes(), backlog)  # no S3 entry added
+                self.assertFalse(lr.switch_on(self.root))  # the switch never flipped
+                self.assertEqual((self.d.starts, self.d.claims), ({}, {}))
+        lr._put(self.d.conv / "backlog.json", {"slices": [  # an S3 entry already there (T2): kept, refused
+            {"id": "S1", "tier": "T1", "n6": True, "depends_on": []},
+            {"id": "S3", "tier": "T2", "n6": False, "depends_on": []}]})
+        lr._put(self.d.conv / "lanes.json", {"S3": {"finished": False}})
+        with self.assertRaisesRegex(drill.DrillRefused, "S3: a T2 lane"):
+            self.d.stop()
+        self.assertEqual(self.d.tiers(), {"S1": "T1", "S3": "T2"})
+        backlog = self.d.conv / "backlog.json"  # duplicate id: the first entry (T2) wins, like the conveyor
+        lr._put(backlog, {"slices": [*drill._get(backlog)["slices"], {"id": "S3", "tier": "T1", "n6": False}]})
+        with self.assertRaisesRegex(drill.DrillRefused, "S3: a T2 lane"):
+            self.d.stop()
+        self.assertFalse(lr.switch_on(self.root))
+
+    def test_e_neg_stop_never_restarts_a_finished_or_started_s3(self):  # N6ROWG29FIX: CDX F1 class
+        for kind in ("finished lane", "started marker"):
+            with self.subTest(kind=kind):
+                if kind == "finished lane":
+                    lr._put(self.d.conv / "lanes.json", {"S3": {"status": "PASS", "finished": True}})
+                else:
+                    lr._put(self.d.conv / "lanes.json", {})
+                    (self.d.started_dir / "000000000000000-S3.md").write_text("x", encoding="utf-8")
+                backlog = (self.d.conv / "backlog.json").read_bytes()
+                with self.assertRaisesRegex(drill.DrillRefused, "S3: the conveyor already has it"):
+                    self.d.stop()  # refused before any write
+                self.assertEqual((self.d.conv / "backlog.json").read_bytes(), backlog)
+                self.assertFalse(lr.switch_on(self.root))
+                self.assertEqual((self.d.starts, self.d.claims), ({}, {}))
 
     def test_c_refuses_with_t2_or_protected_lane_in_flight(self):
         lr._put(self.d.conv / "backlog.json", {"slices": [
