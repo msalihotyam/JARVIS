@@ -249,7 +249,8 @@ class Session:
         outcome = ("refused" if self._refusals > before[1]
                    else "error" if self._errors > before[2] else "ok")
         args = params.get("arguments")
-        path = args.get("path") if type(args) is dict else None
+        has_path = "path" in _ARGS[params["name"]]  # a counted call's name is a tool name
+        path = args.get("path") if has_path and type(args) is dict else None
         try:
             self._hook(params["name"], outcome, self._code, _record_target(path))
         except Exception:  # a failing record never changes the answer

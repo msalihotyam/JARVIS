@@ -170,6 +170,53 @@ class ServeTests(Case):
         _, plain, _ = self.run_main(self.args(), frame(INIT, call))
         self.assertEqual((code, err, out), (0, "", plain))
 
+    def test_a_counted_call_that_missed_the_hook_never_seals_the_record(self):
+        # BRAINRECORD1FIX4 F1: a call counted, then failed before the hook, must not read as zero calls
+        def counted_then(error):
+            def fake(session, rid, params):
+                session._calls[params["name"]] += 1
+                raise error
+            return fake
+
+        call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "read_file", "arguments": {"path": "note.md"}}}
+        for error in (RuntimeError("boom"), KeyboardInterrupt(), SystemExit(3)):
+            with self.subTest(error=type(error).__name__):
+                Path(self.record).unlink(missing_ok=True)
+                with mock.patch.object(brain_tools.Session, "_call", autospec=True, side_effect=counted_then(error)):
+                    if isinstance(error, Exception):  # swallowed by the server: it still ends normally
+                        self.assertEqual(self.run_main(self.args(), frame(INIT, call))[0], 0)
+                    else:  # an interrupt escapes main
+                        self.assertRaises(type(error), self.run_main, self.args(), frame(INIT, call))
+                self.assertEqual(brain_record.read(self.record), brain_record.Refused("no_end"))
+                self.assertEqual(brain_record.judge_builtin(None, {"c": "a"}, {"c": "a"}, brain_record.read(self.record)),
+                                 brain_record.Judgement("unknown", "fallback"))
+
+    def test_a_failed_or_interrupted_serve_never_seals_the_record(self):
+        def make(after):
+            def run(reader, writer, tools, hook):
+                hook("read_file", "ok", "", "note.md")  # one line reached the record
+                return after()
+            return run
+
+        def raise_(error):
+            def after():
+                raise error
+            return after
+
+        for name, after, code in (("oserror", raise_(OSError(32, "pipe")), 2), ("no_session", lambda: None, 2),
+                                  ("interrupt", raise_(KeyboardInterrupt()), None)):
+            with self.subTest(name=name):
+                Path(self.record).unlink(missing_ok=True)
+                if code is None:
+                    self.assertRaises(KeyboardInterrupt, self.run_main, self.args(), frame(INIT), make(after))
+                else:
+                    self.assertEqual(self.run_main(self.args(), frame(INIT), make(after))[:3:2],
+                                     (code, "brain_serve: internal error\n"))
+                lines = Path(self.record).read_bytes().splitlines()
+                self.assertEqual((len(lines), lines[0]), (2, brain_record.START))  # start + the call, no end
+                self.assertEqual(brain_record.read(self.record), brain_record.Refused("no_end"))
+
     def test_read_file_uses_the_real_root(self):
         call = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": {"name": "read_file", "arguments": {"path": "note.md"}}}

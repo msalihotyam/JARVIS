@@ -52,10 +52,13 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     hook = brain_record.Writer(str(record))  # failures counted, never raised
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
-        run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-            brain_tools.real_tools(str(root), store), hook)
-    finally:
-        hook.close()
+        session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
+                      brain_tools.real_tools(str(root), store), hook)
+        calls = sum(session.stats()["calls"].values())
+    except BaseException:  # interrupt or failure: the call count is unproven, so no end line (read() -> no_end)
+        hook.close(seal=False)
+        raise
+    hook.close(seal=calls == hook.calls)  # a counted call that missed the hook never leaves a sealed record
     return 0
 
 

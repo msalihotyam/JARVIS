@@ -140,11 +140,18 @@ class Writer:
             self.failures += 1
             self._drop()
 
-    def close(self):
+    @property
+    def calls(self):
+        """Hook calls seen (each one a line or a counted failure)."""
+        return self._seq
+
+    def close(self, seal=True):
+        """seal=False closes without the end line, so read() says no_end: for a session whose
+        counted calls cannot be shown to equal ``calls`` (an interrupt, a call that missed the hook)."""
         if self._closed:
             return
         self._closed = True
-        if self._used:
+        if self._used and seal:
             try:
                 self._write(end_line(self.lines, self.failures))
             except Exception:

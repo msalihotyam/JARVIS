@@ -611,6 +611,15 @@ class RecordHookTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", path)])
 
+    def test_a_target_only_from_tools_whose_args_define_path(self):
+        # BRAINRECORD1FIX4 F2: propose has no path arg, so a path key on it is never recorded
+        self.assertEqual(self.hooked([call("propose", record="text", path="note.md"),
+                                      call("propose", 2, record="text", path=["x"])]),
+                         [("propose", "error", "bad_arguments", ""), ("propose", "error", "bad_arguments", "")])
+        self.assertEqual(self.hooked([call("list_dir", path="d"), call("search", 2, query="q", path="s"),
+                                      call("read_file", 3, path="r")]),
+                         [("list_dir", "ok", "", "d"), ("search", "ok", "", "s"), ("read_file", "ok", "", "r")])
+
 
 if __name__ == "__main__":
     unittest.main()

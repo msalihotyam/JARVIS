@@ -43,6 +43,20 @@ class WriterTests(Case):
                                                 "reason": "", "target": ""})
         self.assertEqual((w.lines, w.failures), (2, 0))
 
+    def test_an_unsealed_close_leaves_no_end_line_and_calls_counts_every_hook_call(self):
+        # BRAINRECORD1FIX4 F1: close(seal=False) for a session whose call count is unproven
+        w = self.writer(clock=iter([1.5, float("nan"), 2.5]).__next__)
+        w.start()
+        for _ in range(3):
+            w("read_file", "ok", "", "x")
+        self.assertEqual((w.calls, w.lines, w.failures), (3, 2, 1))  # the NaN clock: a failed call still counts
+        w.close(seal=False)
+        w.close()  # once closed, never sealed later
+        self.assertEqual(Path(self.path).read_bytes().count(b"\n"), 3)  # start + 2 lines, no end
+        self.assertEqual(br.read(self.path), br.Refused("no_end"))
+        self.assertEqual(br.judge_builtin(None, {"c": "a"}, {"c": "a"}, br.read(self.path)),
+                         br.Judgement("unknown", "fallback"))
+
     def test_ten_thousand_calls_ten_thousand_lines_seq_increasing(self):
         w = self.writer()
         for i in range(10_000):
