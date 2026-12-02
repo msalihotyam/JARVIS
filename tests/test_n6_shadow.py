@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import n6_shadow
@@ -447,24 +448,59 @@ class N6ShadowSuperviseTests(unittest.TestCase):
         state = {} if worker == "absent" else {"worker": worker}
         (self.conveyor / "lanes.json").write_text(json.dumps({"A1": state}), encoding="utf-8")
 
-    def test_non_claude_only_holds_a_claude_dispatch_and_agrees_with_holds(self) -> None:
+    def test_non_claude_only_holds_a_claude_dispatch_and_agrees_only_with_pace_gate(self) -> None:
         for worker in ("absent", "claude"):
             with self.subTest(worker=worker):
                 self.lanes(worker)
                 got = self.run_shadow(supervised(**self.PACE))
                 self.assertEqual([(r["kind"], r["verdict"]) for r in got["records"]], [  # type: ignore[index]
-                    ("dispatch", "disagree"), ("disk_hold", "agree"), ("outage_hold", "agree"),
-                    ("pace_gate", "agree")])
+                    ("dispatch", "disagree"), ("disk_hold", "false_pass"),
+                    ("outage_hold", "false_pass"), ("pace_gate", "agree")])
                 self.assertIn("pace.unknown_line", got["records"][3]["n6"]["reason"])  # type: ignore[index]
-                self.assertEqual(got["agreement"], 0.75)
+                self.assertIn("non-claude worker at disk_hold",
+                              got["records"][1]["n6"]["reason"])  # type: ignore[index]
+                self.assertEqual(got["agreement"], 0.25)
 
     def test_non_claude_only_starts_codex_and_jules(self) -> None:
         for worker in ("codex", "jules"):
             with self.subTest(worker=worker):
                 self.lanes(worker)
                 got = self.verdicts(supervised(**self.PACE))
-                self.assertEqual(got[0], ("dispatch", "start", "agree"))
-                self.assertEqual(got[3], ("pace_gate", "hold", "agree"))
+                self.assertEqual(got, [("dispatch", "start", "agree"),
+                                       ("disk_hold", "hold", "false_pass"),
+                                       ("outage_hold", "hold", "false_pass"),
+                                       ("pace_gate", "hold", "agree")])
+
+    def test_neg_non_claude_only_all_worker_holds_false_pass_whatever_lane_key(self) -> None:
+        # a lane key on a hold never routes it to a worker: disk/outage stop all, pace_gate only Claude
+        for worker in ("absent", "claude", "codex", "auto"):
+            for lane in ("A1", "B9", None, 7, ["A1"]):
+                with self.subTest(worker=worker, lane=lane):
+                    self.lanes(worker)
+                    self.events([{"event": "disk_hold", "lane": lane}, {"event": "outage_hold", "lane": lane},
+                                 {"event": "pace_gate", "reason": "q", "lane": lane}])
+                    self.assertEqual(self.verdicts(supervised(**self.PACE)), [
+                        ("disk_hold", "hold", "false_pass"), ("outage_hold", "hold", "false_pass"),
+                        ("pace_gate", "hold", "agree")])
+
+    def test_neg_non_claude_only_kind_variants(self) -> None:
+        decision = SimpleNamespace(constraint="non_claude_only", action="dispatch", rule_id="pace.unknown_line")
+        for kind in ("Disk_Hold", "disk_hold ", "outage-hold", "pace_gate", "dispatch", "", None, 1,
+                     ["disk_hold"], ("disk_hold",), {"disk_hold": 1}):
+            with self.subTest(kind=kind):  # only the exact all-worker kinds start; nothing raises
+                self.assertEqual(n6_shadow.n6_act(decision, None, kind)[0], "hold")
+        for kind in ("disk_hold", "outage_hold"):
+            with self.subTest(kind=kind):
+                self.assertEqual(n6_shadow.n6_act(decision, "claude", kind)[0], "start")
+        self.events([{"event": "Disk_Hold"}, {"event": "OUTAGE_HOLD"}, {"event": "disk_hold "}])
+        self.assertEqual(self.verdicts(supervised(**self.PACE)), [])  # not conveyor holds: no record
+
+    def test_all_worker_holds_unchanged_for_any_and_none(self) -> None:
+        for kind in ("disk_hold", "outage_hold"):
+            for constraint, act in (("any", "start"), ("none", "hold")):
+                with self.subTest(kind=kind, constraint=constraint):
+                    decision = SimpleNamespace(constraint=constraint, action="a", rule_id="r")
+                    self.assertEqual(n6_shadow.n6_act(decision, "codex", kind), (act, "a r"))
 
     def test_neg_non_claude_only_unknown_worker_fails_closed(self) -> None:
         def check(value: object) -> None:

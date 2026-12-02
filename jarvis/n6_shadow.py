@@ -28,8 +28,9 @@ conveyor held) / unknown in the same records + totals + agreement shape. ``decid
 pause file or n6 dir, so nothing is read or acted on); its decision counts as a start when its
 ``constraint`` is "any", or "non_claude_only" for a dispatch whose lane in ``lanes.json`` has
 worker codex or jules (the event carries no worker; absent = claude, anything else fails closed to
-hold, and a lane-less hold such as ``pace_gate`` holds). It never raises on a bad decision: that
-is "unknown".
+hold), or for a ``disk_hold`` / ``outage_hold``: those stop every worker while N6 would still start
+codex/jules, so they are false_pass. Only ``pace_gate`` is a Claude-only hold: there it holds and
+agrees. It never raises on a bad decision: that is "unknown".
 """
 
 from __future__ import annotations
@@ -283,15 +284,19 @@ def worker_of(snap: Snapshot, event: dict[str, Any]) -> object:
     return state.get("worker", "claude")
 
 
-def n6_act(decision: object, worker: object = None) -> tuple[str, str]:
+def n6_act(decision: object, worker: object = None, kind: object = None) -> tuple[str, str]:
     """(start | hold | unknown, reason) from a work_supervisor Decision; anything else is unknown.
 
     "non_claude_only" starts only a codex/jules worker; a Claude, unrouted or unknown one holds.
+    At a disk_hold / outage_hold ``kind`` (the conveyor stops every worker) it still starts
+    codex/jules, so it counts as a start there; only pace_gate is a Claude-only hold.
     """
     constraint = getattr(decision, "constraint", None)
     if not isinstance(constraint, str) or constraint not in ("any", "non_claude_only", "none"):
         return "unknown", f"not a supervisor decision: {type(decision).__name__}"
     why = f"{getattr(decision, 'action', '?')} {getattr(decision, 'rule_id', '?')}"
+    if constraint == "non_claude_only" and isinstance(kind, str) and kind in _HOLDS:
+        return "start", f"{why} non-claude worker at {kind}"[:200]
     if constraint == "non_claude_only":
         free = isinstance(worker, str) and worker in _NON_CLAUDE  # isinstance first: a list is unhashable
         return ("start" if free else "hold"), f"{why} worker={worker!r}"[:200]
@@ -311,7 +316,7 @@ def supervise_shadow(root: str | os.PathLike[str], *, clock: Callable[[], dateti
             continue
         try:
             # a copy: the snapshot stays as read
-            n6, n6_reason = n6_act(decide(dict(event)), worker_of(snap, event))
+            n6, n6_reason = n6_act(decide(dict(event)), worker_of(snap, event), event["event"])
         except (ValueError, TypeError) as error:  # malformed situation: supervise refuses it
             n6, n6_reason = "unknown", f"{type(error).__name__}: {error}"[:200]
         if n6 == "unknown":
