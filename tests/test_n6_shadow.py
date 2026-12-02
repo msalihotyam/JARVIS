@@ -13,6 +13,7 @@ from unittest import mock
 
 from jarvis import n6_shadow
 from jarvis.n6_root import _guard  # pyright: ignore[reportPrivateUsage]
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 FIXTURES = Path(__file__).parent / "fixtures" / "n6"
 FIX_SHA = "5d6f096ca07f06a046bc38bf9f3d3b55aeed1a6d"
@@ -364,6 +365,156 @@ class N6ShadowTests(unittest.TestCase):
             n6_shadow.compare(self.root, clock=clock, read=tracing)
         self.assertTrue(paths)
         self.assertFalse(any("jarvis.db" in str(p) for p in paths))
+
+
+OPEN = {"operator_pause": False, "memory": {"free_gb": 8.0, "held": False},
+        "quota": {"used_pct": 10, "line_pct": 10, "hour": 12}}
+
+
+def supervised(**changes: object):
+    """The G02 decide callback: the real supervisor over a fixed Situation, no files read."""
+    from jarvis.work_supervisor import DEFAULT_POLICY, Situation, supervise
+
+    def decide(_event: dict[str, object]) -> object:
+        return supervise(Situation.from_dict({**OPEN, "policy": DEFAULT_POLICY, **changes}))
+    return decide
+
+
+class N6ShadowSuperviseTests(unittest.TestCase):
+    """G02: supervise over a read-only snapshot, its decisions against the conveyor's events."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.conveyor = self.root / "build" / "conveyor"
+        self.conveyor.mkdir(parents=True)
+        (self.conveyor / "lanes.json").write_text("{}", encoding="utf-8")
+        self.events([{"event": "dispatch", "lane": "A1", "id": "A1"},
+                     {"event": "lane_done", "lane": "A1"},
+                     {"event": "disk_hold", "free_gb": 2.0},
+                     {"event": "outage_hold", "why": "x", "lanes": []},
+                     {"event": "pace_gate", "reason": "quota 90% vs line 50%"},
+                     {"event": "pace_gate", "reason": ""},
+                     {"event": "lease_hold"}, {"event": "memory_unknown"}])
+
+    def events(self, rows: list[object]) -> None:
+        (self.conveyor / "events.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def run_shadow(self, decide: object) -> dict[str, object]:
+        return n6_shadow.supervise_shadow(self.root, clock=clock, read=guarded,
+                                          decide=decide)  # type: ignore[arg-type]
+
+    def verdicts(self, decide: object) -> list[tuple[str, str, str]]:
+        return [(r["kind"], r["conveyor"]["verdict"], r["verdict"])
+                for r in self.run_shadow(decide)["records"]]  # type: ignore[index]
+
+    def test_open_situation_agrees_with_dispatch_and_false_passes_holds(self) -> None:
+        self.assertEqual(self.verdicts(supervised()), [
+            ("dispatch", "start", "agree"),
+            ("disk_hold", "hold", "false_pass"),
+            ("outage_hold", "hold", "false_pass"),
+            ("pace_gate", "hold", "false_pass"),  # the empty-reason release is not an event
+        ])
+
+    def test_operator_pause_wins_r25(self) -> None:
+        got = self.run_shadow(supervised(operator_pause=True))
+        self.assertEqual([r["verdict"] for r in got["records"]],  # type: ignore[index]
+                         ["disagree", "agree", "agree", "agree"])
+        self.assertIn("operator.pause", got["records"][0]["n6"]["reason"])  # type: ignore[index]
+
+    def test_memory_wait_holds(self) -> None:
+        got = self.verdicts(supervised(memory={"free_gb": 1.0, "held": False}))
+        self.assertEqual([v for _k, _c, v in got], ["disagree", "agree", "agree", "agree"])
+
+    def test_record_shape_totals_and_agreement(self) -> None:
+        got = self.run_shadow(supervised())
+        self.assertEqual(got["ts"], "2026-11-07T12:00:00+00:00")
+        self.assertEqual(got["records"][0], {  # type: ignore[index]
+            "ts": "2026-11-07T12:00:00+00:00", "verdict": "agree", "event": 1, "kind": "dispatch",
+            "lane": "A1", "conveyor": {"verdict": "start", "reason": "dispatch"},
+            "n6": {"verdict": "start", "reason": "dispatch pace.on_line"}})
+        self.assertEqual(got["totals"], {"agree": 1, "disagree": 0, "false_pass": 3,
+                                         "excluded": 0, "unknown": 0})
+        self.assertEqual(got["agreement"], 0.25)
+        self.assertEqual(json.loads(json.dumps(got)), got)  # log-ready for N6.note
+
+    def test_no_scheduling_events_gives_no_agreement(self) -> None:
+        self.events([{"event": "lane_done", "lane": "A1"}])
+        got = self.run_shadow(supervised())
+        self.assertEqual((got["records"], got["agreement"]), ([], None))
+
+    def test_neg_malformed_situation_is_unknown_never_raises(self) -> None:
+        got = self.run_shadow(supervised(fix={"x": 1}))  # Situation.from_dict raises ValueError
+        self.assertEqual({r["verdict"] for r in got["records"]}, {"unknown"})  # type: ignore[index]
+        self.assertIsNone(got["agreement"])
+
+    def test_neg_decide_returns_wrong_type_is_unknown(self) -> None:
+        from jarvis.work_supervisor import supervise
+
+        def check(value: object) -> None:
+            got = self.run_shadow(lambda _e: value)
+            self.assertEqual({r["verdict"] for r in got["records"]}, {"unknown"})  # type: ignore[index]
+        each(self, (*HOSTILE_NUMBERS, *HOSTILE_TEXT[:3], {"constraint": "any"}), check)
+        # supervise itself refuses a non-Situation with constraint "none": a hold, never a start
+        got = self.verdicts(lambda e: supervise(e))  # type: ignore[arg-type]
+        self.assertEqual(got[0], ("dispatch", "start", "disagree"))
+
+    def test_neg_decide_raising_type_error_is_unknown(self) -> None:
+        def boom(_event: object) -> object:
+            raise TypeError("bad")
+        self.assertEqual({v for _k, _c, v in self.verdicts(boom)}, {"unknown"})
+
+    def test_neg_wrong_type_event_fields(self) -> None:
+        def check(value: object) -> None:
+            self.events([{"event": "dispatch", "lane": value}, {"event": "pace_gate", "reason": value},
+                         {"event": value}])
+            got = self.run_shadow(supervised())
+            self.assertEqual(got["records"][0]["lane"], None)  # type: ignore[index]
+            self.assertEqual(len(got["records"]), 1)  # type: ignore[arg-type]
+        each(self, [v for v in HOSTILE_NUMBERS if not isinstance(v, str)] + [[], {}, [1]], check)
+
+    def test_neg_decide_cannot_mutate_the_snapshot(self) -> None:
+        def mutate(event: dict[str, object]) -> object:
+            event["event"] = "dispatch"
+            event["lane"] = "ZZ"
+            return supervised()(event)
+        got = self.run_shadow(mutate)
+        self.assertEqual([r["kind"] for r in got["records"]],  # type: ignore[index]
+                         ["dispatch", "disk_hold", "outage_hold", "pace_gate"])
+
+    def test_neg_corrupt_ledger_raises_torn(self) -> None:
+        (self.conveyor / "events.jsonl").write_text('{"event": "dispatch"\n', encoding="utf-8")
+        with self.assertRaises(n6_shadow.TornSnapshot):
+            self.run_shadow(supervised())
+        (self.conveyor / "lanes.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.run_shadow(supervised())
+
+    def test_neg_race_lanes_moving_raises_torn(self) -> None:
+        seen: list[Path] = []
+
+        def moving(path: Path) -> str:
+            text = guarded(path)
+            seen.append(path)
+            if path.name == "lanes.json" and seen.count(path) == 2:
+                return '{"A1": {}}'
+            return text
+        with self.assertRaises(n6_shadow.TornSnapshot):
+            n6_shadow.supervise_shadow(self.root, clock=clock, read=moving, decide=supervised())
+
+    def test_neg_never_writes_under_build_conveyor(self) -> None:
+        before = sorted((p.name, hashlib.sha256(p.read_bytes()).hexdigest())
+                        for p in self.conveyor.iterdir())
+        refuse = mock.Mock(side_effect=AssertionError("shadow wrote a file"))
+        with mock.patch.object(Path, "write_text", refuse), \
+                mock.patch.object(Path, "write_bytes", refuse), \
+                mock.patch.object(Path, "mkdir", refuse), mock.patch.object(Path, "touch", refuse):
+            self.run_shadow(supervised(operator_pause=True))
+        after = sorted((p.name, hashlib.sha256(p.read_bytes()).hexdigest())
+                       for p in self.conveyor.iterdir())
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

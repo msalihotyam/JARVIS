@@ -19,6 +19,14 @@ finished PASS, the report has exactly one 40-hex COMMIT and that sha equals the 
 different head is "unknown", never agree. The one other PASS form is a single exact
 ``COMMIT: none`` line on a lane whose ``files`` grant names nothing beyond build/reports/. A lane with a chain child absent or unfinished is
 excluded until the conveyor's final verdict exists; N6 says unknown for it, never PASS. Report text alone never yields PASS.
+
+G02 (R33, R25): ``supervise_shadow`` runs the supervisor over the same snapshot, one decision per
+conveyor scheduling event (``dispatch`` = start; ``disk_hold`` / ``outage_hold`` / a ``pace_gate``
+with a reason = hold), and records agree / disagree / false_pass (N6 would start where the
+conveyor held) / unknown in the same records + totals + agreement shape. ``decide`` is injected
+(the caller passes ``work_supervisor.supervise`` over a Situation built from the event, with no
+pause file or n6 dir, so nothing is read or acted on); its decision only counts as a start when
+its ``constraint`` is not "none". It never raises on a bad decision: that is "unknown".
 """
 
 from __future__ import annotations
@@ -230,7 +238,67 @@ def compare(root: str | os.PathLike[str], *, clock: Callable[[], datetime],
         records.append({"ts": ts, "verdict": verdict, "lane": lane,
                         "conveyor": {"verdict": conveyor, "reason": conveyor_reason},
                         "n6": {"verdict": n6, "reason": n6_reason}})
+    return _summary(ts, records)
+
+
+def _summary(ts: str, records: list[dict[str, Any]]) -> dict[str, Any]:
     totals = {v: sum(r["verdict"] == v for r in records) for v in VERDICTS}
     judged = totals["agree"] + totals["disagree"] + totals["false_pass"]
     return {"ts": ts, "records": records, "totals": totals,
             "agreement": totals["agree"] / judged if judged else None}
+
+
+_HOLDS = frozenset({"disk_hold", "outage_hold"})
+
+
+def conveyor_act(event: dict[str, Any]) -> tuple[str, str] | None:
+    """(start | hold, reason) for a conveyor scheduling event, None for any other event."""
+    kind = event.get("event")
+    if not isinstance(kind, str):  # a list/dict kind would make the frozenset lookup raise
+        return None
+    if kind == "dispatch":
+        return "start", "dispatch"
+    if kind in _HOLDS:
+        return "hold", str(kind)
+    reason = event.get("reason")
+    if kind == "pace_gate" and isinstance(reason, str) and reason:  # an empty reason is a release
+        return "hold", f"pace_gate: {reason}"[:200]
+    return None
+
+
+def n6_act(decision: object) -> tuple[str, str]:
+    """(start | hold | unknown, reason) from a work_supervisor Decision; anything else is unknown."""
+    constraint = getattr(decision, "constraint", None)
+    if not isinstance(constraint, str) or constraint not in ("any", "non_claude_only", "none"):
+        return "unknown", f"not a supervisor decision: {type(decision).__name__}"
+    why = f"{getattr(decision, 'action', '?')} {getattr(decision, 'rule_id', '?')}"
+    return ("hold" if constraint == "none" else "start"), why[:200]
+
+
+def supervise_shadow(root: str | os.PathLike[str], *, clock: Callable[[], datetime],
+                     read: Callable[[Path], str],
+                     decide: Callable[[dict[str, Any]], object]) -> dict[str, Any]:
+    """One record per conveyor scheduling event: the supervisor's decision against the conveyor's."""
+    snap = load(root, read=read)
+    ts = clock().isoformat()
+    records: list[dict[str, Any]] = []
+    for number, event in enumerate(snap.events, 1):
+        act = conveyor_act(event)
+        if act is None:
+            continue
+        try:
+            n6, n6_reason = n6_act(decide(dict(event)))  # a copy: the snapshot stays as read
+        except (ValueError, TypeError) as error:  # malformed situation: supervise refuses it
+            n6, n6_reason = "unknown", f"{type(error).__name__}: {error}"[:200]
+        if n6 == "unknown":
+            verdict = "unknown"
+        elif n6 == act[0]:
+            verdict = "agree"
+        else:
+            verdict = "false_pass" if n6 == "start" else "disagree"
+        lane = event.get("lane")
+        records.append({"ts": ts, "verdict": verdict, "event": number, "kind": event["event"],
+                        "lane": lane if isinstance(lane, str) else None,
+                        "conveyor": {"verdict": act[0], "reason": act[1]},
+                        "n6": {"verdict": n6, "reason": n6_reason}})
+    return _summary(ts, records)
