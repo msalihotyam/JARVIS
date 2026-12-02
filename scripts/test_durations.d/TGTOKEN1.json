@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_telegram_token.ReadTokenTests": 1.0, "tests.test_telegram_token.MalformedTests": 1.0, "tests.test_telegram_token.LeakScanTests": 1.0, "tests.test_telegram_token.DecodeBlobTests": 1.0, "tests.test_telegram_token.StaticTests": 1.0}}
