@@ -25,14 +25,24 @@ class Refused:
     reason: str
 
 
-@dataclasses.dataclass(frozen=True, repr=False, eq=False)
 class Token:
-    """The bot token; every text form is masked, value() returns it."""
+    """The bot token; every text form is masked, value() returns it.
 
-    _value: str
+    Not a dataclass and no __dict__: asdict/astuple/vars/pickle of the token or of a record
+    holding it never reach the text. The value sits in a closure, not an attribute, so an
+    attribute walk (dir/getattr, inspect.getmembers) finds only a function. Copies are the
+    same object, so dataclasses.asdict of an enclosing record keeps the masked Token.
+    """
+
+    __slots__ = ("_read",)
+
+    def __init__(self, value):
+        if hasattr(self, "_read"):  # a second t.__init__(x) would swap the value
+            raise dataclasses.FrozenInstanceError("Token is immutable")
+        object.__setattr__(self, "_read", lambda: value)
 
     def value(self):
-        return self._value
+        return self._read()
 
     def __repr__(self):
         return _MASK
@@ -41,6 +51,22 @@ class Token:
 
     def __format__(self, spec):
         return _MASK  # any spec: the default __format__ raises on a non-empty one
+
+    def __setattr__(self, *args):
+        raise dataclasses.FrozenInstanceError("Token is immutable")
+
+    __delattr__ = __setattr__
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce_ex__(self, *args):
+        raise TypeError("Token is not picklable")
+
+    __reduce__ = __getstate__ = __reduce_ex__
 
 
 def well_formed(text):

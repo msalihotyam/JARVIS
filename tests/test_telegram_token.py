@@ -6,9 +6,14 @@ that every test (but the one that swaps in its own recorder) asserts was never c
 
 import ast
 import contextlib
+import copy
+import copyreg
 import dataclasses
+import inspect
 import io
+import json
 import pathlib
+import pickle
 import unittest
 from unittest import mock
 
@@ -153,6 +158,89 @@ class LeakScanTests(_Base):
             for text in forms(Refused(reason)):
                 self.assertFalse(SECRET in text)
                 self.assertFalse(SECRET[11:] in text)
+
+
+@dataclasses.dataclass
+class _Record:
+    """An enclosing record of the kind jarvis/ feeds to asdict() and json.dumps."""
+
+    name: str
+    token: object
+    extra: list
+
+
+class SerializeTests(_Base):
+    """TGTOKEN1FIX: no generic serializer or introspection path reaches the value."""
+
+    def setUp(self):
+        super().setUp()
+        self.token = read_token(lambda target: SECRET)
+        self.record = _Record("bot", self.token, [self.token, {"t": self.token}])
+
+    def assert_no_value(self, obj):
+        text = repr(obj) + str(obj)
+        self.assertFalse(SECRET in text or SECRET[11:] in text, "value leaked")
+
+    def test_asdict_and_astuple_of_enclosing_record(self):
+        for out in (dataclasses.asdict(self.record), dataclasses.astuple(self.record)):
+            self.assert_no_value(out)
+            self.assertNotIn(SECRET, json.dumps(out, default=str))
+            with self.assertRaises(TypeError):
+                json.dumps(out)
+        self.assertIs(dataclasses.asdict(self.record)["token"], self.token)
+
+    def test_json_defaults_never_reach_the_value(self):
+        data = dataclasses.asdict(self.record)
+        for default in (str, repr, format):
+            self.assertNotIn(SECRET, json.dumps(data, default=default))
+        for default in (vars, lambda o: o.__dict__):
+            with self.assertRaises((TypeError, AttributeError)):
+                json.dumps(data, default=default)
+
+    def test_token_is_not_a_dataclass(self):
+        self.assertFalse(dataclasses.is_dataclass(self.token))
+        for call in (dataclasses.asdict, dataclasses.astuple, dataclasses.fields,
+                     dataclasses.replace):
+            with self.subTest(call=call.__name__), self.assertRaises(TypeError):
+                call(self.token)
+
+    def test_vars_and_dict_refused(self):
+        with self.assertRaises(TypeError):
+            vars(self.token)
+        with self.assertRaises(AttributeError):
+            self.token.__dict__
+
+    def test_pickle_refused_every_protocol(self):
+        for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+            for obj in (self.token, self.record, [self.token]):
+                with self.subTest(proto=proto, obj=type(obj).__name__), \
+                        self.assertRaises(TypeError):
+                    pickle.dumps(obj, protocol=proto)
+        for name in ("__reduce__", "__reduce_ex__", "__getstate__"):
+            with self.subTest(name=name), self.assertRaises(TypeError):
+                getattr(self.token, name)(2)
+        with self.assertRaises(TypeError):
+            copyreg._reduce_ex(self.token, 1)
+
+    def test_copies_are_the_same_object(self):
+        self.assertIs(copy.copy(self.token), self.token)
+        self.assertIs(copy.deepcopy(self.token), self.token)
+        self.assertIs(copy.deepcopy(self.record).token, self.token)
+
+    def test_attribute_walk_finds_no_value(self):
+        for name, value in inspect.getmembers(self.token):
+            with self.subTest(name=name):
+                self.assertFalse(isinstance(value, str) and SECRET in value)
+                self.assert_no_value(value)
+
+    def test_set_and_delete_refused(self):
+        for action in (lambda: setattr(self.token, "_read", None),
+                       lambda: setattr(self.token, "new", 1),
+                       lambda: delattr(self.token, "_read"),
+                       lambda: self.token.__init__("x")):
+            with self.assertRaises(dataclasses.FrozenInstanceError):
+                action()
+        self.assertTrue(self.token.value() == SECRET)
 
 
 class DecodeBlobTests(_Base):
