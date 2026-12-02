@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import sqlite3
@@ -29,7 +30,7 @@ sys.modules["n6_judge_pack"] = pack
 _SPEC.loader.exec_module(pack)
 
 from jarvis import dora_screen  # noqa: E402
-from jarvis.n6_kpi import (KpiRow, LimitedEvent, SliceEnd, ensure_slice_end_table,  # noqa: E402
+from jarvis.n6_kpi import (KpiError, KpiRow, LimitedEvent, SliceEnd, ensure_slice_end_table,  # noqa: E402
                            record, record_limited, record_slice_end)
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
 
@@ -484,8 +485,10 @@ class JudgePackTest(unittest.TestCase):
 
 SECTION = "## Per-slice end rows (n6_slice_end)"
 T0 = 1767225600.0  # fixed epoch (2026-01-01 UTC); tests never read the wall clock
-ONE = ("SLICE `N6S1` started_at=`1.767e+09` ended_at=`1.767e+09` lane_count=`3` fix_rounds=`0`"
-       " verdict=`PASS` tokens=`1.2e+04`")
+ONE = ("SLICE `N6S1` started_at=`2026-01-01T00:00:00Z` ended_at=`2026-01-01T01:00:00Z` lane_count=`3`"
+       " fix_rounds=`0` verdict=`PASS` tokens=`12000`")
+GOOD = {"slice_id": "N6S1", "started_at": T0, "ended_at": T0 + 3600, "lane_count": 3, "fix_rounds": 0,
+        "verdict": "PASS", "tokens": 12000}
 UNKNOWN = " ".join(f"{f}=unknown" for f in pack.SLICE_END_FIELDS)
 
 
@@ -575,6 +578,75 @@ class SliceEndSectionTest(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             self.assertTrue(lines[0].startswith("SLICE `N6S1` "), lines[0])
         each(self, HOSTILE_NUMBERS, check)
+
+    # N6JUDGEREAD1FIX: lossless numbers; one bad cell never refuses the packet; no raw reader text.
+    def test_start_end_and_tokens_print_exactly(self) -> None:
+        line = pack._end(SliceEnd("N6S1", T0 + 0.9, T0 + 3601, 3, 0, "PASS", 1234567890))
+        self.assertIn("started_at=`2026-01-01T00:00:00Z` ended_at=`2026-01-01T01:00:01Z`", line)
+        self.assertIn("tokens=`1234567890`", line)
+
+    def test_epoch_past_year_9999_never_raises(self) -> None:
+        line = pack._end(SliceEnd("N6S1", 9.2e18, None, None, None, None, None))
+        self.assertTrue(line.startswith("SLICE `N6S1` started_at=withheld ended_at=unknown"), line)
+
+    def test_non_finite_numbers_read_unknown(self) -> None:
+        nan, inf = float("nan"), float("inf")
+        self.assertEqual(pack._end(SliceEnd("N6S1", inf, -inf, nan, inf, None, nan)),
+                         "SLICE `N6S1` started_at=unknown ended_at=unknown lane_count=unknown"
+                         " fix_rounds=unknown verdict=unknown tokens=unknown")
+
+    def test_phone_shaped_count_is_withheld_and_other_rows_survive(self) -> None:
+        _fixture(self.root)
+        _ends(self.root, {**GOOD, "slice_id": "N6S0", "tokens": 5551234567}, GOOD)
+        self.assertEqual(_section(self._build()),
+                         [ONE.replace("N6S1", "N6S0").replace("tokens=`12000`", "tokens=withheld"), ONE])
+
+    def test_format_breaking_verdict_reads_unknown_and_other_rows_survive(self) -> None:
+        for bad in ("a`b", "a<b", "a>b", "a\nb", "a\x00b", "a\u202eb", "a\u200bb", "a\u2028b", "a\u2029b"):
+            with self.subTest(bad=bad):
+                root = Path(tempfile.mkdtemp(dir=self.root))
+                _fixture(root)
+                _ends(root, {**GOOD, "slice_id": "N6S0", "verdict": bad}, GOOD)
+                self.assertEqual(_section(self._build(root)), [
+                    ONE.replace("N6S1", "N6S0").replace("verdict=`PASS`", "verdict=unknown"), ONE])
+
+    def test_format_breaking_slice_id_reads_unknown(self) -> None:
+        for bad in ("N6`S", "N6<S", "N6\u202eS"):
+            with self.subTest(bad=bad):
+                root = Path(tempfile.mkdtemp(dir=self.root))
+                _fixture(root)
+                _ends(root, GOOD)
+                # record_slice_end refuses such ids; a malformed external table can still hold one
+                with contextlib.closing(sqlite3.connect(root / "build" / "n6" / "kpi.db")) as connection:
+                    with connection:
+                        connection.execute("INSERT INTO n6_slice_end (slice_id, started_at, ended_at, lane_count,"
+                                           " fix_rounds, verdict, tokens) SELECT ?, started_at, ended_at, lane_count,"
+                                           " fix_rounds, verdict, tokens FROM n6_slice_end", (bad,))
+                self.assertCountEqual(_section(self._build(root)),
+                                      [ONE.replace("SLICE `N6S1`", "SLICE unknown"), ONE])
+
+    def test_undecodable_verdict_refuses_without_echoing_it(self) -> None:
+        _fixture(self.root)
+        _ends(self.root, GOOD)
+        with contextlib.closing(sqlite3.connect(self.root / "build" / "n6" / "kpi.db")) as connection:
+            connection.execute("UPDATE n6_slice_end SET verdict = CAST(X'5345435245544d41524bff' AS TEXT)")
+            connection.commit()
+        code, said = _main(self.root)
+        self.assertEqual(code, 2)
+        self.assertIn("refused: the KPI database cannot be read", said)
+        self.assertNotIn("SECRETMARK", said)
+
+    def test_any_reader_sqlite_error_refuses_without_echoing_it(self) -> None:
+        for reader, error in itertools.product(("read_rows", "limited_events", "slice_ends"),
+                                               (sqlite3.OperationalError, ValueError, KpiError)):
+            with self.subTest(reader=reader, error=error):
+                root = Path(tempfile.mkdtemp(dir=self.root))
+                _fixture(root)
+                with mock.patch.object(pack, reader, side_effect=error("SECRETMARK")):
+                    code, said = _main(root)
+                self.assertEqual(code, 2)
+                self.assertIn("refused: the KPI database cannot be read", said)
+                self.assertNotIn("SECRETMARK", said)
 
     def test_hostile_verdict_text_never_raises(self) -> None:
         def check(value: object) -> None:

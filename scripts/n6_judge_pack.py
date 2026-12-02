@@ -28,6 +28,7 @@ import sys
 import tempfile
 import unicodedata
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import cast
 
@@ -35,11 +36,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # and the sibling E8 report
 import n6_e8_report as e8  # noqa: E402
-from jarvis.dora_screen import screen  # noqa: E402
+from jarvis.dora_screen import Deny, load_deny, screen  # noqa: E402
 from jarvis.n6_kpi import (  # noqa: E402
     SLICE_END_FIELDS, KpiRow, LimitedEvent, SliceEnd, limited_events, rows as read_rows, slice_ends)
 
 MISSING = "missing"
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 OUT_NAME = "n6_judge_packet.md"  # not N6JUDGEPACK1.md: that is the lane report
 FORBIDDEN = (("dev", "n6", "acceptance"), ("build", "conveyor"))
 # E8 measure -> N6BASE1 baseline key (scripts/n6_baseline.py, commit 80dd0013).
@@ -152,9 +154,13 @@ def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, 
             # -wal carries rows; -shm is an index sqlite rebuilds; an empty -journal is no journal.
             if suffix == "-wal":
                 Path(tmp, "kpi.db" + suffix).write_bytes(sidecar.read_bytes())
-        with closing(sqlite3.connect(copy)) as connection:
-            ends = slice_ends(connection)
-        return read_rows(copy), limited_events(copy), ends
+        try:
+            with closing(sqlite3.connect(copy)) as connection:
+                ends = slice_ends(connection)
+            return read_rows(copy), limited_events(copy), ends
+        except (sqlite3.Error, ValueError):  # KpiError is a ValueError
+            # a reader error can quote a raw stored value (undecodable or invalid text)
+            raise PackError("refused: the KPI database cannot be read") from None
 
 
 def _baseline(path: Path, root: Path) -> tuple[dict[str, dict[str, object]] | None, str]:
@@ -207,18 +213,41 @@ def _row(row: KpiRow | None) -> str:
             f" origin={_v(row.origin)}")
 
 
-def _end(end: SliceEnd) -> str:
-    """One n6_slice_end row; a NULL field or an 'eksik' verdict reads 'unknown', never 0."""
+def _unsafe(text: str) -> bool:
+    """< >, a control/format character (Cc/Cf/Cs/Co/Cn) or Zl/Zp: can forge, render or hide text."""
+    return any(ch in "<>" or unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp")
+               for ch in text)
+
+
+def _exact(field: str, value: float) -> str:
+    if field in ("started_at", "ended_at"):
+        try:  # whole seconds: sub-second precision is dropped, start/end/duration exact to 1 s
+            return (EPOCH + timedelta(seconds=int(value))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except OverflowError:  # past year 9999
+            pass
+    return str(int(value))
+
+
+def _end(end: SliceEnd, deny: Deny | None = None) -> str:
+    """One n6_slice_end row; a NULL field or an 'eksik' verdict reads 'unknown', never 0.
+
+    One bad row never refuses the packet: text that would break the code span or the line check
+    reads 'unknown'; an exact number the deny screen flags (a phone/id-shaped digit run) reads
+    'withheld'. A deny/secret hit in text still refuses the packet (whole-packet screen)."""
     cells = []
     for field in SLICE_END_FIELDS:
         value = getattr(end, field)
-        if value is None or (field == "verdict" and str(value).strip().casefold() == "eksik"):
+        if (value is None or (isinstance(value, float) and not math.isfinite(value))
+                or (field == "verdict" and str(value).strip().casefold() == "eksik")):
             cells.append(f"{field}=unknown")
+        elif isinstance(value, str):
+            cells.append(f"{field}=unknown" if "`" in value or _unsafe(value) else f"{field}={_v(value)}")
         else:
-            # numbers as .4g: a long digit run (epoch seconds, big token counts) trips the
-            # deny screen's phone/id shapes; small counts still print exactly
-            cells.append(f"{field}={_v(value if isinstance(value, str) else f'{value:.4g}')}")
-    return f"SLICE {_v(end.slice_id)} " + " ".join(cells)
+            cell = f"{field}={_v(_exact(field, value))}"
+            cells.append(cell if screen(cell, deny)[0] else f"{field}=withheld")
+    slice_id = str(end.slice_id)
+    return (f"SLICE {'unknown' if '`' in slice_id or _unsafe(slice_id) else _v(slice_id)} "
+            + " ".join(cells))
 
 
 def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str:
@@ -262,7 +291,8 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str
                 notes.append(f"{_v(slice_id)}: limited run {_v(event.run_id)} verdict {_v(event.verdict)} but"
                              f" the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
     # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
-    lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e) for e in ends] or ["veri yok"])
+    deny = load_deny()  # once, not per cell
+    lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e, deny) for e in ends] or ["veri yok"])
     lines += ["", "## E8 report (output of scripts/n6_e8_report.py, verbatim)",
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
     lines += [f"    {line}" for line in e8_text.splitlines()]
@@ -276,8 +306,7 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str
     # A line break inside a data value (run id, verdict, group name) could forge a verdict line,
     # inline HTML (<br>) could render one, and a bidi/zero-width/format character can reorder or
     # hide text; no constant text here holds < >, a control (Cc/Cf/Cs/Co/Cn) or Zl/Zp.
-    if any(ch in "<>" or unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Zl", "Zp")
-           for line in lines for ch in line):
+    if any(_unsafe(line) for line in lines):
         raise PackError("refused: a line break, control or format character, or < > inside an input value")
     text = "\n".join(lines) + "\n"
     ok, label = screen(text)
