@@ -9,9 +9,11 @@ Qt: the link turns unreachable, the rows keep their last good content and Send i
 
 import math
 
-from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QThreadPool, QTimer,
+                            Signal, Slot)
 
-from jarvis.face import board_view, card_view, composer, md_blocks, notice_view, port, remaining, status_word, tokens, topics_view
+from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
+                         remaining, status_word, tokens, topics_view)
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
@@ -20,6 +22,11 @@ TIMEOUT_SECONDS = 5.0
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 PANE_TABS = ("kalanlar", "konveyor")
 CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
+PAIR_TIMEOUT_MS = 30_000
+CODE_TICK_MS = 1_000
+# connect.UnpairedService.pair's Refusal reasons -> pair_form outcomes; any other reason or answer is "error"
+PAIR_OUTCOMES = {"unpaired": "unpaired", "failed": "unreachable", "unavailable": "unreachable",
+                 "unreachable": "unreachable", "wire_version": "wire_version"}
 WORDS_PER_MINUTE, READ_AFTER_WORDS = 200, 120
 WHO = {"Salih": "salih", "JARVIS": "jarvis", "Sistem": "jarvis"}
 _EMPTY_BLOCK = {"t": "p", "level": 0, "spans": [], "items": [], "head": [], "rows": [], "align": [],
@@ -200,6 +207,10 @@ class FaceView(QObject):
     flagsChanged = Signal()  # topicSwitchAvailable / recapAvailable
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
+    pairChanged = Signal()
+    pairCodeChanged = Signal()
+    paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
+    _pairDone = Signal(str)  # worker -> Qt thread (queued): the mapped outcome, never the code
 
     def __init__(self, service, now, parent=None):
         super().__init__(parent)
@@ -221,6 +232,15 @@ class FaceView(QObject):
         self._timer.setInterval(PANE_TICK_MS)
         self._timer.timeout.connect(self._update_panes)
         self._timer.start()
+        self._form, self._pair_busy, self.pair_unavailable = pair_form.start(), False, 0  # busy until the worker returns
+        self._pairDone.connect(self._pair_answer, Qt.ConnectionType.QueuedConnection)
+        self._pair_timer = QTimer(self)  # no answer in PAIR_TIMEOUT_MS: Result("unreachable"); a later one is ignored
+        self._pair_timer.setSingleShot(True)
+        self._pair_timer.setInterval(PAIR_TIMEOUT_MS)
+        self._pair_timer.timeout.connect(self._pair_timeout)
+        self._shown, self._code_timer = None, QTimer(self)  # the code card; the timer runs only while it is visible
+        self._code_timer.setInterval(CODE_TICK_MS)
+        self._code_timer.timeout.connect(self._tick_code)
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -410,6 +430,122 @@ class FaceView(QObject):
         except Exception:
             return self._refuse("internal")
 
+    # --- pairing: pair_form drives face.pair, pair_show drives face.pairCode; no code in a log, Refusal or repr ---
+
+    def _pair_step(self, event):
+        form, effects = pair_form.step(self._form, event)
+        if form != self._form:
+            self._form = form
+            self.pairChanged.emit()
+        return effects
+
+    @Slot(str, str)
+    def pairEdit(self, field, text):
+        try:
+            self._pair_step(pair_form.Edit(field, text))
+        except Exception:
+            self._refuse("internal")
+
+    @Slot()
+    def pairReset(self):
+        try:
+            self._pair_step(pair_form.Reset())
+        except Exception:
+            self._refuse("internal")
+
+    @Slot()
+    def pairSubmit(self):
+        """service.pair on a pool thread, one call in flight; a service without pair: counted only."""
+        try:
+            pair = getattr(self._service, "pair", None)
+            if not callable(pair):
+                self.pair_unavailable += 1
+                return None
+            if self._pair_busy:  # checked before Submit: the form never says "sending" without a call behind it
+                return self._refuse("pair_busy")
+            for effect in self._pair_step(pair_form.Submit()):
+                if type(effect) is pair_form.Pair:
+                    self._pair_busy = True
+                    self._pair_timer.start()
+                    QThreadPool.globalInstance().start(lambda: self._pair_worker(pair, effect))
+            return None
+        except Exception:
+            self._pair_busy = False
+            self._pair_timer.stop()
+            return self._refuse("internal")
+
+    def _pair_worker(self, pair, effect):
+        """Pool thread: the outcome word only crosses back; an exception's text is never kept."""
+        try:
+            answer = pair(effect.address, effect.port, effect.code, effect.name)
+            if type(answer) is str:
+                outcome = "ok"
+            elif type(answer) is port.Refusal:
+                outcome = PAIR_OUTCOMES.get(answer.reason, "error")
+            else:
+                outcome = "error"
+        except Exception:
+            outcome = "error"
+        try:
+            self._pairDone.emit(outcome)
+        except Exception:  # the view is gone
+            pass
+
+    def _pair_answer(self, outcome):
+        self._pair_busy = False
+        if self._pair_timer.isActive():  # inactive: timed out or reset, so this answer is late and ignored
+            self._pair_timer.stop()
+            self._pair_result(outcome)
+
+    def _pair_timeout(self):
+        self._pair_timer.stop()
+        self._pair_result("unreachable")
+
+    def _pair_result(self, outcome):
+        try:
+            before = self._form.status
+            self._pair_step(pair_form.Result(outcome))
+            if before == "sending" and self._form.status == "done":
+                self.paired.emit()
+        except Exception:
+            self._refuse("internal")
+
+    @Slot()
+    def pairCodeRequest(self):
+        """Local mode only: port pair_code, then pair_show's card; any other mode submits nothing."""
+        try:
+            if self._mode != "local":
+                return None
+            try:
+                answer = self._service.send({"name": "pair_code"})
+            except Exception:
+                answer = None
+            if type(answer) is port.Refusal:
+                return self._refuse(answer.reason if type(answer.reason) is str else "error")
+            shown = pair_show.show(answer.get("code"), answer.get("expires_in"), self._clock()) \
+                if type(answer) is dict else None
+            if shown is None:
+                return self._refuse("malformed")
+            self._shown = shown
+            self._code_timer.start()
+            self.pairCodeChanged.emit()
+            return None
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot()
+    def pairCodeHide(self):
+        self._code_timer.stop()
+        if self._shown is not None:
+            self._shown = None
+            self.pairCodeChanged.emit()
+
+    def _tick_code(self):
+        if pair_show.expired(self._shown, self._clock()):
+            self.pairCodeHide()
+        else:
+            self.pairCodeChanged.emit()
+
     def _submit(self, key, d, busy):
         """cardTap's tail: one in flight per key, link ok, validate, then _send."""
         if key in self._inflight:
@@ -564,7 +700,14 @@ class FaceView(QObject):
             return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
                     "elapsed": -1, "mode": "yazili", "corrections": []}
 
+    def _pair_map(self):
+        f = self._form
+        return {"address": f.address, "port": f.port, "code": f.code, "name": f.name, "status": f.status,
+                "message": f.message, "errors": dict(f.errors), "canSubmit": f.can_submit}
+
     tokens = Property("QVariantMap", lambda self: dict(self._tokens), constant=True)  # flat: a copy suffices
+    pair = Property("QVariantMap", _pair_map, notify=pairChanged)
+    pairCode = Property("QVariantMap", lambda self: pair_show.view(self._shown, self._clock()), notify=pairCodeChanged)
     rows = Property(QObject, lambda self: self._rows, constant=True)
     composer = Property("QVariantMap", _composer_map, notify=composerChanged)
     link = Property(str, lambda self: self._link, notify=linkChanged)

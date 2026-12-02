@@ -1,7 +1,10 @@
 """FACEVIEW1: FaceView, the window's one QML adapter, over port.FakeService with an injected clock."""
 
 import itertools
+import logging
 import os
+import re
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -9,10 +12,10 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a headless runner would abort
 
-from PySide6.QtCore import Property, QObject, QPersistentModelIndex, QUrl  # noqa: E402
+from PySide6.QtCore import Property, QObject, QPersistentModelIndex, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import port, status_word, tokens, view  # noqa: E402
+from jarvis.face import pair_form, port, status_word, tokens, view  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
@@ -825,8 +828,8 @@ class FaceCardTest(unittest.TestCase):
 
     def test_static_only_face_imports(self):  # negative 6
         froms = [ln for ln in SOURCE.splitlines() if ln.startswith("from jarvis")]
-        self.assertEqual(froms, ["from jarvis.face import board_view, card_view, composer, md_blocks, notice_view, port,"
-                                 " remaining, status_word, tokens, topics_view"])
+        self.assertEqual(froms, ["from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view,"
+                                 " port, pair_form, pair_show,"])  # FACEVIEWPAIR1B: names pinned by test_face_shell
         self.assertNotIn("talk_" + "card", SOURCE)
 
 
@@ -1043,6 +1046,205 @@ class FaceNoticeTest(unittest.TestCase):
         self.assertEqual(imports[0], "import math")
         self.assertEqual(len(imports), 3)
         self.assertIn(" md_blocks, notice_view, port, ", imports[2])
+
+
+TYPED, ISSUED = "1234 5678", "87654321"  # the code typed into the form and the code pair_code issues
+FIELDS = (("address", "100.64.0.5"), ("port", "48117"), ("code", TYPED), ("name", "Dizüstü"))
+
+
+def drain():
+    QThreadPool.globalInstance().waitForDone(5000)
+    APP.processEvents()
+
+
+class PairService(Script):
+    """pair answers `answer` (raised when an exception), after `gate` when given; send answers `code_answer`."""
+
+    def __init__(self, answer="dev-1", gate=None, code_answer=None):
+        super().__init__(lambda: vm())
+        self.answer, self.gate, self.code_answer, self.calls = answer, gate, code_answer, []
+
+    def pair(self, address, port_, code, name):
+        self.calls.append((address, port_, code, name))
+        if self.gate is not None:
+            self.gate.wait(10)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def send(self, d):
+        self.sent.append(d)
+        if isinstance(self.code_answer, Exception):
+            raise self.code_answer
+        return self.code_answer
+
+
+class FacePairTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 1-3, negative 1-2
+    def make(self, service):
+        clock = Clock()
+        clock.t = 1000.0
+        face = view.FaceView(service, clock)
+        self.addCleanup(drain)
+        self.paired = []
+        face.paired.connect(lambda: self.paired.append(1))
+        return face
+
+    def fill(self, face):
+        for key, text in FIELDS:
+            face.pairEdit(key, text)
+
+    def test_form_fields_start_edit_and_reset(self) -> None:
+        face = self.make(PairService())
+        start = {"address": "", "port": "48117", "code": "", "name": "", "status": "idle", "message": "",
+                 "errors": {}, "canSubmit": False}
+        self.assertEqual(face.pair, start)
+        self.fill(face)
+        self.assertEqual((face.pair["canSubmit"], face.pair["errors"], face.pair["code"]), (True, {}, TYPED))
+        face.pairEdit("port", "80")
+        self.assertEqual((face.pair["canSubmit"], list(face.pair["errors"])), (False, ["port"]))
+        for text in HOSTILE_TEXT:
+            for key in ("address", "port", "code", "name", "bogus"):
+                face.pairEdit(key, text)
+        face.pairReset()
+        self.assertEqual((face.pair, face.lastRefusal), (start, ""))
+
+    def test_each_answer_maps_to_status_and_message(self) -> None:
+        cases = [("dev-1", "ok")] + [(port.Refusal(r), o) for r, o in view.PAIR_OUTCOMES.items()] + [
+            (port.Refusal(r), "error") for r in ("bad_server", "malformed", "save_failed", "")] + [
+            (None, "error"), (object(), "error"), (RuntimeError(ISSUED), "error")]
+        for answer, outcome in cases:
+            with self.subTest(answer=answer):
+                service = PairService(answer)
+                face = self.make(service)
+                self.fill(face)
+                face.pairSubmit()
+                drain()
+                done = outcome == "ok"
+                message = pair_form._RESULT_MESSAGES.get(outcome, "Eşleştirilemedi.")
+                self.assertEqual((face.pair["status"], face.pair["message"], face.pair["code"]),
+                                 ("done" if done else "failed", message, ""))
+                self.assertEqual((service.calls, self.paired, face._pair_busy, face.lastRefusal),
+                                 ([("100.64.0.5", 48117, "12345678", "Dizüstü")], [1] if done else [], False, ""))
+
+    def test_one_call_in_flight_timeout_and_late_answer(self) -> None:
+        gate = threading.Event()
+        service = PairService("dev-1", gate)
+        face = self.make(service)
+        self.addCleanup(gate.set)
+        self.fill(face)
+        face.pairSubmit()
+        face.pairSubmit()  # double submit: one call
+        self.assertEqual((face.pair["status"], face.lastRefusal), ("sending", "pair_busy"))
+        t = face._pair_timer
+        self.assertEqual((t.isActive(), t.isSingleShot(), t.interval()), (True, True, 30_000))
+        face._pair_timeout()  # 30 s without an answer
+        self.assertEqual((face.pair["status"], face.pair["message"]),
+                         ("failed", pair_form._RESULT_MESSAGES["unreachable"]))
+        face.pairEdit("code", TYPED)
+        face.pairSubmit()  # the first call still blocks: refused, the form does not claim "sending"
+        self.assertEqual((face.pair["status"], face.lastRefusal), ("failed", "pair_busy"))
+        gate.set()
+        drain()  # the late "ok" is ignored
+        self.assertEqual((face.pair["status"], self.paired, face._pair_busy, len(service.calls)), ("failed", [], False, 1))
+        face.pairSubmit()
+        drain()
+        self.assertEqual((face.pair["status"], self.paired, len(service.calls)), ("done", [1], 2))
+
+    def test_reset_mid_flight_ignores_the_answer(self) -> None:
+        gate = threading.Event()
+        face = self.make(PairService("dev-1", gate))
+        self.addCleanup(gate.set)
+        self.fill(face)
+        face.pairSubmit()
+        face.pairReset()
+        gate.set()
+        drain()
+        self.assertEqual((face.pair["status"], self.paired, face._pair_busy), ("idle", [], False))
+
+    def test_service_without_pair_is_counted_only(self) -> None:
+        face = self.make(Script(lambda: vm()))
+        self.fill(face)
+        face.pairSubmit()
+        face.pairSubmit()
+        self.assertEqual((face.pair_unavailable, face.pair["status"], face.lastRefusal), (2, "idle", ""))
+
+
+class FacePairCodeTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 4-5, negative 3-6
+    def make(self, code_answer, mode="local", answer="dev-1"):
+        self.clock = Clock()
+        self.clock.t = 1000.0
+        self.service = PairService(answer, code_answer=code_answer)
+        face = view.FaceView(self.service, self.clock)
+        face.setConnection(mode, "100.64.0.5")
+        self.addCleanup(drain)
+        self.addCleanup(face.pairCodeHide)
+        return face
+
+    def asked(self):
+        return [d for d in self.service.sent if type(d) is dict and d.get("name") == "pair_code"]
+
+    def test_local_card_counts_down_then_hides(self) -> None:
+        face = self.make({"code": ISSUED, "expires_in": 120})
+        self.assertIsNone(face.pairCodeRequest())
+        self.assertEqual(self.asked(), [{"name": "pair_code"}])
+        card = face.pairCode
+        self.assertEqual((card["visible"], card["codeText"], card["leftLabel"]), (True, "8765 4321", "2:00"))
+        self.assertEqual((face._code_timer.isActive(), face._code_timer.interval()), (True, 1000))
+        self.clock.t += 61
+        face._tick_code()
+        self.assertEqual((face.pairCode["leftLabel"], face._code_timer.isActive()), ("0:59", True))
+        self.clock.t += 59
+        face._tick_code()
+        self.assertEqual((face.pairCode["visible"], face._code_timer.isActive(), face._shown), (False, False, None))
+
+    def test_other_modes_submit_nothing(self) -> None:
+        for mode in ("remote", "unpaired", "sample", "", None):
+            with self.subTest(mode=mode):
+                face = self.make({"code": ISSUED, "expires_in": 120}, mode)
+                self.assertIsNone(face.pairCodeRequest())
+                self.assertEqual((self.asked(), face.pairCode["visible"], face.lastRefusal, face._code_timer.isActive()),
+                                 ([], False, "", False))
+
+    def test_refused_or_malformed_answers_show_nothing(self) -> None:
+        cases = [(port.Refusal("not_available"), "not_available"), (RuntimeError(ISSUED), "malformed"),
+                 (None, "malformed"), ({"code": ISSUED}, "malformed"), ({"code": "1234", "expires_in": 120}, "malformed"),
+                 ({"code": ISSUED, "expires_in": 0}, "malformed"), ({"code": ISSUED, "expires_in": "120"}, "malformed"),
+                 ([ISSUED, 120], "malformed")]
+        for answer, reason in cases:
+            with self.subTest(answer=answer):
+                face = self.make(answer)
+                self.assertEqual(face.pairCodeRequest().reason, reason)
+                self.assertEqual((face.lastRefusal, face.pairCode["visible"], face._code_timer.isActive()),
+                                 (reason, False, False))
+
+    def test_hide_drops_the_card_and_stops_the_timer(self) -> None:
+        face = self.make({"code": ISSUED, "expires_in": 300})
+        face.pairCodeRequest()
+        face.pairCodeHide()
+        face.pairCodeHide()
+        self.assertEqual((face.pairCode["visible"], face._code_timer.isActive(), face._shown), (False, False, None))
+
+    def test_codes_never_leak(self) -> None:  # negative 5
+        face = self.make({"code": ISSUED, "expires_in": 120}, answer=RuntimeError(ISSUED + " 12345678"))
+        with self.assertLogs(level="DEBUG") as logs:
+            logging.getLogger("probe").debug("probe")
+            face.pairCodeRequest()
+            for key, text in FIELDS:
+                face.pairEdit(key, text)
+            face.pairSubmit()
+            drain()
+            face.pairEdit("code", TYPED)
+            face.pairSubmit()
+            face.pairSubmit()
+            drain()
+        texts = [*logs.output, face.lastRefusal, repr(face.last_refusal), repr(face), str(face), repr(face._form),
+                 repr(face._shown), str(face.pair_unavailable), repr(face.unavailable), repr(face.pair["errors"])]
+        for code in (ISSUED, "12345678", TYPED):
+            for text in texts:
+                self.assertNotIn(code, text)
+
+    def test_view_opens_no_socket_process_or_file(self) -> None:  # negative 6
+        self.assertIsNone(re.search(r"\b(socket|subprocess)\b|\bopen\(", SOURCE))
 
 
 if __name__ == "__main__":
