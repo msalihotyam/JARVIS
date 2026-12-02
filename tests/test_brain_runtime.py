@@ -12,8 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import brain_fs, brain_port, brain_session as bs
+from jarvis import brain_fs, brain_port, brain_record, brain_tools
 from jarvis import brain_runtime as br
+from jarvis import brain_session as bs
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
@@ -341,7 +342,117 @@ class BuildPortTest(Base):
         self.assertEqual((port._clock, port._limit, port._context_limit), (clock, 12, 99))
 
 
+class NeedsYouTest(Base):
+    """NEEDSYOU1: needs_you comes from this call's record file, read after the call; nothing else changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.write = None  # f(path) run inside the fake CLI call: what the tool server left behind
+
+    def fake_run(self, argv, **kwargs):
+        if self.write is not None:
+            self.write(Path(self.server_args(argv)[8]))
+        return super().fake_run(argv, **kwargs)
+
+    def ask(self, write):
+        self.write = write
+        port = self.port()
+        reply = port.ask(PACKET)
+        self.assertIs(type(reply), brain_port.Reply, reply)
+        self.assertEqual(reply.text, "cevap")
+        return reply, port._runner.counts["record_unread"]
+
+    @staticmethod
+    def writer(calls):
+        def write(path):
+            w = brain_record.Writer(str(path), clock=lambda: 1.5)
+            w.start()
+            for tool, outcome in calls:
+                w(tool, outcome, "", "")
+            w.close()
+        return write
+
+    @staticmethod
+    def raw(*lines):
+        def write(path):
+            path.write_bytes(b"".join(line if line.endswith(b"\n") else line + b"\n"
+                                      for line in (brain_record.START, *lines)))
+        return write
+
+    def test_propose_is_the_tool_server_name(self):
+        self.assertIn(br.PROPOSE, brain_tools.TOOL_NAMES)
+        self.assertIn(br.PROPOSE, bs.TOOL_NAMES)
+
+    def test_needs_you_only_for_an_ok_propose(self):
+        reads = [("read_file", "ok")] * 1000
+        cases = [([], False), ([("propose", "refused")], False), ([("propose", "error")], False),
+                 ([("propose", "ok")], True), (reads[:500] + [("propose", "ok")] + reads[500:], True),
+                 ([("read_file", "ok"), ("search", "ok"), ("list_dir", "ok")], False)]
+        for calls, expected in cases:
+            with self.subTest(calls=calls[:2], n=len(calls)):
+                reply, unread = self.ask(self.writer(calls))
+                self.assertIs(reply.needs_you, expected)
+                self.assertEqual(unread, 0)
+                record, = [Path(self.server_args(argv)[8]) for argv, _ in self.calls[-1:]]
+                self.assertTrue(record.is_file())  # the record is kept
+
+    def test_corrupt_lines_are_skipped(self):
+        ok = brain_record.encode(1, 1.5, "propose", "ok", "", "")
+        for text in HOSTILE_TEXT[:5]:
+            bad = json.dumps({"tool": "propose", "outcome": "ok", "x": text}).encode("ascii")
+            for lines, expected in (([ok, bad, b"\xff not json"], True), ([bad, b"{}"], False)):
+                with self.subTest(text=repr(text)[:30], expected=expected):
+                    count = 1 if expected else 0
+                    reply, unread = self.ask(self.raw(*lines, brain_record.end_line(count, 0)))
+                    self.assertIs(reply.needs_you, expected)
+                    self.assertEqual(unread, 0)
+
+    def test_missing_or_unreadable_record_is_false_and_counted(self):
+        ok = brain_record.encode(1, 1.5, "propose", "ok", "", "")
+        cases = [None,  # no record file at all
+                 self.raw(ok),  # never sealed
+                 self.raw(ok, b"garbage", brain_record.end_line(2, 0)),  # a lost line
+                 self.raw(ok, brain_record.end_line(1, 1)),  # a write failure
+                 lambda path: path.write_bytes(ok),  # no start line
+                 lambda path: path.mkdir()]  # not a file
+        for n, write in enumerate(cases, 1):
+            with self.subTest(case=n):
+                reply, unread = self.ask(write)
+                self.assertIs(reply.needs_you, False)
+                self.assertEqual(unread, 1)
+
+    def test_failed_call_reads_no_record(self):
+        self.outcome = (2, result_line())
+        self.write = self.writer([("propose", "ok")])
+        port = self.port()
+        with mock.patch.object(br.brain_record, "read") as read:
+            reply = port.ask(PACKET)
+        self.assertIs(type(reply), brain_port.Failure)
+        self.assertEqual(reply.code, "exit")
+        read.assert_not_called()
+        self.assertEqual(port._runner.counts["record_unread"], 0)
+
+    def test_counter_is_per_adapter(self):
+        first, _, _ = br.adapter(self.config(), str(self.home))
+        second, _, _ = br.adapter(self.config(), str(self.home))
+        first.counts["record_unread"] += 1
+        self.assertEqual(second.counts, {"record_unread": 0})
+
+
 class StaticTest(unittest.TestCase):
+    def test_reads_only_the_record_never_the_proposal_box(self):
+        text = SOURCE.read_text(encoding="utf-8")
+        for name in ("inbox", "talk_box_store", "talk_inbox", "talk_home"):
+            self.assertNotIn(name, text)
+        reads = {"open", "read", "read_text", "read_bytes", "iterdir", "glob", "rglob", "listdir", "scandir",
+                 "walk", "stat", "exists", "is_file", "unlink", "remove", "rmdir", "rmtree"}
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name in reads:
+                self.assertEqual(ast.unparse(func), "brain_record.read")  # the one file read here
     def test_no_shell_network_or_private_import(self):
         text = SOURCE.read_text(encoding="utf-8")
         self.assertNotIn("shell=True", text)

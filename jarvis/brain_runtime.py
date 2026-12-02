@@ -18,7 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
-from jarvis import brain_port, brain_session
+from jarvis import brain_port, brain_record, brain_session
 
 MODEL = "claude-fable-5-2"
 EFFORT = "high"
@@ -35,6 +35,7 @@ TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
               f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
 _FAILED = (1, b"", None, False)
+PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
 
 
 def production_config(settings, root):
@@ -101,13 +102,13 @@ def adapter(config, service_root):
         command = brain_session.build(config._replace(tool_server_args=args))
         if type(command) is not brain_session.BrainCommand:
             raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
-        built.append(command)
+        built.append((command, record))
         env.clear()
         env.update(command.env)
         return command.argv
 
     def runner(argv, stdin, timeout):
-        command = built.pop() if built else None
+        command, record = built.pop() if built else (None, None)
         if command is None or tuple(argv) != command.argv:
             raise RuntimeError("no brain command was built for this argv")
         # Same packet bound as the session's run step (brain_session.py:265); BrainPort maps this to runner_failed.
@@ -131,9 +132,19 @@ def adapter(config, service_root):
         if type(done.returncode) is not int or done.returncode != 0 or type(done.stdout) is not bytes:
             return _FAILED
         text = _result(done.stdout, command.max_output_bytes)
-        return _FAILED if text is None else (0, text, None, False)
+        return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts))
 
+    runner.counts = {"record_unread": 0}  # calls whose record was missing or not whole: needs_you False
     return runner, argv_for, env
+
+
+def _needs_you(record, counts):
+    """True when this call's record holds an "ok" propose line. Reads only the record; it is kept, not deleted."""
+    records = brain_record.read(record)  # never raises
+    if type(records) is not brain_record.Records:
+        counts["record_unread"] += 1
+        return False
+    return any(r["tool"] == PROPOSE and r["outcome"] == "ok" for r in records)
 
 
 def _result(out, limit):
