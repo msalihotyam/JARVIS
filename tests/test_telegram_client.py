@@ -447,7 +447,7 @@ class ClientSafetyTests(unittest.TestCase):
     def test_module_is_imported_from_nowhere(self):
         for folder in ("jarvis", "scripts"):
             for path in (ROOT / folder).rglob("*.py"):
-                if path.name == "telegram_client.py":
+                if path.name in ("telegram_client.py", "talk_tg_wire.py"):
                     continue
                 with self.subTest(path=path.name):
                     text = path.read_text(encoding="utf-8", errors="replace")

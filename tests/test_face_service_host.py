@@ -484,7 +484,7 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out"})
+        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "keystore", "local_pair", "local_service",
                                                "net_server", "service_config"})
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],

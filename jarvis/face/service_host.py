@@ -5,7 +5,8 @@ step and the port's network end. Start order: LocalService's single-instance loc
 registry -> local_pair.ensure -> LocalService -> loopback server (127.0.0.1, local device set)
 -> the remote server when net.remote_bind is set (never a local device). A failed step stops
 what started, in reverse order, and returns StartFailure(step, reason).
-This slice makes no Telegram client and reads no phone secret: the client factory is None by default.
+Telegram (K24) is built by talk_tg_wire only when telegram_live is true and telegram_chat is valid; the bot's
+secret comes from the Windows secret store through it. Off for any other reason: one line with the reason word.
 Every piece comes from parts, so tests inject fakes. Lines printed carry no keys, codes or text.
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out
+from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire
 from jarvis.face import devices, dictation, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -95,7 +96,7 @@ def _no_blob(*_args, **_kwargs):
 def default_parts() -> dict:
     return {"lock": local_service.InstanceLock.take, "registry": devices.Registry, "store": keystore.default,
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
-            "brain": None, "telegram": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
+            "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber}
 
@@ -117,7 +118,8 @@ class Host:
         self._devices = 0
         self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
                         "telegram_failed": 0,
-                        "brain_live_ignored": int(getattr(config, "brain_live_ignored", False) is True)}
+                        **{name: int(getattr(config, name, False) is True) for name in (
+                            "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored")}}
 
     def start(self, say=None):
         """None once everything listed above runs, else StartFailure; nothing stays half-running."""
@@ -201,7 +203,7 @@ class Host:
         after = max((line.time for line in lines), default=0)
         if after > local_service.MAX_AFTER_MS:
             return StartFailure("local_service", "log_time")
-        self._log, self._tg = log, self._telegram()
+        self._log, self._tg = log, self._telegram(say)
         pc = local_service.Inbox()
         inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
         # the lock passes to the service here: its worker releases it when it stops
@@ -217,13 +219,23 @@ class Host:
         self._service = dictation.DictationService(inner, p["dictation"](talk))
         return None
 
-    def _telegram(self):
-        """The phone pieces from the injected factory, or None (off). This slice never makes a client."""
-        if self._config.telegram_enabled is not True:
-            return None
+    def _telegram(self, say):
+        """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory."""
         factory = self._p["telegram"]
         if factory is None:
-            self._counts["telegram_no_client"] += 1
+            got = talk_tg_wire.build(self._root, self._config, self._p["secret_reader"],
+                                     keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]))
+            if type(got) is dict:
+                say("telegram: on")
+                return got
+            reason = getattr(got, "reason", "failed")
+            say("telegram: " + reason)  # the reason word only
+            if reason != "off":
+                self._counts["telegram_failed"] += 1
+            elif self._config.telegram_enabled is True:
+                self._counts["telegram_no_client"] += 1
+            return None
+        if self._config.telegram_enabled is not True:
             return None
         try:
             got = factory(self._root, self._config)

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_talk_tg_wire.BuildTest": 1.0, "tests.test_talk_tg_wire.OffsetFileTest": 1.0, "tests.test_talk_tg_wire.FlowTest": 1.0, "tests.test_face_service_tg.HostTgTest": 1.0, "tests.test_face_service_tg.ConfigTgTest": 1.0}}

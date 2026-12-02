@@ -6,7 +6,9 @@
   net.blob_cap_bytes, telegram.enabled, brain_live. Loopback is not a field: the service always binds it.
 * Refusals name the field, never the value. The file never holds secrets: a key that looks like one is
   refused as "secret_in_config".
-* brain_live is the one lenient field: only JSON true turns it on; any other value is read as off, never refused.
+* brain_live and telegram_live are lenient: only JSON true turns one on; any other value is read as off, never
+  refused, and counted by the host. telegram_chat is lenient too: an int (not a bool) in 1..2**52, anything else
+  is read as 0 (Telegram off) and counted. The bot's secret never lives in this file.
 """
 from __future__ import annotations
 
@@ -30,7 +32,9 @@ _PROTECTED = {".claude", ".github", ".git", ".jarvis", "data"}  # the settings f
 _BAD_CHARS = set('<>"|?*/:~')
 # field -> expected type; nested dicts are sections
 _SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool},
-           "brain_live": bool}
+           "brain_live": bool, "telegram_live": bool, "telegram_chat": int}
+_LENIENT = ("brain_live", "telegram_live", "telegram_chat")
+CHAT_MAX = 2**52
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,10 @@ class ServiceConfig:
     telegram_enabled: bool = False
     brain_live: bool = False  # the real brain; off unless the file says JSON true
     brain_live_ignored: bool = False  # brain_live was present but not a JSON bool: read as off, counted by the host
+    telegram_live: bool = False  # K24: the Telegram wiring; off unless the file says JSON true
+    telegram_live_ignored: bool = False
+    telegram_chat: int = 0  # the one allowed private chat; 0 = none (Telegram off)
+    telegram_chat_ignored: bool = False
 
 
 def _valid_part(part: str) -> bool:
@@ -125,9 +133,13 @@ def _fields(node, schema: dict, prefix: str, out: dict) -> Refusal | None:
         seen.add(key)
         if key not in schema:
             return Refusal("unknown_key", field)
-        if field == "brain_live":
+        if field in _LENIENT:
+            if field == "telegram_chat":
+                good = type(value) is int and 1 <= value <= CHAT_MAX  # bool is not int here
+                out[field], out[field + "_ignored"] = (value if good else 0), not good
+                continue
             out[field] = value is True  # lenient: "true", 1, null, a list or an object are all off
-            out["brain_live_ignored"] = type(value) is not bool  # false is a valid off, not an ignored value
+            out[field + "_ignored"] = type(value) is not bool  # false is a valid off, not an ignored value
             continue
         if type(schema[key]) is dict:
             refusal = _fields(value, schema[key], field + ".", out)
@@ -164,7 +176,11 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
                          blob_cap_bytes=out.get("net.blob_cap_bytes", base.blob_cap_bytes),
                          telegram_enabled=out.get("telegram.enabled", base.telegram_enabled),
                          brain_live=out.get("brain_live", base.brain_live),
-                         brain_live_ignored=out.get("brain_live_ignored", base.brain_live_ignored))
+                         brain_live_ignored=out.get("brain_live_ignored", base.brain_live_ignored),
+                         telegram_live=out.get("telegram_live", base.telegram_live),
+                         telegram_live_ignored=out.get("telegram_live_ignored", base.telegram_live_ignored),
+                         telegram_chat=out.get("telegram_chat", base.telegram_chat),
+                         telegram_chat_ignored=out.get("telegram_chat_ignored", base.telegram_chat_ignored))
 
 
 def load(path: object) -> ServiceConfig | Refusal:

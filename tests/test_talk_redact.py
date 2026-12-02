@@ -424,7 +424,7 @@ class StaticTests(unittest.TestCase):
 
     def test_running_app_does_not_import_module(self):
         for path in (ROOT / "jarvis").rglob("*.py"):
-            if path.name != "talk_redact.py":
+            if path.name not in ("talk_redact.py", "talk_tg_wire.py"):
                 with self.subTest(path=path.name):
                     self.assertNotIn("talk_redact", path.read_text(encoding="utf-8"))
 
