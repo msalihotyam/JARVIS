@@ -1137,7 +1137,7 @@ class FacePairTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 1-3, negativ
         self.assertEqual((face.pair["status"], face.lastRefusal), ("sending", "pair_busy"))
         t = face._pair_timer
         self.assertEqual((t.isActive(), t.isSingleShot(), t.interval()), (True, True, 30_000))
-        face._pair_timeout()  # 30 s without an answer
+        t.timeout.emit()  # 30 s without an answer: through the timer's own connection
         self.assertEqual((face.pair["status"], face.pair["message"]),
                          ("failed", pair_form._RESULT_MESSAGES["unreachable"]))
         face.pairEdit("code", TYPED)
@@ -1170,12 +1170,12 @@ class FacePairTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 1-3, negativ
 
 
 class FacePairCodeTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 4-5, negative 3-6
-    def make(self, code_answer, mode="local", answer="dev-1"):
+    def make(self, code_answer, mode="local", answer="dev-1", address="100.64.0.5"):
         self.clock = Clock()
         self.clock.t = 1000.0
         self.service = PairService(answer, code_answer=code_answer)
         face = view.FaceView(self.service, self.clock)
-        face.setConnection(mode, "100.64.0.5")
+        face.setConnection(mode, address)
         self.addCleanup(drain)
         self.addCleanup(face.pairCodeHide)
         return face
@@ -1191,22 +1191,61 @@ class FacePairCodeTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 4-5, neg
         self.assertEqual((card["visible"], card["codeText"], card["leftLabel"]), (True, "8765 4321", "2:00"))
         self.assertEqual((face._code_timer.isActive(), face._code_timer.interval()), (True, 1000))
         self.clock.t += 61
-        face._tick_code()
+        face._code_timer.timeout.emit()
         self.assertEqual((face.pairCode["leftLabel"], face._code_timer.isActive()), ("0:59", True))
         self.clock.t += 59
-        face._tick_code()
+        face._code_timer.timeout.emit()
         self.assertEqual((face.pairCode["visible"], face._code_timer.isActive(), face._shown), (False, False, None))
 
-    def test_other_modes_submit_nothing(self) -> None:
-        for mode in ("remote", "unpaired", "sample", "", None):
+    def test_loopback_remote_shows_the_card(self) -> None:  # the Predator window: remote at exactly 127.0.0.1
+        for mode in ("remote", "local"):
             with self.subTest(mode=mode):
-                face = self.make({"code": ISSUED, "expires_in": 120}, mode)
+                face = self.make({"code": ISSUED, "expires_in": 120}, mode, address="127.0.0.1")
+                self.assertIsNone(face.pairCodeRequest())
+                self.assertEqual((self.asked(), face.pairCode["codeText"], face._code_timer.isActive(), face.lastRefusal),
+                                 ([{"name": "pair_code"}], "8765 4321", True, ""))
+
+    def test_other_connections_submit_nothing(self) -> None:
+        class S(str):
+            pass
+
+        loopback = "127.0.0.1"
+        cases = [(m, loopback) for m in ("unpaired", "sample", "", None, "Remote", "LOCAL", " remote", S("remote"))] + [
+            ("remote", a) for a in ("100.64.0.5", "127.0.0.2", "localhost", "::1", "127.000.0.1", "2130706433",
+                                    " 127.0.0.1", "127.0.0.1 ", "127.0.0.1\n", "127.0.0.1:48117", "１２７.0.0.1",
+                                    b"127.0.0.1", S(loopback), "", None, ("127.0.0.1", 48117))]
+        for mode, address in cases:
+            with self.subTest(mode=mode, address=address):
+                face = self.make({"code": ISSUED, "expires_in": 120}, mode, address=address)
                 self.assertIsNone(face.pairCodeRequest())
                 self.assertEqual((self.asked(), face.pairCode["visible"], face.lastRefusal, face._code_timer.isActive()),
                                  ([], False, "", False))
 
+    def test_send_failure_is_a_link_failure(self) -> None:
+        from jarvis.face.net_client import ServiceUnavailable
+
+        for exc, reason in ((ServiceUnavailable("unreachable"), "unreachable"), (ServiceUnavailable("wire_version"), "wire_version"),
+                            (RuntimeError(ISSUED), "unreachable")):
+            with self.subTest(exc=exc):
+                face = self.make(exc, "remote", address="127.0.0.1")
+                self.assertEqual(face.pairCodeRequest().reason, "service")
+                self.assertEqual((face.link, face.lastRefusal, face.pairCode["visible"], face._code_timer.isActive()),
+                                 ("unreachable", "service", False, False))
+                self.assertEqual(face.status, status_word.word("remote", "unreachable", face._vm.ring if type(face._vm) is port.ViewModel else "",
+                                                               "127.0.0.1", reason if reason == "wire_version" else ""))
+
+    def test_failed_re_request_hides_the_old_card(self) -> None:
+        for later in (RuntimeError("x"), port.Refusal("not_available"), None):
+            with self.subTest(later=later):
+                face = self.make({"code": ISSUED, "expires_in": 120})
+                face.pairCodeRequest()
+                self.assertTrue(face.pairCode["visible"])
+                self.service.code_answer = later  # the service issued a new code and the answer was lost
+                face.pairCodeRequest()
+                self.assertEqual((face.pairCode["visible"], face._code_timer.isActive()), (False, False))
+
     def test_refused_or_malformed_answers_show_nothing(self) -> None:
-        cases = [(port.Refusal("not_available"), "not_available"), (RuntimeError(ISSUED), "malformed"),
+        cases = [(port.Refusal("not_available"), "not_available"),
                  (None, "malformed"), ({"code": ISSUED}, "malformed"), ({"code": "1234", "expires_in": 120}, "malformed"),
                  ({"code": ISSUED, "expires_in": 0}, "malformed"), ({"code": ISSUED, "expires_in": "120"}, "malformed"),
                  ([ISSUED, 120], "malformed")]

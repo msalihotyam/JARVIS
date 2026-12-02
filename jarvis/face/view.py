@@ -24,6 +24,7 @@ PANE_TABS = ("kalanlar", "konveyor")
 CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
 PAIR_TIMEOUT_MS = 30_000
 CODE_TICK_MS = 1_000
+LOCAL_ADDRESS = "127.0.0.1"  # net_client._LOOPBACK, compared as the exact string (not 127.0.0.0/8)
 # connect.UnpairedService.pair's Refusal reasons -> pair_form outcomes; any other reason or answer is "error"
 PAIR_OUTCOMES = {"unpaired": "unpaired", "failed": "unreachable", "unavailable": "unreachable",
                  "unreachable": "unreachable", "wire_version": "wire_version"}
@@ -512,14 +513,20 @@ class FaceView(QObject):
 
     @Slot()
     def pairCodeRequest(self):
-        """Local mode only: port pair_code, then pair_show's card; any other mode submits nothing."""
+        """This machine's service only: port pair_code, then pair_show's card; any other connection submits nothing."""
         try:
-            if self._mode != "local":
+            mode, address = self._mode, self._address
+            # "remote" at exactly net_client's loopback string is the Predator window's own service; no other spelling
+            if not (type(mode) is str and (mode == "local" or mode == "remote" and type(address) is str
+                                           and address == LOCAL_ADDRESS)):
                 return None
+            self.pairCodeHide()  # the service keeps one code: a re-request voids the shown one, whatever comes back
             try:
                 answer = self._service.send({"name": "pair_code"})
-            except Exception:
-                answer = None
+            except Exception as exc:  # ServiceUnavailable or any raise: a link failure, like _send
+                self._reason = _wire_reason(exc)
+                self._set_link("unreachable")
+                return self._refuse("service")
             if type(answer) is port.Refusal:
                 return self._refuse(answer.reason if type(answer.reason) is str else "error")
             shown = pair_show.show(answer.get("code"), answer.get("expires_in"), self._clock()) \
