@@ -19,6 +19,7 @@ See JARVIS_RUNBOOK.md "Konveyor".
 import base64
 import calendar
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import itertools
@@ -458,10 +459,39 @@ def key1_header(sha, ci, lane, by, checks, reason=None, now=None):
     return h
 
 
+_KEY1_NO_LINK = frozenset(filter(None, (getattr(errno, n, None) for n in (
+    "EXDEV", "EPERM", "EACCES", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK"))))
+
+
+def _key1_create(target, h):
+    """KEY1EXDEV1: O_EXCL create of the target itself (refuses an existing file or symlink: FileExistsError).
+    On a write/fsync error the target is truncated to empty (never validates), left in place, and the error raised."""
+    if os.path.lexists(target):  # Windows has no O_NOFOLLOW and CREATE_NEW follows a dangling symlink
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        data = (h + "\n").encode("ascii")
+        if os.write(fd, data) != len(data):
+            raise OSError(errno.EIO, "short write", str(target))
+        os.fsync(fd)
+    except BaseException:
+        try:  # raw fd: no buffer can re-write the header after this truncate
+            os.ftruncate(fd, 0)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
 def write_key1(approvals, sha, ci, lane, by, checks, reason=None, now=None):
     """KEY1PATH1: the one writer of build/approvals/push-<sha40>-<ci>; atomic, never overwrites.
     KEY1PATH1FIX: random temp created O_EXCL (no pre-created file or link is followed), published with
-    os.link (FileExistsError if the target exists). The temp name must not start with "push-"."""
+    os.link (FileExistsError if the target exists). The temp name must not start with "push-".
+    KEY1EXDEV1: link-refusing filesystems (EXDEV/EPERM/...) fall back to O_EXCL create of the target; never overwrites.
+    A fallback write/fsync error leaves the target truncated to empty and in place (key1_refusal refuses it; an
+    operator moves it to hold/) and propagates; any other os.link OSError propagates with no target written."""
     h = key1_header(sha, ci, lane, by, checks, reason, now)
     name = f"push-{sha}-{ci[3:]}"
     if not APPROVAL_RE.fullmatch(name):
@@ -478,7 +508,14 @@ def write_key1(approvals, sha, ci, lane, by, checks, reason=None, now=None):
             f.write((h + "\n").encode("ascii"))
             f.flush()
             os.fsync(f.fileno())
-        os.link(tmp, target)
+        try:
+            os.link(tmp, target)
+        except FileExistsError:
+            raise
+        except OSError as e:
+            if e.errno not in _KEY1_NO_LINK:
+                raise
+            _key1_create(target, h)
     finally:
         try:  # a locked temp (AV) must not report failure for a key already on disk; it never matches push-*
             tmp.unlink(missing_ok=True)
