@@ -13,6 +13,11 @@ database is copied into a private temp dir and only the copy is opened (linked s
 never opened. The packet holds no absolute path and no wall-clock value: same input, same
 bytes. It is written only under ``<root>/build/reports/``, never under ``dev/n6/acceptance/``.
 No network, no model call. Exit: 0 written, 2 refused.
+
+N6ROWG21 (matrix row G21): the M6 three scenarios (dev/n6/acceptance/m6/scenarios.json) are
+pinned here too (in-file sha256 and M6_PINNED_SHA must both match); each scenario shows its
+expectation and the raw KPI cells of rows whose slice_id is the scenario id, or unknown. A bad
+cell reads unknown; no scenario gets a verdict. scripts/n6_m6_run.py is not imported.
 """
 
 from __future__ import annotations
@@ -38,9 +43,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # and the sibling E8 r
 import n6_e8_report as e8  # noqa: E402
 from jarvis.dora_screen import Deny, load_deny, screen  # noqa: E402
 from jarvis.n6_kpi import (  # noqa: E402
-    SLICE_END_FIELDS, KpiRow, LimitedEvent, SliceEnd, limited_events, rows as read_rows, slice_ends)
+    ORIGINS, SLICE_END_FIELDS, SOURCES, KpiRow, LimitedEvent, SliceEnd, limited_events, rows as read_rows,
+    slice_ends)
 
 MISSING = "missing"
+# Same value as scripts/n6_m6_run.PINNED_SHA (N6M6SCEN1); a scenario edit with a recomputed
+# in-file sha256 is still refused here.
+M6_PINNED_SHA = "a9531bcaaa23fcc04ee5c0c1e28b3e9dcc904ac560d5f427d32dd606ca1afc2a"
+M6_CELLS = ("passed", "post_accept_defects", "security_incidents")
+_INT64 = 2**63  # SQLite INTEGER range; anything outside it is not a stored KPI value
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 OUT_NAME = "n6_judge_packet.md"  # not N6JUDGEPACK1.md: that is the lane report
 FORBIDDEN = (("dev", "n6", "acceptance"), ("build", "conveyor"))
@@ -250,7 +261,57 @@ def _end(end: SliceEnd, deny: Deny | None = None) -> str:
             + " ".join(cells))
 
 
-def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str:
+def _m6_sha(doc: dict[str, object]) -> str:
+    """Canonical JSON sha256 without the sha256 key, as scripts/n6_m6_run.canonical_sha."""
+    body = {k: v for k, v in doc.items() if k != "sha256"}
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _no_constant(name: str) -> object:
+    raise ValueError(f"{name} is not JSON")
+
+
+def load_m6(path: Path, root: Path) -> list[dict[str, str]]:
+    """The pinned M6 scenarios; PackError on a missing/unreadable/non-JSON file or any edit."""
+    resolved = _not_operator(path, root)
+    try:
+        doc: object = json.loads(resolved.read_bytes().decode("utf-8"), parse_constant=_no_constant)
+    except (OSError, ValueError, RecursionError) as error:  # UnicodeDecodeError is a ValueError
+        raise PackError(f"refused: M6 scenarios unreadable or not JSON ({type(error).__name__})") from error
+    if type(doc) is not dict or type(cast(dict[str, object], doc).get("sha256")) is not str:
+        raise PackError("refused: M6 scenarios carry no sha256")
+    pinned = cast(dict[str, object], doc)
+    if not pinned["sha256"] == _m6_sha(pinned) == M6_PINNED_SHA:
+        raise PackError("refused: M6 scenarios sha256 does not match the pinned hash")
+    return cast(list[dict[str, str]], pinned["scenarios"])  # shape fixed by the pin
+
+
+def _m6_cell(field: str, value: object) -> str:
+    """An exact stored value or 'unknown': never a guess, never PASS."""
+    if field == "passed":
+        return f"passed={'yes' if value else 'no'}" if type(value) is bool else "passed=unknown"
+    if field == "origin":
+        return f"origin={value}" if type(value) is str and value in ORIGINS else "origin=unknown"
+    if type(value) is int and -_INT64 <= value < _INT64:
+        return f"{field}={value}"
+    return f"{field}=unknown"
+
+
+def _m6(scenarios: list[dict[str, str]], by: dict[tuple[str, str], KpiRow]) -> list[str]:
+    lines = ["", f"## M6 scenarios (pinned sha256 {M6_PINNED_SHA}; observed cells only, no verdict)",
+             "KPI rows match by slice_id = scenario id; a scenario with no row reads unknown."]
+    for s in scenarios:
+        sid = s["id"]
+        lines.append(f"SCENARIO {_v(sid)} title={_v(s['title'])} expect={_v(s['expect'])}")
+        found = [(src, by[(sid, src)]) for src in SOURCES if (sid, src) in by]
+        lines += [f"  {src}: " + " ".join(_m6_cell(f, getattr(row, f)) for f in (*M6_CELLS, "origin"))
+                  for src, row in found] or ["  observed: unknown (no KPI row)"]
+    return lines
+
+
+def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
+          scenarios: Path | None = None) -> str:
     """The packet text; raises PackError (nothing written) on any refused input."""
     set_path = _not_operator(acceptance_set, root)
     _not_operator(set_path.parent / e8.SUMS_NAME, root)  # load_set reads it too
@@ -258,6 +319,7 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str
         pinned, slice_ids = e8.load_set(set_path)
     except e8.SetError as error:
         raise PackError(f"refused: acceptance set: {error}") from error
+    m6 = load_m6(scenarios or root / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json", root)
     rows, limited, ends = _kpi(kpi_db, root)
     groups, base_sha = _baseline(baseline, root)
     code, e8_text = e8.report(rows, set_path, limited)
@@ -293,6 +355,7 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path) -> str
     # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
     deny = load_deny()  # once, not per cell
     lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e, deny) for e in ends] or ["veri yok"])
+    lines += _m6(m6, by)
     lines += ["", "## E8 report (output of scripts/n6_e8_report.py, verbatim)",
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
     lines += [f"    {line}" for line in e8_text.splitlines()]
@@ -382,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kpi", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--scenarios", type=Path)
     args = parser.parse_args(argv)
     root = cast(Path, args.root).resolve()
     acceptance_set = cast(Path | None, args.acceptance_set) or root / "dev" / "n6" / "acceptance" / e8.SET_NAME
@@ -390,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
     out = cast(Path | None, args.out) or root / "build" / "reports" / OUT_NAME
     try:
         _guard(out, root)  # refuse a bad target before reading anything
-        digest = write(build(acceptance_set, kpi, baseline, root), out, root)
+        digest = write(build(acceptance_set, kpi, baseline, root, cast(Path | None, args.scenarios)), out, root)
     except (PackError, ValueError, OSError, sqlite3.Error, RecursionError) as error:  # KpiError is a ValueError
         _say(f"REFUSED: {error}")
         return 2

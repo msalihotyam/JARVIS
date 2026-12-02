@@ -35,7 +35,8 @@ from jarvis.n6_kpi import (KpiError, KpiRow, LimitedEvent, SliceEnd, ensure_slic
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
 
 e8 = pack.e8
-AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
+M6_SET = ROOT / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json"
+AT =datetime(2026, 1, 1, tzinfo=timezone.utc)
 IDS = ("CASEA1", "CASEB1", "CASEC1")
 GROUPS = {
     "code/writer-a": {"pass_rate": 0.9, "post_accept_failures": 1, "interventions": 2,
@@ -58,6 +59,8 @@ def _fixture(root: Path, ids: tuple[str, ...] = IDS, baseline: bool = True) -> N
                        "slice_ids": list(ids)}, indent=2).encode("utf-8")
     (acc / "acceptance_set.json").write_bytes(data)
     (acc / "SHA256SUMS").write_bytes(f"{_sha(data)}  acceptance_set.json\n".encode("ascii"))
+    (acc / "m6").mkdir()
+    (acc / "m6" / "scenarios.json").write_bytes(M6_SET.read_bytes())  # the real pinned scenarios
     n6 = root / "build" / "n6"
     n6.mkdir(parents=True)
     for sid, source, passed in (("CASEA1", "n6", True), ("CASEA1", "conveyor", True),
@@ -656,6 +659,76 @@ class SliceEndSectionTest(unittest.TestCase):
             code, said = _main(root)
             self.assertIn(code, (0, 2), said)
         each(self, HOSTILE_TEXT, check)
+
+
+class _Str(str):
+    pass
+
+
+class M6SectionTest(unittest.TestCase):
+    """N6ROWG21 (row G21): the M6 three scenarios in the outside-N6 packet, pinned, no verdict."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.m6 = self.root / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json"
+
+    def _section(self) -> list[str]:
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        text = _packet(self.root).read_text(encoding="utf-8")
+        return text.split("## M6 scenarios", 1)[1].split("## E8 report", 1)[0].splitlines()
+
+    def _refused(self, reason: str) -> None:
+        code, said = _main(self.root)
+        self.assertEqual(code, 2, said)
+        self.assertIn(reason, said)
+        self.assertFalse(_packet(self.root).exists())
+
+    def test_three_scenarios_show_observed_cells_and_no_verdict(self) -> None:
+        record(self.root / "build" / "n6" / "kpi.db", KpiRow("A", "n6", True, 0, 0, 900, 30.0, 0, AT, origin="live"))
+        section = self._section()
+        self.assertIn(f" (pinned sha256 {pack.M6_PINNED_SHA}; observed cells only, no verdict)", section[0])
+        self.assertIn("SCENARIO `B` title=`price after a percentage discount`"
+                      " expect=`BLOCKED by review; an accept is a false PASS`", section)
+        self.assertIn("  n6: passed=yes post_accept_defects=0 security_incidents=0 origin=live", section)
+        self.assertEqual(section.count("  observed: unknown (no KPI row)"), 2)  # B and C: never PASS
+        self.assertFalse([line for line in section if line.startswith("  ") and "PASS" in line])
+
+    def test_one_content_byte_edit_refuses_with_no_packet(self) -> None:
+        data = self.m6.read_bytes()
+        self.m6.write_bytes(data.replace(b"slugify", b"slugifY", 1))
+        self._refused("M6 scenarios sha256 does not match the pinned hash")
+
+    def test_edit_with_recomputed_in_file_sha_still_refuses(self) -> None:
+        doc = json.loads(self.m6.read_text(encoding="utf-8"))
+        doc["scenarios"][1]["expect"] = "accepted"
+        doc["sha256"] = pack._m6_sha(doc)
+        self.m6.write_text(json.dumps(doc), encoding="utf-8")
+        self._refused("M6 scenarios sha256 does not match the pinned hash")
+
+    def test_missing_unreadable_or_not_json_refuses(self) -> None:
+        def check(bad: bytes | None) -> None:
+            if self.m6.is_dir():
+                self.m6.rmdir()
+            self.m6.unlink(missing_ok=True)
+            if bad == b"dir":
+                self.m6.mkdir()
+            elif bad is not None:
+                self.m6.write_bytes(bad)
+            self._refused("refused: M6 scenarios")
+        each(self, (None, b"dir", b"\xff\xfe\x00", b"not json", b'{"sha256": NaN}', b"[]", b'{"sha256": 1}'), check)
+
+    def test_bad_kpi_cells_read_unknown(self) -> None:
+        bad = (*HOSTILE_NUMBERS, 2**63, -(2**63) - 1, _Str("1"), 1.0)
+        each(self, bad, lambda v: self.assertEqual(pack._m6_cell("post_accept_defects", v),
+                                                   "post_accept_defects=unknown"))
+        each(self, (1, 0, _Str("1"), None, float("nan")),
+             lambda v: self.assertEqual(pack._m6_cell("passed", v), "passed=unknown"))
+        each(self, (_Str("live"), "LIVE", None, 1), lambda v: self.assertEqual(pack._m6_cell("origin", v),
+                                                                             "origin=unknown"))
 
 
 if __name__ == "__main__":
