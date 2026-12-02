@@ -842,5 +842,80 @@ class KpiCellTypeTest(unittest.TestCase):
         self._refused()
 
 
+class BadRowExcludedTest(unittest.TestCase):
+    """N6ROWG21FIX2: a row with an unknown cell never reaches the E8 report or the measures table.
+    Each test fails if either filter in build() is removed (the row would pair CASEA1 and count)."""
+
+    setUp = KpiCellTypeTest.setUp
+    _set = KpiCellTypeTest._set
+    _untyped = KpiCellTypeTest._untyped
+
+    def _sections(self) -> tuple[list[str], list[str]]:
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        text = _packet(self.root).read_text(encoding="utf-8")
+        e8_part = text.split("## E8 report", 1)[1].split("## E8 measures vs N6BASE1", 1)
+        e8_lines = [line.strip() for line in e8_part[0].splitlines()]
+        table = e8_part[1].split("## Open disagreements", 1)[0].splitlines()
+        return e8_lines, table
+
+    def _left_out(self, sid: str = "CASEA1", src: str = "n6") -> None:
+        e8_lines, table = self._sections()
+        self.assertIn("PAIRED: 1 CASEB1", e8_lines)
+        self.assertIn("UNPAIRED (not counted): CASEA1 CASEC1", e8_lines)
+        self.assertIn("REASON: set slice CASEA1 lacks an n6 or conveyor row", e8_lines)
+        self.assertFalse([line for line in e8_lines if "post_accept_defects is worse" in line], e8_lines)
+        self.assertTrue(any(line.startswith("- post_accept_defects: n6 (set)=0; conveyor (set)=0;") for line in table), table)
+        self.assertTrue(any(line.startswith("- n: n6 (set)=1; conveyor (set)=1;") for line in table), table)
+        self.assertIn(f"KPI row `{sid}`/`{src}`:", _packet(self.root).read_text(encoding="utf-8"))
+
+    def test_control_clean_row_pairs_and_counts(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:  # an INTEGER: a good cell, so the row counts
+            c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1 WHERE slice_id = 'CASEA1' AND source = 'n6'")
+        e8_lines, table = self._sections()
+        self.assertIn("PAIRED: 2 CASEA1 CASEB1", e8_lines)
+        self.assertIn("REASON: post_accept_defects is worse: n6 1 vs conveyor 0", e8_lines)
+        self.assertTrue(any(line.startswith("- post_accept_defects: n6 (set)=1; conveyor (set)=0;") for line in table), table)
+        self.assertTrue(any(line.startswith("- n: n6 (set)=2; conveyor (set)=2;") for line in table), table)
+
+    def test_real_fraction_on_the_n6_row_stays_out_of_e8_and_the_table(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1.5 WHERE slice_id = 'CASEA1' AND source = 'n6'")
+        self._left_out()
+
+    def test_real_fraction_on_the_conveyor_row_stays_out_of_e8_and_the_table(self) -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET post_accept_defects = 1.5 WHERE slice_id = 'CASEA1' AND source = 'conveyor'")
+        self._left_out(src="conveyor")
+
+    def test_passed_two_stays_out_of_e8_and_the_table(self) -> None:
+        self._untyped()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET passed = 2 WHERE slice_id = 'CASEA1' AND source = 'n6'")
+        self._left_out()
+
+    def test_text_digit_stays_out_of_e8_and_the_table(self) -> None:
+        self._untyped()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET security_incidents = '0' WHERE slice_id = 'CASEA1' AND source = 'n6'")
+        self._left_out()
+
+    def test_blob_on_the_conveyor_row_stays_out_of_e8_and_the_table(self) -> None:
+        self._untyped()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET finish_seconds = ? WHERE slice_id = 'CASEA1' AND source = 'conveyor'",
+                      (b"60",))
+        self._left_out(src="conveyor")
+
+    def test_bad_row_outside_the_set_is_not_listed_outside_set(self) -> None:
+        # a clean partner row: the filter is keyed on (slice_id, source), so it stays listed
+        record(self.db, KpiRow("OTHER1", "conveyor", True, 0, 0, 900, 30.0, 0, AT, origin="live"))
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("UPDATE n6_kpi_row SET quota_tokens = 0.5 WHERE slice_id = 'OTHER1' AND source = 'n6'")
+        e8_lines, _ = self._sections()
+        self.assertIn("OUTSIDE SET (not counted): A/n6 OTHER1/conveyor", e8_lines)
+        self.assertIn("PAIRED: 2 CASEA1 CASEB1", e8_lines)
+
+
 if __name__ == "__main__":
     unittest.main()
