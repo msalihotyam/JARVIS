@@ -1005,6 +1005,24 @@ class FaceNoticeTest(unittest.TestCase):
         face.refresh()
         self.assertEqual((len(fired), face.notices), (2, {}))
 
+    def test_failed_type_change_not_hidden_by_cache(self):  # FACEVIEWNOTICE1BFIX: Row == equates 1/1.0 and True
+        class One(int):
+            pass
+        err = view.notice_view.for_row({"entry_id": "1", "failed": True}, False)
+        for old, new in ((1, True), (1.0, True), (One(1), True), (True, 1), (True, 1.0), (True, One(1)),
+                         (True, False), (False, 0), (0, False)):
+            with self.subTest(old=old, new=new):
+                face = view.FaceView(Script(lambda: vm(row(1, failed=old)), lambda: vm(row(1, failed=new)),
+                                            lambda: vm(row(1, failed=new))), Clock())
+                self.assertEqual(face.notices, {"1": err} if old is True else {})
+                fired = []
+                face.noticesChanged.connect(lambda: fired.append(1))
+                face.refresh()
+                want = {"1": err} if new is True else {}
+                self.assertEqual((face.notices, len(fired)), (want, int((old is True) != (new is True))))
+                face.refresh()  # same record again: no signal, same notices
+                self.assertEqual((face.notices, len(fired)), (want, int((old is True) != (new is True))))
+
     def test_folded_rows_carry_no_notice(self):  # acceptance 3, negative 4
         rows = [row(0, failed=True), *(row(i) for i in range(1, view.ROW_CAP + 1)), row(view.ROW_CAP + 1, failed=True)]
         face = view.FaceView(Script(lambda: vm(*rows)), Clock())

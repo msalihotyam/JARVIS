@@ -235,6 +235,7 @@ class FaceView(QObject):
     def _convert(self, row):
         hit = self._cache.get(row.entry_id) if type(row) is port.Row and type(row.entry_id) is str else None
         if hit is not None and hit[0] == row:
+            self._cache[row.entry_id] = (row, hit[1])  # keep the current record: Row == equates 1 and True, notices read it
             return hit[1]
         out = row_dict(row)
         if out is not None:
