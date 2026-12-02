@@ -335,6 +335,48 @@ class FixTest(unittest.TestCase):  # FACEVIEWDICT1FIX
             v.close()
             v.deleteLater()
 
+    def test_header_names_the_dict_moods(self):  # FACEVIEWDICT1FIX2 F2: fallback word when face.status is absent
+        from PySide6.QtCore import Property, QObject, QUrl, Signal as QtSignal
+        from PySide6.QtQuick import QQuickView
+        toks = make()[0].tokens
+
+        class HeadFace(QObject):
+            changed = QtSignal()
+
+            def __init__(self):
+                super().__init__()
+                self._ring, self._link = "idle", "ok"
+
+            def put(self, ring, link="ok"):
+                self._ring, self._link = ring, link
+                self.changed.emit()
+
+            tokens = Property("QVariantMap", lambda self: toks, constant=True)
+            ring = Property(str, lambda self: self._ring, notify=changed)
+            link = Property(str, lambda self: self._link, notify=changed)
+            focusLabel = Property(str, lambda self: "", constant=True)
+
+        face, v, warnings = HeadFace(), QQuickView(), []
+        v.engine().warnings.connect(lambda found: warnings.extend(w.toString() for w in found))
+        v.rootContext().setContextProperty("face", face)
+        v.resize(900, 56)
+        v.setSource(QUrl.fromLocalFile(str(ROOT / "jarvis" / "face" / "qml" / "Header.qml")))
+        APP.processEvents()
+        try:
+            self.assertEqual(v.status(), QQuickView.Status.Ready, warnings)
+            word = v.rootObject().findChild(QObject, "statusWord")
+            for ring, link, want in (("listening", "ok", "Dinliyor"), ("transcribing", "ok", "Yazıya çevriliyor"),
+                                     ("thinking", "ok", "Düşünüyor"), ("idle", "ok", "Hazır"),
+                                     ("Listening", "ok", "Hazır"), ("listening ", "ok", "Hazır"),
+                                     ("", "ok", "Hazır"), ("listening", "unreachable", "Predator'a ulaşılamıyor")):
+                face.put(ring, link)
+                APP.processEvents()
+                self.assertEqual(word.property("text"), want, (ring, link))
+            self.assertEqual(warnings, [])
+        finally:
+            v.close()
+            v.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

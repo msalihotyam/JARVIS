@@ -16,7 +16,9 @@ Item {
     readonly property string mood: typeof face.ring === "string" ? face.ring : "idle"
     readonly property string word: face.link === "unreachable" ? "Predator'a ulaşılamıyor"
         : mood === "needs_you" ? "Senden bekliyor"
-        : (mood === "thinking" || mood === "understanding") ? "Düşünüyor" : "Hazır"
+        : (mood === "thinking" || mood === "understanding") ? "Düşünüyor"
+        : mood === "listening" ? "Dinliyor"
+        : mood === "transcribing" ? "Yazıya çevriliyor" : "Hazır"   // DictBind ring words
     implicitHeight: headHeight
     height: headHeight
 

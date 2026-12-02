@@ -102,20 +102,26 @@ class Face(QObject):
     """The fake `face`: tokens, rows, the rest of the contract, and the eight slots, each call recorded."""
 
     talkChanged = Signal()
+    readAloudChanged = Signal()
 
     def __init__(self, rows: Rows, talk: bool = False) -> None:
         super().__init__()
-        self._rows, self._talk, self.calls = rows, talk, []
+        self._rows, self._talk, self._read, self.calls = rows, talk, False, []
 
     def set_talk(self, on: bool) -> None:
         self._talk = on
         self.talkChanged.emit()
+
+    def set_read_aloud(self, on: bool) -> None:
+        self._read = on
+        self.readAloudChanged.emit()
 
     tokens = Property("QVariantMap", lambda self: TOKENS, constant=True)
     rows = Property(QObject, lambda self: self._rows, constant=True)
     composer = Property("QVariantMap", lambda self: dict(COMPOSER), constant=True)
     link = Property(str, lambda self: "ok", constant=True)
     talkAvailable = Property(bool, lambda self: self._talk, notify=talkChanged)
+    readAloudAvailable = Property(bool, lambda self: self._read, notify=readAloudChanged)
     attachAvailable = Property(bool, lambda self: False, constant=True)
     levels = Property("QVariantList", lambda self: [], constant=True)
 
@@ -570,7 +576,10 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual((len(self.shown(blocks)), collapse.childItems()[0].property("text")), (3, "Daralt"))
         self.click(self.one("copyButton"))
         self.assertEqual(self.items("readAloudButton"), [])
-        self.face.set_talk(True)
+        self.face.set_talk(True)                  # dictation on is not read-aloud (FACEVIEWDICT1FIX F4)
+        pump()
+        self.assertEqual(self.items("readAloudButton"), [])
+        self.face.set_read_aloud(True)
         pump()
         self.click(self.one("readAloudButton"))
         self.assertEqual(self.face.calls, [("copyText", "j0"), ("talkToggle", "j0")])

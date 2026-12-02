@@ -333,7 +333,8 @@ _BANNED = re.compile(r'Clipboard|clipboard|grabWindow|grabToImage|FileDialog|Fol
                      r'QtWebSockets|WebSocket|https?://|jarvis\.db|import\s+"\.\./|bridge\.')
 COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections"}
 FACE_NAMES = {"tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
-              "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections"}
+              "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
+              "notices", "noticeAction", "composerCursor"}   # FACEVIEWDICT1FIX: dict notice + caret
 
 
 def _view(name: str, keep_strings: bool = False) -> str:
