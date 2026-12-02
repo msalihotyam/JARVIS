@@ -916,6 +916,40 @@ class FaceTopicTest(unittest.TestCase):
         self.assertEqual((sent, inner, face.lastRefusal), (["topic_open"], [None, None], "topic gone"))
         self.assertEqual((self.flags(face), face.unavailable), ((False, False), {"topicOpen": 1, "recap": 1}))
 
+    def test_topics_copy_cannot_widen_the_allow_list(self):  # FACEVIEWTOPIC1FIX F3
+        face, s = self.make()
+        before = face.topics
+        t = face.topics
+        t["items"].append({"topicId": "forged"})
+        t["items"][0]["topicId"] = "forged2"  # t1 is items[0]
+        t["items"][0].clear()
+        self.assertEqual(face.topics, before)
+        for forged in ("forged", "forged2"):
+            self.assertEqual(face.topicOpen(forged).reason, "unknown_topic")
+        self.assertIsNone(face.topicOpen("t1"))
+        self.assertEqual([(c.name, c.topic_id) for c in s.commands], [("topic_open", "t1")])
+
+    def test_flags_changed_handler_sees_the_new_view_model(self):  # FACEVIEWTOPIC1FIX F4
+        face, s = self.make(raw_vm(link="unreachable", topics=None), self.on)
+        seen = []
+        face.flagsChanged.connect(lambda: seen.append((face.link, face.topicOpen("t1"), face.recap())))
+        face.refresh()
+        self.assertEqual(seen, [("ok", None, None)])
+        self.assertEqual([c.name for c in s.commands], ["topic_open", "recap"])
+
+    def test_flags_changed_survives_a_raise_after_the_flip(self):  # FACEVIEWTOPIC1FIX F2 probe P10
+        face, s = self.make(raw_vm(), self.on)
+        real = face._set_link
+        def flaky(link):
+            if link != "unreachable":
+                raise RuntimeError("late raise")
+            real(link)
+        face._set_link = flaky
+        n = []
+        face.flagsChanged.connect(lambda: n.append(face.topicSwitchAvailable))
+        face.refresh()
+        self.assertEqual((n, face.link), ([True], "unreachable"))  # flags committed, so the signal must still go
+
     def test_service_refusing_or_raising(self):  # negative 5
         class Raising(port.FakeService):
             def send(self, d):

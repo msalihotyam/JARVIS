@@ -249,6 +249,7 @@ class FaceView(QObject):
             vm = exc
         t1 = self._clock()
         late = t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS
+        flipped = False
         try:
             if late or type(vm) is not port.ViewModel or type(vm.rows) not in (tuple, list):
                 self._reason = _wire_reason(vm)
@@ -266,14 +267,14 @@ class FaceView(QObject):
             self._rows.apply(new)
             self._vm = vm
             flags = {k: getattr(vm, k, False) is True for k in self._flags}  # identity: 1 or a bool subclass is off
-            if flags != self._flags:
-                self._flags = flags
-                self.flagsChanged.emit()
+            flipped, self._flags = flags != self._flags, flags
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
         except Exception:
             self._set_link("unreachable")
+        if flipped:  # after link and panes, and past a raise: self._flags is already committed
+            self.flagsChanged.emit()
 
     def _set_link(self, link):
         want, changed = "ok" if link == "ok" else "unreachable", link != self._link
@@ -557,7 +558,8 @@ class FaceView(QObject):
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
-    topics = Property("QVariantMap", lambda self: dict(self._topics), notify=topicsChanged)
+    topics = Property("QVariantMap", lambda self: {k: [dict(i) for i in v] if k == "items" else v for k, v in self._topics.items()},
+                      notify=topicsChanged)  # items copied too: they are topicOpen's allow-list (flat dicts from to_face)
     cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)
     recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
     topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
