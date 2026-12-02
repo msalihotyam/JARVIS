@@ -731,5 +731,116 @@ class M6SectionTest(unittest.TestCase):
                                                                              "origin=unknown"))
 
 
+class KpiCellTypeTest(unittest.TestCase):
+    """N6ROWG21FIX: a stored KPI cell n6_kpi.rows would coerce (0.9 -> 0, '5' -> 5, 2 -> True)
+    reads unknown end to end; a non-finite one refuses with exit 2 and no packet. Each test edits
+    the real temp kpi.db with sqlite3 after record(), then runs main()."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        _fixture(self.root)
+        self.db = self.root / "build" / "n6" / "kpi.db"
+        record(self.db, KpiRow("A", "n6", True, 0, 0, 900, 30.0, 0, AT, origin="live"))
+
+    def _set(self, field: str, value: object, sid: str = "A") -> None:
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute(f"UPDATE n6_kpi_row SET {field} = ? WHERE slice_id = ?", (value, sid))
+
+    def _untyped(self) -> None:
+        """A hand-made n6_kpi_row: same columns, no affinity, no CHECK."""
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            cols = [r[1] for r in c.execute("PRAGMA table_info(n6_kpi_row)")]
+            c.execute("ALTER TABLE n6_kpi_row RENAME TO old")
+            c.execute(f"CREATE TABLE n6_kpi_row ({', '.join(cols)})")
+            c.execute("INSERT INTO n6_kpi_row SELECT * FROM old")
+            c.execute("DROP TABLE old")
+
+    def _unknown(self, field: str) -> str:
+        code, said = _main(self.root)
+        self.assertEqual(code, 0, said)
+        text = _packet(self.root).read_text(encoding="utf-8")
+        self.assertIn(f"{field} not stored as a number of its type; read unknown", text)
+        return text
+
+    def _m6_line(self, text: str) -> str:
+        return next(line for line in text.split("## M6 scenarios", 1)[1].splitlines() if line.startswith("  n6: "))
+
+    def _refused(self) -> None:
+        code, said = _main(self.root)
+        self.assertEqual(code, 2, said)
+        self.assertIn("refused: the KPI database", said)
+        self.assertNotIn("Traceback", said)
+        self.assertNotIn("inf", said.replace("refused", ""))
+        self.assertFalse(_packet(self.root).exists())
+
+    def test_real_fraction_security_incidents_reads_unknown_not_zero(self) -> None:
+        self._set("security_incidents", 0.9)
+        text = self._unknown("security_incidents")
+        self.assertEqual(self._m6_line(text), "  n6: passed=yes post_accept_defects=0 security_incidents=unknown origin=live")
+
+    def test_real_fraction_post_accept_defects_on_a_pinned_case_reads_unknown_not_one(self) -> None:
+        self._set("post_accept_defects", 1.5, "CASEA1")
+        text = self._unknown("post_accept_defects")
+        case = text.split("\nCASE ", 2)[1].splitlines()  # first case is CASEA1
+        self.assertIn("CASEA1", case[0])
+        self.assertIn("n6: passed=yes post_accept_defects=unknown salih_interventions=1", case[1])
+
+    def test_text_digit_in_a_hand_made_table_reads_unknown(self) -> None:
+        self._untyped()
+        self._set("security_incidents", "5")
+        self.assertIn("security_incidents=unknown", self._m6_line(self._unknown("security_incidents")))
+
+    def test_blob_cell_reads_unknown(self) -> None:
+        self._untyped()
+        self._set("post_accept_defects", b"5")
+        self.assertIn("post_accept_defects=unknown", self._m6_line(self._unknown("post_accept_defects")))
+
+    def test_passed_two_in_a_hand_made_table_reads_unknown_not_yes(self) -> None:
+        self._untyped()
+        self._set("passed", 2)
+        self.assertIn("passed=unknown", self._m6_line(self._unknown("passed")))
+
+    def test_huge_text_integer_stored_real_reads_unknown(self) -> None:
+        self._set("security_incidents", "99999999999999999999")
+        self.assertIn("security_incidents=unknown", self._m6_line(self._unknown("security_incidents")))
+
+    def test_inf_count_on_a_pinned_case_refuses(self) -> None:
+        self._set("security_incidents", float("inf"), "CASEA1")
+        self._refused()
+
+    def test_inf_count_on_an_unrelated_slice_refuses(self) -> None:
+        self._set("quota_tokens", float("inf"), "OTHER1")
+        self._refused()
+
+    def test_negative_inf_finish_seconds_in_a_hand_made_table_refuses(self) -> None:
+        self._untyped()  # the real table's CHECK finish_seconds >= 0 already refuses -inf
+        self._set("finish_seconds", float("-inf"))
+        self._refused()
+
+    def test_inf_passed_in_a_hand_made_table_refuses_not_yes(self) -> None:
+        self._untyped()
+        self._set("passed", float("inf"))
+        self._refused()
+
+    def test_null_count_in_a_hand_made_table_refuses_without_a_traceback(self) -> None:
+        self._untyped()
+        self._set("salih_interventions", None)
+        self._refused()
+
+    def test_duplicate_row_with_a_bad_cell_still_refuses(self) -> None:
+        self._untyped()
+        with contextlib.closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("INSERT INTO n6_kpi_row SELECT * FROM n6_kpi_row WHERE slice_id = 'CASEA1' AND source = 'n6'")
+        self._set("security_incidents", 0.5, "CASEA1")
+        self._refused()
+
+    def test_text_finish_seconds_in_a_hand_made_table_refuses(self) -> None:
+        self._untyped()
+        self._set("finish_seconds", "abc")
+        self._refused()
+
+
 if __name__ == "__main__":
     unittest.main()

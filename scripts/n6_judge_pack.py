@@ -144,9 +144,36 @@ def _plain_sidecar(path: Path, root: Path) -> bool:
     return True
 
 
-def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, ...], tuple[SliceEnd, ...]]:
-    """Rows, limited events and slice end rows from a private copy of ``db``: sqlite never opens
-    beside the source (a WAL open would create or write -shm/-wal there, through any planted link)."""
+INT_CELLS = ("passed", "post_accept_defects", "salih_interventions", "quota_tokens", "security_incidents")
+Bad = dict[tuple[str, str], frozenset[str]]
+
+
+def _bad_cells(connection: sqlite3.Connection) -> Bad:
+    """(slice_id, source) -> numeric cells as stored that n6_kpi.rows would coerce (0.9 -> 0,
+    '5' -> 5, passed 2 -> True): they read unknown. A non-finite one refuses (int(inf) overflows)."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                          " AND name = 'n6_kpi_row'").fetchone() is None:
+        return {}
+    fields = (*INT_CELLS, "finish_seconds")
+    bad: dict[tuple[str, str], set[str]] = {}
+    query = "SELECT slice_id, source, " + ", ".join(f"typeof({f}), {f}" for f in fields) + " FROM n6_kpi_row"
+    for sid, src, *cells in connection.execute(query):
+        for field, kind, value in zip(fields, cells[::2], cells[1::2]):
+            if kind == "real" and not math.isfinite(value):
+                raise PackError("refused: the KPI database holds a non-finite number")
+            if field == "finish_seconds":
+                ok = kind in ("integer", "real")
+            else:
+                ok = kind == "integer" and (field != "passed" or value in (0, 1))
+            if not ok:
+                bad.setdefault((str(sid), str(src)), set()).add(field)  # str() as n6_kpi.rows keys it
+    return {key: frozenset(cells) for key, cells in bad.items()}
+
+
+def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, ...], tuple[SliceEnd, ...], Bad]:
+    """Rows, limited events, slice end rows and unknown cells from a private copy of ``db``: sqlite
+    never opens beside the source (a WAL open would create or write -shm/-wal there, through any
+    planted link)."""
     source = _not_operator(db, root)
     if not source.is_file():
         raise PackError(f"refused: no KPI database {db.name}")
@@ -167,9 +194,13 @@ def _kpi(db: Path, root: Path) -> tuple[tuple[KpiRow, ...], tuple[LimitedEvent, 
                 Path(tmp, "kpi.db" + suffix).write_bytes(sidecar.read_bytes())
         try:
             with closing(sqlite3.connect(copy)) as connection:
+                bad = _bad_cells(connection)
                 ends = slice_ends(connection)
-            return read_rows(copy), limited_events(copy), ends
-        except (sqlite3.Error, ValueError):  # KpiError is a ValueError
+            return read_rows(copy), limited_events(copy), ends, bad
+        except PackError:
+            raise
+        # KpiError is a ValueError; int(None) of a NULL count is a TypeError
+        except (sqlite3.Error, ValueError, TypeError, OverflowError):
             # a reader error can quote a raw stored value (undecodable or invalid text)
             raise PackError("refused: the KPI database cannot be read") from None
 
@@ -215,13 +246,14 @@ def _num(value: object) -> str:
     raise PackError(f"refused: non-finite value {value!r}")
 
 
-def _row(row: KpiRow | None) -> str:
+def _row(row: KpiRow | None, unknown: frozenset[str] = frozenset()) -> str:
+    """One KPI row; a cell in ``unknown`` (not stored as its type) reads unknown, never coerced."""
     if row is None:
         return MISSING
-    return (f"passed={'yes' if row.passed else 'no'} post_accept_defects={row.post_accept_defects}"
-            f" salih_interventions={row.salih_interventions} quota_tokens={row.quota_tokens}"
-            f" finish_seconds={row.finish_seconds:.4g} security_incidents={row.security_incidents}"
-            f" origin={_v(row.origin)}")
+    cells = {"passed": "yes" if row.passed else "no", "post_accept_defects": row.post_accept_defects,
+             "salih_interventions": row.salih_interventions, "quota_tokens": row.quota_tokens,
+             "finish_seconds": f"{row.finish_seconds:.4g}", "security_incidents": row.security_incidents}
+    return " ".join(f"{f}={'unknown' if f in unknown else v}" for f, v in cells.items()) + f" origin={_v(row.origin)}"
 
 
 def _unsafe(text: str) -> bool:
@@ -298,14 +330,15 @@ def _m6_cell(field: str, value: object) -> str:
     return f"{field}=unknown"
 
 
-def _m6(scenarios: list[dict[str, str]], by: dict[tuple[str, str], KpiRow]) -> list[str]:
+def _m6(scenarios: list[dict[str, str]], by: dict[tuple[str, str], KpiRow], bad: Bad) -> list[str]:
     lines = ["", f"## M6 scenarios (pinned sha256 {M6_PINNED_SHA}; observed cells only, no verdict)",
              "KPI rows match by slice_id = scenario id; a scenario with no row reads unknown."]
     for s in scenarios:
         sid = s["id"]
         lines.append(f"SCENARIO {_v(sid)} title={_v(s['title'])} expect={_v(s['expect'])}")
         found = [(src, by[(sid, src)]) for src in SOURCES if (sid, src) in by]
-        lines += [f"  {src}: " + " ".join(_m6_cell(f, getattr(row, f)) for f in (*M6_CELLS, "origin"))
+        lines += [f"  {src}: " + " ".join(
+            _m6_cell(f, None if f in bad.get((sid, src), ()) else getattr(row, f)) for f in (*M6_CELLS, "origin"))
                   for src, row in found] or ["  observed: unknown (no KPI row)"]
     return lines
 
@@ -320,16 +353,21 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
     except e8.SetError as error:
         raise PackError(f"refused: acceptance set: {error}") from error
     m6 = load_m6(scenarios or root / "dev" / "n6" / "acceptance" / "m6" / "scenarios.json", root)
-    rows, limited, ends = _kpi(kpi_db, root)
+    rows, limited, ends, bad = _kpi(kpi_db, root)
     groups, base_sha = _baseline(baseline, root)
-    code, e8_text = e8.report(rows, set_path, limited)
+    # E8 refuses a duplicate, but the bad-row filter below could hide one from it
+    if len({(r.slice_id, r.source) for r in rows}) != len(rows):
+        raise PackError("refused: the KPI database holds a duplicate row")
+    # fail closed: a row with an unknown cell never feeds the E8 report or the measures table
+    code, e8_text = e8.report(tuple(r for r in rows if (r.slice_id, r.source) not in bad), set_path, limited)
     if code == 2:
         raise PackError(f"refused: the E8 report refused: {e8_text.splitlines()[0]}")
     by = {(r.slice_id, r.source): r for r in rows}
     runs: dict[str, list[LimitedEvent]] = {}
     for event in limited:
         runs.setdefault(event.slice_id, []).append(event)
-    notes: list[str] = []
+    notes = [f"KPI row {_v(sid)}/{_v(src)}: {', '.join(sorted(cells))} not stored as a number of its type;"
+             " read unknown and left out of the E8 report and the measures table" for (sid, src), cells in bad.items()]
     lines = ["# N6 Phase 3 judge packet", "",
              "Laid out for judges outside N6. N6 code decides nothing in this packet: it shows"
              " inputs and observed outputs only, and every verdict line below is blank.", "",
@@ -343,23 +381,24 @@ def build(acceptance_set: Path, kpi_db: Path, baseline: Path, root: Path,
         lines.append("none: the pinned set lists no slice")
     for slice_id in slice_ids:
         n6_row = by.get((slice_id, "n6"))
-        lines += [f"CASE {_v(slice_id)}", f"  n6: {_row(n6_row)}",
-                  f"  conveyor: {_row(by.get((slice_id, 'conveyor')))}",
+        n6_bad = bad.get((slice_id, "n6"), frozenset())
+        lines += [f"CASE {_v(slice_id)}", f"  n6: {_row(n6_row, n6_bad)}",
+                  f"  conveyor: {_row(by.get((slice_id, 'conveyor')), bad.get((slice_id, 'conveyor'), frozenset()))}",
                   "  n6 limited runs: " + ("; ".join(
                       f"{_v(e.run_id)} verdict={_v(e.verdict)} receipt={_v(e.receipt_id)}"
                       for e in runs.get(slice_id, [])) or "none")]
         for event in runs.get(slice_id, []):
-            if n6_row is not None and (event.verdict == "PASS") != n6_row.passed:
+            if n6_row is not None and "passed" not in n6_bad and (event.verdict == "PASS") != n6_row.passed:
                 notes.append(f"{_v(slice_id)}: limited run {_v(event.run_id)} verdict {_v(event.verdict)} but"
                              f" the n6 KPI row says passed={'yes' if n6_row.passed else 'no'}")
     # An absent and an empty n6_slice_end table both read () from n6_kpi.slice_ends: "veri yok".
     deny = load_deny()  # once, not per cell
     lines += ["", "## Per-slice end rows (n6_slice_end)"] + ([_end(e, deny) for e in ends] or ["veri yok"])
-    lines += _m6(m6, by)
+    lines += _m6(m6, by, bad)
     lines += ["", "## E8 report (output of scripts/n6_e8_report.py, verbatim)",
               f"E8 EXIT CODE: {code} (0 ADVANCE, 1 DO-NOT-ADVANCE, as that report computes it)", ""]
     lines += [f"    {line}" for line in e8_text.splitlines()]
-    lines += _table(slice_ids, by, groups, notes)
+    lines += _table(slice_ids, {k: r for k, r in by.items() if k not in bad}, groups, notes)
     reasons = [line[len("REASON: "):] for line in e8_text.splitlines() if line.startswith("REASON: ")]
     disagreements = ([f"E8 reason: {_v(r)}" for r in reasons] + notes + [DEFINITION_NOTE])
     lines += ["", "## Open disagreements (for the judges; none is resolved by code)"]
