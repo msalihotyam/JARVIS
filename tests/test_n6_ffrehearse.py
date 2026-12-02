@@ -525,6 +525,57 @@ class PromoteTests(unittest.TestCase):
         self.assertTrue((box.install / f"failed-{v2}").is_dir())  # kept, never deleted
         self.assertEqual("pass", box.verify_rollback(box.install, v1))
 
+    def test_retry_of_a_failed_sha_is_refused_and_previous_stays_running(self) -> None:
+        box, v1, v2 = self._ready()
+        self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), lambda _a: False, _ten))
+        for probe in (lambda _a: False, _healthy):  # same valid key 1, failing or healthy probe
+            self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), probe, _ten))
+            self.assertEqual("promote", box.receipts[-1].step)
+            self.assertIn("already failed", box.receipts[-1].detail)
+            self.assertEqual(v1, self._version(box))
+            self.assertEqual({"app", "VERSION", "PREVIOUS_VERSION", f"failed-{v2}"},
+                             {p.name for p in box.install.iterdir()})  # no previous: v1 is the live app
+            self.assertEqual("pass", box.verify_rollback(box.install, v1))  # previous still the live app
+
+    def test_a_taken_failed_slot_of_any_kind_is_refused_before_deploy(self) -> None:
+        def dangling(link: Path) -> None:
+            gone = self.base / f"gone-{link.name}"
+            gone.mkdir()
+            _junction(gone, link)
+            gone.rmdir()
+
+        def outside_link(link: Path) -> None:
+            target = self.base / f"out-{link.name}"
+            target.mkdir(exist_ok=True)
+            _junction(target, link)
+
+        plants = {"dir": lambda p: p.mkdir(), "file": lambda p: p.write_bytes(b"x"),
+                  "junction": outside_link, "dangling": dangling}
+
+        def check(kind: str) -> None:
+            box, v1, v2 = self._ready()
+            plants[kind](box.install / f"failed-{v2}")
+            self.assertEqual("refused", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+            self.assertEqual(v1, self._version(box))
+            self.assertEqual({"app", "VERSION", f"failed-{v2}"}, {p.name for p in box.install.iterdir()})
+
+        each(self, list(plants), check)
+
+    def test_an_upper_case_failed_slot_is_refused_when_names_fold_case(self) -> None:
+        box, v1, v2 = self._ready()
+        (box.install / f"FAILED-{v2.upper()}").mkdir()
+        folds = (box.install / f"failed-{v2}").exists()  # NTFS: True; a case-sensitive fs: no collision either
+        self.assertEqual("refused" if folds else "pass",
+                         box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+        if folds:
+            self.assertEqual(v1, self._version(box))
+
+    def test_a_failed_slot_of_another_sha_does_not_block(self) -> None:
+        box, v1, v2 = self._ready()
+        (box.install / f"failed-{v1}").mkdir()
+        self.assertEqual("pass", box.promote(box.install, v2, *_key1(v2), _healthy, _ten))
+        self.assertEqual(v2, self._version(box))
+
     def test_health_must_be_exactly_true_and_a_raising_probe_rolls_back(self) -> None:
         def boom(_app: Path) -> object:
             raise RuntimeError("probe crashed")

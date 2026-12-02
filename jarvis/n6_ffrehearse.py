@@ -428,14 +428,17 @@ class Sandbox:
         One key alone is refused and nothing is written. An installed version must exist to
         fall back to. After the deploy ``health(app)`` must return exactly ``True`` and
         ``schema(app)`` exactly ``10``; anything else, an exception included, rolls back,
-        and the restored version must read schema 10. Never raises on bad input.
+        and the restored version must read schema 10. A sha whose ``failed-<sha>`` slot
+        already exists is refused before anything is written. Never raises on bad input.
         """
         step = "promote"
         refusal = self._target(step, install, self.install) or self._sha(step, sha) or self._no_links(
-            step, "app", "previous", "VERSION")
+            step, "app", "previous", "VERSION", f"failed-{sha}")
         if refusal is not None:
             return refusal
         assert type(sha) is str
+        if os.path.lexists(self.install / f"failed-{sha}"):  # rollback renames app there; a taken slot leaves it live
+            return self._note(step, "refused", "this sha already failed its check (failed slot is taken)")
         from jarvis.n6_pushgate import key1_refusal  # here, not at the top: n6_pushgate imports this module
 
         why, header = key1_refusal(approval_name, approval)
