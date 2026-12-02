@@ -11,7 +11,7 @@ import math
 
 from PySide6.QtCore import QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QTimer, Signal, Slot
 
-from jarvis.face import board_view, card_view, composer, md_blocks, port, remaining, status_word, tokens, topics_view
+from jarvis.face import board_view, card_view, composer, md_blocks, notice_view, port, remaining, status_word, tokens, topics_view
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
@@ -196,6 +196,7 @@ class FaceView(QObject):
     remainingChanged = Signal()
     topicsChanged = Signal()
     cardsChanged = Signal()
+    noticesChanged = Signal()
     flagsChanged = Signal()  # topicSwitchAvailable / recapAvailable
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
@@ -215,6 +216,7 @@ class FaceView(QObject):
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
         self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
         self._cards, self._inflight, self.card_basis_calls = {}, set(), 0  # cardBasis: K7, counted only
+        self._notices, self.notice_action_calls = {}, 0  # noticeAction: no retry command in port, counted only
         self._timer = QTimer(self)  # a child: deleting this object stops it
         self._timer.setInterval(PANE_TICK_MS)
         self._timer.timeout.connect(self._update_panes)
@@ -265,6 +267,13 @@ class FaceView(QObject):
             texts = {k: v[0].text for k, v in cache.items()}
             self._cache, self._texts = cache, texts  # before apply: a row-signal handler's copyText sees the new rows
             self._rows.apply(new)
+            # the cache holds exactly the shown rows: the folded "earlier" row and hidden records get no notice;
+            # retry_available False: port.COMMANDS has no retry command (K8)
+            notices = {eid: n for eid, (r, _) in cache.items()
+                       if (n := notice_view.for_row({"entry_id": eid, "failed": r.failed}, False)) is not None}
+            if notices != self._notices:
+                self._notices = notices
+                self.noticesChanged.emit()
             self._vm = vm
             flags = {k: getattr(vm, k, False) is True for k in self._flags}  # identity: 1 or a bool subclass is off
             flipped, self._flags = flags != self._flags, flags
@@ -357,6 +366,11 @@ class FaceView(QObject):
     def cardBasis(self, card_id):
         """basisAvailable is False (K7): counted only."""
         self.card_basis_calls += 1
+
+    @Slot("QVariant")
+    def noticeAction(self, action_id):
+        """No retry command in port.COMMANDS: never submits, counted only (like cardBasis)."""
+        self.notice_action_calls += 1
 
     @Slot(str)
     def paneTab(self, tab):
@@ -561,6 +575,7 @@ class FaceView(QObject):
     topics = Property("QVariantMap", lambda self: {k: [dict(i) for i in v] if k == "items" else v for k, v in self._topics.items()},
                       notify=topicsChanged)  # items copied too: they are topicOpen's allow-list (flat dicts from to_face)
     cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)
+    notices = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._notices.items()}, notify=noticesChanged)
     recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
     topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
     attachAvailable = Property(bool, lambda self: False, constant=True)

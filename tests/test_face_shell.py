@@ -112,9 +112,9 @@ NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
 # FACEVIEW1 the window's one QML adapter: QtCore plus four pure face siblings, nothing else.
 VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
                 "jarvis.face.tokens", "jarvis.face.status_word", "jarvis.face.board_view", "jarvis.face.remaining",
-                "jarvis.face.topics_view", "jarvis.face.card_view"}
+                "jarvis.face.topics_view", "jarvis.face.card_view", "jarvis.face.notice_view"}
 VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "board_view", "remaining", "topics_view",
-                   "card_view"}
+                   "card_view", "notice_view"}
 # FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},

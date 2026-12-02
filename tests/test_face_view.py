@@ -825,8 +825,8 @@ class FaceCardTest(unittest.TestCase):
 
     def test_static_only_face_imports(self):  # negative 6
         froms = [ln for ln in SOURCE.splitlines() if ln.startswith("from jarvis")]
-        self.assertEqual(froms, ["from jarvis.face import board_view, card_view, composer, md_blocks, port, remaining,"
-                                 " status_word, tokens, topics_view"])
+        self.assertEqual(froms, ["from jarvis.face import board_view, card_view, composer, md_blocks, notice_view, port,"
+                                 " remaining, status_word, tokens, topics_view"])
         self.assertNotIn("talk_" + "card", SOURCE)
 
 
@@ -965,6 +965,66 @@ class FaceTopicTest(unittest.TestCase):
         face, _ = self.make(service=Raising(views=(self.on,)))
         self.assertEqual(face.topicOpen("t1").reason, "service")
         self.assertEqual((face.recap().reason, face.lastRefusal), ("link_unreachable", "link_unreachable"))
+
+
+def presented(*entries):  # real port.Rows, built the way tests/test_face_row_failed.py builds them
+    return port.present(list(entries), {"ring": "idle"}, None, port.MODES[0], "large")
+
+
+def entry(ident, **extra):
+    return {"id": ident, "kind": "text", "who": "jarvis", "text": "t" + str(ident), **extra}
+
+
+class FaceNoticeTest(unittest.TestCase):
+    """FACEVIEWNOTICE1B: face.notices (contract item 22) from port.Row.failed only; noticeAction counted only."""
+
+    def test_notice_kinds_from_real_rows(self):  # acceptance 1, negative 1 (K23: never "secret")
+        got = presented(entry("1", failed=True), entry("2", phone_redacted=True),
+                        entry("3", failed=True, phone_redacted=True), entry("4")).rows
+        self.assertEqual([r.failed for r in got], [True, False, True, False])
+        face = view.FaceView(port.FakeService(views=(vm(*got),)), Clock())
+        notices = face.notices
+        self.assertEqual(set(notices), {"1", "3"})
+        for eid in ("1", "3"):
+            self.assertEqual(notices[eid], view.notice_view.for_row({"entry_id": eid, "failed": True}, False))
+            self.assertEqual((notices[eid]["kind"], notices[eid]["actionId"]), ("error", ""))
+        self.assertNotIn("secret", [n["kind"] for n in notices.values()])
+        self.assertNotIn("phone_redacted", SOURCE)
+
+    def test_recomputed_when_rows_change_signal_only_on_change(self):  # acceptance 1, negative 3
+        a, b = row(1, failed=True), row(2)
+        face = view.FaceView(Script(*([lambda: vm(a, b)] * 101), lambda: vm(a, row(2, failed=True)), lambda: vm(b)),
+                             Clock())
+        fired = []
+        face.noticesChanged.connect(lambda: fired.append(1))
+        for _ in range(100):
+            face.refresh()
+        self.assertEqual((fired, set(face.notices)), ([], {"1"}))
+        face.refresh()
+        self.assertEqual((len(fired), set(face.notices)), (1, {"1", "2"}))
+        face.refresh()
+        self.assertEqual((len(fired), face.notices), (2, {}))
+
+    def test_folded_rows_carry_no_notice(self):  # acceptance 3, negative 4
+        rows = [row(0, failed=True), *(row(i) for i in range(1, view.ROW_CAP + 1)), row(view.ROW_CAP + 1, failed=True)]
+        face = view.FaceView(Script(lambda: vm(*rows)), Clock())
+        self.assertEqual(face.rows.rows[0]["entryId"], view.EARLIER_ID)
+        self.assertEqual(set(face.notices), {str(view.ROW_CAP + 1)})
+
+    def test_notice_action_never_submits(self):  # acceptance 2 and 4, negative 2
+        face = view.FaceView(port.FakeService(views=(vm(row(1, failed=True)),)), Clock())
+        s = face._service
+        face.setConnection("local", "")
+        hostile = ("retry:1", "retry:nope", "retry:", "Retry:1", "../../etc/passwd", "C:\\x\\y", None, 7, 1.5)
+        each(self, hostile, face.noticeAction)
+        self.assertEqual((face.notice_action_calls, s.commands, face.lastRefusal), (len(hostile), [], ""))
+        self.assertNotIn("retry", port.COMMANDS)
+
+    def test_static_only_notice_view_added(self):  # negative 5
+        imports = [ln for ln in SOURCE.splitlines() if ln.startswith(("import ", "from "))]
+        self.assertEqual(imports[0], "import math")
+        self.assertEqual(len(imports), 3)
+        self.assertIn(" md_blocks, notice_view, port, ", imports[2])
 
 
 if __name__ == "__main__":
