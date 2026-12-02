@@ -176,7 +176,8 @@ def _chip(data):
 
 
 def _row(data):
-    _check(_fields(data, port.Row), "row")
+    slots = set(port.Row.__slots__)  # "failed" is optional: absent means False (FACEROWFAILED1)
+    _check(type(data) is dict and slots - {"failed"} <= set(data) <= slots, "row")
     entry_id, card, time = data["entry_id"], data["card_id"], data["time"]
     ok = (
         (entry_id is None or type(entry_id) is int or _shown(entry_id, port.MAX_LABEL_CHARS, False) and entry_id != "")
@@ -189,7 +190,15 @@ def _row(data):
     _check(ok, "row")
     buttons = tuple(tuple(b) if type(b) is list else b for b in data["buttons"])
     _check(buttons in ((), port.BUTTONS) and (card is not None or not buttons), "row")
-    return port.Row(**{**data, "chips": tuple(_chip(c) for c in data["chips"]), "buttons": buttons})
+    chips = tuple(_chip(c) for c in data["chips"])
+    return port.Row(**{**data, "chips": chips, "buttons": buttons, "failed": data.get("failed") is True})
+
+
+def _row_data(row):
+    data = {**_record(row), "chips": [_record(c) for c in row.chips], "buttons": [list(b) for b in row.buttons]}
+    if not row.failed:
+        del data["failed"]  # omitted at the default: rows of a reply that did not fail stay byte-identical
+    return data
 
 
 def _transcripts(items):
@@ -259,7 +268,7 @@ def decode_view(body):
 def encode_view(boot, version, view):
     """Canonical view envelope; WireError("too_large") past MAX_VIEW_BYTES (server answers 500)."""
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
-    _check(all(type(r) is port.Row and type(r.chips) is tuple for r in view.rows), "view")
+    _check(all(type(r) is port.Row and type(r.chips) is tuple and type(r.failed) is bool for r in view.rows), "view")
     _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
     _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")
     _check(all(canonical(getattr(view, name)) for name, canonical in _PANES), "view")
@@ -271,10 +280,7 @@ def encode_view(boot, version, view):
     data["transcripts"] = [_record(t) for t in view.transcripts]
     if not data["transcripts"]:
         del data["transcripts"]  # omitted when empty: views without transcripts stay byte-identical
-    data["rows"] = [
-        {**_record(r), "chips": [_record(c) for c in r.chips], "buttons": [list(b) for b in r.buttons]}
-        for r in view.rows
-    ]
+    data["rows"] = [_row_data(r) for r in view.rows]
     data["open_cards"] = sorted(view.open_cards)
     out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})
     _check(decode_view(out) == (boot, version, view), "view")  # the server never sends what a window refuses

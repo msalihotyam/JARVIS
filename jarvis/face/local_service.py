@@ -228,7 +228,8 @@ def _entries(model):
         rows.append({"id": "in:pc:" + ident, "kind": "text", "who": who, "text": turn["text"]})
         if turn["state"] not in ("pending", "refused") and kind != "refused":
             who = "jarvis" if turn["state"] == "reply" else "system"
-            rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"]})
+            rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"],
+                         "failed": turn["state"] == "failed"})
     return rows
 
 

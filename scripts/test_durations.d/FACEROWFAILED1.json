@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_row_failed.LocalServiceFailedTests": 1.0,
+  "tests.test_face_row_failed.PortImportTests": 1.0,
+  "tests.test_face_row_failed.PresentFailedTests": 1.0,
+  "tests.test_face_row_failed.WireFailedTests": 1.0
+ }
+}
