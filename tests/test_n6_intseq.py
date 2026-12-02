@@ -199,11 +199,12 @@ class N6IntSeqNoStackTests(unittest.TestCase):
             seq = sequence([cand("INT-M", ["m.py"], key="manual"),
                             cand("INT-X", ["x.py"], key=key)], MAIN)
             self.assertEqual(seq.ordered, ("INT-M",))
-            self.assertIn(seq.verdict("INT-X"), (("held", self.STACK),
-                                                 ("unknown", "key is not manual|auto")))
+            # a malformed key is refused at validation, never passed on as auto to the clash rule
+            self.assertEqual(seq.verdict("INT-X"), ("unknown", "key is not manual|auto"))
 
-        each(self, (*HOSTILE_NUMBERS, "Manual", "AUTO", "manual ", "", Auto("auto"), ["auto"]),
-             check)
+        each(self, (*HOSTILE_NUMBERS, "Manual", "AUTO", "manual ", " auto", "auto\n", "",
+                    "аuto", "‮auto", None, b"auto", ["auto"], ("auto",)), check)
+        # only a str subclass equal to "auto" is a real auto key, held by O13
         seq = sequence([cand("INT-M", ["m.py"], key="manual"),
                         cand("INT-X", ["x.py"], key=Auto("auto"))], MAIN)
         self.assertEqual(seq.verdict("INT-X"), ("held", self.STACK))
