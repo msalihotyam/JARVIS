@@ -4,6 +4,7 @@ import ast
 import dataclasses
 import importlib.util
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -238,7 +239,7 @@ class PresenceTests(unittest.TestCase):
         mods |= {n.module.split(".")[0] for n in ast.walk(tree)
                  if isinstance(n, ast.ImportFrom) and n.module}
         self.assertLessEqual(mods, {"__future__", "math", "collections", "dataclasses", "datetime",
-                                     "typing"})
+                                     "typing", "unicodedata"})  # unicodedata: pure, no I/O
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
         for banned in ("now", "today", "time", "monotonic", "system", "Popen", "run",
@@ -415,6 +416,62 @@ class PowerGateTests(unittest.TestCase):
                              "power_switch off", flag)
         self.assertEqual(fake.calls, [])
 
+    def test_neg_equal_refs_of_any_str_subclass_spend_one_approval(self) -> None:
+        import enum
+
+        class E(str, enum.Enum):
+            R = "r"
+
+        class Liar(str):  # every dunder lies: str/hash/eq/strip
+            def __str__(self):
+                return "other"
+
+            def __hash__(self):
+                return id(self)
+
+            def __eq__(self, o):
+                return False
+
+            def strip(self, *a):
+                return "x"
+        variants = (E.R, Liar("r"), " r ", "R", "ｒ")  # Enum, liar, spaces, case, fullwidth
+        for v in variants:
+            fake = Fake()
+            gate = p.PowerGate(fake)
+            self.assertTrue(gate.switch(approval("r"), 0, OWN, ON).switched)
+            self.assertEqual(gate.switch(approval(v), 0, OWN, ON).reason, "approval used", repr(v))
+            self.assertEqual(fake.calls, ["JarvisFocus"], repr(v))
+        self.assertEqual(str(E.R), "E.R")  # the probe's premise: the old key differed
+        with self.assertRaises(ValueError):
+            approval(Liar("  "))  # a lying strip() cannot make a blank ref valid
+        # casefold output can be non-NFKC: canonical caseless equals still spend once
+        fake = Fake()
+        gate = p.PowerGate(fake)
+        self.assertTrue(gate.switch(approval("\xdf́"), 0, OWN, ON).switched)
+        self.assertEqual(gate.switch(approval("sś"), 0, OWN, ON).reason, "approval used")
+        self.assertEqual(fake.calls, ["JarvisFocus"])
+
+    def test_neg_approval_subclass_skipping_checks_is_refused_no_raise(self) -> None:
+        class Bypass(p.PowerApproval):
+            def __post_init__(self):
+                pass
+        fake = Fake()
+        for ref in (123, None, b"r"):
+            res = p.PowerGate(fake).switch(Bypass(AWAY_PROP, ref), 0, OWN, ON)
+            self.assertEqual(res.reason, "no approval", repr(ref))
+        self.assertEqual(fake.calls, [])
+
+    def test_neg_lying_skip_marker_casefold_never_raises(self) -> None:
+        class NoneFold(str):
+            def casefold(self):
+                return None
+        pace = dataclasses.replace(ON, skip_plans=(NoneFold("Çanta"),))
+        self.assertEqual(p.power_skip_reason(0, BAG, pace), p.BAG)
+        self.assertIsNone(p.power_skip_reason(0, OWN, pace))
+        fake = Fake()
+        self.assertEqual(p.PowerGate(fake).switch(approval(), 0, BAG, pace).reason, p.BAG)
+        self.assertEqual(fake.calls, [])
+
 
 class OwnTreeTests(unittest.TestCase):
     # pid -> (parent, image); 50 is a PID-reuse orphan: parent 11 but created before 11
@@ -467,6 +524,38 @@ class OwnTreeTests(unittest.TestCase):
             live[pid + 1000] = (pid, "late.exe")
             return self.created(pid)
         self.assertEqual(sorted(p.own_tree(10, live, created)), [10, 11, 12, 13, 14])
+
+    def test_neg_bad_parent_image_or_pid_types_is_empty_no_raise(self) -> None:
+        from decimal import Decimal
+
+        class Any(int):
+            def __eq__(self, o):
+                return True
+            __hash__ = int.__hash__
+
+        class Exe(str):
+            def __ne__(self, o):
+                return False
+        for bad in (Decimal("sNaN"), True, 1.0, None, "10", Any(10)):
+            snap = {**self.SNAP, 66: (bad, "x.exe")}
+            self.assertEqual(p.own_tree(10, snap, self.created), [], repr(bad))
+            self.assertEqual(p.own_tree(1, {1: (0, "claude.exe"), 2: (bad, "y.exe")},
+                                        self.created), [], repr(bad))
+        for snap in ({Any(10): (1, "claude.exe")}, {10: (1, Exe("evil.exe"))}):
+            self.assertEqual(p.own_tree(10, snap, self.created), [], snap)
+        self.assertEqual(p.own_tree(Any(10), self.SNAP, self.created), [])
+
+    def test_neg_non_numeric_creation_times_not_taken(self) -> None:
+        from decimal import Decimal
+        for t in (True, False, None, "9", Decimal("200"), float("nan"), math.inf, 10**400):
+            def created(pid, _t=t):
+                return 100.0 if pid == 10 else _t
+            self.assertEqual(p.own_tree(10, self.SNAP, created), [10], repr(t))
+        # a bool root time: the root is kept, no child is admitted (F6: False root, True child)
+        self.assertEqual(p.own_tree(10, self.SNAP, lambda pid: pid != 10), [10])
+        # a -inf root time: the root is kept, no orphan child is admitted
+        self.assertEqual(p.own_tree(10, self.SNAP, lambda pid: -math.inf if pid == 10 else 5.0),
+                         [10])
 
 
 if __name__ == "__main__":

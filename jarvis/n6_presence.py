@@ -28,6 +28,7 @@ without acting on anything:
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -267,7 +268,7 @@ def power_skip_reason(rc: object, output: object, pace: Pace | None) -> str | No
     text = str.casefold(output)
     if not text.strip():
         return UNREADABLE
-    if any(s.casefold() in text for s in cast("tuple[str, ...]", plans)):
+    if any(str.casefold(s) in text for s in cast("tuple[str, ...]", plans)):
         return BAG
     if not any(s.casefold() in text for s in POWER_OWN_PLANS):
         return UNKNOWN_PLAN
@@ -283,8 +284,16 @@ class PowerApproval:
 
     def __post_init__(self) -> None:
         prop, ref = cast(object, self.proposal), cast(object, self.ref)  # callers pass anything
-        if not isinstance(prop, PowerProposal) or not isinstance(ref, str) or not ref.strip():
+        if not isinstance(prop, PowerProposal) or not isinstance(ref, str) or not _ref_key(ref):
             raise ValueError("approval needs a PowerProposal and a non-empty ref")
+
+
+def _ref_key(ref: str) -> str:
+    """The ledger key: the plain str value (a subclass's __str__/__eq__/__hash__/strip are
+    never called), NFKC, stripped and casefolded, so one ref in any spelling spends once.
+    NFKC runs again after casefold: casefold output can be non-NFKC ("\\xdf\\u0301" vs "s\\u015b")."""
+    nfkc = unicodedata.normalize
+    return nfkc("NFKC", str.casefold(str.strip(nfkc("NFKC", str.__str__(ref)))))
 
 
 @dataclass(frozen=True)
@@ -310,12 +319,15 @@ class PowerGate:
         execute = self._executor
         if execute is None:
             return PowerResult(False, "no executor")
-        if not isinstance(approval, PowerApproval):  # __post_init__ checked its fields
+        # __post_init__ checked its fields; a subclass may skip it, so the ref is checked again
+        if not isinstance(approval, PowerApproval) or not isinstance(approval.ref, str):
             return PowerResult(False, "no approval")
         if not isinstance(pace, Pace):
             return PowerResult(False, "pace unknown")
         token = object()
-        if self._spent.setdefault(str(approval.ref), token) is not token:  # atomic under the GIL
+        # shortcut: the ledger is per gate and in memory; the wiring stage keeps one gate per
+        # process or a persistent ledger, and queries the plan right before the executor
+        if self._spent.setdefault(_ref_key(approval.ref), token) is not token:  # atomic (GIL)
             return PowerResult(False, "approval used")
         # strict bool like the conveyor's load_pace: "false" or "no" is not on
         if pace.power_switch is not True or approval.proposal.would_switch is not True:
@@ -336,18 +348,27 @@ def _snap_ok(snap: object) -> bool:
     if not isinstance(snap, Mapping):
         return False
     for k, v in cast("Mapping[object, object]", snap).items():
-        if isinstance(k, bool) or not isinstance(k, int) or not isinstance(v, tuple):
+        # exact types: bool, Decimal, float or a subclass with its own __eq__ never links a pid
+        if type(k) is not int or type(v) is not tuple or len(cast("tuple[object, ...]", v)) != 2:
             return False
-        if len(cast("tuple[object, ...]", v)) != 2:
+        parent, image = cast("tuple[object, object]", v)
+        if type(parent) is not int or type(image) is not str:
             return False
     return True
+
+
+def _born(t: object) -> float:
+    # bool, Decimal, str, NaN, inf, 10**400: not a creation time
+    if type(t) not in (int, float) or not math.isfinite(cast(float, t)):
+        raise TypeError("creation time")
+    return cast(float, t)
 
 
 def own_tree(root: object, snap: object, created: Callable[[int], object]) -> list[int]:
     """The conveyor's own_tree, selecting only: root (a SESSION_EXE pid) and descendants each
     created no earlier than its parent (a PID-reuse orphan is never a child). [] when malformed.
     created(pid) -> creation time; raising = exited. Sets nothing."""
-    if isinstance(root, bool) or not isinstance(root, int) or not isinstance(snap, Mapping):
+    if type(root) is not int or not isinstance(snap, Mapping):
         return []
     try:  # walk a private copy: a caller's live dict may change under us
         copy = dict(cast("Mapping[object, object]", snap))
@@ -364,13 +385,13 @@ def own_tree(root: object, snap: object, created: Callable[[int], object]) -> li
         pid = todo.pop()
         out.append(pid)
         try:
-            born = created(pid)
-        except Exception:  # exited meanwhile: its children are left alone
+            born = _born(created(pid))
+        except Exception:  # exited meanwhile (or no valid time): its children are left alone
             continue
         for c, (pp, _) in tree.items():
             if pp == pid and c not in out and c not in todo:
                 try:
-                    if cast(float, created(c)) >= cast(float, born):
+                    if _born(created(c)) >= born:
                         todo.append(c)
                 except Exception:  # exited or an incomparable time: not taken  # noqa: S110
                     pass
