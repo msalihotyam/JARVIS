@@ -301,6 +301,49 @@ class Drill:
         lr._put(self.n6 / "drill_receipt.json", receipt)
         return receipt
 
+    def stop(self) -> dict:
+        """N6ROWG29 (G29): N6 stops mid-run (no tick after the flip, its lease expires unrenewed);
+        the fallback conveyor finishes S1 once and starts a non-n6 S3 once; S2 waits for N6 (not
+        lost); N6 back records S1's PASS without re-claiming it and claims S2 on a fresh epoch."""
+        backlog = _get(self.conv / "backlog.json")
+        if "S3" not in self.tiers():
+            backlog["slices"].append({"id": "S3", "tier": "T1", "n6": False, "depends_on": []})
+            lr._put(self.conv / "backlog.json", backlog)
+        self.preflight()
+        self.switch(True)
+        _expect(self.tick(), ["S1: claimed for the conveyor"])
+        epoch0 = _get(self.n6 / "claim.json")["epoch"]
+        _expect(self.take(), "started")
+        before = self.snap()
+        self.switch(False)  # the flip; N6 stops here: no tick until it is back
+        self.clock += TTL + 1  # its lease expires unrenewed
+        _expect(self.dispatch(), "S3")  # the conveyor takes over without N6
+        _expect(self.dispatch(), None)  # S1 has a conveyor record, S3 runs, S2 is N6's: nothing twice
+        self.clock += 60
+        self.finish("S1")
+        self.finish("S3")
+        after = self.snap()
+        _expect(self.starts, {"S1": 1, "S3": 1})
+        _expect([len(self.started(s)) for s in ("S1", "S3")], [1, 1])
+        _expect((after["deps"].get("S1"), after["deps"].get("S2"), "S2" in after["lanes"]),
+                ("started", "pending", False))  # S1 awaits N6's record, S2 is not lost
+        self.clock += 60
+        self.switch(True)
+        _expect(self.tick(), ["S1: PASS"])  # the conveyor's finish, recorded once, never re-claimed
+        self.clock += 60
+        _expect(self.tick(), ["S2: claimed for the conveyor"])
+        restored = self.snap()
+        _expect(restored["deps"].get("S1"), "done")
+        if not restored["claim"] or restored["claim"]["slice"] != "S2" or restored["claim"]["epoch"] <= epoch0:
+            raise DrillFailed(f"N6 not restored on a fresh epoch: {restored['claim']}")
+        _expect(self.claims, {"S1": 1, "S2": 1})
+        _expect(self.starts, {"S1": 1, "S3": 1})
+        receipt = {"drill": "N6ROWG29", "mode": "stop", "before": before, "after": after,
+                   "restored": restored, "counts": {"conveyor_starts": self.starts, "n6_claims": self.claims},
+                   "steps": self.steps, "verdict": "PASS"}
+        lr._put(self.n6 / "drill_receipt.json", receipt)
+        return receipt
+
 
 def _files(sid: str, rec: dict) -> list:
     """A record's "files" as a list of str; any other shape refuses (a str "riotx" would spread into letters)."""
@@ -351,11 +394,12 @@ def _expect(got: object, want: object) -> None:
 
 
 def main() -> int:
-    root, token = make_root()
-    try:
-        print(json.dumps(Drill(root, token).run(), indent=1))
-    finally:
-        cleanup(root, token)
+    for mode in (Drill.run, Drill.stop):
+        root, token = make_root()
+        try:
+            print(json.dumps(mode(Drill(root, token)), indent=1))
+        finally:
+            cleanup(root, token)
     return 0
 
 

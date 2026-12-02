@@ -92,6 +92,61 @@ class FallbackDrillTests(unittest.TestCase):
         with self.assertRaises(n6_lease.Fenced):
             n6_lease.apply_event(path, old, "late-write", now)
 
+    def test_e_n6_stopped_mid_run_conveyor_takes_over(self):  # N6ROWG29: G29
+        r = self.d.stop()
+        self.assertEqual((r["mode"], r["verdict"]), ("stop", "PASS"))
+        self.assertEqual(r["counts"], {"conveyor_starts": {"S1": 1, "S3": 1}, "n6_claims": {"S1": 1, "S2": 1}})
+        self.assertEqual((r["before"]["switch"], r["after"]["switch"], r["restored"]["switch"]),
+                         ("N6", "conveyor", "N6"))
+        self.assertFalse(r["after"]["lease"]["live"])  # N6 stopped: its lease expired unrenewed
+        self.assertEqual([s for s in r["steps"] if s.startswith("n6:")],
+                         ["n6: S1: claimed for the conveyor", "n6: S1: PASS", "n6: S2: claimed for the conveyor"])
+        self.assertIn("conveyor: S3: dispatched by the fallback conveyor", r["steps"])
+        self.assertEqual(sorted(p.name[16:] for p in self.d.started_dir.iterdir()), ["S1.md", "S3.md"])
+        self.assertEqual(r["restored"]["deps"], {"S1": "done", "S2": "started"})
+        events = lr.n6_kpi.limited_events(self.d.n6 / "kpi.db")
+        self.assertEqual([(e.slice_id, e.verdict) for e in events], [("S1", "PASS")])
+        self.assertNotIn(str(self.root), str(r))
+        self.assertNotIn(self.token, str(r))
+
+    def _stopped(self):
+        """The stop mode up to N6's stop: S1 started by a claim, switch off, lease expired."""
+        d = self.d
+        backlog = drill._get(d.conv / "backlog.json")
+        backlog["slices"].append({"id": "S3", "tier": "T1", "n6": False, "depends_on": []})
+        lr._put(d.conv / "backlog.json", backlog)
+        d.switch(True)
+        d.tick()
+        self.assertEqual(d.take(), "started")
+        d.switch(False)
+        d.clock += drill.TTL + 1
+        return d
+
+    def test_e_neg_corrupt_or_wrong_type_lease_starts_nothing(self):
+        for bad in ("{not json", "[]", '"S1"', "", '{"epoch": true}'):
+            with self.subTest(lease=bad):
+                d = self._stopped() if not self.d.claims else self.d
+                (d.n6 / "lease.json").write_text(bad, encoding="utf-8")
+                self.assertIsNone(d.dispatch())  # unreadable lease: fail closed, held all
+                self.assertEqual(d.starts, {"S1": 1})
+
+    def test_e_neg_lock_race_starts_nothing(self):
+        d = self._stopped()
+        with n6_lease._locked(d.n6 / "lease.json") as got:  # N6 (or a 2nd conveyor) mid-write
+            self.assertTrue(got)
+            self.assertIsNone(d.dispatch())
+        self.assertEqual(d.starts, {"S1": 1})
+        self.assertEqual(d.dispatch(), "S3")
+        self.assertIsNone(d.dispatch())
+        self.assertEqual(d.starts, {"S1": 1, "S3": 1})
+
+    def test_e_neg_wrong_type_claim_never_doubles(self):
+        d = self._stopped()
+        lr._put(d.n6 / "claim.json", ["S1"])  # a non-dict claim: no claim, the conveyor record still holds S1
+        self.assertEqual(d.dispatch(), "S3")
+        self.assertIsNone(d.dispatch())
+        self.assertEqual((d.starts, len(d.started("S1"))), ({"S1": 1, "S3": 1}, 1))
+
     def test_c_refuses_with_t2_or_protected_lane_in_flight(self):
         lr._put(self.d.conv / "backlog.json", {"slices": [
             {"id": "S1", "tier": "T1", "n6": True, "depends_on": []},
