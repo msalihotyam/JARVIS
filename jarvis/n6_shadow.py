@@ -25,8 +25,11 @@ conveyor scheduling event (``dispatch`` = start; ``disk_hold`` / ``outage_hold``
 with a reason = hold), and records agree / disagree / false_pass (N6 would start where the
 conveyor held) / unknown in the same records + totals + agreement shape. ``decide`` is injected
 (the caller passes ``work_supervisor.supervise`` over a Situation built from the event, with no
-pause file or n6 dir, so nothing is read or acted on); its decision only counts as a start when
-its ``constraint`` is not "none". It never raises on a bad decision: that is "unknown".
+pause file or n6 dir, so nothing is read or acted on); its decision counts as a start when its
+``constraint`` is "any", or "non_claude_only" for a dispatch whose lane in ``lanes.json`` has
+worker codex or jules (the event carries no worker; absent = claude, anything else fails closed to
+hold, and a lane-less hold such as ``pace_gate`` holds). It never raises on a bad decision: that
+is "unknown".
 """
 
 from __future__ import annotations
@@ -266,12 +269,32 @@ def conveyor_act(event: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def n6_act(decision: object) -> tuple[str, str]:
-    """(start | hold | unknown, reason) from a work_supervisor Decision; anything else is unknown."""
+_NON_CLAUDE = frozenset({"codex", "jules"})
+
+
+def worker_of(snap: Snapshot, event: dict[str, Any]) -> object:
+    """The dispatched lane's lanes.json worker (absent = claude); None for any other event or lane."""
+    # shortcut: lanes.json keeps only the current worker, so a lane re-recorded with another worker
+    # is judged by the new one; upgrade when the dispatch event records its worker.
+    lane = event.get("lane")
+    state = snap.lanes.get(lane) if isinstance(lane, str) else None
+    if event.get("event") != "dispatch" or state is None:
+        return None
+    return state.get("worker", "claude")
+
+
+def n6_act(decision: object, worker: object = None) -> tuple[str, str]:
+    """(start | hold | unknown, reason) from a work_supervisor Decision; anything else is unknown.
+
+    "non_claude_only" starts only a codex/jules worker; a Claude, unrouted or unknown one holds.
+    """
     constraint = getattr(decision, "constraint", None)
     if not isinstance(constraint, str) or constraint not in ("any", "non_claude_only", "none"):
         return "unknown", f"not a supervisor decision: {type(decision).__name__}"
     why = f"{getattr(decision, 'action', '?')} {getattr(decision, 'rule_id', '?')}"
+    if constraint == "non_claude_only":
+        free = isinstance(worker, str) and worker in _NON_CLAUDE  # isinstance first: a list is unhashable
+        return ("start" if free else "hold"), f"{why} worker={worker!r}"[:200]
     return ("hold" if constraint == "none" else "start"), why[:200]
 
 
@@ -287,7 +310,8 @@ def supervise_shadow(root: str | os.PathLike[str], *, clock: Callable[[], dateti
         if act is None:
             continue
         try:
-            n6, n6_reason = n6_act(decide(dict(event)))  # a copy: the snapshot stays as read
+            # a copy: the snapshot stays as read
+            n6, n6_reason = n6_act(decide(dict(event)), worker_of(snap, event))
         except (ValueError, TypeError) as error:  # malformed situation: supervise refuses it
             n6, n6_reason = "unknown", f"{type(error).__name__}: {error}"[:200]
         if n6 == "unknown":

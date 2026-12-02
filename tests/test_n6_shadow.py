@@ -440,6 +440,52 @@ class N6ShadowSuperviseTests(unittest.TestCase):
         self.assertEqual(got["agreement"], 0.25)
         self.assertEqual(json.loads(json.dumps(got)), got)  # log-ready for N6.note
 
+    # N6ROWG02FIX: "non_claude_only" (no pacing line) is judged against the dispatched lane's worker.
+    PACE = {"quota": {"used_pct": 10, "line_pct": None, "hour": 12}}
+
+    def lanes(self, worker: object = "absent") -> None:
+        state = {} if worker == "absent" else {"worker": worker}
+        (self.conveyor / "lanes.json").write_text(json.dumps({"A1": state}), encoding="utf-8")
+
+    def test_non_claude_only_holds_a_claude_dispatch_and_agrees_with_holds(self) -> None:
+        for worker in ("absent", "claude"):
+            with self.subTest(worker=worker):
+                self.lanes(worker)
+                got = self.run_shadow(supervised(**self.PACE))
+                self.assertEqual([(r["kind"], r["verdict"]) for r in got["records"]], [  # type: ignore[index]
+                    ("dispatch", "disagree"), ("disk_hold", "agree"), ("outage_hold", "agree"),
+                    ("pace_gate", "agree")])
+                self.assertIn("pace.unknown_line", got["records"][3]["n6"]["reason"])  # type: ignore[index]
+                self.assertEqual(got["agreement"], 0.75)
+
+    def test_non_claude_only_starts_codex_and_jules(self) -> None:
+        for worker in ("codex", "jules"):
+            with self.subTest(worker=worker):
+                self.lanes(worker)
+                got = self.verdicts(supervised(**self.PACE))
+                self.assertEqual(got[0], ("dispatch", "start", "agree"))
+                self.assertEqual(got[3], ("pace_gate", "hold", "agree"))
+
+    def test_neg_non_claude_only_unknown_worker_fails_closed(self) -> None:
+        def check(value: object) -> None:
+            self.lanes(value)
+            self.assertEqual(self.verdicts(supervised(**self.PACE))[0], ("dispatch", "start", "disagree"))
+        each(self, ["auto", "", "Codex", " codex", "codex ", "JULES", "cоdex", "codex\x00",
+                    None, 1, True, ["codex"], {"codex": 1}, *HOSTILE_TEXT[:3]], check)
+
+    def test_neg_non_claude_only_dispatch_lane_unknown_holds(self) -> None:
+        self.lanes("codex")
+        for lane in ("B9", None, 7, ["A1"]):
+            with self.subTest(lane=lane):
+                self.events([{"event": "dispatch", "lane": lane, "id": "A1"}])
+                self.assertEqual(self.verdicts(supervised(**self.PACE)), [("dispatch", "start", "disagree")])
+
+    def test_worker_does_not_change_any_or_none(self) -> None:
+        self.lanes("claude")
+        self.assertEqual(self.verdicts(supervised())[0], ("dispatch", "start", "agree"))
+        self.lanes("codex")
+        self.assertEqual(self.verdicts(supervised(operator_pause=True))[0], ("dispatch", "start", "disagree"))
+
     def test_no_scheduling_events_gives_no_agreement(self) -> None:
         self.events([{"event": "lane_done", "lane": "A1"}])
         got = self.run_shadow(supervised())
