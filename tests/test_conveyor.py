@@ -12941,6 +12941,7 @@ class TestPrescreenGate(TestReviewAutoFix):
         [(spec, diff, has_send)] = self.calls
         self.assertIn("Run:", spec)
         self.assertIn("scripts/a.py", diff)
+        self.assertEqual(diff.count("build/reports/SRC.md"), 1)  # U1RULE2B-PS: the gitignored report is named once
         self.assertTrue(has_send)
         self.assertEqual(self.day(), {"runs": 1, "pass": 1, "usd": 0.25})
         self.assertNotIn("Run:", json.dumps(self.state()["prescreen"]))
@@ -12969,6 +12970,27 @@ class TestPrescreenGate(TestReviewAutoFix):
                 self.assertTrue(self.prompt("CLREV-SRC").exists())
                 self.assertEqual(self.day()[reason], 1)
                 self.assertEqual(self.ev("autofix_queued"), [])
+
+    def test_u1rule2b_ps_report_line_only_for_an_existing_plain_report(self):  # U1RULE2B-PS negative tests
+        self.screen(conveyor.prescreen.Verdict("pass", ()))
+        self.ready()
+        [src] = self.entry("SRC")
+        good = self.root / "SRC2.md"
+        good.write_text("STATUS: PASS\n", encoding="utf-8")
+        cases = ((None, None), ({"report": None}, None), ({"report": str(self.root / "gone.md")}, None),
+                 ({"report": str(good)}, "build/reports/SRC2.md"), ({"report": str(good).replace("\\", "/")}, "build/reports/SRC2.md"),
+                 ({"report": str(self.root / "a.txt")}, None), ({"report": str(self.root / "b c.md")}, None))
+        (self.root / "a.txt").write_text("x", encoding="utf-8")
+        (self.root / "b c.md").write_text("x", encoding="utf-8")
+        for i, (ln, want) in enumerate(cases):
+            with self.subTest(ln=ln):
+                self.calls.clear()
+                self.c.prescreen_gate(src, "SRC", f"{i:040d}", ln,
+                                      ["scripts/a.py"], "e" * 40, self.state(), set(), {})
+                [(_, diff, _)] = self.calls
+                lines = diff.splitlines()
+                self.assertEqual(lines[0], "scripts/a.py")
+                self.assertEqual([x.split(" ")[0] for x in lines[1:]], [want] if want else [])
 
     def test_second_fix_in_chain_is_ignored(self):  # acceptance 4; negative 2
         self.screen(self.FIXV)

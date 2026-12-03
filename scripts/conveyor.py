@@ -39,7 +39,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests load this file by path
 from conveyor_workers import JULES_MAX_S, WORKERS, CodexWorker, JulesWorker  # noqa: E402
@@ -5725,7 +5725,12 @@ class Conveyor:
         spec = ""
         try:
             spec = (root / s["prompt"]).read_text(encoding="utf-8-sig")
-            v = prescreen.run(spec, (chain_report(ln) if ln else "") or "", "\n".join(files), "chain_verify: ok",
+            report = chain_report(ln) if ln else None
+            # U1RULE2B-PS: build/ is gitignored and chain_verify drops report paths, so the lane's own report is named here
+            # when it exists; an absent report stays absent, a real miss for the owned_files check
+            rel = f"build/reports/{PureWindowsPath(ln['report']).name}" if report is not None else ""
+            stat = [*files, f"{rel} (lane report; gitignored, so git cannot list it)"] if chain_report_file(rel) else list(files)
+            v = prescreen.run(spec, report or "", "\n".join(stat), "chain_verify: ok",
                               send=lambda req: conveyor_api.send(
                                   prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens),
                               ledger=Ledger())
