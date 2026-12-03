@@ -84,9 +84,11 @@ def _refusal(config, service_root):
 
 def _long_name(text):
     """text with its 8.3 short ("~") parts expanded, links and drives kept as written; else text unchanged.
-    Only a local Windows path holding "~" is looked up: UNC roots and every other path cause no I/O here."""
-    if "~" not in text or sys.platform != "win32" or text.startswith(("\\\\", "//")):
+    Only a drive-letter Windows path holding "~" is looked up: UNC and device roots are never looked up."""
+    # Any mix of slashes spells a UNC or device prefix (\\, //, \/, /\); all of them stay unlooked-up.
+    if "~" not in text or sys.platform != "win32" or text.startswith(("\\\\", "//", "\\/", "/\\")):
         return text
+    # shortcut: a mapped/subst drive or a link to a share is still looked up; check GetDriveTypeW if one is seen.
     # shortcut: a root that does not exist yet keeps its short name; expand an existing parent if one is seen.
     try:
         import ctypes  # Windows-only short-name expansion; unlike resolve() it never follows a junction

@@ -170,15 +170,19 @@ class TestDry(Base):
 
 
 def tilde_alias(target):
-    """A "~" spelling of target that resolves to it: its 8.3 name on Windows, an "x~y" symlink elsewhere.
-    Without 8.3 names on the volume the long name comes back and the same asserts still hold."""
+    """A "~" spelling of target that resolves to it: its 8.3 name on a Windows volume that keeps them, else an
+    "x~y" link to it (a junction on Windows, which needs no privilege; a symlink elsewhere). Never the long name."""
+    link = target.parent / "x~y"
     if os.name == "nt":
+        import _winapi
         import ctypes
         buf = ctypes.create_unicode_buffer(32768)
         size = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, len(buf))
-        return buf.value if 0 < size < len(buf) else str(target)
-    link = target.parent / "x~y"
-    link.symlink_to(target, target_is_directory=True)
+        if 0 < size < len(buf) and "~" in buf.value:
+            return buf.value
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
     return str(link)
 
 
@@ -189,6 +193,7 @@ class TestLongWork(Base):
         long_root = Path(self.work).resolve() / "long-work-root"
         long_root.mkdir()
         self.work = tilde_alias(long_root)
+        self.assertIn("~", self.work)  # the run below must resolve a short or linked root, not get the long one
         roots = []
         fake = Fake()
 

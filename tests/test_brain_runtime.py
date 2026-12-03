@@ -1,6 +1,7 @@
 """BRAINRUNTIME1C: brain runtime adapter. Fake subprocess.run and fake which only; no process, CLI or network."""
 
 import ast
+import contextlib
 import json
 import os
 import shutil
@@ -439,24 +440,36 @@ class NeedsYouTest(Base):
         self.assertEqual(second.counts, {"record_unread": 0})
 
 
-def tilde_alias(target):
-    """A "~" spelling of target that resolves to it: its 8.3 name on Windows, an "x~y" symlink elsewhere.
-    Without 8.3 names on the volume the long name comes back and the same asserts still hold."""
-    if sys.platform == "win32":
-        import ctypes
-        buf = ctypes.create_unicode_buffer(32768)
-        size = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, len(buf))
-        return buf.value if 0 < size < len(buf) else str(target)
-    link = target.parent / "x~y"
-    link.symlink_to(target, target_is_directory=True)
-    return str(link)
+def short_alias(target):
+    """target's real 8.3 ("~") name on a Windows volume that keeps them, else None."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, len(buf))
+    return buf.value if 0 < size < len(buf) and "~" in buf.value else None
+
+
+@contextlib.contextmanager
+def fake_long_names(longs):
+    """GetLongPathNameW as a dict lookup on any OS (platform seen as win32); yields the texts looked up."""
+    asked = []
+
+    def lookup(text, buf, size):
+        asked.append(text)
+        buf.value = longs.get(text, "")
+        return len(buf.value)
+    with mock.patch.object(br, "sys", SimpleNamespace(platform="win32", executable=sys.executable)), \
+            mock.patch("ctypes.windll", SimpleNamespace(kernel32=SimpleNamespace(GetLongPathNameW=lookup)),
+                       create=True):
+        yield asked
 
 
 class LongRootTest(Base):
     """BRAINHOMELONG1: the tool server gets the resolved (long-name) service root for --home and --record."""
 
-    def test_tilde_root_resolves_for_home_and_record(self):
-        alias = tilde_alias(self.home)
+    def check_long_root(self, alias):
+        self.assertIn("~", alias)
         _runner, argv_for, _env = br.adapter(self.config(), alias)
         args = self.server_args(argv_for(None, None))
         self.assertEqual(args[5:7], ["--home", str(self.home)])
@@ -464,6 +477,17 @@ class LongRootTest(Base):
         self.assertEqual(Path(args[8]).parent, self.records())
         self.assertNotIn("~", args[6] + args[8])
         self.assertTrue(self.records().is_dir())
+
+    def test_tilde_root_resolves_for_home_and_record(self):
+        real = short_alias(self.home)
+        if real is not None:  # a Windows volume with 8.3 names: the real lookup, no fakes
+            self.check_long_root(real)
+        # Every OS, and Windows without 8.3 names: the same expansion through a faked lookup, so the test never
+        # passes on an unexpanded root (no skip: the runner allows none here).
+        alias = str(self.home.parent / "SERVIC~1")
+        with fake_long_names({alias: str(self.home)}) as asked:
+            self.check_long_root(alias)
+        self.assertEqual(asked, [alias])
 
 
 class StaticTest(unittest.TestCase):
@@ -477,10 +501,18 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(calls, ["records.mkdir"])
 
     def test_plain_and_unc_roots_pass_unchanged(self):
-        # No lookup: a UNC root (even with "~") and a root without "~" reach --home exactly as given.
-        for root in (r"\\host\share~1\svc", "//host/a~b/svc", r"C:\no-tilde\svc", r"Z:\mapped\svc"):
-            with self.subTest(root=root):
+        # No lookup: a UNC or device root in any slash spelling (even with "~") and a root without "~" reach
+        # --home exactly as given; the lookup is faked so this holds, and is checked, on every OS.
+        roots = (r"\\host\share~1\svc", "//host/a~b/svc", "\\/host\\share\\WORK~1", "/\\host\\share\\WORK~1",
+                 "\\\\?\\UNC\\host\\share\\WORK~1", "\\\\?\\C:\\WORK~1", "\\\\.\\C:\\WORK~1", "//?/C:/WORK~1",
+                 r"C:\no-tilde\svc", r"Z:\mapped\svc")
+        for root in roots:
+            with self.subTest(root=root), fake_long_names({root: r"C:\expanded"}) as asked:
                 self.assertEqual(br._long_name(root), root)
+                self.assertEqual(asked, [])
+        with fake_long_names({r"C:\WORK~1": r"C:\expanded"}) as asked:  # the fake itself is reached
+            self.assertEqual(br._long_name(r"C:\WORK~1"), r"C:\expanded")
+        self.assertEqual(asked, [r"C:\WORK~1"])
         self.assertEqual(br._long_name(r"C:\missing~1\nope"), r"C:\missing~1\nope")  # lookup fails: kept
 
     def test_reads_only_the_record_never_the_proposal_box(self):
