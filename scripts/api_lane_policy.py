@@ -4,7 +4,9 @@ decide(state) -> Decision OPEN(model, effort, slice) | CLOSED(reason) | STOP(rea
 eligible(slice) -> True only for a tier T1 slice whose files touch no protected path and whose
 class is not security. Pure: no I/O, no clock (today and the reading age are injected), no
 network, no subprocess, no credential access. Models are an allowlist by construction:
-only MODEL_SONNET, and MODEL_OPUS under the December 2026 month-end rule.
+only MODEL_SONNET, and MODEL_OPUS within OPUS_DAYS of a December 2026 credit's expiry.
+K28 (Salih, 2026-12-03): from EARLY_FROM the lane may open while the subscription runs, under the
+broker's daily target; a running lane stops at 2x that target.
 """
 
 import math
@@ -18,10 +20,13 @@ MODEL_SONNET, MODEL_OPUS, EFFORT = "sonnet", "opus", "high"
 PER_SLICE_CAP_MAX_USD = 20.0  # ON default until the 2026-12-03 review
 MAX_OVERFLOW_LANES = 1  # ON default until the 2026-12-03 review
 FRESH_S = 900  # a credit reading older than 15 minutes is stale
-MONTH_END_DAYS = 5
-MONTH_END_LAST_DAY = date(2026, 12, 27)  # after this the month-end rule is inert
+MONTH_END_DAYS = 5  # the pre-EARLY_FROM month-end rule only
+MONTH_END_LAST_DAY = date(2026, 12, 27)  # from this day the month-end/K28 open rule is inert
+EARLY_FROM = date(2026, 12, 3)  # K28 (Salih, 2026-12-03): the month-end rule pulled forward
+OPUS_DAYS = 3  # K28: opus only within 3 days of a December 2026 credit's expiry
 KEYS = frozenset({"subscription_blocked", "ready_slices", "envelope_remaining_usd", "per_slice_cap_usd",
-                  "lanes_open", "running_cost_usd", "credits", "reading_age_s", "today"})
+                  "lanes_open", "running_cost_usd", "credits", "reading_age_s", "today",
+                  "today_spent_usd", "daily_target_usd"})
 CREDIT_KEYS = frozenset({"remaining_usd", "expires"})
 
 
@@ -172,6 +177,18 @@ def month_end(credits, today, margin):
         for left, exp in credits)
 
 
+def early_window(credits, today):
+    """K28: from EARLY_FROM until before MONTH_END_LAST_DAY, a usable December 2026 credit."""
+    return EARLY_FROM <= today < MONTH_END_LAST_DAY and any(
+        exp.year == 2026 and exp.month == 12 and exp >= today and left > 0 for left, exp in credits)
+
+
+def opus_ok(credits, today, margin):
+    """K28: a December 2026 credit expiring within OPUS_DAYS with more than the margin left."""
+    return any(exp.year == 2026 and exp.month == 12 and 0 <= (exp - today).days <= OPUS_DAYS and left > margin
+               for left, exp in credits)
+
+
 HOLD = "overflow lane already open"
 
 
@@ -204,12 +221,13 @@ def _decide(st):
     age = st["reading_age_s"]
     if type(age) in (int, float) and age < 0:
         return closed("clock went backwards")
-    age, env, cap, cost = (_num(st[k]) for k in ("reading_age_s", "envelope_remaining_usd", "per_slice_cap_usd",
-                                                  "running_cost_usd"))
+    age, env, cap, cost, spent, target = (_num(st[k]) for k in (
+        "reading_age_s", "envelope_remaining_usd", "per_slice_cap_usd", "running_cost_usd", "today_spent_usd",
+        "daily_target_usd"))
     lanes = st["lanes_open"]
     credits = _credits(st["credits"])
     slices = st["ready_slices"]
-    if None in (age, env, cap, cost) or credits is None:
+    if None in (age, env, cap, cost, spent, target) or credits is None:
         return closed("number or credit unreadable")
     if type(lanes) is not int or _num(lanes) is None:
         return closed("lane count unreadable")
@@ -230,6 +248,8 @@ def _decide(st):
             return stop("credit exhausted")
         if stale:
             return stop("credit reading stale")
+        if spent >= 2 * target:  # K28: past 1x only blocks the next OPEN; the running slice finishes
+            return stop("daily stop: 2x target")
         return closed(HOLD)
     if stale:
         return closed("credit reading stale")
@@ -240,11 +260,14 @@ def _decide(st):
     ready = [s for s in slices if eligible(s) and type(s.get("id")) is str and ID_RE.fullmatch(s["id"])]
     if not ready:
         return closed("no eligible T1 slice")
-    late = month_end(credits, today, cap)
+    late = early_window(credits, today) if today >= EARLY_FROM else month_end(credits, today, cap)
     if quota == "unknown":
         return closed("quota line unknown")
     if quota == "no" and not late:
         return closed("subscription running")
+    if not target > 0 or spent >= target:
+        return closed("daily target reached")
     s = ready[0]
-    model = MODEL_OPUS if late and type(s.get("model")) is str and s["model"] == MODEL_OPUS else MODEL_SONNET
+    asks_opus = type(s.get("model")) is str and s["model"] == MODEL_OPUS
+    model = MODEL_OPUS if asks_opus and opus_ok(credits, today, cap) else MODEL_SONNET
     return Decision("OPEN", "", model, EFFORT, s["id"])

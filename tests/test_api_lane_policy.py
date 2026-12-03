@@ -30,7 +30,8 @@ SLICE = {"id": "X1", "tier": "T1", "class": "B", "files": ["jarvis/x.py", "tests
 def state(**kw):
     st = {"subscription_blocked": "yes", "ready_slices": [dict(SLICE)], "envelope_remaining_usd": 100.0,
           "per_slice_cap_usd": 20.0, "lanes_open": 0, "running_cost_usd": 0.0,
-          "credits": [{"remaining_usd": 50.0, "expires": date(2027, 3, 1)}], "reading_age_s": 60, "today": TODAY}
+          "credits": [{"remaining_usd": 50.0, "expires": date(2027, 3, 1)}], "reading_age_s": 60, "today": TODAY,
+          "today_spent_usd": 0.0, "daily_target_usd": 30.0}
     st.update(kw)
     return st
 
@@ -99,9 +100,9 @@ def purity_violations(source):
     return out
 
 
-def late_state(**kw):  # month-end window: a December 2026 lot expiring in 4 days with 50 > cap left
-    kw.setdefault("today", date(2026, 12, 27))
-    kw.setdefault("credits", [{"remaining_usd": 50.0, "expires": date(2026, 12, 31)}])
+def late_state(**kw):  # K28 window: a December 2026 lot expiring in 3 days (OPUS_DAYS) with 50 > cap left
+    kw.setdefault("today", date(2026, 12, 24))
+    kw.setdefault("credits", [{"remaining_usd": 50.0, "expires": date(2026, 12, 27)}])
     return state(**kw)
 
 
@@ -127,12 +128,13 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(pol.decide(late_state(subscription_blocked="unknown")).kind, "CLOSED")
 
     def test_month_end_margin_and_inert_after_27th(self):  # A3
-        at_margin = [{"remaining_usd": 20.0, "expires": date(2026, 12, 31)}]
-        self.assertEqual(pol.decide(late_state(subscription_blocked="no", credits=at_margin)).kind, "CLOSED")
+        at_margin = [{"remaining_usd": 20.0, "expires": date(2026, 12, 5)}]  # APILANE1B: margin is the pre-K28 rule
+        self.assertEqual(pol.decide(late_state(subscription_blocked="no", today=date(2026, 12, 2),
+                                               credits=at_margin)).kind, "CLOSED")
         self.assertEqual(pol.decide(late_state(subscription_blocked="no", today=date(2026, 12, 28))).kind, "CLOSED")
-        self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, 20),
-                                          credits=[{"remaining_usd": 50.0, "expires": date(2026, 12, 31)}])).kind,
-                         "CLOSED")  # 11 days out: outside the 5-day window
+        self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, 2),
+                                          credits=[{"remaining_usd": 50.0, "expires": date(2026, 12, 13)}])).kind,
+                         "CLOSED")  # 11 days out: outside the 5-day window (pre-K28 rule)
 
     def test_eligible_t1_clean_files_not_security(self):  # A4
         self.assertTrue(pol.eligible(SLICE))
@@ -293,15 +295,20 @@ class EligibilityTests(unittest.TestCase):  # N2
 
 class TruthTableTests(unittest.TestCase):  # N3, A6, N5
     def test_open_only_in_the_allowed_rows(self):
+        daily = {"ok": (0.0, 30.0), "1x": (30.0, 30.0), "2x": (60.0, 30.0), "zero": (0.0, 0.0)}  # (spent, target)
         rows = itertools.product(("yes", "no", "unknown"), (True, False), (True, False), (0, 1), (True, False),
-                                 (True, False))
-        for blocked, elig, env, lanes, fresh, late in rows:
+                                 (True, False), daily)
+        for blocked, elig, env, lanes, fresh, late, day in rows:
             make = late_state if late else state
             d = pol.decide(make(subscription_blocked=blocked, lanes_open=lanes,
                                 ready_slices=[{**SLICE, "model": "opus", "tier": "T1" if elig else "T2"}],
-                                envelope_remaining_usd=100.0 if env else 10.0, reading_age_s=60 if fresh else 1000))
-            want = (blocked == "yes" or (late and blocked == "no")) and elig and env and lanes == 0 and fresh
-            with self.subTest(row=(blocked, elig, env, lanes, fresh, late), d=d):
+                                envelope_remaining_usd=100.0 if env else 10.0, reading_age_s=60 if fresh else 1000,
+                                today_spent_usd=daily[day][0], daily_target_usd=daily[day][1]))
+            want = ((blocked == "yes" or (late and blocked == "no")) and elig and env and lanes == 0 and fresh
+                    and day == "ok")
+            with self.subTest(row=(blocked, elig, env, lanes, fresh, late, day), d=d):
+                if lanes == 1 and fresh:  # K28: 2x (or an unusable target) stops; 1x lets the slice finish
+                    self.assertEqual(d, pol.stop("daily stop: 2x target") if day in ("2x", "zero") else pol.closed(pol.HOLD))
                 self.assertEqual(d.kind == "OPEN", want)
                 if d.kind == "OPEN":
                     self.assertEqual((d.model, d.effort), ("opus" if late else "sonnet", "high"))
@@ -341,6 +348,114 @@ class ModelTests(unittest.TestCase):  # N5
                     self.assertEqual((d.kind, d.model), ("OPEN", expect))
         self.assertNotIn(FORBIDDEN_MODEL, SOURCE.casefold())
         self.assertNotIn(FORBIDDEN_MODEL, repr(pol.__dict__.get("MODEL_SONNET")) + repr(pol.__dict__.get("MODEL_OPUS")))
+
+
+DEC31 = [{"remaining_usd": 50.0, "expires": date(2026, 12, 31)}]
+
+
+class K28DailyTargetTests(unittest.TestCase):  # APILANE1B A1, A3, A4, N1, N4
+    def test_hostile_spend_and_target_are_unknown_input(self):
+        for key in ("today_spent_usd", "daily_target_usd"):
+            for lanes, want in ((0, "CLOSED"), (1, "STOP")):
+                adversarial.each(self, (*adversarial.HOSTILE_NUMBERS, -1.0, -0.01, IntSub(5), FloatSub(5.0)),
+                                 lambda v, k=key, n=lanes, w=want: self.assertEqual(
+                                     pol.decide(state(lanes_open=n, **{k: v})),
+                                     pol.closed("number or credit unreadable") if w == "CLOSED"
+                                     else pol.stop("number or credit unreadable")))
+
+    def test_open_needs_spend_under_a_positive_target(self):
+        self.assertEqual(pol.decide(state(today_spent_usd=29.99)).kind, "OPEN")
+        for spent, target in ((30.0, 30.0), (31.0, 30.0), (0.0, 0.0), (0, 0)):
+            with self.subTest(spent=spent, target=target):
+                self.assertEqual(pol.decide(state(today_spent_usd=spent, daily_target_usd=target)),
+                                 pol.closed("daily target reached"))
+                self.assertEqual(pol.decide(late_state(subscription_blocked="no", today_spent_usd=spent,
+                                                       daily_target_usd=target)), pol.closed("daily target reached"))
+
+    def test_running_lane_holds_past_1x_and_stops_at_2x(self):
+        for spent, want in ((30.0, pol.closed(pol.HOLD)), (45.0, pol.closed(pol.HOLD)),
+                            (59.99, pol.closed(pol.HOLD)), (60.0, pol.stop("daily stop: 2x target")),
+                            (90.0, pol.stop("daily stop: 2x target"))):
+            with self.subTest(spent=spent):
+                self.assertEqual(pol.decide(state(lanes_open=1, today_spent_usd=spent)), want)
+        self.assertEqual(pol.decide(state(lanes_open=1, daily_target_usd=0.0)), pol.stop("daily stop: 2x target"))
+        for lanes in (None, "1", 1.0, True, IntSub(1)):
+            with self.subTest(lanes=lanes):
+                self.assertEqual(pol.decide(state(lanes_open=lanes, today_spent_usd=60.0)).kind, "STOP")
+
+
+class K28DateTests(unittest.TestCase):  # APILANE1B A2, N2
+    def test_before_early_from_the_old_rule_holds(self):
+        self.assertEqual(pol.EARLY_FROM, date(2026, 12, 3))
+        self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, 2), credits=DEC31)),
+                         pol.closed("subscription running"))
+        d = pol.decide(state(subscription_blocked="no", today=date(2026, 12, 2),
+                             credits=[{"remaining_usd": 50.0, "expires": date(2026, 12, 5)}]))
+        self.assertEqual((d.kind, d.model), ("OPEN", "sonnet"))  # pre-K28 5-day rule unchanged
+
+    def test_window_opens_from_the_3rd_to_the_26th(self):
+        for day in (3, 10, 26):
+            with self.subTest(day=day):
+                d = pol.decide(state(subscription_blocked="no", today=date(2026, 12, day), credits=DEC31,
+                                     ready_slices=[{**SLICE, "model": "opus"}]))
+                self.assertEqual(d, pol.Decision("OPEN", "", "sonnet", "high", "X1"))  # 31st is > 3 days out
+
+    def test_window_inert_from_the_27th_and_needs_a_usable_december_credit(self):
+        for today in (date(2026, 12, 27), date(2026, 12, 28), date(2027, 1, 2), date(2027, 12, 10)):
+            with self.subTest(today=today):
+                self.assertEqual(pol.decide(state(subscription_blocked="no", today=today,
+                                                  credits=[*DEC31, {"remaining_usd": 50.0, "expires": date(2028, 1, 1)}])),
+                                 pol.closed("subscription running"))
+        for credits in ([{"remaining_usd": 50.0, "expires": date(2027, 1, 5)}],
+                        [{"remaining_usd": 0.0, "expires": date(2026, 12, 31)},
+                         {"remaining_usd": 50.0, "expires": date(2027, 1, 5)}],
+                        [{"remaining_usd": 90.0, "expires": date(2026, 12, 9)},
+                         {"remaining_usd": 50.0, "expires": date(2027, 1, 5)}]):  # December lot already expired
+            with self.subTest(credits=credits):
+                self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, 10), credits=credits)),
+                                 pol.closed("subscription running"))
+
+    def test_quota_unknown_and_clock_backwards_still_close(self):
+        at = {"today": date(2026, 12, 10), "credits": DEC31}
+        self.assertEqual(pol.decide(state(subscription_blocked="unknown", **at)), pol.closed("quota line unknown"))
+        self.assertEqual(pol.decide(state(subscription_blocked="no", **{**at, "reading_age_s": -1})),
+                         pol.closed("clock went backwards"))
+        self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 11, 25), credits=DEC31)),
+                         pol.closed("clock went backwards"))
+
+
+class K28OpusTests(unittest.TestCase):  # APILANE1B A5, N3
+    def opus(self, today, exp, left=50.0, model="opus"):
+        d = pol.decide(state(subscription_blocked="no", today=today, ready_slices=[{**SLICE, "model": model}],
+                             credits=[{"remaining_usd": left, "expires": exp}]))
+        self.assertEqual(d.kind, "OPEN")
+        return d.model
+
+    def test_opus_only_within_three_days_of_expiry(self):
+        self.assertEqual(pol.OPUS_DAYS, 3)
+        max_exp, ultra_exp = date(2026, 12, 18), date(2026, 12, 27)  # assumed expiry dates of the two credits
+        self.assertEqual(self.opus(date(2026, 12, 14), max_exp), "sonnet")  # 4 days out
+        for day in (15, 16, 17, 18):
+            with self.subTest(day=day):
+                self.assertEqual(self.opus(date(2026, 12, day), max_exp), "opus")
+                self.assertEqual(self.opus(date(2026, 12, day), max_exp, model="sonnet"), "sonnet")
+        self.assertEqual(self.opus(date(2026, 12, 23), ultra_exp), "sonnet")
+        for day in (24, 25, 26):
+            with self.subTest(day=day):
+                self.assertEqual(self.opus(date(2026, 12, day), ultra_exp), "opus")
+
+    def test_left_at_or_below_cap_never_enables_opus(self):
+        for left in (20.0, 20, 19.99):
+            with self.subTest(left=left):
+                d = pol.decide(state(today=date(2026, 12, 16), ready_slices=[{**SLICE, "model": "opus"}],
+                                     credits=[{"remaining_usd": left, "expires": date(2026, 12, 18)},
+                                              {"remaining_usd": 50.0, "expires": date(2027, 3, 1)}]))
+                self.assertEqual((d.kind, d.model), ("OPEN", "sonnet"))
+
+    def test_never_a_model_other_than_sonnet_or_opus(self):
+        for model in ("haiku", FORBIDDEN_MODEL, "OPUS", "claude-opus-5-5", None, 1, EqStr("opus")):
+            with self.subTest(model=model):
+                self.assertEqual(self.opus(date(2026, 12, 16), date(2026, 12, 18), model=model), "sonnet")
 
 
 class StaticPurityTests(unittest.TestCase):  # N6
