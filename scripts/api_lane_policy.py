@@ -177,10 +177,11 @@ def month_end(credits, today, margin):
         for left, exp in credits)
 
 
-def early_window(credits, today):
-    """K28: from EARLY_FROM until before MONTH_END_LAST_DAY, a usable December 2026 credit."""
+def early_window(credits, today, margin):
+    """K28: from EARLY_FROM until before MONTH_END_LAST_DAY, an unexpired December 2026 lot with more than
+    the margin left (the same per-lot cap margin as month_end and opus_ok)."""
     return EARLY_FROM <= today < MONTH_END_LAST_DAY and any(
-        exp.year == 2026 and exp.month == 12 and exp >= today and left > 0 for left, exp in credits)
+        exp.year == 2026 and exp.month == 12 and exp >= today and left > margin for left, exp in credits)
 
 
 def opus_ok(credits, today, margin):
@@ -260,7 +261,7 @@ def _decide(st):
     ready = [s for s in slices if eligible(s) and type(s.get("id")) is str and ID_RE.fullmatch(s["id"])]
     if not ready:
         return closed("no eligible T1 slice")
-    late = early_window(credits, today) if today >= EARLY_FROM else month_end(credits, today, cap)
+    late = early_window(credits, today, cap) if today >= EARLY_FROM else month_end(credits, today, cap)
     if quota == "unknown":
         return closed("quota line unknown")
     if quota == "no" and not late:

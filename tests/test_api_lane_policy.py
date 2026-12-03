@@ -128,9 +128,11 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(pol.decide(late_state(subscription_blocked="unknown")).kind, "CLOSED")
 
     def test_month_end_margin_and_inert_after_27th(self):  # A3
-        at_margin = [{"remaining_usd": 20.0, "expires": date(2026, 12, 5)}]  # APILANE1B: margin is the pre-K28 rule
+        at_margin = [{"remaining_usd": 20.0, "expires": date(2026, 12, 31)}]  # late_state today 12-24: K28 window
+        self.assertEqual(pol.decide(late_state(subscription_blocked="no", credits=at_margin)).kind, "CLOSED")
         self.assertEqual(pol.decide(late_state(subscription_blocked="no", today=date(2026, 12, 2),
-                                               credits=at_margin)).kind, "CLOSED")
+                                               credits=[{"remaining_usd": 20.0, "expires": date(2026, 12, 5)}])).kind,
+                         "CLOSED")  # pre-K28 rule keeps the same margin
         self.assertEqual(pol.decide(late_state(subscription_blocked="no", today=date(2026, 12, 28))).kind, "CLOSED")
         self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, 2),
                                           credits=[{"remaining_usd": 50.0, "expires": date(2026, 12, 13)}])).kind,
@@ -414,6 +416,34 @@ class K28DateTests(unittest.TestCase):  # APILANE1B A2, N2
             with self.subTest(credits=credits):
                 self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, 10), credits=credits)),
                                  pol.closed("subscription running"))
+
+    def test_window_needs_more_than_the_per_slice_cap_in_one_december_lot(self):  # APILANE1BFIX V1-V9
+        def dec(*lots):
+            return [{"remaining_usd": r, "expires": e} for r, e in lots]
+        big_2027 = (500.0, date(2027, 1, 5))
+        closed_rows = (
+            (20.0, dec((20.0, date(2026, 12, 31)))),  # V1 at cap
+            (20.0, dec((19.99, date(2026, 12, 31)), big_2027)),  # V2 under cap
+            (20.0, dec((0.01, date(2026, 12, 31)), big_2027)),  # V4 tiny December lot + non-December money
+            (20.0, dec((15.0, date(2026, 12, 20)), (15.0, date(2026, 12, 31)), big_2027)),  # V5 per lot, not summed
+            (5.0, dec((5.0, date(2026, 12, 31)), big_2027)),  # V6 margin follows the state's cap
+            (20.0, dec((90.0, date(2026, 12, 2)), big_2027)),  # V7 expired lot
+        )
+        for day in (3, 10, 20, 26):  # V8 window edges
+            for cap, credits in closed_rows:
+                with self.subTest(day=day, cap=cap, credits=credits):
+                    self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 12, day),
+                                                      per_slice_cap_usd=cap, credits=credits)),
+                                     pol.closed("subscription running"))
+            # V9 quota "yes" does not need the December margin
+            self.assertEqual(pol.decide(state(today=date(2026, 12, day), credits=dec((20.0, date(2026, 12, 31)),
+                                                                                    big_2027))).kind, "OPEN")
+        for cap, credits, today in ((20.0, dec((20.01, date(2026, 12, 31))), date(2026, 12, 20)),  # V3
+                                    (5.0, dec((5.01, date(2026, 12, 31))), date(2026, 12, 20)),  # V6
+                                    (20.0, dec((20.01, date(2026, 12, 10))), date(2026, 12, 10))):  # V7 expires today
+            with self.subTest(cap=cap, credits=credits, today=today):
+                self.assertEqual(pol.decide(state(subscription_blocked="no", today=today, per_slice_cap_usd=cap,
+                                                  credits=credits)).kind, "OPEN")
 
     def test_quota_unknown_and_clock_backwards_still_close(self):
         at = {"today": date(2026, 12, 10), "credits": DEC31}
