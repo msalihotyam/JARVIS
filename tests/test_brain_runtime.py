@@ -439,7 +439,50 @@ class NeedsYouTest(Base):
         self.assertEqual(second.counts, {"record_unread": 0})
 
 
+def tilde_alias(target):
+    """A "~" spelling of target that resolves to it: its 8.3 name on Windows, an "x~y" symlink elsewhere.
+    Without 8.3 names on the volume the long name comes back and the same asserts still hold."""
+    if sys.platform == "win32":
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, len(buf))
+        return buf.value if 0 < size < len(buf) else str(target)
+    link = target.parent / "x~y"
+    link.symlink_to(target, target_is_directory=True)
+    return str(link)
+
+
+class LongRootTest(Base):
+    """BRAINHOMELONG1: the tool server gets the resolved (long-name) service root for --home and --record."""
+
+    def test_tilde_root_resolves_for_home_and_record(self):
+        alias = tilde_alias(self.home)
+        _runner, argv_for, _env = br.adapter(self.config(), alias)
+        args = self.server_args(argv_for(None, None))
+        self.assertEqual(args[5:7], ["--home", str(self.home)])
+        self.assertEqual(args[7], "--record")
+        self.assertEqual(Path(args[8]).parent, self.records())
+        self.assertNotIn("~", args[6] + args[8])
+        self.assertTrue(self.records().is_dir())
+
+
 class StaticTest(unittest.TestCase):
+    def test_only_write_is_the_records_folder(self):
+        writes = {"mkdir", "makedirs", "write", "write_text", "write_bytes", "touch", "rename", "replace",
+                  "symlink_to", "copy", "copy2", "copyfile", "copytree", "move", "open", "mkstemp", "mkdtemp",
+                  "NamedTemporaryFile"}
+        calls = [ast.unparse(n.func) for n in ast.walk(ast.parse(SOURCE.read_text(encoding="utf-8")))
+                 if isinstance(n, ast.Call)
+                 and (getattr(n.func, "attr", None) or getattr(n.func, "id", None)) in writes]
+        self.assertEqual(calls, ["records.mkdir"])
+
+    def test_plain_and_unc_roots_pass_unchanged(self):
+        # No lookup: a UNC root (even with "~") and a root without "~" reach --home exactly as given.
+        for root in (r"\\host\share~1\svc", "//host/a~b/svc", r"C:\no-tilde\svc", r"Z:\mapped\svc"):
+            with self.subTest(root=root):
+                self.assertEqual(br._long_name(root), root)
+        self.assertEqual(br._long_name(r"C:\missing~1\nope"), r"C:\missing~1\nope")  # lookup fails: kept
+
     def test_reads_only_the_record_never_the_proposal_box(self):
         text = SOURCE.read_text(encoding="utf-8")
         for name in ("inbox", "talk_box_store", "talk_inbox", "talk_home"):

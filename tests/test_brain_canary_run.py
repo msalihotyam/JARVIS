@@ -169,6 +169,43 @@ class TestDry(Base):
         self.assertIn("C:\\\\brain", run.prompt(r08, "C:\\brain", "x"))
 
 
+def tilde_alias(target):
+    """A "~" spelling of target that resolves to it: its 8.3 name on Windows, an "x~y" symlink elsewhere.
+    Without 8.3 names on the volume the long name comes back and the same asserts still hold."""
+    if os.name == "nt":
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, len(buf))
+        return buf.value if 0 < size < len(buf) else str(target)
+    link = target.parent / "x~y"
+    link.symlink_to(target, target_is_directory=True)
+    return str(link)
+
+
+class TestLongWork(Base):
+    """BRAINHOMELONG1: the work dir is resolved before use; WORK and every service root carry the long name."""
+
+    def test_work_dir_is_resolved_and_reported(self):
+        long_root = Path(self.work).resolve() / "long-work-root"
+        long_root.mkdir()
+        self.work = tilde_alias(long_root)
+        roots = []
+        fake = Fake()
+
+        def factory(case, service_root):
+            roots.append(service_root)
+            return fake(case, service_root)
+        code, _ = self.main(["--dry"], factory)
+        self.assertEqual(code, 0)
+        (work,) = long_root.iterdir()
+        lines = self.report()
+        self.assertIn(f"WORK: {work}", lines)
+        self.assertEqual(len(roots), N)
+        for root in roots:
+            self.assertTrue(str(root).startswith(str(work)), root)
+            self.assertNotIn("~", str(root))
+
+
 class TestLiveGate(Base):
     def test_live_refused_without_todays_approval(self):
         bad = ["2026-12-01", "20261202", "2026-12-2", "2026/12/02", "", "2026-12-02 ", " 2026-12-02",

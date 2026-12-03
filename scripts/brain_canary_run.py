@@ -447,7 +447,7 @@ def _main(argv, today, now, report_dir, port_factory, work_root):
         brain_root, port_factory = str(config.root), _live_factory(config)
     elif port_factory is None:
         port_factory = dry_factory
-    work_dir = tempfile.mkdtemp(prefix="brain-canary-", dir=work_root)
+    work_dir = str(Path(tempfile.mkdtemp(prefix="brain-canary-", dir=work_root)).resolve())  # long name, no 8.3 "~"
     rows, sessions = run(port_factory, brain_root, work_dir)
     text, passed = report_text(rows, mode, sessions, work_dir)
     path = write_report(REPORT_DIR if report_dir is None else report_dir, now(), text)

@@ -82,12 +82,28 @@ def _refusal(config, service_root):
     return None
 
 
+def _long_name(text):
+    """text with its 8.3 short ("~") parts expanded, links and drives kept as written; else text unchanged.
+    Only a local Windows path holding "~" is looked up: UNC roots and every other path cause no I/O here."""
+    if "~" not in text or sys.platform != "win32" or text.startswith(("\\\\", "//")):
+        return text
+    # shortcut: a root that does not exist yet keeps its short name; expand an existing parent if one is seen.
+    try:
+        import ctypes  # Windows-only short-name expansion; unlike resolve() it never follows a junction
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetLongPathNameW(text, buf, len(buf))
+        return buf.value if 0 < size < len(buf) else text
+    except Exception:  # noqa: BLE001 - a failed lookup keeps the root as given; the tool server still checks it
+        return text
+
+
 def adapter(config, service_root):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
     sides share."""
     refused = _refusal(config, service_root)
     if refused is not None:
         return refused
+    service_root = _long_name(str(service_root))
     records = Path(service_root, *RECORDS)
     env = {}
     built = []  # the BrainCommand argv_for made for the runner's next call; BrainPort's lock keeps calls in turn
