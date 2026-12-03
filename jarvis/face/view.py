@@ -13,7 +13,7 @@ from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject
                             Signal, Slot)
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
-                         remaining, status_word, tokens, topics_view, dict_bind, talk_flow)
+                         remaining, status_word, tokens, topics_view, dict_bind, talk_flow, draft_split)
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
@@ -651,10 +651,13 @@ class FaceView(QObject):
             return self._refuse("service")
         return None
 
-    def _step(self, name, *args):
-        """Run one composer event; its effects go out only if all validate, and state commits only if all send."""
+    def _step(self, name, *args, start=None, then=None):
+        """Run one composer event; its effects go out only if all validate, and state commits only if all send.
+
+        start/then (K21): step from a cut copy of the draft, and shape the state before its one commit.
+        """
         try:
-            c, out = composer.step(self._c, composer.event(name, *args))
+            c, out = composer.step(self._c if start is None else start, composer.event(name, *args))
             if type(out) is composer.Refusal:
                 return self._refuse(out.reason)
             commands = [_command(e) for e in out]
@@ -670,7 +673,7 @@ class FaceView(QObject):
                     return refused
             if any(d["name"] == "talk_start" for d in commands):
                 self._t0 = self._clock()
-            self._commit(c)
+            self._commit(c if then is None else then(c))
             return None
         except Exception:
             return self._refuse("internal")
@@ -685,7 +688,22 @@ class FaceView(QObject):
         word = self._dict.composer_state() if self._dict is not None else None
         if word is not None:  # a dictation in flight: the draft is not finished
             return self._refuse(word)
-        self._step("send")
+        s = self._cut()
+        if s is None:
+            return self._step("send")
+
+        def rest(sent):  # only on success: the rest stays, nothing else goes out until the next Gönder
+            self._caret = 0
+            return composer.replace(sent, state=composer.TYPING if s.rest else composer.EMPTY, text=s.rest)
+        return self._step("send", start=composer.replace(self._c, text=s.head), then=rest)
+
+    def _cut(self):
+        """The head/rest split of an over-long draft (K21), else None."""
+        c = self._c
+        if composer.send_reason(c) != "too_long":
+            return None
+        s = draft_split.split_head(c.text)
+        return s if composer.send_reason(composer.replace(c, text=s.head)) == "" else None
 
     @Slot(str)
     def talkToggle(self, source):
@@ -817,8 +835,12 @@ class FaceView(QObject):
             v = composer.view(c, now - self._t0 if listening else None)
             out = {"state": c.state, "text": c.text, "canSend": v.can_send, "sendReason": v.send_reason,
                     "talkLabel": v.talk_label, "elapsed": -1 if v.elapsed_seconds is None else v.elapsed_seconds,
-                    "mode": c.mode, "corrections": [list(p) for p in c.corrections]}
-            word = self._dict.composer_state() if self._dict is not None else None
+                    "mode": c.mode, "corrections": [list(p) for p in c.corrections], "splitNote": ""}
+            s = self._cut()
+            if s is not None:  # K21: Gönder sends the first part and keeps the rest
+                out.update({"canSend": True, "sendReason": "",
+                            "splitNote": f"Uzun metin · {s.parts} parça · Gönder ilk parçayı yollar"})
+            word =self._dict.composer_state() if self._dict is not None else None
             if word is not None:  # dictation's word wins while it is not None, and Send waits for it
                 out.update({"state": word, "canSend": False, "sendReason": word})
             if self._caret is not None:
@@ -826,7 +848,7 @@ class FaceView(QObject):
             return out
         except Exception:
             return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
-                    "elapsed": -1, "mode": "yazili", "corrections": []}
+                    "elapsed": -1, "mode": "yazili", "corrections": [], "splitNote": ""}
 
     def _pair_map(self):
         f = self._form

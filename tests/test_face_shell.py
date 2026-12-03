@@ -114,9 +114,9 @@ VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.m
                 "jarvis.face.tokens", "jarvis.face.status_word", "jarvis.face.board_view", "jarvis.face.remaining",
                 "jarvis.face.topics_view", "jarvis.face.card_view", "jarvis.face.notice_view",
                 "jarvis.face.pair_form", "jarvis.face.pair_show", "jarvis.face.dict_bind",
-                "jarvis.face.talk_flow"}
+                "jarvis.face.talk_flow", "jarvis.face.draft_split"}
 VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "board_view", "remaining", "topics_view",
-                   "card_view", "notice_view", "pair_form", "pair_show", "dict_bind", "talk_flow"}
+                   "card_view", "notice_view", "pair_form", "pair_show", "dict_bind", "talk_flow", "draft_split"}
 # FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},

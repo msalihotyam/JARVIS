@@ -94,6 +94,15 @@ Item {
             color: bar.t.color_text2
             font.pixelSize: bar.t.type_small_size
         }
+        Text {
+            objectName: "splitCounter"
+            visible: text !== ""
+            x: bar.t.space_14
+            text: typeof c.splitNote === "string" ? c.splitNote : ""
+            textFormat: Text.PlainText
+            color: bar.t.color_text3
+            font.pixelSize: bar.t.type_small_size
+        }
         Loader {                                                    // retry is the bar's action, cancel is cancelTalk
             objectName: "dictNotice"
             active: bar.dictNote !== null
