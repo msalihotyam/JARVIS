@@ -95,7 +95,7 @@ class TelegramOutTests(unittest.TestCase):
     def test_media_backslash_path_normalised_and_bad_sha_refused(self):
         req = build_request(media_action("document", path="files\\ab\\x.pdf"), CHAT)
         self.assertEqual(req.body["document"]["path"], "files/ab/x.pdf")
-        for sha in ("A" * 64, "a" * 63, "g" * 64, 5):
+        for sha in ("A" * 64, "a" * 63, "a" * 65, "g" * 64, 5):
             action = media_action("photo")
             action["file"]["sha256"] = sha
             self.refused(build_request(action, CHAT), "bad_sha256")
@@ -118,6 +118,40 @@ class TelegramOutTests(unittest.TestCase):
         self.assertLessEqual(set(tg.KIND_METHOD.values()), tg.ALLOWED_METHODS)
         req = build_request(text_action(method="sendMessage"), CHAT)
         self.assertEqual(req.method, "sendMessage")
+
+    def test_four_original_methods_and_rules_unchanged(self):
+        # TGANSWER1 acc2: the K30 answer kind leaves the four TGSEND1 methods as they were.
+        self.assertEqual({k: v for k, v in tg.KIND_METHOD.items() if k != "answer"},
+                         {"text": "sendMessage", "approval": "sendMessage", "voice": "sendVoice",
+                          "photo": "sendPhoto", "document": "sendDocument"})
+        self.assertEqual(tg.MEDIA_FIELD, {"sendVoice": "voice", "sendPhoto": "photo",
+                                          "sendDocument": "document"})
+        self.assertEqual((tg.MAX_TEXT, tg.MAX_CALLBACK_BYTES, tg.MAX_PATH), (4096, 64, 240))
+        answer_only = {"callback_query_id": "4382bfdwdsb323b2d9", "show_alert": True,
+                       "url": "t.me/x", "cache_time": 5}
+        base = {"chat_id": CHAT, "disable_notification": False}
+        cases = (
+            (text_action(**answer_only), "sendMessage",
+             {**base, "text": "hello", "link_preview_options": {"is_disabled": True}}),
+            (text_action(kind="approval", card_id="c1", **answer_only), "sendMessage",
+             {**base, "text": "hello", "link_preview_options": {"is_disabled": True},
+              "reply_markup": {"inline_keyboard": [[{"text": "Open card",
+                                                     "callback_data": "c1"}]]}}),
+        ) + tuple(
+            (media_action(kind, **answer_only), method,
+             {**base, kind: {"sha256": SHA, "path": "files/ab/voice.ogg"}})
+            for kind, method in (("voice", "sendVoice"), ("photo", "sendPhoto"),
+                                 ("document", "sendDocument")))
+        for action, method, body in cases:
+            with self.subTest(method=method, kind=action["kind"]):
+                req = build_request(action, CHAT)  # answer-only fields ignored, not refused
+                self.assertEqual((req.method, req.body, req.stripped), (method, body, ()))
+        # The 200-unit answer cap does not reach sendMessage; its 4096 cap still holds.
+        self.assertEqual(len(build_request(text_action(text="x" * 201), CHAT).body["text"]), 201)
+        self.refused(build_request(text_action(text="x" * 4097), CHAT), "text_too_long")
+        for kind in ("text", "approval", "voice", "photo", "document"):
+            self.refused(build_request({"kind": kind, "chat_id": CHAT + 1}, CHAT),
+                         "chat_id_mismatch")
 
     # --- K30: answerCallbackQuery ------------------------------------------
 
@@ -370,7 +404,8 @@ class TelegramOutTests(unittest.TestCase):
     def test_refusals_ascii_and_cp1252_printable(self):
         reasons = set(re.findall(r'_Refused\("([^"]+)"\)', SOURCE))
         reasons |= {f"missing_{key}" for key in ("chat_id", "kind", "text", "card_id",
-                                                  "file", "sha256", "path")}
+                                                  "file", "sha256", "path",
+                                                  "callback_query_id")}
         reasons.add("invalid_input")
         self.assertGreater(len(reasons), 20)
         stripped = build_request(text_action(text="a\u202e\x00b"), CHAT).stripped
