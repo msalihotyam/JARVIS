@@ -46,14 +46,29 @@ def tearDownModule():
         _patches.pop().stop()
 
 
-def _telegram_client_references(root):
+def _telegram_client_candidates(root):
     for folder in ("jarvis", "scripts"):
-        for path in (root / folder).rglob("*.py"):
+        for path in sorted((root / folder).rglob("*.py")):
             relative_path = path.relative_to(root).as_posix()
-            if path.name == "telegram_client.py" or relative_path == "jarvis/talk_tg_wire.py":
-                continue
-            if "telegram_client" in path.read_text(encoding="utf-8", errors="replace"):
-                yield relative_path
+            if path.name != "telegram_client.py" and relative_path != "jarvis/talk_tg_wire.py":
+                yield path, relative_path
+
+
+def _check_no_telegram_client_references(case, root):
+    # Read inside the subTest: one unreadable file must not hide the other offenders.
+    for path, relative_path in _telegram_client_candidates(root):
+        with case.subTest(path=relative_path):
+            case.assertNotIn("telegram_client", path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _guard_outcomes(check, root):
+    """(failed paths, errored paths) of one guard run over root, as unittest records them."""
+    result = unittest.TestResult()
+    case = unittest.FunctionTestCase(lambda: check(case, root))
+    case.run(result)
+    # An error outside any subTest has no params: key it by test id so its text is not lost.
+    return tuple(sorted(getattr(test, "params", {}).get("path", test.id()) for test, _ in found)
+                 for found in (result.failures, result.errors))
 
 
 class FakeResponse:
@@ -456,7 +471,7 @@ class ClientSafetyTests(unittest.TestCase):
         self.assertIsNone(re.search(r"\d{5,}:[A-Za-z0-9_-]{30,}", source))
 
     def test_module_is_imported_from_nowhere(self):
-        self.assertCountEqual(_telegram_client_references(ROOT), [])
+        _check_no_telegram_client_references(self, ROOT)
 
     def test_talk_tg_wire_exemption_matches_exact_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -466,7 +481,21 @@ class ClientSafetyTests(unittest.TestCase):
                 path = root / relative_path
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("from jarvis import telegram_client\n", encoding="utf-8")
-            self.assertCountEqual(_telegram_client_references(root), other_paths)
+            self.assertEqual(_guard_outcomes(_check_no_telegram_client_references, root), (other_paths, []))
+
+    def test_unreadable_file_does_not_hide_other_offenders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            offenders = ["jarvis/a_uses.py", "jarvis/m_bytes.py", "jarvis/z_uses.py", "scripts/a_uses.py"]
+            for relative_path in offenders:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("from jarvis import telegram_client\n", encoding="utf-8")
+            (root / "jarvis" / "m_bytes.py").write_bytes(b"\xff\xfe telegram_client")  # decoded with replace
+            unreadable = ["jarvis/n_folder.py", "scripts/n_folder.py"]
+            for relative_path in unreadable:
+                (root / relative_path).mkdir()  # rglob matches it, read_text raises
+            self.assertEqual(_guard_outcomes(_check_no_telegram_client_references, root), (offenders, unreadable))
 
     def test_redact_removes_token_and_urls_and_stays_ascii(self):
         class Bad:

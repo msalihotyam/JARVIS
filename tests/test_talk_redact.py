@@ -404,13 +404,28 @@ class PerformanceTests(unittest.TestCase):
                 self.assertNotIn("jwt", redact(text).kinds)
 
 
-def _talk_redact_references(root):
-    for path in (root / "jarvis").rglob("*.py"):
+def _talk_redact_candidates(root):
+    for path in sorted((root / "jarvis").rglob("*.py")):
         relative_path = path.relative_to(root).as_posix()
-        if path.name == "talk_redact.py" or relative_path == "jarvis/talk_tg_wire.py":
-            continue
-        if "talk_redact" in path.read_text(encoding="utf-8"):
-            yield relative_path
+        if path.name != "talk_redact.py" and relative_path != "jarvis/talk_tg_wire.py":
+            yield path, relative_path
+
+
+def _check_no_talk_redact_references(case, root):
+    # Read inside the subTest: one unreadable file must not hide the other offenders.
+    for path, relative_path in _talk_redact_candidates(root):
+        with case.subTest(path=relative_path):
+            case.assertNotIn("talk_redact", path.read_text(encoding="utf-8"))
+
+
+def _guard_outcomes(check, root):
+    """(failed paths, errored paths) of one guard run over root, as unittest records them."""
+    result = unittest.TestResult()
+    case = unittest.FunctionTestCase(lambda: check(case, root))
+    case.run(result)
+    # An error outside any subTest has no params: key it by test id so its text is not lost.
+    return tuple(sorted(getattr(test, "params", {}).get("path", test.id()) for test, _ in found)
+                 for found in (result.failures, result.errors))
 
 
 class StaticTests(unittest.TestCase):
@@ -433,7 +448,7 @@ class StaticTests(unittest.TestCase):
                 self.assertTrue(node.args[0].value.isascii())
 
     def test_running_app_does_not_import_module(self):
-        self.assertCountEqual(_talk_redact_references(ROOT), [])
+        _check_no_talk_redact_references(self, ROOT)
 
     def test_talk_tg_wire_exemption_matches_exact_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -443,7 +458,20 @@ class StaticTests(unittest.TestCase):
                 path = root / relative_path
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("from jarvis import talk_redact\n", encoding="utf-8")
-            self.assertCountEqual(_talk_redact_references(root), [nested_path])
+            self.assertEqual(_guard_outcomes(_check_no_talk_redact_references, root), ([nested_path], []))
+
+    def test_unreadable_file_does_not_hide_other_offenders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            offenders = ["jarvis/a_uses.py", "jarvis/z_uses.py"]
+            for relative_path in offenders:
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("from jarvis import talk_redact\n", encoding="utf-8")
+            (root / "jarvis" / "m_bytes.py").write_bytes(b"\xff\xfe talk_redact")  # not UTF-8
+            (root / "jarvis" / "n_folder.py").mkdir()  # rglob matches it, read_text raises
+            self.assertEqual(_guard_outcomes(_check_no_talk_redact_references, root),
+                             (offenders, ["jarvis/m_bytes.py", "jarvis/n_folder.py"]))
 
 
 if __name__ == "__main__":
