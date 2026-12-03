@@ -2,6 +2,7 @@
 
 import ast
 import pathlib
+import tempfile
 import time
 import unittest
 from unittest import mock
@@ -403,6 +404,15 @@ class PerformanceTests(unittest.TestCase):
                 self.assertNotIn("jwt", redact(text).kinds)
 
 
+def _talk_redact_references(root):
+    for path in (root / "jarvis").rglob("*.py"):
+        relative_path = path.relative_to(root).as_posix()
+        if path.name == "talk_redact.py" or relative_path == "jarvis/talk_tg_wire.py":
+            continue
+        if "talk_redact" in path.read_text(encoding="utf-8"):
+            yield relative_path
+
+
 class StaticTests(unittest.TestCase):
     def test_imports_are_pure(self):
         tree = ast.parse((ROOT / "jarvis" / "talk_redact.py").read_text(encoding="utf-8"))
@@ -423,10 +433,17 @@ class StaticTests(unittest.TestCase):
                 self.assertTrue(node.args[0].value.isascii())
 
     def test_running_app_does_not_import_module(self):
-        for path in (ROOT / "jarvis").rglob("*.py"):
-            if path.name not in ("talk_redact.py", "talk_tg_wire.py"):
-                with self.subTest(path=path.name):
-                    self.assertNotIn("talk_redact", path.read_text(encoding="utf-8"))
+        self.assertCountEqual(_talk_redact_references(ROOT), [])
+
+    def test_talk_tg_wire_exemption_matches_exact_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            nested_path = "jarvis/sub/talk_tg_wire.py"
+            for relative_path in ("jarvis/talk_tg_wire.py", nested_path):
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("from jarvis import talk_redact\n", encoding="utf-8")
+            self.assertCountEqual(_talk_redact_references(root), [nested_path])
 
 
 if __name__ == "__main__":

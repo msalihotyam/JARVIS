@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import ssl
+import tempfile
 import unittest
 import urllib.error
 import urllib.parse
@@ -43,6 +44,16 @@ def setUpModule():
 def tearDownModule():
     while _patches:
         _patches.pop().stop()
+
+
+def _telegram_client_references(root):
+    for folder in ("jarvis", "scripts"):
+        for path in (root / folder).rglob("*.py"):
+            relative_path = path.relative_to(root).as_posix()
+            if path.name == "telegram_client.py" or relative_path == "jarvis/talk_tg_wire.py":
+                continue
+            if "telegram_client" in path.read_text(encoding="utf-8", errors="replace"):
+                yield relative_path
 
 
 class FakeResponse:
@@ -445,13 +456,17 @@ class ClientSafetyTests(unittest.TestCase):
         self.assertIsNone(re.search(r"\d{5,}:[A-Za-z0-9_-]{30,}", source))
 
     def test_module_is_imported_from_nowhere(self):
-        for folder in ("jarvis", "scripts"):
-            for path in (ROOT / folder).rglob("*.py"):
-                if path.name in ("telegram_client.py", "talk_tg_wire.py"):
-                    continue
-                with self.subTest(path=path.name):
-                    text = path.read_text(encoding="utf-8", errors="replace")
-                    self.assertNotIn("telegram_client", text)
+        self.assertCountEqual(_telegram_client_references(ROOT), [])
+
+    def test_talk_tg_wire_exemption_matches_exact_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            other_paths = ["jarvis/sub/talk_tg_wire.py", "scripts/talk_tg_wire.py"]
+            for relative_path in ("jarvis/talk_tg_wire.py", *other_paths):
+                path = root / relative_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("from jarvis import telegram_client\n", encoding="utf-8")
+            self.assertCountEqual(_telegram_client_references(root), other_paths)
 
     def test_redact_removes_token_and_urls_and_stays_ascii(self):
         class Bad:
