@@ -28,6 +28,7 @@ CLIENT_MODULES = (
     "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt",
     "status_word", "board_view", "remaining", "topics_view", "card_view",
     "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
+    "draft_split",
 )
 TREES = ("jarvis/face/qml", "jarvis/face/fonts")
 STUBS = ("jarvis/__init__.py", "jarvis/face/__init__.py")
@@ -430,8 +431,20 @@ def build(plan_, out_dir):
         return Refusal(f"build failed: {type(exc).__name__}")
 
 
-def _say(text):
-    print(text.encode("ascii", "backslashreplace").decode("ascii"))
+MM_WARNING = "QtMultimedia yok: dikte kapalı, yazı çalışır"
+
+
+def preflight():
+    """Warning lines for this machine's Qt; a missing QtMultimedia only turns dictation off."""
+    try:
+        import PySide6.QtMultimedia  # noqa: F401
+    except Exception:  # noqa: BLE001 - public functions never raise
+        return (MM_WARNING,)
+    return ()
+
+
+def _say(text, file=None):
+    print(text.encode("ascii", "backslashreplace").decode("ascii"), file=file)
 
 
 def main(argv=None, root=None):
@@ -449,6 +462,8 @@ def main(argv=None, root=None):
     if isinstance(result, Refusal):
         _say(f"refused: {result.reason}")
         return 2
+    for line in preflight():  # stderr: stdout stays the zip path alone; the exit code is unchanged
+        _say(line, sys.stderr)
     _say(str(result))
     return 0
 

@@ -7,14 +7,18 @@ Non-goal: detecting deliberately hidden dynamic imports. The closure check is a 
 """
 
 import ast
+import contextlib
 import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
+import types
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from dev.face_pack import build as fp
 from tests.adversarial import HOSTILE_PATH_PARTS, each, narrow_stdout
@@ -80,7 +84,8 @@ class PlanTests(unittest.TestCase):
             "shell", "view", "port", "pane_values", "wire", "net_client", "keystore", "connect", "geometry",
             "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt", "status_word",
             "board_view", "remaining", "topics_view", "card_view",
-            "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg"))
+            "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
+            "draft_split"))
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -463,3 +468,69 @@ class StaticTests(unittest.TestCase):
     def test_tests_use_no_process_or_network(self):
         _, names = imported(__file__)
         self.assertFalse({n.split(".")[0] for n in names} & (BANNED_IMPORTS - {"tempfile", "_winapi"}), names)
+
+
+DICTATION = ("mic", "mic_qt", "talk_flow", "dict_bind", "hotkey", "hotkey_msg", "hotkey_bind",
+             "draft_insert", "draft_split")
+
+
+class MultimediaTests(unittest.TestCase):
+    """FACEPACKMM1: dictation modules are packed; a missing QtMultimedia warns and the pack is still built."""
+
+    def test_dictation_modules_are_in_the_allow_list_and_packed(self):
+        each(self, DICTATION, lambda name: self.assertIn(name, fp.CLIENT_MODULES))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fp.plan(make_repo(tmp, **{"jarvis__face__draft_split.py": "from dataclasses import dataclass\n"}),
+                             COMMIT)
+        self.assertIsInstance(result, fp.Plan, getattr(result, "reason", ""))
+        self.assertIn("jarvis/face/draft_split.py", [rel for rel, _ in result.files])
+
+    def run_main(self, modules):
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_repo(tmp)
+            with mock.patch.dict(sys.modules, modules), contextlib.redirect_stderr(err),                     narrow_stdout() as stream:
+                code = fp.main(["--commit", COMMIT, "--out", "build/face_pack"], root=root)
+                stream.flush()
+            out = stream.buffer.getvalue().decode("cp1252").strip()
+            built = Path(out).is_file()
+        warning = err.getvalue().strip().encode("ascii").decode("unicode_escape")
+        return code, out, built, warning
+
+    def test_missing_qtmultimedia_warns_in_turkish_exit_0_and_still_builds(self):
+        code, out, built, warning = self.run_main({"PySide6": None, "PySide6.QtMultimedia": None})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(Path(out).name, f"face_pack_{COMMIT[:12]}.zip")
+        self.assertTrue(built, out)
+        self.assertEqual(warning, "QtMultimedia yok: dikte kapalı, yazı çalışır")
+
+    def test_present_qtmultimedia_prints_no_warning(self):
+        pkg, mm = types.ModuleType("PySide6"), types.ModuleType("PySide6.QtMultimedia")
+        pkg.QtMultimedia = mm
+        modules = {"PySide6": pkg, "PySide6.QtMultimedia": mm}
+        with mock.patch.dict(sys.modules, modules):
+            self.assertEqual(fp.preflight(), ())
+        code, out, built, warning = self.run_main(modules)
+        self.assertEqual((code, warning), (0, ""))
+        self.assertTrue(built, out)
+
+    def test_dictation_module_importing_a_server_module_is_refused(self):
+        cases = [(mod, src, target) for mod in ("draft_split", "mic_qt", "dict_bind", "hotkey_bind")
+                 for src, target in (("from jarvis.face import local_service\n", "jarvis.face.local_service"),
+                                     ("import jarvis.talk_core\n", "jarvis.talk_core"))]
+
+        def check(case):
+            mod, src, target = case
+            with tempfile.TemporaryDirectory() as tmp:
+                result = fp.plan(make_repo(tmp, **{f"jarvis__face__{mod}.py": src}), COMMIT)
+            self.assertIsInstance(result, fp.Refusal)
+            self.assertIn(target, result.reason)
+        each(self, cases, check)
+
+    def test_build_never_fetches_or_installs(self):
+        src = REPO / "dev" / "face_pack" / "build.py"
+        _, names = imported(src)
+        self.assertFalse({n.split(".")[0] for n in names} & {"pip", "ensurepip", "venv", "urllib", "http"}, names)
+        text = src.read_text(encoding="utf-8")
+        self.assertNotIn("://", text)
+        self.assertNotRegex(text, r"pip|ensurepip|--index-url")
