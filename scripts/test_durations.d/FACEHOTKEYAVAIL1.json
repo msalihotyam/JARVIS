@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_hotkey_avail.HotkeyAvailabilityTest": 1.0
+  }
+}

@@ -236,9 +236,31 @@ def main(argv=None) -> int:
     engine.quit.connect(app.quit)
     win.show()
     if _face is not None and hotkey_bind is not None:
-        binding = hotkey_bind.attach(app, _face.talkToggle)  # called with "hotkey"; "taken" is quiet
+        available = False
+
+        def sync_hotkey():
+            nonlocal available, binding
+            now_available = _face.talkAvailable
+            if now_available == available:
+                return
+            available = now_available
+            if available:
+                candidate = hotkey_bind.attach(app, _face.talkToggle)
+                if isinstance(candidate, hotkey_bind.Binding):
+                    if candidate.state == "active":
+                        binding = candidate
+                    else:
+                        candidate.detach()  # Release the binder's cache so the next edge can retry.
+            elif binding is not None:
+                previous, binding = binding, None
+                previous.detach()
+
+        _face.dictChanged.connect(sync_hotkey)
+        sync_hotkey()
     code = app.exec()
-    if binding is not None and callable(getattr(binding, "detach", None)):
+    if _face is not None and hotkey_bind is not None:
+        _face.dictChanged.disconnect(sync_hotkey)
+    if binding is not None and binding.state == "active":  # The binder normally detaches on aboutToQuit.
         binding.detach()
     if lock is not None:
         lock.unlock()
