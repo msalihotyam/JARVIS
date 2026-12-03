@@ -1,0 +1,226 @@
+"""TGCARDOUT1: the phone copy shows Onayla/Reddet only for a plan-class card (ADR K1-K3).
+
+Fake log and client only: no socket, no file, no clock read.
+"""
+import json
+import re
+import unittest
+
+from jarvis import talk_boundary as tb
+from jarvis import talk_tg_wire as wire
+from jarvis.talk_redact import FIXED_LINE, redact
+from jarvis.telegram_client import Ok
+from tests.adversarial import HOSTILE_TEXT, each
+from tests.test_talk_tg_out import S, Clock, ports, reply
+from tests.test_talk_tg_wire import SECRET, no_socket
+
+CID = "card-" + "0123456789abcdef" * 2
+CID2 = "card-" + "fedcba9876543210" * 2
+LEAK = re.compile(r"\d{5,}:[A-Za-z0-9_-]{30,}|://|www\.|api\.telegram\.org|t\.me/", re.IGNORECASE)
+
+
+def card(cls="plan", title="Haftalık plan", cid=CID, secret=False):
+    return {"card_id": cid, "card_class": cls, "title": title, "secret": secret}
+
+
+def buttons(cid):
+    return {"inline_keyboard": [[{"text": "Onayla", "callback_data": cid + ":a"},
+                                 {"text": "Reddet", "callback_data": cid + ":r"}]]}
+
+
+def run(lines, log, client, table):
+    port = table if callable(table) else (lambda key: table.get(key, []))
+    return wire.step(lines, log, client, Clock(), S, redact=redact, cards=port)
+
+
+def sends(client):
+    return [body for method, body in client.calls if method == "sendMessage"]
+
+
+def one(case, cards, text="Cevap"):
+    """The single body sent for one reply carrying these cards."""
+    log, client, _ = ports()
+    got = run([reply(1, text)], log, client, {"reply:r1": cards})
+    case.assertTrue(got.ok, got)
+    bodies = sends(client)
+    case.assertEqual(len(bodies), 1, bodies)
+    return bodies[0]
+
+
+class AcceptanceTest(unittest.TestCase):
+    def setUp(self):
+        no_socket(self)
+
+    def test_plan_card_gets_one_row_of_two_buttons(self):
+        body = one(self, [card()], "Plan hazır")
+        self.assertEqual(body["text"], "Plan hazır")
+        self.assertEqual(body["reply_markup"], buttons(CID))
+        for button in body["reply_markup"]["inline_keyboard"][0]:
+            data = button["callback_data"]
+            self.assertTrue(data.isascii() and len(data.encode()) <= 64, data)
+
+    def test_other_class_gets_the_pc_line_with_a_redacted_title(self):
+        body = one(self, [card("task", "Görev onayı")])
+        self.assertEqual(body["text"], "Cevap\nOnay PC'de: Görev onayı")
+        self.assertNotIn("reply_markup", body)
+        body = one(self, [card("task", "anahtar " + SECRET)])
+        self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + FIXED_LINE)
+        self.assertNotIn("reply_markup", body)
+
+    def test_secret_card_holds_the_whole_copy_without_buttons(self):
+        def check(flag):
+            body = one(self, [card(secret=flag), card("task", "x", CID2)])
+            self.assertEqual(body["text"], FIXED_LINE)
+            self.assertNotIn("reply_markup", body)
+        each(self, [True, 1, "yes", "", 0, [], {}], check)
+
+    def test_copy_is_sent_at_most_once_and_the_buttons_never_add_a_send(self):
+        log, client, _ = ports()
+        table = {"reply:r1": [card()]}
+        first = run([reply(1)], log, client, table)
+        second = run([reply(1)], log, client, table)
+        self.assertEqual(first.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual(second.outcomes, ())
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0][1]["reply_markup"], buttons(CID))
+        self.assertEqual(log.keys(), ["attempt:reply:r1", "sent:reply:r1"])
+
+    def test_no_cards_port_is_the_plain_phone_copy(self):
+        log, client, _ = ports()
+        got = wire.step([reply(1)], log, client, Clock(), S, redact=redact)
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual(sends(client)[0]["text"], "cevap")
+        self.assertNotIn("reply_markup", sends(client)[0])
+        self.assertEqual(one(self, [])["text"], "Cevap")
+
+    def test_log_line_input_and_only_the_carded_reply_gets_buttons(self):
+        log, client, _ = ports()
+        lines = [tb.LogLine("reply:r1", "reply", "bir", 1), reply(2, "iki")]
+        run(lines, log, client, {"reply:r2": [card()]})
+        by_text = {body["text"]: body for body in sends(client)}
+        self.assertNotIn("reply_markup", by_text["bir"])
+        self.assertEqual(by_text["iki"]["reply_markup"], buttons(CID))
+
+    def test_a_held_reply_never_carries_buttons(self):
+        body = one(self, [card()], "anahtar " + SECRET)
+        self.assertEqual(body["text"], FIXED_LINE)
+        self.assertNotIn("reply_markup", body)
+
+
+class NegativeTest(unittest.TestCase):
+    def setUp(self):
+        no_socket(self)
+
+    def test_callback_over_64_bytes_or_non_ascii_id_falls_back_to_the_pc_line(self):
+        fits = "c" * 62
+        self.assertEqual(one(self, [card(cid=fits)])["reply_markup"], buttons(fits))
+
+        def check(cid):
+            body = one(self, [card(cid=cid, title="Plan")])
+            self.assertNotIn("reply_markup", body)
+            self.assertEqual(body["text"], "Cevap\nOnay PC'de: Plan")
+        each(self, ["c" * 63, "card-ş" + "a" * 8, "card-١", "a:b", "a.b", "a/b", "a b", "", None, 7,
+                    type("S", (str,), {})("card-x")], check)
+
+    def test_missing_or_unknown_class_is_not_plan(self):
+        class Sly(str):
+            def __eq__(self, other):
+                return True
+            __hash__ = str.__hash__
+
+        missing = object()
+
+        def check(cls):
+            got = card(cls, "Bekleyen")
+            if cls is missing:
+                del got["card_class"]
+            body = one(self, [got])
+            self.assertNotIn("reply_markup", body)
+            self.assertEqual(body["text"], "Cevap\nOnay PC'de: Bekleyen")
+        each(self, [missing, None, "", "Plan", "PLAN", " plan", "plan ", "task", "core", 1, b"plan",
+                    ["plan"], Sly("task")], check)
+
+    def test_two_cards_buttons_only_for_the_first_plan_card(self):
+        body = one(self, [card("task", "Önce"), card(title="Birinci"), card(cid=CID2, title="İkinci")])
+        self.assertEqual(body["reply_markup"], buttons(CID))
+        self.assertEqual(body["text"], "Cevap\nOnay PC'de: Önce\nOnay PC'de: İkinci")
+
+    def test_no_token_and_no_url_in_any_built_body(self):
+        titles = [SECRET, "bak https://evil.example/x", "t.me/x", "www.evil.com", "api.telegram.org",
+                  "mailto:a@b", "10.0.0.1", "evil．com", *HOSTILE_TEXT]
+        def check(title):
+            body = one(self, [card("task", title), card(cid=CID2, title=title)])
+            dumped = json.dumps(body, ensure_ascii=False)
+            self.assertIsNone(LEAK.search(dumped), dumped[:200])
+            self.assertNotIn(SECRET, dumped)
+        each(self, titles, check)
+
+    def test_hostile_titles_are_one_safe_line(self):
+        def check(title):
+            body = one(self, [card("task", title)])
+            self.assertTrue(body["text"].startswith("Cevap\nOnay PC'de: "), body["text"][:80])
+            self.assertEqual(body["text"].count("\n"), 1)
+            self.assertIsNone(LEAK.search(body["text"]))
+        each(self, [*HOSTILE_TEXT, "a\nb\r\nc", "x" * 5000, None, 5, "   "], check)
+
+    def test_a_broken_cards_port_holds_the_copy_and_never_raises(self):
+        def boom(key):
+            raise RuntimeError(SECRET)
+
+        def check(port):
+            log, client, _ = ports()
+            got = run([reply(1)], log, client, port)
+            self.assertTrue(got.ok, got)
+            self.assertEqual([b["text"] for b in sends(client)], [FIXED_LINE])
+            self.assertNotIn("reply_markup", sends(client)[0])
+        each(self, [boom, lambda key: None, lambda key: "plan", lambda key: {"card_id": CID},
+                    lambda key: [card(), 1], lambda key: [card(), None]], check)
+
+    def test_hostile_inputs_never_raise_or_send_twice(self):
+        def check(lines):
+            log, client, _ = ports()
+            got = run(lines, log, client, lambda key: [card(), card("task", HOSTILE_TEXT[0], CID2)])
+            self.assertNotEqual(getattr(got, "reason", None), "internal_error")
+            texts = [b["text"] for b in sends(client)]
+            self.assertEqual(len(texts), len(set(texts)) if texts else 0)
+        each(self, [None, "x", {}, [None, 1, "x"], [reply(1), reply(1)], [{"key": "reply:r1"}],
+                    [reply(1, "a" * 7990)]], check)
+
+    def test_buttons_only_on_the_first_part_of_a_split_copy(self):
+        log, client, _ = ports()
+        run([reply(1, "kelime " * 900)], log, client, {"reply:r1": [card()]})
+        bodies = sends(client)
+        self.assertGreater(len(bodies), 1)
+        self.assertEqual(bodies[0]["reply_markup"], buttons(CID))
+        self.assertTrue(all("reply_markup" not in b for b in bodies[1:]))
+
+    def test_a_failed_or_refused_line_first_for_the_key_never_gets_buttons(self):
+        def check(kind):
+            log, client, _ = ports()
+            lines = [{"key": "reply:r1", "kind": kind, "text": "x", "time": 1}, reply(1)]
+            run(lines, log, client, {"reply:r1": [card()]})
+            self.assertTrue(sends(client))
+            self.assertTrue(all("reply_markup" not in b for b in sends(client)), sends(client))
+        each(self, ["failed", "refused"], check)
+
+    def test_disabled_or_bad_settings_never_call_the_cards_port(self):
+        def check(settings):
+            asked = []
+            log, client, _ = ports()
+            got = wire.step([reply(1)], log, client, Clock(), settings, redact=redact,
+                            cards=lambda key: asked.append(key) or [card()])
+            self.assertFalse(got.ok)
+            self.assertEqual((asked, client.calls), ([], []))
+        each(self, [{**S, "enabled": False}, {**S, "chat_id": "x"}, None], check)
+
+    def test_too_long_with_the_card_line_keeps_the_plain_copy(self):
+        log, client, _ = ports(result=lambda: Ok({}))
+        run([reply(1, "a" * 7995)], log, client, {"reply:r1": [card("task", "uzun başlık")]})
+        body_texts = [b["text"] for b in sends(client)]
+        self.assertEqual("".join(body_texts).count("a"), 7995)
+        self.assertNotIn("Onay PC'de", "".join(body_texts))
+        self.assertTrue(all("reply_markup" not in b for b in sends(client)))
+
+
+if __name__ == "__main__":
+    unittest.main()

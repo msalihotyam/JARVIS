@@ -9,17 +9,26 @@ build never raises and makes no network call itself: the client calls out only w
 
 TGWIRE1CFIX: the inbox fetches on its own thread (Background), so a slow or hung getUpdates never delays
 PC items or stop(); Gate refuses every send once the host halts; OffsetFile never follows a temp name.
+
+TGCARDOUT1: step() is the phone copy with approval cards (ADR K1-K3). cards(reply_key) gives the reply's
+cards as a list of dicts {card_id, card_class, title, secret}; card_class is the resolved class. Only the first
+card whose class is exactly "plan" (with a short ASCII id) gets Onayla/Reddet; every other card is one line
+"Onay PC'de: <title>". A secret card, a non-dict card or a port that fails makes the copy HELD_LINE alone.
+The copy is still sent at most once by talk_tg_out (its attempt record); the buttons ride on that send.
 """
 from __future__ import annotations
 
 import os
+import re
 import stat
 import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import talk_redact, talk_tg_in, telegram_client, telegram_offset, telegram_token
+from jarvis import talk_boundary as tb
+from jarvis import talk_redact, talk_tg_in, talk_tg_out, telegram_client, telegram_offset, telegram_token
+from jarvis.telegram_out import MAX_CALLBACK_BYTES, Request, build_request
 
 CHAT_MAX = 2**52
 OFFSET_NAME = "telegram_offset.txt"
@@ -158,6 +167,131 @@ class Gate:
 
     def append(self, key, record):
         return None if self._halt.is_set() else self.inner.append(key, record)
+
+
+PLAN = "plan"
+PC_LINE = "Onay PC'de: "
+NO_TITLE = "(başlıksız)"
+_TITLE_MAX = 200
+_CARD_ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # no colon, dot or slash: callback data cannot form a token or URL
+
+
+class _Held(Exception):
+    """A card we cannot read safely: the whole copy is held."""
+
+
+def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, cards=None):
+    """talk_tg_out.step with approval cards; cards=None is talk_tg_out.step unchanged. Never raises."""
+    try:
+        # Disabled or bad settings touch no port, the cards port included.
+        if cards is None or not callable(redact) or type(talk_tg_out._settings(settings)) is talk_tg_out.Refusal:
+            return talk_tg_out.step(reply_lines, delivery_log, client, clock, settings, redact=redact)
+        lines, markups = _with_cards(reply_lines, cards, redact)
+        port = _Buttons(delivery_log, client, markups)
+        return talk_tg_out.step(lines, port, port, clock, settings, redact=redact)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        return talk_tg_out.Refusal("internal_error")
+
+
+def _with_cards(reply_lines, cards, redact):
+    """(reply lines with card lines added, {reply key: reply_markup}); a non-sequence passes through."""
+    if type(reply_lines) not in (list, tuple):
+        return reply_lines, {}
+    out, markups, seen = [], {}, set()
+    for raw in reply_lines:
+        if type(raw) is tb.LogLine:
+            raw = {"key": raw.key, "kind": raw.kind, "text": raw.text, "time": raw.time}
+        line = tb._line(raw)
+        if line is None or line.kind not in tb.REPLY_KINDS or line.key in seen:
+            out.append(raw)
+            continue
+        seen.add(line.key)  # talk_tg_out keeps the first reply-kind line per key: only that one may get cards
+        if line.kind != "reply":
+            out.append(raw)
+            continue
+        # shortcut: cards port called for every reply in the log each step, filter by delivery records if the port gets costly
+        try:
+            text, markup = _card_copy(line.text, _call(lambda: cards(line.key)), redact)
+        except Exception:  # _Held, or a card that broke while read: the copy is held, never sent bare
+            text, markup = talk_tg_out.HELD_LINE, None
+        new = {"key": line.key, "kind": line.kind, "text": text, "time": line.time}
+        if tb._line(new) is None:  # too long with the card lines: the plain copy, no buttons
+            new, markup = raw, None
+        out.append(new)
+        if markup is not None:
+            markups[line.key] = markup
+    return out, markups
+
+
+def _card_copy(text, got, redact):
+    """(copy text, reply_markup or None) for one reply; raises _Held when the cards cannot be trusted."""
+    if type(got) not in (list, tuple) or not all(type(card) is dict for card in got):
+        raise _Held
+    if any(card.get("secret") is not None and card.get("secret") is not False for card in got):
+        raise _Held
+    markup, lines = None, []
+    for card in got:
+        card_id = card.get("card_id")
+        if (markup is None and type(card.get("card_class")) is str and card.get("card_class") == PLAN
+                and type(card_id) is str and card_id.isascii() and _CARD_ID_RE.fullmatch(card_id)
+                and len(card_id) + 2 <= MAX_CALLBACK_BYTES):
+            markup = {"inline_keyboard": [[{"text": "Onayla", "callback_data": card_id + ":a"},
+                                           {"text": "Reddet", "callback_data": card_id + ":r"}]]}
+        else:
+            lines.append(PC_LINE + _title(card.get("title"), redact))
+    return "\n".join([text, *lines]), markup
+
+
+def _title(title, redact):
+    """One redacted line, HELD_LINE when the filter flags it or it would not pass the link scan."""
+    if type(title) is not str:
+        return NO_TITLE
+    # Controls/format chars (NUL, bidi) become spaces: the line must stay a valid one-line log text.
+    flat = " ".join("".join(c if c.isprintable() else " " for c in title[:4 * _TITLE_MAX]).split())[:_TITLE_MAX]
+    if not flat:
+        return NO_TITLE
+    got = _call(lambda: redact(flat))
+    clean = getattr(got, "text", None) if getattr(got, "flagged", None) is False else None
+    if type(clean) is not str or not clean.strip():
+        return talk_tg_out.HELD_LINE
+    probe = build_request({"chat_id": 1, "kind": "text", "text": clean}, 1)
+    return clean if type(probe) is Request else talk_tg_out.HELD_LINE
+
+
+def _call(fn):
+    try:
+        return fn()
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        return None
+
+
+class _Buttons:
+    """Delivery log and client in one: the first sendMessage after "attempt:<key>" carries that key's buttons.
+
+    One send in, one send out, so the at-most-once count of talk_tg_out is untouched."""
+
+    def __init__(self, log, client, markups):
+        self._log, self._client, self._markups, self._next = log, client, markups, None
+
+    def read(self):
+        return self._log.read()
+
+    def append(self, key, record):
+        got = self._log.append(key, record)
+        attempt = type(key) is str and key.startswith("attempt:") and got == "ok"
+        self._next = self._markups.get(key[len("attempt:"):]) if attempt else None
+        return got
+
+    def call(self, method, body):
+        markup, self._next = self._next, None
+        if markup is not None and method == "sendMessage" and type(body) is dict \
+                and body.get("text") != talk_tg_out.HELD_LINE:  # a held copy never carries buttons
+            body = {**body, "reply_markup": markup}
+        return self._client.call(method, body)
 
 
 def build(root, config, reader=None, *, keyed=None, clock=None, client=None):
