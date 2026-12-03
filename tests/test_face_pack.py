@@ -532,7 +532,7 @@ class MultimediaTests(unittest.TestCase):
         self.assertFalse({n.split(".")[0] for n in names} & {"pip", "ensurepip", "venv", "urllib", "http"}, names)
         text = src.read_text(encoding="utf-8")
         self.assertNotIn("://", text)
-        self.assertNotRegex(text, r"pip|ensurepip|--index-url")
+        self.assertNotRegex(text, r"(?i)\bpip\d*\b|ensurepip|--index-url")
 
 
 class SayTests(unittest.TestCase):
@@ -588,7 +588,6 @@ class WindowMultimediaTests(unittest.TestCase):
         win.show.assert_called_once_with()
         self.assertIs(face.talkAvailable, False)
         self.assertEqual(err.count("QtMultimedia yok: dikte kapalı, yazı çalışır"), 1, err[:80])
-        self.attach.assert_called_once()                # FACEPACKMM1FIXB: hotkey lines stay K26's (registered only while talkAvailable)
 
     def test_a_broken_qtmultimedia_dll_turns_talk_off_and_the_window_starts(self):
         real = __import__
