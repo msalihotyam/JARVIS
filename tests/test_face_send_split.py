@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject
 
 from jarvis.face import draft_split, port
 from tests.test_face_composer_qml import QML, _view
-from tests.test_face_view_dict import APP, FakeService, composer_view, make
+from tests.test_face_view_dict import APP, FakeService, composer_view, make, spin
 
 NOTE = "Uzun metin · {} parça · Gönder ilk parçayı yollar"
 
@@ -156,6 +156,61 @@ class SplitQml(unittest.TestCase):
         self.assertEqual(face.composer["text"], draft(12000))
         self.assertEqual(warnings, [])
         v.deleteLater()
+
+    def test_dictation_after_a_split_send_lands_at_0_and_keeps_the_rest(self):  # FIX F1: stale caret/selection
+        from PySide6.QtCore import QMetaObject, Qt
+        from PySide6.QtTest import QTest
+        cases = (("select_all", "", None), ("caret_100", "", 100), ("emoji_select_all", "\U0001F600 ", None))
+        for name, lead, at in cases:
+            with self.subTest(name):
+                face, svc, _ = make()
+                v, warnings = composer_view(face)
+                try:
+                    v.show()
+                    edit = v.rootObject().findChild(QObject, "composerText")
+                    edit.setProperty("text", lead + draft(9500))
+                    APP.processEvents()
+                    if at is None:
+                        QMetaObject.invokeMethod(edit, "selectAll")
+                    else:
+                        edit.setProperty("cursorPosition", at)
+                    APP.processEvents()
+                    self.assertNotEqual(face._cursor, (0, 0))
+                    edit.forceActiveFocus()
+                    QTest.keyClick(v, Qt.Key.Key_Return)
+                    APP.processEvents()
+                    rest = face.composer["text"]
+                    self.assertEqual(len(sent_texts(svc)), 1)
+                    self.assertGreater(len(rest), 4000)
+                    self.assertEqual((edit.property("text"), edit.property("cursorPosition")), (rest, 0))
+                    self.assertEqual(face._cursor, (0, 0))
+                    face.talkToggle("button")
+                    face.talkToggle("button")
+                    svc.transcripts = (port.Transcript("b1", "done", "DIKTE"),)
+                    self.assertTrue(spin(lambda: "DIKTE" in face.composer["text"]), face.composer)
+                    APP.processEvents()
+                    full = face.composer["text"]
+                    self.assertEqual(full.index("DIKTE"), 0)
+                    self.assertTrue(full.endswith(rest), full[:80])
+                    self.assertLessEqual(len(full) - len(rest), len("DIKTE") + 1)  # at most one joining space
+                    self.assertEqual(edit.property("text"), full)
+                    self.assertEqual(len(sent_texts(svc)), 1)  # dictation never sends
+                    self.assertEqual(warnings, [])
+                finally:
+                    v.close()
+                    v.deleteLater()
+
+    def test_refused_split_send_keeps_the_user_caret(self):  # FIX F1, negative: only success resets
+        face, svc, _ = make(svc=FailOn(1))
+        text = draft(9500)
+        face.textEdited(text)
+        face.composerCursor(100, 100)
+        self.assertEqual(face.send(), port.Refusal("busy"))
+        self.assertEqual((face.composer["text"], face._cursor), (text, (100, 100)))
+        face._cursor = None  # model-only: no QML report yet
+        svc.send = FakeService.send.__get__(svc)
+        self.assertIsNone(face.send())
+        self.assertEqual(face._cursor, (0, 0))
 
     def test_no_timer_no_auto_send(self):  # negative 5
         code = _view("Composer.qml")

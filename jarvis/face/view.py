@@ -693,7 +693,7 @@ class FaceView(QObject):
             return self._step("send")
 
         def rest(sent):  # only on success: the rest stays, nothing else goes out until the next Gönder
-            self._caret = 0
+            self._caret, self._cursor = 0, (0, 0)  # QML's sync() moves the caret unreported: the stored one must follow
             return composer.replace(sent, state=composer.TYPING if s.rest else composer.EMPTY, text=s.rest)
         return self._step("send", start=composer.replace(self._c, text=s.head), then=rest)
 
