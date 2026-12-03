@@ -6,7 +6,9 @@
   "tests.test_face_pack.ExclusionTests": 1.0,
   "tests.test_face_pack.MultimediaTests": 1.0,
   "tests.test_face_pack.PlanTests": 2.8,
+  "tests.test_face_pack.SayTests": 0.1,
   "tests.test_face_pack.StaticTests": 1.0,
+  "tests.test_face_pack.WindowMultimediaTests": 2.0,
   "tests.test_face_pack.ZipEntryTests": 1.0
  }
 }

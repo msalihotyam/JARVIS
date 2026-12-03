@@ -576,7 +576,7 @@ class WindowMultimediaTests(unittest.TestCase):
                 mock.patch.object(shell.connect, "choose", return_value=choice), \
                 mock.patch.object(shell.connect.keystore, "default", return_value=None), \
                 mock.patch.object(shell, "build", return_value=(win, face)), \
-                mock.patch.object(hotkey_bind, "attach", return_value=None), \
+                mock.patch.object(hotkey_bind, "attach", return_value=None) as self.attach, \
                 contextlib.redirect_stderr(err):
             qt_app.instance.return_value = app
             code = shell.main([])
@@ -584,6 +584,21 @@ class WindowMultimediaTests(unittest.TestCase):
 
     def test_missing_qtmultimedia_turns_talk_off_says_so_once_and_the_window_starts(self):
         code, win, face, err = self.start(None)
+        self.assertEqual(code, 0)
+        win.show.assert_called_once_with()
+        self.assertIs(face.talkAvailable, False)
+        self.assertEqual(err.count("QtMultimedia yok: dikte kapalı, yazı çalışır"), 1, err[:80])
+        self.attach.assert_called_once()                # FACEPACKMM1FIXB: hotkey lines stay K26's (registered only while talkAvailable)
+
+    def test_a_broken_qtmultimedia_dll_turns_talk_off_and_the_window_starts(self):
+        real = __import__
+
+        def broken(name, *a, **k):
+            if name == "PySide6.QtMultimedia":
+                raise OSError("DLL load failed")
+            return real(name, *a, **k)
+        with mock.patch("builtins.__import__", broken):
+            code, win, face, err = self.start(types.ModuleType("PySide6.QtMultimedia"))
         self.assertEqual(code, 0)
         win.show.assert_called_once_with()
         self.assertIs(face.talkAvailable, False)

@@ -136,7 +136,8 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     # FACECONNECT1: the service choice and its remote factory, module level (the walk is whole-file)
                     "jarvis.face.connect": {"jarvis.face.connect"}, "jarvis.face.net_client": {"jarvis.face.net_client"},
                     "jarvis.face.mic": {"jarvis.face.mic"}, "jarvis.face.mic_qt": {"jarvis.face.mic_qt"},
-                    "jarvis.face.hotkey_bind": {"jarvis.face.hotkey_bind"}}
+                    "jarvis.face.hotkey_bind": {"jarvis.face.hotkey_bind"},
+                    "PySide6.QtMultimedia": {"PySide6.QtMultimedia"}}
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 # FACEHOTKEYBIND1 talk key binding: exactly what hotkey_bind.py imports (the native filter, two hotkey siblings, a log).
