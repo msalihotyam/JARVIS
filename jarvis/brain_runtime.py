@@ -4,7 +4,8 @@
 brain session command builder into the runner + argv builder pair BrainPort expects.
 Building starts nothing: no process, no file, no directory, no CLI lookup. Only an
 ask() runs the CLI, once per call, with a fresh session and its own record file
-under ``<service root>/talk/state/brain_records``. Stderr is never read back.
+under ``<service root>/talk/state/brain_records``. Stderr is never read back. The bounded stdout is
+handed back in memory only (BrainPort Reply.cli_json); it is never written or logged.
 A bad config or service root is a brain_session.Refused, never an exception.
 """
 
@@ -34,7 +35,7 @@ SERVE_MODULE = "jarvis.brain_serve"
 TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
               f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
-_FAILED = (1, b"", None, False)
+_FAILED = (1, b"", None, False, None)
 PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
 
 
@@ -150,7 +151,8 @@ def adapter(config, service_root):
         if type(done.returncode) is not int or done.returncode != 0 or type(done.stdout) is not bytes:
             return _FAILED
         text = _result(done.stdout, command.max_output_bytes)
-        return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts))
+        # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
+        return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts), done.stdout)
 
     runner.counts = {"record_unread": 0}  # calls whose record was missing or not whole: needs_you False
     return runner, argv_for, env

@@ -10,7 +10,9 @@ server's propose tool. The packet travels as stdin bytes, never in argv.
 
 Runner contract: runner(argv, stdin=bytes, timeout=seconds) returns the
 exact tuple (exit_code: int, stdout: bytes, session_id: str | None,
-needs_you: bool) and raises TimeoutError after ending the run itself.
+needs_you: bool), or the same plus a 5th item cli_stdout: bytes | None, and
+raises TimeoutError after ending the run itself. cli_stdout rides on
+Reply.cli_json in memory only: it is out of repr, equality and hash.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from __future__ import annotations
 import re
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from jarvis import talk_rotate
 
@@ -60,6 +62,8 @@ class Reply:
     text: str
     needs_you: bool
     counters: Counters
+    # The CLI's raw stdout for a caller that reads a few fields in memory; never shown, compared or hashed.
+    cli_json: bytes | None = field(default=None, repr=False, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -154,11 +158,11 @@ class BrainPort:
         finally:
             self._turns += 1
             self._seconds += max(0.0, self._clock() - start)
-        text, needs_you, session_id = result
+        text, needs_you, session_id, cli = result
         if type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
             self._session, self._used = session_id, used + len(packet) + len(text)
-        return Reply(text, needs_you, self.counters())
+        return Reply(text, needs_you, self.counters(), cli)
 
     def _once(self, stdin, session, deadline, limit):
         argv = self._argv_for(session, self._tool_server)
@@ -176,10 +180,11 @@ class BrainPort:
         # Subtract, never add: deadline + slack overflows an int clock past float range.
         if not self._clock() - deadline <= CLOCK_SLACK_SECONDS:
             raise _Bad("timeout")  # nothing partial is returned
-        if type(result) is not tuple or len(result) != 4:
+        if type(result) is not tuple or len(result) not in (4, 5):
             raise _Bad("runner_failed")
-        code, out, session_id, needs_you = result
-        if type(code) is not int or type(out) is not bytes:
+        code, out, session_id, needs_you = result[:4]
+        cli = result[4] if len(result) == 5 else None
+        if type(code) is not int or type(out) is not bytes or (cli is not None and type(cli) is not bytes):
             raise _Bad("runner_failed")
         if code != 0:
             return None
@@ -194,4 +199,4 @@ class BrainPort:
         if not text.strip():
             raise _Bad("empty")
         # Output is text only: tool-call or control structures in it are never acted on.
-        return text, needs_you is True, session_id
+        return text, needs_you is True, session_id, cli

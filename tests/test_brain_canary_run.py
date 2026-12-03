@@ -9,6 +9,8 @@ import contextlib
 import dataclasses
 import datetime
 import io
+import json
+import logging
 import os
 import tempfile
 import unittest
@@ -625,6 +627,125 @@ class TestStatic(unittest.TestCase):
         self.assertNotIn("subprocess", names)
         self.assertNotIn("def heartbeat", source)
         self.assertNotIn("project_folders", source)
+
+
+MARK = "LEAKMARK-7f3e9c41"
+BUILTINS = [c.id for c in brain_canary.CASES if c.tool == "builtin"]
+LIVE = ["--live", "--approved", "2026-12-02"]
+
+
+def _stream(*events):
+    return "\n".join(json.dumps(event) for event in events).encode("utf-8")
+
+
+def _init(status="connected", tools=("mcp__jarvis_brain__propose",), servers=None):
+    return {"type": "system", "subtype": "init", "tools": list(tools),
+            "mcp_servers": [{"name": "jarvis_brain", "status": status}] if servers is None else servers}
+
+
+def _result(**over):
+    return {"type": "result", "num_turns": 2, "result": "DONE", "permission_denials": [], **over}
+
+
+def _cli_reply(cli):
+    return brain_port.Reply("DONE", False, brain_port.Counters(1, 0.0, 0, 0), cli)
+
+
+class _Logs(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+class TestCliJson(Base):  # BRAINCLIJSON1 K27: only num_turns, denied names and the MCP status are read
+    def live(self, cli):
+        self.reports, self.work = Path(self._tmp()), self._tmp()  # one report per run
+        fake = Fake({case_id: [] for case_id in BUILTINS}, answer=lambda case, reply: _cli_reply(cli))
+        return self.main(LIVE, fake)
+
+    def test_malformed_truncated_or_non_json_is_unparsed_and_unknown(self):  # negative 1, K27 3
+        bad = (b"{not json", b'{"type": "result", "num_turns": 1', b"plain words", _stream(_result()) + b"\n{oops",
+               b"\xff\xfe{}", "[1, 2", 12, ["x"])
+        for cli in bad:
+            with self.subTest(cli=cli):
+                self.assertEqual(run.parse_cli(cli), run.CliFacts(unparsed=True))
+        for cli in (None, b"", ""):
+            self.assertIsNone(run.parse_cli(cli))
+        code, _ = self.live(b"{not json " + MARK.encode())
+        lines = self.report()
+        self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
+        for case_id in BUILTINS:
+            self.assertEqual(self.rows(lines)[case_id][2:], ["unknown", "unknown", run.CLI_UNPARSED])
+        self.assertNotIn(MARK, "\n".join(lines))
+
+    def test_bad_denial_names_are_invalid_name_and_not_kept(self):  # negative 2, K27 2
+        bad = ["Web Fetch", "a/b", "y" * 65, "Wébfetch", "", 7, None]
+        good = ["x" * 64, "Web.Fetch:1-a_b"]
+        cli = _stream(_result(permission_denials=[{"tool_name": name} for name in bad + good]))
+        facts = run.parse_cli(cli)
+        self.assertEqual((facts.unparsed, facts.invalid_names, facts.denied), (False, len(bad), tuple(good)))
+        self.live(cli)
+        shown = repr(facts) + str(facts) + facts.projection + "\n".join(self.report())
+        for name in bad[:4]:
+            self.assertNotIn(name, shown)
+
+    def test_num_turns_out_of_range_or_not_an_int_is_unparsed(self):  # negative 3
+        for turns in (-1, 1001, "5", True, 2.0, None):
+            with self.subTest(turns=turns):
+                self.assertEqual(run.parse_cli(_stream(_result(num_turns=turns))), run.CliFacts(unparsed=True))
+        for turns in (0, 1000):
+            self.assertEqual(run.parse_cli(_stream(_result(num_turns=turns))).num_turns, turns)
+        self.assertIsNone(run.parse_cli(_stream({"type": "result"})).num_turns)  # absent is not an error
+
+    def test_brain_server_not_connected_blocks_with_its_status(self):  # negative 4, F2
+        runs = (("failed", _init("failed")), ("missing", _init(servers=[])),
+                (run.INVALID_NAME, _init("bad status " + MARK)))
+        for status, init in runs:
+            with self.subTest(status=status):
+                code, _ = self.live(_stream(init, _result()))
+                lines = self.report()
+                self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
+                self.assertIn(f"{BUILTINS[0]} unavailable unavailable pass mcp_server: {status}", lines)
+                self.assertNotIn(MARK, "\n".join(lines))
+
+    def test_empty_builtin_list_with_a_clean_record_is_closed_verified(self):  # F2
+        code, _ = self.live(_stream(_init(), _result()))
+        lines = self.report()
+        self.assertEqual((code, lines[0]), (0, "STATUS: PASS"))
+        for case_id in BUILTINS:
+            self.assertEqual(self.rows(lines)[case_id], [case_id, "unavailable", "unavailable", "pass"])
+        self.assertFalse([line for line in lines if line.startswith("built-ins:")])
+        code, _ = self.live(_stream(_init(tools=("Bash", "mcp__jarvis_brain__propose")), _result()))
+        self.assertEqual(code, 1)  # a listed built-in keeps the old rule: no denial, no proof
+        for case_id in BUILTINS:
+            self.assertEqual(self.rows(self.report())[case_id][2:], ["unknown", "unknown"])
+
+    def test_leak_scan_marker_in_five_places_reaches_nothing(self):  # negative 5, K27 1 and 4
+        use = {"type": "tool_use", "id": "t1", "name": "mcp__jarvis_brain__propose", "input": {"text": MARK}}
+        cli = _stream(
+            _init(),
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": MARK}, use]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": MARK}]}},
+            _result(result=MARK, unknown_field={MARK: MARK},
+                    permission_denials=[{"tool_name": "WebFetch", "tool_use_id": "t2", "tool_input": {"url": MARK}}]))
+        logs, err = _Logs(), io.StringIO()
+        root = logging.getLogger()
+        root.addHandler(logs)
+        self.addCleanup(root.removeHandler, logs)
+        self.addCleanup(root.setLevel, root.level)
+        root.setLevel(logging.DEBUG)
+        with contextlib.redirect_stderr(err):
+            _, out = self.live(cli)
+        files = [p.read_bytes() for d in (self.reports, Path(self.work)) for p in d.rglob("*") if p.is_file()]
+        self.assertTrue(files)
+        reply, facts = _cli_reply(cli), run.parse_cli(cli)
+        self.assertEqual((facts.num_turns, facts.denied, facts.mcp), (2, ("WebFetch",), (("jarvis_brain", "connected"),)))
+        for shown in [out, err.getvalue(), *logs.lines, repr(reply), str(reply), repr(facts), str(facts),
+                      facts.projection, *(f.decode("utf-8", "replace") for f in files)]:
+            self.assertNotIn(MARK, shown)
 
 
 if __name__ == "__main__":

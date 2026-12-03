@@ -392,5 +392,32 @@ class GuardTests(unittest.TestCase):
                 self.assertNotIn(name, BANNED_CALLS)
 
 
+class TestCliJson(unittest.TestCase):  # BRAINCLIJSON1 K27: the 5th runner item rides on Reply in memory only
+    def ask(self, result):
+        port = brain_port.BrainPort(lambda argv, stdin, timeout: result, lambda session, server: ["brain"],
+                                    "server", {}, lambda: 0.0, 10, 1000)
+        return port.ask("packet")
+
+    def test_fifth_item_is_cli_json_out_of_repr_equality_and_hash(self):
+        cli = b'{"type": "result", "result": "CLI-SECRET-9d2"}'
+        reply = self.ask((0, b"text", None, False, cli))
+        self.assertIs(type(reply), brain_port.Reply)
+        self.assertEqual(reply.cli_json, cli)
+        self.assertNotIn("CLI-SECRET-9d2", repr(reply) + str(reply))
+        plain = brain_port.Reply(reply.text, reply.needs_you, reply.counters)
+        self.assertEqual((reply, hash(reply)), (plain, hash(plain)))
+
+    def test_four_tuple_and_none_fifth_item_give_no_cli_json(self):  # callers that ignore it behave as before
+        for result in ((0, b"text", None, False), (0, b"text", None, False, None)):
+            reply = self.ask(result)
+            self.assertEqual((reply.text, reply.cli_json), ("text", None))
+
+    def test_bad_fifth_item_or_length_is_runner_failed(self):
+        for result in ((0, b"text", None, False, "str"), (0, b"text", None, False, bytearray(b"x")),
+                       (0, b"text", None, False, None, None), (0, b"text", None)):
+            with self.subTest(result=result):
+                self.assertEqual(self.ask(result).code, "runner_failed")
+
+
 if __name__ == "__main__":
     unittest.main()

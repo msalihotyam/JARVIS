@@ -195,10 +195,11 @@ class AskTest(Base):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         argv = argv_for(None, None)
         with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
-            self.assertEqual(runner(argv, stdin=b"soru", timeout=5), (0, "cevap".encode(), None, False))
+            self.assertEqual(runner(argv, stdin=b"soru", timeout=5),
+                             (0, "cevap".encode(), None, False, result_line()))
             argv = argv_for(None, None)
             self.outcome = (2, result_line())
-            self.assertEqual(runner(argv, stdin=b"soru", timeout=5), (1, b"", None, False))
+            self.assertEqual(runner(argv, stdin=b"soru", timeout=5), (1, b"", None, False, None))
             argv = argv_for(None, None)
             self.outcome = subprocess.TimeoutExpired(["claude"], 5)
             with self.assertRaises(TimeoutError):
@@ -210,6 +211,14 @@ class AskTest(Base):
             with self.assertRaises(RuntimeError):  # no argv built for this call: nothing runs
                 runner(argv, stdin=b"soru", timeout=5)
         self.assertEqual(len(self.calls), 4)
+
+    def test_reply_carries_stdout_in_memory_only(self):  # BRAINCLIJSON1 K27 1
+        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+            reply = self.port().ask(PACKET)
+        self.assertIs(type(reply), brain_port.Reply)
+        self.assertEqual(reply.cli_json, result_line())
+        self.assertNotIn("cli_json", repr(reply))
+        self.assertNotIn(result_line().decode(), repr(reply) + str(reply))
 
     def test_two_asks_are_fresh_with_own_records(self):
         port = self.port()
