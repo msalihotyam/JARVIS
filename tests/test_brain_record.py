@@ -37,11 +37,35 @@ class WriterTests(Case):
         w.close()
         lines = Path(self.path).read_bytes().split(b"\n")
         self.assertEqual((lines[0], lines[3] + b"\n", lines[-1]), (br.START, br.end_line(2, 0), b""))
-        self.assertEqual(json.loads(lines[1]), {"v": 1, "seq": 1, "t": 1.5, "tool": "read_file", "outcome": "ok",
-                                                "reason": "", "target": "note.md"})
-        self.assertEqual(json.loads(lines[2]), {"v": 1, "seq": 2, "t": 1.5, "tool": "", "outcome": "error",
-                                                "reason": "", "target": ""})
+        self.assertEqual(json.loads(lines[1]), {"v": 2, "seq": 1, "t": 1.5, "tool": "read_file", "outcome": "ok",
+                                                "reason": "", "target": "note.md", "args_digest": "unparsed"})
+        self.assertEqual(json.loads(lines[2]), {"v": 2, "seq": 2, "t": 1.5, "tool": "", "outcome": "error",
+                                                "reason": "", "target": "", "args_digest": "unparsed"})
         self.assertEqual((w.lines, w.failures), (2, 0))
+
+    def test_no_raw_argument_text_in_a_written_line(self):  # K25 V3
+        w = self.writer()
+        search, record = {"query": "SECRETQUERY", "path": "d"}, {"record": "B" * 5000}
+        w("search", "ok", "", "d", search)
+        w("propose", "error", "bad_arguments", "", record)
+        w.close()
+        data = Path(self.path).read_bytes()
+        self.assertNotIn(b"SECRETQUERY", data)
+        self.assertNotIn(b"B" * 100, data)
+        self.assertEqual([r["args_digest"] for r in br.read(self.path)], [br.args_digest(search), br.args_digest(record)])
+
+    def test_args_digest_is_order_free_and_never_raises(self):  # K25 V1, V2
+        self.assertEqual(br.args_digest({"a": 1, "b": 2}), br.args_digest({"b": 2, "a": 1}))
+        self.assertRegex(br.args_digest({"a": 1}), r"\A[0-9a-f]{16}\Z")
+        self.assertNotEqual(br.args_digest({"path": "a"}), br.args_digest({"path": "b"}))
+        deep, cyclic = [], {}
+        for _ in range(2000):
+            deep = [deep]
+        cyclic["x"] = cyclic
+        for value in ([], "x", None, 5, {"a": float("nan")}, {"a": float("inf")}, {"a": deep}, cyclic, {1: "a"},
+                      {"a": object()}, {"a": 10 ** 5000}):
+            with self.subTest(value=type(value)):
+                self.assertEqual(br.args_digest(value), br.UNPARSED)
 
     def test_an_unsealed_close_leaves_no_end_line_and_calls_counts_every_hook_call(self):
         # BRAINRECORD1FIX4 F1: close(seal=False) for a session whose call count is unproven
@@ -234,7 +258,8 @@ class WriterTests(Case):
                                 (10 ** 5000, 0)):
             with self.subTest(lines=type(lines), failures=failures):
                 self.assertEqual(br.end_line(lines, failures), br.Refused("bad_field"))
-        self.assertEqual(br.end_line(0, 0), b'{"v":1,"kind":"end","lines":0,"failures":0}\n')
+        self.assertEqual(br.end_line(0, 0), b'{"v":2,"kind":"end","lines":0,"failures":0}\n')
+        self.assertEqual(br.end_line(0, 0, version=1), b'{"v":1,"kind":"end","lines":0,"failures":0}\n')
 
 
 class ReadTests(Case):
@@ -250,14 +275,17 @@ class ReadTests(Case):
 
     def test_malformed_lines_are_skipped_and_counted(self):
         bad = [b"", b"{}", b"[]", b"\xff\xfe", b"not json", deep_json().encode(),
-               self.good().replace(b'"v":1', b'"v":2'), self.good().replace(b'"seq":1', b'"seq":0'),
+               self.good().replace(b'"v":2', b'"v":3'), self.good().replace(b'"seq":1', b'"seq":0'),
                self.good().replace(b'"seq":1', b'"seq":true'), self.good().replace(b'"t":2.0', b'"t":NaN'),
                self.good().replace(b'"outcome":"ok"', b'"outcome":"maybe"'),
                self.good().replace(b'"tool":"read_file"', b'"tool":"a b"'),
                self.good().replace(b'"target":"x"', b'"target":"' + b"y" * 201 + b'"'),
                self.good().replace(b"}", b',"extra":1}'),
                # a duplicate key: the last one would win and pass (F4)
-               self.good().replace(b'"v":1', b'"v":2,"v":1'),
+               self.good().replace(b'"v":2', b'"v":3,"v":2'),
+               self.good().replace(b',"args_digest":"unparsed"', b""),  # a v2 record without its digest (K25 V4)
+               self.good().replace(b'"unparsed"', b'"ABC"'), self.good().replace(b'"unparsed"', b'"' + b"a" * 17 + b'"'),
+               self.good().replace(b'"unparsed"', b'"absent"'), self.good().replace(b'"unparsed"', b"1"),
                self.good().replace(b'"tool":"read_file"', b'"tool":"x y","tool":"read_file"'),
                br.START, br.end_line(2, 0)]  # a stray header or end line mid-file is never a record
         bad += [s.encode("utf-8", "surrogatepass") for s in HOSTILE_JSON if "\n" not in s]
@@ -304,7 +332,8 @@ class ReadTests(Case):
                       b'"0"', b"1e0", b"[0]", b'0,"lines":0'):
             for key in (b'"lines":0', b'"failures":0'):
                 cases.append((start + end.replace(key, key.split(b":")[0] + b":" + value), "no_end"))
-        for old, new in ((b'"v":1', b'"v":2'), (b'"v":1', b'"v":true'), (b'"v":1', b'"v":1,"v":1'),
+        for old, new in ((b'"v":2', b'"v":3'), (b'"v":2', b'"v":true'), (b'"v":2', b'"v":2,"v":2'),
+                         (b'"v":2', b'"v":1'),  # a v1 end line in a v2 file (K25 V4)
                          (b'"end"', b'"start"'), (b"}", b',"x":0}'), (b',"failures":0', b"")):
             cases.append((start + end.replace(old, new), "no_end"))
         for data, reason in cases:
@@ -315,6 +344,17 @@ class ReadTests(Case):
         two = self.write(self.wrap(end + start, 0))  # two sessions in one file: the inner lines are skipped
         self.assertEqual((len(two), two.skipped), (0, 2))
         self.assertEqual(br.judge_builtin(None, SAME, SAME, two), br.Judgement("unknown", "fallback"))
+
+    def test_a_version_1_file_still_reads_with_digest_absent(self):  # K25 V4
+        v1 = b'{"v":1,"seq":1,"t":2.0,"tool":"read_file","outcome":"ok","reason":"","target":"x"}\n'
+        records = self.write(br.START_V1 + b"\n" + v1 + br.end_line(1, 0, version=1))
+        self.assertEqual([r["args_digest"] for r in records], [br.ABSENT])
+        with_key = v1.replace(b"}", b',"args_digest":"unparsed"}')
+        self.assertEqual(self.write(br.START_V1 + b"\n" + with_key + br.end_line(1, 0, version=1)), br.Refused("lost_lines"))
+        self.assertEqual(self.write(br.START_V1 + b"\n" + self.good() + br.end_line(1, 0, version=1)), br.Refused("lost_lines"))
+        self.assertEqual(self.write(br.START_V1 + b"\n" + v1 + br.end_line(1, 0)), br.Refused("no_end"))
+        v3 = br.START.replace(b'"v":2', b'"v":3')
+        self.assertEqual(self.write(v3 + b"\n" + br.end_line(0, 0).replace(b'"v":2', b'"v":3')), br.Refused("no_start"))
 
     def test_empty_missing_folder_and_too_large(self):
         self.assertEqual(self.write(b""), br.Refused("no_start"))

@@ -172,7 +172,7 @@ class Session:
 
     def __init__(self, tools, hook=None):
         self._tools = tools
-        self._hook = hook  # BRAINRECORD1: hook(tool, outcome, reason, target) after each counted call
+        self._hook = hook  # BRAINRECORD1/K25: hook(tool, outcome, reason, target, arguments) after each counted call
         self._code = ""
         self._initialized = False
         self._seen = set()
@@ -252,7 +252,7 @@ class Session:
         has_path = "path" in _ARGS[params["name"]]  # a counted call's name is a tool name
         path = args.get("path") if has_path and type(args) is dict else None
         try:
-            self._hook(params["name"], outcome, self._code, _record_target(path))
+            self._hook(params["name"], outcome, self._code, _record_target(path), args)
         except Exception:  # a failing record never changes the answer
             pass
         return reply

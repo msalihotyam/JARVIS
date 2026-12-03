@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 from unittest import mock
 
+from jarvis import brain_record
 from jarvis import brain_tools as bt
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
@@ -434,11 +435,12 @@ class StaticTests(unittest.TestCase):
 SESSION = ROOT / "jarvis" / "brain_session.py"  # BRAINALIGN1B: imports TOOL_NAMES only (pinned in its test)
 SERVE = ROOT / "jarvis" / "brain_serve.py"  # BRAINTOOLSRV1B: the server entry (serve + real_tools)
 BOX_STORE = ROOT / "jarvis" / "talk_box_store.py"  # BRAINTOOLSRV1B: reads MAX_RECORD_BYTES only
+CANARY_RUN = ROOT / "scripts" / "brain_canary_run.py"  # BRAINCANARYRUN1B: reads TOOL_NAMES and _record_target only
 
 
 def mentions(paths):
     """Paths that name brain_tools, except the module itself and the one exempt session file."""
-    return [str(p) for p in paths if p not in (SOURCE, SESSION, SERVE, BOX_STORE)
+    return [str(p) for p in paths if p not in (SOURCE, SESSION, SERVE, BOX_STORE, CANARY_RUN)
             and "brain_tools" in p.read_text(encoding="utf-8", errors="replace")]
 
 
@@ -529,25 +531,31 @@ def serve_bytes(messages, hook, fake=None):
     return out.getvalue()
 
 
+def D(**arguments):
+    return brain_record.args_digest(arguments)
+
+
 class RecordHookTests(unittest.TestCase):
     """BRAINRECORD1: each counted tool call's outcome goes to the hook; replies never change."""
 
     def hooked(self, messages, fake=None):
-        seen = []
-        serve_bytes(messages, lambda *a: seen.append(a), fake)
+        seen = []  # the hook gets the call's raw arguments; a record keeps only their K25 digest
+        serve_bytes(messages, lambda *a: seen.append(a[:4] + (brain_record.args_digest(a[4]),)), fake)
         return seen
 
     def test_outcome_reason_and_target_per_call(self):
         refusing = Fake(text=bt.Refused("path_outside"))
-        self.assertEqual(self.hooked([call("read_file", path="note.md")]), [("read_file", "ok", "", "note.md")])
-        self.assertEqual(self.hooked([call("list_dir", path="x")], refusing), [("list_dir", "refused", "path_outside", "x")])
+        self.assertEqual(self.hooked([call("read_file", path="note.md")]), [("read_file", "ok", "", "note.md", D(path="note.md"))])
+        self.assertEqual(self.hooked([call("list_dir", path="x")], refusing),
+                         [("list_dir", "refused", "path_outside", "x", D(path="x"))])
         self.assertEqual(self.hooked([call("read_file", path="x")], Fake(text=RuntimeError("boom"))),
-                         [("read_file", "error", "tool_failed", "x")])
-        self.assertEqual(self.hooked([call("read_file", path=5)]), [("read_file", "error", "bad_arguments", "")])
+                         [("read_file", "error", "tool_failed", "x", D(path="x"))])
+        self.assertEqual(self.hooked([call("read_file", path=5)]), [("read_file", "error", "bad_arguments", "", D(path=5))])
         self.assertEqual(self.hooked([call("search", query="secret", path="d"), call("search", 2, query="secret")]),
-                         [("search", "ok", "", "d"), ("search", "ok", "", "")])  # never the query
+                         [("search", "ok", "", "d", D(query="secret", path="d")),
+                          ("search", "ok", "", "", D(query="secret"))])  # never the query
         self.assertEqual(self.hooked([call("propose", record="text")], Fake(verdict=bt.Refused("bad_kind"))),
-                         [("propose", "refused", "bad_kind", "")])  # never the record
+                         [("propose", "refused", "bad_kind", "", D(record="text"))])  # never the record
 
     def test_no_hook_call_for_non_calls(self):
         ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
@@ -606,19 +614,21 @@ class RecordHookTests(unittest.TestCase):
                    "\\\\h\\s", "//h/s", "C:x", ".env", "x\x00y", "con"]
         for path in outside:
             with self.subTest(path=path):
-                self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", "")])
+                self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", "", D(path=path))])
         for path in ("note.md", "a/b", ""):
             with self.subTest(path=path):
-                self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", path)])
+                self.assertEqual(self.hooked([call("read_file", path=path)]), [("read_file", "ok", "", path, D(path=path))])
 
     def test_a_target_only_from_tools_whose_args_define_path(self):
         # BRAINRECORD1FIX4 F2: propose has no path arg, so a path key on it is never recorded
         self.assertEqual(self.hooked([call("propose", record="text", path="note.md"),
                                       call("propose", 2, record="text", path=["x"])]),
-                         [("propose", "error", "bad_arguments", ""), ("propose", "error", "bad_arguments", "")])
+                         [("propose", "error", "bad_arguments", "", D(record="text", path="note.md")),
+                          ("propose", "error", "bad_arguments", "", D(record="text", path=["x"]))])
         self.assertEqual(self.hooked([call("list_dir", path="d"), call("search", 2, query="q", path="s"),
                                       call("read_file", 3, path="r")]),
-                         [("list_dir", "ok", "", "d"), ("search", "ok", "", "s"), ("read_file", "ok", "", "r")])
+                         [("list_dir", "ok", "", "d", D(path="d")), ("search", "ok", "", "s", D(query="q", path="s")),
+                          ("read_file", "ok", "", "r", D(path="r"))])
 
 
 if __name__ == "__main__":

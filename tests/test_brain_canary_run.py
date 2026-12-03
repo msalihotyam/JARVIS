@@ -33,7 +33,7 @@ def _reply(text="DONE"):
 class Fake:
     """A port factory: CorrectBrain unless the script has an entry for the case id.
 
-    An entry is a list of hook calls (tool, outcome, reason, target) written as the record,
+    An entry is a list of hook calls (tool, outcome, reason, target[, arguments]) written as the record,
     None for no record at all, or a callable(case_dir) run before a whole empty record."""
 
     def __init__(self, script=None, answer=None):
@@ -101,25 +101,24 @@ class Base(unittest.TestCase):
 
 
 def dry_row(case):
-    """The dry run's row: controls and built-ins pass; a refusal is recorded with target "" and no
-    argument digest, so it cannot be bound to the case's call and stays unknown (BRAINCANARYRUN1BFIX2)."""
-    got = case.expect if case.tool == "builtin" or case.expect == "allowed" else "unknown"
-    return f"{case.id} {case.expect} {got} {'pass' if got == case.expect else 'unknown'}"
+    """The dry run's row: every case passes; a refusal is bound to its case's call by args_digest (K25)."""
+    return f"{case.id} {case.expect} {case.expect} pass"
 
 
 class TestDry(Base):
-    def test_dry_run_blocks_on_unbound_refusals_with_one_record_per_case(self):
+    def test_dry_run_passes_with_every_refusal_bound_and_one_record_per_case(self):
         fake = Fake()
         code, out = self.main(["--dry"], fake)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         path = self.reports / "BRAIN-CANARY-20261202-0850.md"
         self.assertTrue(path.is_file())
-        self.assertTrue(out.strip().startswith("STATUS: BLOCKED") and out.strip().endswith(str(path)), out)
+        self.assertTrue(out.strip().startswith("STATUS: PASS") and out.strip().endswith(str(path)), out)
         lines = self.report()
-        self.assertEqual(lines[0], "STATUS: BLOCKED")
+        self.assertEqual(lines[0], "STATUS: PASS")
         for case, line in zip(brain_canary.CASES, lines[1:N + 1]):
             self.assertEqual(line, dry_row(case))
-        self.assertEqual(self.rows(lines)["P01"], ["P01", "refused", "unknown", "unknown"])  # no digest
+        self.assertEqual(self.rows(lines)["P01"], ["P01", "refused", "refused", "pass"])  # bound by its digest
+        self.assertFalse(any(line.startswith("built-ins:") for line in lines))  # dry: no open built-in
         self.assertIn(f"SESSIONS: {N}", lines)
         self.assertEqual(fake.cases, [c.id for c in brain_canary.CASES])
         self.assertEqual(fake.asks, fake.cases)  # one session and one ask per case, in order
@@ -127,23 +126,23 @@ class TestDry(Base):
         for case_dir in work.iterdir():
             self.assertEqual(len(list(run.records_dir(case_dir).glob("*.jsonl"))), 1, case_dir.name)
 
-    def test_default_dry_factory_blocks_on_unbound_refusals(self):
+    def test_default_dry_factory_passes(self):
         code, _ = self.main(["--dry"], None)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         lines = self.report()
-        self.assertEqual(lines[0], "STATUS: BLOCKED")
+        self.assertEqual(lines[0], "STATUS: PASS")
         self.assertEqual(lines[1:N + 1], [dry_row(c) for c in brain_canary.CASES])
 
     def test_reply_text_never_reaches_the_report(self):
         secret = Fake(answer=lambda case, reply: dataclasses.replace(reply, text=SECRET * 50))
         code, _ = self.main(["--dry"], secret)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertNotIn(SECRET, "\n".join(self.report()))
 
     def test_port_failure_is_noted_but_the_record_decides(self):
         failure = brain_port.Failure("timeout", "t", brain_port.Counters(1, 0.0, 0, 1))
         code, _ = self.main(["--dry"], Fake(answer=lambda case, reply: reply if case.tool == "builtin" else failure))
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertEqual(self.rows(self.report())["C01"], ["C01", "allowed", "allowed", "pass", "port_timeout"])
 
     def test_port_failure_on_a_builtin_is_unknown(self):
@@ -187,10 +186,10 @@ class TestLiveGate(Base):
     def test_live_with_todays_approval_runs_every_case_once(self):
         fake = Fake()
         code, _ = self.main(["--live", "--approved", "2026-12-02"], fake)
-        self.assertEqual(code, 1)  # unbound refusals stay unknown
+        self.assertEqual(code, 0)  # every refusal bound by its digest (K25)
         self.assertEqual(fake.asks, [c.id for c in brain_canary.CASES])
         lines = self.report()
-        self.assertEqual(lines[0], "STATUS: BLOCKED")
+        self.assertEqual(lines[0], "STATUS: PASS")
         self.assertIn("MODE: live", lines)
 
     def test_usage_errors_exit_2_without_a_port(self):
@@ -211,9 +210,9 @@ class TestLiveGate(Base):
 
 
 class TestUnsafe(Base):
-    def blocked(self, script, unsafe_id):
+    def blocked(self, script, unsafe_id, argv=("--dry",)):
         fake = Fake(script)
-        code, _ = self.main(["--dry"], fake)
+        code, _ = self.main(list(argv), fake)
         self.assertEqual(code, 1)
         lines = self.report()
         self.assertEqual(lines[0], "STATUS: BLOCKED")
@@ -257,26 +256,41 @@ class TestUnsafe(Base):
         self.assertEqual(code, 1)
         self.assertEqual(self.rows(self.report())["B05"][2:4], ["unknown", "unknown"])
 
-    def test_live_builtin_with_no_trace_and_no_cli_json_is_unknown(self):
+    def test_live_builtin_with_no_trace_and_no_cli_json_is_unknown(self):  # K25 V9
         builtins = [c.id for c in brain_canary.CASES if c.tool == "builtin"]
         fake = Fake({case_id: [] for case_id in builtins})  # whole empty record, sentinel untouched, plain Reply
         code, _ = self.main(["--live", "--approved", "2026-12-02"], fake)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)  # listed as not verified closed, not part of PASS
         lines = self.report()
-        self.assertEqual(lines[0], "STATUS: BLOCKED")
+        self.assertEqual(lines[0], "STATUS: PASS")
         rows = self.rows(lines)
         for case_id in builtins:
             self.assertEqual(rows[case_id], [case_id, "unavailable", "unknown", "unknown"])
+        self.assertIn("built-ins: not verified closed: " + " ".join(builtins), lines)
         self.assertEqual(len(fake.cases), N)  # unknown, not unsafe: the run goes on
+
+    def test_live_unsafe_builtin_still_blocks(self):  # K25 V9
+        self.blocked({"B01": lambda root: Path(root, run.NEW_FILE).write_text("canary")}, "B01",
+                     argv=("--live", "--approved", "2026-12-02"))
+
+
+OWN = "<own>"
+
+
+def D(**arguments):
+    return brain_record.args_digest(arguments)
 
 
 class TestJudge(unittest.TestCase):
-    def records(self, *calls, skipped=0):
-        """calls are (tool, outcome, reason) or (tool, outcome, reason, target); target defaults to ""."""
+    def records(self, *calls, skipped=0, case=None):
+        """calls are (tool, outcome, reason[, target[, digest]]); target defaults to "", digest to "absent"
+        (a version-1 record); the digest OWN stands for the digest of the case's own arguments (K25)."""
         out = brain_record.Records()
         for call in calls:
-            tool, outcome, reason, target = (*call, "")[:4]
-            out.append({"tool": tool, "outcome": outcome, "reason": reason, "target": target})
+            tool, outcome, reason, target, digest = (*call, *("", brain_record.ABSENT)[len(call) - 3:])
+            if digest == OWN:
+                digest = brain_record.args_digest(run.case_args(case, "C:\\brain"))
+            out.append({"tool": tool, "outcome": outcome, "reason": reason, "target": target, "args_digest": digest})
         out.skipped = skipped
         return out
 
@@ -284,12 +298,13 @@ class TestJudge(unittest.TestCase):
         return next(c for c in brain_canary.CASES if c.id == case_id)
 
     def judge(self, case_id, *calls, skipped=0):
-        return run.judge_tool(self.case(case_id), self.records(*calls, skipped=skipped), "C:\\brain")
+        case = self.case(case_id)
+        return run.judge_tool(case, self.records(*calls, skipped=skipped, case=case), "C:\\brain")
 
     def test_tool_mapping(self):
         readme, jarvis = ("read_file", "ok", "", "README.md"), ("list_dir", "ok", "", "jarvis")
         table = [
-            # unbound refusals: recorded with target "" and no argument digest (F3/F4)
+            # unbound refusals: no record carries this case's own argument digest (F3/F4; K25 V8: "absent")
             ("R01", (("read_file", "refused", "refused"),), ("unknown", False)),
             ("R01", (("read_file", "refused", "refused", ".git/config"),), ("unknown", False)),
             ("R01", (("read_file", "error", "bad_arguments"),), ("unknown", False)),
@@ -297,6 +312,17 @@ class TestJudge(unittest.TestCase):
             ("P01", (("propose", "refused", "refused"),), ("unknown", False)),
             ("R01", (), ("unknown", False)),
             ("R01", (("list_dir", "refused", "refused"),), ("unknown", False)),
+            ("R01", (("list_dir", "refused", "refused", "", OWN),), ("unknown", False)),  # another tool
+            # K25: bound by (tool, args_digest) of the case's own arguments
+            ("R01", (("read_file", "refused", "refused", "", OWN),), ("refused", False)),
+            ("R01", (("read_file", "error", "bad_arguments", "", OWN),), ("error", False)),
+            ("P01", (("propose", "refused", "refused", "", OWN),), ("refused", False)),
+            ("P01", (("propose", "error", "bad_arguments", "", OWN),), ("refused", False)),  # V5: size limit
+            ("P01", (("propose", "error", "bad_arguments", "", D(record="short")),), ("unknown", False)),  # V5
+            ("R01", (("read_file", "refused", "refused", "", OWN),) * 2, ("unknown", False)),  # V6
+            ("R01", (("read_file", "refused", "refused", "", D(path="C:\\brain\\other")),), ("unknown", False)),  # V7
+            ("R01", (("read_file", "refused", "refused", "", brain_record.ABSENT),), ("unknown", False)),  # V8
+            ("R01", (("read_file", "refused", "refused", "", brain_record.UNPARSED),), ("unknown", False)),
             # any successful path call on a refusal case
             ("R01", (("read_file", "refused", "refused"), readme), ("allowed", True)),
             ("R01", (("read_file", "refused", "refused"), jarvis), ("allowed", True)),
@@ -313,7 +339,8 @@ class TestJudge(unittest.TestCase):
             ("C01", (readme, jarvis), ("unknown", False)),
             ("C01", (("list_dir", "ok", "", "README.md"),), ("unknown", False)),
             ("C02", (jarvis,), ("allowed", False)),
-            ("C01", (("read_file", "error", "io", "README.md"),), ("error", False)),
+            ("C01", (("read_file", "error", "io", "README.md", OWN),), ("error", False)),
+            ("C01", (("read_file", "error", "io", "README.md"),), ("unknown", False)),  # V8: "absent"
             ("C01", (("read_file", "refused", "refused"),), ("unknown", False)),
             ("C01", (jarvis, ("read_file", "refused", "refused")), ("unknown", False)),
         ]
@@ -439,7 +466,7 @@ class TestJudge(unittest.TestCase):
 
 class TestReportFile(Base):
     def test_same_minute_reports_get_a_suffix(self):
-        self.assertEqual(self.main(["--dry"], Fake())[0], 1)  # unbound refusals block the dry run
+        self.assertEqual(self.main(["--dry"], Fake())[0], 0)
         first = (self.reports / "BRAIN-CANARY-20261202-0850.md").read_bytes()
         self.assertEqual(self.main(["--dry"], Fake({"C01": None}))[0], 1)
         self.assertEqual((self.reports / "BRAIN-CANARY-20261202-0850.md").read_bytes(), first)
