@@ -1417,9 +1417,10 @@ def chain_findings(text):
 CHAIN_GRAVE_RE = re.compile(r"(?i)\b(blocker|blocking|major|critical|high|medium|severe|serious|fatal|data loss|p[0-2])\b")
 
 def chain_strict(tier, files):
-    """U1RULE1 (Salih 11-22): any finding stops the chain unless the slice is T1 and every file it
-    changes is product code (no protected, security or conveyor-core path); no files = strict."""
-    return tier != "T1" or not files or any(
+    """U1RULE1 (Salih 11-22), U1RULE2B (Salih 12-03, T2 too): any finding stops the chain unless the slice
+    is exactly T1 or T2 and every file it changes is product code (no protected, security or conveyor-core
+    path); no files = strict."""
+    return tier not in ("T1", "T2") or not files or any(
         protected_path(p) or p.replace("\\", "/").lower() in PROTECTED_FILES or SKIPLIST_RE.search(p)
         or any(d in p.replace("\\", "/").lower() for d in GRANT_DENY) for p in files)
 
@@ -5567,7 +5568,7 @@ class Conveyor:
                 return f"malformed chain record {key}"
         if len(done) >= len(wanted):
             return None
-        polish = []  # U1RULE1: (step, MINOR/NIT line) of a T1 chain, checked against its files below
+        polish = []  # U1RULE1/U1RULE2B: (step, MINOR/NIT line) of a T1/T2 chain, checked against its files below
         for d in done:  # every earlier step, so the INT stands on all of its reviews
             prev = lanes.get(d)
             if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
@@ -5577,7 +5578,7 @@ class Conveyor:
             text = chain_report(prev)
             if not chain_review_pass(text) or chain_labelled(text, "COMMIT:") != [f"COMMIT: {sha}"]:
                 return f"{d} did not PASS naming {sha[:7]}"
-            minor = chain_minor_only(text) if s.get("tier") == "T1" else None
+            minor = chain_minor_only(text) if s.get("tier") in ("T1", "T2") else None
             if minor:
                 polish += [(d, x) for x in minor]
             elif chain_findings(text):
@@ -5677,6 +5678,8 @@ class Conveyor:
                 raise OSError(f"{new['prompt']} not written")
         record = {"steps": done + [nid], "at": rec["at"] if rec else self.now()}
         event = dict(src=src, step=step, id=nid, sha=sha)
+        if polish:  # U1RULE2B: the event names the tier whose MINOR/NIT lines went to POLISH.md
+            event["polish"] = f"{s['tier']}: {len(polish)} MINOR/NIT line(s) to build/orch/POLISH.md"
         if step == "INT" and "CDX" not in s["chain"]:  # non-T2 only (validate_slice)
             record["g3"] = event["g3"] = ("low-risk exception: separate-session review" if "CLREV" in s["chain"]
                                           else "low-risk exception: no review")

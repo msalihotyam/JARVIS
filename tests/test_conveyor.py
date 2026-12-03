@@ -10460,11 +10460,44 @@ class TestChain(AutopilotBase):
                 self.assertNotIn("chain_slices", ap)
                 self.assertEqual(self.polish(), [])
 
-    def test_u1rule1_t2_minor_stops(self):
-        why, ap = self.u1(("jarvis/x.py",), self.MINOR, tier="T2")
-        self.assertEqual(why, "CLREV-SRC report has a finding line")
-        self.assertNotIn("chain_slices", ap)
-        self.assertEqual(self.polish(), [])
+    def test_u1rule1_t2_minor_proceeds_like_t1(self):
+        """U1RULE2B (Salih 12-03): T2 product MINOR/NIT proceeds like T1; the event names the tier."""
+        want = ["- SRC | CLREV-SRC | F1 MINOR: jarvis/x.py:3 - nit - fix",
+                "- SRC | CLREV-SRC | F2 NIT: jarvis/x.py:4 - style"]
+        for _ in range(2):  # a later pass re-reads the same report: no duplicate line, no autofix round
+            why, ap = self.u1(("jarvis/x.py",), self.MINOR, tier="T2")
+            self.assertIsNone(why)
+            self.assertEqual([n["id"] for n in ap["chain_slices"]], ["INT-SRC"])
+            self.assertEqual(self.polish(), want)
+            self.assertTrue(self.c.chain_pending[0]["polish"].startswith("T2: 2 MINOR/NIT"))
+
+    def test_u1rule2b_t2_cdx_minor_proceeds(self):
+        self.commit(("jarvis/x.py",))
+        cdx = f"COMMIT: {self.SHA}\nFINDINGS: 2\nCODEX RUN: rc=0 calls=1\n" + self.MINOR
+        lanes = {"CLREV-SRC": self.step_ln("CLREV-SRC"), "CDX-SRC": self.step_ln("CDX-SRC", extra=cdx)}
+        for _ in range(2):  # the retry re-reads the same report: still one entry each
+            why, ap = self.direct(lanes, done=("CLREV-SRC", "CDX-SRC"), tier="T2", files=["jarvis/x.py"])
+            self.assertIsNone(why)
+            self.assertEqual([n["id"] for n in ap["chain_slices"]], ["INT-SRC"])
+            self.assertEqual(self.polish(), ["- SRC | CDX-SRC | F1 MINOR: jarvis/x.py:3 - nit - fix",
+                                             "- SRC | CDX-SRC | F2 NIT: jarvis/x.py:4 - style"])
+
+    def test_u1rule2b_t2_strict_paths_and_bad_tiers_stop(self):
+        cases = [("T2", f) for f in (("jarvis/policy_x.py",), ("jarvis/x.py", "jarvis/a_token.py"),
+                                     ("jarvis/x.py", "scripts/conveyor.py"), ("jarvis/x.py", ".github/workflows/ci.yml"))]
+        cases += [(t, ("jarvis/x.py",)) for t in ("t2", " T2", None, 2, "T3")]
+        for tier, files in cases:
+            with self.subTest(tier=tier, files=files):
+                why, ap = self.u1(files, self.MINOR, tier=tier)
+                self.assertEqual(why, "CLREV-SRC report has a finding line")
+                self.assertNotIn("chain_slices", ap)
+                self.assertEqual(self.polish(), [])
+
+    def test_u1rule2b_chain_strict_tier_is_exact(self):
+        self.assertFalse(conveyor.chain_strict("T2", ["jarvis/x.py"]))
+        for tier in ("t2", " T2", "T2 ", None, 2, "T3", ["T2"]):
+            with self.subTest(tier=tier):
+                self.assertTrue(conveyor.chain_strict(tier, ["jarvis/x.py"]))
 
     def test_u1rule1_major_stops_everywhere(self):
         for tier in ("T1", "T2"):

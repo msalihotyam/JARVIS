@@ -239,10 +239,31 @@ class Key1CheckTests(unittest.TestCase):
 
     def test_u1rule1_strict_classes_and_major_still_fail(self):
         minor = "1\nF1 MINOR: a.txt:1 - nit - fix"
-        for kw in ({"tier": "T2"}, {}, {"tier": "T1", "src_file": "scripts/x.py", "files": ("a.txt", "scripts/x.py")},
+        for kw in ({}, {"tier": "T1", "src_file": "scripts/x.py", "files": ("a.txt", "scripts/x.py")},
                    {"tier": "T1", "files": ("a.txt", "jarvis/auth.py")},
                    {"tier": "T1", "findings": "1\nF1 MAJOR: a.txt:1 - bug"},
                    {"tier": "T1", "findings": "1\nF1 MINOR: x (really major)"}):
+            with self.subTest(**kw):
+                text, ok = self.run_lane(self.fx(**{"findings": minor, **kw}, share_history=True))
+                self.assertFalse(ok, text)
+                self.assertIn("FAIL 3", text)
+
+    def test_u1rule2b_t2_product_minor_warns(self):
+        """U1RULE2B (Salih 12-03): a T2 slice whose diff is product code passes check 3 with MINOR/NIT as WARN, like T1."""
+        text, ok = self.run_lane(self.fx(findings="1\nF1 MINOR: a.txt:1 - nit - fix", tier="T2", share_history=True))
+        self.assertTrue(ok, text)
+        self.assertIn("WARN 3", text)
+        self.assertIn("POLISH.md", text)
+
+    def test_u1rule2b_t2_strict_path_major_or_unknown_tier_still_fail(self):
+        minor = "1\nF1 MINOR: a.txt:1 - nit - fix"
+        for kw in ({"tier": "T2", "src_file": "scripts/x.py", "files": ("a.txt", "scripts/x.py")},
+                   {"tier": "T2", "files": ("a.txt", "jarvis/auth.py")},
+                   {"tier": "T2", "files": ("a.txt", "jarvis/policy_x.py")},
+                   {"tier": "T2", "files": ("a.txt", ".github/workflows/ci.yml")},
+                   {"tier": "T2", "findings": "1\nF1 MAJOR: a.txt:1 - bug"},
+                   {"tier": "T2", "findings": "2\nF1 MINOR: a.txt:1 - nit\nF2 MAJOR: a.txt:2 - bug"},
+                   {"tier": "T3"}, {"tier": "t2"}, {"tier": " T2"}, {"tier": 2}):
             with self.subTest(**kw):
                 text, ok = self.run_lane(self.fx(**{"findings": minor, **kw}, share_history=True))
                 self.assertFalse(ok, text)

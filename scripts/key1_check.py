@@ -140,7 +140,7 @@ def verify(lane, root, git, gh, operator_tool=False, rep=None):
     for s in pick_shas:
         touched |= set(filter(None, git([*qp, "diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "-z", s])[1]
                                     .split("\0")))
-    # U1RULE1 (Salih 11-22): a T1 source whose diff and backlog files are product code sends MINOR/NIT to POLISH.md;
+    # U1RULE1 (Salih 11-22), U1RULE2B (Salih 12-03): a T1 or T2 source whose diff and backlog files are product code sends MINOR/NIT to POLISH.md;
     # only a report build/reports/<NAME>.md is dropped, by the same conveyor.chain_report_file chain_verify uses;
     # anything else under build/reports/ is kept, so "build/" in GRANT_DENY keeps the chain strict
     # strip only for the strictness test: "keys/a.pem " stays protected as .split() used to make it (F2)
@@ -148,7 +148,7 @@ def verify(lane, root, git, gh, operator_tool=False, rep=None):
     polish_ok = bool(srcs) and not any(conveyor.chain_strict(slices.get(s, {}).get("tier"), pf) for s in srcs)
 
     # 3: every review report passes the conveyor's own chain gate (STATUS PASS, exactly one "FINDINGS: none", no finding line);
-    # --operator-tool or a U1RULE1 T1 product chain turns a report whose finding lines are all F<n> MINOR/NIT
+    # --operator-tool or a U1RULE1/U1RULE2B T1/T2 product chain turns a report whose finding lines are all F<n> MINOR/NIT
     # (and names no graver severity) into WARN
     # the gate runs on the raw text AND on a normalised copy, so decoration cannot hide a line from it
     # shortcut: a finding written as plain prose (no severity/F<n> token) still passes, exactly as in the
@@ -177,7 +177,7 @@ def verify(lane, root, git, gh, operator_tool=False, rep=None):
         put(3, "FAIL", "; ".join(probs))
     elif warns:
         put(3, "WARN", "MINOR " + ("allowed by --operator-tool" if operator_tool else
-                                   "to POLISH.md (U1RULE1, T1 product chain)") + ": " + "; ".join(warns))
+                                   "to POLISH.md (U1RULE1/U1RULE2B, T1/T2 product chain)") + ": " + "; ".join(warns))
     else:
         put(3, "PASS", f"{', '.join(reviews)}: STATUS PASS, FINDINGS none")
 
