@@ -244,23 +244,25 @@ def main(argv=None) -> int:
             if now_available == available:
                 return
             available = now_available
-            if available:
+            held = binding
+            if held is not None:  # false edge: release; true edge: retry a detach the OS refused before any attach
+                held.detach()
+                if held.state == "off":  # a refused unregister keeps the key, so the binding stays for a retry
+                    binding = None
+            if available and binding is None:
                 candidate = hotkey_bind.attach(app, _face.talkToggle)
                 if isinstance(candidate, hotkey_bind.Binding):
-                    if candidate.state == "active":
-                        binding = candidate
-                    else:
+                    if candidate.state != "active":
                         candidate.detach()  # Release the binder's cache so the next edge can retry.
-            elif binding is not None:
-                previous, binding = binding, None
-                previous.detach()
+                    if candidate.state != "off":
+                        binding = candidate
 
         _face.dictChanged.connect(sync_hotkey)
         sync_hotkey()
     code = app.exec()
     if _face is not None and hotkey_bind is not None:
         _face.dictChanged.disconnect(sync_hotkey)
-    if binding is not None and binding.state == "active":  # The binder normally detaches on aboutToQuit.
+    if binding is not None and binding.state != "off":  # The binder normally detaches on aboutToQuit; retry if refused.
         binding.detach()
     if lock is not None:
         lock.unlock()

@@ -24,6 +24,7 @@ class HotkeyAvailabilityTest(unittest.TestCase):
         self.live = set()
         self.peak = 0
         self.key_free = True
+        self.refusals = []  # per unregister call: "false" | "raise"; empty = the OS releases the key
 
     def register(self, ident, modifiers, key):
         self.events.append("register")
@@ -37,6 +38,11 @@ class HotkeyAvailabilityTest(unittest.TestCase):
 
     def unregister(self, ident):
         self.events.append("unregister")
+        failure = self.refusals.pop(0) if self.refusals else None
+        if failure == "raise":
+            raise OSError("unregister refused")
+        if failure == "false":
+            return False
         self.live.remove(ident)
         return True
 
@@ -147,3 +153,43 @@ class HotkeyAvailabilityTest(unittest.TestCase):
             self.run_shell(inspect)
         self.assertEqual(len(logs.records), 1)
         self.assertEqual(self.events, ["register", "register", "unregister"])
+
+    def check_refused_false_edge_is_retried_before_attach(self, failure):
+        def inspect():
+            self.refusals = [failure]
+            self.change(False)
+            self.assertEqual((self.events, len(self.live)), (["register", "unregister"], 1))
+            self.change(True)
+            self.assertEqual((self.events, len(self.live)),
+                             (["register", "unregister", "unregister", "register"], 1))
+
+        self.run_shell(inspect)
+        self.assertEqual(self.peak, 1)
+        self.assertEqual((self.events[-1], self.live), ("unregister", set()))
+
+    def test_false_edge_unregister_returning_false_is_retried_before_attach(self):
+        self.check_refused_false_edge_is_retried_before_attach("false")
+
+    def test_false_edge_unregister_raising_is_retried_before_attach(self):
+        self.check_refused_false_edge_is_retried_before_attach("raise")
+
+    def test_unregister_still_refused_blocks_new_attach_and_quit_retries(self):
+        def inspect():
+            self.refusals = ["false", "false", "raise"]
+            self.change(False)
+            self.change(True)
+            self.assertEqual((self.events, len(self.live)), (["register", "unregister", "unregister"], 1))
+            self.change(False)
+            self.assertEqual((self.events, len(self.live)), (["register"] + ["unregister"] * 3, 1))
+
+        self.run_shell(inspect)
+        self.assertEqual(self.peak, 1)
+        self.assertEqual((self.events, self.live), (["register"] + ["unregister"] * 4, set()))
+
+    def test_quit_retries_a_detach_the_os_refused(self):
+        def inspect():
+            self.refusals = ["false"]
+
+        detach = self.run_shell(inspect)
+        self.assertEqual((self.events, self.live), (["register", "unregister", "unregister"], set()))
+        self.assertEqual(detach.call_count, 2)
