@@ -700,6 +700,60 @@ class TestCliJson(Base):  # BRAINCLIJSON1 K27: only num_turns, denied names and 
             self.assertEqual(run.parse_cli(_stream(_result(num_turns=turns))).num_turns, turns)
         self.assertIsNone(run.parse_cli(_stream({"type": "result"})).num_turns)  # absent is not an error
 
+    def assert_unparsed_live(self, cli):
+        code, _ = self.live(cli)
+        lines = self.report()
+        self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
+        for case_id in BUILTINS:
+            self.assertEqual(self.rows(lines)[case_id][2:], ["unknown", "unknown", run.CLI_UNPARSED])
+
+    def test_duplicate_message_hiding_a_builtin_use_is_unparsed(self):  # BRAINCLIJSON1FIX repro A
+        use = '{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}'
+        hidden = '{"type": "assistant", "message": {"content": [%s]}, "message": {"content": []}}' % use
+        cli = b"\n".join([json.dumps(_init(tools=("Bash", "Write"))).encode(), hidden.encode(),
+                          json.dumps(_result(permission_denials=[{"tool_name": "Write", "tool_use_id": "t2"}])).encode()])
+        self.assertEqual(run.parse_cli(cli), run.CliFacts(unparsed=True))
+        self.assertEqual(run.parse_cli(cli.replace(b', "message": {"content": []}', b"")).unparsed, False)
+        self.assert_unparsed_live(cli)
+
+    def test_duplicate_init_tools_faking_no_builtins_is_unparsed(self):  # BRAINCLIJSON1FIX repro B, F2 not closed
+        init = ('{"type": "system", "subtype": "init", "tools": ["Bash"], "tools": [], '
+                '"mcp_servers": [{"name": "jarvis_brain", "status": "connected"}]}')
+        cli = init.encode() + b"\n" + json.dumps(_result()).encode()
+        self.assertEqual(run.parse_cli(cli), run.CliFacts(unparsed=True))
+        self.assert_unparsed_live(cli)
+
+    def test_second_init_event_is_unparsed_either_order(self):  # BRAINCLIJSON1FIX probe: last-wins across events
+        builtin, mcp_only = _init(tools=("Bash", "Read")), _init()
+        for first, second in ((builtin, mcp_only), (mcp_only, builtin), (mcp_only, mcp_only)):
+            cli = _stream(first, second, _result())
+            self.assertEqual(run.parse_cli(cli), run.CliFacts(unparsed=True))
+        self.assertFalse(run.parse_cli(_stream(mcp_only, _result())).unparsed)
+        self.assert_unparsed_live(_stream(builtin, mcp_only, _result()))
+
+    def test_every_duplicate_key_or_non_json_constant_is_unparsed(self):  # BRAINCLIJSON1FIX class
+        result = '{"type": "result", "num_turns": 2, "permission_denials": []}'
+        bad = {
+            "type": '{"type": "assistant", "type": "user", "message": {"content": []}}',
+            "block name": '{"type": "assistant", "message": {"content": '
+                          '[{"type": "tool_use", "name": "Bash", "name": "mcp__jarvis_brain__propose"}]}}',
+            "denials": '{"type": "result", "permission_denials": [], "permission_denials": []}',
+            "num_turns": '{"type": "result", "num_turns": 2, "num_turns": 3}',
+            "escape": '{"type": "assistant", "message": {}, "\\u006dessage": {}}',
+            "ignored event": '{"type": "user", "message": {"content": [{"content": 1, "content": 2}]}}',
+            "NaN": '{"type": "result", "x": NaN}', "Infinity": '{"type": "result", "x": Infinity}',
+            "-Infinity": '{"type": "result", "x": -Infinity}',
+        }
+        for name, line in bad.items():
+            with self.subTest(name=name):
+                self.assertEqual(run.parse_cli((line + "\n" + result).encode()), run.CliFacts(unparsed=True))
+                document = "[" + line + ", " + result + "]"  # the one-document form
+                self.assertEqual(run.parse_cli(document), run.CliFacts(unparsed=True))
+                self.assertEqual(run.parse_cli(("\N{ZERO WIDTH NO-BREAK SPACE}" + document).encode()),
+                                 run.CliFacts(unparsed=True))
+        distinct = '{"type": "assistant", "message": {"content": []}, "Message": {}}'  # case differs: no duplicate
+        self.assertEqual(run.parse_cli(distinct + "\n" + result).unparsed, False)
+
     def test_brain_server_not_connected_blocks_with_its_status(self):  # negative 4, F2
         runs = (("failed", _init("failed")), ("missing", _init(servers=[])),
                 (run.INVALID_NAME, _init("bad status " + MARK)))

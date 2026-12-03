@@ -306,10 +306,11 @@ def _events(cli_json):
     if type(text) is not str:
         raise TypeError
     text = text.removeprefix("\N{ZERO WIDTH NO-BREAK SPACE}")
+    # brain_record's decoder: a duplicate key (last-wins could hide a tool_use) or NaN is unparsed
     try:
-        data = json.loads(text)  # one document (the dry brain's)
+        data = brain_record._loads(text)  # one document (the dry brain's)
     except ValueError:  # stream-json: one event per line; any bad line fails the whole parse
-        data = [json.loads(line) for line in text.split("\n") if line.strip()]
+        data = [brain_record._loads(line) for line in text.split("\n") if line.strip()]
     return data if type(data) is list else [data]
 
 
@@ -345,6 +346,8 @@ def _facts(cli_json):
             if uses:
                 projection.append({"type": "assistant", "message": {"content": uses}})
         elif kind == "system" and event.get("subtype") == "init":
+            if mcp is not None:  # the CLI sends one init; a second (last-wins) could hide built-in tools
+                raise ValueError
             tools, servers = event.get("tools"), event.get("mcp_servers", [])
             if tools is not None:
                 if type(tools) is not list or any(type(t) is not str for t in tools):
