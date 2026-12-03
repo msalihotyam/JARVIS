@@ -20,6 +20,7 @@ POLL_S = 60
 GIVE_UP_S = 6 * 3600
 DAY_S = 86400
 OK = ("written", "no_findings", "dry")
+BATCH_KEYS = ("custom_id", "model", "messages", "max_tokens", "system")  # conveyor_api.submit refuses any other key
 
 
 def _load(name):
@@ -43,8 +44,12 @@ def _read_state(path):
 
 
 def _write_state(path, state):
+    _put(path, json.dumps(state).encode("ascii"))
+
+
+def _put(path, data):
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state), encoding="ascii")
+    tmp.write_bytes(data)
     os.replace(tmp, path)
 
 
@@ -80,8 +85,11 @@ def _unlock(fd):
 def _emit(out, line):
     print(line)
     if out is not None:
-        with open(out / "runs.log", "a", encoding="ascii", newline="\n") as f:
-            f.write(line + "\n")
+        try:
+            with open(out / "runs.log", "a", encoding="ascii", newline="\n") as f:
+                f.write(line + "\n")
+        except OSError:  # the line is already printed; a second one would break the one-line output
+            pass
 
 
 def main(argv=None, *, api=None, lessons=None, base=None, root=None, clock=time.time, sleep=time.sleep):
@@ -90,11 +98,7 @@ def main(argv=None, *, api=None, lessons=None, base=None, root=None, clock=time.
     try:
         return _main(sys.argv[1:] if argv is None else list(argv), api, lessons, base, root, clock, sleep, ctx)
     except Exception:  # never a traceback; the message may carry text, so it is not printed
-        line = f"night {ctx['date']}: error findings=0 requests=0 usd=0.0000"
-        try:
-            _emit(ctx["out"], line)
-        except Exception:
-            print(line)
+        _emit(ctx["out"], f"night {ctx['date']}: error findings=0 requests=0 usd=0.0000")
         return 2
 
 
@@ -130,8 +134,9 @@ def _main(argv, api, lessons, base, root, clock, sleep, ctx):
             if charge:  # the broker booked the reserve at submit; booking here would count twice
                 return True
             seen["usd"] = usd
-            try:
-                left = api.envelopes()[purpose] - api.report(_utc(now, "%Y-%m"), root=root)[
+            try:  # the envelope submit enforces: the override file under the same root, if any
+                limit = api._envelope_config(api.ROOT if root is None else root)[purpose]
+                left = limit - api.report(_utc(now, "%Y-%m"), root=root)[
                     "by_purpose"].get(purpose, 0.0)
             except Exception:
                 return False
@@ -141,6 +146,8 @@ def _main(argv, api, lessons, base, root, clock, sleep, ctx):
             seen["requests"] = len(requests)
             if dry:
                 return None
+            # night_lessons adds "temperature"; the broker refuses it, so keep only the keys it accepts
+            requests = [{k: r[k] for k in BATCH_KEYS if k in r} if isinstance(r, dict) else r for r in requests]
             seen["submitted"] = True  # set before the call: an unclear submit still blocks a second one
             # booked before submit: a kill during the 6 h poll must not allow a second submit today
             _write_state(state_path, {"last_date": date, "last_until": since})
@@ -151,15 +158,13 @@ def _main(argv, api, lessons, base, root, clock, sleep, ctx):
                 if old is None:
                     state_path.unlink()
                 else:
-                    state_path.write_bytes(old)
+                    _put(state_path, old)
                 raise
             start = clock()
             while True:
                 try:
                     got = api.collect(ref, root=root)
-                except api.ApiRefused:
-                    return None
-                except Exception:  # ledger busy / network: retried until the deadline
+                except Exception:  # ApiRefused "ledger busy" / network: the batch is paid, retry until the deadline
                     got = {"status": "pending"}
                 status = got.get("status") if isinstance(got, dict) else None
                 if status == "settled":
@@ -168,7 +173,10 @@ def _main(argv, api, lessons, base, root, clock, sleep, ctx):
                     return None  # the reserve stays booked; never a second submit
                 sleep(POLL_S)
 
-        s = lessons.run(base / "build" / "reports", out, since, now, send, ledger, clock)
+        reports = base / "build" / "reports"
+        with os.scandir(reports):  # night_lessons reads an unlistable dir as empty: fail before the watermark moves
+            pass
+        s = lessons.run(reports, out, since, now, send, ledger, clock)
         status = "refused" if seen["refused"] else "dry" if dry and s.reason == "send_failed" else s.reason
         if not dry and s.reason in ("written", "no_findings"):
             _write_state(out / "state.json", {"last_date": date, "last_until": now})

@@ -38,29 +38,40 @@ class Refused(Exception):
     pass
 
 
+BROKER_NEED = {"custom_id", "model", "messages", "max_tokens"}  # conveyor_api.submit's request check
+
+
 class FakeApi:
     ApiRefused = Refused
+    ROOT = Path("fake-ledger-root")
 
-    def __init__(self, status="settled", refuse=False, spent=0.0, gate=None):
+    def __init__(self, status="settled", refuse=False, spent=0.0, gate=None, faults=()):
         self.status, self.refuse, self.spent, self.gate = status, refuse, spent, gate
-        self.submits, self.collects, self.months, self.requests = [], 0, [], []
+        self.faults = list(faults)  # raised by collect, in order, before the status replies
+        self.submits, self.collects, self.months, self.requests, self.roots = [], 0, [], [], []
 
     def submit(self, purpose, requests, *, root=None):
         self.submits.append(purpose)
-        self.requests = list(requests)
         if self.gate is not None:
             self.gate[0].set()
             self.gate[1].wait(10)
         if self.refuse:
             raise Refused("cut switch")
+        for r in requests:  # the broker's schema: any other key refuses the whole batch
+            if not isinstance(r, dict) or not BROKER_NEED <= set(r) <= BROKER_NEED | {"system"}:
+                raise Refused("batch request: custom_id, model, messages, max_tokens[, system]")
+        self.requests = list(requests)
         return "0123456789abcdef"
 
     def collect(self, ref, *, root=None):
         self.collects += 1
+        if self.faults:
+            raise self.faults.pop(0)
         reply = json.dumps({"lessons": [{"lesson": LESSON, "evidence": ["S1"], "rule_hint": "hint"}]})
         return {"status": self.status, "results": {r["custom_id"]: reply for r in self.requests}}
 
-    def envelopes(self):
+    def _envelope_config(self, root):
+        self.roots.append(root)
         return {"night": 60.0}
 
     def report(self, month, *, root=None):
@@ -203,6 +214,102 @@ class NegativeTest(Base):
         self.assertEqual((code, len(api.submits), api.collects), (2, 1, 0))
         self.assertIn(": refused ", out)
         self.assertEqual((self.out / "state.json").read_bytes(), before)
+        self.assertFalse((self.out / "state.json.tmp").exists())
+
+    def test_submitted_requests_carry_only_broker_keys(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (0, 1), out)  # night_lessons plans "temperature"
+        self.assertTrue(api.requests)
+        for r in api.requests:
+            self.assertTrue(BROKER_NEED <= set(r) <= set(runner.BATCH_KEYS), sorted(r))
+        self.assertEqual(api.roots, [FakeApi.ROOT])  # root=None: the broker's own ROOT
+
+        sent = []
+        extra = {"custom_id": "c1", "model": "m", "messages": [], "max_tokens": 5, "system": "s",
+                 "temperature": 0, "top_p": 1, "stop_sequences": ["x"], "tools": []}
+
+        def stub_run(reports_dir, out_dir, since, until, send, ledger, clock):
+            sent.append(send("night", [dict(extra)]))
+            return types.SimpleNamespace(reason="written", findings=1, requests=1)
+        api = FakeApi()
+        self.t[0] = T0 + 86400
+        code, out = self.run_main(api, lessons=types.SimpleNamespace(run=stub_run))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(api.requests, [{k: extra[k] for k in runner.BATCH_KEYS}])
+        self.assertIn("c1", sent[0])
+
+    def test_ledger_busy_then_settled_writes_one_submit(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi(faults=[Refused("ledger busy"), Refused("ledger busy"), OSError("net")])
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits), api.collects), (0, 1, 4), out)
+        self.assertIn(": written findings=1 ", out)
+        self.assertEqual(self.t[0] - T0, 3 * runner.POLL_S)
+        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0})
+
+    def test_collect_refused_forever_gives_up_at_six_hours_one_submit(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi(faults=[Refused("ledger busy")] * (runner.GIVE_UP_S // runner.POLL_S + 5))
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (2, 1))
+        self.assertIn(": send_failed ", out)
+        waited = self.t[0] - T0
+        self.assertGreaterEqual(waited, runner.GIVE_UP_S)
+        self.assertLess(waited, runner.GIVE_UP_S + runner.POLL_S)
+        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0 - 86400})
+
+    def test_envelope_override_under_the_same_root(self):
+        conveyor_api = _load("conveyor_api")
+        root = self.base / "ledger_root"
+        root.mkdir()
+        cfg = {"monthly_usd": 200.0, "prescreen": 60.0, "night": 100.0, "visual": 10.0, "watch": 10.0}
+
+        def run(text, spent):
+            (root / conveyor_api.ENVELOPES_NAME).write_text(text, encoding="utf-8")
+            api = FakeApi(spent=spent)
+            api._envelope_config = conveyor_api._envelope_config
+            self.t[0] += 86400
+            self.put_report(self.t[0] - 3600)
+            return self.run_main(api, root=root), api
+        (code, out), api = run(json.dumps(cfg), 60.0)  # raised above the 60 USD default
+        self.assertEqual((code, len(api.submits)), (0, 1), out)
+        (code, out), api = run(json.dumps({**cfg, "night": 0.0}), 0.0)  # lowered to zero
+        self.assertEqual((code, api.submits), (2, []), out)
+        self.assertIn(": envelope_short ", out)
+        (code, out), api = run("{", 0.0)  # unreadable: the broker would refuse every call
+        self.assertEqual((code, api.submits), (2, []), out)
+        self.assertIn(": envelope_short ", out)
+
+    def test_unlistable_reports_fails_before_the_watermark_moves(self):
+        self.put_state({"last_date": "2027-01-14", "last_until": T0 - 50_000})
+        before = (self.out / "state.json").read_bytes()
+        self.reports.rmdir()
+        for make in (lambda: None, lambda: self.reports.write_text("x", encoding="utf-8")):
+            make()
+            api = FakeApi()
+            code, out = self.run_main(api)
+            self.assertEqual((code, api.submits), (2, []))
+            self.assertEqual(out, f"night {DATE}: error findings=0 requests=0 usd=0.0000\n")
+            self.assertEqual((self.out / "state.json").read_bytes(), before)
+
+    def test_log_failure_prints_exactly_one_line(self):
+        self.put_report(T0 - 3600)
+        self.out.mkdir(parents=True)
+        (self.out / "runs.log").mkdir()  # opening it for append fails
+        code, out = self.run_main(FakeApi())
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("\n"), 1)
+        self.assertIn(": written ", out)
+
+        def boom(*a):
+            raise RuntimeError(FINDING)
+        self.t[0] += 86400
+        code, out = self.run_main(FakeApi(), lessons=types.SimpleNamespace(run=boom))
+        self.assertEqual(code, 2)
+        self.assertEqual(out.count("\n"), 1)
+        self.assertIn(": error ", out)
 
     def test_pending_forever_gives_up_at_six_hours_one_submit(self):
         self.put_report(T0 - 3600)
@@ -278,7 +385,8 @@ class NegativeTest(Base):
     def test_charge_true_books_nothing(self):
         conveyor_api = _load("conveyor_api")
         fake = FakeApi()
-        api = types.SimpleNamespace(ApiRefused=conveyor_api.ApiRefused, envelopes=conveyor_api.envelopes,
+        api = types.SimpleNamespace(ApiRefused=conveyor_api.ApiRefused, ROOT=conveyor_api.ROOT,
+                                    _envelope_config=conveyor_api._envelope_config,
                                     report=conveyor_api.report, submit=fake.submit, collect=fake.collect)
         calls = []
 
