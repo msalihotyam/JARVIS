@@ -29,11 +29,21 @@ class Pipe:
 
 
 class FakeProc:
-    def __init__(self, lines=(), rc=None):
+    def __init__(self, lines=(), rc=None, ignore=False):
         self.pid, self.stdin, self.stdout, self.rc = 4242, Pipe(), list(lines), rc
+        self.ignore, self.calls = ignore, []
 
     def poll(self):
         return self.rc
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if not self.ignore:
+            self.rc = -15
+
+    def kill(self):
+        self.calls.append("kill")
+        self.rc = -9
 
 
 def usage_line(n=1000):
@@ -48,6 +58,7 @@ class ApiLane(Base):
         self.spawned, self.reads, self.proc = [], 0, FakeProc([usage_line()])
         self.c.read_key = self.read
         self.c.api_spawn = self.spawn
+        self.c.pid_created = lambda pid: 777  # no powershell: the child's creation stamp
         self.key_value = KEY
         self.base.mkdir(parents=True, exist_ok=True)
         self.switch({"enabled": True, "per_slice_cap_usd": 5.0, "decided_by": "test", "at": "2026-12-09T00:00:00Z"})
@@ -84,6 +95,30 @@ class ApiLane(Base):
         d = pol.Decision("OPEN", "test", model, "high", s["id"])
         with mock.patch.object(pol, "decide", return_value=d):
             return self.c.api_launch(self.lanes, [s], {s["id"]: "ready"}, set())
+
+    def envelope(self):  # an overflow envelope above 0, so a healthy running lane gets HOLD, not STOP
+        (self.base / api.ENVELOPES_NAME).write_text(json.dumps(
+            {**api.ENVELOPES_DEFAULT, "monthly_usd": api.ENVELOPES_DEFAULT["monthly_usd"] + 100}))
+
+    def ledger_rows(self):
+        return api.read_ledger(self.base / api.LEDGER_NAME)
+
+    def assert_requeued(self, why):
+        """A stop/orphan: one overflow ledger row however often it is tracked, slot free, slice not done."""
+        for _ in range(3):
+            self.c.api_track(self.lanes)
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["purpose"], rows[0]["slice"]), ("overflow", "S1"))
+        self.assertEqual(self.c.api_proc, {})
+        self.assertNotIn("S1", self.lanes)  # back in the queue, not finished
+        self.assertEqual(self.c.pager_flag("api_stop")["S1"]["reason"], why)
+        self.assertEqual([e["reason"] for e in self.events() if e["event"] == "api_lane_requeue"], [why])
+        self.assertIn(("STOP", why), [(e.get("verdict"), e.get("reason")) for e in self.events() if e["event"] == "api_lane"])
+        self.assertFalse(self.launch(self.slice_()))  # the api lane never re-burns a stopped slice
+        self.proc = FakeProc([usage_line()])
+        self.assertTrue(self.launch(self.slice_("S2")))  # the slot is free again
+        self.assertNotIn(MARK, self.disk_text())  # events, status flags, ledger, prompt
 
     def disk_text(self):
         out = []
@@ -161,6 +196,7 @@ class TestLaunch(ApiLane):
         self.assertEqual(len(self.spawned), 1)
 
     def test_crash_books_one_ledger_row_and_releases_the_slot(self):
+        self.envelope()
         self.assertTrue(self.launch(self.slice_()))
         self.c.api_track(self.lanes)  # still running: nothing booked
         ledger = self.base / api.LEDGER_NAME
@@ -179,12 +215,81 @@ class TestLaunch(ApiLane):
         self.proc = FakeProc([usage_line()])
         self.assertTrue(self.launch(self.slice_("S2")))  # the slot is free again
 
-    def test_restart_keeps_the_slot_held(self):
+    def test_restart_kills_the_orphan_and_requeues(self):
         self.assertTrue(self.launch(self.slice_()))
-        self.c.api_proc.clear()  # a new conveyor process: the child is unknown
+        self.assertEqual(self.lanes["S1"]["api_pid"], [4242, 777])
+        self.c.api_proc.clear()  # a new conveyor process: the child is known only by its recorded pid
+        with mock.patch.object(conveyor.os, "kill") as kill:
+            self.assert_requeued("conveyor restart")
+        kill.assert_called_once_with(4242, 9)
+        self.assertIn("orphan", self.ledger_rows()[0]["flags"])
+        self.assertEqual([e["killed"] for e in self.events() if e["event"] == "api_lane_orphan"], [True])
+
+    def test_restart_never_kills_a_reused_pid(self):
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc.clear()
+        self.c.pid_created = lambda pid: 778  # the pid now belongs to another process
+        with mock.patch.object(conveyor.os, "kill") as kill:
+            self.assert_requeued("conveyor restart")
+        kill.assert_not_called()
+
+
+class TestStop(ApiLane):
+    def setUp(self):
+        super().setUp()
+        self.envelope()
+
+    def started(self, proc):
+        self.proc = proc
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc["S1"][2].join(timeout=5)  # the reader thread fed the meter
+        return self.c.api_proc["S1"][1]
+
+    def stops(self):
+        return [e["reason"] for e in self.events() if e["event"] == "api_lane_stop"]
+
+    def test_healthy_lane_gets_the_live_meter_and_keeps_running(self):
+        meter = self.started(FakeProc([usage_line()]))
+        with mock.patch.object(pol, "decide", wraps=pol.decide) as spy:
+            self.c.api_track(self.lanes)
+        self.assertGreater(meter.usd(), 0)
+        self.assertAlmostEqual(spy.call_args[0][0]["running_cost_usd"], meter.usd())
+        self.assertEqual((self.proc.calls, self.stops(), self.ledger_rows()), ([], [], []))
+        self.assertIn("S1", self.lanes)
+
+    def test_over_cap_stops_and_requeues(self):
+        meter = self.started(FakeProc([usage_line(5_000_000)]))  # far above the $5 cap at sonnet prices
+        self.assertTrue(meter.over_cap())
         self.c.api_track(self.lanes)
-        self.assertFalse(self.lanes["S1"].get("finished"))
-        self.assertFalse(self.launch(self.slice_("S2")))
+        self.assertEqual(self.proc.calls, ["terminate"])
+        self.assertEqual(self.stops(), ["per-slice cap reached"])
+        self.assert_requeued("per-slice cap reached")
+        self.assertIn("no_final", self.ledger_rows()[0]["flags"])
+
+    def test_decide_stop_while_running_stops_and_requeues(self):
+        meter = self.started(FakeProc([usage_line()]))
+        self.t = NOW + 900  # the credit reading is now 1200 s old: stale
+        with mock.patch.object(pol, "decide", wraps=pol.decide) as spy:
+            self.c.api_track(self.lanes)
+        self.assertFalse(meter.over_cap())
+        self.assertAlmostEqual(spy.call_args[0][0]["running_cost_usd"], meter.usd())
+        self.assertEqual(self.proc.calls, ["terminate"])
+        self.assertEqual(self.stops(), ["credit reading stale"])
+        self.assert_requeued("credit reading stale")
+
+    def test_child_ignoring_the_stop_is_killed_after_the_grace(self):
+        self.started(FakeProc([usage_line()], ignore=True))
+        self.t = NOW + 900
+        self.c.api_track(self.lanes)
+        self.c.api_track(self.lanes)
+        self.assertEqual(self.proc.calls, ["terminate"])  # inside the grace: still waiting
+        self.assertIn("S1", self.c.api_proc)
+        self.assertEqual(self.ledger_rows(), [])
+        self.t += conveyor.API_STOP_GRACE_S
+        self.c.api_track(self.lanes)
+        self.assertEqual(self.proc.calls, ["terminate", "kill"])
+        self.assertEqual(len([e for e in self.events() if e["event"] == "api_lane_kill"]), 1)
+        self.assert_requeued("credit reading stale")
 
 
 class TestState(ApiLane):

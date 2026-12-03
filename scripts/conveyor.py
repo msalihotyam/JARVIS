@@ -185,6 +185,7 @@ STATE_FILES = {"lanes.json", "autopilot.json", "push.json"}  # keep <name>.bak; 
 STATUS_STALE_S = 600  # status.json older than this: a status_stale attention item
 API_PAGE_WINDOW_S = 600  # 2+ lanes on API errors this close together: an account/network page
 API_PAGE_EVERY_S = 7200  # ... repeated this often while it lasts, night hours included
+API_STOP_GRACE_S = 30  # APILANE2B: an overflow child still alive this long after its stop is killed
 HEARTBEAT_GRACE_S = 20 * 60  # the orchestrator is late this long after its planned wake (hb_watch.py GRACE)
 CONVEYOR_CODE = {"scripts/conveyor.py", "scripts/conveyor_workers.py"}  # always loaded; loads_any adds sys.modules
 BUDGET_MSGS = 90  # assistant messages before the one wrap-up nudge
@@ -2554,7 +2555,8 @@ class Conveyor:
                     "envelope_remaining_usd": max(conveyor_api._envelope_config(self.base)["overflow"] - spend, 0.0),
                     "per_slice_cap_usd": cap,
                     "lanes_open": sum(lanes[n].get("worker") == "api" for n in self.running(lanes)),
-                    "running_cost_usd": 0.0,
+                    "running_cost_usd": sum(max(m.usd(), m.cost.usd if m.cost else 0.0)  # what over_cap() compares
+                                            for _, m, _ in self.api_proc.values()),
                     "credits": [{"remaining_usd": v, "expires": d} for _, v, d in lefts],
                     "reading_age_s": now - conveyor_api._credits(self.base, now)["at"],
                     "today": t.date(), "today_spent_usd": spent, "daily_target_usd": target}
@@ -2574,7 +2576,8 @@ class Conveyor:
             return False
         if any(lanes[n].get("worker") == "api" for n in self.running(lanes)) or self.api_proc:
             return False  # one overflow lane at most
-        ready = [s for s in slices if view.get(s.get("id")) == "ready"]
+        stopped = self.pager_flag("api_stop") or {}  # a stopped slice is never retried here (no second cap burn)
+        ready = [s for s in slices if view.get(s.get("id")) == "ready" and s.get("id") not in stopped]
         state = self.api_state(lanes, ready, sw.get("per_slice_cap_usd"))
         if state is None:
             return False
@@ -2627,8 +2630,9 @@ class Conveyor:
                 pass
 
         th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
-        self.record(lanes, name, f"api-{getattr(proc, 'pid', 0)}", d.model, d.effort, base, dest,
-                    files=s.get("files", []), slice_=True, worker="api")
+        pid = getattr(proc, "pid", 0)
+        self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
+                    slice_=True, worker="api", api_pid=[pid, self.pid_created(pid)])  # the restart orphan kill
         self.api_proc[name] = (proc, meter, th)
         th.start()
         busy.add(name)
@@ -2636,31 +2640,79 @@ class Conveyor:
         self.event("dispatch", lane=name, worker="api", model=d.model, effort=d.effort, reason=d.reason)
         return True
 
+    def api_book(self, name, cost):
+        try:  # write() books a session once: a repeated pass never adds a second row
+            api_lane_cost.write(self.base / conveyor_api.LEDGER_NAME, name, cost, clock=self.now)
+        except Exception as e:
+            self.error(f"api lane {name}: ledger: {type(e).__name__}", lane=name)
+
+    def api_requeue(self, lanes, name, why):
+        """APILANE2B: a stopped or orphaned overflow slice goes back to the queue, not done
+        (a subscription lane may retry it; the api lane does not)."""
+        lanes.pop(name, None)
+        self.pager_flag("api_stop", {**(self.pager_flag("api_stop") or {}), name: {"reason": why, "at": iso(self.now())}})
+        self.api_note("STOP", why)
+        self.event("api_lane_requeue", lane=name, reason=why)
+
     def api_track(self, lanes):
         """APILANE2: an exited overflow child books its one ledger row and frees the slot; its
-        report finishes it through the normal chain, else MISSING. Stop on cap / restart kill: APILANE2B."""
+        report finishes it through the normal chain, else MISSING. APILANE2B: every round the live
+        meter goes into decide(); over cap or STOP terminates the child (killed after
+        API_STOP_GRACE_S) and requeues the slice; a restart kills the orphan child and requeues."""
         for name, ln in list(lanes.items()):
             if ln.get("worker") != "api" or ln.get("finished"):
                 continue
             ln["updated_at"] = iso(self.now())
             run = self.api_proc.get(name)
-            if run is None:  # a conveyor restart: the child is unknown, its slot stays held
-                if not ln.get("api_orphan"):
-                    ln["api_orphan"] = True
-                    self.event("api_lane_orphan", lane=name)
+            if run is None:  # a conveyor restart: the child is unknown; kill it only if the pid is still it
+                pid, born = ln.get("api_pid") or (0, None)
+                killed = False
+                if pid and born is not None and self.pid_created(pid) == born:
+                    try:
+                        os.kill(pid, 9)
+                        killed = True
+                    except OSError:
+                        pass
+                orphan = api_lane_cost.Meter(session=f"orphan-{name}-{pid}", clock=self.now)  # fixed: one row
+                orphan.flags.add("orphan")
+                self.api_book(name, orphan.final())
+                self.event("api_lane_orphan", lane=name, killed=killed)
+                self.api_requeue(lanes, name, "conveyor restart")
                 continue
             proc, meter, th = run
             rc = proc.poll()
+            stop = ln.get("api_stop")
+            if rc is None and stop is None:
+                st = self.api_state(lanes, [], meter.cap)
+                d = api_lane_policy.decide(st) if st is not None else None
+                why = ("per-slice cap reached" if meter.over_cap() else "state unreadable" if d is None
+                       else d.reason if d.kind == "STOP" else None)
+                if why is None:
+                    continue
+                ln["api_stop"] = stop = {"reason": why, "at": self.now()}
+                self.event("api_lane_stop", lane=name, reason=why)
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                rc = proc.poll()
             if rc is None:
-                continue
+                if self.now() - stop["at"] < API_STOP_GRACE_S:
+                    continue
+                try:  # the child ignored the stop: the grace is bounded, the slot is released now
+                    proc.kill()
+                except OSError:
+                    pass
+                self.event("api_lane_kill", lane=name)
+                rc = proc.poll()
             th.join(timeout=5)
             cost = meter.cost or meter.final()  # a "result" event already finalized it; else no_final
-            try:
-                api_lane_cost.write(self.base / conveyor_api.LEDGER_NAME, name, cost, clock=self.now)
-            except Exception as e:
-                self.error(f"api lane {name}: ledger: {type(e).__name__}", lane=name)
+            self.api_book(name, cost)
             del self.api_proc[name]
             self.event("api_lane_end", lane=name, rc=rc, usd=cost.usd, flags=list(cost.flags))
+            if stop:
+                self.api_requeue(lanes, name, stop["reason"])
+                continue
             found = self.find_report(name, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
             if found and found[1] != INTERIM:
                 self.finish(name, ln, *found)
