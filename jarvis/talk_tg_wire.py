@@ -197,6 +197,8 @@ def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=No
 
 def _carded(send, head, reply_lines, delivery_log, client, clock, settings, redact, cards):
     try:
+        # One private copy: talk_tg_out reads settings again, and the caller's dict may change in between.
+        settings = dict(settings) if type(settings) is dict else settings
         # Disabled or bad settings touch no port, the cards port included.
         if cards is None or not callable(redact) or type(talk_tg_out._settings(settings)) is talk_tg_out.Refusal:
             return send(*head, reply_lines, delivery_log, client, clock, settings, redact=redact)
@@ -219,6 +221,8 @@ def _with_cards(reply_lines, cards, redact):
     for raw in list(reply_lines):
         if type(raw) is tb.LogLine:
             raw = {"key": raw.key, "kind": raw.kind, "text": raw.text, "time": raw.time}
+        elif type(raw) is dict:
+            raw = dict(raw)  # one copy: tb._line reads the fields one by one, the caller's row may change between
         line = tb._line(raw)
         if line is None or line.kind not in tb.REPLY_KINDS or line.key in seen:
             continue
@@ -245,7 +249,8 @@ def _fit(text, tail, redact):
     if len(text) + len(tail) <= tb.REPLY_CAP:
         return text + tail
     room = tb.REPLY_CAP - len(tail) - 1
-    if room < 1 or _flagged(text, redact):  # the filter sees the whole reply before any cut
+    # room 0 still fits: "…" plus the card lines fill REPLY_CAP exactly; the filter sees the whole reply before any cut
+    if room < 0 or _flagged(text, redact):
         raise _Held
     return text[:room] + "…" + tail
 

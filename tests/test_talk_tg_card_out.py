@@ -5,6 +5,7 @@ Fake log and client only: no socket, no file, no clock read.
 import json
 import re
 import unittest
+from unittest import mock
 
 from jarvis import talk_boundary as tb
 from jarvis import talk_tg_wire as wire
@@ -308,6 +309,64 @@ class NegativeTest(unittest.TestCase):
         body = one(self, [card("task", "y" * 200, CID2) for _ in range(45)])
         self.assertEqual(body["text"], FIXED_LINE)
         self.assertNotIn("reply_markup", body)
+
+    def test_settings_changed_after_the_wire_check_are_never_read(self):
+        real = wire.talk_tg_out._settings
+
+        def check(case):
+            start, change = case
+            live, passed = dict(start), []
+
+            def spy(settings):  # talk_tg_out reads settings again; the caller's dict changes right after the first read
+                got = real(settings)
+                if not passed:
+                    live.update(change)
+                passed.append(settings is live)
+                return got
+
+            log, client, _ = ports()
+            with mock.patch.object(wire.talk_tg_out, "_settings", spy):
+                got = wire.step([reply(1, "Cevap")], log, client, Clock(), live, redact=redact,
+                                cards=lambda key: [card(secret=True)])
+            self.assertNotIn(True, passed)
+            if start.get("enabled") is True and start.get("chat_id") == 4242:
+                self.assertEqual([(b["chat_id"], b["text"]) for b in sends(client)], [(4242, FIXED_LINE)])
+            else:
+                self.assertEqual((got.ok, client.calls), (False, []))
+        each(self, [({**S, "enabled": False}, {"enabled": True}), ({**S, "chat_id": "x"}, {"chat_id": 4242}),
+                    ({k: v for k, v in S.items() if k != "enabled"}, {"enabled": True}), (S, {"chat_id": 777})], check)
+
+    def test_a_row_changed_while_read_never_pairs_two_replies(self):
+        real = tb._line
+        row, passed = reply(1, "Cevap"), []
+
+        def spy(raw):  # the caller rewrites the row in place while the wire reads it
+            if not passed:
+                row.update(text="özel metin")
+            passed.append(raw is row)
+            return real(raw)
+
+        log, client, _ = ports()
+        with mock.patch.object(tb, "_line", spy):
+            wire.step([row], log, client, Clock(), S, redact=redact, cards=lambda key: [card("task", "Görev")])
+        self.assertNotIn(True, passed)
+        self.assertEqual([b["text"] for b in sends(client)], ["Cevap\nOnay PC'de: Görev"])
+
+    def test_card_lines_one_under_the_cap_still_fit_after_the_ellipsis(self):
+        def check(size):
+            # tail = "\n" + the lines joined by "\n": 37 lines of 200-char titles plus one sized to make len(tail) == size
+            last = size - 38 - 38 * len(wire.PC_LINE) - 37 * 200
+            log, client, _ = ports()
+            run([reply(1, "bb")], log, client, {"reply:r1": [card("task", "y" * 200, CID2)] * 37
+                                                + [card("task", "z" * last, CID2)]})
+            joined = re.sub(r"\(\d+/\d+\) ", "", "".join(b["text"] for b in sends(client)))
+            if size == tb.REPLY_CAP - 1:  # room 0: "…" plus every card line, nothing of the reply
+                self.assertTrue(joined.startswith("…\nOnay PC'de: y"), joined[:80])
+                self.assertIn("z" * last, joined)
+                self.assertNotIn("b", joined)
+            else:
+                self.assertEqual(joined, FIXED_LINE)
+        each(self, [tb.REPLY_CAP - 1, tb.REPLY_CAP], check)
 
 
 if __name__ == "__main__":
