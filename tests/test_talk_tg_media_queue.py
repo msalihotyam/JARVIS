@@ -1,0 +1,276 @@
+"""TGMEDIAQ1: the durable queue for inbound phone media. Temp dirs only; no socket, no real talk/ folder."""
+
+import ast
+import json
+import pathlib
+import tempfile
+import unittest
+
+from jarvis import talk_tg_media_queue as mq
+from jarvis import telegram_wire as wire
+from tests import adversarial
+
+MODULE = pathlib.Path(mq.__file__)
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def voice(n=1):
+    return wire.VoiceNote(7, n, 1700000000, "voice-%d" % n, 3, "audio/ogg")
+
+
+def photo(n=1):
+    return wire.Photo(7, n, 1700000000, "photo-%d" % n, 1234, None, "a caption")
+
+
+def doc(n=1):
+    return wire.Document(-100123, n, 1700000000, "doc-%d" % n, None, None, None)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = pathlib.Path(tmp.name) / "talk" / "state"
+        self.state.mkdir(parents=True)
+        self.path = self.state / mq.QUEUE_NAME
+        self.q = mq.MediaQueue(self.path)
+
+    def lines(self):
+        return self.path.read_bytes().split(b"\n")
+
+    def assertRefused(self, got, reason):
+        self.assertEqual(got, mq.Refused(reason))
+
+
+class PutTest(Base):
+    def test_put_appends_one_queued_line_and_restart_reads_it(self):
+        got = self.q.put(5, voice())
+        self.assertEqual((got.update_id, got.kind, got.state, got.descriptor), (5, "voice", "queued", voice()))
+        self.assertEqual(len(self.lines()), 2)  # one line plus the final newline
+        again = mq.MediaQueue(self.path)
+        self.assertEqual(again.get(5), got)
+        self.assertEqual(again.counts, {"written": 0, "corrupt": 0, "torn": 0, "refused": 0})
+
+    def test_same_update_id_twice_gives_one_entry(self):
+        first = self.q.put(5, photo())
+        self.assertEqual(self.q.put(5, photo()), first)
+        self.assertEqual(self.q.put(5, doc(9)), first)  # the first descriptor stays
+        self.assertEqual(len(self.lines()), 2)
+        self.assertEqual(self.q.pending(10), [first])
+        self.q.move(5, "fetching")
+        self.q.move(5, "done", text="x")
+        self.assertEqual(self.q.put(5, photo()).state, "done")  # still one entry, no new line
+        self.assertEqual(len(mq.MediaQueue(self.path).pending(10)), 0)
+
+    def test_update_id_non_int_bool_or_negative_is_refused(self):
+        bad = (-1, mq.MAX_UID + 1, 1.0, "5", None, True, False) + adversarial.HOSTILE_NUMBERS
+        adversarial.each(self, bad, lambda v: self.assertRefused(self.q.put(v, voice()), "update_id"))
+        adversarial.each(self, bad, lambda v: self.assertRefused(self.q.move(v, "fetching"), "update_id"))
+        self.assertFalse(self.path.exists())
+
+    def test_descriptor_must_be_one_media_record_with_sound_fields(self):
+        bad = (None, "x", {"file_id": "a"}, wire.TextMessage(7, 1, 1, "hi"), wire.ButtonCallback(7, 1, 1, "c", "d"),
+               wire.VoiceNote(7, 1, 1, "", 3, None), wire.VoiceNote(7, 1, 1, "a", True, None),
+               wire.VoiceNote(0, 1, 1, "a", 3, None), wire.Photo(7, 1, 1, "a", None, "image/png", None),
+               wire.Document(7, 1, 1, "a\x00b", None, None, None), wire.Document(7, 1, 1, "a", -1, None, None))
+        adversarial.each(self, bad, lambda v: self.assertRefused(self.q.put(1, v), "descriptor"))
+
+    def test_hostile_text_in_descriptor_never_raises(self):
+        def check(text):
+            got = self.q.put(len(text) + ord(text[0]), wire.Document(7, 1, 1, "f", None, None, text))
+            self.assertIn(type(got), (mq.Entry, mq.Refused))
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+        mq.MediaQueue(self.path)  # what was written reads back
+        self.assertEqual(mq.MediaQueue(self.path).counts["corrupt"], 0)
+
+    def test_201st_open_put_is_queue_full(self):
+        for uid in range(mq.MAX_OPEN):
+            self.assertIsInstance(self.q.put(uid, voice(uid)), mq.Entry)
+        self.assertRefused(self.q.put(999, voice()), "queue_full")
+        self.q.move(0, "failed", reason="too_big")  # a terminal entry frees a slot
+        self.assertIsInstance(self.q.put(999, voice()), mq.Entry)
+        self.assertRefused(mq.MediaQueue(self.path).put(1000, voice()), "queue_full")
+
+
+class MoveTest(Base):
+    def test_voice_walks_every_state_and_done_carries_the_item(self):
+        self.q.put(42, voice())
+        for state in ("fetching", "transcribing"):
+            self.assertEqual(self.q.move(42, state).state, state)
+        done = self.q.move(42, "done", text="merhaba")
+        self.assertEqual(done.item, {"id": "tg.42", "kind": "text", "text": "merhaba"})
+        self.assertEqual(len(self.lines()), 5)  # one line per transition
+        self.assertEqual(mq.MediaQueue(self.path).get(42), done)
+
+    def test_failed_carries_its_reason_and_no_item(self):
+        self.q.put(3, doc())
+        got = self.q.move(3, "failed", reason="too_big")
+        self.assertEqual((got.state, got.reason, got.item), ("failed", "too_big", None))
+        self.assertEqual(mq.MediaQueue(self.path).get(3), got)
+
+    def test_backward_repeated_and_terminal_moves_are_refused(self):
+        self.q.put(1, voice())
+        self.q.move(1, "fetching")
+        for state in ("queued", "fetching"):
+            self.assertRefused(self.q.move(1, state), "transition")
+        self.q.move(1, "done", text="t")
+        for state in ("queued", "fetching", "transcribing"):
+            self.assertRefused(self.q.move(1, state), "transition")
+        self.assertRefused(self.q.move(1, "failed", reason="x"), "transition")
+        self.assertEqual(len(self.lines()), 4)
+
+    def test_transcribing_is_voice_only(self):
+        self.q.put(1, photo())
+        self.q.move(1, "fetching")
+        self.assertRefused(self.q.move(1, "transcribing"), "transition")
+
+    def test_unknown_state_and_unknown_entry_are_refused(self):
+        self.q.put(1, voice())
+        for state in ("", "Done", "deleted", None, 1, "queued "):
+            self.assertRefused(self.q.move(1, state), "state")
+        self.assertRefused(self.q.move(2, "fetching"), "unknown")
+        self.assertRefused(self.q.get(2), "unknown")
+
+    def test_text_and_reason_only_where_they_belong(self):
+        self.q.put(1, voice())
+        self.assertRefused(self.q.move(1, "fetching", text="x"), "text")
+        self.assertRefused(self.q.move(1, "fetching", reason="x"), "reason")
+        self.q.move(1, "fetching")
+        for text in (None, 5, "a\x00b", "a\ud800b", "x" * (mq.MAX_TEXT + 1)):
+            self.assertRefused(self.q.move(1, "done", text=text), "text")
+        for reason in (None, "", "Bad", "has space", "x" * 41, 5):
+            self.assertRefused(self.q.move(1, "failed", reason=reason), "reason")
+        self.assertEqual(self.q.get(1).state, "fetching")
+
+    def test_pending_lists_queued_oldest_first(self):
+        for uid in (30, 10, 20):
+            self.q.put(uid, voice(uid))
+        self.q.move(10, "fetching")
+        self.assertEqual([e.update_id for e in self.q.pending(10)], [30, 20])
+        self.assertEqual([e.update_id for e in self.q.pending(1)], [30])
+        self.assertEqual([e.update_id for e in mq.MediaQueue(self.path).pending(10)], [30, 20])
+        for limit in (-1, True, 1.5, None):
+            self.assertRefused(self.q.pending(limit), "limit")
+
+
+class CrashTest(Base):
+    def test_torn_last_line_is_ignored_reported_and_kept_apart(self):
+        self.q.put(1, voice())
+        self.q.put(2, voice(2))
+        with open(self.path, "ab") as f:
+            f.write(b'{"u":3,"s":"que')
+        again = mq.MediaQueue(self.path)
+        self.assertEqual(again.counts["torn"], 1)
+        self.assertEqual([e.update_id for e in again.pending(10)], [1, 2])
+        self.assertIsInstance(again.put(4, voice(4)), mq.Entry)
+        third = mq.MediaQueue(self.path)  # the torn piece is now a corrupt middle line, not glued to 4
+        self.assertEqual([e.update_id for e in third.pending(10)], [1, 2, 4])
+        self.assertEqual((third.counts["torn"], third.counts["corrupt"]), (0, 1))
+
+    def test_tail_missing_only_its_newline_is_kept_before_and_after_the_next_append(self):
+        self.q.put(1, voice())
+        self.q.move(1, "fetching")
+        with open(self.path, "ab") as f:
+            f.write(b'{"u":1,"s":"done","t":"x"}')
+        again = mq.MediaQueue(self.path)
+        self.assertEqual((again.get(1).state, again.counts["torn"]), ("done", 0))
+        self.assertRefused(again.move(1, "failed", reason="late"), "transition")
+        self.assertIsInstance(again.put(2, voice(2)), mq.Entry)
+        third = mq.MediaQueue(self.path)
+        self.assertEqual((third.get(1).state, third.get(2).state), ("done", "queued"))
+        self.assertEqual((third.counts["torn"], third.counts["corrupt"]), (0, 0))
+
+    def test_largest_valid_lines_read_back_and_longer_ones_are_refused(self):
+        big = "\U0001F600" * mq.MAX_TEXT  # 12 escaped bytes a char
+        self.q.put(1, voice())
+        self.q.move(1, "fetching")
+        self.assertEqual(self.q.move(1, "done", text=big).text, big)
+        wide = "\U0001F600" * mq.MAX_STR
+        self.assertIsInstance(self.q.put(2, wire.Document(7, 2, 1700000000, wide, None, wide, wide)), mq.Entry)
+        again = mq.MediaQueue(self.path)
+        self.assertEqual((again.get(1).item["text"], again.get(2).descriptor.caption), (big, wide))
+        self.assertEqual(again.counts["corrupt"], 0)
+        self.addCleanup(setattr, mq, "MAX_LINE", mq.MAX_LINE)
+        mq.MAX_LINE = 100
+        self.assertRefused(self.q.put(3, wire.Document(7, 3, 1700000000, "f", None, None, "c" * 200)), "too_long")
+        self.assertRefused(self.q.get(3), "unknown")
+
+    def test_corrupt_middle_lines_are_skipped_and_counted(self):
+        self.q.put(1, voice())
+        good = self.path.read_bytes()
+        bad = [b"not json", b"[1]", b'{"u":2,"s":"queued"}', b'{"u":1,"s":"queued","k":"voice","d":{}}',
+               b'{"u":5,"s":"queued","k":[],"d":{}}', b'{"u":5,"s":"queued","k":{},"d":{}}',
+               b'{"u":9,"s":"fetching"}', b'{"u":1,"s":"done","t":"x"}', b'{"u":1,"s":"fetching","x":1}',
+               b'{"u":1,"u":1,"s":"fetching"}', b'{"u":true,"s":"fetching"}', b'{"u":1,"s":"failed","r":"A B"}',
+               b"\xff\xfe", adversarial.deep_json().encode(), b"NaN", b"x" * (mq.MAX_LINE + 1)]
+        self.path.write_bytes(good + b"\n" + b"\n".join(bad) + b"\n")  # a blank line is not corrupt
+        q = mq.MediaQueue(self.path)
+        self.assertEqual(q.counts["corrupt"], len(bad))
+        self.assertIsInstance(q.put(2, voice(2)), mq.Entry)
+        self.assertEqual(q.move(1, "fetching").state, "fetching")
+        again = mq.MediaQueue(self.path)
+        self.assertEqual([(e.update_id, e.state) for e in (again.get(1), again.get(2))],
+                         [(1, "fetching"), (2, "queued")])
+
+    def test_hostile_json_lines_never_raise(self):
+        def check(text):
+            self.path.write_text(text + "\n", encoding="utf-8")
+            self.assertEqual(mq.MediaQueue(self.path).counts["corrupt"], 1)
+        adversarial.each(self, adversarial.HOSTILE_JSON, check)
+
+    def test_unreadable_file_refuses_every_call(self):
+        self.path.mkdir()  # a directory where the file should be
+        q = mq.MediaQueue(self.path)
+        self.assertRefused(q.put(1, voice()), "unreadable")
+        self.assertRefused(q.move(1, "fetching"), "unreadable")
+        self.assertRefused(q.pending(5), "unreadable")
+        self.assertRefused(q.get(1), "unreadable")
+
+    def test_write_failure_is_refused_and_memory_unchanged(self):
+        q = mq.MediaQueue(self.state / "missing" / mq.QUEUE_NAME)
+        self.assertRefused(q.put(1, voice()), "write_failed")
+        self.assertRefused(q.get(1), "unknown")
+        q._path.parent.mkdir()
+        self.assertIsInstance(q.put(1, voice()), mq.Entry)
+        self.assertEqual(mq.MediaQueue(q._path).counts["corrupt"], 0)  # the fresh-line newline is no corrupt line
+
+
+class StaticTest(unittest.TestCase):
+    def test_no_network_subprocess_or_environment_use(self):
+        tree = ast.parse(MODULE.read_text(encoding="utf-8"))
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                names |= {(node.module or "").split(".")[0]} | {a.name for a in node.names}
+        self.assertLessEqual(names, {"__future__", "annotations", "json", "os", "re", "stat", "threading",
+                                     "dataclasses", "dataclass", "pathlib", "Path", "jarvis", "telegram_wire"})
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        self.assertFalse(attrs & {"environ", "getenv", "system", "popen", "socket", "urlopen"})
+
+    def test_counts_hold_fixed_keys_and_never_message_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            q = mq.MediaQueue(pathlib.Path(tmp) / mq.QUEUE_NAME)
+            secret = "gizli-mesaj-metni"
+            q.put(1, wire.Document(7, 1, 1, "f", None, None, secret))
+            q.move(1, "fetching")
+            q.move(1, "done", text=secret)
+            q.move(1, "done", text=secret)
+            q.put(2, wire.Document(7, 1, 1, secret + "\x00", None, None, None))
+            counts = q.counts
+        self.assertEqual(tuple(counts), mq.COUNT_KEYS)
+        self.assertTrue(all(type(v) is int for v in counts.values()))
+        self.assertNotIn(secret, json.dumps(counts))
+
+    def test_durations_cover_every_test_class(self):
+        data = json.loads((ROOT / "scripts" / "test_durations.d" / "TGMEDIAQ1.json").read_text(encoding="utf-8"))
+        classes = {"%s.%s" % (__name__, n) for n, v in globals().items()
+                   if isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == __name__
+                   and any(k.startswith("test") for k in vars(v))}
+        self.assertEqual(set(data["classes"]), classes)
+        self.assertTrue(all(v >= 1.0 for v in data["classes"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
