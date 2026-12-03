@@ -45,9 +45,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # tests load this file
 from conveyor_workers import JULES_MAX_S, WORKERS, CodexWorker, JulesWorker  # noqa: E402
 import prescreen  # noqa: E402 - PRESCREEN2: the Haiku pre-review before CLREV
 import conveyor_api  # noqa: E402 - CUTSWITCH1: cut_set() is the one cut switch, read in hold()
+import api_lane_policy  # noqa: E402 - APILANE2: the overflow lane decide()
+import api_lane_cost  # noqa: E402 - APILANE2: the overflow lane Meter and ledger row
 
 ROOT =Path(__file__).resolve().parents[1]  # repo root (scripts/ -> repo)
 SETTINGS = "build/conveyor/lanes.settings.json"
+METERED_VAR = "ANTHROPIC_API_KEY"  # APILANE2: only the overflow (api) lane child ever gets it, from api_launch
 MAX_LANES = 3
 STALE_LOCK_S = 300  # readers only (watchdog/panel): the heartbeat no longer decides exclusion
 LOCK_RETRY_S = 0.5  # one retry of a torn conveyor.lock read
@@ -976,7 +979,7 @@ def restart_task(argv):
 def lane_env(**extra):
     """SEEDGUARD1 A7/A8: a claude lane launch never carries an API key or an overage/extra-usage
     switch (subscription only); the broker reads its key from the credential store, not env."""
-    return {k: v for k, v in child_env(**extra).items() if k.upper() != "ANTHROPIC_API_KEY"
+    return {k: v for k, v in child_env(**extra).items() if k.upper() != METERED_VAR
             and "OVERAGE" not in k.upper() and "EXTRA_USAGE" not in k.upper()}
 
 
@@ -1594,6 +1597,9 @@ class Conveyor:
         self.salih = set()  # attention ids the reader classed needs_salih (attention() refills it)
         self.beat_ts = 0
         self.popen = popen
+        self.read_key = conveyor_api.read_credential  # APILANE2: the overflow key, read only in api_launch
+        self.api_spawn = subprocess.Popen  # APILANE2: the overflow child (tests: a fake)
+        self.api_proc = {}  # APILANE2: lane -> (Popen, Meter, reader thread, {"result": event})
         self.ledger_proc = None  # (Popen, start ts) of the usage ledger subprocess still running
         self.n6_proc = None  # (Popen, start ts) of the N6 shadow runner still running
         self.n6_due = False  # a lane finished since the last N6 shadow start
@@ -1924,6 +1930,7 @@ class Conveyor:
         if agents is not None:
             self.track(lanes, agents)
         self.codex_track(lanes)
+        self.api_track(lanes)
         self.jules_track(lanes)
         self.ci_wait(lanes)  # before the autopilot: a CI result is acted on in the same pass
         # N6LEASECONV1: no train, key1 or chain step without the lease; FIX F4: under its lock
@@ -2521,6 +2528,146 @@ class Conveyor:
         self.event("codex_commit", lane=name, id=ln["id"], sha=sha)
         return None
 
+    api_last = None  # APILANE2: the last (kind, reason) api_lane event: one event per change
+
+    def api_note(self, kind, reason):
+        if self.api_last != (kind, reason):
+            self.api_last = (kind, reason)
+            self.event("api_lane", verdict=kind, reason=reason)
+
+    def api_state(self, lanes, ready, cap):
+        """APILANE2: decide()'s state from the real sources; None (CLOSED) when one is unreadable."""
+        try:
+            now = self.now()
+            t = datetime.fromtimestamp(now, timezone.utc)
+            month0 = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+            ledger = self.base / conveyor_api.LEDGER_NAME
+            rows = conveyor_api.read_ledger(ledger) if ledger.exists() else []
+            spend = sum(r["usd"] for r in rows if r.get("purpose") == api_lane_cost.PURPOSE
+                        and type(r.get("ts")) in (int, float) and r["ts"] >= month0
+                        and type(r.get("usd")) in (int, float))
+            spent, target, lefts = conveyor_api.daily_target(self.base, now)
+            raw = self.pace_raw  # (mode, usage, pace line, ramp config) from govern()
+            quota = ("unknown" if not raw or raw[1] is None or raw[2] is None
+                     else "yes" if self.pace_gate(lanes, "sonnet") or raw[1] > raw[2] else "no")
+            return {"subscription_blocked": quota, "ready_slices": ready,
+                    "envelope_remaining_usd": max(conveyor_api._envelope_config(self.base)["overflow"] - spend, 0.0),
+                    "per_slice_cap_usd": cap,
+                    "lanes_open": sum(lanes[n].get("worker") == "api" for n in self.running(lanes)),
+                    "running_cost_usd": 0.0,
+                    "credits": [{"remaining_usd": v, "expires": d} for _, v, d in lefts],
+                    "reading_age_s": now - conveyor_api._credits(self.base, now)["at"],
+                    "today": t.date(), "today_spent_usd": spent, "daily_target_usd": target}
+        except Exception as e:  # the type only: a broker message may quote a file
+            self.api_note("CLOSED", f"state unreadable: {type(e).__name__}")
+            return None
+
+    def api_launch(self, lanes, slices, view, busy):
+        """APILANE2: at most one overflow (api) lane, only with build/conveyor/api_lane.json
+        enabled (exactly true) and decide() OPEN. The ONLY place a metered key reaches a child:
+        read here, put only in that one child's env, never on disk, argv, events or status."""
+        try:
+            sw = json.loads((self.base / "api_lane.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            sw = None
+        if type(sw) is not dict or sw.get("enabled") is not True:
+            return False
+        if any(lanes[n].get("worker") == "api" for n in self.running(lanes)) or self.api_proc:
+            return False  # one overflow lane at most
+        ready = [s for s in slices if view.get(s.get("id")) == "ready"]
+        state = self.api_state(lanes, ready, sw.get("per_slice_cap_usd"))
+        if state is None:
+            return False
+        d = api_lane_policy.decide(state)
+        s = next((x for x in ready if x.get("id") == d.slice_id), None)
+        why = (d.reason if d.kind != "OPEN" else "slice not ready" if s is None
+               else "slice not eligible" if not api_lane_policy.eligible(s)  # re-checked at launch
+               else "integration or review slice" if INT_RE.match(d.slice_id) or CDX_DRY_RE.search(d.slice_id)
+               else "model refused" if d.model not in ("sonnet", "opus") else None)  # never Fable
+        key = None
+        if why is None:
+            try:
+                key = self.read_key()
+            except Exception:
+                key = None
+            if not isinstance(key, str) or not conveyor_api.KEY_RE.fullmatch(key):
+                why, key = "credential unreadable", None
+        if why:
+            self.api_note(d.kind if d.kind != "OPEN" else "CLOSED", why)
+            return False
+        name = d.slice_id
+        try:
+            text, base = self.slice_text(s, lanes)
+            text += "\nWORKER: api - write the line 'WORKER: api' in your report.\n"
+            dest = self.started_path(name)
+            dest.write_text(text, encoding="utf-8")
+            proc = self.api_spawn(
+                [claude_exe(), "-p", "--output-format", "stream-json", "--verbose", "--model", d.model,
+                 "--effort", d.effort, "--settings", SETTINGS, "--strict-mcp-config"],
+                cwd=self.root, env={**lane_env(), METERED_VAR: key}, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
+            return False
+        finally:
+            key = None
+        meter = api_lane_cost.Meter(cap=sw.get("per_slice_cap_usd"), clock=self.now)
+
+        def pump():  # the prompt in, the stream-json usage into the Meter (counts only)
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+                proc.stdin.close()
+                for line in proc.stdout:
+                    try:
+                        meter.feed(json.loads(line))
+                    except ValueError:
+                        continue
+            except (OSError, ValueError):
+                pass
+
+        th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
+        self.record(lanes, name, f"api-{getattr(proc, 'pid', 0)}", d.model, d.effort, base, dest,
+                    files=s.get("files", []), slice_=True, worker="api")
+        self.api_proc[name] = (proc, meter, th)
+        th.start()
+        busy.add(name)
+        self.api_last = None
+        self.event("dispatch", lane=name, worker="api", model=d.model, effort=d.effort, reason=d.reason)
+        return True
+
+    def api_track(self, lanes):
+        """APILANE2: an exited overflow child books its one ledger row and frees the slot; its
+        report finishes it through the normal chain, else MISSING. Stop on cap / restart kill: APILANE2B."""
+        for name, ln in list(lanes.items()):
+            if ln.get("worker") != "api" or ln.get("finished"):
+                continue
+            ln["updated_at"] = iso(self.now())
+            run = self.api_proc.get(name)
+            if run is None:  # a conveyor restart: the child is unknown, its slot stays held
+                if not ln.get("api_orphan"):
+                    ln["api_orphan"] = True
+                    self.event("api_lane_orphan", lane=name)
+                continue
+            proc, meter, th = run
+            rc = proc.poll()
+            if rc is None:
+                continue
+            th.join(timeout=5)
+            cost = meter.cost or meter.final()  # a "result" event already finalized it; else no_final
+            try:
+                api_lane_cost.write(self.base / conveyor_api.LEDGER_NAME, name, cost, clock=self.now)
+            except Exception as e:
+                self.error(f"api lane {name}: ledger: {type(e).__name__}", lane=name)
+            del self.api_proc[name]
+            self.event("api_lane_end", lane=name, rc=rc, usd=cost.usd, flags=list(cost.flags))
+            found = self.find_report(name, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
+            if found and found[1] != INTERIM:
+                self.finish(name, ln, *found)
+            else:
+                ln.update(state="dead", finished=True, status="MISSING", finished_ts=self.now())
+                self.event("finish", lane=name, status="MISSING")
+
     def codex_track(self, lanes):
         """Codex lanes: the report file finishes them; an exited (or, after a conveyor
         restart, unknown) session without one is MISSING, and a late report still wins."""
@@ -2598,8 +2745,8 @@ class Conveyor:
         auth = bool(self.pager_flag("auth"))
         held = bool(self.pager_flag("outage")) or auth
         for name, ln in lanes.items():
-            if ln.get("worker") in ("codex", "jules"):
-                continue  # codex_track / jules_track
+            if ln.get("worker") in ("codex", "jules", "api"):
+                continue  # codex_track / jules_track / api_track
             a = by_id.get(ln["id"])
             state = "missing" if a is None else a.get("state") or a.get("status") or "unknown"
             alive = a is not None and "pid" in a
@@ -3202,7 +3349,7 @@ class Conveyor:
         (a Claude lane that calls Codex is one); codex/jules lanes count toward codex_max/jules_max."""
         w = worker if worker in ("codex", "jules") else None
         cap = {"codex": self.codex_max, "jules": self.jules_max}.get(w, self.max_lanes)
-        kinds = [lanes[n].get("worker") for n in self.running(lanes)]
+        kinds = [lanes[n].get("worker") for n in self.running(lanes) if lanes[n].get("worker") != "api"]
         return sum((k if k in ("codex", "jules") else None) == w  # any other value: a Claude lane
                    for k in kinds) >= cap
 
@@ -3231,7 +3378,7 @@ class Conveyor:
         if not self.pace_raw or self.pace_raw[0] != "paced":
             return None
         _, u, line, r = self.pace_raw
-        claude = {n: ln for n, ln in lanes.items() if ln.get("worker") not in ("codex", "jules")}
+        claude = {n: ln for n, ln in lanes.items() if ln.get("worker") not in ("codex", "jules", "api")}
         since = self.now() - r["ramp_window_min"] * 60
         starts = [self.started_ts(ln) for ln in claude.values()]
         starts += [t for ln in lanes.values() for t in ln.get("prev_starts", ())]  # replaced entries (record())
@@ -4789,7 +4936,7 @@ class Conveyor:
                                                    if v.startswith("held: ")])
             if s is None:
                 self.pace_note(gate_why)
-                return started
+                return self.api_launch(lanes, slices, view, busy) or started  # APILANE2: overflow, after normal lanes
             name = s["id"]
             try:
                 text, base = self.slice_text(s, lanes)
@@ -6820,7 +6967,7 @@ class Conveyor:
                 return
             t = self.collected_ts(ln)
             if (not ln.get("finished") or "stopped" in ln or "cleanup" in ln
-                    or ln.get("status") == "STUCK" or t is None or ln.get("worker") in ("codex", "jules")):
+                    or ln.get("status") == "STUCK" or t is None or ln.get("worker") in ("codex", "jules", "api")):
                 continue
             ids = ln.get("prev_ids", []) + [ln["id"]]
             aged = self.now() - t >= STOP_WORKING_S
@@ -6882,7 +7029,7 @@ class Conveyor:
             t = self.collected_ts(ln)
             if t is None or self.now() - t < CLEANUP_S:
                 continue
-            if ln.get("worker") in ("codex", "jules"):  # no claude session: only its worktree, same proof
+            if ln.get("worker") in ("codex", "jules", "api"):  # no claude session: only its worktree, same proof
                 # jules never writes the local worktree; its lane is finished only once stopped/completed
                 if ln["worker"] == "codex" and self.codex.status(ln["id"]) == "running":
                     continue
