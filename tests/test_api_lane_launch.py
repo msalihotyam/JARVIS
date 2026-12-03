@@ -59,6 +59,7 @@ class ApiLane(Base):
         self.c.read_key = self.read
         self.c.api_spawn = self.spawn
         self.c.pid_created = lambda pid: 777  # no powershell: the child's creation stamp
+        self.c.pid_image = lambda pid: "claude.exe"  # no tasklist: the child is alive
         self.key_value = KEY
         self.base.mkdir(parents=True, exist_ok=True)
         self.switch({"enabled": True, "per_slice_cap_usd": 5.0, "decided_by": "test", "at": "2026-12-09T00:00:00Z"})
@@ -232,6 +233,65 @@ class TestLaunch(ApiLane):
         with mock.patch.object(conveyor.os, "kill") as kill:
             self.assert_requeued("conveyor restart")
         kill.assert_not_called()
+
+    def test_restart_releases_a_gone_pid_without_a_kill(self):
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc.clear()
+        self.c.pid_image = lambda pid: ""  # tasklist: no such process
+        with mock.patch.object(conveyor.os, "kill") as kill:
+            self.assert_requeued("conveyor restart")
+        kill.assert_not_called()
+        self.assertEqual([e["killed"] for e in self.events() if e["event"] == "api_lane_orphan"], [False])
+
+    def test_restart_holds_the_slot_when_identity_is_unknown(self):
+        """APILANE2BFIX: unknown identity never frees the slot: no kill, no row, no requeue, no second lane."""
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc.clear()
+        cases = [("tasklist failed", [4242, 777], None, 777, None),
+                 ("birth stamp unreadable", [4242, 777], "claude.exe", None, None),
+                 ("no birth stamp recorded", [4242, None], "claude.exe", 777, None),
+                 ("kill failed", [4242, 777], "claude.exe", 777, OSError("denied"))]
+        cases += [(f"junk api_pid {ap!r}", ap, "claude.exe", 777, None)
+                  for ap in (None, [], [0, 777], ["4242", 777], [True, 777], [4242, "777"], [4242, 777, 1], {"pid": 4242})]
+        for why, ap, image, born, err in cases:
+            with self.subTest(why):
+                self.lanes["S1"]["api_pid"] = ap
+                self.c.pid_image, self.c.pid_created = (lambda pid, v=image: v), (lambda pid, v=born: v)
+                with mock.patch.object(conveyor.os, "kill", side_effect=err) as kill:
+                    for _ in range(3):
+                        self.c.api_track(self.lanes)
+                if why == "kill failed":
+                    kill.assert_called_with(4242, 9)
+                else:
+                    kill.assert_not_called()
+                self.assertIn("S1", self.lanes)  # still held, not requeued
+                self.assertFalse((self.base / api.LEDGER_NAME).exists())
+                self.assertFalse(self.launch(self.slice_("S2")))  # the slot stays taken
+                self.assertEqual(len(self.spawned), 1)
+        self.assertEqual([e["event"] for e in self.events() if e["event"].startswith("api_lane_")
+                          and e["event"] != "api_lane"], ["api_lane_orphan_held"])  # once, not per round
+        self.assertNotIn("S1", [i[0] for i in self.c.attention(self.lanes)])
+        self.t = NOW + conveyor.BLOCKED_ATTENTION_S  # held this long: it pages, it is never silent
+        self.c.api_track(self.lanes)
+        self.assertIn("S1", [i[0] for i in self.c.attention(self.lanes)])
+        self.assertEqual([e["event"] for e in self.events()].count("blocked_attention"), 1)
+        self.t = NOW
+        self.lanes["S1"]["api_pid"] = [4242, None]  # later provably gone, even with no stamp: released once
+        self.c.pid_image = lambda pid: ""
+        self.assert_requeued("conveyor restart")
+
+    def test_launch_refuses_a_child_whose_identity_is_unreadable(self):
+        self.c.pid_created = lambda pid: None
+        self.assertFalse(self.launch(self.slice_()))
+        self.assertEqual(self.proc.calls, ["kill"])  # the spawned child is ended, never left unmetered
+        self.assertEqual(self.c.api_last, ("CLOSED", "launch failed: child identity unreadable"))
+        self.assertEqual((self.lanes, self.c.api_proc), ({}, {}))
+        self.c.pid_created = lambda pid: 777
+        self.proc = FakeProc([usage_line()])
+        self.assertFalse(self.launch(self.slice_("S2")))  # backoff: no spawn-and-kill every pass
+        self.assertEqual(len(self.spawned), 1)
+        self.t = NOW + conveyor.API_STOP_GRACE_S * 10
+        self.assertTrue(self.launch(self.slice_("S2")))  # the slot was never taken
 
 
 class TestStop(ApiLane):

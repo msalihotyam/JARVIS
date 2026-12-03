@@ -2530,6 +2530,7 @@ class Conveyor:
         return None
 
     api_last = None  # APILANE2: the last (kind, reason) api_lane event: one event per change
+    api_backoff_until = 0.0  # APILANE2BFIX: no launch before this (an unreadable child identity)
 
     def api_note(self, kind, reason):
         if self.api_last != (kind, reason):
@@ -2576,6 +2577,8 @@ class Conveyor:
             return False
         if any(lanes[n].get("worker") == "api" for n in self.running(lanes)) or self.api_proc:
             return False  # one overflow lane at most
+        if self.now() < self.api_backoff_until:
+            return False
         stopped = self.pager_flag("api_stop") or {}  # a stopped slice is never retried here (no second cap burn)
         ready = [s for s in slices if view.get(s.get("id")) == "ready" and s.get("id") not in stopped]
         state = self.api_state(lanes, ready, sw.get("per_slice_cap_usd"))
@@ -2631,8 +2634,17 @@ class Conveyor:
 
         th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
         pid = getattr(proc, "pid", 0)
+        born = self.pid_created(pid) if type(pid) is int and pid > 0 else None
+        if born is None:  # APILANE2BFIX: an unverifiable child could never be found after a restart
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            self.api_note("CLOSED", "launch failed: child identity unreadable")
+            self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10  # no spawn-and-kill every pass
+            return False
         self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
-                    slice_=True, worker="api", api_pid=[pid, self.pid_created(pid)])  # the restart orphan kill
+                    slice_=True, worker="api", api_pid=[pid, born])  # the restart orphan kill
         self.api_proc[name] = (proc, meter, th)
         th.start()
         busy.add(name)
@@ -2665,14 +2677,29 @@ class Conveyor:
             ln["updated_at"] = iso(self.now())
             run = self.api_proc.get(name)
             if run is None:  # a conveyor restart: the child is unknown; kill it only if the pid is still it
-                pid, born = ln.get("api_pid") or (0, None)
+                ap = ln.get("api_pid")
+                pid, born = ap if type(ap) is list and len(ap) == 2 else (None, None)
+                # APILANE2BFIX: free the slot only when the child is provably gone (no image), provably
+                # another process (a different birth stamp) or killed; unknown identity holds the slot
+                ok = type(pid) is int and pid > 0
+                image = self.pid_image(pid) if ok else None
+                now_born = self.pid_created(pid) if image and type(born) is int else None
                 killed = False
-                if pid and born is not None and self.pid_created(pid) == born:
+                if image and now_born is not None and now_born == born:
                     try:
                         os.kill(pid, 9)
                         killed = True
                     except OSError:
                         pass
+                if image != "" and not killed and (now_born is None or now_born == born):
+                    now = self.now()
+                    if "api_orphan_held" not in ln:  # one event, not one per round
+                        ln["api_orphan_held"] = ln["blocked_since"] = now
+                        self.event("api_lane_orphan_held", lane=name, pid=pid if ok else None)
+                    elif now - ln["api_orphan_held"] >= BLOCKED_ATTENTION_S and "blocked_attention" not in ln:
+                        ln["blocked_attention"] = now  # attention() pages it: only a hand edit frees it
+                        self.event("blocked_attention", lane=name, since=iso(ln["blocked_since"]))
+                    continue
                 orphan = api_lane_cost.Meter(session=f"orphan-{name}-{pid}", clock=self.now)  # fixed: one row
                 orphan.flags.add("orphan")
                 self.api_book(name, orphan.final())
