@@ -235,7 +235,13 @@ class Base(unittest.TestCase):
         def no_net(*a, **kw):
             self.api_net.append(a[:1])
             raise AssertionError("network in tests")
-        for name, fake in (("read_credential", no_cred), ("https_post", no_net), ("https_get", no_net)):
+        # PRESCREENKEY1BFIX: the broker's budget guard never sees the run date - a pinned credit end and an injected
+        # clock 10 days before it (the real CREDIT_END would refuse every send from its date on)
+        self.api_end = conveyor.datetime(2026, 11, 18, tzinfo=conveyor.timezone.utc)
+        self.api_now = self.api_end.timestamp() - 10 * 86400
+        for name, fake in (("read_credential", no_cred), ("https_post", no_net), ("https_get", no_net),
+                           ("CREDIT_END", self.api_end),
+                           ("time", types.SimpleNamespace(time=lambda: self.api_now))):  # the broker only reads time.time
             p = mock.patch.object(conveyor.conveyor_api, name, fake)
             p.start()
             self.addCleanup(p.stop)
@@ -12974,6 +12980,23 @@ class TestPrescreenGate(TestReviewAutoFix):
         self.assertEqual(self.day()["skipped:send"], 1)
         self.assertEqual(len(self.api_cred), 1)  # the broker read its own credential (faked, failed)
         self.assertEqual(self.api_net, [])  # zero posts: refused before any network call
+
+    def test_real_run_date_independent(self):  # PRESCREENKEY1BFIX: the guard follows the pinned clock, not the run date
+        real_end = conveyor.datetime(2026, 12, 18, tzinfo=conveyor.timezone.utc)  # the module's credit end at this commit
+        for label, now, end, reads in (("at end", 0, 0, 0), ("after end", 86400, 0, 0),
+                                       ("past the real end", 0, 10 * 86400, 1)):
+            with self.subTest(label):
+                self.tearDown()  # free the previous fixture's lock and temp dir before a fresh one
+                self.setUp()
+                base = (real_end.timestamp() + 30 * 86400) if "real" in label else self.api_end.timestamp()
+                self.api_now = base + now
+                with mock.patch.object(conveyor.conveyor_api, "CREDIT_END",
+                                       conveyor.datetime.fromtimestamp(base + end, conveyor.timezone.utc)):
+                    self.ready()
+                self.assertTrue(self.prompt("CLREV-SRC").exists())  # fail-open either way
+                self.assertEqual(self.day()["skipped:send"], 1)
+                self.assertEqual(len(self.api_cred), reads)  # refused by the credit end before the credential read
+                self.assertEqual(self.api_net, [])
 
     def test_send_carries_no_reader(self):  # PRESCREENKEY1B acceptance 1, 2; negative 1
         sentinel = "sk-ant-api03-" + "S" * 40
