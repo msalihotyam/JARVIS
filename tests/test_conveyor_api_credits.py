@@ -7,6 +7,7 @@ import importlib.util
 import inspect
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -159,7 +160,17 @@ class SnapshotShapeTest(Base):
         "dup version": '{"version": 1, "version": 1, "at": "%s", "remaining": {"max": 5, "ultra": 0}}' % AT,
         "dup at": ('{"version": 1, "at": "2026-11-01T00:00:00Z", "at": "%s", '
                    '"remaining": {"max": 5, "ultra": 0}}' % AT),
+        # APICREDIT2FIX2 F1: a date-only "at" parses naive (local midnight), so it refuses
+        "at date only": json.dumps(good(at="2026-12-01Z")),
+        "at week date": json.dumps(good(at="2026-W49-2Z")),
+        "at basic date": json.dumps(good(at="20261201Z")),
     }
+
+    def test_aware_at_forms_still_book(self):
+        for at in ("2026-12-01T00Z", "20261201T000000Z", "2026-12-01 00:00Z"):
+            with self.subTest(at=at):
+                self.snap(good(at=at))
+                self.assertEqual(api._credits(self.root, NOW)["at"], d(1, 0))
 
     def test_neg_duplicate_keys_refuse_in_every_hand_written_config(self):
         for name, text in {"caps top": '{"daily_usd": 1, "daily_usd": 100}',
@@ -402,6 +413,58 @@ class CliTest(Base):
                 self.assertEqual(rc, 2)
                 self.assertTrue(out.startswith("refused: api_credits.json"))
                 self.assertIsNone(api.KEY_RE.search(out))
+
+
+class PresentButUnreadableTest(Base):
+    """APICREDIT2FIX2 F2/F3: a present file that cannot be read refuses; it never reads as absent/empty."""
+
+    def dangle(self, path):
+        try:
+            os.symlink(self.root / "nowhere", path)
+        except OSError:  # no symlink right on this host: a directory is present and unreadable too
+            path.mkdir()
+
+    def every_booking_refuses(self, needle):
+        for what, fn in self.bookings().items():
+            with self.subTest(booking=what):
+                self.refused(fn, needle)
+
+    def test_neg_dangling_snapshot_link_refuses(self):
+        self.dangle(self.root / api.CREDITS_NAME)
+        self.every_booking_refuses(api.CREDITS_NAME)
+
+    def test_neg_snapshot_link_loop_refuses(self):
+        p = self.root / api.CREDITS_NAME
+        try:
+            os.symlink(p, p)
+        except OSError:
+            p.mkdir()
+        self.every_booking_refuses(api.CREDITS_NAME)
+
+    def test_neg_unreadable_ledger_refuses_bookings_and_cli(self):
+        self.snap()
+        for name, setup in (("non-utf8 mid", lambda: self.ledger.write_bytes(b'{"ts": 1, "usd": 0}\n\xff\n')),
+                            ("non-utf8 first", lambda: self.ledger.write_bytes(b"\x80")),
+                            ("directory", self.ledger.mkdir)):
+            with self.subTest(ledger=name):
+                setup()
+                with self.assertRaisesRegex(api.ApiRefused, "ledger unreadable"):
+                    self.rows()
+                self.every_booking_refuses("ledger unreadable")
+                rc, out = CliTest.run_cli(self)
+                self.assertEqual((rc, out), (2, "refused: ledger unreadable\n"))
+                if self.ledger.is_dir():
+                    self.ledger.rmdir()
+                else:
+                    self.ledger.unlink()
+
+    def test_neg_dangling_ledger_link_is_not_an_empty_ledger(self):
+        self.dangle(self.ledger)
+        # the live-database guard in tests/__init__.py refuses any open() through a dangling link,
+        # so the open fails here the way the OS fails it
+        with mock.patch.object(api, "open", side_effect=FileNotFoundError, create=True), \
+                self.assertRaisesRegex(api.ApiRefused, "ledger unreadable"):
+            self.rows()
 
 
 class StaticTest(unittest.TestCase):

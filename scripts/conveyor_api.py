@@ -224,23 +224,27 @@ def caller_cap(root, name, now):
 
 
 def read_ledger(path):
-    """Every ledger row; an unreadable row refuses (skipping it would undercount the spend)."""
-    if not path.exists():
+    """Every ledger row; an unreadable row or file refuses (skipping it would undercount the spend)."""
+    if not os.path.lexists(path):  # a dangling link is present, not an empty ledger
         return []
     rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            try:
-                r = json.loads(line, parse_constant=_no_constant)
-            except ValueError:
-                raise ApiRefused("ledger row unreadable") from None
-            if (not isinstance(r, dict) or not _num(r.get("ts")) or not _num(r.get("usd"))
-                    or not _num(r.get("release", 0)) or not _num(r.get("ceiling", 0))
-                    or not isinstance(r.get("envelope", ""), str) or not isinstance(r.get("purpose", ""), str)):
-                raise ApiRefused("ledger row invalid")
-            rows.append(r)
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = list(f)
+    except (OSError, UnicodeDecodeError):
+        raise ApiRefused("ledger unreadable") from None
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line, parse_constant=_no_constant)
+        except ValueError:
+            raise ApiRefused("ledger row unreadable") from None
+        if (not isinstance(r, dict) or not _num(r.get("ts")) or not _num(r.get("usd"))
+                or not _num(r.get("release", 0)) or not _num(r.get("ceiling", 0))
+                or not isinstance(r.get("envelope", ""), str) or not isinstance(r.get("purpose", ""), str)):
+            raise ApiRefused("ledger row invalid")
+        rows.append(r)
     return rows
 
 
@@ -271,7 +275,7 @@ def _credits(root, now):
     """The credit snapshot {"at": ts, "remaining": {name: USD}}, None when the file is absent; any
     fault refuses (fail closed: a present file never falls back to MONTHLY_CAP_USD / CREDIT_END)."""
     p = Path(root) / CREDITS_NAME
-    if not p.exists():
+    if not os.path.lexists(p):  # a dangling link is present and refuses below, never "absent"
         return None
     try:
         o = _load(p)
@@ -289,6 +293,8 @@ def _credits(root, now):
         if not isinstance(at, str) or not at.endswith("Z"):
             raise ApiRefused(f"{CREDITS_NAME} invalid: at")
         t = datetime.fromisoformat(at[:-1] + "+00:00")  # a second offset or a bad date fails here
+        if t.utcoffset() != timedelta(0):  # a date-only form drops the offset: naive local midnight
+            raise ApiRefused(f"{CREDITS_NAME} invalid: at")
         if not t.timestamp() <= now:
             raise ApiRefused(f"{CREDITS_NAME} invalid: at later than now")
         return {"at": t.timestamp(), "remaining": left}
