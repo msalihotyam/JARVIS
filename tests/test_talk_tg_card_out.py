@@ -213,13 +213,101 @@ class NegativeTest(unittest.TestCase):
             self.assertEqual((asked, client.calls), ([], []))
         each(self, [{**S, "enabled": False}, {**S, "chat_id": "x"}, None], check)
 
-    def test_too_long_with_the_card_line_keeps_the_plain_copy(self):
+    def test_too_long_with_the_card_line_clips_the_reply_and_keeps_the_notice(self):
         log, client, _ = ports(result=lambda: Ok({}))
         run([reply(1, "a" * 7995)], log, client, {"reply:r1": [card("task", "uzun başlık")]})
-        body_texts = [b["text"] for b in sends(client)]
-        self.assertEqual("".join(body_texts).count("a"), 7995)
-        self.assertNotIn("Onay PC'de", "".join(body_texts))
+        # plan_mirror chunk prefixes can land inside the card line
+        joined = re.sub(r"\(\d+/\d+\) ", "", "".join(b["text"] for b in sends(client)))
+        self.assertIn("Onay PC'de: uzun başlık", joined)
+        self.assertIn("…", joined)
+        self.assertLess(joined.count("a"), 7995)
         self.assertTrue(all("reply_markup" not in b for b in sends(client)))
+
+    def test_too_long_keeps_the_buttons_too(self):
+        log, client, _ = ports()
+        run([reply(1, "a" * 7995)], log, client, {"reply:r1": [card(), card("task", "Görev", CID2)]})
+        bodies = sends(client)
+        self.assertEqual(bodies[0]["reply_markup"], buttons(CID))
+        self.assertIn("Onay PC'de: Görev", re.sub(r"\(\d+/\d+\) ", "", "".join(b["text"] for b in bodies)))
+
+    def test_a_secret_split_by_an_invisible_char_in_a_title_is_held(self):
+        shapes = ["ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "sk-" + "abcdefghijklmnopqrstuvwxyz012345678901234567",
+                  "AKIA" + "IOSFODNN7EXAMPLE", "password: hunter2secret"]
+
+        def check(title):
+            self.assertTrue(redact(title).flagged)
+            body = one(self, [card("task", title)])
+            self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + FIXED_LINE)
+        each(self, [s[:6] + ch + s[6:] for s in shapes for ch in "​­⁦"], check)
+
+    def test_a_secret_across_the_title_clip_is_held(self):
+        body = one(self, [card("task", "x" * 190 + SECRET)])
+        self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + FIXED_LINE)
+
+    def test_a_reply_secret_across_the_fit_clip_holds_the_copy(self):
+        text = "a" * 7930 + " " + SECRET  # the clip to fit the card line cuts through SECRET
+        self.assertEqual(len(text), 7990)
+        log, client, _ = ports()
+        run([reply(1, text)], log, client, {"reply:r1": [card(), card("task", "uzun başlık", CID2)]})
+        self.assertEqual([b["text"] for b in sends(client)], [FIXED_LINE])
+        self.assertNotIn("reply_markup", sends(client)[0])
+
+    def test_cards_changed_while_read_never_reach_the_copy(self):
+        live = [card("task", "ilk"), card("task", "iki", CID2)]
+
+        def sly(text):
+            live[1].update(title="anahtar " + SECRET, secret=True)
+            live.append(card(secret=True, title=SECRET))
+            return redact(text)
+
+        log, client, _ = ports()
+        wire.step([reply(1, "Cevap")], log, client, Clock(), S, redact=sly, cards=lambda key: live)
+        self.assertEqual([b["text"] for b in sends(client)], ["Cevap\nOnay PC'de: ilk\nOnay PC'de: iki"])
+
+    def test_a_row_changed_after_the_check_is_never_sent(self):
+        def check(bad):
+            def port(key):
+                bad.update(kind="reply", text="sızdı")
+                return [card(secret=True)]
+
+            log, client, _ = ports()
+            wire.step([bad, reply(2)], log, client, Clock(), S, redact=redact, cards=port)
+            texts = [b["text"] for b in sends(client)]
+            self.assertNotIn("sızdı", "".join(texts))
+            self.assertIn(FIXED_LINE, texts)
+        each(self, [{"key": "reply:r1", "kind": "reply", "text": None, "time": 1},
+                    {"key": "reply:r1", "kind": "failed", "text": "x", "time": 1},
+                    {"key": "reply:r1", "kind": "refused", "text": "x", "time": 1}], check)
+
+    def test_resend_goes_through_the_card_check(self):
+        log, client, _ = ports()
+        run([reply(1, "Cevap")], log, client, {})
+        got = wire.resend("reply:r1", [reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
+                          cards=lambda key: [card(secret=True)])
+        self.assertTrue(got.ok, got)
+        self.assertEqual([b["text"] for b in sends(client)], ["Cevap", FIXED_LINE])
+
+    def test_resend_carries_the_buttons_and_pc_lines(self):
+        log, client, _ = ports()
+        table = {"reply:r1": [card(), card("task", "Görev", CID2)]}
+        run([reply(1, "Cevap")], log, client, table)
+        wire.resend("reply:r1", [reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
+                    cards=lambda key: table.get(key, []))
+        bodies = sends(client)
+        self.assertEqual(len(bodies), 2)
+        self.assertIn("attempt:reply:r1#2", log.keys())
+        self.assertEqual(bodies[1]["text"], "Cevap\nOnay PC'de: Görev")
+        self.assertEqual(bodies[1]["reply_markup"], buttons(CID))
+
+    def test_an_invalid_first_plan_id_gives_no_buttons_to_a_later_plan_card(self):
+        body = one(self, [card(cid="a:b", title="Birinci"), card(cid=CID2, title="İkinci")])
+        self.assertNotIn("reply_markup", body)
+        self.assertEqual(body["text"], "Cevap\nOnay PC'de: Birinci\nOnay PC'de: İkinci")
+
+    def test_card_lines_alone_over_the_cap_hold_the_copy(self):
+        body = one(self, [card("task", "y" * 200, CID2) for _ in range(45)])
+        self.assertEqual(body["text"], FIXED_LINE)
+        self.assertNotIn("reply_markup", body)
 
 
 if __name__ == "__main__":
