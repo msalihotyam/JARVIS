@@ -444,7 +444,10 @@ def preflight():
 
 
 def _say(text, file=None):
-    print(text.encode("ascii", "backslashreplace").decode("ascii"), file=file)
+    """Print in the stream's own encoding; what it cannot hold is escaped, never a crash."""
+    stream = sys.stdout if file is None else file
+    enc = getattr(stream, "encoding", None)
+    print(text if enc is None else text.encode(enc, "backslashreplace").decode(enc), file=stream)
 
 
 def main(argv=None, root=None):

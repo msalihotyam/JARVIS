@@ -218,12 +218,17 @@ def main(argv=None) -> int:
     if _face is not None:                               # build always returns a face; a stubbed build may not
         _face.setConnection(choice.mode, choice.address)
     binding, hotkey_bind = None, None
+    multimedia = False
     try:                                                # a pack without the Qt mic or the key binder keeps the button off
+        import PySide6.QtMultimedia  # noqa: F401 - mic_qt imports it lazily; probe here so talkAvailable is False
+        multimedia = True
         import jarvis.face.mic as mic
         import jarvis.face.mic_qt as mic_qt
         import jarvis.face.hotkey_bind as hotkey_bind
-    except ImportError:
+    except Exception:                                   # ImportError, or a broken Qt DLL raising otherwise: window still starts
         mic = None
+        if not multimedia:
+            print("QtMultimedia yok: dikte kapalı, yazı çalışır", file=sys.stderr)  # once, at window start
     if _face is not None and mic is not None:
         talk = ROOT / "talk"
 

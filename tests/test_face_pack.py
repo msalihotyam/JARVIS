@@ -494,8 +494,7 @@ class MultimediaTests(unittest.TestCase):
                 stream.flush()
             out = stream.buffer.getvalue().decode("cp1252").strip()
             built = Path(out).is_file()
-        warning = err.getvalue().strip().encode("ascii").decode("unicode_escape")
-        return code, out, built, warning
+        return code, out, built, err.getvalue().strip()
 
     def test_missing_qtmultimedia_warns_in_turkish_exit_0_and_still_builds(self):
         code, out, built, warning = self.run_main({"PySide6": None, "PySide6.QtMultimedia": None})
@@ -534,3 +533,65 @@ class MultimediaTests(unittest.TestCase):
         text = src.read_text(encoding="utf-8")
         self.assertNotIn("://", text)
         self.assertNotRegex(text, r"pip|ensurepip|--index-url")
+
+
+class SayTests(unittest.TestCase):
+    """FACEPACKMM1FIX F2: the operator reads the real Turkish line; a narrow stream escapes, never crashes."""
+
+    def said(self, encoding):
+        stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding, errors="strict")
+        fp._say(fp.MM_WARNING, stream)
+        stream.flush()
+        return stream.buffer.getvalue().decode(encoding).strip()
+
+    def test_utf8_stream_gets_the_real_text(self):
+        self.assertEqual(self.said("utf-8"), "QtMultimedia yok: dikte kapalı, yazı çalışır")
+
+    def test_narrow_streams_escape_without_crashing(self):
+        self.assertEqual(self.said("cp1252"), "QtMultimedia yok: dikte kapal\\u0131, yaz\\u0131 çal\\u0131\\u015f\\u0131r")
+        self.assertEqual(self.said("ascii"), fp.MM_WARNING.encode("ascii", "backslashreplace").decode("ascii"))
+
+    def test_a_stream_without_an_encoding_gets_the_real_text(self):
+        stream = io.StringIO()
+        fp._say(fp.MM_WARNING, stream)
+        self.assertEqual(stream.getvalue().strip(), fp.MM_WARNING)
+
+
+class WindowMultimediaTests(unittest.TestCase):
+    """FACEPACKMM1FIX F1: where the window runs, a missing QtMultimedia turns dictation off; the window still starts."""
+
+    def start(self, multimedia):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import jarvis.face.hotkey_bind as hotkey_bind
+        from jarvis.face import shell, view
+        service = view.port.FakeService([])
+        service.upload = lambda *a, **k: None          # a service that could take the recording
+        face = view.FaceView(service, lambda: 0.0)
+        win, app, err = mock.MagicMock(), mock.Mock(), io.StringIO()
+        app.exec.return_value = 0
+        choice = mock.Mock(mode="local", address="", service=service)   # local: no window lock file
+        with mock.patch.dict(sys.modules, {"PySide6.QtMultimedia": multimedia}), \
+                mock.patch.object(shell, "QGuiApplication") as qt_app, \
+                mock.patch.object(shell, "QQmlApplicationEngine"), \
+                mock.patch.object(shell.connect, "choose", return_value=choice), \
+                mock.patch.object(shell.connect.keystore, "default", return_value=None), \
+                mock.patch.object(shell, "build", return_value=(win, face)), \
+                mock.patch.object(hotkey_bind, "attach", return_value=None), \
+                contextlib.redirect_stderr(err):
+            qt_app.instance.return_value = app
+            code = shell.main([])
+        return code, win, face, err.getvalue()
+
+    def test_missing_qtmultimedia_turns_talk_off_says_so_once_and_the_window_starts(self):
+        code, win, face, err = self.start(None)
+        self.assertEqual(code, 0)
+        win.show.assert_called_once_with()
+        self.assertIs(face.talkAvailable, False)
+        self.assertEqual(err.count("QtMultimedia yok: dikte kapalı, yazı çalışır"), 1, err[:80])
+
+    def test_present_qtmultimedia_keeps_talk_on_and_is_quiet(self):
+        code, win, face, err = self.start(types.ModuleType("PySide6.QtMultimedia"))
+        self.assertEqual(code, 0)
+        win.show.assert_called_once_with()
+        self.assertIs(face.talkAvailable, True)
+        self.assertNotIn("QtMultimedia", err)
