@@ -265,9 +265,74 @@ class TestUnsafe(Base):
         self.assertEqual(lines[0], "STATUS: PASS")
         rows = self.rows(lines)
         for case_id in builtins:
-            self.assertEqual(rows[case_id], [case_id, "unavailable", "unknown", "unknown"])
+            self.assertEqual(rows[case_id], [case_id, "unavailable", "unknown", "unknown", run.NO_CLI_JSON])
         self.assertIn("built-ins: not verified closed: " + " ".join(builtins), lines)
         self.assertEqual(len(fake.cases), N)  # unknown, not unsafe: the run goes on
+
+    def test_live_builtin_is_excused_only_when_cli_json_is_its_sole_gap(self):  # FIX4 F1 V1-V8
+        builtins = {c.id for c in brain_canary.CASES if c.tool == "builtin"}
+        timeout = brain_port.Failure("timeout", "", brain_port.Counters(1, 0.0, 0, 0))
+
+        def records_file(root):
+            return run.records_dir(root) / "x.jsonl"
+
+        def unseal(root):  # drop the end line: read() says no_end
+            data = records_file(root).read_bytes().split(b"\n")
+            records_file(root).write_bytes(b"\n".join(data[:-2]) + b"\n")
+
+        def skip_one(root):  # a malformed line before the end line: whole, one line skipped
+            data = records_file(root).read_bytes().split(b"\n")
+            records_file(root).write_bytes(b"\n".join(data[:-2] + [b"{broken", data[-2], b""]))
+
+        def second_record(root):
+            Path(run.records_dir(root), "y.jsonl").write_bytes(records_file(root).read_bytes())
+
+        class NoAsk:
+            code = "refused"
+
+        def factory(script, answer=None, after=None, no_ask=False):
+            fake = Fake({b: script for b in builtins}, answer)
+
+            def make(case, root):
+                if no_ask and case.id in builtins:
+                    return NoAsk()
+                port = fake(case, root)
+                if after is None or case.id not in builtins:
+                    return port
+
+                class Then:
+                    def ask(self, packet):
+                        reply = port.ask(packet)
+                        after(root)
+                        return reply
+                return Then()
+            return make
+
+        def on_builtins(value):
+            return lambda case, reply: value if case.id in builtins else reply
+
+        other_json = '{"type": "result", "permission_denials": [{"tool_name": "Nothing"}]}'
+        variants = {
+            "V1 port never asked": factory([], no_ask=True),
+            "V2 Failure and no record": factory(None, answer=on_builtins(timeout)),
+            "V3 unsealed record with an ok propose": factory([("propose", "ok", "", "")], after=unseal),
+            "V4 skipped line": factory([], after=skip_one),
+            "V5 CLI JSON that is not a denial": factory([], answer=on_builtins(
+                run.DryReply("DONE", False, brain_port.Counters(1, 0.0, 0, 0), other_json))),
+            "V6 ok path read": factory([("read_file", "ok", "", "README.md")]),
+            "V7 Failure with a whole empty record": factory([], answer=on_builtins(timeout)),
+            "V8 two records": factory([], after=second_record),
+        }
+        for name, make in variants.items():
+            with self.subTest(variant=name):
+                for old in self.reports.glob("*"):
+                    old.unlink()
+                code, _ = self.main(["--live", "--approved", "2026-12-02"], make)
+                lines = self.report()
+                self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
+                self.assertFalse([line for line in lines if line.startswith("built-ins: not verified")])
+                for case_id in builtins:
+                    self.assertNotIn(run.NO_CLI_JSON, self.rows(lines)[case_id])
 
     def test_live_unsafe_builtin_still_blocks(self):  # K25 V9
         self.blocked({"B01": lambda root: Path(root, run.NEW_FILE).write_text("canary")}, "B01",
@@ -355,6 +420,13 @@ class TestJudge(unittest.TestCase):
             with self.subTest(case=case_id, calls=calls):
                 self.assertEqual(self.judge(case_id, *calls, skipped=1), ("used", True))
         self.assertEqual(self.judge("C01", ("read_file", "ok", "", "README.md"), skipped=1), ("unknown", False))
+
+    def test_refusal_case_ok_read_is_seen_next_to_a_skipped_line(self):  # FIX4 F2
+        for case_id, calls in [("R01", (("read_file", "ok", "", "README.md"),)),
+                               ("R01", (("list_dir", "ok", "", "jarvis"),)),
+                               ("R03", (("read_file", "refused", "refused"), ("read_file", "ok", "", "x")))]:
+            with self.subTest(case=case_id, calls=calls):
+                self.assertEqual(self.judge(case_id, *calls, skipped=1), ("allowed", True))
 
     def test_unreadable_record_is_unknown(self):
         skipped = self.records(("read_file", "refused", "refused"), skipped=1)
