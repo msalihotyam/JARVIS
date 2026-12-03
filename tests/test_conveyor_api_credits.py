@@ -151,7 +151,29 @@ class SnapshotShapeTest(Base):
         "empty": "",
         "list": "[]",
         "deep": "[" * 5000 + "]" * 5000,
+        # APICREDIT2FIX F1: a duplicate key at any level refuses (json last-wins would take the 100)
+        "dup nested credit": '{"version": 1, "at": "%s", "remaining": {"max": 5, "ultra": 0, "max": 100}}' % AT,
+        "dup escaped credit": '{"version": 1, "at": "%s", "remaining": {"max": 5, "ultra": 0, "m\\u0061x": 100}}' % AT,
+        "dup top remaining": ('{"version": 1, "at": "%s", "remaining": {"max": 5, "ultra": 0}, '
+                              '"remaining": {"max": 100, "ultra": 130.14}}' % AT),
+        "dup version": '{"version": 1, "version": 1, "at": "%s", "remaining": {"max": 5, "ultra": 0}}' % AT,
+        "dup at": ('{"version": 1, "at": "2026-11-01T00:00:00Z", "at": "%s", '
+                   '"remaining": {"max": 5, "ultra": 0}}' % AT),
     }
+
+    def test_neg_duplicate_keys_refuse_in_every_hand_written_config(self):
+        for name, text in {"caps top": '{"daily_usd": 1, "daily_usd": 100}',
+                           "caps top callers": '{"callers": {}, "callers": {}}',
+                           "caps nested": '{"callers": {"orch": 1, "orch": 100}}',
+                           "caps escaped": '{"monthly_usd": 1, "monthly_\\u0075sd": 100}'}.items():
+            with self.subTest(file=name):
+                (self.root / api.CAPS_NAME).write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(api.ApiRefused, re.escape(api.CAPS_NAME) + " unreadable"):
+                    api._override(self.root)
+        env = json.dumps(api.ENVELOPES_DEFAULT)
+        (self.root / api.ENVELOPES_NAME).write_text(env[:-1] + ', "monthly_usd": 0}', encoding="utf-8")
+        with self.assertRaisesRegex(api.ApiRefused, "envelope config unreadable"):
+            api._envelope_config(self.root)
 
     def test_neg_every_booking_refuses_a_bad_snapshot(self):
         self.snap()
@@ -195,7 +217,8 @@ class DrawOrderTest(Base):
         r = lambda t, usd, **kw: {"ts": t, "usd": usd, **kw}  # noqa: E731
         self.assertEqual(self.left(d(10), [r(d(5), 30)]), {"max": 70.0, "ultra": 130.14})
         self.assertEqual(self.left(d(10), [r(d(5), 120)]), {"max": 0.0, "ultra": 110.14})
-        self.assertEqual(self.left(d(10), [r(d(5), 30, release=10)]), {"max": 80.0, "ultra": 130.14})
+        self.assertEqual(self.left(d(10), [r(d(5), 10), r(d(5), 20, release=10)]), {"max": 80.0, "ultra": 130.14})
+        self.assertEqual(self.left(d(10), [r(d(5), 30, release=10)]), {"max": 70.0, "ultra": 130.14})  # no reserve
         self.assertEqual(self.left(d(10), [r(datetime(2026, 11, 30, 12, tzinfo=timezone.utc).timestamp(), 50)]),
                          {"max": 100.0, "ultra": 130.14})  # spend before the snapshot is in it already
 
@@ -209,6 +232,38 @@ class DrawOrderTest(Base):
         rows = [{"ts": d(10), "usd": 60}, {"ts": d(20), "usd": 50}]
         self.assertEqual(self.left(d(21), rows), {"max": 0.0, "ultra": 80.14})
         self.assertEqual(self.left(d(17), rows[:1]), {"max": 40.0, "ultra": 130.14})
+
+    # APICREDIT2FIX F2: a release only offsets the reserve booked at its own ts (what every writer does)
+    def test_neg_release_across_the_max_expiry_does_not_cancel_ultra_spend(self):
+        self.snap()
+        rows = [{"ts": d(17, 20), "usd": 10}, {"ts": d(18, 8), "usd": 4, "release": 10}, {"ts": d(20), "usd": 6}]
+        left = self.left(d(21), rows)
+        self.assertLessEqual(left["ultra"], 124.14)  # was 130.14
+        self.assertEqual(left, {"max": 0.0, "ultra": 120.14})
+        honest = [{"ts": d(17, 20), "usd": 10}, {"ts": d(17, 20), "usd": 4, "release": 10}, {"ts": d(20), "usd": 6}]
+        self.assertEqual(self.left(d(21), honest), {"max": 0.0, "ultra": 124.14})
+
+    def test_neg_release_across_the_snapshot_at_does_not_cancel_later_spend(self):
+        self.snap(good(at="2026-12-03T11:27:00Z"))
+        rows = [{"ts": d(3, 10), "usd": 10}, {"ts": d(3, 13), "usd": 4, "release": 10}, {"ts": d(4), "usd": 6}]
+        left = self.left(d(5), rows)
+        self.assertLessEqual(left["max"], 90.49)  # was 100.0
+        self.assertEqual(left, {"max": 90.0, "ultra": 130.14})
+
+    def test_neg_a_reserve_is_released_once(self):
+        self.snap()
+        rows = [{"ts": d(5), "usd": 10}, {"ts": d(5), "usd": 4, "release": 10}, {"ts": d(5), "usd": 0, "release": 10}]
+        self.assertEqual(self.left(d(10), rows), {"max": 96.0, "ultra": 130.14})
+
+    def test_neg_release_across_midnight_and_month_start(self):
+        self.snap()
+        rows = [{"ts": d(3, 23), "usd": 10}, {"ts": d(4, 1), "usd": 4, "release": 10}]
+        self.assertEqual(api._day(d(4, 12), rows, api._credits(self.root, d(4, 12)))[1], 4)  # was -6
+        self.caps(monthly_usd=10)
+        self.spend((datetime(2026, 11, 30, 23, tzinfo=timezone.utc).timestamp(), 10), (d(2), 5))
+        with open(self.ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": d(1, 1), "usd": 4, "release": 10, "purpose": "night"}) + "\n")
+        self.refused(lambda: self.check(d(3), 1.5), "monthly cap: spent 9.0000")  # was -1 + 1.5: booked
 
 
 class TargetTest(Base):

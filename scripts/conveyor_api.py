@@ -174,13 +174,25 @@ def _no_constant(c):
     raise ValueError(c)  # NaN / Infinity are not money
 
 
+def _pairs(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")  # last-wins would let a stale higher figure through
+    return dict(pairs)
+
+
+def _load(p):
+    """A hand-written config file: no NaN / Infinity, no duplicate key at any level."""
+    return json.loads(p.read_text(encoding="utf-8"), object_pairs_hook=_pairs, parse_constant=_no_constant)
+
+
 def _override(root):
     """The optional override file as a validated dict ({} when absent); anything odd refuses."""
     p = Path(root) / CAPS_NAME
     if not p.exists():
         return {}
     try:
-        o = json.loads(p.read_text(encoding="utf-8"), parse_constant=_no_constant)
+        o = _load(p)
     except (OSError, ValueError):
         raise ApiRefused(f"{CAPS_NAME} unreadable") from None
     cl = o.get("callers", {}) if isinstance(o, dict) else None
@@ -262,7 +274,7 @@ def _credits(root, now):
     if not p.exists():
         return None
     try:
-        o = json.loads(p.read_text(encoding="utf-8"), parse_constant=_no_constant)
+        o = _load(p)
         if not isinstance(o, dict) or set(o) != {"version", "at", "remaining"}:
             raise ApiRefused(f"{CREDITS_NAME} invalid: keys")
         if type(o["version"]) is not int or o["version"] != 1:
@@ -290,13 +302,30 @@ def _order():
     return sorted(CREDIT_GRANTS, key=lambda k: CREDIT_GRANTS[k][1])
 
 
+def _nets(rows):
+    """[(ts, usd - release)]: a release only offsets the reserve rows (no "release") booked at its
+    own ts (every settle row reuses its reserve's ts), so it never cancels spend in another window;
+    a release with no such reserve is dropped (counts more spend: fail closed)."""
+    pool = {}
+    for r in rows:
+        if "release" not in r:
+            pool[r["ts"]] = pool.get(r["ts"], 0.0) + r["usd"]
+    out = []
+    for r in rows:
+        rel = min(r.get("release", 0), pool.get(r["ts"], 0.0))
+        if rel:
+            pool[r["ts"]] -= rel
+        out.append((r["ts"], r["usd"] - rel))
+    return out
+
+
 def _lefts(snap, rows, when):
-    """[(name, left, expires)] in expiry order at `when`: spend (usd - release) since the snapshot
-    draws the credits alive at its ts, earliest expiry first; an expired credit's leftover is lost."""
-    out, pending, start = [], 0.0, snap["at"]
+    """[(name, left, expires)] in expiry order at `when`: spend (usd - release, see _nets) since the
+    snapshot draws the credits alive at its ts, earliest expiry first; an expired credit's leftover is lost."""
+    out, pending, start, nets = [], 0.0, snap["at"], _nets(rows)
     for k in _order():
         end = CREDIT_GRANTS[k][1].timestamp()
-        pending += sum(r["usd"] - r.get("release", 0) for r in rows if start <= r["ts"] < end)
+        pending += sum(n for ts, n in nets if start <= ts < end)
         take = min(max(pending, 0.0), snap["remaining"][k])
         pending -= take
         start = max(start, end)
@@ -324,7 +353,7 @@ def _day(now, rows, snap):
             continue  # already expired at the start of today
         acc += max(left, 0.0)
         target = max(target, acc / math.ceil((exp - d).total_seconds() / 86400))
-    today = sum(r["usd"] - r.get("release", 0) for r in rows if r["ts"] >= day0)
+    today = sum(n for ts, n in _nets(rows) if ts >= day0)
     return day0, today, target, _lefts(snap, rows, now)
 
 
@@ -338,7 +367,7 @@ def _check_credits(root, now, rows, snap, est):
         raise ApiRefused(f"credit exhausted: left {left:.4f} < est {est:.4f} USD")
     if "monthly_usd" in o:
         month0 = datetime.fromtimestamp(day0, timezone.utc).replace(day=1).timestamp()
-        month = sum(r["usd"] - r.get("release", 0) for r in rows if r["ts"] >= month0)
+        month = sum(n for ts, n in _nets(rows) if ts >= month0)
         if round(o["monthly_usd"] - month - est, 6) < 0:
             raise ApiRefused(f"monthly cap: spent {month:.4f} + est {est:.4f} > {o['monthly_usd']:.2f} USD")
     stop = 2 * target if o.get("daily_usd") is None else min(2 * target, o["daily_usd"])
@@ -589,7 +618,7 @@ def _envelope_config(root):
     if not p.exists():
         return envelopes()
     try:
-        cfg = json.loads(p.read_text(encoding="utf-8"), parse_constant=_no_constant)
+        cfg = _load(p)
     except (OSError, ValueError):
         raise ApiRefused("envelope config unreadable") from None
     return envelopes(cfg)
