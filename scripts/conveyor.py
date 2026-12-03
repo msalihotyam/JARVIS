@@ -5724,8 +5724,7 @@ class Conveyor:
             spec = (root / s["prompt"]).read_text(encoding="utf-8-sig")
             v = prescreen.run(spec, (chain_report(ln) if ln else "") or "", "\n".join(files), "chain_verify: ok",
                               send=lambda req: conveyor_api.send(
-                                  prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens,
-                                  reader=self.key),
+                                  prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens),
                               ledger=Ledger())
         except Exception:  # noqa: BLE001 - any fault is Skipped("error") and the review starts
             v = prescreen.Skipped("error")

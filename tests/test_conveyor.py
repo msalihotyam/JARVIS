@@ -226,6 +226,19 @@ class Base(unittest.TestCase):
         api_root = mock.patch.object(conveyor.conveyor_api, "ROOT", self.base)  # never the real cut.json
         api_root.start()
         self.addCleanup(api_root.stop)
+        self.api_cred, self.api_net = [], []  # PRESCREENKEY1B: never the real credential store or network
+
+        def no_cred(*a, **kw):
+            self.api_cred.append(a)
+            raise conveyor.conveyor_api.ApiError("credential store in tests")
+
+        def no_net(*a, **kw):
+            self.api_net.append(a[:1])
+            raise AssertionError("network in tests")
+        for name, fake in (("read_credential", no_cred), ("https_post", no_net), ("https_get", no_net)):
+            p = mock.patch.object(conveyor.conveyor_api, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
         self.hour = 12  # local hour for the night rule: never the real clock's
         hour = mock.patch.object(conveyor, "local_hour", lambda t: self.hour)
         hour.start()
@@ -12954,6 +12967,38 @@ class TestPrescreenGate(TestReviewAutoFix):
         self.assertEqual(self.calls, [])
         self.assertTrue(self.prompt("CLREV-SRC").exists())
         self.assertNotIn("prescreen", self.state())
+
+    def test_real_run_reads_broker_key_never_posts(self):  # PRESCREENKEY1B acceptance 0, 1; negative 0, 2
+        self.ready()  # the real prescreen.run and conveyor_api.send; only the fixture fakes below them
+        self.assertTrue(self.prompt("CLREV-SRC").exists())  # fail-open: the review starts
+        self.assertEqual(self.day()["skipped:send"], 1)
+        self.assertEqual(len(self.api_cred), 1)  # the broker read its own credential (faked, failed)
+        self.assertEqual(self.api_net, [])  # zero posts: refused before any network call
+
+    def test_send_carries_no_reader(self):  # PRESCREENKEY1B acceptance 1, 2; negative 1
+        sentinel = "sk-ant-api03-" + "S" * 40
+        os.environ["JARVIS_READER_API_KEY"] = sentinel  # the fixture's env patch restores it
+        self.key = sentinel  # what the old reader_key would hand over
+        calls = []
+
+        def spy(*a, **kw):
+            calls.append((a, kw))
+            raise conveyor.conveyor_api.ApiRefused("spy")
+        with mock.patch.object(conveyor.conveyor_api, "send", spy):
+            self.ready()
+        [(args, kw)] = calls
+        self.assertNotIn("reader", kw)
+        self.assertNotIn(sentinel, repr((args, kw)))
+        self.assertEqual((args[0], args[1]), (conveyor.prescreen.ENVELOPE, conveyor.prescreen.MODEL))
+        self.assertEqual(self.day()["skipped:send"], 1)
+        self.assertTrue(self.prompt("CLREV-SRC").exists())
+        self.assertEqual((self.api_cred, self.api_net), ([], []))
+
+    def test_static_no_reader_key_in_gate(self):  # PRESCREENKEY1B negative 3
+        import inspect
+        src = inspect.getsource(conveyor.Conveyor.prescreen_gate)
+        self.assertNotIn("reader=self.key", src)
+        self.assertNotIn("reader=", src)
 
 
 for _n in [n for n in dir(TestReviewAutoFix) if n.startswith("test")]:
