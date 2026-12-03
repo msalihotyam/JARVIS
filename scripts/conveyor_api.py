@@ -20,7 +20,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 API_URL = "https://api.anthropic.com/v1/messages"
@@ -31,6 +31,11 @@ CRED_TARGET = "konveyor-bekci"
 PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0)}
 MONTHLY_CAP_USD = 90.0  # hard cap, UTC calendar month
 CREDIT_END = datetime(2026, 12, 18, tzinfo=timezone.utc)  # credit expiry; refuse from then on
+# promotional credits: (grant USD, expiry UTC); with CREDITS_NAME present they replace the two above
+CREDIT_GRANTS = {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
+                 "ultra": (130.14, datetime(2026, 12, 27, tzinfo=timezone.utc))}
+CREDITS_NAME = "api_credits.json"
+METER_PRICES = {**PRICES, "claude-opus-5-5": (4.0, 20.0)}  # the lane meter only; send/submit/call keep PRICES
 MAX_TOKENS_CAP = 8192
 PURPOSE_MAX = 80
 LEDGER_NAME = "api_ledger.jsonl"
@@ -250,7 +255,108 @@ def check_budget(now, rows, monthly, daily, est):
         raise ApiRefused(f"daily share: spent {month - before:.4f} + est {est:.4f} > {share:.4f} USD")
 
 
-def _guard(now, rows, monthly, daily, ccap, caller, need, envelope=None):
+def _credits(root, now):
+    """The credit snapshot {"at": ts, "remaining": {name: USD}}, None when the file is absent; any
+    fault refuses (fail closed: a present file never falls back to MONTHLY_CAP_USD / CREDIT_END)."""
+    p = Path(root) / CREDITS_NAME
+    if not p.exists():
+        return None
+    try:
+        o = json.loads(p.read_text(encoding="utf-8"), parse_constant=_no_constant)
+        if not isinstance(o, dict) or set(o) != {"version", "at", "remaining"}:
+            raise ApiRefused(f"{CREDITS_NAME} invalid: keys")
+        if type(o["version"]) is not int or o["version"] != 1:
+            raise ApiRefused(f"{CREDITS_NAME} invalid: version")
+        rem = o["remaining"]
+        if not isinstance(rem, dict) or set(rem) != set(CREDIT_GRANTS):
+            raise ApiRefused(f"{CREDITS_NAME} invalid: credit names")
+        left = {k: _usd(v) for k, v in rem.items()}
+        if any(v is None or v > CREDIT_GRANTS[k][0] for k, v in left.items()):
+            raise ApiRefused(f"{CREDITS_NAME} invalid: remaining")
+        at = o["at"]
+        if not isinstance(at, str) or not at.endswith("Z"):
+            raise ApiRefused(f"{CREDITS_NAME} invalid: at")
+        t = datetime.fromisoformat(at[:-1] + "+00:00")  # a second offset or a bad date fails here
+        if not t.timestamp() <= now:
+            raise ApiRefused(f"{CREDITS_NAME} invalid: at later than now")
+        return {"at": t.timestamp(), "remaining": left}
+    except ApiRefused:
+        raise
+    except Exception:  # unreadable, bad JSON, absurd nesting, bad date: all refuse the same way
+        raise ApiRefused(f"{CREDITS_NAME} unreadable or invalid") from None
+
+
+def _order():
+    return sorted(CREDIT_GRANTS, key=lambda k: CREDIT_GRANTS[k][1])
+
+
+def _lefts(snap, rows, when):
+    """[(name, left, expires)] in expiry order at `when`: spend (usd - release) since the snapshot
+    draws the credits alive at its ts, earliest expiry first; an expired credit's leftover is lost."""
+    out, pending, start = [], 0.0, snap["at"]
+    for k in _order():
+        end = CREDIT_GRANTS[k][1].timestamp()
+        pending += sum(r["usd"] - r.get("release", 0) for r in rows if start <= r["ts"] < end)
+        take = min(max(pending, 0.0), snap["remaining"][k])
+        pending -= take
+        start = max(start, end)
+        out.append((k, 0.0 if when >= end else snap["remaining"][k] - take, CREDIT_GRANTS[k][1]))
+    return out
+
+
+def credit_left(root, now, rows):
+    """[(name, left USD, expires)] in expiry order; refuses when the snapshot is absent or invalid."""
+    snap = _credits(root, now)
+    if snap is None:
+        raise ApiRefused(f"{CREDITS_NAME} absent")
+    return _lefts(snap, rows, now)
+
+
+def _day(now, rows, snap):
+    """(day0 ts, spent today, target T, lefts now); refuses after the last expiry."""
+    if now >= max(e for _, e in CREDIT_GRANTS.values()).timestamp():
+        raise ApiRefused("API credit period over")
+    d = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    day0 = d.timestamp()
+    target, acc = 0.0, 0.0
+    for k, left, exp in _lefts(snap, [r for r in rows if r["ts"] < day0], day0):
+        if exp <= d:
+            continue  # already expired at the start of today
+        acc += max(left, 0.0)
+        target = max(target, acc / math.ceil((exp - d).total_seconds() / 86400))
+    today = sum(r["usd"] - r.get("release", 0) for r in rows if r["ts"] >= day0)
+    return day0, today, target, _lefts(snap, rows, now)
+
+
+def _check_credits(root, now, rows, snap, est):
+    """The credit budget: est (today's open holds + the new need) must fit what is left of the
+    credits (no overage, ever), 2x today's target and the override's lower month / day caps."""
+    o = _override(root)
+    day0, today, target, lefts = _day(now, rows, snap)
+    left = sum(v for _, v, _ in lefts)
+    if round(left - est, 6) < 0:  # compared at the ledger's 1e-6
+        raise ApiRefused(f"credit exhausted: left {left:.4f} < est {est:.4f} USD")
+    if "monthly_usd" in o:
+        month0 = datetime.fromtimestamp(day0, timezone.utc).replace(day=1).timestamp()
+        month = sum(r["usd"] - r.get("release", 0) for r in rows if r["ts"] >= month0)
+        if round(o["monthly_usd"] - month - est, 6) < 0:
+            raise ApiRefused(f"monthly cap: spent {month:.4f} + est {est:.4f} > {o['monthly_usd']:.2f} USD")
+    stop = 2 * target if o.get("daily_usd") is None else min(2 * target, o["daily_usd"])
+    if round(stop - today - est, 6) < 0:
+        raise ApiRefused(f"daily stop: 2x target: spent {today:.4f} + est {est:.4f} > {stop:.4f} USD")
+
+
+def daily_target(root, now):
+    """(spent today, target, [(name, left, last day)]) from the ledger and the snapshot; no key read."""
+    root = Path(root)
+    snap = _credits(root, now)
+    if snap is None:
+        raise ApiRefused(f"{CREDITS_NAME} absent")
+    _, today, target, lefts = _day(now, read_ledger(root / LEDGER_NAME), snap)
+    return today, target, [(k, v, (e - timedelta(days=1)).date()) for k, v, e in lefts]
+
+
+def _guard(now, rows, root, ccap, caller, need, envelope=None):
     """check_budget and the caller's cap, with every envelope opened today holding its unspent
     remainder: a held balance is never available twice. A call inside an envelope spends that
     envelope's hold instead, and is refused once `need` passes the envelope's remainder."""
@@ -274,7 +380,12 @@ def _guard(now, rows, monthly, daily, ccap, caller, need, envelope=None):
         if need > own:
             raise ApiRefused(f"envelope: remaining {own:.4f} < est {need:.4f} USD")
     extra = max(need - own, 0)  # 0 inside an envelope: its hold is already counted below
-    check_budget(now, rows, monthly, daily, sum(max(v[0], 0) for v in env.values()) + extra)
+    est = sum(max(v[0], 0) for v in env.values()) + extra
+    snap = _credits(root, now)
+    if snap is None:
+        check_budget(now, rows, *caps(root), est)
+    else:
+        _check_credits(root, now, rows, snap, est)
     spent = sum(r["usd"] - r.get("release", 0) for r in rows
                 if r["ts"] >= month0 and caller_of(r.get("purpose", "")) == caller)
     held = sum(max(v[0], 0) for v in env.values() if v[1] == caller)
@@ -338,8 +449,7 @@ def open_envelope(ceiling_usd, purpose, *, root=None, clock=None):
     ledger = root / LEDGER_NAME
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
-        monthly, daily = caps(root)
-        _guard(now, read_ledger(ledger), monthly, daily, caller_cap(root, name, now), name, ceiling_usd)
+        _guard(now, read_ledger(ledger), root, caller_cap(root, name, now), name, ceiling_usd)
         eid = secrets.token_hex(8)
         _append(ledger, {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "envelope": eid,
                          "ceiling": ceiling_usd, "usd": 0.0, "status": "envelope"})
@@ -372,8 +482,7 @@ def call(model, system, messages, max_tokens, purpose, *, root=None, clock=None,
     ledger = root / LEDGER_NAME
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
-        monthly, daily = caps(root)
-        _guard(now, read_ledger(ledger), monthly, daily, caller_cap(root, name, now), name, reserve, envelope)
+        _guard(now, read_ledger(ledger), root, caller_cap(root, name, now), name, reserve, envelope)
         try:
             key = (reader or read_credential)()
         except Exception:
@@ -513,8 +622,7 @@ def _pool_guard(root, now, rows, purpose, need):
                 if r["ts"] >= month0 and "ceiling" not in r and r.get("purpose") == purpose)
     if spent + need > limit:
         raise ApiRefused(f"envelope {purpose}: spent {spent:.4f} + est {need:.4f} > {limit:.2f} USD")
-    monthly, daily = caps(root)
-    _guard(now, rows, monthly, daily, math.inf, "", need)  # "" is no caller: the caller caps do not apply
+    _guard(now, rows, root, math.inf, "", need)  # "" is no caller: the caller caps do not apply
 
 
 def _key(reader):
@@ -829,6 +937,7 @@ def collect(ref, *, root=None, clock=None, reader=None, get=None):
         if server is None:
             return {"status": "failed"}
         now = (clock or time.time)()
+        _credits(root, now)  # a present but bad credit snapshot refuses every booking
 
         def final(status, usd, release, results=None):
             # ts of the submit: the spend stays on the day (and month) it was reserved
@@ -885,10 +994,20 @@ def report(month, *, root=None):
 
 
 def main(argv=None):
-    """`conveyor_api.py report YYYY-MM`: the weekly review table (purpose, limit, spent, left; by day)."""
+    """`conveyor_api.py report YYYY-MM`: the weekly review table (purpose, limit, spent, left; by day).
+    `conveyor_api.py credits`: one line, today's spend against the daily target and each credit left."""
     a = sys.argv[1:] if argv is None else list(argv)
+    if a == ["credits"]:
+        try:
+            today, target, lefts = daily_target(Path(ROOT), time.time())
+        except ApiRefused as e:
+            print(f"refused: {e}")
+            return 2
+        print(f"today {today:.2f} / target {target:.2f} USD | "
+              + " | ".join(f"{k} {v:.2f} to {d.isoformat()}" for k, v, d in lefts))
+        return 0
     if len(a) != 2 or a[0] != "report":
-        print("usage: conveyor_api.py report YYYY-MM", file=sys.stderr)
+        print("usage: conveyor_api.py report YYYY-MM | credits", file=sys.stderr)
         return 2
     try:
         rep = report(a[1])

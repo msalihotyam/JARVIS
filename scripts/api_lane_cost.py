@@ -70,7 +70,7 @@ def _money(x):
 
 class Meter:
     def __init__(self, prices=None, cap=0.0, *, session=None, clock=time.monotonic):
-        self.prices = dict(ca.PRICES if prices is None else prices)
+        self.prices = dict(ca.METER_PRICES if prices is None else prices)
         self.flags = set()
         self.cap = _money(cap)
         if self.cap is None:
