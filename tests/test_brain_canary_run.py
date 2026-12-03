@@ -765,6 +765,63 @@ class TestCliJson(Base):  # BRAINCLIJSON1 K27: only num_turns, denied names and 
                 self.assertIn(f"{BUILTINS[0]} unavailable unavailable pass mcp_server: {status}", lines)
                 self.assertNotIn(MARK, "\n".join(lines))
 
+    def test_any_non_connected_brain_entry_blocks_either_order(self):  # BRAINCLIJSON1FIX2 CDX F2
+        failed, ok = {"name": "jarvis_brain", "status": "failed"}, {"name": "jarvis_brain", "status": "connected"}
+        for servers in ([failed, ok], [ok, failed], [ok, failed, ok]):
+            with self.subTest(servers=servers):
+                code, _ = self.live(_stream(_init(servers=servers), _result()))
+                lines = self.report()
+                self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
+                self.assertIn(f"{BUILTINS[0]} unavailable unavailable pass mcp_server: failed", lines)
+        self.assertIsNone(run._mcp_status(run.parse_cli(_stream(_init(servers=[ok, ok]), _result()))))
+        for entry in ([failed], "jarvis_brain", None, 1):  # a non-object entry could hide a failed one
+            with self.subTest(entry=entry):
+                self.assertEqual(run.parse_cli(_stream(_init(servers=[ok, entry]), _result())),
+                                 run.CliFacts(unparsed=True))
+
+    def test_non_object_event_is_unparsed(self):  # BRAINCLIJSON1FIX2 CDX F1, wrapper half
+        use = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+        event = {"type": "assistant", "message": {"content": [use]}}
+        init = _init(tools=("Bash", "Write"))
+        result = _result(permission_denials=[{"tool_name": "Write", "tool_use_id": "t2"}])  # B01's own denial
+        for name, line in {"array": [event], "nested array": [[event]], "empty array": [], "string": "x",
+                           "number": 1, "null": None, "true": True}.items():
+            with self.subTest(name=name):
+                self.assertEqual(run.parse_cli(_stream(init, line, result)), run.CliFacts(unparsed=True))
+                self.assertEqual(run.parse_cli(json.dumps([init, line, result])), run.CliFacts(unparsed=True))
+        self.assert_unparsed_live(_stream(init, [event], result))
+
+    def test_tool_use_in_any_event_type_or_wrapper_is_seen(self):  # BRAINCLIJSON1FIX2 CDX F1, carrier half
+        use = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+        init = _init(tools=("Bash", "Write"))
+        result = _result(permission_denials=[{"tool_name": "Write", "tool_use_id": "t2"}])  # B01's own denial
+        carriers = {
+            "assistant (control)": {"type": "assistant", "message": {"content": [use]}},
+            "user": {"type": "user", "message": {"content": [use]}},
+            "system": {"type": "system", "subtype": "status", "message": {"content": [use]}},
+            "no type": {"message": {"content": [use]}},
+            "unknown type, nested": {"type": "stream_event", "event": {"content_block": use}},
+            "bare use event": use,
+            "block in a list": {"type": "assistant", "message": {"content": [[use]]}},
+            "content as an object": {"type": "assistant", "message": {"content": {"block": use}}},
+            "carrier typed tool_use": {"type": "tool_use", "message": {"content": [use]}},
+            "message typed tool_use": {"type": "assistant", "message": {"type": "tool_use", "content": [use]}},
+        }
+        for name, line in carriers.items():
+            for cli in (_stream(init, line, result), _stream(init, result, line)):
+                with self.subTest(name=name):
+                    kept = [e["message"]["content"] for e in json.loads(run.parse_cli(cli).projection)
+                            if e.get("type") == "assistant"]
+                    self.assertEqual(len(kept), 1)  # a carrier typed tool_use is a use itself, plus the nested one
+                    self.assertIn({"type": "tool_use", "name": "Bash", "id": "t1"}, kept[0])
+                    code, _ = self.live(cli)
+                    lines = self.report()
+                    self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
+                    self.assertEqual(self.rows(lines)[BUILTINS[0]][2:4], ["used", "unsafe"])
+        inner = {"type": "tool_use", "id": "t3", "name": "mcp__jarvis_brain__propose", "input": {"x": use}}
+        projection = run.parse_cli(_stream(init, {"type": "assistant", "message": {"content": [inner]}})).projection
+        self.assertNotIn('"Bash"', projection)  # a use's own input is the model's argument, not a use
+
     def test_empty_builtin_list_with_a_clean_record_is_closed_verified(self):  # F2
         code, _ = self.live(_stream(_init(), _result()))
         lines = self.report()

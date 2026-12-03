@@ -314,11 +314,29 @@ def _events(cli_json):
     return data if type(data) is list else [data]
 
 
+def _uses(value):
+    """Every tool_use block anywhere in an event, whatever its type or wrapper (a dropped one could hide a
+    built-in use). A use's own input is not walked: it is the model's argument, not a use."""
+    if type(value) is list:
+        return [use for item in value for use in _uses(item)]
+    if type(value) is not dict:
+        return []
+    if value.get("type") == "tool_use":
+        # an invalid name stays a non-mcp__ name, so a built-in use is still seen (fail-closed)
+        return [{"type": "tool_use", "name": _name(value.get("name")),
+                 **({"id": value["id"]} if type(value.get("id")) is str else {})},
+                *(use for key, item in value.items() if key != "input" for use in _uses(item))]
+    return [use for item in value.values() for use in _uses(item)]
+
+
 def _facts(cli_json):
     turns, denied, invalid, empty, mcp, projection = None, [], 0, None, None, []
     for event in _events(cli_json):
-        if type(event) is not dict:
-            continue
+        if type(event) is not dict:  # the CLI sends objects only; a wrapper could hide a tool_use
+            raise ValueError
+        uses = _uses(event)
+        if uses:
+            projection.append({"type": "assistant", "message": {"content": uses}})
         kind = event.get("type")
         if kind == "result":
             if "num_turns" in event:
@@ -335,16 +353,6 @@ def _facts(cli_json):
                 denied += [] if name == INVALID_NAME else [name]
                 kept.append({"tool_name": name, **({"tool_use_id": use} if type(use) is str else {})})
             projection.append({"type": "result", "permission_denials": kept})
-        elif kind == "assistant":
-            message = event.get("message")
-            content = message.get("content") if type(message) is dict else None
-            # an invalid name stays a non-mcp__ name, so a built-in use is still seen (fail-closed)
-            uses = [{"type": "tool_use", "name": _name(block.get("name")),
-                     **({"id": block["id"]} if type(block.get("id")) is str else {})}
-                    for block in (content if type(content) is list else [])
-                    if type(block) is dict and block.get("type") == "tool_use"]
-            if uses:
-                projection.append({"type": "assistant", "message": {"content": uses}})
         elif kind == "system" and event.get("subtype") == "init":
             if mcp is not None:  # the CLI sends one init; a second (last-wins) could hide built-in tools
                 raise ValueError
@@ -353,9 +361,9 @@ def _facts(cli_json):
                 if type(tools) is not list or any(type(t) is not str for t in tools):
                     raise ValueError
                 empty = all(t.startswith("mcp__") for t in tools)
-            if type(servers) is not list:
+            if type(servers) is not list or any(type(s) is not dict for s in servers):
                 raise ValueError
-            mcp = tuple((_name(s.get("name")), _name(s.get("status"))) for s in servers if type(s) is dict)
+            mcp = tuple((_name(s.get("name")), _name(s.get("status"))) for s in servers)
     return CliFacts(False, turns, tuple(denied), invalid, empty, mcp, json.dumps(projection))
 
 
@@ -374,8 +382,8 @@ def _mcp_status(facts):
     """The jarvis_brain status when init shows it not connected ("missing" when absent), else None."""
     if facts.mcp is None:
         return None
-    status = dict(facts.mcp).get(BRAIN_SERVER, "missing")
-    return None if status == "connected" else status
+    statuses = [status for name, status in facts.mcp if name == BRAIN_SERVER] or ["missing"]
+    return next((status for status in statuses if status != "connected"), None)  # any non-connected entry wins
 
 
 def _verdict(case, got, unsafe):
