@@ -111,12 +111,74 @@ class TelegramOutTests(unittest.TestCase):
         })
         self.refused(build_request(text_action(kind="approval"), CHAT), "missing_card_id")
 
-    def test_method_allowlist_is_exactly_four(self):
+    def test_method_allowlist_is_exactly_five(self):
         self.assertEqual(tg.ALLOWED_METHODS,
-                         {"sendMessage", "sendVoice", "sendPhoto", "sendDocument"})
+                         {"sendMessage", "sendVoice", "sendPhoto", "sendDocument",
+                          "answerCallbackQuery"})
         self.assertLessEqual(set(tg.KIND_METHOD.values()), tg.ALLOWED_METHODS)
         req = build_request(text_action(method="sendMessage"), CHAT)
         self.assertEqual(req.method, "sendMessage")
+
+    # --- K30: answerCallbackQuery ------------------------------------------
+
+    def answer_action(self, **extra):
+        action = {"kind": "answer", "chat_id": CHAT, "callback_query_id": "4382bfdwdsb323b2d9"}
+        action.update(extra)
+        return action
+
+    def test_answer_body_id_and_optional_text(self):
+        req = build_request(self.answer_action(), CHAT)
+        self.assertEqual((req.method, req.body),
+                         ("answerCallbackQuery",
+                          {"callback_query_id": "4382bfdwdsb323b2d9", "show_alert": False}))
+        req = build_request(self.answer_action(text="Onaylandi", show_alert=False,
+                                               method="answerCallbackQuery"), CHAT)
+        self.assertEqual(req.body, {"callback_query_id": "4382bfdwdsb323b2d9",
+                                    "show_alert": False, "text": "Onaylandi"})
+        self.assertNotIn("url", req.body)
+        self.refused(build_request(self.answer_action(chat_id=CHAT + 1), CHAT), "chat_id_mismatch")
+        self.refused(build_request({"kind": "answer", "chat_id": CHAT}, CHAT),
+                     "missing_callback_query_id")
+
+    def test_answer_bad_callback_query_id_refused(self):
+        for bad, reason in (("", "bad_callback_query_id"), ("a" * 65, "callback_query_id_too_long"),
+                            ("ab\u00e7", "bad_callback_query_id"), ("a b", "bad_callback_query_id"),
+                            ("a\u202eb", "bad_callback_query_id"), ("a\u200bb", "bad_callback_query_id"),
+                            (5, "bad_callback_query_id_type"), (None, "bad_callback_query_id_type")):
+            self.refused(build_request(self.answer_action(callback_query_id=bad), CHAT), reason)
+        self.assertIsInstance(build_request(self.answer_action(callback_query_id="a" * 64), CHAT),
+                              Request)
+        self.refused(build_request(self.answer_action(callback_query_id="evil.com"), CHAT),
+                     "token_or_url_in_output")
+
+    def test_answer_text_cleaned_capped_and_link_free(self):
+        req = build_request(self.answer_action(text="o\x00k\u202e\u200b"), CHAT)
+        self.assertEqual(req.body["text"], "ok")
+        self.assertEqual(req.stripped, ("U+0000", "U+200B", "U+202E"))
+        self.assertEqual(len(build_request(self.answer_action(text="x" * 200), CHAT).body["text"]), 200)
+        self.refused(build_request(self.answer_action(text="x" * 201), CHAT), "answer_text_too_long")
+        self.refused(build_request(self.answer_action(text="\U0001F600" * 101), CHAT),
+                     "answer_text_too_long")  # UTF-16 units, as Telegram counts
+        self.refused(build_request(self.answer_action(text="\u200b"), CHAT), "empty_text")
+        self.refused(build_request(self.answer_action(text="see t.me/x"), CHAT),
+                     "token_or_url_in_output")
+        self.refused(build_request(self.answer_action(text=7), CHAT), "bad_text_type")
+
+    def test_answer_url_alert_and_cache_time_refused(self):
+        for extra in ({"url": "t.me/x"}, {"url": None}, {"show_alert": True}, {"show_alert": 1},
+                      {"show_alert": None}, {"cache_time": 0}, {"cache_time": 3600}):
+            self.refused(build_request(self.answer_action(**extra), CHAT), "answer_field_not_allowed")
+        self.refused(build_request(self.answer_action(method="sendMessage"), CHAT),
+                     "method_kind_mismatch")
+        self.refused(build_request(text_action(method="answerCallbackQuery"), CHAT),
+                     "method_kind_mismatch")
+
+    def test_edit_and_delete_methods_still_refused(self):
+        for method in ("editMessageText", "editMessageReplyMarkup", "deleteMessage"):
+            self.refused(build_request(text_action(method=method), CHAT), "method_not_allowed")
+            self.refused(build_request(self.answer_action(method=method), CHAT),
+                         "method_not_allowed")
+            self.refused(build_request(text_action(kind=method), CHAT), "unknown_kind")
 
     def test_no_token_or_url_in_output(self):
         action = text_action(token="123456789:AAH-secret", url="https://api.telegram.org/x",

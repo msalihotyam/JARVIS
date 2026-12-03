@@ -1,7 +1,8 @@
 """TGSEND1: network-free builder of Telegram Bot API request bodies.
 
-Turns a mirror action (a plain mapping) into ``(method, body)`` for one of four
-allowlisted Bot API methods. No token, no URL, no socket: the client that sends
+Turns a mirror action (a plain mapping) into ``(method, body)`` for one of five
+allowlisted Bot API methods (K30 added answerCallbackQuery; its text arrives already
+filtered by the caller's TALKREDACT2 step). No token, no URL, no socket: the client that sends
 the body owns the token and the upload. Every bad input becomes a ``Refusal``
 with an ASCII reason code; no exception escapes ``build_request``.
 """
@@ -14,16 +15,20 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-ALLOWED_METHODS = frozenset({"sendMessage", "sendVoice", "sendPhoto", "sendDocument"})
+ALLOWED_METHODS = frozenset(
+    {"sendMessage", "sendVoice", "sendPhoto", "sendDocument", "answerCallbackQuery"}
+)
 KIND_METHOD = {
     "text": "sendMessage",
     "approval": "sendMessage",
     "voice": "sendVoice",
     "photo": "sendPhoto",
     "document": "sendDocument",
+    "answer": "answerCallbackQuery",
 }
 MEDIA_FIELD = {"sendVoice": "voice", "sendPhoto": "photo", "sendDocument": "document"}
 MAX_TEXT = 4096
+MAX_ANSWER_TEXT = 200
 MAX_CALLBACK_BYTES = 64
 MAX_PATH = 240
 APPROVAL_BUTTON = "Open card"
@@ -122,7 +127,9 @@ def _build(action: object, configured: object) -> Request:
 
     body: dict = {"chat_id": configured, "disable_notification": silent}
     stripped: tuple[str, ...] = ()
-    if method == "sendMessage":
+    if method == "answerCallbackQuery":
+        body, stripped = _answer(action)
+    elif method == "sendMessage":
         text, stripped = _clean_text(_required(action, "text"))
         body["text"] = text
         body["link_preview_options"] = {"is_disabled": True}
@@ -198,6 +205,32 @@ def _card_id(value: object) -> str:
         raise _Refused("card_id_too_long")
     if not _CALLBACK_RE.fullmatch(value):  # ASCII printable, no space, no bidi
         raise _Refused("bad_card_id")
+    _refuse_links(value)
+    return value
+
+
+def _answer(action: Mapping) -> tuple[dict, tuple[str, ...]]:
+    # No url (game links), no alert pop-up, no client-side cache: only the toast text.
+    if "url" in action or "cache_time" in action or action.get("show_alert", False) is not False:
+        raise _Refused("answer_field_not_allowed")
+    body: dict = {"callback_query_id": _callback_query_id(_required(action, "callback_query_id")),
+                  "show_alert": False}
+    stripped: tuple[str, ...] = ()
+    if "text" in action:
+        text, stripped = _clean_text(action["text"])
+        if len(text.encode("utf-16-le")) // 2 > MAX_ANSWER_TEXT:
+            raise _Refused("answer_text_too_long")
+        body["text"] = text
+    return body, stripped
+
+
+def _callback_query_id(value: object) -> str:
+    if type(value) is not str:
+        raise _Refused("bad_callback_query_id_type")
+    if len(value.encode("utf-8")) > MAX_CALLBACK_BYTES:
+        raise _Refused("callback_query_id_too_long")
+    if not _CALLBACK_RE.fullmatch(value):  # ASCII printable: no space, no bidi, not empty
+        raise _Refused("bad_callback_query_id")
     _refuse_links(value)
     return value
 
