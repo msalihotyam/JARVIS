@@ -1,10 +1,13 @@
 """TGMEDIAQ1: the durable queue for inbound phone media. Temp dirs only; no socket, no real talk/ folder."""
 
 import ast
+import io
 import json
+import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from jarvis import talk_tg_media_queue as mq
 from jarvis import telegram_wire as wire
@@ -72,7 +75,8 @@ class PutTest(Base):
         bad = (None, "x", {"file_id": "a"}, wire.TextMessage(7, 1, 1, "hi"), wire.ButtonCallback(7, 1, 1, "c", "d"),
                wire.VoiceNote(7, 1, 1, "", 3, None), wire.VoiceNote(7, 1, 1, "a", True, None),
                wire.VoiceNote(0, 1, 1, "a", 3, None), wire.Photo(7, 1, 1, "a", None, "image/png", None),
-               wire.Document(7, 1, 1, "a\x00b", None, None, None), wire.Document(7, 1, 1, "a", -1, None, None))
+               wire.Document(7, 1, 1, "a\x00b", None, None, None), wire.Document(7, 1, 1, "a", -1, None, None),
+               wire.VoiceNote(7, 1, 0, "a", 3, None))  # date 0: the wire parser wants >= 1
         adversarial.each(self, bad, lambda v: self.assertRefused(self.q.put(1, v), "descriptor"))
 
     def test_hostile_text_in_descriptor_never_raises(self):
@@ -109,7 +113,7 @@ class MoveTest(Base):
         self.assertEqual(mq.MediaQueue(self.path).get(3), got)
 
     def test_backward_repeated_and_terminal_moves_are_refused(self):
-        self.q.put(1, voice())
+        self.q.put(1, doc())
         self.q.move(1, "fetching")
         for state in ("queued", "fetching"):
             self.assertRefused(self.q.move(1, state), "transition")
@@ -124,6 +128,33 @@ class MoveTest(Base):
         self.q.move(1, "fetching")
         self.assertRefused(self.q.move(1, "transcribing"), "transition")
 
+    def test_voice_is_done_only_after_transcribing_live_and_in_replay(self):
+        self.q.put(1, voice())
+        self.q.move(1, "fetching")
+        self.assertRefused(self.q.move(1, "done", text="x"), "transition")
+        with open(self.path, "ab") as f:
+            f.write(b'{"u":1,"s":"done","t":"x"}\n')
+        again = mq.MediaQueue(self.path)
+        self.assertEqual((again.get(1).state, again.counts["corrupt"]), ("fetching", 1))
+
+    def test_started_entries_are_listed_after_restart_and_resume(self):
+        self.q.put(1, photo())
+        self.q.put(2, voice(2))
+        self.q.put(3, doc(3))
+        self.q.move(1, "fetching")
+        self.q.move(2, "fetching")
+        self.q.move(2, "transcribing")
+        again = mq.MediaQueue(self.path)
+        self.assertEqual([(e.update_id, e.state) for e in again.unfinished(10)],
+                         [(1, "fetching"), (2, "transcribing")])
+        self.assertEqual([e.update_id for e in again.unfinished(1)], [1])
+        self.assertEqual([e.update_id for e in again.pending(10)], [3])
+        self.assertEqual(again.move(1, "done", text="a").state, "done")
+        self.assertEqual(again.move(2, "done", text="b").state, "done")
+        self.assertEqual(again.unfinished(10), [])
+        for limit in (-1, True, 1.5, None):
+            self.assertRefused(again.unfinished(limit), "limit")
+
     def test_unknown_state_and_unknown_entry_are_refused(self):
         self.q.put(1, voice())
         for state in ("", "Done", "deleted", None, 1, "queued "):
@@ -132,7 +163,7 @@ class MoveTest(Base):
         self.assertRefused(self.q.get(2), "unknown")
 
     def test_text_and_reason_only_where_they_belong(self):
-        self.q.put(1, voice())
+        self.q.put(1, doc())
         self.assertRefused(self.q.move(1, "fetching", text="x"), "text")
         self.assertRefused(self.q.move(1, "fetching", reason="x"), "reason")
         self.q.move(1, "fetching")
@@ -168,7 +199,7 @@ class CrashTest(Base):
         self.assertEqual((third.counts["torn"], third.counts["corrupt"]), (0, 1))
 
     def test_tail_missing_only_its_newline_is_kept_before_and_after_the_next_append(self):
-        self.q.put(1, voice())
+        self.q.put(1, doc())
         self.q.move(1, "fetching")
         with open(self.path, "ab") as f:
             f.write(b'{"u":1,"s":"done","t":"x"}')
@@ -182,7 +213,7 @@ class CrashTest(Base):
 
     def test_largest_valid_lines_read_back_and_longer_ones_are_refused(self):
         big = "\U0001F600" * mq.MAX_TEXT  # 12 escaped bytes a char
-        self.q.put(1, voice())
+        self.q.put(1, doc())
         self.q.move(1, "fetching")
         self.assertEqual(self.q.move(1, "done", text=big).text, big)
         wide = "\U0001F600" * mq.MAX_STR
@@ -202,7 +233,9 @@ class CrashTest(Base):
                b'{"u":5,"s":"queued","k":[],"d":{}}', b'{"u":5,"s":"queued","k":{},"d":{}}',
                b'{"u":9,"s":"fetching"}', b'{"u":1,"s":"done","t":"x"}', b'{"u":1,"s":"fetching","x":1}',
                b'{"u":1,"u":1,"s":"fetching"}', b'{"u":true,"s":"fetching"}', b'{"u":1,"s":"failed","r":"A B"}',
-               b"\xff\xfe", adversarial.deep_json().encode(), b"NaN", b"x" * (mq.MAX_LINE + 1)]
+               b"\xff\xfe", adversarial.deep_json().encode(), b"NaN", b"x" * (mq.MAX_LINE + 1),
+               b'{"u":6,"s":"queued","k":"document","d":{"chat_id":7,"message_id":1,"date":0,"file_id":"f",'
+               b'"file_size":null,"mime_type":null,"caption":null}}']
         self.path.write_bytes(good + b"\n" + b"\n".join(bad) + b"\n")  # a blank line is not corrupt
         q = mq.MediaQueue(self.path)
         self.assertEqual(q.counts["corrupt"], len(bad))
@@ -233,6 +266,123 @@ class CrashTest(Base):
         q._path.parent.mkdir()
         self.assertIsInstance(q.put(1, voice()), mq.Entry)
         self.assertEqual(mq.MediaQueue(q._path).counts["corrupt"], 0)  # the fresh-line newline is no corrupt line
+
+    def test_appends_stop_at_max_file_and_the_file_still_loads(self):
+        self.q.put(1, doc())
+        size, step = self.path.stat().st_size, len(b'{"u":1,"s":"fetching"}\n')
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        mq.MAX_FILE = size + step - 1
+        self.assertRefused(self.q.move(1, "fetching"), "file_full")  # one byte over
+        mq.MAX_FILE = size + step
+        self.assertEqual(self.q.move(1, "fetching").state, "fetching")  # exactly MAX_FILE
+        self.assertRefused(self.q.put(2, doc(2)), "file_full")
+        self.assertEqual(self.path.stat().st_size, mq.MAX_FILE)
+        again = mq.MediaQueue(self.path)
+        self.assertEqual((again.get(1).state, again.counts),
+                         ("fetching", {"written": 0, "corrupt": 0, "torn": 0, "refused": 0}))
+        with open(self.path, "ab") as f:  # grown by someone else after the load
+            f.write(b"\n")
+        self.assertRefused(again.move(1, "failed", reason="x"), "file_full")  # the size is taken at write time
+        self.assertRefused(mq.MediaQueue(self.path).get(1), "unreadable")
+
+    def test_fresh_line_prefix_counts_toward_max_file(self):
+        self.q.put(1, doc())
+        with open(self.path, "ab") as f:
+            f.write(b'{"u"')
+        size, step = self.path.stat().st_size, len(b'{"u":1,"s":"fetching"}\n')
+        again = mq.MediaQueue(self.path)
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        mq.MAX_FILE = size + step
+        self.assertRefused(again.move(1, "fetching"), "file_full")
+        mq.MAX_FILE = size + step + 1
+        self.assertEqual(again.move(1, "fetching").state, "fetching")
+        self.assertEqual(mq.MediaQueue(self.path).get(1).state, "fetching")
+
+    def test_fsync_failure_after_the_write_rolls_the_line_back(self):
+        self.q.put(1, doc())
+        before = self.path.read_bytes()
+        with mock.patch.object(mq.os, "fsync", side_effect=[OSError(), None]) as fsync:
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+        self.assertEqual(fsync.call_count, 2)  # the truncate is made durable too
+        self.assertEqual((self.path.read_bytes(), self.q.get(1).state), (before, "queued"))
+        self.assertEqual(mq.MediaQueue(self.path).get(1).state, "queued")
+        self.assertEqual(self.q.move(1, "fetching").state, "fetching")
+
+    def test_short_write_rolls_the_part_back(self):
+        class Short(io.FileIO):
+            def write(self, b):
+                return super().write(bytes(b)[:5])
+        self.q.put(1, doc())
+        before = self.path.read_bytes()
+        with mock.patch.object(mq, "open", create=True, new=lambda p, m, buffering: Short(p, m.replace("b", ""))):
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.q.move(1, "fetching").state, "fetching")
+        self.assertEqual(mq.MediaQueue(self.path).counts["corrupt"], 0)
+
+    def test_failed_rollback_refuses_until_reload(self):
+        self.q.put(1, doc())
+        with mock.patch.object(mq.os, "fsync", side_effect=OSError()), \
+                mock.patch.object(mq.os, "ftruncate", side_effect=OSError()):
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+        self.assertRefused(self.q.get(1), "write_failed")
+        self.assertRefused(self.q.put(2, doc(2)), "write_failed")
+        self.assertEqual(mq.MediaQueue(self.path).get(1).state, "fetching")  # what landed is what reloads
+
+    def test_replay_keeps_the_open_cap(self):
+        for uid in range(mq.MAX_OPEN):
+            self.q.put(uid, doc(uid))
+        with open(self.path, "ab") as f:
+            f.write(self.lines()[0].replace(b'{"u":0,', b'{"u":999,', 1) + b"\n")
+        again = mq.MediaQueue(self.path)
+        self.assertEqual((len(again.pending(300)), again.counts["corrupt"]), (mq.MAX_OPEN, 1))
+        self.assertRefused(again.get(999), "unknown")
+
+    def test_overlong_lines_are_read_in_bounded_pieces(self):
+        self.q.put(1, doc())
+        self.addCleanup(setattr, mq, "MAX_LINE", mq.MAX_LINE)
+        mq.MAX_LINE = 200
+        with open(self.path, "ab") as f:  # an overlong middle line over three pieces, blank lines, an overlong tail
+            f.write(b"x" * 450 + b"\n" + b'{"u":1,"s":"fetching"}\n' + b"\n" * 5 + b"y" * 450)
+        again = mq.MediaQueue(self.path)
+        self.assertEqual((again.get(1).state, again.counts["corrupt"], again.counts["torn"]), ("fetching", 1, 1))
+        self.assertEqual(again.move(1, "done", text="x").state, "done")  # kept apart from the torn tail
+        third = mq.MediaQueue(self.path)
+        self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("done", 2, 0))
+
+    def test_overlong_tail_on_a_piece_boundary_is_torn_and_never_applied(self):
+        self.addCleanup(setattr, mq, "MAX_LINE", mq.MAX_LINE)
+        mq.MAX_LINE = 200
+        for tail in (b"z" * 201, b"x" * 201 + b'{"u":1,"s":"fetching"}'):
+            with self.subTest(size=len(tail)):
+                self.path.unlink(missing_ok=True)
+                mq.MediaQueue(self.path).put(1, doc())
+                with open(self.path, "ab") as f:
+                    f.write(tail)
+                again = mq.MediaQueue(self.path)
+                self.assertEqual((again.get(1).state, again.counts["torn"]), ("queued", 1))
+                self.assertEqual(again.move(1, "fetching").state, "fetching")  # starts a fresh line
+                third = mq.MediaQueue(self.path)
+                self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("fetching", 1, 0))
+
+    def test_file_grown_past_max_file_while_read_is_unreadable(self):
+        self.q.put(1, doc())
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        mq.MAX_FILE = self.path.stat().st_size - 1
+        real = os.fstat
+        def stale(fd):  # the size seen before the file grew: only the bytes read catch it
+            s = real(fd)
+            return os.stat_result((*s[:6], 0, *s[7:10]))
+        with mock.patch.object(mq.os, "fstat", new=stale):
+            self.assertRefused(mq.MediaQueue(self.path).get(1), "unreadable")
+
+    def test_file_swapped_under_its_path_is_refused(self):
+        self.q.put(1, doc())
+        before = self.path.read_bytes()
+        with mock.patch.object(mq.os.path, "samestat", return_value=False):
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+            self.assertRefused(mq.MediaQueue(self.path).get(1), "unreadable")
+        self.assertEqual(self.path.read_bytes(), before)
 
 
 class StaticTest(unittest.TestCase):

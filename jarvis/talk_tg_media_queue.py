@@ -26,14 +26,14 @@ MAX_UID = 2**63 - 1
 MAX_TEXT = 4000  # the inbox text cap
 MAX_STR = 4096
 MAX_LINE = 256 * 1024  # escaped worst case: three 4096-char astral fields at 12 bytes a char
-MAX_FILE = 64 * 1024 * 1024  # shortcut: no compaction, past this the queue is "unreadable"; compact when it grows
+MAX_FILE = 64 * 1024 * 1024  # shortcut: no compaction, appends stop at this size ("file_full"); compact before then
 STATES = ("queued", "fetching", "transcribing", "done", "failed")
 OPEN = ("queued", "fetching", "transcribing")
 COUNT_KEYS = ("written", "corrupt", "torn", "refused")
 _NEXT = {"queued": ("fetching", "failed"), "fetching": ("transcribing", "done", "failed"),
          "transcribing": ("done", "failed")}
 _INT, _STR, _OPT = "int", "str", "opt"
-_BASE = (("chat_id", "sint"), ("message_id", _INT), ("date", _INT))
+_BASE = (("chat_id", "sint"), ("message_id", _INT), ("date", "date"))
 _KINDS = {
     "voice": (wire.VoiceNote, _BASE + (("file_id", _STR), ("duration", _INT), ("mime_type", _OPT))),
     "photo": (wire.Photo, _BASE + (("file_id", _STR), ("file_size", "optint"), ("mime_type", None),
@@ -89,6 +89,8 @@ def _field_ok(v, rule):
         return v is None
     if rule == "sint":
         return _int_ok(v)
+    if rule == "date":
+        return _int_ok(v, 1)  # the wire parser's floor
     if rule == _INT:
         return _int_ok(v, 0)
     if rule == "optint":
@@ -109,6 +111,13 @@ def _fields(kind, record):
     return got
 
 
+def _follows(kind, old, new):
+    """new is one forward step from old: transcribing is voice-only and a voice is done only after it."""
+    if new not in _NEXT.get(old, ()):
+        return False
+    return not (old == "fetching" and new == "done") if kind == "voice" else new != "transcribing"
+
+
 def _no_dupes(pairs):
     d = dict(pairs)
     if len(d) != len(pairs):
@@ -121,7 +130,10 @@ def _no_constant(_):
 
 
 class MediaQueue:
-    """The queue file at path (talk/state/QUEUE_NAME in the service); thread-safe, never raises."""
+    """The queue file at path (talk/state/QUEUE_NAME in the service); thread-safe, never raises.
+
+    One MediaQueue per path: the service's single-instance lock is what keeps a second writer off the file.
+    """
 
     def __init__(self, path):
         self._lock = threading.Lock()
@@ -152,7 +164,11 @@ class MediaQueue:
 
     def pending(self, limit):
         """Up to limit queued entries, oldest put first."""
-        return self._call(self._pending, limit)
+        return self._call(self._listed, limit, ("queued",))
+
+    def unfinished(self, limit):
+        """Up to limit entries started but not finished (fetching, transcribing), oldest put first: resume these."""
+        return self._call(self._listed, limit, ("fetching", "transcribing"))
 
     def get(self, update_id):
         """The entry for update_id, or Refused("unknown")."""
@@ -192,7 +208,7 @@ class MediaQueue:
         entry = self._entries.get(uid)
         if entry is None:
             return Refused("unknown")
-        if state not in _NEXT.get(entry.state, ()) or (state == "transcribing" and entry.kind != "voice"):
+        if not _follows(entry.kind, entry.state, state):
             return Refused("transition")
         if (text is not None) != (state == "done") or (text is not None and not _text_ok(text, MAX_TEXT)):
             return Refused("text")
@@ -206,10 +222,10 @@ class MediaQueue:
             line["r"] = reason
         return self._write(line)
 
-    def _pending(self, limit):
+    def _listed(self, limit, states):
         if type(limit) is not int or limit < 0:
             return Refused("limit")
-        return [e for e in self._entries.values() if e.state == "queued"][:limit]
+        return [e for e in self._entries.values() if e.state in states][:limit]
 
     def _get(self, uid):
         return self._entries.get(uid, Refused("unknown")) if _uid_ok(uid) else Refused("update_id")
@@ -218,57 +234,83 @@ class MediaQueue:
         data = json.dumps(line, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
-        data += b"\n"
-        if self._fresh_line:
-            data = b"\n" + data
+        data = (b"\n" if self._fresh_line else b"") + data + b"\n"
         try:
-            self._regular_or_missing()
-            with open(self._path, "ab") as f:
-                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                    raise OSError("queue file is not a regular file")
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
+            f, st = self._opened("ab", 0)
         except OSError:
-            self._fresh_line = True  # a part may have landed: never glue the next line onto it
-            return Refused("write_failed")
+            return Refused("write_failed")  # nothing landed
+        with f:
+            if st.st_size + len(data) > MAX_FILE:
+                return Refused("file_full")  # past MAX_FILE the file would no longer load
+            try:
+                if f.write(data) != len(data):
+                    raise OSError("short write")
+                os.fsync(f.fileno())
+            except OSError:
+                try:  # a part may have landed: cut it off, so the file holds only what memory holds
+                    os.ftruncate(f.fileno(), st.st_size)
+                    os.fsync(f.fileno())
+                except OSError:
+                    self._broken = "write_failed"  # the file may hold a line memory lacks: refuse until reload
+                return Refused("write_failed")
         self._fresh_line = False
         self._counts["written"] += 1
         return self._apply(line)
 
-    def _regular_or_missing(self):
+    def _opened(self, mode, buffering):
+        """The queue file opened, and its fstat; OSError unless it is the regular file lstat saw at the path."""
         try:
-            mode = os.lstat(self._path).st_mode
+            seen = os.lstat(self._path)
         except FileNotFoundError:
-            return
-        if not stat.S_ISREG(mode):
+            seen = None
+        if seen is not None and not stat.S_ISREG(seen.st_mode):
             raise OSError("queue file is not a regular file")
+        f = open(self._path, mode, buffering=buffering)
+        try:
+            got = os.fstat(f.fileno())
+            seen = seen or os.lstat(self._path)
+            if not (stat.S_ISREG(got.st_mode) and os.path.samestat(got, seen)):
+                raise OSError("queue file changed under its path")
+        except BaseException:
+            f.close()
+            raise
+        return f, got
 
     def _load(self):
         try:
-            self._regular_or_missing()
-            with open(self._path, "rb") as f:
-                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                    raise OSError("queue file is not a regular file")
-                raw = f.read(MAX_FILE + 1)
+            f, st = self._opened("rb", -1)
         except FileNotFoundError:
             return  # first run: empty queue
-        if len(raw) > MAX_FILE:
-            raise ValueError("queue file too large")
-        lines = raw.split(b"\n")
-        tail = lines.pop()
-        if tail:  # no newline at the end: a crash cut the last write; the next append starts a new line
+        with f:
+            if st.st_size > MAX_FILE:
+                raise ValueError("queue file too large")
+            read, skip, chunk = 0, False, b""
+            while True:
+                chunk = f.readline(MAX_LINE + 1)
+                read += len(chunk)
+                if read > MAX_FILE:
+                    raise ValueError("queue file too large")
+                if not chunk.endswith(b"\n"):
+                    if len(chunk) > MAX_LINE:
+                        skip = True  # an overlong line: drop its pieces up to its newline
+                        continue
+                    break  # end of file; chunk is a tail without its newline, or empty
+                if skip:
+                    self._counts["corrupt"] += 1
+                    skip = False
+                elif chunk != b"\n":  # a blank line is the newline a fresh line starts with: skipped, not counted
+                    self._fold(chunk[:-1], "corrupt")
+        if skip or chunk:  # no newline at the end: a crash cut the last write; the next append starts a new line
             self._fresh_line = True
-        for raw_line in lines:
-            if not raw_line:
-                continue  # the newline a fresh line starts with, after a crash or a failed write
-            line = self._decode(raw_line)
-            if line is None or self._apply(line) is None:
-                self._counts["corrupt"] += 1
-        if tail:
-            line = self._decode(tail)  # whole but for its newline: kept, as it is once the next append ends it
-            if line is None or self._apply(line) is None:
+            if skip:
                 self._counts["torn"] += 1
+            else:
+                self._fold(chunk, "torn")  # whole but for its newline: kept, as it is once the next append ends it
+
+    def _fold(self, raw_line, key):
+        line = self._decode(raw_line)
+        if line is None or self._apply(line) is None:
+            self._counts[key] += 1
 
     def _decode(self, raw_line):
         """A line's JSON object with exactly the keys its state needs, else None."""
@@ -301,7 +343,7 @@ class MediaQueue:
         uid, state = line["u"], line["s"]
         old = self._entries.get(uid)
         if state == "queued":
-            if old is not None:
+            if old is not None or self._open >= MAX_OPEN:
                 return None
             cls, _ = _KINDS[line["k"]]
             record = cls(**line["d"])
@@ -310,9 +352,7 @@ class MediaQueue:
             entry = Entry(uid, line["k"], "queued", record)
             self._open += 1
         else:
-            if old is None or state not in _NEXT.get(old.state, ()):
-                return None
-            if state == "transcribing" and old.kind != "voice":
+            if old is None or not _follows(old.kind, old.state, state):
                 return None
             entry = Entry(uid, old.kind, state, old.descriptor, line.get("t"), line.get("r"))
             if state not in OPEN:
