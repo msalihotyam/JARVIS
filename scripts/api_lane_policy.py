@@ -135,7 +135,8 @@ def eligible(s):
     "files", plus "owned_files" if given) touching nothing protected, and class B or C (the classes
     Conveyor.route sends off-subscription; absent = unmarked = not eligible). Exact built-in types only.
     APIELIGIBLE1: the slice's own scripts/test_durations.d/<id>.json and build/reports/<id>.md (exact
-    strings, id matching SLICE_ID_RE) are bookkeeping and exempt; at least one other file is still required."""
+    strings, id matching SLICE_ID_RE, report path not codex-vetoed) are bookkeeping and exempt; at least one
+    other file is still required."""
     if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] != "T1":
         return False
     files = []
@@ -148,8 +149,9 @@ def eligible(s):
     if type(cls) is not str or cls not in ("B", "C"):
         return False
     sid = s.get("id")
-    own = ((f"scripts/test_durations.d/{sid}.json", f"build/reports/{sid}.md")
-           if type(sid) is str and SLICE_ID_RE.fullmatch(sid) else ())
+    rep = f"build/reports/{sid}.md" if type(sid) is str and SLICE_ID_RE.fullmatch(sid) else ""
+    # APIELIGIBLE1FIX: an id whose report name the codex veto refuses (CON, NUL, CLAUDE, AGENTS, ...) exempts nothing
+    own = (f"scripts/test_durations.d/{sid}.json", rep) if rep and not codex_veto(rep) else ()
     rest = [f for f in files if not (type(f) is str and f in own)]  # exact str: no __eq__ spoofing
     return bool(rest) and not any(protected(f) for f in rest)
 

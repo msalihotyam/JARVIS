@@ -529,6 +529,27 @@ class OwnRecordExemptionTests(unittest.TestCase):  # APIELIGIBLE1
         self.assertTrue(pol.eligible({**self.foo(), "id": long_id, "files": [
             *self.PRODUCT, f"scripts/test_durations.d/{long_id}.json", f"build/reports/{long_id}.md"]}))
 
+    def pair(self, sid):
+        return {**self.foo(), "id": sid, "files": [
+            *self.PRODUCT, f"scripts/test_durations.d/{sid}.json", f"build/reports/{sid}.md"]}
+
+    def test_vetoed_report_name_gives_no_exemption(self):  # APIELIGIBLE1FIX CDX F1: device / instruction names
+        devices = [f"{d}{i}" for d in ("COM", "LPT") for i in range(1, 10)]
+        for sid in ("CON", "PRN", "AUX", "NUL", *devices, "CLAUDE", "AGENTS", "RIOT", "RIOT-X"):
+            with self.subTest(sid=sid):
+                self.assertTrue(pol.SLICE_ID_RE.fullmatch(sid) and pol.ID_RE.fullmatch(sid))  # the id itself is valid
+                self.assertTrue(pol.codex_veto(f"build/reports/{sid}.md"))
+                self.assertFalse(pol.eligible(self.pair(sid)))
+                self.assertFalse(pol.eligible({**self.foo(), "id": sid, "files": [*self.PRODUCT, f"build/reports/{sid}.md"]}))
+                self.assertFalse(pol.eligible({**self.foo(), "id": sid, "files": [
+                    *self.PRODUCT, f"scripts/test_durations.d/{sid}.json"]}))
+
+    def test_near_miss_names_stay_exempt(self):  # APIELIGIBLE1FIX: only the vetoed names lose the exemption
+        for sid in ("CONX", "CON-1", "COM0", "COM10", "LPT0", "NULL", "AUXFIX1", "CLAUDE1", "AGENTS-2"):
+            with self.subTest(sid=sid):
+                self.assertFalse(pol.codex_veto(f"build/reports/{sid}.md"))
+                self.assertTrue(pol.eligible(self.pair(sid)))
+
     def test_protected_paths_still_refused(self):  # A3, N4
         for path in ("scripts/conveyor.py", "scripts/test_durations.json", "scripts/ci.ps1", ".claude/x.md",
                      "data/x", "uv.lock"):
