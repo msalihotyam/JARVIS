@@ -1,6 +1,6 @@
 """TGCLIENT1: the only code that talks to Telegram (Bot API over HTTPS).
 
-Sending, polling and file download with the ADR K1/K4 limits built in: a fixed
+Sending, polling, file download and upload with the ADR K1/K4 limits built in: a fixed
 method allowlist, one host (https://api.telegram.org, port 443), no proxy, no
 redirect, certificate checks on, no retry. The bot token comes from a getter at
 call time, is never kept and never appears in a result, repr or log record;
@@ -13,8 +13,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
+import secrets
 import ssl
+import stat
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -36,6 +39,12 @@ MAX_FILE_PATH = 256
 MAX_ISSUED = 64
 MAX_DETAIL = 200
 CHUNK = 64 * 1024
+UPLOAD_CAPS = {"sendPhoto": 10 * 1024 * 1024, "sendDocument": 20 * 1024 * 1024}
+UPLOAD_FIELDS = {"sendPhoto": "photo", "sendDocument": "document"}
+MAX_DISPLAY_NAME = 255
+BOUNDARY_TRIES = 8
+# Header-breaking characters for a multipart filename: controls, quote, backslash, line breaks.
+_BAD_NAME_CHARS = frozenset('"\\\x7f\x85  ') | frozenset(map(chr, range(32)))
 
 _LOG = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{30,64}", re.ASCII)
@@ -203,14 +212,16 @@ class TelegramClient:
     """Bot API client for one configured chat; it holds a token getter, never a token."""
 
     __slots__ = ("_token_getter", "_chat_id", "_transport", "_timeout", "_max_response",
-                 "_max_download", "_max_retry_after", "_issued")
+                 "_max_download", "_max_retry_after", "_issued", "_store_root")
 
     def __init__(self, token_getter: Callable, chat_id: int, *, transport: Callable | None = None,
                  timeout: float = DEFAULT_TIMEOUT,
                  max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
                  max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
-                 max_retry_after: int = DEFAULT_MAX_RETRY_AFTER) -> None:
+                 max_retry_after: int = DEFAULT_MAX_RETRY_AFTER,
+                 store_root: str | None = None) -> None:
         # No checks here so construction never raises; every call re-checks the config.
+        self._store_root = store_root  # upload reads only files whose real path is inside it
         self._token_getter = token_getter
         self._chat_id = chat_id
         self._transport = _default_transport if transport is None else transport
@@ -232,6 +243,11 @@ class TelegramClient:
 
     def download(self, file_path: object, sink: object) -> Ok | Refused | Failed:
         return self._guard("download", lambda: self._download(file_path, sink))
+
+    def upload(self, method: object, chat_id: object, path: object,
+               display_name: object) -> Ok | Refused:
+        """Send one stored file with sendPhoto or sendDocument; every failure is a Refused."""
+        return self._guard("upload", lambda: self._upload(method, chat_id, path, display_name))
 
     def _guard(self, label: str, run: Callable) -> Ok | Refused | Failed:
         try:
@@ -297,13 +313,14 @@ class TelegramClient:
             return Refused("chat_id_mismatch")
         return None
 
-    def _api(self, method: str, payload: bytes) -> Ok | Refused | Failed:
+    def _api(self, method: str, payload: bytes,
+             content_type: str = "application/json") -> Ok | Refused | Failed:
         token = self._token()
         if token is None:
             return Refused("token_unavailable")
         request = urllib.request.Request(
             f"https://{API_HOST}/bot{token}/{method}", data=payload,
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": content_type}, method="POST")
         result = self._exchange(request, token, self._max_response, None)
         if not isinstance(result, Ok):
             return result
@@ -431,3 +448,89 @@ class TelegramClient:
             except Exception:  # the failure is already the answer
                 pass
         return result
+
+    def _upload(self, method: object, chat_id: object, path: object,
+                display_name: object) -> Ok | Refused:
+        if type(method) is not str or method not in UPLOAD_CAPS:
+            return Refused("method_not_allowed")
+        if (type(display_name) is not str or not 0 < len(display_name) <= MAX_DISPLAY_NAME
+                or any(c in _BAD_NAME_CHARS or "\ud800" <= c <= "\udfff" for c in display_name)):
+            return Refused("bad_display_name")
+        refusal = self._config_refusal() or self._chat_refusal({"chat_id": chat_id})
+        if refusal is not None:
+            return refusal
+        found = self._stored_file(path)
+        if isinstance(found, Refused):
+            return found
+        data = self._read_stored(found, UPLOAD_CAPS[method])
+        if isinstance(data, Refused):
+            return data
+        name = display_name.encode("utf-8")
+        for _ in range(BOUNDARY_TRIES):
+            boundary = secrets.token_hex(16).encode("ascii")
+            if boundary not in data and boundary not in name:
+                break
+        else:
+            return Refused("boundary_collision")
+        field = UPLOAD_FIELDS[method].encode("ascii")
+        body = b"".join((
+            b"--", boundary, b'\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n',
+            str(chat_id).encode("ascii"), b"\r\n--", boundary,
+            b'\r\nContent-Disposition: form-data; name="', field, b'"; filename="', name,
+            b'"\r\nContent-Type: application/octet-stream\r\n\r\n', data,
+            b"\r\n--", boundary, b"--\r\n"))
+        result = self._api(method, body, "multipart/form-data; boundary=" + boundary.decode())
+        if isinstance(result, Failed):  # reason from kind and status only, never the detail
+            return Refused(result.kind if result.status is None
+                           else f"{result.kind}_{result.status}")
+        return result
+
+    def _stored_file(self, path: object) -> str | Refused:
+        """The real path of path when it is a file strictly inside the store root."""
+        root = self._store_root
+        if type(root) is not str or not root or not os.path.isdir(root):
+            return Refused("bad_store_root")
+        if not isinstance(path, (str, os.PathLike)) or type(os.fspath(path)) is not str:
+            return Refused("bad_path")
+        try:
+            real_root = os.path.realpath(root)
+            real = os.path.realpath(path)
+            key_root, key = os.path.normcase(real_root), os.path.normcase(real)
+            inside = key != key_root and os.path.commonpath((key_root, key)) == key_root
+        except (OSError, ValueError):  # NUL in the path, another drive
+            inside = False
+        return real if inside else Refused("path_outside_store")
+
+    def _read_stored(self, real: str, cap: int) -> bytes | Refused:
+        """At most cap bytes of a regular file; over the cap is refused before any request."""
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(real, flags)
+        except OSError:
+            return Refused("file_unreadable")
+        try:
+            info = os.fstat(fd)
+            # A link swapped in after the containment check: recheck and match the opened file.
+            # shortcut: a second swap between these checks still races; close it with a
+            # handle-based final path when anything less trusted can write in the store.
+            if self._stored_file(real) != real or not os.path.samestat(info, os.stat(real)):
+                return Refused("path_outside_store")
+            if not stat.S_ISREG(info.st_mode):
+                return Refused("not_a_file")
+            if info.st_size > cap:
+                return Refused("file_over_cap")
+            parts: list[bytes] = []
+            total = 0
+            while True:  # the file may grow after fstat: read at most cap + 1
+                chunk = os.read(fd, min(CHUNK, cap + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    return Refused("file_over_cap")
+                parts.append(chunk)
+        except OSError:
+            return Refused("file_unreadable")
+        finally:
+            os.close(fd)
+        return b"".join(parts) if total else Refused("empty_file")
