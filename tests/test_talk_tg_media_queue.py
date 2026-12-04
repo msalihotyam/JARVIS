@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pathlib
+import stat
 import tempfile
 import threading
 import unittest
@@ -271,13 +272,11 @@ class CrashTest(Base):
         self.assertRefused(q.get(1), "unreadable")
 
     def test_write_failure_is_refused_and_memory_unchanged(self):
-        q = self.queue(self.state / "missing" / mq.QUEUE_NAME)  # no lock file yet: the first write takes it
-        self.assertRefused(q.put(1, voice()), "write_failed")
-        self.assertRefused(q.get(1), "unknown")
-        q._path.parent.mkdir()
-        self.assertIsInstance(q.put(1, voice()), mq.Entry)
-        q.close()
-        self.assertEqual(self.queue(q._path).counts["corrupt"], 0)  # the fresh-line newline is no corrupt line
+        with mock.patch.object(mq.os, "open", side_effect=OSError("disk")):  # the queue file will not open
+            self.assertRefused(self.q.put(1, voice()), "write_failed")
+        self.assertRefused(self.q.get(1), "unknown")
+        self.assertIsInstance(self.q.put(1, voice()), mq.Entry)
+        self.assertEqual(self.reopen().counts["corrupt"], 0)
 
     def test_appends_stop_at_max_file_and_the_file_still_loads(self):
         self.q.put(1, doc())
@@ -525,20 +524,71 @@ class CrashTest(Base):
             mq._unlock_writer(held)  # what the OS does when that process exits or crashes
         self.assertIsInstance(self.reopen().put(1, doc()), mq.Entry)
 
-    def test_first_write_that_finds_the_lock_held_is_queue_busy(self):
+    def assertNoUnlockedObject(self, path):
+        for q in (self.queue(path), self.queue(path)):  # two objects: neither works unlocked
+            self.assertRefused(q.put(1, voice()), "unreadable")
+            self.assertRefused(q.get(1), "unreadable")
+            self.assertRefused(q.pending(5), "unreadable")
+
+    def test_missing_queue_folder_is_refused_at_open(self):  # F1 A1: no lazy lock
         path = self.state / "missing" / mq.QUEUE_NAME
-        q = self.queue(path)  # no folder, so no lock file: the lock waits for the first write
+        self.assertNoUnlockedObject(path)
+        self.assertFalse(path.parent.exists())
         path.parent.mkdir()
-        held = mq._lock_writer(path)
-        self.assertIsNotNone(held)
-        try:
-            self.assertRefused(q.put(1, voice()), "queue_busy")
-        finally:
-            mq._unlock_writer(held)
-        self.assertRefused(q.put(1, voice()), "queue_busy")  # its memory may be stale: refuses until reopened
-        self.assertFalse(path.exists())
-        q.close()
         self.assertIsInstance(self.queue(path).put(1, voice()), mq.Entry)
+
+    def test_lock_file_that_cannot_be_opened_refuses_the_open(self):  # F1 A2 directory, A3 read-only
+        for name, spoil in (("dir", pathlib.Path.mkdir), ("readonly", lambda p: (p.write_bytes(b""),
+                                                                                  os.chmod(p, stat.S_IREAD)))):
+            with self.subTest(name):
+                path = self.state / name / mq.QUEUE_NAME
+                path.parent.mkdir()
+                lock = pathlib.Path(str(path) + ".lock")
+                spoil(lock)
+                self.addCleanup(os.chmod, lock, stat.S_IREAD | stat.S_IWRITE)
+                self.assertNoUnlockedObject(path)
+                self.assertFalse(path.exists())
+
+    def test_relative_path_is_bound_once_at_open(self):  # F2: a later cwd change moves neither lock nor file
+        self.q.close()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.state)
+        q = self.queue(mq.QUEUE_NAME)
+        os.chdir(self.state.parent)
+        self.assertIsInstance(q.put(1, doc()), mq.Entry)
+        self.assertTrue(self.path.exists())
+        self.assertFalse((self.state.parent / mq.QUEUE_NAME).exists())
+        self.assertRefused(self.queue().get(1), "queue_busy")  # the original path is still the locked one
+
+    def test_refused_path_leaves_no_lock_file(self):  # F3 C1 link parent, C2 queue path is a directory
+        target, via = self.state.parent / "target", self.state.parent / "via"
+        target.mkdir()
+        if os.name == "nt":  # a junction needs no admin right, a symlink does
+            import _winapi
+            _winapi.CreateJunction(str(target), str(via))
+            self.addCleanup(os.rmdir, via)  # removes the junction only
+        else:
+            os.symlink(target, via)
+            self.addCleanup(os.unlink, via)
+        self.assertRefused(self.queue(via / mq.QUEUE_NAME).get(1), "unreadable")
+        self.assertEqual(list(target.iterdir()), [])
+        folder = self.state.parent / "dirq"
+        (folder / mq.QUEUE_NAME).mkdir(parents=True)
+        self.assertRefused(self.queue(folder / mq.QUEUE_NAME).get(1), "unreadable")
+        self.assertEqual(os.listdir(folder), [mq.QUEUE_NAME])
+
+    def test_short_name_alias_shares_the_lock(self):  # F4 D1: 8.3 name of the queue file
+        self.q.put(1, doc())
+        alias = str(self.path)
+        if os.name == "nt":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(alias, buf, 1024):
+                alias = buf.value  # the same name where the volume keeps no 8.3 names
+        before = self.path.read_bytes()
+        self.assertRefused(self.queue(alias).put(2, doc(2)), "queue_busy")
+        self.assertIsNone(mq._lock_writer(alias))
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_second_process_during_a_failing_write_is_refused_at_once_and_loses_nothing(self):
         self.q.put(1, doc())

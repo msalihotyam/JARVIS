@@ -148,10 +148,11 @@ def _lock_writer(path):
 
     The locked fd, or None at once, never a wait, when another handle holds it; OSError when the lock file
     cannot be opened. The OS drops the lock when its holder's handle or process goes, so a lock file left
-    behind by a crash never blocks; the file itself is never deleted.
+    behind by a crash never blocks; the file itself is never deleted. The name comes from the resolved path,
+    so every name of one queue file (an 8.3 short name, another case) meets the same lock.
     """
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-    fd = os.open(os.path.abspath(path) + ".lock", flags, 0o600)
+    fd = os.open(os.path.realpath(path) + ".lock", flags, 0o600)
     try:
         if os.name == "nt":
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # byte 0; the position never moves
@@ -164,6 +165,22 @@ def _lock_writer(path):
         os.close(fd)
         raise
     return fd
+
+
+def _checked(path):
+    """lstat of the absolute queue path (None when no file is there yet); OSError when a parent is a symlink
+    or junction, a parent is missing, or something other than a regular file sits at the path."""
+    for parent in Path(path).parents:
+        got = os.lstat(parent)
+        if stat.S_ISLNK(got.st_mode) or getattr(got, "st_reparse_tag", 0) == _JUNCTION:
+            raise OSError("queue path goes through a link")
+    try:
+        seen = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(seen.st_mode):
+        raise OSError("queue file is not a regular file")
+    return seen
 
 
 def _unlock_writer(fd):
@@ -183,7 +200,8 @@ class MediaQueue:
 
     One MediaQueue per path (K33): it holds the OS lock on <path>.lock from open until close(), so a second
     MediaQueue on the path, in this process or another, refuses every call as queue_busy until the first is
-    closed. A write that still finds the file at another size than this object last left it (a foreign raw
+    closed. The path is made absolute once and checked before the lock file opens; a path whose folder is
+    missing, or whose lock file cannot be opened, is refused unreadable at open. A write that still finds the file at another size than this object last left it (a foreign raw
     append) is refused as file_changed and the object refuses until it is closed and reopened. Usable as a
     context manager; after close() every call is Refused("closed").
     """
@@ -200,18 +218,15 @@ class MediaQueue:
         self._broken = None
         with self._lock:
             try:
-                self._path = Path(path)
-                if os.path.splitdrive(os.path.abspath(self._path))[0].startswith(("\\\\", "//")):
+                self._path = Path(os.path.abspath(path))  # bound once: a later cwd change moves nothing
+                if os.path.splitdrive(self._path)[0].startswith(("\\\\", "//")):
                     self._broken = "path"  # a UNC share: never contacted, no lock file opened
                     return
-                try:
-                    self._held = _lock_writer(self._path)
-                except OSError:
-                    pass  # no lock file yet (its folder is missing): the first write takes the lock
-                else:
-                    if self._held is None:
-                        self._broken = "queue_busy"  # another MediaQueue holds this path
-                        return
+                _checked(self._path)  # before the lock file: a refused path leaves nothing behind
+                self._held = _lock_writer(self._path)  # any OSError (folder missing...) refuses the open
+                if self._held is None:
+                    self._broken = "queue_busy"  # another MediaQueue holds this path
+                    return
                 self._load()
             except Exception:  # noqa: BLE001 - no exception text: it could carry anything
                 self._release()
@@ -339,14 +354,6 @@ class MediaQueue:
         data = json.dumps(line, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
-        if self._held is None:  # the open found no lock file: take the lock now, then hold it until close()
-            try:
-                self._held = _lock_writer(self._path)
-            except OSError:
-                return Refused("write_failed")  # the folder is still missing: nothing landed
-            if self._held is None:  # another MediaQueue took the path first: nothing landed, and this one's
-                self._broken = "queue_busy"  # memory may go stale, so it refuses until closed and reopened
-                return Refused("queue_busy")
         try:
             f, st = self._opened(True)
         except OSError:
@@ -398,17 +405,8 @@ class MediaQueue:
     def _opened(self, write):
         """The queue file opened (append or read), and its fstat; OSError unless it is the one regular file
         lstat saw at the path, reached through no symlink or junction, with no other hard link."""
-        path = os.path.abspath(self._path)
-        for parent in Path(path).parents:
-            got = os.lstat(parent)
-            if stat.S_ISLNK(got.st_mode) or getattr(got, "st_reparse_tag", 0) == _JUNCTION:
-                raise OSError("queue path goes through a link")
-        try:
-            seen = os.lstat(path)
-        except FileNotFoundError:
-            seen = None
-        if seen is not None and not stat.S_ISREG(seen.st_mode):
-            raise OSError("queue file is not a regular file")
+        path = str(self._path)
+        seen = _checked(path)
         created = write and seen is None
         flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOINHERIT", 0)
         if write:
