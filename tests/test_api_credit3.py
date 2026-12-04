@@ -15,6 +15,13 @@ def day(d):
     return datetime(2026, 12, d, tzinfo=timezone.utc).timestamp()
 
 
+def row(path, ts):
+    """One broker ledger row stamped `ts`."""
+    m = cost_mod.Meter(cap=5.0, session="s", clock=lambda: 0.0)
+    m.feed(json.loads(usage_line(100)))
+    cost_mod.write(path, "OLD", m.final({"type": "result", "total_cost_usd": 0.1}), clock=lambda: ts)
+
+
 class Margin(ApiLane):
     def test_margin_values_and_mirror(self):
         self.assertEqual((api.margin(30), api.margin(100)), (2.00, 5.00))
@@ -77,6 +84,20 @@ class Freshness(ApiLane):
         self.snapshot("2026-11-25T00:00:00Z")
         self.no_launch("credit snapshot older than 14 days")
 
+    def test_row_appended_during_the_read_is_not_future(self):  # APICREDIT3FIX F1
+        real, hits = api.read_ledger, []
+
+        def racing(path):  # the broker appends (and the clock moves) while the conveyor reads
+            if not hits:
+                hits.append(1)
+                self.t = NOW + 1
+                row(path, NOW + 1)
+            return real(path)
+        with mock.patch.object(api, "read_ledger", racing):
+            st = self.c.api_state(self.lanes, [], 5.0)
+        self.assertIsNotNone(st)
+        self.assertNotEqual(self.c.api_last, ("CLOSED", "clock went backwards"))
+
 
 class Nag(ApiLane):
     def setUp(self):
@@ -113,6 +134,61 @@ class Nag(ApiLane):
         self.snapshot("2026-12-16T23:00:00Z")
         self.assertEqual(self.decide().kind, "OPEN")
         self.assertEqual(self.pending(), 1)
+
+    def ids(self):
+        return [i for i, _, _ in self.c.attention(self.lanes)]
+
+    def test_unreadable_ledger_does_not_page_twice_a_day(self):  # APICREDIT3FIX F2 as found
+        self.t = day(17)  # expiry-only nag: "max" ends 2026-12-18, the snapshot is 1 h old
+        self.snapshot("2026-12-16T23:00:00Z")
+        p = self.base / api.LEDGER_NAME
+        good = p.read_bytes() if p.exists() else None
+        self.decide()
+        self.assertEqual(self.pending(), 1)
+        p.write_text("{\n", encoding="utf-8")
+        self.c.api_state(self.lanes, [self.slice_()], 5.0)
+        if good is None:
+            p.unlink()
+        else:
+            p.write_bytes(good)
+        self.decide()
+        self.assertEqual(self.pending(), 1)
+        self.assertIn("credit-nag", self.ids())
+
+    def test_nag_cleared_and_raised_again_same_day_pages_once(self):  # APICREDIT3FIX F2: clearing keeps the day
+        self.snapshot("2026-12-02T00:00:00Z")
+        self.decide()
+        self.snapshot("2026-12-09T23:55:00Z")
+        self.decide()
+        self.assertNotIn("credit-nag", self.ids())
+        self.snapshot("2026-12-02T00:00:00Z")
+        self.decide()
+        self.assertEqual(self.pending(), 1)
+        self.assertIn("credit-nag", self.ids())
+
+    def test_pager_without_the_paged_day_does_not_page_again(self):  # APICREDIT3FIX F2: pager file from before
+        self.snapshot("2026-12-02T00:00:00Z")
+        self.c.pager_flag("credit_nag", ["2026-12-10", NOW])
+        self.decide()
+        self.assertEqual(self.pending(), 0)
+        self.assertIn("credit-nag", self.ids())
+
+    def test_nag_clears_after_the_last_expiry(self):  # APICREDIT3FIX F3
+        self.t = day(26)  # "ultra" ends 2026-12-27: its last day is today
+        self.snapshot("2026-12-25T00:00:00Z")
+        self.assertIsNotNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
+        self.assertIn("credit-nag", self.ids())
+        self.t = day(28)  # period over, snapshot 3 days old: nothing is due
+        self.assertIsNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
+        self.assertNotIn("credit-nag", self.ids())
+
+    def test_future_row_still_updates_the_nag(self):  # APICREDIT3FIX F3
+        self.snapshot("2026-12-02T00:00:00Z")
+        row(self.base / api.LEDGER_NAME, NOW + 60)
+        self.assertIsNone(self.c.api_state(self.lanes, [self.slice_()], 5.0))
+        self.assertEqual(self.c.api_last, ("CLOSED", "clock went backwards"))
+        self.assertEqual(self.pending(), 1)
+        self.assertIn("credit-nag", self.ids())
 
     def test_no_secret_in_outputs(self):
         self.snapshot("2026-12-02T00:00:00Z")

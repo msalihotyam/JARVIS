@@ -2560,26 +2560,29 @@ class Conveyor:
     def api_state(self, lanes, ready, cap):
         """APILANE2: decide()'s state from the real sources; None (CLOSED) when one is unreadable."""
         try:
-            now = self.now()
-            t = datetime.fromtimestamp(now, timezone.utc)
-            month0 = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
             ledger = self.base / conveyor_api.LEDGER_NAME
             try:  # APICREDIT3: freshness is a readable ledger, not the snapshot's age
                 rows, ok = conveyor_api.read_ledger(ledger), True
             except conveyor_api.ApiRefused:
                 rows, ok = [], False
+            now = self.now()  # APICREDIT3FIX F1: after the read, so a row appended during it is not "future"
+            t = datetime.fromtimestamp(now, timezone.utc)
+            month0 = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
             if any(r["ts"] > now for r in rows):
                 self.api_note("CLOSED", "clock went backwards")
+                try:  # APICREDIT3FIX F3: the nag still updates; its own fault keeps the reason above
+                    self.api_nag(t.date(), now)
+                except Exception:
+                    pass
                 return None
             spend = sum(r["usd"] for r in rows if r.get("purpose") == api_lane_cost.PURPOSE
                         and type(r.get("ts")) in (int, float) and r["ts"] >= month0
                         and type(r.get("usd")) in (int, float))
-            snap = conveyor_api._credits(self.base, now)
+            snap = self.api_nag(t.date(), now)  # APICREDIT3FIX F3: before daily_target, which raises after the last expiry
             if snap is None:
                 raise conveyor_api.ApiRefused("no credit snapshot")
             spent, target, lefts = conveyor_api.daily_target(self.base, now) if ok else (0.0, 0.0, [])
             age = now - snap["at"]
-            self.api_nag(t.date(), age, lefts)
             raw = self.pace_raw  # (mode, usage, pace line, ramp config) from govern()
             quota = ("unknown" if not raw or raw[1] is None or raw[2] is None
                      else "yes" if self.pace_gate(lanes, "sonnet") or raw[1] > raw[2] else "no")
@@ -2596,18 +2599,28 @@ class Conveyor:
             self.api_note("CLOSED", f"state unreadable: {type(e).__name__}")
             return None
 
-    def api_nag(self, today, age, lefts):
+    def api_nag(self, today, now):
         """APICREDIT3: an old hand snapshot (> 7 days) or a credit within 2 days of expiry asks
-        Salih to re-read the Console balance: one attention entry, at most one page per UTC day."""
-        due = age > CREDIT_NAG_AGE_S or any(0 <= (d - today).days < CREDIT_NAG_DAYS for _, _, d in lefts)
-        flag = self.pager_flag("credit_nag")
+        Salih to re-read the Console balance: one attention entry, at most one page per UTC day.
+        Returns the snapshot it read (None when absent). APICREDIT3FIX: the expiry days come from
+        CREDIT_GRANTS (the same days daily_target lists), so no ledger fault or period end skips the nag."""
+        snap = conveyor_api._credits(self.base, now)
+        if snap is None:
+            return None
+        lasts = [(e - timedelta(days=1)).date() for _, e in conveyor_api.CREDIT_GRANTS.values()]
+        due = now - snap["at"] > CREDIT_NAG_AGE_S or any(0 <= (d - today).days < CREDIT_NAG_DAYS for d in lasts)
+        day, flag = today.isoformat(), self.pager_flag("credit_nag")
+        paged = self.pager_flag("credit_nag_day") or (flag[0] if flag else None)  # an older pager file keeps its day
         if not due:
             if flag:
-                self.pager_flag("credit_nag", False)
-            return
-        if not flag or flag[0] != today.isoformat():
-            self.pager_flag("credit_nag", [today.isoformat(), self.now()])
-            self.page(CREDIT_NAG_TEXT)
+                self.pager_flag("credit_nag", False)  # APICREDIT3FIX F2: credit_nag_day stays, no 2nd page that day
+            return snap
+        if paged != day:
+            self.page(CREDIT_NAG_TEXT)  # APICREDIT3FIX F2: queued before the day is saved
+            self.pager_flag("credit_nag_day", day)
+        if not flag or flag[0] != day:
+            self.pager_flag("credit_nag", [day, self.now()])
+        return snap
 
     def api_launch(self, lanes, slices, view, busy):
         """APILANE2: at most one overflow (api) lane, only with build/conveyor/api_lane.json
