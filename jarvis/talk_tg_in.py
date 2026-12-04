@@ -16,6 +16,10 @@ TGCARDIN1: with the decide, out and redact ports injected, a button press
 core runs its source check: the phone decides plan class only) and gets one
 answerCallbackQuery; only a real decision also gets one "(telefondan)" message.
 Without the ports a press stays a plain "button" count. Nothing is retried.
+TGCARDIN1FIX: each callback update_id is handled once per inbox (a held offset
+refetches it as "button_repeat"); a callback id the outgoing builder refuses is
+never decided; decide returns (verdict, title, secret) and the title is shown
+only when secret is False (a bare (verdict, title) shows the held line).
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ class TgInbox:
         self._offset = None  # last stored offset; None until loaded
         self._fetched = []  # (update_id, is_text) of the last take, ascending
         self._pending = set()  # text update_ids of the last take not yet acked
+        self._pressed = set()  # callback update_ids already handled (decided, stale or malformed)
         # Injected like results (the import guard keeps the builder and redactor modules out): the
         # core's decide port, the outgoing request builder, the redactor. Any one missing: off.
         ports = (decide, out, redact)
@@ -92,6 +97,7 @@ class TgInbox:
         offset = self._load()
         if offset is None:
             return []
+        self._pressed = {uid for uid in self._pressed if uid >= offset}  # Telegram never resends below it
         now = self._clock.now()
         if type(now) is float and now - now == 0:  # finite float seconds, as the raw clock allows
             now = int(now)
@@ -159,6 +165,10 @@ class TgInbox:
             edited = rec is wire.Refusal.INVALID_UPDATE and "edited_message" in update
             return ("edited" if edited else rec.value), None
         if type(rec) is wire.ButtonCallback and self._ports is not None:
+            uid = update["update_id"]
+            if uid in self._pressed:  # a held offset brings it again: no second decide or answer
+                return "button_repeat", None
+            self._pressed.add(uid)  # before _press, so a raise is not retried either
             try:
                 return self._press(update, rec), None
             except Exception:
@@ -196,9 +206,8 @@ class TgInbox:
         if type(sender.get("id")) is not int or sender["id"] != rec.chat_id:
             return "button_sender"
         cid = rec.callback_id
-        if type(cid) is not str or not 0 < len(cid) <= MAX_CALLBACK \
-                or not all("!" <= ch <= "~" for ch in cid):
-            return "button_bad_id"  # nothing can be answered without a valid id
+        if self._build(STALE, kind="answer", callback_query_id=cid) is None:
+            return "button_bad_id"  # the builder's full id rule: what it refuses is never decided
         press, got = _parse(rec.data), None
         if press is not None:
             try:
@@ -206,15 +215,17 @@ class TgInbox:
                                       "choice": press[1], "origin": "phone"})
             except Exception:
                 got = None
-        # Only an exact (verdict, title) is a decision; anything else (refused, a replayed id) is stale.
-        real = type(got) is tuple and len(got) == 2 and type(got[0]) is str and got[0] in _WORDS \
-            and type(got[1]) is str
+        # Only (verdict, title) or (verdict, title, secret: bool) is a decision; anything else
+        # (refused, a replayed id) is stale. The title is shown only when secret is exactly False.
+        real = type(got) is tuple and len(got) in (2, 3) and type(got[0]) is str and got[0] in _WORDS \
+            and type(got[1]) is str and (len(got) == 2 or type(got[2]) is bool)
         word = _WORDS[got[0]] if real else STALE
         self._call(self._build(word, kind="answer", callback_query_id=cid), "answer")
         if not real:
             return "button_stale" if press is not None else "button_bad_data"
         head = word + " (telefondan): "
-        req = self._build(head + self._title(got[1]), kind="text") or self._build(head + HELD, kind="text")
+        shown = self._title(got[1]) if len(got) == 3 and got[2] is False else HELD
+        req = self._build(head + shown, kind="text") or self._build(head + HELD, kind="text")
         self._call(req, "message")
         return "button_" + got[0]
 

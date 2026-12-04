@@ -52,7 +52,7 @@ class Core:
             self.cards = out.cards
         if out.verdict in (talk_card.APPROVED, talk_card.REJECTED):
             self.decisions += 1
-            return (out.verdict.lower(), rec["title"])
+            return (out.verdict.lower(), rec["title"], False)  # card modules store no secret
         return ("refused", out.reason)
 
     def status(self, card_id):
@@ -141,15 +141,76 @@ class PressTest(unittest.TestCase):
         inbox.take(10)
         inbox.take(10)
         self.assertEqual(core.decisions, 1)
-        self.assertEqual([c["id"] for c in core.calls], ["tg.7", "tg.7"])
+        self.assertEqual([c["id"] for c in core.calls], ["tg.7"])
         self.assertEqual(len(client.sent("sendMessage")), 1)
-        self.assertEqual([a["text"] for a in client.sent("answerCallbackQuery")],
-                         ["Onaylandı", tti.STALE])
-        # a restarted inbox with the same update: still one decision
+        self.assertEqual([a["text"] for a in client.sent("answerCallbackQuery")], ["Onaylandı"])
+        self.assertEqual(inbox.counts.get("button_repeat"), 1)
+        # a restarted inbox with the same update: still one decision (the keyed log)
         again = Client([update])
         box(again, core).take(10)
         self.assertEqual(core.decisions, 1)
         self.assertEqual(again.sent("sendMessage"), [])
+
+    def test_held_offset_refetch_handles_each_press_once(self):
+        def boom(req):
+            raise RuntimeError("core down")
+        plan, sec = Core(), Core()
+        ok, locked = plan.card(), sec.card(cls="allowlist")
+        variants = (("decided", plan, ok + ":a", {}, "Onaylandı", 1),
+                    ("stale", sec, locked + ":a", {}, tti.STALE, 0),
+                    ("malformed", plan, "nocolon", {}, tti.STALE, 0),
+                    ("raising", plan, "card-1:a", {"decide": boom}, tti.STALE, 0),
+                    ("answer_failed", Core(), None, {}, "Onaylandı", 1))
+        for name, core, data, ports, word, messages in variants:
+            with self.subTest(name=name):
+                if data is None:
+                    data = core.card() + ":a"
+                batch = [text(5), press(6, data)]
+                client = Client(batch, batch, batch,
+                                answer=tg.Failed("network") if name == "answer_failed" else None)
+                store = Store()
+                inbox = box(client, core, store=store, **ports)
+                before = len(core.calls)
+                items = inbox.take(10)
+                self.assertEqual(inbox.take(10)[0]["id"], "tg.5")  # the unacked text holds the offset
+                self.assertLessEqual(store.offset, 5)
+                self.assertLessEqual(len(core.calls) - before, 1)
+                self.assertEqual([a["text"] for a in client.sent("answerCallbackQuery")], [word])
+                self.assertEqual(len(client.sent("sendMessage")), messages)
+                self.assertEqual(inbox.counts.get("button_repeat"), 1)
+                self.assertTrue(inbox.ack(items[0]["handle"]))
+                self.assertEqual(store.offset, 7)
+                inbox.take(10)
+                self.assertEqual(inbox._pressed, set())  # ids below the offset are dropped
+
+    def test_same_press_twice_in_one_batch_handled_once(self):
+        core = Core()
+        update = press(7, core.card() + ":a")
+        client = Client([update, update])
+        box(client, core).take(10)
+        self.assertLessEqual(len(core.calls), 1)
+        self.assertEqual(len(client.sent("answerCallbackQuery")), 1)
+        self.assertEqual(len(client.sent("sendMessage")), 1)
+
+    def test_secret_flag_decides_what_title_is_shown(self):
+        for reply, shown in ((("approved", "Plan", False), "Plan"), (("approved", "Plan"), tti.HELD),
+                             (("approved", "Plan", True), tti.HELD)):
+            with self.subTest(reply=reply):
+                client = Client([press(7, "card-1:a")])
+                box(client, Core(), decide=lambda req, r=reply: r).take(10)
+                self.assertEqual([m["text"] for m in client.sent("sendMessage")],
+                                 ["Onaylandı (telefondan): " + shown])
+
+    def test_link_like_callback_id_never_decided(self):
+        for cid in ("http://x", "t.me/abc", "www.evil.com", "1.2.3.4", "evil.example/x"):
+            with self.subTest(cid=cid):
+                core = Core()
+                client = Client([press(7, core.card() + ":a", cid=cid)])
+                inbox = box(client, core)
+                inbox.take(10)
+                self.assertEqual(inbox.counts.get("button_bad_id"), 1)
+                self.assertEqual(core.calls, [])
+                self.assertEqual(client.calls, [("getUpdates", client.calls[0][1])])
 
     def test_offset_passes_presses_and_stops_at_unacked_text(self):
         core = Core()
@@ -256,7 +317,8 @@ class PressTest(unittest.TestCase):
         def boom(req):
             raise RuntimeError("core down")
         replies = (None, ("approved",), ("approved", 5), ["approved", "t"], ("maybe", "t"),
-                   ("exists",), ("refused", "x"), "approved", ("approved", "t", "x"))
+                   ("exists",), ("refused", "x"), "approved", ("approved", "t", "x"),
+                   ("approved", "t", 1), ("approved", "t", None), ("approved", "t", False, 1))
         decides = [boom] + [lambda req, r=r: r for r in replies]
         for decide in decides:
             with self.subTest(decide=decide):
