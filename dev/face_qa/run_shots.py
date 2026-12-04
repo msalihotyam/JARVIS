@@ -22,13 +22,15 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from PySide6.QtCore import QCoreApplication, QEvent, QtMsgType, QUrl, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    Property, QCoreApplication, QEvent, QObject, QtMsgType, QUrl, qInstallMessageHandler)
 from PySide6.QtGui import QFontDatabase, QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 import PySide6.QtQuick  # noqa: E402,F401  -- side effect: create() returns a QQuickWindow
 
 from dev.face_qa.compare import MAX_BYTES, Refusal, compare  # noqa: E402
-from dev.face_qa.fake_face import FakeFace  # noqa: E402
+from dev.face_qa.fake_face import FakeFace, _prop  # noqa: E402
+from jarvis.face import view  # noqa: E402
 from jarvis.face.shot_samples import samples  # noqa: E402
 from jarvis.face.tokens import FONT_DIR, as_qml_dict  # noqa: E402
 
@@ -36,6 +38,8 @@ QML = REPO / "jarvis" / "face" / "qml"
 BASELINE = REPO / "dev" / "face_qa" / "baseline"
 _T = as_qml_dict()
 _CARD = (880, 1000)
+SIZES = ((1920, 1080), (1920, 1200))  # the window sizes a canvas sample (f<frame>_) is checked at
+_FULL = SIZES[0]
 # The full-screen layout is not on main (FaceWindow.qml draws neither pane nor rail): each is drawn alone.
 _PANE = (_T["size_pane"], 1080)
 _RAIL = (_T["size_rail"], 1080)
@@ -53,6 +57,29 @@ SURFACES = {  # sample name -> (QML file or None for "no surface", window width,
     "pane_konveyor": ("RightPane.qml", *_PANE),
     "rail_four_topics": ("TopicRail.qml", *_RAIL),
     "status_each_tone": (None, 0, 0),  # main has no header-status surface yet
+    # FACECILA12: canvas frames 1 Main .. 7 Kisayol, drawn at each SIZES entry (default the first).
+    "f1_header_full": ("Header.qml", *_FULL),
+    "f1_header_reader": ("Header.qml", *_FULL),
+    "f1_turn_blocks": ("ReadingView.qml", *_FULL),
+    "f1_salih_long": ("ReadingView.qml", *_FULL),
+    "f1_salih_short": ("ReadingView.qml", *_FULL),
+    "f1_reply_actions": ("ReadingView.qml", *_FULL),
+    "f1_turns_collapsed": ("ReadingView.qml", *_FULL),
+    "f1_turn_read_minutes": ("ReadingView.qml", *_FULL),
+    "f2_card_basis": ("ApprovalCard.qml", *_FULL),
+    "f2_notice_info": ("NoticeBar.qml", *_FULL),
+    "f3_ring_idle": ("StatusRing.qml", *_FULL),
+    "f3_ring_listening": ("StatusRing.qml", *_FULL),
+    "f3_ring_needs_you": ("StatusRing.qml", *_FULL),
+    "f4_rail_recap": ("TopicRail.qml", *_FULL),
+    "f5_composer_idle": ("Composer.qml", *_FULL),
+    "f5_composer_typing": ("Composer.qml", *_FULL),
+    "f5_composer_listening": ("Composer.qml", *_FULL),
+    "f5_composer_understood": ("Composer.qml", *_FULL),
+    "f5_talk_available": ("Composer.qml", *_FULL),
+    "f6_konveyor_quota": ("RightPane.qml", *_FULL),
+    "f7_dock_open": ("RingDock.qml", *_FULL),
+    "f7_dock_closed": ("RingDock.qml", *_FULL),
 }
 _HOSTS = {  # sized from root: the unshown window's contentItem is still 0 x 0
     "ApprovalCard.qml": "ApprovalCard { x: 24; y: 24; width: root.width - 48; card: root.first(face.cards) }",
@@ -62,7 +89,43 @@ _HOSTS = {  # sized from root: the unshown window's contentItem is still 0 x 0
     "RightPane.qml": ("RightPane { height: root.height; kalanlarItem: Component { RemainingTab {} }\n"
                       "  konveyorItem: Component { BoardTab {} } }"),
     "TopicRail.qml": "TopicRail { height: root.height }",
+    "Header.qml": "Header { width: root.width; full: true }",
+    "f1_header_reader": "Header { width: root.width; full: false }",  # a sample name picks its own host
+    "ReadingView.qml": "ReadingView { x: (root.width - width) / 2; width: 720; height: root.height }",
+    "Composer.qml": 'Composer { x: 24; y: root.height - height - 24; width: root.width - 48; variant: "window" }',
+    "RingDock.qml": "RingDock { x: 24; y: 24; width: root.width - 48; height: root.height - 48 }",
+    # frame 3 shows the ring states large; at its dock size a 10px grid sees only the background
+    "StatusRing.qml": ("StatusRing { x: (root.width - size) / 2; y: (root.height - size) / 2; size: 480; "
+                       'mood: typeof face.ring === "string" ? face.ring : "idle" }'),
+    # frame 7 dock, 3x from its corner: the closed dock is a ring and a button, too small for the blank check
+    "f7_dock_open": ("Item { width: root.width; height: root.height; scale: 3; "
+                     "transformOrigin: Item.BottomRight; RingDock {} }"),
+    "f7_dock_closed": ("Item { width: root.width; height: root.height; scale: 3; "
+                       "transformOrigin: Item.BottomRight; RingDock {} }"),
 }
+_COMPOSER = {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
+             "elapsed": -1, "mode": "yazili", "corrections": [], "splitNote": ""}  # view.py's empty composer
+_ROW = {"kind": "text", "who": "", "sourceLabel": "", "time": "", "voiceSeconds": -1, "readMinutes": 0,
+        "blocks": [], "cardId": "", "chips": []}
+
+
+class ShotFace(FakeFace):
+    """FakeFace plus the header, reader, composer and ring bindings the canvas samples read (FACECILA12)."""
+
+    status = Property("QVariantMap", lambda s: {"word": "", "tone": "", **s.get("status", {})}, constant=True)
+    composer = Property("QVariantMap", lambda s: {**_COMPOSER, **s.get("composer", {})}, constant=True)
+    link = _prop("link", str, "ok")
+    talkAvailable = _prop("talkAvailable", bool, False)
+    attachAvailable = _prop("attachAvailable", bool, False)
+    levels = _prop("levels", list, [])
+
+    def __init__(self, values):
+        super().__init__(values)
+        self._rows = view.Rows(self)  # the real list model: ReadingView needs its roles
+        self._rows.apply([{**_ROW, **r, "entryId": str(k)} for k, r in self.get("rows", {}).items()
+                          if isinstance(r, dict)])
+
+    rows = Property(QObject, lambda s: s._rows, constant=True)
 _FIRST = ("function first(m) { var k = m && typeof m === 'object' ? Object.keys(m) : []; "
           "return k.length ? m[k[0]] : ({}) }")
 _HEARD: list[str] = []
@@ -97,13 +160,14 @@ def _flush() -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
-def _draw(name, values, out_dir, qml_dir):
+def _draw(name, values, out_dir, qml_dir, size):
     file, width, height = SURFACES[name]
-    face = FakeFace(values)  # held until teardown ends: the context property does not keep it alive
+    width, height = size or (width, height)
+    face = ShotFace(values)  # held until teardown ends: the context property does not keep it alive
     engine = QQmlEngine()
     engine.rootContext().setContextProperty("face", face)
     host = (f"import QtQuick\nWindow {{ id: root; width: {width}; height: {height}; "
-            f"color: face.tokens.color_base || \"black\"\n  {_FIRST}\n  {_HOSTS[file]}\n}}\n")
+            f"color: face.tokens.color_base || \"black\"\n  {_FIRST}\n  {_HOSTS.get(name) or _HOSTS[file]}\n}}\n")
     comp = QQmlComponent(engine)
     comp.setData(host.encode(), QUrl.fromLocalFile(str(Path(qml_dir) / "ShotHost.qml")))
     window = comp.create()
@@ -124,16 +188,18 @@ def _draw(name, values, out_dir, qml_dir):
     return (path, []) if saved else (None, ["image could not be rendered or saved"])
 
 
-def shoot(name, values, out_dir, qml_dir=QML) -> Shot:
-    """Draw one sample into out_dir/<name>.png -> Shot; never raises."""
+def shoot(name, values, out_dir, qml_dir=QML, size=None) -> Shot:
+    """Draw one sample into out_dir/<name>.png (size: None = its own, else one of SIZES) -> Shot; never raises."""
     try:
         if SURFACES.get(name, (None,))[0] is None:
             return Shot("no surface", (), None)
+        if size is not None and size not in SIZES:
+            return Shot("failed", ("size not offered",), None)
         _ready()
         _HEARD.clear()
         previous = qInstallMessageHandler(_hear)
         try:
-            path, errors = _draw(name, values, out_dir, qml_dir)
+            path, errors = _draw(name, values, out_dir, qml_dir, size)
         finally:
             qInstallMessageHandler(previous)
         problems = tuple(errors) + tuple(_HEARD)

@@ -81,4 +81,111 @@ def samples() -> dict:
             {"word": "Senden bekliyor", "tone": "needs_you"},
             {"word": "Predator'a ulaşılamıyor", "tone": "down"},
         ]},
+        **_canvas(),
+    }
+
+
+# FACECILA12: one sample per canvas surface, named f<frame>_ (1 Main, 2 Durumlar, 3 Halka, 4 Tam, 5 AltCubuk,
+# 6 Konveyor, 7 Kisayol); every text is copied from the canvas frame, no field the view model lacks.
+_LONG = ("Bu şu anki haliyle küçücük bir chat sayfası gibi. Bizim mesajlarımız genelde çok uzun oluyor, o kadar "
+         "küçük satırlara sığmaz; daha okunaklı bir şey lazım. Bir de N6 sırasında kiminle konuşacağım? Bunu "
+         "bitirip doğrudan JARVIS'le konuşmaya başlayayım mı?")
+_SHORT = "Kabuğu ilk kez nasıl açıp bakacağım, bir de N6 sırasında ne değişecek?"
+_ANSWER = ("N6 bitene kadar dosya üzerinden konuşmak seni yavaşlatıyor. Pencere, konuşma servisi ve salt okuma "
+           "sınırlı beyin oturumu hazır olduğunda doğrudan JARVIS'le konuşursun; N6 hatlarda devam eder.")
+_DOCK = "JARVIS'e masaüstünden konuşayım; söylediğim küçük kutuda dursun, okuyup göndereyim."
+
+
+def _s(text):
+    return [{"s": text, "b": False, "i": False, "c": False, "href": ""}]
+
+
+def _b(kind, **given):
+    return {"t": kind, "level": 0, "spans": [], "items": [], "head": [], "rows": [], "align": [], "lang": "",
+            "text": "", **given}
+
+
+def _row(who, at, blocks, source="", voice=-1, minutes=0, kind="text"):
+    return {"kind": kind, "who": who, "sourceLabel": source, "time": at, "voiceSeconds": voice,
+            "readMinutes": minutes, "blocks": blocks, "cardId": "", "chips": []}
+
+
+def _table():
+    return _b("table", head=[_s("Parça"), _s("Ne yapar"), _s("Durum")], align=["", "", ""], rows=[
+        [_s("Pencere"), _s("Uzun metni okunur gösterir"), _s("Tasarımda")],
+        [_s("Konuşma servisi"), _s("Tek kayıt, iki görünüm"), _s("Son düzeltmede")],
+        [_s("Beyin oturumu"), _s("Repoyu yalnız okur"), _s("İncelemede")],
+        [_s("Canlı deneme"), _s("Sınırların canlı kanıtı"), _s("Senin iznini bekliyor")]])
+
+
+def _main_reply():
+    return [_b("h", level=2, spans=_s("Evet: önce yüz ve beyin, N6 yanında sürer")), _b("p", spans=_s(_ANSWER)),
+            _b("h", level=3, spans=_s("En az ne lazım")), _table()]
+
+
+def _composer(state="empty", **given):
+    return {"state": state, "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
+            "elapsed": -1, "mode": "yazili", "corrections": [], "splitNote": "", **given}
+
+
+def _canvas():
+    header = {"status": {"word": "Hazır", "tone": "ok"}, "ring": "idle", "link": "ok"}
+    understood = _composer("understood", text=_LONG, canSend=True, sendReason="",
+                           corrections=[["çağrış", "JARVIS"], ["en altı", "N6"]])
+    return {
+        "f1_header_full": header,
+        "f1_header_reader": dict(header),
+        "f1_turn_blocks": {"rows": {"j2": _row("jarvis", "00:57", [
+            _b("h", level=2, spans=_s("Pencereyi açmak ve ilk bakış")),
+            _b("p", spans=_s("Pencere örnek veriyle kendi başına açılır; hiçbir şeye bağlı değildir. Bakarken üç "
+                             "şeye dikkat et, gerisini ben düzeltirim.")),
+            _b("ol", items=[_s("Uzun bir cevabı kaydırmadan rahat okuyabiliyor musun?"),
+                            _s("Halkanın altı durumu birbirinden ayırt ediliyor mu?"),
+                            _s("Alt çubuktaki düğmelerin hepsine fareyle tek hamlede ulaşıyor musun?")]),
+            _b("code", lang="powershell", text="python -m jarvis.face.shell"),
+            _b("note", text="Not.", spans=_s("Tablo, dosya ya da kod istediğinde sağdaki bölme açılır; konuşma "
+                                             "yerinde kalır.")),
+            _b("p", spans=_s("N6 hatlarda aynı hızla sürer. Değişen tek şey, senin konuştuğun yer: dosya "
+                             "aktarımı yerine bu pencere."))], minutes=3)}},
+        "f1_salih_long": {"rows": {"s1": _row("salih", "00:51", [_b("p", spans=_s(_LONG))], "Telefon", 48)}},
+        "f1_salih_short": {"rows": {"s2": _row("salih", "00:55", [_b("p", spans=_s(_SHORT))])}},
+        "f1_reply_actions": {"rows": {"j1": _row("jarvis", "00:53", [_b("p", spans=_s(_ANSWER))])}},
+        "f1_turns_collapsed": {"rows": {"e1": _row("", "23:10 – 00:40", [], minutes=14, kind="earlier"),
+                                        "s1": _row("salih", "00:51", [_b("p", spans=_s(_LONG))], "Telefon", 48)}},
+        "f1_turn_read_minutes": {"rows": {"j1": _row("jarvis", "00:53", _main_reply(), minutes=2)}},
+        "f2_card_basis": {"cards": {"c4": {**_card("c4", "Plan", _PLAN_TITLE, _PLAN_BODY, True, "4 dk kaldı", True,
+                                                   "", ""), "basisAvailable": True}}},
+        "f2_notice_info": {"notices": {"n3": {"kind": "info", "strong": "Telefon bağlantısı yok.",
+                                              "text": "Yazdıkların kayıtta; bağlanınca sırayla gider.",
+                                              "actionLabel": "", "actionId": ""}}},
+        "f3_ring_idle": {"composer": _composer(), "ring": "idle"},
+        "f3_ring_listening": {"composer": _composer("listening", talkLabel="Bitir", elapsed=12), "ring": "listening"},
+        "f3_ring_needs_you": {"composer": _composer(), "ring": "needs_you"},
+        "f4_rail_recap": {"topics": {"groupLabel": "JARVIS geliştirme", "items": [
+            _topic("t1", "Yeni yüz", "az önce", "Okuma penceresi, halka ve onay kartı taslakta.", current=True),
+            _topic("t2", "N6", "2 saat önce", "Kalan parçalar hatlarda sürüyor."),
+            _topic("t3", "CI hızı", "dün", "Parça sayısı arttı; gölge iş ölçüyor."),
+            _topic("t4", "API kredisi", "", "Günlük tavan kararı açık.", needs_you=True),
+        ]}, "recapAvailable": True},
+        "f5_composer_idle": {"composer": _composer()},
+        "f5_composer_typing": {"composer": _composer("typing", text=_SHORT, canSend=True, sendReason="")},
+        "f5_composer_listening": {"composer": _composer("listening", talkLabel="Bitir", elapsed=12),
+                                  "talkAvailable": True},
+        "f5_composer_understood": {"composer": understood},
+        "f5_talk_available": {"composer": _composer(), "talkAvailable": True},
+        "f6_konveyor_quota": {"pane": {"tab": "konveyor"}, "board": {
+            **_board(), "updatedLabel": "Çalışıyor · 3 dk önce", "lanesMax": "8", "readyLabel": "hazır bekleyen 6 dilim",
+            "waiting": "0", "usagePct": 79, "planPct": 76, "usageLabel": "%79",
+            "usageDetail": "plan çizgisi %76 · sıfırlanmada tahmin %94",
+            "resetLabel": "sıfırlanma Prş 22:00 · 20 sa kaldı", "todayCount": "14",
+            "todayDetail": "dün 16 · önceki gün 17",
+            "lanes": [{"id": "TALKCORE1", "doing": "yazılıyor", "age": "18 dk"},
+                      {"id": "INT-TRAIN70", "doing": "CI bekliyor", "age": "28 dk"}],
+            "idleLabel": "6 hat boşta · sıradaki: BRAINPORT1",
+            "plan": [{"label": "TALKCORE1"}, {"label": "BRAINPORT1"}, {"label": "FACEMD1 · FACEGEO1"},
+                     {"label": "N6"}],
+            "summary": "Yeni yüz ve beyin öne alındı. Büyük konuşma servisi parkta, küçük çekirdek sırada."}},
+        "f7_dock_open": {"composer": _composer("understood", text=_DOCK, canSend=True, sendReason="",
+                                               corrections=[["çağrış", "JARVIS"]]), "ring": "idle"},
+        "f7_dock_closed": {"composer": _composer(), "ring": "idle"},
     }

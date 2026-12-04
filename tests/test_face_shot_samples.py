@@ -91,8 +91,10 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual({key: n["kind"] for key, n in s["notice_secret"]["notices"].items()}, {"n2": "secret"})
 
     def test_names(self):
-        self.assertEqual(set(self.s), NAMES)
-        each(self, sorted(NAMES), lambda name: self.assertIs(type(self.s[name]), dict))
+        canvas = {n for n in self.s if re.fullmatch(r"f[1-7]_[a-z_]+", n)}  # FACECILA12 canvas samples
+        self.assertEqual(len(canvas), 22)
+        self.assertEqual(set(self.s), NAMES | canvas)
+        each(self, sorted(self.s), lambda name: self.assertIs(type(self.s[name]), dict))
 
     def test_every_sample_has_the_contract_shape(self):
         shapes = contract_shapes()
