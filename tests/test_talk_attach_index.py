@@ -129,6 +129,51 @@ class FlowTests(Base):
         self.assertEqual(self.idx.remove("pc", "att_" + "f" * 16), Refused("not_found"))
         self.assertEqual((self.size(), self.idx.pending("pc"), self.idx.pending("nitro")), (before, (a,), ()))
 
+    OWNER = "pc-café-İ"
+    # every near-miss of OWNER is another device: exact match only, no case/space/unicode folding
+    OTHERS = ("nitro", OWNER.upper(), OWNER.lower(), OWNER + " ", " " + OWNER, "pc-café-İ",
+              "pc-ca​fé-İ", OWNER[:-1], OWNER + "x", "pс-café-İ",
+              "ｐｃ-café-İ")
+
+    def owner_state(self, ids):
+        return (self.size(), self.snapshot(self.idx, ids, devices=(self.OWNER,), entries=("m1", "m2")))
+
+    def test_other_device_cannot_remove_bind_or_see_pending(self):
+        recs = self.fill(self.OWNER, 2)
+        ids = [r.attachment_id for r in recs]
+        before = self.owner_state(ids)
+        for dev in self.OTHERS:
+            with self.subTest(dev=dev.encode("unicode_escape")[:80]):
+                self.assertEqual(self.idx.remove(dev, ids[0]), Refused("not_yours"))
+                self.assertEqual(self.idx.bind(dev, "m1"), ())
+                self.assertEqual(self.idx.pending(dev), ())
+                self.assertEqual(self.owner_state(ids), before)
+        for bad in ("", None, 7, b"pc", "pc\n", "\ud800", type("S", (str,), {})(self.OWNER)):
+            with self.subTest(bad=repr(bad)[:80]):
+                self.assertEqual(self.idx.remove(bad, ids[0]), Refused("bad_args"))
+                self.assertEqual(self.idx.bind(bad, "m1"), Refused("bad_args"))
+                self.assertEqual(self.idx.pending(bad), ())
+                self.assertEqual(self.owner_state(ids), before)
+        self.assertEqual(self.open().pending(self.OWNER), tuple(recs))
+        self.assertEqual(self.idx.counts()["written"], 2)
+
+    def test_bind_by_a_device_with_its_own_pending_takes_only_its_own(self):
+        mine = self.fill(self.OWNER, 2)
+        (theirs,) = self.fill("nitro", 1)
+        got = self.idx.bind("nitro", "m2")
+        self.assertEqual([r.attachment_id for r in got], [theirs.attachment_id])
+        self.assertEqual(self.idx.pending(self.OWNER), tuple(mine))
+        self.assertEqual(self.idx.for_entry("m2"), got)
+        # once bound, the owner's records still refuse another device, and a reload agrees
+        self.idx.bind(self.OWNER, "m1")
+        before = self.size()
+        self.assertEqual(self.idx.remove("nitro", mine[0].attachment_id), Refused("not_yours"))
+        self.assertEqual(self.idx.bind("nitro", "m1"), ())
+        self.assertEqual(self.size(), before)
+        again = self.open()
+        self.assertEqual([r.entry_id for r in again.for_entry("m1")], ["m1", "m1"])
+        self.assertEqual((again.pending(self.OWNER), again.pending("nitro")), ((), ()))
+
     def test_bind_sets_entry_and_empties_pending(self):
         a, b = self.fill(n=2)
         (c,) = self.fill("nitro", 1)
