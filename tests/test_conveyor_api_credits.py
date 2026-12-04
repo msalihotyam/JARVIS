@@ -325,17 +325,17 @@ class HardStopTest(Base):
         self.now = d(26)
 
     def test_exactly_left_fits_and_a_micro_dollar_more_refuses(self):
-        self.check(self.now, 30.14)
-        self.refused(lambda: self.check(self.now, 30.140001), "credit exhausted")
+        self.check(self.now, 28.14)  # APICREDIT3: 30.14 left less the 2.00 margin
+        self.refused(lambda: self.check(self.now, 28.140001), "credit exhausted")
 
     def test_todays_open_envelope_holds_count(self):
         self.envelope(20.0, now=self.now)
-        self.refused(lambda: self.envelope(10.15, now=self.now), "credit exhausted")
-        self.envelope(10.14, now=self.now)
+        self.refused(lambda: self.envelope(8.15, now=self.now), "credit exhausted")
+        self.envelope(8.14, now=self.now)
 
     def test_neg_api_caps_never_lift_the_hard_stop(self):
         self.caps(monthly_usd=1000, daily_usd=1000)
-        self.refused(lambda: self.check(self.now, 30.140001), "credit exhausted")
+        self.refused(lambda: self.check(self.now, 28.140001), "credit exhausted")
 
 
 class DailyStopTest(Base):
@@ -402,7 +402,7 @@ class CliTest(Base):
         self.spend((d(3, 1), 1.5))
         rc, out = self.run_cli()
         self.assertEqual(rc, 0)
-        self.assertEqual(out, "today 1.50 / target 9.59 USD | max 98.50 to 2026-12-17 | ultra 130.14 to 2026-12-26\n")
+        self.assertEqual(out, "today 1.50 / target 9.59 USD | margin 11.43 | max 98.50 to 2026-12-17 | ultra 130.14 to 2026-12-26\n")
         self.assertIsNone(api.KEY_RE.search(out))
 
     def test_neg_absent_or_bad_exits_2(self):

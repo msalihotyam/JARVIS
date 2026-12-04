@@ -64,12 +64,15 @@ class ApiLane(Base):
         self.key_value = KEY
         self.base.mkdir(parents=True, exist_ok=True)
         self.switch({"enabled": True, "per_slice_cap_usd": 5.0, "decided_by": "test", "at": "2026-12-09T00:00:00Z"})
-        (self.base / api.CREDITS_NAME).write_text(json.dumps(
-            {"version": 1, "at": "2026-12-09T23:55:00Z", "remaining": {k: v[0] for k, v in api.CREDIT_GRANTS.items()}}))
+        self.snapshot("2026-12-09T23:55:00Z")
         self.c.pace_raw = ("paced", 10.0, 50.0, {"ramp_starts": 2, "ramp_window_min": 15, "ramp_margin_pct": 1.0})
         self.lanes = {}
         self.wt_fail, self.wt_calls = {}, []  # PSFIX F3: "add" / "top" / "head" -> (rc, out) answered instead
         self.c.cmd = self.cmd
+
+    def snapshot(self, at="2026-11-25T00:00:00Z"):  # APICREDIT3: the default is 15 days old: CLOSED/STOP
+        (self.base / api.CREDITS_NAME).write_text(json.dumps(
+            {"version": 1, "at": at, "remaining": {k: v[0] for k, v in api.CREDIT_GRANTS.items()}}))
 
     def cmd(self, args, timeout=120):  # a fake `git worktree add` + its verification; the rest is FakeGit
         a = list(args)
@@ -348,18 +351,18 @@ class TestStop(ApiLane):
 
     def test_decide_stop_while_running_stops_and_requeues(self):
         meter = self.started(FakeProc([usage_line()]))
-        self.t = NOW + 900  # the credit reading is now 1200 s old: stale
+        self.snapshot()  # APICREDIT3: the hand snapshot is now 15 days old
         with mock.patch.object(pol, "decide", wraps=pol.decide) as spy:
             self.c.api_track(self.lanes)
         self.assertFalse(meter.over_cap())
         self.assertAlmostEqual(spy.call_args[0][0]["running_cost_usd"], meter.usd())
         self.assertEqual(self.proc.calls, ["terminate"])
-        self.assertEqual(self.stops(), ["credit reading stale"])
-        self.assert_requeued("credit reading stale")
+        self.assertEqual(self.stops(), ["credit snapshot older than 14 days"])
+        self.assert_requeued("credit snapshot older than 14 days")
 
     def test_child_ignoring_the_stop_is_killed_after_the_grace(self):
         self.started(FakeProc([usage_line()], ignore=True))
-        self.t = NOW + 900
+        self.snapshot()
         self.c.api_track(self.lanes)
         self.c.api_track(self.lanes)
         self.assertEqual(self.proc.calls, ["terminate"])  # inside the grace: still waiting
@@ -369,7 +372,7 @@ class TestStop(ApiLane):
         self.c.api_track(self.lanes)
         self.assertEqual(self.proc.calls, ["terminate", "kill"])
         self.assertEqual(len([e for e in self.events() if e["event"] == "api_lane_kill"]), 1)
-        self.assert_requeued("credit reading stale")
+        self.assert_requeued("credit snapshot older than 14 days")
 
 
 class TestState(ApiLane):
@@ -383,7 +386,8 @@ class TestState(ApiLane):
         self.assertEqual(set(st), pol.KEYS)
         self.assertEqual(st["subscription_blocked"], "no")
         self.assertAlmostEqual(st["envelope_remaining_usd"], max(api.envelopes()["overflow"] - cost.usd, 0.0))
-        self.assertEqual((st["per_slice_cap_usd"], st["lanes_open"], st["reading_age_s"]), (5.0, 0, 300.0))
+        self.assertEqual((st["per_slice_cap_usd"], st["lanes_open"], st["snapshot_age_s"], st["ledger_ok"]),
+                         (5.0, 0, 300.0, True))
         self.assertEqual(st["today"], datetime(2026, 12, 10).date())
         self.assertEqual(st["ready_slices"], [s])
         self.assertEqual({c["remaining_usd"] for c in st["credits"]}, {v[0] for v in api.CREDIT_GRANTS.values()})
@@ -498,7 +502,7 @@ class TestFix2(ApiLane):
                 self.calls.append("kill")
                 raise OSError("access denied")
         self.started(Raising([usage_line()], ignore=True))
-        self.t = NOW + 900
+        self.snapshot()
         self.c.api_track(self.lanes)
         self.t += conveyor.API_STOP_GRACE_S
         self.c.api_track(self.lanes)
@@ -523,7 +527,7 @@ class TestFix2(ApiLane):
 
     def test_f5_slot_held_until_the_child_is_proven_dead(self):
         self.started(Stuck([usage_line()], ignore=True))
-        self.t = NOW + 900  # stale reading: STOP
+        self.snapshot()  # 15-day-old snapshot: STOP
         self.c.api_track(self.lanes)
         self.t += conveyor.API_STOP_GRACE_S
         for _ in range(3):
@@ -534,7 +538,7 @@ class TestFix2(ApiLane):
         self.assertEqual(self.ledger_rows(), [])
         self.assertEqual(len([e for e in self.events() if e["event"] == "api_lane_kill"]), 1)
         self.proc.rc = -9  # now dead
-        self.assert_requeued("credit reading stale")
+        self.assert_requeued("credit snapshot older than 14 days")
 
     def test_f6_failed_booking_is_kept_retried_and_holds_launches(self):
         self.assertTrue(self.launch(self.slice_()))

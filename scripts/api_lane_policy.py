@@ -19,13 +19,14 @@ from typing import NamedTuple
 MODEL_SONNET, MODEL_OPUS, EFFORT = "sonnet", "opus", "high"
 PER_SLICE_CAP_MAX_USD = 20.0  # ON default until the 2026-12-03 review
 MAX_OVERFLOW_LANES = 1  # ON default until the 2026-12-03 review
-FRESH_S = 900  # a credit reading older than 15 minutes is stale
+SNAPSHOT_MAX_S = 14 * 86400  # APICREDIT3: a hand credit snapshot older than 14 days closes
+MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: mirror of conveyor_api.margin (a test proves it)
 MONTH_END_DAYS = 5  # the pre-EARLY_FROM month-end rule only
 MONTH_END_LAST_DAY = date(2026, 12, 27)  # from this day the month-end/K28 open rule is inert
 EARLY_FROM = date(2026, 12, 3)  # K28 (Salih, 2026-12-03): the month-end rule pulled forward
 OPUS_DAYS = 3  # K28: opus only within 3 days of a December 2026 credit's expiry
 KEYS = frozenset({"subscription_blocked", "ready_slices", "envelope_remaining_usd", "per_slice_cap_usd",
-                  "lanes_open", "running_cost_usd", "credits", "reading_age_s", "today",
+                  "lanes_open", "running_cost_usd", "credits", "ledger_ok", "snapshot_age_s", "today",
                   "today_spent_usd", "daily_target_usd"})
 CREDIT_KEYS = frozenset({"remaining_usd", "expires"})
 
@@ -36,6 +37,11 @@ class Decision(NamedTuple):
     model: str = ""
     effort: str = ""
     slice_id: str = ""
+
+
+def margin(left):
+    """max(5% of the credit total, 2.00 USD), taken off before any comparison."""
+    return max(MARGIN_SHARE * left, MARGIN_MIN_USD)
 
 
 def closed(reason):
@@ -219,11 +225,13 @@ def _decide(st):
         return closed("today unreadable")
     if today < EPOCH:
         return closed("clock went backwards")
-    age = st["reading_age_s"]
+    age = st["snapshot_age_s"]
     if type(age) in (int, float) and age < 0:
         return closed("clock went backwards")
+    if st["ledger_ok"] is not True:  # APICREDIT3: freshness comes from a readable ledger
+        return closed("ledger unreadable")
     age, env, cap, cost, spent, target = (_num(st[k]) for k in (
-        "reading_age_s", "envelope_remaining_usd", "per_slice_cap_usd", "running_cost_usd", "today_spent_usd",
+        "snapshot_age_s", "envelope_remaining_usd", "per_slice_cap_usd", "running_cost_usd", "today_spent_usd",
         "daily_target_usd"))
     lanes = st["lanes_open"]
     credits = _credits(st["credits"])
@@ -236,8 +244,9 @@ def _decide(st):
         return closed("per-slice cap out of range")
     if type(slices) is not list:
         return closed("ready slices unreadable")
-    stale = age > FRESH_S
+    old = age > SNAPSHOT_MAX_S
     usable = sum(left for left, exp in credits if exp >= today)
+    usable -= margin(usable)
     if cost >= cap:  # spend at the cap never (re)opens, whatever the lane count says
         return stop("per-slice cap reached")
     if lanes > 0:  # an overflow lane is running: only STOP or hold
@@ -247,13 +256,13 @@ def _decide(st):
             return stop("envelope exhausted")
         if usable <= 0:
             return stop("credit exhausted")
-        if stale:
-            return stop("credit reading stale")
+        if old:
+            return stop("credit snapshot older than 14 days")
         if spent >= 2 * target:  # K28: past 1x only blocks the next OPEN; the running slice finishes
             return stop("daily stop: 2x target")
         return closed(HOLD)
-    if stale:
-        return closed("credit reading stale")
+    if old:
+        return closed("credit snapshot older than 14 days")
     if env < cap:
         return closed("envelope below per-slice cap")
     if usable < cap:

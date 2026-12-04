@@ -30,7 +30,8 @@ SLICE = {"id": "X1", "tier": "T1", "class": "B", "files": ["jarvis/x.py", "tests
 def state(**kw):
     st = {"subscription_blocked": "yes", "ready_slices": [dict(SLICE)], "envelope_remaining_usd": 100.0,
           "per_slice_cap_usd": 20.0, "lanes_open": 0, "running_cost_usd": 0.0,
-          "credits": [{"remaining_usd": 50.0, "expires": date(2027, 3, 1)}], "reading_age_s": 60, "today": TODAY,
+          "credits": [{"remaining_usd": 50.0, "expires": date(2027, 3, 1)}], "ledger_ok": True, "snapshot_age_s": 60,
+          "today": TODAY,
           "today_spent_usd": 0.0, "daily_target_usd": 30.0}
     st.update(kw)
     return st
@@ -113,7 +114,7 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_each_missing_open_condition_closes(self):  # A2, A6
         for kw in ({"subscription_blocked": "no"}, {"subscription_blocked": "unknown"}, {"ready_slices": []},
-                   {"envelope_remaining_usd": 19.99}, {"lanes_open": 1}, {"reading_age_s": pol.FRESH_S + 1},
+                   {"envelope_remaining_usd": 19.99}, {"lanes_open": 1}, {"snapshot_age_s": pol.SNAPSHOT_MAX_S + 1}, {"ledger_ok": False},
                    {"credits": [{"remaining_usd": 19.0, "expires": date(2027, 1, 5)}]},
                    {"credits": [{"remaining_usd": 90.0, "expires": date(2026, 11, 26)}]}):  # expired lot
             with self.subTest(kw=kw):
@@ -145,7 +146,8 @@ class AcceptanceTests(unittest.TestCase):
     def test_stop_conditions_with_a_lane_open(self):  # A5, A6
         for kw, why in (({"running_cost_usd": 20.0}, "per-slice cap reached"),
                         ({"envelope_remaining_usd": 0.0}, "envelope exhausted"),
-                        ({"reading_age_s": pol.FRESH_S + 1}, "credit reading stale"),
+                        ({"snapshot_age_s": pol.SNAPSHOT_MAX_S + 1}, "credit snapshot older than 14 days"),
+                        ({"ledger_ok": False}, "ledger unreadable"),
                         ({"credits": []}, "credit exhausted"),
                         ({"lanes_open": 2}, "too many overflow lanes")):
             with self.subTest(kw=kw):
@@ -156,17 +158,17 @@ class AcceptanceTests(unittest.TestCase):
 
 class UnknownInputTests(unittest.TestCase):  # N1
     def test_hostile_numbers_in_every_numeric_field(self):  # unreadable lane count = STOP (CLREV F1)
-        for key in ("envelope_remaining_usd", "per_slice_cap_usd", "lanes_open", "running_cost_usd", "reading_age_s"):
+        for key in ("envelope_remaining_usd", "per_slice_cap_usd", "lanes_open", "running_cost_usd", "snapshot_age_s"):
             want = "STOP" if key == "lanes_open" else "CLOSED"
             adversarial.each(self, adversarial.HOSTILE_NUMBERS,
                              lambda v, k=key, w=want: self.assertEqual(pol.decide(state(**{k: v})).kind, w))
 
     def test_unknown_input_with_a_lane_open_stops(self):  # CLREV F1
-        for key in ("envelope_remaining_usd", "per_slice_cap_usd", "running_cost_usd", "reading_age_s"):
+        for key in ("envelope_remaining_usd", "per_slice_cap_usd", "running_cost_usd", "snapshot_age_s"):
             adversarial.each(self, adversarial.HOSTILE_NUMBERS,
                              lambda v, k=key: self.assertEqual(pol.decide(state(lanes_open=1, **{k: v})).kind, "STOP"))
         for kw in ({"subscription_blocked": "YES"}, {"subscription_blocked": None}, {"today": None},
-                   {"today": date(2026, 11, 25)}, {"reading_age_s": -1}, {"credits": None}, {"ready_slices": None},
+                   {"today": date(2026, 11, 25)}, {"snapshot_age_s": -1}, {"ledger_ok": None}, {"ledger_ok": 1}, {"credits": None}, {"ready_slices": None},
                    {"per_slice_cap_usd": 0}, {"per_slice_cap_usd": 20.01},
                    {"credits": [{"remaining_usd": 50.0, "expires": "2027-01-01"}]}):
             with self.subTest(kw=kw):
@@ -206,7 +208,7 @@ class UnknownInputTests(unittest.TestCase):  # N1
     def test_subclass_values_never_read_as_valid(self):  # CDX F1
         good_lot = {"remaining_usd": 50.0, "expires": date(2027, 3, 1)}
         for kw in ({"envelope_remaining_usd": IntSub(100)}, {"per_slice_cap_usd": FloatSub(20.0)},
-                   {"running_cost_usd": IntSub(0)}, {"reading_age_s": IntSub(60)},
+                   {"running_cost_usd": IntSub(0)}, {"snapshot_age_s": IntSub(60)},
                    {"credits": [DictSub(good_lot)]}, {"credits": ListSub([good_lot])},
                    {"credits": [{**good_lot, "remaining_usd": IntSub(50)}]},
                    {"subscription_blocked": EqStr("x")}, {"ready_slices": [DictSub(SLICE)]},
@@ -304,7 +306,7 @@ class TruthTableTests(unittest.TestCase):  # N3, A6, N5
             make = late_state if late else state
             d = pol.decide(make(subscription_blocked=blocked, lanes_open=lanes,
                                 ready_slices=[{**SLICE, "model": "opus", "tier": "T1" if elig else "T2"}],
-                                envelope_remaining_usd=100.0 if env else 10.0, reading_age_s=60 if fresh else 1000,
+                                envelope_remaining_usd=100.0 if env else 10.0, snapshot_age_s=60 if fresh else pol.SNAPSHOT_MAX_S + 1,
                                 today_spent_usd=daily[day][0], daily_target_usd=daily[day][1]))
             want = ((blocked == "yes" or (late and blocked == "no")) and elig and env and lanes == 0 and fresh
                     and day == "ok")
@@ -334,10 +336,10 @@ class DateTests(unittest.TestCase):  # N4
                 self.assertEqual(d.kind, "CLOSED")
 
     def test_clock_going_backwards_closes(self):
-        for kw in ({"reading_age_s": -1}, {"reading_age_s": -0.5}, {"today": date(2026, 11, 25)}):
+        for kw in ({"snapshot_age_s": -1}, {"snapshot_age_s": -0.5}, {"today": date(2026, 11, 25)}):
             with self.subTest(kw=kw):
                 self.assertEqual(pol.decide(state(**kw)), pol.closed("clock went backwards"))
-        self.assertEqual(pol.decide(late_state(reading_age_s=-1)).kind, "CLOSED")
+        self.assertEqual(pol.decide(late_state(snapshot_age_s=-1)).kind, "CLOSED")
 
 
 class ModelTests(unittest.TestCase):  # N5
@@ -422,7 +424,7 @@ class K28DateTests(unittest.TestCase):  # APILANE1B A2, N2
             return [{"remaining_usd": r, "expires": e} for r, e in lots]
         big_2027 = (500.0, date(2027, 1, 5))
         closed_rows = (
-            (20.0, dec((20.0, date(2026, 12, 31)))),  # V1 at cap
+            (20.0, dec((20.0, date(2026, 12, 31)), big_2027)),  # V1 at cap (APICREDIT3: big lot covers the margin)
             (20.0, dec((19.99, date(2026, 12, 31)), big_2027)),  # V2 under cap
             (20.0, dec((0.01, date(2026, 12, 31)), big_2027)),  # V4 tiny December lot + non-December money
             (20.0, dec((15.0, date(2026, 12, 20)), (15.0, date(2026, 12, 31)), big_2027)),  # V5 per lot, not summed
@@ -438,9 +440,9 @@ class K28DateTests(unittest.TestCase):  # APILANE1B A2, N2
             # V9 quota "yes" does not need the December margin
             self.assertEqual(pol.decide(state(today=date(2026, 12, day), credits=dec((20.0, date(2026, 12, 31)),
                                                                                     big_2027))).kind, "OPEN")
-        for cap, credits, today in ((20.0, dec((20.01, date(2026, 12, 31))), date(2026, 12, 20)),  # V3
-                                    (5.0, dec((5.01, date(2026, 12, 31))), date(2026, 12, 20)),  # V6
-                                    (20.0, dec((20.01, date(2026, 12, 10))), date(2026, 12, 10))):  # V7 expires today
+        for cap, credits, today in ((20.0, dec((20.01, date(2026, 12, 31)), big_2027), date(2026, 12, 20)),  # V3 (+big: margin)
+                                    (5.0, dec((5.01, date(2026, 12, 31)), big_2027), date(2026, 12, 20)),  # V6
+                                    (20.0, dec((20.01, date(2026, 12, 10)), big_2027), date(2026, 12, 10))):  # V7 expires today
             with self.subTest(cap=cap, credits=credits, today=today):
                 self.assertEqual(pol.decide(state(subscription_blocked="no", today=today, per_slice_cap_usd=cap,
                                                   credits=credits)).kind, "OPEN")
@@ -448,7 +450,7 @@ class K28DateTests(unittest.TestCase):  # APILANE1B A2, N2
     def test_quota_unknown_and_clock_backwards_still_close(self):
         at = {"today": date(2026, 12, 10), "credits": DEC31}
         self.assertEqual(pol.decide(state(subscription_blocked="unknown", **at)), pol.closed("quota line unknown"))
-        self.assertEqual(pol.decide(state(subscription_blocked="no", **{**at, "reading_age_s": -1})),
+        self.assertEqual(pol.decide(state(subscription_blocked="no", **{**at, "snapshot_age_s": -1})),
                          pol.closed("clock went backwards"))
         self.assertEqual(pol.decide(state(subscription_blocked="no", today=date(2026, 11, 25), credits=DEC31)),
                          pol.closed("clock went backwards"))

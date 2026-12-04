@@ -35,6 +35,7 @@ CREDIT_END = datetime(2026, 12, 18, tzinfo=timezone.utc)  # credit expiry; refus
 CREDIT_GRANTS = {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
                  "ultra": (130.14, datetime(2026, 12, 27, tzinfo=timezone.utc))}
 CREDITS_NAME = "api_credits.json"
+MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: kept off the credit total before any comparison
 METER_PRICES = {**PRICES, "claude-opus-5-5": (4.0, 20.0)}  # the lane meter only; send/submit/call keep PRICES
 MAX_TOKENS_CAP = 8192
 PURPOSE_MAX = 80
@@ -339,6 +340,11 @@ def _lefts(snap, rows, when):
     return out
 
 
+def margin(left):
+    """APICREDIT3: the safety margin taken off the credit total: max(5% of it, 2.00 USD)."""
+    return max(MARGIN_SHARE * left, MARGIN_MIN_USD)
+
+
 def credit_left(root, now, rows):
     """[(name, left USD, expires)] in expiry order; refuses when the snapshot is absent or invalid."""
     snap = _credits(root, now)
@@ -369,6 +375,7 @@ def _check_credits(root, now, rows, snap, est):
     o = _override(root)
     day0, today, target, lefts = _day(now, rows, snap)
     left = sum(v for _, v, _ in lefts)
+    left -= margin(left)  # APICREDIT3: the hand snapshot is only as exact as the reading
     if round(left - est, 6) < 0:  # compared at the ledger's 1e-6
         raise ApiRefused(f"credit exhausted: left {left:.4f} < est {est:.4f} USD")
     if "monthly_usd" in o:
@@ -1038,7 +1045,7 @@ def main(argv=None):
         except ApiRefused as e:
             print(f"refused: {e}")
             return 2
-        print(f"today {today:.2f} / target {target:.2f} USD | "
+        print(f"today {today:.2f} / target {target:.2f} USD | margin {margin(sum(v for _, v, _ in lefts)):.2f} | "
               + " | ".join(f"{k} {v:.2f} to {d.isoformat()}" for k, v, d in lefts))
         return 0
     if len(a) != 2 or a[0] != "report":

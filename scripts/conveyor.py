@@ -362,6 +362,8 @@ RESET_DONE_ID = "quota-reset"
 # Version pin (CONVPIN): pace.json "claude_version" set -> dispatch only when `claude --version`
 # equals it; absent -> no check. Mismatch/unreadable: nothing is sent, no lane is failed.
 CC_VERSION_ID = "cc-version"  # attention id (and ack file)
+CREDIT_NAG_ID, CREDIT_NAG_TEXT = "credit-nag", "Console bakiyesini oku"  # APICREDIT3: hand snapshot due
+CREDIT_NAG_AGE_S, CREDIT_NAG_DAYS = 7 * 86400, 2  # snapshot older than 7 days, or a credit within 2 days of expiry
 # RMREADALERT: claude rm refused for an unreadable ~/.claude/jobs/<id>/state.json (or worktree dir):
 # one global item instead of one per lane, paged at most once per REGISTRY_PAGE_S
 CLEANUP_REGISTRY_ID = "cleanup-registry"
@@ -2562,11 +2564,22 @@ class Conveyor:
             t = datetime.fromtimestamp(now, timezone.utc)
             month0 = t.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
             ledger = self.base / conveyor_api.LEDGER_NAME
-            rows = conveyor_api.read_ledger(ledger) if ledger.exists() else []
+            try:  # APICREDIT3: freshness is a readable ledger, not the snapshot's age
+                rows, ok = conveyor_api.read_ledger(ledger), True
+            except conveyor_api.ApiRefused:
+                rows, ok = [], False
+            if any(r["ts"] > now for r in rows):
+                self.api_note("CLOSED", "clock went backwards")
+                return None
             spend = sum(r["usd"] for r in rows if r.get("purpose") == api_lane_cost.PURPOSE
                         and type(r.get("ts")) in (int, float) and r["ts"] >= month0
                         and type(r.get("usd")) in (int, float))
-            spent, target, lefts = conveyor_api.daily_target(self.base, now)
+            snap = conveyor_api._credits(self.base, now)
+            if snap is None:
+                raise conveyor_api.ApiRefused("no credit snapshot")
+            spent, target, lefts = conveyor_api.daily_target(self.base, now) if ok else (0.0, 0.0, [])
+            age = now - snap["at"]
+            self.api_nag(t.date(), age, lefts)
             raw = self.pace_raw  # (mode, usage, pace line, ramp config) from govern()
             quota = ("unknown" if not raw or raw[1] is None or raw[2] is None
                      else "yes" if self.pace_gate(lanes, "sonnet") or raw[1] > raw[2] else "no")
@@ -2577,11 +2590,24 @@ class Conveyor:
                     "running_cost_usd": sum(max(m.usd(), m.cost.usd if m.cost else 0.0)  # what over_cap() compares
                                             for _, m, _ in self.api_proc.values()),
                     "credits": [{"remaining_usd": v, "expires": d} for _, v, d in lefts],
-                    "reading_age_s": now - conveyor_api._credits(self.base, now)["at"],
+                    "ledger_ok": ok, "snapshot_age_s": age,
                     "today": t.date(), "today_spent_usd": spent, "daily_target_usd": target}
         except Exception as e:  # the type only: a broker message may quote a file
             self.api_note("CLOSED", f"state unreadable: {type(e).__name__}")
             return None
+
+    def api_nag(self, today, age, lefts):
+        """APICREDIT3: an old hand snapshot (> 7 days) or a credit within 2 days of expiry asks
+        Salih to re-read the Console balance: one attention entry, at most one page per UTC day."""
+        due = age > CREDIT_NAG_AGE_S or any(0 <= (d - today).days < CREDIT_NAG_DAYS for _, _, d in lefts)
+        flag = self.pager_flag("credit_nag")
+        if not due:
+            if flag:
+                self.pager_flag("credit_nag", False)
+            return
+        if not flag or flag[0] != today.isoformat():
+            self.pager_flag("credit_nag", [today.isoformat(), self.now()])
+            self.page(CREDIT_NAG_TEXT)
 
     def api_launch(self, lanes, slices, view, busy):
         """APILANE2: at most one overflow (api) lane, only with build/conveyor/api_lane.json
@@ -5355,6 +5381,10 @@ class Conveyor:
         cc = self.pager_flag("cc_version")
         if cc:
             items.append((CC_VERSION_ID, f"cc-version: {cc[0]}", cc[1]))
+        nag = self.pager_flag("credit_nag")
+        if nag:
+            items.append((CREDIT_NAG_ID, CREDIT_NAG_TEXT, nag[1]))
+            self.quiet.add(CREDIT_NAG_ID)  # paged by api_nag, once per UTC day
         fail = self.pager_flag("power_switch_fail")
         if fail:
             items.append((POWER_SWITCH_ID, f"güç planı değişmedi ({fail[0]})", fail[1]))
