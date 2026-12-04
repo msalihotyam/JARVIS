@@ -5,11 +5,14 @@ waits on a download. A later worker moves each entry queued -> fetching -> trans
 done(item) | failed(reason) and feeds done items to the inbox merge as a third raw source.
 
 The file is append-only JSONL under talk/state, one line per transition, replayed when the service
-restarts. A torn last line (a crash mid-write) is ignored and counted; any other unreadable line is skipped
-and counted. No public method raises: a refusal is Refused(reason) with one ASCII reason word.
+restarts. A torn last line (a crash mid-write) is ignored and counted; any other unreadable line (a blank one
+too) is skipped and counted. After a restart the worker resumes unfinished(), and the core pages finished()
+by update_id to offer each done item again (it dedupes by item id). No public method raises: a refusal is
+Refused(reason) with one ASCII reason word.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import re
@@ -42,6 +45,11 @@ _KINDS = {
                                          ("caption", _OPT))),
 }
 _REASON = re.compile(r"[a-z0-9_]{1,40}", re.ASCII)
+# One entry's longest finish (fetching, transcribing, done with every text char escaped to 12 bytes): a put
+# keeps this much room per open entry, so an accepted entry can always finish.
+_RESERVE = 12 * MAX_TEXT + 256
+_JUNCTION = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+_LOCK = threading.Lock()  # shared by every instance: two objects on one file never interleave a write
 
 
 @dataclass(frozen=True)
@@ -132,21 +140,27 @@ def _no_constant(_):
 class MediaQueue:
     """The queue file at path (talk/state/QUEUE_NAME in the service); thread-safe, never raises.
 
-    One MediaQueue per path: the service's single-instance lock is what keeps a second writer off the file.
+    One MediaQueue per path: a write that finds the file at another size than this object last left it
+    (another writer, in this process or not) is refused as file_changed and the object refuses until reload.
     """
 
     def __init__(self, path):
-        self._lock = threading.Lock()
+        self._lock = _LOCK
         self._entries = {}  # update_id -> Entry, in put order
         self._open = 0
+        self._end = 0  # the file size this object last read or wrote
         self._fresh_line = False  # the file ends mid-line: the next append starts a new one
         self._counts = dict.fromkeys(COUNT_KEYS, 0)
         self._broken = None
-        try:
-            self._path = Path(path)
-            self._load()
-        except Exception:  # noqa: BLE001 - no exception text: it could carry anything
-            self._entries, self._open, self._broken = {}, 0, "unreadable"
+        with self._lock:
+            try:
+                self._path = Path(path)
+                if os.path.splitdrive(os.path.abspath(self._path))[0].startswith(("\\\\", "//")):
+                    self._broken = "path"  # a UNC share: never contacted
+                else:
+                    self._load()
+            except Exception:  # noqa: BLE001 - no exception text: it could carry anything
+                self._entries, self._open, self._broken = {}, 0, "unreadable"
 
     @property
     def counts(self):
@@ -169,6 +183,13 @@ class MediaQueue:
     def unfinished(self, limit):
         """Up to limit entries started but not finished (fetching, transcribing), oldest put first: resume these."""
         return self._call(self._listed, limit, ("fetching", "transcribing"))
+
+    def finished(self, after, limit):
+        """Up to limit done or failed entries with update_id above after (-1 from the start), lowest first.
+
+        The paging cursor is the last update_id a page returned; restart recovery pages to the end.
+        """
+        return self._call(self._finished, after, limit)
 
     def get(self, update_id):
         """The entry for update_id, or Refused("unknown")."""
@@ -198,7 +219,7 @@ class MediaQueue:
             return self._entries[uid]
         if self._open >= MAX_OPEN:
             return Refused("queue_full")
-        return self._write({"u": uid, "s": "queued", "k": kind, "d": fields})
+        return self._write({"u": uid, "s": "queued", "k": kind, "d": fields}, (self._open + 1) * _RESERVE)
 
     def _move(self, uid, state, text, reason):
         if not _uid_ok(uid):
@@ -227,58 +248,107 @@ class MediaQueue:
             return Refused("limit")
         return [e for e in self._entries.values() if e.state in states][:limit]
 
+    def _finished(self, after, limit):
+        if type(after) is not int or not (after == -1 or _uid_ok(after)):
+            return Refused("after")
+        if type(limit) is not int or not 0 <= limit <= MAX_OPEN:  # one page is bounded; the cursor reaches the rest
+            return Refused("limit")
+        uids = heapq.nsmallest(limit, (u for u, e in self._entries.items() if u > after and e.state not in OPEN))
+        return [self._entries[u] for u in uids]
+
     def _get(self, uid):
         return self._entries.get(uid, Refused("unknown")) if _uid_ok(uid) else Refused("update_id")
 
-    def _write(self, line):
+    def _write(self, line, room=0):
+        """Append one line; room is the space past it that must stay free (a put keeps its finishes' room)."""
         data = json.dumps(line, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
         data = (b"\n" if self._fresh_line else b"") + data + b"\n"
         try:
-            f, st = self._opened("ab", 0)
+            f, st = self._opened(True)
         except OSError:
             return Refused("write_failed")  # nothing landed
-        with f:
-            if st.st_size + len(data) > MAX_FILE:
-                return Refused("file_full")  # past MAX_FILE the file would no longer load
+        try:
+            refused = self._append(f, st, data, room)
+        finally:
             try:
-                if f.write(data) != len(data):
-                    raise OSError("short write")
-                os.fsync(f.fileno())
-            except OSError:
-                try:  # a part may have landed: cut it off, so the file holds only what memory holds
-                    os.ftruncate(f.fileno(), st.st_size)
-                    os.fsync(f.fileno())
-                except OSError:
-                    self._broken = "write_failed"  # the file may hold a line memory lacks: refuse until reload
-                return Refused("write_failed")
+                f.close()
+            except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
+                self._broken = "write_failed"
+        if refused is not None:
+            return refused
+        self._end = st.st_size + len(data)
         self._fresh_line = False
         self._counts["written"] += 1
-        return self._apply(line)
+        return self._apply(line)  # durable, so memory holds it even when close failed
 
-    def _opened(self, mode, buffering):
-        """The queue file opened, and its fstat; OSError unless it is the regular file lstat saw at the path."""
+    def _append(self, f, st, data, room):
+        """None once data is durable at the end of f, else Refused with the file as it was."""
+        if st.st_size != self._end:
+            self._broken = "file_changed"  # another writer appended: this object's view is stale until reload
+            return Refused("file_changed")
+        if st.st_size + len(data) + room > MAX_FILE:
+            return Refused("file_full")  # past MAX_FILE the file would no longer load
         try:
-            seen = os.lstat(self._path)
+            if f.write(data) != len(data):
+                raise OSError("short write")
+            os.fsync(f.fileno())
+        except OSError:
+            try:  # a part may have landed: cut it off, so the file holds only what memory holds
+                os.ftruncate(f.fileno(), st.st_size)
+                os.fsync(f.fileno())
+            except OSError:
+                self._broken = "write_failed"  # the file may hold a line memory lacks: refuse until reload
+            return Refused("write_failed")
+        return None
+
+    def _opened(self, write):
+        """The queue file opened (append or read), and its fstat; OSError unless it is the one regular file
+        lstat saw at the path, reached through no symlink or junction, with no other hard link."""
+        path = os.path.abspath(self._path)
+        for parent in Path(path).parents:
+            got = os.lstat(parent)
+            if stat.S_ISLNK(got.st_mode) or getattr(got, "st_reparse_tag", 0) == _JUNCTION:
+                raise OSError("queue path goes through a link")
+        try:
+            seen = os.lstat(path)
         except FileNotFoundError:
             seen = None
         if seen is not None and not stat.S_ISREG(seen.st_mode):
             raise OSError("queue file is not a regular file")
-        f = open(self._path, mode, buffering=buffering)
+        created = write and seen is None
+        flags = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOINHERIT", 0)
+        if write:
+            flags |= os.O_WRONLY | os.O_APPEND | (os.O_CREAT | os.O_EXCL if created else 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            f = open(fd, "ab" if write else "rb", buffering=0 if write else -1)
+        except BaseException:
+            os.close(fd)
+            raise
         try:
             got = os.fstat(f.fileno())
-            seen = seen or os.lstat(self._path)
-            if not (stat.S_ISREG(got.st_mode) and os.path.samestat(got, seen)):
-                raise OSError("queue file changed under its path")
+            seen = seen or os.lstat(path)
+            if not (stat.S_ISREG(got.st_mode) and os.path.samestat(got, seen) and got.st_nlink == 1):
+                raise OSError("queue file changed under its path, or has another hard link")
         except BaseException:
             f.close()
             raise
+        if created:  # make the new directory entry durable where the platform can (Windows opens no directory)
+            try:
+                d = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    os.fsync(d)
+                finally:
+                    os.close(d)
+            except OSError:
+                pass
         return f, got
 
     def _load(self):
         try:
-            f, st = self._opened("rb", -1)
+            f, st = self._opened(False)
         except FileNotFoundError:
             return  # first run: empty queue
         with f:
@@ -298,8 +368,9 @@ class MediaQueue:
                 if skip:
                     self._counts["corrupt"] += 1
                     skip = False
-                elif chunk != b"\n":  # a blank line is the newline a fresh line starts with: skipped, not counted
+                else:  # a blank line too: this writer never makes one
                     self._fold(chunk[:-1], "corrupt")
+        self._end = read
         if skip or chunk:  # no newline at the end: a crash cut the last write; the next append starts a new line
             self._fresh_line = True
             if skip:
