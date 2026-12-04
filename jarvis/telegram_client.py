@@ -200,6 +200,15 @@ def _valid_path(path: object) -> bool:
             and _FILE_PATH_RE.fullmatch(path) is not None)
 
 
+def _inside(path: str, root: str) -> bool:
+    """path strictly below root, compared as text only (no filesystem call)."""
+    key, key_root = os.path.normcase(path), os.path.normcase(root)
+    try:
+        return key != key_root and os.path.commonpath((key_root, key)) == key_root
+    except ValueError:  # another drive, or one absolute and one relative
+        return False
+
+
 def _outcome(result: object) -> str:
     if isinstance(result, Refused):
         return f"refused {result.reason}"
@@ -490,14 +499,23 @@ class TelegramClient:
         root = self._store_root
         if type(root) is not str or not root or not os.path.isdir(root):
             return Refused("bad_store_root")
-        if not isinstance(path, (str, os.PathLike)) or type(os.fspath(path)) is not str:
+        if not isinstance(path, (str, os.PathLike)):
+            return Refused("bad_path")
+        path = os.fspath(path)  # once: a __fspath__ that changes between calls must not slip past
+        if type(path) is not str:
             return Refused("bad_path")
         try:
             real_root = os.path.realpath(root)
+            roots = (os.path.abspath(root), real_root)
+            # Lexical containment first (abspath + normcase, no I/O): a \\host\share or \\?\UNC\
+            # path must never reach realpath, whose filesystem probe could open an SMB session.
+            # shortcut: an 8.3 short-name or junction alias of the store is refused too, fail-closed.
+            absolute = os.path.abspath(path)
+            if not any(_inside(absolute, r) for r in roots):
+                return Refused("path_outside_store")
             real = os.path.realpath(path)
-            key_root, key = os.path.normcase(real_root), os.path.normcase(real)
-            inside = key != key_root and os.path.commonpath((key_root, key)) == key_root
-        except (OSError, ValueError):  # NUL in the path, another drive
+            inside = _inside(real, real_root)
+        except (OSError, ValueError):  # NUL in the path
             inside = False
         return real if inside else Refused("path_outside_store")
 

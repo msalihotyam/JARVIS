@@ -191,6 +191,63 @@ class UploadRefusalTests(_Store):
                 self.assertEqual(self.refused("sendDocument", CHAT, path, "n"),
                                  "path_outside_store")
 
+    def test_a_path_not_lexically_in_the_store_is_refused_before_any_filesystem_probe(self):
+        # Every probe of a path outside the temp tree is recorded and never reaches the disk
+        # or network; the store root itself (inside the temp tree) is still probed for real.
+        allowed = {os.path.normcase(p) for p in (str(self.base), os.path.realpath(self.base))}
+        allowed |= {"\\\\?\\" + p for p in allowed}
+        probes = []
+
+        def recorder(real):
+            def probe(p, *args, **kwargs):
+                if isinstance(p, int) or os.path.normcase(os.fspath(p)).startswith(tuple(allowed)):
+                    return real(p, *args, **kwargs)
+                probes.append((real.__name__, os.fspath(p)))
+                raise OSError("probe refused by test")
+            return probe
+
+        patches = [mock.patch.object(os, n, recorder(getattr(os, n))) for n in ("stat", "lstat", "open")]
+        patches += [mock.patch.object(os.path, n, recorder(getattr(os.path, n)))
+                    for n in ("realpath", "_getfinalpathname", "_getfinalpathname_nonstrict")
+                    if hasattr(os.path, n)]
+        inside = str(self.file)
+        for path in (r"\\host\share\pic.bin", "//host/share/pic.bin", r"\/host/share/pic.bin",
+                     r"\\HOST\SHARE\pic.bin", r"\\?\UNC\host\share\pic.bin",
+                     r"\\.\UNC\host\share\pic.bin", "\\\\?\\" + inside, "\\\\.\\" + inside,
+                     "NUL", "CON", str(self.store) + "-evil\\pic.bin",
+                     str(self.store) + "\\..\\" * 40 + r"host\share", "", "pic.bin",
+                     inside + "\x00"):
+            with self.subTest(path=path):
+                probes.clear()
+                for p in patches:
+                    p.start()
+                try:
+                    reason = self.refused("sendDocument", CHAT, path, "n")
+                finally:
+                    for p in reversed(patches):
+                        p.stop()
+                # a NUL is refused even earlier, by the upload guard
+                self.assertEqual(reason, "invalid_input" if "\x00" in path else "path_outside_store")
+                self.assertEqual(probes, [])
+
+    def test_a_path_like_is_read_once_so_a_changing_fspath_cannot_swap_the_checked_path(self):
+        values = [r"\\host\share\pic.bin"]  # first answer outside, every later one inside
+
+        class Flip:
+            def __fspath__(self_inner):
+                return values.pop(0) if values else str(self.file)
+
+        self.assertEqual(self.refused("sendDocument", CHAT, Flip(), "n"), "path_outside_store")
+
+    def test_an_inside_path_in_another_case_or_a_root_with_a_trailing_separator_is_sent(self):
+        for root, path in ((None, str(self.file).upper()),
+                           (str(self.store) + os.sep, str(self.file))):
+            with self.subTest(root=root, path=path):
+                transport = FakeTransport(ok())
+                result = self.client(transport, root).upload("sendDocument", CHAT, path, "n")
+                self.assertIsInstance(result, tc.Ok)
+                self.assertEqual(parts(transport.calls[0][0])[1][2], b"\x89PNG data")
+
     def test_a_link_inside_the_store_pointing_out_is_refused(self):
         secret = self.outside / "secret.txt"
         secret.write_bytes(b"secret")
