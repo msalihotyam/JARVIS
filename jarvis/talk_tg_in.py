@@ -20,6 +20,16 @@ TGCARDIN1FIX: each callback update_id is handled once per inbox (a held offset
 refetches it as "button_repeat"); a callback id the outgoing builder refuses is
 never decided; decide returns (verdict, title, secret) and the title is shown
 only when secret is False (a bare (verdict, title) shows the held line).
+
+TGMEDIAIN1: with the put port injected (the media queue's put), a voice note,
+photo or document from the allowed user in the private chat (same sender rule
+as text) is put under its update_id with the wire record as the descriptor
+(captions inside it), then counted by kind and passed. A refused or raising put
+holds the offset at that update (counted "media_held"), so the next take brings
+it again and the queue's own update_id check keeps one entry. A put that can
+never succeed (descriptor, update_id, too_long) is consumed as "media_refused"
+instead, so one bad update cannot pin the offset. Without the port, media stays
+a plain count.
 """
 
 from __future__ import annotations
@@ -38,6 +48,7 @@ _FORWARD = ("forward_origin", "forward_from", "forward_from_chat", "forward_send
             "forward_date", "is_automatic_forward", "sender_chat", "via_bot")
 _KINDS = {wire.VoiceNote: "voice", wire.Photo: "photo", wire.Document: "document",
           wire.ButtonCallback: "button"}
+_FINAL = frozenset({"descriptor", "update_id", "too_long"})  # put refusals a retry cannot change
 MAX_CALLBACK = 64  # Telegram's cap for callback data and the K30 cap for a callback query id
 MAX_TITLE = 200
 STALE = "Bu kart artık geçerli değil"
@@ -59,7 +70,7 @@ def _parse(data):
 
 class TgInbox:
     def __init__(self, client, offset_store, allowed_chat, clock, enabled=False, results=None,
-                 decide=None, out=None, redact=None):
+                 decide=None, out=None, redact=None, put=None):
         self._client, self._store, self._chat, self._clock = client, offset_store, allowed_chat, clock
         # The client's (Ok, Refused, Failed) result types, injected by the wiring: this module neither
         # imports nor looks up the client module (it carries the network stack). Missing -> client_bad.
@@ -75,6 +86,8 @@ class TgInbox:
         # core's decide port, the outgoing request builder, the redactor. Any one missing: off.
         ports = (decide, out, redact)
         self._ports = ports if all(callable(p) for p in ports) else None
+        self._put = put if callable(put) else None  # the media queue's put; missing: media is counted only
+        self._held = set()  # media update_ids of the last take whose put failed: the offset stops there
         self.counts = {}
 
     def _count(self, kind):
@@ -113,11 +126,13 @@ class TgInbox:
             return []
         for _ in res.refused:
             self._count("bad_update_id")
-        self._fetched, self._pending, items = [], set(), []
+        self._fetched, self._pending, self._held, items = [], set(), set(), []
         for handled in res.updates:
             uid = handled.update_id
             kind, text = self._classify(handled.update)
             self._count(kind)
+            if kind == "media_held":
+                self._held.add(uid)
             self._fetched.append((uid, text is not None))
             if text is not None:
                 self._pending.add(uid)
@@ -173,10 +188,11 @@ class TgInbox:
                 return self._press(update, rec), None
             except Exception:
                 return "button_internal", None
-        if type(rec) is not wire.TextMessage:
+        media = type(rec) in (wire.VoiceNote, wire.Photo, wire.Document) and self._put is not None
+        if type(rec) is not wire.TextMessage and not media:
             return _KINDS.get(type(rec), "unknown"), None
         msg = update["message"]
-        sender, text = msg.get("from"), rec.text
+        sender, text = msg.get("from"), getattr(rec, "text", None)
         if msg["chat"].get("type") != "private":
             return "group", None
         if type(sender) is not dict or sender.get("is_bot") is not False:
@@ -185,6 +201,8 @@ class TgInbox:
             return "sender", None
         if any(key in msg for key in _FORWARD):
             return "forwarded", None
+        if media:
+            return self._queue(update["update_id"], rec), None
         if len(text) > MAX_TEXT:
             return "too_long", None
         if "\x00" in text:
@@ -194,6 +212,18 @@ class TgInbox:
         if not text.strip():
             return "empty", None
         return "text", text
+
+    def _queue(self, uid, rec):
+        """Put one media record: its kind when queued (or already there), else held or refused."""
+        try:
+            got = self._put(uid, rec)
+            if type(getattr(got, "update_id", None)) is int and got.update_id == uid:
+                return _KINDS[type(rec)]
+            reason = getattr(got, "reason", None)
+            final = type(reason) is str and reason in _FINAL
+        except Exception:
+            final = False
+        return "media_refused" if final else "media_held"
 
     def _press(self, update, rec):
         """One button press: at most one decide call, one answer, and a message only on a decision."""
@@ -282,7 +312,7 @@ class TgInbox:
         """Store 1 + the highest fetched id with nothing pending at or below it."""
         new = self._offset
         for uid, is_text in self._fetched:
-            if is_text and uid in self._pending:
+            if uid in self._held or (is_text and uid in self._pending):
                 break
             new = uid + 1
         if new == self._offset:
