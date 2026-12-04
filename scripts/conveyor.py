@@ -5629,7 +5629,7 @@ class Conveyor:
         NIGHT_RETRY_S, at most NIGHT_STARTS per date; a malformed value in the file means no start.
         Killed after NIGHT_KILL_S; the pid and its creation stamp are kept in the file so a restarted
         conveyor still kills it (only when the identity is confirmed). The runner reads its own key
-        via the broker: the child gets lane_env(), never ANTHROPIC_API_KEY."""
+        via the broker: the child gets lane_env(), never METERED_VAR."""
         now = self.now()
         if self.night_unsaved:
             self.night_note()
