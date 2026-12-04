@@ -195,6 +195,11 @@ PASS_S = 60
 USAGE_S = 1800  # usage ledger cadence (scripts/usage_ledger.py, else the build/conveyor copy)
 LEDGER_TIMEOUT_S = 300  # a ledger subprocess still running after this is killed
 N6_TIMEOUT_S = 120
+NIGHT_HOUR = 20  # NIGHTRUN2: the night lessons runner starts from this UTC hour (23:00 TR)
+NIGHT_KILL_S = 7 * 3600  # a night runner still alive after this is killed (it polls up to 6 h)
+NIGHT_RETRY_S = 3600  # after a nonzero exit or a kill, the next start waits this long
+NIGHT_STARTS = 3  # starts per UTC date at most
+NIGHT_READ_B = 4096  # stdout bytes read from a finished runner; its first line is the summary
 N6_LIMITED_S = 300  # N6-LIMIT1: the LIMITED tick runs at most this often  # an N6 shadow runner (scripts/n6_shadow_run.py) still running after this is killed
 CLEANUP_S = 3600  # a finished lane's session is removed this long after its report was collected
 CLEANUP_PER_PASS = 5  # stop/rm calls are slow; keep one pass well under the stale-lock time
@@ -1624,6 +1629,9 @@ class Conveyor:
         self.n6_due = False  # a lane finished since the last N6 shadow start
         self.n6_lim_proc, self.n6_lim_ts = None, None  # N6-LIMIT1 tick subprocess and its last start
         self.ledger_ts = float("-inf")  # last ledger start
+        self.night_proc = None  # NIGHTRUN2: (Popen, start ts, UTC date) of the night runner still running
+        self.night_fail = float("-inf")  # last nonzero exit or kill (memory only; a restart falls back to the start ts)
+        self.night_done = None  # UTC date whose start exited 0 (also in build/conveyor/night_run.json)
 
     # ---- lock -------------------------------------------------------
     def acquire_lock(self):
@@ -5599,6 +5607,84 @@ class Conveyor:
         except Exception as e:
             self.event("n6_limited", error=repr(e))
 
+    def night_tick(self):
+        """NIGHTRUN2: the night lessons runner (scripts/night_lessons_run.py) as a subprocess, never
+        waited on. At most one alive (the handle lives in memory; across a restart the runner's own
+        run.lock refuses a duplicate and exits 0 "already ran", which counts as done). Starts from
+        NIGHT_HOUR UTC until a start exits 0 for its UTC date (build/conveyor/night_run.json), never
+        under hold(); after a nonzero exit or a kill the next start waits NIGHT_RETRY_S, at most
+        NIGHT_STARTS per date. Killed after NIGHT_KILL_S. The runner reads its own key via the broker:
+        the child gets lane_env(), never ANTHROPIC_API_KEY."""
+        now = self.now()
+        if self.night_proc:
+            proc, started, day = self.night_proc
+            rc = proc.poll()
+            if rc is None and now - started < NIGHT_KILL_S:
+                return
+            if rc is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    return  # before forgetting it: a failed kill is retried next pass
+                self.night_proc, self.night_fail = None, now
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+                self.event("night_run", state="killed", date=day)
+                return
+            self.night_proc = None
+            raw = b""
+            with contextlib.suppress(Exception):
+                raw = proc.stdout.read(NIGHT_READ_B) or b""  # bounded: no more output is kept
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
+            lines = raw.decode("utf-8", "replace").strip().splitlines()
+            summary = "".join(ch if " " <= ch <= "~" else "?" for ch in (lines[0] if lines else ""))[:200]
+            self.event("night_run", state="exited", date=day, rc=rc, summary=summary)
+            if rc != 0:
+                self.night_fail = now
+                return
+            self.night_done = day  # the start's date: a run past midnight does not consume the next night
+            state = self.night_state() or {}
+            self.write_atomic(self.base / "night_run.json", json.dumps(dict(state, done=day)))
+            return
+        t = datetime.fromtimestamp(now, timezone.utc)
+        day = t.strftime("%Y-%m-%d")
+        if t.hour < NIGHT_HOUR or self.night_done == day or self.hold():
+            return
+        state = self.night_state()
+        if state is None or state.get("done") == day:
+            return  # unreadable: fail closed
+        same = state.get("date") == day
+        starts, at = (state.get("starts"), state.get("at")) if same else (0, None)
+        if not isinstance(starts, int) or starts >= NIGHT_STARTS:
+            return
+        last = max(at if isinstance(at, (int, float)) else float("-inf"), self.night_fail)
+        if now - last < NIGHT_RETRY_S:
+            return
+        if not self.write_atomic(self.base / "night_run.json",
+                                 json.dumps(dict(state, date=day, starts=starts + 1, at=now))):
+            return  # an unrecorded start could repeat past NIGHT_STARTS
+        try:
+            proc = self.popen([sys.executable, str(self.root / "scripts" / "night_lessons_run.py")],
+                              cwd=self.root, env=lane_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as e:
+            self.night_fail = now
+            self.event("night_run", state="error", date=day, error=type(e).__name__)
+            return
+        self.night_proc = (proc, now, day)
+        self.event("night_run", state="started", date=day, start=starts + 1)
+
+    def night_state(self):
+        """build/conveyor/night_run.json as a dict: {} when absent, None when unreadable."""
+        try:
+            s = json.loads((self.base / "night_run.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            return None
+        return s if isinstance(s, dict) else None
+
     # ---- autopilot (CONV7): the three routine orchestrator decisions -----
     def autopilot(self, lanes):
         """Every pass, for each lane that reached a terminal status since the autopilot began:
@@ -7868,6 +7954,11 @@ class Conveyor:
                     self.n6_limited()  # N6-LIMIT1: LIMITED_ON only, at most every N6_LIMITED_S
                 except Exception:
                     pass
+                try:
+                    self.night_tick()  # NIGHTRUN2: spawns or polls only, never waits
+                except Exception as e:  # never the text
+                    with contextlib.suppress(Exception):
+                        self.event("night_run", state="error", error=type(e).__name__)
             try:
                 if owned:
                     self.note_pass(ok)
