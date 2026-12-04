@@ -1601,6 +1601,10 @@ class Conveyor:
         self.read_key = conveyor_api.read_credential  # APILANE2: the overflow key, read only in api_launch
         self.api_spawn = subprocess.Popen  # APILANE2: the overflow child (tests: a fake)
         self.api_proc = {}  # APILANE2: lane -> (Popen, Meter, reader thread, {"result": event})
+        # APILANE2BFIX2 F6: lane -> Cost whose ledger row failed; retried every pass, holds new api launches
+        # shortcut: in memory only, a restart loses it; persist it if ledger writes fail in practice
+        self.api_pending = {}
+        self.api_guarded = {}  # APILANE2BFIX2 F7: lane -> when an early-return pass terminated it over cap
         self.ledger_proc = None  # (Popen, start ts) of the usage ledger subprocess still running
         self.n6_proc = None  # (Popen, start ts) of the N6 shadow runner still running
         self.n6_due = False  # a lane finished since the last N6 shadow start
@@ -1893,6 +1897,7 @@ class Conveyor:
     def pass_once(self):
         """One pass; returns False when `claude agents` could not be read."""
         if not self.owner():  # LEASEGATE1FIX3: a non-owner runs no pass and touches no state
+            self.api_guard()  # APILANE2BFIX2 F7: its own over-cap child is still stopped (process-local)
             self.event("pass_not_owner")
             return True
         self.last_error = None
@@ -1900,6 +1905,7 @@ class Conveyor:
         self.cc_ok = None  # `claude --version` read again at most once this pass
         lanes = self.lanes_unsaved if self.lanes_unsaved is not None else self.load_lanes()
         if self.lanes_bad:  # never {} saved over it: nothing dispatched, tracked or removed
+            self.api_guard()  # APILANE2BFIX2 F7
             try:
                 since = self.state_file.stat().st_mtime
             except OSError:
@@ -2590,61 +2596,71 @@ class Conveyor:
                else "slice not eligible" if not api_lane_policy.eligible(s)  # re-checked at launch
                else "integration or review slice" if INT_RE.match(d.slice_id) or CDX_DRY_RE.search(d.slice_id)
                else "model refused" if d.model not in ("sonnet", "opus") else None)  # never Fable
-        key = None
-        if why is None:
+        if why is None and self.api_pending:  # APILANE2BFIX2 F6: an unbooked charge holds new launches
+            why = "ledger write pending"
+        if why is None:  # APILANE2BFIX2 F1: the same settings denies start() requires
+            why = settings_refusal(self.root)
+        if why:
+            self.api_note(d.kind if d.kind != "OPEN" else "CLOSED", why)
+            return False
+        name = d.slice_id
+        # APILANE2BFIX2 F2: N6 cannot acquire between the fresh check and the started file / record
+        with self.n6_claim() as ok:
+            if not ok or self.n6_fresh(name):
+                self.api_note("CLOSED", "N6 held")  # deduped: N6 may hold for many passes
+                return False
+            if self.not_owner(name):  # APILANE2BFIX2 F4: ownership at the point of spawn
+                return False
             try:
                 key = self.read_key()
             except Exception:
                 key = None
             if not isinstance(key, str) or not conveyor_api.KEY_RE.fullmatch(key):
-                why, key = "credential unreadable", None
-        if why:
-            self.api_note(d.kind if d.kind != "OPEN" else "CLOSED", why)
-            return False
-        name = d.slice_id
-        try:
-            text, base = self.slice_text(s, lanes)
-            text += "\nWORKER: api - write the line 'WORKER: api' in your report.\n"
-            dest = self.started_path(name)
-            dest.write_text(text, encoding="utf-8")
-            proc = self.api_spawn(
-                [claude_exe(), "-p", "--output-format", "stream-json", "--verbose", "--model", d.model,
-                 "--effort", d.effort, "--settings", SETTINGS, "--strict-mcp-config"],
-                cwd=self.root, env={**lane_env(), METERED_VAR: key}, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except Exception as e:
-            self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
-            return False
-        finally:
-            key = None
-        meter = api_lane_cost.Meter(cap=sw.get("per_slice_cap_usd"), clock=self.now)
-
-        def pump():  # the prompt in, the stream-json usage into the Meter (counts only)
+                self.api_note("CLOSED", "credential unreadable")
+                return False
             try:
-                proc.stdin.write(text.encode("utf-8"))
-                proc.stdin.close()
-                for line in proc.stdout:
-                    try:
-                        meter.feed(json.loads(line))
-                    except ValueError:
-                        continue
-            except (OSError, ValueError):
-                pass
+                text, base = self.slice_text(s, lanes)
+                text += "\nWORKER: api - write the line 'WORKER: api' in your report.\n"
+                dest = self.started_path(name)
+                dest.write_text(text, encoding="utf-8")
+                proc = self.api_spawn(  # F9: the child's own tool subprocesses get a scrubbed env
+                    [claude_exe(), "-p", "--output-format", "stream-json", "--verbose", "--model", d.model,
+                     "--effort", d.effort, "--settings", SETTINGS, "--strict-mcp-config"],
+                    cwd=self.root, env={**lane_env(), METERED_VAR: key, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"},
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except Exception as e:
+                self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
+                return False
+            finally:
+                key = None
+            meter = api_lane_cost.Meter(cap=sw.get("per_slice_cap_usd"), clock=self.now)
 
-        th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
-        pid = getattr(proc, "pid", 0)
-        born = self.pid_created(pid) if type(pid) is int and pid > 0 else None
-        if born is None:  # APILANE2BFIX: an unverifiable child could never be found after a restart
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            self.api_note("CLOSED", "launch failed: child identity unreadable")
-            self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10  # no spawn-and-kill every pass
-            return False
-        self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
-                    slice_=True, worker="api", api_pid=[pid, born])  # the restart orphan kill
+            def pump():  # the prompt in, the stream-json usage into the Meter (counts only)
+                try:
+                    proc.stdin.write(text.encode("utf-8"))
+                    proc.stdin.close()
+                    for line in proc.stdout:
+                        try:
+                            meter.feed(json.loads(line))
+                        except ValueError:
+                            continue
+                except (OSError, ValueError):
+                    pass
+
+            th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
+            pid = getattr(proc, "pid", 0)
+            born = self.pid_created(pid) if type(pid) is int and pid > 0 else None
+            if born is None:  # APILANE2BFIX: an unverifiable child could never be found after a restart
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                self.api_note("CLOSED", "launch failed: child identity unreadable")
+                self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10  # no spawn-and-kill every pass
+                return False
+            self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
+                        slice_=True, worker="api", api_pid=[pid, born])  # the restart orphan kill
         self.api_proc[name] = (proc, meter, th)
         th.start()
         busy.add(name)
@@ -2656,12 +2672,47 @@ class Conveyor:
         try:  # write() books a session once: a repeated pass never adds a second row
             api_lane_cost.write(self.base / conveyor_api.LEDGER_NAME, name, cost, clock=self.now)
         except Exception as e:
-            self.error(f"api lane {name}: ledger: {type(e).__name__}", lane=name)
+            if name not in self.api_pending:  # one error, not one per retry
+                self.error(f"api lane {name}: ledger: {type(e).__name__}", lane=name)
+            self.api_pending[name] = cost  # APILANE2BFIX2 F6: the charge is kept and retried
+            return False
+        self.api_pending.pop(name, None)
+        return True
 
-    def api_requeue(self, lanes, name, why):
+    def api_guard(self):
+        """APILANE2BFIX2 F7: on a pass that returns before api_track (not owner, lanes unreadable) an
+        over-cap child is still stopped: terminate, kill after API_STOP_GRACE_S. Process-local only;
+        booking and requeue wait for a normal pass (api_track picks the stop up)."""
+        for name, (proc, meter, _) in list(self.api_proc.items()):
+            if not meter.over_cap():
+                continue
+            try:
+                if name not in self.api_guarded:
+                    self.api_guarded[name] = self.now()
+                    proc.terminate()
+                elif self.now() - self.api_guarded[name] >= API_STOP_GRACE_S:
+                    proc.kill()
+            except OSError:
+                pass
+
+    def api_requeue(self, lanes, name, why, set_aside=True):
         """APILANE2B: a stopped or orphaned overflow slice goes back to the queue, not done
         (a subscription lane may retry it; the api lane does not)."""
-        lanes.pop(name, None)
+        ln = lanes.pop(name, None) or {}
+        # APILANE2BFIX2 F8: the stopped attempt's report (every place find_report looks) is set aside,
+        # else slice_hold still finds it and the requeued slice never shows ready; an orphan that
+        # exited on its own was not stopped, so its report (maybe DONE) stays
+        cands = [self.reports / f"{name}.md", *(self.root / ".claude" / "worktrees").glob(f"*/build/reports/{name}.md")]
+        if ln.get("worktree"):
+            cands.append(Path(ln["worktree"]) / "build" / "reports" / f"{name}.md")
+        ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.now()))
+        for c in cands if set_aside else ():
+            try:
+                os.replace(c, c.with_name(f"{name}.{ts}.api-stopped.md"))
+            except FileNotFoundError:
+                pass
+            except OSError as e:  # a locked report would keep the slice held: say so
+                self.error(f"api lane {name}: report set-aside: {type(e).__name__}", lane=name)
         self.pager_flag("api_stop", {**(self.pager_flag("api_stop") or {}), name: {"reason": why, "at": iso(self.now())}})
         self.api_note("STOP", why)
         self.event("api_lane_requeue", lane=name, reason=why)
@@ -2671,6 +2722,8 @@ class Conveyor:
         report finishes it through the normal chain, else MISSING. APILANE2B: every round the live
         meter goes into decide(); over cap or STOP terminates the child (killed after
         API_STOP_GRACE_S) and requeues the slice; a restart kills the orphan child and requeues."""
+        for n, c in list(self.api_pending.items()):  # APILANE2BFIX2 F6: retry an unbooked charge
+            self.api_book(n, c)
         for name, ln in list(lanes.items()):
             if ln.get("worker") != "api" or ln.get("finished"):
                 continue
@@ -2704,13 +2757,18 @@ class Conveyor:
                 orphan.flags.add("orphan")
                 self.api_book(name, orphan.final())
                 self.event("api_lane_orphan", lane=name, killed=killed)
-                self.api_requeue(lanes, name, "conveyor restart")
+                self.api_requeue(lanes, name, "conveyor restart", set_aside=killed)
                 continue
             proc, meter, th = run
             rc = proc.poll()
+            if "api_stop" not in ln and name in self.api_guarded:  # F7: api_guard() terminated it
+                ln["api_stop"] = {"reason": "per-slice cap reached", "at": self.api_guarded[name]}
+                self.event("api_lane_stop", lane=name, reason="per-slice cap reached")
             stop = ln.get("api_stop")
             if rc is None and stop is None:
                 st = self.api_state(lanes, [], meter.cap)
+                if st is not None and type(st["today_spent_usd"]) in (int, float):
+                    st["today_spent_usd"] += st["running_cost_usd"]  # APILANE2BFIX2 F3: unbooked live spend
                 d = api_lane_policy.decide(st) if st is not None else None
                 why = ("per-slice cap reached" if meter.over_cap() else "state unreadable" if d is None
                        else d.reason if d.kind == "STOP" else None)
@@ -2726,16 +2784,21 @@ class Conveyor:
             if rc is None:
                 if self.now() - stop["at"] < API_STOP_GRACE_S:
                     continue
-                try:  # the child ignored the stop: the grace is bounded, the slot is released now
+                try:  # the child ignored the stop: the grace is bounded
                     proc.kill()
                 except OSError:
                     pass
-                self.event("api_lane_kill", lane=name)
+                if "api_killed" not in ln:  # one event, not one per retry
+                    ln["api_killed"] = self.now()
+                    self.event("api_lane_kill", lane=name)
                 rc = proc.poll()
+                if rc is None:  # APILANE2BFIX2 F5: no confirmed death: keep entry and slot, kill again next pass
+                    continue
             th.join(timeout=5)
             cost = meter.cost or meter.final()  # a "result" event already finalized it; else no_final
             self.api_book(name, cost)
             del self.api_proc[name]
+            self.api_guarded.pop(name, None)
             self.event("api_lane_end", lane=name, rc=rc, usd=cost.usd, flags=list(cost.flags))
             if stop:
                 self.api_requeue(lanes, name, stop["reason"])

@@ -387,3 +387,145 @@ class TestStatic(ApiLane):
                     hits[p.relative_to(REPO).as_posix()] = n
         self.assertEqual(set(hits), {"scripts/conveyor.py", "jarvis/brain_port.py", "jarvis/connectors/claude_code.py"})
         self.assertEqual(hits["scripts/conveyor.py"], 1)
+
+
+class Stuck(FakeProc):
+    def kill(self):  # the kill "succeeds" but the child is still alive
+        self.calls.append("kill")
+
+
+class TestFix2(ApiLane):
+    """APILANE2BFIX2: one test per review finding (F1-F9)."""
+    started, stops = TestStop.started, TestStop.stops  # not inherited: TestStop's tests run once
+
+    def setUp(self):
+        super().setUp()
+        self.envelope()
+
+    def test_f1_settings_refusal_closes_before_the_key(self):
+        with mock.patch.object(conveyor, "settings_refusal", return_value="deny missing"):
+            self.assertFalse(self.launch(self.slice_()))
+        self.assertEqual((self.spawned, self.reads, self.lanes), ([], 0, {}))
+        self.assertEqual(self.c.api_last, ("CLOSED", "deny missing"))
+
+    def test_f2_fresh_n6_lease_holds_the_launch(self):
+        with mock.patch.object(self.c, "n6_fresh", return_value=True):
+            self.assertFalse(self.launch(self.slice_()))
+        self.assertEqual((self.spawned, self.reads, self.lanes), ([], 0, {}))
+        self.assertEqual(self.c.api_last, ("CLOSED", "N6 held"))
+
+    def test_f8_orphan_that_exited_itself_keeps_its_report(self):
+        self.started(FakeProc([usage_line()]))
+        rep = self.c.reports / "S1.md"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("STATUS: PASS\n")
+        self.c.api_proc.clear()  # a restart; the child finished on its own and is provably gone
+        self.c.pid_image = lambda pid: ""
+        self.assert_requeued("conveyor restart")
+        self.assertTrue(rep.exists())
+
+    def test_f3_running_cost_counts_as_today_spend(self):
+        meter = self.started(FakeProc([usage_line()]))
+        with mock.patch.object(pol, "decide", wraps=pol.decide) as spy:  # the real policy decides
+            self.c.api_track(self.lanes)
+        st = spy.call_args[0][0]
+        self.assertGreater(meter.usd(), 0)
+        self.assertAlmostEqual(st["today_spent_usd"], meter.usd())  # nothing booked yet: all live
+
+    def test_f3_booked_plus_running_reaches_the_daily_stop(self):
+        meter = self.started(FakeProc([usage_line()]))
+        target = self.c.api_state(self.lanes, [], 5.0)["daily_target_usd"]
+        old = cost_mod.Meter(cap=1e9, session="old", clock=lambda: 0.0)
+        old.feed(json.loads(usage_line(10)))
+        booked = 2 * target - meter.usd() / 2  # below 2x alone, at or above it with the live meter
+        cost_mod.write(self.base / api.LEDGER_NAME, "OLD", old.final({"type": "result", "total_cost_usd": booked}),
+                       clock=lambda: NOW)
+        self.c.api_track(self.lanes)  # the real policy
+        self.assertEqual(self.stops(), ["daily stop: 2x target"])
+
+    def test_f4_not_owner_at_spawn_never_spawns(self):
+        claimed = []  # ownership is lost only once the N6 claim is held: a check before it cannot see it
+        with mock.patch.object(self.c, "n6_fresh", side_effect=lambda n: claimed.append(n) and False), \
+                mock.patch.object(self.c, "not_owner", side_effect=lambda n: bool(claimed)):
+            self.assertFalse(self.launch(self.slice_()))
+        self.assertEqual((self.spawned, self.reads, self.lanes), ([], 0, {}))
+
+    def test_f5_kill_raising_keeps_the_slot(self):
+        class Raising(Stuck):
+            def kill(self):
+                self.calls.append("kill")
+                raise OSError("access denied")
+        self.started(Raising([usage_line()], ignore=True))
+        self.t = NOW + 900
+        self.c.api_track(self.lanes)
+        self.t += conveyor.API_STOP_GRACE_S
+        self.c.api_track(self.lanes)
+        self.c.api_track(self.lanes)
+        self.assertIn("kill", self.proc.calls)
+        self.assertEqual((list(self.c.api_proc), self.ledger_rows()), (["S1"], []))
+        self.assertIn("S1", self.lanes)
+
+    def test_f7_lanes_bad_pass_still_stops_an_over_cap_child(self):
+        self.started(FakeProc([usage_line(5_000_000)]))
+        def bad():  # lanes.json unreadable: pass_once returns early
+            self.c.lanes_bad = "Expecting value"
+            return {}
+        with mock.patch.object(self.c, "load_lanes", side_effect=bad):
+            self.c.pass_once()
+        self.assertTrue(self.c.lanes_bad)
+        self.assertEqual(self.proc.calls, ["terminate"])
+
+    def test_f5_slot_held_until_the_child_is_proven_dead(self):
+        self.started(Stuck([usage_line()], ignore=True))
+        self.t = NOW + 900  # stale reading: STOP
+        self.c.api_track(self.lanes)
+        self.t += conveyor.API_STOP_GRACE_S
+        for _ in range(3):
+            self.c.api_track(self.lanes)
+        self.assertIn("kill", self.proc.calls)
+        self.assertIn("S1", self.c.api_proc)
+        self.assertIn("S1", self.lanes)
+        self.assertEqual(self.ledger_rows(), [])
+        self.assertEqual(len([e for e in self.events() if e["event"] == "api_lane_kill"]), 1)
+        self.proc.rc = -9  # now dead
+        self.assert_requeued("credit reading stale")
+
+    def test_f6_failed_booking_is_kept_retried_and_holds_launches(self):
+        self.assertTrue(self.launch(self.slice_()))
+        self.proc.rc = 1
+        with mock.patch.object(cost_mod, "write", side_effect=OSError("disk full")):
+            self.c.api_track(self.lanes)
+            self.c.api_track(self.lanes)
+        self.assertIn("S1", self.c.api_pending)
+        self.assertEqual(self.ledger_rows(), [])
+        self.proc = FakeProc([usage_line()])
+        self.assertFalse(self.launch(self.slice_("S2")))
+        self.assertEqual(self.c.api_last, ("CLOSED", "ledger write pending"))
+        self.c.api_track(self.lanes)  # the write works again: booked once, launches resume
+        self.assertEqual([r["slice"] for r in self.ledger_rows()], ["S1"])
+        self.assertEqual(self.c.api_pending, {})
+        self.assertTrue(self.launch(self.slice_("S2")))
+
+    def test_f7_non_owner_pass_still_stops_an_over_cap_child(self):
+        self.started(FakeProc([usage_line(5_000_000)]))
+        self.c.owner = lambda: False
+        self.c.pass_once()
+        self.assertEqual(self.proc.calls, ["terminate"])
+        self.c.owner = lambda: True
+        self.c.api_track(self.lanes)  # the owner books it as a cap stop
+        self.assertEqual(self.stops(), ["per-slice cap reached"])
+
+    def test_f8_requeue_sets_the_stopped_report_aside(self):
+        self.started(FakeProc([usage_line(5_000_000)]))
+        rep = self.c.reports / "S1.md"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("STATUS: PASS\n")
+        self.c.api_track(self.lanes)
+        self.assert_requeued("per-slice cap reached")
+        self.assertIsNone(self.c.find_report("S1"))
+        self.assertEqual(len(list(rep.parent.glob("S1.*.api-stopped.md"))), 1)
+
+    def test_f9_child_subprocess_env_is_scrubbed(self):
+        self.assertTrue(self.launch(self.slice_()))
+        (argv, kw), = self.spawned
+        self.assertEqual(kw["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1")
