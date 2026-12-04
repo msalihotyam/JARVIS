@@ -9,6 +9,13 @@ ack or a failed save brings the same item (same id) again and the core's keyed
 log keeps it exactly once. MergedInbox puts the PC and Telegram raw ports
 behind the one raw port talk_boundary.wrap takes. No network, no secrets, no
 logging; counters carry kinds only, never message text. Nothing raises.
+
+TGCARDIN1: with the decide, out and redact ports injected, a button press
+"<card_id>:a|r" from the allowed user in the private chat becomes one request
+{"id": "tg.<update_id>", "card_id", "choice", "origin": "phone"} to decide (the
+core runs its source check: the phone decides plan class only) and gets one
+answerCallbackQuery; only a real decision also gets one "(telefondan)" message.
+Without the ports a press stays a plain "button" count. Nothing is retried.
 """
 
 from __future__ import annotations
@@ -27,10 +34,28 @@ _FORWARD = ("forward_origin", "forward_from", "forward_from_chat", "forward_send
             "forward_date", "is_automatic_forward", "sender_chat", "via_bot")
 _KINDS = {wire.VoiceNote: "voice", wire.Photo: "photo", wire.Document: "document",
           wire.ButtonCallback: "button"}
+MAX_CALLBACK = 64  # Telegram's cap for callback data and the K30 cap for a callback query id
+MAX_TITLE = 200
+STALE = "Bu kart artık geçerli değil"
+HELD = "[gizli içerik var; PC'de bak]"
+_WORDS = {"approved": "Onaylandı", "rejected": "Reddedildi"}
+_LETTERS = {"a": "approve", "r": "reject"}
+_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _parse(data):
+    """(card_id, choice) from "<card_id>:a" or "<card_id>:r", else None."""
+    if type(data) is not str or not data.isascii() or len(data) > MAX_CALLBACK or data.count(":") != 1:
+        return None
+    card_id, letter = data.split(":")
+    if not card_id or not set(card_id) <= _ID_CHARS or letter not in _LETTERS:
+        return None
+    return card_id, _LETTERS[letter]
 
 
 class TgInbox:
-    def __init__(self, client, offset_store, allowed_chat, clock, enabled=False, results=None):
+    def __init__(self, client, offset_store, allowed_chat, clock, enabled=False, results=None,
+                 decide=None, out=None, redact=None):
         self._client, self._store, self._chat, self._clock = client, offset_store, allowed_chat, clock
         # The client's (Ok, Refused, Failed) result types, injected by the wiring: this module neither
         # imports nor looks up the client module (it carries the network stack). Missing -> client_bad.
@@ -41,6 +66,10 @@ class TgInbox:
         self._offset = None  # last stored offset; None until loaded
         self._fetched = []  # (update_id, is_text) of the last take, ascending
         self._pending = set()  # text update_ids of the last take not yet acked
+        # Injected like results (the import guard keeps the builder and redactor modules out): the
+        # core's decide port, the outgoing request builder, the redactor. Any one missing: off.
+        ports = (decide, out, redact)
+        self._ports = ports if all(callable(p) for p in ports) else None
         self.counts = {}
 
     def _count(self, kind):
@@ -129,6 +158,11 @@ class TgInbox:
         if isinstance(rec, wire.Refusal):
             edited = rec is wire.Refusal.INVALID_UPDATE and "edited_message" in update
             return ("edited" if edited else rec.value), None
+        if type(rec) is wire.ButtonCallback and self._ports is not None:
+            try:
+                return self._press(update, rec), None
+            except Exception:
+                return "button_internal", None
         if type(rec) is not wire.TextMessage:
             return _KINDS.get(type(rec), "unknown"), None
         msg = update["message"]
@@ -150,6 +184,70 @@ class TgInbox:
         if not text.strip():
             return "empty", None
         return "text", text
+
+    def _press(self, update, rec):
+        """One button press: at most one decide call, one answer, and a message only on a decision."""
+        query = update["callback_query"]
+        sender = query.get("from")
+        if query["message"]["chat"].get("type") != "private":
+            return "button_group"
+        if type(sender) is not dict or sender.get("is_bot") is not False:
+            return "button_bot"
+        if type(sender.get("id")) is not int or sender["id"] != rec.chat_id:
+            return "button_sender"
+        cid = rec.callback_id
+        if type(cid) is not str or not 0 < len(cid) <= MAX_CALLBACK \
+                or not all("!" <= ch <= "~" for ch in cid):
+            return "button_bad_id"  # nothing can be answered without a valid id
+        press, got = _parse(rec.data), None
+        if press is not None:
+            try:
+                got = self._ports[0]({"id": "tg.%d" % update["update_id"], "card_id": press[0],
+                                      "choice": press[1], "origin": "phone"})
+            except Exception:
+                got = None
+        # Only an exact (verdict, title) is a decision; anything else (refused, a replayed id) is stale.
+        real = type(got) is tuple and len(got) == 2 and type(got[0]) is str and got[0] in _WORDS \
+            and type(got[1]) is str
+        word = _WORDS[got[0]] if real else STALE
+        self._call(self._build(word, kind="answer", callback_query_id=cid), "answer")
+        if not real:
+            return "button_stale" if press is not None else "button_bad_data"
+        head = word + " (telefondan): "
+        req = self._build(head + self._title(got[1]), kind="text") or self._build(head + HELD, kind="text")
+        self._call(req, "message")
+        return "button_" + got[0]
+
+    def _title(self, title):
+        """The title redacted first, then cleaned and clipped; the held line when flagged or unsure."""
+        try:
+            clean = self._ports[2](title).flagged is False
+        except Exception:
+            clean = False
+        if not clean:
+            return HELD
+        line = "".join(ch if ch.isprintable() and ch not in _BIDI else " " for ch in title)
+        return line.strip()[:MAX_TITLE] or HELD
+
+    def _build(self, text, **fields):
+        """(method, body) from the injected builder, or None when it refuses."""
+        try:
+            req = self._ports[1](dict(fields, chat_id=self._chat, text=text), self._chat)
+            return req.method, req.body
+        except Exception:
+            return None
+
+    def _call(self, req, kind):
+        """Send once; a refusal or failure is counted and never retried."""
+        if req is None:
+            self._count(kind + "_refused")
+            return
+        try:
+            got = self._client.call(*req)
+        except Exception:
+            got = None
+        if self._ok is None or type(got) is not self._ok:
+            self._count(kind + "_failed")
 
     def ack(self, handle):
         """True when the offset was stored; never raises."""
