@@ -70,6 +70,8 @@ BUTTONS = (("approve", "Onayla"), ("reject", "Reddet"))
 WHO = {"salih": "Salih", "jarvis": "JARVIS", "system": "Sistem"}
 KINDS = ("text", "voice", "image", "file", "transcript", "approval_card")
 CHIP_KINDS = ("txt", "md", "csv", "json", "xlsx", "docx", "png", "jpg", "pdf", "webp")
+CHIP_ORIGINS = ("", "pc", "phone")  # FACEPORTGAP4B: "" = no attachment behind the chip
+PHONE_STATES = ("", "sending", "sent", "failed")
 UNSUPPORTED = "desteklenmeyen"
 MAX_SEND_CHARS = 4000
 MAX_TEXT_CHARS = 4000
@@ -97,6 +99,9 @@ COMMANDS = {
     "transcript_clear": ("blob_id",),
     "topic_open": ("topic_id",),
     "recap": (),
+    "attach_blob": ("blob_id",),
+    "detach": ("attachment_id",),
+    "attachment_to_phone": ("attachment_id",),
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -155,7 +160,8 @@ class Refusal(_Record):
 
 
 class Chip(_Record):
-    __slots__ = ("name", "size", "kind")
+    __slots__ = ("name", "size", "kind", "attachment_id", "origin", "phone")
+    _defaults = {"attachment_id": "", "origin": "", "phone": ""}
 
 
 class Row(_Record):
@@ -171,12 +177,12 @@ class Transcript(_Record):
 class ViewModel(_Record):
     __slots__ = (
         "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
-        "board", "remaining", "topics", "topic_switch", "recap",
+        "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
         "board": {}, "remaining": None, "topics": {"group": "", "topics": []},
-        "topic_switch": False, "recap": False,
+        "topic_switch": False, "recap": False, "draft_chips": (), "phone_ready": False,
     }
 
     def __init__(self, *args, **kwargs):
@@ -190,9 +196,10 @@ class ViewModel(_Record):
 
 
 class Command(_Record):
-    __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id")
+    __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
+                 "attachment_id")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
-                 "topic_id": ""}
+                 "topic_id": "", "attachment_id": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -384,6 +391,11 @@ def _phone_entry(entry_id, view):
     )
 
 
+def is_attachment_id(value) -> bool:
+    """att_ then 16 lowercase hex chars (no re here: the FACESHELL1 import cap)."""
+    return type(value) is str and len(value) == 20 and value[:4] == "att_" and all(ch in _HEX for ch in value[4:])
+
+
 def _command(command, view, origin):
     if not _plain(command):  # a subclass or an aliasing key could hide or forge fields
         return Refusal("command must be a mapping")
@@ -411,12 +423,14 @@ def _command(command, view, origin):
         return Refusal("unknown window size")
     if name == "send_to_phone" and not _phone_entry(args["entry_id"], view):
         return Refusal("entry is not a sendable JARVIS row in the view")
-    if name == "transcript_clear" and not _blob_id(args["blob_id"]):
+    if name in ("transcript_clear", "attach_blob") and not _blob_id(args["blob_id"]):
         return Refusal("blob id must be 32 lowercase hex chars")
     if name == "topic_open" and not (
         0 < len(args["topic_id"]) <= MAX_TOPIC_ID_CHARS and set(args["topic_id"]) <= _TOPIC_CHARS
     ):
         return Refusal("topic id must be 1-64 of A-Za-z0-9._:-")
+    if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
+        return Refusal("attachment id must be att_ and 16 lowercase hex chars")
     if name == "card_tap":
         if args["choice"] not in CHOICES:
             return Refusal("unknown card choice")

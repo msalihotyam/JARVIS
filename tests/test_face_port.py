@@ -262,7 +262,8 @@ VALID = [
 class CommandTests(unittest.TestCase):
     def test_closed_set_each_valid_command_is_typed(self):
         self.assertEqual({c["name"] for c in VALID} | {"talk_cancel", "send_to_phone", "pair_code", "transcript_clear",
-                                                         "topic_open", "recap"}, set(port.COMMANDS))
+                                                         "topic_open", "recap", "attach_blob", "detach",
+                                                         "attachment_to_phone"}, set(port.COMMANDS))
         vm = view([CARD])
         for command in VALID:
             result = port.validate(command, vm)

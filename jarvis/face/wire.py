@@ -164,12 +164,16 @@ def _refused_body(refusal):
 
 
 def _chip(data):
-    _check(_fields(data, port.Chip), "chip")
+    slots = set(port.Chip.__slots__)  # the FACEPORTGAP4B attachment fields are optional: absent means ""
+    _check(type(data) is dict and slots - set(port.Chip._defaults) <= set(data) <= slots, "chip")
     name, size = data["name"], data["size"]
+    attachment_id = data.get("attachment_id", "")
     ok = (
         _shown(name, port.MAX_LABEL_CHARS, False) and name != "" and not any(c in name for c in "/\\:")
         and (size is None or type(size) is int and 0 <= size <= port.MAX_SIZE)
         and _one(data["kind"], _CHIP_KINDS)
+        and (attachment_id == "" or port.is_attachment_id(attachment_id))
+        and _one(data.get("origin", ""), port.CHIP_ORIGINS) and _one(data.get("phone", ""), port.PHONE_STATES)
     )
     _check(ok, "chip")
     return port.Chip(**data)
@@ -194,8 +198,16 @@ def _row(data):
     return port.Row(**{**data, "chips": chips, "buttons": buttons, "failed": data.get("failed") is True})
 
 
+def _chip_data(chip):
+    data = _record(chip)
+    for name, value in port.Chip._defaults.items():
+        if data[name] == value:
+            del data[name]  # omitted at the default: chips without an attachment stay byte-identical
+    return data
+
+
 def _row_data(row):
-    data = {**_record(row), "chips": [_record(c) for c in row.chips], "buttons": [list(b) for b in row.buttons]}
+    data = {**_record(row), "chips": [_chip_data(c) for c in row.chips], "buttons": [list(b) for b in row.buttons]}
     if not row.failed:
         del data["failed"]  # omitted at the default: rows of a reply that did not fail stay byte-identical
     return data
@@ -216,8 +228,8 @@ _PANES = (
     ("remaining", port.is_canonical_remaining),
     ("topics", port.is_canonical_topics),
 )
-_FLAGS = ("topic_switch", "recap")  # FACETOPICCMD1B view flags: written only when True
-_OPTIONAL = frozenset({"transcripts", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_FLAGS = ("topic_switch", "recap", "phone_ready")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B): written only when True
+_OPTIONAL = frozenset({"transcripts", "draft_chips", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 def _panes(data):
@@ -240,6 +252,9 @@ def _view(data):
     _check(all(type(data[name]) is bool for name in _FLAGS if name in data), "view")
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
+    drafts = data.get("draft_chips", [None])  # present means non-empty: an empty list is never written
+    _check(type(drafts) is list and drafts != [], "view")
+    drafts = tuple(_chip(c) for c in drafts) if "draft_chips" in data else ()
     rows, cards, window = data["rows"], data["open_cards"], data["window"]
     ok = (
         type(rows) is list and _one(data["ring"], port.RING_STATES) and _one(data["mode"], port.MODES)
@@ -252,7 +267,7 @@ def _view(data):
     rows = tuple(_row(r) for r in rows)
     _check(set(cards) == {r.card_id for r in rows if r.buttons}, "open_cards")
     return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards), "transcripts": transcripts,
-                             **panes})
+                             "draft_chips": drafts, **panes})
 
 
 @_public
@@ -270,6 +285,7 @@ def encode_view(boot, version, view):
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
     _check(all(type(r) is port.Row and type(r.chips) is tuple and type(r.failed) is bool for r in view.rows), "view")
     _check(all(type(c) is port.Chip for r in view.rows for c in r.chips), "view")
+    _check(type(view.draft_chips) is tuple and all(type(c) is port.Chip for c in view.draft_chips), "view")
     _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")
     _check(all(canonical(getattr(view, name)) for name, canonical in _PANES), "view")
     _check(all(type(getattr(view, name)) is bool for name in _FLAGS), "view")  # 0 == False would hide a non-bool
@@ -280,6 +296,8 @@ def encode_view(boot, version, view):
     data["transcripts"] = [_record(t) for t in view.transcripts]
     if not data["transcripts"]:
         del data["transcripts"]  # omitted when empty: views without transcripts stay byte-identical
+    if view.draft_chips:
+        data["draft_chips"] = [_chip_data(c) for c in view.draft_chips]
     data["rows"] = [_row_data(r) for r in view.rows]
     data["open_cards"] = sorted(view.open_cards)
     out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})

@@ -29,7 +29,8 @@ LOCK_SECONDS = 300.0
 BLOB_LIMIT = 8 * 1024 * 1024
 RETRY_FIRST, RETRY_MAX = 1.0, 60.0
 POLL = 0.1
-REMOTE_COMMANDS = frozenset({"send_text", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear"})
+REMOTE_COMMANDS = frozenset({"send_text", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
+                             "attach_blob", "detach", "attachment_to_phone"})
 ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), ("POST", "/blob")})
 JSON_TYPES = frozenset({"application/json", "application/json; charset=utf-8", "application/json;charset=utf-8"})
 BLOB_TYPE = "application/octet-stream"
