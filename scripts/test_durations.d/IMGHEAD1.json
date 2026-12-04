@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_image_header.ImageHeaderTests": 1.0
+ }
+}
