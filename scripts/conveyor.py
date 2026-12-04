@@ -200,6 +200,18 @@ NIGHT_KILL_S = 7 * 3600  # a night runner still alive after this is killed (it p
 NIGHT_RETRY_S = 3600  # after a nonzero exit or a kill, the next start waits this long
 NIGHT_STARTS = 3  # starts per UTC date at most
 NIGHT_READ_B = 4096  # stdout bytes read from a finished runner; its first line is the summary
+
+
+def night_ts(x):  # a sane epoch time from night_run.json: comparisons reject NaN, inf and 10**400 without overflow
+    return type(x) in (int, float) and 0 <= x < 1e11
+
+
+def night_pid(x):
+    return type(x) is int and 0 < x < 2 ** 32
+
+
+def night_born(x):  # a FILETIME creation stamp (pid_created)
+    return type(x) is int and 0 < x < 2 ** 63
 N6_LIMITED_S = 300  # N6-LIMIT1: the LIMITED tick runs at most this often  # an N6 shadow runner (scripts/n6_shadow_run.py) still running after this is killed
 CLEANUP_S = 3600  # a finished lane's session is removed this long after its report was collected
 CLEANUP_PER_PASS = 5  # stop/rm calls are slow; keep one pass well under the stale-lock time
@@ -1629,8 +1641,9 @@ class Conveyor:
         self.n6_due = False  # a lane finished since the last N6 shadow start
         self.n6_lim_proc, self.n6_lim_ts = None, None  # N6-LIMIT1 tick subprocess and its last start
         self.ledger_ts = float("-inf")  # last ledger start
-        self.night_proc = None  # NIGHTRUN2: (Popen, start ts, UTC date) of the night runner still running
-        self.night_fail = float("-inf")  # last nonzero exit or kill (memory only; a restart falls back to the start ts)
+        self.night_proc = None  # NIGHTRUN2: (Popen, start ts, UTC date, pid in night_run.json) of the live runner
+        self.night_fail = float("-inf")  # last nonzero exit or kill (also "fail" in night_run.json)
+        self.night_unsaved = {}  # night_run.json keys whose write failed: retried each tick, no start meanwhile
         self.night_done = None  # UTC date whose start exited 0 (also in build/conveyor/night_run.json)
 
     # ---- lock -------------------------------------------------------
@@ -5612,12 +5625,19 @@ class Conveyor:
         waited on. At most one alive (the handle lives in memory; across a restart the runner's own
         run.lock refuses a duplicate and exits 0 "already ran", which counts as done). Starts from
         NIGHT_HOUR UTC until a start exits 0 for its UTC date (build/conveyor/night_run.json), never
-        under hold(); after a nonzero exit or a kill the next start waits NIGHT_RETRY_S, at most
-        NIGHT_STARTS per date. Killed after NIGHT_KILL_S. The runner reads its own key via the broker:
-        the child gets lane_env(), never ANTHROPIC_API_KEY."""
+        under hold(); after a nonzero exit or a kill (time kept as "fail") the next start waits
+        NIGHT_RETRY_S, at most NIGHT_STARTS per date; a malformed value in the file means no start.
+        Killed after NIGHT_KILL_S; the pid and its creation stamp are kept in the file so a restarted
+        conveyor still kills it (only when the identity is confirmed). The runner reads its own key
+        via the broker: the child gets lane_env(), never ANTHROPIC_API_KEY."""
         now = self.now()
+        if self.night_unsaved:
+            self.night_note()
+        if not (self.night_proc and self.night_proc[3]):
+            self.night_orphan(now)
         if self.night_proc:
-            proc, started, day = self.night_proc
+            proc, started, day, own = self.night_proc
+            clear = {"pid": None, "born": None} if own else {}
             rc = proc.poll()
             if rc is None and now - started < NIGHT_KILL_S:
                 return
@@ -5627,11 +5647,18 @@ class Conveyor:
                 except OSError:
                     return  # before forgetting it: a failed kill is retried next pass
                 self.night_proc, self.night_fail = None, now
+                self.night_note(fail=now, **clear)
                 with contextlib.suppress(Exception):
                     proc.stdout.close()
                 self.event("night_run", state="killed", date=day)
                 return
             self.night_proc = None
+            if rc != 0:  # recorded before the event: an event that raises loses nothing
+                self.night_fail = now
+                self.night_note(fail=now, **clear)
+            else:
+                self.night_done = day  # the start's date: a run past midnight does not consume the next night
+                self.night_note(done=day, **clear)
             raw = b""
             with contextlib.suppress(Exception):
                 raw = proc.stdout.read(NIGHT_READ_B) or b""  # bounded: no more output is kept
@@ -5640,25 +5667,24 @@ class Conveyor:
             lines = raw.decode("utf-8", "replace").strip().splitlines()
             summary = "".join(ch if " " <= ch <= "~" else "?" for ch in (lines[0] if lines else ""))[:200]
             self.event("night_run", state="exited", date=day, rc=rc, summary=summary)
-            if rc != 0:
-                self.night_fail = now
-                return
-            self.night_done = day  # the start's date: a run past midnight does not consume the next night
-            state = self.night_state() or {}
-            self.write_atomic(self.base / "night_run.json", json.dumps(dict(state, done=day)))
             return
         t = datetime.fromtimestamp(now, timezone.utc)
         day = t.strftime("%Y-%m-%d")
-        if t.hour < NIGHT_HOUR or self.night_done == day or self.hold():
+        if t.hour < NIGHT_HOUR or self.night_done == day or self.hold() or self.night_unsaved:
             return
         state = self.night_state()
         if state is None or state.get("done") == day:
             return  # unreadable: fail closed
         same = state.get("date") == day
         starts, at = (state.get("starts"), state.get("at")) if same else (0, None)
-        if not isinstance(starts, int) or starts >= NIGHT_STARTS:
-            return
-        last = max(at if isinstance(at, (int, float)) else float("-inf"), self.night_fail)
+        fail = state.get("fail")
+        if type(starts) is not int or not 0 <= starts < NIGHT_STARTS:
+            return  # bool, float, negative or past the cap: no start
+        if not (night_ts(at) or (at is None and starts == 0)) or not (fail is None or night_ts(fail)):
+            return  # NaN, inf, 10**400, a string or a missing start time: no start
+        last = max(at if at is not None else float("-inf"),
+                   fail if fail is not None and fail <= now else float("-inf"),  # a future fail (clock jump) is stale
+                   self.night_fail)
         if now - last < NIGHT_RETRY_S:
             return
         if not self.write_atomic(self.base / "night_run.json",
@@ -5670,10 +5696,52 @@ class Conveyor:
                               stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as e:
             self.night_fail = now
+            self.night_note(fail=now)
             self.event("night_run", state="error", date=day, error=type(e).__name__)
             return
-        self.night_proc = (proc, now, day)
+        pid, born = getattr(proc, "pid", None), None
+        if night_pid(pid) and not night_pid(state.get("pid")):  # a restart's older runner keeps its record
+            born = self.pid_created(pid)
+        own = night_born(born)
+        self.night_proc = (proc, now, day, own)  # held before the note: a raising write keeps the handle
+        if own:
+            self.night_note(pid=pid, born=born)
         self.event("night_run", state="started", date=day, start=starts + 1)
+
+    def night_note(self, **kv):
+        """Merges kv (and any earlier failed write) into night_run.json; False keeps it pending."""
+        self.night_unsaved.update(kv)
+        state = self.night_state()
+        if state is None and "done" not in self.night_unsaved:
+            return False  # unreadable: never rewritten into a fresh start count
+        if not self.write_atomic(self.base / "night_run.json", json.dumps(dict(state or {}, **self.night_unsaved))):
+            return False
+        self.night_unsaved = {}
+        return True
+
+    def night_orphan(self, now):
+        """A runner a restarted conveyor has no handle for: killed after NIGHT_KILL_S from its creation
+        stamp, only when the pid still has that stamp; unknown identity waits for the next pass."""
+        state = self.night_state() or {}
+        pid, born = state.get("pid"), state.get("born")
+        if not (night_pid(pid) and night_born(born)) or now - (born / 1e7 - 11644473600) < NIGHT_KILL_S:
+            return
+        image = self.pid_image(pid)
+        if image and image.lower() != os.path.basename(sys.executable).lower():
+            image = ""  # another program's pid: never ours, so the record is cleared
+        created = self.pid_created(pid) if image else None
+        if image is None or (image and created is None):
+            return
+        if image and created == born:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                return  # retried next pass
+            self.night_fail = now
+            self.night_note(fail=now, pid=None, born=None)
+            self.event("night_run", state="killed", date=state.get("date"), pid=pid)
+            return
+        self.night_note(pid=None, born=None)  # gone, or the pid now belongs to another process
 
     def night_state(self):
         """build/conveyor/night_run.json as a dict: {} when absent, None when unreadable."""
@@ -5681,7 +5749,7 @@ class Conveyor:
             s = json.loads((self.base / "night_run.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):  # RecursionError: deeply nested JSON
             return None
         return s if isinstance(s, dict) else None
 
