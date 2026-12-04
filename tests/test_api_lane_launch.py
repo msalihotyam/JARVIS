@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from tests.test_conveyor import Base, conveyor
+from tests.test_conveyor import MAIN, Base, conveyor
 
 pol, cost_mod, api = conveyor.api_lane_policy, conveyor.api_lane_cost, conveyor.conveyor_api
 NOW = datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()
@@ -68,6 +68,25 @@ class ApiLane(Base):
             {"version": 1, "at": "2026-12-09T23:55:00Z", "remaining": {k: v[0] for k, v in api.CREDIT_GRANTS.items()}}))
         self.c.pace_raw = ("paced", 10.0, 50.0, {"ramp_starts": 2, "ramp_window_min": 15, "ramp_margin_pct": 1.0})
         self.lanes = {}
+        self.wt_fail, self.wt_calls = {}, []  # PSFIX F3: "add" / "top" / "head" -> (rc, out) answered instead
+        self.c.cmd = self.cmd
+
+    def cmd(self, args, timeout=120):  # a fake `git worktree add` + its verification; the rest is FakeGit
+        a = list(args)
+        if a[:3] == ["git", "worktree", "add"] or a[:2] == ["git", "-C"]:
+            self.wt_calls.append(a)
+        if a[:3] == ["git", "worktree", "remove"] and Path(a[3]).is_dir() and not any(Path(a[3]).iterdir()):
+            Path(a[3]).rmdir()  # like git without --force: only a clean (here: empty) worktree goes
+        if a[:3] == ["git", "worktree", "add"]:
+            if "add" in self.wt_fail:
+                return self.wt_fail["add"]
+            Path(a[5]).mkdir(parents=True)
+            return 0, ""
+        if a[:2] == ["git", "-C"] and a[3:] == ["rev-parse", "--show-toplevel"]:
+            return self.wt_fail.get("top", (0, a[2].replace("\\", "/") + "\n"))
+        if a[:2] == ["git", "-C"] and a[3:] == ["rev-parse", "HEAD"]:
+            return self.wt_fail.get("head", (0, MAIN + "\n"))
+        return self.git(args, timeout)
 
     def read(self):
         self.reads += 1
@@ -562,3 +581,96 @@ class TestFix2(ApiLane):
         self.assertEqual(kw["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1")
         self.assertEqual(kw["env"][conveyor.METERED_VAR], KEY)
         self.assertNotIn("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", conveyor.lane_env())  # subscription lanes unchanged
+
+
+class TestPsFix(ApiLane):
+    """APILANE2-PSFIX: F3 a verified worktree of its own, F1 an allow-listed env, F6 an over-cap exit."""
+
+    def wt(self, name="S1"):
+        return self.root / ".claude" / "worktrees" / name
+
+    def test_f3_child_runs_in_a_verified_worktree_at_the_slice_base(self):
+        self.assertTrue(self.launch(self.slice_()))
+        wt = self.wt()
+        self.assertEqual(self.wt_calls, [["git", "worktree", "add", "-b", "worktree-S1", str(wt), MAIN],
+                                         ["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
+                                         ["git", "-C", str(wt), "rev-parse", "HEAD"]])
+        (argv, kw), = self.spawned
+        self.assertEqual(Path(kw["cwd"]), wt)  # never the canonical checkout
+        settings = argv[argv.index("--settings") + 1]
+        self.assertEqual(Path(settings), self.root / conveyor.SETTINGS)  # resolves from the worktree cwd
+        self.assertTrue(Path(settings).is_absolute())
+        self.assertEqual(self.lanes["S1"]["worktree"], str(wt))
+        self.c.api_proc["S1"][2].join(timeout=5)
+        self.assertIn(str(wt).encode(), self.proc.stdin.data)  # the child is told where it already is
+
+    def test_f3_a_pinned_base_is_checked_out_and_verified(self):
+        sha = "b" * 40
+        s = self.slice_()
+        (self.root / s["prompt"]).write_text(f"@jarvis lane=S1 model=sonnet effort=high base={sha}\nDo it.\n")
+        self.wt_fail["head"] = (0, sha + "\n")
+        self.c.main_sha = None  # main unread: BASEAUTO1 keeps the pinned base (no move to main)
+        self.assertTrue(self.launch(s))
+        self.assertEqual(self.wt_calls[0][-1], sha)
+
+    def test_f3_refuses_when_the_worktree_cannot_be_created_or_verified(self):
+        cases = [("add failed", {"add": (128, "fatal: already exists")}, None),
+                 ("toplevel unreadable", {"top": (128, "fatal")}, None),
+                 ("toplevel is the canonical checkout", {"top": (0, "")}, "root"),
+                 ("HEAD not at the base", {"head": (0, "c" * 40 + "\n")}, None),
+                 ("HEAD unreadable", {"head": (128, "")}, None),
+                 ("path already exists", {}, "exists"),
+                 ("main unknown", {}, "nomain")]
+        for why, fail, extra in cases:
+            with self.subTest(why):
+                self.wt_fail = dict(fail)
+                if extra == "root":
+                    self.wt_fail["top"] = (0, str(self.root) + "\n")
+                if extra == "exists":
+                    self.wt().mkdir(parents=True)
+                self.git.fail = {("git", "rev-parse", "--verify", "refs/heads/main"): (128, "")} if extra == "nomain" else {}
+                self.c.main_sha, self.c.api_last, self.reads, self.git.calls = False, None, 0, []
+                self.assertFalse(self.launch(self.slice_()))
+                self.assertEqual(self.spawned, [])  # no child at all
+                self.assertEqual(self.c.api_last[0], "CLOSED")
+                self.assertTrue(self.c.api_last[1].startswith("worktree"), self.c.api_last)
+                self.assertEqual(self.reads, 0)  # the key is never read for a refused launch
+                self.assertFalse(self.c.started_path("S1").exists())
+                self.assertEqual((self.lanes, self.c.api_proc), ({}, {}))
+                created = extra not in ("exists", "nomain") and "add" not in fail
+                self.assertEqual(["git", "worktree", "remove", str(self.wt())] in self.git.calls, created)
+                self.assertEqual(any(c[:2] == ["git", "worktree"] and "--force" in c for c in self.git.calls), False)
+                if self.wt().exists():
+                    self.wt().rmdir()
+
+    def test_f3_a_failed_spawn_drops_the_fresh_worktree(self):
+        def boom(argv, **kw):
+            raise OSError("no claude")
+        self.c.api_spawn = boom
+        self.assertFalse(self.launch(self.slice_()))
+        self.assertEqual(self.c.api_last, ("CLOSED", "launch failed: OSError"))
+        self.assertIn(["git", "worktree", "remove", str(self.wt())], self.git.calls)
+        self.assertIn(["git", "branch", "-D", "worktree-S1"], self.git.calls)
+
+    def test_f1_endpoint_overrides_never_reach_the_child(self):
+        bad = {"ANTHROPIC_BASE_URL": "https://evil.example", "anthropic_auth_token": "x", "ANTHROPIC_MODEL": "x",
+               "CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CODE_USE_VERTEX": "1", "HTTPS_PROXY": "http://p:1",
+               "NODE_OPTIONS": "--require x", "FOO_X": "1"}
+        with mock.patch.dict(os.environ, {**bad, "SystemRoot": "C:\\Windows", "PATH": "C:\\bin"}):
+            self.assertTrue(self.launch(self.slice_()))
+        (argv, kw), = self.spawned
+        env = {k.upper() for k in kw["env"]}
+        self.assertFalse(env & {k.upper() for k in bad})
+        self.assertTrue({"SYSTEMROOT", "PATH"} <= env)
+        self.assertEqual(kw["env"][conveyor.METERED_VAR], KEY)
+        self.assertEqual(kw["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1")
+
+    def test_f6_an_exit_over_the_cap_is_a_cap_stop(self):
+        self.envelope()
+        self.proc = FakeProc([usage_line(5_000_000)], rc=0)  # over the $5 cap and already gone
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc["S1"][2].join(timeout=5)
+        self.c.api_track(self.lanes)
+        self.assertEqual([e["reason"] for e in self.events() if e["event"] == "api_lane_stop"],
+                         ["per-slice cap reached"])
+        self.assert_requeued("per-slice cap reached")

@@ -984,6 +984,18 @@ def lane_env(**extra):
             and "OVERAGE" not in k.upper() and "EXTRA_USAGE" not in k.upper()}
 
 
+# APILANE2-PSFIX F1: the paid child inherits only these (an allow-list), so no endpoint, proxy,
+# provider, model or runtime override (ANTHROPIC_BASE_URL, *_PROXY, NODE_OPTIONS, ...) reaches it.
+API_ENV_ALLOW = frozenset({
+    "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP", "USERPROFILE", "HOMEDRIVE",
+    "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "USERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS"})
+
+
+def api_env():
+    return {k: v for k, v in lane_env().items() if k.upper() in API_ENV_ALLOW}
+
+
 def real_cmd(args, timeout=120):
     """Run git or gh (args[0]) in the canonical checkout; return (returncode, output)."""
     if any(a == "worktree" and b == "prune" for a, b in zip(args, args[1:])):  # SEEDGUARD1 A12
@@ -2612,24 +2624,35 @@ class Conveyor:
             if self.not_owner(name):  # APILANE2BFIX2 F4: ownership at the point of spawn
                 return False
             try:
+                text, base = self.slice_text(s, lanes)
+            except Exception as e:
+                self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
+                return False
+            wt = self.api_worktree(name, base)  # APILANE2-PSFIX F3: never the canonical checkout
+            if wt is None:
+                return False
+            try:
                 key = self.read_key()
             except Exception:
                 key = None
             if not isinstance(key, str) or not conveyor_api.KEY_RE.fullmatch(key):
+                self.api_drop_worktree(name, wt)
                 self.api_note("CLOSED", "credential unreadable")
                 return False
             try:
-                text, base = self.slice_text(s, lanes)
-                text += "\nWORKER: api - write the line 'WORKER: api' in your report.\n"
+                text += (f"\nWORKER: api - write the line 'WORKER: api' in your report.\n"
+                         f"Your working directory is already your lane worktree {wt} on branch worktree-{name}:"
+                         f" do not call EnterWorktree; build/ paths are under the main checkout {self.root}.\n")
                 dest = self.started_path(name)
                 dest.write_text(text, encoding="utf-8")
                 proc = self.api_spawn(  # F9: the child's own tool subprocesses get a scrubbed env
                     [claude_exe(), "-p", "--output-format", "stream-json", "--verbose", "--model", d.model,
-                     "--effort", d.effort, "--settings", SETTINGS, "--strict-mcp-config"],
-                    cwd=self.root, env={**lane_env(), METERED_VAR: key, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"},
+                     "--effort", d.effort, "--settings", str(self.root / SETTINGS), "--strict-mcp-config"],
+                    cwd=str(wt), env={**api_env(), METERED_VAR: key, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"},
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception as e:
+                self.api_drop_worktree(name, wt)
                 self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
                 return False
             finally:
@@ -2656,6 +2679,7 @@ class Conveyor:
                     proc.kill()
                 except OSError:
                     pass
+                self.api_drop_worktree(name, wt)  # no --force: a dirty worktree stays
                 self.api_note("CLOSED", "launch failed: child identity unreadable")
                 self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10  # no spawn-and-kill every pass
                 return False
@@ -2667,6 +2691,50 @@ class Conveyor:
         self.api_last = None
         self.event("dispatch", lane=name, worker="api", model=d.model, effort=d.effort, reason=d.reason)
         return True
+
+    def api_worktree(self, name, base):
+        """APILANE2-PSFIX F3: a fresh lane worktree at the slice base, verified (its own top level,
+        HEAD at the base) before the paid child may run in it; None (noted, fail closed) otherwise."""
+        sha = self.main_head() if base == "main" else base
+        wt = self.root / ".claude" / "worktrees" / name
+        why = None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+            why = "base unknown"
+        elif wt.exists():  # a leftover may hold unintegrated work: never reused, never removed here
+            why = "path exists"
+        else:
+            try:
+                rc, _ = self.cmd(["git", "worktree", "add", "-b", f"worktree-{name}", str(wt), sha])
+            except Exception:
+                rc = 1
+            if rc != 0:
+                why = "add failed"
+        if why:
+            self.api_note("CLOSED", f"worktree unverified: {why}")
+            return None
+        try:
+            rc, top = self.cmd(["git", "-C", str(wt), "rev-parse", "--show-toplevel"])
+            if rc != 0 or Path(top.strip()).resolve() != wt.resolve():
+                why = "not its own top level"
+            else:
+                rc, head = self.cmd(["git", "-C", str(wt), "rev-parse", "HEAD"])
+                if rc != 0 or not sha_matches(head.strip(), sha):
+                    why = "HEAD not at base"
+        except Exception:
+            why = "check failed"
+        if why:
+            self.api_drop_worktree(name, wt)
+            self.api_note("CLOSED", f"worktree unverified: {why}")
+            return None
+        return wt
+
+    def api_drop_worktree(self, name, wt):
+        """Remove a worktree this launch just created, never --force: one with work in it stays."""
+        for argv in (["git", "worktree", "remove", str(wt)], ["git", "branch", "-D", f"worktree-{name}"]):
+            try:
+                self.cmd(argv)
+            except Exception:
+                pass
 
     def api_book(self, name, cost):
         try:  # write() books a session once: a repeated pass never adds a second row
@@ -2795,6 +2863,9 @@ class Conveyor:
                 if rc is None:  # APILANE2BFIX2 F5: no confirmed death: keep entry and slot, kill again next pass
                     continue
             th.join(timeout=5)
+            if not stop and meter.over_cap():  # APILANE2-PSFIX F6: an exit over the cap is a cap stop too
+                ln["api_stop"] = stop = {"reason": "per-slice cap reached", "at": self.now()}
+                self.event("api_lane_stop", lane=name, reason="per-slice cap reached")
             cost = meter.cost or meter.final()  # a "result" event already finalized it; else no_final
             self.api_book(name, cost)
             del self.api_proc[name]
