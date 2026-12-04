@@ -115,7 +115,7 @@ class Base(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = runner.main(list(argv), api=api, lessons=lessons, base=self.base, root=root,
-                               clock=self.clock, sleep=self.sleep)
+                               clock=self.clock, sleep=self.sleep, mono=self.clock)
         return code, buf.getvalue()
 
 
@@ -124,13 +124,15 @@ class AcceptanceTest(Base):
         self.put_report(T0 - 3600)
         api = FakeApi()
         with narrow_stdout() as stream:
-            code = runner.main([], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep)
+            code = runner.main([], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep, mono=self.clock)
             stream.flush()
             printed = stream.buffer.getvalue().decode("cp1252")
         self.assertEqual(code, 0)
         self.assertEqual(len(api.submits), 1)
-        line = printed.strip()
-        self.assertRegex(line, LINE_RE)
+        line = printed.rstrip("\r\n")
+        self.assertIn(printed[len(line):], ("\n", "\r\n"))  # exactly one line, one newline
+        self.assertNotIn("\n", line)
+        self.assertTrue(LINE_RE.fullmatch(line), line)
         self.assertTrue(line.startswith(f"night {DATE}: written findings=1 requests=1 usd=0."))
         log = (self.out / "runs.log").read_bytes()
         self.assertEqual(log.decode("ascii"), line + "\n")
@@ -188,7 +190,7 @@ class AcceptanceTest(Base):
         code, out = self.run_main(api)
         self.assertEqual((code, api.submits), (2, []))
         self.assertIn(": envelope_short ", out)
-        self.assertFalse((self.out / "state.json").exists())
+        self.assertEqual(self.state(), {"last_until": T0 - 86400})  # the first window start is kept
 
     def test_failure_exits_two_without_traceback_or_text(self):
         def boom(*a):
@@ -214,7 +216,7 @@ class NegativeTest(Base):
         self.assertEqual((code, len(api.submits), api.collects), (2, 1, 0))
         self.assertIn(": refused ", out)
         self.assertEqual((self.out / "state.json").read_bytes(), before)
-        self.assertFalse((self.out / "state.json.tmp").exists())
+        self.assertEqual([q.name for q in self.out.iterdir() if q.suffix == ".tmp"], [])
 
     def test_submitted_requests_carry_only_broker_keys(self):
         self.put_report(T0 - 3600)
@@ -258,7 +260,9 @@ class NegativeTest(Base):
         waited = self.t[0] - T0
         self.assertGreaterEqual(waited, runner.GIVE_UP_S)
         self.assertLess(waited, runner.GIVE_UP_S + runner.POLL_S)
-        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0 - 86400})
+        st = self.state()
+        self.assertEqual(st.pop("batch")["ref"], "0123456789abcdef")  # kept: the next start collects it
+        self.assertEqual(st, {"last_date": DATE, "last_until": T0 - 86400})
 
     def test_envelope_override_under_the_same_root(self):
         conveyor_api = _load("conveyor_api")
@@ -321,28 +325,139 @@ class NegativeTest(Base):
         self.assertGreaterEqual(waited, runner.GIVE_UP_S)
         self.assertLess(waited, runner.GIVE_UP_S + runner.POLL_S)
         self.assertEqual(api.collects, runner.GIVE_UP_S // runner.POLL_S + 1)
-        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0 - 86400})
-        self.assertIn("already ran", self.run_main(api)[1])  # no second submit that date
-        self.assertEqual(len(api.submits), 1)
+        st = self.state()
+        self.assertEqual(st.pop("batch")["ref"], "0123456789abcdef")  # kept: the next start collects it
+        self.assertEqual(st, {"last_date": DATE, "last_until": T0 - 86400})
+        code, out = self.run_main(api)  # a restart resumes the collect, never a second submit
+        self.assertEqual((code, len(api.submits)), (2, 1))
+        self.assertIn(": send_failed ", out)
+        self.assertEqual(api.collects, 2 * (runner.GIVE_UP_S // runner.POLL_S + 1))
 
-    def test_kill_while_polling_blocks_a_second_submit(self):
-        self.put_report(T0 - 3600)
-        api = FakeApi()
+    def kill(self, api):
+        """A run killed inside the poll: the batch is paid and saved, nothing written."""
+        real = api.collect
 
         def killed(ref, *, root=None):
             raise KeyboardInterrupt
         api.collect = killed
-        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
-            runner.main([], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep)
-        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0 - 86400})
         code, out = self.run_main(api)
-        self.assertEqual((code, len(api.submits)), (0, 1))
-        self.assertIn("already ran", out)
+        self.assertEqual(out, f"night {DATE}: error findings=0 requests=0 usd=0.0000\n")
+        self.assertEqual((code, len(api.submits)), (2, 1))
+        api.collect = real
+        return self.state()
 
-    def test_refused_without_prior_state_leaves_none(self):
+    def test_kill_while_polling_resumes_the_saved_batch(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+        st = self.kill(api)
+        self.assertEqual(set(st["batch"]), {"ref", "since", "until", "at", "sha"})
+        self.assertEqual((st["batch"]["since"], st["batch"]["until"]), (T0 - 86400, T0))
+        self.t[0] = T0 + 60  # same night: the batch is collected before the already-ran check
+        api.spent = 60.0  # a full envelope does not stop a resume: it was booked at submit
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (0, 1), out)
+        self.assertIn(": written findings=1 ", out)
+        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0})
+        self.assertFalse((self.out / "replies.json").exists())
+        self.assertIn("already ran", self.run_main(api)[1])
+
+    def test_settled_replies_survive_a_kill_before_the_proposal(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+
+        def die_after_send(reports_dir, out_dir, since, until, send, ledger, clock):
+            def s(purpose, requests):
+                send(purpose, requests)
+                raise KeyboardInterrupt
+            return nl.run(reports_dir, out_dir, since, until, s, ledger, clock)
+        self.assertEqual(self.run_main(api, lessons=types.SimpleNamespace(run=die_after_send))[0], 2)
+        self.assertTrue((self.out / "replies.json").exists())
+        self.assertIn("batch", self.state())
+        self.t[0] = T0 + 86400
+        api.collect = lambda ref, *, root=None: {"status": "settled"}  # the broker hands results out once
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (0, 1), out)
+        self.assertIn(": written findings=1 ", out)
+        self.assertEqual(self.state()["last_until"], T0)
+        self.assertFalse((self.out / "replies.json").exists())
+
+    def test_settled_without_saved_replies_drops_the_batch(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+        self.kill(api)
+        api.collect = lambda ref, *, root=None: {"status": "settled"}
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (2, 1))
+        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0 - 86400})
+
+    def test_reports_changed_since_submit_fails_closed(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+        self.kill(api)
+        self.put_report(T0 - 1800, name="CLREV-S2.md")
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (2, 1))
+        self.assertIn(": send_failed ", out)
+        self.assertEqual(self.state(), {"last_date": DATE, "last_until": T0 - 86400})
+        self.assertFalse(any(p.name.startswith("LESSONS_") for p in self.out.iterdir()))
+
+    def test_batch_past_expiry_is_dropped_and_the_window_retried(self):
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+        self.kill(api)
+        self.t[0] = T0 + runner.EXPIRE_S
+        code, out = self.run_main(api)
+        self.assertEqual((code, len(api.submits)), (0, 2), out)
+        self.assertEqual(self.state()["last_until"], T0 + runner.EXPIRE_S)
+
+    def test_refused_without_prior_state_keeps_the_window_start(self):
         self.put_report(T0 - 3600)
         self.assertEqual(self.run_main(FakeApi(refuse=True))[0], 2)
-        self.assertFalse((self.out / "state.json").exists())
+        self.assertEqual(self.state(), {"last_until": T0 - 86400})
+
+    def test_reports_unlistable_after_the_run_does_not_advance(self):
+        self.put_report(T0 - 3600)
+
+        def vanish(reports_dir, *a):
+            os.rename(reports_dir, self.base / "gone")
+            return types.SimpleNamespace(reason="no_findings", findings=0, requests=0)
+        code, out = self.run_main(FakeApi(), lessons=types.SimpleNamespace(run=vanish))
+        self.assertEqual(code, 2)
+        self.assertNotIn("last_date", self.state())
+
+    def test_envelope_exact_fit_passes(self):
+        got = []
+
+        def probe(reports_dir, out_dir, since, until, send, ledger, clock):
+            got.append(ledger("night", 10.0, False))
+            return types.SimpleNamespace(reason="no_findings", findings=0, requests=0)
+        for spent, want in ((50.0, True), (50.0001, False)):
+            self.t[0] += 86400
+            self.run_main(FakeApi(spent=spent), lessons=types.SimpleNamespace(run=probe))
+            self.assertEqual(got.pop(), want)
+
+    def test_unlock_failure_prints_one_line(self):
+        self.put_report(T0 - 3600)
+        real = runner._unlock
+
+        def bad(fd):
+            real(fd)
+            raise OSError("unlock")
+        runner._unlock = bad
+        self.addCleanup(setattr, runner, "_unlock", real)
+        code, out = self.run_main(FakeApi())
+        self.assertEqual((code, out), (2, f"night {DATE}: error findings=0 requests=0 usd=0.0000\n"))
+
+    def test_reports_junction_outside_the_checkout_is_refused(self):
+        import _winapi
+        elsewhere = self.base / "elsewhere"
+        os.rename(self.reports, elsewhere)
+        _winapi.CreateJunction(str(elsewhere), str(self.reports))
+        self.put_report(T0 - 3600)
+        api = FakeApi()
+        code, out = self.run_main(api)
+        self.assertEqual((code, api.submits), (2, []))
+        self.assertIn(": refused ", out)
 
     def test_two_concurrent_starts_one_runs(self):
         self.put_report(T0 - 3600)
@@ -352,10 +467,10 @@ class NegativeTest(Base):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             first = threading.Thread(target=lambda: codes.append(runner.main(
-                [], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep)))
+                [], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep, mono=self.clock)))
             first.start()
             self.assertTrue(entered.wait(10))
-            second = runner.main([], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep)
+            second = runner.main([], api=api, lessons=nl, base=self.base, clock=self.clock, sleep=self.sleep, mono=self.clock)
             release.set()
             first.join(10)
         self.assertEqual((second, codes, len(api.submits)), (0, [0], 1))
@@ -419,7 +534,8 @@ class StaticTest(unittest.TestCase):
                 loads |= {a.value for a in node.args if isinstance(a, ast.Constant)}
             elif isinstance(node, ast.Attribute):
                 attrs.add(node.attr)
-        self.assertEqual(mods, {"importlib", "json", "os", "sys", "time", "datetime", "pathlib", "msvcrt"})
+        self.assertEqual(mods, {"contextlib", "hashlib", "importlib", "json", "os", "sys", "tempfile", "time", "datetime",
+                                "pathlib", "msvcrt"})
         self.assertEqual(loads, {"conveyor_api", "night_lessons"})
         self.assertFalse(attrs & {"environ", "getenv", "urlopen", "Popen", "system"})
         self.assertNotIn("conveyor", mods | loads)
