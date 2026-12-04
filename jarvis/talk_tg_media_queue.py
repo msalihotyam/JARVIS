@@ -7,8 +7,9 @@ done(item) | failed(reason) and feeds done items to the inbox merge as a third r
 The file is append-only JSONL under talk/state, one line per transition, replayed when the service
 restarts. A torn last line (a crash mid-write) is ignored and counted; any other unreadable line (a blank one
 too) is skipped and counted. After a restart the worker resumes unfinished(), and the core pages finished()
-by update_id to offer each done item again (it dedupes by item id). No public method raises: a refusal is
-Refused(reason) with one ASCII reason word.
+by update_id to offer each done item again (it dedupes by item id). Single writer (K33): one open MediaQueue
+per path holds an OS lock on <path>.lock until close(); a second one is refused queue_busy. No public method
+raises: a refusal is Refused(reason) with one ASCII reason word.
 """
 from __future__ import annotations
 
@@ -143,8 +144,12 @@ def _no_constant(_):
 
 
 def _lock_writer(path):
-    """The sidecar <path>.lock opened and locked: one writing process at a time. OSError at once, never a
-    wait, when another holds it."""
+    """The sidecar <path>.lock opened and locked (K33: one writer per path, across processes and objects).
+
+    The locked fd, or None at once, never a wait, when another handle holds it; OSError when the lock file
+    cannot be opened. The OS drops the lock when its holder's handle or process goes, so a lock file left
+    behind by a crash never blocks; the file itself is never deleted.
+    """
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
     fd = os.open(os.path.abspath(path) + ".lock", flags, 0o600)
     try:
@@ -152,6 +157,9 @@ def _lock_writer(path):
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # byte 0; the position never moves
         else:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
     except BaseException:
         os.close(fd)
         raise
@@ -173,12 +181,16 @@ def _unlock_writer(fd):
 class MediaQueue:
     """The queue file at path (talk/state/QUEUE_NAME in the service); thread-safe, never raises.
 
-    One MediaQueue per path: a write that finds the file at another size than this object last left it
-    (another writer, in this process or not) is refused as file_changed and the object refuses until reload.
+    One MediaQueue per path (K33): it holds the OS lock on <path>.lock from open until close(), so a second
+    MediaQueue on the path, in this process or another, refuses every call as queue_busy until the first is
+    closed. A write that still finds the file at another size than this object last left it (a foreign raw
+    append) is refused as file_changed and the object refuses until it is closed and reopened. Usable as a
+    context manager; after close() every call is Refused("closed").
     """
 
     def __init__(self, path):
         self._lock = _LOCK
+        self._held = None  # the writer-lock fd, held until close()
         self._entries = {}  # update_id -> Entry, in put order
         self._open = 0
         self._end = 0  # the file size this object last read or wrote
@@ -190,11 +202,40 @@ class MediaQueue:
             try:
                 self._path = Path(path)
                 if os.path.splitdrive(os.path.abspath(self._path))[0].startswith(("\\\\", "//")):
-                    self._broken = "path"  # a UNC share: never contacted
+                    self._broken = "path"  # a UNC share: never contacted, no lock file opened
+                    return
+                try:
+                    self._held = _lock_writer(self._path)
+                except OSError:
+                    pass  # no lock file yet (its folder is missing): the first write takes the lock
                 else:
-                    self._load()
+                    if self._held is None:
+                        self._broken = "queue_busy"  # another MediaQueue holds this path
+                        return
+                self._load()
             except Exception:  # noqa: BLE001 - no exception text: it could carry anything
+                self._release()
                 self._entries, self._open, self._broken = {}, 0, "unreadable"
+
+    def close(self):
+        """Release the writer lock; idempotent, never raises. Every later call is Refused("closed")."""
+        try:
+            with self._lock:
+                self._release()
+                self._broken = "closed"
+        except Exception:  # noqa: BLE001 - close never raises
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _release(self):
+        held, self._held = self._held, None
+        if held is not None:
+            _unlock_writer(held)
 
     @property
     def counts(self):
@@ -298,24 +339,25 @@ class MediaQueue:
         data = json.dumps(line, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
-        try:
-            held = _lock_writer(self._path)  # held across the size check, the cut, the write, fsync and rollback
-        except OSError:
-            return Refused("write_failed")  # another process is writing (or no lock file): nothing landed
-        try:
+        if self._held is None:  # the open found no lock file: take the lock now, then hold it until close()
             try:
-                f, st = self._opened(True)
+                self._held = _lock_writer(self._path)
             except OSError:
-                return Refused("write_failed")  # nothing landed
-            try:
-                refused = self._append(f, st, data + b"\n", room)
-            finally:
-                try:
-                    f.close()
-                except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
-                    self._broken = "write_failed"
+                return Refused("write_failed")  # the folder is still missing: nothing landed
+            if self._held is None:  # another MediaQueue took the path first: nothing landed, and this one's
+                self._broken = "queue_busy"  # memory may go stale, so it refuses until closed and reopened
+                return Refused("queue_busy")
+        try:
+            f, st = self._opened(True)
+        except OSError:
+            return Refused("write_failed")  # nothing landed
+        try:
+            refused = self._append(f, st, data + b"\n", room)
         finally:
-            _unlock_writer(held)
+            try:
+                f.close()
+            except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
+                self._broken = "write_failed"
         if refused is not None:
             return refused
         self._counts["written"] += 1
