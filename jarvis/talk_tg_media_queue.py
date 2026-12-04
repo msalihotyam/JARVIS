@@ -23,6 +23,11 @@ from pathlib import Path
 
 from jarvis import telegram_wire as wire
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 QUEUE_NAME = "telegram_media.jsonl"
 MAX_OPEN = 200  # entries not yet done or failed
 MAX_UID = 2**63 - 1
@@ -137,6 +142,34 @@ def _no_constant(_):
     raise ValueError("non-JSON constant")
 
 
+def _lock_writer(path):
+    """The sidecar <path>.lock opened and locked: one writing process at a time. OSError at once, never a
+    wait, when another holds it."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    fd = os.open(os.path.abspath(path) + ".lock", flags, 0o600)
+    try:
+        if os.name == "nt":
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # byte 0; the position never moves
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unlock_writer(fd):
+    try:
+        if os.name == "nt":
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass  # closing the handle releases it too
+    try:
+        os.close(fd)
+    except OSError:
+        pass  # the write before it stands; only the lock handle failed
+
+
 class MediaQueue:
     """The queue file at path (talk/state/QUEUE_NAME in the service); thread-safe, never raises.
 
@@ -150,6 +183,7 @@ class MediaQueue:
         self._open = 0
         self._end = 0  # the file size this object last read or wrote
         self._fresh_line = False  # the file ends mid-line: the next append starts a new one
+        self._cut = None  # where an unusable torn tail starts: the next write cuts it off
         self._counts = dict.fromkeys(COUNT_KEYS, 0)
         self._broken = None
         with self._lock:
@@ -264,31 +298,45 @@ class MediaQueue:
         data = json.dumps(line, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         if len(data) > MAX_LINE:
             return Refused("too_long")  # a reload would skip it: never write what cannot be read back
-        data = (b"\n" if self._fresh_line else b"") + data + b"\n"
         try:
-            f, st = self._opened(True)
+            held = _lock_writer(self._path)  # held across the size check, the cut, the write, fsync and rollback
         except OSError:
-            return Refused("write_failed")  # nothing landed
+            return Refused("write_failed")  # another process is writing (or no lock file): nothing landed
         try:
-            refused = self._append(f, st, data, room)
-        finally:
             try:
-                f.close()
-            except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
-                self._broken = "write_failed"
+                f, st = self._opened(True)
+            except OSError:
+                return Refused("write_failed")  # nothing landed
+            try:
+                refused = self._append(f, st, data + b"\n", room)
+            finally:
+                try:
+                    f.close()
+                except OSError:  # the line is fsynced or rolled back already; the handle is not trusted: refuse until reload
+                    self._broken = "write_failed"
+        finally:
+            _unlock_writer(held)
         if refused is not None:
             return refused
-        self._end = st.st_size + len(data)
-        self._fresh_line = False
         self._counts["written"] += 1
         return self._apply(line)  # durable, so memory holds it even when close failed
 
     def _append(self, f, st, data, room):
-        """None once data is durable at the end of f, else Refused with the file as it was."""
+        """None once data is durable at the end of f, else Refused with the file as memory holds it."""
         if st.st_size != self._end:
             self._broken = "file_changed"  # another writer appended: this object's view is stale until reload
             return Refused("file_changed")
-        if st.st_size + len(data) + room > MAX_FILE:
+        if self._cut is not None:  # a crash's unusable tail would eat the room kept for retries: cut it off
+            try:
+                os.ftruncate(f.fileno(), self._cut)
+                os.fsync(f.fileno())
+            except OSError:
+                self._broken = "write_failed"  # the tail may be cut or not: refuse until reload
+                return Refused("write_failed")
+            self._end, self._cut, self._fresh_line = self._cut, None, False
+        if self._fresh_line:
+            data = b"\n" + data
+        if self._end + len(data) + room > MAX_FILE:
             return Refused("file_full")  # past MAX_FILE the file would no longer load
         try:
             if f.write(data) != len(data):
@@ -296,11 +344,13 @@ class MediaQueue:
             os.fsync(f.fileno())
         except OSError:
             try:  # a part may have landed: cut it off, so the file holds only what memory holds
-                os.ftruncate(f.fileno(), st.st_size)
+                os.ftruncate(f.fileno(), self._end)
                 os.fsync(f.fileno())
             except OSError:
                 self._broken = "write_failed"  # the file may hold a line memory lacks: refuse until reload
             return Refused("write_failed")
+        self._end += len(data)
+        self._fresh_line = False
         return None
 
     def _opened(self, write):
@@ -354,7 +404,7 @@ class MediaQueue:
         with f:
             if st.st_size > MAX_FILE:
                 raise ValueError("queue file too large")
-            read, skip, chunk = 0, False, b""
+            read, skip, chunk, start = 0, False, b"", 0
             while True:
                 chunk = f.readline(MAX_LINE + 1)
                 read += len(chunk)
@@ -370,18 +420,22 @@ class MediaQueue:
                     skip = False
                 else:  # a blank line too: this writer never makes one
                     self._fold(chunk[:-1], "corrupt")
+                start = read
         self._end = read
         if skip or chunk:  # no newline at the end: a crash cut the last write; the next append starts a new line
             self._fresh_line = True
             if skip:
                 self._counts["torn"] += 1
-            else:
-                self._fold(chunk, "torn")  # whole but for its newline: kept, as it is once the next append ends it
+                self._cut = start
+            elif not self._fold(chunk, "torn"):  # whole but for its newline: kept, as it is once the next append ends it
+                self._cut = start  # unusable: the next write cuts it off, under the writer lock
 
     def _fold(self, raw_line, key):
         line = self._decode(raw_line)
         if line is None or self._apply(line) is None:
             self._counts[key] += 1
+            return False
+        return True
 
     def _decode(self, raw_line):
         """A line's JSON object with exactly the keys its state needs, else None."""

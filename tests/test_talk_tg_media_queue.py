@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -194,9 +195,9 @@ class CrashTest(Base):
         self.assertEqual(again.counts["torn"], 1)
         self.assertEqual([e.update_id for e in again.pending(10)], [1, 2])
         self.assertIsInstance(again.put(4, voice(4)), mq.Entry)
-        third = mq.MediaQueue(self.path)  # the torn piece is now a corrupt middle line, not glued to 4
+        third = mq.MediaQueue(self.path)  # the torn piece was cut off by the next write, not glued to 4
         self.assertEqual([e.update_id for e in third.pending(10)], [1, 2, 4])
-        self.assertEqual((third.counts["torn"], third.counts["corrupt"]), (0, 1))
+        self.assertEqual((third.counts["torn"], third.counts["corrupt"]), (0, 0))
 
     def test_tail_missing_only_its_newline_is_kept_before_and_after_the_next_append(self):
         self.q.put(1, doc())
@@ -287,8 +288,9 @@ class CrashTest(Base):
 
     def test_fresh_line_prefix_counts_toward_max_file(self):
         self.q.put(1, doc())
-        with open(self.path, "ab") as f:
-            f.write(b'{"u"')
+        self.q.put(2, doc(2))
+        with open(self.path, "ab") as f:  # a usable tail: kept, never cut, so the next line needs a newline first
+            f.write(b'{"u":2,"s":"fetching"}')
         size, step = self.path.stat().st_size, len(b'{"u":1,"s":"fetching"}\n')
         again = mq.MediaQueue(self.path)
         self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
@@ -296,7 +298,46 @@ class CrashTest(Base):
         self.assertRefused(again.move(1, "fetching"), "file_full")
         mq.MAX_FILE = size + step + 1
         self.assertEqual(again.move(1, "fetching").state, "fetching")
-        self.assertEqual(mq.MediaQueue(self.path).get(1).state, "fetching")
+        third = mq.MediaQueue(self.path)
+        self.assertEqual((third.get(1).state, third.get(2).state, third.counts["corrupt"]), ("fetching", "fetching", 0))
+
+    def test_unusable_torn_tail_is_cut_so_the_room_kept_for_retries_holds(self):
+        self.addCleanup(setattr, mq, "MAX_LINE", mq.MAX_LINE)
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        full, line = mq.MAX_FILE, b'{"u":1,"s":"fetching"}\n'
+        mq.MAX_LINE = 200
+        for tail in (b'{"u":1,"s":"fetc', b"y" * 450):  # bad JSON; an overlong tail read in pieces
+            with self.subTest(size=len(tail)):
+                mq.MAX_FILE = full
+                self.path.unlink(missing_ok=True)
+                mq.MediaQueue(self.path).put(1, doc())
+                good = self.path.read_bytes()
+                with open(self.path, "ab") as f:  # a crash tore the next write
+                    f.write(tail)
+                again = mq.MediaQueue(self.path)
+                mq.MAX_FILE = len(good) + len(line)  # exactly the room the put kept for this line
+                self.assertEqual(again.move(1, "fetching").state, "fetching")
+                self.assertEqual(self.path.read_bytes(), good + line)
+                third = mq.MediaQueue(self.path)
+                self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("fetching", 0, 0))
+
+    def test_failed_write_after_a_cut_rolls_back_to_the_cut_and_a_failed_cut_refuses(self):
+        self.q.put(1, doc())
+        good = self.path.read_bytes()
+        with open(self.path, "ab") as f:
+            f.write(b'{"u":1,"s":"fetc')
+        torn = self.path.read_bytes()
+        cutless = mq.MediaQueue(self.path)
+        with mock.patch.object(mq.os, "ftruncate", side_effect=OSError()):
+            self.assertRefused(cutless.move(1, "fetching"), "write_failed")
+        self.assertRefused(cutless.get(1), "write_failed")  # cut or not is unknown: refuse until reload
+        self.assertEqual(self.path.read_bytes(), torn)
+        again = mq.MediaQueue(self.path)
+        with mock.patch.object(mq.os, "fsync", side_effect=[None, OSError(), None]):  # cut, write, rollback
+            self.assertRefused(again.move(1, "fetching"), "write_failed")
+        self.assertEqual((self.path.read_bytes(), again.get(1).state), (good, "queued"))
+        self.assertEqual(again.move(1, "fetching").state, "fetching")
+        self.assertEqual(mq.MediaQueue(self.path).counts, {"written": 0, "corrupt": 0, "torn": 0, "refused": 0})
 
     def test_fsync_failure_after_the_write_rolls_the_line_back(self):
         self.q.put(1, doc())
@@ -348,7 +389,7 @@ class CrashTest(Base):
         self.assertEqual((again.get(1).state, again.counts["corrupt"], again.counts["torn"]), ("fetching", 6, 1))
         self.assertEqual(again.move(1, "done", text="x").state, "done")  # kept apart from the torn tail
         third = mq.MediaQueue(self.path)
-        self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("done", 7, 0))
+        self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("done", 6, 0))
 
     def test_overlong_tail_on_a_piece_boundary_is_torn_and_never_applied(self):
         self.addCleanup(setattr, mq, "MAX_LINE", mq.MAX_LINE)
@@ -363,7 +404,7 @@ class CrashTest(Base):
                 self.assertEqual((again.get(1).state, again.counts["torn"]), ("queued", 1))
                 self.assertEqual(again.move(1, "fetching").state, "fetching")  # starts a fresh line
                 third = mq.MediaQueue(self.path)
-                self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("fetching", 1, 0))
+                self.assertEqual((third.get(1).state, third.counts["corrupt"], third.counts["torn"]), ("fetching", 0, 0))
 
     def test_file_grown_past_max_file_while_read_is_unreadable(self):
         self.q.put(1, doc())
@@ -413,6 +454,51 @@ class CrashTest(Base):
         self.assertRefused(self.q.get(1), "file_changed")
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(mq.MediaQueue(self.path).get(1).state, "fetching")
+
+    def test_second_process_append_during_a_failing_write_is_never_dropped(self):
+        self.q.put(1, doc())
+        b = mq.MediaQueue(self.path)
+        b._lock = threading.Lock()  # stands for another process: only the file lock is shared
+        got = []
+
+        class Failing(io.FileIO):
+            def write(self, data):
+                if not got:
+                    got.append(b.put(2, doc(2)))  # B appends between A's size check and A's write
+                    raise OSError("disk")
+                return super().write(data)
+        with mock.patch.object(mq, "open", create=True, new=lambda p, m, buffering: Failing(p, m.replace("b", ""))):
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+        self.assertRefused(got[0], "write_failed")  # refused at once while A holds the lock, never a wait
+        self.assertIsInstance(b.put(2, doc(2)), mq.Entry)  # A rolled back to B's view: B writes now
+        again = mq.MediaQueue(self.path)
+        self.assertEqual([(e.update_id, e.state) for e in again.pending(10)], [(1, "queued"), (2, "queued")])
+
+    def test_writer_lock_held_elsewhere_refuses_at_once_and_is_released_after_every_outcome(self):
+        def free():
+            mq._unlock_writer(mq._lock_writer(self.path))  # OSError if a call left the lock held
+        self.q.put(1, doc())
+        free()
+        held = mq._lock_writer(self.path)
+        try:
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+            self.assertEqual(self.q.get(1).state, "queued")  # nothing landed: not broken
+        finally:
+            mq._unlock_writer(held)
+        self.addCleanup(setattr, mq, "MAX_FILE", mq.MAX_FILE)
+        mq.MAX_FILE = self.path.stat().st_size
+        self.assertRefused(self.q.move(1, "fetching"), "file_full")
+        free()
+        mq.MAX_FILE = mq.MAX_FILE * 2
+        with mock.patch.object(mq.os, "fsync", side_effect=[OSError(), None]):
+            self.assertRefused(self.q.move(1, "fetching"), "write_failed")
+        free()
+        self.assertEqual(self.q.move(1, "fetching").state, "fetching")
+        free()
+        with open(self.path, "ab") as f:
+            f.write(b"\n")
+        self.assertRefused(self.q.move(1, "done", text="x"), "file_changed")
+        free()
 
     def test_hard_link_and_link_parent_are_refused(self):
         self.q.put(1, doc())
@@ -470,7 +556,8 @@ class StaticTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 names |= {(node.module or "").split(".")[0]} | {a.name for a in node.names}
         self.assertLessEqual(names, {"__future__", "annotations", "heapq", "json", "os", "re", "stat", "threading",
-                                     "dataclasses", "dataclass", "pathlib", "Path", "jarvis", "telegram_wire"})
+                                     "dataclasses", "dataclass", "pathlib", "Path", "jarvis", "telegram_wire",
+                                     "msvcrt", "fcntl"})
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertFalse(attrs & {"environ", "getenv", "system", "popen", "socket", "urlopen"})
 
