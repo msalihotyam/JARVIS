@@ -490,6 +490,63 @@ class K28OpusTests(unittest.TestCase):  # APILANE1B A5, N3
                 self.assertEqual(self.opus(date(2026, 12, 16), date(2026, 12, 18), model=model), "sonnet")
 
 
+class OwnRecordExemptionTests(unittest.TestCase):  # APIELIGIBLE1
+    REC, REP = "scripts/test_durations.d/FOO1.json", "build/reports/FOO1.md"
+    PRODUCT = ["jarvis/x.py", "tests/test_x.py"]
+
+    def foo(self, *extra, **kw):
+        return {"id": "FOO1", "tier": "T1", "class": "B", "files": [*self.PRODUCT, self.REC, self.REP, *extra], **kw}
+
+    def test_own_record_and_report_are_exempt(self):  # A1, A2
+        self.assertTrue(pol.eligible(self.foo()))
+        self.assertTrue(pol.eligible({**self.foo(), "class": "C"}))
+        self.assertTrue(pol.eligible({**self.foo(), "files": list(self.PRODUCT), "owned_files": [self.REC, self.REP]}))
+        d = pol.decide(state(ready_slices=[self.foo()]))
+        self.assertEqual((d.kind, d.slice_id), ("OPEN", "FOO1"))
+
+    def test_exempt_pair_alone_is_not_eligible(self):  # DECISION: a product file is still required
+        self.assertFalse(pol.eligible({**self.foo(), "files": [self.REC, self.REP]}))
+
+    def test_other_or_near_miss_paths_are_not_exempt(self):  # N1, N2
+        for path in ("scripts/test_durations.d/OTHER1.json", "build/reports/OTHER1.md", "build/reports/FOO1/x.png",
+                     "build/reports/../scripts/conveyor.py", self.REC + " ", " " + self.REC,
+                     "Scripts/test_durations.d/FOO1.json", "scripts\\test_durations.d\\FOO1.json",
+                     "build\\reports\\FOO1.md", "./" + self.REC, EqStr(self.REC)):
+            with self.subTest(path=path):
+                self.assertFalse(pol.eligible(self.foo(path)))
+
+    def test_bad_id_gives_no_exemption(self):  # A2, N3
+        for sid in (None, 1, ["FOO1"], EqStr("FOO1"), "foo1", "../X", "A" * 70, "A" * 65, "", "FOO1\n", "1FOO"):
+            with self.subTest(sid=sid):
+                s = {**self.foo(), "id": sid}
+                if type(sid) is str:
+                    s["files"] = [*self.PRODUCT, f"scripts/test_durations.d/{sid}.json", f"build/reports/{sid}.md"]
+                self.assertFalse(pol.eligible(s))
+        del_id = self.foo()
+        del del_id["id"]
+        self.assertFalse(pol.eligible(del_id))
+        long_id = "A" * 64  # boundary: 64 characters still exempt
+        self.assertTrue(pol.eligible({**self.foo(), "id": long_id, "files": [
+            *self.PRODUCT, f"scripts/test_durations.d/{long_id}.json", f"build/reports/{long_id}.md"]}))
+
+    def test_protected_paths_still_refused(self):  # A3, N4
+        for path in ("scripts/conveyor.py", "scripts/test_durations.json", "scripts/ci.ps1", ".claude/x.md",
+                     "data/x", "uv.lock"):
+            with self.subTest(path=path):
+                self.assertTrue(pol.protected(path))
+                self.assertFalse(pol.eligible(self.foo(path)))
+
+    def test_tier_and_class_rules_unchanged(self):  # A4, N5
+        for kw in ({"class": None}, {"class": "A"}, {"tier": "T2"}):
+            with self.subTest(kw=kw):
+                s = {**self.foo(), **kw}
+                if kw.get("class") is None and "class" in kw:
+                    del s["class"]
+                self.assertFalse(pol.eligible(s))
+        self.assertFalse(pol.eligible(DictSub(self.foo())))
+        self.assertFalse(pol.eligible({**self.foo(), "files": ListSub(self.foo()["files"])}))
+
+
 class StaticPurityTests(unittest.TestCase):  # N6
     def test_imports_and_calls(self):
         self.assertEqual(purity_violations(SOURCE), [])

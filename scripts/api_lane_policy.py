@@ -67,6 +67,7 @@ GRANT_DENY = ("policy", "approv", "authori", "auth", "credential", "secret", "re
 SKIPLIST_RE = re.compile(r"(skip|allow)[_-]?list|load[_-]?sensitive", re.I)
 GRANT_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")  # conveyor grant gate: a file, never a folder
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # conveyor slice id
+SLICE_ID_RE = re.compile(r"[A-Z][A-Z0-9-]{0,63}")  # fullmatch only; ids whose bookkeeping files are exempt
 
 
 def _hidden_char(ch):
@@ -132,7 +133,9 @@ def protected(p):
 def eligible(s):
     """True only for a dict slice with tier exactly T1, a non-empty list of str files (conveyor key
     "files", plus "owned_files" if given) touching nothing protected, and class B or C (the classes
-    Conveyor.route sends off-subscription; absent = unmarked = not eligible). Exact built-in types only."""
+    Conveyor.route sends off-subscription; absent = unmarked = not eligible). Exact built-in types only.
+    APIELIGIBLE1: the slice's own scripts/test_durations.d/<id>.json and build/reports/<id>.md (exact
+    strings, id matching SLICE_ID_RE) are bookkeeping and exempt; at least one other file is still required."""
     if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] != "T1":
         return False
     files = []
@@ -144,7 +147,11 @@ def eligible(s):
     cls = s.get("class")
     if type(cls) is not str or cls not in ("B", "C"):
         return False
-    return bool(files) and not any(protected(f) for f in files)
+    sid = s.get("id")
+    own = ((f"scripts/test_durations.d/{sid}.json", f"build/reports/{sid}.md")
+           if type(sid) is str and SLICE_ID_RE.fullmatch(sid) else ())
+    rest = [f for f in files if not (type(f) is str and f in own)]  # exact str: no __eq__ spoofing
+    return bool(rest) and not any(protected(f) for f in rest)
 
 
 EPOCH = date(2026, 11, 26)  # the rule was approved on this day; an earlier "today" means the clock went back

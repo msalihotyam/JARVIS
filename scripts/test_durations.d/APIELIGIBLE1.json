@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_api_lane_policy.OwnRecordExemptionTests": 1.0
+ }
+}
