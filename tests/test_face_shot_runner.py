@@ -54,9 +54,12 @@ class RunnerTest(unittest.TestCase):
         code, text = _run("--out", str(self.out), "--baseline-dir", str(self.base))
         self.assertEqual(code, 0, text)
         self.assertEqual(set(run_shots.SURFACES), set(samples()))
-        self.assertEqual(sorted(p.name for p in self.out.iterdir()), sorted(f"{n}.png" for n in DRAWN))
-        for name in DRAWN:
-            _file, width, height = run_shots.SURFACES[name]
+        # a window-sized (canvas) sample is drawn at both window sizes, the other size under <name>_<w>x<h>
+        other = {f"{n}_1920x1200": (1920, 1200) for n in DRAWN if run_shots.SURFACES[n][1:] == run_shots.SIZES[0]}
+        drawn = {n: run_shots.SURFACES[n][1:] for n in DRAWN} | other
+        self.assertEqual(len(other), 22)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), sorted(f"{n}.png" for n in drawn))
+        for name, (width, height) in drawn.items():
             image = QImage(str(self.out / f"{name}.png"))
             self.assertEqual((image.width(), image.height()), (width, height), name)
             grid = {image.pixel(x, y) for x in range(0, width, 10) for y in range(0, height, 10)}

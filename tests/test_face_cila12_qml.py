@@ -9,9 +9,11 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QObject  # noqa: E402
 from PySide6.QtGui import QImage  # noqa: E402
 
 from dev.face_qa import run_shots  # noqa: E402
@@ -44,9 +46,53 @@ class CanvasDrawTest(unittest.TestCase):
             for size in run_shots.SIZES:
                 shot = run_shots.shoot(name, shot_samples.samples()[name], self.tmp, size=size)
                 self.assertEqual((shot.state, shot.problems), ("drawn", ()), (name, size))
-                image = QImage(str(self.tmp / f"{name}.png"))
+                stem = name if size == run_shots.SIZES[0] else f"{name}_1920x1200"
+                self.assertEqual(shot.path, self.tmp / f"{stem}.png")
+                image = QImage(str(shot.path))
                 self.assertEqual((image.width(), image.height()), size, name)
         each(self, CANVAS, check)
+
+    def test_cli_draws_a_canvas_sample_at_both_sizes(self):
+        out, base = self.tmp / "out", self.tmp / "base"
+        base.mkdir()
+        with narrow_stdout() as stream:
+            code = run_shots.main(["--out", str(out), "--only", "f7_dock_open", "--baseline-dir", str(base)])
+            stream.flush()
+            text = stream.buffer.getvalue().decode("cp1252")
+        self.assertEqual(code, 0, text)
+        sizes = {p.name: (QImage(str(p)).width(), QImage(str(p)).height()) for p in out.iterdir()}
+        self.assertEqual(sizes, {"f7_dock_open.png": (1920, 1080), "f7_dock_open_1920x1200.png": (1920, 1200)})
+        self.assertRegex(text, r"f7_dock_open\s+0\s+no baseline")
+        self.assertRegex(text, r"f7_dock_open_1920x1200\s+0\s+no baseline")
+
+    def names_at_grab(self, name, values):
+        """Draw one sample -> (Shot, objectNames alive in its window when it was grabbed)."""
+        made, found = [], []
+
+        class Recording(run_shots.QQmlComponent):
+            def create(self, *args):
+                window = super().create(*args)
+                made.append(window)
+                return window
+        flush = run_shots._flush
+
+        def peek():
+            if made and made[0] is not None and not found:
+                found.append({o.objectName() for o in made[0].findChildren(QObject)}
+                             | {o.objectName() for o in made[0].contentItem().findChildren(QObject)})
+            flush()
+        with mock.patch.object(run_shots, "QQmlComponent", Recording), mock.patch.object(run_shots, "_flush", peek):
+            shot = run_shots.shoot(name, values, self.tmp)
+        return shot, (found or [set()])[0]
+
+    def test_both_dock_samples_draw_the_ring_mic(self):
+        s = shot_samples.samples()
+        for name in ("f7_dock_open", "f7_dock_closed"):
+            shot, names = self.names_at_grab(name, s[name])
+            self.assertEqual(shot.state, "drawn", name)
+            self.assertIn("ringMic", names, name)
+        _shot, names = self.names_at_grab("f7_dock_closed", dict(s["f7_dock_closed"], talkAvailable=False))
+        self.assertNotIn("ringMic", names)   # the check sees the flag
 
     def test_size_not_offered_is_refused(self):
         each(self, ((1, 1), (1920, 1081), "x"),

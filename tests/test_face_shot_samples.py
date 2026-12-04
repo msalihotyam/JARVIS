@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from jarvis.face import board_view, pair_form, pair_show, remaining, shot_samples, status_word
+from jarvis.face import board_view, composer, pair_form, pair_show, remaining, shot_samples, status_word
 from tests.adversarial import HOSTILE_TEXT, each
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,13 +16,42 @@ NAMES = {"card_plan_local", "card_security_remote", "card_decided", "notice_erro
 LEAKS = re.compile(r"[A-Za-z]:[\\/]|[\\/]{2}[\w.?]|100\.|\d{8,}")   # Windows/UNC path, tailnet address, long digit run
 
 
-def fixture(stem, name):
-    """Read a literal fixture from a QML test file without importing it (no Qt, no audit hook)."""
-    tree = ast.parse((ROOT / "tests" / f"test_face_{stem}_qml.py").read_text(encoding="utf-8"))
+def fixture(stem, name, path=None):
+    """Read a literal fixture from a QML test file (or path) without importing it (no Qt, no audit hook)."""
+    tree = ast.parse((path or ROOT / "tests" / f"test_face_{stem}_qml.py").read_text(encoding="utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == name for t in node.targets):
             return ast.literal_eval(node.value)
     raise AssertionError(f"{stem}: no fixture {name}")
+
+
+def canvas_shapes(plan, rail, item, board):
+    """FACECILA12 canvas samples -> exact face shape, from view.py's row roles and composer's view."""
+    view_py = ROOT / "jarvis" / "face" / "view.py"
+    block = dict(fixture("view", "_EMPTY_BLOCK", view_py), spans=[{"s": "", "b": False, "i": False, "c": False, "href": ""}])
+    row = {"kind": "", "who": "", "sourceLabel": "", "time": "", "voiceSeconds": -1, "readMinutes": 0,
+           "blocks": [block], "cardId": "", "chips": []}
+    assert set(row) | {"entryId"} == set(fixture("view", "ROLES", view_py))   # entryId is the rows-map key
+    c = composer.Composer()
+    v = composer.view(c)
+    comp = {"state": c.state, "text": c.text, "canSend": v.can_send, "sendReason": v.send_reason,
+            "talkLabel": v.talk_label, "elapsed": -1, "mode": c.mode, "corrections": [[""]], "splitNote": ""}
+    header = {"status": status_word.word("", "ok", "idle"), "ring": "", "link": ""}
+    ring, talk = {"composer": comp, "ring": ""}, {"composer": comp, "talkAvailable": True}
+    return {
+        "f1_header_full": header, "f1_header_reader": header,
+        "f1_turn_blocks": {"rows": {"j2": row}}, "f1_salih_long": {"rows": {"s1": row}},
+        "f1_salih_short": {"rows": {"s2": row}}, "f1_reply_actions": {"rows": {"j1": row}},
+        "f1_turns_collapsed": {"rows": {"e1": row, "s1": row}}, "f1_turn_read_minutes": {"rows": {"j1": row}},
+        "f2_card_basis": {"cards": {"c4": dict(plan, basisAvailable=True)}},
+        "f2_notice_info": {"notices": {"n3": fixture("notice_bar", "ERROR")}},
+        "f3_ring_idle": ring, "f3_ring_listening": ring, "f3_ring_needs_you": ring,
+        "f4_rail_recap": {"topics": dict(rail, items=[item]), "recapAvailable": True},
+        "f5_composer_idle": {"composer": comp}, "f5_composer_typing": {"composer": comp},
+        "f5_composer_listening": talk, "f5_composer_understood": {"composer": comp}, "f5_talk_available": talk,
+        "f6_konveyor_quota": {"pane": {"tab": ""}, "board": board},
+        "f7_dock_open": dict(ring, talkAvailable=True), "f7_dock_closed": dict(ring, talkAvailable=True),
+    }
 
 
 def strings(value):
@@ -62,6 +91,7 @@ def contract_shapes():
         "pane_konveyor": {"pane": {"tab": ""}, "board": board},
         "rail_four_topics": {"topics": dict(rail, items=[item])},
         "status_each_tone": {"statuses": [status_word.word("", "ok", "idle")]},
+        **canvas_shapes(plan, rail, item, board),
     }
 
 
@@ -98,8 +128,17 @@ class ShapeTests(unittest.TestCase):
 
     def test_every_sample_has_the_contract_shape(self):
         shapes = contract_shapes()
-        self.assertEqual(set(shapes), NAMES)
-        each(self, sorted(NAMES), lambda name: self.same_types(shapes[name], self.s[name], name))
+        self.assertEqual(set(shapes), set(self.s))   # all 35: the 13 old and the 22 canvas samples
+        each(self, sorted(shapes), lambda name: self.same_types(shapes[name], self.s[name], name))
+
+    def test_rows_hold_only_what_the_view_sends(self):
+        def check(name):
+            for key, row in self.s[name].get("rows", {}).items():
+                self.assertEqual(row["voiceSeconds"], -1, (name, key))   # view.row_dict never sends a duration
+                if row["kind"] == "earlier":
+                    self.assertEqual(row["who"], "jarvis", (name, key))   # view.fold's earlier row
+        each(self, sorted(self.s), check)
+        self.assertEqual(sum(len(v.get("rows", {})) for v in self.s.values()), 7)
 
     def test_shape_check_catches_each_drift(self):
         shapes = contract_shapes()
@@ -126,6 +165,16 @@ class ShapeTests(unittest.TestCase):
             ("rail_four_topics", lambda v: v["topics"]["items"][2].update(title=1)),
             ("rail_four_topics", lambda v: v["topics"]["items"][0].update(ageLabel=None)),
             ("status_each_tone", lambda v: v["statuses"][3].update(tone=None)),
+            ("f5_talk_available", lambda v: v.update(extra="")),
+            ("f6_konveyor_quota", lambda v: v["board"].update(extra="")),
+            ("f6_konveyor_quota", lambda v: v["board"]["plan"][0].pop("current")),
+            ("f1_salih_long", lambda v: v["rows"]["s1"].update(voiceSeconds="48")),
+            ("f1_turn_blocks", lambda v: v["rows"]["j2"]["blocks"][0].update(extra="")),
+            ("f7_dock_open", lambda v: v["composer"].pop("splitNote")),
+            ("f7_dock_closed", lambda v: v.pop("talkAvailable")),
+            ("f1_header_full", lambda v: v["status"].update(word=1)),
+            ("f2_card_basis", lambda v: v["cards"]["c4"].update(basisAvailable=1)),
+            ("f4_rail_recap", lambda v: v.update(recapAvailable="yes")),
         ], drift)
 
     def test_waiting_and_kind_checks_catch_flips(self):

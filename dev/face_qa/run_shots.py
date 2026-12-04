@@ -97,7 +97,7 @@ _HOSTS = {  # sized from root: the unshown window's contentItem is still 0 x 0
     # frame 3 shows the ring states large; at its dock size a 10px grid sees only the background
     "StatusRing.qml": ("StatusRing { x: (root.width - size) / 2; y: (root.height - size) / 2; size: 480; "
                        'mood: typeof face.ring === "string" ? face.ring : "idle" }'),
-    # frame 7 dock, 3x from its corner: the closed dock is a ring and a button, too small for the blank check
+    # frame 7 dock, 3x from its corner: the closed dock is a ring, its mic and a button (talkAvailable set), too small for the blank check
     "f7_dock_open": ("Item { width: root.width; height: root.height; scale: 3; "
                      "transformOrigin: Item.BottomRight; RingDock {} }"),
     "f7_dock_closed": ("Item { width: root.width; height: root.height; scale: 3; "
@@ -160,6 +160,12 @@ def _flush() -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
+def _stem(name, size):
+    """PNG name: <name> at the sample's own size, <name>_<w>x<h> at the other window size."""
+    own = tuple(SURFACES.get(name, (None, 0, 0))[1:])
+    return name if size is None or tuple(size) == own else f"{name}_{size[0]}x{size[1]}"
+
+
 def _draw(name, values, out_dir, qml_dir, size):
     file, width, height = SURFACES[name]
     width, height = size or (width, height)
@@ -178,7 +184,7 @@ def _draw(name, values, out_dir, qml_dir, size):
         return None, errors
     QGuiApplication.processEvents()
     image = window.grabWindow()  # the one forced polish + render; no timers
-    path = Path(out_dir) / f"{name}.png"
+    path = Path(out_dir) / f"{_stem(name, size)}.png"
     saved = not image.isNull() and image.save(str(path), "PNG")
     window.deleteLater()
     _flush()
@@ -189,7 +195,7 @@ def _draw(name, values, out_dir, qml_dir, size):
 
 
 def shoot(name, values, out_dir, qml_dir=QML, size=None) -> Shot:
-    """Draw one sample into out_dir/<name>.png (size: None = its own, else one of SIZES) -> Shot; never raises."""
+    """Draw one sample into out_dir/<name>.png, or <name>_<w>x<h>.png at a size not its own -> Shot; never raises."""
     try:
         if SURFACES.get(name, (None,))[0] is None:
             return Shot("no surface", (), None)
@@ -254,23 +260,27 @@ def _main(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     warned = differs = False
     rows, notes = [], []
-    for name in [args.only] if args.only is not None else list(table):
-        shot = shoot(name, table[name], out, qml_dir)
+    jobs = [(name, size) for name in ([args.only] if args.only is not None else list(table))
+            for size in (SIZES if tuple(SURFACES.get(name, (None, 0, 0))[1:]) in SIZES else (None,))]
+    for name, size in jobs:  # a window-sized (canvas) sample is drawn at both window sizes
+        shot = shoot(name, table[name], out, qml_dir, size)
+        label = _stem(name, size)
         warned = warned or bool(shot.problems) or shot.state == "failed"
-        notes += [f"  {name}: {p}" for p in shot.problems]
+        notes += [f"  {label}: {p}" for p in shot.problems]
         state, diff = shot.state, "-"
         if shot.path is not None:
-            state, result = check(shot.path, base / f"{name}.png")
+            state, result = check(shot.path, base / f"{label}.png")
             if state == "compared":
                 diff = f"{result.diff_ratio:.6f}"
                 differs = differs or result.diff_ratio > 0.0
             elif state == "refused":
                 warned = True  # an unreadable baseline is an error, not a diff
-                notes.append(f"  {name}: baseline refused: {result.reason}")
-        rows.append((name, str(len(shot.problems)), state, diff))
-    _say(f"{'name':<22} {'warnings':>8}  {'state':<12} diff")
+                notes.append(f"  {label}: baseline refused: {result.reason}")
+        rows.append((label, str(len(shot.problems)), state, diff))
+    width = max([22, *(len(r[0]) for r in rows)])  # a <name>_<w>x<h> label is longer than 22
+    _say(f"{'name':<{width}} {'warnings':>8}  {'state':<12} diff")
     for name, count, state, diff in rows:
-        _say(f"{name:<22} {count:>8}  {state:<12} {diff}")
+        _say(f"{name:<{width}} {count:>8}  {state:<12} {diff}")
     for note in notes:
         _say(note)
     return 1 if warned else 2 if differs else 0
