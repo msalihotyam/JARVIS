@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from jarvis import brain_record, brain_tools, talk_box_store
+from jarvis import brain_record, brain_tools, brain_view, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
 USAGE = "brain_serve: usage: --root <brain root> --home <service root> --record <file>"
@@ -50,10 +50,11 @@ def _main(argv, stdin, stdout, err, serve) -> int:
         return _say(err, "brain_serve: home refused: " + store.reason)
     run = brain_tools.serve if serve is None else serve
     hook = brain_record.Writer(str(record))  # failures counted, never raised
+    viewer = brain_view.Viewer(None, None)  # shortcut: no manifest yet, every view is no_attachment; BRAINVIEWSRV1 adds the paths
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-                      brain_tools.real_tools(str(root), store), hook)
+                      brain_tools.real_tools(str(root), store, viewer), hook)
         calls = sum(session.stats()["calls"].values())
     except BaseException:  # interrupt or failure: the call count is unproven, so no end line (read() -> no_end)
         hook.close(seal=False)

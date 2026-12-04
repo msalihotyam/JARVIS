@@ -1,4 +1,4 @@
-"""BRAINMCP1: the brain's stdio tool server - exactly four tools, fail closed."""
+"""BRAINMCP1: the brain's stdio tool server - exactly five tools, fail closed."""
 
 import ast
 import dataclasses
@@ -91,15 +91,15 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(replies, [{"jsonrpc": "2.0", "id": 7, "result": {}}])
         self.assertEqual(fake.calls, [])
 
-    def test_tools_list_exactly_four_fixed(self):
+    def test_tools_list_exactly_five_fixed(self):
         replies, _, _ = run([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         tools = replies[0]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose"])
+        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertIs(t["inputSchema"]["additionalProperties"], False)
         bt.tool_list().append({"name": "exec"})  # a caller mutating its copy changes nothing
-        self.assertEqual(len(bt.tool_list()), 4)
+        self.assertEqual(len(bt.tool_list()), 5)
 
     def test_before_initialize_refused(self):
         replies, _, fake = run([call("read_file", path="a"), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}],
@@ -163,7 +163,8 @@ class ProtocolTests(unittest.TestCase):
         fake = Fake(text=bt.Refused("outside_root"))
         replies, session, _ = run([call("read_file", 1, path="a"), call("search", 2, query="q"),
                                    call("list_dir", 3, path=5)], fake)
-        self.assertEqual(session.stats(), {"calls": {"read_file": 1, "list_dir": 1, "search": 1, "propose": 0},
+        self.assertEqual(session.stats(), {"calls": {"read_file": 1, "list_dir": 1, "search": 1, "propose": 0,
+                                                     "view_attachment": 0},
                                            "refusals": 2, "errors": 1})
 
 

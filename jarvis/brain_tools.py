@@ -1,14 +1,18 @@
 """BRAINMCP1: the brain's only tools, a tiny stdio JSON-RPC 2.0 server (MCP style).
 
-Exactly four tools: read_file, list_dir, search, propose. The three read tools
-go through injected path functions (the BRAINFS1 path policy), propose goes
-through the injected inbox validator (TALKINBOX1) and only an accepted record
-reaches the injected store. The server opens no file, runs no process and
-makes no network call. Nothing in the running app imports this module.
+Exactly five tools: read_file, list_dir, search, propose, view_attachment. The
+three read tools go through injected path functions (the BRAINFS1 path policy),
+propose goes through the injected inbox validator (TALKINBOX1) and only an
+accepted record reaches the injected store; view_attachment goes through the
+injected viewer (BRAINVIEW1B), at most MAX_VIEWS calls per manifest turn. The
+server opens no file, runs no process and makes no network call. Nothing in the
+running app imports this module.
 
 Injected contract (see Tools): a path function returns the text to show, or a
 Refused(code); a validator returns True to accept, or a Refused(code); store
-returns the record name. Anything else is a fixed-text tool error.
+returns the record name; a viewer's turn() returns the turn id and its
+view(attachment_id, turn) returns (mime, base64 text), else a refusal whose
+reason becomes the code. Anything else is a fixed-text tool error.
 """
 
 import json
@@ -21,6 +25,8 @@ MAX_LINE_BYTES = 256 * 1024  # one incoming message
 CONTENT_CAP = 32_000  # characters of tool text per reply
 # ensure_ascii escapes one character to at most 12 bytes (astral = surrogate pair)
 MAX_REPLY_BYTES = CONTENT_CAP * 12 + 4096
+MAX_IMAGE_REPLY_BYTES = 7 * 1024 * 1024  # view_attachment only: a 5 MiB image as base64 plus the envelope
+MAX_VIEWS = 8  # view_attachment calls per manifest turn
 MAX_DEPTH = 8  # whole message nesting
 MAX_PROPOSALS = 20  # per session
 MAX_REQUESTS = 10_000  # ids remembered per session
@@ -29,7 +35,7 @@ MAX_PATH_CHARS = 1024
 MAX_QUERY_CHARS = 512
 MAX_ID_CHARS = 128
 
-TOOL_NAMES = ("read_file", "list_dir", "search", "propose")
+TOOL_NAMES = ("read_file", "list_dir", "search", "propose", "view_attachment")
 
 
 def _record_target(path):
@@ -50,13 +56,15 @@ _ARGS = {
     "list_dir": {"path": (str, True), "offset": (int, False)},
     "search": {"query": (str, True), "path": (str, False), "offset": (int, False)},
     "propose": {"record": (str, True)},
+    "view_attachment": {"attachment_id": (str, True)},
 }
-_LIMITS = {"path": MAX_PATH_CHARS, "query": MAX_QUERY_CHARS}
+_LIMITS = {"path": MAX_PATH_CHARS, "query": MAX_QUERY_CHARS, "attachment_id": MAX_ID_CHARS}
 _DESCRIPTIONS = {
     "read_file": "Read a text file under the project root.",
     "list_dir": "List a folder under the project root.",
     "search": "Literal text search under the project root.",
     "propose": "Put one proposal record into the inbox.",
+    "view_attachment": "View one image attached to the current turn.",
 }
 _CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _VERSION = re.compile(r"[\x21-\x7e]{1,32}")
@@ -80,6 +88,7 @@ class Tools:
     search: Callable  # (query, path) -> str | Refused
     validate: Callable  # (record bytes) -> True | Refused
     store: Callable  # (record bytes) -> record name str
+    viewer: object = None  # turn() -> str | refusal; view(attachment_id, turn) -> (mime, base64) | refusal
 
 
 def tool_list():
@@ -159,10 +168,17 @@ def _tool_text(text, offset):
     return {"content": content, "isError": False}
 
 
+def _reply_cap(message):
+    result = message.get("result")
+    content = result.get("content") if type(result) is dict else None
+    image = type(content) is list and len(content) == 1 and content[0].get("type") == "image"
+    return MAX_IMAGE_REPLY_BYTES if image else MAX_REPLY_BYTES
+
+
 def encode(message):
     """One reply as one ASCII line; a newline inside any string is escaped."""
     line = json.dumps(message, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
-    if len(line) > MAX_REPLY_BYTES:  # cannot happen with CONTENT_CAP; fail closed anyway
+    if len(line) > _reply_cap(message):  # cannot happen with the caps; fail closed anyway
         line = json.dumps(_error(None, INTERNAL, "reply too large"), separators=(",", ":"))
     return line.encode("ascii") + b"\n"
 
@@ -180,6 +196,7 @@ class Session:
         self._calls = Counter()
         self._refusals = 0
         self._errors = 0
+        self._views = Counter()  # view_attachment calls per manifest turn
 
     def stats(self):
         """Counters for the service log."""
@@ -290,6 +307,8 @@ class Session:
                 return _result(rid, self._fail("bad_arguments"))
         if name == "propose":
             return _result(rid, self._propose(args["record"]))
+        if name == "view_attachment":
+            return _result(rid, self._view(args["attachment_id"]))
         try:
             if name == "search":
                 out = self._tools.search(args["query"], args.get("path", ""))
@@ -327,6 +346,25 @@ class Session:
             return self._fail("store_failed")
         return {"content": [{"type": "text", "text": "stored: " + stored}], "isError": False}
 
+    def _view(self, attachment_id):
+        viewer = self._tools.viewer
+        if viewer is None:
+            return self._refuse(Refused("no_attachment"))
+        try:
+            turn = viewer.turn()
+            if type(turn) is not str:
+                return self._refuse(Refused(getattr(turn, "reason", "no_attachment")))
+            if self._views[turn] >= MAX_VIEWS:
+                return self._refuse(Refused("limit"))
+            self._views[turn] += 1
+            out = viewer.view(attachment_id, turn)
+        except Exception:
+            return self._fail("tool_failed")
+        if type(out) is not tuple or len(out) != 2 or not all(type(v) is str for v in out):
+            reason = getattr(out, "reason", None)
+            return self._refuse(Refused(reason)) if type(reason) is str else self._fail("bad_result")
+        return {"content": [{"type": "image", "data": out[1], "mimeType": out[0]}], "isError": False}
+
     def _refuse(self, refusal):
         self._refusals += 1
         code = refusal.code
@@ -357,8 +395,8 @@ def serve(reader, writer, tools, hook=None):
             return session
 
 
-def real_tools(root, store):
-    """The one real wiring: BRAINFS1 path policy + TALKINBOX1 validator, imported lazily."""
+def real_tools(root, store, viewer=None):
+    """The one real wiring: BRAINFS1 path policy + TALKINBOX1 validator, imported lazily; the viewer is injected."""
     from jarvis import brain_fs, talk_inbox
 
     files = brain_fs.BrainFiles(root)
@@ -387,4 +425,4 @@ def real_tools(root, store):
             return True
         return Refused(getattr(verdict, "reason", "refused"))
 
-    return Tools(read_file, list_dir, search, validate, store)
+    return Tools(read_file, list_dir, search, validate, store, viewer)
