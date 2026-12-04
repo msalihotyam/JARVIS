@@ -2,6 +2,7 @@
 
 Fakes only: a fake credential reader, a fake child (no claude, no network), a fixed clock; the real
 Windows Credential Manager and data/jarvis.db are never touched."""
+import contextlib
 import json
 import os
 from datetime import datetime, timezone
@@ -403,8 +404,9 @@ class TestFix2(ApiLane):
         self.envelope()
 
     def test_f1_settings_refusal_closes_before_the_key(self):
-        with mock.patch.object(conveyor, "settings_refusal", return_value="deny missing"):
+        with mock.patch.object(conveyor, "settings_refusal", return_value="deny missing") as sr:
             self.assertFalse(self.launch(self.slice_()))
+        sr.assert_called_once_with(self.c.root)
         self.assertEqual((self.spawned, self.reads, self.lanes), ([], 0, {}))
         self.assertEqual(self.c.api_last, ("CLOSED", "deny missing"))
 
@@ -414,6 +416,27 @@ class TestFix2(ApiLane):
         self.assertEqual((self.spawned, self.reads, self.lanes), ([], 0, {}))
         self.assertEqual(self.c.api_last, ("CLOSED", "N6 held"))
 
+    def test_f2_n6_claim_not_held_holds_the_launch(self):
+        @contextlib.contextmanager
+        def refused(answer=False):
+            yield False
+        with mock.patch.object(self.c, "n6_claim", refused):
+            self.assertFalse(self.launch(self.slice_()))
+        self.assertEqual((self.spawned, self.reads, self.lanes), ([], 0, {}))
+        self.assertEqual(self.c.api_last, ("CLOSED", "N6 held"))
+
+    def test_f8_killed_orphan_sets_its_report_aside(self):
+        self.started(FakeProc([usage_line()]))
+        rep = self.c.reports / "S1.md"
+        rep.parent.mkdir(parents=True, exist_ok=True)
+        rep.write_text("STATUS: PASS\n")
+        self.c.api_proc.clear()  # a restart; the child is still it (image + birth stamp match): killed
+        with mock.patch.object(conveyor.os, "kill"):
+            self.assert_requeued("conveyor restart")
+        self.assertFalse(rep.exists())
+        self.assertEqual(len(list(rep.parent.glob("S1.*.api-stopped.md"))), 1)
+
+    # Guard for review hit H1, not an F8 negative: it passes on base cc0a02d too (no set-aside there at all).
     def test_f8_orphan_that_exited_itself_keeps_its_report(self):
         self.started(FakeProc([usage_line()]))
         rep = self.c.reports / "S1.md"
@@ -474,6 +497,10 @@ class TestFix2(ApiLane):
             self.c.pass_once()
         self.assertTrue(self.c.lanes_bad)
         self.assertEqual(self.proc.calls, ["terminate"])
+        self.t += conveyor.API_STOP_GRACE_S  # still alive after the grace: the guard escalates once more
+        with mock.patch.object(self.c, "load_lanes", side_effect=bad):
+            self.c.pass_once()
+        self.assertEqual(self.proc.calls, ["terminate", "kill"])
 
     def test_f5_slot_held_until_the_child_is_proven_dead(self):
         self.started(Stuck([usage_line()], ignore=True))
@@ -520,12 +547,18 @@ class TestFix2(ApiLane):
         rep = self.c.reports / "S1.md"
         rep.parent.mkdir(parents=True, exist_ok=True)
         rep.write_text("STATUS: PASS\n")
+        wt = self.c.root / ".claude" / "worktrees" / "S1" / "build" / "reports" / "S1.md"
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        wt.write_text("STATUS: PASS\n")
         self.c.api_track(self.lanes)
         self.assert_requeued("per-slice cap reached")
         self.assertIsNone(self.c.find_report("S1"))
         self.assertEqual(len(list(rep.parent.glob("S1.*.api-stopped.md"))), 1)
+        self.assertEqual(len(list(wt.parent.glob("S1.*.api-stopped.md"))), 1)
 
     def test_f9_child_subprocess_env_is_scrubbed(self):
         self.assertTrue(self.launch(self.slice_()))
         (argv, kw), = self.spawned
         self.assertEqual(kw["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1")
+        self.assertEqual(kw["env"][conveyor.METERED_VAR], KEY)
+        self.assertNotIn("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", conveyor.lane_env())  # subscription lanes unchanged
