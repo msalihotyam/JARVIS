@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire
-from jarvis.face import devices, dictation, keystore, local_pair, local_service, net_server, service_config
+from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
 PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wakes on this interval
@@ -216,7 +216,8 @@ class Host:
                                              local_service._Clock(p["clock"], after),
                                              view=self._wake, lock=self._lock, boot=self._boot)
         # made after the service, so a failed service leaves no queue; no engine -> uploads refused "no_engine"
-        self._service = dictation.DictationService(inner, p["dictation"](talk))
+        # one in-memory file store per service process; the sink puts "file" uploads into it
+        self._service = dictation.DictationService(inner, p["dictation"](talk), files=file_blobs.FileBlobs())
         return None
 
     def _telegram(self, say):

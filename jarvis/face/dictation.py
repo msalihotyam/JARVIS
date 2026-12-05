@@ -25,22 +25,32 @@ def default_transcriber(talk):
         return None
 
 
+def _is_id(got):
+    return type(got) is str and len(got) == 32 and set(got) <= set("0123456789abcdef")
+
+
 class AudioSink:
-    """The server's blob sink: audio goes to transcriber.submit; the job id is the upload id."""
+    """The server's blob sink: audio goes to transcriber.submit (the job id is the upload id);
+    a file goes to the file store's put under the server's authenticated device id."""
 
-    def __init__(self, transcriber):
-        self.transcriber = transcriber
-        self.ids = collections.deque(maxlen=_TRACKED)
+    def __init__(self, transcriber, files=None):
+        self.transcriber, self.files = transcriber, files
+        self.ids = collections.deque(maxlen=_TRACKED)  # audio ids only: the view asks the queue for each
 
-    def __call__(self, kind, _name, body, device=""):  # device: the server's authenticated id, unused by audio
+    def __call__(self, kind, name, body, device=""):  # device: the server's authenticated id, unused by audio
         try:
+            if kind == "file" and self.files is not None:
+                blob_id, reason = self.files.put(device, name, body)
+                if _is_id(blob_id):
+                    return blob_id
+                return port.Refusal(reason if type(reason) is str and reason else "sink_error")
             if kind != "audio":
                 return port.Refusal("not_available")
             submit = getattr(self.transcriber, "submit", None)
             if not callable(submit):
                 return port.Refusal("no_engine")
             got = submit(body)
-            if type(got) is str and len(got) == 32 and set(got) <= set("0123456789abcdef"):
+            if _is_id(got):
                 self.ids.append(got)
                 return got
             reason = getattr(got, "reason", None)
@@ -66,8 +76,13 @@ def _item(blob_id, result):
 class DictationService:
     """inner's service shape; view() adds the transcripts, transcript_clear is answered here."""
 
-    def __init__(self, inner, transcriber):
-        self._inner, self.sink = inner, AudioSink(transcriber)
+    def __init__(self, inner, transcriber, *, files=None):
+        self._inner, self.sink = inner, AudioSink(transcriber, files)
+
+    @property
+    def files(self):
+        """The file store the sink puts into (None: files refused "not_available")."""
+        return self.sink.files
 
     def _transcripts(self):
         items = []
