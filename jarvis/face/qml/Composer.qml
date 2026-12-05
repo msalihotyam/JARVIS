@@ -45,28 +45,38 @@ Item {
             face.composerCursor(edit.selectionStart, edit.selectionEnd)
     }
 
-    // "raw → fixed, ..." from [raw, fixed] pairs; anything else is skipped, never trusted
+    // frame 5: "N düzeltme: “raw” → fixed · ..." from [raw, fixed] pairs; anything else is skipped, never trusted
     function summary(list) {
         var out = []
         if (list && typeof list === "object" && list.length > 0)
             for (var i = 0; i < list.length; i++) {
                 var p = list[i]
                 if (p && typeof p === "object" && typeof p[0] === "string" && typeof p[1] === "string")
-                    out.push(p[0] + " → " + p[1])
+                    out.push("“" + p[0] + "” → " + p[1])
             }
-        return out.join(", ")
+        return out.length > 0 ? out.length + " düzeltme: " + out.join(" · ") : ""
     }
 
+    // frame 5 ghost button (.ib): 500 13/20 text2, a surface2 pill on hover; the hit area stays 44 high
     component TextButton: Item {
         id: tb
         property string label
         property string accessibleName: label
-        property real size: face.tokens.type_control_size
+        property real size: face.tokens.type_small_size
+        property real pad: face.tokens.space_12
+        property real pill: implicitHeight
         signal activated()
-        implicitWidth: Math.max(implicitHeight, glyph.implicitWidth + 2 * face.tokens.space_8)
+        implicitWidth: Math.max(implicitHeight, glyph.implicitWidth + 2 * pad)
         implicitHeight: face.tokens.type_control_line + 2 * face.tokens.space_12
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
+        Rectangle {
+            anchors.centerIn: parent
+            width: parent.width
+            height: tb.pill
+            radius: face.tokens.space_10                            // 10 px (FACETOKENS1 EK)
+            color: area.containsMouse ? face.tokens.color_surface2 : "transparent"
+        }
         Text {
             id: glyph
             anchors.centerIn: parent
@@ -74,9 +84,12 @@ Item {
             textFormat: Text.PlainText
             color: face.tokens.color_text2
             font.pixelSize: tb.size
+            font.weight: Font.Medium
         }
         MouseArea {
+            id: area
             anchors.fill: parent
+            hoverEnabled: true
             onClicked: tb.activated()
         }
     }
@@ -186,16 +199,17 @@ Item {
                         visible: bar.phase === "understood"
                         width: parent.width
                         height: bar.hit
-                        RowLayout {
-                            x: bar.t.space_14
+                        RowLayout {                                 // frame 5: padding 8 8 8 18, gap 10
+                            x: bar.t.space_16 + 2
                             width: parent.width - x - bar.t.space_8
                             height: parent.height
-                            spacing: bar.t.space_8
+                            spacing: bar.t.space_10
                             Text {
                                 text: "Anladığım"
                                 textFormat: Text.PlainText
-                                color: bar.t.color_text3
-                                font.pixelSize: bar.t.type_label_size
+                                color: bar.t.color_text2
+                                font.pixelSize: bar.t.type_small_size
+                                font.weight: Font.DemiBold
                             }
                             Text {
                                 objectName: "correctionSummary"
@@ -203,19 +217,21 @@ Item {
                                 text: bar.fixes
                                 textFormat: Text.PlainText
                                 elide: Text.ElideRight
-                                color: bar.t.color_text2
+                                maximumLineCount: 1             // a newline in a correction stays on the strip's one line
+                                color: bar.t.color_text3
                                 font.pixelSize: bar.t.type_small_size
                             }
                             TextButton {
                                 objectName: "undoCorrections"
                                 label: "Düzeltmeleri geri al"
+                                pad: bar.t.space_10
+                                pill: bar.t.space_16 * 2                // 32 px (FACETOKENS1 EK1)
                                 onActivated: face.undoCorrections()
                             }
                         }
-                        Rectangle {
+                        Rectangle {                                 // full-width divider
                             anchors.bottom: parent.bottom
-                            x: bar.t.space_14
-                            width: parent.width - 2 * x
+                            width: parent.width
                             height: 1
                             color: bar.t.color_line1
                         }
@@ -336,13 +352,6 @@ Item {
                                 objectName: "talkButton"
                                 visible: bar.variant !== "mini" || face.talkAvailable === true   // frame 5: always there, dim when off
                             }
-                            TextButton {
-                                id: cancelTalk
-                                objectName: "cancelTalk"
-                                visible: bar.listening || bar.transcribing || bar.dictNote !== null
-                                label: "Vazgeç"
-                                onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
-                            }
                             Item {                                          // FACECILA5: the attach slot FACEATTCHIP1 fills; inert (K41)
                                 objectName: "attachButton"
                                 visible: bar.variant !== "mini"                         // mini unchanged: never shown there
@@ -363,6 +372,13 @@ Item {
                                     height: bar.t.space_10 + 1
                                     color: bar.t.color_disabled_glyph
                                 }
+                            }
+                            TextButton {                                    // frame 5 order: mic, attach, Vazgeç
+                                id: cancelTalk
+                                objectName: "cancelTalk"
+                                visible: bar.listening || bar.transcribing || bar.dictNote !== null
+                                label: "Vazgeç"
+                                onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
                             }
                             Item {
                                 Layout.fillWidth: true

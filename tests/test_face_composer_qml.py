@@ -504,7 +504,8 @@ class Look(Rig):
         self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), (["Bitir"], ["Vazgeç"]))
         self.set(levels=[])
         rows = self.rows()
-        self.assertEqual((self.row("waveFlat", rows)["v"], bars(rows)), (True, []))
+        self.assertEqual(self.row("waveFlat", rows)["v"], False)      # no levels yet: frame 5's static wave shape
+        self.assertEqual({b["color"] for b in bars(rows)}, {colour("accent")})
         self.set(composer=VIEW["transcribing"])
         rows = self.check_frame(width, VIEW["transcribing"])
         line, label = self.row("transcribingLine", rows), self.row("transcribingLabel", rows)
@@ -515,7 +516,7 @@ class Look(Rig):
         self.set(composer=VIEW["understood"])
         rows = self.check_frame(width, VIEW["understood"])
         self.assertEqual(self.texts(rows, "understoodStrip"), ["Anladığım"])
-        self.assertEqual(self.row("correctionSummary", rows)["text"], "üç → üçte")
+        self.assertEqual(self.row("correctionSummary", rows)["text"], "1 düzeltme: “üç” → üçte")
         self.assertTrue(self.row("composerScroll", rows)["v"])
         self.assertFalse(self.item("composerText").property("readOnly"))
 
@@ -694,7 +695,7 @@ class Behaviour(Rig):
                 if "talkLabel" in kw:
                     self.assertEqual(self.texts(rows, "talkButton"), [kw["talkLabel"] or "Konuş"])
                 if kw.get("state") == "understood":
-                    want = html + " → <i>x</i>" if kw["corrections"] == [[html, "<i>x</i>"]] else ""
+                    want = "1 düzeltme: “" + html + "” → <i>x</i>" if kw["corrections"] == [[html, "<i>x</i>"]] else ""
                     self.assertEqual(self.row("correctionSummary", rows)["text"], want)
         self.set(composer=VIEW["listening"], levels=[math.nan, 5, -1, "x", None])
         rows = self.check_frame(WIDTHS["window"], VIEW["listening"])

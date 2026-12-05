@@ -1,17 +1,26 @@
 import QtQuick
 
-// FACEBAR1 + FACECILA5: the listening waveform (frame 2: accent bars, up to 32 px). Bars come from face.levels (0-1, newest last); a flat line when the
-// list is empty or motion is reduced. Values outside 0-1 or not numbers are drawn clamped, never trusted.
+// FACEBAR1 + FACECILA5: the listening waveform (frame 2: accent bars, up to 32 px). Bars come from face.levels (0-1, newest last);
+// with no levels yet, frame 5's static wave shape (rest); a flat line only when motion is reduced. Values outside 0-1 or not
+// numbers are drawn clamped, never trusted.
 Item {
     id: wave
     readonly property var t: face.tokens
     readonly property bool still: t.motion_medium === 0
     readonly property real bar: t.space_6 / 2                     // 3 px bars with a 3 px gap
+    // frame 5's resting bar heights in px out of 32 (.22 .5 .14 .86 .12 .7 .3 .95), tiled across the row
+    readonly property var rest: [t.space_8, t.space_16, t.space_4, t.space_14 * 2, t.space_4, t.space_12 + t.space_10,
+                                 t.space_10, t.space_16 * 2 - 2]
     readonly property var shown: {
         var src = face.levels, out = []
-        if (still || !src || typeof src !== "object" || !(src.length > 0))
-            return out
         var fit = Math.max(0, Math.floor((width + bar) / (bar * 2)))
+        if (still)
+            return out
+        if (!src || typeof src !== "object" || !(src.length > 0)) {
+            for (var r = 0; r < fit; r++)
+                out.push(rest[r % rest.length] / tall)
+            return out
+        }
         for (var i = Math.max(0, src.length - fit); i < src.length; i++) {
             var v = Number(src[i])
             out.push(isFinite(v) ? Math.max(0, Math.min(1, v)) : 0)

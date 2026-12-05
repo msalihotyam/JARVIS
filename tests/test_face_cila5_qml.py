@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from PySide6.QtCore import QMetaObject, QObject
+from PySide6.QtGui import QColor
 
 import tests.test_face_composer_qml as base
 
@@ -33,8 +34,9 @@ def state_view(state: str) -> dict:
     return base.VIEW.get(state) or base.make_composer(state)
 
 
-def colour_of(item: QObject) -> str:
-    return item.property("color").name().lower()
+def colour_of(item) -> str:
+    colour = item if isinstance(item, QColor) else item.property("color")
+    return colour.name().lower()
 
 
 class Contract(unittest.TestCase):
@@ -98,8 +100,12 @@ class Acceptance(base.Rig):
         self.assertEqual({r["color"] for r in found}, {base.colour("accent")})
         self.assertLessEqual(max(r["h"] for r in found), 32)
         self.assertEqual(colour_of(QQmlProperty.read(obj(self, "composerBody"), "border.color")), base.colour("accent_line"))
-        self.set(levels=[])
-        self.assertTrue(obj(self, "waveFlat").property("visible"))
+        self.set(levels=[])                             # no levels yet: frame 5's static wave shape, not a flat line
+        rest = base.bars(self.rows())
+        self.assertFalse(obj(self, "waveFlat").property("visible"))
+        self.assertTrue(rest)
+        self.assertEqual({r["color"] for r in rest}, {base.colour("accent")})
+        self.assertLessEqual(max(r["h"] for r in rest), 32)
 
     def test_a4_attach_is_an_inert_slot(self) -> None:
         self.open_bar(talkAvailable=True, attachAvailable=True)

@@ -1,7 +1,9 @@
 import QtQuick
+import QtQuick.Shapes
 
-// FACEBAR1: Send, 44 x 44. Accent fill and accent_ink glyph only when face.composer.canSend (and the link
-// is not unreachable); otherwise dim (disabled_glyph) and a click calls nothing.
+// FACEBAR1 + FACECILA5FIX: Send, 44 x 44. Accent fill, accent border and accent_ink arrow only when
+// face.composer.canSend (and the link is not unreachable); otherwise surface2, a line2 border, a dim
+// (disabled_glyph) arrow and a click calls nothing. The arrow is frame 5's 20 px vector, stroke 1.75.
 Rectangle {
     id: send
     readonly property var t: face.tokens
@@ -11,17 +13,26 @@ Rectangle {
     implicitHeight: hit
     radius: t.radius_control
     color: live ? t.color_accent : t.color_surface2
+    border.width: 1
+    border.color: live ? t.color_accent : t.color_line2
     Accessible.role: Accessible.Button
     Accessible.name: "Gönder"
 
-    Text {
+    Shape {
+        id: arrow
         objectName: "sendGlyph"
+        property color color: send.live ? send.t.color_accent_ink : send.t.color_disabled_glyph
         anchors.centerIn: parent
-        text: "↑"
-        textFormat: Text.PlainText
-        color: send.live ? send.t.color_accent_ink : send.t.color_disabled_glyph
-        font.pixelSize: send.t.type_h2_size
-        font.bold: true
+        width: send.t.space_20
+        height: width
+        ShapePath {
+            strokeColor: arrow.color
+            strokeWidth: send.t.ring_outer_w + 1 / 2 / 2                // 1.75 px (FACETOKENS1 EK)
+            fillColor: "transparent"
+            capStyle: ShapePath.RoundCap
+            joinStyle: ShapePath.RoundJoin
+            PathSvg { path: "M10 15.5V4.5M5.5 9L10 4.5 14.5 9" }
+        }
     }
     MouseArea {
         anchors.fill: parent
