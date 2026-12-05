@@ -260,6 +260,13 @@ class TestReviewFixes(Diag):
             "x export 'NAME'=alphaq betaq": ("alphaq", "betaq"),  # quoted name
             "'NAME'=alphaq betaq": ("alphaq", "betaq"),  # quoted name at line start
             "x $env:K\xa0= alphaq betaq": ("alphaq", "betaq"),  # NBSP before =
+            'x "A"="Bq cq dq"': ("Bq", "cq", "dq"),  # FIX3 F2: mid-line quote closed before =
+            "x 'A'='bq cq dq'": ("bq", "cq", "dq"),
+            'x "A" = "bq cq"': ("bq", "cq"),
+            "x ‘A’ = “bq cq”": ("bq", "cq"),
+            "x `A`=bq cq": ("bq", "cq"),
+            'say "hi" then K="bq cq"': ("bq", "cq"),  # FIX3 probe: a quoted value after a stray quote
+            "say 'hi' then K='bq cq'": ("bq", "cq"),
         }
         for line, secrets in cases.items():
             with self.subTest(line=line):
@@ -274,6 +281,36 @@ class TestReviewFixes(Diag):
         for text in (self.log().decode("utf-8"), self.end()["reason"]):
             for secret in ("alphaq", "betaq", "gammaq", "cq", "dq"):
                 self.assertNotIn(secret, text)
+
+    def test_fix3_long_lines_redact_in_linear_time(self):
+        """APILANEDIAG1FIX3 F1: 200 KB lines with no "=" took 8 s to 143 s on 1851046 (quadratic); linear
+        they take ~0.03 s, so a 3 s ceiling keeps 100x headroom on a loaded machine."""
+        import time
+        for s in ("set " * 50000, "export " * 30000, "${env:" * 40000, "‘" * 200000, "“" * 200000,
+                  "`" * 200000, '"' * 200000, "'" * 200000, '"a" ' * 50000,
+                  "please set the local readonly value now " * 5000):
+            with self.subTest(s=s[:12]):
+                t = time.perf_counter()
+                self.assertIsInstance(conveyor.api_redact(s), str)
+                self.assertIsInstance(conveyor.api_event({"type": "result", "result": s, s: 1}), str)
+                self.assertLess(time.perf_counter() - t, 3.0)
+
+    def test_fix3_event_caps_strings_before_redaction(self):
+        """APILANEDIAG1FIX3 F1: api_event never hands api_redact more than API_RUN_LINE_MAX (+ the cut mark),
+        and a key cut in half by the cap is dropped, not shown."""
+        seen, real = [], conveyor.api_redact
+        with mock.patch.object(conveyor, "api_redact", side_effect=lambda t: seen.append(len(t)) or real(t)):
+            conveyor.api_event({"type": "result", "result": "a " * 200000, "b" * 300000: "c"})
+        self.assertLessEqual(max(seen), conveyor.API_RUN_LINE_MAX + len(" [cut]"))
+        # the redacted K run shrinks the text, so a fragment under 32 chars at the cap would land inside n
+        for result in ("K" * 1975 + " " + "Qz" * 100, "K" * 1900 + " " + "\\u0041" * 100,
+                       "K" * 1990 + " sk-ant-" + "Q" * 3000):
+            with self.subTest(result=result[-20:]):
+                out = conveyor.api_event({"type": "result", "result": result})
+                self.assertNotIn("QQ", out)
+                self.assertNotIn("QzQz", out)
+                self.assertNotIn("AAAA", out)
+                self.assertIn("[cut]", out)
 
     def test_review_deep_stdout_line_keeps_the_pump_alive(self):
         ev = json.dumps({"type": "error", "cause": "after the deep line"}).encode()

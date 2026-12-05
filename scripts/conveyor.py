@@ -1188,13 +1188,17 @@ API_OPEN, API_CLOSE = "\"'`\u2018\u201c", "\"'`\u2019\u201d"  # straight, backti
 # a NAME=value line (after a \n or a lone \r), or anything after export/set/declare/local/readonly/typeset
 # up to an "=", is redacted to the line end; a value whose quote opens before the name ("My Var=a b",
 # set "NAME=a b") or after it runs to its closing quote, else to the line end; an unquoted mid-line value
-# ends at the next space (shell semantics)
+# ends at the next space (shell semantics); a quoted name closed before the "=" ("A"="b c") is redacted to
+# the line end. APILANEDIAG1FIX3: every unbounded scan stops at a char (or keyword) that starts its own
+# alternative, so a long line with no "=" stays linear
+API_KW = r"\b(?i:export|set|declare|local|readonly|typeset)\b"
 API_KEYISH_RE = re.compile(r"(?m)(?:^|(?<=\r))" + API_SP + "[" + API_OPEN + "]?" + API_NAME + "[" + API_CLOSE + r"]?=[^\r\n]*"
-                           r"|\b(?i:export|set|declare|local|readonly|typeset)\b[^\r\n=]*=[^\r\n]*"
-                           r"|(?i:\$env:" + API_NAME + r"|\$\{env:[^}\r\n]*\})" + API_SP + r"=[^\r\n]*"
+                           r"|" + API_KW + r"(?:(?!" + API_KW + r")[^\r\n=])*=[^\r\n]*"
+                           r"|(?i:\$env:" + API_NAME + r"|\$\{env:[^${}\r\n]*\})" + API_SP + r"=[^\r\n]*"
                            r"|sk-ant-[A-Za-z0-9_\-]*"
-                           r"|\"[^\"=\r\n]+=(?:\\.|[^\"\\\r\n])*\"?|'[^'=\r\n]+=[^'\r\n]*'?"
-                           r"|[`\u2018\u201c][^`\u2019\u201d=\r\n]+=[^\r\n]*"
+                           r"|[" + API_OPEN + "][^" + API_OPEN + API_CLOSE + r"=\r\n]+[" + API_CLOSE + "]" + API_SP + r"=[^\r\n]*"
+                           r"|\"[^\"=\r\n]+=\"?(?:\\.|[^\"\\\r\n])*\"?|'[^'=\r\n]+='?[^'\r\n]*'?"
+                           r"|[`\u2018\u201c][^`\u2018\u201c\u2019\u201d=\r\n]+=[^\r\n]*"
                            r"|\b" + API_NAME + r"=(?:\"(?:\\.|[^\"\\])*\"?|'[^']*'?|\S*)"
                            r"|[A-Za-z0-9+/=_\-]{32,}")
 API_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
@@ -1249,19 +1253,32 @@ def api_row(head, rest):
         return "[redacted]"
 
 
+def api_cap(text):
+    """APILANEDIAG1FIX3: a decoded string cut to API_RUN_LINE_MAX chars before redaction; the cut drops its
+    last token run, which may be half a key (escapes are decoded first, so an escaped key is cut whole)."""
+    text = API_UESC_RE.sub(api_unescape, text)
+    if len(text) <= API_RUN_LINE_MAX:
+        return text
+    i = API_RUN_LINE_MAX
+    while i and text[i - 1] in API_TOKEN:
+        i -= 1
+    return text[:i] + " [cut]"
+
+
 def api_event(ev):
     """APILANEDIAG1FIX F3/F8: the parsed first result/error event as one JSON line; every decoded key and
-    string is redacted, then long strings are cut field by field until the line fits API_RUN_LINE_MAX."""
+    string is capped (api_cap) and redacted, then long strings are cut field by field until the line fits
+    API_RUN_LINE_MAX."""
     def walk(v, n, depth):
         if depth > API_EVENT_DEPTH:
             return "[deep]"
         if isinstance(v, dict):  # at most n members, so a wide event still shrinks to valid JSON
-            out = {api_redact(str(k))[:n]: walk(x, n, depth + 1) for k, x in itertools.islice(v.items(), n)}
+            out = {api_redact(api_cap(str(k)))[:n]: walk(x, n, depth + 1) for k, x in itertools.islice(v.items(), n)}
             return out if len(v) <= n else {**out, "[cut]": len(v) - n}
         if isinstance(v, list):
             return [walk(x, n, depth + 1) for x in v[:n]] + (["[cut]"] if len(v) > n else [])
         if isinstance(v, str):
-            v = api_redact(v)
+            v = api_redact(api_cap(v))
             return v if len(v) <= n else v[:n] + " [cut]"
         if v is None or isinstance(v, bool):
             return v
