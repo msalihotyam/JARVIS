@@ -145,6 +145,10 @@ HOTKEY_BIND_IMPORTS = {"__future__": {"annotations"}, "logging": {"logging"}, "s
                        "dataclasses": {"dataclass"},
                        "PySide6.QtCore": {"QAbstractNativeEventFilter", "QByteArray"},
                        "jarvis.face": {"hotkey", "hotkey_msg"}}
+# FACESHOTCAP1 window screenshot attach: in-memory Qt encode plus one single-shot settle; no port, no disk, no net.
+SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass"},
+                       "PySide6.QtCore": {"QBuffer", "QEventLoop", "QIODevice", "Qt", "QTimer"},
+                       "PySide6.QtGui": {"QImage"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -195,6 +199,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in {"sys", "ctypes.wintypes"} and names == {module}
     if file_name == "hotkey_bind.py":  # FACEHOTKEYBIND1 gap-only: the exact import lines, nothing else
         return HOTKEY_BIND_IMPORTS.get(module) == names
+    if file_name == "shot_attach.py":  # FACESHOTCAP1: the exact import lines, nothing else
+        return SHOT_ATTACH_IMPORTS.get(module) == names
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
@@ -232,6 +238,22 @@ def _import_ok(file_name: str, module, names: set) -> bool:
 
 
 class StaticTests(unittest.TestCase):
+    def test_shot_attach_import_allowance_is_exact_and_scoped(self) -> None:
+        imports = dict(_imports((FACE / "shot_attach.py").read_text(encoding="utf-8")))
+        self.assertEqual(imports, SHOT_ATTACH_IMPORTS)
+        for module, names in SHOT_ATTACH_IMPORTS.items():
+            self.assertTrue(_import_ok("shot_attach.py", module, names))
+        for path in FACE.glob("*.py"):
+            if path.name not in ("shot_attach.py", "view.py"):  # view.py already owns all of PySide6.QtCore
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, "PySide6.QtCore", SHOT_ATTACH_IMPORTS["PySide6.QtCore"]))
+        for source in ("import jarvis.face.port", "from jarvis.face import port", "import socket", "import os",
+                       "import subprocess", "import threading", "import pathlib", "import tempfile",
+                       "from PySide6.QtGui import QClipboard", "from PySide6.QtCore import QFile",
+                       "from PySide6.QtCore import QBuffer"):
+            with self.subTest(source=source):
+                self.assertFalse(any(_import_ok("shot_attach.py", m, n) for m, n in _imports(source)))
+
     def test_pane_feed_import_allowance_is_exact_and_scoped(self) -> None:
         imports = dict(_imports((FACE / "pane_feed.py").read_text(encoding="utf-8")))
         siblings = {"cached_source", "pane_values", "remaining"}
