@@ -286,6 +286,74 @@ class Cila9RailTests(rail_mod.RailCase):
         self.load(rail_mod.FakeFace(rail_mod.SAMPLE))
         self.assertGreaterEqual(self.one("railScroll").width(), TK["size_control_min"])
 
+    def scroll_bar(self):
+        bar, thumb, lst = self.one("railScroll"), self.one("railScrollThumb"), self.one("topicList")
+        self.assertIs(thumb.parentItem(), bar)
+        self.assertAlmostEqual(bar.width(), TK["size_control_min"], delta=0.5)          # a narrow strip, not the list
+        self.assertAlmostEqual(self.at(bar)[0] + bar.width(), self.at(lst)[0] + lst.width(), delta=0.5)
+        self.assertGreater(bar.z(), lst.z())                                            # painted over the rows
+        self.assertEqual((bar.opacity(), thumb.opacity()), (1, 1))
+        self.assertAlmostEqual(thumb.width(), TK["space_6"], delta=0.5)
+        self.assertTrue(0 <= thumb.x() and thumb.x() + thumb.width() <= bar.width())
+        self.assertEqual(self.color(thumb).upper(), TK["color_line2"])
+        return bar, thumb, lst
+
+    def assert_thumb_tracks(self, bar, thumb, lst):
+        ratio, pos = self.js(lst, "visibleArea.heightRatio"), self.js(lst, "visibleArea.yPosition")
+        self.assertAlmostEqual(bar.height(), lst.height(), delta=0.5)
+        self.assertAlmostEqual(self.at(bar)[1], self.at(lst)[1], delta=0.5)
+        self.assertAlmostEqual(thumb.height(), ratio * bar.height(), delta=0.5)
+        self.assertAlmostEqual(thumb.y(), pos * bar.height(), delta=0.5)
+        return ratio, pos
+
+    def test_cila9_scroll_bar_shows_and_tracks_on_overflow(self):      # acceptance 3, review F1
+        rows = [dict(topicId="t%d" % i, title="Konu %d" % i, ageLabel="dün", summary="Özet.") for i in range(40)]
+        self.load(rail_mod.FakeFace({"groupLabel": "Bu proje", "items": rows}))
+        bar, thumb, lst = self.scroll_bar()
+        self.assertGreater(lst.property("contentHeight"), lst.height())
+        self.assertTrue(bar.isVisible())
+        self.assertTrue(thumb.isVisible())
+        ratio, pos = self.assert_thumb_tracks(bar, thumb, lst)
+        self.assertLess(ratio, 1)
+        self.assertAlmostEqual(pos, 0, delta=0.001)
+        seen = [(thumb.y(), thumb.height())]
+        for where in ("contentY = originY + (contentHeight - height) / 2", "positionViewAtEnd()"):   # no imports: no ListView enum
+            self.js(lst, where)
+            rail_mod.pump(20)
+            ratio, pos = self.assert_thumb_tracks(bar, thumb, lst)
+            seen.append((thumb.y(), thumb.height()))
+        self.assertLess(seen[0][0], seen[1][0])
+        self.assertLess(seen[1][0], seen[2][0])
+        self.assertAlmostEqual(thumb.y() + thumb.height(), bar.height(), delta=0.5)   # at the end the thumb meets the bottom
+
+    def test_cila9_scroll_bar_hidden_when_list_fits(self):          # acceptance 3, review F1
+        for topics in (rail_mod.SAMPLE, {"groupLabel": "Bu proje", "items": []}):
+            with self.subTest(rows=len(topics["items"])):
+                self.load(rail_mod.FakeFace(topics))
+                bar, thumb, lst = self.scroll_bar()
+                self.assertLessEqual(lst.property("contentHeight"), lst.height())
+                self.assertAlmostEqual(self.js(lst, "visibleArea.heightRatio"), 1, delta=0.001)
+                self.assertFalse(bar.isVisible())
+                self.view.close()
+                self.view.deleteLater()
+                self.view = None
+                rail_mod.pump(10)
+
+    def test_cila9_scroll_bar_follows_overflow_as_the_rail_resizes(self):      # acceptance 3, review F1 (F2 probe)
+        self.load(rail_mod.FakeFace(rail_mod.SAMPLE))
+        bar, thumb, lst = self.scroll_bar()
+        root, spare = self.view.rootObject(), lst.height() - lst.property("contentHeight")
+        self.assertGreater(spare, 1)
+        self.assertFalse(bar.isVisible())
+        root.setProperty("height", root.height() - spare - 1)        # 1 px short: overflow by a hair
+        rail_mod.pump(20)
+        ratio, _ = self.assert_thumb_tracks(bar, thumb, lst)
+        self.assertTrue(0.99 < ratio < 1, ratio)
+        self.assertTrue(bar.isVisible())
+        root.setProperty("height", 800)                              # fits again: the binding hides the bar
+        rail_mod.pump(20)
+        self.assertFalse(bar.isVisible())
+
 
 class Cila9ContractTests(unittest.TestCase):
     """The three touched files keep the QML contract."""
