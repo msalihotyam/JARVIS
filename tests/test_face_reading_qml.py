@@ -722,7 +722,7 @@ class ReadingViewTests(unittest.TestCase):
         self.assertFalse(self.flick.property("atYEnd"))
         pill = self.one("newAnswerPill")
         self.assertEqual((pill.height(), pill.property("accessibleName"), pill.childItems()[0].property("text")),
-                         (HIT, "Yeni cevap", "Yeni cevap"))
+                         (HIT, "En sona git", "En sona git"))
         self.assertGreaterEqual(self.one("readingScroll").width(), HIT)
         self.click(pill)
         self.assertTrue(self.flick.property("atYEnd"))

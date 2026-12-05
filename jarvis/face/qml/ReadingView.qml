@@ -166,26 +166,27 @@ Item {
 
     Rectangle {
         objectName: "newAnswerPill"
-        property string accessibleName: qsTr("Yeni cevap")
+        property string accessibleName: qsTr("En sona git")
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
         visible: view.unseen && !view.following
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: view.tk.space_12
-        height: view.hitMin
-        width: Math.max(view.hitMin, pillText.implicitWidth + view.tk.space_20 * 2)
+        anchors.bottomMargin: view.tk.space_14
+        height: view.hitMin                     // the canvas pill is 40 high; the hit floor wins
+        width: Math.max(view.hitMin, pillText.implicitWidth + view.tk.space_16 * 2)
         radius: view.tk.radius_pill
         color: view.tk.color_surface2
-        border.color: view.tk.color_accent_line
+        border.color: view.tk.color_line2
         border.width: 1
         Text {
             id: pillText
             anchors.centerIn: parent
-            text: qsTr("Yeni cevap")
+            text: qsTr("En sona git")           // the canvas count "· 1 yeni cevap" has no view field (K41)
             textFormat: Text.PlainText
-            color: view.tk.color_accent
-            font.pixelSize: view.tk.type_control_size
+            color: view.tk.color_text1
+            font.weight: Font.Medium
+            font.pixelSize: view.tk.type_meta_size
         }
         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.toEnd() }
     }

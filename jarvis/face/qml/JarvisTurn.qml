@@ -100,15 +100,18 @@ Item {
 
         Row {
             objectName: "answerActions"
+            spacing: turn.tk.space_4
             TextButton {
                 objectName: "copyButton"
                 hitMin: turn.hitMin
+                icon: "copy"
                 label: qsTr("Kopyala")
                 onActivated: face.copyText(turn.entryId)
             }
             TextButton {
                 objectName: "collapseButton"
                 hitMin: turn.hitMin
+                icon: turn.collapsed ? "" : "collapse"  // the canvas has no Genişlet glyph
                 label: turn.collapsed ? qsTr("Genişlet") : qsTr("Daralt")
                 onActivated: turn.collapseToggled()
             }
@@ -116,29 +119,53 @@ Item {
                 objectName: "readAloudButton"
                 visible: face.readAloudAvailable === true   // its own flag: talkAvailable is dictation
                 hitMin: turn.hitMin
+                icon: "readAloud"
                 label: qsTr("Sesli oku")
                 onActivated: face.talkToggle(turn.entryId)
             }
         }
     }
 
+    // the canvas .gb ghost button: a 16 px glyph, then the caption; the caption stays the first child
     component TextButton: Item {
         id: button
         property int hitMin
+        property string icon                    // a FaceIcon name; empty: the caption alone
         property string label
         property string accessibleName: label
         signal activated()
-        implicitWidth: Math.max(hitMin, caption.implicitWidth + face.tokens.space_10 * 2)
+        readonly property var t: face.tokens
+        readonly property int lead: icon !== "" ? t.space_12 + t.space_16 + t.space_8 : t.space_12
+        implicitWidth: Math.max(hitMin, lead + caption.implicitWidth + t.space_12)
         implicitHeight: hitMin
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
         Text {
             id: caption
-            anchors.centerIn: parent
+            x: button.lead
+            anchors.verticalCenter: parent.verticalCenter
             text: button.label
             textFormat: Text.PlainText
-            color: area.containsMouse ? face.tokens.color_text1 : face.tokens.color_text2
-            font.pixelSize: face.tokens.type_control_size
+            color: area.containsMouse ? button.t.color_text1 : button.t.color_text2
+            font.weight: Font.Medium
+            font.pixelSize: button.t.type_control_size
+        }
+        FaceIcon {
+            objectName: "actionIcon"
+            x: button.t.space_12
+            anchors.verticalCenter: parent.verticalCenter
+            width: button.t.space_16
+            height: button.t.space_16
+            visible: button.icon !== ""
+            name: button.icon
+            size: button.t.space_20             // the 16 unit canvas glyph at scale 1
+            color: caption.color
+        }
+        Loader {                                // the hover fill; a Loader, so an idle answer holds no Rectangle
+            anchors.fill: parent
+            z: -1
+            active: area.containsMouse
+            sourceComponent: Rectangle { radius: button.t.radius_button; color: button.t.color_surface2 }
         }
         MouseArea {
             id: area

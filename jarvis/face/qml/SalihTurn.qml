@@ -53,12 +53,12 @@ Item {
         x: turn.tk.space_20
         y: turn.tk.space_14
         width: turn.width - turn.tk.space_20 * 2
-        spacing: turn.tk.space_4
+        spacing: turn.tk.space_8                // the canvas body p margin-top 8
 
         Row {
             objectName: "salihMeta"
             height: turn.tk.type_meta_line
-            spacing: turn.tk.space_8
+            spacing: turn.tk.space_10           // the canvas meta gap 10
             Text {
                 objectName: "salihWho"
                 anchors.verticalCenter: parent.verticalCenter
