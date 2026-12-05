@@ -15,7 +15,8 @@ from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
                          remaining, status_word, tokens, topics_view, dict_bind, talk_flow, draft_split)
 
-ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips")
+ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips",
+         "system")
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
 EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay unique
 TIMEOUT_SECONDS = 5.0
@@ -30,6 +31,7 @@ LOCAL_ADDRESS = "127.0.0.1"  # net_client._LOOPBACK, compared as the exact strin
 PAIR_OUTCOMES = {"unpaired": "unpaired", "failed": "unreachable", "unavailable": "unreachable",
                  "unreachable": "unreachable", "wire_version": "wire_version"}
 WORDS_PER_MINUTE, READ_AFTER_WORDS = 200, 120
+# Sistem rows show as jarvis; the "system" role (also set for an unknown speaker) keeps them from being a reply
 WHO = {"Salih": "salih", "JARVIS": "jarvis", "Sistem": "jarvis"}
 _EMPTY_BLOCK = {"t": "p", "level": 0, "spans": [], "items": [], "head": [], "rows": [], "align": [],
                 "lang": "", "text": ""}
@@ -111,7 +113,7 @@ def row_dict(row):
     return {"entryId": row.entry_id, "kind": row.kind, "who": who, "sourceLabel": row.label, "time": row.time,
             "voiceSeconds": -1, "readMinutes": math.ceil(words / WORDS_PER_MINUTE) if words > READ_AFTER_WORDS else 0,
             "blocks": blocks_of(who, row.text), "cardId": row.card_id if type(row.card_id) is str else "",
-            "chips": chips}
+            "chips": chips, "system": row.who not in ("Salih", "JARVIS")}
 
 
 def fold(records, convert, cap=ROW_CAP):
@@ -126,7 +128,7 @@ def fold(records, convert, cap=ROW_CAP):
     hidden = records[:len(records) - cap + 1]
     earlier = {"entryId": EARLIER_ID, "kind": "earlier", "who": "jarvis", "sourceLabel": "",
                "time": f"{hidden[0].time} – {hidden[-1].time}", "voiceSeconds": -1,
-               "readMinutes": len(hidden), "blocks": [], "cardId": "", "chips": []}
+               "readMinutes": len(hidden), "blocks": [], "cardId": "", "chips": [], "system": True}
     return [earlier] + [d for d in map(convert, records[len(hidden):]) if d is not None]
 
 

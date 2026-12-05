@@ -106,7 +106,7 @@ _HOSTS = {  # sized from root: the unshown window's contentItem is still 0 x 0
 _COMPOSER = {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
              "elapsed": -1, "mode": "yazili", "corrections": [], "splitNote": ""}  # view.py's empty composer
 _ROW = {"kind": "text", "who": "", "sourceLabel": "", "time": "", "voiceSeconds": -1, "readMinutes": 0,
-        "blocks": [], "cardId": "", "chips": []}
+        "blocks": [], "cardId": "", "chips": [], "system": False}
 
 
 class ShotFace(FakeFace):

@@ -109,7 +109,7 @@ def _b(kind, **given):
 
 def _row(who, at, blocks, source="", voice=-1, minutes=0, kind="text"):
     return {"kind": kind, "who": who, "sourceLabel": source, "time": at, "voiceSeconds": voice,
-            "readMinutes": minutes, "blocks": blocks, "cardId": "", "chips": []}
+            "readMinutes": minutes, "blocks": blocks, "cardId": "", "chips": [], "system": kind == "earlier"}
 
 
 def _table():

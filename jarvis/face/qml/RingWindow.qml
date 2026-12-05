@@ -38,7 +38,7 @@ Item {
         id: replies
         model: typeof face.rows === "object" && face.rows !== null ? face.rows : 0
         delegate: QtObject {
-            readonly property bool reply: model.who === "jarvis" && ["transcript", "unsupported", "earlier"].indexOf(model.kind) < 0
+            readonly property bool reply: model.who === "jarvis" && model.system !== true && ["transcript", "unsupported", "earlier"].indexOf(model.kind) < 0
             readonly property real minutes: typeof model.readMinutes === "number" && isFinite(model.readMinutes)
                                             ? Math.max(0, model.readMinutes) : 0
         }

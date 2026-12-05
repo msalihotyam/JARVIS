@@ -30,7 +30,7 @@ def canvas_shapes(plan, rail, item, board):
     view_py = ROOT / "jarvis" / "face" / "view.py"
     block = dict(fixture("view", "_EMPTY_BLOCK", view_py), spans=[{"s": "", "b": False, "i": False, "c": False, "href": ""}])
     row = {"kind": "", "who": "", "sourceLabel": "", "time": "", "voiceSeconds": -1, "readMinutes": 0,
-           "blocks": [block], "cardId": "", "chips": []}
+           "blocks": [block], "cardId": "", "chips": [], "system": False}
     assert set(row) | {"entryId"} == set(fixture("view", "ROLES", view_py))   # entryId is the rows-map key
     c = composer.Composer()
     v = composer.view(c)

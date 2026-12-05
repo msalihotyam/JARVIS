@@ -14,6 +14,7 @@ from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from jarvis.face import port, view  # noqa: E402
 from jarvis.face.dict_bind import DictBind  # noqa: E402
 from jarvis.face.talk_flow import TalkFlow  # noqa: E402
 from tests import qml_contract  # noqa: E402
@@ -43,11 +44,11 @@ class RowsFace(FakeFace):
     def __init__(self):
         super().__init__()
         self.model = QStandardItemModel()
-        self.model.setItemRoleNames({ROLE: b"who", ROLE + 1: b"kind", ROLE + 2: b"readMinutes"})
+        self.model.setItemRoleNames({ROLE: b"who", ROLE + 1: b"kind", ROLE + 2: b"readMinutes", ROLE + 3: b"system"})
 
-    def add(self, who, kind="answer", minutes=0):
+    def add(self, who, kind="answer", minutes=0, system=False):
         row = QStandardItem()
-        for role, value in ((ROLE, who), (ROLE + 1, kind), (ROLE + 2, minutes)):
+        for role, value in ((ROLE, who), (ROLE + 1, kind), (ROLE + 2, minutes), (ROLE + 3, system)):
             row.setData(value, role)
         self.model.appendRow(row)
         pump()
@@ -183,6 +184,37 @@ class DockTests(unittest.TestCase):
             self.assertEqual([], _MESSAGES)
 
         each(self, values, check)
+
+    def ported(self, who, text):
+        """A port Row through view.row_dict, added with the roles the ring reads; True when the strip shows."""
+        self.show()
+        d = view.row_dict(port.Row("s1", "text", who, "", text, "09:30"))
+        self.face.add(d["who"], d["kind"], d["readMinutes"], d["system"])
+        return self.strip() is not None
+
+    def test_a4_jarvis_port_row_shows_strip(self):
+        self.assertTrue(self.ported("JARVIS", "Rapor hazır."))
+
+    def test_n4_system_refused_row_gives_no_strip(self):
+        self.assertFalse(self.ported("Sistem", "Bu istek reddedildi."))
+
+    def test_n5_system_failed_row_gives_no_strip(self):
+        self.assertFalse(self.ported("Sistem", "İşlem başarısız oldu."))
+
+    def test_n6_system_unclear_row_gives_no_strip(self):
+        self.assertFalse(self.ported("Sistem", "Ne istediğin anlaşılmadı."))
+
+    def test_n7_long_system_row_gives_no_strip(self):
+        self.assertFalse(self.ported("Sistem", "kelime " * 300))
+
+    def test_n8_unknown_speaker_row_gives_no_strip(self):
+        self.assertFalse(self.ported("Biri", "Merhaba."))
+
+    def test_n9_earlier_fold_row_has_every_role_and_is_system(self):
+        rows = [port.Row(f"r{i}", "text", "JARVIS", "", "x", "09:30") for i in range(3)]
+        earlier = view.fold(rows, view.row_dict, cap=2)[0]
+        self.assertEqual(set(view.ROLES), set(earlier))
+        self.assertIs(True, earlier["system"])
 
 
 class TalkTests(unittest.TestCase):
