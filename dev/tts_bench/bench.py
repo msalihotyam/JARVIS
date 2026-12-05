@@ -8,6 +8,7 @@ one PCM16 mono WAV on stdout. Salih listens to the WAVs and picks.
 import csv
 import io
 import json
+import math
 import os
 import re
 import subprocess  # nosec B404 - the loader starts a local candidate process only
@@ -29,6 +30,7 @@ PHRASES = Path(__file__).with_name("phrases_tr.json")
 COUNT = 10
 NOTE = "measured while lanes run"
 MAX_WAV = 64 * 1024 * 1024
+MAX_TIMEOUT = 3600.0
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 
 Engine = Callable[[str], bytes]
@@ -98,7 +100,40 @@ def _target(out, root) -> Path | Refused:
     try:
         return allowed_dir(out, root)
     except Exception as error:  # a raising PathLike is refused like any bad path
-        return Refused(f"refused path: {type(error).__name__}: {error}"[:200])
+        return Refused(f"refused path: {type(error).__name__}")
+
+
+def _bad_name(name) -> Refused:
+    """Refusal text without repr of a non-str value (a huge int or deep list raises in repr)."""
+    shown = ascii(name[:40]) if type(name) is str else type(name).__name__
+    return Refused(f"bad candidate: {shown}")
+
+
+def _tick(clock) -> int | float:
+    value = clock()
+    if type(value) not in (int, float) or not math.isfinite(value):  # isfinite raises OverflowError on a huge int
+        raise ValueError("clock gave no finite number")
+    return value
+
+
+def _check(folder: Path, root) -> None:
+    """Refuse when folder now resolves elsewhere (a link swapped in during the run); run before every mkdir/unlink/open."""
+    if _target(folder, root) != folder:  # shortcut: a swap after this check still races, re-check per op if candidates turn hostile
+        raise OSError("folder changed during the run")
+
+
+def _remove(path: Path, root) -> None:
+    """Remove what is at path (a link itself, never its target)."""
+    _check(path.parent, root)
+    path.unlink(missing_ok=True)
+
+
+def _write_new(path: Path, data: bytes, root) -> None:
+    """Write data as a new file: a link at path is removed, never followed, and a swapped folder is refused."""
+    _remove(path, root)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags, 0o644), "wb") as stream:  # O_EXCL: a link planted after the unlink fails
+        stream.write(data)
 
 
 def run_bench(candidates: dict, sentences, out=OUT, *, root=BUILD, clock=time.perf_counter) -> list[Row] | Refused:
@@ -124,16 +159,18 @@ def _run_bench(candidates, sentences, out, root, clock) -> list[Row] | Refused:
     target = _target(out, root)
     if isinstance(target, Refused):
         return target
+    if not candidates or not sentences:  # an empty run must not replace the previous table with a bare header
+        return Refused("name at least one candidate and one sentence")
     folders = {}
     for name, engine in candidates.items():
-        if not isinstance(name, str) or not _NAME.fullmatch(name) or not callable(engine):
-            return Refused(f"bad candidate: {name!a}"[:120])
-        folder = _target(target / name, root)
+        if type(name) is not str or not _NAME.fullmatch(name) or not callable(engine):
+            return _bad_name(name)
+        folder = _target(target / name, target)  # inside out itself, so a link at out/<name> cannot reach a sibling
         if isinstance(folder, Refused):
             return folder
         folders[name] = folder
     (target / "results.csv").unlink(missing_ok=True)  # a run refused midway must not leave the old table as its result
-    rows = [_one(name, engine, text, f"{number:02d}", folders[name], target, clock)
+    rows = [_one(name, engine, text, f"{number:02d}", folders[name], target, root, clock)
             for name, engine in candidates.items() for number, text in enumerate(sentences, 1)]
     table = io.StringIO()  # built whole first, so a failing row never leaves a half table on disk
     writer = csv.writer(table, lineterminator="\n")
@@ -142,33 +179,37 @@ def _run_bench(candidates, sentences, out, root, clock) -> list[Row] | Refused:
     for row in rows:
         writer.writerow(getattr(row, column) for column in columns)
     try:
+        _check(target, root)
         target.mkdir(parents=True, exist_ok=True)
-        (target / "results.csv").write_text(table.getvalue(), encoding="utf-8", newline="")
+        _write_new(target / "results.csv", table.getvalue().encode("utf-8"), root)
     except OSError as error:
         return Refused(f"table not written: {type(error).__name__}")
     return rows
 
 
-def _one(name, engine, text, sentence, folder, target, clock) -> Row:
+def _one(name, engine, text, sentence, folder, target, root, clock) -> Row:
     wav = folder / f"{sentence}.wav"
-    started = clock()
+    started = _tick(clock)
     try:
         data = engine(text)
         data = bytes(data) if isinstance(data, (bytes, bytearray)) else data  # the checked bytes are the written bytes
         problem = check_wav(data)
         detail = problem.reason if problem else ""
-    except Exception as error:  # any candidate failure is one "hata" row, never a crash
+    except (Exception, SystemExit) as error:  # any candidate failure (sys.exit too) is one "hata" row, never a crash
         data, detail = None, f"engine failed: {type(error).__name__}"
-    seconds = clock() - started
+    seconds = _tick(clock) - started
+    if not math.isfinite(seconds) or seconds < 0:  # a clock running backwards or overflowing refuses the run
+        raise ValueError("clock gave no elapsed time")
     if not detail:
         try:
+            _check(folder, root)  # before mkdir: a parent swapped during the engine call must not be followed
             folder.mkdir(parents=True, exist_ok=True)
-            wav.write_bytes(data)
+            _write_new(wav, data, root)
         except OSError as error:
             detail = f"WAV not written: {type(error).__name__}"
     if detail:
         try:  # an old WAV next to a "hata" row would be heard as this run's result
-            wav.unlink(missing_ok=True)
+            _remove(wav, root)
         except OSError:
             detail += " (old WAV left)"
         return Row(name, sentence, None, None, "", "hata", detail)
@@ -177,14 +218,10 @@ def _one(name, engine, text, sentence, folder, target, clock) -> Row:
 
 def process_engine(name, *, venv=VENV, models=MODELS, timeout=600.0) -> Engine | Refused:
     """Return an engine that runs <models>/<name>/run.py in its own process; the engine never raises."""
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        return Refused(f"bad candidate: {name!a}"[:120])
-    try:
-        good = not isinstance(timeout, bool) and isinstance(timeout, (int, float)) and 0 < timeout < float("inf")
-    except Exception:  # a number subclass whose comparison raises
-        good = False
-    if not good:
-        return Refused("timeout must be a positive number of seconds")
+    if type(name) is not str or not _NAME.fullmatch(name):
+        return _bad_name(name)
+    if type(timeout) not in (int, float) or not 0 < timeout <= MAX_TIMEOUT:  # exact types: no bool, no hostile subclass
+        return Refused(f"timeout must be 0 < seconds <= {MAX_TIMEOUT:g}")
     try:
         model = _target(Path(models) / name, models)  # also refuses reserved device names (con, nul, com1)
         python = Path(venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -216,8 +253,8 @@ def main(argv=None) -> int:
 
 
 def _main(names) -> int:
-    if not isinstance(names, (list, tuple)):
-        print("argv must be a list of candidate names")
+    if not isinstance(names, (list, tuple)) or not names:
+        print("usage: python -m dev.tts_bench.bench <candidate> [...]")
         return 2
     sentences = load_sentences()
     if isinstance(sentences, Refused):

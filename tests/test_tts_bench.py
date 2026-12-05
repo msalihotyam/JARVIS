@@ -1,5 +1,6 @@
 import ast
 import io
+import os
 import re
 import tempfile
 import unittest
@@ -113,6 +114,7 @@ class TtsBenchTests(unittest.TestCase):
 
         each(self, (b"", "RIFF", None, b"garbage" * 10, GOOD[:8] + b"AVI " + GOOD[12:], b"RIFX" + GOOD[4:],
                     make_wav(channels=2), make_wav(width=1, frames=b"\x80" * 160), make_wav(frames=b""),
+                    make_wav(channels=2, width=1, frames=b"\x80" * 320),  # frame length fits: only the format check refuses
                     GOOD[:-10], placeholder, bytearray(GOOD[:44])), check)
         self.assertIsNone(bench.check_wav(bytearray(GOOD)))
 
@@ -165,9 +167,12 @@ class TtsBenchTests(unittest.TestCase):
             each(self, ({"models": None}, {"models": 5}, {"models": [self.folder]}, {"models": object()},
                         {"venv": None}, {"venv": 5}, {"venv": [self.folder]}, {"venv": object()},
                         {"timeout": None}, {"timeout": "600"}, {"timeout": True}, {"timeout": 0},
-                        {"timeout": -1.0}, {"timeout": float("nan")}, {"timeout": float("inf")}),
+                        {"timeout": -1.0}, {"timeout": float("nan")}, {"timeout": float("inf")},
+                        {"timeout": 10**400}, {"timeout": 10**4000}, {"timeout": bench.MAX_TIMEOUT + 1}),
                  lambda settings: self.assertIsInstance(bench.process_engine("fake", **settings), bench.Refused))
         self.assertTrue(callable(bench.process_engine("fake", venv=self.folder, models=self.folder, timeout=1)))
+        self.assertTrue(callable(bench.process_engine("fake", venv=self.folder, models=self.folder,
+                                                      timeout=bench.MAX_TIMEOUT)))
 
     def test_bad_or_failing_clock_is_refused_and_leaves_no_table(self):
         def boom():
@@ -180,7 +185,12 @@ class TtsBenchTests(unittest.TestCase):
             self.assertIsInstance(rows, bench.Refused)
             self.assertFalse((self.out / "results.csv").exists())
 
-        each(self, (boom, ticks(0.0, 1.0), lambda: "now", lambda: None), check)
+        class Tick(float):
+            pass
+
+        each(self, (boom, ticks(0.0, 1.0), lambda: "now", lambda: None, lambda: float("nan"), lambda: float("inf"),
+                    lambda: -float("inf"), lambda: True, lambda: 10**400, lambda: Tick(1.0),
+                    ticks(1.0, 0.0, 2.0, 1.0), ticks(-1e308, 1e308, 0.0, 1.0)), check)  # backwards; overflows to inf
         self.out.mkdir(parents=True, exist_ok=True)
         (self.out / "results.csv").write_text("old run", encoding="utf-8")
         each(self, (None, 5, "clock"), lambda clock: self.assertIsInstance(
@@ -277,6 +287,155 @@ class TtsBenchTests(unittest.TestCase):
         result = bench.run_bench({"fake": lambda text: GOOD}, ["a"], self.out, root=self.root, clock=lambda: Clock(0.0))
         self.assertIsInstance(result, bench.Refused)
         self.assertFalse((self.out / "results.csv").exists())
+
+    def test_link_at_an_output_path_is_replaced_never_followed(self):
+        secret = self.folder / "secret.txt"
+
+        def plant(case):
+            kind, at = case
+            at.parent.mkdir(parents=True, exist_ok=True)
+            at.unlink(missing_ok=True)
+            secret.write_bytes(b"outside")
+            if kind == "hard":
+                at.hardlink_to(secret)  # needs no rights on NTFS: this variant always runs
+            else:
+                try:
+                    at.symlink_to(secret)
+                except OSError:  # symlinks need developer mode on Windows; the run below is still checked
+                    pass
+            rows = self.run_one(GOOD)
+            self.assertEqual([row.status for row in rows], ["ok"])
+            self.assertEqual(secret.read_bytes(), b"outside")
+            self.assertFalse(at.is_symlink())
+            self.assertEqual((self.out / "fake" / "01.wav").read_bytes(), GOOD)
+            self.assertTrue((self.out / "results.csv").read_text(encoding="utf-8").startswith("candidate,"))
+
+        wav, table = self.out / "fake" / "01.wav", self.out / "results.csv"
+        each(self, (("hard", wav), ("symbolic", wav), ("hard", table), ("symbolic", table)), plant)
+
+    def test_link_planted_after_the_unlink_is_never_followed(self):
+        secret = self.folder / "secret.txt"
+        secret.write_bytes(b"outside")
+        wav = self.out / "fake" / "01.wav"
+        wav.parent.mkdir(parents=True)
+        wav.hardlink_to(secret)
+        with patch.object(bench.Path, "unlink", lambda path, missing_ok=False: None):  # the link survives the unlink
+            rows = self.run_one(GOOD)
+        self.assertEqual([(row.status, row.detail) for row in rows], [("hata", "WAV not written: FileExistsError")])
+        self.assertEqual(secret.read_bytes(), b"outside")
+
+    def test_candidate_folder_swapped_during_the_engine_call_is_refused(self):
+        outside = self.folder / "outside"
+        outside.mkdir()
+        (outside / "01.wav").write_bytes(b"keep")
+
+        def swap(result):
+            def engine(text):
+                self.out.mkdir(parents=True, exist_ok=True)
+                link = self.out / ("a" if result else "b")
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(outside), str(link))
+                else:
+                    link.symlink_to(outside, target_is_directory=True)
+                if not result:
+                    raise RuntimeError("crash")
+                return result
+            return engine
+
+        rows = bench.run_bench({"a": swap(GOOD), "b": swap(None)}, ["s"], self.out, root=self.root, clock=lambda: 0.0)
+        self.assertEqual([(row.status, row.detail) for row in rows], [
+            ("hata", "WAV not written: OSError (old WAV left)"), ("hata", "engine failed: RuntimeError (old WAV left)")])
+        self.assertEqual(sorted(path.name for path in outside.iterdir()), ["01.wav"])
+        self.assertEqual((outside / "01.wav").read_bytes(), b"keep")
+
+    def test_review_probes_link_to_a_sibling_parent_swap_and_engine_exit(self):
+        def link_dir(link, target):
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))
+            else:
+                link.symlink_to(target, target_is_directory=True)
+
+        sibling, outside = self.root / "sibling", self.folder / "outside"
+        sibling.mkdir(parents=True)
+        outside.mkdir()
+        link_dir(self.out / "a", sibling)  # P5: inside build/ but outside out/
+        refused = bench.run_bench({"a": lambda text: GOOD}, ["s"], self.out, root=self.root, clock=lambda: 0.0)
+        self.assertTrue(refused.reason.startswith("refused path"), refused)
+        self.assertEqual(list(sibling.iterdir()), [])
+
+        out = self.root / "x" / "out"  # P7: the parent of out swapped during the engine call
+
+        def swap(text):
+            link_dir(self.root / "x", outside)
+            return GOOD
+
+        refused = bench.run_bench({"a": swap}, ["s"], out, root=self.root, clock=lambda: 0.0)
+        self.assertEqual(refused, bench.Refused("table not written: OSError"))
+        self.assertEqual(list(outside.iterdir()), [])
+
+        def leave(text):  # P8: a candidate calling sys.exit is one "hata" row
+            raise SystemExit(3)
+
+        rows = bench.run_bench({"b": leave}, ["s"], self.root / "y", root=self.root, clock=lambda: 0.0)
+        self.assertEqual([(row.status, row.detail) for row in rows], [("hata", "engine failed: SystemExit")])
+
+    def test_huge_or_unprintable_names_are_refused_never_raised(self):
+        deep = []
+        for _ in range(100_000):
+            deep = [deep]
+
+        class Loud:
+            def __repr__(self):
+                raise RuntimeError("repr")
+
+        class LoudName(str):
+            __repr__ = Loud.__repr__
+
+            def __hash__(self):
+                raise RuntimeError("hash")
+
+        def check(name):
+            self.assertIsInstance(bench.process_engine(name), bench.Refused)
+            try:
+                hash(name)
+            except Exception:
+                return
+            self.assertIsInstance(bench.run_bench({name: lambda text: GOOD}, ["a"], self.out, root=self.root),
+                                  bench.Refused)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(bench.main([name]), 2)
+            self.assertFalse(self.out.exists())
+
+        with patch("subprocess.Popen", side_effect=AssertionError("subprocess")):
+            for index, name in enumerate((10**5000, -10**5000, deep, Loud(), LoudName("fake"), 2.5, b"fake")):
+                with self.subTest(index=index):  # not each(): it reprs the case, which is what these names break
+                    check(name)
+
+    def test_empty_run_is_refused_and_keeps_the_previous_table(self):
+        self.out.mkdir(parents=True)
+        table = self.out / "results.csv"
+        table.write_text("old run", encoding="utf-8")
+
+        def check_main(argv):
+            with redirect_stdout(io.StringIO()) as shown:
+                self.assertEqual(bench.main(argv), 2)
+            self.assertIn("usage", shown.getvalue())
+
+        with patch.object(bench, "run_bench", side_effect=AssertionError("run_bench")), patch.object(
+            bench, "load_sentences", side_effect=AssertionError("load_sentences")
+        ):
+            each(self, ([], ()), check_main)
+        fake = {"fake": lambda text: GOOD}
+        each(self, (({}, ["a"]), (fake, []), (fake, ())), lambda case: self.assertEqual(
+            bench.run_bench(*case, self.out, root=self.root, clock=lambda: 0.0),
+            bench.Refused("name at least one candidate and one sentence")))
+        self.assertEqual(table.read_text(encoding="utf-8"), "old run")
+        refused = bench.run_bench({}, ["a"], self.folder / "outside", root=self.root)  # path is checked first
+        self.assertTrue(refused.reason.startswith("refused path"), refused)
+        self.assertEqual(table.read_text(encoding="utf-8"), "old run")
 
     def test_bench_module_has_no_network_import(self):
         def check(source):
