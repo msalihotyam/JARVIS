@@ -1,0 +1,307 @@
+"""CONVCTLREQ1 (K49): conveyor control request records. Temp dirs and an injected clock only."""
+import ast
+import itertools
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from jarvis import conv_request as cr
+from jarvis.conv_request import Refused, Request, Writer, parse
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
+
+NOW = 1_800_000_000
+EXPECT = "2026-12-06T10:00:00Z"
+RID = "0123456789abcdef" * 2
+DEVICE = "0123456789abcdef"
+
+
+def record(**over):
+    base = {"v": 1, "id": RID, "action": "pause", "slice": None, "n": None, "origin": "local",
+            "device": None, "created": NOW, "expires": NOW + 600, "expect": EXPECT}
+    base.update(over)
+    return base
+
+
+def raw(**over):
+    return json.dumps(record(**over)).encode("utf-8")
+
+
+def valid_for(action):
+    if action in cr.SLICE_ACTIONS:
+        return record(action=action, slice="CONVCTLREQ1")
+    return record(action=action, n=3) if action == "set_lanes" else record(action=action)
+
+
+class ParseTests(unittest.TestCase):
+    def refused(self, data, reason=None, now=NOW, **kw):
+        result = parse(data, now, **kw)
+        self.assertIsInstance(result, Refused)
+        if reason is not None:
+            self.assertEqual(result.reason, reason)
+
+    def test_a1_exact_schema(self):
+        result = parse(raw(), NOW)
+        self.assertEqual(result, Request(RID, "pause", None, None, "local", None, NOW, NOW + 600, EXPECT))
+        self.refused(raw(note="hi"), "schema")  # N1
+        for key in cr.FIELDS:
+            rec = record()
+            del rec[key]
+            self.refused(json.dumps(rec).encode(), "schema")
+        self.refused(raw(v=2), "version")
+        self.refused(raw(v=True), "version")
+        self.refused(b"[]", "schema")
+
+    def test_a2_actions(self):
+        self.assertEqual(len(cr.ACTIONS), 8)
+        for action in cr.ACTIONS:
+            self.assertIsInstance(parse(json.dumps(valid_for(action)).encode(), NOW), Request, action)
+        for bad in ("PAUSE", "reboot", "", None, 1):
+            self.refused(raw(action=bad), "action")
+        each(self, HOSTILE_TEXT, lambda text: self.refused(raw(action=text)))
+
+    def test_a3_slice(self):
+        ok = parse(raw(action="hold_slice", slice="A" * 64), NOW)
+        self.assertEqual(ok.slice, "A" * 64)
+        for bad in ("A" * 65, "abc", "AB\n", "", None, 5, "A B"):
+            self.refused(raw(action="hold_slice", slice=bad), "slice")
+        self.refused(raw(action="stop_slice"), "slice")  # N3, reader side
+        self.refused(raw(action="pause", slice="X1"), "slice")
+        self.refused(raw(action="set_lanes", n=2, slice="X1"), "slice")
+        each(self, HOSTILE_TEXT, lambda text: self.refused(raw(action="stop_slice", slice=text)))
+
+    def test_a4_n2_lanes(self):
+        self.assertEqual(parse(raw(action="set_lanes", n=0), NOW).n, 0)
+        self.assertEqual(parse(raw(action="set_lanes", n=8), NOW).n, 8)
+        for bad in (9, -1, True, "3", None):
+            self.refused(raw(action="set_lanes", n=bad), "n")
+        self.refused(raw(action="pause", n=3), "n")
+        each(self, HOSTILE_NUMBERS, lambda value: self.refused(
+            json.dumps(record(action="set_lanes", n=value)).encode()))
+
+    def test_a5_id(self):
+        for bad in (RID.upper(), RID[:-1], RID + "0", None, 1, "g" * 32):
+            self.refused(raw(id=bad), "id")
+
+    def test_a6_origin_device(self):
+        self.assertEqual(parse(raw(origin="remote", device=DEVICE), NOW).device, DEVICE)
+        self.refused(raw(origin="phone"), "origin")
+        self.refused(raw(origin=None), "origin")
+        self.refused(raw(origin="remote"), "device")
+        self.refused(raw(origin="local", device=DEVICE), "device")
+        for bad in (DEVICE.upper(), DEVICE[:-1], DEVICE + "0", 7):
+            self.refused(raw(origin="remote", device=bad), "device")
+
+    def test_a7_time(self):
+        self.refused(raw(expires=NOW + 599), "time")
+        self.refused(raw(expires=NOW + 601), "time")
+        self.refused(raw(created=True, expires=601), "time")
+        self.refused(raw(created=-1, expires=599), "time")
+        self.assertIsInstance(parse(raw(expires=NOW + 60), NOW, ttl=60), Request)
+        self.refused(raw(), "time", ttl=60)
+        for ttl in (0, -1, True, 1.5, None, cr.MAX_TTL + 1):
+            self.refused(raw(), "ttl", ttl=ttl)
+        self.refused(json.dumps(record()).replace(str(NOW + 600), "1800000600.0").encode(), "malformed")
+
+    def test_a8_expect(self):
+        for good in ("0" * 40, "2026-12-06 10:00:00.123456+03:00", EXPECT):
+            self.assertEqual(parse(raw(expect=good), NOW).expect, good)
+        for bad in ("0" * 41, "", None, 20261206):
+            self.refused(raw(expect=bad), "expect")
+        each(self, HOSTILE_TEXT, lambda text: self.refused(raw(expect=text)))
+
+    def test_a9_no_free_text(self):
+        self.refused(raw(id="hi there"), "id")
+        self.refused(raw(action="hold_slice", slice="hi there"), "slice")
+        self.refused(raw(origin="remote", device="hi there"), "device")
+        self.refused(raw(expect="hi there"), "expect")
+
+    def test_a10_bytes(self):
+        good = raw()
+        self.refused(b"\xef\xbb\xbf" + good, "bom")
+        text = json.dumps(record(action="set_lanes", n=3))
+        self.refused(text.replace('"n": 3', '"n": NaN').encode(), "malformed")
+        self.refused(text.replace('"n": 3', '"n": Infinity').encode(), "malformed")
+        self.refused(text.replace("{", '{"v": 1, ', 1).encode(), "malformed")
+        self.assertIsInstance(parse(good + b" " * (512 - len(good)), NOW), Request)
+        self.refused(good + b" " * (513 - len(good)), "too_large")  # in memory, C11
+        self.refused(good.replace(b"pause", b"pa\xffse"), "encoding")
+        for bad in (good.decode(), None, bytearray(good), memoryview(good)):
+            self.refused(bad, "not_bytes")
+        self.refused(deep_json(250).encode(), "schema")
+        self.refused(deep_json(5000).encode(), "too_large")
+        self.refused(b"", "malformed")
+        each(self, HOSTILE_JSON, lambda text: self.refused(text.encode()))
+
+    def test_n4_expiry(self):
+        self.refused(raw(), "expired", now=NOW + 600)
+        self.assertIsInstance(parse(raw(), NOW + 599), Request)
+        self.refused(raw(), "future", now=NOW - 1)
+        each(self, HOSTILE_NUMBERS, lambda value: self.refused(raw(), now=value))
+
+
+def counter():
+    numbers = itertools.count(1)
+    return lambda: f"{next(numbers):032x}"
+
+
+class WriterTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.folder = self.root / cr.FOLDER
+
+    def names(self):
+        return sorted(p.name for p in self.folder.iterdir()) if self.folder.exists() else []
+
+    def test_local_and_remote_same_writer(self):
+        writer = Writer(self.root)
+        local = writer.submit("set_lanes", n=4, expect=EXPECT, now=NOW)
+        remote = writer.submit("stop_slice", slice="CONVCTLREQ1", origin="remote", device=DEVICE,
+                               expect=EXPECT, now=NOW + 0.5)
+        self.assertIsInstance(local, Request)
+        self.assertRegex(local.id, "^[0-9a-f]{32}$")
+        self.assertEqual((remote.origin, remote.device, remote.created), ("remote", DEVICE, NOW))
+        self.assertEqual(self.names(), sorted([f"{local.id}.json", f"{remote.id}.json"]))
+        for request in (local, remote):
+            self.assertEqual(parse((self.folder / f"{request.id}.json").read_bytes(), NOW + 1), request)
+
+    def test_n3_refused_request_writes_nothing(self):
+        writer = Writer(self.root)
+        self.assertEqual(writer.submit("stop_slice", expect=EXPECT, now=NOW), Refused("slice"))
+        self.assertEqual(writer.submit("set_lanes", n=9, expect=EXPECT, now=NOW), Refused("n"))
+        self.assertEqual(writer.submit("pause", now=NOW), Refused("expect"))
+        self.assertEqual(self.names(), [])
+
+    def test_n5_same_id_twice(self):
+        same = lambda: RID  # noqa: E731
+        writer = Writer(self.root, token=same)
+        self.assertIsInstance(writer.submit("pause", expect=EXPECT, now=NOW), Request)
+        self.assertEqual(writer.submit("resume", expect=EXPECT, now=NOW), Refused("duplicate"))
+        self.assertEqual(Writer(self.root, token=same).submit("resume", expect=EXPECT, now=NOW),
+                         Refused("duplicate"))
+        self.assertEqual(writer.submit("resume", expect=EXPECT, now=NOW + 600), Refused("duplicate"))
+        self.assertEqual(json.loads((self.folder / f"{RID}.json").read_bytes())["action"], "pause")
+
+    def test_n7_busy_and_prune(self):
+        writer = Writer(self.root, token=counter())
+        for _ in range(cr.MAX_PENDING):
+            self.assertIsInstance(writer.submit("pause", expect=EXPECT, now=NOW), Request)
+        self.assertEqual(writer.submit("pause", expect=EXPECT, now=NOW + 599), Refused("busy"))
+        self.assertEqual(len(self.names()), 32)
+        fresh = writer.submit("resume", expect=EXPECT, now=NOW + 600)  # all 32 expired: pruned
+        self.assertEqual(self.names(), [f"{fresh.id}.json"])
+
+    def test_unjudgeable_files_count_and_stay(self):
+        self.folder.mkdir(parents=True)
+        for i in range(31):
+            (self.folder / f"{i:032x}.json").write_bytes(b"junk")
+        (self.folder / "notes.txt").write_bytes(b"stranger")
+        writer = Writer(self.root, token=lambda: "f" * 32)
+        self.assertIsInstance(writer.submit("pause", expect=EXPECT, now=NOW), Request)
+        self.assertEqual(Writer(self.root).submit("pause", expect=EXPECT, now=NOW), Refused("busy"))
+        later = Writer(self.root).submit("pause", expect=EXPECT, now=NOW + 10**6)
+        self.assertIsInstance(later, Request)  # the expired request went, the junk stayed and counted
+        junk = [f"{i:032x}.json" for i in range(31)]
+        self.assertEqual(self.names(), sorted(junk + [f"{later.id}.json", "notes.txt"]))
+
+    def test_max_record_size_and_no_temp_left(self):
+        writer = Writer(self.root, ttl=cr.MAX_TTL)
+        result = writer.submit("prio_down", slice="Z" * 64, origin="remote", device=DEVICE,
+                               expect="9" * 40, now=cr.MAX_TIME - 1)
+        self.assertIsInstance(result, Request)
+        (path,) = self.folder.iterdir()
+        self.assertLessEqual(len(path.read_bytes()), cr.MAX_BYTES)
+
+    def test_race_two_windows(self):
+        writers = (Writer(self.root), Writer(self.root))
+        barrier = threading.Barrier(2)
+        results = []
+
+        def window(writer):
+            barrier.wait()
+            results.append(writer.submit("pause", expect=EXPECT, now=NOW))
+
+        threads = [threading.Thread(target=window, args=(w,)) for w in writers]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertTrue(all(isinstance(r, Request) for r in results), results)
+        self.assertEqual(len({r.id for r in results}), 2)
+        self.assertEqual(self.names(), sorted(f"{r.id}.json" for r in results))
+
+    def test_never_raises(self):
+        def boom():
+            raise RuntimeError("token")
+
+        (self.root / "file").write_bytes(b"")
+        self.assertEqual(Writer(None).submit("pause", expect=EXPECT, now=NOW), Refused("io"))
+        self.assertEqual(Writer(self.root / "file").submit("pause", expect=EXPECT, now=NOW), Refused("io"))
+        self.assertEqual(Writer(self.root, token=boom).submit("pause", expect=EXPECT, now=NOW), Refused("io"))
+        self.assertEqual(Writer(self.root, token=lambda: 123).submit("pause", expect=EXPECT, now=NOW),
+                         Refused("id"))
+        self.assertEqual(Writer(self.root, ttl=True).submit("pause", expect=EXPECT, now=NOW), Refused("ttl"))
+        writer = Writer(self.root)
+        each(self, HOSTILE_TEXT, lambda text: self.assertIsInstance(
+            writer.submit(text, slice=text, origin=text, device=text, expect=text, now=NOW), Refused))
+        each(self, HOSTILE_NUMBERS, lambda value: self.assertIsInstance(
+            writer.submit("set_lanes", n=value, expect=EXPECT, now=NOW), Refused))
+        each(self, [v for v in HOSTILE_NUMBERS if v != 0], lambda value: self.assertEqual(
+            writer.submit("pause", expect=EXPECT, now=value), Refused("clock")))
+        self.assertEqual(self.names(), [])
+
+
+ROOTS = ("brain_*.py", "talk_tg_*.py", "telegram_*.py", "talk_inbound.py")
+
+
+def imported(source, package):
+    """Every dotted name an import statement in source can load, relative ones resolved."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            parts = package.split(".")[:len(package.split(".")) - node.level + 1] if node.level else []
+            base = ".".join(parts + ([node.module] if node.module else []))
+            yield base
+            yield from (f"{base}.{alias.name}" for alias in node.names)
+
+
+class ImportTests(unittest.TestCase):
+    """N6: no brain, brain tool or Telegram intake module can reach this module, even transitively."""
+
+    def test_checker_sees_imports(self):
+        for source in ("from jarvis import conv_request", "import jarvis.conv_request as x",
+                       "from .conv_request import Writer", "from . import conv_request"):
+            self.assertIn("jarvis.conv_request", set(imported(source, "jarvis")), source)
+
+    def test_n6_unreachable(self):
+        package = Path(cr.__file__).parent
+        roots = sorted({p for pattern in ROOTS for p in package.glob(pattern)})
+        self.assertIn(package / "brain_tools.py", roots)
+        self.assertIn(package / "talk_inbound.py", roots)
+        todo = ["jarvis." + p.stem for p in roots]
+        seen = set()
+        while todo:
+            name = todo.pop()
+            if name in seen or not name.startswith("jarvis."):
+                continue
+            seen.add(name)
+            path = package.parent.joinpath(*name.split("."))
+            init = path / "__init__.py"
+            file = init if init.is_file() else path.with_suffix(".py")
+            if not file.is_file():
+                continue
+            source = file.read_text(encoding="utf-8")
+            self.assertNotIn("conv_request", source, name)  # also catches importlib strings
+            pkg = name if file == init else name.rpartition(".")[0]
+            todo.extend(imported(source, pkg))
+            todo.extend(".".join(name.split(".")[:i]) for i in range(2, name.count(".") + 1))
+        self.assertNotIn("jarvis.conv_request", seen)
+        self.assertGreater(len(seen), len(roots))
+
+
+if __name__ == "__main__":
+    unittest.main()
