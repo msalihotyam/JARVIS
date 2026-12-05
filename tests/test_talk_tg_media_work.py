@@ -24,6 +24,8 @@ RESERVED = {"CON", "PRN", "AUX", "NUL", *("COM%d" % i for i in range(10)), *("LP
 
 
 IS_OK = lambda r: type(r) is telegram_client.Ok  # noqa: E731 - what the wire injects
+PLAN = dict(plan=telegram_client.plan_download,  # what the wire injects (FIX4)
+            is_plan=lambda p: type(p) is telegram_client.DownloadPlan)
 
 
 def voice(n, duration=3):
@@ -115,6 +117,8 @@ class Base(unittest.TestCase):
         clock = iter(range(0, 10**6, 50))
         kw.setdefault("clock", lambda: next(clock))
         kw.setdefault("is_ok", IS_OK)
+        for k, v in PLAN.items():
+            kw.setdefault(k, v)
         w = work.Worker(self.q, self.client, self.root, self.lines.append, stt, poll=0, **kw)
         self.addCleanup(w.stop)
         return w
@@ -180,7 +184,8 @@ class VoiceTest(Base):
     def test_a_broken_send_or_a_raising_client_still_moves_on(self):
         def boom(*a):
             raise RuntimeError("down")
-        w = work.Worker(self.q, NS(get_file=boom, download=boom), self.root, boom, None, is_ok=IS_OK, poll=0)
+        w = work.Worker(self.q, NS(get_file=boom, download=boom), self.root, boom, None, is_ok=IS_OK, poll=0,
+                        **PLAN)
         self.q.put(1, doc(1))
         self.assertTrue(w.step())
         self.assertEqual(self.q.get(1).state, "failed")
@@ -210,7 +215,46 @@ class VoiceTest(Base):
                 self.assertEqual(self.left("data", "tg_media"), [])
         self.assertEqual([type(r) for r in seen], [telegram_client.Ok])  # consulted, and the first no stops it
         with self.assertRaises(TypeError):  # no check, no worker: never a silent accept-all
-            work.Worker(self.q, Client(), self.root, self.lines.append, None, poll=0)
+            work.Worker(self.q, Client(), self.root, self.lines.append, None, poll=0, **PLAN)
+
+    def test_fix4_the_injected_plan_check_refuses_and_both_are_required(self):
+        def boom(p):
+            raise RuntimeError("check down")
+        real = telegram_client.plan_download
+        seen = []
+        cases = [  # (descriptor, is_plan) - each must fail the entry before any download
+            (doc(1), lambda p: seen.append(p) or False),  # a real plan, the injected check says no
+            (photo(1), lambda p: 1),  # truthy but not True
+            (voice(1), boom),  # a raising check refuses
+            (doc(1), lambda p: type(p) is telegram_client.DownloadPlan and NS()),  # not exactly True
+        ]
+        for i, (rec, is_plan) in enumerate(cases):
+            with self.subTest(i=i):
+                self.q.close()
+                self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / ("fix4_%d.jsonl" % i))
+                self.lines = []
+                w = self.worker(Client(AUDIO), Stt([done("x")]), is_plan=is_plan)
+                self.q.put(1, rec)
+                self.assertTrue(w.step())
+                self.assertEqual(self.q.get(1).state, "failed")
+                self.assertEqual(self.lines, [work.VOICE_LINE if rec.__class__ is wire.VoiceNote else work.FILE_LINE])
+                self.assertEqual(self.client.seen, [])  # never fetched
+                self.assertEqual(self.left("data", "tg_media") + self.left("talk", "state", "tg_voice"), [])
+        self.assertEqual([type(p) for p in seen], [telegram_client.DownloadPlan])
+        # the injected plan is what runs: its arguments carry the K31 caps (voice=True and the 30 min bound)
+        calls = []
+        w = self.worker(Client(AUDIO), Stt([done("x")]), plan=lambda d, **kw: calls.append(kw) or real(d, **kw))
+        self.q.put(9, voice(9))
+        self.q.put(10, doc(10, size=len(AUDIO)))
+        self.assertTrue(w.step() and w.step())
+        self.assertEqual(calls, [dict(voice=True, max_bytes=work.VOICE_MAX, max_voice_seconds=work.VOICE_SECONDS),
+                                 dict(max_bytes=work.FILE_MAX)])
+        self.assertEqual((self.q.get(9).state, self.q.get(10).state), ("done", "done"))
+        for missing in ("plan", "is_plan"):  # no default, no accept-all
+            with self.subTest(missing=missing), self.assertRaises(TypeError):
+                kw = dict(PLAN)
+                del kw[missing]
+                work.Worker(self.q, Client(), self.root, self.lines.append, None, is_ok=IS_OK, poll=0, **kw)
 
 
 class StoreTest(Base):
@@ -252,7 +296,7 @@ class StoreTest(Base):
             if getattr(got, "state", None) != "queued":
                 return  # refused at the queue: it never reaches the worker
             stored.append(uid)
-            with mock.patch.object(work, "_plan", lambda e: dataclasses.replace(real(e), name_hint=hint)):
+            with mock.patch.object(work, "_plan", lambda e, p: dataclasses.replace(real(e, p), name_hint=hint)):
                 self.assertTrue(w.step())
             e = self.q.get(uid)
             self.assertEqual(e.state, "done")
@@ -475,6 +519,24 @@ class WireTest(tw.Base):
         self.assertIs(ok(telegram_client.Ok("files/1")), True)
         for bad in (NS(value="files/1"), telegram_client.Failed("network"), telegram_client.Refused("stopped"), None):
             self.assertIs(ok(bad), False)
+
+    def test_fix4_the_wire_injects_plan_download_and_the_exact_plan_check(self):
+        src = Path(work.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("telegram_files", src)  # the substring guard of test_telegram_files
+        self.assertNotIn("telegram_client", src)
+        got, _ = self.build()
+        slot = got["tg_inbox"]
+        self.addCleanup(slot.close)
+        w = slot._worker
+        self.assertIs(w._plan_download, telegram_client.plan_download)
+        good = telegram_client.plan_download({"file_id": "f", "file_size": 5, "mime_type": "application/pdf"},
+                                             max_bytes=work.FILE_MAX)
+        self.assertIs(type(good), telegram_client.DownloadPlan)
+        self.assertIs(w._is_plan(good), True)
+        sub = object.__new__(type("Sub", (telegram_client.DownloadPlan,), {}))  # exact type: a subclass is refused
+        lookalike = NS(**{f: getattr(good, f) for f in good.__dataclass_fields__})
+        for bad in (sub, lookalike, None, telegram_client.plan_download({}, max_bytes=work.FILE_MAX)):
+            self.assertIs(w._is_plan(bad), False)
 
     def test_one_queue_handed_to_both_and_the_worker_never_opens_one(self):
         real = talk_tg_media_queue.MediaQueue

@@ -23,7 +23,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from jarvis.telegram_files import FILE_MIMES, VOICE_MIMES, DownloadPlan
+from jarvis.telegram_files import FILE_MIMES, VOICE_MIMES, DownloadPlan, plan_download  # noqa: F401 - re-export for the wire
 
 API_HOST = "api.telegram.org"
 ALLOWED_METHODS = frozenset(

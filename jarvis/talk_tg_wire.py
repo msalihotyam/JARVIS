@@ -419,6 +419,8 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
     work = talk_tg_media_work
     slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)),
                       work.Worker(queue, tg, root, send, transcriber,
-                                  is_ok=lambda r: type(r) is telegram_client.Ok), queue)
+                                  is_ok=lambda r: type(r) is telegram_client.Ok,
+                                  plan=telegram_client.plan_download,
+                                  is_plan=lambda p: type(p) is telegram_client.DownloadPlan), queue)
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}

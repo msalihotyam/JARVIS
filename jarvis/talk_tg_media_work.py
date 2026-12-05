@@ -25,8 +25,6 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import telegram_files
-
 VOICE_MAX = 20 * 1024 * 1024  # K31
 VOICE_SECONDS = 30 * 60
 PHOTO_MAX = 10 * 1024 * 1024
@@ -98,8 +96,8 @@ def _remove(path):
         pass  # already gone, or held open elsewhere: left behind
 
 
-def _plan(entry):
-    """The DownloadPlan for an entry under the K31 caps, or the refusal (with a snake .value)."""
+def _plan(entry, plan_download):
+    """The download plan for an entry under the K31 caps, or the refusal (with a snake .value)."""
     rec, kind = entry.descriptor, entry.kind
     size = getattr(rec, "file_size", None)
     desc = {"file_id": getattr(rec, "file_id", None)}
@@ -109,11 +107,11 @@ def _plan(entry):
         mime = getattr(rec, "mime_type", None)
         if mime is not None:
             desc["mime_type"] = mime
-        return telegram_files.plan_download(desc, voice=True, max_bytes=VOICE_MAX, max_voice_seconds=VOICE_SECONDS)
+        return plan_download(desc, voice=True, max_bytes=VOICE_MAX, max_voice_seconds=VOICE_SECONDS)
     cap = PHOTO_MAX if kind == "photo" else FILE_MAX
     desc["file_size"] = cap if size is None else size
     desc["mime_type"] = "image/jpeg" if kind == "photo" else getattr(rec, "mime_type", None)
-    return telegram_files.plan_download(desc, max_bytes=cap)
+    return plan_download(desc, max_bytes=cap)
 
 
 class _Sink:
@@ -159,10 +157,11 @@ class _Sink:
 class Worker:
     """One thread over the handed-in queue: one download at a time, started entries first, then the oldest."""
 
-    def __init__(self, queue, client, root, send, transcriber=None, *, is_ok, clock=time.monotonic, timeout=120.0,
-                 poll=0.5):
-        # is_ok(result) -> bool comes from the wire, the only module that may name the client's result types
+    def __init__(self, queue, client, root, send, transcriber=None, *, is_ok, plan, is_plan, clock=time.monotonic,
+                 timeout=120.0, poll=0.5):
+        # is_ok(result), plan(desc, ...) and is_plan(p) come from the wire, the only module that may name the client
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
+        self._plan_download, self._is_plan = plan, is_plan
         self._media, self._voice = Path(root).joinpath(*MEDIA_DIR), Path(root).joinpath(*VOICE_DIR)
         self._clock, self._timeout, self._poll = clock, timeout, poll
         self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
@@ -216,8 +215,8 @@ class Worker:
         return None
 
     def _work(self, entry):
-        plan = _plan(entry)
-        if not isinstance(plan, telegram_files.DownloadPlan):
+        plan = _plan(entry, self._plan_download)
+        if not self._checked(self._is_plan, plan):
             return self._fail(entry, _reason(plan, "refused"))
         if entry.kind == "voice" and self._stt is None:
             return self._fail(entry, "no_engine")
@@ -253,8 +252,12 @@ class Worker:
         return self._done(entry, label + ("\n" + caption if type(caption) is str and caption else ""))
 
     def _ok(self, result):
+        return self._checked(self._is_ok, result)
+
+    @staticmethod
+    def _checked(check, value):
         try:
-            return self._is_ok(result) is True
+            return check(value) is True
         except Exception:  # noqa: BLE001 - a broken check refuses, never raises
             return False
 
