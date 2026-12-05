@@ -36,6 +36,12 @@ injected stuck() probe says it refuses every call) must not pin the offset
 either: that media is consumed as "media_refused" and the notice port tells the
 user once. With notice but no put (the queue never opened), allowed media is
 consumed as "media_off" with the same one notice.
+TGMEDIAWORK1BFIX6: a queue that opens but cannot write (read-only file, a hard
+link or a directory swapped in while running) answers an unlatched write_failed
+that the stuck() probe cannot see. Any held put except queue_full (flow control:
+the worker drains it) counts toward a streak; MAX_FAILS failed puts in a row with
+no accepted put between pass the media as "media_refused", told once. One
+transient failure still holds.
 """
 
 from __future__ import annotations
@@ -56,6 +62,7 @@ _KINDS = {wire.VoiceNote: "voice", wire.Photo: "photo", wire.Document: "document
           wire.ButtonCallback: "button"}
 _FINAL = frozenset({"descriptor", "update_id", "too_long"})  # put refusals a retry cannot change
 _GONE = frozenset({"file_full"})  # the queue file only grows: no later put fits either
+MAX_FAILS = 3  # failed puts in a row (one per take) before a non-sticky refusal stops holding the offset
 MEDIA_OFF = "Sesli not ve dosyalar şu an alınamıyor; yalnız metin işleniyor."
 MAX_CALLBACK = 64  # Telegram's cap for callback data and the K30 cap for a callback query id
 MAX_TITLE = 200
@@ -99,6 +106,7 @@ class TgInbox:
         self._stuck = stuck if callable(stuck) else None  # True: the queue refuses every call until reopened
         self._notice = notice if callable(notice) else None  # sends one line to the user
         self._told = False
+        self._fails = 0  # failed puts since the last accepted one (queue_full not counted)
         self.counts = {}
 
     def _count(self, kind):
@@ -234,18 +242,22 @@ class TgInbox:
             return "media_off"
         if self._held:
             return "media_held"
+        reason, gone = None, False
         try:
             got = self._put(uid, rec)
             if type(getattr(got, "update_id", None)) is int and got.update_id == uid:
+                self._fails = 0
                 return _KINDS[type(rec)]
             reason = getattr(got, "reason", None)
-            if type(reason) is not str:
-                return "media_held"
-            if reason in _FINAL:
-                return "media_refused"
-            gone = reason in _GONE or (self._stuck is not None and self._stuck() is True)
+            if type(reason) is str:
+                if reason in _FINAL:
+                    return "media_refused"
+                gone = reason in _GONE or (self._stuck is not None and self._stuck() is True)
         except Exception:
-            return "media_held"
+            pass
+        if not gone and reason != "queue_full":
+            self._fails += 1
+            gone = self._fails >= MAX_FAILS
         if gone:
             self._tell()
             return "media_refused"

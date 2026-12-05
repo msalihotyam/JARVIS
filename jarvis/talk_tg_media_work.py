@@ -173,8 +173,9 @@ class Worker:
         try:
             with self._gate:
                 if self._thread is None and not self._stop.is_set():
-                    self._thread = threading.Thread(target=self._run, name="tg-media", daemon=True)
-                    self._thread.start()
+                    thread = threading.Thread(target=self._run, name="tg-media", daemon=True)
+                    thread.start()
+                    self._thread = thread  # kept only once started: a failed start is retried by the next call
         except Exception:  # noqa: BLE001
             self.counts["errors"] += 1
 
@@ -207,6 +208,22 @@ class Worker:
                 self.counts["errors"] += 1
                 self._fail(entry, "error")
             return True
+
+    def blocked(self):
+        """True when the queue is full (200, the queue's MAX_OPEN) and this process already tried every open entry:
+        nothing frees a slot until a restart, so a queue_full is final. Never raises."""
+        if not self._one.acquire(blocking=False):  # a step is running: it may free a slot
+            return False
+        try:
+            got = (self._q.unfinished(200), self._q.pending(200))
+            if not all(type(g) is list for g in got):
+                return False
+            uids = [e.update_id for g in got for e in g]
+            return len(uids) >= 200 and all(u in self._tried for u in uids)
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            self._one.release()
 
     def _next(self):
         for got in (self._q.unfinished(200), self._q.pending(200)):

@@ -417,20 +417,23 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
         if type(req) is Request:
             gated.call(req.method, req.body)
 
+    work = talk_tg_media_work
+    worker = work.Worker(queue, tg, root, send, transcriber,
+                         is_ok=lambda r: type(r) is telegram_client.Ok,
+                         plan=telegram_client.plan_download,
+                         is_plan=lambda p: type(p) is telegram_client.DownloadPlan)
+
     def stuck():  # a broken queue refuses every call until reopened; "internal" is a one-off raise
         got = queue.pending(1)
-        return type(got) is talk_tg_media_queue.Refused and got.reason != "internal"
+        if type(got) is talk_tg_media_queue.Refused:
+            return got.reason != "internal"
+        return worker.blocked()  # FIX6: full and nothing left to drain (read-only file): queue_full is final
 
     # A queue that did not open would hold every media update: run text-only instead (told once).
     inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=None if stuck() else queue.put,
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
                                stuck=stuck, notice=send)
 
-    work = talk_tg_media_work
-    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)),
-                      work.Worker(queue, tg, root, send, transcriber,
-                                  is_ok=lambda r: type(r) is telegram_client.Ok,
-                                  plan=telegram_client.plan_download,
-                                  is_plan=lambda p: type(p) is telegram_client.DownloadPlan), queue)
+    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)), worker, queue)
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}

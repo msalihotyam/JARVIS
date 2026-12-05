@@ -4,6 +4,7 @@ import inspect
 import itertools
 import os
 import re
+import stat
 import tempfile
 import threading
 import unittest
@@ -566,6 +567,133 @@ class StuckTest(unittest.TestCase):
         q = talk_tg_media_queue.MediaQueue(root / "q.jsonl")
         self.addCleanup(q.close)
         self.assertEqual(q.pending(1), talk_tg_media_queue.Refused("unreadable"))
+
+
+class WriteFailTest(unittest.TestCase):
+    """FIX6: a refusal repeated with no accepted put between stops holding the offset after MAX_FAILS takes."""
+
+    def takes(self, put, stuck=None):
+        said = []
+        box, _, store = tmi.inbox(repeat=tmi.batch(tmi.voice(4), tmi.text(5), tmi.voice(6)),
+                                  put=put, stuck=stuck, notice=said.append)
+        for _ in range(talk_tg_in.MAX_FAILS - 1):  # each take one failed put: held, offset pinned, silent
+            self.assertIn("tg.5", [i["id"] for i in box.take(4)])
+            box.ack(5)
+            self.assertEqual((store.offset, said, box.counts.get("media_refused")), (0, [], None))
+        self.assertIn("tg.5", [i["id"] for i in box.take(4)])  # the bound: both voices pass, told once
+        self.assertEqual((box.counts["media_refused"], said), (2, [talk_tg_in.MEDIA_OFF]))
+        self.assertTrue(box.ack(5))
+        self.assertEqual(store.offset, 7)
+        box.take(4)
+        self.assertEqual(said, [talk_tg_in.MEDIA_OFF])
+        return box
+
+    def test_a_repeated_non_sticky_refusal_passes_after_the_bound(self):
+        Refused = talk_tg_media_queue.Refused
+        for answer, stuck in ((Refused("write_failed"), lambda: False), (Refused("write_failed"), None),
+                              (Refused("internal"), lambda: False), (Refused("queue_busy"), lambda: 1),
+                              (Refused("queue_busy"), mock.Mock(side_effect=OSError)),
+                              (OSError("disk"), lambda: True), (None, None), (NS(update_id=99), None),
+                              (NS(reason=7), None), (RuntimeError("x"), None)):
+            with self.subTest(answer=answer, stuck=stuck):
+                self.takes(tmi.FakePut(repeat=answer), stuck)
+
+    def test_queue_full_is_flow_control_and_stays_held(self):
+        said = []
+        box, _, store = tmi.inbox(repeat=tmi.batch(tmi.voice(4), tmi.text(5)),
+                                  put=tmi.FakePut(repeat=talk_tg_media_queue.Refused("queue_full")),
+                                  stuck=lambda: False, notice=said.append)
+        for _ in range(talk_tg_in.MAX_FAILS * 3):
+            box.take(4)
+            box.ack(5)
+        self.assertEqual((store.offset, said, box.counts["media_held"]), (0, [], talk_tg_in.MAX_FAILS * 3))
+
+    def test_an_accepted_put_resets_the_streak(self):
+        wf = talk_tg_media_queue.Refused("write_failed")
+        said = []
+        box, _, store = tmi.inbox(*[tmi.batch(tmi.voice(4))] * talk_tg_in.MAX_FAILS,
+                                  *[tmi.batch(tmi.voice(6))] * talk_tg_in.MAX_FAILS,
+                                  put=tmi.FakePut(*[wf] * (talk_tg_in.MAX_FAILS - 1), "ok", repeat=wf),
+                                  stuck=lambda: False, notice=said.append)
+        for _ in range(talk_tg_in.MAX_FAILS):
+            box.take(4)
+        self.assertEqual((store.offset, box.counts["voice"], said), (5, 1, []))
+        for _ in range(talk_tg_in.MAX_FAILS - 1):
+            box.take(4)
+            self.assertEqual((store.offset, said), (5, []))  # a fresh streak: held again
+        box.take(4)
+        self.assertEqual((store.offset, said), (7, [talk_tg_in.MEDIA_OFF]))
+
+    def test_a_real_read_only_queue_file_is_blind_to_the_probe_and_still_passes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / talk_tg_media_queue.QUEUE_NAME
+        q = talk_tg_media_queue.MediaQueue(path)
+        self.addCleanup(q.close)
+        rec = lambda uid: talk_tg_in.wire.VoiceNote(tmi.CHAT, uid, 1700000000, "f", 1, None)  # noqa: E731
+        self.assertEqual(q.put(1, rec(1)).state, "queued")
+        os.chmod(path, stat.S_IREAD)
+        self.addCleanup(os.chmod, path, stat.S_IREAD | stat.S_IWRITE)
+        self.assertEqual(q.put(2, rec(2)), talk_tg_media_queue.Refused("write_failed"))
+        self.assertIs(type(q.pending(1)), list)  # the FIX5 stuck() probe cannot see it
+
+        def stuck():  # the wire's probe
+            got = q.pending(1)
+            return type(got) is talk_tg_media_queue.Refused and got.reason != "internal"
+        self.assertIs(stuck(), False)
+        self.takes(q.put, stuck)
+        self.assertEqual([e.update_id for e in q.pending(10)], [1])
+
+
+class BlockedTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, self, "q", self.q)  # Base closes its own queue at cleanup
+
+    def test_review_a_full_read_only_queue_the_worker_tried_out_ends_queue_full_hold(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / talk_tg_media_queue.QUEUE_NAME
+        q = talk_tg_media_queue.MediaQueue(path)
+        self.addCleanup(q.close)
+        rec = lambda uid: talk_tg_in.wire.VoiceNote(tmi.CHAT, uid, 1700000000, "f", 1, None)  # noqa: E731
+        for uid in range(1000, 1000 + talk_tg_media_queue.MAX_OPEN):
+            self.assertEqual(q.put(uid, rec(uid)).state, "queued")
+        os.chmod(path, stat.S_IREAD)
+        self.addCleanup(os.chmod, path, stat.S_IREAD | stat.S_IWRITE)
+        self.q = q
+        w = self.worker()
+        self.assertIs(w.blocked(), False)  # untried entries: the worker may still drain
+        w._tried.update(range(1000, 1000 + talk_tg_media_queue.MAX_OPEN - 1))
+        self.assertIs(w.blocked(), False)
+        w._tried.add(1000 + talk_tg_media_queue.MAX_OPEN - 1)
+        self.assertIs(w.blocked(), True)
+        with w._one:  # a running step may free a slot
+            self.assertIs(w.blocked(), False)
+        said = []
+        box, _, store = tmi.inbox(tmi.batch(tmi.voice(4), tmi.text(5)), put=q.put, stuck=w.blocked,
+                                  notice=said.append)
+        self.assertEqual([i["id"] for i in box.take(4)], ["tg.5"])
+        self.assertTrue(box.ack(5))
+        self.assertEqual((store.offset, box.counts["media_refused"], said), (6, 1, [talk_tg_in.MEDIA_OFF]))
+
+    def test_review_blocked_is_false_when_the_queue_is_not_full_or_broken(self):
+        for got in ([], talk_tg_media_queue.Refused("queue_busy"), None):
+            with self.subTest(got=got):
+                self.q = mock.Mock(pending=mock.Mock(return_value=got), unfinished=mock.Mock(return_value=[]))
+                self.assertIs(self.worker().blocked(), False)
+        self.q = mock.Mock(pending=mock.Mock(side_effect=OSError), unfinished=mock.Mock(return_value=[]))
+        self.assertIs(self.worker().blocked(), False)
+
+
+class StartTest(Base):
+    def test_f2_a_failed_thread_start_is_counted_and_the_next_start_runs(self):
+        w = self.worker()
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            w.start()
+        self.assertEqual((w.counts["errors"], w._thread), (1, None))
+        w.start()
+        self.assertTrue(w._thread.is_alive())
+        w.stop()
+        self.assertFalse(w._thread.is_alive())
 
 
 class WireTest(tw.Base):
