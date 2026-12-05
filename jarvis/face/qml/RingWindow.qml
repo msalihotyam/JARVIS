@@ -1,8 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 
-// FACESHELL2: what the window shows in the ring state. A click opens the reader, a drag moves the
-// window (a drag is never a click), a right click offers only "JARVIS'i kapat".
+// FACECILA7: the ring state is the frame-7 dock (RingDock). The rect from Python stays the disc; the window grows
+// left/up only while the box, the strip or the talk button needs room. Outside the disc and the dock's controls the
+// window takes no mouse input.
 Item {
     id: ring
     objectName: "ringView"
@@ -17,38 +18,78 @@ Item {
     property bool dragging: false
     property real pressX: 0
     property real pressY: 0
+    readonly property int growLeft: dock.composerOpen ? t.space_16 + t.size_mini_box
+                                    : (dock.answerShown ? t.space_16 + Math.ceil(dock.stripWidth) : 0)
+    readonly property int growUp: Math.max(face.talkAvailable === true ? t.space_12 + t.size_control_min : 0,
+                                           dock.composerOpen ? Math.ceil(dock.boxHeight) - t.size_ring : 0)
+    property int mark: 2147483647        // no strip until the first count is taken
+    property QtObject answerRow: null
     Accessible.role: Accessible.Button
     Accessible.name: accessibleName
+    Accessible.onPressAction: ring.opened()
+    Component.onCompleted: mark = replies.count
+    onVisibleChanged: {
+        answerRow = null
+        mark = replies.count
+    }
 
-    StatusRing {
-        objectName: "statusRing"
-        anchors.fill: parent
-        size: ring.t.size_ring
-        mood: typeof face.ring === "string" ? face.ring : "idle"
-        reducedMotion: ring.t.motion_medium === 0
+    // shortcut: rows trimmed from the front shift indices and can hide a strip, move to a view-side "reply since" flag if it misfires.
+    Instantiator {
+        id: replies
+        model: typeof face.rows === "object" && face.rows !== null ? face.rows : 0
+        delegate: QtObject {
+            readonly property bool reply: model.who === "jarvis" && ["transcript", "unsupported", "earlier"].indexOf(model.kind) < 0
+            readonly property real minutes: typeof model.readMinutes === "number" && isFinite(model.readMinutes)
+                                            ? Math.max(0, model.readMinutes) : 0
+        }
+        onObjectAdded: (index, object) => {
+            if (ring.visible && index >= ring.mark && object.reply)
+                ring.answerRow = object
+        }
+    }
+
+    Item {                       // the dock's frame-7 margins hang outside the window: the disc sits at its bottom right
+        width: parent.width + ring.t.space_24
+        height: parent.height + ring.t.space_24 + 2
+        RingDock {
+            id: dock
+            answerShown: ring.answerRow !== null
+            answerMinutes: ring.answerRow !== null ? ring.answerRow.minutes : 0
+            onAnswerOpened: {
+                ring.answerRow = null
+                ring.opened()
+            }
+        }
     }
 
     MouseArea {
-        id: area
         objectName: "ringArea"
-        anchors.fill: parent
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        width: ring.t.size_ring
+        height: width
         acceptedButtons: Qt.LeftButton | Qt.RightButton
-        onPressed: (mouse) => { ring.dragging = false; ring.pressX = mouse.x; ring.pressY = mouse.y }
+        cursorShape: Qt.PointingHandCursor
+        onPressed: (mouse) => {
+            ring.dragging = false
+            ring.pressX = mouse.x
+            ring.pressY = mouse.y
+        }
         onPositionChanged: (mouse) => {
             if (!(mouse.buttons & Qt.LeftButton) || ring.win === null)
                 return
             var dx = mouse.x - ring.pressX, dy = mouse.y - ring.pressY
             if (!ring.dragging && Math.abs(dx) + Math.abs(dy) < ring.slop)
                 return
-            ring.dragging = true                  // still a drag, never a click, even while animating
-            if (ring.win.animating)               // the state animation owns x/y: no move, no save
+            ring.dragging = true
+            if (ring.win.animating)
                 return
             ring.win.x += dx
             ring.win.y += dy
         }
         onReleased: (mouse) => {
             if (ring.dragging && ring.win !== null && !ring.win.animating)
-                ring.moved(ring.win.x, ring.win.y)
+                ring.moved(ring.win.x + ring.growLeft, ring.win.y + ring.growUp)
         }
         onClicked: (mouse) => {
             if (mouse.button === Qt.RightButton)
@@ -59,42 +100,31 @@ Item {
         }
     }
 
-    Rectangle {                                   // talk is click-toggle only, and only while it exists;
-        id: mic                                   // it sits above the ring so it never covers the ring's click area
-        objectName: "ringMic"
-        property string accessibleName: "Konuş"
-        visible: face.talkAvailable === true
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.top
-        width: ring.hit
-        height: ring.hit
-        radius: ring.hit / 2
-        color: ring.t.color_surface2
-        Accessible.role: Accessible.Button
-        Accessible.name: accessibleName
-        Text {
-            anchors.centerIn: parent
-            text: "Mik"
-            textFormat: Text.PlainText
-            color: ring.t.color_text1
-            font.pixelSize: ring.t.type_small_size
-        }
-        MouseArea {
-            anchors.fill: parent
-            onClicked: face.talkToggle("ring")
-        }
-    }
-
     Menu {
         id: menu
         objectName: "ringMenu"
         popupType: Popup.Window
+        background: Rectangle {
+            color: ring.t.color_surface1
+            border.width: 1
+            border.color: ring.t.color_line2
+            radius: ring.t.radius_button
+        }
         MenuItem {
+            id: quitItem
             objectName: "quitItem"
             property string accessibleName: text
             text: "JARVIS'i kapat"
             implicitHeight: ring.hit
             Accessible.name: accessibleName
+            contentItem: Text {
+                text: quitItem.text
+                textFormat: Text.PlainText
+                color: ring.t.color_text1
+                font.pixelSize: ring.t.type_control_size
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Rectangle { color: quitItem.highlighted ? ring.t.color_surface2 : "transparent" }
             onTriggered: ring.quitAsked()
         }
     }

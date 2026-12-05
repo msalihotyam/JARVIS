@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "jarvis" / "face" / "qml"
 AREAS = [(0, 0, 1920, 1040)]
 AREAS2 = [(0, 0, 1920, 1040), (1920, 0, 1920, 1040)]                              # primary + a right screen
-CLICKABLE = {"ringArea", "ringMic", "quitItem", "fullButton", "shrinkButton"}   # every shell control
+CLICKABLE = {"ringArea", "quitItem", "fullButton", "shrinkButton"}   # every shell control
 
 
 def pump(ms: int = 30) -> None:
@@ -214,9 +214,9 @@ class ShellTests(unittest.TestCase):
 
     def test_the_mic_sits_above_the_ring_and_never_covers_its_click_area(self) -> None:
         self.go("ring")
-        mic, area = self.item("ringMic"), self.item("ringArea")
-        self.assertEqual(44, mic.height())
-        self.assertLessEqual(mic.y() + mic.height(), area.y())  # F6: holds even while talk is hidden
+        area = self.item("ringArea")
+        self.assertEqual(72, area.height())
+        self.assertEqual(self.win.height(), area.y() + area.height())  # F6: the click area is the disc at the window's bottom right
 
     def test_reduced_motion_is_instant(self) -> None:
         self.win.go("full")
@@ -232,8 +232,8 @@ class ShellTests(unittest.TestCase):
     def test_ring_click_opens_the_reader_and_a_drag_moves_and_saves(self) -> None:
         self.go("ring")
         self.assertEqual(72, self.win.width())
-        self.assertTrue(self.item("statusRing").isVisible())
-        self.assertFalse(self.item("ringMic").isVisible())     # face.talkAvailable is False
+        self.assertTrue(self.item("dockRing").isVisible())
+        self.assertIsNone(self.win.findChild(QObject, "ringMic"))     # face.talkAvailable is False: the dock does not load the talk button
         self.assertEqual("JARVIS'i kapat", self.item("quitItem").property("text"))
         start = self.at("ringArea")
         QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
@@ -368,8 +368,8 @@ class ShellTests(unittest.TestCase):
 
 
 SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml")
-NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView", "statusRing",
-         "ringArea", "ringMic", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
+NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView",
+         "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
          "statusWord", "sampleTag", "fullButton", "shrinkButton"}
 
 

@@ -31,7 +31,12 @@ Window {
     property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
     property string notice: ""
     signal ringMoved(int x, int y)
-    readonly property var target: rects[shellState] !== undefined ? rects[shellState] : null
+    // FACECILA7: in the ring state the window is the disc rect grown left/up by what the dock shows (frame 7)
+    // shortcut: growth near the left or top screen edge is not clamped, clamp it when a disc can sit there.
+    readonly property var ringRect: rects.ring === undefined ? null
+        : ({x: rects.ring.x - ringItem.growLeft, y: rects.ring.y - ringItem.growUp,
+            width: rects.ring.width + ringItem.growLeft, height: rects.ring.height + ringItem.growUp})
+    readonly property var target: shellState === "ring" ? ringRect : (rects[shellState] !== undefined ? rects[shellState] : null)
     readonly property var panelRect: rects[shellState === "ring" ? lastPanel : shellState] !== undefined
         ? rects[shellState === "ring" ? lastPanel : shellState] : null
     readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
@@ -56,7 +61,7 @@ Window {
         notice = ""
         if (shellState !== "ring")
             lastPanel = shellState
-        var r = rects[name]
+        var r = name === "ring" ? ringRect : rects[name]
         if (name === shellState || reducedMotion || windowMs <= 0) {
             shellState = name
             snap()
@@ -89,6 +94,7 @@ Window {
     }
     onWidthChanged: guard()
     onHeightChanged: guard()
+    onTargetChanged: if (shellState === "ring" && !animating) Qt.callLater(snap)
     onVisibilityChanged: (shown) => {                     // no maximise: put it back
         if (shown === Window.Maximized || shown === Window.FullScreen)
             Qt.callLater(showNormal)
@@ -111,6 +117,7 @@ Window {
     }
 
     RingWindow {
+        id: ringItem
         anchors.fill: parent
         visible: win.shellState === "ring"
         win: win

@@ -1,6 +1,8 @@
 // FACERINGDOCK1B: the ring-state dock of canvas frame 7. StatusRing bottom-right, the talk button above it,
 // the mini Composer to its left while a talk turn or a draft is open. The dock itself sends nothing; the root
 // item takes no mouse input, so the window outside its children stays click-through.
+// FACECILA7: the strip Cevap hazır (AnswerStrip) sits left of the ring when a reply came while the window was the
+// ring; an open box keeps that place first; the talk button gets a hover face.
 import QtQuick
 import QtQuick.Shapes
 
@@ -20,6 +22,11 @@ Item {
         var v = l && typeof l === "object" && l.length > 0 ? Number(l[l.length - 1]) : 0
         return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0
     }
+    property bool answerShown: false
+    property real answerMinutes: 0
+    property real boxHeight: 0
+    property real stripWidth: 0
+    signal answerOpened()
 
     StatusRing {
         id: ring
@@ -41,6 +48,7 @@ Item {
         anchors.bottomMargin: dock.t.space_12
         sourceComponent: Item {
             objectName: "ringMic"
+            property bool hovered: false
             width: dock.t.size_control_min
             height: width
             Accessible.role: Accessible.Button
@@ -61,7 +69,8 @@ Item {
                 objectName: "ringMicFace"
                 anchors.fill: parent
                 radius: width / 2
-                color: dock.listening ? dock.t.color_accent_surface : dock.t.color_surface1
+                color: dock.listening ? dock.t.color_accent_surface
+                                      : (parent.hovered ? dock.t.color_surface2 : dock.t.color_surface1)
                 border.width: 1
                 border.color: dock.listening ? dock.t.color_accent : dock.t.color_line2
             }
@@ -91,6 +100,9 @@ Item {
             }
             MouseArea {
                 anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onContainsMouseChanged: parent.hovered = containsMouse
                 onClicked: face.talkToggle("ring")
             }
         }
@@ -103,9 +115,23 @@ Item {
         anchors.right: ring.left
         anchors.rightMargin: dock.t.space_16
         anchors.bottom: ring.bottom
+        onHeightChanged: dock.boxHeight = height
         sourceComponent: Composer {
             objectName: "dockComposer"
             variant: "mini"
+        }
+    }
+
+    Loader {
+        objectName: "answerStripLoader"
+        active: dock.answerShown && !dock.composerOpen
+        anchors.right: ring.left
+        anchors.rightMargin: dock.t.space_16
+        anchors.verticalCenter: ring.verticalCenter
+        onWidthChanged: dock.stripWidth = width
+        sourceComponent: AnswerStrip {
+            minutes: dock.answerMinutes
+            onOpenAsked: dock.answerOpened()
         }
     }
 }
