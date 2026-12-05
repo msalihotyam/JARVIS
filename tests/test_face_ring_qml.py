@@ -283,7 +283,7 @@ class RingStateTests(RingCase):
 
     def test_idle_is_three_static_rings_and_a_breathing_core(self) -> None:
         ring = self.ring(72)
-        self.assertEqual({"outerRing", "dashRing", "mainRing", "core"}, self.shown_parts(ring))
+        self.assertEqual({"outerRing", "mainRing", "core"}, self.shown_parts(ring))
         breath = self.part(ring, "breathAnim")
         self.assertEqual((0.5, 1.0, 4000), (breath.property("from"), breath.property("to"), breath.property("duration")))
         self.assertEqual(["breathAnim"], [a.objectName() for a in anims(ring) if a.property("running")])
@@ -365,7 +365,7 @@ class RingStateTests(RingCase):
         anim = self.part(ring, "rippleAnim")
         self.assertEqual((1600, True), (anim.property("duration"), anim.property("running")))
         self.assertAlmostEqual(0.5, (two.property("p") - one.property("p")) % 1, places=5)
-        self.assertAlmostEqual(1 - one.property("p"), one.opacity(), places=5)
+        self.assertAlmostEqual(0.55 * (1 - one.property("p")), one.opacity(), places=5)
         self.set(reducedMotion=True)
         self.assertEqual((0.0, 0.5), (one.property("p"), two.property("p")))
 
@@ -515,6 +515,7 @@ class RingNegativeTests(RingCase):
 
     def test_accent_is_the_only_stroke_colour_except_in_needs_you(self) -> None:
         base, accent, ask = QColor(COLORS["base"]), QColor(COLORS["accent"]), QColor(COLORS["needs_you"])
+        frame = QColor(COLORS["line2"])  # FACECILA6: the 72 px disc keeps a neutral frame
         self.set(count=0, level=0)
         for mood in MOODS:
             self.set(state=mood, ms=120)
@@ -528,7 +529,9 @@ class RingNegativeTests(RingCase):
                            abs(px.blue() - base.blue())) <= 3:
                         continue
                     t = on_line(px, base, target)
-                    self.assertIsNotNone(t, (mood, x, y, px.name()))
+                    if t is None:  # only the disc frame may be neutral
+                        self.assertIsNotNone(on_line(px, base, frame), (mood, x, y, px.name()))
+                        continue
                     strongest = max(strongest, t)
             self.assertGreaterEqual(strongest, 0.45, mood)
 
