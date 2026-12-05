@@ -18,6 +18,7 @@ See JARVIS_RUNBOOK.md "Konveyor".
 """
 import base64
 import calendar
+import collections
 import contextlib
 import errno
 import fnmatch
@@ -1177,6 +1178,65 @@ def redacted(text, key, n=300):
     return re.sub(r"sk-ant-[A-Za-z0-9_-]+", "[key]", " ".join(text.split()))[:n]
 
 
+API_RUNS = "api_runs"  # APILANEDIAG1: build/conveyor/api_runs/<lane>.log, one redacted log per overflow run
+API_RUN_LOG_MAX = 64 * 1024  # bytes per log; the stderr text is cut from the front past this
+API_RUN_LINES = 40  # stderr tail lines held in memory
+API_RUN_LINE_MAX = 2000  # bytes per held line (the readline limit)
+API_KEYISH_RE = re.compile(r"sk-ant-[A-Za-z0-9_\-]*|\b[A-Z][A-Z0-9_]{2,}=\S*|[A-Za-z0-9+/=_\-]{32,}")
+API_CUT_RE = re.compile(r"[A-Za-z0-9+/=_\-]+$")
+
+
+def api_redact(text):
+    """Key-shaped strings, NAME=value pairs and 32+ token runs -> [redacted]; by pattern only, never raises."""
+    try:
+        return API_KEYISH_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", str(text)))
+    except Exception:
+        return "[redacted]"
+
+
+def api_clip(raw):
+    """One captured line (bytes or str) as redacted text; a line cut at the readline limit drops its
+    last token run, which may be half a key."""
+    try:
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        size = len(raw) if isinstance(raw, bytes) else len(text.encode("utf-8", "replace"))  # the limit is bytes
+        if size >= API_RUN_LINE_MAX and not text.endswith("\n"):
+            text = API_CUT_RE.sub("", text) + " [cut]"
+        return api_redact(text.rstrip("\r\n"))
+    except Exception:
+        return "[redacted]"
+
+
+def api_run_log(path, rc, seconds, first, tail):
+    """Write one overflow run's log: rc, seconds, the first result/error event, the stderr tail; at most
+    API_RUN_LOG_MAX bytes. Takes no prompt or argv by design. Returns None, or the error's type name."""
+    try:
+        rc, seconds, first = (api_redact(v)[:API_RUN_LINE_MAX] for v in (rc, seconds, first or "-"))
+        head = f"rc: {rc}\nseconds: {seconds}\nevent: {first}\nstderr:\n".encode("utf-8", "replace")
+        body = "".join(api_redact(line) + "\n" for line in tail).encode("utf-8", "replace")
+        mark = b"[truncated]\n"
+        room = max(API_RUN_LOG_MAX - len(head) - len(mark), 0)
+        if len(body) > room:
+            body = mark + (body[-room:] if room else b"")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(head + body)
+        return None
+    except Exception as e:
+        return type(e).__name__
+
+
+def api_reason(first, tail):
+    """The first meaningful line of a run log, redacted, at most 200 chars; "no output" when none."""
+    try:
+        for line in [first or "", *tail]:
+            line = api_redact(" ".join(str(line).split()))
+            if line:
+                return line[:200]
+    except Exception:
+        pass
+    return "no output"
+
+
 def clip(text, n=READER_MAX_CHARS):
     if len(text) <= n:
         return text
@@ -1632,6 +1692,7 @@ class Conveyor:
         self.read_key = conveyor_api.read_credential  # APILANE2: the overflow key, read only in api_launch
         self.api_spawn = subprocess.Popen  # APILANE2: the overflow child (tests: a fake)
         self.api_proc = {}  # APILANE2: lane -> (Popen, Meter, reader thread, {"result": event})
+        self.api_diag = {}  # APILANEDIAG1: lane -> {"t0", "first", "tail", "err"}, the run log's parts
         # APILANE2BFIX2 F6: lane -> Cost whose ledger row failed; retried every pass, holds new api launches
         # shortcut: in memory only, a restart loses it; persist it if ledger writes fail in practice
         self.api_pending = {}
@@ -2709,7 +2770,7 @@ class Conveyor:
                     [claude_exe(), "-p", "--output-format", "stream-json", "--verbose", "--model", d.model,
                      "--effort", d.effort, "--settings", str(self.root / SETTINGS), "--strict-mcp-config"],
                     cwd=str(wt), env={**api_env(), METERED_VAR: key, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"},
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except Exception as e:
                 self.api_drop_worktree(name, wt)
@@ -2718,6 +2779,7 @@ class Conveyor:
             finally:
                 key = None
             meter = api_lane_cost.Meter(cap=sw.get("per_slice_cap_usd"), clock=self.now)
+            diag = {"t0": self.now(), "first": None, "tail": collections.deque(maxlen=API_RUN_LINES), "err": None}
 
             def pump():  # the prompt in, the stream-json usage into the Meter (counts only)
                 try:
@@ -2725,13 +2787,29 @@ class Conveyor:
                     proc.stdin.close()
                     for line in proc.stdout:
                         try:
-                            meter.feed(json.loads(line))
+                            ev = json.loads(line)
+                            if diag["first"] is None and isinstance(ev, dict) and ev.get("type") in ("result", "error"):
+                                diag["first"] = api_clip(line[:API_RUN_LINE_MAX])  # APILANEDIAG1
+                            meter.feed(ev)
                         except ValueError:
                             continue
                 except (OSError, ValueError):
                     pass
 
+            def drain(err):  # APILANEDIAG1: stderr on its own thread, only the last lines held
+                try:
+                    cont = False
+                    for piece in iter(lambda: err.readline(API_RUN_LINE_MAX), b""):
+                        if not cont:
+                            diag["tail"].append(api_clip(piece))
+                        cont = not piece.endswith(b"\n")  # the rest of a cut line is skipped
+                except (AttributeError, OSError, TypeError, ValueError):
+                    pass
+
             th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
+            err = getattr(proc, "stderr", None)
+            if err is not None:
+                diag["err"] = threading.Thread(target=drain, args=(err,), name=f"api-err-{name}", daemon=True)
             pid = getattr(proc, "pid", 0)
             born = self.pid_created(pid) if type(pid) is int and pid > 0 else None
             if born is None:  # APILANE2BFIX: an unverifiable child could never be found after a restart
@@ -2746,7 +2824,10 @@ class Conveyor:
             self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
                         slice_=True, worker="api", api_pid=[pid, born])  # the restart orphan kill
         self.api_proc[name] = (proc, meter, th)
+        self.api_diag[name] = diag
         th.start()
+        if diag["err"] is not None:
+            diag["err"].start()
         busy.add(name)
         self.api_last = None
         self.event("dispatch", lane=name, worker="api", model=d.model, effort=d.effort, reason=d.reason)
@@ -2930,11 +3011,25 @@ class Conveyor:
             self.api_book(name, cost)
             del self.api_proc[name]
             self.api_guarded.pop(name, None)
-            self.event("api_lane_end", lane=name, rc=rc, usd=cost.usd, flags=list(cost.flags))
+            diag = self.api_diag.pop(name, None)  # APILANEDIAG1: the run log, then a reason for MISSING + no_usage
+            first, tail = None, []
+            if diag is not None:
+                if diag["err"] is not None:
+                    diag["err"].join(timeout=5)
+                first, tail = diag["first"], list(diag["tail"])
+                fail = api_run_log(self.base / API_RUNS / f"{name}.log", rc, round(self.now() - diag["t0"], 1),
+                                   first, tail)
+                if fail:
+                    self.error("api run log not written", lane=name, error=fail)
+            found = None if stop else self.find_report(
+                name, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
+            extra = {}
+            if not stop and not (found and found[1] != INTERIM) and "no_usage" in cost.flags:
+                extra["reason"] = api_reason(first, tail)
+            self.event("api_lane_end", lane=name, rc=rc, usd=cost.usd, flags=list(cost.flags), **extra)
             if stop:
                 self.api_requeue(lanes, name, stop["reason"])
                 continue
-            found = self.find_report(name, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
             if found and found[1] != INTERIM:
                 self.finish(name, ln, *found)
             else:
