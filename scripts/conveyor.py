@@ -1182,14 +1182,28 @@ API_RUNS = "api_runs"  # APILANEDIAG1: build/conveyor/api_runs/<lane>.log, one r
 API_RUN_LOG_MAX = 64 * 1024  # bytes per log; the stderr text is cut from the front past this
 API_RUN_LINES = 40  # stderr tail lines held in memory
 API_RUN_LINE_MAX = 2000  # bytes per held line (the readline limit)
-API_KEYISH_RE = re.compile(r"sk-ant-[A-Za-z0-9_\-]*|\b[A-Z][A-Z0-9_]{2,}=\S*|[A-Za-z0-9+/=_\-]{32,}")
-API_CUT_RE = re.compile(r"[A-Za-z0-9+/=_\-]+$")
+# a NAME=value line is redacted to its end; mid-line the value runs to its closing quote or the next space
+API_KEYISH_RE = re.compile(r"(?m)^[ \t]*(?:(?i:export|set|declare(?:[ \t]+-\w+)*)[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=[^\r\n]*"
+                           r"|(?i:\$env:)[A-Za-z_][A-Za-z0-9_]*[ \t]*=[^\r\n]*"
+                           r"|sk-ant-[A-Za-z0-9_\-]*"
+                           r"|\b[A-Za-z_][A-Za-z0-9_]*=(?:\"(?:\\.|[^\"\\])*\"?|'[^']*'?|\S*)"
+                           r"|[A-Za-z0-9+/=_\-]{32,}")
+API_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+API_TOKEN = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")
+API_EVENT_DEPTH = 32
+
+
+def api_unescape(m):
+    cp = int(m.group(1), 16)
+    return " " if cp < 0x20 else "\ufffd" if 0xD800 <= cp < 0xE000 else chr(cp)
 
 
 def api_redact(text):
-    """Key-shaped strings, NAME=value pairs and 32+ token runs -> [redacted]; by pattern only, never raises."""
+    """Key-shaped strings, NAME=value pairs and 32+ token runs -> [redacted]; by pattern only, never raises.
+    JSON \\uXXXX escapes are decoded first, so an escaped key cannot dodge the patterns."""
     try:
-        return API_KEYISH_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", str(text)))
+        text = API_UESC_RE.sub(api_unescape, str(text))
+        return API_KEYISH_RE.sub("[redacted]", SECRET_RE.sub("[redacted]", text))
     except Exception:
         return "[redacted]"
 
@@ -1201,28 +1215,125 @@ def api_clip(raw):
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         size = len(raw) if isinstance(raw, bytes) else len(text.encode("utf-8", "replace"))  # the limit is bytes
         if size >= API_RUN_LINE_MAX and not text.endswith("\n"):
-            text = API_CUT_RE.sub("", text) + " [cut]"
+            i = len(text)
+            while i and text[i - 1] in API_TOKEN:  # APILANEDIAG1FIX F5: a linear backward scan, no $-anchored regex
+                i -= 1
+            text = text[:i] + " [cut]"
         return api_redact(text.rstrip("\r\n"))
     except Exception:
         return "[redacted]"
 
 
+def api_row(head, rest):
+    """APILANEDIAG1FIX F7: an oversized stderr line as its clipped head, an omission mark and the redacted
+    end of the line (rest: at most API_RUN_LINE_MAX bytes); the leading token run of the rest is dropped,
+    as it may be half a key."""
+    if not rest:
+        return head
+    try:
+        text = (rest.decode("utf-8", "ignore") if isinstance(rest, bytes) else str(rest)).rstrip("\r\n")
+        i = 0
+        while i < len(text) and text[i] in API_TOKEN:
+            i += 1
+        return f"{head} [omitted] {api_redact(text[i:])}"
+    except Exception:
+        return "[redacted]"
+
+
+def api_event(ev):
+    """APILANEDIAG1FIX F3/F8: the parsed first result/error event as one JSON line; every decoded key and
+    string is redacted, then long strings are cut field by field until the line fits API_RUN_LINE_MAX."""
+    def walk(v, n, depth):
+        if depth > API_EVENT_DEPTH:
+            return "[deep]"
+        if isinstance(v, dict):  # at most n members, so a wide event still shrinks to valid JSON
+            out = {api_redact(str(k))[:n]: walk(x, n, depth + 1) for k, x in itertools.islice(v.items(), n)}
+            return out if len(v) <= n else {**out, "[cut]": len(v) - n}
+        if isinstance(v, list):
+            return [walk(x, n, depth + 1) for x in v[:n]] + (["[cut]"] if len(v) > n else [])
+        if isinstance(v, str):
+            v = api_redact(v)
+            return v if len(v) <= n else v[:n] + " [cut]"
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, float) and not math.isfinite(v):
+            return str(v)  # bare NaN / Infinity is not JSON
+        return v if api_redact(repr(v)) == repr(v) else "[redacted]"
+    try:
+        for n in (1000, 300, 100, 30, 10):
+            out = json.dumps(walk(ev, n, 0), ensure_ascii=True)
+            if len(out) <= API_RUN_LINE_MAX:
+                return out
+        return out[:API_RUN_LINE_MAX - 6] + " [cut]"
+    except Exception:
+        return "[redacted]"
+
+
+API_LOG_MARK = b"[truncated]\n"
+
+
+def api_log_parts(rc, seconds, first, tail):
+    """APILANEDIAG1FIX F9/F10: the log head (bytes), the redacted stderr rows kept whole from the end within
+    API_RUN_LOG_MAX, and whether any row was dropped."""
+    rc, seconds, first = (api_redact(v)[:API_RUN_LINE_MAX] for v in (rc, seconds, first or "-"))
+    head = f"rc: {rc}\nseconds: {seconds}\nevent: {first}\nstderr:\n".encode("utf-8", "replace")
+    room = API_RUN_LOG_MAX - len(head) - len(API_LOG_MARK)
+    lines = [api_redact(line) for line in tail]
+    rows, used = [], 0
+    for line in reversed(lines):
+        size = len(line.encode("utf-8", "replace")) + 1
+        if used + size > room:
+            break
+        rows.append(line)
+        used += size
+    rows.reverse()
+    return head, rows, len(rows) < len(lines)
+
+
+def api_kept(rc, seconds, first, tail):
+    """The stderr rows the run log keeps (redacted); [] when they cannot be built. Never raises."""
+    try:
+        return api_log_parts(rc, seconds, first, tail)[1]
+    except Exception:
+        return []
+
+
+def api_linked(p):
+    """APILANEDIAG1FIX F4: True when p is a symlink, junction or other reparse point; False when missing."""
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & flag)
+
+
 def api_run_log(path, rc, seconds, first, tail):
     """Write one overflow run's log: rc, seconds, the first result/error event, the stderr tail; at most
-    API_RUN_LOG_MAX bytes. Takes no prompt or argv by design. Returns None, or the error's type name."""
+    API_RUN_LOG_MAX bytes, cut on whole rows. Takes no prompt or argv by design. A link at the log or its
+    folder is refused; a fresh temp file replaces the log. Returns None, or the error's type name."""
+    tmp, ours = None, False
     try:
-        rc, seconds, first = (api_redact(v)[:API_RUN_LINE_MAX] for v in (rc, seconds, first or "-"))
-        head = f"rc: {rc}\nseconds: {seconds}\nevent: {first}\nstderr:\n".encode("utf-8", "replace")
-        body = "".join(api_redact(line) + "\n" for line in tail).encode("utf-8", "replace")
-        mark = b"[truncated]\n"
-        room = max(API_RUN_LOG_MAX - len(head) - len(mark), 0)
-        if len(body) > room:
-            body = mark + (body[-room:] if room else b"")
+        head, rows, cut = api_log_parts(rc, seconds, first, tail)
+        body = "".join(row + "\n" for row in rows).encode("utf-8", "replace")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(head + body)
+        if api_linked(path.parent) or api_linked(path):
+            raise PermissionError("link refused")
+        tmp = path.with_name(f"{path.name}.{os.urandom(8).hex()}.tmp")  # fresh name: a stale tmp never blocks
+        with open(tmp, "xb") as f:
+            ours = True
+            f.write(head + (API_LOG_MARK if cut else b"") + body)
+        os.replace(tmp, path)
+        ours = False
         return None
     except Exception as e:
         return type(e).__name__
+    finally:
+        if ours:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def api_reason(first, tail):
@@ -2789,22 +2900,28 @@ class Conveyor:
                         try:
                             ev = json.loads(line)
                             if diag["first"] is None and isinstance(ev, dict) and ev.get("type") in ("result", "error"):
-                                diag["first"] = api_clip(line[:API_RUN_LINE_MAX])  # APILANEDIAG1
+                                diag["first"] = api_event(ev)  # APILANEDIAG1FIX F3/F8: redacted after decoding
                             meter.feed(ev)
-                        except ValueError:
+                        except (ValueError, RecursionError):  # a deeply nested line must not kill the pump
                             continue
                 except (OSError, ValueError):
                     pass
 
             def drain(err):  # APILANEDIAG1: stderr on its own thread, only the last lines held
+                head, rest = None, b""
                 try:
-                    cont = False
                     for piece in iter(lambda: err.readline(API_RUN_LINE_MAX), b""):
-                        if not cont:
-                            diag["tail"].append(api_clip(piece))
-                        cont = not piece.endswith(b"\n")  # the rest of a cut line is skipped
+                        if head is None:
+                            head = api_clip(piece)
+                        else:  # APILANEDIAG1FIX F7: only a bounded end of a cut line is held
+                            rest = (rest + piece)[-API_RUN_LINE_MAX:]
+                        if piece.endswith(b"\n"):
+                            diag["tail"].append(api_row(head, rest))
+                            head, rest = None, b""
                 except (AttributeError, OSError, TypeError, ValueError):
                     pass
+                if head is not None:
+                    diag["tail"].append(api_row(head, rest))
 
             th = threading.Thread(target=pump, name=f"api-{name}", daemon=True)
             err = getattr(proc, "stderr", None)
@@ -2821,13 +2938,27 @@ class Conveyor:
                 self.api_note("CLOSED", "launch failed: child identity unreadable")
                 self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10  # no spawn-and-kill every pass
                 return False
+            try:  # APILANEDIAG1FIX F6: a thread that cannot start leaves no running, unrecorded child
+                th.start()
+                if diag["err"] is not None:
+                    diag["err"].start()
+            except Exception as e:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+                self.api_drop_worktree(name, wt)
+                self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
+                self.api_backoff_until = self.now() + API_STOP_GRACE_S * 10
+                return False
             self.record(lanes, name, f"api-{pid}", d.model, d.effort, base, dest, files=s.get("files", []),
                         slice_=True, worker="api", api_pid=[pid, born])  # the restart orphan kill
         self.api_proc[name] = (proc, meter, th)
         self.api_diag[name] = diag
-        th.start()
-        if diag["err"] is not None:
-            diag["err"].start()
         busy.add(name)
         self.api_last = None
         self.event("dispatch", lane=name, worker="api", model=d.model, effort=d.effort, reason=d.reason)
@@ -3014,13 +3145,14 @@ class Conveyor:
             diag = self.api_diag.pop(name, None)  # APILANEDIAG1: the run log, then a reason for MISSING + no_usage
             first, tail = None, []
             if diag is not None:
-                if diag["err"] is not None:
+                if diag["err"] is not None and diag["err"].ident is not None:  # F6: never join an unstarted thread
                     diag["err"].join(timeout=5)
                 first, tail = diag["first"], list(diag["tail"])
-                fail = api_run_log(self.base / API_RUNS / f"{name}.log", rc, round(self.now() - diag["t0"], 1),
-                                   first, tail)
+                secs = round(self.now() - diag["t0"], 1)
+                fail = api_run_log(self.base / API_RUNS / f"{name}.log", rc, secs, first, tail)
                 if fail:
                     self.error("api run log not written", lane=name, error=fail)
+                tail = api_kept(rc, secs, first, tail)  # F10: the reason only quotes what the log keeps
             found = None if stop else self.find_report(
                 name, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
             extra = {}

@@ -5,6 +5,8 @@ temp dirs; the real Windows Credential Manager and data/jarvis.db are never touc
 import inspect
 import io
 import json
+import os
+import threading
 from unittest import mock
 
 from tests import adversarial
@@ -180,3 +182,164 @@ class TestHostile(Diag):
         adversarial.each(self, adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS, check)
         self.assertIsNone(conveyor.api_run_log(self.root / "h2" / "x.log", None, None, None, []))
         self.assertEqual(conveyor.api_reason(None, None), "no output")
+
+
+class TestReviewFixes(Diag):
+    """APILANEDIAG1FIX: one test per CDX-APILANEDIAG1R finding (F2-F10)."""
+
+    def test_f2_quoted_and_mixed_case_env_values(self):
+        err = (b"Path=C:\\secretdirq\\x\nrun MY_VAR=\"alphaq betaq gammaq\" tail\nx foo='oneq twoq' y\n"
+               b"ProgramFiles=C:\\Program Files\\hiddenq\n")
+        self.go(ErrProc([], err))
+        for text in (self.log().decode("utf-8"), self.end()["reason"]):
+            for secret in ("secretdirq", "alphaq", "betaq", "gammaq", "oneq", "twoq", "hiddenq", "Path="):
+                self.assertNotIn(secret, text)
+        self.assertIn("[redacted]", self.end()["reason"])
+
+    def test_f3_escaped_key_in_event_is_redacted_after_decoding(self):
+        key = "sk-ant-api03-" + "B" * 60
+        esc = "".join("\\u%04x" % ord(c) if i % 10 == 0 else c for i, c in enumerate(key))
+        line = '{"type": "error", "error": {"message": "' + esc + '\\nANTHROPIC_API_KEY=xyz"}}'
+        self.go(ErrProc([line.encode() + b"\n"], b""))
+        ev = [x for x in self.log().decode("utf-8").splitlines() if x.startswith("event: ")][0]
+        reason = self.end()["reason"].encode("ascii", "backslashreplace").decode("unicode_escape")
+        for text in (json.dumps(json.loads(ev[len("event: "):]), ensure_ascii=False), reason):
+            for secret in ("sk-ant", "B" * 20, "xyz"):
+                self.assertNotIn(secret, text)
+        deep = []
+        for _ in range(500):
+            deep = [deep]
+        self.assertIn("[deep]", conveyor.api_event(deep))
+
+        def check(v):
+            self.assertIsInstance(conveyor.api_event(v), str)
+            self.assertIsInstance(conveyor.api_event({str(v): [v, {"k": v}]}), str)
+            self.assertIsInstance(conveyor.api_row(str(v), str(v).encode("utf-8", "surrogatepass")), str)
+            self.assertIsInstance(conveyor.api_kept(v, v, v, [v]), list)
+        adversarial.each(self, adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS, check)
+
+    def test_review_escaped_key_on_stderr_and_shell_env_forms(self):
+        key = "sk-ant-api03-" + "C" * 60
+        esc = "".join("\\u%04x" % ord(c) if i % 20 == 0 else c for i, c in enumerate(key))
+        err = ('{"type": "x", "m": "' + esc + '"}\nSET MY_VAR=alphaq hunterq\n'
+               'declare -x MY_VAR="ab\\"cd betaq"\n$env:MY_VAR = \'gammaq deltaq\'\n').encode()
+        self.go(ErrProc([], err))
+        for text in (self.log().decode("utf-8"), self.end()["reason"]):
+            text = text.encode("ascii", "backslashreplace").decode("unicode_escape")
+            for secret in ("sk-ant", "C" * 20, "hunterq", "betaq", "gammaq", "deltaq"):
+                self.assertNotIn(secret, text)
+
+    def test_review_deep_stdout_line_keeps_the_pump_alive(self):
+        ev = json.dumps({"type": "error", "cause": "after the deep line"}).encode()
+        self.go(ErrProc([b"[" * 100000 + b"\n", ev + b"\n"], b""))
+        self.assertIn(b"after the deep line", self.log())
+
+    def test_review_stale_tmp_and_wide_event(self):
+        d = self.root / "st"
+        d.mkdir()
+        p = d / "S1.log"
+        p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp").write_bytes(b"stale")
+        self.assertIsNone(conveyor.api_run_log(p, 0, 1.0, None, ["x"]))
+        self.assertTrue(p.exists())
+        ev = {"nan": float("nan"), **{f"k{i}": i for i in range(400)}}
+        out = conveyor.api_event(ev)
+
+        def bad(c):
+            raise ValueError(c)
+        json.loads(out, parse_constant=bad)
+        self.assertLessEqual(len(out), conveyor.API_RUN_LINE_MAX)
+
+    def test_f4_junction_at_runs_dir_is_refused(self):
+        try:
+            import _winapi
+            make = _winapi.CreateJunction
+        except (ImportError, AttributeError):
+            make = os.symlink
+        outside, j = self.root / "outside", self.root / "j"
+        outside.mkdir()
+        (outside / "S1.log").write_bytes(b"keep")
+        try:
+            make(str(outside), str(j))
+        except OSError:
+            self.skipTest("no junction or symlink here")
+        try:
+            self.assertIsNotNone(conveyor.api_run_log(j / "S1.log", 0, 1.0, None, ["x"]))
+            self.assertEqual((outside / "S1.log").read_bytes(), b"keep")
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["S1.log"])
+        finally:
+            os.rmdir(j) if os.path.isdir(j) else os.unlink(j)
+
+    def test_f4_hard_linked_log_is_replaced_not_written_through(self):
+        d = self.root / "hl"
+        d.mkdir()
+        other, p = d / "other.txt", d / "S1.log"
+        other.write_bytes(b"keep")
+        os.link(other, p)
+        self.assertIsNone(conveyor.api_run_log(p, 0, 1.0, None, ["x"]))
+        self.assertEqual(other.read_bytes(), b"keep")
+        self.assertTrue(p.read_bytes().startswith(b"rc: 0\n"))
+        self.assertEqual(sorted(x.name for x in d.iterdir()), ["S1.log", "other.txt"])  # no temp left
+
+    def test_f5_cut_strip_is_a_linear_scan(self):
+        with mock.patch.object(conveyor, "API_CUT_RE", create=True) as rx:
+            self.assertEqual(conveyor.api_clip(b"ok " + b"A" * 1997), "ok  [cut]")
+            self.assertEqual(conveyor.api_clip(b"ok " + b"A" * 1996 + b"!"), "ok [redacted]! [cut]")
+        rx.sub.assert_not_called()
+
+    def test_f6_failed_err_thread_start_kills_and_clears(self):
+        real = threading.Thread.start
+
+        def start(th):
+            if th.name.startswith("api-err-"):
+                raise RuntimeError("no thread")
+            return real(th)
+
+        self.proc = ErrProc([], b"x\n")
+        with mock.patch.object(threading.Thread, "start", start):
+            self.assertFalse(self.launch(self.slice_()))
+        self.assertIn("kill", self.proc.calls)
+        self.assertEqual((self.c.api_proc, self.c.api_diag), ({}, {}))
+        self.assertEqual(self.c.api_last[:2], ("CLOSED", "launch failed: RuntimeError"))
+        self.c.api_track(self.lanes)
+
+    def test_f6_track_never_joins_an_unstarted_thread(self):
+        self.proc = ErrProc([], b"x\n")
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_diag["S1"]["err"].join(timeout=120)
+        self.c.api_diag["S1"]["err"] = threading.Thread(target=lambda: None)
+        self.t += 12
+        self.proc.rc = 1
+        self.c.api_track(self.lanes)
+        self.assertEqual(self.status(), ["MISSING"])
+
+    def test_f7_oversized_line_keeps_a_bounded_end(self):
+        self.go(ErrProc([], b"." * 2500 + HEX40.encode() + b" " + b"." * 1969 + b" end\n"))
+        log = self.log().decode("utf-8")
+        self.assertIn("[omitted]", log)
+        self.assertIn(" end\n", log)
+        self.assertNotIn(HEX40[15:], log)
+        self.assertLessEqual(len(log.split("stderr:\n", 1)[1]), 2 * conveyor.API_RUN_LINE_MAX + 40)
+
+    def test_f8_event_is_cut_by_field(self):
+        ev = json.dumps({"type": "error", "detail": "d " * 2500, "cause": "the real cause"})
+        self.go(ErrProc([ev.encode() + b"\n"], b""))
+        line = [x for x in self.log().decode("utf-8").splitlines() if x.startswith("event: ")][0]
+        self.assertTrue(line.startswith('event: {"type": "error"'))
+        self.assertIn("the real cause", line)
+        self.assertLessEqual(len(line), conveyor.API_RUN_LINE_MAX + 7)
+
+    def test_f9_cap_cuts_on_whole_lines(self):
+        p = self.root / "u8" / "x.log"
+        self.assertIsNone(conveyor.api_run_log(p, 0, 1.0, None, ["ğ" * 1000] * conveyor.API_RUN_LINES))
+        data = p.read_bytes()
+        self.assertLessEqual(len(data), conveyor.API_RUN_LOG_MAX)
+        body = data.decode("utf-8").split("stderr:\n", 1)[1]  # strict: no half character
+        self.assertTrue(body.startswith("[truncated]\n"))
+        self.assertTrue(all(r == "ğ" * 1000 for r in body.splitlines()[1:]))
+
+    def test_f10_reason_comes_from_retained_lines(self):
+        self.go(ErrProc([], b"early cause\n" + (b"w " * 999 + b"w\n") * 39))
+        log, reason = self.log().decode("utf-8"), self.end()["reason"]
+        self.assertNotIn("early cause", log)
+        self.assertNotIn("early cause", reason)
+        self.assertIn(reason, log)

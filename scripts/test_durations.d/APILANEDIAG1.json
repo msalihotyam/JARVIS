@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_api_lane_diag.TestRunLog": 1.0, "tests.test_api_lane_diag.TestStaticDiag": 1.0, "tests.test_api_lane_diag.TestHostile": 1.0}}
+{"version": 1, "classes": {"tests.test_api_lane_diag.TestRunLog": 1.0, "tests.test_api_lane_diag.TestStaticDiag": 1.0, "tests.test_api_lane_diag.TestHostile": 1.0, "tests.test_api_lane_diag.TestReviewFixes": 1.0}}
