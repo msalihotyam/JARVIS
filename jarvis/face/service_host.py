@@ -224,7 +224,7 @@ class Host:
         factory = self._p["telegram"]
         if factory is None:
             got = talk_tg_wire.build(self._root, self._config, self._p["secret_reader"],
-                                     keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]))
+                                     keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]), halt=self._halt)
             if type(got) is dict:
                 say("telegram: on")
                 return got

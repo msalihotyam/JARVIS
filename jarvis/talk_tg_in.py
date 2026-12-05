@@ -214,7 +214,11 @@ class TgInbox:
         return "text", text
 
     def _queue(self, uid, rec):
-        """Put one media record: its kind when queued (or already there), else held or refused."""
+        """Put one media record: its kind when queued (or already there), else held or refused.
+
+        After a held put the later media of the batch are held unput, so none is queued past it."""
+        if self._held:
+            return "media_held"
         try:
             got = self._put(uid, rec)
             if type(getattr(got, "update_id", None)) is int and got.update_id == uid:

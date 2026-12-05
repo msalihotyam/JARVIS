@@ -95,7 +95,7 @@ def _remove(path):
     try:
         os.remove(path)
     except OSError:
-        pass  # already gone, or held: the next start removes it
+        pass  # already gone, or held open elsewhere: left behind
 
 
 def _plan(entry):
@@ -117,10 +117,11 @@ def _plan(entry):
 
 
 class _Sink:
-    """The download sink: writes to path, refuses past cap bytes; discard() removes the file."""
+    """The download sink: writes to path, refuses past cap bytes or once stop is set; discard() removes the file."""
 
-    def __init__(self, path, cap):
+    def __init__(self, path, cap, stop=None):
         self.path, self.cap, self.size, self.over, self.bad = path, cap, 0, False, False
+        self._stop = stop
         try:
             self._fd = os.open(path, _FLAGS, 0o600)
         except OSError:
@@ -129,11 +130,18 @@ class _Sink:
     def write(self, chunk):
         if self._fd is None or self.over:
             raise OSError("closed")
+        if self._stop is not None and self._stop.is_set():
+            raise OSError("stopped")  # shut closes the queue next: no download outlives the worker
         self.size += len(chunk)
         if self.size > self.cap:
             self.over = True
             raise OSError("over cap")
-        os.write(self._fd, chunk)
+        view = memoryview(chunk)
+        while view:
+            n = os.write(self._fd, view)
+            if type(n) is not int or n <= 0:
+                raise OSError("short write")
+            view = view[n:]
 
     def discard(self):
         self.close()
@@ -206,11 +214,11 @@ class Worker:
         return None
 
     def _work(self, entry):
-        if entry.kind == "voice" and self._stt is None:
-            return self._fail(entry, "no_engine")
         plan = _plan(entry)
         if not isinstance(plan, telegram_files.DownloadPlan):
             return self._fail(entry, _reason(plan, "refused"))
+        if entry.kind == "voice" and self._stt is None:
+            return self._fail(entry, "no_engine")
         uid, state = entry.update_id, entry.state
         if state == "queued":
             if getattr(self._q.move(uid, "fetching"), "state", None) != "fetching":
@@ -254,7 +262,7 @@ class Worker:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             return "store"
-        sink = _Sink(path, plan.size)
+        sink = _Sink(path, plan.size, self._stop)
         if sink.bad:
             return "store"
         try:
@@ -272,16 +280,17 @@ class Worker:
         return reason
 
     def _transcribe(self, entry, path):
+        job = None
         try:
-            with open(path, "rb") as fh:
-                audio = fh.read(VOICE_MAX + 1)
-        except OSError:
-            return self._fail(entry, "lost", path)
-        job = self._stt.submit(audio)
-        if type(job) is not str:
-            return self._fail(entry, _reason(job, "no_engine"), path)
-        end = self._clock() + self._timeout
-        try:
+            try:
+                with open(path, "rb") as fh:
+                    audio = fh.read(VOICE_MAX + 1)
+            except OSError:
+                return self._fail(entry, "lost", path)
+            job = self._stt.submit(audio)
+            if type(job) is not str:
+                return self._fail(entry, _reason(job, "no_engine"), path)
+            end = self._clock() + self._timeout
             while True:
                 res = self._stt.result(job)
                 status = getattr(res, "status", None)
@@ -298,10 +307,13 @@ class Worker:
                 if self._stop.wait(self._poll):
                     return None  # stopping: the entry stays transcribing and its audio stays for the restart
         finally:
-            try:
-                self._stt.forget(job)
-            except Exception:  # noqa: BLE001
-                pass
+            if type(job) is str:
+                try:
+                    self._stt.forget(job)
+                except Exception:  # noqa: BLE001
+                    pass
+            if not self._stop.is_set():
+                _remove(path)  # a raising transcriber leaves no audio; a stop keeps it for the restart
 
     def _done(self, entry, text, path=None):
         got = self._q.move(entry.update_id, "done", text=_clip(text))
@@ -313,7 +325,12 @@ class Worker:
         return None
 
     def _fail(self, entry, reason, path=None):
-        """Move to failed and send one phone line; a refused move (already finished) sends nothing."""
+        """Move to failed and send one phone line; a refused move (already finished) sends nothing.
+
+        Once stop is set nothing moves, is removed or is sent: the entry stays unfinished and the next start
+        resumes it."""
+        if self._stop.is_set():
+            return None
         if path is not None:
             _remove(path)
         reason = reason if type(reason) is str and _REASON_RE.fullmatch(reason) else "error"
@@ -391,7 +408,8 @@ class MediaSource:
             return False
 
     def _advance(self):
-        busy = [e.update_id for got in (self._q.unfinished(200), self._q.pending(200))
+        # pending first: an entry moving queued -> fetching between the reads is seen in one of them
+        busy = [e.update_id for got in (self._q.pending(200), self._q.unfinished(200))
                 for e in (got if isinstance(got, list) else ())]
         low = min(busy) if busy else None
         got = self._q.finished(self._after, 200)
