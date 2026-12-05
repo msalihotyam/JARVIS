@@ -15,13 +15,14 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QLockFile, QObject, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import QLockFile, QMetaObject, QObject, QPoint, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from jarvis.face import geometry, shell, view  # noqa: E402
+from tests.test_face_talk_flow import FakeMic  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +52,13 @@ def link_service():
     return view.port.FakeService([view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")])
 
 
+def talk_service():
+    """The sample service plus an upload, so the face can offer the talk button (FACECILA7 growUp)."""
+    service = shell.sample_service()
+    service.upload = lambda kind, name, data: None
+    return service
+
+
 def walk(item):
     """Every item under item; list delegates are only visual children."""
     yield item
@@ -70,7 +78,8 @@ class ShellTests(unittest.TestCase):
         self.addCleanup(qInstallMessageHandler, previous)
         self.store = shell.MemoryStore()
         service = (long_service() if "scroll" in self._testMethodName
-                   else link_service() if "link" in self._testMethodName else shell.sample_service())
+                   else link_service() if "link" in self._testMethodName
+                   else talk_service() if "grown" in self._testMethodName else shell.sample_service())
         self.win, self.face = shell.build(self.engine, service, lambda: 0.0, self.store, AREAS, 1.0, sample=True)
         self.win.setProperty("reducedMotion", True)
         self.addCleanup(self._close)
@@ -201,6 +210,41 @@ class ShellTests(unittest.TestCase):
             pump(20)
         self.assertEqual("ring", self.win.property("shellState"))   # the drag was not a click
         self.assertEqual(self.rect("ring"), geo(self.win))
+
+    def test_a_grown_ring_window_drag_saves_the_disc_and_does_not_jump(self) -> None:
+        self.face.setDictation(FakeMic, True)                      # the talk button grows the ring window up
+        pump(10)
+        self.go("ring")
+        rows = shell.sample_service().views[0].rows + (view.port.Row("j2", "text", "JARVIS", "", "Rapor hazır.", "09:25"),)
+        self.face._service.views = [view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")]
+        self.face.refresh()                                        # a reply in the ring shows the strip: growLeft
+        pump(10)
+        ring = self.item("ringView")
+        left, up = ring.property("growLeft"), ring.property("growUp")
+        self.assertGreater(left, 0)
+        self.assertGreater(up, 0)
+
+        def grown():
+            x, y, w, h = self.rect("ring")
+            return (x - left, y - up, w + left, h + up)
+
+        self.assertEqual(grown(), geo(self.win))                   # FaceWindow.ringRect: the disc rect plus the growth
+        QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
+        for step in (-4, -12, -30):
+            QTest.mouseMove(self.win, self.at("ringArea", step) + QPoint(0, step))   # up and left: y is checked too
+            pump(10)
+        before = geo(self.win)
+        self.assertNotEqual(grown()[:2], before[:2])               # the drag moved the window on both axes
+        self.assertNotEqual(grown()[1], before[1])
+        QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
+        pump(50)
+        self.assertEqual("ring", self.win.property("shellState"))  # the drag was not a click
+        self.assertEqual((before[0] + left, before[1] + up), tuple(self.store.load()))   # the disc's top left
+        self.assertEqual(before, geo(self.win))                    # the snap after the save does not jump
+        self.assertEqual(grown(), geo(self.win))
+        QMetaObject.invokeMethod(self.win, "snap")                 # the saved place is the one a later snap returns to
+        pump(10)
+        self.assertEqual(before, geo(self.win))
 
     def test_reader_and_full_follow_the_ring_to_its_screen(self) -> None:
         win = self.another(shell.MemoryStore((2500, 100)), AREAS2, "ring")
