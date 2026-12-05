@@ -39,7 +39,11 @@ class FileBlobs:
         now = self._clock()
         if type(now) not in (int, float):
             raise TypeError("clock")
-        for blob_id in [b for b, e in self._blobs.items() if not now - e[3] < TTL_SECONDS]:
+        now = float(now)  # a huge int raises here, before anything is stored
+        if now - now != 0:  # inf or nan: no age can be measured
+            raise ValueError("clock")
+        # a clock that went backwards also expires: a blob's life stays bounded
+        for blob_id in [b for b, e in self._blobs.items() if not 0 <= now - e[3] < TTL_SECONDS]:
             self._total -= len(self._blobs.pop(blob_id)[2])
         return now
 
