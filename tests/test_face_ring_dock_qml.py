@@ -155,7 +155,8 @@ Window {
     color: face.tokens.color_base
     property string lastAcc: ""
     property string lastPen: ""
-    RingDock { objectName: "dock" }
+    property int opened: 0
+    RingDock { objectName: "dock"; onAnswerOpened: win.opened += 1 }
     function acc(name) {
         var walk = function (it) {
             if (it.objectName === name) return it
@@ -238,8 +239,38 @@ class Rig(unittest.TestCase):
         QTest.mouseClick(self.win, Qt.LeftButton, Qt.NoModifier, QPointF(x, y).toPoint())
         QTest.qWait(10)
 
+    def hover(self, name: str | None = None) -> None:
+        """Move the mouse onto the middle of item `name`, or onto the empty top-left corner."""
+        x, y = 10, 10
+        if name:
+            x, y, w, h = rect(self.win, self.item(name))
+            x, y = x + w / 2, y + h / 2
+        QTest.mouseMove(self.win, QPointF(x, y).toPoint())
+        QTest.qWait(20)
+
+    def show_strip(self, minutes: float = 3):
+        """What RingWindow does when a reply lands in the ring state (FACECILA7)."""
+        dock = self.item("dock")
+        dock.setProperty("answerMinutes", minutes)
+        dock.setProperty("answerShown", True)
+        QTest.qWait(30)
+        return dock
+
 
 class LayoutTests(Rig):
+    def test_answer_strip_left_of_ring_and_centred_on_it(self) -> None:
+        # FACECILA7-PS: the strip sits space_16 left of the ring, centred on it; the dock reports its width
+        self.open()
+        dock = self.show_strip(3)
+        rx, ry, _, rh = rect(self.win, self.item("dockRing"))
+        x, y, w, h = rect(self.win, self.item("answerStrip"))
+        self.assertGreater(w, 0)
+        self.assertAlmostEqual(rx - (x + w), TOKENS["space_16"], places=3)
+        self.assertAlmostEqual(y + h / 2, ry + rh / 2, delta=0.5)  # anchors align centred items to whole pixels
+        self.assertAlmostEqual(dock.property("stripWidth"), w, places=3)
+        self.assertIn("3", self.item("answerMinutes").property("text"))
+        self.assertEqual(self.acc("answerOpen"), "Aç")
+
     def test_dock_fills_window_and_ring_sits_bottom_right(self) -> None:
         self.open(ring="thinking")
         dock, ring = self.item("dock"), self.item("dockRing")
@@ -333,8 +364,60 @@ class PresenceTests(Rig):
         self.assertIsNone(self.item("ringMic"))
         self.assertIsNotNone(self.item("dockRing"))
 
+    def test_answer_strip_only_while_shown_and_the_box_closed(self) -> None:
+        # FACECILA7-PS: answerShown shows the strip; an open box beats it and it comes back when the box closes
+        self.open()
+        self.assertIsNone(self.item("answerStrip"))
+        dock = self.show_strip()
+        self.assertIsNotNone(self.item("answerStrip"))
+        for value, shown in ((composer("typing", "a"), False), (composer("listening"), False),
+                             (composer("empty", "a"), False), (composer(), True), (composer("typing", ""), True)):
+            self.face.set(composer=value)
+            QTest.qWait(30)
+            with self.subTest(state=value["state"], text=value["text"]):
+                self.assertEqual(self.item("answerStrip") is not None, shown)
+                self.assertEqual(self.item("dockComposer") is not None, not shown)
+        dock.setProperty("answerShown", False)
+        QTest.qWait(30)
+        self.assertIsNone(self.item("answerStrip"))
+        self.assertEqual(self.face.calls, [])
+
 
 class InputTests(Rig):
+    def test_only_open_fires_answer_opened_once_and_calls_nothing(self) -> None:
+        # FACECILA7-PS: "Aç" opens the answer once; the title and the dock call no face slot
+        self.open()
+        self.show_strip()
+        x, y, w, h = rect(self.win, self.item("answerTitle"))
+        self.click(x + w / 2, y + h / 2)
+        self.assertEqual(self.win.property("opened"), 0)
+        x, y, w, h = rect(self.win, self.item("answerOpen"))
+        self.click(x + w / 2, y + h / 2)
+        self.assertEqual(self.win.property("opened"), 1)
+        self.assertEqual(self.face.calls, [])
+
+    def test_hover_faces_on_mic_and_open(self) -> None:
+        # FACECILA7-PS (F46): hovering the mic or "Aç" gives surface2; leaving gives the resting face back
+        self.open()
+        self.show_strip()
+        mic, button = self.item("ringMicFace"), self.item("answerOpen")
+        self.hover("ringMic")
+        self.assertEqual(mic.property("color"), colour("color_surface2"))
+        self.hover()
+        self.assertEqual(mic.property("color"), colour("color_surface1"))
+        self.hover("answerOpen")
+        self.assertEqual(button.property("color"), colour("color_surface2"))
+        self.hover()
+        self.assertEqual(button.property("color").alpha(), 0)
+        self.assertEqual((self.face.calls, self.win.property("opened")), ([], 0))
+
+    def test_hover_keeps_the_accent_while_listening(self) -> None:
+        # FACECILA7-PS (F46): hover never paints over the listening face
+        self.open(composer=composer("listening"), levels=[1.0])
+        for name in ("ringMic", None):
+            self.hover(name)
+            self.assertEqual(self.item("ringMicFace").property("color"), colour("color_accent_surface"))
+
     def test_mic_click_toggles_once(self) -> None:
         self.open()
         spy = QSignalSpy(self.face.toggled)

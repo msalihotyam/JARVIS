@@ -99,6 +99,25 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(g.rect("full", [HD], 1, on_left), (0, 0, 1920, 1040))  # left screen unplugged
         self.assertEqual(g.rect("ring", [HD], 1, on_left), (1824, 944, 72, 72))
 
+    def test_7_ring_rect_is_the_bare_disc_and_its_top_left_round_trips(self):
+        # FACECILA7-PS: QML grows the ring window left/up from this rect and ring_moved saves the disc's
+        # top-left, so the rect stays the RING x RING disc and an on-screen top-left comes back unchanged
+        cases = [(HD, s, pos) for s in SCALES for pos in ((0, 0), (100, 200), (500, 300))]
+        cases += [(HD, 1, (1920 - 72, 1040 - 72)), (HD, 1, (0, 1040 - 72)), (HD, 1, (1920 - 72, 0)),
+                  (LEFT_4K, 1, (-3840, 0)), (LEFT_4K, 1, (-72, 2120 - 72)), ([HD, LEFT_4K], 1, (-3840, 2120 - 72))]
+        for area, s, pos in cases:
+            with self.subTest(area=area, s=s, pos=pos):
+                r = g.rect("ring", area, s, pos)
+                self.assertEqual(r, (*pos, g.RING, g.RING))
+                self.assertEqual(g.rect("ring", area, s, (r.x, r.y)), r)
+
+    def test_7b_disc_clamped_for_itself_at_the_left_and_top_edges(self):
+        # FACECILA7-PS: a top-left just off the left/top edge (centre on screen) clamps the disc to that edge;
+        # the grown dock window is QML's, not geometry's (parent OPEN ISSUE: no left/top clamp for it)
+        self.assertEqual(g.rect("ring", HD, 1, (-30, 500)), (0, 500, 72, 72))
+        self.assertEqual(g.rect("ring", HD, 1, (500, -30)), (500, 0, 72, 72))
+        self.assertEqual(g.rect("ring", LEFT_4K, 1, (-3870, -30)), (-3840, 0, 72, 72))
+
 
 class NegativeTests(unittest.TestCase):
     def refused(self, *args):
