@@ -105,6 +105,8 @@ CARD_VIEW_NAMES = {"clock", "left"}  # FACECARDVIEW1FIX: no file may use this pa
 TALK_FLOW_FACE_NAMES = {"mic", "port"}  # FACETALK1: the dictation flow's two face siblings, nothing else
 # FACEDICT1 service-side dictation: the port, the offline transcription queue and two stdlib modules; nothing else.
 DICTATION_IMPORTS = {"collections", "time", "jarvis.face.port", "jarvis.talk_stt"}
+# FILEBLOB1 in-memory file store: one lock, the token source and the default clock; no port, disk, net or env.
+FILE_BLOBS_IMPORTS = {"secrets", "threading", "time"}
 
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
@@ -122,8 +124,8 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                         "jarvis": {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire"},
-                        "jarvis.face": {"devices", "dictation", "keystore", "local_pair", "local_service", "net_server",
-                                        "service_config"}}
+                        "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
+                                        "net_server", "service_config"}}
 
 
 # FACESHELL2 window shell: exactly what shell.py imports, module -> imported names (one FaceView, geometry,
@@ -227,6 +229,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return (module == "jarvis.face" and names == TALK_FLOW_FACE_NAMES) or module in PURE_IMPORTS
     if file_name == "dictation.py":  # FACEDICT1: exactly "import <module>" / "import <module> as ..." of four modules
         return module in DICTATION_IMPORTS and names == {module}
+    if file_name == "file_blobs.py":  # FILEBLOB1: exactly "import <module>" of three stdlib modules
+        return module in FILE_BLOBS_IMPORTS and names == {module}
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
@@ -363,6 +367,18 @@ class StaticTests(unittest.TestCase):
         self.assertFalse(_import_ok("dictation.py", "jarvis.face", {"port"}))
         self.assertFalse(_import_ok("dictation.py", "jarvis.talk_stt", {"Transcriber"}))
 
+    def test_file_blobs_import_allowance_is_exact_and_scoped(self) -> None:  # FILEBLOB1
+        used = dict(_imports((FACE / "file_blobs.py").read_text(encoding="utf-8")))
+        self.assertEqual(used, {m: {m} for m in FILE_BLOBS_IMPORTS})
+        for name in ("geometry.py", "view.py", "wire.py"):  # no own secrets / threading / time grant
+            for module in sorted(FILE_BLOBS_IMPORTS):
+                self.assertFalse(_import_ok(name, module, {module}), (name, module))
+        for module in ("socket", "subprocess", "os", "logging", "tempfile", "pathlib", "jarvis.face.port",
+                       "jarvis.face.net_server", "jarvis.face.dictation"):
+            self.assertFalse(_import_ok("file_blobs.py", module, {module}), module)
+        self.assertFalse(_import_ok("file_blobs.py", "secrets", {"token_hex"}))
+        self.assertFalse(_import_ok("file_blobs.py", "jarvis.face", {"port"}))
+
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
             for module, names in _imports(source):
@@ -436,9 +452,10 @@ class StaticTests(unittest.TestCase):
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
         # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS,
-        # LOCAL_SERVICE_IMPORTS).
+        # LOCAL_SERVICE_IMPORTS, FILE_BLOBS_IMPORTS).
         own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
-               "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py", "service_host.py"},
+               "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py", "service_host.py",
+                             "file_blobs.py"},
                "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
             if path.name == "net_server.py":  # net_server.py holds its own exact allowance
