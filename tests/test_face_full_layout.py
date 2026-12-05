@@ -139,6 +139,19 @@ class FullLayoutTests(unittest.TestCase):
         self.assertEqual(660.0, composer.width())                                          # fullBar unchanged
         self.assertAlmostEqual(320 + (width - 920) / 2, footer.property("x") + composer.x() + composer.width() / 2)
 
+    def test_one_top_row_rail_header_and_pane_share_y0(self) -> None:                     # FACECILA1 F36
+        for width, height in ((1920, 1080), (1920, 1200)):
+            with self.subTest(size=(width, height)):
+                win, _face = self.open(width, height, True)
+                panel = win.findChild(QObject, "panel").property("width")
+                rail, pane = win.findChild(QObject, "railSlot"), win.findChild(QObject, "paneSlot")
+                header = win.findChild(QObject, "header")
+                self.assertEqual((0.0, 0.0), (rail.property("y"), pane.property("y")))
+                self.assertEqual((320.0, 0.0, panel - 920),
+                                 (header.property("x"), header.property("y"), header.property("width")))
+                cells = [win.findChild(QObject, n).property("height") for n in ("header", "railHeader", "paneHeader")]
+                self.assertEqual([56.0] * 3, cells)
+
     def test_rail_not_created_below_threshold_pane_stays(self) -> None:                     # acc 3, negative 2
         for width, rail_on in ((1280, False), (1600, False), (1628, True), (1920, True)):
             with self.subTest(width=width):

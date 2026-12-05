@@ -198,6 +198,11 @@ class LayoutTest(RailCase):
         self.assertEqual(self.at(footer)[1] + footer.height(), 800 - 16)
         self.assertEqual(self.color(footer), TOKENS["color_text3"].lower())
 
+    def test_rail_header_is_the_top_row_cell(self):          # FACECILA1 F36: canvas Tam rail header, 56 px, no rule
+        self.load(FakeFace(SAMPLE))
+        header = self.one("railHeader")
+        self.assertEqual((self.at(header)[1], header.height()), (self.at(self.rail)[1], 56))
+
     def test_recap_button(self):
         self.load(FakeFace(SAMPLE, recap=True))
         button = self.one("recapButton")

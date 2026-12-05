@@ -442,6 +442,20 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual(boxes[1][1] - boxes[0][1] - boxes[0][3], TOKENS["space_24"])
         self.assertEqual(boxes[2][1] - boxes[1][1] - boxes[1][3], TOKENS["space_12"])
 
+    def test_axis_width_and_top_gap(self):        # FACECILA1 F37: FaceWindow hands the composer's axis in
+        self.load([salih("s0", "Merhaba")])
+        self.assertEqual((self.root.property("axisWidth"), self.root.property("columnWidth")), (COLUMN, COLUMN))
+        self.assertEqual((self.root.property("topGap"), self.flick.property("topMargin")),
+                         (TOKENS["space_16"], TOKENS["space_16"]))
+        for axis, column in ((600, 600), (2000, 900)):      # narrower follows; wider clamps to the 900 view
+            self.root.setProperty("axisWidth", axis)
+            pump(40)
+            x, _, w, _ = self.at(self.one("turnBody"))
+            self.assertEqual((x, w), ((900 - column) / 2, column))
+        self.root.setProperty("topGap", TOKENS["space_24"])
+        pump(40)
+        self.assertEqual(self.flick.property("topMargin"), TOKENS["space_24"])
+
     def test_salih_turn_is_a_thin_panel(self):
         self.load([salih("s0", "Bugün ne var?", voiceSeconds=75)])
         panel, content = self.one("salihTurn"), self.one("salihContent")
