@@ -6,6 +6,8 @@ the talk box store as its ``propose`` writer, nothing more. All three flags are
 required, once each. ``--record`` is the session's tool call record (BRAINRECORD1):
 a start line, one JSON line per tool call and an end line with the counts,
 in a new file (an existing --record is refused); a record that cannot be written is counted and never stops the server.
+``--turn <manifest> --att-root <dir>`` (BRAINVIEWSRV1) come together or not at all; with them the
+viewer reads that turn manifest, without them every view is no_attachment.
 Any refusal is exit 2 with one stderr line and no server. stdout carries only
 the server's bytes; diagnostics never include file contents. No env reads.
 """
@@ -18,7 +20,8 @@ from pathlib import Path
 from jarvis import brain_record, brain_tools, brain_view, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
-USAGE = "brain_serve: usage: --root <brain root> --home <service root> --record <file>"
+PAIR = ("--turn", "--att-root")  # BRAINVIEWSRV1: the turn manifest and the attachment root, both or neither
+USAGE = "brain_serve: usage: --root <brain root> --home <service root> --record <file> [--turn <file> --att-root <dir>]"
 
 
 def main(argv=None, *, stdin=None, stdout=None, stderr=None, serve=None) -> int:
@@ -45,12 +48,21 @@ def _main(argv, stdin, stdout, err, serve) -> int:
         return _say(err, "brain_serve: --record parent folder must exist")
     if record.exists() or record.is_symlink():  # a stale session's record must never pass as this one's
         return _say(err, "brain_serve: --record must be a new file")
+    view = (None, None)  # without the pair every view answers no_attachment
+    if "--turn" in flags:
+        turn = _lexical(flags["--turn"])  # the manifest itself may not exist yet
+        if turn is None or not turn.parent.is_dir():
+            return _say(err, "brain_serve: --turn parent folder must exist")
+        att = _folder(flags["--att-root"])
+        if att is None:
+            return _say(err, "brain_serve: --att-root must be an existing absolute folder")
+        view = (str(turn), str(att))
     store = talk_box_store.open_box(str(home))
     if type(store) is talk_box_store.Refused:
         return _say(err, "brain_serve: home refused: " + store.reason)
     run = brain_tools.serve if serve is None else serve
     hook = brain_record.Writer(str(record))  # failures counted, never raised
-    viewer = brain_view.Viewer(None, None)  # shortcut: no manifest yet, every view is no_attachment; BRAINVIEWSRV1 adds the paths
+    viewer = brain_view.Viewer(*view)
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
@@ -64,14 +76,14 @@ def _main(argv, stdin, stdout, err, serve) -> int:
 
 
 def _parse(argv):
-    if type(argv) not in (list, tuple) or len(argv) != 2 * len(FLAGS):
+    if type(argv) not in (list, tuple) or len(argv) not in (2 * len(FLAGS), 2 * len(FLAGS + PAIR)):
         return None
     flags = {}
     for flag, value in zip(argv[0::2], argv[1::2]):
-        if flag not in FLAGS or flag in flags or type(value) is not str:
+        if flag not in FLAGS + PAIR or flag in flags or type(value) is not str:
             return None  # unknown, extra or repeated
         flags[flag] = value
-    return flags
+    return flags if set(flags) in (set(FLAGS), set(FLAGS + PAIR)) else None  # the pair comes together or not at all
 
 
 def _lexical(text):

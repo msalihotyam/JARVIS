@@ -931,7 +931,7 @@ class ModuleContractTests(unittest.TestCase):
 
     def test_running_app_does_not_import_module(self):
         # BRAINFS1FIX5: only the brain's tool server may use the path policy; the rest of the app never does.
-        self.assertEqual(BRAIN_FS_USERS, frozenset({"brain_tools.py"}))
+        self.assertEqual(BRAIN_FS_USERS, frozenset({"brain_tools.py", "brain_turn_manifest.py"}))
         self.assertEqual(_unallowed_users(pathlib.Path(MODULE).parent), [])
 
     def test_import_guard_allows_exactly_brain_tools(self):
@@ -946,12 +946,12 @@ class ModuleContractTests(unittest.TestCase):
                 (package / rel).unlink()
             self.assertEqual(_unallowed_users(package), [])
         for extra in ("core.py", "app.py", "ui/bridge.py"):  # a second allowed name must fail the guard
-            with mock.patch(f"{__name__}.BRAIN_FS_USERS", frozenset({"brain_tools.py", extra})):
+            with mock.patch(f"{__name__}.BRAIN_FS_USERS", frozenset({"brain_tools.py", "brain_turn_manifest.py", extra})):
                 with self.assertRaises(AssertionError):
                     self.test_running_app_does_not_import_module()
 
 
-BRAIN_FS_USERS = frozenset({"brain_tools.py"})  # paths relative to jarvis/, exact
+BRAIN_FS_USERS = frozenset({"brain_tools.py", "brain_turn_manifest.py"})  # paths relative to jarvis/, exact
 
 
 def _brain_fs_users(package):

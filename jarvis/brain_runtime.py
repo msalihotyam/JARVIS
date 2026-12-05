@@ -6,6 +6,7 @@ Building starts nothing: no process, no file, no directory, no CLI lookup. Only 
 ask() runs the CLI, once per call, with a fresh session and its own record file
 under ``<service root>/talk/state/brain_records``. Stderr is never read back. The bounded stdout is
 handed back in memory only (BrainPort Reply.cli_json); it is never written or logged.
+Around each ask() brain_turn_manifest writes the turn's image manifest and empties it after (BRAINVIEWSRV1).
 A bad config or service root is a brain_session.Refused, never an exception.
 """
 
@@ -20,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-from jarvis import brain_port, brain_record, brain_session
+from jarvis import brain_port, brain_record, brain_session, brain_turn_manifest
 
 MODEL = "claude-fable-5-2"
 EFFORT = "high"
@@ -115,36 +116,50 @@ def _long_name(text):
         return text
 
 
-def adapter(config, service_root):
+def adapter(config, service_root, attachments=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
-    sides share."""
+    sides share. attachments: the injected source with for_entry(entry_id), or None (no images)."""
     refused = _refusal(config, service_root)
     if refused is not None:
         return refused
     service_root = _long_name(str(service_root))
+    turns = brain_turn_manifest.paths(service_root)  # (manifest, attachment root), both refused to the brain
+    if type(turns) is brain_session.Refused:
+        return turns
     records = Path(service_root, *RECORDS)
     env = {}
     built = []  # the BrainCommand argv_for made for the runner's next call; BrainPort's lock keeps calls in turn
 
     def argv_for(session_id, tool_server, entry=""):
         del session_id, tool_server  # never resumed; the tool server is fixed by the config
-        # entry: the turn's view entry id, kept for this call's runner only (BRAINVIEWSRV1 writes the manifest)
+        # entry: the turn's view entry id, the manifest's "turn"; "" is a turn without images
         built.clear()
         record = records / (uuid.uuid4().hex + ".jsonl")
-        records.mkdir(parents=True, exist_ok=True)  # the only write this module makes
+        records.mkdir(parents=True, exist_ok=True)  # the only write this module makes itself
+        images = brain_turn_manifest.prepare(service_root, entry, attachments)  # never raises
+        view = ("--turn", turns[0], "--att-root", turns[1]) if images else ()
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
-                "--record", str(record))
+                "--record", str(record), *view)
         command = brain_session.build(config._replace(tool_server_args=args))
         if type(command) is not brain_session.BrainCommand:
+            brain_turn_manifest.clear(service_root, quiet=not images)
             raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
-        built.append((command, record, entry))
+        built.append((command, record, entry, images))
         env.clear()
         env.update(command.env)
         return command.argv
 
     def runner(argv, stdin, timeout):
-        command, record, _entry = built.pop() if built else (None, None, "")  # _entry: stored, not used yet
-        if command is None or tuple(argv) != command.argv:
+        command, record, _entry, images = built.pop() if built else (None, None, "", False)
+        if command is None:
+            raise RuntimeError("no brain command was built for this argv")
+        try:
+            return _run(command, record, argv, stdin, timeout)
+        finally:  # done, error, timeout or exception: the next reader sees no turn's images
+            brain_turn_manifest.clear(service_root, quiet=not images)
+
+    def _run(command, record, argv, stdin, timeout):
+        if tuple(argv) != command.argv:
             raise RuntimeError("no brain command was built for this argv")
         # Same packet bound as the session's run step (brain_session.py:265); BrainPort maps this to runner_failed.
         if type(stdin) is not bytes or len(stdin) > brain_session.MAX_PACKET_BYTES:
@@ -282,9 +297,9 @@ def _result(out, limit):
 
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
-               context_limit=CONTEXT_LIMIT_CHARS):
+               context_limit=CONTEXT_LIMIT_CHARS, attachments=None):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
-    made = adapter(config, service_root)
+    made = adapter(config, service_root, attachments)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made
