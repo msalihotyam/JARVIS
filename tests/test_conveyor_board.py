@@ -298,5 +298,116 @@ class NegativeTests(TreeCase):
             self.assertNotIn(name, seen)
 
 
+REPO = Path(__file__).resolve().parents[1]
+REAL_HOME = os.path.expanduser("~")  # read at import, before any test patches USERPROFILE/HOME
+_PATH_FNS = {os: ("open", "listdir", "scandir", "walk", "stat", "lstat", "access", "replace", "rename", "remove",
+                  "unlink", "mkdir", "makedirs"),
+             os.path: ("exists", "isdir", "isfile", "getmtime"), builtins: ("open",), io: ("open",)}
+_WRITE_FNS = {"replace", "rename", "remove", "unlink", "mkdir", "makedirs"}
+_OS_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+
+def outside(paths, root):
+    """Paths that do not resolve under root (normalised, so '..', case and sibling prefixes cannot pass)."""
+    base = os.path.normcase(os.path.abspath(root))
+    return [p for p in paths if os.path.normcase(os.path.abspath(p)) != base
+            and not os.path.normcase(os.path.abspath(p)).startswith(base + os.sep)]
+
+
+def non_stdlib_imports(src):
+    """Every import in src (any depth, any form) that is not a stdlib module."""
+    import ast
+    import sys
+    bad = []
+    for n in ast.walk(ast.parse(src, feature_version=(3, 11))):
+        if isinstance(n, ast.Import):
+            names = [a.name for a in n.names]
+        elif isinstance(n, ast.ImportFrom):
+            names = ["." * n.level + (n.module or "")]
+        elif isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) in (
+                "__import__", "import_module"):
+            names = ["<dynamic import>"]
+        else:
+            continue
+        bad += [m for m in names if m.split(".")[0] not in sys.stdlib_module_names]
+    return bad
+
+
+class ContainmentTests(TreeCase):
+    """Acceptance 3: never reads real %USERPROFILE%\\.claude, real build/ or data/; never writes outside the temp dir."""
+
+    def spy_run(self, argv):
+        touched, written = [], []
+
+        def spy(name, real):
+            def wrapped(*a, **k):
+                p = a[0] if a else None
+                if isinstance(p, (str, bytes, os.PathLike)):
+                    p = os.fsdecode(p)
+                    touched.append(p)
+                    mode = a[1] if len(a) > 1 else k.get("mode", k.get("flags", "r"))
+                    if (name in _WRITE_FNS or (isinstance(mode, str) and set(mode) & set("wax+"))
+                            or (isinstance(mode, int) and name == "open" and mode & _OS_WRITE_FLAGS)):
+                        written.append(p)
+                    if name in ("replace", "rename") and len(a) > 1:
+                        written.append(os.fsdecode(a[1]))
+                return real(*a, **k)
+            return wrapped
+
+        patches = [mock.patch.object(owner, fn, spy(fn, getattr(owner, fn)))
+                   for owner, fns in _PATH_FNS.items() for fn in fns]
+        patches.append(mock.patch.object(board_mod, "dt", FROZEN_DT))
+        for p in patches:
+            p.start()
+        try:
+            code, _, err = self.run_main(argv)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual(code, 0, err)
+        return touched, written
+
+    def test_reads_and_writes_stay_in_temp_dir(self):
+        live = Path(self.root, "home", ".claude", "projects", "c--dev-jarvis-x")
+        live.mkdir(parents=True)
+        (live / "t.jsonl").write_text("{}\n", encoding="utf-8")
+        for argv in ([self.root], [self.root, "--now", NOW_ISO], [self.root, "--no-samples"]):
+            touched, written = self.spy_run(argv)
+            self.assertIn(str(self.conv / "status.json"), touched)  # the spy sees the module's reads
+            if "--now" not in argv:  # main() skips the transcript scan under --now
+                self.assertTrue([p for p in touched if str(live) in p], "transcript scan not seen")
+            self.assertEqual(outside(touched, self.root), [], argv)
+            self.assertEqual(outside(written, os.path.join(self.root, "build", "pano")), [], argv)
+            for real in (os.path.join(REAL_HOME, ".claude"), REPO / "build", REPO / "data"):
+                self.assertEqual([p for p in touched if not outside([p], real)], [], (argv, str(real)))
+            if len(argv) == 1:
+                self.assertTrue(written, "the sample write was not seen")  # positive control for the write spy
+            else:
+                self.assertEqual(written, [], argv)
+
+    def test_outside_catches_escapes(self):
+        root = os.path.join(self.root, "build", "pano")
+        self.assertEqual(outside([root, os.path.join(root, "usage_samples.jsonl"),
+                                  root.upper() if os.name == "nt" else root], root), [])
+        for bad in (os.path.join(root, "..", "x.json"), root + "x", os.path.join(self.root, "data", "jarvis.db"),
+                    os.path.join(REAL_HOME, ".claude", "projects"), "relative.json"):
+            self.assertEqual(outside([bad], root), [bad])
+
+
+class StdlibOnlyTests(unittest.TestCase):
+    """Acceptance 4: Python 3.11+ syntax, stdlib imports only."""
+
+    def test_module_is_stdlib_only_and_parses_as_311(self):
+        src = (REPO / "scripts" / "conveyor_board.py").read_text(encoding="utf-8")
+        self.assertEqual(non_stdlib_imports(src), [])
+
+    def test_checker_rejects_every_import_form(self):
+        for snippet in ("import requests", "from yaml import safe_load", "import os, attr",
+                        "def f():\n    import numpy", "from . import sibling", "from .x import y",
+                        "__import__('requests')", "import importlib\nimportlib.import_module('os')"):
+            self.assertTrue(non_stdlib_imports(snippet), snippet)
+        self.assertEqual(non_stdlib_imports("import os.path\nfrom __future__ import annotations"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
