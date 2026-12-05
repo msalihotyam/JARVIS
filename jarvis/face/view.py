@@ -83,12 +83,18 @@ def _valid(row):
 
 
 def chip_dict(c):
-    """A port Chip as a QML chip map: never a path, blob id or digest; an unknown origin / phone state reads ""."""
+    """A port Chip as a QML chip map: never a path, blob id or digest; an unknown origin / phone state reads "".
+
+    Never raises: anything but an exact port Chip gives None, and an unset slot reads "".
+    """
+    if type(c) is not port.Chip:
+        return None
+    name, size, kind, att, origin, phone = (getattr(c, f, "") for f in port.Chip.__slots__)
+
     def one_of(v, allowed):
         return v if type(v) is str and v in allowed else ""
-    return {"name": c.name, "size": c.size, "kind": c.kind,
-            "attachmentId": c.attachment_id if port.is_attachment_id(c.attachment_id) else "",
-            "origin": one_of(c.origin, port.CHIP_ORIGINS), "phone": one_of(c.phone, port.PHONE_STATES)}
+    return {"name": name, "size": size, "kind": kind, "attachmentId": att if port.is_attachment_id(att) else "",
+            "origin": one_of(origin, port.CHIP_ORIGINS), "phone": one_of(phone, port.PHONE_STATES)}
 
 
 def row_dict(row):

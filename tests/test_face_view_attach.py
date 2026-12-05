@@ -9,7 +9,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 from jarvis.face import port  # noqa: E402
-from jarvis.face.view import FaceView  # noqa: E402
+from jarvis.face.view import FaceView, chip_dict  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
@@ -179,6 +179,55 @@ class ScreenshotTest(unittest.TestCase):
         face.attachScreenshot()
         APP.processEvents()
         self.assertEqual((face.lastRefusal, face.shotBusy, service.sent), ("not_available", False, []))
+
+
+class ShotBusySignalTest(unittest.TestCase):
+    """QML binds face.shotBusy: shotBusyChanged fires once when the take starts and once when it ends."""
+
+    def counted(self, shooter):
+        face, _ = make(shooter=shooter)
+        seen = []
+        face.shotBusyChanged.connect(lambda: seen.append(face.shotBusy))
+        face.attachScreenshot()
+        started = list(seen)
+        APP.processEvents()
+        return started, seen, face
+
+    def test_once_on_start_and_once_on_end(self):
+        def boom():
+            raise RuntimeError("x")
+        raising = Shooter()
+        raising.take = boom
+
+        def check(shooter):
+            started, seen, face = self.counted(shooter)
+            self.assertEqual((started, seen, face.shotBusy), ([True], [True, False], False))
+        each(self, (Shooter(), Shooter(result=type("Refused", (), {"reason": "too_big"})()), raising), check)
+
+    def test_no_signal_when_nothing_is_taken(self):
+        def check(shooter):
+            face, _ = make(shooter=shooter)
+            seen = []
+            face.shotBusyChanged.connect(lambda: seen.append(1))
+            face.attachScreenshot()
+            APP.processEvents()
+            self.assertEqual(seen, [])
+        each(self, (None, Shooter(busy=True)), check)
+
+
+class ChipDictTest(unittest.TestCase):
+    def test_non_chip_input_gives_none_and_never_raises(self):
+        class SubChip(port.Chip):
+            __slots__ = ()
+        duck = type("Duck", (), {"name": "a", "size": "1", "kind": "file", "attachment_id": A, "origin": "pc",
+                                 "phone": ""})()
+        inputs = (None, 7, 1.5, True, "x", b"x", {}, [], (), {"name": "a"}, object(), duck,
+                  SubChip.__new__(SubChip), row("e1"), port.Chip) + HOSTILE_TEXT[:5]
+        each(self, inputs, lambda value: self.assertIsNone(chip_dict(value)))
+
+    def test_unset_slots_read_empty(self):
+        self.assertEqual(chip_dict(port.Chip.__new__(port.Chip)), {"name": "", "size": "", "kind": "",
+                                                                   "attachmentId": "", "origin": "", "phone": ""})
 
 
 class DetachTest(unittest.TestCase):
