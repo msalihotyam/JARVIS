@@ -1,0 +1,180 @@
+"""FACECILA2: the reader header's window buttons are the canvas icon buttons (F1-F4, F48, F49)."""
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+from PySide6.QtCore import SIGNAL, QPointF, Qt
+from PySide6.QtTest import QSignalSpy, QTest
+
+from tests import qml_contract
+from tests import test_face_full_layout as full  # module alias: its TestCase is not collected twice
+
+QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
+NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült")}
+
+
+def walk(item):
+    yield item
+    for child in item.childItems():
+        yield from walk(child)
+
+
+def kind(item) -> str:
+    return item.metaObject().className().split("_")[0]
+
+
+def owner(item):
+    while item is not None and kind(item) not in ("IconButton", "StatusRing"):
+        item = item.parentItem()
+    return item
+
+
+class Cila2Tests(unittest.TestCase):
+    setUp = full.FullLayoutTests.setUp
+    tearDown = full.FullLayoutTests.tearDown
+    _message = full.FullLayoutTests._message
+    open = full.FullLayoutTests.open
+
+    def find(self, win, name):
+        item = next((it for it in walk(win.contentItem()) if it.objectName() == name), None)
+        self.assertIsNotNone(item, name)
+        return item
+
+    @staticmethod
+    def centre(item):
+        return item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+
+    @staticmethod
+    def left(item) -> float:
+        return item.mapToScene(QPointF(0, 0)).x()
+
+    def settle(self, win) -> None:
+        QTest.qWait(50)
+        for _ in range(250):
+            if not win.property("animating"):
+                return
+            QTest.qWait(20)
+
+    def states(self):
+        for state in ("full", "reader"):
+            win, face = self.open(1920, 1080, True)
+            if state == "reader":
+                self.assertTrue(win.go("reader"))
+                self.settle(win)
+            yield state, win, face
+
+    def test_icon_buttons_keep_the_old_names_at_the_hit_size(self) -> None:          # acc 1, negative 1
+        for state, win, _face in self.states():
+            with self.subTest(state=state):
+                header = self.find(win, "header")
+                buttons = [it for it in walk(header) if kind(it) == "IconButton"]
+                self.assertEqual(["fullButton", "shrinkButton"], [b.objectName() for b in buttons])
+                for button in buttons:
+                    old = NAMES[button.objectName()][0 if state == "full" else 1]
+                    self.assertEqual(old, button.property("label"))
+                    self.assertEqual((44.0, 44.0), (button.width(), button.height()))
+                    self.assertEqual(0, button.property("color").alpha())            # ghost at rest
+                    icon, = [it for it in button.childItems() if kind(it) == "FaceIcon"]
+                    self.assertEqual((20.0, 20.0), (icon.width(), icon.height()))
+                    self.assertNotEqual("", icon.property("path"))
+                    self.assertEqual([], [t for t in walk(button) if kind(t) == "QQuickText"])  # no text caption
+        # the scan: every IconButton in the header carries a label, and the button names itself with it
+        source = (QML / "Header.qml").read_text(encoding="utf-8")
+        blocks = re.findall(r"IconButton \{(.*?)\n        \}", source, re.S)
+        self.assertEqual(2, len(blocks))
+        for block in blocks:
+            self.assertRegex(block, r'objectName: "\w+Button"')
+            self.assertRegex(block, r'label: .*"[^"]+"')
+        self.assertIn("Accessible.name: label\n", (QML / "IconButton.qml").read_text(encoding="utf-8"))
+
+    def test_each_click_emits_its_one_signal(self) -> None:                          # negative 2
+        win, _face = self.open(1920, 1080, True)
+        header = self.find(win, "header")
+        toggled = QSignalSpy(header, SIGNAL("fullToggled()"))
+        shrunk = QSignalSpy(header, SIGNAL("shrink()"))
+        QTest.mouseClick(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         self.centre(self.find(win, "fullButton")))
+        self.settle(win)
+        self.assertEqual((1, 0, "reader"), (toggled.count(), shrunk.count(), win.property("shellState")))
+        QTest.mouseClick(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         self.centre(self.find(win, "shrinkButton")))
+        self.settle(win)
+        self.assertEqual((1, 1, "ring"), (toggled.count(), shrunk.count(), win.property("shellState")))
+
+    def test_hover_shows_the_tooltip_and_the_ghost_fill(self) -> None:               # acc 1 tooltip, F49
+        win, _face = self.open(1920, 1080, True)
+        button = self.find(win, "fullButton")
+        QTest.mouseMove(win, self.centre(button))
+        QTest.qWait(100)
+        self.assertGreater(button.property("color").alpha(), 0)
+        tips = [it for it in walk(win.contentItem())
+                if it.isVisible() and it.property("text") == "Pencereye dön" and kind(it) == "QQuickText"]
+        self.assertEqual(1, len(tips))
+        QTest.mouseMove(win, self.centre(self.find(win, "header")))
+        QTest.qWait(100)
+        self.assertEqual(0, button.property("color").alpha())
+
+    def test_no_topic_or_search_button_is_drawn(self) -> None:                        # acc 2, acc 3 (K41)
+        for state, win, _face in self.states():
+            with self.subTest(state=state):
+                header = self.find(win, "header")
+                owners = [owner(it) for it in walk(header) if it.inherits("QQuickMouseArea")]
+                self.assertNotIn(None, owners)                                # only the buttons and the mark
+                self.assertEqual(["fullButton", "shrinkButton"],
+                                 [o.objectName() for o in owners if kind(o) == "IconButton"])
+                names = [it.objectName().lower() for it in walk(header)]
+                self.assertFalse([n for n in names if "search" in n or "topic" in n or "ara" == n])
+
+    def test_an_unknown_icon_draws_nothing(self) -> None:                             # FaceIcon contract
+        win, _face = self.open(1920, 1080, True)
+        button = self.find(win, "shrinkButton")
+        icon, = [it for it in button.childItems() if kind(it) == "FaceIcon"]
+        shape, = icon.childItems()
+        self.assertTrue(shape.isVisible())
+        for name in ("nope", "", "constructor", "x" * 10_000):
+            with self.subTest(name=name[:12]):
+                button.setProperty("icon", name)
+                QTest.qWait(20)
+                self.assertEqual(("", False), (icon.property("path"), shape.isVisible()))
+        button.setProperty("icon", "ring")
+        QTest.qWait(20)
+        self.assertTrue(shape.isVisible())
+
+    def test_canvas_gaps_and_paddings(self) -> None:                                  # F3
+        for state, win, _face in self.states():
+            with self.subTest(state=state):
+                header = self.find(win, "header")
+                first = self.find(win, "focusLabel" if state == "full" else "headerMark")
+                dot, word, tag = (self.find(win, n) for n in ("statusDot", "statusWord", "sampleTag"))
+                self.assertEqual(24.0 if state == "full" else 20.0, self.left(first) - self.left(header))
+                self.assertEqual((6.0, 6.0), (dot.width(), dot.height()))
+                self.assertEqual(8.0, self.left(word) - self.left(dot) - dot.width())
+                self.assertEqual(word.property("color"), tag.property("color"))      # both text3
+                full_b, shrink_b = self.find(win, "fullButton"), self.find(win, "shrinkButton")
+                self.assertEqual(8.0, self.left(shrink_b) - self.left(full_b) - full_b.width())
+                self.assertEqual(8.0, self.left(header) + header.width() - self.left(shrink_b) - shrink_b.width())
+
+    def test_label_room_comes_from_sibling_sizes(self) -> None:                       # ESKİ (a)
+        win, _face = self.open(1920, 1080, True)
+        self.assertTrue(win.go("reader"))
+        self.settle(win)
+        header = self.find(win, "header")
+        word, tag = self.find(win, "statusWord"), self.find(win, "sampleTag")
+        expected = (header.width() - 20 - (28 + 8) - 8 - 6 - 8 - word.property("implicitWidth")
+                    - (8 + tag.property("implicitWidth")) - 8 - (44 + 8 + 44) - 8)
+        self.assertAlmostEqual(max(0.0, expected), header.property("labelRoom"), delta=0.01)
+
+    def test_static_contract(self) -> None:
+        for name, clickable in (("Header.qml", ("fullButton", "shrinkButton")), ("IconButton.qml", ()),
+                                ("FaceIcon.qml", ())):
+            with self.subTest(name):
+                text = (QML / name).read_text(encoding="utf-8")
+                self.assertEqual([], qml_contract.check(text, clickable))
+                self.assertNotRegex(text, r"console\.|Timer|onPressAndHold|Qt\.openUrlExternally")
+        self.assertNotIn("MouseArea", (QML / "FaceIcon.qml").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
