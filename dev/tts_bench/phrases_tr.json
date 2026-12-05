@@ -1,0 +1,12 @@
+[
+  {"id": "01", "kind": "greeting", "text": "Günaydın, bugün hava güneşli ve hafif rüzgârlı görünüyor."},
+  {"id": "02", "kind": "number", "text": "Kuyrukta 3 iş bekliyor, en eskisi 45 dakika önce eklendi."},
+  {"id": "03", "kind": "date", "text": "Toplantı 14.03.2027 Pazartesi günü saat 09:30'da başlıyor."},
+  {"id": "04", "kind": "abbreviation", "text": "TBMM oturumu bitince TRT haberlerini özetleyip PDF olarak kaydet."},
+  {"id": "05", "kind": "question", "text": "Akşam yemeğinden önce yürüyüşe çıkmak ister misin?"},
+  {"id": "06", "kind": "number", "text": "Faturanın toplamı 1.284,50 lira ve %18 KDV dahil."},
+  {"id": "07", "kind": "turkish letters", "text": "Ağaçların gölgesinde ılık çayını içen çocuk şarkı söylüyordu."},
+  {"id": "08", "kind": "question", "text": "Dünkü test raporunu Salih'e gönderdin mi, yoksa yarına mı kaldı?"},
+  {"id": "09", "kind": "long", "text": "Bu akşam eve döndüğünde önce çamaşır makinesini çalıştır, sonra mutfaktaki bulaşıkları yıka, ardından yarınki sunum için hazırladığın notları bir kez daha gözden geçir ve her şey bittiğinde bana kısa bir mesajla haber ver ki planı birlikte son haline getirelim."},
+  {"id": "10", "kind": "command", "text": "JARVIS, bütün bildirimleri bir saatliğine sessize al."}
+]
