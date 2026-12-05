@@ -56,7 +56,7 @@ KIND = {"dispatch": "başladı", "finish": "bitti", "ci_result": "CI", "push": "
 CI_TR = {"success": "yeşil", "failure": "kırmızı", "cancelled": "iptal", "timed_out": "zaman aşımı"}
 READER_TR = {"needs_orchestrator": "orkestratör", "needs_salih": "Salih", "stalled": "takıldı",
              "pass": "geçti", "fail": "kaldı", "blocked": "takıldı"}
-ID_RE = re.compile(r"^[A-Za-z0-9_.:+-]{1,40}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,40}$")   # no ":" (F3: "D:x" is a drive-relative path)
 
 # ---------------------------------------------------------------- small helpers
 
@@ -64,6 +64,10 @@ def num(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     if v != v or v in (float("inf"), float("-inf")):
+        return None
+    try:
+        float(v)  # an int past float range (10**400) would raise OverflowError in later arithmetic
+    except OverflowError:
         return None
     return v
 
@@ -100,6 +104,7 @@ def clean(v, cap):
     if v is None:
         return None
     s = v if isinstance(v, str) else str(v)
+    s = s.encode("utf-8", "replace").decode("utf-8")  # lone surrogates -> "?", else the final encode raises
     s = _URL.sub("…", s)
     s = _WINPATH.sub("…", s)
     s = _BACKSLASH.sub("…", s)
@@ -118,7 +123,10 @@ def clean_id(v):
     if s is None:
         return None
     s = s.strip()
-    return s if ID_RE.match(s) else clean(s, 40)
+    # F2: an id check()'s secret walk would reject goes through clean() too, so build() never blanks the board
+    if ID_RE.match(s) and not _SECRET_CHECK.search(s) and not _LONG_RUN.search(s):
+        return s
+    return clean(s, 40)
 
 
 def parse_time(v):
@@ -132,11 +140,11 @@ def parse_time(v):
         return None
     try:
         d = dt.datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
-    except ValueError:
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=TZ)
+        return d.astimezone(TZ)  # OverflowError past year 1..9999 after the shift
+    except (ValueError, OverflowError):
         return None
-    if d.tzinfo is None:
-        d = d.replace(tzinfo=TZ)
-    return d.astimezone(TZ)
 
 
 def iso(d):
@@ -147,7 +155,7 @@ def load_json(path):
     try:
         with open(path, encoding="utf-8-sig") as fh:
             return json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -173,7 +181,7 @@ def tail_lines(path, n):
 
 def report_status(root, sid):
     """First line of build/reports/<ID>.md -> 'PASS' / 'GREEN' / ... or None (missing = not done)."""
-    if not ID_RE.match(sid or "") or sid in (".", ".."):
+    if not isinstance(sid, str) or not ID_RE.match(sid) or sid in (".", ".."):
         return None
     try:
         with open(os.path.join(root, "build", "reports", sid + ".md"), encoding="utf-8", errors="replace") as fh:
@@ -272,7 +280,7 @@ def build(root, now, write_samples=True):
     for line in tail_lines(os.path.join(B, "conveyor", "events.jsonl"), EVENT_TAIL):
         try:
             e = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(e, dict) and isinstance(e.get("event"), str):
             events.append(e)
@@ -289,9 +297,9 @@ def build(root, now, write_samples=True):
             return done_cache[sid]
         rec = lanes.get(sid)
         if rec is not None:
-            r = rec.get("status") in DONE
+            r = as_str(rec.get("status")) in DONE   # as_str: a list/dict status is unhashable
         else:
-            r = report_status(root, sid) in REPORT_DONE or sb.get(sid) in DONE
+            r = report_status(root, sid) in REPORT_DONE or as_str(sb.get(sid)) in DONE
         done_cache[sid] = r
         return r
 
@@ -313,7 +321,10 @@ def build(root, now, write_samples=True):
     pace_st = as_dict(status.get("pace"))
     err = status.get("last_error") or pace_st.get("error")
     if isinstance(err, dict):
-        err = err.get("message") or json.dumps(err, ensure_ascii=False)
+        try:
+            err = err.get("message") or json.dumps(err, ensure_ascii=False)
+        except (ValueError, RecursionError):
+            err = "hata okunamadı"
     conveyor = {
         "alive": alive,
         "paused": status.get("paused") is True,
@@ -337,7 +348,7 @@ def build(root, now, write_samples=True):
             for line in fh:
                 try:
                     o = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 t, p = parse_time(as_dict(o).get("t")), num(as_dict(o).get("pct"))
                 if t and p is not None:
@@ -372,7 +383,7 @@ def build(root, now, write_samples=True):
             for line in reversed(fh.read().decode("utf-8", "replace").splitlines()):
                 try:
                     row = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(row, dict) and isinstance(as_dict(row.get("seven_day")).get("end"), (int, float)):
                     meas_at, meas_src = parse_time(row.get("end")), "hat bitişi"
@@ -391,7 +402,7 @@ def build(root, now, write_samples=True):
             ws = parse_time(pace_cfg.get("window_start"))
             if ws:
                 plan_pct = round(min(100.0, max(0.0, 100 * (now - ws).total_seconds() / 86400 / num(pace_cfg["days"]))), 1)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         plan_pct = None
     usage = {
         "pct": pct,
@@ -601,7 +612,7 @@ def build(root, now, write_samples=True):
         t = parse_time(rec.get("finished_ts"))
         if t and midnight <= t <= now + dt.timedelta(minutes=5):
             fin += 1
-            if rec.get("status") in PASSED:
+            if as_str(rec.get("status")) in PASSED:
                 passed += 1
 
     board = {
@@ -874,7 +885,7 @@ def _head_info(path):
                     break
                 try:
                     d = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(d, dict):
                     continue
@@ -941,7 +952,7 @@ def lane_live(board, now):
                 for line in fh:
                     try:
                         d = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(d, dict) or d.get("type") != "assistant":
                         continue
@@ -956,7 +967,7 @@ def lane_live(board, now):
                             tools += 1
                     u = m.get("usage")
                     if isinstance(u, dict):
-                        row = {k: as_int(u.get(k)) or 0 for k in _TOK_FIELDS}
+                        row = {k: max(0, as_int(u.get(k)) or 0) for k in _TOK_FIELDS}   # F2: check() rejects < 0
                         mid = m.get("id") or d.get("uuid")
                         old = msgs.get(mid)
                         if old is None or row["output_tokens"] >= old["output_tokens"]:
@@ -976,7 +987,7 @@ def lane_live(board, now):
             for line in reversed(tail):
                 try:
                     d = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(d, dict) or d.get("type") != "assistant":
                     continue
@@ -1107,6 +1118,14 @@ def bot_state(root, now):
 
 
 def main(argv=None):
+    try:
+        return _main(argv)
+    except Exception as e:  # F1 backstop: a typed refusal, never a traceback or a partial board
+        print(f"BOARD BUILD FAILED (nothing printed): {type(e).__name__}", file=sys.stderr)
+        return 1
+
+
+def _main(argv):
     ap = argparse.ArgumentParser(description="JARVIS conveyor board for the Pano 'Konveyör' tab (read-only).")
     ap.add_argument("repo_root", nargs="?", help="JARVIS checkout (the folder that holds build/)")
     ap.add_argument("--check", metavar="FILE", help="validate a board file and exit")
@@ -1118,7 +1137,7 @@ def main(argv=None):
         try:
             with open(args.check, encoding="utf-8-sig") as fh:
                 board = json.load(fh)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RecursionError) as e:
             print(f"BOARD CHECK FAILED: cannot read {args.check}: {e.__class__.__name__}", file=sys.stderr)
             return 1
         errs = check(board)
