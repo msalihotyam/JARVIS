@@ -1,6 +1,6 @@
 import QtQuick
 
-// FACEBAR1: the listening waveform. Bars come from face.levels (0-1, newest last); a flat line when the
+// FACEBAR1 + FACECILA5: the listening waveform (frame 2: accent bars, up to 32 px). Bars come from face.levels (0-1, newest last); a flat line when the
 // list is empty or motion is reduced. Values outside 0-1 or not numbers are drawn clamped, never trusted.
 Item {
     id: wave
@@ -18,7 +18,8 @@ Item {
         }
         return out
     }
-    implicitHeight: t.type_turn_line
+    readonly property real tall: t.space_16 * 2                   // 32 px tallest bar (FACETOKENS1 EK)
+    implicitHeight: t.space_20 * 2                               // 40 px row (FACETOKENS1 EK)
 
     Rectangle {
         objectName: "waveFlat"
@@ -39,9 +40,9 @@ Item {
                 required property var modelData
                 anchors.verticalCenter: parent.verticalCenter
                 width: wave.bar
-                height: Math.max(2, modelData * wave.height)
+                height: Math.max(2, modelData * Math.min(wave.height, wave.tall))
                 radius: wave.bar / 2
-                color: wave.t.color_text2
+                color: wave.t.color_accent
             }
         }
     }

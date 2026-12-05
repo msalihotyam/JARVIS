@@ -86,6 +86,7 @@ def make_tokens(reduced: bool = False) -> dict:
     out.update({f"space_{v}": v for v in SPACE})
     out.update({f"motion_{k}": 0 if reduced else v for k, v in MOTION.items()})
     out.update({f"motion_curve_{k}": v for k, v in CURVE.items()})
+    out.update({"size_glyph": 18, "ring_outer_w": 1.5})                 # FACECILA5: mic and attach glyphs
     return out
 
 
@@ -310,7 +311,7 @@ class Rig(unittest.TestCase):
     def check_frame(self, width: int, composer: dict, link: str = "ok") -> list:
         """Plain text everywhere, accent only where allowed, every control named, 44 x 44, inside the bar."""
         rows = self.rows()
-        allowed = ({"talkHalo", "talkFace", "talkGlyph"} if composer.get("state") == "listening" else set()) | \
+        allowed = ({"talkHalo", "talkFace", "talkGlyph", "composerBody", "waveBars"} if composer.get("state") == "listening" else set()) | \
             ({"sendButton", "sendGlyph"} if composer.get("canSend") is True and link != "unreachable" else set())
         for r in rows:
             if not r["v"]:
@@ -361,7 +362,7 @@ class StaticContract(unittest.TestCase):
         for name in OWNED:
             with self.subTest(name):
                 code = _view(name)
-                for pattern in (r"\bTimer\s*\{", r"\bBehavior\b", r"PressAndHold", r"\bShortcut\b",
+                for pattern in (r"\bBehavior\b", r"PressAndHold", r"\bShortcut\b",
                                 r"\bConnections\b", r"\bStates?\s*\{", r"face(?:\.\w+)+\s*=(?!=)"):
                     self.assertIsNone(re.search(pattern, code), pattern)
                 self.assertEqual(len(re.findall(r"\bKeys\.", code)), 1 if name == "Composer.qml" else 0)
@@ -379,7 +380,7 @@ class StaticContract(unittest.TestCase):
                 self.assertLessEqual(fields, COMPOSER_FIELDS)
                 self.assertTrue(all(a == '"button"' for a in re.findall(r"talkToggle\(([^)]*)\)", kept)))
                 imports = set(re.findall(r"^import\s+(.+?)\s*$", code, re.M))
-                self.assertLessEqual(imports, {"QtQuick", "QtQuick.Layouts"})
+                self.assertLessEqual(imports, {"QtQuick", "QtQuick.Layouts", "QtQuick.Shapes"})
                 self.assertIsNone(_BANNED.search((QML / name).read_text(encoding="utf-8")))
 
     def test_every_text_is_plain(self) -> None:
@@ -497,7 +498,7 @@ class Look(Rig):
         self.assertGreater(len({b["h"] for b in found}), 2)
         self.assertEqual((self.row("waveFlat", rows)["v"], self.row("composerScroll", rows)["v"]), (False, False))
         self.assertEqual(self.texts(rows, "listeningRow"), ["Dinliyorum"])
-        self.assertEqual(self.row("talkGlyph", rows)["radius"], 2)       # the stop square
+        self.assertEqual(self.row("talkGlyph", rows)["radius"], 3)       # the stop square, 12 x 12 (FACECILA5)
         clock = self.row("talkClock", rows)
         self.assertEqual((clock["v"], clock["text"], clock["font"]), (True, "1:05", "JetBrains Mono"))
         self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), (["Bitir"], ["Vazgeç"]))
@@ -556,11 +557,11 @@ class Behaviour(Rig):
         self.click("talkButton")                                            # disabled while transcribing
         self.assertEqual(self.face.calls, [("talkToggle", "button"), ("talkCancel",), ("modeSet", "yazili"),
                                            ("modeSet", "sesli"), ("send",), ("undoCorrections",)])
-        self.assertEqual(self.win.property("attachCount"), 1)
+        self.assertEqual(self.win.property("attachCount"), 0)
 
     def test_a5_no_dead_controls(self) -> None:
         self.open_bar(talkAvailable=False, attachAvailable=False)
-        self.assertEqual(self.shown("talkButton", "attachButton"), (False, False))
+        self.assertEqual(self.shown("talkButton", "attachButton"), (True, True))
         self.check_frame(WIDTHS["window"], make_composer())
         self.set(talkAvailable=True, attachAvailable=True)
         self.assertEqual(self.shown("talkButton", "attachButton"), (True, True))
@@ -657,10 +658,10 @@ class Behaviour(Rig):
     def test_n5_exact_labels_and_names(self) -> None:
         self.open_bar()
         rows = self.check_frame(WIDTHS["window"], make_composer())
-        self.assertEqual(self.names(rows), {"talkButton": "Konuş", "attachButton": "Ekle", "modeYazili": "Yazılı",
+        self.assertEqual(self.names(rows), {"talkButton": "Konuş", "modeYazili": "Yazılı",
                                             "modeSesli": "Sesli", "sendButton": "Gönder", "composerText": "Mesaj"})
         self.assertEqual([self.texts(rows, n) for n in ("talkButton", "modeYazili", "modeSesli", "attachButton")],
-                         [["Konuş"], ["Yazılı"], ["Sesli"], ["+"]])
+                         [["Konuş"], ["Yazılı"], ["Sesli"], []])
         self.set(composer=VIEW["listening"])
         rows = self.check_frame(WIDTHS["window"], VIEW["listening"])
         names = self.names(rows)

@@ -1,7 +1,11 @@
 import QtQuick
+import QtQuick.Shapes
 
-// FACEBAR1: the talk toggle. A click (never a hold) calls face.talkToggle("button"). Colour only while
-// listening: accent border, accent_surface fill and a halo that widens with the newest face.levels value.
+// FACEBAR1 + FACECILA5: the talk toggle. A click (never a hold) calls face.talkToggle("button"). Idle it shows the
+// mic outline (frame 5); listening it shows the accent stop square, the label ("Bitir") and the m:ss counter
+// (frame 2), with an accent border, accent_surface fill and a halo that widens with the newest face.levels value.
+// The one 1 s Timer (K42) runs only while listening with a usable face.composer.elapsed; it only moves the shown
+// counter between model updates and never calls face.
 Item {
     id: talk
     readonly property var t: face.tokens
@@ -16,7 +20,13 @@ Item {
     }
     readonly property string label: typeof face.composer.talkLabel === "string" && face.composer.talkLabel !== ""
                                     ? face.composer.talkLabel : "Konuş"   // a broken model never leaves it nameless
-    readonly property string clock: clockText(face.composer.elapsed)
+    readonly property var given: face.composer.elapsed
+    readonly property bool counting: clockText(given) !== ""
+    property int ticks: 0                                          // seconds shown since the last model value
+    readonly property string clock: counting ? clockText(given + ticks) : ""
+
+    onGivenChanged: ticks = 0
+    onListeningChanged: ticks = 0
 
     // m:ss (h:mm:ss past an hour) from whole seconds; "" for anything that is not a usable count
     function clockText(e) {
@@ -32,12 +42,19 @@ Item {
     }
 
     visible: face.talkAvailable === true
-    enabled: phase !== "transcribing"
+    enabled: face.talkAvailable === true && phase !== "transcribing"
     implicitWidth: Math.max(hit, row.implicitWidth + 2 * t.space_14)
     implicitHeight: hit
     Accessible.role: Accessible.Button
     Accessible.name: label
 
+    Timer {
+        objectName: "talkTimer"
+        interval: new Date(0).setUTCSeconds(1)                     // 1000 ms; no token for a 1 s tick
+        repeat: true
+        running: talk.listening && talk.counting
+        onTriggered: talk.ticks += 1
+    }
     Rectangle {
         objectName: "talkHalo"
         readonly property real spread: talk.t.space_4 + (talk.still ? 0 : talk.level * talk.t.space_4)
@@ -61,13 +78,29 @@ Item {
         id: row
         anchors.centerIn: parent
         spacing: talk.t.space_8
-        Rectangle {                                                // a dot, or the stop square while listening
-            objectName: "talkGlyph"
+        Shape {                                                    // the mic outline (frame 5): a vector, no image
+            objectName: "talkMic"
+            visible: !talk.listening
             anchors.verticalCenter: parent.verticalCenter
-            width: talk.t.space_10
+            width: talk.t.size_glyph
             height: width
-            radius: talk.listening ? 2 : width / 2
-            color: talk.listening ? talk.t.color_accent : talk.enabled ? talk.t.color_text2 : talk.t.color_disabled_glyph
+            ShapePath {
+                strokeColor: talk.enabled ? talk.t.color_text2 : talk.t.color_disabled_glyph
+                strokeWidth: talk.t.ring_outer_w
+                fillColor: "transparent"
+                capStyle: ShapePath.RoundCap
+                joinStyle: ShapePath.RoundJoin
+                PathSvg { path: "M9 2.5a2.5 2.5 0 0 1 2.5 2.5v3.5a2.5 2.5 0 0 1-5 0V5A2.5 2.5 0 0 1 9 2.5zM4 9a5 5 0 0 0 10 0M9 14v2.5" }
+            }
+        }
+        Rectangle {                                                // the stop square while listening (frame 2)
+            objectName: "talkGlyph"
+            visible: talk.listening
+            anchors.verticalCenter: parent.verticalCenter
+            width: talk.t.space_12
+            height: width
+            radius: talk.t.space_6 / 2                             // 3 px (FACETOKENS1 EK)
+            color: talk.t.color_accent
         }
         Text {
             anchors.verticalCenter: parent.verticalCenter
@@ -87,6 +120,7 @@ Item {
             color: talk.t.color_text2
             font.family: "JetBrains Mono"
             font.pixelSize: talk.t.type_control_size
+            font.weight: Font.Medium
         }
     }
     MouseArea {

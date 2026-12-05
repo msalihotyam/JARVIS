@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_cila5_qml.Acceptance": 8.0,
+    "tests.test_face_cila5_qml.Contract": 1.0,
+    "tests.test_face_cila5_qml.Negative": 8.0
+  }
+}

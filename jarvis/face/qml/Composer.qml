@@ -137,7 +137,7 @@ Item {
                 radius: bar.t.radius_composer
                 color: bar.t.color_surface1
                 border.width: 1
-                border.color: bar.t.color_line2
+                border.color: bar.listening ? bar.t.color_accent_line : bar.t.color_line2   // frame 2
                 Rectangle {                                         // faint top highlight
                     objectName: "composerHighlight"
                     x: bar.t.radius_composer
@@ -334,6 +334,7 @@ Item {
                             spacing: bar.t.space_6
                             TalkButton {
                                 objectName: "talkButton"
+                                visible: bar.variant !== "mini" || face.talkAvailable === true   // frame 5: always there, dim when off
                             }
                             TextButton {
                                 id: cancelTalk
@@ -342,13 +343,26 @@ Item {
                                 label: "Vazgeç"
                                 onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
                             }
-                            TextButton {
+                            Item {                                          // FACECILA5: the attach slot FACEATTCHIP1 fills; inert (K41)
                                 objectName: "attachButton"
-                                visible: face.attachAvailable === true && bar.variant !== "mini"
-                                label: "+"
-                                accessibleName: "Ekle"
-                                size: bar.t.type_h2_size
-                                onActivated: bar.attachRequested()
+                                visible: bar.variant !== "mini"                         // mini unchanged: never shown there
+                                enabled: false
+                                implicitWidth: bar.hit
+                                implicitHeight: bar.hit
+                                Accessible.role: Accessible.Button
+                                Accessible.name: "Dosya, görsel ya da ekran görüntüsü ekle"
+                                Rectangle {                                 // the plus, 11 px arms at the stroke width
+                                    anchors.centerIn: parent
+                                    width: bar.t.space_10 + 1
+                                    height: bar.t.ring_outer_w
+                                    color: bar.t.color_disabled_glyph
+                                }
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: bar.t.ring_outer_w
+                                    height: bar.t.space_10 + 1
+                                    color: bar.t.color_disabled_glyph
+                                }
                             }
                             Item {
                                 Layout.fillWidth: true
