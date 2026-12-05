@@ -1,4 +1,5 @@
 import ast
+import builtins
 import importlib.abc
 import importlib.util
 import os
@@ -327,8 +328,9 @@ class NegativeTest(Base):
             return found
         return found + [("dir symlink", lambda target, at: os.symlink(target, at, target_is_directory=True))]
 
-    def assert_folder_swap_refused(self, swap_at):
-        """swap_at(link) installs a link to an outside folder at some point of the run; nothing may land there."""
+    def assert_folder_swap_refused(self, swap_at, residue=()):
+        """swap_at(link) installs a link to an outside folder at some point of the run; nothing but residue
+        (empty files the run created before it could notice) may land there."""
         (self.audio / "01.wav").touch()
         outside = self.folder / "outside"
         outside.mkdir(exist_ok=True)
@@ -341,15 +343,21 @@ class NegativeTest(Base):
                                     undo.append(at)))
                 try:
                     self.assertRaises(run.OutRefused, self.run_table, ["a"])
-                    self.assertEqual(list(outside.iterdir()), [])  # no folder, no out.csv, no rows outside
+                    self.assertEqual(sorted(path.name for path in outside.iterdir()), list(residue))
+                    self.assertEqual([path.stat().st_size for path in outside.iterdir()], [0] * len(residue))  # no rows
                     self.assertEqual(self.log.count("transcribe:a:01.wav"), 1)  # only the warm-up ran
                     self.assertEqual(self.log[-1], "close:a")
                 finally:
+                    for path in outside.iterdir():
+                        path.unlink()
                     for at in undo:
                         drop_link(at)
                         at.with_name(at.name + "-real").rename(at)
                     for leftover in self.out_dir.iterdir():  # a private folder swapped for a link stays behind
-                        drop_link(leftover) if leftover.is_symlink() or leftover.is_junction() else leftover.rmdir()
+                        if leftover.is_symlink() or leftover.is_junction():
+                            drop_link(leftover)
+                        else:  # a file only when the guard under test is broken; keep that failure readable
+                            leftover.rmdir() if leftover.is_dir() else leftover.unlink()
         self.assertTrue(links or sys.platform != "win32")
 
     def test_output_folder_swapped_for_a_link_during_model_load_gets_nothing(self):
@@ -388,6 +396,29 @@ class NegativeTest(Base):
                 hook = {}
                 with patch.object(tempfile, "mkdtemp", side_effect=lambda *a, **k: hook["now"](*a, **k)):
                     self.assert_folder_swap_refused(lambda swap: hook.update(now=make(swap)))
+
+    def test_folder_swapped_at_the_exclusive_open_gets_no_rows(self):
+        def swap_private(swap, private):  # the private folder becomes a link just before out.csv is made
+            swap(private)
+
+        def swap_folder(swap, private):  # build/stt_bench becomes a link whose target has the private folder's name
+            swap(self.out_dir)
+            (self.out_dir / private.name).mkdir()
+
+        # the open itself lands an empty out.csv in the link target; no stdlib handle-relative create on Windows.
+        # Under a swapped build/stt_bench the private folder's cleanup removes it again through the link.
+        for make, residue in ((swap_private, ["out.csv"]), (swap_folder, [])):
+            with self.subTest(make.__name__):
+                hook = {}
+
+                def opener(file, mode="r", *args, make=make, hook=hook, **kwargs):
+                    if mode == "x":
+                        make(hook.pop("swap"), Path(file).parent)
+                    return builtins.open(file, mode, *args, **kwargs)
+
+                with patch.object(run, "open", create=True, side_effect=opener):
+                    self.assert_folder_swap_refused(lambda swap, hook=hook: hook.update(swap=swap), residue=residue)
+                self.assertEqual(hook, {})  # the swap ran in every plant
 
     def make_read_only(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
