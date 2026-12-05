@@ -1,0 +1,302 @@
+"""PANOBOARD1: scripts/conveyor_board.py against a fake build/conveyor tree in a temp dir.
+
+Never reads the real build/, data/ or the user's .claude folder; the clock is always fixed.
+"""
+import builtins
+import datetime as dt
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests import adversarial
+from tests.adversarial import HOSTILE_JSON
+
+_SPEC = importlib.util.spec_from_file_location(
+    "conveyor_board", Path(__file__).resolve().parents[1] / "scripts" / "conveyor_board.py")
+board_mod = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(board_mod)
+
+NOW_ISO = "2026-12-03T12:00:00+03:00"
+NOW = board_mod.parse_time(NOW_ISO)
+DIRTY = ("fix C:\\Users\\someone\\notes\\plan.txt via https://example.com/x?y=1 "
+         "sk-ant-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF /home/someone/.ssh/id_rsa "
+         "ref Zq9xY8wV7uT6sR5qP4oN3mL2kJ1iH0gF9eD8")
+LEAKS = ("C:\\Users", "someone", "example.com", "sk-ant", "/home/", "id_rsa", "abcdefghijklmnop",
+         "Zq9xY8wV7uT6sR5qP4oN3mL2kJ1iH0gF9eD8")
+SETTINGS = ("pager.json", "push.settings.json", "lanes.settings.json")
+EVENTS = [
+    {"event": "dispatch", "lane": "RUN1", "model": "opus", "effort": "high", "ts": "2026-12-03T11:00:00"},
+    "this line is not json {",
+    {"event": "finish", "lane": "DONE1", "status": "PASS", "ts": "2026-12-03T09:00:00"},
+    {"event": "error", "message": DIRTY, "ts": "2026-12-03T11:30:00"},
+    {"event": "pace", "usage_pct": 38, "ts": "2026-12-03T08:00:00"},
+]
+
+
+def make_tree(root):
+    """A small but full fake build/conveyor tree under root."""
+    conv = Path(root, "build", "conveyor")
+    conv.mkdir(parents=True)
+    Path(root, "build", "reports").mkdir()
+    Path(root, "build", "pano").mkdir()  # so a sample write would land, and the no-write tests can see it
+    put =lambda name, obj: (conv / name).write_text(json.dumps(obj), encoding="utf-8")  # noqa: E731
+    put("status.json", {"updated_at": "2026-12-03T11:59:00", "paused": False, "usage_pct": 40, "last_error": DIRTY,
+                        "pace": {"max_lanes": 3}, "memory": {"free_gb": 8.5, "commit_pct": 60},
+                        "attention": [{"id": "ATT1", "reason": "blocked", "since": "2026-12-03T10:00:00"}]})
+    put("lanes.json", {"RUN1": {"started_at": "2026-12-03T11:00:00", "model": "opus", "effort": "high",
+                                "files": ["scripts/a.py"]},
+                       "DONE1": {"finished": True, "finished_ts": "2026-12-03T09:00:00", "status": "PASS"}})
+    put("backlog.json", {"slices": [
+        {"id": "RUN1", "title": "run one", "tier": "T1"},
+        {"id": "Q1", "title": DIRTY, "approved": True, "model": "sonnet", "effort": "low", "tier": "T1",
+         "files": ["scripts/b.py"]},
+        {"id": "Q2", "title": "q two", "approved": True, "depends_on": ["Q1"]},
+        {"id": "INT9", "title": "int nine", "approved": True, "depends_on": ["RUN1", "DONE1"]},
+    ]})
+    put("pace.json", {"min_lanes": 1, "max_commit_pct": 85, "min_free_mem_gb": 4, "test_pool_tokens": 6,
+                      "mode": "paced", "days": 7, "window_start": "2026-11-27T22:00:00"})
+    for name in SETTINGS:
+        put(name, {"token": "must-never-be-read"})
+    lines = [e if isinstance(e, str) else json.dumps(e) for e in EVENTS]
+    (conv / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    Path(root, "build", "reports", "DONE1.md").write_text("STATUS: PASS\n", encoding="utf-8")
+    return conv
+
+
+def snapshot(root):
+    return {p: p.read_bytes() for p in Path(root).rglob("*") if p.is_file()}
+
+
+class _Frozen(dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
+FROZEN_DT = types.SimpleNamespace(**{**vars(dt), "datetime": _Frozen})
+
+
+class TreeCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.conv = make_tree(self.root)
+        home = Path(self.root, "home")
+        home.mkdir()
+        env = mock.patch.dict(os.environ, {"USERPROFILE": str(home), "HOME": str(home)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_main(self, argv):
+        out, err = io.TextIOWrapper(io.BytesIO(), encoding="utf-8"), io.StringIO()
+        with mock.patch.object(board_mod.sys, "stdout", out), mock.patch.object(board_mod.sys, "stderr", err):
+            code = board_mod.main(argv)
+            out.flush()
+        return code, out.buffer.getvalue().decode("utf-8"), err.getvalue()
+
+    def cli_board(self, *extra):
+        code, out, err = self.run_main([self.root, "--now", NOW_ISO, *extra])
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+
+NONE = type(None)
+STR_N, NUM_N, INT_N = (str, NONE), (int, float, NONE), (int, NONE)
+# CONVBOARDMAP1 section 4: fields present on every write, with the types its field table documents.
+SECTION4 = {
+    "conveyor": {"alive": (bool,), "paused": (bool,), "error": STR_N, "band": (str,), "lanes_max": INT_N,
+                 "lanes_min": INT_N, "seen": STR_N},
+    "usage": {"pct": NUM_N, "measured_at": STR_N, "measured_by": STR_N, "plan_pct": NUM_N, "reset_at": (str,),
+              "hours_to_reset": NUM_N, "rate_pct_per_h": NUM_N, "projected_pct_at_reset": NUM_N},
+    "memory": {"free_gb": NUM_N, "commit_pct": NUM_N, "hold": (bool,), "limit_commit_pct": NUM_N,
+               "min_free_gb": NUM_N, "seen": STR_N},
+    "tests": {"pool_used": INT_N, "pool_total": INT_N, "ui_lock": STR_N},
+    "today": {"finished": (int,), "passed": (int,)},
+}
+SECTION4_ITEMS = {
+    "lanes": {"id": (str,), "title": (str,), "model": STR_N, "effort": STR_N, "tier": STR_N, "wave": STR_N,
+              "started": (str,), "activity": (str,)},
+    "queue": {"id": (str,), "title": (str,), "model": STR_N, "effort": STR_N, "tier": STR_N, "state": STR_N,
+              "wait_on": (list,), "conflict": STR_N, "why": (str,)},
+    "attention": {"id": (str,), "reason": (str,), "since": STR_N},
+    "events": {"time": (str,), "lane": STR_N, "kind": (str,), "status": STR_N},
+}
+TOP_KEYS = ("v", "updated", "conveyor", "usage", "memory", "tests", "lanes", "queue", "waves", "attention",
+            "events", "today")
+
+
+class BuildTests(TreeCase):
+    def board(self):
+        return board_mod.build(self.root, NOW, write_samples=False)
+
+    def assert_typed(self, obj, field, kinds, where):
+        self.assertIn(field, obj, where)
+        v = obj[field]
+        self.assertIsInstance(v, kinds, f"{where}.{field}={v!r}")
+        if bool not in kinds:
+            self.assertNotIsInstance(v, bool, f"{where}.{field}")
+
+    def test_build_output_passes_check(self):
+        self.assertEqual(board_mod.check(self.board()), [])
+
+    def test_cli_board_passes_check_and_has_jarvis(self):
+        board = self.cli_board()
+        self.assertEqual(board_mod.check(board), [])
+        self.assertIsInstance(board["jarvis"]["open_ok"], bool)
+
+    def test_top_keys_and_section4_types(self):
+        board = self.board()
+        for k in TOP_KEYS:
+            self.assertIn(k, board)
+        self.assertEqual(board["v"], board_mod.SCHEMA_VERSION)
+        self.assert_typed(board, "updated", (str,), "board")
+        for key, spec in SECTION4.items():
+            for field, kinds in spec.items():
+                with self.subTest(key=key, field=field):
+                    self.assert_typed(board[key], field, kinds, key)
+        for key, spec in SECTION4_ITEMS.items():
+            self.assertTrue(board[key], f"{key} is empty in the fake tree")
+            for i, item in enumerate(board[key]):
+                for field, kinds in spec.items():
+                    with self.subTest(key=key, i=i, field=field):
+                        self.assert_typed(item, field, kinds, f"{key}[{i}]")
+        self.assertTrue(board["updated"].endswith("+03:00"))
+        for lane in board["lanes"]:
+            self.assertIn(lane["activity"], board_mod.ACTIVITIES)
+        for q in board["queue"]:
+            self.assertIn(q["state"], (None, "ready", "waiting"))
+            self.assertLessEqual(len(q["wait_on"]), 3)
+        for e in board["events"]:
+            self.assertIn(e["kind"], board_mod.KIND.values())
+        reset = board_mod.parse_time(board["usage"]["reset_at"])
+        self.assertEqual((reset.weekday(), reset.hour), (board_mod.RESET_WEEKDAY, board_mod.RESET_HOUR))
+
+    def test_free_text_is_cleaned(self):
+        board = self.board()
+        text = board_mod.dumps(board)
+        for leak in LEAKS:
+            self.assertNotIn(leak, text)
+        q1 = next(q for q in board["queue"] if q["id"] == "Q1")
+        self.assertNotEqual(q1["title"], DIRTY)
+        self.assertIn("…", q1["title"])
+        self.assertIsNotNone(board["conveyor"]["error"])
+
+    def test_clean_direct(self):
+        self.assertEqual(board_mod.clean("see https://x.test/a now", 60), "see … now")
+        self.assertIn("[gizli]", board_mod.clean("password=hunter2", 60))
+        self.assertNotIn("C:\\", board_mod.clean("at C:\\Users\\a\\b.txt", 60))
+
+
+class CliTests(TreeCase):
+    def test_check_on_broken_files_exits_1(self):
+        bad_json = Path(self.root, "bad.json")
+        bad_json.write_text("{not json", encoding="utf-8")
+        bad_shape = Path(self.root, "shape.json")
+        bad_shape.write_text(json.dumps({"updated": "yesterday", "lanes": "x"}), encoding="utf-8")
+        for path in (bad_json, bad_shape, Path(self.root, "missing.json")):
+            with self.subTest(path=path.name):
+                code, out, err = self.run_main(["--check", str(path)])
+                self.assertEqual(code, 1)
+                self.assertIn("BOARD CHECK FAILED", err)
+                self.assertEqual(out, "")
+
+    def test_check_on_good_file_exits_0(self):
+        good = Path(self.root, "good.json")
+        good.write_text(json.dumps(self.cli_board()), encoding="utf-8")
+        code, _, err = self.run_main(["--check", str(good)])
+        self.assertEqual(code, 0, err)
+
+    def test_now_writes_nothing(self):
+        before = snapshot(self.root)
+        self.cli_board()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_no_samples_writes_nothing(self):
+        before = snapshot(self.root)
+        with mock.patch.object(board_mod, "dt", FROZEN_DT):
+            code, out, err = self.run_main([self.root, "--no-samples"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(board_mod.check(json.loads(out)), [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_without_flags_a_sample_is_written(self):
+        # control: proves the two tests above would see a write
+        with mock.patch.object(board_mod, "dt", FROZEN_DT):
+            code, _, err = self.run_main([self.root])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(self.root, "build", "pano", "usage_samples.jsonl").is_file())
+
+
+class NegativeTests(TreeCase):
+    def write_events(self, lines):
+        (self.conv / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_lanes_json_is_a_directory(self):
+        lanes = self.conv / "lanes.json"
+        lanes.unlink()
+        lanes.mkdir()
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board_mod.check(board), [])
+        self.assertEqual(board_mod.check(self.cli_board()), [])
+
+    def test_non_json_event_line_is_skipped(self):
+        with_bad = board_mod.build(self.root, NOW, write_samples=False)["events"]
+        self.write_events([json.dumps(e) for e in EVENTS if not isinstance(e, str)])
+        without_bad = board_mod.build(self.root, NOW, write_samples=False)["events"]
+        self.assertTrue(without_bad)
+        self.assertEqual(with_bad, without_bad)
+
+    def test_hostile_event_lines(self):
+        good = json.dumps(EVENTS[0])
+
+        def one(line):
+            self.write_events([line, good])
+            board = board_mod.build(self.root, NOW, write_samples=False)
+            self.assertEqual(board_mod.check(board), [])
+            self.assertTrue(any(e["lane"] == "RUN1" for e in board["events"]))
+
+        # deep_json() left out: build() raises RecursionError on it (reported in PANOBOARD1, module not changed)
+        adversarial.each(self, HOSTILE_JSON, one)
+
+    def test_board_without_updated_fails_check(self):
+        board = self.cli_board()
+        del board["updated"]
+        errors = board_mod.check(board)
+        self.assertTrue(errors)
+        self.assertTrue(any("updated" in e for e in errors), errors)
+        path = Path(self.root, "no_updated.json")
+        path.write_text(json.dumps(board), encoding="utf-8")
+        code, _, err = self.run_main(["--check", str(path)])
+        self.assertEqual(code, 1)
+        self.assertIn("updated", err)
+
+    def test_settings_files_are_never_opened(self):
+        seen = []
+        real_open, real_os_open = builtins.open, os.open
+
+        def spy(real):
+            def wrapped(file, *a, **k):
+                if isinstance(file, (str, bytes, os.PathLike)):
+                    seen.append(os.path.basename(os.fsdecode(file)))
+                return real(file, *a, **k)
+            return wrapped
+
+        with mock.patch.object(builtins, "open", spy(real_open)), mock.patch.object(io, "open", spy(real_open)), \
+                mock.patch.object(os, "open", spy(real_os_open)), mock.patch.object(board_mod, "dt", FROZEN_DT):
+            self.cli_board()
+            code, _, err = self.run_main([self.root])
+        self.assertEqual(code, 0, err)
+        self.assertIn("status.json", seen)  # the spy does see the module's reads
+        for name in SETTINGS:
+            self.assertNotIn(name, seen)
+
+
+if __name__ == "__main__":
+    unittest.main()
