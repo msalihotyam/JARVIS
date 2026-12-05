@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_strict_input.ExactIntTests": 1.0,
+    "tests.test_strict_input.ExactStrTests": 1.0,
+    "tests.test_strict_input.FiniteFloatTests": 1.0,
+    "tests.test_strict_input.ExactKeysTests": 1.0,
+    "tests.test_strict_input.StrictJsonTests": 1.0,
+    "tests.test_strict_input.HostileObjectTests": 1.0,
+    "tests.test_strict_input.StaticModuleTests": 1.0
+  }
+}
