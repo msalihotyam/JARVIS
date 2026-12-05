@@ -125,5 +125,68 @@ class CanvasStaticTest(unittest.TestCase):
             self.assertIsNone(K42.search(path.read_text(encoding="utf-8")), path.name)
 
 
+_OPEN = {"listening", "transcribing", "understood", "typing"}   # composer states that open the dock box
+QML_OF = {"f1_header": "Header.qml", "f1_": "ReadingView.qml", "f2_card": "ApprovalCard.qml",
+          "f2_notice": "NoticeBar.qml", "f3_": "StatusRing.qml", "f4_": "TopicRail.qml", "f5_": "Composer.qml",
+          "f6_": "RightPane.qml", "f7_": "RingDock.qml"}   # first matching prefix wins
+
+
+def _blocks(value):
+    return {b["t"] for row in value["rows"].values() for b in row["blocks"]}
+
+
+# FACECILA12 acceptance 1, item by item -> (sample, what it must show).
+ACCEPTANCE_1 = {
+    "full header": ("f1_header_full", lambda v: v["status"]["word"] and v["ring"] == "idle"),
+    "reader header": ("f1_header_reader", lambda v: v["status"]["word"]
+                      and "full: false" in run_shots._HOSTS["f1_header_reader"]),
+    "code block": ("f1_turn_blocks", lambda v: "code" in _blocks(v)),
+    "table": ("f1_turn_read_minutes", lambda v: "table" in _blocks(v)),
+    "note box": ("f1_turn_blocks", lambda v: "note" in _blocks(v)),
+    "Salih turn long": ("f1_salih_long", lambda v: v["rows"]["s1"]["who"] == "salih"),
+    "Salih turn short": ("f1_salih_short", lambda v: v["rows"]["s2"]["who"] == "salih"),
+    "reply with actions": ("f1_reply_actions", lambda v: (v["rows"]["j1"]["who"], v["rows"]["j1"]["kind"])
+                           == ("jarvis", "text")),
+    "Önceki turlar collapsed": ("f1_turns_collapsed", lambda v: v["rows"]["e1"]["kind"] == "earlier"),
+    "composer idle": ("f5_composer_idle", lambda v: v["composer"]["state"] == "empty"),
+    "composer typing": ("f5_composer_typing", lambda v: v["composer"]["state"] == "typing"),
+    "composer listening": ("f5_composer_listening", lambda v: v["composer"]["state"] == "listening"),
+    "ring idle": ("f3_ring_idle", lambda v: v["ring"] == "idle"),
+    "ring listening": ("f3_ring_listening", lambda v: v["ring"] == "listening"),
+    "ring needs_you": ("f3_ring_needs_you", lambda v: v["ring"] == "needs_you"),
+    "dock box open": ("f7_dock_open", lambda v: v["composer"]["text"] and v["composer"]["state"] in _OPEN),
+    "dock box closed": ("f7_dock_closed", lambda v: not v["composer"]["text"] and v["composer"]["state"] not in _OPEN),
+    "Konveyör tab with quota": ("f6_konveyor_quota", lambda v: v["pane"]["tab"] == "konveyor" and v["board"]["plan"]
+                                and v["board"]["summary"] and v["board"]["usageLabel"]),
+    "card basis available": ("f2_card_basis", lambda v: v["cards"]["c4"]["basisAvailable"] is True),
+    "rail with recap": ("f4_rail_recap", lambda v: v["recapAvailable"] is True and v["topics"]["items"]),
+    "info notice": ("f2_notice_info", lambda v: v["notices"]["n3"]["kind"] == "info"),
+    "turn with readMinutes": ("f1_turn_read_minutes", lambda v: v["rows"]["j1"]["readMinutes"] > 0),
+    "talk available": ("f5_talk_available", lambda v: v["talkAvailable"] is True),
+}
+
+
+class AcceptanceMapTest(unittest.TestCase):
+    def test_acceptance_1_each_listed_surface_has_its_sample(self):
+        s = shot_samples.samples()
+        each(self, sorted(ACCEPTANCE_1), lambda item: self.assertTrue(
+            ACCEPTANCE_1[item][0] in CANVAS and ACCEPTANCE_1[item][1](s[ACCEPTANCE_1[item][0]]), item))
+        self.assertEqual({n for n, _ in ACCEPTANCE_1.values()} | {"f5_composer_understood"}, set(CANVAS))
+        self.assertGreater(len(json.dumps(s["f1_salih_long"])), len(json.dumps(s["f1_salih_short"])) + 100)
+        # K41: no data source today -> not sampled (no strip sample, no count field), listed in the report.
+        self.assertFalse([n for n in s if re.search(r"cevap|_strip", n, re.I)])
+        self.assertEqual(set(s["f3_ring_needs_you"]), {"composer", "ring"})
+        self.assertEqual(set(s["f3_ring_needs_you"]["composer"]), set(shot_samples._composer()))
+
+    def test_acceptance_3_run_shots_maps_each_sample_to_a_qml_file_and_size(self):
+        def check(name):
+            qml, w, h = run_shots.SURFACES[name]
+            self.assertEqual(qml, next(f for p, f in QML_OF.items() if name.startswith(p)), name)
+            self.assertTrue((run_shots.QML / qml).is_file(), name)
+            self.assertEqual((w, h), run_shots.SIZES[0], name)
+        each(self, CANVAS, check)
+        self.assertEqual(run_shots.SIZES, ((1920, 1080), (1920, 1200)))
+
+
 if __name__ == "__main__":
     unittest.main()

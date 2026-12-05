@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_cila12_qml.CanvasDrawTest": 60.0, "tests.test_face_cila12_qml.CanvasStaticTest": 1.0}}
+{"version": 1, "classes": {"tests.test_face_cila12_qml.CanvasDrawTest": 60.0, "tests.test_face_cila12_qml.CanvasStaticTest": 1.0, "tests.test_face_cila12_qml.AcceptanceMapTest": 1.0}}
