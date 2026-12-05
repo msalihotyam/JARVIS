@@ -13,6 +13,7 @@ Column {
     property bool salih: false
     property bool collapsed: false                      // only the first block is drawn
     property int hitMin
+    property string entryId                             // the turn's row; only the code header's button sends it back
     readonly property real bodySize: salih ? tk.type_turn_size : tk.type_body_size
 
     function arr(x) { return x !== null && typeof x === "object" && typeof x.length === "number" ? x : [] }
@@ -114,10 +115,12 @@ Column {
             id: well
             readonly property real gap: parent ? parent.gap : 0
             readonly property var block: parent ? parent.modelData : null
+            readonly property int blockIndex: parent ? parent.index : -1
             implicitHeight: gap + load.height
             Loader {
                 id: load
                 readonly property var modelData: well.block   // each block reads parent.modelData
+                readonly property int blockIndex: well.blockIndex
                 y: well.gap
                 width: well.width
                 sourceComponent: root.pick(well.block)
@@ -408,7 +411,7 @@ Column {
             border.color: root.tk.color_line1
             radius: root.tk.radius_button
             implicitHeight: head.height + root.tk.space_12 + scroll.height + root.tk.space_14
-            // "Kopyala" is not drawn: no face slot copies one block's displayed text (FACECILA3 NEEDS).
+            readonly property int blockIndex: parent ? parent.blockIndex : -1
             Item {
                 id: head
                 objectName: "codeHeader"
@@ -420,6 +423,8 @@ Column {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: text !== ""
                     text: frame.lang
+                    width: Math.max(0, Math.min(implicitWidth, codeCopy.x - x))
+                    elide: Text.ElideRight
                     textFormat: Text.PlainText
                     color: root.tk.color_text3
                     font.family: root.tk.type_family_mono
@@ -429,6 +434,37 @@ Column {
                     lineHeightMode: Text.FixedHeight
                 }
                 Rectangle { objectName: "codeRule"; y: parent.height - 1; x: 1; width: parent.width - 2; height: 1; color: root.tk.color_line1 }
+                Item {
+                    id: codeCopy
+                    objectName: "codeCopy"
+                    property bool copied: false         // set by a True result, cleared when the pointer leaves
+                    property string accessibleName: qsTr("Kod bloğunu kopyala")
+                    visible: !root.salih
+                    enabled: visible
+                    anchors.right: parent.right
+                    anchors.rightMargin: root.tk.space_16 - root.tk.space_10   // the label ends where codeLang starts
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(root.hitMin, root.tk.size_control_min, copyLabel.implicitWidth + root.tk.space_10 * 2)
+                    height: Math.max(root.hitMin, root.tk.size_control_min)
+                    Accessible.role: Accessible.Button
+                    Accessible.name: accessibleName
+                    Text {
+                        id: copyLabel
+                        anchors.centerIn: parent
+                        text: codeCopy.copied ? qsTr("Kopyalandı") : qsTr("Kopyala")
+                        textFormat: Text.PlainText
+                        color: copyArea.containsMouse ? root.tk.color_text1 : root.tk.color_text2
+                        font.pixelSize: root.tk.type_control_size
+                    }
+                    MouseArea {
+                        id: copyArea
+                        anchors.fill: parent
+                        hoverEnabled: true              // without it "exited" fires on release
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: codeCopy.copied = face.copyBlock(root.entryId, frame.blockIndex) === true
+                        onExited: codeCopy.copied = false
+                    }
+                }
             }
             Flickable {
                 id: scroll

@@ -68,6 +68,7 @@ Item {
             blocks: turn.blocks
             collapsed: turn.collapsed
             hitMin: turn.hitMin
+            entryId: turn.entryId
         }
 
         Item {                                  // the Column's spacing plus the offset makes the design gap
