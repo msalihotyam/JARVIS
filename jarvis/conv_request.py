@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -99,8 +100,10 @@ def _problem(record, ttl):
         return "origin"
     if not (_match(_DEVICE, record["device"]) if origin == "remote" else record["device"] is None):
         return "device"
-    if not _int(record["created"], 0, MAX_TIME - 1) or not _int(record["expires"], 0, MAX_TIME + MAX_TTL) \
-            or record["expires"] != record["created"] + ttl:
+    if not _int(record["created"], 0, MAX_TIME - 1) or not _int(record["expires"], 0, MAX_TIME + MAX_TTL):
+        return "time"
+    span = record["expires"] - record["created"]
+    if not (_int(span, 1, MAX_TTL) if ttl is None else span == ttl):  # None: the record's own ttl
         return "time"
     if not _match(_EXPECT, record["expect"]):
         return "expect"
@@ -113,6 +116,10 @@ def parse(raw, now, *, ttl=TTL):
         return Refused("clock")
     if not _int(ttl, 1, MAX_TTL):
         return Refused("ttl")
+    return _parse(raw, now, ttl)
+
+
+def _parse(raw, now, ttl):
     if type(raw) is not bytes:
         return Refused("not_bytes")
     if len(raw) > MAX_BYTES:
@@ -147,19 +154,44 @@ def _read(path):
     return raw if len(raw) <= MAX_BYTES else None
 
 
-def _pending(folder, now, ttl) -> int:
-    """Count live requests and prune expired ones; a file this writer cannot judge counts and stays."""
+def _pending(folder, now, first) -> int:
+    """Count live requests and prune expired ones; a file this writer cannot judge counts and stays.
+
+    A stored record is judged by its own ttl (expires - created, at most MAX_TTL), so a ttl change
+    between writers never strands old records. An expired record that cannot be deleted yet (a
+    reader holds it open on Windows) does not count; a later submit retries the prune.
+    """
     count = 0
     for path in folder.iterdir():
         if _NAME.fullmatch(path.name) is None:
             continue  # temp files and strangers are not requests
         raw = _read(path)
-        verdict = parse(raw, now, ttl=ttl) if raw is not None else Refused("unreadable")
+        verdict = _parse(raw, now, None) if raw is not None else Refused("unreadable")
         if verdict == Refused("expired"):
-            path.unlink(missing_ok=True)  # the only prune, and only by the single writer
+            if _moved(folder, first):
+                break  # the caller refuses with "link"
+            try:
+                path.unlink(missing_ok=True)  # the only prune, and only by the single writer
+            except OSError:
+                pass
         else:
             count += 1
     return count
+
+
+def _linked(st) -> bool:
+    """True for a symlink or a reparse point (a Windows junction): such a folder is never followed."""
+    reparse = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISLNK(st.st_mode) or bool(reparse)
+
+
+def _moved(folder, first) -> bool:
+    """True when the folder was swapped after its first lstat (a link or another directory).
+
+    shortcut: narrows the swap window but cannot close it on Windows (no dir_fd); fine for one writer.
+    """
+    st = folder.lstat()
+    return _linked(st) or (st.st_dev, st.st_ino) != (first.st_dev, first.st_ino)
 
 
 def _write(folder, target, data) -> None:
@@ -214,12 +246,21 @@ class Writer:
         with _LOCK:
             if rid in self._used:
                 return Refused("duplicate")
-            folder.mkdir(parents=True, exist_ok=True)
+            try:
+                folder.mkdir(parents=True)
+            except FileExistsError:
+                pass  # also a dangling link: the lstat below refuses it
+            first = folder.lstat()
+            if _linked(first):
+                return Refused("link")  # before listing, pruning or writing
             target = folder / f"{rid}.json"
             if target.exists():
                 self._used.add(rid)
                 return Refused("duplicate")
-            if _pending(folder, now, self._ttl) >= MAX_PENDING:
+            count = _pending(folder, now, first)
+            if _moved(folder, first):
+                return Refused("link")  # swapped while listing: nothing more is pruned or written
+            if count >= MAX_PENDING:
                 return Refused("busy")
             _write(folder, target, data)
             self._used.add(rid)

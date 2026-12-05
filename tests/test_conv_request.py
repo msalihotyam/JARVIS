@@ -2,14 +2,22 @@
 import ast
 import itertools
 import json
+import os
+import shutil
+import stat
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from jarvis import conv_request as cr
 from jarvis.conv_request import Refused, Request, Writer, parse
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
+
+if os.name == "nt":
+    import _winapi
 
 NOW = 1_800_000_000
 EXPECT = "2026-12-06T10:00:00Z"
@@ -207,6 +215,99 @@ class WriterTests(unittest.TestCase):
         junk = [f"{i:032x}.json" for i in range(31)]
         self.assertEqual(self.names(), sorted(junk + [f"{later.id}.json", "notes.txt"]))
 
+    def fill(self, ttl):
+        writer = Writer(self.root, ttl=ttl, token=counter())
+        for _ in range(cr.MAX_PENDING):
+            self.assertIsInstance(writer.submit("pause", expect=EXPECT, now=NOW), Request)
+
+    def test_f2_stored_record_judged_by_own_ttl(self):
+        for old, new in ((600, 60), (60, 600), (cr.MAX_TTL, 1)):
+            with self.subTest(old=old, new=new):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.fill(old)
+                self.assertEqual(Writer(self.root, ttl=new).submit("pause", expect=EXPECT, now=NOW + old - 1),
+                                 Refused("busy"))  # still live under their own ttl
+                fresh = Writer(self.root, ttl=new).submit("pause", expect=EXPECT, now=NOW + old)
+                self.assertIsInstance(fresh, Request)
+                self.assertEqual(self.names(), [f"{fresh.id}.json"])
+
+    def test_f2_own_ttl_out_of_bounds_counts_and_stays(self):
+        self.folder.mkdir(parents=True)
+        spans = (0, -1, cr.MAX_TTL + 1)
+        for i in range(cr.MAX_PENDING):
+            span = spans[i % len(spans)]
+            rec = record(id=f"{i:032x}", expires=NOW + span)
+            (self.folder / f"{i:032x}.json").write_bytes(json.dumps(rec).encode())
+        before = self.names()
+        self.assertEqual(Writer(self.root).submit("pause", expect=EXPECT, now=NOW + 10**6), Refused("busy"))
+        self.assertEqual(self.names(), before)
+
+    def test_f3_locked_expired_file(self):
+        real = Path.unlink
+        for error in (PermissionError(13, "in use"), OSError(5, "io")):
+            with self.subTest(error=type(error).__name__):
+                shutil.rmtree(self.folder, ignore_errors=True)
+                self.fill(600)
+
+                def locked(path, *args, **kwargs):
+                    if path.suffix == ".json":
+                        raise error
+                    return real(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "unlink", locked):
+                    fresh = Writer(self.root).submit("resume", expect=EXPECT, now=NOW + 600)
+                self.assertIsInstance(fresh, Request)  # the locked expired files do not count
+                self.assertEqual(len(self.names()), cr.MAX_PENDING + 1)
+                later = Writer(self.root).submit("resume", expect=EXPECT, now=NOW + 601)  # prune retried
+                self.assertEqual(self.names(), sorted([f"{fresh.id}.json", f"{later.id}.json"]))
+
+    def link(self, target):
+        if os.name == "nt":
+            _winapi.CreateJunction(str(target), str(self.folder))
+            self.addCleanup(os.rmdir, self.folder)  # removes the junction only
+        else:
+            os.symlink(target, self.folder, target_is_directory=True)
+            self.addCleanup(os.unlink, self.folder)
+
+    def test_f4_linked_folder_refused(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (target / f"{RID}.json").write_bytes(raw())  # expired at the submit clock
+        self.link(target)
+        self.assertEqual(Writer(self.root).submit("pause", expect=EXPECT, now=NOW + 10**6), Refused("link"))
+        self.assertEqual([p.name for p in target.iterdir()], [f"{RID}.json"])  # nothing pruned, nothing written
+        (target / f"{RID}.json").unlink()
+        target.rmdir()  # dangling link
+        self.assertEqual(Writer(self.root).submit("pause", expect=EXPECT, now=NOW), Refused("link"))
+        self.assertFalse(target.exists())
+
+    def test_f4_folder_swapped_while_listing(self):
+        other = self.root / "other"
+        other.mkdir()
+        (other / f"{RID}.json").write_bytes(raw())  # expired at the submit clock
+        self.folder.mkdir()
+        (self.folder / f"{RID}.json").write_bytes(raw())
+        real = cr._read
+
+        def swap(path):
+            if not self.folder.is_symlink() and not other.samefile(self.folder):
+                self.folder.rename(self.root / "moved")
+                self.link(other)
+            return real(path)
+
+        with mock.patch.object(cr, "_read", swap):
+            result = Writer(self.root).submit("pause", expect=EXPECT, now=NOW + 10**6)
+        self.assertEqual(result, Refused("link"))
+        self.assertEqual([p.name for p in other.iterdir()], [f"{RID}.json"])  # nothing pruned or written
+
+    def test_f4_linked_stat(self):
+        reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY
+        self.assertTrue(cr._linked(SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)))
+        self.assertTrue(cr._linked(SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=reparse)))
+        self.assertFalse(cr._linked(SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=16)))
+        self.assertFalse(cr._linked(SimpleNamespace(st_mode=stat.S_IFDIR)))
+        self.assertFalse(cr._linked(os.lstat(self.root)))
+
     def test_max_record_size_and_no_temp_left(self):
         writer = Writer(self.root, ttl=cr.MAX_TTL)
         result = writer.submit("prio_down", slice="Z" * 64, origin="remote", device=DEVICE,
@@ -282,25 +383,57 @@ class ImportTests(unittest.TestCase):
         roots = sorted({p for pattern in ROOTS for p in package.glob(pattern)})
         self.assertIn(package / "brain_tools.py", roots)
         self.assertIn(package / "talk_inbound.py", roots)
-        todo = ["jarvis." + p.stem for p in roots]
-        seen = set()
-        while todo:
-            name = todo.pop()
-            if name in seen or not name.startswith("jarvis."):
-                continue
-            seen.add(name)
-            path = package.parent.joinpath(*name.split("."))
-            init = path / "__init__.py"
-            file = init if init.is_file() else path.with_suffix(".py")
-            if not file.is_file():
-                continue
-            source = file.read_text(encoding="utf-8")
-            self.assertNotIn("conv_request", source, name)  # also catches importlib strings
-            pkg = name if file == init else name.rpartition(".")[0]
-            todo.extend(imported(source, pkg))
-            todo.extend(".".join(name.split(".")[:i]) for i in range(2, name.count(".") + 1))
+        seen, hits = reach(package, roots)
+        self.assertEqual(hits, set())
         self.assertNotIn("jarvis.conv_request", seen)
+        self.assertTrue({"jarvis", "jarvis.core"} <= seen)  # F1: the initializer and what it loads
         self.assertGreater(len(seen), len(roots))
+
+    def test_f1_initializers_are_walked(self):
+        cases = (  # (files, expected hit): every initializer a root executes is scanned
+            ({"__init__.py": "from . import conv_request", "brain_x.py": "import jarvis.other",
+              "other.py": ""}, "jarvis"),
+            ({"__init__.py": "from .helper import thing", "helper.py": "from jarvis import conv_request",
+              "brain_x.py": "x = 1"}, "jarvis.helper"),
+            ({"__init__.py": "", "brain_x.py": "import jarvis", "telegram_x.py": ""}, None),
+            ({"__init__.py": "import jarvis.side", "side.py": "importlib.import_module('jarvis.conv_request')",
+              "talk_tg_x.py": "from jarvis import face"}, "jarvis.side"),
+            ({"__init__.py": "", "face/__init__.py": "import jarvis.conv_request", "face/view.py": "",
+              "brain_x.py": "from jarvis.face import view"}, "jarvis.face"),
+        )
+        for files, hit in cases:
+            with self.subTest(hit=hit), tempfile.TemporaryDirectory() as temp:
+                package = Path(temp) / "jarvis"
+                for rel, source in files.items():
+                    (package / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (package / rel).write_text(source, encoding="utf-8")
+                roots = sorted({p for pattern in ROOTS for p in package.glob(pattern)})
+                seen, hits = reach(package, roots)
+                self.assertIn("jarvis", seen)
+                self.assertEqual(hits, {hit} if hit else set())
+
+
+def reach(package, roots):
+    """(every jarvis module the roots execute, initializers included; those naming conv_request)."""
+    todo = ["jarvis." + p.stem for p in roots]
+    seen, hits = set(), set()
+    while todo:
+        name = todo.pop()
+        if name in seen or not (name == "jarvis" or name.startswith("jarvis.")):
+            continue
+        seen.add(name)
+        path = package.parent.joinpath(*name.split("."))
+        init = path / "__init__.py"
+        file = init if init.is_file() else path.with_suffix(".py")
+        if not file.is_file():
+            continue
+        source = file.read_text(encoding="utf-8")
+        if "conv_request" in source:  # also catches importlib strings
+            hits.add(name)
+        pkg = name if file == init else name.rpartition(".")[0]
+        todo.extend(imported(source, pkg))
+        todo.extend(".".join(name.split(".")[:i]) for i in range(1, name.count(".") + 1))
+    return seen, hits
 
 
 if __name__ == "__main__":
