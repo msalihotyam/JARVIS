@@ -1182,11 +1182,20 @@ API_RUNS = "api_runs"  # APILANEDIAG1: build/conveyor/api_runs/<lane>.log, one r
 API_RUN_LOG_MAX = 64 * 1024  # bytes per log; the stderr text is cut from the front past this
 API_RUN_LINES = 40  # stderr tail lines held in memory
 API_RUN_LINE_MAX = 2000  # bytes per held line (the readline limit)
-# a NAME=value line is redacted to its end; mid-line the value runs to its closing quote or the next space
-API_KEYISH_RE = re.compile(r"(?m)^[ \t]*(?:(?i:export|set|declare(?:[ \t]+-\w+)*)[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=[^\r\n]*"
-                           r"|(?i:\$env:)[A-Za-z_][A-Za-z0-9_]*[ \t]*=[^\r\n]*"
+API_NAME = r"[^\W\d]\w*"  # an env name; \w so a non-ASCII name (ŞİFRE=) counts too
+API_SP = r"[^\S\r\n]*"  # any in-line whitespace, NBSP and \v included
+API_OPEN, API_CLOSE = "\"'`\u2018\u201c", "\"'`\u2019\u201d"  # straight, backtick and smart quotes
+# a NAME=value line (after a \n or a lone \r), or anything after export/set/declare/local/readonly/typeset
+# up to an "=", is redacted to the line end; a value whose quote opens before the name ("My Var=a b",
+# set "NAME=a b") or after it runs to its closing quote, else to the line end; an unquoted mid-line value
+# ends at the next space (shell semantics)
+API_KEYISH_RE = re.compile(r"(?m)(?:^|(?<=\r))" + API_SP + "[" + API_OPEN + "]?" + API_NAME + "[" + API_CLOSE + r"]?=[^\r\n]*"
+                           r"|\b(?i:export|set|declare|local|readonly|typeset)\b[^\r\n=]*=[^\r\n]*"
+                           r"|(?i:\$env:" + API_NAME + r"|\$\{env:[^}\r\n]*\})" + API_SP + r"=[^\r\n]*"
                            r"|sk-ant-[A-Za-z0-9_\-]*"
-                           r"|\b[A-Za-z_][A-Za-z0-9_]*=(?:\"(?:\\.|[^\"\\])*\"?|'[^']*'?|\S*)"
+                           r"|\"[^\"=\r\n]+=(?:\\.|[^\"\\\r\n])*\"?|'[^'=\r\n]+=[^'\r\n]*'?"
+                           r"|[`\u2018\u201c][^`\u2019\u201d=\r\n]+=[^\r\n]*"
+                           r"|\b" + API_NAME + r"=(?:\"(?:\\.|[^\"\\])*\"?|'[^']*'?|\S*)"
                            r"|[A-Za-z0-9+/=_\-]{32,}")
 API_UESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 API_TOKEN = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-")

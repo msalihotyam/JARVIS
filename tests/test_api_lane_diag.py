@@ -229,6 +229,52 @@ class TestReviewFixes(Diag):
             for secret in ("sk-ant", "C" * 20, "hunterq", "betaq", "gammaq", "deltaq"):
                 self.assertNotIn(secret, text)
 
+    def test_fix2_quote_before_name_env_values(self):
+        """APILANEDIAG1FIX2: a quote that opens before NAME (cmd set "NAME=a b c") redacts the whole value."""
+        cases = {
+            'set "KEY=alphaq betaq gammaq"': ("alphaq", "betaq", "gammaq"),  # cmd, line start
+            'SET\t"KEY=alphaq betaq" & echo x': ("alphaq", "betaq"),  # case, tab
+            '"KEY=alphaq betaq gammaq"': ("alphaq", "betaq", "gammaq"),  # bare quoted line
+            'cmd "A=Bq cq dq" tail': ("Bq", "cq", "dq"),  # mid-line double quote
+            'x && set "K=alphaq betaq"': ("alphaq", "betaq"),  # keyword mid-line
+            "env 'A=alphaq betaq' tail": ("alphaq", "betaq"),  # mid-line single quote
+            'set "KEY=alphaq betaq': ("alphaq", "betaq"),  # unterminated
+            'run "KEY=a \\" betaq gammaq" tail': ("betaq", "gammaq"),  # escaped quote inside
+            'set /a "X=alphaq + betaq"': ("alphaq", "betaq"),  # cmd switch
+            'foo export -n K=alphaq betaq': ("alphaq", "betaq"),  # keyword flag mid-line
+            '"ŞİFRE=alphaq betaq"': ("alphaq", "betaq"),  # non-ASCII name
+            "${env:My Var} = 'alphaq betaq'": ("alphaq", "betaq"),  # PowerShell braced name
+            'set "My Var=alphaq betaq"': ("alphaq", "betaq"),  # cmd name with a space, quoted
+            'set My Var=alphaq betaq': ("alphaq", "betaq"),  # cmd name with a space, unquoted
+            'cmd "My Var=alphaq betaq" tail': ("alphaq", "betaq"),  # spaced name mid-line
+            "\xa0NAME=alphaq betaq": ("alphaq", "betaq"),  # NBSP indent
+            "x Declare NAME=alphaq betaq": ("alphaq", "betaq"),  # em space after the keyword
+            "x export\x0bNAME=alphaq betaq": ("alphaq", "betaq"),  # vertical tab
+            "progress 50%\rNAME=alphaq betaq": ("alphaq", "betaq"),  # lone CR starts a line
+            "x “NAME=alphaq betaq”": ("alphaq", "betaq"),  # smart double quotes
+            "x ‘NAME=alphaq betaq’": ("alphaq", "betaq"),  # smart single quotes
+            "x `NAME=alphaq betaq`": ("alphaq", "betaq"),  # backtick
+            "export -- NAME=alphaq betaq": ("alphaq", "betaq"),  # bare -- flag
+            "readonly N=alphaq betaq; typeset -x T=gammaq cq": ("alphaq", "betaq", "gammaq", "cq"),
+            "local NAME=alphaq betaq": ("alphaq", "betaq"),
+            "x export 'NAME'=alphaq betaq": ("alphaq", "betaq"),  # quoted name
+            "'NAME'=alphaq betaq": ("alphaq", "betaq"),  # quoted name at line start
+            "x $env:K\xa0= alphaq betaq": ("alphaq", "betaq"),  # NBSP before =
+        }
+        for line, secrets in cases.items():
+            with self.subTest(line=line):
+                out = conveyor.api_redact(line)
+                self.assertIn("[redacted]", out)
+                for secret in secrets:
+                    self.assertNotIn(secret, out)
+        self.assertEqual(conveyor.api_redact('set "KEY="'), "[redacted]")
+        self.assertEqual(conveyor.api_redact('x "A=bq\nline two'), "x [redacted]\nline two")  # stops at the line end
+        self.assertEqual(conveyor.api_redact("plain text, no secret"), "plain text, no secret")
+        self.go(ErrProc([], 'set "KEY=alphaq betaq gammaq"\ncmd "A=Bq cq dq"\n'.encode()))
+        for text in (self.log().decode("utf-8"), self.end()["reason"]):
+            for secret in ("alphaq", "betaq", "gammaq", "cq", "dq"):
+                self.assertNotIn(secret, text)
+
     def test_review_deep_stdout_line_keeps_the_pump_alive(self):
         ev = json.dumps({"type": "error", "cause": "after the deep line"}).encode()
         self.go(ErrProc([b"[" * 100000 + b"\n", ev + b"\n"], b""))
