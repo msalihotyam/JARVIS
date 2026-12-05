@@ -724,11 +724,119 @@ class StaticTest(unittest.TestCase):
                 self.assertFalse(name.startswith("_") and name != "__future__", name)
         self.assertNotRegex(text, r"brain_session\._")
 
+    def test_no_new_dependency(self):
+        # Acceptance 3: the cancel path (threading, ctypes, taskkill.exe) adds no package, no new jarvis module
+        # and no outside executable; lazy imports inside functions count too (ast.walk sees them).
+        # The program set is pinned too: the CLI lookup, the built argv and taskkill from System32 only.
+        self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")),
+                         {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
+                          "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"})
+
+    def test_dependency_scan_catches_every_spelling(self):
+        cases = {
+            "import psutil": "psutil",
+            "def f():\n    import psutil.os": "psutil",
+            "from psutil import Process": "psutil",
+            "import json, win32api as w": "win32api",
+            "from . import helper": "relative",
+            "from .x import y": "relative",
+            "from jarvis import brain_tools": "jarvis.brain_tools",
+            "from jarvis.face import view": "jarvis.face",
+            "import jarvis.desktop": "jarvis.desktop",
+            "__import__('psutil')": "dynamic:__import__",
+            "import importlib\nimportlib.import_module('psutil')": "dynamic:import_module",
+            "x = 'PSKILL.EXE'": "exe:pskill.exe",
+            "x = ['wmic.exe ', 'process']": "exe:wmic.exe",
+            "x = 'powershell'": "exe:powershell",
+            "x = 'pwsh.exe'": "exe:pwsh.exe",
+            "x = 'TASKKILL.EXE /F'": "exe:taskkill.exe",
+            "os.system('pskill 1')": "run:'pskill 1'",
+            "subprocess.run(['taskkill', '/F'])": "run:'taskkill'",
+            "subprocess.run([sys.executable, '-c', 'import psutil'])": "run:sys.executable",
+            "subprocess.run([shutil.which('wsl'), 'kill'])": "which:'wsl'",
+            "ctypes.windll.ntdll.NtTerminateProcess(h, 1)": "dll:ntdll",
+            "ctypes.WinDLL('psapi.dll')": "dynamic:WinDLL",
+            "ctypes.cdll.LoadLibrary('psapi')": "dynamic:LoadLibrary",
+            "SERVE_MODULE = 'jarvis.desktop'": "jarvis.desktop",
+            "imp = importlib.import_module\nimp('psutil')": "dynamic:import_module",
+            "import builtins": "dynamic:builtins",
+            "exec('import psutil')": "dynamic:exec",
+            "from runpy import run_module": "dynamic:runpy",
+            "import importlib.util": "dynamic:importlib",
+            "pkgutil.resolve_name('psutil:Process')": "dynamic:resolve_name",
+            "sys.modules['psutil']": "dynamic:modules",
+            "os.startfile('x')": "dynamic:startfile",
+            "try:\n    import psutil\nexcept ImportError:\n    psutil = None": "psutil",
+            "if TYPE_CHECKING:\n    import psutil": "psutil",
+        }
+        for code, found in cases.items():
+            with self.subTest(code=code):
+                self.assertIn(found, _dependencies(code))
+        self.assertEqual(_dependencies("import json, subprocess\nfrom pathlib import Path\nx = 'claude'\ny = 'see .exe'"),
+                         set())
+
     def test_forbidden_names_absent(self):
         text = SOURCE.read_text(encoding="utf-8")
         for name in ("brain_tools", "brain_fs", "talk_home", "local_service", "jarvis.face", "def heartbeat",
                      "project_folders"):
             self.assertNotIn(name, text)
+
+
+_DYNAMIC = {"__import__", "import_module", "exec", "eval", "startfile", "CDLL", "WinDLL", "OleDLL", "PyDLL",
+            "LoadLibrary", "resolve_name", "spec_from_file_location", "run_module", "run_path", "modules"}
+_LAUNCH = {"Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "which", "system",
+           "popen", "spawnv", "spawnl", "execv", "execl"}
+_IMPORT_MACHINERY = {"importlib", "runpy", "pkgutil", "builtins", "zipimport"}
+_DLL_ROOTS = ("windll", "oledll", "cdll", "pydll")
+_PROGRAMS = {"powershell", "pwsh", "wmic", "cmd", "pskill", "taskkill", "schtasks", "wsl"}
+
+
+def _dependencies(text):
+    """Every non-stdlib import, dynamic import, DLL, started program and named executable in a module's source.
+
+    shortcut: static only, so computed names (getattr(builtins, '__imp' + 'ort__')) pass; a review still reads the diff.
+    """
+    found = set()
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ImportFrom) and (node.level or not node.module):
+            found.add("relative")
+            continue
+        if isinstance(node, ast.Import):
+            modules = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [f"{node.module}.{a.name}" if node.module == "jarvis" else node.module for a in node.names]
+        elif isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if name in _LAUNCH and node.args:  # pin what every process start / tool lookup names
+                arg = node.args[0]
+                arg = arg.elts[0] if isinstance(arg, (ast.List, ast.Tuple)) and arg.elts else arg
+                found.add(f"{'which' if name == 'which' else 'run'}:{ast.unparse(arg)}")
+            continue
+        elif isinstance(node, (ast.Name, ast.Attribute)):  # also catches an alias: imp = importlib.import_module
+            name = getattr(node, "attr", None) or getattr(node, "id", None)
+            if name in _DYNAMIC:
+                found.add(f"dynamic:{name}")
+            elif isinstance(node, ast.Attribute) and ast.unparse(node.value).endswith(_DLL_ROOTS):
+                found.add(f"dll:{name.lower()}")  # ctypes.windll.<dll>: a DLL is a dependency too
+            continue
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            words = node.value.strip().lower().split()
+            word = words[0] if words else ""  # a command line counts by its program: 'pskill 1'
+            if word.endswith(".exe") or word in _PROGRAMS:
+                found.add(f"exe:{word}")
+            modules = [node.value] if all(p.isidentifier() for p in node.value.split(".")) else []
+            modules = [m for m in modules if m.startswith("jarvis.")]  # a module named by string (runpy)
+        else:
+            continue
+        for module in modules:
+            parts = module.split(".")
+            if parts[0] == "jarvis":
+                found.add(".".join(parts[:2]))
+            elif parts[0] in _IMPORT_MACHINERY:
+                found.add(f"dynamic:{parts[0]}")
+            elif parts[0] not in sys.stdlib_module_names:
+                found.add(parts[0])
+    return found
 
 
 if __name__ == "__main__":
