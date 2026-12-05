@@ -15,6 +15,7 @@ import json
 import shutil
 import subprocess  # nosec B404 - the runner is the one place that starts the brain CLI
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,6 +38,19 @@ SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
               f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
 _FAILED = (1, b"", None, False, None)
 PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
+KILL_SECONDS = 10  # bound on ending a process tree and reaping it
+
+
+class Cancelled:
+    """The runner's result for a call ended by runner.cancel(): not a reply, not a timeout, not an error."""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "CANCELLED"
+
+
+CANCELLED = Cancelled()
 
 
 def production_config(settings, root):
@@ -137,26 +151,98 @@ def adapter(config, service_root):
         # Same wire line as the session's own run step (brain_session.py:267).
         line = json.dumps({"type": "user", "message": {"role": "user", "content": stdin.decode("utf-8")}},
                           ensure_ascii=False) + "\n"
-        # shortcut: capture_output buffers stdout and stderr unbounded; max_output_bytes is checked only after
+        # shortcut: communicate buffers stdout and stderr unbounded; max_output_bytes is checked only after
         # exit. Read stdout with a cap and send stderr to DEVNULL when a chatty CLI makes memory matter.
-        # shortcut: on Windows a timeout kills only the direct child, then run() drains the pipes with no
-        # deadline, so the MCP tool server holding them can keep ask() past its limit. Kill the process tree
-        # (job object) with a bounded pipe wait when a hung tool server is seen.
+        proc = subprocess.Popen(  # nosec B603 - list argv from brain_session.build, no shell
+            list(command.argv), cwd=str(command.cwd), env=command.env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+        )
+        with guard:
+            live["proc"], live["cancelled"] = proc, False
         try:
-            done = subprocess.run(  # nosec B603 - list argv from brain_session.build, no shell
-                list(command.argv), cwd=str(command.cwd), env=command.env, input=line.encode("utf-8"),
-                capture_output=True, timeout=timeout, shell=False, check=False,
-            )
-        except subprocess.TimeoutExpired:  # run() has already killed the child
-            raise TimeoutError("brain call ran past its time limit") from None
-        if type(done.returncode) is not int or done.returncode != 0 or type(done.stdout) is not bytes:
+            out = _wait(proc, line.encode("utf-8"), timeout)  # None: timed out, the tree already ended
+        finally:
+            with guard:
+                cancelled = live["cancelled"]
+                live["proc"], live["cancelled"] = None, False
+        if cancelled:
+            return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
+        if out is None:
+            raise TimeoutError("brain call ran past its time limit")
+        if type(proc.returncode) is not int or proc.returncode != 0 or type(out) is not bytes:
             return _FAILED
-        text = _result(done.stdout, command.max_output_bytes)
+        text = _result(out, command.max_output_bytes)
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
-        return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts), done.stdout)
+        return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts), out)
+
+    live = {"proc": None, "cancelled": False}  # the running call's process; BrainPort runs one call at a time
+    guard = threading.Lock()
+
+    def cancel():
+        """Ends the running call's process tree; that call returns CANCELLED. False (a no-op) when no call is
+        running or it is already cancelled. Never raises.
+        shortcut: a cancel before the process has started is a no-op; queue it when a caller needs that."""
+        with guard:
+            proc = live["proc"]
+            if proc is None or live["cancelled"]:
+                return False
+            live["cancelled"] = True
+        _end_tree(proc)
+        return True
 
     runner.counts = {"record_unread": 0}  # calls whose record was missing or not whole: needs_you False
+    runner.cancel = cancel
     return runner, argv_for, env
+
+
+def _wait(proc, data, timeout):
+    """proc's stdout after it exits, or None when it ran past timeout (its tree is ended and reaped, bounded)."""
+    try:
+        return proc.communicate(input=data, timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        _end_tree(proc)
+        try:
+            proc.communicate(timeout=KILL_SECONDS)  # a process outside the tree may still hold the pipes
+        except Exception:  # noqa: BLE001, S110 - the call has already failed as a timeout  # nosec B110
+            pass
+        return None
+    except BaseException:
+        _end_tree(proc)
+        raise
+
+
+def _taskkill():
+    """taskkill.exe's absolute System32 path on Windows, else None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes  # Windows-only lookup; an absolute path so no PATH entry can stand in for it
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+        return str(Path(buf.value, "taskkill.exe")) if 0 < size < len(buf) else None
+    except Exception:  # noqa: BLE001 - no lookup: only the direct child is killed
+        return None
+
+
+def _end_tree(proc):
+    """Ends proc and, on Windows, every process it started (grandchildren included). Never raises.
+    proc still holds its process handle, so Windows cannot hand its PID to another process meanwhile.
+    shortcut: off Windows only the direct child is killed; start it in its own session and kill the group
+    when a POSIX host runs the brain. A grandchild whose parent already exited is not reached by /T either."""
+    taskkill = _taskkill()
+    if taskkill is not None:
+        try:
+            subprocess.run(  # nosec B603 - absolute System32 path, fixed argv, no shell
+                [taskkill, "/F", "/T", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False, check=False,
+                timeout=KILL_SECONDS, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:  # noqa: BLE001, S110 - proc.kill below still ends the direct child  # nosec B110
+            pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001, S110 - already gone  # nosec B110
+        pass
 
 
 def _needs_you(record, counts):

@@ -1,4 +1,7 @@
-"""BRAINRUNTIME1C: brain runtime adapter. Fake subprocess.run and fake which only; no process, CLI or network."""
+"""BRAINRUNTIME1C: brain runtime adapter. Fake subprocess.Popen and fake which; no CLI or network.
+
+BRAINCANCEL1B: one tree test starts a harmless child Python that starts a sleeping grandchild.
+"""
 
 import ast
 import contextlib
@@ -8,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +34,41 @@ def result_line(text="cevap", **over):
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+class FakeProc:
+    """Popen stand-in: the first communicate is the old fake run; taskkill (args None) just ends."""
+    pid = 4242
+
+    def __init__(self, test, args, kwargs):
+        self.test, self.args, self.kwargs = test, args, kwargs
+        self.returncode, self.killed, self.talks = None, 0, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.killed += 1
+
+    def communicate(self, input=None, timeout=None):
+        self.talks += 1
+        if self.args is None or self.talks > 1:  # taskkill, or the reap after a kill
+            self.returncode = 0 if self.returncode is None else self.returncode
+            return b"", b""
+        if self.test.during is not None:
+            self.test.during()
+        done = self.test.fake_run(self.args, **{**self.kwargs, "input": input, "timeout": timeout})
+        self.returncode = done.returncode
+        return done.stdout, done.stderr
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()  # resolved: TEMP may arrive as an 8.3 short name
@@ -46,6 +85,7 @@ class Base(unittest.TestCase):
         self.addCleanup(environ.stop)
         self.calls = []
         self.outcome = (0, result_line())
+        self.kills, self.procs, self.during = [], [], None
 
     def config(self, **over):
         with mock.patch.object(br.shutil, "which", return_value=self.cli):
@@ -60,9 +100,17 @@ class Base(unittest.TestCase):
         code, out = self.outcome
         return SimpleNamespace(returncode=code, stdout=out, stderr=STDERR)
 
+    def fake_popen(self, argv, **kwargs):
+        if str(argv[0]).lower().endswith("taskkill.exe"):
+            self.kills.append(argv)
+            return FakeProc(self, None, kwargs)
+        proc = FakeProc(self, argv, kwargs)
+        self.procs.append(proc)
+        return proc
+
     def port(self, config=None):
         port = br.build_port(config or self.config(), str(self.home))
-        patcher = mock.patch.object(br.subprocess, "run", side_effect=self.fake_run)
+        patcher = mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen)
         patcher.start()
         self.addCleanup(patcher.stop)
         return port
@@ -128,7 +176,7 @@ class ConfigTest(Base):
 class AskTest(Base):
     def test_packet_byte_bound(self):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
             self.assertEqual(runner(argv_for(None, None), b"x" * bs.MAX_PACKET_BYTES, 5)[0], 0)
             for stdin in (b"x" * (bs.MAX_PACKET_BYTES + 1), "x", None):
                 # BrainPort maps a runner exception to runner_failed
@@ -149,7 +197,7 @@ class AskTest(Base):
         (argv, kwargs), = self.calls
         self.assertIs(type(argv), list)
         self.assertEqual(kwargs["cwd"], str(self.repo))
-        self.assertIs(kwargs["capture_output"], True)
+        self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]), (subprocess.PIPE,) * 3)
         self.assertIs(kwargs["shell"], False)
         self.assertTrue(590 < kwargs["timeout"] <= 600, kwargs["timeout"])  # what is left of the 600 s limit
         sent = json.loads(kwargs["input"].decode("utf-8"))
@@ -185,7 +233,7 @@ class AskTest(Base):
             with self.subTest(code=code, outcome=repr(outcome)[:60]):
                 self.outcome = outcome
                 failure = br.build_port(config or self.config(), str(self.home))
-                with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+                with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
                     failure = failure.ask(PACKET)
                 self.assertIs(type(failure), brain_port.Failure, failure)
                 self.assertEqual(failure.code, code)
@@ -194,7 +242,7 @@ class AskTest(Base):
     def test_runner_contract(self):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         argv = argv_for(None, None)
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
             self.assertEqual(runner(argv, stdin=b"soru", timeout=5),
                              (0, "cevap".encode(), None, False, result_line()))
             argv = argv_for(None, None)
@@ -213,8 +261,7 @@ class AskTest(Base):
         self.assertEqual(len(self.calls), 4)
 
     def test_reply_carries_stdout_in_memory_only(self):  # BRAINCLIJSON1 K27 1
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
-            reply = self.port().ask(PACKET)
+        reply = self.port().ask(PACKET)  # port() patches Popen; a nested with-patch would leak its mock
         self.assertIs(type(reply), brain_port.Reply)
         self.assertEqual(reply.cli_json, result_line())
         self.assertNotIn("cli_json", repr(reply))
@@ -288,14 +335,14 @@ class ArgvTest(Base):
             argv_for(None, None)
         self.assertIn("extra_flags_refused", str(caught.exception))
         self.assertEqual(env, {})
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run), self.assertRaises(RuntimeError):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen), self.assertRaises(RuntimeError):
             runner(("claude",), stdin=b"x", timeout=1)
         self.assertEqual(self.calls, [])
 
     def test_argv_mismatch_runs_nothing(self):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         argv = argv_for(None, None)
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run), self.assertRaises(RuntimeError):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen), self.assertRaises(RuntimeError):
             runner(argv[:-1], stdin=b"x", timeout=1)
         self.assertEqual(self.calls, [])
 
@@ -310,7 +357,7 @@ class ArgvTest(Base):
 class BuildPortTest(Base):
     def test_building_starts_nothing(self):
         boom = AssertionError("must not be called")
-        with mock.patch.object(br.subprocess, "run", side_effect=boom), \
+        with mock.patch.object(br.subprocess, "Popen", side_effect=boom), \
                 mock.patch.object(br.shutil, "which", side_effect=boom):
             port = br.build_port(self.config(), str(self.home))
         self.assertIs(type(port), brain_port.BrainPort)
@@ -447,6 +494,128 @@ class NeedsYouTest(Base):
         second, _, _ = br.adapter(self.config(), str(self.home))
         first.counts["record_unread"] += 1
         self.assertEqual(second.counts, {"record_unread": 0})
+
+
+# The harmless child: starts a sleeping grandchild, writes "child grandchild" pids, then sleeps.
+CHILD = """import os, subprocess, sys, time
+g = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open(sys.argv[1] + '.part', 'w') as f:
+    f.write('%d %d' % (os.getpid(), g.pid))
+os.replace(sys.argv[1] + '.part', sys.argv[1])
+time.sleep(60)
+"""
+
+
+def gone(pid):
+    """Windows: True once pid has exited (waits up to 5 s on a SYNCHRONIZE handle)."""
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = kernel32.CloseHandle.argtypes = None
+    handle = kernel32.OpenProcess(0x100000, False, pid)
+    if not handle:
+        return True
+    try:
+        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 5000) == 0
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+class CancelTest(Base):
+    """BRAINCANCEL1B: runner.cancel() ends the call's process tree; the call returns CANCELLED, never stdout."""
+
+    def adapter(self):
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        return runner, argv_for
+
+    def run_once(self, runner, argv_for):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+            return runner(argv_for(None, None), stdin=b"soru", timeout=5)
+
+    def test_cancel_mid_call_is_cancelled_not_the_stdout(self):
+        runner, argv_for = self.adapter()
+        seen = []
+        self.during = lambda: seen.append(runner.cancel())
+        result = self.run_once(runner, argv_for)  # the fake still hands back a full result line
+        self.assertIs(result, br.CANCELLED)
+        self.assertIsInstance(result, br.Cancelled)
+        self.assertNotIsInstance(result, tuple)
+        self.assertNotIn("cevap", repr(result))
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.procs[0].killed, 1)
+        self.assertEqual(len(self.kills), int(sys.platform == "win32"))
+        self.assertEqual(runner.counts, {"record_unread": 0})  # no record read for a cancelled call
+
+    def test_cancelled_turn_is_never_a_reply(self):
+        port = self.port()
+        self.during = lambda: port._runner.cancel()
+        failure = port.ask(PACKET)
+        self.assertIs(type(failure), brain_port.Failure, failure)
+        self.assertEqual(failure.code, "runner_failed")  # not "timeout", not "exit"
+        self.assertNotIn("cevap", repr(failure))
+
+    def test_cancel_after_finish_is_a_no_op(self):
+        runner, argv_for = self.adapter()
+        self.assertFalse(runner.cancel())  # nothing running yet
+        self.assertEqual(self.run_once(runner, argv_for)[:2], (0, "cevap".encode()))
+        self.assertFalse(runner.cancel())
+        self.assertEqual(self.kills, [])
+        self.assertEqual(self.procs[0].killed, 0)
+        self.assertEqual(self.run_once(runner, argv_for)[0], 0)
+
+    def test_cancel_twice_gives_one_result(self):
+        runner, argv_for = self.adapter()
+        seen = []
+        self.during = lambda: seen.extend([runner.cancel(), runner.cancel()])
+        self.assertIs(self.run_once(runner, argv_for), br.CANCELLED)
+        self.assertEqual(seen, [True, False])
+        self.assertEqual(self.procs[0].killed, 1)
+        self.assertEqual(len(self.kills), int(sys.platform == "win32"))
+        self.during = None
+        self.assertFalse(runner.cancel())
+        self.assertEqual(self.run_once(runner, argv_for)[0], 0)  # a cancel never sticks to the next call
+
+    def test_timeout_still_raises_and_ends_the_tree(self):
+        runner, argv_for = self.adapter()
+        self.outcome = subprocess.TimeoutExpired(["claude"], 5)
+        with self.assertRaises(TimeoutError):
+            self.run_once(runner, argv_for)
+        self.assertEqual(self.procs[0].killed, 1)
+        self.assertEqual(len(self.kills), int(sys.platform == "win32"))
+
+    def test_cancel_ends_the_child_and_its_grandchild(self):
+        real = subprocess.Popen
+        out = []
+
+        def popen(argv, **kwargs):
+            if str(argv[0]).lower().endswith("taskkill.exe"):
+                return real(argv, **kwargs)
+            return real([sys.executable, "-I", "-c", CHILD, str(pids)], cwd=kwargs["cwd"], env=kwargs["env"],
+                        stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"])
+        runner, argv_for = self.adapter()
+        argv = argv_for(None, None)
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(br.subprocess, "Popen", side_effect=popen):
+            pids = Path(scratch, "pids")
+            worker = threading.Thread(target=lambda: out.append(runner(argv, stdin=b"soru", timeout=60)))
+            worker.start()
+            try:
+                for _ in range(600):
+                    if pids.is_file() or not worker.is_alive():
+                        break
+                    threading.Event().wait(0.05)
+                self.assertTrue(pids.is_file(), out)
+                child, grandchild = map(int, pids.read_text(encoding="ascii").split())
+                self.assertTrue(runner.cancel())
+                worker.join(30)
+                self.assertFalse(worker.is_alive())
+            finally:
+                runner.cancel()
+                worker.join(30)
+        self.assertEqual(out, [br.CANCELLED])
+        if sys.platform == "win32":  # POSIX ends the direct child only (shortcut in _end_tree)
+            self.assertTrue(gone(child))
+            self.assertTrue(gone(grandchild))
 
 
 def short_alias(target):

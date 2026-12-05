@@ -1,0 +1,10 @@
+{"version": 1, "classes": {
+  "tests.test_brain_runtime.ConfigTest": 1.0,
+  "tests.test_brain_runtime.AskTest": 1.0,
+  "tests.test_brain_runtime.ArgvTest": 1.0,
+  "tests.test_brain_runtime.BuildPortTest": 1.0,
+  "tests.test_brain_runtime.NeedsYouTest": 1.0,
+  "tests.test_brain_runtime.LongRootTest": 1.0,
+  "tests.test_brain_runtime.CancelTest": 2.0,
+  "tests.test_brain_runtime.StaticTest": 1.0
+}}
