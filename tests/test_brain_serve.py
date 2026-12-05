@@ -126,7 +126,7 @@ class ServeTests(Case):
         replies = self.replies(out)
         self.assertEqual([r["id"] for r in replies], [1, 2])
         self.assertEqual(replies[1]["result"]["tools"], brain_tools.tool_list())
-        self.assertEqual(len(replies[1]["result"]["tools"]), 4)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 5)
 
     def test_propose_lands_one_file_in_the_inbox(self):
         record = json.dumps({"kind": "question", "question": "why?"})
