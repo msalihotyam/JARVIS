@@ -312,7 +312,8 @@ class Rig(unittest.TestCase):
         """Plain text everywhere, accent only where allowed, every control named, 44 x 44, inside the bar."""
         rows = self.rows()
         allowed = ({"talkHalo", "talkFace", "talkGlyph", "composerBody", "waveBars"} if composer.get("state") == "listening" else set()) | \
-            ({"sendButton", "sendGlyph"} if composer.get("canSend") is True and link != "unreachable" else set())
+            ({"sendButton", "sendGlyph"} if composer.get("canSend") is True and link != "unreachable" else set()) | \
+            ({"transcribingRunner"} if composer.get("state") == "transcribing" else set())   # FACECILA5FIX2: accent runner
         for r in rows:
             if not r["v"]:
                 continue

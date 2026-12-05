@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 from PySide6.QtCore import QMetaObject, QObject
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 
 import tests.test_face_composer_qml as base
 
@@ -156,6 +156,107 @@ class Negative(base.Rig):
                 self.assertTrue(row["v"], (key, name))
                 self.assertTrue(0 <= row["x"] and row["x"] + row["w"] <= width, (key, name, row["x"], row["w"]))
             self.close_all()
+
+
+def kids(item, kind: str) -> list:
+    return [c for c in item.childItems() if kind in c.metaObject().className()]
+
+
+def by_text(rig, text: str):
+    found = [c for c in rig.win.findChildren(QObject) if "Text" in c.metaObject().className() and c.property("text") == text]
+    rig.assertEqual(len(found), 1, text)
+    return found[0]
+
+
+def stroke(rig) -> str:
+    paths = [c for c in obj(rig, "talkMic").findChildren(QObject) if "ShapePath" in c.metaObject().className()]
+    rig.assertEqual(len(paths), 1)
+    return colour_of(QQmlProperty.read(paths[0], "strokeColor"))
+
+
+def font(item) -> tuple:
+    f = item.property("font")
+    return f.pixelSize(), f.weight() == QFont.Weight.Medium
+
+
+class Design(base.Rig):
+    """FACECILA5FIX2: frame 2 and frame 5 values for the mic button, listening row, transcribing line, field and shadow."""
+
+    def test_d1_talk_button(self) -> None:
+        self.open_bar(talkAvailable=True)
+        talk, label = obj(self, "talkButton"), by_text(self, "Konuş")
+        self.assertEqual((stroke(self), colour_of(label), font(label)),
+                         (base.colour("accent"), base.colour("text1"), (14, True)))
+        row = label.parentItem()
+        self.assertEqual((row.property("x"), talk.property("width")), (12, row.property("width") + 12 + 16))
+        self.set(composer=dict(LISTENING), levels=base.LEVELS)
+        self.assertEqual(font(obj(self, "talkClock")), (13, True))
+        self.assertRegex(code("TalkButton.qml"), r'"talkClock"[^}]*font\.pixelSize:\s*talk\.t\.type_small_size')  # fake small = meta = mono
+
+    def test_d2_listening_row(self) -> None:
+        self.open_bar(composer=LISTENING, levels=base.LEVELS, talkAvailable=True)
+        hearing = by_text(self, "Dinliyorum")
+        self.assertEqual((colour_of(hearing), font(hearing), hearing.property("lineHeight")),
+                         (base.colour("text2"), (14, True), 20))
+        found = kids(obj(self, "waveBars"), "Rectangle")
+        self.assertTrue(found)
+        self.assertEqual({round(b.property("opacity"), 3) for b in found}, {0.8})
+        self.assertEqual((obj(self, "listeningRow").property("x"), obj(self, "listeningRow").property("y")), (18, 14))
+
+    def test_d3_transcribing_line(self) -> None:
+        self.open_bar(composer=state_view("transcribing"), talkAvailable=True)
+        line, track, runner = obj(self, "transcribingLine"), obj(self, "transcribingTrack"), obj(self, "transcribingRunner")
+        self.assertEqual((colour_of(track), track.property("width"), track.property("height")),
+                         (base.colour("line1"), line.property("width"), 2))
+        self.assertEqual(colour_of(runner), base.colour("accent"))
+        self.assertAlmostEqual(runner.property("width"), line.property("width") * 0.3, places=3)
+        self.assertEqual(obj(self, "transcribingRun").property("duration"), 1200)
+        self.assertEqual((obj(self, "transcribingLabel").property("x"), obj(self, "transcribingLabel").property("y")),
+                         (18, 14))
+        self.check_frame(base.WIDTHS["window"], state_view("transcribing"))
+
+    def test_d4_field_inset_and_shadow(self) -> None:
+        self.open_bar(talkAvailable=True)
+        field, hint = obj(self, "composerScroll"), obj(self, "composerPlaceholder")
+        self.assertEqual((field.property("x"), field.property("y")), (18, 14))
+        self.assertEqual((hint.property("x"), hint.property("y")), (18, 14))
+        shade = obj(self, "composerShadow")
+        frame = shade.parentItem()
+        layers = [c for c in kids(frame, "Rectangle") if not c.objectName()]
+        self.assertEqual(len(layers), 8)
+        alpha = 1.0
+        for r in layers:
+            self.assertEqual(colour_of(r), QColor(base.COLORS["base"]).darker(800).name().lower())
+            self.assertAlmostEqual(r.property("y") + r.property("height") / 2 - frame.property("height") / 2, 10, places=3)
+            alpha *= 1 - r.property("opacity")
+        self.assertAlmostEqual(1 - alpha, 0.35, places=3)
+        spread = sorted(r.property("width") - frame.property("width") for r in layers)
+        self.assertAlmostEqual(spread[-1] - spread[0], 2 * 28, places=3)
+
+
+class DesignNegative(base.Rig):
+    """FACECILA5FIX2 negatives: disabled talk, reduced motion with no levels, reduced motion with live levels."""
+
+    def test_n5_disabled_talk_is_text3(self) -> None:
+        self.open_bar(composer=state_view("transcribing"), talkAvailable=True)
+        self.assertFalse(obj(self, "talkButton").property("enabled"))
+        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("text3"), base.colour("text3")))
+        self.close_all()
+        self.open_bar(talkAvailable=False)                  # window: shown but unavailable
+        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("text3"), base.colour("text3")))
+
+    def test_n6_reduced_motion_without_levels_draws_rest_bars(self) -> None:
+        for levels in ([], None, {}, ()):
+            self.open_bar(reduced=True, composer=LISTENING, levels=levels, talkAvailable=True)
+            self.assertFalse(obj(self, "waveFlat").property("visible"), repr(levels))
+            self.assertTrue(kids(obj(self, "waveBars"), "Rectangle"), repr(levels))
+            self.close_all()
+
+    def test_n7_reduced_motion_with_levels_is_flat(self) -> None:
+        self.open_bar(reduced=True, composer=LISTENING, levels=base.LEVELS, talkAvailable=True)
+        self.assertTrue(obj(self, "waveFlat").property("visible"))
+        self.assertEqual(kids(obj(self, "waveBars"), "Rectangle"), [])
+        self.assertEqual(obj(self, "transcribingRun").property("running"), False)
 
 
 if __name__ == "__main__":

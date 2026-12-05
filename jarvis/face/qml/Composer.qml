@@ -14,6 +14,7 @@ Item {
     readonly property bool transcribing: phase === "transcribing"
     readonly property bool still: t.motion_medium === 0
     readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
+    readonly property real inset: t.space_16 + 2                           // 18 px text inset (FACETOKENS1 EK14)
     readonly property int maxLines: 2 * 2 * 2
     readonly property bool canSend: c.canSend === true && face.link !== "unreachable"
     readonly property string given: typeof c.text === "string" ? c.text : ""
@@ -129,17 +130,22 @@ Item {
             id: frame
             width: parent.width
             height: body.height
-            Repeater {                                              // soft shadow: two faint layers under the body
-                model: 2
+            Repeater {                                              // soft shadow 0 10 28 at .35: stacked layers
+                id: shade                                           // whose edges spread across the blur (FACETOKENS1 EK7)
+                objectName: "composerShadow"
+                readonly property real blur: bar.t.space_14 * 2
+                readonly property real alpha: (2 * 2 * 2 - 1) / (2 * 2 * 2 * 2 + 2 * 2)   // .35
+                model: 2 * 2 * 2
                 Rectangle {
                     required property int index
-                    x: -index
-                    y: index + 1
-                    width: frame.width + 2 * index
-                    height: frame.height + index
-                    radius: bar.t.radius_composer + index
-                    color: Qt.darker(bar.t.color_base, 2)
-                    opacity: (2 - index) / (2 * 2)
+                    readonly property real s: shade.blur * (index / (shade.model - 1) - 1 / 2)
+                    x: -s
+                    y: bar.t.space_10 - s
+                    width: Math.max(0, frame.width + 2 * s)
+                    height: Math.max(0, frame.height + 2 * s)
+                    radius: Math.max(0, bar.t.radius_composer + s)
+                    color: Qt.darker(bar.t.color_base, 2 * 2 * 2)
+                    opacity: 1 - Math.pow(1 - shade.alpha, 1 / shade.model)   // the layers stack to .35 inside
                 }
             }
             Rectangle {
@@ -160,7 +166,7 @@ Item {
                     color: bar.t.color_text3
                     opacity: 1 / (2 * 2 * 2)
                 }
-                Item {                                              // transcribing: a 2 px line running along the top
+                Item {                                              // transcribing: a 2 px line1 track, a 30% accent runner
                     id: track
                     objectName: "transcribingLine"
                     readonly property bool moving: run.running
@@ -171,23 +177,30 @@ Item {
                     height: 2
                     clip: true
                     Rectangle {
+                        objectName: "transcribingTrack"
+                        anchors.fill: parent
+                        radius: 1
+                        color: bar.t.color_line1
+                    }
+                    Rectangle {
                         id: runner
                         objectName: "transcribingRunner"
-                        width: bar.still ? track.width : track.width / 2
+                        width: bar.still ? track.width : track.width * (1 / 2 - 1 / (2 + 2 + 1))   // 30%
                         height: 2
                         radius: 1
-                        color: bar.t.color_text3
+                        color: bar.t.color_accent
+                        onWidthChanged: if (run.running) run.restart()   // a resize or still flip recaptures from/to
                         NumberAnimation on x {
                             id: run
+                            objectName: "transcribingRun"
                             running: track.visible && !bar.still
                             onRunningChanged: if (!running) runner.x = 0      // a stopped run leaves x mid-way
                             loops: Animation.Infinite
                             from: -runner.width
                             to: track.width
-                            duration: bar.t.motion_slow * 2 * 2
-                            easing.type: Easing.BezierSpline
-                            easing.bezierCurve: [bar.t.motion_curve_x1, bar.t.motion_curve_y1,
-                                                 bar.t.motion_curve_x2, bar.t.motion_curve_y2, 1, 1]
+                            duration: bar.t.motion_medium * (2 * 2 + 2)       // 1200 ms (FACETOKENS1 EK16)
+                            easing.type: Easing.BezierSpline                  // cubic-bezier(.4,0,.2,1) (FACETOKENS1 EK8)
+                            easing.bezierCurve: [2 / (2 + 2 + 1), 0, 1 / (2 + 2 + 1), 1, 1, 1]
                         }
                     }
                 }
@@ -239,15 +252,15 @@ Item {
                     Item {
                         id: entry
                         width: parent.width
-                        height: (bar.listening || bar.transcribing ? bar.hit : field.height) + bar.t.space_12
+                        height: (bar.listening || bar.transcribing ? bar.hit : field.height) + bar.t.space_14
                         Flickable {                                 // grows to 8 lines, then scrolls inside
                             id: field
                             objectName: "composerScroll"
                             readonly property real lineH: edit.contentHeight / Math.max(1, edit.lineCount)
                             visible: !bar.listening && !bar.transcribing
                             enabled: visible                // an invisible item keeps key focus; disabled it gets no input
-                            x: bar.t.space_14
-                            y: bar.t.space_12
+                            x: bar.inset
+                            y: bar.t.space_14
                             width: parent.width - 2 * x
                             height: Math.max(bar.hit, Math.min(Math.max(1, edit.lineCount), bar.maxLines) * lineH)
                             contentWidth: width
@@ -307,8 +320,8 @@ Item {
                         Row {
                             objectName: "listeningRow"
                             visible: bar.listening
-                            x: bar.t.space_14
-                            y: bar.t.space_12
+                            x: bar.inset
+                            y: bar.t.space_14
                             height: bar.hit
                             spacing: bar.t.space_12
                             Text {
@@ -316,20 +329,23 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "Dinliyorum"
                                 textFormat: Text.PlainText
-                                color: bar.t.color_text1
-                                font.pixelSize: bar.t.type_turn_size
+                                color: bar.t.color_text2
+                                font.pixelSize: bar.t.type_control_size
+                                font.weight: Font.Medium
+                                lineHeight: bar.t.type_control_line
+                                lineHeightMode: Text.FixedHeight
                             }
                             Waveform {
                                 objectName: "waveform"
                                 anchors.verticalCenter: parent.verticalCenter
-                                width: entry.width - 2 * bar.t.space_14 - hearing.width - bar.t.space_12
+                                width: entry.width - 2 * bar.inset - hearing.width - bar.t.space_12
                             }
                         }
                         Text {
                             objectName: "transcribingLabel"
                             visible: bar.transcribing
-                            x: bar.t.space_14
-                            y: bar.t.space_12
+                            x: bar.inset
+                            y: bar.t.space_14
                             height: bar.hit
                             verticalAlignment: Text.AlignVCenter
                             text: "Yazıya çevriliyor…"

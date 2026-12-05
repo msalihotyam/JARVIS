@@ -43,7 +43,7 @@ Item {
 
     visible: face.talkAvailable === true
     enabled: face.talkAvailable === true && phase !== "transcribing"
-    implicitWidth: Math.max(hit, row.implicitWidth + 2 * t.space_14)
+    implicitWidth: Math.max(hit, row.implicitWidth + t.space_12 + t.space_16)   // padding 12 left, 16 right
     implicitHeight: hit
     Accessible.role: Accessible.Button
     Accessible.name: label
@@ -76,7 +76,8 @@ Item {
     }
     Row {
         id: row
-        anchors.centerIn: parent
+        x: talk.t.space_12
+        anchors.verticalCenter: parent.verticalCenter
         spacing: talk.t.space_8
         Shape {                                                    // the mic outline (frame 5): a vector, no image
             objectName: "talkMic"
@@ -85,7 +86,7 @@ Item {
             width: talk.t.size_glyph
             height: width
             ShapePath {
-                strokeColor: talk.enabled ? talk.t.color_text2 : talk.t.color_disabled_glyph
+                strokeColor: talk.enabled ? talk.t.color_accent : talk.t.color_text3
                 strokeWidth: talk.t.ring_outer_w
                 fillColor: "transparent"
                 capStyle: ShapePath.RoundCap
@@ -108,8 +109,9 @@ Item {
             elide: Text.ElideRight
             text: talk.label
             textFormat: Text.PlainText
-            color: talk.enabled ? talk.t.color_text1 : talk.t.color_disabled_glyph
+            color: talk.enabled ? talk.t.color_text1 : talk.t.color_text3
             font.pixelSize: talk.t.type_control_size
+            font.weight: Font.Medium
         }
         Text {
             objectName: "talkClock"
@@ -119,7 +121,7 @@ Item {
             textFormat: Text.PlainText
             color: talk.t.color_text2
             font.family: "JetBrains Mono"
-            font.pixelSize: talk.t.type_control_size
+            font.pixelSize: talk.t.type_small_size
             font.weight: Font.Medium
         }
     }
