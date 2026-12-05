@@ -26,6 +26,12 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / "repo"
         self.root.mkdir()
+        temp = self.tmp / "temp"  # the build's own cwd folder lands here, never in the real temp dir
+        temp.mkdir()
+        patcher = mock.patch.object(bs.tempfile, "tempdir", str(temp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cwd = temp / bs.CWD_NAME
         self.environ = {"SYSTEMROOT": "C:\\Windows", "CLAUDE_CODE_OAUTH_TOKEN": TOKEN}
 
     def config(self, **over):
@@ -51,9 +57,11 @@ class Base(unittest.TestCase):
 
 
 class AcceptanceTest(Base):
-    def test_build_returns_argv_env_config_and_root_cwd(self):
+    def test_build_returns_argv_env_config_and_own_cwd(self):
         command = self.built()
-        self.assertEqual(command.cwd, self.root)
+        self.assertEqual(command.cwd, self.cwd)
+        self.assertNotEqual(command.cwd, self.root)
+        self.assertEqual(os.listdir(command.cwd), [])
         self.assertEqual(command.argv[0], str(self.tmp / "claude.exe"))
         self.assertEqual(self.flag(command.argv, "--mcp-config"), command.mcp_config)
         self.assertIsInstance(command.env, dict)
@@ -155,24 +163,75 @@ class BoundaryTest(Base):
         each(self, cases, check)
 
     def test_claude_config_in_cwd_refused(self):
-        def make(kind, name):
-            def plant(root):
-                (root / name).mkdir() if kind == "dir" else (root / name).write_text("x", encoding="utf-8")
-            return plant
-        plants = [make(kind, name) for name in ("CLAUDE.md", "claude.md", "Claude.MD", ".claude", ".CLAUDE")
-                  for kind in ("file", "dir")]
+        names = ("CLAUDE.md", "claude.md", "Claude.MD", ".claude", ".CLAUDE", "CLAUDE.local.md", ".mcp.json",
+                 ".MCP.JSON")
+        cases = [(kind, name) for name in names for kind in ("file", "dir")]
 
-        def check(plant):
-            root = Path(tempfile.mkdtemp(dir=self.tmp)).resolve()
-            plant(root)
-            result = bs.build(self.config(root=str(root)), self.environ)
-            self.refused(result, "root_has_claude_config")
-            self.refused(bs.resume(self.config(root=str(root), resumable=True), "s", self.environ),
-                         "root_has_claude_config")
-        each(self, plants, check)
-        (self.root / "CLAUDE.txt").write_text("x", encoding="utf-8")  # a near name is not config
-        (self.root / ".claude.json").write_text("x", encoding="utf-8")
-        self.assertEqual(self.built().cwd, self.root)
+        def check(case):
+            kind, name = case
+            self.cwd.mkdir(exist_ok=True)
+            entry = self.cwd / name
+            entry.mkdir() if kind == "dir" else entry.write_text("x", encoding="utf-8")
+            try:
+                self.refused(bs.build(self.config(), self.environ), "cwd_has_claude_config")
+                self.refused(bs.resume(self.config(resumable=True), "s", self.environ), "cwd_has_claude_config")
+            finally:
+                entry.rmdir() if kind == "dir" else entry.unlink()
+        each(self, cases, check)
+        (self.cwd / "CLAUDE.txt").write_text("x", encoding="utf-8")  # a near name is not config
+        (self.cwd / ".claude.json").write_text("x", encoding="utf-8")
+        self.assertEqual(self.built().cwd, self.cwd)
+
+    def test_read_root_holding_claude_config_accepted(self):
+        # The real repo holds CLAUDE.md and .claude: the read root is never the cwd, so it is not refused.
+        for name in ("CLAUDE.md", "CLAUDE.local.md", ".mcp.json"):
+            (self.root / name).write_text("x", encoding="utf-8")
+        (self.root / ".claude").mkdir()
+        fresh = self.built()
+        resumed = bs.resume(self.config(resumable=True), "s", self.environ)
+        self.assertIs(type(resumed), bs.BrainCommand, resumed)
+        for command in (fresh, resumed):
+            self.assertEqual(command.cwd, self.cwd)
+            self.assertEqual(os.listdir(command.cwd), [])
+
+    def test_cwd_folder_that_is_a_file_or_junction_refused(self):
+        self.cwd.write_text("x", encoding="utf-8")
+        self.refused(bs.build(self.config(), self.environ), "cwd_unavailable")
+        self.cwd.unlink()
+        import _winapi
+        (self.root / "CLAUDE.md").write_text("x", encoding="utf-8")
+        _winapi.CreateJunction(str(self.root), str(self.cwd))  # would run the CLI in the repo
+        self.addCleanup(os.rmdir, self.cwd)  # removes the junction only, never the target
+        self.refused(bs.build(self.config(), self.environ), "cwd_root_not_canonical")
+
+    def test_refused_config_makes_no_cwd_folder(self):
+        self.refused(bs.build(self.config(model=""), self.environ))
+        self.refused(bs.build(self.config(root=str(self.tmp / "missing")), self.environ))
+        self.assertFalse(self.cwd.exists())
+
+    def test_runtime_adapter_runs_cli_outside_config_holding_root(self):
+        from jarvis import brain_runtime
+        (self.root / "CLAUDE.md").write_text("x", encoding="utf-8")
+        (self.root / ".claude").mkdir()
+        canary_home = self.tmp / "canary"
+        canary_home.mkdir()
+        # service: the service root is the repo; canary: its own service root, same repo read root
+        for service_root in (self.root, canary_home):
+            with self.subTest(service_root=service_root), \
+                    mock.patch.dict(os.environ, {"SYSTEMROOT": "C:\\Windows"}, clear=True), \
+                    mock.patch.object(brain_runtime.subprocess, "run",
+                                      return_value=SimpleNamespace(returncode=1, stdout=b"")) as run:
+                made = brain_runtime.adapter(self.config(), str(service_root))
+                self.assertIsInstance(made, tuple, made)
+                runner, argv_for, _env = made
+                argv = argv_for(None, None)
+                runner(argv, b"hi", 5)
+                cwd = Path(run.call_args.kwargs["cwd"])
+                self.assertEqual(cwd, self.cwd)
+                self.assertNotEqual(cwd, self.root)
+                self.assertFalse((cwd / "CLAUDE.md").exists() or (cwd / ".claude").exists())
+                mcp = json.loads(self.flag(argv, "--mcp-config"))["mcpServers"][bs.TOOL_SERVER_NAME]
+                self.assertEqual(mcp["args"][mcp["args"].index("--root") + 1], str(self.root))
 
 
 class RefusalTest(Base):
@@ -247,7 +306,7 @@ class RefusalTest(Base):
         (self.root / "a.txt").write_text("x")
         os.link(self.root / "a.txt", self.root / "b.txt")
         (self.root / "sub" / "data").mkdir(parents=True)
-        self.assertEqual(self.built().cwd, self.root)
+        self.assertEqual(self.built().cwd, self.cwd)
 
     def test_proxies_and_other_credentials_not_passed(self):
         foreign = ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "no_proxy", "NPM_CONFIG_PROXY", "GITHUB_TOKEN",
@@ -300,7 +359,7 @@ class RunTest(Base):
         for part in call.argv:
             self.assertNotIn(PACKET, part)
             self.assertNotIn(TOKEN, part)
-        self.assertEqual((call.cwd, call.timeout), (str(self.root), command.timeout_seconds))
+        self.assertEqual((call.cwd, call.timeout), (str(self.cwd), command.timeout_seconds))
 
     def test_runner_failures_are_typed_and_carry_no_reply(self):
         command = self.built(max_output_bytes=200)

@@ -173,7 +173,8 @@ class HostileDirTest(Base):
         hostile.mkdir()
         plain = self.built(bs.build(self.config(), self.environ))
         result = self.built(bs.build(self.config(command=str(hostile / "claude.exe"), root=str(hostile)), self.environ))
-        self.assertEqual(result.cwd, hostile)  # DECISION TAKEN: the root rides as cwd only, never in argv
+        self.assertEqual(result.cwd, plain.cwd)  # the root is neither the cwd nor in argv
+        self.assertNotEqual(result.cwd, hostile)
         self.assertEqual(result.argv[0], str(hostile / "claude.exe"))
         self.assertEqual(result.argv[1:], plain.argv[1:])
         self.assertEqual(holes(result.argv), [])

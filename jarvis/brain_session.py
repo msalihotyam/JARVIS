@@ -5,6 +5,7 @@ own tool server (``brain_tools.TOOL_NAMES``).
 This module only builds the argv / env / tool-server config and runs it
 through an injected runner; nothing in the running app imports it, and it
 has no default runner, so it can never spawn a real process by itself.
+A build makes one empty folder, the CLI cwd (``CWD_NAME`` in the temp dir).
 
 Every public call returns a value: a result or ``Refused`` / ``Failure``
 with an ASCII code. No exception escapes and no input is echoed.
@@ -18,6 +19,7 @@ import os
 import re
 import stat
 import subprocess  # nosec B404 - only for TimeoutExpired; spawning is the injected runner's job
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
@@ -32,11 +34,12 @@ ALLOWED_TOOLS = tuple(f"mcp__{TOOL_SERVER_NAME}__{name}" for name in TOOL_NAMES)
 MAX_PACKET_BYTES = 1024 * 1024
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _PROTECTED_PARTS = frozenset(("data", ".jarvis"))
+CWD_NAME = "jarvis-brain-cwd"  # the CLI cwd, under the user temp dir
 
 
 class BrainConfig(NamedTuple):
     command: str  # absolute path of the claude CLI
-    root: Any  # the repo root the session runs in
+    root: Any  # the repo root the tool server reads; the CLI runs in _cwd(), never here
     model: str
     tool_server_command: str
     tool_server_args: tuple = ()
@@ -122,8 +125,7 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
         raise _Refuse("resumable_invalid")
     if session_id and not config.resumable:
         raise _Refuse("resume_not_enabled")
-    root = _root(config.root)
-    _no_project_config(root)
+    _root(config.root)  # the read root (the tool server's --root): checked here, never the CLI cwd
     command = _program(config.command, "command_invalid")
     server = _program(config.tool_server_command, "tool_server_invalid")
     args = config.tool_server_args  # inside the JSON config, not argv: a leading dash ("-m") is fine
@@ -155,7 +157,7 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
     ]
     if effort is not None:
         argv += ["--effort", effort]
-    return BrainCommand(tuple(argv), env, mcp_config, root, timeout, max_output)
+    return BrainCommand(tuple(argv), env, mcp_config, _cwd(), timeout, max_output)
 
 
 def _plain(value: Any) -> bool:
@@ -259,17 +261,33 @@ def _env(environ: Any) -> dict[str, str]:
 _DROPPED_CHILD_ENV = frozenset(("CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_SIMPLE",
                                 "CLAUDE_CODE_RESTRICTED", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"))
 _FORCED_CHILD_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}  # the managed CLAUDE.md, which setting sources keep
-_PROJECT_CONFIG = frozenset(("claude.md", ".claude"))
+_PROJECT_CONFIG = frozenset(("claude.md", "claude.local.md", ".claude", ".mcp.json"))
 
 
-def _no_project_config(root: Path) -> None:
-    """Refuse a cwd holding CLAUDE.md or .claude, in any case and as any entry kind (a dangling link counts)."""
+def _cwd() -> Path:
+    """The CLI cwd: one empty folder in the user temp dir, never the read root (the repo holds CLAUDE.md and
+    .claude). Stable, so a resumed session finds its store. Ancestors are covered by _FORCED_CHILD_ENV."""
     try:
-        names = os.listdir(root)
+        path = Path(tempfile.gettempdir()).resolve(strict=True) / CWD_NAME
+        path.mkdir(exist_ok=True)  # the one write build makes
     except OSError:
-        raise _Refuse("root_unreadable") from None
+        raise _Refuse("cwd_unavailable") from None
+    try:
+        cwd = _root(str(path))
+    except _Refuse as refused:
+        raise _Refuse("cwd_" + str(refused)) from None
+    _no_project_config(cwd)
+    return cwd
+
+
+def _no_project_config(cwd: Path) -> None:
+    """Refuse a cwd holding project config, in any case and as any entry kind (a dangling link counts)."""
+    try:
+        names = os.listdir(cwd)
+    except OSError:
+        raise _Refuse("cwd_unreadable") from None
     if any(name.casefold() in _PROJECT_CONFIG for name in names):
-        raise _Refuse("root_has_claude_config")
+        raise _Refuse("cwd_has_claude_config")
 
 
 def run(command: Any, packet: Any, runner: Runner) -> BrainReply | Failure:
