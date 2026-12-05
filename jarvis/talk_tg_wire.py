@@ -374,19 +374,20 @@ class _Buttons:
         return self._client.call(method, body)
 
 
-def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None):
+def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None, halt=None):
     """The phone pieces as a dict with KEYS, or Off(reason); never raises.
 
     keyed(path) makes the raw keyed delivery log, clock.now() gives wall seconds; client(getter, chat) makes
     the client (default telegram_client.TelegramClient) so tests never reach the real transport.
-    transcriber (default None: voice notes fail as no_engine) turns voice audio into text."""
+    transcriber (default None: voice notes fail as no_engine) turns voice audio into text; halt (a host
+    threading.Event) gates the worker's failure lines like every other send."""
     try:
-        return _build(root, config, reader, keyed, clock, client, transcriber)
+        return _build(root, config, reader, keyed, clock, client, transcriber, halt)
     except Exception:  # noqa: BLE001 - no exception text: it could carry anything
         return Off("failed")
 
 
-def _build(root, config, reader, keyed, clock, client, transcriber=None):
+def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None):
     if getattr(config, "telegram_live", None) is not True:
         return Off("off")  # the store is not read
     chat = getattr(config, "telegram_chat", None)
@@ -408,10 +409,12 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None):
     inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=queue.put,
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed))
 
+    gated = tg if halt is None else Gate(tg, halt)
+
     def send(line):
         req = build_request({"chat_id": chat, "kind": "text", "text": line}, chat)
         if type(req) is Request:
-            tg.call(req.method, req.body)
+            gated.call(req.method, req.body)
 
     work = talk_tg_media_work
     slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)),

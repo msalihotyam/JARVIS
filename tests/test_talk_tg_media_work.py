@@ -1,16 +1,22 @@
 """TGMEDIAWORK1B: the phone media worker; temp dirs, a fake Telegram client and a fake transcriber only."""
+import dataclasses
 import inspect
+import itertools
 import os
+import re
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import talk_tg_media_queue, talk_tg_media_work as work, talk_tg_wire, telegram_client
+from jarvis import brain_fs, talk_log, talk_tg_media_queue, talk_tg_media_work as work, talk_tg_wire, telegram_client
 from jarvis import telegram_wire as wire
+from jarvis.face import local_service
 from tests import adversarial
+from tests import test_talk_tg_media_in as tmi
 from tests import test_talk_tg_wire as tw
 
 AUDIO = b"OggS-fake-voice"
@@ -131,6 +137,7 @@ class VoiceTest(Base):
     def test_each_failure_is_one_item_one_line_and_the_worker_goes_on(self):
         cases = [  # (transcriber, client, descriptor, reason, line)
             (None, Client(AUDIO), voice(1), "no_engine", work.VOICE_LINE),
+            (None, Client(AUDIO), voice(1, duration=31 * 60), "duration_over_cap", work.SIZE_LINE),  # F6
             (Stt(submit=NS(reason="no_engine")), Client(AUDIO), voice(1), "no_engine", work.VOICE_LINE),
             (Stt([PENDING]), Client(AUDIO), voice(1), "timeout", work.VOICE_LINE),
             (Stt([done("  ")]), Client(AUDIO), voice(1), "empty", work.VOICE_LINE),
@@ -189,29 +196,166 @@ class StoreTest(Base):
         self.assertEqual((self.root / "data" / "tg_media" / "4.jpg").read_bytes(), b"12345")
         items = work.MediaSource(self.q, Cursor()).take(5)
         shown = repr(items) + repr(w.counts) + repr(self.lines)
-        for part in ("tg_media", str(self.root), "data" + os.sep):
+        log = talk_log.TalkLog(self.root / "talk" / "talk.jsonl", self.root / "talk" / "attachments",
+                               clock=lambda: datetime(2023, 11, 14, tzinfo=timezone.utc))
+        for item in items:  # the service appends each taken item to the conversation log
+            log.append(source="telegram", who="salih", kind="text", text=item["text"])
+        shown += log.path.read_text(encoding="utf-8")
+        for part in ("tg_media", str(self.root), "data" + os.sep, "data/"):
             self.assertNotIn(part, shown)
+        (self.root / "talk" / "state" / "tg_voice").mkdir()
+        brain = brain_fs.BrainFiles(str(self.root))
+        for got in (brain.read_file("data/tg_media/4.jpg"), brain.list_dir("data/tg_media"),
+                    brain.list_dir("data"), brain.list_dir("talk/state/tg_voice")):
+            self.assertNotIsInstance(got, (brain_fs.FileText, brain_fs.Listing))
 
     def test_hostile_names_stay_safe_inside_the_media_dir(self):
         media = self.root / "data" / "tg_media"
-        media.mkdir(parents=True)
         hostile = (*adversarial.HOSTILE_PATH_PARTS, "../../x", "..\\..\\x", "a:b", "CON", "x" * 5000,
                    "\u202egnp.exe", "C:\\Windows\\x", "", None, 7)
+        w, uids, stored, real = self.worker(Client(b"12345")), itertools.count(1), [], work._plan
 
-        def check(hint):
-            name = work.safe_name(hint, 9, "pdf")
+        def check(hint):  # the hint arrives as the caption and as a plan name hint (a future file_name)
+            uid = next(uids)
+            caption = hint if type(hint) is str else None
+            got = self.q.put(uid, wire.Document(7, uid, 1700000000, "doc-%d" % uid, 5, "application/pdf", caption))
+            if getattr(got, "state", None) != "queued":
+                return  # refused at the queue: it never reaches the worker
+            stored.append(uid)
+            with mock.patch.object(work, "_plan", lambda e: dataclasses.replace(real(e), name_hint=hint)):
+                self.assertTrue(w.step())
+            e = self.q.get(uid)
+            self.assertEqual(e.state, "done")
+            name = re.fullmatch(r"\[dosya: ([^\n]+), 5 B\](\n.*)?", e.text, re.S).group(1)
             self.assertNotRegex(name, r"[\\/:~]|\.\.|^\.|[\x00-\x1f\u202a-\u202e\u2066-\u2069]")
             self.assertNotIn(name.split(".")[0].upper(), RESERVED)
             self.assertLessEqual(len(name), 80)
-            (media / name).write_bytes(b"x")
             self.assertEqual((media / name).resolve().parent, media.resolve())
+            self.assertEqual((media / name).read_bytes(), b"12345")
         adversarial.each(self, hostile, check)
+        self.assertGreater(len(stored), len(hostile) // 2)
+        self.assertEqual((sorted(os.listdir(self.root)), self.left("data")), (["data", "talk"], ["tg_media"]))
+        self.assertFalse([n for n in self.left("data", "tg_media") if n.endswith(".part")])
 
     def test_the_worker_never_reads_runs_or_opens_the_store_beyond_its_writes(self):
         src = inspect.getsource(work)
         for word in ("subprocess", "startfile", "os.system", "environ", "tempfile", "project_folders",
                      "MediaQueue(", "def heartbeat", "jarvis.face", "socket", "urllib"):
             self.assertNotIn(word, src)
+
+
+class FixTest(Base):
+    """TGMEDIAWORK1BFIX F1-F5: each fails before its fix."""
+
+    def test_f1_a_stop_mid_download_moves_nothing_sends_nothing_and_the_restart_finishes(self):
+        w = self.worker()
+        first = self.client
+        real = first.download
+
+        def down(value, sink):
+            sink.write(b"12")
+            w._stop.set()  # the host stops while the file is coming in
+            return real(value, sink)
+        first.download = down
+        self.q.put(1, doc(1))
+        self.assertTrue(w.step())
+        self.assertEqual((self.q.get(1).state, self.lines), ("fetching", []))
+        self.assertEqual(self.left("data", "tg_media"), [])
+        self.assertIsNone(w._fail(self.q.get(1), "network"))  # a late failure is no failure once stopping
+        self.assertEqual((self.q.get(1).state, self.lines), ("fetching", []))
+        again = self.worker(Client(b"12345"))
+        self.assertTrue(again.step())
+        self.assertEqual((self.q.get(1).state, self.left("data", "tg_media")), ("done", ["1.pdf"]))
+
+    def test_f1_the_wired_failure_line_goes_through_the_halt_gate(self):
+        made, halt = [], threading.Event()
+
+        def client(getter, chat):
+            made.append(tw.FakeClient(getter, chat))
+            return made[-1]
+        got = talk_tg_wire.build(self.root, tw.cfg(), tw.Reader(), keyed=local_service.KeyedFile, clock=tw.NOW,
+                                 client=client, halt=halt)
+        slot = got["tg_inbox"]
+        self.addCleanup(slot.close)
+        halt.set()
+        slot._worker._send(work.FILE_LINE)
+        self.assertEqual(made[0].sends(), [])
+        halt.clear()
+        slot._worker._send(work.FILE_LINE)
+        self.assertEqual(len(made[0].sends()), 1)
+
+    def test_f2_a_held_put_holds_the_later_media_of_the_batch_unput(self):
+        put = tmi.FakePut(talk_tg_media_queue.Refused("queue_full"), repeat="ok")
+        box, _, store = tmi.inbox(tmi.batch(tmi.voice(10), tmi.photo(11), tmi.document(12)), put=put)
+        self.assertEqual(box.take(4), [])
+        self.assertEqual([uid for uid, _ in put.calls], [10])
+        self.assertEqual((store.offset, box.counts), (0, {"media_held": 3}))
+
+    def test_f2_an_entry_starting_between_the_reads_still_holds_the_cursor(self):
+        q = self.q
+
+        class Racing:
+            moved = False
+
+            def __getattr__(self, name):
+                return getattr(q, name)
+
+            def unfinished(self, limit):
+                got = q.unfinished(limit)
+                if not self.moved:
+                    self.moved = True
+                    q.move(10, "fetching")  # the worker starts 10 right after this read
+                return got
+        for n in (10, 11):
+            q.put(n, doc(n))
+        q.move(11, "fetching")
+        q.move(11, "done", text="on bir")
+        cursor = Cursor()
+        src = work.MediaSource(Racing(), cursor)
+        self.assertEqual([i["id"] for i in src.take(5)], ["tg.11"])
+        self.assertTrue(src.ack("tg.11"))
+        q.move(10, "done", text="on")
+        self.assertEqual([i["id"] for i in work.MediaSource(q, cursor).take(5)], ["tg.10"])
+
+    def test_f3_a_raising_transcriber_leaves_no_audio(self):
+        class Raises(Stt):
+            def result(self, job):
+                raise RuntimeError("engine")
+
+        class SubmitRaises(Stt):
+            def submit(self, audio):
+                raise RuntimeError("engine")
+        for i, stt in enumerate((Raises([PENDING]), SubmitRaises([PENDING]))):
+            with self.subTest(i=i):
+                w = self.worker(Client(AUDIO), stt)
+                self.q.put(i + 1, voice(i + 1))
+                self.assertTrue(w.step())
+                self.assertEqual(self.q.get(i + 1).state, "failed")
+                self.assertEqual(self.left("talk", "state", "tg_voice"), [])
+
+    def test_f4_the_sink_refuses_once_stop_is_set(self):
+        stop = threading.Event()
+        path = self.root / "x.part"
+        sink = work._Sink(path, 10, stop)
+        sink.write(b"12")
+        stop.set()
+        with self.assertRaisesRegex(OSError, "stopped"):
+            sink.write(b"34")
+        sink.discard()
+        self.assertFalse(path.exists())
+
+    def test_f5_short_writes_are_finished_and_a_stuck_write_fails(self):
+        real = os.write
+        with mock.patch.object(work.os, "write", side_effect=lambda fd, b: real(fd, bytes(b[:2]))):
+            w = self.worker(Client(b"12345"))
+            self.q.put(1, doc(1))
+            self.assertTrue(w.step())
+        self.assertEqual((self.root / "data" / "tg_media" / "1.pdf").read_bytes(), b"12345")
+        with mock.patch.object(work.os, "write", return_value=0):
+            self.q.put(2, doc(2))
+            self.assertTrue(w.step())
+        self.assertEqual((self.q.get(2).state, self.q.get(2).reason), ("failed", "download"))
+        self.assertEqual(self.left("data", "tg_media"), ["1.pdf"])
 
 
 class OrderTest(Base):
