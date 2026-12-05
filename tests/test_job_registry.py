@@ -1,14 +1,21 @@
 import dataclasses
 import os
 import random
+import stat
+import subprocess
+import sys
 import tempfile
+import threading
 import unicodedata
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import job_registry as jr
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def job(id="a", kind="speech", title="t", state="running", parent=None, stoppable=True, started=1, ended=None):
@@ -237,6 +244,118 @@ class FileStoreTests(unittest.TestCase):
         os.truncate(self.file, jr.FILE_CAP + 1)
         self.assertEqual(self.store.load(), jr.Refused("too large"))
         self.assertEqual(self.store.append("b"), jr.Refused("too large"))
+
+    def test_concurrent_thread_appends_keep_every_mark(self):  # JOBREG1FIX F1 / V1
+        want = {f"t{t}-{i}" for t in range(8) for i in range(40)}
+        stores = [jr.FileStopMarkStore(self.dir) for _ in range(8)]
+        results = []
+        threads = [
+            threading.Thread(target=lambda s=s, t=t: results.extend(s.append(f"t{t}-{i}") for i in range(40)))
+            for t, s in enumerate(stores)
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(results, [None] * 320)
+        self.assertEqual(self.store.load(), want)
+        self.assertEqual(self.store.corrupt, 0)
+
+    def test_concurrent_process_appends_keep_every_mark(self):  # F1 / V2, V3 (all race to create the file)
+        code = (
+            "import sys\nfrom jarvis import job_registry as jr\n"
+            "s = jr.FileStopMarkStore(sys.argv[1])\n"
+            "sys.exit(sum(s.append(f'{sys.argv[2]}-{i}') is not None for i in range(30)))\n"
+        )
+        procs = [
+            subprocess.Popen([sys.executable, "-c", code, str(self.dir), f"p{n}"], cwd=ROOT) for n in range(3)
+        ]
+        self.assertEqual([p.wait(timeout=120) for p in procs], [0, 0, 0])
+        self.assertEqual(self.store.load(), {f"p{n}-{i}" for n in range(3) for i in range(30)})
+        self.assertEqual(self.store.corrupt, 0)
+
+    def test_hardlinked_file_is_refused(self):  # JOBREG1FIX F3 / V8
+        victim = self.dir / "victim.txt"
+        victim.write_bytes(b"keep\n")
+        os.link(victim, self.file)
+        self.assertEqual(self.store.append("hl"), jr.Refused("not a plain file"))
+        self.assertEqual(self.store.load(), jr.Refused("not a plain file"))
+        self.assertEqual(victim.read_bytes(), b"keep\n")
+
+    def test_truncation_during_append_is_refused(self):  # JOBREG1FIX F1 / V9
+        self.file.write_bytes(b'{"root":"a"}\n')
+        real = os.fsync
+
+        def truncate_then_fsync(fd):
+            real(fd)
+            os.ftruncate(fd, 5)  # a writer that ignores the lock
+
+        with mock.patch.object(jr.os, "fsync", truncate_then_fsync):
+            self.assertEqual(self.store.append("c"), jr.Refused("io"))
+
+    def test_unlock_failure_keeps_a_durable_write(self):  # JOBREG1FIX F1 / V10
+        if not jr.msvcrt:
+            self.skipTest("Windows byte-range lock only")
+        real = jr.msvcrt.locking
+
+        def locking(fd, mode, n):
+            if mode == jr.msvcrt.LK_UNLCK:
+                raise OSError("unlock")
+            return real(fd, mode, n)
+
+        with mock.patch.object(jr.msvcrt, "locking", locking):
+            self.assertIsNone(self.store.append("u1"))
+        self.assertEqual(self.store.load(), {"u1"})
+
+    def _sized(self, size, last):
+        self.file.write_bytes(b"")
+        os.truncate(self.file, size)  # sparse, never a real large write (C11)
+        with open(self.file, "r+b") as f:
+            f.seek(size - 1)
+            f.write(last)
+
+    def test_append_never_grows_past_the_cap(self):  # F2 / V4
+        line = len(b'{"root":"b"}\n')
+        self._sized(jr.FILE_CAP - line, b"\n")
+        self.assertIsNone(self.store.append("b"))  # lands exactly on the cap
+        self.assertEqual(self.file.stat().st_size, jr.FILE_CAP)
+        self.assertIn("b", self.store.load())
+        self.assertEqual(self.store.append("c"), jr.Refused("too large"))
+        self.assertEqual(self.file.stat().st_size, jr.FILE_CAP)
+        self._sized(jr.FILE_CAP - line, b"x")  # the torn-tail newline counts too
+        self.assertEqual(self.store.append("b"), jr.Refused("too large"))
+        self.assertEqual(self.file.stat().st_size, jr.FILE_CAP - line)
+        self.assertNotIsInstance(self.store.load(), jr.Refused)
+
+    def test_file_swapped_after_lstat_is_refused(self):  # F3 / V5
+        self.file.write_bytes(b'{"root":"a"}\n')
+        other = self.dir / "other"
+        other.write_bytes(b"")
+        real = os.lstat
+        with mock.patch.object(jr.os, "lstat", side_effect=lambda p: real(other)):
+            self.assertEqual(self.store.append("b"), jr.Refused("not a plain file"))
+            self.assertEqual(self.store.load(), jr.Refused("not a plain file"))
+        self.assertEqual(self.file.read_bytes(), b'{"root":"a"}\n')
+
+    def test_link_planted_after_missing_lstat_is_not_followed(self):  # F3 / V6
+        self.file.write_bytes(b'{"root":"a"}\n')  # stands in for a link created between lstat and open
+        with mock.patch.object(jr.os, "lstat", side_effect=FileNotFoundError):
+            self.assertEqual(self.store.append("b"), jr.Refused("io"))
+        self.assertEqual(self.file.read_bytes(), b'{"root":"a"}\n')
+
+    def test_non_plain_handle_is_refused(self):  # F3 / V7
+        self.file.write_bytes(b'{"root":"a"}\n')
+        real = os.lstat(self.file)
+        fakes = [
+            SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0, st_ino=real.st_ino, st_dev=real.st_dev),
+            SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=0x400, st_ino=real.st_ino, st_dev=real.st_dev),
+        ]
+        for fake in fakes:
+            with mock.patch.object(jr.os, "fstat", return_value=fake):
+                self.assertEqual(self.store.append("b"), jr.Refused("not a plain file"))
+                self.assertEqual(self.store.load(), jr.Refused("not a plain file"))
+        self.assertEqual(self.file.read_bytes(), b'{"root":"a"}\n')
+        self.file.unlink()  # every refused handle was closed, or Windows refuses the delete
 
 
 if __name__ == "__main__":

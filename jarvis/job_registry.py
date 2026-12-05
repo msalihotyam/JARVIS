@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+import threading
 import unicodedata
 from dataclasses import dataclass
 from typing import Protocol
@@ -33,6 +34,13 @@ _INVISIBLE = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0") | frozenset
     chr(c) for c in (*range(0x180B, 0x1810), *range(0xFE00, 0xFE10))
 )
 _REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+_LOCK_AT = FILE_CAP + LINE_CAP  # Windows byte-range locks are mandatory: keep the lock byte off any legal content
+_APPEND_LOCK = threading.Lock()
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
+    import fcntl
 
 
 @dataclass(frozen=True)
@@ -184,20 +192,58 @@ def request_stop(jobs, job_id, store):
     return job.id
 
 
-def _plain_or_missing(path):
-    """True when path is a plain file, False when absent, Refused otherwise."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
-        return Refused("not a plain file")
-    return True
+def _not_plain(st):
+    return not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE
 
 
-def _open(path, flags):
-    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
-    return os.open(path, flags, 0o600)
+def _open_plain(path, flags):
+    """fd of the plain file at path; None when absent and flags lack O_CREAT; Refused when not plain or swapped."""
+    for _ in range(2):
+        try:
+            before = os.lstat(path)
+        except FileNotFoundError:
+            before = None
+        if before is None and not flags & os.O_CREAT:
+            return None
+        if before is not None and _not_plain(before):
+            return Refused("not a plain file")
+        # absent: O_EXCL fails on a link planted after the lstat instead of following it (O_NOFOLLOW is 0 on Windows)
+        want = flags | os.O_EXCL if before is None else flags & ~os.O_CREAT
+        want |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, want, 0o600)
+        except FileExistsError:
+            continue  # another writer created it first: re-check it as an existing file
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            os.close(fd)
+            raise
+        swapped = before is not None and (st.st_ino, st.st_dev) != (before.st_ino, before.st_dev)
+        if _not_plain(st) or swapped or st.st_nlink != 1:  # a hardlink would write into another file
+            os.close(fd)
+            return Refused("not a plain file")
+        return fd
+    return Refused("io")
+
+
+def _lock(fd):
+    """Cross-process exclusive lock; the Windows lock byte lies past FILE_CAP so reads and writes never touch it."""
+    if msvcrt:
+        os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _unlock(fd):
+    if msvcrt:
+        try:
+            os.lseek(fd, _LOCK_AT, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass  # close() releases it anyway; never turn a durable write into a refusal
+    # flock is released by close
 
 
 def _no_dupes(pairs):
@@ -241,22 +287,29 @@ class FileStopMarkStore:
         if len(line) > LINE_CAP:
             return Refused("line too long")
         try:
-            path = self._path()
-            if isinstance(_plain_or_missing(path), Refused):
-                return Refused("not a plain file")
-            fd = _open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
-            try:
-                if os.fstat(fd).st_size > FILE_CAP:
-                    return Refused("too large")
-                if os.lseek(fd, 0, os.SEEK_END) > 0:
-                    os.lseek(fd, -1, os.SEEK_END)
-                    if os.read(fd, 1) != b"\n":
-                        line = b"\n" + line  # close a torn tail so it cannot swallow this mark
-                if os.write(fd, line) != len(line):
-                    return Refused("short write")
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            with _APPEND_LOCK:  # threads of this process; _lock covers other processes
+                fd = _open_plain(self._path(), os.O_RDWR | os.O_APPEND | os.O_CREAT)
+                if isinstance(fd, Refused):
+                    return fd
+                try:
+                    _lock(fd)
+                    try:
+                        size = os.fstat(fd).st_size
+                        if size > 0:
+                            os.lseek(fd, size - 1, os.SEEK_SET)
+                            if os.read(fd, 1) != b"\n":
+                                line = b"\n" + line  # close a torn tail so it cannot swallow this mark
+                        if size + len(line) > FILE_CAP:
+                            return Refused("too large")  # never grow past the cap load() accepts
+                        if os.write(fd, line) != len(line):
+                            return Refused("short write")
+                        os.fsync(fd)
+                        if os.fstat(fd).st_size != size + len(line):
+                            return Refused("io")  # truncated by a writer that ignores the lock
+                    finally:
+                        _unlock(fd)
+                finally:
+                    os.close(fd)
         except (OSError, TypeError, ValueError):
             return Refused("io")
         return None
@@ -264,13 +317,11 @@ class FileStopMarkStore:
     def load(self):
         self.corrupt = 0
         try:
-            path = self._path()
-            kind = _plain_or_missing(path)
-            if kind is False:
+            fd = _open_plain(self._path(), os.O_RDONLY)
+            if fd is None:
                 return set()
-            if isinstance(kind, Refused):
-                return kind
-            fd = _open(path, os.O_RDONLY)
+            if isinstance(fd, Refused):
+                return fd
             try:
                 if os.fstat(fd).st_size > FILE_CAP:
                     return Refused("too large")
