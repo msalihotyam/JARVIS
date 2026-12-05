@@ -262,8 +262,7 @@ class NegativeTests(TreeCase):
             self.assertEqual(board_mod.check(board), [])
             self.assertTrue(any(e["lane"] == "RUN1" for e in board["events"]))
 
-        # deep_json() left out: build() raises RecursionError on it (reported in PANOBOARD1, module not changed)
-        adversarial.each(self, HOSTILE_JSON, one)
+        adversarial.each(self, HOSTILE_JSON + (adversarial.deep_json(),), one)
 
     def test_board_without_updated_fails_check(self):
         board = self.cli_board()
@@ -296,6 +295,103 @@ class NegativeTests(TreeCase):
         self.assertIn("status.json", seen)  # the spy does see the module's reads
         for name in SETTINGS:
             self.assertNotIn(name, seen)
+
+
+class AdversarialTests(TreeCase):
+    """PANOBOARD1-PSFIX: hostile file content never raises and never yields a board check() rejects."""
+
+    def put(self, name, obj):
+        (self.conv / name).write_text(obj if isinstance(obj, str) else json.dumps(obj), encoding="utf-8")
+
+    def assert_board_ok(self):
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board_mod.check(board), [])
+        board_mod.dumps(board).encode("utf-8")  # a lone surrogate would raise here
+        self.assertEqual(board_mod.check(self.cli_board()), [])
+        return board
+
+    def test_deep_json_in_any_state_file(self):
+        def one(name):
+            make = self.conv / name
+            keep = make.read_text(encoding="utf-8")
+            self.put(name, adversarial.deep_json())
+            try:
+                self.assert_board_ok()
+            finally:
+                make.write_text(keep, encoding="utf-8")
+        adversarial.each(self, ("status.json", "lanes.json", "backlog.json", "pace.json"), one)
+
+    def test_lone_surrogates_in_last_error_and_finish_status(self):
+        status = json.loads((self.conv / "status.json").read_text(encoding="utf-8"))
+        self.put("status.json", {**status, "last_error": "boom \ud800 here"})
+        self.put("events.jsonl", json.dumps({"event": "finish", "lane": "DONE1", "status": "PASS\udfff",
+                                             "ts": "2026-12-03T09:00:00"}) + "\n")
+        board = self.assert_board_ok()
+        self.assertNotIn("\ud800", board_mod.dumps(board))
+
+    def test_out_of_range_times(self):
+        status = json.loads((self.conv / "status.json").read_text(encoding="utf-8"))
+        self.put("status.json", {**status, "updated_at": "9999-12-31T23:59:59Z"})
+        self.put("events.jsonl", json.dumps({"event": "finish", "lane": "DONE1", "status": "PASS",
+                                             "ts": "0001-01-01T00:00:00+14:00"}) + "\n")
+        self.assert_board_ok()
+        self.assertIsNone(board_mod.parse_time("0001-01-01T00:00:00+14:00"))
+
+    def test_huge_pace_numbers(self):
+        def one(text):
+            self.put("pace.json", '{"days": %s, "max_commit_pct": %s, "min_lanes": 1}' % (text, text))
+            self.assert_board_ok()
+        adversarial.each(self, ("1" + "0" * 400, "-1" + "0" * 400, "1e400"), one)
+
+    def test_unhashable_status_on_finished_lane(self):
+        def one(status):
+            self.put("lanes.json", {"DONE1": {"finished": True, "finished_ts": "2026-12-03T09:00:00",
+                                              "status": status}})
+            board = self.assert_board_ok()
+            self.assertEqual(board["today"], {"finished": 1, "passed": 0})
+        adversarial.each(self, (["PASS"], {"PASS": 1}, 5, None), one)
+
+    def test_ids_check_would_reject_are_cleaned_at_intake(self):
+        bad = ("A" * 32, "B" * 40, "NTFY1", "my-password-lane", "x_api_key_y")
+        self.put("lanes.json", {i: {"started_at": "2026-12-03T11:00:00"} for i in bad})
+        self.put("backlog.json", {"slices": [{"id": i, "title": "t", "approved": True} for i in bad]})
+        text = board_mod.dumps(self.assert_board_ok())
+        for i in bad:
+            self.assertNotIn(i, text)
+
+    def test_negative_transcript_tokens_are_clamped(self):
+        live = Path(self.root, "home", ".claude", "projects", "c--dev-jarvis-x")
+        live.mkdir(parents=True)
+        lines = [{"type": "user", "sessionId": "s1", "message": {"content": "@jarvis lane=RUN1 go"}},
+                 {"type": "assistant", "sessionId": "s1",
+                  "message": {"id": "m1", "usage": {"input_tokens": -5, "output_tokens": -10 ** 6}}}]
+        (live / "t.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n" + adversarial.deep_json() + "\n",
+                                      encoding="utf-8")
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        board_mod.lane_live(board, dt.datetime.now(board_mod.TZ))  # real clock: the transcript mtime is now
+        run1 = next(lane for lane in board["lanes"] if lane["id"] == "RUN1")
+        self.assertEqual(run1["tokens"], {"out": 0, "total": 0, "tools": 0})
+        self.assertEqual(board_mod.check(board), [])
+
+    def test_report_ids_with_colon_or_non_str_are_refused(self):
+        with mock.patch.object(builtins, "open", side_effect=AssertionError("opened")):
+            for sid in ("D:x", "C:DONE1", "a:b", 5, None, ["DONE1"]):
+                self.assertIsNone(board_mod.report_status(self.root, sid), sid)
+        self.assertEqual(board_mod.report_status(self.root, "DONE1"), "PASS")  # positive control
+
+    def test_main_backstop_is_a_typed_refusal(self):
+        with mock.patch.object(board_mod, "build", side_effect=RecursionError("deep")):
+            code, out, err = self.run_main([self.root, "--now", NOW_ISO])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("BOARD BUILD FAILED (nothing printed): RecursionError", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_check_refuses_a_deep_board_file(self):
+        path = Path(self.root, "deep.json")
+        path.write_text(adversarial.deep_json(), encoding="utf-8")
+        code, out, err = self.run_main(["--check", str(path)])
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("BOARD CHECK FAILED", err)
 
 
 REPO = Path(__file__).resolve().parents[1]
