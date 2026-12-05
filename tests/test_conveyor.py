@@ -13674,5 +13674,97 @@ class TestN6ManagerLease(Base):
         self.assertEqual(self.c.load_lanes(), {})
 
 
+class TestChecklistDispatch(Base):
+    """KONTROLLISTE1R: the change-triggered checklist block is appended at dispatch."""
+    ITEM = {"id": "CK09", "globs": ["scripts/*.py"], "text": "validate bytes", "source": "test"}
+    HEAD = "@jarvis lane=A model=sonnet effort=medium base=main\n"  # the header dispatch adds
+    BLOCK = "KONTROL (değişikliğe göre):\nCK09: validate bytes\n"
+
+    def triggers(self, data):
+        d = self.root / "dev" / "checklist"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "triggers.json").write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+
+    def dispatched(self, **s):
+        self.backlog({"id": "A", **s})
+        self.c.pass_once()
+        (call,) = self.fake.bg_calls()
+        return call[10]
+
+    def started(self):
+        (p,) = (self.base / "inbox" / "started").glob("*-A.md")
+        return p.read_text(encoding="utf-8")
+
+    def test_hit_appends_block_to_prompt_and_started_file(self):
+        self.triggers([self.ITEM])
+        text = self.dispatched(files=["scripts/a.py"])
+        self.assertTrue(text.endswith("scripts/a.py (new)\n\n" + self.BLOCK), text)
+        self.assertEqual(self.started(), text)
+        self.assertNotIn("checklist_refused", [e["event"] for e in self.events()])
+
+    def test_review_lane_matches_source_files_not_its_own(self):
+        self.triggers([self.ITEM])
+        text = self.dispatched(files=["build/reports/A.md"], source_files=["scripts/a.py"])
+        self.assertTrue(text.endswith(self.BLOCK), text)
+
+    def test_no_hit_leaves_prompt_byte_identical(self):
+        self.triggers([self.ITEM])
+        text = self.dispatched(files=["jarvis/x.py"])
+        self.assertEqual(text, self.HEAD + "TASK A\nbody\njarvis/x.py (new)\n")
+
+    def test_missing_file_is_silent(self):
+        text = self.dispatched(files=["scripts/a.py"])
+        self.assertEqual(text, self.HEAD + "TASK A\nbody\nscripts/a.py (new)\n")
+        self.assertNotIn("checklist_refused", [e["event"] for e in self.events()])
+
+    def test_corrupt_file_dispatches_unchanged_with_one_event(self):
+        def check(bad):
+            self.setUp()
+            try:
+                self.triggers(bad)
+                text = self.dispatched(files=["scripts/a.py"])
+                self.assertEqual(text, self.HEAD + "TASK A\nbody\nscripts/a.py (new)\n")
+                refused = [e for e in self.events() if e["event"] == "checklist_refused"]
+                self.assertEqual(len(refused), 1)
+                self.assertEqual(refused[0]["lane"], "A")
+            finally:
+                self.tearDown()
+        self.tearDown()  # each value runs in its own fresh root
+        try:
+            adversarial.each(self, [b"\xef\xbb\xbf[]", b"{", b"\xff[]", b"[1]", b"NaN",
+                                    json.dumps([dict(self.ITEM, id="ck09")]).encode()], check)
+        finally:
+            self.setUp()
+
+
+class TestChecklistChain(unittest.TestCase):
+    """KONTROLLISTE1R: CLREV / CDX steps carry the source slice's files; INT does not."""
+
+    def step(self, done):
+        t = TestChain("test_generated_int_stops_at_green_with_no_authority_then_the_orchestrator_key_pushes_it")
+        t.setUp()
+        try:
+            why, ap = t.direct({x: t.step_ln(x) for x in done}, done=done)
+            self.assertIsNone(why)
+            (new,) = ap["chain_slices"]
+            return new
+        finally:
+            t.tearDown()
+            t.doCleanups()
+
+    def test_clrev_and_cdx_get_source_files(self):
+        for done, nid in (((), "CLREV-SRC"), (("CLREV-SRC",), "CDX-SRC")):
+            with self.subTest(nid):
+                new = self.step(done)
+                self.assertEqual(new["id"], nid)
+                self.assertEqual(new["source_files"], ["scripts/a.py"])
+                self.assertEqual(new["files"], [f"build/reports/{nid}.md"])
+
+    def test_int_gets_no_source_files(self):
+        new = self.step(("CLREV-SRC", "CDX-SRC"))
+        self.assertEqual(new["id"], "INT-SRC")
+        self.assertNotIn("source_files", new)
+
+
 if __name__ == "__main__":
     unittest.main()

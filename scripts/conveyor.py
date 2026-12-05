@@ -48,6 +48,7 @@ import prescreen  # noqa: E402 - PRESCREEN2: the Haiku pre-review before CLREV
 import conveyor_api  # noqa: E402 - CUTSWITCH1: cut_set() is the one cut switch, read in hold()
 import api_lane_policy  # noqa: E402 - APILANE2: the overflow lane decide()
 import api_lane_cost  # noqa: E402 - APILANE2: the overflow lane Meter and ledger row
+import checklist  # noqa: E402 - KONTROLLISTE1R: the change-triggered checklist block at dispatch
 
 ROOT =Path(__file__).resolve().parents[1]  # repo root (scripts/ -> repo)
 SETTINGS = "build/conveyor/lanes.settings.json"
@@ -5493,6 +5494,9 @@ class Conveyor:
                 # what this launch really applies: an auto slice routed away from Claude gets neither
                 trial = {} if worker in ("codex", "jules") else \
                     {k: s[k] for k in ("advisor", "subagent_model") if k in s}
+                # KONTROLLISTE1R: review lanes match the source slice's files, feature lanes their own
+                text = checklist.inject(self.root, text, s.get("source_files") or s.get("files", []),
+                                        lambda why: self.event("checklist_refused", lane=name, reason=why))
                 if worker == "jules":
                     sid = self.start_jules(name, base, text, s.get("files", []))
                 else:
@@ -6454,6 +6458,8 @@ class Conveyor:
                "route": route,
                "files": ["@main-checkout"] if step == "INT" else [f"build/reports/{nid}.md"],
                "depends_on": [done[-1] if done else src], "prompt": f"build/conveyor/prompts/{nid}.md"}
+        if step != "INT":  # KONTROLLISTE1R: the review checklist matches what the source slice changed
+            new["source_files"] = list(s.get("files", []))
         if s.get("approved") is True:  # the orchestrator approved the chain with its source slice
             new["approved"] = True
         hdr, why = check_header(text, main)

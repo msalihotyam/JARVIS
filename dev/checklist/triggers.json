@@ -1,0 +1,14 @@
+[
+  {"id": "CK01", "globs": ["jarvis/face/*.py"], "text": "New jarvis/face module: add its test_face_shell allow-list row, never import jarvis.face.port, refusals are Refused records (dataclasses).", "source": "ÖN 0105"},
+  {"id": "CK02", "globs": ["jarvis/face/port.py", "jarvis/face/net_server.py", "jarvis/face/net_client.py", "jarvis/face/wire.py"], "text": "port / net_server / net_client: COMMANDS, REMOTE_COMMANDS and the test_face_net_client ViewModel slots row are owned and updated together.", "source": "ÖN 0105"},
+  {"id": "CK03", "globs": ["jarvis/brain_*.py"], "text": "Brain module: brain_tools StaticTests stay green (no os / open), K47 argv limits unchanged, no live model call in tests, only brain_tools.py may name brain_fs.", "source": "ÖN 0105"},
+  {"id": "CK04", "globs": ["jarvis/talk_tg*.py", "jarvis/telegram_*.py"], "text": "Telegram module: imported only from talk_tg_wire (imported_from_nowhere guard); ADR K1-K9 hold; talk_redact is imported only by talk_tg_wire.", "source": "ÖN 0105"},
+  {"id": "CK05", "globs": ["tests/test_*.py"], "text": "New or changed test module: add scripts/test_durations.d/<ID>.json {\"version\":1,\"classes\":{...}} covering every new test class.", "source": "ÖN 0105"},
+  {"id": "CK06", "globs": ["*.qml"], "text": "QML: token names exist on main, no bare number without a main token, no button without a function, no data without a source (K41).", "source": "ÖN 0105"},
+  {"id": "CK07", "globs": ["tests/test_face_*.py"], "text": "A face test with an all-files import negative exempts the files main already allows (pair_form.py, wire.py, board_view.py).", "source": "ÖN 0105"},
+  {"id": "CK08", "globs": ["jarvis/*.py"], "text": "Outside the brain and card modules, never write the brain file module or card module names, comments and docstrings included.", "source": "ÖN 0105"},
+  {"id": "CK09", "globs": ["jarvis/talk_*.py", "jarvis/face/local_service.py", "jarvis/face/board*.py", "scripts/*.py"], "text": "Code reading a file another process writes: validate at byte level and cap its size before parsing (0850 EK 1).", "source": "ÖN 0105"},
+  {"id": "CK10", "globs": ["jarvis/face/*.py", "jarvis/talk_*.py"], "text": "An object reached from two setups (Predator local, Nitro remote, phone): add a race test (LANE_RULES C12, GERÇEK KURULUMLAR).", "source": "ÖN 0105"},
+  {"id": "CK11", "globs": ["tests/*.py", "data/*", "uv.lock", ".env*"], "text": "Never touch data/, data/jarvis.db, uv.lock or .env*; tests use an isolated TEMP and never open the live DB, the real talk/ or the Credential Manager.", "source": "ÖN 0105"},
+  {"id": "CK12", "globs": ["tests/*.py"], "text": "A test using wall clock or sleep: inject the clock; it must stay stable under load (no timing-only asserts).", "source": "ÖN 0105"}
+]
