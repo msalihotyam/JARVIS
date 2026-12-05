@@ -149,5 +149,79 @@ class TestChecklistInject(unittest.TestCase):
         self.assertEqual(self.calls, ["byte order mark"])
 
 
+class TestChecklistPure(unittest.TestCase):
+    """A4: checklist.py is pure - stdlib only, no network, no process, no model, file read only."""
+
+    # Allowlist, not a denylist: any new import (tempfile, sqlite3, logging, imaplib, runpy...) must be reviewed here.
+    ALLOWED_IMPORTS = {"fnmatch", "json", "re", "unicodedata", "dataclasses", "pathlib"}
+    BANNED_BUILTINS = {"__import__", "eval", "exec", "compile", "breakpoint"}
+    BANNED_METHODS = {"system", "popen", "spawnv", "startfile", "write_text", "write_bytes", "unlink", "mkdir", "rename", "touch", "rmdir", "chmod", "symlink_to",
+                      "hardlink_to", "link_to", "lchmod", "write", "eval", "exec", "__import__"}
+
+    def setUp(self):
+        import ast
+        self.tree = ast.parse((REPO / "scripts" / "checklist.py").read_text(encoding="utf-8"))
+        self.ast = ast
+
+    def test_imports_are_stdlib_and_offline(self):
+        ast, names = self.ast, []
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                names += [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, "relative import")
+                names.append(node.module)
+        self.assertTrue(names)
+        for name in names:
+            top = name.split(".")[0]
+            self.assertIn(top, sys.stdlib_module_names, name)
+            self.assertIn(top, self.ALLOWED_IMPORTS, name)
+
+    def test_no_dynamic_import_process_or_write_call(self):
+        ast = self.ast
+        for node in ast.walk(self.tree):
+            if not isinstance(node, ast.Call):
+                continue
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+            banned = self.BANNED_BUILTINS if isinstance(f, ast.Name) else self.BANNED_METHODS  # re.compile is fine
+            self.assertNotIn(name, banned, ast.unparse(node)[:80])
+            if name == "replace":  # str.replace(old, new) is fine; Path.replace(target) moves a file
+                self.assertGreaterEqual(len(node.args), 2, ast.unparse(node)[:80])
+            if name == "open":
+                pos = 1 if isinstance(f, ast.Name) else 0  # open(path, mode) vs Path.open(mode)
+                modes = node.args[pos:pos + 1] + [k.value for k in node.keywords if k.arg == "mode"]
+                self.assertEqual(len(modes), 1, ast.unparse(node)[:80])
+                self.assertIsInstance(modes[0], ast.Constant)
+                self.assertFalse(set(modes[0].value) & set("wax+"), ast.unparse(node)[:80])
+
+    def test_inject_runs_with_network_process_and_writes_blocked(self):
+        import builtins
+        import socket
+        import subprocess
+        from unittest import mock
+
+        def boom(*a, **k):
+            raise AssertionError(f"checklist touched {a[:1]!r}"[:80])
+
+        real_open = builtins.open
+
+        def read_only_open(file, mode="r", *a, **k):
+            if set(mode) & set("wax+"):
+                boom(file)
+            return real_open(file, mode, *a, **k)
+
+        with tempfile.TemporaryDirectory() as root:
+            p = Path(root) / checklist.PATH
+            p.parent.mkdir(parents=True)
+            p.write_text(json.dumps([OK]), encoding="utf-8")
+            before = sorted(Path(root).rglob("*"))
+            with mock.patch.object(socket, "socket", boom), mock.patch.object(subprocess, "Popen", boom), \
+                    mock.patch.object(builtins, "open", read_only_open), mock.patch.object(os, "system", boom):
+                out = checklist.inject(root, "goal", ["scripts/x.py"], boom)
+            self.assertIn("CK01: check it", out)
+            self.assertEqual(sorted(Path(root).rglob("*")), before)
+
+
 if __name__ == "__main__":
     unittest.main()
