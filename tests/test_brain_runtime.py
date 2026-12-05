@@ -207,7 +207,10 @@ class AskTest(Base):
         port.ask(PACKET)
         (argv, kwargs), = self.calls
         self.assertIs(type(argv), list)
-        self.assertEqual(kwargs["cwd"], str(self.repo))
+        cwd = Path(kwargs["cwd"])
+        self.assertEqual(cwd.name, bs.CWD_NAME)  # its own folder, never the read root
+        self.assertNotEqual(cwd, self.repo)
+        self.assertEqual([n for n in os.listdir(cwd) if n.casefold() in ("claude.md", ".claude")], [])
         self.assertEqual((kwargs["stdin"], kwargs["stdout"], kwargs["stderr"]), (subprocess.PIPE,) * 3)
         self.assertIs(kwargs["shell"], False)
         self.assertTrue(590 < kwargs["timeout"] <= 600, kwargs["timeout"])  # what is left of the 600 s limit
@@ -353,7 +356,7 @@ class ArgvTest(Base):
         _runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         args = self.server_args(argv_for(None, None))
         self.assertEqual(args[:3], ["-I", "-c", br.SERVE_CODE])  # -I: no cwd, PYTHON* env or user site
-        shadow = str(self.repo)  # the CLI cwd; a jarvis/ folder here must never be imported
+        shadow = str(self.repo)  # the read root; a jarvis/ folder here must never be imported
         self.assertNotIn(shadow, br.SERVE_CODE)
         with mock.patch.object(sys, "path", [shadow, *sys.path]), \
                 mock.patch("runpy.run_module") as run_module:
