@@ -4,6 +4,7 @@ import re
 import tempfile
 import unittest
 import wave
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -154,6 +155,128 @@ class TtsBenchTests(unittest.TestCase):
                                root=self.root, clock=lambda: 0.0)
         self.assertEqual(calls, texts)
         self.assertEqual({row.status for row in rows}, {"ok"})
+
+    def test_wrong_type_phrase_paths_are_refused(self):
+        each(self, (None, 5, 1.5, b"phrases.json", ["phrases.json"], object(), "", "a\0b", self.folder),
+             lambda path: self.assertIsInstance(bench.load_sentences(path), bench.Refused))
+
+    def test_wrong_type_engine_settings_are_refused(self):
+        with patch("subprocess.Popen", side_effect=AssertionError("subprocess")):
+            each(self, ({"models": None}, {"models": 5}, {"models": [self.folder]}, {"models": object()},
+                        {"venv": None}, {"venv": 5}, {"venv": [self.folder]}, {"venv": object()},
+                        {"timeout": None}, {"timeout": "600"}, {"timeout": True}, {"timeout": 0},
+                        {"timeout": -1.0}, {"timeout": float("nan")}, {"timeout": float("inf")}),
+                 lambda settings: self.assertIsInstance(bench.process_engine("fake", **settings), bench.Refused))
+        self.assertTrue(callable(bench.process_engine("fake", venv=self.folder, models=self.folder, timeout=1)))
+
+    def test_bad_or_failing_clock_is_refused_and_leaves_no_table(self):
+        def boom():
+            raise RuntimeError("clock")
+
+        def check(clock):
+            self.out.mkdir(parents=True, exist_ok=True)
+            (self.out / "results.csv").write_text("old run", encoding="utf-8")
+            rows = bench.run_bench({"fake": lambda text: GOOD}, ["a", "b"], self.out, root=self.root, clock=clock)
+            self.assertIsInstance(rows, bench.Refused)
+            self.assertFalse((self.out / "results.csv").exists())
+
+        each(self, (boom, ticks(0.0, 1.0), lambda: "now", lambda: None), check)
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / "results.csv").write_text("old run", encoding="utf-8")
+        each(self, (None, 5, "clock"), lambda clock: self.assertIsInstance(
+            bench.run_bench({"fake": lambda text: GOOD}, ["a"], self.out, root=self.root, clock=clock), bench.Refused))
+        self.assertEqual((self.out / "results.csv").read_text(encoding="utf-8"), "old run")  # refused before any write
+
+    def test_main_refuses_wrong_argv_with_exit_2_and_never_starts_a_process(self):
+        def check(argv):
+            raw = io.BytesIO()
+            console = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")  # a Windows console
+            with redirect_stdout(console):
+                self.assertEqual(bench.main(argv), 2)
+            console.flush()
+            self.assertTrue(raw.getvalue().strip())
+
+        with patch("subprocess.Popen", side_effect=AssertionError("subprocess")), patch.object(
+            bench, "run_bench", side_effect=AssertionError("run_bench")
+        ):
+            each(self, (5, "fake", b"fake", {"fake": 1}, {"fake"}, iter(["fake"]), [None], [5], ["şarkı"],
+                        ("Ünlü",), ["fake", "../x"], ["‮"]), check)
+
+    def test_hostile_objects_are_refused_never_raised(self):
+        class Path_(object):
+            def __fspath__(self):
+                raise RuntimeError("fspath")
+
+        class Int(int):
+            def __gt__(self, other):
+                raise RuntimeError("compare")
+            __lt__ = __gt__
+
+        class Rows(list):
+            def __iter__(self):
+                raise RuntimeError("iter")
+
+        class Table(dict):
+            def items(self):
+                raise RuntimeError("items")
+
+        class Name(str):
+            def __hash__(self):
+                raise RuntimeError("hash")
+
+        class Wav(bytes):
+            def __getitem__(self, key):
+                raise RuntimeError("getitem")
+
+            def __len__(self):
+                raise RuntimeError("len")
+
+        fake = {"fake": lambda text: GOOD}
+        with patch("subprocess.Popen", side_effect=AssertionError("subprocess")):
+            calls = (lambda: bench.load_sentences(Path_()),
+                     lambda: bench.process_engine("fake", timeout=Int(5)),
+                     lambda: bench.process_engine("fake", models=Path_()),
+                     lambda: bench.process_engine("fake", venv=Path_()),
+                     lambda: bench.run_bench(fake, ["a"], Path_(), root=self.root),
+                     lambda: bench.run_bench(fake, ["a"], self.out, root=Path_()),
+                     lambda: bench.run_bench(fake, Rows(["a"]), self.out, root=self.root),
+                     lambda: bench.run_bench(Table(fake), ["a"], self.out, root=self.root))
+            each(self, calls, lambda call: self.assertIsInstance(call(), bench.Refused))
+            with redirect_stdout(io.StringIO()):
+                each(self, (Rows(["fake"]), [Name("fake")]), lambda argv: self.assertEqual(bench.main(argv), 2))
+        self.assertIsNone(bench.check_wav(Wav(GOOD)))  # checks the real bytes, never the raising __len__/__getitem__
+        self.assertIsInstance(bench.check_wav(Wav(b"x")), bench.Refused)
+
+    def test_engine_output_is_checked_and_written_once(self):
+        class Flip(bytes):  # valid on the first read, garbage after
+            reads = 0
+
+            def __bytes__(self):
+                Flip.reads += 1
+                return GOOD if Flip.reads == 1 else b"garbage"
+
+        class Wav(bytes):
+            def __getitem__(self, key):
+                raise RuntimeError("getitem")
+
+        rows = bench.run_bench({"a": lambda text: Flip(), "b": lambda text: Wav(b"x")}, ["s"], self.out,
+                               root=self.root, clock=lambda: 0.0)
+        self.assertEqual([(row.candidate, row.status) for row in rows], [("a", "ok"), ("b", "hata")])
+        self.assertEqual((self.out / "a" / "01.wav").read_bytes(), GOOD)
+
+    def test_unprintable_timing_refuses_and_leaves_no_half_table(self):
+        class Loud(float):
+            def __repr__(self):
+                raise RuntimeError("repr")
+            __str__ = __repr__
+
+        class Clock(float):
+            def __sub__(self, other):
+                return Loud(1.0)
+
+        result = bench.run_bench({"fake": lambda text: GOOD}, ["a"], self.out, root=self.root, clock=lambda: Clock(0.0))
+        self.assertIsInstance(result, bench.Refused)
+        self.assertFalse((self.out / "results.csv").exists())
 
     def test_bench_module_has_no_network_import(self):
         def check(source):

@@ -55,7 +55,7 @@ def load_sentences(path=PHRASES) -> list[str] | Refused:
     """Return the 10 sentences in id order; Refused unless ids are exactly 01..10 with non-empty text."""
     try:
         entries = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
+    except Exception as error:  # bad JSON, a non-path or a raising PathLike: refuse, never raise
         return Refused(f"phrases unreadable: {type(error).__name__}")
     if not isinstance(entries, list) or len(entries) != COUNT:
         return Refused(f"phrases must be a list of exactly {COUNT} entries")
@@ -72,12 +72,16 @@ def load_sentences(path=PHRASES) -> list[str] | Refused:
 
 def check_wav(data) -> Refused | None:
     """None when data is a complete PCM16 mono WAV; it comes from another process, so check every byte count."""
-    if not isinstance(data, (bytes, bytearray)) or not 44 <= len(data) <= MAX_WAV:
+    try:
+        data = bytes(data) if isinstance(data, (bytes, bytearray)) else None  # one plain snapshot of a subclass
+    except Exception:
+        data = None
+    if data is None or not 44 <= len(data) <= MAX_WAV:
         return Refused("not WAV bytes of a sane size")
     if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         return Refused("no RIFF/WAVE header")
     try:
-        with wave.open(io.BytesIO(bytes(data)), "rb") as stream:
+        with wave.open(io.BytesIO(data), "rb") as stream:
             channels, width, rate, count = (stream.getnchannels(), stream.getsampwidth(),
                                             stream.getframerate(), stream.getnframes())
             frames = stream.readframes(count)
@@ -93,8 +97,8 @@ def check_wav(data) -> Refused | None:
 def _target(out, root) -> Path | Refused:
     try:
         return allowed_dir(out, root)
-    except (ValueError, TypeError, OSError) as error:
-        return Refused(f"refused path: {error}")
+    except Exception as error:  # a raising PathLike is refused like any bad path
+        return Refused(f"refused path: {type(error).__name__}: {error}"[:200])
 
 
 def run_bench(candidates: dict, sentences, out=OUT, *, root=BUILD, clock=time.perf_counter) -> list[Row] | Refused:
@@ -102,34 +106,44 @@ def run_bench(candidates: dict, sentences, out=OUT, *, root=BUILD, clock=time.pe
 
     out must resolve inside root (build/). A failing engine or a broken WAV makes that row "hata";
     the table is still written. Engines return buffered bytes, so first audio equals total time.
+    A failing clock or a hostile argument refuses the whole run and leaves no results.csv.
     """
+    try:
+        return _run_bench(candidates, sentences, out, root, clock)
+    except Exception as error:  # hostile inputs (raising __iter__, items, clock): refuse, never raise
+        return Refused(f"run stopped: {type(error).__name__}")
+
+
+def _run_bench(candidates, sentences, out, root, clock) -> list[Row] | Refused:
     if not isinstance(candidates, dict) or not isinstance(sentences, (list, tuple)):
         return Refused("candidates must be a dict and sentences a list")
     if not all(isinstance(text, str) for text in sentences):
         return Refused("every sentence must be text")
+    if not callable(clock):
+        return Refused("clock must be callable")
     target = _target(out, root)
     if isinstance(target, Refused):
         return target
     folders = {}
     for name, engine in candidates.items():
         if not isinstance(name, str) or not _NAME.fullmatch(name) or not callable(engine):
-            return Refused(f"bad candidate: {name!r}"[:120])
+            return Refused(f"bad candidate: {name!a}"[:120])
         folder = _target(target / name, root)
         if isinstance(folder, Refused):
             return folder
         folders[name] = folder
-    rows = []
-    for name, engine in candidates.items():
-        for number, text in enumerate(sentences, 1):
-            rows.append(_one(name, engine, text, f"{number:02d}", folders[name], target, clock))
+    (target / "results.csv").unlink(missing_ok=True)  # a run refused midway must not leave the old table as its result
+    rows = [_one(name, engine, text, f"{number:02d}", folders[name], target, clock)
+            for name, engine in candidates.items() for number, text in enumerate(sentences, 1)]
+    table = io.StringIO()  # built whole first, so a failing row never leaves a half table on disk
+    writer = csv.writer(table, lineterminator="\n")
+    columns = [field.name for field in fields(Row)]
+    writer.writerow(columns)
+    for row in rows:
+        writer.writerow(getattr(row, column) for column in columns)
     try:
         target.mkdir(parents=True, exist_ok=True)
-        with (target / "results.csv").open("w", encoding="utf-8", newline="") as output:
-            writer = csv.writer(output, lineterminator="\n")
-            columns = [field.name for field in fields(Row)]
-            writer.writerow(columns)
-            for row in rows:
-                writer.writerow(getattr(row, column) for column in columns)
+        (target / "results.csv").write_text(table.getvalue(), encoding="utf-8", newline="")
     except OSError as error:
         return Refused(f"table not written: {type(error).__name__}")
     return rows
@@ -140,16 +154,16 @@ def _one(name, engine, text, sentence, folder, target, clock) -> Row:
     started = clock()
     try:
         data = engine(text)
-    except Exception as error:  # any candidate failure is one "hata" row, never a crash
-        data, detail = None, f"engine failed: {type(error).__name__}"
-    else:
+        data = bytes(data) if isinstance(data, (bytes, bytearray)) else data  # the checked bytes are the written bytes
         problem = check_wav(data)
         detail = problem.reason if problem else ""
+    except Exception as error:  # any candidate failure is one "hata" row, never a crash
+        data, detail = None, f"engine failed: {type(error).__name__}"
     seconds = clock() - started
     if not detail:
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            wav.write_bytes(bytes(data))
+            wav.write_bytes(data)
         except OSError as error:
             detail = f"WAV not written: {type(error).__name__}"
     if detail:
@@ -164,11 +178,20 @@ def _one(name, engine, text, sentence, folder, target, clock) -> Row:
 def process_engine(name, *, venv=VENV, models=MODELS, timeout=600.0) -> Engine | Refused:
     """Return an engine that runs <models>/<name>/run.py in its own process; the engine never raises."""
     if not isinstance(name, str) or not _NAME.fullmatch(name):
-        return Refused(f"bad candidate: {name!r}"[:120])
-    model = _target(Path(models) / name, models)  # also refuses reserved device names (con, nul, com1)
+        return Refused(f"bad candidate: {name!a}"[:120])
+    try:
+        good = not isinstance(timeout, bool) and isinstance(timeout, (int, float)) and 0 < timeout < float("inf")
+    except Exception:  # a number subclass whose comparison raises
+        good = False
+    if not good:
+        return Refused("timeout must be a positive number of seconds")
+    try:
+        model = _target(Path(models) / name, models)  # also refuses reserved device names (con, nul, com1)
+        python = Path(venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    except Exception:  # None, a number or a raising PathLike
+        return Refused("venv and models must be paths")
     if isinstance(model, Refused):
         return model
-    python = Path(venv) / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
     def speak(text: str) -> bytes:
         try:
@@ -185,7 +208,17 @@ def process_engine(name, *, venv=VENV, models=MODELS, timeout=600.0) -> Engine |
 
 
 def main(argv=None) -> int:
-    names = sys.argv[1:] if argv is None else list(argv)
+    try:
+        return _main(sys.argv[1:] if argv is None else argv)
+    except Exception as error:  # a hostile argv object (raising __iter__ or __hash__): exit 2, never a traceback
+        print(f"refused: {type(error).__name__}")
+        return 2
+
+
+def _main(names) -> int:
+    if not isinstance(names, (list, tuple)):
+        print("argv must be a list of candidate names")
+        return 2
     sentences = load_sentences()
     if isinstance(sentences, Refused):
         print(sentences.reason)
