@@ -1,0 +1,9 @@
+{"version": 1, "classes": {
+  "tests.test_face_view_attach.DraftChipsTest": 1.0,
+  "tests.test_face_view_attach.RowChipsTest": 1.0,
+  "tests.test_face_view_attach.ScreenshotTest": 1.0,
+  "tests.test_face_view_attach.DetachTest": 1.0,
+  "tests.test_face_view_attach.PhoneTest": 1.0,
+  "tests.test_face_view_attach.NoSecretKeysTest": 1.0,
+  "tests.test_face_view_attach.LocalRemoteTest": 1.0
+}}

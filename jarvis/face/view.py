@@ -82,6 +82,15 @@ def _valid(row):
         type(getattr(row, f)) is str for f in ("entry_id", "kind", "who", "label", "text", "time"))
 
 
+def chip_dict(c):
+    """A port Chip as a QML chip map: never a path, blob id or digest; an unknown origin / phone state reads ""."""
+    def one_of(v, allowed):
+        return v if type(v) is str and v in allowed else ""
+    return {"name": c.name, "size": c.size, "kind": c.kind,
+            "attachmentId": c.attachment_id if port.is_attachment_id(c.attachment_id) else "",
+            "origin": one_of(c.origin, port.CHIP_ORIGINS), "phone": one_of(c.phone, port.PHONE_STATES)}
+
+
 def row_dict(row):
     """A port Row as the face.rows roles, or None for a malformed record.
 
@@ -91,8 +100,7 @@ def row_dict(row):
         return None
     who = WHO.get(row.who, "jarvis")
     words = len(row.text.split()) if who == "jarvis" else 0
-    chips = [{"name": c.name, "size": c.size, "kind": c.kind} for c in row.chips if type(c) is port.Chip] \
-        if type(row.chips) in (tuple, list) else []
+    chips = [chip_dict(c) for c in row.chips if type(c) is port.Chip] if type(row.chips) in (tuple, list) else []
     return {"entryId": row.entry_id, "kind": row.kind, "who": who, "sourceLabel": row.label, "time": row.time,
             "voiceSeconds": -1, "readMinutes": math.ceil(words / WORDS_PER_MINUTE) if words > READ_AFTER_WORDS else 0,
             "blocks": blocks_of(who, row.text), "cardId": row.card_id if type(row.card_id) is str else "",
@@ -223,8 +231,12 @@ class FaceView(QObject):
     pairCodeChanged = Signal()
     paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
     _pairDone = Signal(str)  # worker -> Qt thread (queued): the mapped outcome, never the code
+    draftChipsChanged = Signal()
+    phoneReadyChanged = Signal()
+    shotBusyChanged = Signal()
+    _shoot = Signal()  # queued to _take: one later call on the UI thread
 
-    def __init__(self, service, now, parent=None):
+    def __init__(self, service, now, parent=None, *, shooter=None):
         super().__init__(parent)
         self._service, self._now = service, now
         self._tokens = tokens.as_qml_dict()
@@ -259,6 +271,9 @@ class FaceView(QObject):
         self._dict_timer = QTimer(self)  # 100 ms, re-pulls the view while dictation records, uploads or transcribes
         self._dict_timer.setInterval(100)
         self._dict_timer.timeout.connect(self.refresh)
+        self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
+        self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
+        self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -322,6 +337,16 @@ class FaceView(QObject):
             self._vm = vm
             flags = {k: getattr(vm, k, False) is True for k in self._flags}  # identity: 1 or a bool subclass is off
             flipped, self._flags = flags != self._flags, flags
+            drafts = getattr(vm, "draft_chips", ())
+            drafts = [d for d in (chip_dict(c) for c in drafts if type(c) is port.Chip) if d["attachmentId"]] \
+                if type(drafts) in (tuple, list) else []
+            if drafts != self._draft_chips:
+                self._draft_chips = drafts
+                self.draftChipsChanged.emit()
+            ready = getattr(vm, "phone_ready", False) is True
+            if ready != self._phone_ready:
+                self._phone_ready = ready
+                self.phoneReadyChanged.emit()
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
@@ -458,6 +483,62 @@ class FaceView(QObject):
                 self.unavailable["recap"] += 1
                 return None
             return self._submit(("recap",), {"name": "recap"}, "recap_busy")
+        except Exception:
+            return self._refuse("internal")
+
+    # --- attachments: draft chips from the view, one queued screenshot, detach and phone through the gate ---
+
+    @Slot()
+    def attachScreenshot(self):
+        """One shooter.take() queued on this (GUI) thread; busy: nothing; no shooter: "not_available"."""
+        try:
+            if self._shooter is None:
+                return self._refuse("not_available")
+            if self._shot_busy or getattr(self._shooter, "busy", False) is True:
+                return None
+            self._shot_busy = True
+            self.shotBusyChanged.emit()
+            self._shoot.emit()  # queued, never a thread: take() touches the QWindow
+            return None
+        except Exception:
+            return self._refuse("internal")
+
+    def _take(self):
+        try:
+            result = self._shooter.take()
+            why = getattr(result, "reason", None)  # duck-typed refusal: this module never imports the shooter's
+            if type(why) is str and why:
+                self._refuse(why)
+        except Exception:
+            self._refuse("internal")
+        finally:
+            self._shot_busy = False
+            self.shotBusyChanged.emit()
+
+    @Slot(str)
+    def detach(self, attachment_id):
+        """port detach, only for an id among face.draftChips; anything else sends nothing."""
+        try:
+            if type(attachment_id) is not str or attachment_id not in [d["attachmentId"] for d in self._draft_chips]:
+                return None
+            return self._submit(("detach", attachment_id), {"name": "detach", "attachment_id": attachment_id},
+                                "detach_busy")
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def sendToPhone(self, attachment_id):
+        """port attachment_to_phone, only when phoneReady and a shown row chip is pc-origin, phone "" or "failed"."""
+        try:
+            if not self._phone_ready or not port.is_attachment_id(attachment_id) or type(self._vm) is not port.ViewModel:
+                return None
+            if not any(type(c) is port.Chip and c.attachment_id == attachment_id and c.origin == "pc"
+                       and c.phone in ("", "failed")
+                       for r in self._vm.rows if type(r) is port.Row and type(r.chips) in (tuple, list)
+                       for c in r.chips):
+                return None
+            return self._submit(("phone", attachment_id),
+                                {"name": "attachment_to_phone", "attachment_id": attachment_id}, "phone_busy")
         except Exception:
             return self._refuse("internal")
 
@@ -876,6 +957,9 @@ class FaceView(QObject):
     recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
     topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
     attachAvailable = Property(bool, lambda self: False, constant=True)
+    draftChips = Property("QVariantList", lambda self: [dict(d) for d in self._draft_chips], notify=draftChipsChanged)
+    phoneReady = Property(bool, lambda self: self._phone_ready, notify=phoneReadyChanged)
+    shotBusy = Property(bool, lambda self: self._shot_busy, notify=shotBusyChanged)
     levels = Property("QVariantList", lambda self: list(self._levels), notify=dictChanged)
     lastRefusal = Property(str, lambda self: self.last_refusal.reason if self.last_refusal else "",
                            notify=lastRefusalChanged)
