@@ -34,6 +34,8 @@ BANNED = (r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|X
           r"QtMultimedia|MediaDevices|AudioInput|Camera|LocalStorage|Qt\.labs|QtWebSockets|WebSocket|https?://|"
           r"jarvis\.db|import \"\.\./|bridge\.|\bTimer\b|PressAndHold|TapHandler")
 
+TOKENS.update({"type_pane_small_size": 12.5, "type_pane_small_weight": 400, "type_label_weight": 600, "type_label_spacing_em": 0.04})   # FACECILA9: group label and age type
+
 SAMPLE = {"groupLabel": "Bu proje", "items": [
     {"topicId": "t1", "title": "Konuşma yüzü", "ageLabel": "2 sa", "summary": "Ray ve kart düzeni.", "current": True},
     {"topicId": "t2", "title": "Telefon", "ageLabel": "dün", "summary": "Telegram bağlantısı.", "needsYou": True},
@@ -222,7 +224,7 @@ class LayoutTest(RailCase):
     def test_group_label_and_rows(self):
         self.load(FakeFace(SAMPLE))
         label = self.one("groupLabel")
-        self.assertEqual(label.property("text"), "Bu proje")
+        self.assertEqual(label.property("text"), "BU PROJE")
         self.assertEqual(self.at(label)[1], 56 + 20)
         self.assertEqual(self.at(label)[0], 24)
         self.assertEqual(self.one("topicList").y(), 56 + 20 + label.height() + 6)

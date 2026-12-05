@@ -237,13 +237,14 @@ class BoardTabTests(unittest.TestCase):
     def test_tile_values(self):                   # acceptance 2, 4
         self.load(FULL)
         texts = self.texts()
-        for want in ("Hat", "3", " / 4", "1 hazır", "Senden bekleyen", "2", "olunca halka kehribara döner",
-                     "Bugün main'e giren", "5", " yeni dilim", "son: 14:20"):
+        for want in ("HAT", "3", " / 4", "1 hazır", "SENDEN BEKLEYEN", "2", "olunca halka kehribara döner",
+                     "BUGÜN MAİN'E GİREN", "5", " yeni dilim", "son: 14:20"):
             self.assertIn(want, texts)
 
     def test_quota_bar_and_ticks(self):           # acceptance 3
         self.load(FULL)
-        self.assertIn("%40 · plan %55", self.texts())
+        self.assertIn("%40", self.texts())
+        self.assertIn(" · plan %55", self.texts())
         self.assertIn("Pzt 09:00 sıfırlanır", self.texts())
         self.assertIn("Beyaz çizgi: plan · kehribar çizgi: %95 sınırı", self.texts())
         track, fill = self.one("quotaTrack"), self.one("quotaFill")
@@ -339,8 +340,8 @@ class BoardTabTests(unittest.TestCase):
         for name in ("sectionNow", "sectionPlan", "sectionSummary", "quotaFill", "tickPlan", "tickLimit"):
             self.assertFalse(self.one(name).isVisible(), name)
         self.assertEqual(sorted(t for t in self.texts() if t), sorted(
-            ["Hat", "Senden bekleyen", "olunca halka kehribara döner", "Haftalık kota",
-             "Beyaz çizgi: plan · kehribar çizgi: %95 sınırı", "Bugün main'e giren"]))
+            ["HAT", "SENDEN BEKLEYEN", "olunca halka kehribara döner", "HAFTALIK KOTA",
+             "Beyaz çizgi: plan · kehribar çizgi: %95 sınırı", "BUGÜN MAİN'E GİREN"]))
         self.face.set_board({**FULL, "lanes": [], "idleLabel": ""})
         pump(30)
         self.assertFalse(self.one("sectionNow").isVisible())
@@ -446,7 +447,7 @@ class BoardTabTests(unittest.TestCase):
                 self.assertEqual([self.ev(c.childItems()[0], "text") for c in chips], labels)
                 self.assertEqual(len(self.drawn("→")), max(0, len(labels) - 1))
                 self.assertEqual(self.one("sectionPlan").isVisible(), bool(labels))
-                self.assertEqual("Plan" in self.texts(), bool(labels))
+                self.assertEqual("PLAN" in self.texts(), bool(labels))
 
     def test_lanes_drop_text_less_entries(self):      # FIX2 F3: no blank row with a divider
         junk = [None, "bad", 5, {}, {"id": "", "doing": " ", "age": ""}, {"id": None, "doing": 3}]

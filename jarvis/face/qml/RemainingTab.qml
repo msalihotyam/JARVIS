@@ -103,7 +103,7 @@ Item {
                 Row {
                     objectName: "remainingHeader"
                     Repeater {
-                        model: [qsTr("Parça"), qsTr("Kalan iş"), qsTr("Durum")]
+                        model: [qsTr("PARÇA"), qsTr("KALAN İŞ"), qsTr("DURUM")]
                         delegate: Text {
                             required property string modelData
                             required property int index
@@ -119,7 +119,6 @@ Item {
                             color: tab.tk.color_text3
                             font.pixelSize: tab.tk.type_label_size
                             font.weight: tab.tk.type_label_weight
-                            font.capitalization: tab.tk.type_label_caps
                             font.letterSpacing: tab.tk.type_label_size * tab.tk.type_label_spacing_em
                             lineHeight: tab.tk.type_label_line
                             lineHeightMode: Text.FixedHeight

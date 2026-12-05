@@ -255,7 +255,7 @@ class RemainingTabTests(unittest.TestCase):
                 self.assertEqual(table.property("topPadding"), TK["space_12"])
                 _, uy, _, uh = self.at(updated)
                 heads = self.items("remainingHead")
-                self.assertEqual([h.property("text") for h in heads], ["Parça", "Kalan iş", "Durum"])
+                self.assertEqual([h.property("text") for h in heads], ["PARÇA", "KALAN İŞ", "DURUM"])
                 body = width - 2 * TK["space_24"]
                 self.assertEqual([h.width() for h in heads], [PART, body - PART - STATUS, STATUS])
                 self.assertNear(self.at(heads[0])[1], uy + uh + TK["space_12"])
@@ -264,7 +264,7 @@ class RemainingTabTests(unittest.TestCase):
                                      (TK["space_8"], TK["space_8"], TK["space_12"]))
                     self.assertEqual(self.color(h), TK["color_text3"])
                     self.assertEqual(num(self.font(h).weight()), TK["type_label_weight"])
-                    self.assertEqual(self.font(h).capitalization(), QFont.Capitalization.AllUppercase)
+                    self.assertEqual(self.font(h).capitalization(), QFont.Capitalization.MixedCase)
                     self.assertNear(h.property("lineHeight"), TK["type_label_line"])
                 flick = self.one("remainingScroll")
                 self.assertEqual(flick.property("contentWidth"), flick.width())

@@ -7,8 +7,7 @@ Flickable {
     id: tab
     objectName: "boardTab"
     readonly property var tk: face.tokens
-    // shortcut: col_status (150) is not a token on this base, so 2 x ring + 6; switch to size_col_status when it lands
-    readonly property int idWidth: tk.size_ring * 2 + tk.space_6
+    readonly property int idWidth: tk.size_col_status
     readonly property real staleOpacity: (1 + 2) / (1 + 2 + 2)   // design: stale content is drawn at 60%
     readonly property int full: tk.space_10 * tk.space_10        // the percentage scale (100); bare numbers stop at 2
 
@@ -30,7 +29,6 @@ Flickable {
     function field(o, k) { return o && typeof o === "object" ? o[k] : undefined }
     // a Python list arrives as a sequence, not a JS Array; the producer caps lanes at 8 and plan at 6
     function list(v) { return v && typeof v === "object" && typeof v.length === "number" ? Array.prototype.slice.call(v) : [] }
-    function joined(a, b) { return [a, b].filter(function (s) { return s !== "" }).join(" · ") }
 
     contentWidth: width
     contentHeight: tab.state_ === "unknown" ? unknownText.height + tk.space_20 * 2 : content.height + tk.space_20 * 2
@@ -53,7 +51,6 @@ Flickable {
         role: "label"
         color: tab.tk.color_text3
         font.weight: tab.tk.type_label_weight
-        font.capitalization: tab.tk.type_label_caps
         font.letterSpacing: tab.tk.type_label_spacing_em * tab.tk.type_label_size
     }
     component Mono: Line {
@@ -82,7 +79,6 @@ Flickable {
             x: tab.tk.space_16
             y: tab.tk.space_14
             width: tile.width - tab.tk.space_16 * 2
-            spacing: tab.tk.space_4
             Item {
                 width: inner.width
                 height: cap.height
@@ -90,13 +86,13 @@ Flickable {
                     id: cap
                     visible: true
                     text: tile.caption
-                    width: parent.width - (sideText.visible ? sideText.width + tab.tk.space_8 : 0)
+                    width: parent.width - (sideText.visible ? sideText.width + tab.tk.space_10 : 0)
                 }
                 Line {
                     id: sideText
                     role: "meta"
                     text: tile.side
-                    color: tab.tk.color_text3
+                    color: tab.tk.color_text2
                     anchors.right: parent.right
                     anchors.baseline: cap.baseline
                     width: Math.min(implicitWidth, parent.width / 2)
@@ -104,12 +100,20 @@ Flickable {
                 }
             }
             Item {
-                id: slot
                 width: inner.width
-                height: childrenRect.height
+                height: slot.height > 0 ? slot.height + tab.tk.space_6 : 0   // the big number sits 6 under the caption
+                Item {
+                    id: slot
+                    objectName: "tileBody"
+                    y: tab.tk.space_6
+                    width: inner.width
+                    height: childrenRect.height
+                }
             }
             Line {
+                objectName: "tileSub"
                 role: "meta"
+                topPadding: 2
                 text: tile.sub
                 color: tab.tk.color_text2
                 width: inner.width
@@ -121,22 +125,27 @@ Flickable {
     component Value: Item {
         property string value
         property string unit
+        property string unitRole: "num_unit"
+        property color unitColor: tab.tk.color_text3
+        property int unitWeight: tab.tk.type_num_unit_weight
         width: parent ? parent.width : 0
         // bound to the data, not num.visible: that stays false once an ancestor hid this item
         height: value !== "" ? num.height : 0
         visible: value !== ""
         Line {
             id: num
+            objectName: "bigNumber"
             role: "num"
             text: parent.value
             font.weight: tab.tk.type_num_weight
             width: Math.min(implicitWidth, parent.width)
         }
         Line {
-            role: "num_unit"
+            objectName: "bigUnit"
+            role: parent.unitRole
             text: parent.value !== "" ? parent.unit : ""
-            color: tab.tk.color_text3
-            font.weight: tab.tk.type_num_unit_weight
+            color: parent.unitColor
+            font.weight: parent.unitWeight
             anchors.left: num.right
             anchors.baseline: num.baseline
             width: Math.max(0, parent.width - num.width)
@@ -182,14 +191,14 @@ Flickable {
                 Tile {
                     objectName: "tileHat"
                     width: grid.half
-                    caption: "Hat"
+                    caption: "HAT"
                     sub: tab.str(tab.board.readyLabel)
                     Value { value: tab.count(tab.board.lanesRunning); unit: tab.count(tab.board.lanesMax) === "" ? "" : " / " + tab.count(tab.board.lanesMax) }
                 }
                 Tile {
                     objectName: "tileWaiting"
                     width: grid.half
-                    caption: "Senden bekleyen"
+                    caption: "SENDEN BEKLEYEN"
                     sub: "olunca halka kehribara döner"
                     Value { value: tab.count(tab.board.waiting) }
                 }
@@ -197,19 +206,31 @@ Flickable {
             Tile {
                 objectName: "tileQuota"
                 width: grid.width
-                caption: "Haftalık kota"
+                caption: "HAFTALIK KOTA"
                 side: tab.str(tab.board.resetLabel)
                 Column {
                     width: parent.width
-                    spacing: tab.tk.space_8
+                    Value {
+                        objectName: "quotaValue"
+                        value: tab.str(tab.board.usageLabel)
+                        unit: tab.str(tab.board.usageDetail) !== "" ? " · " + tab.str(tab.board.usageDetail) : ""
+                        unitRole: "cell"
+                        unitColor: tab.tk.color_text2
+                        unitWeight: Font.Normal
+                    }
                     Line {
-                        role: "turn"
+                        objectName: "quotaDetailOnly"   // usage unknown: the plan line alone, no big number
+                        role: "cell"
                         color: tab.tk.color_text2
                         width: parent.width
-                        text: tab.joined(tab.str(tab.board.usageLabel), tab.str(tab.board.usageDetail))
+                        text: tab.str(tab.board.usageLabel) === "" ? tab.str(tab.board.usageDetail) : ""
                     }
                     Item {
+                        width: parent.width
+                        height: tab.tk.space_10 + tab.tk.size_bar + tab.tk.space_8   // bar 10 under the number, legend 8 under the bar
+                    Item {
                         objectName: "quotaBar"
+                        y: tab.tk.space_10 + (tab.tk.size_bar - tab.tk.size_tick_h) / 2
                         width: parent.width
                         height: tab.tk.size_tick_h
                         Rectangle {
@@ -232,9 +253,10 @@ Flickable {
                         Tick { objectName: "tickPlan"; at: tab.planAt; color: tab.tk.color_text1 }
                         Tick { objectName: "tickLimit"; at: tab.limitAt; color: tab.tk.color_needs_you }
                     }
+                    }
                     Line {
                         role: "meta"
-                        color: tab.tk.color_text3
+                        color: tab.tk.color_text2
                         width: parent.width
                         text: "Beyaz çizgi: plan · kehribar çizgi: %95 sınırı"
                     }
@@ -243,9 +265,9 @@ Flickable {
             Tile {
                 objectName: "tileToday"
                 width: grid.width
-                caption: "Bugün main'e giren"
+                caption: "BUGÜN MAİN'E GİREN"
                 side: tab.str(tab.board.todayDetail)
-                Value { value: tab.count(tab.board.todayCount); unit: " yeni dilim" }
+                Value { value: tab.count(tab.board.todayCount); unit: " yeni dilim"; unitRole: "cell"; unitColor: tab.tk.color_text2; unitWeight: Font.Normal }
             }
         }
 
@@ -255,7 +277,7 @@ Flickable {
             width: content.width
             visible: tab.lanes.length > 0 || idleText.text !== ""   // not idle.visible: that is false while this is hidden
             spacing: tab.tk.space_8
-            Caption { text: "Şu an" }
+            Caption { text: "ŞU AN" }
             Column {
                 width: now.width
                 Repeater {
@@ -281,6 +303,7 @@ Flickable {
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Line {
+                            role: "table"
                             text: tab.str(tab.field(parent.modelData, "doing"))
                             color: tab.tk.color_text_soft
                             x: tab.idWidth + tab.tk.space_12
@@ -298,6 +321,7 @@ Flickable {
                     Rule {}
                     Line {
                         id: idleText
+                        role: "table"
                         text: tab.str(tab.board.idleLabel)
                         color: tab.tk.color_text3
                         width: parent.width
@@ -312,8 +336,8 @@ Flickable {
             objectName: "sectionPlan"
             width: content.width
             visible: tab.plan.length > 0
-            spacing: tab.tk.space_8
-            Caption { text: "Plan" }
+            spacing: tab.tk.space_10
+            Caption { text: "PLAN" }
             Flow {
                 id: flow
                 width: content.width
@@ -326,10 +350,10 @@ Flickable {
                         required property int index
                         readonly property string label: tab.str(tab.field(modelData, "label"))
                         spacing: tab.tk.space_8
-                        Line {
+                        Mono {
                             id: arrow
-                            text: step.index > 0 ? "→" : ""
                             color: tab.tk.color_disabled_glyph
+                            text: step.index > 0 ? "→" : ""
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Rectangle {
@@ -359,8 +383,8 @@ Flickable {
             objectName: "sectionSummary"
             width: content.width
             visible: tab.str(tab.board.summary) !== ""   // not summaryText.visible: that is false while this is hidden
-            spacing: tab.tk.space_8
-            Caption { text: "Özet" }
+            spacing: tab.tk.space_6
+            Caption { text: "ÖZET" }
             Line {
                 id: summaryText
                 role: "cell"

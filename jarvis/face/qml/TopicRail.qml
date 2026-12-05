@@ -9,6 +9,7 @@ Rectangle {
     function t(name) { var v = tk ? tk[name] : undefined; return typeof v === "number" && isFinite(v) ? v : 0 }
     function c(name) { var v = tk ? tk[name] : undefined; return typeof v === "string" && v !== "" ? v : "transparent" }
     function str(v) { return typeof v === "string" ? v : "" }
+    function upper(s) { return s.replace(/i/g, "İ").toUpperCase() }
 
     // -- counts --
     readonly property int maxTopics: 30
@@ -114,6 +115,9 @@ Rectangle {
                     textFormat: Text.PlainText
                     color: rail.c("color_text1")
                     font.pixelSize: rail.t("type_control_size")
+                    font.weight: Font.Medium
+                    lineHeight: rail.t("type_control_line")
+                    lineHeightMode: Text.FixedHeight
                 }
                 MouseArea {
                     id: recapHit
@@ -137,11 +141,36 @@ Rectangle {
                 objectName: "groupLabel"
                 anchors { left: parent.left; right: parent.right; leftMargin: rail.t("space_12"); rightMargin: rail.t("space_12") }
                 y: rail.t("space_20")
-                text: rail.groupLabel
+                text: rail.upper(rail.groupLabel)
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: rail.c("color_text3")
                 font.pixelSize: rail.t("type_label_size")
+                font.weight: rail.t("type_label_weight")
+                font.letterSpacing: rail.t("type_label_size") * rail.t("type_label_spacing_em")
+                lineHeight: rail.t("type_label_line")
+                lineHeightMode: Text.FixedHeight
+            }
+        }
+
+        Item {
+            objectName: "railScroll"
+            property string accessibleName: qsTr("Dikey kaydırma çubuğu")
+            anchors { top: list.top; bottom: list.bottom; right: list.right }
+            width: rail.t("size_control_min")
+            z: 1
+            visible: list.visibleArea.heightRatio < 1
+            Accessible.role: Accessible.ScrollBar
+            Accessible.name: accessibleName
+
+            Rectangle {
+                objectName: "railScrollThumb"
+                x: parent.width - width - rail.t("space_4")
+                y: list.visibleArea.yPosition * parent.height
+                width: rail.t("space_6")
+                height: list.visibleArea.heightRatio * parent.height
+                radius: width / 2
+                color: rail.c("color_line2")
             }
         }
 
@@ -184,8 +213,8 @@ Rectangle {
                         Text {
                             id: title
                             objectName: "topicTitle"
-                            width: Math.max(0, body.width - (row.modelData.needsYou
-                                   ? badge.width + needText.width + rail.t("space_8") * 2 : age.width + rail.t("space_8")))
+                            width: Math.min(implicitWidth, Math.max(0, body.width - (row.modelData.needsYou
+                                   ? badge.width + needText.width + rail.t("space_8") * 2 : age.width + rail.t("space_8"))))
                             text: row.modelData.title
                             textFormat: Text.PlainText
                             elide: Text.ElideRight
@@ -205,7 +234,8 @@ Rectangle {
                             elide: Text.ElideRight
                             maximumLineCount: 1
                             color: rail.c("color_text3")
-                            font.pixelSize: rail.t("type_small_size")
+                            font.pixelSize: rail.t("type_pane_small_size")
+                            font.weight: rail.t("type_pane_small_weight")
                         }
                         Rectangle {
                             id: badge
@@ -225,7 +255,8 @@ Rectangle {
                             text: "senden bekliyor"
                             textFormat: Text.PlainText
                             color: rail.c("color_needs_you")
-                            font.pixelSize: rail.t("type_small_size")
+                            font.pixelSize: rail.t("type_pane_small_size")
+                            font.weight: rail.t("type_pane_small_weight")
                         }
                     }
                     Text {
@@ -263,7 +294,8 @@ Rectangle {
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: rail.c("color_text3")
-            font.pixelSize: rail.t("type_small_size")
+            font.pixelSize: rail.t("type_pane_small_size")
+            font.weight: rail.t("type_pane_small_weight")
         }
     }
 }
