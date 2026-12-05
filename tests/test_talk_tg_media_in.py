@@ -33,6 +33,13 @@ def document(uid, caption=None, **kw):
     return msg(uid, "document", {"file_id": "d%d" % uid, "mime_type": "application/pdf"}, **extra, **kw)
 
 
+def _close(queue):
+    # main's MediaQueue has no close(); TGMEDIALOCK1's holds a lock file until close() (WinError 32 on cleanup)
+    close = getattr(queue, "close", None)
+    if callable(close):
+        close()
+
+
 class FakePut:
     """put that answers from a script: an Entry-like object, a refusal, junk or a raise."""
 
@@ -58,6 +65,7 @@ class QueueTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.queue = mq.MediaQueue(Path(tmp.name) / mq.QUEUE_NAME)
+        self.addCleanup(_close, self.queue)  # LIFO: closes the queue before tmp.cleanup
 
     def test_voice_photo_document_are_queued_then_passed(self):
         box, _, store = inbox(batch(voice(1), photo(2), document(3)), put=self.queue.put)

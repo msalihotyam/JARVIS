@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_talk_tg_media_in.QueueTest": 1.0,
+    "tests.test_talk_tg_media_in.HeldTest": 1.0,
+    "tests.test_talk_tg_media_in.SenderTest": 1.0,
+    "tests.test_talk_tg_media_in.MergedTest": 1.0
+  }
+}
