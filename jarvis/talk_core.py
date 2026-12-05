@@ -26,12 +26,12 @@ class Core:
         self.lines, self.held, self.left, self.now = {}, set(), 0, 0
         self.pending = {}  # reply key -> answer line not yet in the log (in-process only)
 
-    def _call(self, fn, *args, need=2):
+    def _call(self, fn, *args, need=2, **kw):
         """need: units this call and what must follow it in the step require."""
         if self.left < need:
             return NO_BUDGET
         self.left -= 1
-        return fn(*args)
+        return fn(*args, **kw)
 
     def _write(self, line):
         """OK / EXISTS when the key holds a line, else something to retry."""
@@ -111,8 +111,11 @@ class Core:
                 self._write(LogLine(rkey, "refused", REFUSED_TEXT, self.now))
                 return
             question = target.text
+        # K44: the entry is this turn's view Row.entry_id ("in:pc:<id>"); it only rides to the brain runtime.
+        # shortcut: phone (tg.) turns carry "" until TGMEDIAINDEX1 indexes them; then pass their key too.
+        entry = "" if stored.key.startswith("in:pc:tg.") else stored.key
         # ask + reply append + its get + ack + view: within one Core an answer is never dropped
-        got = self._call(self.p.brain.ask, question, need=5)
+        got = self._call(self.p.brain.ask, question, need=5, entry=entry)
         if got is NO_BUDGET:
             return
         if got is UNKNOWN or got.refused:

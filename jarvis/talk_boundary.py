@@ -15,7 +15,7 @@ Raw port contracts:
   log.append(key, line) -> "ok" | "exists" | "failed" | "unknown"
   log.get(key)          -> line | "absent" | "unknown"
   log.read()            -> list of lines; a line is {"key", "kind", "text", "time"}
-  brain.ask(text)       -> str
+  brain.ask(text)       -> str; ask(text, entry=id) when the turn has an entry id
   view.show(model)      -> None
   clock.now()           -> int or float seconds, finite, never decreasing
 """
@@ -258,10 +258,10 @@ class Brain:
     def __init__(self, raw):
         self._raw = raw
 
-    def ask(self, text):
-        """Answer, Refused (bad reply) or UNKNOWN."""
+    def ask(self, text, entry=""):
+        """Answer, Refused (bad reply) or UNKNOWN. entry (the turn's id) is passed on only when set."""
         try:
-            got = self._raw.ask(text)
+            got = self._raw.ask(text, entry=entry) if entry else self._raw.ask(text)
             if _text(got, REPLY_CAP) and got.strip() != "":
                 return Answer(got)
             return Refused("bad_answer")

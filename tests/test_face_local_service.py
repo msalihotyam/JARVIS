@@ -54,7 +54,7 @@ class Brain:
     def __init__(self, gate=None, answer=lambda q: "ok:" + q):
         self.asked, self.gate, self.answer = [], gate, answer
 
-    def ask(self, question):
+    def ask(self, question, entry=""):
         self.asked.append(question)
         if self.gate is not None:
             self.gate.wait(30)

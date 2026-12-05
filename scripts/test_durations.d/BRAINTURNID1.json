@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_brain_turn_id.EndToEndTest": 1.0, "tests.test_brain_turn_id.PacketTest": 1.0, "tests.test_brain_turn_id.AdapterTest": 1.0, "tests.test_brain_turn_id.OldCallersTest": 1.0}}

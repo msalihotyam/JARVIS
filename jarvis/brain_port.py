@@ -92,7 +92,8 @@ def _failure_code(bad):
 class BrainPort:
     def __init__(self, runner, argv_for, tool_server, env, clock, limit_seconds, context_limit):
         self._runner = runner
-        self._argv_for = argv_for  # (session_id | None, tool_server) -> argv
+        # (session_id | None, tool_server[, entry]) -> argv; the entry id is passed only when set, never in argv
+        self._argv_for = argv_for
         self._tool_server = tool_server
         self._env = env
         self._clock = clock
@@ -107,12 +108,13 @@ class BrainPort:
     def counters(self) -> Counters:
         return Counters(self._turns, self._seconds, self._rotations, self._failures)
 
-    def ask(self, packet):
+    def ask(self, packet, entry=""):
+        """entry: the turn's view entry id, handed to argv_for for the same call; never in stdin or argv."""
         if not self._lock.acquire(blocking=False):
             return Failure("busy", FAILURES["busy"], self.counters())
         try:
             try:
-                return self._ask(packet)
+                return self._ask(packet, entry)
             except _Bad as bad:
                 code = _failure_code(bad)
             except Exception:  # noqa: BLE001 - nothing may escape ask()
@@ -122,7 +124,7 @@ class BrainPort:
         finally:
             self._lock.release()
 
-    def _ask(self, packet):
+    def _ask(self, packet, entry):
         if type(packet) is not str or not packet.strip():
             raise _Bad("bad_packet")
         try:
@@ -148,11 +150,11 @@ class BrainPort:
         # Any failed turn leaves no session behind, so the next ask starts fresh.
         self._session, self._used = None, 0
         try:
-            result = self._once(stdin, resumed, deadline, limit)
+            result = self._once(stdin, resumed, deadline, limit, entry)
             if result is None and resumed is not None:
                 # A failed resume starts a fresh session once, inside the same deadline.
                 used = 0
-                result = self._once(stdin, None, deadline, limit)
+                result = self._once(stdin, None, deadline, limit, entry)
             if result is None:
                 raise _Bad("exit")
         finally:
@@ -164,8 +166,11 @@ class BrainPort:
             self._session, self._used = session_id, used + len(packet) + len(text)
         return Reply(text, needs_you, self.counters(), cli)
 
-    def _once(self, stdin, session, deadline, limit):
-        argv = self._argv_for(session, self._tool_server)
+    def _once(self, stdin, session, deadline, limit, entry):
+        if entry:
+            argv = self._argv_for(session, self._tool_server, entry)
+        else:
+            argv = self._argv_for(session, self._tool_server)
         # After argv_for, so builder time counts; the bounds refuse a NaN, inf or backwards clock.
         remaining = deadline - self._clock()
         if not 0 < remaining <= limit + CLOCK_SLACK_SECONDS:

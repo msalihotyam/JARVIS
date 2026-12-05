@@ -111,8 +111,9 @@ def adapter(config, service_root):
     env = {}
     built = []  # the BrainCommand argv_for made for the runner's next call; BrainPort's lock keeps calls in turn
 
-    def argv_for(session_id, tool_server):
+    def argv_for(session_id, tool_server, entry=""):
         del session_id, tool_server  # never resumed; the tool server is fixed by the config
+        # entry: the turn's view entry id, kept for this call's runner only (BRAINVIEWSRV1 writes the manifest)
         built.clear()
         record = records / (uuid.uuid4().hex + ".jsonl")
         records.mkdir(parents=True, exist_ok=True)  # the only write this module makes
@@ -121,13 +122,13 @@ def adapter(config, service_root):
         command = brain_session.build(config._replace(tool_server_args=args))
         if type(command) is not brain_session.BrainCommand:
             raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
-        built.append((command, record))
+        built.append((command, record, entry))
         env.clear()
         env.update(command.env)
         return command.argv
 
     def runner(argv, stdin, timeout):
-        command, record = built.pop() if built else (None, None)
+        command, record, _entry = built.pop() if built else (None, None, "")  # _entry: stored, not used yet
         if command is None or tuple(argv) != command.argv:
             raise RuntimeError("no brain command was built for this argv")
         # Same packet bound as the session's run step (brain_session.py:265); BrainPort maps this to runner_failed.

@@ -60,7 +60,7 @@ class FakeBrain:
     def __init__(self, fail=()):
         self.fail, self.asked = set(fail), []
 
-    def ask(self, text):
+    def ask(self, text, entry=""):
         self.asked.append(text)
         if text in self.fail:
             self.fail.discard(text)
@@ -87,13 +87,13 @@ class World:
         self.calls, self.at, self.mode = 0, at, mode
 
     def _port(self, target, name):
-        def call(*args):
+        def call(*args, **kw):
             n, self.calls = self.calls, self.calls + 1
             if n == self.at and self.mode == "raise_before":
                 raise OSError("before")
             if n == self.at and self.mode == "wrong_type":
                 return object()
-            got = getattr(target, name)(*args)
+            got = getattr(target, name)(*args, **kw)
             if n == self.at and self.mode == "write_then_raise":
                 raise OSError("after")
             return got
@@ -201,7 +201,7 @@ class UnknownTests(unittest.TestCase):
     def test_answer_after_exists_is_discarded(self):
         w = World(text("a1", "soru"))
         real = w.brain.ask
-        w.brain.ask = lambda q: (w.log.append("reply:a1", {"key": "reply:a1", "kind": "reply",
+        w.brain.ask = lambda q, entry="": (w.log.append("reply:a1", {"key": "reply:a1", "kind": "reply",
                                                           "text": "ilk", "time": 1}), real(q))[1]
         w.core().step()
         self.assertEqual(w.keys("reply:"), ["reply:a1"])
@@ -212,7 +212,7 @@ class UnknownTests(unittest.TestCase):
                              ("int", 5), ("none", None), ("nul", "a\x00b")):
             with self.subTest(label):
                 w = World(text("a1", "soru"))
-                w.brain.ask = lambda q, r=reply: r
+                w.brain.ask = lambda q, entry="", r=reply: r
                 w.core().step()
                 self.assertEqual(w.log.get("reply:a1")["text"], tb.FAILED_TEXT)
                 self.assertEqual(w.inbox.items, [])
@@ -245,7 +245,7 @@ class PendingAnswerTests(unittest.TestCase):
     def world(self, *items, fail=()):
         w = World(*(items or (text("a1", "soru"),)), fail=fail)
         real = w.brain.ask
-        w.brain.ask = lambda q: real(q) + " #%d" % len(w.brain.asked)  # each answer differs
+        w.brain.ask = lambda q, entry="": real(q) + " #%d" % len(w.brain.asked)  # each answer differs
         return w
 
     def test_reply_append_not_landed_then_later_steps_never_reask(self):

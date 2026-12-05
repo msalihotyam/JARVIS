@@ -197,8 +197,14 @@ class _PortBrain:
     def __init__(self, port):
         self._port = port
 
-    def ask(self, text):
-        got = self._port.ask(text)
+    def ask(self, text, entry=""):
+        if not entry:
+            got = self._port.ask(text)
+        else:
+            try:
+                got = self._port.ask(text, entry=entry)
+            except TypeError:  # BrainPort.ask never raises: only a one-argument port (_NoBrain) lands here
+                got = self._port.ask(text)
         if type(got) is Reply:
             return got.text
         raise _BrainFailed()
@@ -506,12 +512,12 @@ class _Thinking:
     def __init__(self, service):
         self._s = service
 
-    def ask(self, text):
+    def ask(self, text, entry=""):
         s = self._s
         s._busy = True
         try:
             s._publish(s._core.model())
-            got = s._brain.ask(text)
+            got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
         except Exception as exc:
             s._count("brain_failures", exc)
             raise
