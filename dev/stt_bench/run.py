@@ -60,6 +60,17 @@ def check_out(out: str) -> Path:
     return _confine(raw)
 
 
+def _check_private(private: Path, home: Path) -> None:
+    """Raise OutRefused unless the private folder sits directly in home (the unlinked build/stt_bench)."""
+    try:
+        moved = _is_link(OUT_DIR.parent) or _is_link(OUT_DIR) or _is_link(private)
+        parent = private.resolve().parent
+    except (OSError, ValueError) as error:
+        raise OutRefused(str(error)) from error
+    if moved or os.path.normcase(str(parent)) != os.path.normcase(str(home)):
+        raise OutRefused("output folder moved during the run")
+
+
 def _mean(values):
     return statistics.fmean(values) if values else None
 
@@ -106,10 +117,13 @@ def _run_one(name, factory, phrases, audio_dir, csv, corrector):
             pass
         # bench writes into a private folder; the name is confined only at the move, and os.replace never
         # follows a link at the destination, so one planted while transcription runs is not written through.
+        home = _confine(csv).parent  # the folder links again: the model load may have taken long enough to swap them
         with tempfile.TemporaryDirectory(dir=OUT_DIR, ignore_cleanup_errors=True) as private:
             scratch = Path(private) / "out.csv"
+            _check_private(Path(private), home)  # nothing is created until the fresh folder is known to be ours
             # created exclusively and held open (no delete sharing on Windows), so the name cannot be swapped for a link
             with open(scratch, "x", encoding="utf-8"):
+                _check_private(Path(private), home)  # held open from here, the folders on its path cannot be renamed
                 results = bench.run_benchmark(engine, phrases, audio_dir, scratch, corrector=corrector)
             try:
                 os.replace(scratch, _confine(csv))
