@@ -890,6 +890,31 @@ class FaceView(QObject):
         self.copyRequested.emit(out)
         return out
 
+    def copy_block(self, entry_id, block_index):
+        """One shown code block's plain text, or a Refusal."""
+        try:
+            if type(entry_id) is not str or type(block_index) is not int:
+                return self._refuse("bad_entry")
+            if entry_id == EARLIER_ID:
+                return self._refuse("not_text")
+            cached = self._cache.get(entry_id)           # the shown rows' own dicts: what Blocks.qml draws
+            if cached is None or not 0 <= block_index < len(cached[1]["blocks"]):
+                return self._refuse("unknown_entry")
+            block = cached[1]["blocks"][block_index]
+            if block["t"] != "code" or not block["text"]:
+                return self._refuse("not_text")
+            return block["text"]
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str, int, result=bool)
+    def copyBlock(self, entry_id, block_index):
+        out = self.copy_block(entry_id, block_index)
+        if type(out) is not str or not out:
+            return False
+        self.copyRequested.emit(out)
+        return True
+
     @Slot(str)
     def linkActivated(self, url):
         """Only re-emits an http(s) URL as linkRequested; QML and this object open nothing."""
