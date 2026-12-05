@@ -1,9 +1,11 @@
 """FILEBLOB1: the in-memory file blob store and its two gates (Predator local, Nitro tailnet)."""
+import builtins
 import logging
 import threading
 import unittest
+from unittest import mock
 
-from jarvis.face import dictation, net_server, port, wire
+from jarvis.face import dictation, file_blobs, net_server, port, wire
 from jarvis.face.file_blobs import MAX_BLOB_BYTES, MAX_PER_DEVICE, MAX_TOTAL_BYTES, TTL_SECONDS, FileBlobs
 from tests.adversarial import each
 from tests.test_face_dictation import FakeTranscriber
@@ -106,6 +108,56 @@ class TakeTests(StoreCase):
 
 
 class LimitTests(StoreCase):
+    def test_limit_values_are_pinned(self):  # NEG FIX2 F5
+        self.assertEqual((MAX_BLOB_BYTES, MAX_PER_DEVICE, MAX_TOTAL_BYTES, TTL_SECONDS),
+                         (20 * 1024 * 1024, 4, 80 * 1024 * 1024, 600))
+
+    def grown(self, by):  # another thread resizes the bytearray between the size read and the copy
+        def copy(data):
+            if by > 0:
+                data.extend(bytes(by))
+            else:
+                del data[by:]
+            return builtins.bytes(data)
+        return mock.patch.object(file_blobs, "bytes", copy, create=True)
+
+    def test_a_bytearray_grown_past_20_mib_before_the_copy_is_too_big(self):  # NEG FIX2 F1
+        with self.grown(1):
+            self.assertEqual(self.store.put("dev-a", NAME, bytearray(MAX_BLOB_BYTES)), ("", "too_big"))
+        self.assertEqual(self.counts(), "FileBlobs(pending=0, bytes=0)")
+
+    def test_a_resized_bytearray_is_counted_by_its_copy(self):  # NEG FIX2 F1: grow and shrink
+        for by, size in ((7, 17), (-4, 6)):
+            with self.subTest(by=by):
+                self.store = FileBlobs(clock=self.clock, token=self.token)
+                with self.grown(by):
+                    blob_id = self.put_ok(data=bytearray(10))
+                self.assertEqual(self.counts(), f"FileBlobs(pending=1, bytes={size})")
+                self.assertEqual(self.store.take(blob_id, "dev-a"), (NAME, bytes(size)))
+                self.assertEqual(self.counts(), "FileBlobs(pending=0, bytes=0)")
+
+    def test_a_grown_bytearray_cannot_pass_the_80_mib_total(self):  # NEG FIX2 F1
+        big = bytes(MAX_BLOB_BYTES)
+        for d in ("d1", "d2", "d3"):
+            self.put_ok(device=d, data=big)
+        self.put_ok(device="d1", data=b"x")  # the old size (20 MiB - 1) would fit exactly; the grown copy does not
+        with self.grown(1):
+            self.assertEqual(self.store.put("d4", NAME, bytearray(MAX_BLOB_BYTES - 1)), ("", "too_many"))
+        self.assertEqual(self.counts(), f"FileBlobs(pending=4, bytes={3 * MAX_BLOB_BYTES + 1})")
+
+    def test_a_released_memoryview_is_bad_input(self):
+        view = memoryview(MARK)
+        view.release()
+        self.assertEqual(self.store.put("dev-a", NAME, view), ("", "bad_input"))
+        self.assertEqual(self.counts(), "FileBlobs(pending=0, bytes=0)")
+
+    def test_an_oversized_buffer_is_refused_before_any_copy(self):  # NEG FIX2 F1 early check
+        never = mock.Mock(side_effect=AssertionError("copied"))
+        with mock.patch.object(file_blobs, "bytes", never, create=True):
+            self.assertEqual(self.store.put("dev-a", NAME, bytearray(MAX_BLOB_BYTES + 1)), ("", "too_big"))
+        never.assert_not_called()
+        self.assertEqual(self.counts(), "FileBlobs(pending=0, bytes=0)")
+
     def test_fifth_put_for_one_device_is_too_many_while_another_succeeds(self):  # NEG per-device
         for _ in range(MAX_PER_DEVICE):
             self.put_ok()
@@ -199,10 +251,33 @@ class TokenClockTests(StoreCase):
     def _bad_clock(self, clock):
         store = FileBlobs(clock=clock, token=self.token)
         got = store.put("dev-a", NAME, MARK)
-        if got[1]:
-            self.assertEqual(got, ("", "bad_input"))
-        self.assertIsNone(store.take("f" * 32, "dev-a"))
+        self.assertEqual(got, ("", "bad_input"))
+        self.assertEqual(repr(store), "FileBlobs(pending=0, bytes=0)")
+        self.assertIsNone(store.take("1".zfill(32), "dev-a"))
         self.assertNoLeak(repr(store), got)
+
+    def test_an_int_clock_past_2_pow_53_keeps_its_precision(self):  # NEG FIX2 F2
+        for age, alive in ((599, True), (600, False), (601, False)):
+            with self.subTest(age=age):
+                self.clock.t = 2 ** 63
+                store = FileBlobs(clock=self.clock, token=self.token)
+                blob_id = store.put("dev-a", NAME, MARK)[0]
+                self.clock.t = 2 ** 63 + age  # float() maps every one of these back to 2**63
+                self.assertEqual(store.take(blob_id, "dev-a"), (NAME, MARK) if alive else None)
+                self.assertEqual(repr(store), "FileBlobs(pending=0, bytes=0)")
+
+    def test_a_refused_put_or_take_still_sweeps(self):  # NEG FIX2 F3
+        refused = [lambda s: s.put("", NAME, MARK), lambda s: s.put("d", "", MARK), lambda s: s.put("d", NAME, 1),
+                   lambda s: s.put("d", NAME, MARK + bytes(MAX_BLOB_BYTES)), lambda s: s.take(None, "dev-a"),
+                   lambda s: s.take("f" * 32, None)]
+
+        def check(call):
+            self.store = FileBlobs(clock=self.clock, token=self.token)
+            self.put_ok()
+            self.clock.t += TTL_SECONDS
+            call(self.store)
+            self.assertEqual(self.counts(), "FileBlobs(pending=0, bytes=0)")
+        each(self, refused, check)
 
     def test_markers_never_leak(self):  # NEG leak
         blob_id = self.put_ok()
