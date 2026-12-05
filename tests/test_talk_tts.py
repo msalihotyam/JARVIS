@@ -321,12 +321,47 @@ class TtsSetupTests(Base):
     def test_broken_clock_refuses_and_expires(self):
         sp = self.make(Engine())
         started, _ = self.run_job(sp, "predator", "answer")
-        for bad in (float("nan"), "1", None):
+        for bad in (float("nan"), "1", None, 10**400, -10**400, float("inf"), True,
+                    type("F", (float,), {})(1000.0)):
             with self.subTest(bad=bad):
                 self.clock.now = bad
                 self.assertEqual(sp.start("predator", self.ids["answer"]), tts.Refusal("clock_error"))
                 self.assertEqual(sp.chunk("predator", started.job_id, 0), tts.Refusal("expired"))
+                self.assertEqual(sp.state("predator", started.job_id).status, "expired")
         self.assertEqual(sp._total, 0)
+
+    def test_evicted_record_frees_its_bytes(self):
+        cases = (("done", "secret", None), ("too_large", "answer", None),
+                 ("engine_error", "answer", "Nasıl"))
+        for status, name, fail in cases:
+            with self.subTest(status=status), mock.patch.object(tts, "MAX_RECORDS", 1), \
+                    mock.patch.object(tts, "JOB_CAP", 10):
+                self.clock.now = 1000.0
+                sp = self.make(Engine(out=lambda t: b"x" * 6, fail=fail))
+                old, state = self.run_job(sp, "nitro", name)
+                self.assertEqual((state.status, state.ready), (status, 1))
+                record = sp._jobs[old.job_id]
+                new, state = self.run_job(sp, "predator", "secret")
+                self.assertEqual(state.status, "done")
+                self.assertEqual(sp.state("nitro", old.job_id), tts.Refusal("unknown_job"))
+                self.assertEqual((record.status, record.audio, record.size), ("expired", [], 0))
+                self.assertEqual(sp._total, 6)
+                self.assertEqual(sp._total, sum(j.size for j in sp._jobs.values()))
+                self.clock.now = 1000.0 + tts.TTL_SECONDS
+                self.assertEqual(sp.state("predator", new.job_id).status, "expired")
+                self.assertEqual(sp._total, 0)
+
+    def test_close_wait_is_validated(self):
+        sp = self.make(Engine())
+        for bad in ("x", None, True, float("nan"), float("inf"), -1, -0.5, 10**400, -10**400,
+                    tts.MAX_WAIT + 0.001, type("F", (float,), {})(1.0), [1]):
+            with self.subTest(bad=bad):
+                self.assertEqual(sp.close(bad), tts.Refusal("bad_request"))
+                self.assertFalse(sp._closed)
+        self.run_job(sp, "predator", "secret")
+        self.assertIsNone(sp.close(0))
+        self.assertEqual(sp.start("predator", self.ids["answer"]), tts.Refusal("closed"))
+        self.assertIsNone(sp.close(tts.MAX_WAIT))
 
     def test_constructor_refusals_and_close(self):
         read, redact = self.log.read, talk_redact.redact

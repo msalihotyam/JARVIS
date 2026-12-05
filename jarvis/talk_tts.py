@@ -206,7 +206,9 @@ class Speaker:
             return Stopped(job.job_id)
 
     def close(self, wait=2.0):
-        """Stop every job; later starts refuse "closed"."""
+        """Stop every job; later starts refuse "closed". A bad wait refuses and closes nothing."""
+        if type(wait) not in (int, float) or not 0 <= wait <= MAX_WAIT:
+            return Refusal("bad_request")
         with self._lock:
             self._closed = True
             self._active.clear()
@@ -293,11 +295,12 @@ class Speaker:
     def _now(self):
         try:
             now = self._clock()
+            # float() and isfinite raise OverflowError on a huge int, so they stay inside the try
+            if type(now) not in (int, float) or not math.isfinite(now):
+                return None
+            return float(now)
         except Exception:
             return None
-        if type(now) not in (int, float) or not math.isfinite(now):
-            return None
-        return float(now)
 
     def _prune(self, now):
         """Expire jobs past the TTL (a broken or backward clock expires all); bound the records."""
@@ -305,7 +308,10 @@ class Speaker:
             if job.status != "expired" and (now is None or not 0 <= now - job.born < TTL_SECONDS):
                 self._end(job, "expired")
         for job_id in list(self._jobs)[:max(0, len(self._jobs) - MAX_RECORDS)]:
-            if self._jobs[job_id].status != "running":
+            job = self._jobs[job_id]
+            if job.status != "running":
+                if job.status != "expired":
+                    self._end(job, "expired")  # frees its bytes from _total before the record goes
                 del self._jobs[job_id]
 
     def _end(self, job, status):
