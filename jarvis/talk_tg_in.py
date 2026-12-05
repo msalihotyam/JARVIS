@@ -30,6 +30,12 @@ it again and the queue's own update_id check keeps one entry. A put that can
 never succeed (descriptor, update_id, too_long) is consumed as "media_refused"
 instead, so one bad update cannot pin the offset. Without the port, media stays
 a plain count.
+
+TGMEDIAWORK1BFIX5: a queue that can no longer accept entries (file_full, or the
+injected stuck() probe says it refuses every call) must not pin the offset
+either: that media is consumed as "media_refused" and the notice port tells the
+user once. With notice but no put (the queue never opened), allowed media is
+consumed as "media_off" with the same one notice.
 """
 
 from __future__ import annotations
@@ -49,6 +55,8 @@ _FORWARD = ("forward_origin", "forward_from", "forward_from_chat", "forward_send
 _KINDS = {wire.VoiceNote: "voice", wire.Photo: "photo", wire.Document: "document",
           wire.ButtonCallback: "button"}
 _FINAL = frozenset({"descriptor", "update_id", "too_long"})  # put refusals a retry cannot change
+_GONE = frozenset({"file_full"})  # the queue file only grows: no later put fits either
+MEDIA_OFF = "Sesli not ve dosyalar şu an alınamıyor; yalnız metin işleniyor."
 MAX_CALLBACK = 64  # Telegram's cap for callback data and the K30 cap for a callback query id
 MAX_TITLE = 200
 STALE = "Bu kart artık geçerli değil"
@@ -70,7 +78,7 @@ def _parse(data):
 
 class TgInbox:
     def __init__(self, client, offset_store, allowed_chat, clock, enabled=False, results=None,
-                 decide=None, out=None, redact=None, put=None):
+                 decide=None, out=None, redact=None, put=None, stuck=None, notice=None):
         self._client, self._store, self._chat, self._clock = client, offset_store, allowed_chat, clock
         # The client's (Ok, Refused, Failed) result types, injected by the wiring: this module neither
         # imports nor looks up the client module (it carries the network stack). Missing -> client_bad.
@@ -88,6 +96,9 @@ class TgInbox:
         self._ports = ports if all(callable(p) for p in ports) else None
         self._put = put if callable(put) else None  # the media queue's put; missing: media is counted only
         self._held = set()  # media update_ids of the last take whose put failed: the offset stops there
+        self._stuck = stuck if callable(stuck) else None  # True: the queue refuses every call until reopened
+        self._notice = notice if callable(notice) else None  # sends one line to the user
+        self._told = False
         self.counts = {}
 
     def _count(self, kind):
@@ -188,7 +199,8 @@ class TgInbox:
                 return self._press(update, rec), None
             except Exception:
                 return "button_internal", None
-        media = type(rec) in (wire.VoiceNote, wire.Photo, wire.Document) and self._put is not None
+        media = type(rec) in (wire.VoiceNote, wire.Photo, wire.Document) and (
+            self._put is not None or self._notice is not None)
         if type(rec) is not wire.TextMessage and not media:
             return _KINDS.get(type(rec), "unknown"), None
         msg = update["message"]
@@ -217,6 +229,9 @@ class TgInbox:
         """Put one media record: its kind when queued (or already there), else held or refused.
 
         After a held put the later media of the batch are held unput, so none is queued past it."""
+        if self._put is None:
+            self._tell()
+            return "media_off"
         if self._held:
             return "media_held"
         try:
@@ -224,10 +239,27 @@ class TgInbox:
             if type(getattr(got, "update_id", None)) is int and got.update_id == uid:
                 return _KINDS[type(rec)]
             reason = getattr(got, "reason", None)
-            final = type(reason) is str and reason in _FINAL
+            if type(reason) is not str:
+                return "media_held"
+            if reason in _FINAL:
+                return "media_refused"
+            gone = reason in _GONE or (self._stuck is not None and self._stuck() is True)
         except Exception:
-            final = False
-        return "media_refused" if final else "media_held"
+            return "media_held"
+        if gone:
+            self._tell()
+            return "media_refused"
+        return "media_held"
+
+    def _tell(self):
+        """The media-off line, once per inbox; a failing send is counted and not retried."""
+        if self._told or self._notice is None:
+            return
+        self._told = True
+        try:
+            self._notice(MEDIA_OFF)
+        except Exception:
+            self._count("notice_failed")
 
     def _press(self, update, rec):
         """One button press: at most one decide call, one answer, and a message only on a decision."""

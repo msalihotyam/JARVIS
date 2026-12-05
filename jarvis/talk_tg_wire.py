@@ -173,7 +173,11 @@ class Background:
         with self._mutex:
             if self._closed:
                 return False
-            if handle not in self._taken:
+            try:
+                mine = handle in self._taken
+            except TypeError:  # an unhashable handle is no one's
+                return False
+            if not mine:
                 return self.inner.ack(handle)
             self._taken = self._taken - {handle}
         try:
@@ -406,15 +410,21 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
     state = Path(root) / "talk" / "state"
     store = OffsetFile(state / OFFSET_NAME)
     queue = talk_tg_media_queue.MediaQueue(state / QUEUE_NAME)  # K33: the one queue, handed to both
-    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=queue.put,
-                               results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed))
-
     gated = tg if halt is None else Gate(tg, halt)
 
     def send(line):
         req = build_request({"chat_id": chat, "kind": "text", "text": line}, chat)
         if type(req) is Request:
             gated.call(req.method, req.body)
+
+    def stuck():  # a broken queue refuses every call until reopened; "internal" is a one-off raise
+        got = queue.pending(1)
+        return type(got) is talk_tg_media_queue.Refused and got.reason != "internal"
+
+    # A queue that did not open would hold every media update: run text-only instead (told once).
+    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=None if stuck() else queue.put,
+                               results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
+                               stuck=stuck, notice=send)
 
     work = talk_tg_media_work
     slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)),

@@ -12,7 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import brain_fs, talk_log, talk_tg_media_queue, talk_tg_media_work as work, talk_tg_wire, telegram_client
+from jarvis import brain_fs, talk_log, talk_tg_in, talk_tg_media_queue, talk_tg_media_work as work, talk_tg_wire
+from jarvis import telegram_client
 from jarvis import telegram_wire as wire
 from jarvis.face import local_service
 from tests import adversarial
@@ -509,6 +510,64 @@ class SlotTest(Base):
         self.assertFalse([t for t in threading.enumerate() if t.name == "tg-media"])
 
 
+class StuckTest(unittest.TestCase):
+    """FIX5: a queue that cannot accept entries passes media (told once); a transient refusal still holds."""
+
+    def box(self, answer, stuck=None, put=True, *batches):
+        said = []
+        box, client, store = tmi.inbox(*(batches or (tmi.batch(tmi.voice(4), tmi.text(5), tmi.voice(6)),)),
+                                       put=tmi.FakePut(repeat=answer) if put else None,
+                                       stuck=stuck, notice=said.append)
+        return box, store, said
+
+    def test_sticky_and_full_refusals_pass_the_media_and_tell_once(self):
+        cases = [(r, lambda: True) for r in ("path", "queue_busy", "unreadable", "closed", "file_changed",
+                                            "write_failed")] + [("file_full", None), ("file_full", lambda: False)]
+        for reason, stuck in cases:
+            with self.subTest(reason=reason, stuck=stuck):
+                box, store, said = self.box(talk_tg_media_queue.Refused(reason), stuck)
+                self.assertEqual([i["id"] for i in box.take(4)], ["tg.5"])
+                self.assertEqual((box.counts["media_refused"], said), (2, [talk_tg_in.MEDIA_OFF]))
+                self.assertTrue(box.ack(5))
+                self.assertEqual(store.offset, 7)
+
+    def test_transient_refusals_stay_held_and_say_nothing(self):
+        for answer, stuck in ((talk_tg_media_queue.Refused("queue_full"), lambda: False),
+                              (talk_tg_media_queue.Refused("internal"), lambda: False),
+                              (talk_tg_media_queue.Refused("write_failed"), lambda: False),
+                              (talk_tg_media_queue.Refused("write_failed"), None),
+                              (talk_tg_media_queue.Refused("queue_busy"), lambda: 1),  # only True counts
+                              (talk_tg_media_queue.Refused("queue_busy"), mock.Mock(side_effect=OSError)),
+                              (OSError("disk"), lambda: True), (None, lambda: True)):
+            with self.subTest(answer=answer):
+                box, store, said = self.box(answer, stuck)
+                self.assertEqual([i["id"] for i in box.take(4)], ["tg.5"])
+                self.assertEqual((box.counts["media_held"], said), (2, []))
+                box.ack(5)
+                self.assertEqual(store.offset, 0)
+
+    def test_a_raising_notice_is_counted_and_never_breaks_the_take(self):
+        box, _, store = tmi.inbox(tmi.batch(tmi.voice(4), tmi.text(5)), tmi.batch(tmi.voice(6)), put=None,
+                                  notice=mock.Mock(side_effect=RuntimeError("x")))
+        self.assertEqual([i["id"] for i in box.take(4)], ["tg.5"])
+        self.assertEqual((box.counts["media_off"], box.counts["notice_failed"]), (1, 1))
+        box.take(4)
+        self.assertEqual(box.counts["notice_failed"], 1)  # not retried
+
+    def test_media_from_a_stranger_or_a_group_never_triggers_the_notice(self):
+        box, store, said = self.box(None, None, False, tmi.batch(tmi.voice(4, sender=999),
+                                                                 tmi.voice(5, ctype="group")))
+        self.assertEqual(box.take(4), [])
+        self.assertEqual((said, store.offset), ([], 6))
+
+    def test_the_real_queue_probe_sees_a_directory_as_stuck(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "q.jsonl").mkdir()
+        q = talk_tg_media_queue.MediaQueue(root / "q.jsonl")
+        self.addCleanup(q.close)
+        self.assertEqual(q.pending(1), talk_tg_media_queue.Refused("unreadable"))
+
+
 class WireTest(tw.Base):
     def test_fix2_the_wire_injects_the_exact_ok_check_and_the_worker_never_names_the_client(self):
         self.assertNotIn("telegram_client", Path(work.__file__).read_text(encoding="utf-8"))
@@ -557,6 +616,23 @@ class WireTest(tw.Base):
             slot.close()
             self.assertEqual(spy.call_count, 1)  # the second queue above was built directly, not through the wire
         self.assertFalse([t for t in threading.enumerate() if t.name == "tg-media"])
+
+    def test_fix5_a_directory_at_the_queue_path_runs_text_only_and_never_pins_the_offset(self):
+        (self.root / "talk" / "state" / "telegram_media.jsonl").mkdir()
+        ups = [tmi.voice(1), tmi.text(2), tmi.photo(3), tmi.text(4), tmi.voice(5, sender=999)]
+        got, made = self.build(updates=ups)
+        slot = got["tg_inbox"]
+        self.addCleanup(slot.close)
+        self.assertIsNone(slot.inner._put)  # the broken queue is never handed to the inbox
+        items = tw.drain(slot)
+        self.assertEqual([i["id"] for i in items], ["tg.2", "tg.4"])
+        self.assertEqual((slot.inner.counts["media_off"], slot.inner.counts["sender"]), (2, 1))
+        self.assertEqual([b["text"] for b in made[0].sends()], [talk_tg_in.MEDIA_OFF])  # told once
+        for item in items:
+            self.assertTrue(slot.ack(item["id"]))
+        self.assertEqual(slot.inner._offset, 6)  # nothing held: every update passed
+        tw.drain(slot)
+        self.assertEqual(len(made[0].sends()), 1)
 
     def test_k24_off_gives_no_thread_and_no_source(self):
         with mock.patch.object(talk_tg_media_queue, "MediaQueue") as spy:

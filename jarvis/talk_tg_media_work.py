@@ -65,7 +65,7 @@ def safe_name(hint, uid, ext):
     if type(ext) is str and ext and not ext.startswith("."):
         ext = "." + ext
     ext = ext if type(ext) is str and _EXT_RE.fullmatch(ext) else ""
-    uid = uid if type(uid) is int and uid >= 0 else 0
+    uid = uid if type(uid) is int and 0 <= uid < 2 ** 63 else 0  # a huge int would fail the %d below
     return "%d_%s%s" % (uid, stem, ext) if stem else "%d%s" % (uid, ext)
 
 
@@ -183,7 +183,8 @@ class Worker:
         with self._gate:
             thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            thread.join(wait)
+            ok = type(wait) in (int, float) and 0 <= wait < 3600  # NaN, inf or a non-number: the default
+            thread.join(wait if ok else 5.0)
 
     def _run(self):
         while not self._stop.is_set():
@@ -307,7 +308,7 @@ class Worker:
                 status = getattr(res, "status", None)
                 if status == "done":
                     text = getattr(res, "text", None)
-                    text = text.strip() if type(text) is str else ""
+                    text = text.replace("\x00", "").strip() if type(text) is str else ""  # NUL-only is empty
                     if not text:
                         return self._fail(entry, "empty", path)
                     return self._done(entry, "sesli not: " + text, path)
@@ -441,8 +442,8 @@ class MediaSource:
 
 def shut(worker, tg, media, queue):
     """Stop the worker first, then close the Telegram side, the media source and the queue; never raises."""
-    for fn in (worker.stop, tg.close, media.close, queue.close):
+    for obj, name in ((worker, "stop"), (tg, "close"), (media, "close"), (queue, "close")):
         try:
-            fn()
+            getattr(obj, name)()
         except Exception:  # noqa: BLE001
             pass
