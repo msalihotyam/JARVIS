@@ -1,4 +1,6 @@
 import ast
+import importlib.abc
+import importlib.util
 import os
 import sys
 import tempfile
@@ -29,10 +31,14 @@ class FakeEngine:
         return text.replace("JARVIS", "carvis"), float(int(audio_path.stem)) / 10
 
     def peak_gpu_mb(self):
+        if "peak-boom" in self.name:
+            raise RuntimeError("no counter")
         return self.peak
 
     def close(self):
         self.log.append(f"close:{self.name}")
+        if "close-boom" in self.name:
+            raise OSError("driver gone")
 
 
 class Base(unittest.TestCase):
@@ -180,6 +186,112 @@ class NegativeTest(Base):
         self.assertFalse(self.out_dir.exists())
         with patch("sys.stderr"):
             self.assertEqual(run.main(["--audio", str(self.audio), "--engines", "a", "--out", "../x.md"]), 2)
+
+    def plants(self, at, outside_file, outside_dir):
+        """Ways to make `at` reach outside build/stt_bench; a symlink only where this account may create one."""
+        found = [("hard link", lambda: os.link(outside_file, at))]
+        if sys.platform == "win32":
+            import _winapi
+            found.append(("junction", lambda: _winapi.CreateJunction(str(outside_dir), str(at))))
+        try:
+            probe = self.folder / "probe"
+            os.symlink(outside_file, probe)
+            probe.unlink()
+        except (OSError, NotImplementedError):
+            return found
+        return found + [("symlink", lambda: os.symlink(outside_file, at)),
+                        ("dangling symlink", lambda: os.symlink(self.folder / "gone.csv", at))]
+
+    def assert_link_refused(self, csv_name, names, plant_during=None):
+        (self.audio / "01.wav").touch()
+        outside_dir = self.folder / "outside"
+        outside_dir.mkdir(exist_ok=True)
+        outside = self.folder / "victim.csv"
+        for label, plant in self.plants(self.out_dir / csv_name, outside, outside_dir):
+            with self.subTest(csv_name, plant=label, during=plant_during is not None):
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                outside.write_text("keep\n", encoding="utf-8")
+                self.log.clear()
+                if plant_during is None:
+                    plant()
+                else:
+                    plant_during.append(plant)
+                self.assertRaises(run.OutRefused, self.run_table, names)
+                self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+                self.assertEqual(list(outside_dir.iterdir()), [])
+                self.assertFalse((self.folder / "gone.csv").exists())
+                if plant_during is None:
+                    self.assertEqual(self.log, [])  # refused before any engine loads
+                else:
+                    self.assertEqual(self.log[-1], "close:a")  # the loaded engine is still released
+                for path in self.out_dir.iterdir():  # unlink only the planted name, never its target
+                    os.rmdir(path) if path.is_junction() else path.unlink()
+
+    def test_linked_csv_side_file_is_refused(self):
+        self.assert_link_refused("table-1.csv", ["a"])
+        self.assert_link_refused("table-2.csv", ["a", "b"])
+
+    def test_folder_at_an_output_name_is_refused_before_any_engine_loads(self):
+        (self.audio / "01.wav").touch()
+        for name in ("table.md", "table-1.csv"):
+            with self.subTest(name):
+                (self.out_dir / name).mkdir(parents=True)
+                self.assertRaises(run.OutRefused, self.run_table, ["a"])
+                self.assertEqual(self.log, [])
+                (self.out_dir / name).rmdir()
+
+    def test_csv_or_table_linked_mid_run_is_refused_before_the_write(self):
+        pending, original = [], self.factory
+
+        def factory(name):  # plants after run()'s start check, before the engine's writes
+            while pending:
+                pending.pop()()
+            return original(name)
+
+        self.factory = factory
+        self.assert_link_refused("table-1.csv", ["a"], plant_during=pending)
+        self.assert_link_refused("table.md", ["a"], plant_during=pending)
+
+    def test_peak_or_close_error_keeps_the_run_going(self):
+        (self.audio / "01.wav").touch()
+        table = self.run_table(["peak-boom", "close-boom", "peak-boom-close-boom", "b"])
+        lines = table.splitlines()
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(lines[2].startswith("| peak-boom | ok |") and lines[2].endswith("| 1 | 29 | 0 | - |"))
+        self.assertTrue(lines[3].startswith("| close-boom | ok |"))
+        self.assertTrue(lines[4].startswith("| peak-boom-close-boom | ok |") and lines[4].endswith("| - |"))
+        self.assertTrue(lines[5].startswith("| b | ok |"))
+        self.assertEqual([entry for entry in self.log if entry.startswith("c")],
+                         ["create:peak-boom", "close:peak-boom", "create:close-boom", "close:close-boom",
+                          "create:peak-boom-close-boom", "close:peak-boom-close-boom", "create:b", "close:b"])
+        self.assertEqual((self.out_dir / "table.md").read_text(encoding="utf-8"), table)
+
+    def test_offline_env_is_set_when_the_library_is_imported(self):
+        seen = []
+
+        class Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+            def find_spec(self, name, path=None, target=None):
+                if name != "faster_whisper":
+                    return None
+                seen.append({key: os.environ.get(key) for key in engines.OFFLINE_ENV})
+                return importlib.util.spec_from_loader(name, self)
+
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, module):
+                module.WhisperModel = FakeWhisperModel
+
+        model = self.folder / "model"
+        model.mkdir()
+        (model / "model.bin").touch()
+        FakeWhisperModel.seen = []
+        with patch.dict(sys.modules), patch.dict(os.environ, {key: "" for key in engines.OFFLINE_ENV}), \
+                patch.object(sys, "meta_path", [Finder(), *sys.meta_path]):
+            sys.modules.pop("faster_whisper", None)
+            engines.create(f"faster-whisper:{model}")
+        self.assertEqual(seen, [engines.OFFLINE_ENV])  # set before the import, not only before the model
+        self.assertEqual(len(FakeWhisperModel.seen), 1)
 
     def test_tests_and_engine_module_import_no_engine_library(self):
         def imports(tree, top_only):

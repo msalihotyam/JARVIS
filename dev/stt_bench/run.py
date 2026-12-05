@@ -34,22 +34,29 @@ def _is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def check_out(out: str) -> Path:
-    """Return the output path, or raise OutRefused for anything but build/stt_bench/<plain-name>.md."""
+def _confine(raw: Path) -> Path:
+    """Return build/stt_bench/<name> for raw, or raise OutRefused if it is a link, a hard link or elsewhere."""
     try:
-        raw = Path(out)
         path = raw if raw.is_absolute() else ROOT / raw
-        if not _OUT_NAME.fullmatch(raw.name) or raw.stem.upper() in _RESERVED:
-            raise OutRefused("output name must be a plain <name>.md")
         if _is_link(OUT_DIR.parent) or _is_link(OUT_DIR):
             raise OutRefused("output folder is a link")
         resolved = path.resolve()
         expected = OUT_DIR.resolve()
+        # resolve() cannot see a hard link, so a file with a second name is refused outright; so is a folder.
+        linked = _is_link(path) or (path.stat().st_nlink > 1 if path.is_file() else path.exists())
     except (OSError, ValueError) as error:
         raise OutRefused(str(error)) from error
-    if os.path.normcase(str(resolved)) != os.path.normcase(str(expected / raw.name)) or _is_link(path):
+    if os.path.normcase(str(resolved)) != os.path.normcase(str(expected / raw.name)) or linked:
         raise OutRefused("output must be directly under build/stt_bench")
     return expected / raw.name
+
+
+def check_out(out: str) -> Path:
+    """Return the output path, or raise OutRefused for anything but build/stt_bench/<plain-name>.md."""
+    raw = Path(out)
+    if not _OUT_NAME.fullmatch(raw.name) or raw.stem.upper() in _RESERVED:
+        raise OutRefused("output name must be a plain <name>.md")
+    return _confine(raw)
 
 
 def _mean(values):
@@ -78,7 +85,7 @@ def _row(name, status, results=(), peak=None):
             statistics.median(seconds) if seconds else None, _p90(seconds), *counts, peak)
 
 
-def _run_one(name, index, factory, phrases, audio_dir, out, corrector):
+def _run_one(name, factory, phrases, audio_dir, csv, corrector):
     wavs = [audio_dir / f"{phrase.id}.wav" for phrase in phrases]
     if not any(wav.is_file() for wav in wavs):
         return _row(name, "missing")[:7] + (0, len(phrases), 0, None)  # no audio: never load the model
@@ -96,14 +103,18 @@ def _run_one(name, index, factory, phrases, audio_dir, out, corrector):
             engine.transcribe(audio_dir / f"{first.id}.wav", first.terms)  # warm-up, never timed
         except Exception:
             pass
-        results = bench.run_benchmark(engine, phrases, audio_dir, out.with_name(f"{out.stem}-{index}.csv"),
-                                      corrector=corrector)
-        peak = getattr(engine, "peak_gpu_mb", lambda: None)()
+        # Checked again right before the write: a link planted while the model loaded is refused.
+        results = bench.run_benchmark(engine, phrases, audio_dir, _confine(csv), corrector=corrector)
+        try:
+            peak = getattr(engine, "peak_gpu_mb", lambda: None)()
+        except Exception:  # a metrics error costs only its cell
+            peak = None
         return _row(name, "ok", results, peak)
     finally:
-        close = getattr(engine, "close", None)
-        if close is not None:
-            close()
+        try:
+            getattr(engine, "close", lambda: None)()
+        except Exception:  # the release and the next engine still go ahead
+            pass
         del engine
         gc.collect()
 
@@ -111,18 +122,18 @@ def _run_one(name, index, factory, phrases, audio_dir, out, corrector):
 def run(audio_dir, names, out, *, factory=None, corrector=None) -> str:
     """Run each engine in turn, releasing it before the next; write and return the table."""
     target = check_out(str(out))
+    csvs = [_confine(target.with_name(f"{target.stem}-{index}.csv")) for index in range(1, len(names) + 1)]
     factory = factory or engines.create
     if corrector is None:
         glossary = Glossary.load()
         corrector = lambda text: glossary.correct(text)[0]  # noqa: E731
     phrases = bench.load_phrases()
     target.parent.mkdir(parents=True, exist_ok=True)
-    rows = [_run_one(name, index, factory, phrases, Path(audio_dir), target, corrector)
-            for index, name in enumerate(names, start=1)]
+    rows = [_run_one(name, factory, phrases, Path(audio_dir), csv, corrector) for name, csv in zip(names, csvs)]
     lines = ["| " + " | ".join(COLUMNS) + " |", "|" + "---|" * len(COLUMNS)]
     lines += ["| " + " | ".join(map(_cell, row)) + " |" for row in rows]
     table = "\n".join(lines) + "\n"
-    target.write_text(table, encoding="utf-8", newline="\n")
+    _confine(target).write_text(table, encoding="utf-8", newline="\n")
     return table
 
 
