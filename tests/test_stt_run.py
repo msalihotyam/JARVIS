@@ -16,6 +16,14 @@ from tests.adversarial import HOSTILE_PATH_PARTS, each
 ENGINE_LIBRARIES = {"faster_whisper", "ctranslate2", "torch", "whisper", "transformers"}
 
 
+def drop_link(path):
+    """Remove a junction or symlink itself, never what it points to."""
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)  # a Windows directory link
+
+
 class FakeEngine:
     def __init__(self, name, log, peak=None):
         self.name, self.log, self.peak, self.warm = name, log, peak, True
@@ -304,6 +312,82 @@ class NegativeTest(Base):
         self.assertTrue(table.splitlines()[2].startswith("| a | ok |"))
         self.assertIn("01,ok", (self.out_dir / "table-1.csv").read_text(encoding="utf-8"))
         self.assertEqual(sorted(path.name for path in self.out_dir.iterdir()), ["table-1.csv", "table.md"])
+
+    def folder_links(self):
+        """Ways to point a folder outside; a directory symlink only where this account may create one."""
+        found = []
+        if sys.platform == "win32":
+            import _winapi
+            found.append(("junction", lambda target, at: _winapi.CreateJunction(str(target), str(at))))
+        try:
+            probe = self.folder / "probe"
+            os.symlink(self.folder, probe, target_is_directory=True)
+            drop_link(probe)
+        except (OSError, NotImplementedError):
+            return found
+        return found + [("dir symlink", lambda target, at: os.symlink(target, at, target_is_directory=True))]
+
+    def assert_folder_swap_refused(self, swap_at):
+        """swap_at(link) installs a link to an outside folder at some point of the run; nothing may land there."""
+        (self.audio / "01.wav").touch()
+        outside = self.folder / "outside"
+        outside.mkdir(exist_ok=True)
+        links = self.folder_links()
+        for label, link in links:
+            with self.subTest(plant=label):
+                self.log.clear()
+                undo = []
+                swap_at(lambda at: (at.rename(at.with_name(at.name + "-real")), link(outside, at),
+                                    undo.append(at)))
+                try:
+                    self.assertRaises(run.OutRefused, self.run_table, ["a"])
+                    self.assertEqual(list(outside.iterdir()), [])  # no folder, no out.csv, no rows outside
+                    self.assertEqual(self.log.count("transcribe:a:01.wav"), 1)  # only the warm-up ran
+                    self.assertEqual(self.log[-1], "close:a")
+                finally:
+                    for at in undo:
+                        drop_link(at)
+                        at.with_name(at.name + "-real").rename(at)
+                    for leftover in self.out_dir.iterdir():  # a private folder swapped for a link stays behind
+                        drop_link(leftover) if leftover.is_symlink() or leftover.is_junction() else leftover.rmdir()
+        self.assertTrue(links or sys.platform != "win32")
+
+    def test_output_folder_swapped_for_a_link_during_model_load_gets_nothing(self):
+        for folder in (self.out_dir, self.out_dir.parent):
+            with self.subTest(folder.name):
+                pending, original = [], self.factory
+
+                def factory(name, pending=pending, original=original):  # swaps while the model "loads"
+                    engine = original(name)
+                    while pending:
+                        pending.pop()()
+                    return engine
+
+                self.factory = factory
+                self.assert_folder_swap_refused(lambda swap, at=folder: pending.append(lambda: swap(at)))
+                self.factory = original
+
+    def test_private_folder_moved_after_the_check_gets_nothing(self):
+        real = tempfile.mkdtemp
+
+        def swap_folder(swap):  # build/stt_bench swapped just before the private folder is made
+            def mkdtemp(*args, **kwargs):
+                swap(self.out_dir)
+                return real(*args, **kwargs)
+            return mkdtemp
+
+        def swap_private(swap):  # the fresh private folder itself replaced by a link
+            def mkdtemp(*args, **kwargs):
+                made = real(*args, **kwargs)
+                swap(Path(made))
+                return made
+            return mkdtemp
+
+        for make in (swap_folder, swap_private):
+            with self.subTest(make.__name__):
+                hook = {}
+                with patch.object(tempfile, "mkdtemp", side_effect=lambda *a, **k: hook["now"](*a, **k)):
+                    self.assert_folder_swap_refused(lambda swap: hook.update(now=make(swap)))
 
     def make_read_only(self, path, text):
         path.parent.mkdir(parents=True, exist_ok=True)
