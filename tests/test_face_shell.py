@@ -193,6 +193,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return (module == "dataclasses" and names == {"dataclass"}) or (module == "jarvis.face" and names == {"draft_insert"})
     if file_name == "draft_split.py":  # FACEDRAFTSPLIT1B gap-only: the frozen Split record only
         return module == "dataclasses"
+    if file_name == "speak_player.py":  # FACEPLAY1 gap-only: the frozen Refused record only, no Qt, no port
+        return module == "dataclasses" and names == {"dataclass"}
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -421,6 +423,14 @@ class StaticTests(unittest.TestCase):
                 self.assertTrue(_import_ok(name, "math", {"math"}))
                 for module in ("socket", "subprocess", "jarvis.face.port"):
                     self.assertFalse(_import_ok(name, module, {module}))
+
+    def test_speak_player_import_guard_stays_file_specific(self) -> None:  # FACEPLAY1
+        self.assertTrue(_import_ok("speak_player.py", "dataclasses", {"dataclass"}))
+        self.assertFalse(_import_ok("speak_player.py", "dataclasses", {"field"}))
+        for module in ("PySide6.QtCore", "PySide6.QtMultimedia", "PySide6.QtGui", "jarvis.face.port", "socket",
+                       "threading", "time"):
+            with self.subTest(module=module):
+                self.assertFalse(_import_ok("speak_player.py", module, {module}))
 
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}

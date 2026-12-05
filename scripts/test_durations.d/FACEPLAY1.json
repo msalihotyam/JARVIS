@@ -1,0 +1,7 @@
+{"version": 1, "classes": {
+  "tests.test_face_speak_player.StatesTest": 1.0,
+  "tests.test_face_speak_player.JobTest": 1.0,
+  "tests.test_face_speak_player.OrderTest": 1.0,
+  "tests.test_face_speak_player.RefusalTest": 1.0,
+  "tests.test_face_speak_player.StaticTest": 1.0
+}}
