@@ -1,0 +1,419 @@
+"""TGMEDIAWORK1B: the phone media worker and the media source in the Telegram inbox slot.
+
+Worker works the queued Telegram media (voice notes, photos, documents) of the ONE MediaQueue the wire
+built and handed in (K33: this module never constructs a queue), on one thread, one download at a time,
+started entries first, then the oldest queued. A voice note is downloaded to a temp file under
+talk/state/tg_voice/, handed to the injected transcriber, and the audio is deleted after done or failed.
+A photo or document is stored under a sanitized name in data/tg_media/ and is never opened, run or
+handed to the brain (data/ is a refused root there): its item is only the label line plus the caption,
+and the stored path appears in no item text. Every failure (over the K31 caps, a download error, no
+engine, a timeout, an empty transcript) is one failure item plus one phone line through the injected
+send. The line follows only a successful move to failed, which is terminal, so a restart never repeats
+it; an entry is tried once per process, so nothing storms. MediaSource is a raw inbox port (take/ack)
+over the finished entries; its acked cursor is persisted, so a restart offers nothing twice. talk_tg_wire's
+Background puts the Telegram text inbox first and MediaSource second in the tg_inbox slot; shut stops
+the worker before anything is closed. No public function raises.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+from jarvis import telegram_client, telegram_files
+
+VOICE_MAX = 20 * 1024 * 1024  # K31
+VOICE_SECONDS = 30 * 60
+PHOTO_MAX = 10 * 1024 * 1024
+FILE_MAX = 20 * 1024 * 1024
+MAX_TEXT = 4000  # the queue's done-text cap
+MEDIA_DIR = ("data", "tg_media")
+VOICE_DIR = ("talk", "state", "tg_voice")
+SIZE_LINE = "Çok büyük, PC'den ekle"
+VOICE_LINE = "Sesli not şimdilik çevrilemiyor, yazıyla gönder"
+FILE_LINE = "Dosya alınamadı, PC'den ekle"
+VOICE_FAIL = "[sesli not çevrilemedi]"
+FILE_FAIL = "[dosya alınamadı]"
+SIZE_REASONS = frozenset(("size_over_cap", "duration_over_cap", "too_large"))
+COUNT_KEYS = ("done", "failed", "lines", "line_errors", "move_refused", "errors")
+_REASON_RE = re.compile(r"[a-z0-9_]{1,40}")
+_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}")
+_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+def safe_name(hint, uid, ext):
+    """<uid>_<stem><ext> from a hostile name hint: no path parts, no reserved name, no ':' or '~'.
+
+    Only ASCII letters, digits, '_' and '-' of the NFKC basename survive (bidi, dots, colons, tildes
+    and separators are dropped), cut to 64; the uid prefix keeps CON/NUL/LPT9 from ever standing alone.
+    ext comes from the download plan's allowlist and is used only when it is a plain dot extension.
+    """
+    stem = ""
+    if type(hint) is str:
+        base = unicodedata.normalize("NFKC", hint).replace("\\", "/").rsplit("/", 1)[-1]
+        base = base.rsplit(".", 1)[0] if "." in base else base
+        stem = "".join(c for c in base if c in _SAFE)[:64]
+    if type(ext) is str and ext and not ext.startswith("."):
+        ext = "." + ext
+    ext = ext if type(ext) is str and _EXT_RE.fullmatch(ext) else ""
+    uid = uid if type(uid) is int and uid >= 0 else 0
+    return "%d_%s%s" % (uid, stem, ext) if stem else "%d%s" % (uid, ext)
+
+
+def _reason(value, fallback):
+    """A queue-safe reason ([a-z0-9_]{1,40}) from a refusal or a failure, else fallback."""
+    got = getattr(value, "reason", None) or getattr(value, "kind", None) or getattr(value, "value", None)
+    if got == "too_large":
+        return "size_over_cap"
+    return got if type(got) is str and _REASON_RE.fullmatch(got) else fallback
+
+
+def _size(n):
+    if n < 1024:
+        return "%d B" % n
+    if n < 1024 * 1024:
+        return "%.1f KB" % (n / 1024)
+    return "%.1f MB" % (n / (1024 * 1024))
+
+
+def _clip(text):
+    return text.replace("\x00", "")[:MAX_TEXT]
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass  # already gone, or held: the next start removes it
+
+
+def _plan(entry):
+    """The DownloadPlan for an entry under the K31 caps, or the refusal (with a snake .value)."""
+    rec, kind = entry.descriptor, entry.kind
+    size = getattr(rec, "file_size", None)
+    desc = {"file_id": getattr(rec, "file_id", None)}
+    if kind == "voice":
+        desc["duration"] = getattr(rec, "duration", None)
+        desc["file_size"] = VOICE_MAX  # the bound get_file holds the real size to
+        mime = getattr(rec, "mime_type", None)
+        if mime is not None:
+            desc["mime_type"] = mime
+        return telegram_files.plan_download(desc, voice=True, max_bytes=VOICE_MAX, max_voice_seconds=VOICE_SECONDS)
+    cap = PHOTO_MAX if kind == "photo" else FILE_MAX
+    desc["file_size"] = cap if size is None else size
+    desc["mime_type"] = "image/jpeg" if kind == "photo" else getattr(rec, "mime_type", None)
+    return telegram_files.plan_download(desc, max_bytes=cap)
+
+
+class _Sink:
+    """The download sink: writes to path, refuses past cap bytes; discard() removes the file."""
+
+    def __init__(self, path, cap):
+        self.path, self.cap, self.size, self.over, self.bad = path, cap, 0, False, False
+        try:
+            self._fd = os.open(path, _FLAGS, 0o600)
+        except OSError:
+            self._fd, self.bad = None, True
+
+    def write(self, chunk):
+        if self._fd is None or self.over:
+            raise OSError("closed")
+        self.size += len(chunk)
+        if self.size > self.cap:
+            self.over = True
+            raise OSError("over cap")
+        os.write(self._fd, chunk)
+
+    def discard(self):
+        self.close()
+        _remove(self.path)
+
+    def close(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class Worker:
+    """One thread over the handed-in queue: one download at a time, started entries first, then the oldest."""
+
+    def __init__(self, queue, client, root, send, transcriber=None, *, clock=time.monotonic, timeout=120.0, poll=0.5):
+        self._q, self._client, self._send, self._stt = queue, client, send, transcriber
+        self._media, self._voice = Path(root).joinpath(*MEDIA_DIR), Path(root).joinpath(*VOICE_DIR)
+        self._clock, self._timeout, self._poll = clock, timeout, poll
+        self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
+        self._tried, self._thread = set(), None
+        self.counts = dict.fromkeys(COUNT_KEYS, 0)
+
+    def start(self):
+        """Start the one worker thread (once; never after stop). Never raises."""
+        try:
+            with self._gate:
+                if self._thread is None and not self._stop.is_set():
+                    self._thread = threading.Thread(target=self._run, name="tg-media", daemon=True)
+                    self._thread.start()
+        except Exception:  # noqa: BLE001
+            self.counts["errors"] += 1
+
+    def stop(self, wait=5.0):
+        self._stop.set()
+        with self._gate:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(wait)
+
+    def _run(self):
+        while not self._stop.is_set():
+            if not self.step():
+                self._stop.wait(self._poll)
+
+    def step(self):
+        """Work one entry (each at most once per process, so nothing storms); True when one was worked."""
+        with self._one:
+            try:
+                entry = self._next()
+            except Exception:  # noqa: BLE001
+                entry = None
+            if entry is None or self._stop.is_set():
+                return False
+            self._tried.add(entry.update_id)
+            try:
+                self._work(entry)
+            except Exception:  # noqa: BLE001 - one failure item, the worker goes on
+                self.counts["errors"] += 1
+                self._fail(entry, "error")
+            return True
+
+    def _next(self):
+        for got in (self._q.unfinished(200), self._q.pending(200)):
+            for entry in got if isinstance(got, list) else ():
+                if entry.update_id not in self._tried:
+                    return entry
+        return None
+
+    def _work(self, entry):
+        if entry.kind == "voice" and self._stt is None:
+            return self._fail(entry, "no_engine")
+        plan = _plan(entry)
+        if not isinstance(plan, telegram_files.DownloadPlan):
+            return self._fail(entry, _reason(plan, "refused"))
+        uid, state = entry.update_id, entry.state
+        if state == "queued":
+            if getattr(self._q.move(uid, "fetching"), "state", None) != "fetching":
+                self.counts["move_refused"] += 1
+                return None
+            state = "fetching"
+        if entry.kind == "voice":
+            path = self._voice / safe_name(None, uid, plan.extension)
+            if state == "transcribing":
+                return self._transcribe(entry, path) if path.is_file() else self._fail(entry, "lost")
+            reason = self._fetch(plan, path)
+            if reason:
+                return self._fail(entry, reason)
+            if getattr(self._q.move(uid, "transcribing"), "state", None) != "transcribing":
+                self.counts["move_refused"] += 1
+                return _remove(path)
+            return self._transcribe(entry, path)
+        name = safe_name(plan.name_hint, uid, plan.extension)
+        final, part = self._media / name, self._media / (name + ".part")
+        reason = self._fetch(plan, part)
+        if reason:
+            return self._fail(entry, reason)
+        try:
+            size = os.path.getsize(part)
+            os.replace(part, final)
+        except OSError:
+            return self._fail(entry, "store", part)
+        label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))
+        caption = getattr(entry.descriptor, "caption", None)
+        return self._done(entry, label + ("\n" + caption if type(caption) is str and caption else ""))
+
+    def _fetch(self, plan, path):
+        """None when path holds the whole file (1..plan.size bytes); else the reason, with no file left."""
+        get, down = getattr(self._client, "get_file", None), getattr(self._client, "download", None)
+        if not callable(get) or not callable(down):
+            return "no_client"
+        got = get(plan)
+        if type(got) is not telegram_client.Ok:
+            return _reason(got, "download")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return "store"
+        sink = _Sink(path, plan.size)
+        if sink.bad:
+            return "store"
+        try:
+            done = down(got.value, sink)
+        except Exception:  # noqa: BLE001
+            done = None
+        sink.close()
+        reason = "size_over_cap" if sink.over else None
+        if reason is None and type(done) is not telegram_client.Ok:
+            reason = _reason(done, "download")
+        if reason is None and sink.size == 0:
+            reason = "empty"
+        if reason:
+            _remove(path)
+        return reason
+
+    def _transcribe(self, entry, path):
+        try:
+            with open(path, "rb") as fh:
+                audio = fh.read(VOICE_MAX + 1)
+        except OSError:
+            return self._fail(entry, "lost", path)
+        job = self._stt.submit(audio)
+        if type(job) is not str:
+            return self._fail(entry, _reason(job, "no_engine"), path)
+        end = self._clock() + self._timeout
+        try:
+            while True:
+                res = self._stt.result(job)
+                status = getattr(res, "status", None)
+                if status == "done":
+                    text = getattr(res, "text", None)
+                    text = text.strip() if type(text) is str else ""
+                    if not text:
+                        return self._fail(entry, "empty", path)
+                    return self._done(entry, "sesli not: " + text, path)
+                if status != "pending":
+                    return self._fail(entry, _reason(res, "failed"), path)
+                if self._clock() >= end:
+                    return self._fail(entry, "timeout", path)
+                if self._stop.wait(self._poll):
+                    return None  # stopping: the entry stays transcribing and its audio stays for the restart
+        finally:
+            try:
+                self._stt.forget(job)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _done(self, entry, text, path=None):
+        got = self._q.move(entry.update_id, "done", text=_clip(text))
+        if path is not None:
+            _remove(path)
+        if getattr(got, "state", None) != "done":
+            return self._fail(entry, "text")
+        self.counts["done"] += 1
+        return None
+
+    def _fail(self, entry, reason, path=None):
+        """Move to failed and send one phone line; a refused move (already finished) sends nothing."""
+        if path is not None:
+            _remove(path)
+        reason = reason if type(reason) is str and _REASON_RE.fullmatch(reason) else "error"
+        if getattr(self._q.move(entry.update_id, "failed", reason=reason), "state", None) != "failed":
+            self.counts["move_refused"] += 1
+            return None
+        self.counts["failed"] += 1
+        line = SIZE_LINE if reason in SIZE_REASONS else VOICE_LINE if entry.kind == "voice" else FILE_LINE
+        try:
+            self._send(line)
+            self.counts["lines"] += 1
+        except Exception:  # noqa: BLE001
+            self.counts["line_errors"] += 1
+        return None
+
+
+class MediaSource:
+    """A raw inbox port (take/ack) over the finished entries; the acked cursor survives a restart.
+
+    The cursor file holds "<after> [acked uid above after ...]"; after never passes an entry still queued
+    or being worked, so an older entry finishing late is still offered.
+    """
+
+    def __init__(self, queue, cursor):
+        self._q, self._cursor, self._lock = queue, cursor, threading.Lock()
+        self._after, self._acked, self._ids = -1, set(), {}
+        try:
+            nums = [int(t) for t in (cursor.load() or "-1").split()]
+            if nums and nums[0] >= -1 and all(n > nums[0] for n in nums[1:]):
+                self._after, self._acked = nums[0], set(nums[1:])
+        except Exception:  # noqa: BLE001 - an unreadable cursor offers from the start; done ids dedupe downstream
+            pass
+
+    def take(self, limit):
+        """At most limit raw text items, lowest update_id first; never raises."""
+        try:
+            with self._lock:
+                self._ids = {}
+                if type(limit) is not int or limit < 1:
+                    return []
+                got = self._q.finished(self._after, 200)
+                out = []
+                for entry in got if isinstance(got, list) else ():
+                    if len(out) >= limit:
+                        break
+                    if entry.update_id in self._acked:
+                        continue
+                    if entry.state == "done":
+                        item = entry.item
+                    else:
+                        fail = VOICE_FAIL if entry.kind == "voice" else FILE_FAIL
+                        item = {"id": "tg.%d" % entry.update_id, "kind": "text", "text": fail}
+                    self._ids[item["id"]] = entry.update_id
+                    out.append(item)
+                return out
+        except Exception:  # noqa: BLE001
+            return []
+
+    def ack(self, value):
+        """True when the cursor took the item; never raises."""
+        try:
+            with self._lock:
+                uid = self._ids.pop(value, None) if type(value) is str else None
+                if uid is None:
+                    return False
+                self._acked.add(uid)
+                self._advance()
+                extra = ""
+                for n in sorted(self._acked):
+                    if len(str(self._after)) + len(extra) + len(" %d" % n) > 64:
+                        break  # shortcut: acks past 64 chars are kept in memory only; a restart may re-offer them
+                    extra += " %d" % n
+                return self._cursor.save(str(self._after) + extra) is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _advance(self):
+        busy = [e.update_id for got in (self._q.unfinished(200), self._q.pending(200))
+                for e in (got if isinstance(got, list) else ())]
+        low = min(busy) if busy else None
+        got = self._q.finished(self._after, 200)
+        for entry in got if isinstance(got, list) else ():
+            uid = entry.update_id
+            if uid not in self._acked or (low is not None and uid > low):
+                break
+            self._after = uid
+            self._acked.discard(uid)
+        self._acked = {n for n in self._acked if n > self._after}
+
+    def close(self):
+        try:
+            self._cursor.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def shut(worker, tg, media, queue):
+    """Stop the worker first, then close the Telegram side, the media source and the queue; never raises."""
+    for fn in (worker.stop, tg.close, media.close, queue.close):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass

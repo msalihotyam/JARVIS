@@ -20,6 +20,11 @@ TGCARDOUT1FIX: a title is redacted whole before it is cleaned or clipped; the ca
 copied once before any check; only private rows built from checked lines are forwarded; resend() is the same
 card check around talk_tg_out.resend; an over-long reply is clipped (after a whole-text redact) so the PC
 lines stay; only the first plan card may get buttons, whether its id is valid or not.
+
+TGMEDIAWORK1B: _build makes ONE MediaQueue (talk/state/telegram_media.jsonl) and hands that instance to
+TgInbox (put) and to the media worker; the tg_inbox slot is a two-source composite (the Telegram text inbox
+first, the finished media second) whose close() stops the worker, then closes the inbox and the queue.
+K24 off returns Off before any queue, thread or source exists.
 """
 from __future__ import annotations
 
@@ -28,16 +33,20 @@ import re
 import stat
 import tempfile
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis import talk_boundary as tb
-from jarvis import talk_redact, talk_tg_in, talk_tg_out, telegram_client, telegram_offset, telegram_token
+from jarvis import talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
+from jarvis import telegram_client, telegram_offset, telegram_token
 from jarvis.telegram_out import MAX_CALLBACK_BYTES, Request, build_request
 
 CHAT_MAX = 2**52
 OFFSET_NAME = "telegram_offset.txt"
 DELIVERY_NAME = "telegram_delivery.jsonl"
+QUEUE_NAME = "telegram_media.jsonl"
+MEDIA_TAKEN_NAME = "telegram_media_taken.txt"
 KEYS = ("client", "tg_inbox", "delivery_log", "chat_id", "redact")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -111,11 +120,15 @@ class Background:
     take starts at most one fetch (no loop) and hands out a finished fetch's items on a later take; ack
     reaches the inner inbox only between that take and the next one, as MergedInbox routes acks per take."""
 
-    def __init__(self, inner, store):
+    def __init__(self, inner, store, media=None, worker=None, queue=None):
         self.inner, self._store = inner, store
+        self._media, self._worker, self._taken = media, worker, frozenset()
         self._mutex = threading.Lock()
         self._thread = self._ready = None
         self._closed = False
+        # media slot (TGMEDIAWORK1B): stop the worker, then close the store, the source and the queue
+        self._closer = None if media is None else weakref.finalize(
+            self, talk_tg_media_work.shut, worker, store, media, queue)
 
     @property
     def counts(self):
@@ -127,11 +140,25 @@ class Background:
                 return []
             if self._ready is not None:
                 got, self._ready = self._ready, None
+            else:
+                got = []
+                if self._thread is None or not self._thread.is_alive():
+                    self._thread = threading.Thread(target=self._fetch, args=(limit,), name="tg-fetch", daemon=True)
+                    self._thread.start()
+            if self._media is None:
                 return got
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(target=self._fetch, args=(limit,), name="tg-fetch", daemon=True)
-                self._thread.start()
-            return []
+            return got + self._take_media(limit - len(got) if type(limit) is int else 0)
+
+    def _take_media(self, room):
+        """MediaSource items after the Telegram ones; a failing source gives nothing and blocks nothing."""
+        self._worker.start()
+        try:
+            more = self._media.take(room) if room > 0 else []
+        except Exception:  # noqa: BLE001
+            more = []
+        more = more[:room] if type(more) is list else []
+        self._taken = frozenset(raw.get("id") for raw in more if type(raw) is dict)
+        return more
 
     def _fetch(self, limit):
         try:
@@ -144,13 +171,24 @@ class Background:
 
     def ack(self, handle):
         with self._mutex:
-            return False if self._closed else self.inner.ack(handle)
+            if self._closed:
+                return False
+            if handle not in self._taken:
+                return self.inner.ack(handle)
+            self._taken = self._taken - {handle}
+        try:
+            return self._media.ack(handle) is True
+        except Exception:  # noqa: BLE001
+            return False
 
     def close(self):
         """No item and no offset write after this returns; a fetch still in the client is left to finish."""
         with self._mutex:
             self._closed, self._ready = True, None
-        self._store.close()
+        if self._closer is None:
+            self._store.close()
+        else:
+            self._closer()
 
 
 class Gate:
@@ -336,18 +374,19 @@ class _Buttons:
         return self._client.call(method, body)
 
 
-def build(root, config, reader=None, *, keyed=None, clock=None, client=None):
+def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None):
     """The phone pieces as a dict with KEYS, or Off(reason); never raises.
 
     keyed(path) makes the raw keyed delivery log, clock.now() gives wall seconds; client(getter, chat) makes
-    the client (default telegram_client.TelegramClient) so tests never reach the real transport."""
+    the client (default telegram_client.TelegramClient) so tests never reach the real transport.
+    transcriber (default None: voice notes fail as no_engine) turns voice audio into text."""
     try:
-        return _build(root, config, reader, keyed, clock, client)
+        return _build(root, config, reader, keyed, clock, client, transcriber)
     except Exception:  # noqa: BLE001 - no exception text: it could carry anything
         return Off("failed")
 
 
-def _build(root, config, reader, keyed, clock, client):
+def _build(root, config, reader, keyed, clock, client, transcriber=None):
     if getattr(config, "telegram_live", None) is not True:
         return Off("off")  # the store is not read
     chat = getattr(config, "telegram_chat", None)
@@ -365,7 +404,17 @@ def _build(root, config, reader, keyed, clock, client):
         return Off("failed")
     state = Path(root) / "talk" / "state"
     store = OffsetFile(state / OFFSET_NAME)
-    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True,
+    queue = talk_tg_media_queue.MediaQueue(state / QUEUE_NAME)  # K33: the one queue, handed to both
+    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=queue.put,
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed))
-    return {"client": tg, "tg_inbox": Background(inbox, store), "delivery_log": keyed(state / DELIVERY_NAME),
+
+    def send(line):
+        req = build_request({"chat_id": chat, "kind": "text", "text": line}, chat)
+        if type(req) is Request:
+            tg.call(req.method, req.body)
+
+    work = talk_tg_media_work
+    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)),
+                      work.Worker(queue, tg, root, send, transcriber), queue)
+    return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}

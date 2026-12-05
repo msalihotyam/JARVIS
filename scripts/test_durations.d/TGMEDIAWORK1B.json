@@ -1,0 +1,7 @@
+{"version": 1, "classes": {
+  "tests.test_talk_tg_media_work.VoiceTest": 1.0,
+  "tests.test_talk_tg_media_work.StoreTest": 1.0,
+  "tests.test_talk_tg_media_work.OrderTest": 1.0,
+  "tests.test_talk_tg_media_work.SlotTest": 1.0,
+  "tests.test_talk_tg_media_work.WireTest": 1.0
+}}
