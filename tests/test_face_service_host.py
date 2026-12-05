@@ -55,7 +55,7 @@ class Service:
 
 def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped", **extra):
     where, how = fault
-    state = {"lock": Lock(log), "serves": [], "servers": []}
+    state = {"lock": Lock(log), "serves": [], "servers": [], "blobs": []}
 
     def piece(name, value):
         if where == name and how == "raise":
@@ -69,6 +69,7 @@ def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped",
     def serve(_service, _registry, bind, _port, _interfaces, _blob, local_device=None, **_options):
         name = "loopback" if bind == "127.0.0.1" else "remote"
         state["serves"].append((bind, local_device))
+        state["blobs"].append(_blob)
         got = piece(name, None)
         if got is None:
             got = Server(log, name, listening=name == "remote" and remote_listening
@@ -171,6 +172,15 @@ class HostTest(unittest.TestCase):
     def test_blob_sink_refuses_every_blob(self):
         each(self, [(), (b"x",), (b"x", "image/png")],
              lambda a: self.assertEqual(service_host._no_blob(*a).reason, "not_available"))
+
+    def test_both_gates_get_a_sink_that_takes_the_device(self):  # NETDEVICE1: net_server calls sink(..., device=found)
+        host, state = self.host()
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 1.0)
+        self.assertEqual(len(state["blobs"]), 2)
+        for sink in state["blobs"]:
+            for device in ("", "dev-a", DEVICE.device_id):
+                self.assertEqual(sink("image", "a.png", b"x", device=device), port.Refusal("not_available"))
 
     def test_stop_with_a_blocked_brain_is_still_running_after_servers_close(self):
         host, state = self.host(stop_result="still_running")

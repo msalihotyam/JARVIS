@@ -164,6 +164,17 @@ class SendTests(Case):
         self.assertEqual(validate(text("late"), svc.view()), Refusal("link"))
         self.assertEqual(svc.send(text("late")), Refusal("stopped"))
 
+    def test_a_device_changes_no_local_answer_refusal_or_stop(self):  # NETDEVICE1: device is accepted, unused
+        svc = self.service()
+        for device in ("", "dev-a", "dev-b"):
+            self.assertEqual(svc.send({"name": "set_mode", "mode": "sesli"}, device=device).mode, "sesli")
+            self.assertEqual(svc.send({"name": "talk_start"}, device=device), Refusal("not_available"))
+            self.assertEqual(svc.send({"name": "send_text", "text": ""}, device=device),
+                             svc.send({"name": "send_text", "text": ""}))
+        self.assertEqual(svc.counters()["refusals"], 9)  # 3 talk_start + 6 empty send_text, each counted once
+        self.assertEqual(svc.stop(5), "stopped")
+        self.assertEqual(svc.send(text("late"), device="dev-a"), Refusal("stopped"))
+
 
 class Raising:
     """Inbox / clock whose named methods raise forever; the rest pass through."""
