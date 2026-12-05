@@ -52,7 +52,9 @@ Item {
             maximumLineCount: 1
             elide: Text.ElideRight
             color: head.t.color_text1
-            font.pixelSize: head.t.type_body_size
+            font.pixelSize: head.t.type_control_size                       // the 14/20 header label
+            lineHeight: head.t.type_control_line
+            lineHeightMode: Text.FixedHeight
         }
         Rectangle {
             objectName: "statusDot"
@@ -60,14 +62,19 @@ Item {
             width: head.dotSize
             height: head.dotSize
             radius: head.dotSize / 2
-            color: face.link === "unreachable" ? head.t.color_error
-                : head.mood === "needs_you" ? head.t.color_needs_you : head.t.color_ok
+            // FACECILA2FIX: the dot follows face.status.tone; green only for exactly "ok", any other tone
+            // is busy (accent), as status_word's own unknown. Plain === chain: no prototype lookup.
+            color: !face.status ? (face.link === "unreachable" ? head.t.color_error
+                    : head.mood === "needs_you" ? head.t.color_needs_you : head.t.color_ok)
+                : face.status.tone === "ok" ? head.t.color_ok
+                : face.status.tone === "needs_you" ? head.t.color_needs_you
+                : face.status.tone === "down" ? head.t.color_error : head.t.color_accent
         }
         Text {
             id: wordText
             objectName: "statusWord"
             anchors.verticalCenter: parent.verticalCenter
-            text: face.status !== undefined ? face.status.word : head.word
+            text: face.status && typeof face.status.word === "string" ? face.status.word : head.word
             textFormat: Text.PlainText
             color: head.t.color_text3
             font.pixelSize: head.t.type_small_size

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from PySide6.QtCore import SIGNAL, QPointF, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QSignalSpy, QTest
 
 from tests import qml_contract
@@ -13,6 +14,7 @@ from tests import test_face_full_layout as full  # module alias: its TestCase is
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült")}
+TONES = {"ok": "color_ok", "busy": "color_accent", "needs_you": "color_needs_you", "down": "color_error"}
 
 
 def walk(item):
@@ -165,6 +167,65 @@ class Cila2Tests(unittest.TestCase):
         expected = (header.width() - 20 - (28 + 8) - 8 - 6 - 8 - word.property("implicitWidth")
                     - (8 + tag.property("implicitWidth")) - 8 - (44 + 8 + 44) - 8)
         self.assertAlmostEqual(max(0.0, expected), header.property("labelRoom"), delta=0.01)
+
+    def put_status(self, face, status) -> None:
+        face._status = status
+        face.statusChanged.emit()
+        QTest.qWait(10)
+
+    def assert_dot(self, win, token) -> None:
+        t = self.find(win, "header").property("t")
+        self.assertEqual(QColor(t[token]).name(), self.find(win, "statusDot").property("color").name())
+
+    def test_status_dot_colour_follows_the_tone(self) -> None:                       # CLREV F1
+        for state, win, face in self.states():
+            with self.subTest(state=state, tone="sample"):
+                # the sample window's link/ring would have drawn green before; its tone is busy
+                self.assertNotEqual("unreachable", face.property("link"))
+                self.assertNotEqual("needs_you", self.find(win, "header").property("mood"))
+                self.assertEqual("busy", face.property("status")["tone"])
+                self.assert_dot(win, "color_accent")
+            for tone, token in TONES.items():
+                with self.subTest(state=state, tone=tone):
+                    self.put_status(face, {"word": "Durum", "tone": tone})
+                    self.assert_dot(win, token)
+                    self.assertEqual("Durum", self.find(win, "statusWord").property("text"))
+
+    def test_an_odd_tone_is_busy_never_green(self) -> None:                          # CLREV F1 negatives
+        win, face = self.open(1920, 1080, True)
+        word = self.find(win, "statusWord")
+        for status in ({"word": "a", "tone": "OK"}, {"word": "a", "tone": " ok"}, {"word": "a", "tone": "Ok"},
+                       {"word": "a", "tone": "ok "}, {"word": "a", "tone": ""}, {"word": "a", "tone": None},
+                       {"word": "a", "tone": 5}, {"word": "a", "tone": ["ok"]}, {"word": "a", "tone": {"ok": 1}},
+                       {"word": "a", "tone": "weird"}, {"word": "a", "tone": "constructor"},
+                       {"word": "a", "tone": "toString"}, {"word": "a", "tone": "__proto__"}, {"word": "a"}):
+            with self.subTest(status=status):
+                self.put_status(face, status)
+                self.assert_dot(win, "color_accent")
+                self.assertEqual("a", word.property("text"))
+        for status in ({}, {"tone": "down"}, {"word": 7, "tone": "down"}, {"word": None, "tone": "down"}):
+            with self.subTest(status=status):                   # no string word: the ring word stands in
+                self.put_status(face, status)
+                self.assert_dot(win, "color_accent" if "tone" not in status else "color_error")
+                self.assertEqual(self.find(win, "header").property("word"), word.property("text"))
+
+    def test_focus_label_is_the_14_20_control_label(self) -> None:                   # CLREV F2
+        for state, win, _face in self.states():
+            with self.subTest(state=state):
+                label = self.find(win, "focusLabel")
+                self.assertEqual((14, 20.0, 20.0),
+                                 (label.property("font").pixelSize(), label.property("lineHeight"), label.height()))
+
+    def test_mark_motion_and_the_full_glyph(self) -> None:                           # CLREV F3
+        for state, win, _face in self.states():
+            with self.subTest(state=state):
+                t = self.find(win, "header").property("t")
+                self.assertEqual(200, t["motion_medium"])
+                self.assertIs(False, self.find(win, "headerMark").property("reducedMotion"))
+                self.assertEqual("restore" if state == "full" else "full",
+                                 self.find(win, "fullButton").property("icon"))
+        source = (QML / "Header.qml").read_text(encoding="utf-8")
+        self.assertIn("reducedMotion: head.t.motion_medium === 0\n", source)
 
     def test_static_contract(self) -> None:
         for name, clickable in (("Header.qml", ("fullButton", "shrinkButton")), ("IconButton.qml", ()),
