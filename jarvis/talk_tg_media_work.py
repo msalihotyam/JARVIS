@@ -25,7 +25,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import telegram_client, telegram_files
+from jarvis import telegram_files
 
 VOICE_MAX = 20 * 1024 * 1024  # K31
 VOICE_SECONDS = 30 * 60
@@ -159,8 +159,10 @@ class _Sink:
 class Worker:
     """One thread over the handed-in queue: one download at a time, started entries first, then the oldest."""
 
-    def __init__(self, queue, client, root, send, transcriber=None, *, clock=time.monotonic, timeout=120.0, poll=0.5):
-        self._q, self._client, self._send, self._stt = queue, client, send, transcriber
+    def __init__(self, queue, client, root, send, transcriber=None, *, is_ok, clock=time.monotonic, timeout=120.0,
+                 poll=0.5):
+        # is_ok(result) -> bool comes from the wire, the only module that may name the client's result types
+        self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
         self._media, self._voice = Path(root).joinpath(*MEDIA_DIR), Path(root).joinpath(*VOICE_DIR)
         self._clock, self._timeout, self._poll = clock, timeout, poll
         self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
@@ -250,13 +252,19 @@ class Worker:
         caption = getattr(entry.descriptor, "caption", None)
         return self._done(entry, label + ("\n" + caption if type(caption) is str and caption else ""))
 
+    def _ok(self, result):
+        try:
+            return self._is_ok(result) is True
+        except Exception:  # noqa: BLE001 - a broken check refuses, never raises
+            return False
+
     def _fetch(self, plan, path):
         """None when path holds the whole file (1..plan.size bytes); else the reason, with no file left."""
         get, down = getattr(self._client, "get_file", None), getattr(self._client, "download", None)
         if not callable(get) or not callable(down):
             return "no_client"
         got = get(plan)
-        if type(got) is not telegram_client.Ok:
+        if not self._ok(got):
             return _reason(got, "download")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -271,7 +279,7 @@ class Worker:
             done = None
         sink.close()
         reason = "size_over_cap" if sink.over else None
-        if reason is None and type(done) is not telegram_client.Ok:
+        if reason is None and not self._ok(done):
             reason = _reason(done, "download")
         if reason is None and sink.size == 0:
             reason = "empty"

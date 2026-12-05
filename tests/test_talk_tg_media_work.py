@@ -23,6 +23,9 @@ AUDIO = b"OggS-fake-voice"
 RESERVED = {"CON", "PRN", "AUX", "NUL", *("COM%d" % i for i in range(10)), *("LPT%d" % i for i in range(10))}
 
 
+IS_OK = lambda r: type(r) is telegram_client.Ok  # noqa: E731 - what the wire injects
+
+
 def voice(n, duration=3):
     return wire.VoiceNote(7, n, 1700000000, "voice-%d" % n, duration, "audio/ogg")
 
@@ -111,6 +114,7 @@ class Base(unittest.TestCase):
         self.client = client or Client()
         clock = iter(range(0, 10**6, 50))
         kw.setdefault("clock", lambda: next(clock))
+        kw.setdefault("is_ok", IS_OK)
         w = work.Worker(self.q, self.client, self.root, self.lines.append, stt, poll=0, **kw)
         self.addCleanup(w.stop)
         return w
@@ -176,11 +180,37 @@ class VoiceTest(Base):
     def test_a_broken_send_or_a_raising_client_still_moves_on(self):
         def boom(*a):
             raise RuntimeError("down")
-        w = work.Worker(self.q, NS(get_file=boom, download=boom), self.root, boom, None, poll=0)
+        w = work.Worker(self.q, NS(get_file=boom, download=boom), self.root, boom, None, is_ok=IS_OK, poll=0)
         self.q.put(1, doc(1))
         self.assertTrue(w.step())
         self.assertEqual(self.q.get(1).state, "failed")
         self.assertEqual((w.counts["failed"], w.counts["line_errors"]), (1, 1))
+
+    def test_fix2_the_injected_check_refuses_a_non_ok_result(self):
+        def boom(r):
+            raise RuntimeError("check down")
+        seen = []
+        cases = [  # (client, is_ok) - each must fail the entry with no file left and no raise
+            (Client(get=NS(value="files/1")), IS_OK),  # an Ok lookalike from get_file
+            (Client(down=NS(value=None)), IS_OK),  # an Ok lookalike from download
+            (Client(), lambda r: seen.append(r) or False),  # real Oks, the injected check says no
+            (Client(), lambda r: 1),  # truthy but not True
+            (Client(), boom),  # a raising check refuses
+        ]
+        for i, (client, is_ok) in enumerate(cases):
+            with self.subTest(i=i):
+                self.q.close()
+                self.q = talk_tg_media_queue.MediaQueue(self.root / "talk" / "state" / ("fix2_%d.jsonl" % i))
+                self.lines = []
+                w = self.worker(client, is_ok=is_ok)
+                self.q.put(1, doc(1))
+                self.assertTrue(w.step())
+                self.assertEqual((self.q.get(1).state, self.q.get(1).reason), ("failed", "download"))
+                self.assertEqual(self.lines, [work.FILE_LINE])
+                self.assertEqual(self.left("data", "tg_media"), [])
+        self.assertEqual([type(r) for r in seen], [telegram_client.Ok])  # consulted, and the first no stops it
+        with self.assertRaises(TypeError):  # no check, no worker: never a silent accept-all
+            work.Worker(self.q, Client(), self.root, self.lines.append, None, poll=0)
 
 
 class StoreTest(Base):
@@ -436,6 +466,16 @@ class SlotTest(Base):
 
 
 class WireTest(tw.Base):
+    def test_fix2_the_wire_injects_the_exact_ok_check_and_the_worker_never_names_the_client(self):
+        self.assertNotIn("telegram_client", Path(work.__file__).read_text(encoding="utf-8"))
+        got, _ = self.build()
+        slot = got["tg_inbox"]
+        self.addCleanup(slot.close)
+        ok = slot._worker._is_ok
+        self.assertIs(ok(telegram_client.Ok("files/1")), True)
+        for bad in (NS(value="files/1"), telegram_client.Failed("network"), telegram_client.Refused("stopped"), None):
+            self.assertIs(ok(bad), False)
+
     def test_one_queue_handed_to_both_and_the_worker_never_opens_one(self):
         real = talk_tg_media_queue.MediaQueue
         with mock.patch.object(talk_tg_media_queue, "MediaQueue", side_effect=real) as spy:
