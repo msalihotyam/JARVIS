@@ -2,7 +2,8 @@
 
 take(): hide -> one settle wait -> grab the window's screen -> show (always),
 then shrink, encode in memory, upload as a "file" blob and send attach_blob.
-One take at a time; bytes never touch the disk; nothing here raises. The
+One take at a time; bytes never touch the disk; no public name raises
+(helpers are private and run only inside take()'s guard). The
 chip comes from the next view; take() only returns Done() or Refused(reason).
 """
 from __future__ import annotations
@@ -29,7 +30,7 @@ class Refused:
     reason: str
 
 
-def settle_once(ms=SETTLE_MS):
+def _settle_once(ms=SETTLE_MS):
     """The production wait: one single-shot pause that keeps events flowing so the hide lands."""
     loop = QEventLoop()
     QTimer.singleShot(ms, loop.quit)
@@ -46,7 +47,7 @@ def _reason(result):
     return reason if isinstance(reason, str) and reason else None
 
 
-def shrink(image):
+def _shrink(image):
     if max(image.width(), image.height()) <= MAX_SIDE:
         return image
     return image.scaled(MAX_SIDE, MAX_SIDE, Qt.AspectRatioMode.KeepAspectRatio,
@@ -60,7 +61,7 @@ def _encode(image, fmt, quality=-1):
     return bytes(buffer.data()) if ok else b""
 
 
-def encode(image):
+def _fit(image):
     """(bytes, ext) under MAX_BYTES, or a Refused."""
     data = _encode(image, "PNG")
     if data and len(data) <= MAX_BYTES:
@@ -73,14 +74,14 @@ def encode(image):
     return data, ".jpg"
 
 
-def file_name(when, ext):
+def _file_name(when, ext):
     return NAME_HEAD + when.strftime("%Y-%m-%d %H.%M") + ext  # strftime sees ASCII only
 
 
 class ShotAttach:
     def __init__(self, grab, hide, show, wait, client, clock):
         self._grab, self._hide, self._show = grab, hide, show
-        self._wait = wait if wait is not None else settle_once
+        self._wait = wait if wait is not None else _settle_once
         self._client, self._clock = client, clock
         self._busy = False
 
@@ -123,11 +124,11 @@ class ShotAttach:
         image = self._snap()
         if image is None:
             return Refused("grab_failed")
-        encoded = encode(shrink(image))
+        encoded = _fit(_shrink(image))
         if isinstance(encoded, Refused):
             return encoded
         data, ext = encoded
-        name = file_name(self._clock(), ext)
+        name = _file_name(self._clock(), ext)
         try:
             blob_id = upload("file", name, data)
         except Exception:

@@ -92,17 +92,17 @@ class AcceptanceTests(unittest.TestCase):
         self.assertFalse(shot.busy)
 
     def test_default_wait_is_one_single_shot_settle(self):
-        with mock.patch.object(sa, "settle_once") as settle:
+        with mock.patch.object(sa, "_settle_once") as settle:
             shot = sa.ShotAttach(lambda: flat(10, 10), lambda: None, lambda: None, None, FakeClient(), lambda: WHEN)
             self.assertEqual(shot.take(), sa.Done())
         settle.assert_called_once_with()
         self.assertEqual(sa.SETTLE_MS, 150)
-        sa.settle_once(1)  # returns on its own: one shot, no repeat
+        sa._settle_once(1)  # returns on its own: one shot, no repeat
 
     def test_long_side_is_scaled_keeping_aspect(self):
-        self.assertEqual(sa.shrink(flat(8000, 6000)).size().toTuple(), (2560, 1920))
-        self.assertEqual(sa.shrink(flat(3000, 6000)).size().toTuple(), (1280, 2560))
-        self.assertEqual(sa.shrink(flat(2560, 100)).size().toTuple(), (2560, 100))
+        self.assertEqual(sa._shrink(flat(8000, 6000)).size().toTuple(), (2560, 1920))
+        self.assertEqual(sa._shrink(flat(3000, 6000)).size().toTuple(), (1280, 2560))
+        self.assertEqual(sa._shrink(flat(2560, 100)).size().toTuple(), (2560, 100))
 
     def test_png_name_in_local_time_without_colons(self):
         shot, _, client = rig()
@@ -238,6 +238,94 @@ class NegativeTests(unittest.TestCase):
         self.assertTrue(all(s.startswith("buffer, ") for s in saves), saves)
         for banned in ("jarvis.face.port", "import port", "talk_card", "face.capture"):
             self.assertNotIn(banned, SOURCE)
+
+
+class FakeScreen:
+    def __init__(self, image):
+        self.image, self.calls = image, []
+
+    def grabWindow(self, wid):  # noqa: N802 - Qt name
+        self.calls.append(wid)
+        return self
+
+    def toImage(self):  # noqa: N802 - Qt name
+        return self.image
+
+
+class FakeWindow:
+    def __init__(self, screen):
+        self._screen = screen
+
+    def screen(self):
+        return self._screen
+
+
+class PublicSurfaceTests(unittest.TestCase):
+    """FACESHOTCAP1FIX: no public name raises; the helpers are private and run only inside take()'s guard."""
+
+    HOSTILE = (None, "x", b"x", 7, -1, 0, 10**400, float("nan"), True, object(), ["x"], {"x": 1})
+
+    def test_public_surface_is_exact(self):
+        public = {n for n, v in vars(sa).items() if not n.startswith("_") and callable(v) and getattr(
+            v, "__module__", "") == sa.__name__}
+        self.assertEqual(public, {"Done", "Refused", "ShotAttach", "screen_of"})
+        for gone in ("settle_once", "shrink", "encode", "file_name"):
+            self.assertFalse(hasattr(sa, gone), gone)
+
+    def test_hostile_steps_never_raise_and_window_comes_back(self):
+        def check(value):
+            for slot in ("grab", "hide", "wait"):
+                events = []
+                steps = {"grab": lambda: flat(10, 10), "hide": lambda: None, "wait": lambda: None}
+                steps[slot] = value
+                shot = sa.ShotAttach(steps["grab"], steps["hide"], lambda: events.append("show"), steps["wait"]
+                                     if steps["wait"] is not None else (lambda: None), FakeClient(), lambda: WHEN)
+                result = shot.take()
+                self.assertIsInstance(result, (sa.Done, sa.Refused))
+                self.assertEqual(events, ["show"])
+                self.assertFalse(shot.busy)
+            shot = sa.ShotAttach(lambda: flat(10, 10), lambda: None, value, lambda: None, FakeClient(), lambda: WHEN)
+            self.assertEqual(shot.take(), sa.Done())  # a broken show never blocks the attach
+        adversarial.each(self, self.HOSTILE, check)
+
+    def test_hostile_clock_value_or_clock_is_failed_and_sends_nothing(self):
+        def check(value):
+            for clock in (value, lambda: value):
+                client = FakeClient()
+                shot = sa.ShotAttach(lambda: flat(10, 10), lambda: None, lambda: None, lambda: None, client, clock)
+                self.assertEqual(shot.take(), sa.Refused("failed"))
+                self.assertEqual((client.uploads, client.commands), ([], []))
+        adversarial.each(self, self.HOSTILE + ("2026-12-05",), check)
+
+    def test_hostile_grab_result_is_grab_failed(self):
+        def check(value):
+            client = FakeClient()
+            shot = sa.ShotAttach(lambda: value, lambda: None, lambda: None, lambda: None, client, lambda: WHEN)
+            self.assertEqual(shot.take(), sa.Refused("grab_failed"))
+            self.assertEqual(client.uploads, [])
+        adversarial.each(self, self.HOSTILE + (QImage(), FakeScreen(None), FakeScreen("x")), check)
+
+    def test_screen_of_grabs_the_windows_own_screen_whole(self):
+        image = flat(40, 30)
+        screen = FakeScreen(image)
+        grab = sa.screen_of(FakeWindow(screen))
+        self.assertEqual(screen.calls, [])  # building the grab touches nothing
+        self.assertIs(grab(), image)
+        self.assertEqual(screen.calls, [0])
+        with mock.patch.object(QGuiApplication, "primaryScreen", side_effect=AssertionError("primary")):
+            client = FakeClient()
+            shot = sa.ShotAttach(sa.screen_of(FakeWindow(FakeScreen(image))), lambda: None, lambda: None,
+                                 lambda: None, client, lambda: WHEN)
+            self.assertEqual(shot.take(), sa.Done())
+        self.assertEqual(len(client.uploads), 1)
+
+    def test_screen_of_hostile_window_never_raises_and_take_is_grab_failed(self):
+        def check(window):
+            grab = sa.screen_of(window)
+            self.assertTrue(callable(grab))
+            shot = sa.ShotAttach(grab, lambda: None, lambda: None, lambda: None, FakeClient(), lambda: WHEN)
+            self.assertEqual(shot.take(), sa.Refused("grab_failed"))
+        adversarial.each(self, self.HOSTILE + (FakeWindow(None), FakeWindow("x")), check)
 
 
 class RealSetupTests(unittest.TestCase):
