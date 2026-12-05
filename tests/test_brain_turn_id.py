@@ -108,7 +108,7 @@ class AdapterTest(Base):
     """The real brain_runtime adapter: argv_for keeps the entry, the CLI never sees it."""
 
     def run_port(self, **entry):
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
             return br.build_port(self.config(), str(self.home)).ask("packet", **entry)
 
     def test_adapter_input_is_identical_with_and_without_entry(self):  # golden at the CLI boundary
@@ -132,7 +132,7 @@ class AdapterTest(Base):
     def test_argv_for_keeps_the_entry_for_its_runner(self):
         runner, argv_for, _ = br.adapter(self.config(), str(self.home))
         built = dict(zip(argv_for.__code__.co_freevars, (c.cell_contents for c in argv_for.__closure__)))["built"]
-        with mock.patch.object(br.subprocess, "run", side_effect=self.fake_run):
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
             argv = argv_for(None, None, "in:pc:b00t-000000001")
             self.assertEqual([b[2] for b in built], ["in:pc:b00t-000000001"])
             self.assertEqual(runner(argv, b"packet", 5)[0], 0)
