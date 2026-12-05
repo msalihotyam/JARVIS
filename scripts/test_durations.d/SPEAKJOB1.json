@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_talk_tts.TtsAcceptanceTests": 1.0, "tests.test_talk_tts.TtsNegativeTests": 1.0, "tests.test_talk_tts.TtsSetupTests": 1.0}}
