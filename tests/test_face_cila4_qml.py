@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import sys
 import unittest
 
 from tests import test_face_reading_qml as reading
@@ -15,7 +16,6 @@ from tests.test_face_reading_qml import QML, TOKENS, jarvis
 
 OWN = [QML / n for n in ("SalihTurn.qml", "JarvisTurn.qml", "ReadingView.qml", "FaceIcon.qml")]
 K42 = re.compile(r"clipboard|\bTimer\s*\{|onPressAndHold|console\.log")
-R = reading.ReadingViewTests
 
 
 class Cila4StaticTests(unittest.TestCase):
@@ -32,8 +32,10 @@ class Cila4StaticTests(unittest.TestCase):
 
 class Cila4ViewTests(unittest.TestCase):
     """Borrows the reading view harness without rerunning its tests."""
+    # A module-level TestCase name would make the loader collect and rerun all ReadingViewTests.
     setUp, tearDown, load, _close, at, items, one, color, js, click = (
-        R.setUp, R.tearDown, R.load, R._close, R.at, R.items, R.one, R.color, R.js, R.click)
+        getattr(reading.ReadingViewTests, n)
+        for n in ("setUp", "tearDown", "load", "_close", "at", "items", "one", "color", "js", "click"))
 
     def test_reply_actions_carry_canvas_glyphs(self):
         self.load([jarvis("j0", [reading.para("Cevap")])])
@@ -67,6 +69,18 @@ class Cila4ViewTests(unittest.TestCase):
     def test_no_collapsed_turns_no_earlier_line(self):
         self.load([jarvis("j0", [reading.para("Cevap")]), reading.salih("s1", "Soru")])
         self.assertEqual(self.items("earlierLine"), [])
+
+
+class Cila4LoaderTests(unittest.TestCase):
+    def test_module_collects_only_its_own_tests(self):
+        def tests(suite):
+            for t in suite:
+                yield from tests(t) if isinstance(t, unittest.TestSuite) else [t]
+        found = list(tests(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+        self.assertTrue(found)
+        foreign = [t.id() for t in found
+                   if not t.id().startswith(__name__ + ".Cila4") or isinstance(t, reading.ReadingViewTests)]
+        self.assertEqual(foreign, [], "borrowed TestCase names rerun their tests here")
 
 
 if __name__ == "__main__":

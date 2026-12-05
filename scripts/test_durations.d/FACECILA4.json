@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_cila4_qml.Cila4StaticTests": 1.0, "tests.test_face_cila4_qml.Cila4ViewTests": 4.0}}
+{"version": 1, "classes": {"tests.test_face_cila4_qml.Cila4StaticTests": 1.0, "tests.test_face_cila4_qml.Cila4ViewTests": 4.0, "tests.test_face_cila4_qml.Cila4LoaderTests": 1.0}}
