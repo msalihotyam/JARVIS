@@ -1,0 +1,13 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_dictation.FileStoreSinkTest": 1.0,
+  "tests.test_face_dictation.HostWiringTest": 1.0,
+  "tests.test_face_file_blobs.GateTests": 1.0,
+  "tests.test_face_file_blobs.LimitTests": 1.0,
+  "tests.test_face_file_blobs.TakeTests": 1.0,
+  "tests.test_face_file_blobs.ThreadTests": 1.0,
+  "tests.test_face_file_blobs.TokenClockTests": 1.0,
+  "tests.test_face_service_host.HostTest": 1.0
+ }
+}

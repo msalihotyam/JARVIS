@@ -195,9 +195,61 @@ class HostWiringTest(unittest.TestCase):  # ACC6: the real default queue, fake s
         self.assertEqual(len(sinks), 2)
         self.assertIs(sinks[0], sinks[1])
         each(self, sinks, lambda sink: self.assertEqual(sink("audio", "a.wav", b"RIFF").reason, "no_engine"))
-        self.assertEqual(sinks[0]("file", "a.txt", b"x").reason, "not_available")
+        self.assertEqual(sinks[0]("file", "a.txt", b"x").reason, "unknown_device")
+        got = sinks[0]("file", "a.txt", b"x", device="dev-a")
+        self.assertIs(type(got), str)
+        self.assertRegex(got, r"\A[0-9a-f]{32}\Z")
         self.assertIs(type(sinks[0].transcriber), dictation.talk_stt.Transcriber)
         self.assertEqual(log, ["lock", "service", "loopback", "remote"])
+
+
+class FileStoreSinkTest(unittest.TestCase):  # FILEBLOB1: kind "file" goes to the store, audio as before
+    def setUp(self):
+        from jarvis.face.file_blobs import FileBlobs
+        self.t, self.store = FakeTranscriber(), FileBlobs(clock=lambda: 0.0)
+        self.svc = dictation.DictationService(FakeInner(), self.t, files=self.store)
+
+    def test_files_is_the_store_and_read_only(self):
+        self.assertIs(self.svc.files, self.store)
+        self.assertIs(self.svc.sink.files, self.store)
+        with self.assertRaises(AttributeError):
+            self.svc.files = None
+        self.assertIsNone(dictation.DictationService(FakeInner(), self.t).files)
+
+    def test_a_file_goes_to_the_store_never_to_the_transcriber_or_the_view(self):
+        got = self.svc.sink("file", "a.txt", b"x", device="dev-a")
+        self.assertRegex(got, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual((self.t.jobs, list(self.svc.sink.ids), self.svc.view().transcripts), ({}, [], ()))
+        self.assertIsNone(self.store.take(got, "dev-b"))
+        self.assertEqual(self.store.take(got, "dev-a"), ("a.txt", b"x"))
+
+    def test_store_refusals_become_port_refusals(self):
+        cases = [(("", "a.txt", b"x"), "unknown_device"), (("d", "a.txt", "x"), "bad_input"),
+                 (("d", 7, b"x"), "bad_input")]
+
+        def check(case):
+            (device, name, body), reason = case
+            got = self.svc.sink("file", name, body, device=device)
+            self.assertEqual(got, port.Refusal(reason))
+        each(self, cases, check)
+        for _ in range(4):
+            self.svc.sink("file", "a.txt", b"x", device="d")
+        self.assertEqual(self.svc.sink("file", "a.txt", b"x", device="d"), port.Refusal("too_many"))
+
+    def test_a_broken_store_answer_is_sink_error(self):
+        answers = [("", ""), ("A" * 32, ""), ("", 7), None, ("x",), ("a" * 31, "")]
+
+        def check(answer):
+            self.svc.sink.files = types.SimpleNamespace(put=lambda *a: answer)
+            self.assertEqual(self.svc.sink("file", "a.txt", b"x", device="d"), port.Refusal("sink_error"))
+        each(self, answers, check)
+
+    def test_audio_is_unchanged_with_a_store_present(self):
+        bare = dictation.DictationService(FakeInner(), FakeTranscriber())
+        for body in (b"wav", b"bad", b"wav"):
+            self.assertEqual(self.svc.sink("audio", "a.wav", body, device="d"), bare.sink("audio", "a.wav", body))
+        self.assertEqual(list(self.t.jobs), list(bare.sink.transcriber.jobs))
+        self.assertEqual(repr(self.store), "FileBlobs(pending=0, bytes=0)")
 
 
 if __name__ == "__main__":

@@ -182,6 +182,30 @@ class HostTest(unittest.TestCase):
             for device in ("", "dev-a", DEVICE.device_id):
                 self.assertEqual(sink("image", "a.png", b"x", device=device), port.Refusal("not_available"))
 
+    def test_both_gates_share_one_file_store_keyed_by_device(self):  # FILEBLOB1: one store per process
+        from jarvis.face.file_blobs import FileBlobs
+        host, state = self.host()
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 1.0)
+        store = host._service.files
+        self.assertIs(type(store), FileBlobs)
+        self.assertTrue(all(sink.files is store for sink in state["blobs"]))
+        local, tail = state["blobs"]
+        a, b = local("file", "a.txt", b"x", device="dev-a"), tail("file", "b.txt", b"y", device=DEVICE.device_id)
+        self.assertEqual((store.take(a, DEVICE.device_id), store.take(b, "dev-a")), (None, None))
+        self.assertEqual((store.take(a, "dev-a"), store.take(b, DEVICE.device_id)), (("a.txt", b"x"), ("b.txt", b"y")))
+        self.assertEqual(host.stop(1.0), "stopped")
+        again, _ = self.host()  # a restart builds a new, empty store
+        self.assertIsNone(again.start())
+        self.addCleanup(again.stop, 1.0)
+        self.assertIsNot(again._service.files, store)
+        self.assertEqual(repr(again._service.files), "FileBlobs(pending=0, bytes=0)")
+
+    def test_the_host_builds_the_store_exactly_once(self):
+        text = (Path(service_host.__file__)).read_text(encoding="utf-8")
+        self.assertEqual(text.count("file_blobs.FileBlobs("), 1)
+        self.assertEqual(text.count("FileBlobs"), 1)
+
     def test_stop_with_a_blocked_brain_is_still_running_after_servers_close(self):
         host, state = self.host(stop_result="still_running")
         self.assertIsNone(host.start())
