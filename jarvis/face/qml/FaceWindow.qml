@@ -10,14 +10,16 @@ Window {
     readonly property var names: ["ring", "reader", "full"]
     readonly property int qtMax: 16777215
     readonly property int corner: 14
-    readonly property int readerBar: 640
-    readonly property int fullBar: 660
+    readonly property int readerBar: t.size_reading_col_min
+    readonly property int fullBar: t.size_reading_col_max
+    // FACECILA1: one width and one centre for the reading column and the composer (F37)
+    readonly property int bar: Math.min(middle.width - 2 * t.space_16, shellState === "full" ? fullBar : readerBar)
     readonly property int railWidth: t.size_rail
     readonly property int paneWidth: t.size_pane
     // the only responsive rule: in full the rail is created only when rail + reading column + pane fit
     readonly property bool railFits: panel.width >= railWidth + paneWidth + fullBar + 2 * t.space_24
     readonly property int barTop: 8
-    readonly property int barBottom: 20
+    readonly property int barBottom: shellState === "full" ? t.space_20 + 2 : t.space_20   // Tam footer 8 / 22
     property var rects: ({})
     property string shellState: "reader"
     property string lastPanel: "reader"
@@ -132,12 +134,11 @@ Window {
         border.color: win.t.color_line2
         clip: true
 
-        Header {
+        Header {                                           // full: the middle cell of the one top row (F36)
             id: header
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.margins: 1
+            x: win.shellState === "full" ? middle.x : 1
+            y: win.shellState === "full" ? 0 : 1
+            width: win.shellState === "full" ? middle.width : parent.width - 2
             full: win.shellState === "full"
             sample: win.sample
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
@@ -149,7 +150,7 @@ Window {
             active: win.shellState === "full" && win.railFits
             visible: active
             width: win.railWidth
-            anchors.top: header.bottom
+            anchors.top: parent.top
             anchors.bottom: parent.bottom
             anchors.left: parent.left
             sourceComponent: Component { TopicRail {} }
@@ -160,7 +161,7 @@ Window {
             active: win.shellState === "full"
             visible: active
             width: win.paneWidth
-            anchors.top: header.bottom
+            anchors.top: parent.top
             anchors.bottom: parent.bottom
             anchors.right: parent.right
             sourceComponent: Component {
@@ -183,6 +184,8 @@ Window {
             anchors.bottom: footer.top
             anchors.horizontalCenter: middle.horizontalCenter
             width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
+            axisWidth: win.bar
+            topGap: win.shellState === "full" ? win.t.space_20 : win.t.space_16
         }
         Text {
             objectName: "copyNotice"
@@ -206,7 +209,7 @@ Window {
                 y: win.barTop
                 anchors.horizontalCenter: parent.horizontalCenter
                 variant: win.shellState === "full" ? "full" : "window"
-                width: Math.min(parent.width - 2 * win.t.space_16, win.shellState === "full" ? win.fullBar : win.readerBar)
+                width: win.bar
             }
         }
     }

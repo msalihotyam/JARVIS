@@ -19,6 +19,10 @@ Item {
         : (mood === "thinking" || mood === "understanding") ? "Düşünüyor"
         : mood === "listening" ? "Dinliyor"
         : mood === "transcribing" ? "Yazıya çevriliyor" : "Hazır"   // DictBind ring words
+    // FACECILA1: room for the focus label from the siblings' sizes only (never the Row's width: no loop)
+    readonly property real labelRoom: Math.max(0, width - (full ? t.space_24 : t.space_16)
+        - (full ? 0 : t.size_mark + t.space_12) - t.space_12 - dotSize - t.space_12 - wordText.implicitWidth
+        - (sample ? t.space_12 + tag.implicitWidth : 0) - t.space_12 - buttons.width - t.space_8)
     implicitHeight: headHeight
     height: headHeight
 
@@ -51,11 +55,12 @@ Item {
 
     Row {
         anchors.left: parent.left
-        anchors.leftMargin: head.t.space_16
+        anchors.leftMargin: head.full ? head.t.space_24 : head.t.space_16   // Tam: padding 0 8 0 24
         anchors.verticalCenter: parent.verticalCenter
         spacing: head.t.space_12
         StatusRing {
             objectName: "headerMark"
+            visible: !head.full                            // Tam: the middle header has no mark
             width: head.t.size_mark
             height: head.t.size_mark
             size: head.t.size_mark
@@ -66,8 +71,12 @@ Item {
         Text {
             objectName: "focusLabel"
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, head.labelRoom)
             text: typeof face.focusLabel === "string" && face.focusLabel !== "" ? face.focusLabel : "Proje · Konu"
             textFormat: Text.PlainText
+            wrapMode: Text.NoWrap
+            maximumLineCount: 1
+            elide: Text.ElideRight
             color: head.t.color_text1
             font.pixelSize: head.t.type_body_size
         }
@@ -81,6 +90,7 @@ Item {
                 : head.mood === "needs_you" ? head.t.color_needs_you : head.t.color_ok
         }
         Text {
+            id: wordText
             objectName: "statusWord"
             anchors.verticalCenter: parent.verticalCenter
             text: face.status !== undefined ? face.status.word : head.word
@@ -89,6 +99,7 @@ Item {
             font.pixelSize: head.t.type_small_size
         }
         Text {
+            id: tag
             objectName: "sampleTag"
             visible: head.sample
             anchors.verticalCenter: parent.verticalCenter
@@ -100,6 +111,7 @@ Item {
     }
 
     Row {
+        id: buttons
         anchors.right: parent.right
         anchors.rightMargin: head.t.space_8
         anchors.verticalCenter: parent.verticalCenter

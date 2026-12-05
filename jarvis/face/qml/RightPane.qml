@@ -42,6 +42,7 @@ Rectangle {
             anchors.left: parent.left
             anchors.leftMargin: t.space_16
             anchors.verticalCenter: parent.verticalCenter
+            spacing: t.space_4                              // Tam: tab gap 4 (F38)
             Accessible.role: Accessible.PageTabList
             Accessible.name: "Sağ bölme sekmeleri"
 
@@ -84,7 +85,7 @@ Rectangle {
                         text: tabItem.modelData.label
                         textFormat: Text.PlainText
                         font.pixelSize: t.type_control_size
-                        font.weight: tabItem.on ? Font.DemiBold : Font.Normal
+                        font.weight: tabItem.on ? Font.DemiBold : Font.Medium   // Tam: unselected 500
                         color: tabItem.on ? t.color_text1 : t.color_text2
                     }
                     MouseArea {
@@ -143,9 +144,11 @@ Rectangle {
                 horizontalAlignment: Text.AlignRight
                 text: "JARVIS bir tablo, dosya ya da kod açınca burada yeni sekme olur"
                 textFormat: Text.PlainText
-                wrapMode: Text.NoWrap
-                maximumLineCount: 1
+                wrapMode: Text.WordWrap                     // F40: two lines of 13/20 instead of an ellipsis
+                maximumLineCount: 2
                 elide: Text.ElideRight
+                lineHeight: t.type_meta_line
+                lineHeightMode: Text.FixedHeight
                 font.pixelSize: t.type_meta_size
                 color: t.color_text3
             }

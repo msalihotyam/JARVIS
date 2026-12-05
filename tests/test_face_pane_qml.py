@@ -264,7 +264,7 @@ class Frame(Rig):
         self.assertEqual(self.item("paneTabKalanlarLabel").property("font").weight(), QFont.DemiBold)
         self.assertTrue(self.item("paneTabKalanlarFill").isVisible())
         self.assertEqual(self.color("paneTabKonveyorLabel"), T["color_text2"])
-        self.assertEqual(self.item("paneTabKonveyorLabel").property("font").weight(), QFont.Normal)
+        self.assertEqual(self.item("paneTabKonveyorLabel").property("font").weight(), QFont.Medium)
         self.assertFalse(self.item("paneTabKonveyorFill").isVisible())
 
     def test_hover_shows_surface2_only(self) -> None:
@@ -364,7 +364,7 @@ class Status(Rig):
         self.assertEqual(hint.property("text"), HINT)
         self.assertEqual(hint.property("font").pixelSize(), T["type_meta_size"])
         self.assertEqual(self.color("paneHint"), T["color_text3"])
-        self.assertEqual(hint.property("lineCount"), 1)
+        self.assertEqual(hint.property("lineCount"), 2)
         self.assertEqual(self.right("paneHint"), T["size_pane"] - 1 - T["space_12"])
 
 

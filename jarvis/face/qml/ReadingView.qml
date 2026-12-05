@@ -7,9 +7,11 @@ Item {
     id: view
     objectName: "readingView"
     readonly property var tk: face.tokens
-    readonly property int columnWidth: 640      // design size reading_col
+    readonly property int columnWidth: 640      // design size reading_col: the column's width on its own
+    property int axisWidth: columnWidth         // FACECILA1: FaceWindow sets the shared reading/composer bar
+    property int topGap: tk.space_16            // Tam: 20 above the first turn
     readonly property int hitMin: 44            // design size control_min: the smallest clickable side
-    readonly property int column: Math.min(columnWidth, width)
+    readonly property int column: Math.min(axisWidth, width)
     property bool following: true               // the view sticks to the bottom while the user is there
     property bool unseen: false                 // something arrived while the user was scrolled up
     property bool settling: false               // true while the view itself moves to the bottom
@@ -64,7 +66,7 @@ Item {
         anchors.fill: parent
         interactive: false                      // wheel and scrollbar only: a drag selects text, it never scrolls
         clip: true
-        topMargin: view.tk.space_16
+        topMargin: view.topGap
         bottomMargin: view.tk.space_24
         model: face.rows
         onContentYChanged: {
