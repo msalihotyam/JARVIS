@@ -47,6 +47,7 @@ TOKENS.update({f"type_{k}_line": line for k, (_, line) in TYPE.items()})
 TOKENS.update({"radius_panel": 12, "radius_composer": 16, "radius_control": 12, "radius_code": 8, "radius_pill": 999})
 TOKENS.update({f"space_{n}": n for n in (4, 6, 8, 10, 12, 14, 16, 20, 24)})
 TOKENS.update({"motion_fast": 120, "motion_base": 200, "motion_slow": 320, "motion_curve": [0.2, 0, 0, 1]})
+TOKENS.update({"size_col_part": 170, "size_col_status": 150})
 TOKENS.update({"size_chip": 24, "size_control_min": 44, "size_glyph": 16, "ring_outer_w": 2, "radius_button": 8,
                "color_needs_you_line": "#5A4520", "color_needs_you_surface": "#1E1A12",
                "color_danger_surface": "#22141A", "color_danger_line": "#4A2229", "color_danger_strong": "#F59AA0",
@@ -505,11 +506,11 @@ class ReadingViewTests(unittest.TestCase):
         pieces = {p.property("text").strip(): p for p in self.items(kind="QQuickTextEdit", under=flow)}
         self.assertEqual(self.font(pieces["Kalın"]).weight(), QFont.Weight.DemiBold)
         code = pieces["kod"]
-        self.assertEqual(self.font(code).family(), "Cascadia Mono")
+        self.assertEqual(self.font(code).family(), TOKENS["type_family_mono"])
         self.assertLess(abs(self.font(code).pixelSize() - TYPE["code"][0]), 1)
         self.assertEqual([self.color(r) for r in self.items(kind="QQuickRectangle", under=code)], [C["surface3"]])
         link = pieces["buraya"]
-        self.assertEqual((self.color(link), self.font(link).underline()), (C["link"], True))
+        self.assertEqual((self.color(link), self.font(link).underline()), (C["link"], False))
         self.assertEqual(self.color(pieces["ve"]), C["text1"])
 
     def test_lists_hang_their_markers_two_levels_deep(self):
@@ -534,7 +535,7 @@ class ReadingViewTests(unittest.TestCase):
         for cell in head:
             f = self.font(cell)
             self.assertEqual((self.color(cell), f.capitalization(), f.weight()),
-                             (C["text3"], QFont.Capitalization.AllUppercase, QFont.Weight.Medium))
+                             (C["text3"], QFont.Capitalization.AllUppercase, QFont.Weight.DemiBold))
             self.assertLess(abs(f.pixelSize() - TYPE["label"][0]), 1)
         top = self.at(head[0])[1]
         cells = [c for c in self.items("runText", under=box) if self.at(c)[1] > top]
@@ -552,13 +553,13 @@ class ReadingViewTests(unittest.TestCase):
     def test_code_note_and_rule(self):
         self.load([jarvis("j0", ALL_BLOCKS[7:])])
         block, code = self.one("codeBlock"), self.one("codeText")
-        self.assertEqual((self.color(block), block.property("radius")), (C["surface3"], TOKENS["radius_code"]))
-        self.assertEqual((code.property("text"), self.font(code).family()), ("print('merhaba')", "Cascadia Mono"))
+        self.assertEqual((self.color(block), block.property("radius")), (C["surface1"], TOKENS["radius_button"]))
+        self.assertEqual((code.property("text"), self.font(code).family()), ("print('merhaba')", TOKENS["type_family_mono"]))
         self.assertLess(abs(self.font(code).pixelSize() - TYPE["code"][0]), 1)
         note = self.one("notePanel")
-        self.assertEqual((self.color(note), note.property("radius")), (C["surface1"], TOKENS["radius_panel"]))
+        self.assertEqual((self.color(note), note.property("radius")), (C["accent_surface"], TOKENS["radius_button"]))
         self.assertEqual(self.items(kind="QQuickRectangle", under=note), [note])        # no stripe
-        self.assertEqual(self.color(self.one("runText", under=note)), C["text2"])
+        self.assertEqual(self.color(self.one("runText", under=note)), C["text_soft"])
         rule = self.one("ruleLine")
         self.assertEqual((rule.height(), self.color(rule), rule.width()), (1, C["line1"], COLUMN))
 
@@ -662,7 +663,7 @@ class ReadingViewTests(unittest.TestCase):
         area = self.one("linkArea")
         piece = area.parentItem()
         self.assertEqual((piece.property("text").strip(), self.color(piece), self.font(piece).underline()),
-                         ("buraya", C["link"], True))
+                         ("buraya", C["link"], False))
         self.assertGreaterEqual(min(area.width(), area.height()), HIT)
         self.assertEqual(area.property("accessibleName"), "Bağlantı: ornek.test/yol")
         self.click(area)

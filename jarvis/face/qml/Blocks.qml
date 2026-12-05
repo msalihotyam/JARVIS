@@ -4,17 +4,16 @@ import QtQuick.Templates as T
 // FACEREAD1: the blocks of one turn. Typed refusal: an unknown "t" or a malformed field draws nothing and throws nothing.
 // Salih's blocks always take the plain path, so his text stays literal: no markup, no styling, no links.
 // Body text is TextEdit so the mouse can select it; TextEdit has no lineHeight, so lines keep the font's own spacing.
+// FACECILA3: block rhythm, table, code block and note follow canvas frames 1 and 4 (FACEDESIGNQA1 F6 F7 F8 F11 F15).
 Column {
     id: root
     objectName: "blocks"
     readonly property var tk: face.tokens
-    readonly property string mono: "Cascadia Mono"      // no font-family token yet
     property var blocks: []
     property bool salih: false
     property bool collapsed: false                      // only the first block is drawn
     property int hitMin
     readonly property real bodySize: salih ? tk.type_turn_size : tk.type_body_size
-    spacing: tk.space_12
 
     function arr(x) { return x !== null && typeof x === "object" && typeof x.length === "number" ? x : [] }
     function str(x) { return typeof x === "string" ? x : typeof x === "number" && isFinite(x) ? String(x) : "" }
@@ -63,15 +62,24 @@ Column {
             n = Math.max(n, arr(rows[r]).length)
         return n
     }
-    function widths(head, rows, count) {                // from the text, at most half the column; the cells wrap
+    function widths(count, full) {                      // canvas frame 1: 160 / flex / 190; a flex column keeps col_status, so a wide table scrolls
+        var first = tk.size_col_status + tk.space_10, last = tk.size_col_part + tk.space_20
+        var fixed = count > 2 ? first + last : count > 1 ? first : 0
+        var flex = Math.max(1, count - (count > 2 ? 2 : count > 1 ? 1 : 0))
+        var share = Math.max(tk.size_col_status, (full - fixed - tk.space_12 * Math.max(0, count - 1)) / flex)
         var w = []
-        for (var c = 0; c < count; c++) {
-            var most = headMetrics.advanceWidth(joined(head[c]).toUpperCase())
-            for (var r = 0; r < rows.length; r++)
-                most = Math.max(most, cellMetrics.advanceWidth(joined(arr(rows[r])[c])))
-            w.push(Math.ceil(Math.min(Math.max(most, tk.space_24), width / 2)))
-        }
+        for (var c = 0; c < count; c++)
+            w.push(c === 0 && count > 1 ? first : c === count - 1 && count > 2 ? last : share)
         return w
+    }
+    function gapOf(b) {                                 // canvas frame 1: the space above a block
+        switch (b !== null && typeof b === "object" ? b.t : "") {
+        case "h": return typeof b.level === "number" && b.level <= 2 ? tk.space_10 : tk.space_20
+        case "p": return tk.space_10
+        case "table": return tk.space_6
+        case "code": case "note": return tk.space_16
+        }
+        return tk.space_12
     }
     function pick(b) {
         if (b === null || typeof b !== "object")
@@ -88,16 +96,32 @@ Column {
         return null
     }
 
-    FontMetrics { id: headMetrics; font.pixelSize: root.tk.type_label_size; font.weight: Font.Medium }
-    FontMetrics { id: cellMetrics; font.pixelSize: root.tk.type_cell_size }
-
     Repeater {
         model: root.collapsed ? Array.prototype.slice.call(root.arr(root.blocks), 0, 1) : root.arr(root.blocks)   // model lists are array-likes, not Arrays
-        delegate: Loader {
+        delegate: Loader {                              // a drawn block stays one direct Loader child
+            id: slot
             required property var modelData
+            required property int index
+            readonly property real gap: index === 0 ? 0 : root.gapOf(modelData)
             width: root.width
             visible: item !== null
-            sourceComponent: root.pick(modelData)
+            sourceComponent: root.pick(modelData) === null ? null : gapped
+        }
+    }
+    Component {
+        id: gapped                                      // the canvas gap above a block, then the block
+        Item {
+            id: well
+            readonly property real gap: parent ? parent.gap : 0
+            readonly property var block: parent ? parent.modelData : null
+            implicitHeight: gap + load.height
+            Loader {
+                id: load
+                readonly property var modelData: well.block   // each block reads parent.modelData
+                y: well.gap
+                width: well.width
+                sourceComponent: root.pick(well.block)
+            }
         }
     }
 
@@ -109,6 +133,7 @@ Column {
         property real size: tk.type_body_size
         property int weight: Font.Normal
         property color tone: tk.color_text1
+        property color strongTone: tone                 // a bold span; the note draws its "Not." in text1
         property bool caps: false
         property int align: TextEdit.AlignLeft
         property int hitMin
@@ -149,14 +174,14 @@ Column {
                     readOnly: true
                     selectByMouse: !link
                     wrapMode: TextEdit.WrapAnywhere
-                    color: link ? (area.containsMouse ? run.tk.color_link_hover : run.tk.color_link) : run.tone
+                    color: link ? (area.containsMouse ? run.tk.color_link_hover : run.tk.color_link) : modelData.b ? run.strongTone : run.tone
                     selectionColor: run.tk.color_accent_line
                     selectedTextColor: run.tk.color_text1
                     font.pixelSize: modelData.c ? run.tk.type_code_size : run.size
                     font.weight: modelData.b ? Font.DemiBold : run.weight
                     font.italic: modelData.i
-                    font.underline: link
-                    font.family: modelData.c ? "Cascadia Mono" : Qt.application.font.family
+                    font.underline: false               // canvas links are colour only (FACEDESIGNQA1 F15)
+                    font.family: modelData.c ? run.tk.type_family_mono : Qt.application.font.family
                     font.capitalization: run.caps ? Font.AllUppercase : Font.MixedCase
                     Rectangle {
                         visible: piece.modelData.c
@@ -305,7 +330,7 @@ Column {
             readonly property var rows: root.arr(block.rows)
             readonly property var aligns: root.arr(block.align)
             readonly property int count: root.columns(head, rows)
-            readonly property var cols: root.widths(head, rows, count)
+            readonly property var cols: root.widths(count, width)
             readonly property real full: {
                 var sum = 0
                 for (var i = 0; i < cols.length; i++)
@@ -323,6 +348,7 @@ Column {
                 Row {
                     objectName: "tableHead"
                     spacing: root.tk.space_12
+                    topPadding: root.tk.space_8
                     bottomPadding: root.tk.space_8
                     Repeater {
                         model: box.count
@@ -331,7 +357,7 @@ Column {
                             width: box.cols[index]
                             text: root.joined(box.head[index])
                             size: root.tk.type_label_size
-                            weight: Font.Medium
+                            weight: Font.DemiBold
                             tone: root.tk.color_text3
                             caps: true
                             align: root.alignOf(box.aligns[index])
@@ -348,8 +374,8 @@ Column {
                         Rectangle { objectName: "tableRule"; width: box.full; height: 1; color: root.tk.color_line1 }
                         Row {
                             spacing: root.tk.space_12
-                            topPadding: root.tk.space_8
-                            bottomPadding: root.tk.space_8
+                            topPadding: root.tk.space_10
+                            bottomPadding: root.tk.space_10
                             Repeater {
                                 model: box.count
                                 delegate: Run {
@@ -358,6 +384,8 @@ Column {
                                     text: root.joined(line.cells[index])
                                     parts: root.parts(line.cells[index])
                                     size: root.tk.type_cell_size
+                                    weight: index === 0 && box.count > 1 ? Font.Medium : Font.Normal
+                                    tone: index === 0 && box.count > 1 ? root.tk.color_text1 : root.tk.color_text_soft
                                     align: root.alignOf(box.aligns[index])
                                     hitMin: root.hitMin
                                 }
@@ -374,14 +402,39 @@ Column {
             id: frame
             objectName: "codeBlock"
             readonly property var block: parent && parent.modelData ? parent.modelData : ({})
-            color: root.tk.color_surface3
-            radius: root.tk.radius_code
-            implicitHeight: scroll.height + root.tk.space_12 * 2
+            readonly property string lang: typeof block.lang === "string" ? block.lang : ""
+            color: root.tk.color_surface1
+            border.width: 1
+            border.color: root.tk.color_line1
+            radius: root.tk.radius_button
+            implicitHeight: head.height + root.tk.space_12 + scroll.height + root.tk.space_14
+            // "Kopyala" is not drawn: no face slot copies one block's displayed text (FACECILA3 NEEDS).
+            Item {
+                id: head
+                objectName: "codeHeader"
+                width: frame.width
+                height: root.tk.space_20 * 2
+                Text {
+                    objectName: "codeLang"
+                    x: root.tk.space_16
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: text !== ""
+                    text: frame.lang
+                    textFormat: Text.PlainText
+                    color: root.tk.color_text3
+                    font.family: root.tk.type_family_mono
+                    font.pixelSize: root.tk.type_label_size
+                    font.weight: Font.Medium
+                    lineHeight: root.tk.type_label_line
+                    lineHeightMode: Text.FixedHeight
+                }
+                Rectangle { objectName: "codeRule"; y: parent.height - 1; x: 1; width: parent.width - 2; height: 1; color: root.tk.color_line1 }
+            }
             Flickable {
                 id: scroll
                 objectName: "codeBox"
                 x: root.tk.space_16
-                y: root.tk.space_12
+                y: head.height + root.tk.space_12
                 width: frame.width - root.tk.space_16 * 2
                 height: codeText.height + (contentWidth > width ? root.hitMin : 0)
                 interactive: false
@@ -400,7 +453,7 @@ Column {
                     color: root.tk.color_text1
                     selectionColor: root.tk.color_accent_line
                     selectedTextColor: root.tk.color_text1
-                    font.family: root.mono
+                    font.family: root.tk.type_family_mono
                     font.pixelSize: root.tk.type_code_size
                 }
             }
@@ -412,18 +465,21 @@ Column {
             id: panel
             objectName: "notePanel"
             readonly property var block: parent && parent.modelData ? parent.modelData : ({})
-            color: root.tk.color_surface1
-            radius: root.tk.radius_panel
-            implicitHeight: note.implicitHeight + root.tk.space_14 * 2
+            color: root.tk.color_accent_surface
+            border.width: 1
+            border.color: root.tk.color_accent_line
+            radius: root.tk.radius_button
+            implicitHeight: note.implicitHeight + root.tk.space_12 * 2
             Run {
                 id: note
-                x: root.tk.space_20
-                y: root.tk.space_14
-                width: panel.width - root.tk.space_20 * 2
+                x: root.tk.space_16
+                y: root.tk.space_12
+                width: panel.width - root.tk.space_16 * 2
                 text: root.joined(panel.block)
                 parts: root.parts(panel.block)
-                size: root.bodySize
-                tone: root.tk.color_text2
+                size: root.tk.type_cell_size
+                tone: root.tk.color_text_soft           // canvas #C9E9F8 has no token: FACETOKENS1 EK1
+                strongTone: root.tk.color_text1
                 hitMin: root.hitMin
             }
         }
