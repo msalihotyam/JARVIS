@@ -312,8 +312,8 @@ class LocalService:
         with self._count_lock:
             return dict(self._feed_counts)
 
-    def send(self, command):
-        """The typed Command once handled, else a Refusal; never raises, never drops."""
+    def send(self, command, device=""):
+        """The typed Command once handled, else a Refusal; never raises, never drops. device is accepted, unused."""
         if self._stop.is_set():  # before validate: a stopped view's link is "unknown"
             return self._refuse(Refusal("stopped"))
         result = validate(command, self._view)

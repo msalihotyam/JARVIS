@@ -367,8 +367,8 @@ class Server:
             return (*self._view(query, found), found)
         body = self._body(conn, deadline, path, headers, rest)
         if path == "/command":
-            return wire.STATUS_OK, self._command(body, "local" if local else "remote"), found
-        return wire.STATUS_OK, self._blob(headers, body), found
+            return wire.STATUS_OK, self._command(body, "local" if local else "remote", found), found
+        return wire.STATUS_OK, self._blob(headers, body, found), found
 
     def _is_locked(self, peer):
         with self._lock:
@@ -450,7 +450,8 @@ class Server:
             with self._lock:
                 queue[:] = [w for w in queue if w is not waiter]
 
-    def _command(self, body, origin):
+    def _command(self, body, origin, device):
+        """device is _auth's answer only; nothing in the request names it."""
         try:
             command = wire.decode_command(body)
         except wire.WireError:
@@ -465,17 +466,17 @@ class Server:
                 # the window service refuses pair_code; only this process's registry can issue a code
                 result = {"code": self._registry.issue_code(self._clock()), "expires_in": devices.CODE_TTL}
             elif type(outcome) is port.Command:
-                outcome = self._service.send(mapping)
+                outcome = self._service.send(mapping, device=device)
         if type(outcome) not in (port.Command, port.Refusal):
             raise TypeError("outcome")
         return wire.encode_command_response(outcome, origin, name, result)
 
-    def _blob(self, headers, body):
+    def _blob(self, headers, body, device):
         try:
             kind, name = wire.decode_blob_headers(headers, "")
         except wire.WireError:
             raise _Bad(wire.STATUS_MALFORMED) from None
-        outcome = self._sink(kind, name, body)
+        outcome = self._sink(kind, name, body, device=device)
         if type(outcome) is not port.Refusal and (type(outcome) is not str or not wire.WIRE_ID_RE.fullmatch(outcome)):
             raise TypeError("blob id")
         return wire.encode_blob_response(outcome)

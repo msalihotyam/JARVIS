@@ -54,7 +54,7 @@ class FakeInner:
             raise self.answer
         return port.present([], {"ring": "idle"}, None, "yazili", "ring") if self.answer is None else self.answer
 
-    def send(self, command):
+    def send(self, command, device=""):
         self.sent.append(command)
         return "inner"
 

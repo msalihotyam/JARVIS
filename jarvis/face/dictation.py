@@ -32,7 +32,7 @@ class AudioSink:
         self.transcriber = transcriber
         self.ids = collections.deque(maxlen=_TRACKED)
 
-    def __call__(self, kind, _name, body):
+    def __call__(self, kind, _name, body, device=""):  # device: the server's authenticated id, unused by audio
         try:
             if kind != "audio":
                 return port.Refusal("not_available")
@@ -106,9 +106,9 @@ class DictationService:
         return port.ViewModel(**{**{s: getattr(got, s) for s in port.ViewModel.__slots__},
                                  "transcripts": transcripts})
 
-    def send(self, command):
+    def send(self, command, device=""):
         if type(command) is not dict or command.get("name") != "transcript_clear":
-            return self._inner.send(command)
+            return self._inner.send(command, device=device)
         try:
             checked = port.validate(command, _CLEARABLE)
             forget = getattr(self.sink.transcriber, "forget", None)

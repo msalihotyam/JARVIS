@@ -46,7 +46,7 @@ class BrokenService:
     def view(self):
         raise RuntimeError("view")
 
-    def send(self, _command):
+    def send(self, _command, device=""):
         raise RuntimeError("send")
 
 
@@ -67,21 +67,34 @@ D2 = {"send_text": {"text": "hi"}, "set_mode": {"mode": "sesli"}, "talk_start": 
       "talk_cancel": {}, "transcript_clear": {"blob_id": "0" * 32}}
 
 
+class DeviceFake(port.FakeService):
+    """port.FakeService that also takes the server's device keyword and keeps it apart."""
+
+    def __init__(self, views):
+        super().__init__(views)
+        self.devices = []
+
+    def send(self, command, device=""):
+        self.devices.append(device)
+        return super().send(command)
+
+
 class Harness:
     def __init__(self, case, local=False, service=None, sink=None, **options):
         tmp = tempfile.TemporaryDirectory()
         case.addCleanup(tmp.cleanup)
         self.registry = devices.Registry(tmp.name)
-        self.service = service or port.FakeService((VIEW,))
-        self.mono, self.sleeps, self.lines, self.blobs = [0.0], [], [], []
+        self.service = service or DeviceFake((VIEW,))
+        self.mono, self.sleeps, self.lines, self.blobs, self.blob_devices = [0.0], [], [], [], []
         self.local = self.pair(net_server_local_name()) if local else None
         options = {"view_wait": 0, "poll": 0, "clock": lambda: NOW, "monotonic": lambda: self.mono[0],
                    "sleep": self.sleeps.append, "log": self.lines.append, **options}
         self.server = net_server.Server(self.service, self.registry, net_server.LOOPBACK, 0, (),
                                         sink or self.sink, self.local[0] if local else None, **options)
 
-    def sink(self, kind, name, body):
+    def sink(self, kind, name, body, device=""):
         self.blobs.append((kind, name, body))
+        self.blob_devices.append(device)
         return "b1"
 
     def pair(self, name="phone"):
@@ -262,7 +275,7 @@ class RequestMatrixTests(unittest.TestCase):
         self.assertEqual(h.service.commands, [])
 
     def test_a_crash_answers_500_and_the_next_request_is_served(self):
-        h = Harness(self, service=BrokenService(), sink=lambda *_: 42)
+        h = Harness(self, service=BrokenService(), sink=lambda *_a, **_k: 42)
         _device, key = h.pair()
         self.assertEqual(h.ask(req("GET", "/view?since=0", key=key)), (500, b""))
         extra = "".join(f"{k}: {v}\r\n" for k, v in wire.encode_blob_headers("audio", "a.wav").items())
