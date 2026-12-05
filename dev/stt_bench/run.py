@@ -10,6 +10,7 @@ import os
 import re
 import statistics
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,13 +104,23 @@ def _run_one(name, factory, phrases, audio_dir, csv, corrector):
             engine.transcribe(audio_dir / f"{first.id}.wav", first.terms)  # warm-up, never timed
         except Exception:
             pass
-        # Checked again right before the write: a link planted while the model loaded is refused.
-        results = bench.run_benchmark(engine, phrases, audio_dir, _confine(csv), corrector=corrector)
+        # bench writes into a private folder; the name is confined only at the move, and os.replace never
+        # follows a link at the destination, so one planted while transcription runs is not written through.
+        with tempfile.TemporaryDirectory(dir=OUT_DIR, ignore_cleanup_errors=True) as private:
+            scratch = Path(private) / "out.csv"
+            # created exclusively and held open (no delete sharing on Windows), so the name cannot be swapped for a link
+            with open(scratch, "x", encoding="utf-8"):
+                results = bench.run_benchmark(engine, phrases, audio_dir, scratch, corrector=corrector)
+            try:
+                os.replace(scratch, _confine(csv))
+                status = "ok"
+            except OSError:  # read-only or held open: the scores stay, the next engine and the table still run
+                status = "csv failed"
         try:
             peak = getattr(engine, "peak_gpu_mb", lambda: None)()
         except Exception:  # a metrics error costs only its cell
             peak = None
-        return _row(name, "ok", results, peak)
+        return _row(name, status, results, peak)
     finally:
         try:
             getattr(engine, "close", lambda: None)()
@@ -147,6 +158,9 @@ def main(argv=None) -> int:
         print(run(args.audio, [name for name in args.engines.split(",") if name], args.out), end="")
     except OutRefused as error:
         print(f"refused: {error}", file=sys.stderr)
+        return 2
+    except OSError as error:  # e.g. the table is read-only or held open
+        print(f"failed: {error}", file=sys.stderr)
         return 2
     return 0
 

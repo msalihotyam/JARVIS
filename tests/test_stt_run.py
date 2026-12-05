@@ -2,6 +2,7 @@ import ast
 import importlib.abc
 import importlib.util
 import os
+import stat
 import sys
 import tempfile
 import types
@@ -251,6 +252,87 @@ class NegativeTest(Base):
         self.factory = factory
         self.assert_link_refused("table-1.csv", ["a"], plant_during=pending)
         self.assert_link_refused("table.md", ["a"], plant_during=pending)
+
+    def test_csv_linked_during_timed_transcription_is_never_written_through(self):
+        pending, original = [], self.factory
+
+        def factory(name):  # plants on the first timed call, after the warm-up and after run_benchmark starts
+            engine = original(name)
+            inner, calls = engine.transcribe, []
+
+            def transcribe(path, hint):
+                calls.append(path)
+                while len(calls) > 1 and pending:
+                    pending.pop()()
+                return inner(path, hint)
+
+            engine.transcribe = transcribe
+            return engine
+
+        self.factory = factory
+        self.assert_link_refused("table-1.csv", ["a"], plant_during=pending)
+        self.assertEqual(self.log.count("transcribe:a:01.wav"), 2)  # the plant ran inside the timed pass
+
+    def test_link_at_the_private_scratch_during_transcription_is_never_written_through(self):
+        (self.audio / "01.wav").touch()
+        outside = self.folder / "victim.csv"
+        outside.write_text("keep\n", encoding="utf-8")
+        original, tried = self.factory, []
+
+        def factory(name):  # swaps the private out.csv for a hard link to outside on the first timed call
+            engine = original(name)
+            inner = engine.transcribe
+
+            def transcribe(path, hint):
+                if self.log.count(f"transcribe:{name}:01.wav") == 1:
+                    for scratch in self.out_dir.glob("*/out.csv"):
+                        try:
+                            scratch.unlink()
+                            os.link(outside, scratch)
+                            tried.append("planted")
+                        except OSError:
+                            tried.append("refused")
+                return inner(path, hint)
+
+            engine.transcribe = transcribe
+            return engine
+
+        self.factory = factory
+        table = self.run_table(["a"])
+        self.assertEqual(tried, ["refused"])
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+        self.assertTrue(table.splitlines()[2].startswith("| a | ok |"))
+        self.assertIn("01,ok", (self.out_dir / "table-1.csv").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(path.name for path in self.out_dir.iterdir()), ["table-1.csv", "table.md"])
+
+    def make_read_only(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, stat.S_IREAD)
+        self.addCleanup(os.chmod, path, stat.S_IREAD | stat.S_IWRITE)
+
+    def test_read_only_csv_costs_only_its_file_and_the_run_goes_on(self):
+        (self.audio / "01.wav").touch()
+        self.make_read_only(self.out_dir / "table-1.csv", "old\n")
+        table = self.run_table(["a", "b"])
+        lines = table.splitlines()
+        self.assertTrue(lines[2].startswith("| a | csv failed | 0.") and lines[2].endswith("| 1 | 29 | 0 | 512.000 |"))
+        self.assertTrue(lines[3].startswith("| b | ok |"))
+        self.assertEqual(self.log[-1], "close:b")
+        self.assertEqual((self.out_dir / "table-1.csv").read_text(encoding="utf-8"), "old\n")
+        self.assertEqual((self.out_dir / "table.md").read_text(encoding="utf-8"), table)
+        self.assertEqual(sorted(path.name for path in self.out_dir.iterdir()), ["table-1.csv", "table-2.csv", "table.md"])
+
+    def test_read_only_table_is_a_typed_failure_not_a_traceback(self):
+        (self.audio / "01.wav").touch()
+        self.make_read_only(self.out_dir / "t.md", "old\n")
+        with patch.object(engines, "create", self.factory), patch("builtins.print") as printed:
+            code = run.main(["--audio", str(self.audio), "--engines", "a", "--out", str(self.out_dir / "t.md")])
+        self.assertEqual(code, 2)
+        self.assertTrue(printed.call_args.args[0].startswith("failed: "))
+        self.assertEqual(self.log[-1], "close:a")
+        self.assertEqual((self.out_dir / "t.md").read_text(encoding="utf-8"), "old\n")
+        self.assertIn(b"01,ok", (self.out_dir / "t-1.csv").read_bytes())
 
     def test_peak_or_close_error_keeps_the_run_going(self):
         (self.audio / "01.wav").touch()
