@@ -73,8 +73,10 @@ class AcceptanceTest(Base):
         servers = json.loads(command.mcp_config)["mcpServers"]
         self.assertEqual(list(servers), ["jarvis_brain"])
         self.assertEqual(servers["jarvis_brain"], {"command": str(self.tmp / "python.exe"), "args": ["-m", "brain_tools"]})
-        for flag in ("--strict-mcp-config", "--safe-mode", "--disable-slash-commands"):
+        for flag in ("--strict-mcp-config", "--setting-sources", "--disable-slash-commands"):
             self.assertEqual(command.argv.count(flag), 1, flag)
+        self.assertEqual(self.flag(command.argv, "--setting-sources"), "")
+        self.assertNotIn("--safe-mode", command.argv)
         self.assertEqual(command.argv.count("--mcp-config"), 1)
         self.assertEqual(command.env.get("ENABLE_CLAUDEAI_MCP_SERVERS"), "false")
 
@@ -118,6 +120,59 @@ class AcceptanceTest(Base):
             with self.subTest(resumable=bad):
                 self.refused(bs.build(self.config(resumable=bad), self.environ), "resumable_invalid")
                 self.refused(bs.resume(self.config(resumable=bad), "abc", self.environ), "resumable_invalid")
+
+
+class BoundaryTest(Base):
+    """Same boundary as safe mode had, by explicit flags, env and cwd (safe mode dropped the stdio server)."""
+
+    def test_full_resumed_argv_one_to_one(self):
+        command = bs.resume(self.config(resumable=True, effort="high"), "sess-1", self.environ)
+        self.assertIs(type(command), bs.BrainCommand, command)
+        self.assertEqual(list(command.argv), [
+            str(self.tmp / "claude.exe"), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--verbose", "--tools", "", "--setting-sources", "", "--strict-mcp-config",
+            "--mcp-config", command.mcp_config, "--permission-mode", "dontAsk",
+            "--allowedTools", ",".join(f"mcp__jarvis_brain__{n}" for n in bs.TOOL_NAMES),
+            "--disable-slash-commands", "--no-chrome", "--resume", "sess-1",
+            "--max-turns", "8", "--max-budget-usd", "1.0000", "--model", "opus", "--effort", "high",
+        ])
+
+    def test_child_env_forces_no_claude_mds_and_drops_mode_switches(self):
+        dropped = ("CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_RESTRICTED")
+        cases = [(name, value) for base in dropped for name in (base, base.lower(), base.title())
+                 for value in ("1", "", "C:\\plugins")]
+        cases += [(name, "0") for name in ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "claude_code_disable_claude_mds")]
+
+        def check(case):
+            name, value = case
+            env = bs.build(self.config(), {**self.environ, name: value}).env
+            upper = [key.upper() for key in env]
+            self.assertFalse(set(upper) & set(dropped), name)
+            self.assertEqual(upper.count("CLAUDE_CODE_DISABLE_CLAUDE_MDS"), 1, name)
+            self.assertEqual(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"], "1")
+            self.assertEqual(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+            self.assertEqual(env.get("CLAUDE_CODE_OAUTH_TOKEN"), TOKEN)  # login still reaches the child
+        each(self, cases, check)
+
+    def test_claude_config_in_cwd_refused(self):
+        def make(kind, name):
+            def plant(root):
+                (root / name).mkdir() if kind == "dir" else (root / name).write_text("x", encoding="utf-8")
+            return plant
+        plants = [make(kind, name) for name in ("CLAUDE.md", "claude.md", "Claude.MD", ".claude", ".CLAUDE")
+                  for kind in ("file", "dir")]
+
+        def check(plant):
+            root = Path(tempfile.mkdtemp(dir=self.tmp)).resolve()
+            plant(root)
+            result = bs.build(self.config(root=str(root)), self.environ)
+            self.refused(result, "root_has_claude_config")
+            self.refused(bs.resume(self.config(root=str(root), resumable=True), "s", self.environ),
+                         "root_has_claude_config")
+        each(self, plants, check)
+        (self.root / "CLAUDE.txt").write_text("x", encoding="utf-8")  # a near name is not config
+        (self.root / ".claude.json").write_text("x", encoding="utf-8")
+        self.assertEqual(self.built().cwd, self.root)
 
 
 class RefusalTest(Base):

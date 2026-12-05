@@ -123,6 +123,7 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
     if session_id and not config.resumable:
         raise _Refuse("resume_not_enabled")
     root = _root(config.root)
+    _no_project_config(root)
     command = _program(config.command, "command_invalid")
     server = _program(config.tool_server_command, "tool_server_invalid")
     args = config.tool_server_args  # inside the JSON config, not argv: a leading dash ("-m") is fine
@@ -146,7 +147,8 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
         session = [] if config.resumable else ["--no-session-persistence"]
     argv = [
         command, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        "--tools", "", "--safe-mode", "--strict-mcp-config", "--mcp-config", mcp_config,
+        # --setting-sources "" (not --safe-mode, which drops this stdio server): no user/project/local settings.
+        "--tools", "", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", mcp_config,
         "--permission-mode", "dontAsk", "--allowedTools", ",".join(ALLOWED_TOOLS),
         "--disable-slash-commands", "--no-chrome", *session,
         "--max-turns", str(turns), "--max-budget-usd", f"{float(budget):.4f}", "--model", model,
@@ -248,7 +250,26 @@ def _env(environ: Any) -> dict[str, str]:
     billing = {name.upper() for name in PROHIBITED_BILLING_ENV_VARS}
     if any(str(key).upper() in billing for key in source):  # present even when empty
         raise _Refuse("billing_env_present")
-    return scrubbed_env(dict(source))
+    env = {k: v for k, v in scrubbed_env(dict(source)).items() if k.upper() not in _DROPPED_CHILD_ENV}
+    env.update(_FORCED_CHILD_ENV)
+    return env
+
+
+# Brain child only: a sideloaded plugin dir or an inherited mode switch would change the boundary.
+_DROPPED_CHILD_ENV = frozenset(("CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_CODE_SAFE_MODE", "CLAUDE_CODE_SIMPLE",
+                                "CLAUDE_CODE_RESTRICTED", "CLAUDE_CODE_DISABLE_CLAUDE_MDS"))
+_FORCED_CHILD_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}  # the managed CLAUDE.md, which setting sources keep
+_PROJECT_CONFIG = frozenset(("claude.md", ".claude"))
+
+
+def _no_project_config(root: Path) -> None:
+    """Refuse a cwd holding CLAUDE.md or .claude, in any case and as any entry kind (a dangling link counts)."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        raise _Refuse("root_unreadable") from None
+    if any(name.casefold() in _PROJECT_CONFIG for name in names):
+        raise _Refuse("root_has_claude_config")
 
 
 def run(command: Any, packet: Any, runner: Runner) -> BrainReply | Failure:

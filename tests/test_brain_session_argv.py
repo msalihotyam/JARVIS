@@ -16,11 +16,12 @@ BUILTINS = ("Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob"
             "WebFetch", "WebSearch", "Task", "TodoWrite")
 # Recomputed here, not read from the builder, so a changed ALLOWED_TOOLS cannot pass by itself.
 EXPECTED_ALLOWED = tuple(f"mcp__jarvis_brain__{name}" for name in TOOL_NAMES)
-VALUE_FLAGS = frozenset(("--input-format", "--output-format", "--tools", "--mcp-config", "--permission-mode",
-                         "--allowedTools", "--resume", "--max-turns", "--max-budget-usd", "--model", "--effort"))
-BARE_FLAGS = frozenset(("-p", "--verbose", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands",
-                        "--no-chrome", "--no-session-persistence"))
-ONCE = ("-p", "--safe-mode", "--disable-slash-commands", "--tools", "--allowedTools", "--mcp-config",
+VALUE_FLAGS = frozenset(("--input-format", "--output-format", "--tools", "--setting-sources", "--mcp-config",
+                         "--permission-mode", "--allowedTools", "--resume", "--max-turns", "--max-budget-usd",
+                         "--model", "--effort"))
+BARE_FLAGS = frozenset(("-p", "--verbose", "--strict-mcp-config", "--disable-slash-commands",
+                        "--no-chrome", "--no-session-persistence"))  # --safe-mode is unknown: it drops the server
+ONCE = ("-p", "--setting-sources", "--disable-slash-commands", "--tools", "--allowedTools", "--mcp-config",
         "--strict-mcp-config", "--permission-mode")
 
 
@@ -48,6 +49,8 @@ def holes(argv):
             found.append(f"count:{flag}={len(seen.get(flag, ()))}")
     if seen.get("--tools") and seen["--tools"][0] != "":  # "" = the CLI's documented "disable all tools"
         found.append("builtin_on")
+    if seen.get("--setting-sources") and seen["--setting-sources"][0] != "":  # "" = no user/project/local
+        found.append("setting_sources")
     if seen.get("--allowedTools"):
         allowed = tuple(t for t in re.split(r"[,\s]+", seen["--allowedTools"][0]) if t)
         if allowed != EXPECTED_ALLOWED:
@@ -149,7 +152,10 @@ class MutationTest(Base):
             put(mcp + 1, json.dumps(config)),  # a second server in the config
             argv + ["--mcp-config", json.dumps({"mcpServers": {"other": {"command": "x"}}})],
             [a for a in argv if a != "--strict-mcp-config"],
-            [a for a in argv if a != "--safe-mode"],
+            argv[:argv.index("--setting-sources")] + argv[argv.index("--setting-sources") + 2:],
+            put(argv.index("--setting-sources") + 1, "user,project"),
+            argv + ["--safe-mode"],  # safe mode drops the stdio tool server
+            argv + ["--setting-sources", ""],
             put(mcp + 1, json.dumps({"mcpServers": {"jarvis_brain": {"type": "http", "url": "https://x"}}})),
             put(mcp + 1, json.dumps({"mcpServers": ["jarvis_brain"]})),
             argv + ["--dangerously-skip-permissions"],

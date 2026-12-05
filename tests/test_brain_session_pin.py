@@ -20,7 +20,7 @@ TOOL_FLAGS = ("--tools", "--allowedTools", "--mcp-config")  # every value that e
 # Golden argv for the minimal config below. A flag change must edit this list on purpose.
 GOLDEN = [
     TMP + "\\claude.exe", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-    "--tools", "", "--safe-mode", "--strict-mcp-config",
+    "--tools", "", "--setting-sources", "", "--strict-mcp-config",
     "--mcp-config", '{"mcpServers":{"jarvis_brain":{"command":"' + TMP + '\\\\python.exe","args":[]}}}',
     "--permission-mode", "dontAsk",
     "--allowedTools", "mcp__jarvis_brain__read_file,mcp__jarvis_brain__list_dir,mcp__jarvis_brain__search,"
