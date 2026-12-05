@@ -275,7 +275,7 @@ Flickable {
             id: now
             objectName: "sectionNow"
             width: content.width
-            visible: tab.lanes.length > 0 || idleText.text !== ""   // not idle.visible: that is false while this is hidden
+            visible: tab.lanes.length > 0 || tab.has(tab.board.idleLabel)   // not idle.visible: that is false while this is hidden
             spacing: tab.tk.space_8
             Caption { text: "ŞU AN" }
             Column {
@@ -317,7 +317,7 @@ Flickable {
                     objectName: "idleRow"
                     width: now.width
                     height: tab.tk.size_control_min
-                    visible: idleText.text !== ""
+                    visible: tab.has(tab.board.idleLabel)
                     Rule {}
                     Line {
                         id: idleText
@@ -382,7 +382,7 @@ Flickable {
         Column {
             objectName: "sectionSummary"
             width: content.width
-            visible: tab.str(tab.board.summary) !== ""   // not summaryText.visible: that is false while this is hidden
+            visible: tab.has(tab.board.summary)   // not summaryText.visible: that is false while this is hidden
             spacing: tab.tk.space_6
             Caption { text: "ÖZET" }
             Line {
