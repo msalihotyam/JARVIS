@@ -150,7 +150,9 @@ def _watched(proc, cancel, wall, runner, clock=time.monotonic):
 def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), cancel=None, popen=subprocess.Popen):
     """Path of a fresh WAV in dst_dir, or Refused(reason); the WAV is never left behind on a refusal.
 
-    With cancel (an Event) ffmpeg runs under popen and a set cancel ends its process tree: Refused("stopped")."""
+    With cancel (an Event) and the default runner, or an injected popen, ffmpeg runs under popen and a set
+    cancel ends its process tree: Refused("stopped"). An injected runner alone is still the one called; cancel
+    is then checked before and after it."""
     dst = None
     try:
         if not _limits_ok(limits):
@@ -164,7 +166,7 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), canc
         if src.stat().st_size > limits.max_input_bytes:
             return Refused("too_big")
         dst = Path(dst_dir) / (secrets.token_hex(16) + ".wav")  # not created: without -y ffmpeg will not overwrite
-        if cancel is not None:
+        if cancel is not None and (runner is subprocess.run or popen is not subprocess.Popen):
             proc = popen(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env(exe), shell=False,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -174,6 +176,8 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), canc
                 return Refused(code)
             done = subprocess.CompletedProcess([], code)
         else:
+            if cancel is not None and cancel.is_set():
+                return Refused("stopped")
             try:
                 # subprocess.run kills the child when the timeout expires
                 done = runner(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
@@ -183,6 +187,9 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), canc
             except subprocess.TimeoutExpired:
                 _drop(dst)
                 return Refused("timeout")
+            if cancel is not None and cancel.is_set():
+                _drop(dst)
+                return Refused("stopped")
         if getattr(done, "returncode", None) != 0 or not dst.is_file():
             _drop(dst)
             return Refused("decode")

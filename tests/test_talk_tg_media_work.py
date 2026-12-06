@@ -769,5 +769,74 @@ class WireTest(tw.Base):
         self.assertFalse([t for t in threading.enumerate() if t.name == "tg-media"])
 
 
+class StoppedByEventTest(Base):
+    """JOBSRC2B F1: the inbox skips an item by the worker's stop record, never by the reason text."""
+
+    def source(self, w):
+        self.cursor = Cursor()
+        return work.MediaSource(self.q, self.cursor, stopped=w.stopped)
+
+    def test_reason_stopped_without_cancel_is_offered(self):
+        w = self.worker(Client(get=telegram_client.Refused("stopped")))
+        self.q.put(1, photo(1))
+        self.assertTrue(w.step())
+        self.assertEqual(self.source(w).take(5), [{"id": "tg.1", "kind": "text", "text": work.FILE_FAIL}])
+        self.assertFalse(w.stopped(1))
+
+    def test_queued_cancel_is_skipped_without_a_line(self):
+        w = self.worker()
+        self.q.put(1, photo(1))
+        self.assertIs(w.cancel(1), True)
+        self.assertTrue(w.stopped(1))
+        src = self.source(w)
+        self.assertEqual(src.take(5), [])
+        self.assertEqual(src._after, 1)  # skipped and acked, not held back
+        self.assertEqual(self.lines, [])
+
+    def test_finished_cancel_is_not_stopped(self):
+        w = self.worker()
+        self.q.put(1, photo(1))
+        self.assertTrue(w.step())
+        self.assertEqual(w.cancel(1), "finished")
+        self.assertFalse(w.stopped(1))
+        self.assertEqual(len(self.source(w).take(5)), 1)
+
+    def test_bad_ids_are_not_stopped(self):
+        w = self.worker()
+        self.q.put(1, photo(1))
+        w.cancel(1)
+        for bad in (True, 1.0, "1", None, -1, 2**64, [1]):
+            with self.subTest(bad=bad):
+                self.assertIs(w.stopped(bad), False)
+        self.assertEqual(work.MediaSource(self.q, Cursor(), stopped="nope").take(5)[0]["text"], work.FILE_FAIL)
+        boom = work.MediaSource(self.q, Cursor(), stopped=lambda uid: 1 / 0)
+        self.assertEqual(boom.take(5)[0]["text"], work.FILE_FAIL)  # an unsure check offers the line
+
+    def test_take_during_the_stop_move_offers_nothing(self):
+        real, seen, threads = self.q, [], []
+        test = self
+
+        class Racy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def move(self, uid, state, **kw):
+                got = real.move(uid, state, **kw)
+                t = threading.Thread(target=lambda: seen.append(test.src.take(5)))
+                threads.append(t)
+                t.start()  # a second thread takes while the stop still holds its mark
+                return got
+
+        self.q = Racy()
+        w = self.worker()
+        self.src = work.MediaSource(real, Cursor(), stopped=w.stopped)
+        real.put(1, photo(1))
+        self.assertIs(w.cancel(1), True)
+        for t in threads:
+            t.join(10)
+        self.assertEqual((len(threads), seen), (1, [[]]))
+        self.assertEqual(self.src.take(5), [])
+
+
 if __name__ == "__main__":
     unittest.main()

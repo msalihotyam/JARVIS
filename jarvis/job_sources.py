@@ -195,6 +195,7 @@ def make(talk_state, clock=time.time, limit=js.DEFAULT_LIMIT):
     sources.register("send_to_phone", sources._phone_stopper)
     for kind in NO_CANCEL_KINDS:
         sources.register(kind, _not_stoppable)
+    sources.register("phone_media", _not_stoppable)  # refused until PhoneMedia binds its own stopper
     return sources
 
 

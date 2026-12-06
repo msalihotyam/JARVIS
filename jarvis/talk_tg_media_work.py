@@ -186,6 +186,9 @@ class Worker:
         self.counts = dict.fromkeys(COUNT_KEYS, 0)
         self._jobs = jobs  # end(uid, ok) of the phone_media job records, or None
         self._cl, self._cancels, self._ends = threading.Lock(), {}, []  # per-item stops; never under _one
+        # uids a stop moved to failed: the inbox skips by this, never by the reason text; _gl -> queue only
+        # shortcut: in memory, one uid per stop; a restart before the skip shows a stopped item as a failure line
+        self._gl, self._gone = threading.Lock(), set()
 
     def cancel(self, uid):
         """Stop one item: True, else a reason ("bad_id", "finished"). A queued item moves to failed "stopped"
@@ -198,9 +201,16 @@ class Worker:
             if state not in ("queued", "fetching", "transcribing"):
                 return "finished"
             self._event(uid).set()
-            if state == "queued" and getattr(self._q.move(uid, "failed", reason="stopped"), "state", None) == "failed":
-                with self._cl:
-                    self._ends.append(uid)  # told by the worker thread, not from inside the stopper
+            if state == "queued":
+                with self._gl:  # marked before the move, so a take during the move already skips it
+                    had = uid in self._gone
+                    self._gone.add(uid)
+                    moved = getattr(self._q.move(uid, "failed", reason="stopped"), "state", None) == "failed"
+                    if not moved and not had:
+                        self._gone.discard(uid)  # the worker took it first; its own stop check marks it
+                if moved:
+                    with self._cl:
+                        self._ends.append(uid)  # told by the worker thread, not from inside the stopper
             return True
         except Exception:  # noqa: BLE001
             return "error"
@@ -226,9 +236,18 @@ class Worker:
             return False
         if path is not None:
             _remove(path)
-        self._q.move(entry.update_id, "failed", reason="stopped")  # refused when cancel() already moved it
+        with self._gl:
+            self._gone.add(entry.update_id)
+            self._q.move(entry.update_id, "failed", reason="stopped")  # refused when cancel() already moved it
         self._end(entry.update_id, False)
         return True
+
+    def stopped(self, uid):
+        """True when a stop (not a failure) ended uid; the inbox says nothing for it. Never raises."""
+        if type(uid) is not int:
+            return False
+        with self._gl:
+            return uid in self._gone
 
     def start(self):
         """Start the one worker thread (once; never after stop). Never raises."""
@@ -481,8 +500,9 @@ class MediaSource:
     or being worked, so an older entry finishing late is still offered.
     """
 
-    def __init__(self, queue, cursor):
+    def __init__(self, queue, cursor, stopped=None):
         self._q, self._cursor, self._lock = queue, cursor, threading.Lock()
+        self._is_stopped = stopped if callable(stopped) else None  # Worker.stopped(uid), or nothing is skipped
         self._after, self._acked, self._ids = -1, set(), {}
         try:
             nums = [int(t) for t in (cursor.load() or "-1").split()]
@@ -490,6 +510,12 @@ class MediaSource:
                 self._after, self._acked = nums[0], set(nums[1:])
         except Exception:  # noqa: BLE001 - an unreadable cursor offers from the start; done ids dedupe downstream
             pass
+
+    def _was_stopped(self, uid):
+        try:
+            return self._is_stopped is not None and self._is_stopped(uid) is True
+        except Exception:  # noqa: BLE001 - an unsure check offers the failure line
+            return False
 
     def take(self, limit):
         """At most limit raw text items, lowest update_id first; never raises."""
@@ -505,7 +531,7 @@ class MediaSource:
                         break
                     if entry.update_id in self._acked:
                         continue
-                    if entry.state == "failed" and getattr(entry, "reason", None) == "stopped":
+                    if entry.state == "failed" and self._was_stopped(entry.update_id):
                         self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
                         skipped = True
                         continue

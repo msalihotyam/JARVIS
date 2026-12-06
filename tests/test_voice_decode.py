@@ -112,7 +112,25 @@ class DecodeTest(Temp):
         consts = [n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and type(n.value) is str]
         self.assertEqual(consts, FIXED)  # every literal; the rest is ffmpeg, src and dst
         source = Path(vd.__file__).read_text(encoding="utf-8")
-        each(self, ["shell=True", "os.system", "os.popen", "Popen", "kurulu"], lambda w: self.assertNotIn(w, source))
+        each(self, ["shell=True", "os.system", "os.popen", "kurulu"], lambda w: self.assertNotIn(w, source))
+        # JOBSRC2B: Popen is allowed here (K46: the one ffmpeg module), but only as subprocess.Popen and only
+        # called with shell=False and a list argv
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and (
+            isinstance(n.func, ast.Attribute) and n.func.attr == "Popen"
+            or isinstance(n.func, ast.Name) and n.func.id in ("popen", "Popen"))]
+        self.assertTrue(calls)
+        for c in calls:
+            kws = {k.arg: k.value for k in c.keywords}
+            self.assertNotIn(None, kws)  # no **kwargs that could carry shell=True
+            self.assertTrue(isinstance(kws.get("shell"), ast.Constant) and kws["shell"].value is False)
+            first = c.args[0] if c.args else None
+            self.assertTrue(isinstance(first, ast.List) or isinstance(first, ast.Call)
+                            and isinstance(first.func, ast.Name) and first.func.id == "_argv")
+        self.assertIsInstance(vd._argv("F", "IN", "OUT", vd.Limits()), list)
+        attrs = [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "Popen"]
+        self.assertTrue(attrs)
+        self.assertFalse([n for n in attrs if not (isinstance(n.value, ast.Name) and n.value.id == "subprocess")])
+        self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == "Popen"])
 
     def test_argv_bounds_the_output_while_ffmpeg_runs(self):
         small = vd.Limits(max_seconds=5, max_wav_bytes=1000)
@@ -547,3 +565,43 @@ class CancelTest(unittest.TestCase):
         self.assertEqual(t.submit(b"OggS" + b"0" * 8, cancel=ev), vd.Refused("stopped"))
         self.assertEqual(t.submit(b"OggS" + b"0" * 8), vd.Refused("stopped"))
         self.assertEqual(seen, [{"cancel": ev}, {}])
+
+
+class InjectedRunnerCancelTest(Temp):
+    """JOBSRC2B F4: an injected runner is used even with a cancel; the cancel is checked before and after it."""
+
+    def test_cancel_set_before_never_calls_the_runner(self):
+        import threading
+        r, ev = Runner(), threading.Event()
+        ev.set()
+        self.assertEqual(self.decode(r, cancel=ev), vd.Refused("stopped"))
+        self.assertEqual((r.calls, self.left()), ([], [self.src.name]))
+
+    def test_cancel_set_during_the_run_drops_the_wav(self):
+        import threading
+        ev = threading.Event()
+
+        class Stopping(Runner):
+            def __call__(inner, args, **kw):
+                got = super().__call__(args, **kw)
+                ev.set()  # the window's Stop while the runner works
+                return got
+        r = Stopping()
+        self.assertEqual(self.decode(r, cancel=ev), vd.Refused("stopped"))
+        self.assertEqual((len(r.calls), self.left()), (1, [self.src.name]))
+
+    def test_cancel_not_set_decodes_with_the_injected_runner(self):
+        import threading
+        r = Runner()
+        got = self.decode(r, cancel=threading.Event())
+        self.assertIsInstance(got, Path)
+        self.assertEqual((got.read_bytes(), len(r.calls)), (WAV, 1))
+        self.assertEqual(r.calls[0][1]["shell"], False)
+
+    def test_injected_runner_errors_keep_their_reasons_under_a_cancel(self):
+        import threading
+        for runner, reason in [(Runner(error=subprocess.TimeoutExpired(["f"], 1)), "timeout"),
+                               (Runner(rc=1), "decode")]:
+            with self.subTest(reason=reason):
+                self.assertEqual(self.decode(runner, cancel=threading.Event()), vd.Refused(reason))
+                self.assertEqual(self.left(), [self.src.name])

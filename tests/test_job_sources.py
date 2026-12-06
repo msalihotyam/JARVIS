@@ -493,3 +493,21 @@ class PhoneMediaJobTest(Base):
         self.assertEqual(self.job(11).state, "stopped")
         self.assertEqual((self.q.get(11).state, self.q.get(11).reason), ("failed", "stopped"))
         self.assertEqual(self.q.counts.get("refused", 0), 0)  # one move, no second writer
+
+
+class PhoneMediaDefaultTest(Base):
+    """JOBSRC2B F2: make() alone refuses a phone_media stop; PhoneMedia replaces that default."""
+
+    def test_make_alone_refuses_a_phone_media_stop(self):
+        self.assertIs(self.sources._engine._stoppers.get("phone_media"), src._not_stoppable)
+        job_id = self.sources.begin("phone_media", "Telefon sesi", stoppable=True, handle=1)
+        got = self.sources.stop(job_id)
+        self.assertEqual((got.state, got.reason), ("stop_failed", "refused"))
+        self.assertEqual(self.record(job_id).state, "stop_failed")
+
+    def test_phone_media_replaces_the_default(self):
+        cancels = []
+        pm = src.PhoneMedia(self.sources, lambda uid: (cancels.append(uid), True)[1])
+        pm.begin(4, "voice")
+        self.sources.stop(next(j for j in self.sources.jobs() if self.sources.handle(j.id) == 4).id)
+        self.assertEqual(cancels, [4])

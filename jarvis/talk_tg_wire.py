@@ -440,6 +440,6 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
                                stuck=stuck, notice=send)
 
-    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME)), worker, queue)
+    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped), worker, queue)
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}

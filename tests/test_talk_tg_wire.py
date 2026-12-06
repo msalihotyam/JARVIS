@@ -308,5 +308,14 @@ class FlowTest(Base):
         self.assertEqual([b["text"] for b in made[0].sends()], ["cevap", "cevap"])
 
 
+class WireStoppedTest(unittest.TestCase):
+    """JOBSRC2B F1: the wire hands the worker's stop record to the inbox source, once."""
+
+    def test_wire_passes_the_worker_stop_check(self):
+        source = Path(talk_tg_wire.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count("stopped=worker.stopped"), 1)
+        self.assertEqual(source.count("work.MediaSource("), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
