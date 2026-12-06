@@ -176,6 +176,24 @@ class DictationService:
         except Exception:
             return ()
 
+    @property
+    def fetch_speech(self):
+        """FACESPEAKBIND1A2S: inner's speech chunk fetch (bytes or a Refusal), so the local window can read aloud.
+        None when inner has none, so the window sees no fetch path; never raises."""
+        try:
+            fetch = getattr(self._inner, "fetch_speech", None)
+        except Exception:
+            fetch = None
+        if not callable(fetch):
+            return None
+
+        def call(*args, **kwargs):
+            try:
+                return fetch(*args, **kwargs)
+            except Exception:
+                return port.Refusal("gone")  # LocalService's answer for a broken outbox
+        return call
+
     def send(self, command, device=""):
         if type(command) is not dict or command.get("name") != "transcript_clear":
             return self._inner.send(command, device=device)

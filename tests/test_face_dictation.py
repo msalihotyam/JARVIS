@@ -66,6 +66,59 @@ class FakeInner:
         return "stopped"
 
 
+class FetchSpeechPassthroughTest(unittest.TestCase):
+    """FACESPEAKBIND1A2S F3: the local Predator window reaches inner.fetch_speech through the wrapper."""
+
+    def wrap(self, inner):
+        return dictation.DictationService(inner, FakeTranscriber())
+
+    def test_present_when_inner_has_it(self):
+        calls = []
+
+        class Inner(FakeInner):
+            def fetch_speech(self, *args):
+                calls.append(args)
+                return b"RIFF" if args[-1] == 0 else port.Refusal("not_ready")
+
+        fetch = getattr(self.wrap(Inner()), "fetch_speech", None)
+        self.assertTrue(callable(fetch))
+        self.assertEqual(fetch(port.LOCAL_DEVICE, UNKNOWN, 0), b"RIFF")
+        self.assertEqual(fetch(port.LOCAL_DEVICE, UNKNOWN, 1), port.Refusal("not_ready"))
+        self.assertEqual(calls, [(port.LOCAL_DEVICE, UNKNOWN, 0), (port.LOCAL_DEVICE, UNKNOWN, 1)])
+
+    def test_absent_when_inner_has_none(self):
+        class Gone(FakeInner):
+            fetch_speech = None
+
+        class Text(FakeInner):
+            fetch_speech = "not callable"
+
+        class Boom(FakeInner):
+            @property
+            def fetch_speech(self):
+                raise RuntimeError("attribute access fails")
+
+        def check(inner):
+            self.assertFalse(callable(getattr(self.wrap(inner), "fetch_speech", None)))
+        each(self, [FakeInner(), Gone(), Text(), Boom()], check)
+
+    def test_a_keyword_call_never_raises(self):
+        """F2 review hit: a keyword call reaches inner instead of raising TypeError in the wrapper."""
+        class Inner(FakeInner):
+            def fetch_speech(self, device, job, index):
+                return (device, job, index)
+        got = self.wrap(Inner()).fetch_speech(port.LOCAL_DEVICE, job="a" * 32, index=2)
+        self.assertEqual(got, (port.LOCAL_DEVICE, "a" * 32, 2))
+
+    def test_a_raising_inner_fetch_answers_a_refusal(self):
+        class Inner(FakeInner):
+            def fetch_speech(self, *args):
+                raise OSError("outbox broke")
+
+        got = self.wrap(Inner()).fetch_speech(port.LOCAL_DEVICE, UNKNOWN, 0)
+        self.assertIs(type(got), port.Refusal)
+
+
 class DictationTest(unittest.TestCase):
     def setUp(self):
         self.t, self.inner = FakeTranscriber(), FakeInner()
