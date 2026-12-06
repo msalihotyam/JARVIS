@@ -91,6 +91,10 @@ MIC_IMPORTS = {"collections", "dataclasses", "itertools", "math", "os", "stat", 
 MIC_QT_LAZY = ("PySide6.QtMultimedia", {"QAudioFormat", "QAudioSource", "QMediaDevices"})
 # FACEMICQT1FIX: mic_qt.py queues an off-thread stop onto the device's Qt thread with exactly these names.
 MIC_QT_CORE = ("PySide6.QtCore", {"QThread", "QTimer"})
+# FACEPLAYQT1 speaker output, all lazy: the sink + format + device, the in-memory buffer, the deferred refusal.
+SPEAK_OUT_QT_LAZY = ("PySide6.QtMultimedia", {"QAudio", "QAudioFormat", "QAudioSink", "QMediaDevices"})
+SPEAK_OUT_QT_CORE = ("PySide6.QtCore", {"QBuffer", "QByteArray", "QIODevice"})
+SPEAK_OUT_QT_TIMER = ("PySide6.QtCore", {"QTimer"})
 # FACEWIRE1C pure wire codec: bytes <-> port records; no socket, no HTTP, no file, no process.
 WIRE_IMPORTS = {"json", "re", "jarvis.face.port"}
 # FACECONNECT1 service choice: decides only; the shell injects the factories (no net_client, no network here).
@@ -199,6 +203,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module == "dataclasses"
     if file_name == "speak_player.py":  # FACEPLAY1 gap-only: the frozen Refused record only, no Qt, no port
         return module == "dataclasses" and names == {"dataclass"}
+    if file_name == "speak_out_qt.py" and (module, names) in (SPEAK_OUT_QT_LAZY, SPEAK_OUT_QT_CORE, SPEAK_OUT_QT_TIMER):
+        return True  # FACEPLAYQT1 gap-only, lazy
     if file_name == "hotkey.py":
         return module in {"__future__", "dataclasses", "sys", "typing"} or (module == "ctypes" and names == {"ctypes"})
     if file_name == "hotkey_msg.py":
@@ -461,6 +467,25 @@ class StaticTests(unittest.TestCase):
                        "threading", "time"):
             with self.subTest(module=module):
                 self.assertFalse(_import_ok("speak_player.py", module, {module}))
+
+    def test_speak_out_qt_allowance_is_exact_and_scoped(self) -> None:  # FACEPLAYQT1
+        imports = sorted((m, sorted(n)) for m, n in _imports((FACE / "speak_out_qt.py").read_text(encoding="utf-8")))
+        grants = (("dataclasses", {"dataclass"}), SPEAK_OUT_QT_LAZY, SPEAK_OUT_QT_CORE, SPEAK_OUT_QT_TIMER)
+        self.assertEqual(imports, sorted((m, sorted(n)) for m, n in grants))
+        for path in FACE.glob("*.py"):
+            if path.name != "speak_out_qt.py":
+                with self.subTest(file=path.name):
+                    self.assertFalse(_import_ok(path.name, *SPEAK_OUT_QT_LAZY))
+        for name in ("geometry.py", "speak_player.py", "capture.py"):
+            with self.subTest(file=name):
+                self.assertFalse(_import_ok(name, *SPEAK_OUT_QT_CORE))
+                self.assertFalse(_import_ok(name, *SPEAK_OUT_QT_TIMER))
+        for module, names in (("jarvis.face.port", {"jarvis.face.port"}), ("jarvis.face", {"port"}),
+                              ("socket", {"socket"}), ("threading", {"threading"}), ("tempfile", {"tempfile"}),
+                              ("wave", {"wave"}), ("struct", {"struct"}), ("subprocess", {"subprocess"}),
+                              ("PySide6.QtMultimedia", {"QMediaPlayer"}), ("PySide6.QtCore", {"QFile"})):
+            with self.subTest(module=module, names=names):
+                self.assertFalse(_import_ok("speak_out_qt.py", module, names))
 
     def test_microphone_import_allowance_is_exact_and_scoped(self) -> None:
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}

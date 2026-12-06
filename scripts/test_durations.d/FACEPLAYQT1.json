@@ -1,0 +1,7 @@
+{"version": 1, "classes": {
+  "tests.test_face_speak_out_qt.ContractTest": 1.0,
+  "tests.test_face_speak_out_qt.NoOutputTest": 1.0,
+  "tests.test_face_speak_out_qt.StopTest": 1.0,
+  "tests.test_face_speak_out_qt.NoDiskTest": 1.0,
+  "tests.test_face_speak_out_qt.StaticTest": 1.0
+}}
