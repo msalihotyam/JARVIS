@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire
+from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire, voice_decode
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -98,7 +98,8 @@ def default_parts() -> dict:
             "pair": local_pair.ensure, "service": local_service.LocalService, "serve": net_server.serve,
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
-            "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber}
+            "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
+            "voice": voice_decode.for_phone}
 
 
 def build(root, config, parts=None) -> Host:
@@ -203,29 +204,37 @@ class Host:
         after = max((line.time for line in lines), default=0)
         if after > local_service.MAX_AFTER_MS:
             return StartFailure("local_service", "log_time")
-        self._log, self._tg = log, self._telegram(say)
-        pc = local_service.Inbox()
-        inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
-        # the lock passes to the service here: its worker releases it when it stops
-        if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
-            brain, state = make_brain(root, self._config)
-            say("beyin: " + state)
-        else:
-            brain = p["brain"]()
-        inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
-                                             local_service._Clock(p["clock"], after),
-                                             view=self._wake, lock=self._lock, boot=self._boot)
-        # made after the service, so a failed service leaves no queue; no engine -> uploads refused "no_engine"
         # one in-memory file store per service process; the sink puts "file" uploads into it
-        self._service = dictation.DictationService(inner, p["dictation"](talk), files=file_blobs.FileBlobs())
+        # one queue for PC dictation and phone voice notes (one busy rule); no engine -> refused "no_engine"
+        stt = p["dictation"](talk)
+        try:
+            self._log, self._tg = log, self._telegram(say, stt)
+            pc = local_service.Inbox()
+            inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
+            # the lock passes to the service here: its worker releases it when it stops
+            if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
+                brain, state = make_brain(root, self._config)
+                say("beyin: " + state)
+            else:
+                brain = p["brain"]()
+            inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
+                                                 local_service._Clock(p["clock"], after),
+                                                 view=self._wake, lock=self._lock, boot=self._boot)
+        except BaseException:
+            close = getattr(stt, "close", None)  # a failed service leaves no queue
+            if callable(close):
+                close()
+            raise
+        self._service = dictation.DictationService(inner, stt, files=file_blobs.FileBlobs())
         return None
 
-    def _telegram(self, say):
+    def _telegram(self, say, stt=None):
         """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory."""
         factory = self._p["telegram"]
         if factory is None:
             got = talk_tg_wire.build(self._root, self._config, self._p["secret_reader"],
-                                     keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]), halt=self._halt)
+                                     keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]), halt=self._halt,
+                                     transcriber=self._p["voice"](stt, self._root / "talk"))
             if type(got) is dict:
                 say("telegram: on")
                 return got

@@ -1,0 +1,9 @@
+{"version": 1, "classes": {
+  "tests.test_voice_decode.Temp": 1.0,
+  "tests.test_voice_decode.DecodeTest": 2.0,
+  "tests.test_voice_decode.FindTest": 1.0,
+  "tests.test_voice_decode.WrapperTest": 2.0,
+  "tests.test_voice_decode.PhoneWorkerTest": 1.0,
+  "tests.test_voice_decode.StaticTest": 2.0,
+  "tests.test_face_service_host.PhoneVoiceTest": 1.0
+}}

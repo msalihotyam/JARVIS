@@ -507,6 +507,46 @@ class BrainWireTest(unittest.TestCase):
              lambda word: self.assertNotIn(word, shell))
 
 
+class PhoneVoiceTest(unittest.TestCase):
+    """TGVOICEDEC1: the phone gets the dictation queue behind the decoder - one shared instance."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.log, self.closed, self.voice = Path(tmp.name), [], [], []
+        self.stt = NS(close=lambda: self.closed.append(1))
+
+    def start(self, wrapped, **kw):
+        def voice(stt, talk):
+            self.voice.append((stt, talk))
+            return wrapped
+        parts, _ = fakes(self.log, telegram=None, dictation=lambda _talk: self.stt, voice=voice, **kw)
+        host = service_host.build(self.root, config(remote_bind=REMOTE, telegram_enabled=True), parts)
+        with mock.patch.object(service_host.talk_tg_wire, "build", return_value=port.Refusal("off")) as build:
+            got = host.start()
+        return host, got, build
+
+    def test_the_wire_gets_the_wrapped_shared_queue(self):
+        wrapped = object()
+        host, got, build = self.start(wrapped)
+        self.assertIsNone(got)
+        self.addCleanup(host.stop, 1.0)
+        self.assertIs(build.call_args.kwargs["transcriber"], wrapped)
+        self.assertEqual(self.voice, [(self.stt, self.root / "talk")])
+        self.assertEqual(service_host.default_parts()["voice"].__module__, "jarvis.voice_decode")
+
+    def test_no_decoder_gives_the_wire_no_transcriber(self):
+        host, got, build = self.start(None)
+        self.assertIsNone(got)
+        self.addCleanup(host.stop, 1.0)
+        self.assertIsNone(build.call_args.kwargs["transcriber"])
+
+    def test_a_failed_service_closes_the_queue(self):
+        _host, got, _build = self.start(None, fault=("service", "raise"))
+        self.assertIsNotNone(got)
+        self.assertEqual(self.closed, [1])
+
+
 class StaticTest(unittest.TestCase):
     def test_imports_and_forbidden_text(self):
         source = Path(service_host.__file__).read_text(encoding="utf-8")
@@ -518,7 +558,8 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire"})
+        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire",
+                                          "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
                                                "local_service", "net_server", "service_config"})
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],
