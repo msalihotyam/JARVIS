@@ -6,7 +6,9 @@ answer entry_id -> TALKSAY1 text -> TTSNORM1 spoken forms -> sentence chunks -> 
 The talk log reader and the TALKREDACT2 check are injected callables. This
 module never opens a file, never logs and never prints: audio lives only in
 memory and reading an answer writes no log row. One active job per device; a
-new request stops the old one (A7c, A8). The first ready chunk raises a
+new request stops the old one (A7c, A8). JOBSRC2: with jobs= (begin/end, e.g.
+job_sources.Sources) every job is a "speech" record titled "Sesli okuma",
+ended outside the lock when it finishes, fails or is replaced. The first ready chunk raises a
 ready(0) event (A6). Public methods never raise; they return a typed Refusal.
 """
 
@@ -105,27 +107,31 @@ def _job_id_ok(job_id):
 
 
 class _Job:
-    __slots__ = ("device", "job_id", "texts", "audio", "size", "status", "born", "stop", "thread")
+    __slots__ = ("device", "job_id", "texts", "audio", "size", "status", "born", "stop", "thread", "src")
 
     def __init__(self, device, job_id, texts, born):
         self.device, self.job_id, self.texts, self.born = device, job_id, texts, born
         self.audio, self.size, self.status = [], 0, "running"
-        self.stop, self.thread = threading.Event(), None
+        self.stop, self.thread, self.src = threading.Event(), None, None
 
 
 class Speaker:
     """Speech jobs for the Predator service; engine=None constructs and refuses no_engine."""
 
-    def __new__(cls, engine: TextToSpeech | None, read, redact, *, clock=time.monotonic, on_event=None):
+    def __new__(cls, engine: TextToSpeech | None, read, redact, *, clock=time.monotonic, on_event=None,
+                jobs=None):
         if engine is not None and not callable(getattr(engine, "speak", None)):
             return Refusal("bad_engine")
         if not (callable(read) and callable(redact) and callable(clock)):
             return Refusal("bad_config")
         if on_event is not None and not callable(on_event):
             return Refusal("bad_config")
+        if jobs is not None and not (callable(getattr(jobs, "begin", None)) and callable(getattr(jobs, "end", None))):
+            return Refusal("bad_config")
         self = super().__new__(cls)
         self._engine, self._read, self._redact = engine, read, redact
         self._clock, self._on_event = clock, on_event
+        self._src, self._ended = jobs, []  # job records; (record id, ok) ends not yet told
         self._lock = threading.Condition()
         self._jobs = {}
         self._active = {}
@@ -136,6 +142,12 @@ class Speaker:
 
     def start(self, device, entry_id):
         """Open a speech job for one logged answer; returns Started or Refusal."""
+        try:
+            return self._start(device, entry_id)
+        finally:
+            self._flush()
+
+    def _start(self, device, entry_id):
         if not _device_ok(device) or type(entry_id) is not int or entry_id < 0:
             return Refusal("bad_request")
         if self._closed:
@@ -145,18 +157,22 @@ class Speaker:
         texts = self._texts(entry_id)
         if isinstance(texts, Refusal):
             return texts
+        src = self._begin(device)
         with self._lock:
             if self._closed:
+                self._ended += [(src, False)] if src is not None else []
                 return Refusal("closed")
             now = self._now()
             if now is None:
                 self._prune(None)
+                self._ended += [(src, False)] if src is not None else []
                 return Refusal("clock_error")
             self._prune(now)
             old = self._jobs.get(self._active.pop(device, ""))
             if old is not None:
                 self._end(old, "stopped")
             job = _Job(device, secrets.token_hex(16), texts, now)
+            job.src = src
             self._jobs[job.job_id] = job
             self._active[device] = job.job_id
             try:
@@ -205,7 +221,8 @@ class Speaker:
                 return Stopped(None)
             if job.status != "expired":
                 self._end(job, "stopped")
-            return Stopped(job.job_id)
+        self._flush()
+        return Stopped(job.job_id)
 
     def close(self, wait=2.0):
         """Stop every job; later starts refuse "closed". A bad wait refuses and closes nothing."""
@@ -218,6 +235,7 @@ class Speaker:
             for job in jobs:
                 if job.status != "expired":
                     self._end(job, "stopped")
+        self._flush()
         for job in jobs:
             if job.thread is not None and job.thread is not threading.current_thread():
                 job.thread.join(wait)
@@ -263,7 +281,32 @@ class Speaker:
         except Exception:
             return True
 
+    def _begin(self, device):
+        if self._src is None:
+            return None
+        try:
+            got = self._src.begin("speech", "Sesli okuma", stoppable=True, handle=device)
+        except Exception:
+            return None
+        return got if type(got) is str else None  # no record: the speech still runs
+
+    def _flush(self):
+        """Tell the job records the ends _end queued; outside the lock, a raising end is dropped."""
+        with self._lock:
+            ended, self._ended = self._ended, []
+        for src, ok in ended:
+            try:
+                self._src.end(src, ok)
+            except Exception:
+                pass  # the record stays running; the speech itself is already over
+
     def _run(self, job):
+        try:
+            self._speak(job)
+        finally:
+            self._flush()
+
+    def _speak(self, job):
         for index, text in enumerate(job.texts):
             if job.stop.is_set():
                 return
@@ -286,7 +329,7 @@ class Speaker:
                 job.size += size
                 self._total += size
                 if index == len(job.texts) - 1:
-                    job.status = "done"
+                    self._end(job, "done")
                 self._lock.notify_all()
             if index == 0 and self._on_event is not None:
                 try:
@@ -327,6 +370,9 @@ class Speaker:
 
     def _end(self, job, status):
         job.status = status
+        if job.src is not None:  # the first end only; a replaced or expired job ends its record "done"
+            self._ended.append((job.src, status not in ("engine_error", "too_large")))
+            job.src = None
         job.stop.set()
         if status in ("stopped", "expired"):
             self._total -= job.size

@@ -14,6 +14,7 @@ import secrets
 import shutil
 import stat
 import subprocess  # nosec B404 - ffmpeg only, fixed argv, shell=False
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,8 +117,40 @@ def _sweep(work):
         pass
 
 
-def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits()):
-    """Path of a fresh WAV in dst_dir, or Refused(reason); the WAV is never left behind on a refusal."""
+def _kill_tree(proc, runner):
+    """End ffmpeg and anything it started: taskkill /T /F on Windows, then kill() (the POSIX path too)."""
+    root = os.environ.get("SYSTEMROOT")
+    if os.name == "nt" and root:
+        try:
+            runner([str(Path(root) / "System32" / "taskkill.exe"), "/T", "/F", "/PID", str(int(proc.pid))],  # nosec B603
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                   shell=False, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:  # nosec B110 - kill() below still ends ffmpeg itself
+            pass
+    for step in (proc.kill, lambda: proc.wait(timeout=10)):
+        try:
+            step()
+        except Exception:  # nosec B110 - already gone
+            pass
+
+
+def _watched(proc, cancel, wall, runner, clock=time.monotonic):
+    """ffmpeg's exit code, or "stopped"/"timeout" once its process tree is ended."""
+    end = clock() + wall
+    while True:
+        if cancel.is_set() or clock() >= end:
+            _kill_tree(proc, runner)
+            return "stopped" if cancel.is_set() else "timeout"
+        try:
+            return proc.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), cancel=None, popen=subprocess.Popen):
+    """Path of a fresh WAV in dst_dir, or Refused(reason); the WAV is never left behind on a refusal.
+
+    With cancel (an Event) ffmpeg runs under popen and a set cancel ends its process tree: Refused("stopped")."""
     dst = None
     try:
         if not _limits_ok(limits):
@@ -131,15 +164,25 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits()):
         if src.stat().st_size > limits.max_input_bytes:
             return Refused("too_big")
         dst = Path(dst_dir) / (secrets.token_hex(16) + ".wav")  # not created: without -y ffmpeg will not overwrite
-        try:
-            # subprocess.run kills the child when the timeout expires
-            done = runner(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env(exe),
-                          timeout=limits.wall_seconds, shell=False, check=False,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except subprocess.TimeoutExpired:
-            _drop(dst)
-            return Refused("timeout")
+        if cancel is not None:
+            proc = popen(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env(exe), shell=False,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            code = _watched(proc, cancel, limits.wall_seconds, runner)
+            if code in ("stopped", "timeout"):
+                _drop(dst)
+                return Refused(code)
+            done = subprocess.CompletedProcess([], code)
+        else:
+            try:
+                # subprocess.run kills the child when the timeout expires
+                done = runner(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env(exe),
+                              timeout=limits.wall_seconds, shell=False, check=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except subprocess.TimeoutExpired:
+                _drop(dst)
+                return Refused("timeout")
         if getattr(done, "returncode", None) != 0 or not dst.is_file():
             _drop(dst)
             return Refused("decode")
@@ -169,6 +212,8 @@ def _is_wav(audio) -> bool:
 class DecodingTranscriber:
     """The transcriber surface over inner: WAV passes through, OGG is decoded first, anything else is refused."""
 
+    cancellable = True  # submit(audio, cancel=Event): a set cancel ends the decoder's process tree
+
     def __init__(self, inner, decode_fn, work_dir):
         self._inner, self._decode = inner, decode_fn
         try:
@@ -176,7 +221,7 @@ class DecodingTranscriber:
         except Exception:
             self._work = None  # every OGG is then refused "failed"
 
-    def submit(self, audio):
+    def submit(self, audio, cancel=None):
         """inner.submit's answer, or Refused(reason) with both temp files gone. Never raises."""
         try:
             if type(audio) is not bytes or len(audio) > MAX_INPUT_BYTES:
@@ -185,12 +230,12 @@ class DecodingTranscriber:
                 return self._inner.submit(audio)
             if audio[:4] != b"OggS":
                 return Refused("format")
-            data = self._decoded(audio)
+            data = self._decoded(audio, cancel)
             return data if type(data) is Refused else self._inner.submit(data)
         except Exception:
             return Refused("failed")
 
-    def _decoded(self, audio):
+    def _decoded(self, audio, cancel=None):
         if not _work_ok(self._work):
             return Refused("workdir")
         self._work.mkdir(parents=True, exist_ok=True)
@@ -200,7 +245,7 @@ class DecodingTranscriber:
         try:
             with open(src, "xb") as fh:
                 fh.write(audio)
-            wav = self._decode(src, self._work)
+            wav = self._decode(src, self._work) if cancel is None else self._decode(src, self._work, cancel=cancel)
             if type(wav) is Refused:
                 return wav
             if not isinstance(wav, Path) or wav.parent != self._work:

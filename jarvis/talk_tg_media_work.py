@@ -160,11 +160,21 @@ class _Sink:
                 pass
 
 
+class _Either:
+    """Set when the worker stops or this one item is stopped."""
+
+    def __init__(self, *events):
+        self._events = events
+
+    def is_set(self):
+        return any(e.is_set() for e in self._events)
+
+
 class Worker:
     """One thread over the handed-in queue: one download at a time, started entries first, then the oldest."""
 
     def __init__(self, queue, client, root, send, transcriber=None, *, is_ok, plan, is_plan, clock=time.monotonic,
-                 timeout=120.0, poll=0.5, attach=None):
+                 timeout=120.0, poll=0.5, attach=None, jobs=None):
         # is_ok(result), plan(desc, ...) and is_plan(p) come from the wire, the only module that may name the client
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
         self._attach = attach  # the one AttachIndex of the process (K33), or None: no photo is indexed
@@ -174,6 +184,51 @@ class Worker:
         self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
         self._tried, self._thread = set(), None
         self.counts = dict.fromkeys(COUNT_KEYS, 0)
+        self._jobs = jobs  # end(uid, ok) of the phone_media job records, or None
+        self._cl, self._cancels, self._ends = threading.Lock(), {}, []  # per-item stops; never under _one
+
+    def cancel(self, uid):
+        """Stop one item: True, else a reason ("bad_id", "finished"). A queued item moves to failed "stopped"
+        here, one being worked at its next check (the download sink, the decoder, the poll); either way through
+        queue.move only, with no phone line. A finished item is left as it is. Never raises."""
+        if type(uid) is not int or not 0 <= uid < 2**63:
+            return "bad_id"
+        try:
+            state = getattr(self._q.get(uid), "state", None)
+            if state not in ("queued", "fetching", "transcribing"):
+                return "finished"
+            self._event(uid).set()
+            if state == "queued" and getattr(self._q.move(uid, "failed", reason="stopped"), "state", None) == "failed":
+                with self._cl:
+                    self._ends.append(uid)  # told by the worker thread, not from inside the stopper
+            return True
+        except Exception:  # noqa: BLE001
+            return "error"
+
+    def _event(self, uid):
+        with self._cl:
+            return self._cancels.setdefault(uid, threading.Event())
+
+    def _end(self, uid, ok):
+        with self._cl:
+            self._cancels.pop(uid, None)
+        if self._jobs is not None:
+            try:
+                self._jobs.end(uid, ok)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _stopped(self, entry, path=None):
+        """True when a stop reached entry: it ends failed "stopped" with no file left and no phone line."""
+        with self._cl:
+            ev = self._cancels.get(entry.update_id)
+        if ev is None or not ev.is_set():
+            return False
+        if path is not None:
+            _remove(path)
+        self._q.move(entry.update_id, "failed", reason="stopped")  # refused when cancel() already moved it
+        self._end(entry.update_id, False)
+        return True
 
     def start(self):
         """Start the one worker thread (once; never after stop). Never raises."""
@@ -201,6 +256,10 @@ class Worker:
 
     def step(self):
         """Work one entry (each at most once per process, so nothing storms); True when one was worked."""
+        with self._cl:
+            ends, self._ends = self._ends, []
+        for uid in ends:
+            self._end(uid, False)
         with self._one:
             try:
                 entry = self._next()
@@ -246,6 +305,7 @@ class Worker:
         if entry.kind == "voice" and self._stt is None:
             return self._fail(entry, "no_engine")
         uid, state = entry.update_id, entry.state
+        stop = _Either(self._stop, self._event(uid))
         if state == "queued":
             if getattr(self._q.move(uid, "fetching"), "state", None) != "fetching":
                 self.counts["move_refused"] += 1
@@ -255,7 +315,7 @@ class Worker:
             path = self._voice / safe_name(None, uid, plan.extension)
             if state == "transcribing":
                 return self._transcribe(entry, path) if path.is_file() else self._fail(entry, "lost")
-            reason = self._fetch(plan, path)
+            reason = self._fetch(plan, path, stop)
             if reason:
                 return self._fail(entry, reason)
             if getattr(self._q.move(uid, "transcribing"), "state", None) != "transcribing":
@@ -264,7 +324,7 @@ class Worker:
             return self._transcribe(entry, path)
         name = safe_name(plan.name_hint, uid, plan.extension)
         final, part = self._media / name, self._media / (name + ".part")
-        reason = self._fetch(plan, part)
+        reason = self._fetch(plan, part, stop)
         if reason:
             return self._fail(entry, reason)
         try:
@@ -307,7 +367,7 @@ class Worker:
         except Exception:  # noqa: BLE001 - a broken check refuses, never raises
             return False
 
-    def _fetch(self, plan, path):
+    def _fetch(self, plan, path, stop=None):
         """None when path holds the whole file (1..plan.size bytes); else the reason, with no file left."""
         get, down = getattr(self._client, "get_file", None), getattr(self._client, "download", None)
         if not callable(get) or not callable(down):
@@ -319,7 +379,7 @@ class Worker:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             return "store"
-        sink = _Sink(path, plan.size, self._stop)
+        sink = _Sink(path, plan.size, stop or self._stop)
         if sink.bad:
             return "store"
         try:
@@ -344,7 +404,11 @@ class Worker:
                     audio = fh.read(VOICE_MAX + 1)
             except OSError:
                 return self._fail(entry, "lost", path)
-            job = self._stt.submit(audio)
+            cancel = self._event(entry.update_id)
+            if getattr(self._stt, "cancellable", False) is True:
+                job = self._stt.submit(audio, cancel=cancel)  # the decoder ends its process tree on a stop
+            else:
+                job = self._stt.submit(audio)
             if type(job) is not str:
                 return self._fail(entry, _reason(job, "no_engine"), path)
             end = self._clock() + self._timeout
@@ -361,6 +425,8 @@ class Worker:
                     return self._fail(entry, _reason(res, "failed"), path)
                 if self._clock() >= end:
                     return self._fail(entry, "timeout", path)
+                if cancel.is_set():
+                    return self._fail(entry, "stopped", path)
                 if self._stop.wait(self._poll):
                     return None  # stopping: the entry stays transcribing and its audio stays for the restart
         finally:
@@ -373,12 +439,15 @@ class Worker:
                 _remove(path)  # a raising transcriber leaves no audio; a stop keeps it for the restart
 
     def _done(self, entry, text, path=None):
+        if self._stopped(entry, path):
+            return None
         got = self._q.move(entry.update_id, "done", text=_clip(text))
         if path is not None:
             _remove(path)
         if getattr(got, "state", None) != "done":
             return self._fail(entry, "text")
         self.counts["done"] += 1
+        self._end(entry.update_id, True)
         return None
 
     def _fail(self, entry, reason, path=None):
@@ -386,7 +455,7 @@ class Worker:
 
         Once stop is set nothing moves, is removed or is sent: the entry stays unfinished and the next start
         resumes it."""
-        if self._stop.is_set():
+        if self._stopped(entry, path) or self._stop.is_set():
             return None
         if path is not None:
             _remove(path)
@@ -395,6 +464,7 @@ class Worker:
             self.counts["move_refused"] += 1
             return None
         self.counts["failed"] += 1
+        self._end(entry.update_id, False)
         line = SIZE_LINE if reason in SIZE_REASONS else VOICE_LINE if entry.kind == "voice" else FILE_LINE
         try:
             self._send(line)
@@ -429,11 +499,15 @@ class MediaSource:
                 if type(limit) is not int or limit < 1:
                     return []
                 got = self._q.finished(self._after, 200)
-                out = []
+                out, skipped = [], False
                 for entry in got if isinstance(got, list) else ():
                     if len(out) >= limit:
                         break
                     if entry.update_id in self._acked:
+                        continue
+                    if entry.state == "failed" and getattr(entry, "reason", None) == "stopped":
+                        self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
+                        skipped = True
                         continue
                     if entry.state == "done":
                         item = entry.item
@@ -442,6 +516,8 @@ class MediaSource:
                         item = {"id": "tg.%d" % entry.update_id, "kind": "text", "text": fail}
                     self._ids[item["id"]] = entry.update_id
                     out.append(item)
+                if skipped:
+                    self._advance()
                 return out
         except Exception:  # noqa: BLE001
             return []

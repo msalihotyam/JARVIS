@@ -377,3 +377,119 @@ class StaticTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class PhoneMediaJobTest(Base):
+    """JOBSRC2: queued phone media are phone_media jobs, stopped through MediaQueue.move only."""
+
+    def rig(self, stt=None):
+        from tests import test_talk_tg_media_work as tw
+        from jarvis import talk_tg_media_queue, talk_tg_media_work
+        (self.dir / "talk" / "state").mkdir(parents=True)
+        self.q = talk_tg_media_queue.MediaQueue(self.dir / "talk" / "state" / "telegram_media.jsonl")
+        self.addCleanup(self.q.close)
+        self.lines, self.cancels = [], []
+        clock = iter(range(0, 10**6, 50))
+        self.w = talk_tg_media_work.Worker(self.q, tw.Client(), self.dir, self.lines.append, stt, poll=0,
+                                           clock=lambda: next(clock), is_ok=tw.IS_OK, **tw.PLAN)
+        self.addCleanup(self.w.stop)
+
+        def cancel(uid):
+            self.cancels.append(uid)
+            return self.w.cancel(uid)
+        self.pm = src.PhoneMedia(self.sources, cancel)
+        self.w._jobs = self.pm
+        self.put = self.pm.put(self.q.put)
+        return tw
+
+    def job(self, uid):
+        return next(j for j in self.sources.jobs() if self.sources.handle(j.id) == uid)
+
+    def test_titles_are_the_kind_only(self):
+        tw = self.rig()
+        self.put(1, tw.voice(1))
+        self.put(2, tw.photo(2, caption="gizli metin"))
+        self.put(3, tw.doc(3))
+        self.put(3, tw.doc(3))  # the same item again: one job
+        self.assertEqual([(j.kind, j.title, j.state) for j in self.sources.jobs()],
+                         [("phone_media", "Telefon sesi", "running"), ("phone_media", "Telefon fotoğrafı", "running"),
+                          ("phone_media", "Telefon dosyası", "running")])
+        for j in self.sources.jobs():
+            self.assertNotIn("gizli", j.title)
+            self.assertNotIn("-", j.title)  # no file id
+
+    def test_bad_ids_refused(self):
+        self.rig()
+        for bad in [*HOSTILE_NUMBERS, *HOSTILE_TEXT, *HOSTILE_JSON, -1, 2**63, True, 1.0, "1", None]:
+            self.assertEqual(self.pm.begin(bad, "voice"), src.Refused("bad_id"))
+            self.assertEqual(self.pm.end(bad, True), src.Refused("bad_id"))
+            self.assertEqual(self.w.cancel(bad), "bad_id")
+        self.assertEqual(self.pm.begin(1, "sticker"), src.Refused("bad_id"))
+        self.assertEqual(self.sources.jobs(), [])
+
+    def test_queued_stop_leaves_the_queue_stopped(self):
+        tw = self.rig()
+        self.put(5, tw.voice(5))
+        self.sources.stop(self.job(5).id)
+        got = self.q.get(5)
+        self.assertEqual((got.state, got.reason), ("failed", "stopped"))
+        self.assertEqual(self.job(5).state, "stopped")
+        self.assertFalse(self.w.step())  # never re-enters
+        self.assertEqual(self.q.pending(10), [])
+        self.assertEqual(self.q.unfinished(10), [])
+        self.assertEqual(self.lines, [])  # nothing to the phone
+
+    def test_in_progress_stop_ends_and_cleans(self):
+        stops = []
+
+        class Stt(tw_stt := __import__("tests.test_talk_tg_media_work", fromlist=["Stt"]).Stt):
+            cancellable = True
+
+            def submit(inner, audio, cancel=None):
+                inner.cancel = cancel
+                return super().submit(audio)
+
+            def result(inner, job):
+                if not stops:
+                    stops.append(self.sources.stop(self.job(7).id))  # the window's Stop mid-transcription
+                return tw_stt.result(inner, job)
+        stt = Stt([__import__("tests.test_talk_tg_media_work", fromlist=["PENDING"]).PENDING])
+        tw = self.rig(stt)
+        self.put(7, tw.voice(7))
+        self.assertTrue(self.w.step())
+        got = self.q.get(7)
+        self.assertEqual((got.state, got.reason), ("failed", "stopped"))
+        self.assertTrue(stt.cancel.is_set())  # the decoder got the stop
+        self.assertEqual(self.job(7).state, "stopped")
+        self.assertEqual(self.lines, [])
+        left = [p.name for p in self.dir.rglob("*") if p.is_file() and p.suffix not in (".jsonl", ".lock")]
+        self.assertEqual(left, [])  # no partial audio or text
+
+    def test_finished_stop_is_a_no_op(self):
+        tw = self.rig()
+        self.put(9, tw.photo(9))
+        self.assertTrue(self.w.step())
+        self.assertEqual(self.q.get(9).state, "done")
+        jid = self.job(9).id
+        self.sources.stop(jid)
+        self.assertEqual(self.cancels, [])  # the stopper never ran
+        self.assertEqual(self.job(9).state, "done")
+        self.assertEqual(self.w.cancel(9), "finished")
+        self.assertEqual(self.q.get(9).state, "done")
+
+    def test_ck10_two_windows_one_mark_one_cancel(self):
+        tw = self.rig()
+        self.put(11, tw.voice(11))
+        jid, go = self.job(11).id, threading.Barrier(2)
+
+        def window():
+            go.wait(5)
+            self.sources.stop(jid)
+        ts = [threading.Thread(target=window) for _ in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(10)
+        self.assertEqual(self.cancels, [11])
+        self.assertEqual(self.job(11).state, "stopped")
+        self.assertEqual((self.q.get(11).state, self.q.get(11).reason), ("failed", "stopped"))
+        self.assertEqual(self.q.counts.get("refused", 0), 0)  # one move, no second writer

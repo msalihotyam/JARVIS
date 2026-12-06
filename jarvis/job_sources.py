@@ -5,7 +5,8 @@ JOBSTOP1 engine. Kinds and their stop paths:
   brain_turn     the brain runner's cancel(); BrainTurns wraps the brain port
   speech         Speaker.speak_stop(device); speech_stopper()
   send_to_phone  cancel only before sending started, then "already_sent"
-  dictation, phone_media  no cancel path: stoppable=False -> "not_stoppable"
+  phone_media    the media worker's cancel(uid) through queue.move; PhoneMedia
+  dictation      no cancel path: stoppable=False -> "not_stoppable"
 Wrappers at the service setup point: BrainTurns (brain port), Dictations (transcription
 queue), PhoneSends (Telegram client of the phone sender); they pass the wrapped object's
 own answers and exceptions through.
@@ -23,7 +24,8 @@ from jarvis import job_registry as jr
 from jarvis import job_stop as js
 
 ELLIPSIS = "…"
-NO_CANCEL_KINDS = ("dictation", "phone_media")
+NO_CANCEL_KINDS = ("dictation",)
+PHONE_MEDIA_TITLES = {"voice": "Telefon sesi", "photo": "Telefon fotoğrafı", "document": "Telefon dosyası"}
 Refused = js.Refused  # the engine reads only its own Refused as a stopper refusal
 
 
@@ -355,3 +357,62 @@ class PhoneSends:
             raise
         self._sources.end(job_id, type(got).__name__ == "Ok")  # the client's result class, by name
         return got
+
+
+def _uid_ok(uid):
+    return type(uid) is int and 0 <= uid < 2**63
+
+
+class PhoneMedia:
+    """Phone media queue items as phone_media jobs, titled by kind only (never a file name or content).
+
+    cancel(uid) is the media worker's: True, or a reason; the item leaves only through the queue's
+    own move (K33), so there is no second writer. Begun on the first put of a queued item."""
+
+    def __init__(self, sources, cancel):
+        self._sources, self._cancel = sources, cancel
+        self._lock = threading.Lock()  # held over sources.begin; the stopper never takes it
+        self._jobs = {}  # update_id -> job id
+        sources.register("phone_media", self._stop)
+
+    def begin(self, uid, kind):
+        """The item's job id (the same one on a repeat), or Refused("bad_id")."""
+        if not _uid_ok(uid) or kind not in PHONE_MEDIA_TITLES:
+            return Refused("bad_id")
+        with self._lock:
+            if uid not in self._jobs:
+                job_id = self._sources.begin("phone_media", PHONE_MEDIA_TITLES[kind], stoppable=True, handle=uid)
+                if isinstance(job_id, Refused):
+                    return job_id
+                self._jobs[uid] = job_id
+            return self._jobs[uid]
+
+    def end(self, uid, ok):
+        """The item finished (done/failed) or left the queue stopped; None or Refused."""
+        if not _uid_ok(uid):
+            return Refused("bad_id")
+        with self._lock:
+            job_id = self._jobs.pop(uid, None)
+        return None if job_id is None else self._sources.end(job_id, ok)
+
+    def put(self, put):
+        """queue.put that begins a job for each newly queued item; put's own answer, unchanged."""
+        def wrapped(*args, **kwargs):
+            got = put(*args, **kwargs)
+            if getattr(got, "state", None) == "queued":
+                try:
+                    self.begin(got.update_id, got.kind)
+                except Exception:  # noqa: BLE001 - the item stands; only its record is missing
+                    pass
+            return got
+        return wrapped
+
+    def _stop(self, job):
+        uid = self._sources.handle(job.id)
+        if not _uid_ok(uid):
+            return Refused("bad_id")
+        try:
+            got = self._cancel(uid)
+        except Exception:  # noqa: BLE001
+            return Refused("cancel_error")
+        return js.CONFIRMED if got is True else Refused(got if type(got) is str else "refused")

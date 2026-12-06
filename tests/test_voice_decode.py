@@ -488,3 +488,62 @@ class StaticTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class CancelTest(unittest.TestCase):
+    """JOBSRC2: a set cancel ends ffmpeg's process tree and leaves no partial WAV."""
+
+    def test_cancel_kills_the_tree_and_drops_the_wav(self):
+        import subprocess
+        import tempfile
+        import threading
+        from pathlib import Path
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        exe, src = d / "ffmpeg.exe", d / "in.ogg"
+        exe.write_bytes(b"MZ")
+        src.write_bytes(b"OggS")
+        calls, procs = [], []
+
+        class Proc:
+            pid = 4242
+
+            def __init__(self, argv, **kw):
+                Path(argv[-1]).write_bytes(b"RIFF partial")
+                self.killed = False
+                procs.append(self)
+
+            def wait(self, timeout=None):
+                if self.killed:
+                    return -9
+                raise subprocess.TimeoutExpired("ffmpeg", timeout)
+
+            def kill(self):
+                self.killed = True
+        cancel = threading.Event()
+        cancel.set()
+        got = vd.decode(src, d, ffmpeg=str(exe), runner=lambda argv, **kw: calls.append(argv),
+                                  cancel=cancel, popen=Proc)
+        self.assertEqual(got, vd.Refused("stopped"))
+        self.assertTrue(procs[0].killed)
+        if os.name == "nt" and os.environ.get("SYSTEMROOT"):
+            self.assertEqual(calls[0][1:], ["/T", "/F", "/PID", "4242"])
+            self.assertTrue(calls[0][0].lower().endswith("taskkill.exe"))
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["ffmpeg.exe", "in.ogg"])
+
+    def test_transcriber_passes_cancel(self):
+        import tempfile
+        import threading
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        seen = []
+
+        def fake(src, work, **kw):
+            seen.append(kw)
+            return vd.Refused("stopped")
+        t = vd.DecodingTranscriber(object(), fake, tmp.name)
+        ev = threading.Event()
+        self.assertTrue(t.cancellable)
+        self.assertEqual(t.submit(b"OggS" + b"0" * 8, cancel=ev), vd.Refused("stopped"))
+        self.assertEqual(t.submit(b"OggS" + b"0" * 8), vd.Refused("stopped"))
+        self.assertEqual(seen, [{"cancel": ev}, {}])

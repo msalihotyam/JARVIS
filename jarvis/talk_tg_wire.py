@@ -37,6 +37,7 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
+from jarvis import job_sources
 from jarvis import talk_boundary as tb
 from jarvis import talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
 from jarvis import telegram_client, telegram_offset, telegram_token
@@ -379,7 +380,7 @@ class _Buttons:
 
 
 def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None, halt=None,
-          attach=None):
+          attach=None, jobs=None):
     """The phone pieces as a dict with KEYS, or Off(reason); never raises.
 
     keyed(path) makes the raw keyed delivery log, clock.now() gives wall seconds; client(getter, chat) makes
@@ -388,12 +389,12 @@ def build(root, config, reader=None, *, keyed=None, clock=None, client=None, tra
     threading.Event) gates the worker's failure lines like every other send; attach (the host's one attachment
     index, K33) goes to the worker unchanged."""
     try:
-        return _build(root, config, reader, keyed, clock, client, transcriber, halt, attach)
+        return _build(root, config, reader, keyed, clock, client, transcriber, halt, attach, jobs)
     except Exception:  # noqa: BLE001 - no exception text: it could carry anything
         return Off("failed")
 
 
-def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None, attach=None):
+def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None, attach=None, jobs=None):
     if getattr(config, "telegram_live", None) is not True:
         return Off("off")  # the store is not read
     chat = getattr(config, "telegram_chat", None)
@@ -420,10 +421,13 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
             gated.call(req.method, req.body)
 
     work = talk_tg_media_work
+    # JOBSRC2: jobs is the service's job_sources.Sources; each queued item becomes a stoppable phone_media job
+    phone = None if jobs is None else job_sources.PhoneMedia(jobs, lambda uid: worker.cancel(uid))
     worker = work.Worker(queue, tg, root, send, transcriber,
                          is_ok=lambda r: type(r) is telegram_client.Ok,
                          plan=telegram_client.plan_download,
-                         is_plan=lambda p: type(p) is telegram_client.DownloadPlan, attach=attach)
+                         is_plan=lambda p: type(p) is telegram_client.DownloadPlan, attach=attach,
+                         jobs=phone)
 
     def stuck():  # a broken queue refuses every call until reopened; "internal" is a one-off raise
         got = queue.pending(1)
@@ -432,7 +436,7 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
         return worker.blocked()  # FIX6: full and nothing left to drain (read-only file): queue_full is final
 
     # A queue that did not open would hold every media update: run text-only instead (told once).
-    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=None if stuck() else queue.put,
+    inbox = talk_tg_in.TgInbox(tg, store, chat, clock, enabled=True, put=None if stuck() else queue.put if phone is None else phone.put(queue.put),
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
                                stuck=stuck, notice=send)
 

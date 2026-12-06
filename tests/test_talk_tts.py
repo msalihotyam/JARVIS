@@ -486,3 +486,69 @@ class TtsNormTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SpeechJobTest(unittest.TestCase):
+    """JOBSRC2: each Speaker job is one "speech" record, ended when it finishes or is replaced."""
+
+    class Jobs:
+        def __init__(self):
+            self.begun, self.ended, self.n = [], [], 0
+
+        def begin(self, kind, text, *, stoppable, parent=None, handle=None):
+            self.n += 1
+            self.begun.append((kind, text, stoppable, parent, handle))
+            return "j%d" % self.n
+
+        def end(self, job_id, ok):
+            self.ended.append((job_id, ok))
+
+    def speaker(self, jobs, gate=None):
+        import threading as th
+
+        class Engine:
+            def speak(self, text):
+                if gate is not None:
+                    gate.wait(10)
+                return b"ses"
+        read = lambda: [{"id": 1, "who": "jarvis", "kind": "text", "text": "Merhaba dünya."}]  # noqa: E731
+        redact = lambda text: type("R", (), {"flagged": False})()  # noqa: E731
+        sp = tts.Speaker(Engine(), read, redact, jobs=jobs)
+        self.assertIsInstance(sp, tts.Speaker)
+        self.addCleanup(lambda: (gate.set() if gate else None, sp.close(5)))
+        return sp, th
+
+    def test_finish_ends_done(self):
+        jobs = self.Jobs()
+        sp, _ = self.speaker(jobs)
+        got = sp.start("dev1", 1)
+        sp._jobs[got.job_id].thread.join(10)
+        self.assertEqual(jobs.begun, [("speech", "Sesli okuma", True, None, "dev1")])
+        self.assertEqual(jobs.ended, [("j1", True)])
+
+    def test_replaced_job_ends_done(self):
+        jobs = self.Jobs()
+        gate = __import__("threading").Event()
+        sp, _ = self.speaker(jobs, gate)
+        sp.start("dev1", 1)
+        sp.start("dev1", 1)
+        self.assertEqual(jobs.ended, [("j1", True)])  # told before the second start returns
+
+    def test_stop_through_sources_is_stopped(self):
+        import tempfile
+        from pathlib import Path
+        from jarvis import job_sources
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sources = job_sources.make(Path(tmp.name), clock=iter(range(1000, 10**6)).__next__)
+        gate = __import__("threading").Event()
+        sp, _ = self.speaker(sources, gate)
+        sources.register("speech", job_sources.speech_stopper(sp, sources))
+        sp.start("dev1", 1)
+        (rec,) = sources.jobs()
+        self.assertEqual((rec.kind, rec.title, rec.parent), ("speech", "Sesli okuma", None))
+        sources.stop(rec.id)
+        self.assertEqual(sources.jobs()[0].state, "stopped")
+
+    def test_bad_jobs_refused(self):
+        for bad in (object(), 1, "x"):
+            self.assertEqual(tts.Speaker(None, lambda: [], lambda t: None, jobs=bad), tts.Refusal("bad_config"))
