@@ -18,28 +18,45 @@ from jarvis import brain_port, job_sources, talk_tg_out, turn_jobs
 from jarvis import brain_runtime as br
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
-from jarvis.face import net_server, wire
-from jarvis.face.local_service import Inbox, KeyedFile, LocalService
+from jarvis.face import net_server, service_host, wire
+from jarvis.face.local_service import LOG_NAME, Inbox, KeyedFile, LocalService
 from jarvis.face.port import Command
 from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_brain_runtime import CHILD, gone
 from tests.test_face_jobs_stop import Spy
 from tests.test_face_local_service import Brain, Tick, until
 from tests.test_face_net_server import TAIL, Harness, cmd, req
+from tests.test_face_service_host import config, fakes
 
 ROOT = Path(__file__).resolve().parents[1]
 TURN = "in:pc:c1-1"
 CONTROL = "in:pc:c1-2"  # unlinked and unanswered: the restart must requeue it, proving the path runs
 
 
-def snapshot():
-    """(rel path, size, mtime_ns) of the repo tree; .git, build/, caches and other worktrees are not ours."""
+SKIP_DIRS = (".git", "build", "__pycache__", ".venv", "node_modules")
+CI_OUTPUTS = ("shard-summary.txt", "shard-report.json")  # the test runner rewrites these at the repo root
+
+
+def ours(rel, name, is_dir):
+    """False for what other processes legitimately write during a run; names compare case-blind (Windows)."""
+    low = name.lower()
+    if not is_dir:
+        return not (rel == "." and low in CI_OUTPUTS)
+    if low in SKIP_DIRS or low.endswith("_cache"):
+        return False
+    return not (rel == "." and low == "data") and (rel.lower(), low) != (".claude", "worktrees")
+
+
+def snapshot(root=ROOT):
+    """(rel path, size, mtime_ns) of each file we own, (rel path, -1, 0) of each dir we own."""
     out = set()
-    for top, dirs, files in os.walk(ROOT):
-        rel = os.path.relpath(top, ROOT)
-        dirs[:] = [d for d in dirs if d not in (".git", "build", "__pycache__", ".venv", "node_modules")
-                   and os.path.join(rel, d) != os.path.join(".claude", "worktrees")]
+    for top, dirs, files in os.walk(root):
+        rel = os.path.relpath(top, root)
+        dirs[:] = [d for d in dirs if ours(rel, d, True)]
+        out.update((os.path.join(rel, d), -1, 0) for d in dirs)
         for name in files:
+            if not ours(rel, name, False):
+                continue
             try:
                 st = os.stat(os.path.join(top, name))
             except OSError:
@@ -53,11 +70,17 @@ class FakeRunner:
 
     def __init__(self, tmp):
         self.tmp, self.pidfile = tmp, os.path.join(tmp, "pids")
-        self.calls, self.cancels, self.procs = 0, 0, []
+        self.calls, self.cancels, self.procs, self.stdins = 0, 0, [], []
         self.entered, self.gate = threading.Event(), threading.Event()
         self._lock, self._proc, self._cancelled = threading.Lock(), None, False
+        self.hold = True  # False: a call answers at once without a child (the restarted brain)
 
     def __call__(self, argv, stdin=b"", timeout=None, **_kw):
+        if not self.hold:
+            with self._lock:
+                self.calls += 1
+                self.stdins.append(stdin)
+            return 1, b"", None, False
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH") if k in os.environ}
         proc = subprocess.Popen([sys.executable, "-I", "-c", CHILD, self.pidfile], cwd=self.tmp, env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
@@ -104,11 +127,11 @@ class JobCanaryTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        self.state = self.tmp / "state"
-        self.state.mkdir()
-        self.log = KeyedFile(self.tmp / "talk.jsonl")
-        for i, turn in enumerate((TURN, CONTROL)):
-            self.log.append(turn, {"key": turn, "kind": "text", "text": "selam", "time": i + 1})
+        self.state = self.tmp / "talk" / "state"  # the host's layout: a restart reads the same folder
+        self.state.mkdir(parents=True)
+        self.log = KeyedFile(self.tmp / "talk" / LOG_NAME)
+        for i, (turn, text) in enumerate(((TURN, "selam"), (CONTROL, "kontrol"))):
+            self.log.append(turn, {"key": turn, "kind": "text", "text": text, "time": i + 1})
         self.runner = FakeRunner(str(self.tmp))
         self.addCleanup(self.reap)
         self.addCleanup(self.runner.gate.set)
@@ -207,19 +230,64 @@ class JobCanaryTests(unittest.TestCase):
         self.assertEqual([(i["kind"], i["state"]) for i in local], [("brain_turn", "durduruldu")])
         self.assertNotIn(job_id, self.ids("running"))
 
+    def restart(self):
+        """A new service host over the same temp root, HostWireTest's build path, brain live on the same runner;
+        (host, recover results, items recovery put into the box)."""
+        got, puts, real = [], [], turn_jobs.recover_at_start
+
+        class Rec:
+            def __init__(self, box):
+                self._box = box
+
+            def put(self, item):
+                puts.append(item)
+                self._box.put(item)
+
+        def recover(log, box, state, live):
+            got.append(real(log, Rec(box), state, live))
+            return got[-1]
+
+        port = lambda: brain_port.BrainPort(self.runner, lambda *a: ["fake"], None, {}, lambda: 0.0, 120, 10**6)  # noqa: E731
+        boxes = []
+
+        def service(inbox, *a, **k):
+            boxes.append(inbox)
+            return LocalService(inbox, *a, **k)
+
+        parts, _state = fakes([], brain=port, service=service, clock=lambda: 5.0, wall=lambda: 1_700_000_000)
+        host = service_host.build(self.tmp, config(brain_live=True), parts)
+        with mock.patch.object(turn_jobs, "recover_at_start", recover):
+            self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5)
+
+        def stop():  # only ack removes an item: an empty inbox means every queued turn, a resend too, was handled
+            self.assertTrue(until(lambda: not boxes[-1].take(1)))
+            self.assertEqual(host.stop(5), "stopped")
+
+        return stop, got, puts
+
     def test_restart_does_not_resend_and_keeps_one_stop_note(self):
         before, replies = snapshot(), talk_tg_out._replies(self.log.read())
         self.stop_from_both_windows()
         self.svc.stop()
-        box, log = Box(), KeyedFile(self.tmp / "talk.jsonl")  # a new service's log over the same temp folder
-        self.assertEqual(turn_jobs.recover_at_start(log, box, self.state, True), [(TURN, "stopped")])
-        self.assertEqual(turn_jobs.recover_at_start(log, box, self.state, True), [])  # a second start writes nothing
+        self.runner.hold = False
+        stop, got, puts = self.restart()
+        self.assertEqual(got, [[(TURN, "stopped")]])
+        self.assertEqual(puts, [{"id": CONTROL[6:], "kind": "text", "text": "kontrol"}])  # the path did run
+        self.assertTrue(until(lambda: self.runner.calls == 2))  # the restarted brain answers the requeued turn
+        stop()
+        stop, got, puts = self.restart()
+        self.assertEqual((got, puts), ([[]], []))  # a second start writes and resends nothing
+        stop()
+        log = KeyedFile(self.tmp / "talk" / LOG_NAME)
         self.assertEqual([(n["turn"], n["result"]) for n in self.notes(log)], [(TURN, "stopped")])
-        self.assertIn({"id": CONTROL[6:], "kind": "text", "text": "selam"}, box.items)  # the path did run
-        self.assertNotIn(TURN[6:], [i["id"] for i in box.items])
-        self.assertEqual(self.runner.calls, 1)  # acceptance 3: the brain is not called again
+        self.assertEqual(self.runner.calls, 2)  # acceptance 3: the stopped turn never reaches the brain again
+        self.assertNotIn(b"selam", self.runner.stdins[0])
+        self.assertIn(b"kontrol", self.runner.stdins[0])
         self.assertEqual(self.phone.calls, [])  # acceptance 5
-        self.assertEqual(talk_tg_out._replies(log.read()), replies)
+        after = talk_tg_out._replies(log.read())
+        self.assertEqual({k: after[k] for k in replies}, replies)
+        self.assertEqual(set(after) - set(replies), {"reply:" + CONTROL[6:]})  # no reply for the stopped turn
         self.assertEqual(snapshot(), before)  # acceptance 6
 
     def test_restart_with_a_damaged_stop_file_is_unknown_and_not_resent(self):
@@ -241,7 +309,7 @@ class JobCanaryTests(unittest.TestCase):
             with self.subTest(damage.__name__):
                 state, talk = self.tmp / f"state{i}", self.tmp / f"talk{i}.jsonl"
                 shutil.copytree(self.state, state)
-                shutil.copyfile(self.tmp / "talk.jsonl", talk)
+                shutil.copyfile(self.tmp / "talk" / LOG_NAME, talk)
                 damage(state / jr.STOPS_FILE)
                 box, log = Box(), KeyedFile(talk)
                 self.assertEqual(turn_jobs.turn_state(state, TURN), turn_jobs.UNKNOWN)
@@ -260,6 +328,56 @@ class Box:
 
     def put(self, item):
         self.items.append(item)
+
+
+class SnapshotTests(unittest.TestCase):
+    """F1 (ORCH-JOBCANARY1): writes other processes own are not ours; a write into our tree is."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for rel in ("jarvis/a.py", "scripts/a.py", "tests/a.py", "dev/a.py", "talk/a.txt", "data/a", "shard-summary.txt"):
+            self.write(rel)
+        for rel in ("jarvis/sub", ".claude"):  # parents of excluded dirs are ours, so they exist before
+            (self.root / rel).mkdir()
+
+    def write(self, rel, text="x"):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="ascii") as handle:
+            handle.write(text)
+
+    def check(self, rels, equal):
+        for rel in rels:
+            with self.subTest(rel):
+                before = snapshot(self.root)
+                self.write(rel, "grown")
+                (self.assertEqual if equal else self.assertNotEqual)(snapshot(self.root), before)
+
+    def test_ci_shard_outputs_at_the_root_are_not_ours(self):
+        self.check(("shard-summary.txt", "shard-report.json", "Shard-Report.JSON"), True)
+
+    def test_cache_dirs_at_any_depth_and_case_are_not_ours(self):
+        self.check((".ruff_cache/0/x", ".pytest_cache/v/lastfailed", ".mypy_cache/x", "X_CACHE/y",
+                    "tests/.pytest_cache/x", "jarvis/sub/foo_cache/x"), True)
+
+    def test_data_and_the_kept_exclusions_are_not_ours(self):
+        self.check(("data/talk/x.jsonl", "Data/y", "build/x", "jarvis/__pycache__/a.pyc", ".git/index",
+                    ".venv/x", "node_modules/x", ".claude/worktrees/other/x"), True)
+
+    def test_writes_into_our_tree_are_seen(self):
+        self.check(("jarvis/a.py", "scripts/b.py", "tests/b.py", "dev/b.py", "talk/state/job_stops.jsonl"), False)
+
+    def test_nested_shard_files_and_data_like_names_are_seen(self):
+        self.check(("tests/shard-summary.txt", "jarvis/shard-report.json", "jarvis/data/x", "data2/x", "database/x",
+                    "data.txt", "cache/x", "cachedir/x", "x_cache", ".claude/x", ".claude/worktreesx/y"), False)
+
+    def test_a_new_top_level_entry_is_seen(self):
+        self.check(("new.txt",), False)
+        before = snapshot(self.root)
+        (self.root / "newdir").mkdir()
+        self.assertNotEqual(snapshot(self.root), before)
 
 
 if __name__ == "__main__":

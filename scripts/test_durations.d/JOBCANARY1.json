@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_job_canary.JobCanaryTests": 1.8}}
+{"version": 1, "classes": {"tests.test_job_canary.JobCanaryTests": 1.8, "tests.test_job_canary.SnapshotTests": 1.0}}
