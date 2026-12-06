@@ -6,6 +6,7 @@ import ast
 import dataclasses
 import re
 import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -86,6 +87,12 @@ class ExactStrTests(unittest.TestCase):
             with self.subTest(text=repr(text)):
                 self.assertEqual(exact_str(text, 10), Refused("control"))
 
+    def test_refuses_surrogates_as_utf8(self):
+        for text in ("\ud800", "\udfff", "a\udc00b", "\ud83d\ude00"):
+            with self.subTest(text=repr(text)):
+                self.assertEqual(exact_str(text, 10), Refused("utf8"))
+        self.assertEqual(exact_str("\U0001f600", 10), "\U0001f600")
+
     def test_refuses_over_length_type_and_subclass(self):
         self.assertEqual(exact_str("abcd", 3), Refused("size"))
         self.assertEqual(exact_str(_StrSub("a"), 3), Refused("subclass"))
@@ -112,7 +119,9 @@ class ExactStrTests(unittest.TestCase):
         def check(text):
             result = exact_str(text, 200_000)
             controlled = any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in text)
-            self.assertEqual(result, Refused("control") if controlled else text)
+            surrogate = any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+            want = Refused("control") if controlled else Refused("utf8") if surrogate else text
+            self.assertEqual(result, want)
 
         each(self, HOSTILE_TEXT, check)
 
@@ -170,7 +179,7 @@ class ExactKeysTests(unittest.TestCase):
     def test_refuses_missing_extra_and_non_str_keys(self):
         self.assertEqual(exact_keys({"b": 1}, ("a",), ("b",)), Refused("keys"))
         self.assertEqual(exact_keys({"a": 1, "c": 2}, ("a",), ("b",)), Refused("keys"))
-        self.assertEqual(exact_keys({"a": 1, 2: 2}, ("a",), (2,)), Refused("keys"))
+        self.assertEqual(exact_keys({"a": 1, 2: 2}, ("a",), ("b",)), Refused("keys"))
         self.assertEqual(exact_keys({"a": 1, _StrSub("b"): 2}, ("a",), ("b",)), Refused("keys"))
 
     def test_refuses_dict_subclass_and_non_dict(self):
@@ -183,6 +192,58 @@ class ExactKeysTests(unittest.TestCase):
         self.assertEqual(exact_keys({"a": 1}, ("a", 1)), Refused("keys"))
         self.assertEqual(exact_keys({"a": 1}, ("a",), "b"), Refused("keys"))
         self.assertEqual(exact_keys({"a": 1}, ("a",), (None,)), Refused("keys"))
+
+    def _race(self, target, mutate, call):
+        """Run call() many times while a thread mutates target; it must never raise."""
+        stop = threading.Event()
+
+        def churn():
+            i = 0
+            while not stop.is_set():
+                mutate(target, i)
+                i += 1
+
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        worker = threading.Thread(target=churn, daemon=True)
+        worker.start()
+        try:
+            for _ in range(3000):
+                result = call()
+                self.assertTrue(type(result) is dict or result == Refused("keys"), repr(result)[:80])
+        finally:
+            stop.set()
+            worker.join()
+            sys.setswitchinterval(old)
+
+    @staticmethod
+    def _grow_shrink(target, i):
+        key = f"k{i % 64}"
+        if isinstance(target, dict):
+            target[key] = i
+            if len(target) > 32:
+                target.clear()
+                target["a"] = 0
+        elif isinstance(target, set):
+            target.add(key)
+            if len(target) > 32:
+                target.clear()
+        else:
+            target.append(key)
+            if len(target) > 32:
+                del target[1:]
+
+    def test_dict_mutated_by_another_thread_never_raises(self):
+        d = {"a": 0}
+        self._race(d, self._grow_shrink, lambda: exact_keys(d, ("a",), ()))
+
+    def test_required_list_mutated_by_another_thread_never_raises(self):
+        req = ["a"]
+        self._race(req, self._grow_shrink, lambda: exact_keys({"a": 1}, req))
+
+    def test_optional_set_mutated_by_another_thread_never_raises(self):
+        opt = set()
+        self._race(opt, self._grow_shrink, lambda: exact_keys({"a": 1}, ("a",), opt))
 
 
 def _nest(depth: int) -> bytes:
@@ -204,6 +265,25 @@ class StrictJsonTests(unittest.TestCase):
         self.assertEqual(strict_json(b'"\xff"', 100), Refused("utf8"))
         self.assertEqual(strict_json(b'"\xed\xa0\x80"', 100), Refused("utf8"))  # encoded surrogate
         self.assertEqual(strict_json("{}".encode("utf-16"), 100), Refused("utf8"))
+
+    def test_lone_surrogate_escapes_are_utf8(self):
+        for doc in (
+            rb'"\ud800"',
+            rb'"\udc00"',
+            rb'"\udc00\ud800"',
+            rb'"\uD800"',
+            rb'"a\udfffb"',
+            rb'{"\ud800": 1}',
+            rb'{"a": {"b": "\ud800"}}',
+            rb'[1, ["\ud800"]]',
+        ):
+            with self.subTest(doc=doc):
+                self.assertEqual(strict_json(doc, 100), Refused("utf8"))
+
+    def test_valid_pair_and_escaped_backslash_pass(self):
+        self.assertEqual(strict_json(rb'"\ud83d\ude00"', 100), "\U0001f600")
+        self.assertEqual(strict_json(rb'"\\ud800"', 100), "\\ud800")
+        self.assertEqual(strict_json(rb'{"\ud83d\ude00": "\\udc00"}', 100), {"\U0001f600": "\\udc00"})
 
     def test_duplicate_keys_at_any_depth(self):
         for doc in (b'{"a":1,"a":2}', b'{"x":{"a":1,"a":2}}', b'[[{"a":1,"b":{"c":1,"c":1}}]]'):

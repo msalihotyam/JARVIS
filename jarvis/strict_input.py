@@ -16,6 +16,7 @@ from dataclasses import dataclass
 SAFE_INT = 2**53  # bounds and int->float conversions stay within +-2**53
 MAX_DEPTH_CAP = 64  # strict_json never allows deeper nesting, whatever the caller asks
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")  # never encodable as UTF-8
 _BOM = b"\xef\xbb\xbf"
 _JSON_TOKEN = re.compile(r'[\[\]{}"\\]')
 
@@ -67,7 +68,8 @@ def exact_str(v: object, max_len: int, pattern: str | None = None) -> str | Refu
     (pattern is not None/str/re.Pattern, does not compile, or v does not
     fully match it);
     "subclass" (str subclass); "type" (not a str); "size" (len(v) > max_len);
-    "control" (any C0 control including tab/CR/LF, DEL, or C1 control).
+    "control" (any C0 control including tab/CR/LF, DEL, or C1 control);
+    "utf8" (any surrogate code point U+D800..U+DFFF).
     """
     if not (_safe_int(max_len) and max_len >= 0):
         return Refused("range")
@@ -80,6 +82,8 @@ def exact_str(v: object, max_len: int, pattern: str | None = None) -> str | Refu
         return Refused("size")
     if _CONTROL.search(v):
         return Refused("control")
+    if _SURROGATE.search(v):
+        return Refused("utf8")
     if pattern is not None:
         try:
             matched = re.fullmatch(pattern, v)
@@ -129,9 +133,10 @@ def _names(keys: object) -> frozenset[str] | None:
     """Caller key list as a set; None unless a tuple/list/set/frozenset of exact strs."""
     if type(keys) not in (tuple, list, set, frozenset):
         return None
-    if not all(type(k) is str for k in keys):
+    snap = tuple(keys)  # one C-level pass: another thread's mutation cannot raise mid-check
+    if not all(type(k) is str for k in snap):
         return None
-    return frozenset(keys)
+    return frozenset(snap)
 
 
 def exact_keys(d: object, required: object, optional: object = ()) -> dict | Refused:
@@ -149,9 +154,10 @@ def exact_keys(d: object, required: object, optional: object = ()) -> dict | Ref
     t = type(d)
     if t is not dict:
         return Refused("subclass" if issubclass(t, dict) else "type")
-    if not all(type(k) is str for k in d):
+    snap = tuple(d)  # same snapshot rule as _names
+    if not all(type(k) is str for k in snap):
         return Refused("keys")
-    have = frozenset(d)
+    have = frozenset(snap)
     if not need <= have or not have <= need | may:
         return Refused("keys")
     return d
@@ -222,7 +228,8 @@ def strict_json(data: object, max_bytes: int, max_depth: int = 32) -> object | R
     not an exact int in 1..MAX_DEPTH_CAP); "subclass" (bytes subclass);
     "type" (not bytes: str, bytearray, memoryview, ...); "size"
     (len > max_bytes); "bom" (starts with a UTF-8 BOM); "utf8" (not strict
-    UTF-8); "depth" (arrays/objects nested deeper than max_depth); "nan"
+    UTF-8, or a parsed key/value holds a surrogate from a \\uD800..\\uDFFF
+    escape that is not a valid pair); "depth" (arrays/objects nested deeper than max_depth); "nan"
     (NaN, Infinity, -Infinity, or a number that overflows to inf);
     "duplicate" (a repeated key in any object, at any depth); "json"
     (any other parse error, e.g. syntax or an int over the digit limit).
@@ -245,7 +252,7 @@ def strict_json(data: object, max_bytes: int, max_depth: int = 32) -> object | R
     if _too_deep(text, max_depth):
         return Refused("depth")
     try:
-        return json.loads(
+        value = json.loads(
             text,
             object_pairs_hook=_pairs,
             parse_constant=_no_constant,
@@ -257,3 +264,8 @@ def strict_json(data: object, max_bytes: int, max_depth: int = 32) -> object | R
         return Refused("depth")
     except Exception:  # JSONDecodeError, int digit limit ValueError, ...
         return Refused("json")
+    # json joins valid \u pairs; any surrogate left in a key or value is lone.
+    # dumps(ensure_ascii=False) copies every str verbatim, so one regex pass sees them all.
+    if _SURROGATE.search(json.dumps(value, ensure_ascii=False)):
+        return Refused("utf8")
+    return value
