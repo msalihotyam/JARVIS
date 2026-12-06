@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jarvis import talk_tg_wire
+from jarvis import job_sources, talk_tg_wire
 from jarvis.face import local_service, service_config, service_host
 from tests.adversarial import each
 from tests.test_face_service_host import Service, config, fakes
@@ -90,7 +90,8 @@ class HostTgTest(unittest.TestCase):
         self.assertEqual(host.stop(1.0), "stopped")
         args, kw = steps[0]
         self.assertIs(type(args[2]), talk_tg_wire.Gate)
-        self.assertIs(args[2].inner, self.made[0])
+        self.assertIs(type(args[2].inner), job_sources.PhoneSends)  # JOBSRC1FIX wrap
+        self.assertIs(args[2].inner._client, self.made[0])
         self.assertEqual((args[4]["chat_id"], args[4]["enabled"]), (CHAT, True))
         self.assertIn("redact", kw)
 
