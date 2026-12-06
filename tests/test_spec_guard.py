@@ -1,0 +1,423 @@
+"""SPECGUARD2: structured spec guard checker (scripts/spec_guard.py)."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import os
+import shutil
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout
+
+REPO = Path(__file__).resolve().parent.parent
+FIX = REPO / "tests" / "fixtures" / "spec_guard"
+_spec = importlib.util.spec_from_file_location("spec_guard_under_test", REPO / "scripts" / "spec_guard.py")
+sg = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sg)
+
+# Guarded module names are built, never written whole (their own guards scan for them).
+CARD = "talk_" + "card"
+BF = "brain_" + "fs"
+TH = "talk_" + "home"
+IMPORTERS = ("talk_redact.importers", BF + ".users", CARD + ".name",
+             "conv_request.importers", "engine_proc.importers", "outbox.importers")
+D = sg.DECLARE
+
+SYNTH = {
+    sg.FACE_PORT_TEST: "from jarvis.face import port\n",
+    sg.TALK_HOME_TEST: 'X = self.assertEqual(self._users(REPO / "jarvis"), ["talk_box_store.py", "talk_stt.py"])\n',
+    sg.TOKENS_PY: ('TOKENS = {"size": {"ring": 72, "control_min": 44}, "color": {"base": "#000000"},'
+                   ' "space": {str(n): n for n in (4, 8)}}\n'),
+}
+
+
+def decl(*names: str) -> str:
+    return D + " " + (", ".join(names) if names else "yok") + "\n"
+
+
+def owned_of(text: str) -> list[str]:
+    line = next(x for x in text.splitlines() if x.startswith("OWNED:"))
+    return [x.strip() for x in line[len("OWNED:"):].split(",")]
+
+
+def fill(text: str) -> str:
+    return text.replace("{card}", CARD).replace("{bf}", BF)
+
+
+def redeclare(text: str, names) -> str:
+    return "".join(decl(*names) if x.startswith(D) else x + "\n" for x in text.splitlines())
+
+
+def declared_of(text: str) -> list[str]:
+    line = next(x for x in text.splitlines() if x.startswith(D))
+    return [x.strip() for x in line[len(D):].split(",")]
+
+
+def with_files(owned: list[str], names) -> list[str]:
+    have = {o.replace("(new)", "").strip().casefold() for o in owned}
+    return owned + [f for n in names for f in sg.DICT[n][0] if f not in have]
+
+
+class Base(unittest.TestCase):
+    def root(self, owned=(), overrides=None) -> Path:
+        tmp = Path(tempfile.mkdtemp(prefix="specguard2-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        files: dict[str, object] = {}
+        for tests, _ in sg.DICT.values():
+            files.update({t: "x = 1\n" for t in tests})
+        files.update(SYNTH)
+        for o in owned:
+            if isinstance(o, str) and not o.strip().endswith("(new)") and o.strip():
+                files.setdefault(o.strip().replace("\\", "/"), "x = 1\n")
+        files.update(overrides or {})
+        for rel, body in files.items():
+            if body is None:
+                continue
+            path = tmp / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(body, bytes):
+                path.write_bytes(body)
+            else:
+                path.write_text(body, encoding="utf-8", newline="\n")
+        return tmp
+
+    def run_check(self, spec: str, owned: list[str], overrides=None) -> sg.Verdict:
+        return sg.check(spec, owned, self.root(owned, overrides))
+
+    def refused(self, verdict, reason: str) -> None:
+        self.assertFalse(verdict.ok, verdict)
+        self.assertIn(reason, verdict.reasons)
+
+
+class InputContractTests(Base):
+    def test_spec_text_type(self):
+        root = self.root()
+        each(self, [v for v in HOSTILE_NUMBERS if not isinstance(v, str)] + [None, b"x", ["x"]],
+             lambda v: self.assertEqual(sg.check(v, [], root), (False, ("bad_spec",))))
+
+    def test_spec_text_hostile(self):
+        root = self.root()
+
+        def one(v):
+            got = sg.check(v, [], root)
+            self.assertFalse(got.ok)
+            self.assertNotIn("internal_error", got.reasons)
+        each(self, HOSTILE_TEXT, one)
+
+    def test_spec_too_large_chars_and_bytes(self):
+        root = self.root()
+        self.assertEqual(sg.check("a" * (sg.MAX_PROMPT + 1), [], root).reasons, ("too_large",))
+        self.assertEqual(sg.check("\u00e9" * (sg.MAX_PROMPT // 2 + 1), [], root).reasons, ("too_large",))
+        self.assertTrue(sg.check(decl() + "a" * (sg.MAX_PROMPT - 40), [], root).ok)
+
+    def test_owned_type(self):
+        root = self.root()
+        each(self, list(HOSTILE_NUMBERS) + ["a.py", {"a.py": 1}, None],
+             lambda v: self.assertEqual(sg.check(decl(), v, root).reasons, ("bad_owned",)))
+
+    def test_owned_bad_entries(self):
+        root = self.root()
+        cases = [["x.md (new)"] * 201, ["a" * 201], ["a\x00b"], [1], ["CON"], ["nul.txt"], ["x/COM1 (new)"],
+                 ["a/../b"], ["a/./b"], ["a//b"], ["a/b."], ["a b"], ["/abs"], ["C:/x"]]
+        each(self, cases, lambda v: self.assertEqual(sg.check(decl(), v, root).reasons, ("bad_owned",)))
+        self.assertTrue(sg.check(decl(), ["x.md (new)"] * 200, root).ok)
+        self.assertTrue(sg.check(decl(), ["", " "], root).ok)
+
+    def test_owned_hostile(self):
+        root = self.root()
+
+        def one(v):
+            got = sg.check(decl(), [v], root)
+            self.assertFalse(got.ok)
+            self.assertNotIn("internal_error", got.reasons)
+        each(self, list(HOSTILE_PATH_PARTS) + list(HOSTILE_TEXT), one)
+
+    def test_root(self):
+        tmp = self.root()
+        (tmp / "f.txt").write_text("x", encoding="utf-8")
+        bad = list(HOSTILE_NUMBERS) + [None, "", "a\x00b", str(tmp / "nope"), str(tmp / "f.txt"),
+                                       "\\\\server\\share", "//server/share"]
+        each(self, bad, lambda v: self.assertEqual(sg.check(decl(), [], v).reasons, ("bad_root",)))
+        each(self, HOSTILE_PATH_PARTS,
+             lambda v: self.assertNotIn("internal_error", sg.check(decl(), [], v).reasons))
+        self.assertTrue(sg.check(decl(), [], str(tmp)).ok)
+
+
+class DeclarationTests(Base):
+    def v(self, spec: str):
+        return self.run_check(spec, [])
+
+    def test_neg1_unknown_name(self):
+        self.refused(self.v(decl("face_shell.alow")), "unknown_guard: 'face_shell.alow'")
+        self.refused(self.v(decl("Tokens")), "unknown_guard: 'Tokens'")
+
+    def test_neg2_missing_line(self):
+        self.assertEqual(self.v("SPEC (X): no machine line\n").reasons, ("no_declaration",))
+        self.assertEqual(self.v("  " + decl()).reasons, ("no_declaration",))
+        self.assertEqual(self.v("DOKUNULAN KORUMALAR yok\n").reasons, ("no_declaration",))
+
+    def test_two_lines(self):
+        self.assertEqual(self.v(decl() + decl()).reasons, ("two_declarations",))
+
+    def test_yok_with_names(self):
+        self.assertEqual(self.v(decl("yok", "tokens")).reasons, ("yok_with_names",))
+
+    def test_bad_declaration(self):
+        self.assertEqual(self.v(D + "\n").reasons, ("bad_declaration",))
+        self.assertEqual(self.v(D + " tokens,,durations\n").reasons, ("bad_declaration",))
+        self.assertEqual(self.v(decl(*["tokens"] * 65)).reasons, ("bad_declaration",))
+
+    def test_token_lines(self):
+        self.assertEqual(self.v(decl() + "TOKEN: color.base\nTOKEN: space.4\n").reasons, ("two_token_lines",))
+        self.assertEqual(self.v(decl() + "TOKEN: Color.base\n").reasons, ("bad_token: 'Color.base'",))
+        self.assertEqual(self.v(decl() + "TOKEN: " + ", ".join(["color.base"] * 65) + "\n").reasons,
+                         ("bad_token: too many",))
+        self.assertTrue(self.v(decl() + "TOKEN: color.base, space.4\n").ok)
+
+
+class CheckTests(Base):
+    def test_neg3_test_file_not_owned(self):
+        got = self.run_check(decl("port.commands"), ["jarvis/face/port.py"])
+        self.refused(got, "guard_file_not_owned: tests/test_face_port.py")
+
+    def test_two_test_files_both_required(self):
+        got = self.run_check(decl("telegram.nowhere"), ["jarvis/talk_tgx.py (new)", "tests/test_telegram_client.py"])
+        self.refused(got, "guard_file_not_owned: tests/test_talk_tg_media_work.py")
+        self.assertNotIn("guard_file_not_owned: tests/test_telegram_client.py", got.reasons)
+
+    def test_neg4_owned_missing(self):
+        owned = ["jarvis/face/new_mod.py"]
+        self.refused(self.run_check(decl(), owned, {"jarvis/face/new_mod.py": None}),
+                     "owned_missing: jarvis/face/new_mod.py")
+
+    def test_neg5_yok_with_new_face_module(self):
+        self.refused(self.run_check(decl(), ["jarvis/face/x.py (new)"]), "guard_missing: face_shell.allow")
+
+    def test_neg6_unknown_token(self):
+        got = self.run_check(decl() + "TOKEN: color.nope\n", ["docs/x.md (new)"])
+        self.assertEqual(got.reasons, ("unknown_token: color.nope",))
+
+    def test_tokens_py_owned_skips_token_check(self):
+        got = self.run_check(decl("tokens") + "TOKEN: color.nope\n", [sg.TOKENS_PY, "tests/test_face_tokens.py"],
+                             {sg.TOKENS_PY: "x = 1\n"})
+        self.assertFalse([r for r in got.reasons if r.startswith(("unknown_token", "reader_failed"))], got)
+
+    def test_space_alias(self):
+        self.assertTrue(self.run_check(decl() + "TOKEN: space.space_8, space.4\n", []).ok)
+        self.assertEqual(self.run_check(decl() + "TOKEN: space.space_12\n", []).reasons,
+                         ("unknown_token: space.space_12",))
+
+    def test_guard_extra(self):
+        got = self.run_check(decl("tokens"), ["docs/x.md (new)", "tests/test_face_tokens.py"])
+        self.assertEqual(got.reasons, ("guard_extra: tokens",))
+
+    def test_every_dictionary_glob(self):
+        for name, (_, globs) in sg.DICT.items():
+            if not globs:
+                continue
+            sample = globs[0].replace("**/", "").replace("*", "x")
+            with self.subTest(name=name, sample=sample):
+                self.refused(self.run_check(decl(), [sample + " (new)"]), "guard_missing: " + name)
+
+    def test_protected_paths(self):
+        for p in ("data/x.db (new)", "a/.jarvis/k (new)", ".env.local (new)", "uv.lock", "Data/y (new)"):
+            with self.subTest(p=p):
+                got = self.run_check(decl("protected_paths"), [p])
+                self.refused(got, "protected_path: " + p.replace(" (new)", ""))
+        self.assertTrue(self.run_check(decl("protected_paths"), ["docs/x.md (new)"]).ok)
+        self.assertTrue(self.run_check(decl(), ["docs/data/x.md (new)"]).ok)
+
+    def test_face_port_exempt_by_import(self):
+        for src in ("from jarvis.face import port\n", "from . import port\n", "import jarvis.face.port as p\n",
+                    "from jarvis.face.port import COMMANDS\n"):
+            with self.subTest(src=src):
+                got = self.run_check(decl(), ["jarvis/face/foo.py"], {"jarvis/face/foo.py": src})
+                self.refused(got, "guard_missing: face_port.exempt")
+        got = self.run_check(decl(), ["jarvis/face/port.py"], {"jarvis/face/port.py": "from . import port\n"})
+        self.assertNotIn("guard_missing: face_port.exempt", got.reasons)
+
+    def test_face_port_exempt_by_table(self):
+        table = 'EXEMPT = frozenset({REPO / "jarvis" / "face" / "app.py", "jarvis/face/qml/A.qml"})\n'
+        for p in ("jarvis/face/app.py", "jarvis/face/qml/A.qml"):
+            with self.subTest(p=p):
+                got = self.run_check(decl(), [p], {sg.FACE_PORT_TEST: table})
+                self.refused(got, "guard_missing: face_port.exempt")
+
+    def test_talk_home_consumers(self):
+        got = self.run_check(decl(), ["jarvis/foo.py"], {"jarvis/foo.py": "from jarvis import " + TH + "\n"})
+        self.refused(got, "guard_missing: " + TH + ".consumers")
+        self.refused(self.run_check(decl(), ["jarvis/talk_stt.py"]), "guard_missing: " + TH + ".consumers")
+        self.assertNotIn("guard_missing: " + TH + ".consumers", self.run_check(decl(), ["jarvis/zz.py"]).reasons)
+
+    def test_backlog_writers(self):
+        self.refused(self.run_check(decl(), ["build/conveyor/backlog.json (new)"]), "guard_missing: backlog.crlf")
+        got = self.run_check(decl(), ["scripts/w.py"], {"scripts/w.py": 'P = "build/conveyor/backlog.json"\n'})
+        self.refused(got, "guard_missing: backlog.crlf")
+        self.assertTrue(self.run_check(decl(), ["scripts/w.py"]).ok)
+
+    def test_case_folding(self):
+        self.refused(self.run_check(decl(), ["Jarvis/Face/Port.py"]), "guard_missing: port.commands")
+        got = self.run_check(decl("tokens"), ["jarvis/face/qml/X.qml (new)", "TESTS/test_face_tokens.py"])
+        self.assertTrue(got.ok, got)
+
+
+class ReaderFailureTests(Base):
+    FACE = ["jarvis/face/qml/X.qml (new)"]
+
+    def fails(self, spec, owned, overrides, reason):
+        self.refused(self.run_check(spec, owned, overrides), "reader_failed: " + reason)
+
+    def test_face_port_reader(self):
+        for body in (None, "def (\n", "x = 1\n", "EXEMPT = {foo()}\n", b"\xff\xfe"):
+            with self.subTest(body=body):
+                self.fails(decl("tokens"), self.FACE, {sg.FACE_PORT_TEST: body}, sg.FACE_PORT_TEST)
+
+    def test_talk_home_reader(self):
+        for body in (None, "x = 1\n", 'self._users(REPO / "jarvis"), []\n', "def (\n"):
+            with self.subTest(body=body):
+                self.fails(decl("tokens"), self.FACE, {sg.TALK_HOME_TEST: body}, sg.TALK_HOME_TEST)
+
+    def test_tokens_reader(self):
+        for body in (None, "def (\n", "x = 1\n", "TOKENS = {**A}\n", 'TOKENS = {"c": {**A}}\n',
+                     'TOKENS = {"s": {str(n): n for n in (4,) if n}}\n'):
+            with self.subTest(body=body):
+                self.fails(decl() + "TOKEN: color.base\n", [], {sg.TOKENS_PY: body}, sg.TOKENS_PY)
+
+    def test_owned_source_reader(self):
+        for body in ("def (\n", b"\xff\xfe"):
+            with self.subTest(body=body):
+                self.fails(decl(), ["scripts/x.py"], {"scripts/x.py": body}, "scripts/x.py")
+
+    def test_oversize_guard_file(self):
+        root = self.root(self.FACE)
+        os.truncate(root / sg.FACE_PORT_TEST, sg.MAX_GUARD + 1)
+        self.refused(sg.check(decl("tokens"), self.FACE, root), "reader_failed: " + sg.FACE_PORT_TEST)
+
+
+class FixtureTests(Base):
+    STOPS = {
+        "JOBCARD1": ("talk_redact.importers", None, {}),
+        "BRAINVIEWSRV1B": (BF + ".users", None, {}),
+        "FACEATTCHIP1": ("tokens", "TOKEN: size.control_min, space.4", {}),
+        "KONTROLLISTE1": ("backlog.crlf", None, {"scripts/conveyor.py": 'BACKLOG = "build/conveyor/backlog.json"\n'}),
+    }
+
+    def test_acceptance1_stop_cases(self):
+        for lane, (missing, token_fix, over) in self.STOPS.items():
+            with self.subTest(lane=lane):
+                text = fill((FIX / ("stop_" + lane + ".md")).read_text(encoding="utf-8"))
+                owned = owned_of(text)
+                got = self.run_check(text, owned, over)
+                self.assertFalse(got.ok)
+                self.assertEqual([r for r in got.reasons if r.startswith("guard_")][:1], ["guard_missing: " + missing])
+                self.assertEqual([r for r in got.reasons if r.startswith("guard_missing")], ["guard_missing: " + missing])
+                if token_fix:
+                    self.assertIn("unknown_token: size.control", got.reasons)
+                    self.assertIn("unknown_token: space.3", got.reasons)
+                names = declared_of(text) + [missing]
+                fixed = redeclare(text, names)
+                if token_fix:
+                    fixed = "".join(token_fix + "\n" if x.startswith("TOKEN:") else x + "\n" for x in fixed.splitlines())
+                fixed_owned = with_files(owned, names)
+                good = self.run_check(fixed, fixed_owned, over)
+                self.assertTrue(good.ok, good)
+
+    def test_acceptance2_clean_specs(self):
+        text = fill((FIX / "clean_specs.md").read_text(encoding="utf-8"))
+        sections = [s for s in text.split("=== ") if s.strip()]
+        self.assertEqual(len(sections), 4)
+        for section in sections:
+            with self.subTest(section=section.splitlines()[0]):
+                got = self.run_check(section, owned_of(section))
+                self.assertTrue(got.ok, got)
+
+
+class RedosTests(Base):
+    def test_acceptance3_adversarial_megabyte(self):
+        root = self.root()
+        n = sg.MAX_PROMPT
+        specs = [
+            D + " " + "a," * ((n - 30) // 2),
+            D + " " + "a" * (n - 30),
+            D + " " + "a." * ((n - 30) // 2),
+            "TOKEN: " + "a." * ((n - 30) // 2),
+            "TOKEN: " + "a" * (n - 30) + ".",
+            "TOKEN: " + "a_" * ((n - 30) // 2) + "!",
+            (D[:-1] + "\n") * (n // len(D)),
+            "\n" * n,
+            "x" * n,
+            ("DOKUNULAN KORUMALAR: tokens, " * (n // 40))[:n],
+        ]
+        for i, spec in enumerate(specs):
+            with self.subTest(i=i):
+                self.assertLessEqual(len(spec.encode("utf-8")), n)
+                start = time.perf_counter()
+                got = sg.check(spec, ["jarvis/face/x.py (new)"], root)
+                self.assertLess(time.perf_counter() - start, 2.0)
+                self.assertFalse(got.ok)
+                self.assertNotIn("internal_error", got.reasons)
+
+
+class RealRepoTests(Base):
+    def test_main_tables_readable(self):
+        self.assertIsNotNone(sg._port_exempt(sg._read(REPO, sg.FACE_PORT_TEST)))
+        self.assertIsNotNone(sg._th_users(sg._read(REPO, sg.TALK_HOME_TEST)))
+        groups = sg._token_groups(sg._read(REPO, sg.TOKENS_PY))
+        self.assertIn("control_min", groups["size"])
+        self.assertTrue(sg._token_known(groups, "space", "4"))
+        self.assertTrue(sg.check(decl() + "TOKEN: space.space_4\n", ["docs/x.md (new)"], REPO).ok)
+
+
+class CliTests(Base):
+    def cli(self, args: list[str]):
+        with narrow_stdout() as out, contextlib.redirect_stderr(io.StringIO()):
+            code = sg.main(args)
+            out.flush()
+            return code, out.buffer.getvalue().decode("cp1252").replace("\r\n", "\n")
+
+    def prompt(self, body) -> tuple[Path, Path]:
+        root = self.root()
+        p = root / "PROMPT.md"
+        if isinstance(body, bytes):
+            p.write_bytes(body)
+        else:
+            p.write_text(body, encoding="utf-8")
+        return root, p
+
+    def test_ok_and_refused(self):
+        root, p = self.prompt(decl())
+        self.assertEqual(self.cli([str(p), "--owned", "docs/x.md (new),", "--root", str(root)]), (0, "OK\n"))
+        root, p = self.prompt("no line\n")
+        self.assertEqual(self.cli([str(p), "--owned", "", "--root", str(root)]), (1, "no_declaration\n"))
+        root, p = self.prompt(D + " k\u0131\n")
+        code, out = self.cli([str(p), "--owned", "", "--root", str(root)])
+        self.assertEqual((code, out), (1, "unknown_guard: 'k\\u0131'\n"))
+
+    def test_bad_input_exit_2(self):
+        root, p = self.prompt(decl())
+        self.assertEqual(self.cli([str(p), "--owned", "../x", "--root", str(root)]), (2, "bad_owned\n"))
+        self.assertEqual(self.cli([str(p), "--owned", "", "--root", str(root / "nope")]), (2, "bad_root\n"))
+        self.assertEqual(self.cli([str(root / "missing.md"), "--owned", "", "--root", str(root)]), (2, "bad_spec\n"))
+        self.assertEqual(self.cli([])[0], 2)
+        self.assertEqual(self.cli([str(p)])[0], 2)
+        root, p = self.prompt(b"\xff\xfe" + decl().encode())
+        self.assertEqual(self.cli([str(p), "--owned", "", "--root", str(root)]), (2, "bad_spec\n"))
+        root, p = self.prompt(decl())
+        os.truncate(p, sg.MAX_PROMPT + 1)
+        self.assertEqual(self.cli([str(p), "--owned", "", "--root", str(root)]), (2, "too_large\n"))
+
+    def test_closed_stdout_exit_2(self):
+        root, p = self.prompt(decl())
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        stream.close()
+        with contextlib.redirect_stdout(stream):
+            self.assertEqual(sg.main([str(p), "--owned", "", "--root", str(root)]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
