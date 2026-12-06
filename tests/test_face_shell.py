@@ -107,6 +107,8 @@ TALK_FLOW_FACE_NAMES = {"mic", "port"}  # FACETALK1: the dictation flow's two fa
 DICTATION_IMPORTS = {"collections", "time", "jarvis.face.port", "jarvis.talk_stt"}
 # FILEBLOB1 in-memory file store: one lock, the token source and the default clock; no port, disk, net or env.
 FILE_BLOBS_IMPORTS = {"secrets", "threading", "time"}
+# CONVRECEIPT1 control receipt reader: pure bytes in, no port, file, net, clock or datetime.
+CONV_RECEIPTS_IMPORTS = {"dataclasses": {"dataclass"}, "json": {"json"}, "re": {"re"}}
 
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
@@ -231,6 +233,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in DICTATION_IMPORTS and names == {module}
     if file_name == "file_blobs.py":  # FILEBLOB1: exactly "import <module>" of three stdlib modules
         return module in FILE_BLOBS_IMPORTS and names == {module}
+    if file_name == "conv_receipts.py":  # CONVRECEIPT1: exactly three pure stdlib imports
+        return CONV_RECEIPTS_IMPORTS.get(module) == names
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
@@ -378,6 +382,16 @@ class StaticTests(unittest.TestCase):
             self.assertFalse(_import_ok("file_blobs.py", module, {module}), module)
         self.assertFalse(_import_ok("file_blobs.py", "secrets", {"token_hex"}))
         self.assertFalse(_import_ok("file_blobs.py", "jarvis.face", {"port"}))
+
+    def test_conv_receipts_import_allowance_is_exact_and_scoped(self) -> None:  # CONVRECEIPT1
+        used = dict(_imports((FACE / "conv_receipts.py").read_text(encoding="utf-8")))
+        self.assertEqual(used, CONV_RECEIPTS_IMPORTS)
+        for module in ("socket", "os", "pathlib", "time", "datetime", "urllib.parse", "jarvis.face.port",
+                       "jarvis.conv_request", "jarvis.face.board"):
+            self.assertFalse(_import_ok("conv_receipts.py", module, {module}), module)
+        self.assertFalse(_import_ok("conv_receipts.py", "jarvis.face", {"port"}))
+        self.assertFalse(_import_ok("conv_receipts.py", "datetime", {"datetime"}))
+        self.assertFalse(_import_ok("conv_receipts.py", "dataclasses", {"dataclass", "field"}))
 
     def test_status_word_import_allowance_is_empty_and_scoped(self) -> None:
         for source in ("import math", "from math import sqrt", "from . import shell"):
