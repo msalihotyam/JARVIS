@@ -467,8 +467,10 @@ def _check(spec_text: object, owned_in: object, root_in: object) -> list[str]:
 
     reasons: list[str] = []
     # specs own files only: a directory matches no file glob and skips the code read (fail-open), so refuse it
-    reasons.extend("owned_directory: " + p.rstrip("/") for p, _ in owned
-                   if p.endswith("/") or os.path.isdir(root / p))
+    # a missing extensionless "(new)" entry may be a directory (prefix ownership): refuse, no file/dir heuristic
+    reasons.extend("owned_directory: " + p.rstrip("/") for p, new in owned
+                   if p.endswith("/") or os.path.isdir(root / p)
+                   or (new and not Path(p).suffix and not os.path.lexists(root / p)))
     # a symlink or junction alias names a guarded file by an unguarded path (F2 probe), so refuse any link on the way
     for p, _ in owned:
         lexical = root / p.rstrip("/")
