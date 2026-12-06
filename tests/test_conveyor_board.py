@@ -367,8 +367,9 @@ class AdversarialTests(TreeCase):
                   "message": {"id": "m1", "usage": {"input_tokens": -5, "output_tokens": -10 ** 6}}}]
         (live / "t.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n" + adversarial.deep_json() + "\n",
                                       encoding="utf-8")
+        os.utime(live / "t.jsonl", (NOW.timestamp(), NOW.timestamp()))  # frozen clock: mtime pinned to NOW
         board = board_mod.build(self.root, NOW, write_samples=False)
-        board_mod.lane_live(board, dt.datetime.now(board_mod.TZ))  # real clock: the transcript mtime is now
+        board_mod.lane_live(board, NOW)
         run1 = next(lane for lane in board["lanes"] if lane["id"] == "RUN1")
         self.assertEqual(run1["tokens"], {"out": 0, "total": 0, "tools": 0})
         self.assertEqual(board_mod.check(board), [])
