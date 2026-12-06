@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import sys
@@ -44,6 +45,7 @@ ALIVE_S = 180                 # status.updated_at within 3 min of now -> alive
 RATE_WINDOW_H = 3.0           # usage rate from the last ~3 h of samples
 RATE_MIN_SPAN_H = 1.0         # ... and only when they span at least 1 h
 SAMPLES_KEEP_H = 48
+SAMPLES_MAX_BYTES = 1 << 20    # read cap for usage_samples.jsonl (48 h of samples is ~25 KB)
 RESET_WEEKDAY, RESET_HOUR = 3, 22   # Salih 2026-10-14: the weekly limit renews Thursday 22:00 (+03:00)
 
 MAX_QUEUE, MAX_WAVES, MAX_EVENTS, MAX_ATTENTION, MAX_LANES, MAX_MEMBERS = 8, 6, 10, 10, 16, 40
@@ -367,10 +369,11 @@ def build(root, now, write_samples=True):
     samples_path = os.path.join(B, "pano", "usage_samples.jsonl")
     own = []
     try:
-        with open(samples_path, encoding="utf-8") as fh:
-            for line in fh:
+        with open(samples_path, "rb") as fh:
+            fh.seek(max(0, fh.seek(0, 2) - SAMPLES_MAX_BYTES))   # tail only: a cut first line is skipped below
+            for line in fh.read().splitlines():
                 try:
-                    o = json.loads(line)
+                    o = json.loads(line.decode("utf-8"))   # undecodable bytes drop this line only
                 except (ValueError, RecursionError):
                     continue
                 t, p = parse_time(as_dict(o).get("t")), num(as_dict(o).get("pct"))
@@ -395,8 +398,12 @@ def build(root, now, write_samples=True):
     if len(win) >= 2:
         span_h = (win[-1][0] - win[0][0]).total_seconds() / 3600
         if span_h >= RATE_MIN_SPAN_H:
-            rate = round(max(0.0, (win[-1][1] - win[0][1]) / span_h), 2)
-    projected = round(pct + rate * hours_to_reset) if (rate is not None and pct is not None) else None
+            r = max(0.0, (win[-1][1] - win[0][1]) / span_h)
+            rate = round(r, 2) if math.isfinite(r) else None   # huge finite samples can overflow to inf
+    projected = None
+    if rate is not None and pct is not None:
+        proj = pct + rate * hours_to_reset
+        projected = round(proj) if math.isfinite(proj) else None
     # Ajan Ofisi (Salih 2026-10-30, "kota daha doğru"): when the % was measured, from which lane family, and where
     # the pace plan says it should be now (latest pace event's pace_line). Read-only, usage fields only.
     meas_at, meas_src = None, None
@@ -548,9 +555,10 @@ def build(root, now, write_samples=True):
         item = {"id": clean_id(sid), "title": title_of(sid), "model": clean(s.get("model"), 20),
                 "effort": clean(s.get("effort"), 20), "tier": clean(s.get("tier"), 8)}
         if open_deps:
-            shown = [clean_id(d) for d in open_deps[:3]]
+            shown = [c for c in (clean_id(d) for d in open_deps[:3]) if c]   # a blank id is dropped, counted in +N
+            extra = len(open_deps) - len(shown)
             item.update(state="waiting", wait_on=shown, conflict=None,
-                        why=clean("bekliyor: " + ", ".join(shown) + (f" +{len(open_deps) - 3}" if len(open_deps) > 3 else ""), 120))
+                        why=clean("bekliyor: " + ", ".join(shown) + (f" +{extra}" if extra else ""), 120))
             waiting.append(item)
         else:
             mine = [norm_file(f) for f in as_list(s.get("files")) if isinstance(f, str)]
@@ -580,8 +588,9 @@ def build(root, now, write_samples=True):
             continue
         members = []
         for d in as_list(s.get("depends_on")):
-            if isinstance(d, str) and not d.upper().startswith("INT") and d not in [m["id"] for m in members]:
-                members.append({"id": clean_id(d), "state": member_state(d)})
+            cid = clean_id(d) if isinstance(d, str) and not d.upper().startswith("INT") else None
+            if cid and d not in [m["id"] for m in members]:   # a blank id is dropped
+                members.append({"id": cid, "state": member_state(d)})
         members = members[:MAX_MEMBERS]
         n_done = sum(1 for m in members if m["state"] == "done")
         waves.append({"id": clean_id(sid), "running": running(sid), "members": members,

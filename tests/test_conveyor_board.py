@@ -7,6 +7,7 @@ import datetime as dt
 import importlib.util
 import io
 import json
+import math
 import os
 import tempfile
 import types
@@ -525,6 +526,96 @@ class CtlReceiptTests(TreeCase):
 
     def test_control_receipts_absent_is_empty(self):
         self.assertEqual(board_mod.build(self.root, NOW, write_samples=False)["control_receipts"], [])
+
+
+class HardeningTests(TreeCase):
+    """PANOBOARDHARD1: one bad value (blank dep id, overflowing pace, undecodable sample line) is dropped, the
+    rest of the board is still written and passes check()."""
+
+    SAMPLE_LINES = (b'{"t": "2026-12-03T10:00:00+03:00", "pct": 20}',
+                    b'{"t": "2026-12-03T11:00:00+03:00", "pct": 30}')
+
+    def board(self):
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board_mod.check(board), [])
+        return board
+
+    def put_backlog(self, slices):
+        (self.conv / "backlog.json").write_text(json.dumps({"slices": slices}), encoding="utf-8")
+
+    def put_samples(self, data):
+        Path(self.root, "build", "pano", "usage_samples.jsonl").write_bytes(data)
+
+    def test_blank_depends_on_is_dropped_in_queue_and_waves(self):
+        def one(blank):
+            self.put_backlog([{"id": "Q2", "title": "q two", "approved": True, "depends_on": [blank]},
+                              {"id": "Q3", "title": "q three", "approved": True, "depends_on": ["A", blank, "B", "C"]},
+                              {"id": "INT9", "title": "int nine", "approved": True,
+                               "depends_on": [blank, "RUN1", blank, "DONE1"]}])
+            board = self.board()
+            queue = {q["id"]: q for q in board["queue"]}
+            self.assertEqual(set(queue), {"Q2", "Q3", "INT9"})
+            self.assertEqual(queue["Q2"]["wait_on"], [])
+            self.assertEqual(queue["Q3"]["wait_on"], ["A", "B"])
+            self.assertTrue(queue["Q3"]["why"].endswith("+2"), queue["Q3"]["why"])  # the blank is still counted
+            self.assertEqual(queue["INT9"]["wait_on"], ["RUN1"])
+            wave = next(w for w in board["waves"] if w["id"] == "INT9")
+            self.assertEqual([m["id"] for m in wave["members"]], ["RUN1", "DONE1"])
+
+        adversarial.each(self, ("", "  ", "\t"), one)
+
+    def test_overflowing_pace_gives_no_rate_and_no_projection(self):
+        def one(pair):
+            lo, hi = pair
+            pace = [{"event": "pace", "usage_pct": lo, "ts": "2026-12-03T10:00:00"},
+                    {"event": "pace", "usage_pct": hi, "ts": "2026-12-03T11:59:30"}]
+            (self.conv / "events.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in [*EVENTS[:1], *pace]) + "\n", encoding="utf-8")
+            usage = self.board()["usage"]
+            self.assertIsNone(usage["projected_pct_at_reset"])
+            rate = usage["rate_pct_per_h"]
+            self.assertTrue(rate is None or math.isfinite(rate), rate)
+
+        adversarial.each(self, ((-1e308, 1e308), (0, 1e308), (-1e308, 40)), one)
+
+    def test_finite_pace_keeps_rate_and_projection(self):
+        (self.conv / "events.jsonl").write_text(json.dumps(
+            {"event": "pace", "usage_pct": 20, "ts": "2026-12-03T10:00:00"}) + "\n", encoding="utf-8")
+        usage = self.board()["usage"]
+        span_h = (board_mod.parse_time("2026-12-03T11:59:00") - board_mod.parse_time("2026-12-03T10:00:00")
+                  ).total_seconds() / 3600
+        rate = round(20 / span_h, 2)
+        self.assertEqual(usage["rate_pct_per_h"], rate)
+        self.assertEqual(usage["projected_pct_at_reset"], round(40 + rate * usage["hours_to_reset"]))
+
+    def test_undecodable_sample_line_is_skipped(self):
+        (self.conv / "events.jsonl").write_text("", encoding="utf-8")
+        self.put_samples(b"\n".join(self.SAMPLE_LINES) + b"\n")
+        want = self.board()["usage"]
+        self.assertIsNotNone(want["rate_pct_per_h"])  # the two valid samples make the rate
+
+        def one(bad):
+            self.put_samples(self.SAMPLE_LINES[0] + b"\n" + bad + b"\n" + self.SAMPLE_LINES[1] + b"\n")
+            self.assertEqual(self.board()["usage"], want)
+            with mock.patch.object(board_mod, "dt", FROZEN_DT):
+                code, out, err = self.run_main([self.root, "--no-samples"])
+            self.assertEqual(code, 0, err)
+            board = json.loads(out)
+            self.assertEqual(board_mod.check(board), [])
+            self.assertEqual(board["usage"]["rate_pct_per_h"], want["rate_pct_per_h"])
+
+        adversarial.each(self, (b"\xff\xfe\xfd", b'{"t": "2026-12-03T10:30:00+03:00", "pct": 25, "x": "\xc3"}',
+                                b"\xed\xa0\x80", b"\x80" * 70000), one)
+
+    def test_samples_read_is_capped_to_the_tail(self):
+        (self.conv / "events.jsonl").write_text("", encoding="utf-8")
+        tail = b"\n".join(self.SAMPLE_LINES) + b"\n"
+        self.put_samples(tail)
+        want = self.board()["usage"]
+        head = b'{"t": "2026-12-03T09:30:00+03:00", "pct": 0}\n' + b"x" * 1000 + b"\n"
+        self.put_samples(head + tail)
+        with mock.patch.object(board_mod, "SAMPLES_MAX_BYTES", len(tail) + 50):
+            self.assertEqual(self.board()["usage"], want)  # the 09:30 head sample is past the cap, never read
 
 
 if __name__ == "__main__":
