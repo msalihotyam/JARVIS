@@ -192,10 +192,15 @@ def _reason_ok(text):
     return _clean(r) and len(r) <= MAX_TEXT and any(ch.isalnum() for ch in r)
 
 
+def _report_lines(report):
+    # KONTROLLISTE4: only "\n" breaks a line, never splitlines() (U+2028, \x85, \x0b, \x1c... start no line); one "\r" per line goes
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in report.split("\n")]
+
+
 def _checklist_problem(report, want):
-    shown = [ln.strip() for ln in report.split("\n")]  # only "\n" breaks a line, as in report_problem
-    # a fullwidth or zero-width spoofed "CHECKLIST:" still counts as a line, so it cannot hide a second one
-    found = [ln for ln in shown if _fold(ln).startswith("CHECKLIST:")]
+    # a fullwidth or zero-width spoofed "CHECKLIST:" still counts as a line, so it cannot hide a second one;
+    # KONTROLLISTE4: Cf chars fold away before the strip, so "<U+200B> CHECKLIST:" counts too
+    found = [ln.strip() for ln in _report_lines(report) if _fold(ln).strip().startswith("CHECKLIST:")]
     if not found:
         return "missing CHECKLIST line"
     if len(found) > 1:
@@ -236,7 +241,7 @@ def report_problem(report_text, prompt_text):
     gated = any(i in prompt for i in _INSTRUCTIONS)
     if not gated and not _C13_RE.search(prompt):
         return None
-    lines = report.split("\n")  # only "\n" breaks a line: not U+2028, \x1c or \r; splitlines() parts are shorter
+    lines = _report_lines(report)  # only "\n" breaks a line: not U+2028, \x1c or \r; splitlines() parts are shorter
     if len(report) > MAX_CHECKED or max(map(len, lines)) > MAX_LINE:  # before any NFKC
         return f"report over {MAX_CHECKED} chars or a line over {MAX_LINE} chars"
     if gated:

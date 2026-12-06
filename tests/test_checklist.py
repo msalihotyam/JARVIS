@@ -540,6 +540,40 @@ class TestChecklistRealWording(unittest.TestCase):
         adversarial.each(self, adversarial.HOSTILE_TEXT, check)
 
 
+SEPARATORS = (" ", " ", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")  # str.splitlines() breaks on these
+ZERO_WIDTH = ("​", "﻿", "‎", "⁠", "­")  # category Cf
+
+
+class TestChecklistLineSplit(unittest.TestCase):
+    """KONTROLLISTE4: a report line ends only at "\\n" (one trailing "\\r" dropped); Cf chars fold away before the strip."""
+
+    why = TestChecklistReport.why
+
+    def test_negative_separator_does_not_start_a_checklist_line(self):  # negative 1, acceptance 1
+        self.assertEqual({unicodedata.category(z) for z in ZERO_WIDTH}, {"Cf"})
+        self.assertTrue(all(len(f"a{s}b".splitlines()) == 2 for s in SEPARATORS))
+        adversarial.each(self, SEPARATORS, lambda s: self.assertEqual(
+            self.why(f"STATUS: PASS\nprose{s}CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİM\n"), "missing CHECKLIST line"))
+        # nor a hidden second one: the line after the separator is prose, the real line stands alone
+        adversarial.each(self, SEPARATORS, lambda s: self.assertIsNone(self.why(f"{GOOD}prose{s}CHECKLIST: CK01 OK\n")))
+
+    def test_negative_zero_width_prefixed_second_line(self):  # negative 2, acceptance 2 (CDX-KONTROLLISTE2RFIX2 F2)
+        prefixes = [z + w for z in ZERO_WIDTH for w in (" ", "\t", " ", "  ")] + [" " + z + " " for z in ZERO_WIDTH]
+        adversarial.each(self, prefixes, lambda p: self.assertEqual(
+            self.why(f"{GOOD}{p}CHECKLIST: CK01 OK\n"), "two CHECKLIST lines"))
+        adversarial.each(self, prefixes, lambda p: self.assertEqual(
+            self.why(f"{p}CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİM\n"), "CHECKLIST line not plain ASCII"))
+
+    def test_negative_crlf_report_same_as_lf(self):  # negative 4
+        reports = [GOOD, GOOD.replace("ÖZDENETİM", "OZDENETIM"), GOOD + "CHECKLIST: CK01 OK\n",
+                   GOOD.replace(", CK05 NA (no byte path here)", ""), "STATUS: PASS\nÖZDENETİM\n",
+                   GOOD.replace("ÖZDENETİM", "SELF"), GOOD + "​ CHECKLIST: CK01 OK\n",
+                   "CHECKLIST: CK01 OK, CK05 NA (x)\nÖZDENETİM: ...\n", GOOD + "x" * checklist.MAX_LINE + "\n"]
+        adversarial.each(self, reports, lambda r: self.assertEqual(self.why(r.replace("\n", "\r\n")), self.why(r)))
+        self.assertIsNone(self.why((GOOD + "x" * checklist.MAX_LINE + "\n").replace("\n", "\r\n")))  # "\r" not counted
+        self.assertEqual(self.why(GOOD + "x" * checklist.MAX_LINE + "\r\r\n"), CAPPED)  # only one "\r" goes
+
+
 class TestChecklistPure(unittest.TestCase):
     """A4: checklist.py is pure - stdlib only, no network, no process, no model, file read only."""
 
