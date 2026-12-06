@@ -139,8 +139,10 @@ class TestChecklistMatch(unittest.TestCase):
 
     def test_instruction_is_one_fixed_line(self):  # KONTROLLISTE2 acceptance 1
         self.assertEqual(checklist.INSTRUCTION,
-                         'Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above'
-                         ' (OK or NA with a reason). Reviewers: verify each entry; a false OK is a finding.')
+                         'Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above (OK or NA with a reason).'
+                         ' Exact form: entries "CKnn OK" or "CKnn NA (reason)" joined by ", "; text after OK or NA is allowed,'
+                         ' and a comma starts a new entry only when an id and a space follow it.'
+                         ' Reviewers: verify each entry; a false OK is a finding.')  # KONTROLLISTE3
         self.assertEqual(checklist.HEADER, "KONTROL (değişikliğe göre):")
         self.assertEqual(checklist.block([self.A]).splitlines()[-1], checklist.INSTRUCTION)
 
@@ -400,6 +402,88 @@ class TestChecklistReport(unittest.TestCase):
             with self.subTest(bad=bad[:10]):
                 out = self.why(f"CHECKLIST: CK01 OK, CK05 NA ({bad})\nÖZDENETİM\n")
                 self.assertEqual(out, "CK05 NA without reason")
+
+
+# KONTROLLISTE3: two CHECKLIST lines real lanes wrote, with their prompts' ids
+FACE = ("CK01 OK owned files only, CK02 OK no new imports in local_service/net_client (test_face_shell green),"
+        " CK05 OK typed refusals, no public raise, CK07 OK tests use tests.adversarial, temp dirs and fakes only,"
+        " CK08 OK no disk/log in fetch paths (static test), CK09 OK no network/live call (scripted opener),"
+        " CK10 OK race test FetchRaceTests, CK11 OK duration record added, scripts/test_durations.json untouched,"
+        " CK12 OK callers listed above")
+FACE_IDS = ("CK01", "CK02", "CK05", "CK07", "CK08", "CK09", "CK10", "CK11", "CK12")
+SPEC = ("CK05 OK (scripts/test_durations.d/SPECGUARDPOL1.json added, test_durations.json untouched),"
+        " CK09 OK (MAX_LS cap kept, read capped at MAX_LS+1, utf-8 decode fails closed; no files from other processes"
+        " are read), CK11 OK (no data/, jarvis.db, uv.lock or .env* touched; tests use temp dirs and fakes),"
+        " CK12 OK (deadline patched through sg.LS_TIMEOUT; no elapsed-time assert)")
+SPEC_IDS = ("CK05", "CK09", "CK11", "CK12")
+
+
+class TestChecklistRealWording(unittest.TestCase):
+    """KONTROLLISTE3: text after OK/NA is allowed; each injected id is still answered exactly once."""
+    why = TestChecklistReport.why
+
+    def line(self, entries, prompt=PROMPT):
+        return self.why(f"STATUS: PASS\nCHECKLIST: {entries}\nÖZDENETİM:\n  GİRDİ: x\n", prompt)
+
+    def test_real_lane_lines_pass(self):  # acceptance 4
+        for text, ids in ((FACE, FACE_IDS), (SPEC, SPEC_IDS)):
+            with self.subTest(text=text[:20]):
+                prompt = "TASK\n\n" + checklist.block(_items(*ids)) + "\n"
+                self.assertIsNone(self.line(text, prompt))
+                self.assertEqual(self.line(text.replace("CK05 OK", "CK05 maybe"), prompt), "bad CHECKLIST entry")
+                self.assertEqual(self.line(text + ", CK05 OK", prompt), "duplicate id CK05")
+
+    def test_text_after_ok_and_na_passes(self):  # acceptance 1
+        adversarial.each(self, [
+            "CK01 OK owned files, only (a, b; c), CK05 OK",
+            "CK01 OK., CK05 OK,",
+            "CK01 OK,CK05 OK",
+            "CK01 OK (see CK05), CK05 OK",
+            "CK01 OK, CK05 NA (no byte path, no file, nothing)",
+            "CK01 OK, CK05 NA no byte path, no file",
+            "CK01 OK, CK05 NA: no byte path",
+            "CK05 NA (" + "x" * 200 + "), CK01 OK",
+            "CK05 NA " + "x" * 200 + ", CK01 OK",
+        ], lambda e: self.assertIsNone(self.line(e)))
+
+    def test_still_refused(self):  # acceptance 2 and negatives 1-4
+        one = "TASK\n\n" + checklist.block(_items("CK01")) + "\n"
+        self.assertEqual(self.line("CK01 OK, CK01 OK", one), "duplicate id CK01")  # negative 1
+        self.assertEqual(self.line("CK01 OK, CK09 OK", one), "unknown id CK09")  # negative 2
+        self.assertEqual(self.line("CK01 OK", PROMPT), "missing id CK05")
+        cases = {
+            "CK01 OK, CK05 NA": "CK05 NA without reason",  # negative 3
+            "CK01 OK, CK05 NA ,": "CK05 NA without reason",
+            "CK01 OK, CK05 NA (-)": "CK05 NA without reason",
+            "CK01 OK, CK05 NA (\u200b)": "CK05 NA without reason",
+            "CK01 OK, CK05 NA " + "x" * 201: "CK05 NA without reason",
+            "CK01 OK, CK05 maybe": "bad CHECKLIST entry",  # negative 4
+            "CK01 OK, CK05 OKAY": "bad CHECKLIST entry",
+            "CK01 OK, CK05 NAH no": "bad CHECKLIST entry",
+            "CK01 OK, CK05": "bad CHECKLIST entry",
+            "CK01 OK (x, CK05), CK05 OK": "bad CHECKLIST entry",  # an id glued to a comma never hides in free text
+            "CK01 OK, CK\uff105 OK, CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK " + "x" * checklist.MAX_LINE + ", CK05 OK": CAPPED,
+        }
+        adversarial.each(self, list(cases), lambda e: self.assertEqual(self.line(e), cases[e]))
+        self.assertEqual(self.why(GOOD + "CHECKLIST: CK01 OK, CK05 OK\n"), "two CHECKLIST lines")
+
+    def test_u2028_inside_the_line_is_not_a_second_line(self):  # negative 5, CDX-KONTROLLISTE2RFIX2 F1
+        self.assertEqual(self.line("CK01 OK\u2028CHECKLIST: CK05 OK"), "missing id CK05")
+        self.assertIsNone(self.line("CK01 OK note\u2028more, CK05 OK"))
+        self.assertEqual(self.line("CK01 OK, CK05 NA (a\u2028b)"), "CK05 NA without reason")
+
+    def test_prompt_with_the_old_instruction_is_still_gated(self):  # restart with an in-flight prompt
+        old = ("TASK\n\n" + checklist.HEADER + "\nCK01: a\nCK05: b\n" + checklist._LEGACY_INSTRUCTION + "\n")
+        self.assertEqual(self.why("STATUS: PASS\nÖZDENETİM\n", old), "missing CHECKLIST line")
+        self.assertIsNone(self.why(GOOD, old))
+        self.assertEqual(self.line("CK01 OK, CK05 NA", old), "CK05 NA without reason")
+
+    def test_hostile_free_text_never_raises(self):
+        def check(t):
+            for e in (f"CK01 OK {t}, CK05 OK", f"CK01 OK, CK05 NA {t}", f"CK01 OK, CK05 NA ({t})", f"CK01 OK, {t}"):
+                self.line(e)  # why() asserts a refusal is one line of 1..200 chars
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
 
 
 class TestChecklistPure(unittest.TestCase):

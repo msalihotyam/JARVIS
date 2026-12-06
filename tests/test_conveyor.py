@@ -13695,7 +13695,9 @@ class TestChecklistDispatch(Base):
     ITEM = {"id": "CK09", "globs": ["scripts/*.py"], "text": "validate bytes", "source": "test"}
     HEAD = "@jarvis lane=A model=sonnet effort=medium base=main\n"  # the header dispatch adds
     BLOCK = ("KONTROL (değişikliğe göre):\nCK09: validate bytes\nReport: one line \"CHECKLIST: CK01 OK, CK05 NA (reason)\""
-             " naming every id above (OK or NA with a reason). Reviewers: verify each entry; a false OK is a finding.\n")
+             " naming every id above (OK or NA with a reason). Exact form: entries \"CKnn OK\" or \"CKnn NA (reason)\""
+             " joined by \", \"; text after OK or NA is allowed, and a comma starts a new entry only when an id and a space"
+             " follow it. Reviewers: verify each entry; a false OK is a finding.\n")
 
     def triggers(self, data):
         d = self.root / "dev" / "checklist"

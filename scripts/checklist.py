@@ -137,13 +137,22 @@ def block(matched):
 
 # KONTROLLISTE2: the lane's report answers the block; chain_step refuses the review step until it does.
 INSTRUCTION = ('Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above (OK or NA with a reason).'
+               ' Exact form: entries "CKnn OK" or "CKnn NA (reason)" joined by ", "; text after OK or NA is allowed,'
+               ' and a comma starts a new entry only when an id and a space follow it.'
                ' Reviewers: verify each entry; a false OK is a finding.')
+# KONTROLLISTE3: prompts dispatched before the new INSTRUCTION are still gated after a conveyor restart
+_LEGACY_INSTRUCTION = ('Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above'
+                       ' (OK or NA with a reason). Reviewers: verify each entry; a false OK is a finding.')
+_INSTRUCTIONS = (INSTRUCTION, _LEGACY_INSTRUCTION)
 MAX_REPORT = 1 << 20  # conveyor.REPORT_PIN_MAX, the cap on a report the chain reads
 # KONTROLLISTE2RFIX2: NFKC is superlinear on one long string ("ﷺ" * 1M took 187 s), so a gated report is
 # checked only when it and each "\n" line are small; real reports stay under 54k chars and 2.5k per line.
 MAX_CHECKED = 128 * 1024
 MAX_LINE = 4096
-_ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA(?: \((.*)\))?)")  # strict ASCII: a fullwidth or zero-width id never matches
+# KONTROLLISTE3: an entry is an id, OK or NA, then free text; strict ASCII, a fullwidth or zero-width id never matches
+_ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA)(?!\w)(.*)", re.S)  # "OK." and "OK (x)" pass, "OKAY" does not
+_SPLIT_RE = re.compile(r", *(?=CK[0-9]{2} )")  # only a comma before an id token ends an entry
+_HIDDEN_ID_RE = re.compile(r",\s*CK[0-9]{2}")  # on the folded text: a comma before an id that did not split
 _BLOCK_ID_RE = re.compile(r"(CK[0-9]{2}): ")
 # The ÖZDENETİM block header: the word starts the line (after optional markdown markers) and ends there
 # or before a non-word char, so the word inside an NA reason, in prose or with a Turkish suffix is not a header.
@@ -155,7 +164,7 @@ _C13_RE = re.compile(r"\bC13\b|ÖZDENETİM")
 def _prompt_ids(prompt):
     """Ids of the injected block, read from its lines between HEADER and INSTRUCTION."""
     lines = prompt.splitlines()
-    end = max((n for n, ln in enumerate(lines) if ln == INSTRUCTION), default=-1)
+    end = max((n for n, ln in enumerate(lines) if ln in _INSTRUCTIONS), default=-1)
     start = max((n for n, ln in enumerate(lines[:end]) if ln == HEADER), default=-1) if end > 0 else -1
     if start < 0:
         return None
@@ -163,11 +172,23 @@ def _prompt_ids(prompt):
     return ids if len(ids) == end - start - 1 and len(set(ids)) == len(ids) else None
 
 
+def _fold(s):
+    return "".join(ch for ch in unicodedata.normalize("NFKC", s) if unicodedata.category(ch) != "Cf")
+
+
+def _reason_ok(text):
+    """An NA reason: free text or "(...)", 1..MAX_TEXT chars after NFKC, no control or separator chars,
+    at least one letter or digit ("NA ," or "NA (-)" is no reason)."""
+    r = unicodedata.normalize("NFKC", text).strip()
+    if r.startswith("(") and r.endswith(")"):
+        r = r[1:-1].strip()
+    return _clean(r) and len(r) <= MAX_TEXT and any(ch.isalnum() for ch in r)
+
+
 def _checklist_problem(report, want):
-    shown = [ln.strip() for ln in report.splitlines()]
+    shown = [ln.strip() for ln in report.split("\n")]  # only "\n" breaks a line, as in report_problem
     # a fullwidth or zero-width spoofed "CHECKLIST:" still counts as a line, so it cannot hide a second one
-    found = [ln for ln in shown if "".join(ch for ch in unicodedata.normalize("NFKC", ln)
-                                           if unicodedata.category(ch) != "Cf").startswith("CHECKLIST:")]
+    found = [ln for ln in shown if _fold(ln).startswith("CHECKLIST:")]
     if not found:
         return "missing CHECKLIST line"
     if len(found) > 1:
@@ -175,13 +196,13 @@ def _checklist_problem(report, want):
     if not found[0].startswith("CHECKLIST:"):
         return "CHECKLIST line not plain ASCII"
     seen = []
-    # shortcut: entries split on "," so an NA reason cannot hold a comma; quote reasons if lanes need one.
-    for entry in found[0][len("CHECKLIST:"):].split(","):
+    for entry in _SPLIT_RE.split(found[0][len("CHECKLIST:"):].strip()):
         m = _ENTRY_RE.fullmatch(entry.strip())
-        if not m:
+        # a spoofed or bare id after a comma did not split: refuse it rather than read it as free text
+        if not m or _HIDDEN_ID_RE.search(_fold(m[3])):
             return "bad CHECKLIST entry"
-        cid, why = m[1], m[3]
-        if m[2] != "OK" and (why is None or not _clean(why.strip()) or len(why) > MAX_TEXT):
+        cid = m[1]
+        if m[2] == "NA" and not _reason_ok(m[3]):
             return f"{cid} NA without reason"
         if cid in seen:
             return f"duplicate id {cid}"
@@ -205,12 +226,13 @@ def report_problem(report_text, prompt_text):
     report, prompt = str.__str__(report_text), str.__str__(prompt_text)  # a str subclass cannot override the reads
     if len(report) > MAX_REPORT or len(prompt) > MAX_REPORT:
         return "report or prompt too large"
-    if INSTRUCTION not in prompt and not _C13_RE.search(prompt):
+    gated = any(i in prompt for i in _INSTRUCTIONS)
+    if not gated and not _C13_RE.search(prompt):
         return None
     lines = report.split("\n")  # only "\n" breaks a line: not U+2028, \x1c or \r; splitlines() parts are shorter
     if len(report) > MAX_CHECKED or max(map(len, lines)) > MAX_LINE:  # before any NFKC
         return f"report over {MAX_CHECKED} chars or a line over {MAX_LINE} chars"
-    if INSTRUCTION in prompt:
+    if gated:
         want = _prompt_ids(prompt)
         if not want:
             return "prompt KONTROL block unreadable"
