@@ -60,6 +60,40 @@ def is_canonical_topics(value) -> bool:
     return pane_values.is_canonical_topics(value) and _floatless(value)
 
 
+_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız"})
+_JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
+JOB_RUNNING_CAP = 200  # FACEJOBS1: the service shows at most this many running jobs and counts the rest as skipped
+
+
+def _job_id_ok(value) -> bool:
+    """The JOBREG1 id rule: [A-Za-z0-9][A-Za-z0-9_.:-]{0,63}."""
+    return (type(value) is str and 0 < len(value) <= 64 and set(value) <= _TOPIC_CHARS
+            and value[0] in _ID_CHARS - {"_", ".", "-"})
+
+
+def _job_item_ok(item) -> bool:
+    if type(item) is not dict or type(item.get("state")) is not str:
+        return False
+    keys = set(item)
+    if keys != _JOB_KEYS and not (item["state"] == "durdurulamadı" and keys == _JOB_KEYS | {"reason"}):
+        return False
+    return (_job_id_ok(item["id"]) and type(item["kind"]) is str and 0 < len(item["kind"]) <= 32
+            and type(item["title"]) is str and len(item["title"]) <= 120 and item["state"] in _JOB_STATES
+            and type(item["stoppable"]) is bool and (item["parent"] is None or _job_id_ok(item["parent"]))
+            and ("reason" not in item or (type(item["reason"]) is str and len(item["reason"]) <= 80)))
+
+
+def is_canonical_jobs(value) -> bool:
+    """FACEJOBS1: None (no job source) or JOBVIEW1 output as is: skipped, running, done."""
+    if value is None:
+        return True
+    if type(value) is not dict or set(value) != {"skipped", "running", "done"}:
+        return False
+    skipped, running, done = value["skipped"], value["running"], value["done"]
+    return (type(skipped) is int and skipped >= 0 and type(running) is list and len(running) <= JOB_RUNNING_CAP
+            and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) for i in running + done))
+
+
 RING_STATES = ("idle", "listening", "understanding", "thinking", "speaking", "needs_you")
 MODES = ("sesli", "yazili")
 WINDOW_ROWS = {"ring": 0, "small": 30, "large": 200, "reader": 30, "full": 200}
@@ -102,12 +136,14 @@ COMMANDS = {
     "attach_blob": ("blob_id",),
     "detach": ("attachment_id",),
     "attachment_to_phone": ("attachment_id",),
+    "stop_job": ("job_id",),  # FACEJOBS1: view class, local and remote; no confirmation, no card
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
 DROPPED = {"transcripts": 0}  # bad transcript entries present() dropped; the cap trim is not counted
 DROPPED.update(board=0, remaining=0, topics=0)  # pane values present() had to clean (FACEPORTGAP3)
 DROPPED.update(topic_switch=0, recap=0)  # non-bool view flags present() turned into False (FACETOPICCMD1B)
+DROPPED.update(jobs=0)  # a jobs value that is not JOBVIEW1 output, turned into None (FACEJOBS1)
 _FLAGS = ("topic_switch", "recap")
 _PANES = (
     ("board", pane_values.board, pane_values.is_canonical_board),
@@ -177,13 +213,14 @@ class Transcript(_Record):
 class ViewModel(_Record):
     __slots__ = (
         "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
-        "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready", "speech",
+        "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready", "speech", "jobs",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
         "board": {}, "remaining": None, "topics": {"group": "", "topics": []},
         "topic_switch": False, "recap": False, "draft_chips": (), "phone_ready": False,
         "speech": None,  # VIEWDEV1: an empty private place; SPEAKPORT1 fills it
+        "jobs": None,  # FACEJOBS1: JOBVIEW1 output as is; None = no job source, nothing drawn
     }
 
     def __init__(self, *args, **kwargs):
@@ -198,9 +235,9 @@ class ViewModel(_Record):
 
 class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
-                 "attachment_id")
+                 "attachment_id", "job_id")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
-                 "topic_id": "", "attachment_id": ""}
+                 "topic_id": "", "attachment_id": "", "job_id": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -341,7 +378,7 @@ def _pane(name, value, normalize, canonical):
 
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
-            board=None, remaining=None, topics=None, topic_switch=False, recap=False):
+            board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
@@ -368,9 +405,12 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
             if type(flags[name]) is not bool:  # identity: an int 1 or a bool subclass is not True
                 DROPPED[name] += 1
                 flags[name] = False
+        if not is_canonical_jobs(jobs):
+            DROPPED["jobs"] += 1
+            jobs = None
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
-            open_cards, link, _transcripts(transcripts), *panes, **flags,
+            open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs,
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -430,6 +470,8 @@ def _command(command, view, origin):
         0 < len(args["topic_id"]) <= MAX_TOPIC_ID_CHARS and set(args["topic_id"]) <= _TOPIC_CHARS
     ):
         return Refusal("topic id must be 1-64 of A-Za-z0-9._:-")
+    if name == "stop_job" and not _job_id_ok(args["job_id"]):
+        return Refusal("job id must follow the job id rule")
     if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
     if name == "card_tap":

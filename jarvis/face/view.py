@@ -244,6 +244,7 @@ class FaceView(QObject):
     attachAvailableChanged = Signal()
     phoneReadyChanged = Signal()
     shotBusyChanged = Signal()
+    jobsChanged = Signal()  # FACEJOBS1
     _shoot = Signal()  # queued to _take: one later call on the UI thread
 
     def __init__(self, service, now, parent=None, *, shooter=None):
@@ -258,6 +259,7 @@ class FaceView(QObject):
         self._mode = self._address = self._reason = ""  # setConnection and the last service failure
         self._status = {}
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
+        self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
         self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
         self._cards, self._inflight, self.card_basis_calls = {}, set(), 0  # cardBasis: K7, counted only
@@ -398,7 +400,8 @@ class FaceView(QObject):
             for attr, signal, value in (
                     ("_board", self.boardChanged, board_view.to_face(getattr(vm, "board", None), now)),
                     ("_remaining", self.remainingChanged, remaining.to_view(getattr(vm, "remaining", None), now)),
-                    ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now))):
+                    ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now)),
+                    ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {}))):
                 if value != getattr(self, attr):
                     setattr(self, attr, value)
                     signal.emit()
@@ -493,6 +496,26 @@ class FaceView(QObject):
             if not known:
                 return self._refuse("unknown_topic")
             return self._submit(("topic", topic_id), {"name": "topic_open", "topic_id": topic_id}, "topic_busy")
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def stopJob(self, job_id):
+        """FACEJOBS1: Durdur on a running, stoppable job in face.jobs: port stop_job, one in flight per id."""
+        try:
+            running, done = self._jobs.get("running") or [], self._jobs.get("done") or []
+            if type(job_id) is not str:
+                return self._refuse("unknown_job")
+            if any(i.get("id") == job_id for i in done):
+                return None  # a finished job: no-op, nothing sent
+            item = next((i for i in running if i.get("id") == job_id), None)
+            if item is None:
+                return self._refuse("unknown_job")
+            if item.get("stoppable") is not True:
+                return self._refuse("not_stoppable")
+            if item.get("state") not in ("sürüyor", "durdurulamadı"):
+                return None  # already stopping or stopped: nothing sent
+            return self._submit(("job", job_id), {"name": "stop_job", "job_id": job_id}, "job_busy")
         except Exception:
             return self._refuse("internal")
 
@@ -997,6 +1020,7 @@ class FaceView(QObject):
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
+    jobs = Property("QVariantMap", lambda self: dict(self._jobs), notify=jobsChanged)  # FACEJOBS1
     topics = Property("QVariantMap", lambda self: {k: [dict(i) for i in v] if k == "items" else v for k, v in self._topics.items()},
                       notify=topicsChanged)  # items copied too: they are topicOpen's allow-list (flat dicts from to_face)
     cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)

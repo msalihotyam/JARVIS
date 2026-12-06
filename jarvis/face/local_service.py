@@ -19,11 +19,14 @@ import time
 from pathlib import Path
 
 import jarvis.face.board_src as board_src
+import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
-from jarvis.face.port import Refusal, ViewModel, common_view, device_view, is_device, present, validate
+from jarvis.face.port import (JOB_RUNNING_CAP, Refusal, ViewModel, common_view, device_view, is_device, present,
+                              validate)
+from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
 from jarvis.talk_focus import Action, Decision, Intent, Proposal
@@ -244,8 +247,9 @@ class LocalService:
     """view() / send(command) for the window; the core steps in one worker thread."""
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
-                 feed=None, feed_clock=time.monotonic, focus=None, outbox=None):
+                 feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None):
         self._focus = _holder(focus)  # FACETOPICSVC1: None keeps topic_switch False
+        self._jobs, self._stop_reasons = _job_source(jobs), {}  # FACEJOBS1: no source draws no job section
         self.outbox = outbox if outbox is not None else face_outbox.Outbox()  # SPEAKBLOB0, memory only
         self._inbox, self._brain, self._show, self._lock = inbox, brain, view, lock
         self._feed, self._feed_clock, self._pane, self._fed_at = feed, feed_clock, None, _NEVER_FED
@@ -259,7 +263,7 @@ class LocalService:
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
-                             topic_switch=self._focus is not None)
+                             topic_switch=self._focus is not None, jobs=self._job_pane())
         cfg = config(max_pc, budget)
         if cfg.refused:
             raise ValueError("bad max_pc / budget")
@@ -358,6 +362,8 @@ class LocalService:
             return result
         if result.name == "topic_open":
             return self._topic_open(result)
+        if result.name == "stop_job":
+            return self._stop_job(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _topic_open(self, command):
@@ -386,6 +392,56 @@ class LocalService:
             if type(vm) is not ViewModel:
                 self._pane = last
             self._fed_at = _NEVER_FED  # the next worker wake re-reads the pane from the store
+        self._wake.set()
+        self._draw(vm)
+        return command
+
+    def _job_pane(self):
+        """FACEJOBS1: JOBVIEW1 output for the jobs field; None without a source or when it cannot be read."""
+        if self._jobs is None:
+            return None
+        try:
+            pane = jobs_view.build(build_view(list(self._jobs.jobs())), self._stop_reasons)
+        except Exception:
+            return None
+        if type(pane) is not dict:
+            return None
+        extra = len(pane["running"]) - JOB_RUNNING_CAP
+        if extra > 0:  # shortcut: the first 200 running jobs only; page them if a real job set grows past that
+            pane = dict(pane, running=pane["running"][:JOB_RUNNING_CAP], skipped=pane["skipped"] + extra)
+        return pane
+
+    def _stop_job(self, command):
+        """FACEJOBS1: stop a running, stoppable job the current view shows; a finished one is a no-op."""
+        if self._jobs is None:
+            return self._refuse(Refusal("not_available"))
+        with self._vlock:
+            pane = self._view.jobs or {}
+        job_id = command.job_id
+        item = next((i for i in pane.get("running", ()) if i["id"] == job_id), None)
+        if item is None:
+            if any(i["id"] == job_id for i in pane.get("done", ())):
+                return command  # finished: nothing to stop, no mark
+            return self._refuse(Refusal("unknown_job"))
+        if item["stoppable"] is not True:
+            return self._refuse(Refusal("not_stoppable"))
+        if item["state"] not in _STOPPABLE:
+            return command  # already stopping or stopped: no second stop
+        try:  # outside _vlock: a second window's stop joins the same single flight (JOBSTOP1)
+            outcomes = tuple(self._jobs.stop(job_id).items)  # a Refused has no items
+        except Exception:
+            return self._refuse(Refusal("unknown_job"))
+        with self._vlock:
+            for o in outcomes:
+                oid, reason = getattr(o, "id", None), getattr(o, "reason", None)
+                if type(oid) is not str:
+                    continue
+                if getattr(o, "state", None) == "stop_failed" and type(reason) is str:
+                    if oid in self._stop_reasons or len(self._stop_reasons) < _REASONS_CAP:
+                        self._stop_reasons[oid] = reason
+                else:
+                    self._stop_reasons.pop(oid, None)
+            vm = self._rebuild()
         self._wake.set()
         self._draw(vm)
         return command
@@ -463,7 +519,7 @@ class LocalService:
         pane = self._pane or {}
         vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link,
                      board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
-                     topic_switch=self._focus is not None, recap=False)
+                     topic_switch=self._focus is not None, recap=False, jobs=self._job_pane())
         if type(vm) is ViewModel:
             self._view = vm
         return vm
@@ -516,6 +572,18 @@ class LocalService:
                 self._show.show(vm)
             except Exception as exc:  # a window that cannot draw never fails a turn
                 self._count("errors", exc)
+
+
+_STOPPABLE = ("sürüyor", "durdurulamadı")  # the JOBVIEW1 states that draw Durdur (FACEJOBS1)
+_REASONS_CAP = 256
+
+
+def _job_source(jobs):
+    """FACEJOBS1: the one job Sources (jobs() and stop()), else None; a hostile object never raises here."""
+    try:
+        return jobs if callable(getattr(jobs, "jobs", None)) and callable(getattr(jobs, "stop", None)) else None
+    except Exception:
+        return None
 
 
 class _Taking:

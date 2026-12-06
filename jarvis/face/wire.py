@@ -251,6 +251,7 @@ _PANES = (
     ("board", port.is_canonical_board),
     ("remaining", port.is_canonical_remaining),
     ("topics", port.is_canonical_topics),
+    ("jobs", port.is_canonical_jobs),  # FACEJOBS1: None (no job source) is the default, never written
 )
 _FLAGS = ("topic_switch", "recap", "phone_ready")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B): written only when True
 _OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
@@ -275,6 +276,7 @@ def _view(data):
     _check(type(data) is dict and slots - _OPTIONAL <= set(data) <= slots, "view")
     _check(all(type(data[name]) is bool for name in _FLAGS if name in data), "view")
     _check("speech" not in data, "view")  # VIEWDEV1: an empty place; SPEAKPORT1 adds its shape
+    _check(data.get("jobs", 0) is not None, "view")  # FACEJOBS1: absent means no source; an explicit null is not canonical
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     drafts = data.get("draft_chips", [None])  # present means non-empty: an empty list is never written

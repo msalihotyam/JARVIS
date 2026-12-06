@@ -68,7 +68,7 @@ LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "secrets", "threading", "ti
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
-                         "jarvis.face.outbox"}
+                         "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry"}
 
 
 def _imports(source: str):
