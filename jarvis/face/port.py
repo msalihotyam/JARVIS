@@ -490,8 +490,8 @@ def _command(command, view, origin):
         return Refusal("topic id must be 1-64 of A-Za-z0-9._:-")
     if name == "stop_job" and not _job_id_ok(args["job_id"]):
         return Refusal("job id must follow the job id rule")
-    if name == "speak_request" and not (type(args["entry_id"]) is int and 0 <= args["entry_id"] <= MAX_SIZE):
-        return Refusal("entry id must be a non-negative int")
+    if name == "speak_request" and not _phone_entry(args["entry_id"], view):  # K41-a: the send_to_phone rule
+        return Refusal("unknown_entry")
     if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
     if name == "card_tap":

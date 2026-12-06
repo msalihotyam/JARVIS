@@ -24,8 +24,8 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
-from jarvis.face.port import (JOB_RUNNING_CAP, Refusal, ViewModel, common_view, device_view, is_device, present,
-                              validate)
+from jarvis.face.port import (JOB_RUNNING_CAP, LOCAL_DEVICE, SPEECH_STATES, Refusal, ViewModel, common_view,
+                              device_view, is_device, present, validate)
 from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
@@ -64,6 +64,12 @@ def _holder(focus):
 
 def _no_time():
     return None  # no datetime clock here: the board pane shows its values flagged stale
+
+
+def _speech_error(reason):
+    """A speech error the view shape accepts (a clean str of 1..40 chars), else engine_error."""
+    ok = type(reason) is str and 0 < len(reason) <= 40 and reason.isascii() and reason.isprintable()
+    return reason if ok else "engine_error"
 
 
 class Inbox:
@@ -247,7 +253,12 @@ class LocalService:
     """view() / send(command) for the window; the core steps in one worker thread."""
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
-                 feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None):
+                 feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
+                 speaker=None, said=None, speak_wait=0.2):
+        # SPEAKPORT1S: speaker is a talk_tts.Speaker built by the host (None refuses no_engine); its read()
+        # returns the said list, filled with the one requested row only while start() runs.
+        self._speaker, self._said, self._speak_wait = speaker, said if said is not None else [], speak_wait
+        self._speak_lock, self._speech, self._pumps = threading.Lock(), {}, []  # device -> its current job id
         self._focus = _holder(focus)  # FACETOPICSVC1: None keeps topic_switch False
         self._jobs, self._stop_reasons = _job_source(jobs), {}  # FACEJOBS1: no source draws no job section
         self.outbox = outbox if outbox is not None else face_outbox.Outbox()  # SPEAKBLOB0, memory only
@@ -317,6 +328,9 @@ class LocalService:
 
     def forget(self, device):
         """VIEWDEV1: drop an unpaired device's private layer; True when one was held."""
+        if is_device(device):
+            with self._speak_lock:  # its pump stops writing, so the layer is not made again
+                self._speech.pop(device, None)
         return is_device(device) and self._private.pop(device, None) is not None
 
     def fetch(self, kind, job_id, index):
@@ -344,12 +358,23 @@ class LocalService:
             return dict(self._feed_counts)
 
     def send(self, command, device=""):
-        """The typed Command once handled, else a Refusal; never raises, never drops. device is accepted, unused."""
+        """The typed Command once handled, else a Refusal; never raises, never drops.
+
+        device ("" is the local window) is used by speak_request / speak_stop only: the requesting device.
+        """
         if self._stop.is_set():  # before validate: a stopped view's link is "unknown"
             return self._refuse(Refusal("stopped"))
-        result = validate(command, self._view)
+        shown = self._view
+        result = validate(command, shown)
         if type(result) is Refusal:
             return self._refuse(result)
+        if result.name in ("speak_request", "speak_stop"):
+            device = LOCAL_DEVICE if device == "" or device is None else device
+            if not is_device(device):
+                return self._refuse(Refusal("bad_device"))
+            if result.name == "speak_stop":
+                return self._speak_stop(result, device)
+            return self._speak_request(result, device, shown)
         if result.name == "send_text":
             return self._send_text(result)
         if result.name in ("set_mode", "resize"):
@@ -365,6 +390,89 @@ class LocalService:
         if result.name == "stop_job":
             return self._stop_job(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
+
+    def _speak_request(self, command, device, shown):
+        """SPEAKPORT1S: speak the shown JARVIS row for this device; the Speaker stops its old job itself."""
+        if self._speaker is None:
+            return self._refuse(Refusal("no_engine"))
+        row = next((r for r in shown.rows if type(r.entry_id) is type(command.entry_id)
+                    and r.entry_id == command.entry_id), None)
+        if row is None or type(row.text) is not str:
+            return self._refuse(Refusal("unknown_entry"))
+        with self._speak_lock:
+            self._said[:] = [{"id": 0, "who": "jarvis", "kind": "text", "text": row.text}]
+            try:
+                got = self._speaker.start(device, 0)
+            except Exception:  # noqa: BLE001 - a broken speaker refuses, never raises
+                got = None
+            finally:
+                self._said.clear()
+            job = getattr(got, "job_id", None)
+            if type(job) is not str:
+                reason = getattr(got, "reason", None)
+                return self._refuse(Refusal(reason if type(reason) is str else "engine_error"))
+            self._speech[device] = job
+            self._set_speech(device, job, "running", 0, None)
+            pump = threading.Thread(target=self._pump, args=(device, job), daemon=True)
+            self._pumps.append(pump)
+            pump.start()
+        return command
+
+    def _speak_stop(self, command, device):
+        """SPEAKPORT1S: stop this device's job; idempotent, nothing running is fine."""
+        if self._speaker is not None:
+            with self._speak_lock:
+                try:
+                    self._speaker.speak_stop(device)
+                except Exception:  # noqa: BLE001, S110 - stop stays idempotent
+                    pass
+                job = self._speech.pop(device, None)
+                if job is not None:
+                    old = self._private.get(device, {}).get("speech") or {}
+                    self._set_speech(device, job, "stopped", old.get("ready", 0), None)
+        return command
+
+    def _set_speech(self, device, job, state, ready, error):
+        """Replace (never mutate) the device's private layer so a reader sees one whole speech value."""
+        speech = {"job": job, "state": state, "ready": ready, "error": error}
+        self._private[device] = {**self._private.get(device, {}), "speech": speech}
+        self._wake.set()
+
+    def _pump(self, device, job):
+        """SPEAKPORT1S: move this job's chunks into the requesting device's outbox only; never raises."""
+        ready = 0
+        try:
+            while not self._stop.is_set():
+                got = self._speaker.chunk(device, job, ready)
+                audio, reason = getattr(got, "audio", None), getattr(got, "reason", None)
+                if reason == "pending":
+                    self._speaker.state(device, job, wait=self._speak_wait)
+                    continue
+                with self._speak_lock:
+                    if self._speech.get(device) != job:
+                        return  # a newer job, a stop or a forget owns this device now
+                    if type(audio) is bytes:
+                        put = self.outbox.put(device, "speech", job, ready, audio)
+                        if put is True:
+                            ready += 1
+                            last = getattr(got, "last", True) is not False
+                            self._set_speech(device, job, "done" if last else "running", min(ready, 255), None)
+                            if not last:
+                                continue
+                            self._speech.pop(device, None)
+                            return
+                        reason = getattr(put, "reason", None)
+                        state = "too_large" if reason in ("too_big", "device_cap", "total_cap") else "engine_error"
+                    else:
+                        state = "done" if reason == "no_chunk" else reason if reason in SPEECH_STATES else "engine_error"
+                    error = None if state in ("done", "stopped", "expired") else _speech_error(reason)
+                    self._set_speech(device, job, state, min(ready, 255), error)
+                    self._speech.pop(device, None)
+                    return
+        except Exception:  # noqa: BLE001 - the pump never raises; the job ends as engine_error
+            with self._speak_lock:
+                if self._speech.pop(device, None) == job:
+                    self._set_speech(device, job, "engine_error", min(ready, 255), "engine_error")
 
     def _topic_open(self, command):
         """Switch the focus store to a topic the last view showed; refusal reasons never name it."""
