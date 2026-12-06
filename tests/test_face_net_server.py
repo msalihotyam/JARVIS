@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from jarvis.face import devices, net_server, port, wire
 from tests.adversarial import HOSTILE_JSON, deep_json, each
@@ -16,7 +17,26 @@ NOW = 1_000_000.0
 VIEW = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok")
 TAIL = "100.64.0.7"
 LINE = re.compile(r"face_net route=\S+ device=\S+ status=\d+ bytes=\d+ ms=\d+")
+DEVICE_FIELD = re.compile(r" device=\S+ ")
+DIGIT_ID = "1234567890123456"  # hex-valid device id made of digits only
 SOURCE = Path(net_server.__file__)
+
+
+def assert_code_never_logged(case, lines, code):
+    """The issued code is in no line; past the device id field (random hex, may hold 8 digits) no 8-digit run either."""
+    case.assertRegex(code, r"^\d{8}$")
+    for line in lines:
+        case.assertRegex(line, LINE)
+        case.assertNotIn(code, line)
+        case.assertNotRegex(DEVICE_FIELD.sub(" device=- ", line), r"\d{8}")
+
+
+class DigitIdRegistry(devices.Registry):
+    """Pairs every device under DIGIT_ID: the id shape that made the old any-8-digits log assert flake."""
+
+    def pair(self, code, name, now):
+        with mock.patch.object(devices.secrets, "token_hex", lambda _n: DIGIT_ID):
+            return super().pair(code, name, now)
 
 
 class FakeConn:
@@ -80,10 +100,10 @@ class DeviceFake(port.FakeService):
 
 
 class Harness:
-    def __init__(self, case, local=False, service=None, sink=None, **options):
+    def __init__(self, case, local=False, service=None, sink=None, registry=devices.Registry, **options):
         tmp = tempfile.TemporaryDirectory()
         case.addCleanup(tmp.cleanup)
-        self.registry = devices.Registry(tmp.name)
+        self.registry = registry(tmp.name)
         self.service = service or DeviceFake((VIEW,))
         self.mono, self.sleeps, self.lines, self.blobs, self.blob_devices = [0.0], [], [], [], []
         self.local = self.pair(net_server_local_name()) if local else None
@@ -158,17 +178,34 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((h.service.commands, h.service.refused), ([], []))
         self.assertIsNone(h.registry._code)
 
-    def test_local_window_may_ask_a_pair_code_that_is_never_logged(self):
-        h = Harness(self, local=True)
+    def ask_pair_code(self, h):
         status, body = h.ask(req("POST", "/command", cmd("pair_code"), key=h.local[1]), net_server.LOOPBACK)
         refusal, result = wire.decode_command_response(body, pair_code=True)
         self.assertEqual((status, refusal), (200, None))
         self.assertIsNotNone(result)
         self.assertIsNotNone(h.registry._code)
         self.assertEqual(h.service.commands, [])
-        for line in h.lines:
-            self.assertRegex(line, LINE)
-            self.assertNotRegex(line, r"\d{8}")
+        self.assertTrue(h.lines)
+        return result["code"]
+
+    def test_local_window_may_ask_a_pair_code_that_is_never_logged(self):
+        h = Harness(self, local=True)
+        assert_code_never_logged(self, h.lines, self.ask_pair_code(h))
+
+    def test_pair_code_log_check_holds_on_a_digit_only_device_id_and_still_bites(self):
+        h = Harness(self, local=True, registry=DigitIdRegistry)
+        self.assertEqual(h.local[0], DIGIT_ID)
+        code = self.ask_pair_code(h)
+        self.assertTrue(any(f"device={DIGIT_ID} " in line for line in h.lines))  # the old any-8-digits assert fails here
+        assert_code_never_logged(self, h.lines, code)
+        for planted in (f"face_net route=/command device={DIGIT_ID} status=200 bytes={code} ms=0",
+                        f"face_net route=/command device={code} status=200 bytes=1 ms=0",
+                        f"face_net route=/command device={DIGIT_ID} status=200 bytes=1 ms=0 {code}"):
+            with self.subTest(planted=planted), self.assertRaises(AssertionError):
+                assert_code_never_logged(self, h.lines + [planted], code)
+        with self.assertRaises(AssertionError):  # any other 8-digit run outside the device field still fails
+            assert_code_never_logged(self, h.lines + [f"face_net route=/x device={DIGIT_ID} status=200 bytes=87654321 ms=0"],
+                                     code)
 
     def test_local_key_from_a_tailnet_peer_is_401(self):
         h = Harness(self, local=True)
