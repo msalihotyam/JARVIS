@@ -17,12 +17,16 @@ import ast
 import fnmatch
 import os
 import re
+import subprocess  # nosec B404 - local `git ls-files` only, fixed argv, no shell
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
 MAX_PROMPT = 1024 * 1024
 MAX_GUARD = 4 * 1024 * 1024
+MAX_LS = 64 * 1024 * 1024
+# K62: a "(new)" owned entry is a file with one of these extensions; anything else is refused (one place)
+NEW_EXTENSIONS = (".py", ".qml", ".json", ".md", ".txt", ".ps1", ".toml", ".csv", ".svg", ".png")
 MAX_PATH = 200
 MAX_OWNED = 200
 MAX_NAMES = 64
@@ -344,6 +348,54 @@ def _read(root: Path, rel: str) -> str | None:
         return None
 
 
+def _tracked(root: Path) -> set[str] | None:
+    """Casefolded paths `git ls-files` lists under root (main's index, not the working tree); None on any failure."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    argv = ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z"]
+    try:
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # nosec B603 B607
+                              stderr=subprocess.DEVNULL, env=env) as proc:
+            data = proc.stdout.read(MAX_LS + 1)
+            if len(data) > MAX_LS:
+                proc.kill()
+                return None
+            if proc.wait(timeout=60) != 0:
+                return None
+        return {p.casefold() for p in data.decode("utf-8").split("\0") if p}
+    except (OSError, ValueError, UnicodeDecodeError, subprocess.SubprocessError):
+        return None
+
+
+def _owned_shape(owned: list[tuple[str, bool]], root: Path, reasons: list[str]) -> None:
+    """K62: an existing entry is an exact tracked file; a "(new)" one is a listed-extension file under folders."""
+    if not owned:
+        return
+    files = _tracked(root)
+    if files is None:
+        reasons.append("reader_failed: git ls-files")
+        return
+    dirs = {f.rsplit("/", i)[0] for f in files for i in range(1, f.count("/") + 1)}
+    for p, new in owned:
+        path = p.rstrip("/")
+        key = path.casefold()
+        if key in dirs:
+            reasons.append("owned_directory: " + path)
+        if not new:
+            if key not in files:
+                reasons.append("owned_missing: " + path)
+            continue
+        if Path(key).suffix not in NEW_EXTENSIONS:
+            reasons.append("owned_extension: " + path)
+        if key in files:
+            reasons.append("owned_new_exists: " + path)
+        parts = path.split("/")
+        for i in range(1, len(parts)):  # every parent: never a tracked file, never a non-folder on disk
+            parent = "/".join(parts[:i])
+            if parent.casefold() in files or (os.path.lexists(root / parent) and not os.path.isdir(root / parent)):
+                reasons.append("owned_parent: " + path)
+                break
+
+
 def _machine_line(lines: list[str], head: str) -> list[str]:
     return [line[len(head):] for line in lines if line.startswith(head)]
 
@@ -467,10 +519,8 @@ def _check(spec_text: object, owned_in: object, root_in: object) -> list[str]:
 
     reasons: list[str] = []
     # specs own files only: a directory matches no file glob and skips the code read (fail-open), so refuse it
-    # a missing extensionless "(new)" entry may be a directory (prefix ownership): refuse, no file/dir heuristic
-    reasons.extend("owned_directory: " + p.rstrip("/") for p, new in owned
-                   if p.endswith("/") or os.path.isdir(root / p)
-                   or (new and not Path(p).suffix and not os.path.lexists(root / p)))
+    reasons.extend("owned_directory: " + p.rstrip("/") for p, _ in owned if p.endswith("/") or os.path.isdir(root / p))
+    _owned_shape(owned, root, reasons)
     # a symlink or junction alias names a guarded file by an unguarded path (F2 probe), so refuse any link on the way
     for p, _ in owned:
         lexical = root / p.rstrip("/")

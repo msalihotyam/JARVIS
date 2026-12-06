@@ -7,10 +7,12 @@ import importlib.util
 import io
 import os
 import shutil
+import subprocess  # nosec B404 - local git init/update-index in temp roots only
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout
 
@@ -27,6 +29,7 @@ TH = "talk_" + "home"
 IMPORTERS = ("talk_redact.importers", BF + ".users", CARD + ".name",
              "conv_request.importers", "engine_proc.importers", "outbox.importers")
 D = sg.DECLARE
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 
 SYNTH = {
     sg.FACE_PORT_TEST: "from jarvis.face import port\n",
@@ -63,6 +66,16 @@ def with_files(owned: list[str], names) -> list[str]:
     return owned + [f for n in names for f in sg.DICT[n][0] if f not in have]
 
 
+def track(root: Path, rels: list[str]) -> None:
+    """Make root a local git repo whose index ("main") lists rels; index entries only, no objects, no network."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    run = dict(cwd=root, env=env, check=True, capture_output=True)
+    if not (root / ".git").exists():
+        subprocess.run(["git", "init", "-q"], **run)  # nosec B603 B607
+    info = "".join("100644 " + EMPTY_BLOB + "\t" + r.replace("\\", "/") + "\n" for r in rels)
+    subprocess.run(["git", "update-index", "--add", "--index-info"], input=info.encode(), **run)  # nosec B603 B607
+
+
 class Base(unittest.TestCase):
     def root(self, owned=(), overrides=None) -> Path:
         tmp = Path(tempfile.mkdtemp(prefix="specguard2-"))
@@ -84,6 +97,7 @@ class Base(unittest.TestCase):
                 path.write_bytes(body)
             else:
                 path.write_text(body, encoding="utf-8", newline="\n")
+        track(tmp, [rel for rel, body in files.items() if body is not None])
         return tmp
 
     def run_check(self, spec: str, owned: list[str], overrides=None) -> sg.Verdict:
@@ -302,8 +316,8 @@ class CheckTests(Base):
                  "newtop (new)": "newtop", ".github (new)": ".github", "docs/.hidden (new)": "docs/.hidden"}
         for entry, name in cases.items():
             with self.subTest(entry=entry):
-                self.refused(sg.check(decl(), [entry], root), "owned_directory: " + name)
-                self.refused(sg.check(decl(), ["docs/x.md (new)", entry], root), "owned_directory: " + name)
+                self.refused(sg.check(decl(), [entry], root), "owned_extension: " + name)
+                self.refused(sg.check(decl(), ["docs/x.md (new)", entry], root), "owned_extension: " + name)
         self.refused(sg.check(decl(), ["jarvis/face/newpkg.py (new)"], root), "guard_missing: face_shell.allow")
         self.assertNotIn("owned_directory: jarvis/face/newpkg.py",
                          sg.check(decl(), ["jarvis/face/newpkg.py (new)"], root).reasons)
@@ -331,6 +345,71 @@ class CheckTests(Base):
         self.refused(self.run_check(decl(), ["Jarvis/Face/Port.py"]), "guard_missing: port.commands")
         got = self.run_check(decl("tokens"), ["jarvis/face/qml/X.qml (new)", "TESTS/test_face_tokens.py"])
         self.assertTrue(got.ok, got)
+
+
+class OwnedShapeTests(Base):
+    """K62: an owned entry is an exact file on main, or a "(new)" listed-extension file under folders."""
+
+    def shape(self, verdict) -> list[str]:
+        return [r for r in verdict.reasons if r.startswith("owned_")]
+
+    def setUp(self):
+        self.r = self.root(overrides={"jarvis/face/port.py": "x = 1\n", "scripts/conveyor.py": "x = 1\n",
+                                      "uv.lock": "x\n", "jarvis/brain_tools.py": "x = 1\n", "LICENSE": "x\n",
+                                      "jarvis/face/qml/A.qml": "x\n"})
+        (self.r / "jarvis" / "face" / "newmod").write_text("x\n", encoding="utf-8")  # on disk, not on main
+        (self.r / "docs").mkdir(exist_ok=True)
+        (self.r / "docs" / "loose.txt").write_text("x\n", encoding="utf-8")
+
+    def test_rule1_new_extension_not_listed(self):
+        for e in ("jarvis/face/newpkg.d", "jarvis/face/pkg.v2", "jarvis/face/pkg.d/x.p", "jarvis/face/port.p",
+                  "jarvis/face/newmod.p", "jarvis/brain_tools.p", "jarvis/talk_tg_x.p", "scripts/conveyor.p",
+                  "uv.l", "jarvis/face/qml/x.qm", "docs/x.pyc", "docs/x.py.bak", "docs/x.Md5"):
+            with self.subTest(e=e):
+                self.refused(sg.check(decl(), [e + " (new)"], self.r), "owned_extension: " + e)
+                self.refused(sg.check(decl(), ["docs/ok.md (new)", e + " (new)"], self.r), "owned_extension: " + e)
+
+    def test_rule1_existing_entry_must_be_tracked_file(self):
+        for e in ("jarvis/face/newmod", "scripts/conveyor.p", "uv.l", "jarvis/face/port", "docs/loose.txt"):
+            with self.subTest(e=e):
+                self.refused(sg.check(decl(), [e], self.r), "owned_missing: " + e)
+
+    def test_rule1_positives(self):
+        for e in ("LICENSE", "uv.lock", "scripts/conveyor.py", "Scripts/Conveyor.PY", "jarvis/brain_tools.py"):
+            with self.subTest(e=e):
+                self.assertEqual(self.shape(sg.check(decl(), [e], self.r)), [])
+        for ext in sg.NEW_EXTENSIONS + (".MD",):
+            with self.subTest(ext=ext):
+                self.assertEqual(self.shape(sg.check(decl(), ["docs/n" + ext + " (new)"], self.r)), [])
+
+    def test_rule2_new_parents(self):
+        for e in ("dev/engines/fake_worker.py", "jarvis/face/newmod.py", "a/b/c/d.md", "jarvis/face/qml/new/X.qml"):
+            with self.subTest(e=e):
+                self.assertEqual(self.shape(sg.check(decl(), [e + " (new)"], self.r)), [])
+        for e in ("jarvis/face/port.py/x.py", "Jarvis/Face/Port.py/sub/x.py", "uv.lock/x.md", "LICENSE/x.md",
+                  "docs/loose.txt/x.md", "jarvis/face/newmod/x.py"):
+            with self.subTest(e=e):
+                self.refused(sg.check(decl(), [e + " (new)"], self.r), "owned_parent: " + e)
+
+    def test_new_entry_on_main_but_not_on_disk(self):
+        (self.r / "scripts" / "conveyor.py").unlink()
+        self.refused(sg.check(decl(), ["scripts/conveyor.py (new)"], self.r), "owned_new_exists: scripts/conveyor.py")
+        self.refused(sg.check(decl(), ["Scripts/Conveyor.py (new)"], self.r), "owned_new_exists: Scripts/Conveyor.py")
+
+    def test_tracked_directory_not_on_disk(self):
+        shutil.rmtree(self.r / "jarvis" / "face" / "qml")
+        self.refused(sg.check(decl(), ["jarvis/face/qml"], self.r), "owned_directory: jarvis/face/qml")
+
+    def test_reader_fails_closed(self):
+        with mock.patch.object(sg.subprocess, "Popen", side_effect=OSError("no git")):
+            self.refused(sg.check(decl(), ["docs/x.md (new)"], self.r), "reader_failed: git ls-files")
+        with mock.patch.object(sg, "MAX_LS", 1):
+            self.refused(sg.check(decl(), ["docs/x.md (new)"], self.r), "reader_failed: git ls-files")
+        bad = Path(tempfile.mkdtemp(prefix="specguard2-"))
+        self.addCleanup(shutil.rmtree, bad, ignore_errors=True)
+        (bad / ".git").write_text("gitdir: missing\n", encoding="utf-8")  # git exits non-zero, never walks up
+        self.refused(sg.check(decl(), ["docs/x.md (new)"], bad), "reader_failed: git ls-files")
+        self.assertTrue(sg.check(decl(), [], bad).ok)
 
 
 class ReaderFailureTests(Base):
