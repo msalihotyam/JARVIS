@@ -1,6 +1,6 @@
 """SPEAKJOB1: speech job queue on the Predator (mirror of the STTJOB1 queue).
 
-answer entry_id -> TALKSAY1 text -> sentence chunks -> injected TextToSpeech
+answer entry_id -> TALKSAY1 text -> TTSNORM1 spoken forms -> sentence chunks -> injected TextToSpeech
 -> audio bytes held in memory with a TTL and byte caps; speak_stop(device).
 
 The talk log reader and the TALKREDACT2 check are injected callables. This
@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from jarvis.talk_say import prepare_speech
 from jarvis.talk_speech import TextToSpeech
+from jarvis.talk_tts_norm import normalize
 
 CHUNK_CHARS = 300
 CHUNK_CAP = 2 * 1024 * 1024
@@ -130,6 +131,7 @@ class Speaker:
         self._active = {}
         self._total = 0
         self._closed = False
+        self.norm_fallbacks = 0  # normalize refusals that fell back to the raw text
         return self
 
     def start(self, device, entry_id):
@@ -241,7 +243,16 @@ class Speaker:
         speech = prepare_speech({"text": text})
         if getattr(speech, "ok", False) is not True:
             return Refusal("no_text")
-        texts = _chunks(speech.spoken)
+        # SPEAKNORM1: after the secret check; a refused normalize reads the raw text and is counted.
+        try:
+            spoken = normalize(speech.spoken)
+        except Exception:
+            spoken = None
+        if type(spoken) is not str:
+            with self._lock:
+                self.norm_fallbacks += 1
+            spoken = speech.spoken
+        texts = _chunks(spoken)
         return texts if texts else Refusal("no_text")
 
     def _secret(self, text):

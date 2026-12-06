@@ -450,6 +450,13 @@ class StaticTests(unittest.TestCase):
     def test_running_app_does_not_import_module(self):
         _check_no_talk_redact_references(self, ROOT)
 
+    def test_speech_modules_stay_under_the_guard(self):
+        # SPEAKNORM1: the speech path is scanned, not exempted; the exemption list stays two names.
+        scanned = {relative for _, relative in _talk_redact_candidates(ROOT)}
+        self.assertLessEqual({"jarvis/talk_tts.py", "jarvis/talk_tts_norm.py"}, scanned)
+        every = {p.relative_to(ROOT).as_posix() for p in (ROOT / "jarvis").rglob("*.py")}
+        self.assertEqual(every - scanned, {"jarvis/talk_redact.py", "jarvis/talk_tg_wire.py"})
+
     def test_talk_tg_wire_exemption_matches_exact_path(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

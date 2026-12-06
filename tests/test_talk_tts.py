@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest import mock
 
-from jarvis import talk_redact, talk_tts as tts
+from jarvis import talk_redact, talk_tts as tts, talk_tts_norm as tts_norm
 from jarvis.talk_log import TalkLog
 from jarvis.talk_say import prepare_speech
 from jarvis.talk_speech import fake_audio_record
@@ -375,6 +375,113 @@ class TtsSetupTests(Base):
         bad = self.make(Engine(), redact=redact)
         bad._read = lambda: 1 / 0
         self.assertEqual(bad.start("predator", self.ids["answer"]), tts.Refusal("log_error"))
+
+
+class TtsNormTests(Base):
+    """SPEAKNORM1: the TALKSAY1 text goes through TTSNORM1 before it is cut into chunks."""
+
+    def add(self, text):
+        return self.log.append(source="pc", who="jarvis", kind="text", text=text)["id"]
+
+    def speak(self, sp, entry_id, device="predator"):
+        started = sp.start(device, entry_id)
+        self.assertIsInstance(started, tts.Started, started)
+        self.assertEqual(sp.state(device, started.job_id, wait=5).status, "done")
+        return started
+
+    def test_abbreviation_dot_is_not_a_sentence_end(self):
+        self.assertEqual(len(tts._chunks("Dr. Ayşe geldi.")), 2)  # the raw text would split
+        engine = Engine()
+        sp = self.make(engine)
+        self.speak(sp, self.add("Dr. Ayşe geldi."))
+        self.assertEqual(engine.calls, ["doktor Ayşe geldi."])
+        self.assertEqual(sp.norm_fallbacks, 0)
+
+    def test_refused_or_broken_normalizer_reads_raw_text_and_counts(self):
+        raw = tts._chunks(prepare_speech({"text": "Dr. Ayşe geldi."}).spoken)
+        entry_id = self.add("Dr. Ayşe geldi.")
+        for name, fake in (("refused", lambda text: tts_norm.Refused("bad_text")),
+                           ("raises", lambda text: 1 / 0), ("not_text", lambda text: None)):
+            with self.subTest(name=name), mock.patch.object(tts, "normalize", fake):
+                engine = Engine()
+                sp = self.make(engine)
+                self.speak(sp, entry_id)
+                self.assertEqual(engine.calls, raw)
+                self.assertEqual(sp.norm_fallbacks, 1)
+                self.speak(sp, entry_id, "nitro")
+                self.assertEqual(sp.norm_fallbacks, 2)
+
+    def test_secret_answer_never_reaches_the_normalizer(self):
+        cases = (("secret", talk_redact.redact),
+                 ("answer", lambda text: talk_redact.RedactResult(text, True, ("key",))),
+                 ("answer", lambda text: talk_redact.Refusal("bad_text")),
+                 ("answer", lambda text: 1 / 0))
+        for name, redact in cases:
+            with self.subTest(name=name), \
+                    mock.patch.object(tts, "normalize", wraps=tts_norm.normalize) as spy:
+                engine = Engine()
+                self.speak(self.make(engine, redact=redact), self.ids[name])
+                spy.assert_not_called()
+                self.assertEqual(engine.calls, [tts.SECRET_TEXT])
+        with mock.patch.object(tts, "normalize", wraps=tts_norm.normalize) as spy:
+            self.speak(self.make(Engine()), self.ids["answer"])
+            spy.assert_called_once()
+
+    def test_number_expanded_past_300_is_split_not_truncated(self):
+        text = "Kod " + "7" * 80 + " bitti"
+        self.assertLess(len(text), tts.CHUNK_CHARS)
+        spoken = tts_norm.normalize(prepare_speech({"text": text}).spoken)
+        self.assertGreater(len(spoken), tts.CHUNK_CHARS)
+        engine = Engine()
+        started = self.speak(self.make(engine), self.add(text))
+        self.assertGreater(started.chunks, 1)
+        self.assertTrue(all(0 < len(c) <= tts.CHUNK_CHARS for c in engine.calls))
+        self.assertEqual("".join(engine.calls).replace(" ", ""), spoken.replace(" ", ""))
+        self.assertEqual(" ".join(engine.calls).split().count("yedi"), 80)
+
+    def test_hostile_text_through_the_normalizer_never_raises(self):
+        def check(value):
+            engine = Engine()
+            entries = [{"id": 1, "who": "jarvis", "kind": "text", "text": value}]
+            sp = tts.Speaker(engine, lambda: entries,
+                             lambda text: talk_redact.RedactResult(text, False, ()), clock=self.clock)
+            self.addCleanup(sp.close)
+            got = sp.start("predator", 1)
+            self.assertIsInstance(got, (tts.Started, tts.Refusal))
+            if isinstance(got, tts.Started):
+                self.assertEqual(sp.state("predator", got.job_id, wait=5).status, "done")
+                self.assertTrue(all(0 < len(c) <= tts.CHUNK_CHARS for c in engine.calls))
+        each(self, HOSTILE_TEXT + HOSTILE_NUMBERS, check)
+
+    def test_two_devices_race_on_the_fallback_counter(self):
+        sp = self.make(Engine())
+        entry_id = self.add("Dr. Ayşe geldi.")
+        barrier, got = threading.Barrier(2), {}
+
+        def ask(device):
+            barrier.wait(5)
+            got[device] = sp.start(device, entry_id)
+        with mock.patch.object(tts, "normalize", lambda text: tts_norm.Refused("bad_text")):
+            threads = [threading.Thread(target=ask, args=(d,)) for d in ("predator", "nitro")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+        self.assertEqual(sp.norm_fallbacks, 2)
+        self.assertNotEqual(got["predator"].job_id, got["nitro"].job_id)
+        for device in ("predator", "nitro"):
+            self.assertEqual(sp.state(device, got[device].job_id, wait=5).status, "done")
+
+    def test_exactly_one_new_import(self):
+        tree = ast.parse(Path(tts.__file__).read_text(encoding="utf-8"))
+        names = {(n.module, a.name) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                 for a in n.names}
+        names |= {(a.name, None) for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        self.assertEqual(names, {
+            ("math", None), ("re", None), ("secrets", None), ("threading", None), ("time", None),
+            ("collections.abc", "Mapping"), ("dataclasses", "dataclass"),
+            ("jarvis.talk_say", "prepare_speech"), ("jarvis.talk_speech", "TextToSpeech"),
+            ("jarvis.talk_tts_norm", "normalize")})
 
 
 if __name__ == "__main__":
