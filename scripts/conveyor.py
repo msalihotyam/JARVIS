@@ -1793,10 +1793,59 @@ def trial_env(subagent_model):
 CI_TARGET_RE = re.compile(r"CI BRANCH:?[ \t]*`?ci/(\S*?)`?[.,;:)]?(?=\s|$)")
 
 
-def lint_slice(s, prompt_text, exists, known_ids):
+OWN_EXTS = (".py", ".qml", ".json", ".md", ".txt", ".ps1", ".toml", ".csv", ".svg", ".png")
+
+
+def path_kind(root):
+    """LINTOWN1: lint_slice's `kind` for checkout `root`: "file", "dir" or None (never raises)."""
+    def kind(p):
+        q = os.path.join(root, p)
+        return "file" if os.path.isfile(q) else "dir" if os.path.isdir(q) else None
+    return kind
+
+
+def _own_refusal(p, new, exists, kind):
+    """LINTOWN1: why relative "/" path `p` is not one exact file a slice may own, else None.
+    `kind(q)` -> "file" | "dir" | None tells a file from a folder; a bool `exists` alone cannot."""
+    if p.endswith("/"):
+        return "ends in a separator: a folder, not a file"
+    if re.search(r"[*?[]", p):
+        return "is a glob, not one exact file"
+    parts = p.split("/")
+    if "" in parts or "." in parts:
+        return "has an empty or '.' component"
+    why = _alias_suspect(p)
+    if why:
+        return f"is not an exact file path ({why})"
+    if re.fullmatch(r"build/reports/[^/]+\.md", p):
+        return None
+    ext = os.path.splitext(parts[-1])[1]
+    if new:
+        if ext not in OWN_EXTS:
+            return f"is (new) without an extension from {' '.join(OWN_EXTS)}"
+        for i in range(len(parts), 0, -1):  # itself, then each ancestor up to the nearest existing one
+            k = kind("/".join(parts[:i])) if kind else None  # shortcut: bool-only callers skip this walk
+            if k == "dir":
+                return "is a folder on main, not a file" if i == len(parts) else None
+            if k == "file" and i < len(parts):
+                return f"has {'/'.join(parts[:i])}, an existing file on main, as a folder"
+        return None
+    k = kind(p) if kind else ("exists" if exists(p) else None)
+    if k is None:
+        return "not in the main checkout (mark it (new) in the prompt)"
+    if k == "dir":
+        return "is a folder on main, not a file"
+    if k == "exists" and not ext:
+        return "has no extension and exists() alone cannot tell a file from a folder (pass kind=)"
+    return None
+
+
+def lint_slice(s, prompt_text, exists, known_ids, owned=True, kind=None):
     """Why a valid slice must not be dispatched, else None (CONVLINT; pure: `prompt_text` is
     the prompt's UTF-8 text or None when unreadable, `exists(path)` asks the main checkout,
-    `known_ids` holds the backlog ids and the lanes with a report)."""
+    `known_ids` holds the backlog ids and the lanes with a report). `owned` (LINTOWN1, add time)
+    allows exact file paths only; `kind(path)` -> "file"/"dir"/None (path_kind) sharpens it.
+    The every-round backlog lint and chain copies pass owned=False: admitted rows are grandfathered."""
     if prompt_text is None:
         return "prompt unreadable or not UTF-8"
     if not prompt_text.lstrip("﻿").strip():
@@ -1829,14 +1878,23 @@ def lint_slice(s, prompt_text, exists, known_ids):
                    for b in {x, re.sub(r"-\d+$", "", x)}):
             return f"CI BRANCH ci/{x} does not match {sid}"
     for f in files:
+        if not isinstance(f, str):
+            return f"granted path {f!r} is not a string"
         p = f.replace("\\", "/")
         if f == "@main-checkout":
             continue
         if not p or re.match(r"/|[A-Za-z]:", p) or ".." in p.split("/"):
             return f"granted path {f} is not relative inside the main checkout"
-        if p.startswith("build/reports/") or any(  # the whole path, not a longer path's suffix
-                re.search(r"(?<![\w./\\-])" + re.escape(x) + r"[`'\"]?\s*\((?i:new)\)", prompt_text)
-                for x in {f, p}):
+        if owned and (len(f) > 200 or "\x00" in f):
+            return f"granted path {f[:200]!r} is longer than 200 chars or holds NUL"
+        new = any(  # the whole path, not a longer path's suffix
+            re.search(r"(?<![\w./\\-])" + re.escape(x) + r"[`'\"]?\s*\((?i:new)\)", prompt_text) for x in {f, p})
+        if owned:
+            why = _own_refusal(p, new, exists, kind)
+            if why:
+                return f"granted path {f} {why}"
+            continue
+        if p.startswith("build/reports/") or new:
             continue
         g = re.search(r"[*?[]", p)  # a glob: its literal directory must exist
         if not exists(p[:g.start()].rpartition("/")[0] if g else p):
@@ -5393,7 +5451,7 @@ class Conveyor:
                     known.add(d)
             except (OSError, ValueError):
                 pass  # stays unknown: held, never a crashed pass
-        return lint_slice(s, text, lambda p: (self.root / p).exists(), known)
+        return lint_slice(s, text, lambda p: (self.root / p).exists(), known, owned=False)  # LINTOWN1: grandfathered
 
     def slice_done(self, sid, lanes, for_int=False):
         """A dependency is done at a good STATUS; for an integration lane also at CI_PENDING
@@ -6419,7 +6477,7 @@ class Conveyor:
             new["approved"] = True
         hdr, why = check_header(text, om)
         bad = validate_slice(new) or lint_slice(new, text, lambda p: (self.root / p).exists(),
-                                                set(ids) | set(lanes) | {m["last"] for m in picked}) or why
+                                                set(ids) | set(lanes) | {m["last"] for m in picked}, owned=False) or why
         if bad or hdr["lane"] != tid or any(p not in text for p in picks) or re.search(r"\{[A-Z_]+\}", text):
             raise ValueError(f"generated {tid}: {bad or 'rendered wrong'}")
         mf = self.base / "trains" / f"{tid}.json"
@@ -6628,7 +6686,7 @@ class Conveyor:
             new["approved"] = True
         hdr, why = check_header(text, main)
         bad = validate_slice(new) or lint_slice(new, text, lambda p: (self.root / p).exists(),
-                                                ids | set(lanes) | {src, *done}) or why
+                                                ids | set(lanes) | {src, *done}, owned=False) or why
         if bad:
             return f"generated {nid}: {bad}"
         if (hdr["lane"] != nid or (hdr["model"], hdr["effort"]) != (model, effort) or sha not in text
@@ -6788,7 +6846,7 @@ class Conveyor:
                    "prompt": prompt, "chain": s.get("chain"), "stack": stack, "review_base": rb, "series": series,
                    "auto_fix": n}
             why = (validate_slice(new) or check_header(ptxt)[1]
-                   or lint_slice(new, ptxt, lambda q: (root / q).exists(), ids | set(lanes)))
+                   or lint_slice(new, ptxt, lambda q: (root / q).exists(), ids | set(lanes), owned=False))
             f = self.base / "backlog.json"
             try:
                 blob = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"slices": []}
@@ -6935,7 +6993,7 @@ class Conveyor:
                "chain": s.get("chain"), "stack": stack, "review_base": rb, "series": series, "auto_fix": n}
         why = check_header(ptxt)[1]
         bad = (validate_slice(new) or why
-               or lint_slice(new, ptxt, lambda q: (root / q).exists(), ids | set(lanes)))
+               or lint_slice(new, ptxt, lambda q: (root / q).exists(), ids | set(lanes), owned=False))
         if bad:
             return skip(f"generated: {bad}"[:300], key)
         f = self.base / "backlog.json"

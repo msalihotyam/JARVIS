@@ -932,7 +932,7 @@ class TestLintSlice(unittest.TestCase):
         for bad in ("C:/Windows", "/etc", "../CONVLINT/scripts", "tests\\..\\..", ""):
             self.assertIn("is not relative inside the main checkout", self.lint("X", [bad], f"{bad} (new)\n"))
         self.assertIsNone(self.lint("X", ["scripts\\new.py"], "scripts/new.py (new)\n"))
-        self.assertIsNone(self.lint("X", ["scripts/conveyor.py", "tests/*.py", "tests\\*"]))
+        self.assertIn("granted path tests/*.py is a glob", self.lint("X", ["scripts/conveyor.py", "tests/*.py", "tests\\*"]))  # LINTOWN1: exact files only
         self.assertIsNone(self.lint("X", ["build/reports/X.md", "build\\reports\\Y.md"]))
         self.assertIsNone(self.lint("X", ["jarvis/new.py"], "- `jarvis/new.py` (NEW)\n"))
 
