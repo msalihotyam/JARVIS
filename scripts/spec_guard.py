@@ -113,10 +113,6 @@ def _protected(path: str) -> bool:
     return segs[0] == "data" or ".jarvis" in segs or base.startswith(".env") or base == "uv.lock"
 
 
-def _quoted(text: str) -> set[str]:
-    return set(re.findall(r'"([^"]+)"', text))
-
-
 def _parse(src: str) -> ast.AST | None:
     try:
         return ast.parse(src)
@@ -149,8 +145,25 @@ def _path_of(node: ast.AST) -> str | None:
 
 
 def _th_users(src: str) -> set[str] | None:
-    m = re.search(r'_users\(REPO / "jarvis"\),\s*\[([^\]]*)\]', src)
-    return (_quoted(m.group(1)) if m else set()) or None
+    """The literal list compared with _users(REPO / "jarvis"); one ast walk (linear, comments unseen).
+
+    Zero matches, an empty or non-literal list, or two different lists -> None (reader failed)."""
+    tree = _parse(src)
+    if tree is None:
+        return None
+    found: set[frozenset[str]] = set()
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call) or len(n.args) < 2:
+            continue
+        call, table = n.args[0], n.args[1]
+        if not (isinstance(call, ast.Call) and len(call.args) == 1
+                and getattr(call.func, "attr", getattr(call.func, "id", None)) == "_users"
+                and _path_of(call.args[0]) == "jarvis" and isinstance(table, (ast.List, ast.Tuple))):
+            continue
+        if not table.elts or not all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in table.elts):
+            return None
+        found.add(frozenset(e.value for e in table.elts))
+    return set(next(iter(found))) if len(found) == 1 else None
 
 
 def _port_exempt(src: str) -> tuple[set[str]] | None:
@@ -466,6 +479,8 @@ def _check(spec_text: object, owned_in: object, root_in: object) -> list[str]:
             reasons.extend("guard_file_not_owned: " + f for f in DICT[name][0] if f not in owned_keys)
     # (iii)
     reasons.extend("owned_missing: " + p for p, new in owned if not new and _inside(root, p) is None)
+    # a "(new)" path that already exists skips the code-read guards above: refuse it (lexists: links too)
+    reasons.extend("owned_new_exists: " + p for p, new in owned if new and os.path.lexists(root / p))
     # (iv)
     if tokens and TOKENS_PY not in owned_keys:
         src = _read(root, TOKENS_PY)
