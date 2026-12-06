@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_conv_jobs.AcceptanceTests": 1.0, "tests.test_conv_jobs.InputContractTests": 1.0, "tests.test_conv_jobs.NegativeTests": 1.0, "tests.test_conv_jobs.StaticTests": 1.0}}
