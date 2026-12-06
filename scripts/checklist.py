@@ -139,6 +139,10 @@ def block(matched):
 INSTRUCTION = ('Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above (OK or NA with a reason).'
                ' Reviewers: verify each entry; a false OK is a finding.')
 MAX_REPORT = 1 << 20  # conveyor.REPORT_PIN_MAX, the cap on a report the chain reads
+# KONTROLLISTE2RFIX2: NFKC is superlinear on one long string ("ﷺ" * 1M took 187 s), so a gated report is
+# checked only when it and each "\n" line are small; real reports stay under 54k chars and 2.5k per line.
+MAX_CHECKED = 128 * 1024
+MAX_LINE = 4096
 _ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA(?: \((.*)\))?)")  # strict ASCII: a fullwidth or zero-width id never matches
 _BLOCK_ID_RE = re.compile(r"(CK[0-9]{2}): ")
 # The ÖZDENETİM block header: the word starts the line (after optional markdown markers) and ends there
@@ -201,6 +205,11 @@ def report_problem(report_text, prompt_text):
     report, prompt = str.__str__(report_text), str.__str__(prompt_text)  # a str subclass cannot override the reads
     if len(report) > MAX_REPORT or len(prompt) > MAX_REPORT:
         return "report or prompt too large"
+    if INSTRUCTION not in prompt and not _C13_RE.search(prompt):
+        return None
+    lines = report.split("\n")  # only "\n" breaks a line: not U+2028, \x1c or \r; splitlines() parts are shorter
+    if len(report) > MAX_CHECKED or max(map(len, lines)) > MAX_LINE:  # before any NFKC
+        return f"report over {MAX_CHECKED} chars or a line over {MAX_LINE} chars"
     if INSTRUCTION in prompt:
         want = _prompt_ids(prompt)
         if not want:
@@ -208,8 +217,8 @@ def report_problem(report_text, prompt_text):
         why = _checklist_problem(report, want)
         if why:
             return why
-    if (INSTRUCTION in prompt or _C13_RE.search(prompt)) and not any(
-            _self_header(ln) for ln in unicodedata.normalize("NFKC", report).split("\n")):  # only "\n" breaks a line: not U+2028, \x1c or \r
+    # per line equals the whole-report NFKC: "\n" is a starter and no char normalizes to "\n"
+    if not any(_self_header(unicodedata.normalize("NFKC", ln)) for ln in lines):
         return "missing ÖZDENETİM line"
     return None
 

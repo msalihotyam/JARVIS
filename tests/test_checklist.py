@@ -3,8 +3,11 @@ import json
 import os
 import sys
 import tempfile
+import types
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tests import adversarial
 
@@ -206,6 +209,7 @@ def _items(*ids):
 
 PROMPT = "@jarvis lane=X\nTASK\n\n" + checklist.block(_items("CK01", "CK05")) + "\n"
 GOOD = "STATUS: PASS\nCHECKLIST: CK01 OK, CK05 NA (no byte path here)\nÖZDENETİM:\n  GİRDİ: x\n"
+CAPPED = f"report over {checklist.MAX_CHECKED} chars or a line over {checklist.MAX_LINE} chars"
 
 
 class TestChecklistReport(unittest.TestCase):
@@ -339,7 +343,47 @@ class TestChecklistReport(unittest.TestCase):
         big = "x" * (checklist.MAX_REPORT + 1)
         self.assertEqual(self.why(GOOD + big), "report or prompt too large")
         self.assertEqual(self.why(GOOD, PROMPT + big), "report or prompt too large")
-        self.assertIsNone(self.why(GOOD + "x" * (checklist.MAX_REPORT - len(GOOD))))
+        # KONTROLLISTE2RFIX2: a gated report under MAX_REPORT may still be over the NFKC caps
+        self.assertEqual((checklist.MAX_CHECKED, checklist.MAX_LINE), (128 * 1024, 4096))
+        self.assertIsNone(self.why("x" * checklist.MAX_REPORT, "TASK\nbody\n"))  # ungated: no cap, no NFKC
+        line = "x" * (checklist.MAX_LINE - 1) + "\n"
+        fill = GOOD + line * ((checklist.MAX_CHECKED - len(GOOD)) // len(line))
+        full = fill + "x" * (checklist.MAX_CHECKED - len(fill))
+        self.assertEqual(len(full), checklist.MAX_CHECKED)
+        self.assertIsNone(self.why(full))
+        self.assertEqual(self.why(full + "x"), CAPPED)
+        self.assertIsNone(self.why(GOOD + "x" * checklist.MAX_LINE))
+        self.assertEqual(self.why(GOOD + "x" * (checklist.MAX_LINE + 1)), CAPPED)
+
+    def test_negative_nfkc_cost_is_bounded(self):  # CDX-KONTROLLISTE2RFIX F1, no wall clock: count what NFKC sees
+        seen = []
+
+        def normalize(form, s):
+            seen.append(len(s))
+            return unicodedata.normalize(form, s)
+        fake = types.SimpleNamespace(normalize=normalize, category=unicodedata.category)
+        c13 = "TASK\nC13 applies\n"
+        hostile = {
+            "one long line": "ﷺ" * 100000,
+            "long checklist line": "CHECKLIST: CK01 OK, CK05 NA (" + "ﷺ" * checklist.MAX_LINE + ")\nÖZDENETİM\n",
+            "long line behind \\r U+2028 \\x1c \\x85": GOOD + "\r \x1c\x85".join(["ﷺ" * 1100] * 4),
+            "many short lines": GOOD + ("ﷺ" * 99 + "\n") * (checklist.MAX_CHECKED // 100 + 1),
+            "combining run": GOOD + "a" + "̖̀" * checklist.MAX_LINE,
+            "fullwidth and zero-width run": GOOD + "Ａ​" * checklist.MAX_LINE,
+        }
+        with mock.patch.object(checklist, "unicodedata", fake):
+            for name, report in hostile.items():
+                for prompt in (PROMPT, c13):
+                    with self.subTest(name=name, c13=prompt is c13):
+                        seen.clear()
+                        self.assertEqual(self.why(report, prompt), CAPPED)
+                        self.assertEqual(seen, [])  # refused before any NFKC
+            seen.clear()
+            line = "ﷺ" * (checklist.MAX_LINE - 1) + "\n"
+            self.assertIsNone(self.why(GOOD + line * (checklist.MAX_CHECKED // len(line) - 1)))  # largest accepted
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), checklist.MAX_LINE)
+        self.assertLessEqual(sum(seen), 2 * checklist.MAX_CHECKED)  # both passes, each line once
 
     def test_girdi_hostile_text_never_raises(self):
         def check(t):
