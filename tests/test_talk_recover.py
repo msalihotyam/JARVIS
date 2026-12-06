@@ -340,5 +340,93 @@ class StopRestartSetupTests(unittest.TestCase):
         self.assertEqual(second.pending_deliveries, ((3, "pc", "pending"), (4, "telegram", "pending")))
 
 
+class CountedStore(FakeStore):
+    """A store with load_counted(); load() raises so only the counted read can be used."""
+
+    def __init__(self, counted, corrupt=0):
+        super().__init__(corrupt=corrupt, exc=AssertionError("load() must not be used"))
+        self.counted = counted
+
+    def load_counted(self):
+        if isinstance(self.counted, BaseException):
+            raise self.counted
+        return self.counted
+
+
+class ReadStopsTogetherTests(unittest.TestCase):
+    """JOBREGHARD1: read_stops takes marks and corruption from one read."""
+
+    def real_store(self):
+        from jarvis import job_registry as jr
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return jr.FileStopMarkStore(tmp.name), Path(tmp.name) / jr.STOPS_FILE
+
+    def test_neg1_torn_record_then_append_is_unknown(self):
+        store, path = self.real_store()
+        path.write_bytes(b'{"root":"a"}')
+        self.assertIsNone(store.append("b"))
+        self.assertEqual(store.load(), {"b"})
+        self.assertEqual(store.corrupt, 1)
+        self.assertEqual(tr.read_stops(store), tr.UNKNOWN)
+        got = run([entry(1, job="a"), entry(2, job="b")], stops=tr.read_stops(store))
+        self.assertEqual(got.stop_notes, ((1, tr.STOP_UNKNOWN_NOTE), (2, tr.STOP_UNKNOWN_NOTE)))
+
+    def test_neg2_read_stops_races_load_always_unknown(self):
+        import threading
+
+        store, path = self.real_store()
+        path.write_bytes(b'{"root":"a"}\n{"ro')
+        rounds, barrier = 200, threading.Barrier(2)
+        results, errors = [], []
+
+        def reader():
+            try:
+                for _ in range(rounds):
+                    barrier.wait()
+                    results.append(tr.read_stops(store))
+            except BaseException as exc:  # noqa: BLE001 - surfaced by the assert below
+                errors.append(exc)
+                barrier.abort()
+
+        def loader():
+            try:
+                for _ in range(rounds):
+                    barrier.wait()
+                    store.load()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+                barrier.abort()
+
+        threads = [threading.Thread(target=reader), threading.Thread(target=loader)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), rounds)
+        self.assertTrue(all(result == tr.UNKNOWN for result in results))
+
+    def test_neg3_store_without_load_counted_uses_load(self):
+        self.assertFalse(hasattr(FakeStore, "load_counted"))
+        self.assertEqual(tr.read_stops(FakeStore({"r1"})), {"r1"})
+        self.assertEqual(tr.read_stops(FakeStore({"r1"}, corrupt=1)), tr.UNKNOWN)
+        self.assertEqual(tr.read_stops(FakeStore(exc=OSError())), tr.UNKNOWN)
+
+    def test_counted_result_wins_over_shared_counter(self):
+        self.assertEqual(tr.read_stops(CountedStore(({"r1"}, 1), corrupt=0)), tr.UNKNOWN)
+        self.assertEqual(tr.read_stops(CountedStore(({"r1"}, 0), corrupt=1)), {"r1"})
+
+    def test_malformed_counted_result_is_unknown(self):
+        def check(counted):
+            self.assertEqual(tr.read_stops(CountedStore(counted)), tr.UNKNOWN)
+
+        bad = [{"r1"}, ({"r1"},), ({"r1"}, 0, 0), None, RefusedLike("io"), [{"r1"}, 0], OSError(),
+               RecursionError(), ({"r1"}, "0"), ({"r1"}, None), ({"r1"}, True)]
+        bad += [({"r1"}, n) for n in adv.HOSTILE_NUMBERS if not (type(n) is int and n == 0)]
+        adv.each(self, bad, check)
+
+
 if __name__ == "__main__":
     unittest.main()

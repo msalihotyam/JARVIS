@@ -157,10 +157,21 @@ def _marks(stops):
 
 
 def read_stops(store):
-    """store.load(), or UNKNOWN when it raises or skipped a corrupt line; never raises."""
+    """The store's marks, or UNKNOWN when reading raises or skipped a corrupt line; never raises.
+
+    A store with load_counted() gives marks and corrupt count of one read together (a
+    concurrent load() cannot reset a shared counter between them); others: load() + corrupt.
+    """
     try:
-        stops = store.load()
-        corrupt = getattr(store, "corrupt", 0)
+        counted = getattr(store, "load_counted", None)
+        if counted is not None:
+            result = counted()
+            if type(result) is not tuple or len(result) != 2:
+                return UNKNOWN  # Refused or a malformed result: fail closed
+            stops, corrupt = result
+        else:
+            stops = store.load()
+            corrupt = getattr(store, "corrupt", 0)
     except Exception:
         return UNKNOWN
     if type(corrupt) is not int or corrupt != 0:  # a torn or garbage line may have held the mark

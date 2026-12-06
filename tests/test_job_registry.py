@@ -358,5 +358,47 @@ class FileStoreTests(unittest.TestCase):
         self.file.unlink()  # every refused handle was closed, or Windows refuses the delete
 
 
+class JobRegHardTests(unittest.TestCase):
+    """JOBREGHARD1: a torn tail never becomes a mark; marks and corruption come from one read."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.file = self.dir / "job_stops.jsonl"
+        self.store = jr.FileStopMarkStore(self.dir)
+
+    def test_torn_tail_without_newline_never_becomes_a_mark(self):  # A1 / N1
+        self.file.write_bytes(b'{"root":"a"}')  # a complete-looking record whose newline was lost
+        self.assertIsNone(self.store.append("b"))
+        self.assertEqual(self.file.read_bytes(), b'{"root":"a"}\xff\n{"root":"b"}\n')
+        self.assertEqual(self.store.load(), {"b"})
+        self.assertEqual(self.store.corrupt, 1)
+        self.assertEqual(self.store.load_counted(), ({"b"}, 1))
+
+        def check(value):
+            tail = value.encode("ascii", "replace").replace(b"\n", b"")
+            if not tail:
+                return
+            self.file.write_bytes(b'{"root":"a"}\n' + tail)
+            self.assertIsNone(self.store.append("b"))
+            self.assertEqual(self.store.load_counted(), ({"a", "b"}, 1))
+        each(self, [*HOSTILE_JSON, '{"root":"c"}'], check)
+
+    def test_load_counted_reads_together_without_shared_counter(self):  # A2
+        self.assertEqual(self.store.load_counted(), (set(), 0))  # absent file
+        self.file.write_bytes(b'{"root":"a"}\ngarbage\n{"root":"b"}\n{"ro')
+        self.store.corrupt = 7
+        self.assertEqual(self.store.load_counted(), ({"a", "b"}, 2))
+        self.assertEqual(self.store.corrupt, 7)  # load_counted never touches the shared counter
+        self.assertEqual(self.store.load(), {"a", "b"})
+        self.assertEqual(self.store.corrupt, 2)  # load() keeps its contract
+        self.file.unlink()
+        self.file.mkdir()
+        self.assertEqual(self.store.load_counted(), jr.Refused("not a plain file"))
+        self.assertEqual(self.store.load(), jr.Refused("not a plain file"))
+        self.assertEqual(self.store.corrupt, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

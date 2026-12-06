@@ -298,7 +298,8 @@ class FileStopMarkStore:
                         if size > 0:
                             os.lseek(fd, size - 1, os.SEEK_SET)
                             if os.read(fd, 1) != b"\n":
-                                line = b"\n" + line  # close a torn tail so it cannot swallow this mark
+                                # close a torn tail; the non-ASCII byte keeps it corrupt so it never becomes a live mark
+                                line = b"\xff\n" + line
                         if size + len(line) > FILE_CAP:
                             return Refused("too large")  # never grow past the cap load() accepts
                         if os.write(fd, line) != len(line):
@@ -315,11 +316,20 @@ class FileStopMarkStore:
         return None
 
     def load(self):
+        """Marks, or Refused; self.corrupt is the corrupt line count of this read."""
         self.corrupt = 0
+        result = self.load_counted()
+        if isinstance(result, Refused):
+            return result
+        marks, self.corrupt = result
+        return marks
+
+    def load_counted(self):
+        """(marks, corrupt line count) of one read, or Refused; shares no counter with other readers."""
         try:
             fd = _open_plain(self._path(), os.O_RDONLY)
             if fd is None:
-                return set()
+                return set(), 0
             if isinstance(fd, Refused):
                 return fd
             try:
@@ -333,13 +343,13 @@ class FileStopMarkStore:
         if len(raw) > FILE_CAP:
             return Refused("too large")
         *lines, tail = raw.split(b"\n")
-        marks = set()
+        marks, corrupt = set(), 0
         for line in lines:
             root = _mark(line)
             if root is None:
-                self.corrupt += 1
+                corrupt += 1
             else:
                 marks.add(root)
         if tail:
-            self.corrupt += 1  # torn final line
-        return marks
+            corrupt += 1  # torn final line
+        return marks, corrupt

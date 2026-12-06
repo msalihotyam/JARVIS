@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_job_registry.KindAndStateTests": 1.0,
+    "tests.test_job_registry.JobRecordTests": 1.0,
+    "tests.test_job_registry.TreeTests": 1.0,
+    "tests.test_job_registry.ViewOrderTests": 1.0,
+    "tests.test_job_registry.StopMarkTests": 1.0,
+    "tests.test_job_registry.FileStoreTests": 2.8,
+    "tests.test_job_registry.JobRegHardTests": 1.0,
+    "tests.test_talk_recover.AcceptanceTests": 1.0,
+    "tests.test_talk_recover.NegativeTests": 1.0,
+    "tests.test_talk_recover.NoEscapeTests": 1.0,
+    "tests.test_talk_recover.PurityTests": 1.0,
+    "tests.test_talk_recover.StopAcceptanceTests": 1.0,
+    "tests.test_talk_recover.StopInputContractTests": 1.0,
+    "tests.test_talk_recover.StopNegativeTests": 1.0,
+    "tests.test_talk_recover.StopRestartSetupTests": 1.0,
+    "tests.test_talk_recover.ReadStopsTogetherTests": 1.0
+  }
+}
