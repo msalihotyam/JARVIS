@@ -218,7 +218,10 @@ class Host:
         # one queue for PC dictation and phone voice notes (one busy rule); no engine -> refused "no_engine"
         stt = p["dictation"](talk)
         try:
-            self._log, self._tg = log, self._telegram(say, stt)
+            # JOBSRC1 / K41-b: ONE Sources, made before the phone so the wire and the service share it
+            self._jobs = job_sources.make(talk / "state")
+            jobs = self._jobs if isinstance(self._jobs, job_sources.Sources) else None  # refused: no jobs anywhere
+            self._log, self._tg = log, self._telegram(say, stt, jobs)
             pc = local_service.Inbox()
             inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
             # the lock passes to the service here: its worker releases it when it stops
@@ -227,13 +230,11 @@ class Host:
                 say("beyin: " + state)
             else:
                 brain = p["brain"]()
-            self._jobs = job_sources.make(talk / "state")  # JOBSRC1: a refused engine leaves the brain unwrapped
-            if brain is not None and isinstance(self._jobs, job_sources.Sources):
-                brain = job_sources.BrainTurns(brain, self._jobs)
+            if brain is not None and jobs is not None:  # JOBSRC1: a refused engine leaves the brain unwrapped
+                brain = job_sources.BrainTurns(brain, jobs)
             inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
                                                  local_service._Clock(p["clock"], after),
-                                                 view=self._wake, lock=self._lock, boot=self._boot,
-                                                 jobs=self._jobs if isinstance(self._jobs, job_sources.Sources) else None)
+                                                 view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs)
         except BaseException:
             close = getattr(stt, "close", None)  # a failed service leaves no queue
             if callable(close):
@@ -244,14 +245,15 @@ class Host:
         self._service = dictation.DictationService(inner, stt, files=file_blobs.FileBlobs())
         return None
 
-    def _telegram(self, say, stt=None):
-        """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory."""
+    def _telegram(self, say, stt=None, jobs=None):
+        """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory.
+        jobs: the host's one job_sources.Sources or None; phone media items become its jobs."""
         factory = self._p["telegram"]
         if factory is None:
             got = talk_tg_wire.build(self._root, self._config, self._p["secret_reader"],
                                      keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]), halt=self._halt,
                                      transcriber=self._p["voice"](stt, self._root / "talk"),
-                                     attach=self._attach)
+                                     jobs=jobs, attach=self._attach)
             if type(got) is dict:
                 say("telegram: on")
                 return got

@@ -609,6 +609,33 @@ class PhoneVoiceTest(unittest.TestCase):
         self.assertIsNotNone(got)
         self.assertEqual(self.closed, [1])
 
+    def test_the_wire_and_the_service_get_the_one_sources(self):
+        """SPEAKPORT1T F1 / K41-b: job_sources.make runs once, before the phone wire; the same Sources reaches
+        talk_tg_wire.build(jobs=) and the service's jobs=, and a refused make gives both None (never the Refused)."""
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                got = []
+
+                def service(*_a, lock=None, jobs="unset", **_k):
+                    got.append(jobs)
+                    return Service(self.log, lock, "stopped")
+                answer = {"return_value": job_sources.Refused("marks_unreadable")} if refused \
+                    else {"wraps": job_sources.make}
+                with mock.patch.object(job_sources, "make", **answer) as made:
+                    host, started, build = self.start(None, service=service)
+                try:
+                    self.assertIsNone(started)
+                    self.assertEqual(made.call_count, 1)
+                    self.assertEqual(len(got), 1)
+                    self.assertIs(build.call_args.kwargs["jobs"], got[0])
+                    if refused:
+                        self.assertIsNone(got[0])
+                    else:
+                        self.assertIsInstance(got[0], job_sources.Sources)
+                        self.assertIs(got[0], host._jobs)
+                finally:
+                    self.assertEqual(host.stop(1.0), "stopped")
+
 
 class StaticTest(unittest.TestCase):
     def test_imports_and_forbidden_text(self):
