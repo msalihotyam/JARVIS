@@ -9,6 +9,10 @@ GET /view?since=<n>&boot=<id> waiting rule (server note only): boot missing or d
 A view carries "transcripts" (port.Transcript dicts) only when it has any; a bad entry is a
 WireError("transcripts"), the wire never repairs one. A blob POST carries
 raw bytes, X-Face-Kind audio|file, X-Face-Name percent-encoded UTF-8, no query string.
+SPEAKBLOB0 (additive, WIRE stays 1): GET /blob/out/<kind>/<id>/<i> with the device key,
+kind "speech", id 32 lowercase hex, i 0..255 without leading zero; 200 audio/wav body,
+404 for missing / other device / expired, 409 {"reason":"not_ready"}, 429 busy, 405 not GET,
+414 path over 128 bytes, 400 query / body / % / "..".
 """
 import json
 import re
@@ -32,6 +36,26 @@ STATUS_UNAUTHORIZED = 401  # also every pairing error
 STATUS_NOT_FOUND = 404
 STATUS_SERVER_ERROR = 500
 EMPTY_BODY = frozenset({204, 400, 401, 404, 500})
+OUTBOX_PREFIX = "/blob/out/"  # SPEAKBLOB0 per-device outbox download
+OUTBOX_KINDS = ("speech",)
+MAX_OUTBOX_PATH = 128
+STATUS_METHOD = 405
+STATUS_NOT_READY = 409
+STATUS_TOO_LONG = 414
+STATUS_BUSY = 429
+OUTBOX_NOT_READY = b'{"reason":"not_ready"}'
+_OUTBOX_RE = re.compile(r"/blob/out/(speech)/([0-9a-f]{32})/(0|[1-9][0-9]{0,2})", re.ASCII)
+
+
+def parse_outbox_path(path):
+    """(kind, job_id, index) for a well-formed outbox path, else None; never raises."""
+    try:
+        found = _OUTBOX_RE.fullmatch(path) if type(path) is str else None
+        if found is None or int(found.group(3)) > 255:
+            return None
+        return found.group(1), found.group(2), int(found.group(3))
+    except Exception:
+        return None
 
 _CODE_RE = re.compile(r"[0-9]{8}", re.ASCII)
 _TIME_RE = re.compile(r"(?:(?:[01][0-9]|2[0-3]):[0-5][0-9])?", re.ASCII)

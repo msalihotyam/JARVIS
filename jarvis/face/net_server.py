@@ -1,7 +1,8 @@
 """FACENET1: the network end of the face port, for remote windows; off unless a bind address is given.
 
 One small HTTP/1.1 endpoint, one request per connection, exactly four routes (POST /pair, GET /view,
-POST /command, POST /blob); everything else is 404 with an empty body. It listens only on 127.0.0.1
+POST /command, POST /blob) plus the SPEAKBLOB0 outbox prefix GET /blob/out/<kind>/<id>/<i> (the
+injected outbox, own items only); everything else is 404 with an empty body. It listens only on 127.0.0.1
 or on a Tailscale address (100.64.0.0/10) that the injected interface list shows: never 0.0.0.0, ::,
 a LAN or public address, or a host name. Every route but /pair needs "Authorization: Bearer <key>",
 checked by the device registry. The service is only asked view() and send(); blobs go to the sink.
@@ -37,7 +38,29 @@ BLOB_TYPE = "application/octet-stream"
 _BEARER = "Bearer "
 _TCHAR = frozenset("abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
 _REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
+            405: "Method Not Allowed", 409: "Conflict", 414: "URI Too Long", 429: "Too Many Requests",
             500: "Internal Server Error"}
+_OUT_HEADERS = "Content-Type: audio/wav\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+
+
+class _Out:
+    """An outbox 200 body: the bytes and the device whose read slot is released after the send."""
+
+    def __init__(self, data, device):
+        self.data, self.device = data, device
+
+
+def _log_route(path):
+    """The log route; an outbox path shows kind, an 8-hex short id and the index only."""
+    parsed = wire.parse_outbox_path(path)
+    if parsed is not None:
+        return f"blob/out/{parsed[0]}/{parsed[1][:8]}/{parsed[2]}"
+    return "blob/out" if path.startswith(wire.OUTBOX_PREFIX) else path[1:]
+
+
+def _auth_like(name):
+    """A header that looks like a credential other than Authorization: refused as 401 on the outbox."""
+    return name != "authorization" and ("auth" in name or "key" in name or "token" in name or name == "cookie")
 
 
 class _Bad(Exception):
@@ -151,8 +174,10 @@ class Server:
                  allowed=(TAILSCALE,), view_wait=wire.VIEW_WAIT_SECONDS, auth_delay=AUTH_DELAY,
                  max_failures=MAX_FAILURES, lock_seconds=LOCK_SECONDS, read_timeout=READ_TIMEOUT,
                  blob_limit=BLOB_LIMIT, max_connections=MAX_CONNECTIONS, clock=time.time,
-                 monotonic=time.monotonic, sleep=time.sleep, socket_factory=_tcp, log=_quiet, poll=POLL):
+                 monotonic=time.monotonic, sleep=time.sleep, socket_factory=_tcp, log=_quiet, poll=POLL,
+                 outbox=None):
         self._service, self._registry, self._sink, self._local = service, registry, blob_sink, local_device
+        self._outbox = outbox  # SPEAKBLOB0: None answers every outbox path 404
         self.address, self.port, self._interfaces, self._allowed = bind, port_number, interfaces, allowed
         self._view_wait, self._auth_delay, self._read_timeout = view_wait, auth_delay, read_timeout
         self._max_failures, self._lock_seconds, self._blob_limit = max_failures, lock_seconds, blob_limit
@@ -263,13 +288,13 @@ class Server:
     def handle_connection(self, conn, peer):
         """Read one request, answer it, close; never raises. Exposed so tests drive fake connections."""
         started = self._monotonic()
-        route, device, status, sent = "-", "-", 0, 0
+        route, device, status, sent, body = "-", "-", 0, 0, None
         try:
             self._count("requests")
             try:
                 deadline = self._monotonic() + self._read_timeout
                 method, path, query, headers, rest = self._request(conn, deadline)
-                route = path[1:]
+                route = _log_route(path)
                 status, body, device = self._route(conn, deadline, method, path, query, headers, rest, peer)
             except _Bad as bad:
                 status, body = bad.status, b""
@@ -285,6 +310,8 @@ class Server:
         except Exception:
             self._count("crashes")
         finally:
+            if isinstance(body, _Out):
+                self._outbox.release(body.device)  # the read slot is held until the bytes are sent
             self._close(conn)
             ms = int(max(0.0, self._monotonic() - started) * 1000)
             try:
@@ -319,7 +346,14 @@ class Server:
             raise _Bad(wire.STATUS_MALFORMED)
         method, target, headers = _head(head)
         path, has_query, query = target.partition("?")
-        if (method, path) not in ROUTES:
+        if target.startswith(wire.OUTBOX_PREFIX):  # SPEAKBLOB0: the one prefix route, checked before any lookup
+            if len(target.encode("utf-8", "surrogatepass")) > wire.MAX_OUTBOX_PATH:
+                raise _Bad(wire.STATUS_TOO_LONG)
+            if has_query or "%" in target or ".." in target:
+                raise _Bad(wire.STATUS_MALFORMED)
+            if method != "GET":
+                raise _Bad(wire.STATUS_METHOD)
+        elif (method, path) not in ROUTES:
             raise _Bad(wire.STATUS_NOT_FOUND)  # exact routes only: no prefixes, no dot segments, no decoding
         if method == "POST" and has_query:
             raise _Bad(wire.STATUS_MALFORMED)
@@ -344,10 +378,13 @@ class Server:
         return body
 
     def _send(self, conn, status, body):
+        kind = "Content-Type: application/json\r\n"
+        if isinstance(body, _Out):
+            body, kind = body.data, _OUT_HEADERS
         if status in wire.EMPTY_BODY:
             body = b""
         head = (f"HTTP/1.1 {status} {_REASONS.get(status, 'Error')}\r\nContent-Length: {len(body)}\r\n"
-                + ("Content-Type: application/json\r\n" if body else "") + "Connection: close\r\n\r\n")
+                + (kind if body else "") + "Connection: close\r\n\r\n")
         try:
             conn.settimeout(max(0.1, min(self._read_timeout, 10.0)))
             conn.sendall(head.encode("ascii") + body)
@@ -359,7 +396,14 @@ class Server:
         """(status, body, device id) for one request already matched to a route."""
         if path == "/pair":
             return self._pair(conn, deadline, headers, rest, peer)
+        outbox = path.startswith(wire.OUTBOX_PREFIX)
+        if outbox and any(_auth_like(name) for name in headers):
+            self._fail(peer)  # an unknown credential header is a 401, not a fallback
         found = self._auth(headers, peer)  # before any body byte is read
+        if outbox:
+            if headers.get("content-length", "0") != "0" or rest:
+                raise _Bad(wire.STATUS_MALFORMED)
+            return (*self._out(path, found), found)
         local = self._local is not None and peer == LOOPBACK and found == self._local
         if method == "GET":
             if headers.get("content-length", "0") != "0" or rest:
@@ -369,6 +413,21 @@ class Server:
         if path == "/command":
             return wire.STATUS_OK, self._command(body, "local" if local else "remote", found), found
         return wire.STATUS_OK, self._blob(headers, body, found), found
+
+    def _out(self, path, found):
+        """(status, body) for found's own outbox item: 404 for missing / other device / expired."""
+        parsed = wire.parse_outbox_path(path)
+        if parsed is None or self._outbox is None:
+            raise _Bad(wire.STATUS_NOT_FOUND)
+        if self._outbox.acquire(found) is not True:
+            return wire.STATUS_BUSY, b""
+        data = self._outbox.get(found, *parsed)
+        if type(data) is bytes:
+            return wire.STATUS_OK, _Out(data, found)  # the slot is released after the send
+        self._outbox.release(found)
+        if getattr(data, "reason", None) == "not_ready":
+            return wire.STATUS_NOT_READY, wire.OUTBOX_NOT_READY
+        raise _Bad(wire.STATUS_NOT_FOUND)
 
     def _is_locked(self, peer):
         with self._lock:

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_outbox.OutboxTest": 1.0, "tests.test_face_outbox.ParseTest": 1.0, "tests.test_face_outbox.NetTest": 1.0, "tests.test_face_outbox.LocalFetchTest": 1.0, "tests.test_face_outbox.StaticImportTest": 1.0, "tests.test_face_outbox.RaceTest": 1.0}}

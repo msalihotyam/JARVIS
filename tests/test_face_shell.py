@@ -66,7 +66,9 @@ DEVICES_IMPORTS = {"__future__", "argparse", "base64", "contextlib", "dataclasse
 LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "secrets", "threading", "time", "pathlib", "msvcrt", "fcntl",
                          "jarvis.brain_port", "jarvis.face.port", "jarvis.talk_boundary", "jarvis.talk_core",
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.
-                         "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus"}
+                         "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
+                         # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
+                         "jarvis.face.outbox"}
 
 
 def _imports(source: str):
@@ -113,6 +115,8 @@ DICTATION_IMPORTS = {"collections", "time", "jarvis.face.port", "jarvis.talk_stt
 FILE_BLOBS_IMPORTS = {"secrets", "threading", "time"}
 # CONVRECEIPT1 control receipt reader: pure bytes in, no port, file, net, clock or datetime.
 CONV_RECEIPTS_IMPORTS = {"dataclasses": {"dataclass"}, "json": {"json"}, "re": {"re"}}
+# SPEAKBLOB0 per-device outbox: regex, one lock, the default clock and the frozen Refused record; no port, disk, net or log.
+OUTBOX_IMPORTS = {"re", "threading", "time"}
 
 
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
@@ -241,6 +245,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in FILE_BLOBS_IMPORTS and names == {module}
     if file_name == "conv_receipts.py":  # CONVRECEIPT1: exactly three pure stdlib imports
         return CONV_RECEIPTS_IMPORTS.get(module) == names
+    if file_name == "outbox.py":  # SPEAKBLOB0: three stdlib modules plus "from dataclasses import dataclass"
+        return (module in OUTBOX_IMPORTS and names == {module}) or (module == "dataclasses" and names == {"dataclass"})
     if file_name == "remaining.py" and module == "jarvis.face" and names == REMAINING_FACE_NAMES:
         return True
     if file_name == "cached_source.py":  # FACECACHE1B slow-source cache: one lock, deep copies, frozen records
@@ -491,10 +497,10 @@ class StaticTests(unittest.TestCase):
         used = {m for m, _ in _imports((FACE / "mic.py").read_text(encoding="utf-8"))}
         self.assertEqual(used, MIC_IMPORTS)
         # Files whose own exact allowance already names the module (DEVICES_IMPORTS, KEYSTORE_IMPORTS, BOARD_IMPORTS,
-        # LOCAL_SERVICE_IMPORTS, FILE_BLOBS_IMPORTS).
+        # LOCAL_SERVICE_IMPORTS, FILE_BLOBS_IMPORTS, OUTBOX_IMPORTS).
         own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
                "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py", "service_host.py",
-                             "file_blobs.py"},
+                             "file_blobs.py", "outbox.py"},
                "stat": {"mic.py", "board.py"}}
         for path in FACE.glob("*.py"):
             if path.name == "net_server.py":  # net_server.py holds its own exact allowance

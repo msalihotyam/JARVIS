@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 import jarvis.face.board_src as board_src
+import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
@@ -243,8 +244,9 @@ class LocalService:
     """view() / send(command) for the window; the core steps in one worker thread."""
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
-                 feed=None, feed_clock=time.monotonic, focus=None):
+                 feed=None, feed_clock=time.monotonic, focus=None, outbox=None):
         self._focus = _holder(focus)  # FACETOPICSVC1: None keeps topic_switch False
+        self.outbox = outbox if outbox is not None else face_outbox.Outbox()  # SPEAKBLOB0, memory only
         self._inbox, self._brain, self._show, self._lock = inbox, brain, view, lock
         self._feed, self._feed_clock, self._pane, self._fed_at = feed, feed_clock, None, _NEVER_FED
         self._feed_counts = {"polls": 0, "changes": 0, "failures": 0}
@@ -301,6 +303,16 @@ class LocalService:
     def view(self):
         """The latest ViewModel: one reference read, never blocks."""
         return self._view
+
+    def fetch(self, kind, job_id, index):
+        """SPEAKBLOB0 local origin, in-process: (status, bytes | b"") with the network route's codes."""
+        if self.outbox.acquire("local") is not True:
+            return face_outbox.STATUS["busy"], b""
+        try:
+            data = self.outbox.get("local", kind, job_id, index)
+        finally:
+            self.outbox.release("local")
+        return (200, data) if type(data) is bytes else (face_outbox.status(data), b"")
 
     def counters(self):
         """Counts and the last error class name; never message text."""
