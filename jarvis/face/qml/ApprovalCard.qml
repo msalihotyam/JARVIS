@@ -62,9 +62,9 @@ Rectangle {
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: chip.ink
-                font.pixelSize: root.t.type_small_size
+                font.pixelSize: root.t.type_label_size      // canvas .chip 500 12.5/16 (pixelSize is an int: 13)
                 font.weight: Font.Medium
-                lineHeight: root.t.type_small_line
+                lineHeight: root.t.type_label_line
                 lineHeightMode: Text.FixedHeight
                 anchors.verticalCenter: parent.verticalCenter
             }
@@ -262,6 +262,7 @@ Rectangle {
                         objectName: "cardReject"
                         label: "Reddet"
                         side: root.t.space_14
+                        weight: Font.Medium
                         ink: root.t.color_text1
                         color: hovered ? root.t.color_surface2 : "transparent"
                         border.width: 1
@@ -275,8 +276,10 @@ Rectangle {
                     visible: root.basisAvailable
                     anchors.right: parent.right
                     label: "Dayanağı göster"
+                    side: root.t.space_14                   // canvas ghost .gb: 500, pad 0 14, hover surface2
+                    weight: Font.Medium
                     ink: root.t.color_text2
-                    color: "transparent"
+                    color: hovered ? root.t.color_surface2 : "transparent"
                     Accessible.name: "Dayanağı göster: " + root.title
                     onTapped: face.cardBasis(root.cardId)
                 }

@@ -163,7 +163,7 @@ Rectangle {
                                 Math.min(label.implicitWidth + 2 * bar.t.space_14, content.width / 2))
                 height: bar.t.size_control_min
                 radius: bar.t.radius_button
-                color: bar.t.color_danger_surface
+                color: area.containsMouse ? bar.t.color_surface2 : "transparent"   // canvas .gb: ghost, hover surface2
                 border.width: 1
                 border.color: bar.t.color_danger_line
                 activeFocusOnTab: true
@@ -182,12 +182,15 @@ Rectangle {
                     elide: Text.ElideRight
                     color: bar.t.color_danger_strong
                     font.pixelSize: bar.t.type_control_size
+                    font.weight: Font.Medium
                     lineHeight: bar.t.type_control_line
                     lineHeightMode: Text.FixedHeight
                 }
                 MouseArea {
+                    id: area
                     objectName: "noticeActionArea"
                     anchors.fill: parent
+                    hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: bar.act()
                 }

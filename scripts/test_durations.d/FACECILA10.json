@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_cila10_qml.Cila10ViewTests": 1.2,
+    "tests.test_face_cila10_qml.Cila10StaticTests": 1.0
+  }
+}

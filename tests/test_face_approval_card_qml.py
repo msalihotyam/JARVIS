@@ -271,7 +271,8 @@ class ApprovalCardTests(unittest.TestCase):
         self.assertNear(self.at(dot)[0] - self.at(wait)[0], 10)
         text, = self.kids(wait, "QQuickText")
         self.assertEqual(text.property("text"), "Senden onay bekliyor")
-        self.assertTypeOf(text, "small", "color_needs_you")
+        self.assertEqual(text.property("font").pixelSize(), int(TK["type_label_size"] + 0.5))  # int: 12.5 -> 13
+        self.assertEqual((text.property("lineHeight"), self.color(text)), (TK["type_label_line"], tk("color_needs_you")))
         self.assertEqual(weight(text.property("font")), QFont.Weight.Medium.value)
         self.assertNear(self.at(text)[0] - self.at(dot)[0], 6 + 6)
         self.assertNear(self.at(wait)[0] + wait.width() - self.at(text)[0] - text.width(), 10)
