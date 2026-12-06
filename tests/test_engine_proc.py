@@ -167,6 +167,42 @@ class ProcessTests(unittest.TestCase):
         self.assertTrue(gone(int((self.work / "grandchild").read_text("ascii"))))
         self.assertTrue(gone(self.spawns()[0]))
 
+    def bounded(self, call, arg, seconds):
+        out = []
+        worker = threading.Thread(target=lambda: out.append(call(arg)), daemon=True)
+        worker.start()
+        worker.join(seconds)
+        if worker.is_alive():  # free the blocked writer so cleanup's close() cannot hang the run
+            for pid in self.spawns():
+                os.kill(pid, 9)
+            self.fail("request still blocked")
+        return out[0]
+
+    def test_engine_not_reading_stdin_times_out_and_dies(self):
+        for mode, kind, arg in (("deaf", "tts", "a" * 100_000), ("deaf", "stt", "p" * 100_000 + ".wav"),
+                                ("half", "tts", "b" * 100_000)):
+            adapter = self.make(mode, kind=kind, timeout=3.0)
+            call = adapter.speak if kind == "tts" else adapter
+            self.assertEqual(self.bounded(call, arg, 30), Refused("timeout"), mode)
+            self.assertTrue(gone(self.spawns()[0]), mode)
+        # the dead writer's end-of-stream must not leak into the restarted engine: a second timeout, not a crash
+        self.assertEqual(self.bounded(call, arg, 30), Refused("engine_down", "timeout"))
+        self.assertEqual(len(self.spawns()), 2)
+        self.assertTrue(gone(self.spawns()[1]))
+
+    def test_orphan_holding_stdin_cannot_block_teardown(self):
+        tts = self.make("orphan", kind="tts", timeout=3.0)
+        orphan = self.work / "grandchild"
+        self.addCleanup(lambda: orphan.exists() and os.kill(int(orphan.read_text("ascii")), 9))
+        self.assertEqual(self.bounded(tts.speak, "d" * 1_000_000, 30), Refused("timeout"))
+        self.assertTrue(gone(self.spawns()[0]))
+        self.assertEqual(self.bounded(lambda _: tts.engine.close(), None, 10), None)
+
+    def test_reply_before_request_read_is_bad_frame(self):
+        tts = self.make("early", kind="tts")
+        self.assertEqual(self.bounded(tts.speak, "c" * 100_000, 40), Refused("bad_frame"))
+        self.assertTrue(gone(self.spawns()[0]))
+
     def test_extra_key_refused_and_error_cleaned(self):
         self.assertEqual(self.make("extra-key")("a.wav"), Refused("bad_frame"))
         self.assertEqual(self.make("error")("a.wav"), Refused("engine_error", "bad mic"))

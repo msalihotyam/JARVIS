@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_engine_proc.ParseTests": 1.0, "tests.test_engine_proc.ProcessTests": 15.0, "tests.test_engine_proc.BuildTests": 1.0, "tests.test_engine_proc.StaticTests": 1.0}}
+{"version": 1, "classes": {"tests.test_engine_proc.ParseTests": 1.0, "tests.test_engine_proc.ProcessTests": 39.0, "tests.test_engine_proc.BuildTests": 1.0, "tests.test_engine_proc.StaticTests": 1.0}}

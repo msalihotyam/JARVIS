@@ -196,7 +196,9 @@ def _end_tree(proc):
             os.killpg(proc.pid, signal.SIGKILL)
         except Exception:  # noqa: BLE001, S110  # nosec B110 - group already gone
             pass
-    for step in (proc.kill, lambda: proc.wait(KILL_SECONDS), proc.stdin.close):
+    # stdin closes off-thread: a stuck writer holds its lock while an orphan outside the /T tree keeps the pipe open
+    closer = threading.Thread(target=proc.stdin.close, daemon=True)
+    for step in (proc.kill, lambda: proc.wait(KILL_SECONDS), closer.start):
         try:
             step()
         except Exception:  # noqa: BLE001, S110  # nosec B110 - best effort teardown
@@ -256,13 +258,21 @@ class Engine:
                 return Refused("engine_down", "crashed")
         if self._proc is None:
             self._start()
-        _write(self._proc.stdin, struct.pack(">I", len(body)) + body, self._replies)
+        # The write runs beside the timed get, so an engine that never reads stdin cannot outlast the timeout;
+        # _fault kills the tree, which breaks the pipe and frees the writer.
+        writer = threading.Thread(target=_write, daemon=True,
+                                  args=(self._proc.stdin, struct.pack(">I", len(body)) + body, self._replies))
+        writer.start()
         try:
             got, frame = self._replies.get(timeout=self._timeout)
         except queue.Empty:
             return self._fault("timeout")
         if got != "frame":
             return self._fault("bad_frame" if got == "bad" else "crashed")
+        writer.join(KILL_SECONDS)
+        # shortcut: blind when the request fits the pipe buffer (an early reply is then accepted); a request id echoed in the reply would fix it
+        if writer.is_alive():  # replied before reading the whole request: the stream is out of step
+            return self._fault("bad_frame")
         reply = parse_reply(frame, kind)
         if isinstance(reply, Refused) and reply.reason == "bad_frame":
             return self._fault("bad_frame")

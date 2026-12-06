@@ -44,6 +44,18 @@ def main():
     for n in range(60 if MODE == "stderr-spam" else 0):
         sys.stderr.write(f"line {n}\n")
     sys.stderr.flush()
+    if MODE == "orphan":  # leave a grandchild holding our stdin, outside the taskkill /T tree
+        code = ("import subprocess,sys;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],"
+                "stdin=sys.stdin);open(sys.argv[1],'w').write(str(p.pid))")
+        subprocess.Popen([sys.executable, "-c", code, os.path.join(WORK, "grandchild")], stdin=sys.stdin,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
+        time.sleep(120)
+    if MODE in ("deaf", "half", "early"):  # stop reading stdin: never, after the header, or after answering unasked
+        if MODE == "half":
+            sys.stdin.buffer.read(4)
+        elif MODE == "early":
+            send({"ok": True, "wav_b64": base64.b64encode(wav()).decode("ascii")})
+        time.sleep(120)
     while True:
         req = read()
         if MODE == "always-crash":
