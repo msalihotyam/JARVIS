@@ -1,7 +1,7 @@
 """FACECILA4: the turns as canvas frames 1 and 2 (FACEDESIGNQA1 F9 F10 F12 F13 F14 F48).
 
 * Static: the four turn files never touch the clipboard, have no Timer, no onPressAndHold, no console.log,
-  and draw no "Anladığım" or "Tamamını göster" line (no view field for them, K41).
+  and draw no "Anladığım" line (no view field for it, K41). FACECILA4B drew "Tamamını göster" (the clamp).
 * The reply actions carry the canvas glyphs; each keeps its Turkish name and calls its slot once per click.
 * With no collapsed turns there is no "Önceki turlar" line.
 """
@@ -27,7 +27,6 @@ class Cila4StaticTests(unittest.TestCase):
         for path in OWN:
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("Anladığım", text, path.name)
-            self.assertNotIn("Tamamını göster", text, path.name)
 
 
 class Cila4ViewTests(unittest.TestCase):

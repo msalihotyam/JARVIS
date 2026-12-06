@@ -56,6 +56,9 @@ ATTCH_COLORS = {"line_menu": ("#2A3442", "line")}
 ATTCH_SIZE = {"attach_name_max": 240, "attach_menu_w": 252}
 COLORS.update({n: v for n, (v, _) in ATTCH_COLORS.items()})
 SIZE_EXTRA.update(ATTCH_SIZE)
+#: FACECILA4B (ÖN K55): EK1 clamp lines, EK6 ghost button height, EK4 the new font group's pill size.
+K55_SIZE = {"salih_clamp_lines": 8, "ghost_h": 28}
+K55_FONT = {"size_pill": 13}
 #: EK3 spec names that main already holds under its own name (main's name wins, no duplicate).
 EK3_SAME = {
     "pane": ("surface3", "#0E1218"), "tile": ("surface1", "#11161D"), "ok": ("ok", "#6FD3A3"),
@@ -125,8 +128,9 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(dict(TOKENS["size"]), {
             "ring": 72, "control_min": 44, "reading_col": (640, 660), "reader_width": 880,
             "rail": 320, "pane": 600, "composer_radius": 16, "mini_box": 460, **SIZE_EXTRA,
-            **EK4_SIZE, **EK5_SIZE,
+            **EK4_SIZE, **EK5_SIZE, **K55_SIZE,
         })
+        self.assertEqual(dict(TOKENS["font"]), K55_FONT)
         self.assertEqual(dict(TOKENS["motion"]), {
             "fast": 120, "medium": 200, "slow": 320, "curve": (0.2, 0.0, 0.0, 1.0), **DURATIONS,
         })
@@ -162,6 +166,7 @@ class AcceptanceTest(unittest.TestCase):
         expected |= {f"type_{n}_{p}" for n in EK4_TYPE for p in ("size", "line")}
         expected |= {f"type_{n}" for n in EK4_WEIGHT} | {f"size_{n}" for n in EK4_SIZE}
         expected |= {f"size_{n}" for n in EK5_SIZE}
+        expected |= {f"size_{n}" for n in K55_SIZE} | {f"font_{n}" for n in K55_FONT}
         self.assertEqual(set(flat), expected)
         self.assertEqual((flat["type_code_size"], flat["size_reading_col_max"]), (14.5, 660))
         self.assertEqual((flat["type_turn_line"], flat["radius_pill"], flat["space_24"],

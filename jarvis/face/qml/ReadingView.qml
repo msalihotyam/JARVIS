@@ -166,7 +166,7 @@ Item {
         onWheel: (event) => view.scrollBy(-(event.pixelDelta.y !== 0 ? event.pixelDelta.y : event.angleDelta.y / 2))
     }
 
-    Rectangle {
+    Item {                                      // FACECILA4B EK5: the hit is size.control_min; the pill drawn in it is 40
         objectName: "newAnswerPill"
         property string accessibleName: qsTr("En sona git")
         Accessible.role: Accessible.Button
@@ -175,20 +175,33 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: view.tk.space_14
-        height: view.hitMin                     // the canvas pill is 40 high; the hit floor wins
+        height: view.hitMin
         width: Math.max(view.hitMin, pillText.implicitWidth + view.tk.space_16 * 2)
-        radius: view.tk.radius_pill
-        color: view.tk.color_surface2
-        border.color: view.tk.color_line2
-        border.width: 1
-        Text {
+        Text {                                  // stays the first child, drawn over the face
             id: pillText
+            z: 1
             anchors.centerIn: parent
             text: qsTr("En sona git")           // the canvas count "· 1 yeni cevap" has no view field (K41)
             textFormat: Text.PlainText
             color: view.tk.color_text1
             font.weight: Font.Medium
             font.pixelSize: view.tk.type_meta_size
+        }
+        Item {
+            id: pillFace
+            objectName: "newAnswerPillFace"
+            width: parent.width
+            height: view.tk.space_20 * 2        // the canvas pill height 40 (no equal size token: FACETOKENS1 EK)
+            anchors.verticalCenter: parent.verticalCenter
+            // EK3 not drawn: the canvas shadow colour has no colour token (K40; FACETOKENS1 EK)
+            Rectangle {
+                objectName: "newAnswerPillBody"
+                anchors.fill: parent
+                radius: view.tk.radius_pill
+                color: view.tk.color_surface2
+                border.color: view.tk.color_line2
+                border.width: 1
+            }
         }
         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.toEnd() }
     }

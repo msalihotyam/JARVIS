@@ -85,7 +85,7 @@ Item {
                     text: turn.sourceLabel
                     textFormat: Text.PlainText
                     color: turn.tk.color_text2
-                    font.pixelSize: turn.tk.type_meta_size
+                    font.pixelSize: turn.tk.font_size_pill || turn.tk.type_meta_size   // FACECILA4B EK4; a pre-K55 token set keeps the meta size
                 }
             }
             Text {
@@ -131,12 +131,74 @@ Item {
             }
         }
 
-        Blocks {
-            objectName: "salihBlocks"
+        Item {                                      // FACECILA4B EK1: the text, clipped at size_salih_clamp_lines lines until expanded
+            id: clampBox
+            objectName: "salihClamp"
+            property bool expanded: false           // view-local: a new delegate starts clamped
+            readonly property real lineH: metrics.lineSpacing   // the Run text: the default family at type_turn_size
+            readonly property real limit: lineH * (turn.tk.size_salih_clamp_lines || 0)
+            readonly property bool truncated: limit > 0 && salihBlocks.height > limit + lineH / 2   // a pre-K55 token set: no clamp
             width: content.width
-            blocks: turn.blocks
-            salih: true
-            hitMin: turn.hitMin
+            height: truncated && !expanded ? limit : salihBlocks.height
+            clip: truncated && !expanded
+            FontMetrics { id: metrics; font.pixelSize: turn.tk.type_turn_size }
+            Blocks {
+                id: salihBlocks
+                objectName: "salihBlocks"
+                width: content.width
+                blocks: turn.blocks
+                salih: true
+                hitMin: turn.hitMin
+            }
+        }
+        Item {                                      // FACECILA4B EK1/EK6: the canvas .gb ghost button, 28 high in a 44 hit
+            id: expandButton
+            objectName: "salihExpand"
+            visible: clampBox.truncated
+            readonly property int lead: turn.tk.space_8 + turn.tk.space_16 + turn.tk.space_8
+            property string accessibleName: clampBox.expanded ? qsTr("Daralt") : qsTr("Tamamını göster")
+            Accessible.role: Accessible.Button
+            Accessible.name: accessibleName
+            width: Math.min(content.width, Math.max(turn.hitMin, lead + expandCaption.implicitWidth + turn.tk.space_8))
+            height: turn.hitMin
+            Loader {                                // the hover fill, the visual 28 centred in the hit
+                objectName: "salihExpandFace"
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width
+                height: turn.tk.size_ghost_h || 0
+                active: expandArea.containsMouse
+                sourceComponent: Rectangle { radius: turn.tk.radius_button; color: turn.tk.color_surface2 }
+            }
+            FaceIcon {
+                objectName: "salihExpandIcon"
+                x: turn.tk.space_8
+                anchors.verticalCenter: parent.verticalCenter
+                width: turn.tk.space_16
+                height: turn.tk.space_16
+                name: clampBox.expanded ? "collapse" : "expand"   // Daralt: "collapse" is "expand" turned 180° (EK2)
+                size: turn.tk.space_20              // the 16 unit canvas glyph at scale 1
+                color: expandCaption.color
+            }
+            Text {
+                id: expandCaption
+                objectName: "salihExpandText"
+                x: expandButton.lead
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(0, expandButton.width - x)
+                elide: Text.ElideRight
+                text: expandButton.accessibleName
+                textFormat: Text.PlainText
+                color: expandArea.containsMouse ? turn.tk.color_text1 : turn.tk.color_text2
+                font.weight: Font.Medium
+                font.pixelSize: turn.tk.type_meta_size
+            }
+            MouseArea {
+                id: expandArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: clampBox.expanded = !clampBox.expanded
+            }
         }
         Flow {                                      // FACEATTCHIP1: this turn's attachment chips (row variant)
             id: chipFlow

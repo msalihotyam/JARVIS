@@ -100,6 +100,11 @@ TOKENS = MappingProxyType({
         "attach_name_max": 240,
         "attach_menu_w": 252,
         "glyph": 18,
+        "salih_clamp_lines": 8,  # FACECILA4B EK1: a Salih turn clamps at this many lines
+        "ghost_h": 28,  # FACECILA4B EK6: the ghost button's visual height (Tam.dc.html .gb)
+    }),
+    "font": MappingProxyType({
+        "size_pill": 13,  # FACECILA4B EK4: the source pill text (QML ``font_size_pill``)
     }),
     "motion": MappingProxyType({
         "fast": 120,
