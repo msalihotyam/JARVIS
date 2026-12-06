@@ -1,0 +1,30 @@
+# Engine venvs
+
+The STT and TTS workers run in their own venvs, `build/stt_venv` and
+`build/tts_venv`. The service only uses them through `jarvis/engine_proc.py`.
+Building a venv takes two steps. Lanes never do either step.
+
+1. **Lock file (ESKİ, once, with network permission).** Run pip-compile with hashes:
+
+   ```
+   pip-compile --generate-hashes -o dev/engines/stt.lock stt.in
+   ```
+
+   Rules for the lock:
+   - Run pip-compile on the same Python version and platform that will run step 2, because `--only-binary=:all:` needs matching wheels.
+   - The lock must list every transitive dependency, because step 2 installs with `--no-deps`.
+   - The file must be ASCII. Every requirement is `name==version` with at least one `--hash=sha256:`.
+   - Index, URL, `-r`, `-e` and marker lines are refused.
+
+2. **Setup (by hand on the Predator, Salih or ESKİ).** Run:
+
+   ```
+   python dev/engines/setup_venv.py --engine stt --lock dev/engines/stt.lock [--replace]
+   ```
+
+   The script validates the whole lock before it changes anything. The target is always `build/<engine>_venv`, and an existing venv is kept unless you pass `--replace`. It installs with `pip install --require-hashes --only-binary=:all:
+   --no-deps`.
+
+   After the install, it checks the result offline. The venv python runs `-I -c` and loads the worker's `ADAPTERS` table from `dev/engines/<engine>_worker.py`. The result is `passed`, or `skipped: worker missing` when the worker file does not exist.
+
+Exit codes: 0 done, 1 refused, 2 usage.
