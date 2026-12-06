@@ -235,13 +235,30 @@ class _Clock:
         return self._base + (self._now() - self._start)
 
 
-def _entries(model):
+# RECOVERWIRE1R / K66b: the window text of a start-recovery note line, by its result
+NOTE_TEXT = {"stopped": "Bu tur durduruldu.", "half": "Bu tur yarım kaldı. Yeniden gönderebilirsin.",
+             "unknown": "Bu turun durumu okunamadı; yeniden gönderilmedi."}
+
+
+def _notes(log):
+    """{turn key: window text} of the record's recovery notes; an unreadable record gives {}."""
+    try:
+        return {line["turn"]: NOTE_TEXT[line["result"]] for line in log.read()
+                if type(line) is dict and line.get("note") == "recover" and type(line.get("turn")) is str
+                and type(line.get("result")) is str and line["result"] in NOTE_TEXT}
+    except Exception:  # noqa: BLE001 - a note never stops the window
+        return {}
+
+
+def _entries(model, notes=None):
     """The core's turns as port.present entries: ids and roles only, the text as data."""
     rows = []
     for turn in model.get("turns", ()):
         ident, kind = turn["id"], turn["kind"]
         who = "system" if kind == "refused" else "salih"
         rows.append({"id": "in:pc:" + ident, "kind": "text", "who": who, "text": turn["text"]})
+        if notes and turn["state"] == "pending" and "in:pc:" + ident in notes:
+            rows.append({"id": "note:" + ident, "kind": "text", "who": "system", "text": notes["in:pc:" + ident]})
         if turn["state"] not in ("pending", "refused") and kind != "refused":
             who = "jarvis" if turn["state"] == "reply" else "system"
             rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"],
@@ -272,6 +289,7 @@ class LocalService:
         self._busy, self._took = False, 0
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
+        self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
                              topic_switch=self._focus is not None, jobs=self._job_pane(),
@@ -647,7 +665,7 @@ class LocalService:
         ring = "thinking" if self._busy else "idle"
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
-        vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link,
+        vm = present(_entries(self._model, self._notes), {"ring": ring}, None, self._mode, self._window, link=link,
                      board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
                      topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
                      speech_available=self._speaker is not None)  # FACESPEAKBIND1A: shared, not private

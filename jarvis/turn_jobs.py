@@ -16,11 +16,15 @@ import re
 import threading
 
 from jarvis import job_registry as jr
+from jarvis import talk_boundary as tb
+from jarvis import talk_recover
 
 LINKS_FILE = "turn_jobs.jsonl"
 STOPPED = "stopped"
 NOT_STOPPED = "not_stopped"
 UNKNOWN = "unknown"
+HALF = "half"
+NOTE_KEY = "note:recover:"
 Refused = jr.Refused
 _TURN = re.compile(r"in:pc:[0-9a-z.-]{1,40}", re.ASCII)
 _NAMED = re.compile(rb'"turn"\s*:\s*"(in:pc:[0-9a-z.-]{1,40})"')  # the turn a corrupt line still names
@@ -157,3 +161,61 @@ def turn_state(talk_state, turn):
         return UNKNOWN if marks[1] else NOT_STOPPED
     except Exception:
         return UNKNOWN
+
+
+def recover_at_start(log, inbox, talk_state, live, *, window=100):
+    """RECOVERWIRE1R: once at service start, before the core takes a command.
+
+    Unanswered turns of the last `window` record turns: a stopped root or unreadable marks or
+    link get a note and are never resent; others are re-put on the PC inbox with the same id
+    only while live (a phone turn never: its answer would go to the phone), else a "half"
+    note. The note is a system line {"key","who","note","turn","result"}: never a reply line,
+    so the phone copy drops it; first-wins keys make a second start write nothing.
+    [(turn, result)] for the notes written, or Refused; never raises."""
+    try:
+        return _recover_at_start(log, inbox, talk_state, live, window)
+    except Exception:
+        return Refused("io")
+
+
+def _recover_at_start(log, inbox, talk_state, live, window):
+    raw = log.read()
+    if type(raw) is not list or len(raw) > tb.LOG_CAP:
+        return Refused("bad log")
+    got = FileTurnLinks(talk_state)._read()
+    links, bad = ({}, None) if isinstance(got, Refused) else got[:2]
+    entries, turns, index = [], {}, {}
+    for line in raw:
+        n, held = len(entries), tb._line(line)
+        if held is not None and held.key.startswith("in:pc:") and held.kind in ("text", "retry"):
+            job = links.get(held.key)
+            if job is not None and not talk_recover._job_ok(job):
+                bad = None  # a root recovery cannot name: fail closed for every turn
+                job = None
+            entries.append({"id": n, "who": "salih", "kind": "text", "job": job})
+            turns[n], index[held.key] = held, n
+        elif held is not None and held.key.startswith("reply:") and "in:pc:" + held.key[6:] in index:
+            entries.append({"id": n, "who": "jarvis", "kind": held.kind, "reply_to": index["in:pc:" + held.key[6:]]})
+        elif type(line) is dict and line.get("note") == "recover" and type(line.get("turn")) is str \
+                and line["turn"] in index:
+            entries.append({"id": n, "who": "system", "kind": talk_recover.STOP_NOTE_KIND, "reply_to": index[line["turn"]]})
+    stops = talk_recover.read_stops(jr.FileStopMarkStore(talk_state))
+    found = talk_recover.recover(entries, [], 0, None, threshold=0, window=window, stops=stops)
+    if not isinstance(found, talk_recover.Recovery):
+        return Refused("recover")
+    results = [(n, STOPPED if note == talk_recover.STOP_NOTE else UNKNOWN) for n, note in found.stop_notes]
+    for n in found.brain_queue:
+        held = turns[n]
+        if bad is None or held.key in bad:
+            results.append((n, UNKNOWN))
+        elif live is True and turn_ok(held.key) and not held.key.startswith("in:pc:tg."):
+            inbox.put({"id": held.key[6:], "kind": held.kind, "text": held.text})
+        else:
+            results.append((n, HALF))
+    out = []
+    for n, result in sorted(results):
+        turn = turns[n].key
+        key = NOTE_KEY + turn[6:]
+        log.append(key, {"key": key, "who": "jarvis", "note": "recover", "turn": turn, "result": result})
+        out.append((turn, result))
+    return out

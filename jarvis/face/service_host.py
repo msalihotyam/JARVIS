@@ -244,6 +244,15 @@ class Host:
                 brain = p["brain"]()
             if brain is not None and jobs is not None:  # JOBSRC1: a refused engine leaves the brain unwrapped
                 brain = job_sources.BrainTurns(brain, jobs)
+            # RECOVERWIRE1R: once, before the core takes a command; a failure skips recovery, never the start
+            live = brain is not None and getattr(self._config, "brain_live", None) is True
+            try:
+                done = job_sources.turn_jobs.recover_at_start(  # via job_sources: the import allowance stays exact
+                    log, pc, talk / "state", live)
+            except Exception:
+                done = None
+            if type(done) is not list:
+                say("kurtarma: atlandı")
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),

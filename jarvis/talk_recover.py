@@ -1,8 +1,8 @@
 """Restart recovery: what is unfinished, worked out from the log alone.
 
 Pure module (ON specs-08, design 4): plain sequences in, a frozen value out.
-No I/O, no network, no model calls; nothing in the running app imports it
-yet. ``recover`` returns a Refusal instead of raising (fail closed).
+No I/O, no network, no model calls; the service host runs it once at start
+(RECOVERWIRE1R, turn_jobs.recover_at_start). ``recover`` returns a Refusal instead of raising (fail closed).
 
 Entry mapping fields (ids strictly increasing):
   id          int >= 0
