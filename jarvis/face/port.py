@@ -94,6 +94,22 @@ def is_canonical_jobs(value) -> bool:
             and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) for i in running + done))
 
 
+SPEECH_STATES = ("running", "done", "stopped", "expired", "engine_error", "too_large")  # the speaker statuses
+
+
+def is_canonical_speech(value) -> bool:
+    """SPEAKPORT1: None, or {job: 32 hex, state, ready: 0..255, error: None or a clean str of 1..40}."""
+    if value is None:
+        return True
+    if type(value) is not dict or set(value) != {"job", "state", "ready", "error"}:
+        return False
+    job, error = value["job"], value["error"]
+    return (type(job) is str and len(job) == 32 and all(c in "0123456789abcdef" for c in job)
+            and type(value["state"]) is str and value["state"] in SPEECH_STATES
+            and type(value["ready"]) is int and 0 <= value["ready"] <= 255
+            and (error is None or (type(error) is str and 0 < len(error) <= 40 and clean(error, 40, newlines=False) == error)))
+
+
 RING_STATES = ("idle", "listening", "understanding", "thinking", "speaking", "needs_you")
 MODES = ("sesli", "yazili")
 WINDOW_ROWS = {"ring": 0, "small": 30, "large": 200, "reader": 30, "full": 200}
@@ -137,6 +153,8 @@ COMMANDS = {
     "detach": ("attachment_id",),
     "attachment_to_phone": ("attachment_id",),
     "stop_job": ("job_id",),  # FACEJOBS1: view class, local and remote; no confirmation, no card
+    "speak_request": ("entry_id",),  # SPEAKPORT1: view class, local and remote; the requesting device only
+    "speak_stop": (),
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -472,6 +490,8 @@ def _command(command, view, origin):
         return Refusal("topic id must be 1-64 of A-Za-z0-9._:-")
     if name == "stop_job" and not _job_id_ok(args["job_id"]):
         return Refusal("job id must follow the job id rule")
+    if name == "speak_request" and not (type(args["entry_id"]) is int and 0 <= args["entry_id"] <= MAX_SIZE):
+        return Refusal("entry id must be a non-negative int")
     if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
     if name == "card_tap":

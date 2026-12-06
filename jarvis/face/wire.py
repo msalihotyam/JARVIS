@@ -275,7 +275,7 @@ def _view(data):
     slots = set(port.ViewModel.__slots__)
     _check(type(data) is dict and slots - _OPTIONAL <= set(data) <= slots, "view")
     _check(all(type(data[name]) is bool for name in _FLAGS if name in data), "view")
-    _check("speech" not in data, "view")  # VIEWDEV1: an empty place; SPEAKPORT1 adds its shape
+    _check("speech" not in data or (data["speech"] is not None and port.is_canonical_speech(data["speech"])), "view")  # SPEAKPORT1: absent means none; an explicit null is not canonical
     _check(data.get("jobs", 0) is not None, "view")  # FACEJOBS1: absent means no source; an explicit null is not canonical
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
@@ -316,7 +316,7 @@ def encode_view(boot, version, view):
     _check(type(view.transcripts) is tuple and all(type(t) is port.Transcript for t in view.transcripts), "view")
     _check(all(canonical(getattr(view, name)) for name, canonical in _PANES), "view")
     _check(all(type(getattr(view, name)) is bool for name in _FLAGS), "view")  # 0 == False would hide a non-bool
-    _check(view.speech is None, "view")  # VIEWDEV1: the speech place is never filled on the wire yet
+    _check(port.is_canonical_speech(view.speech), "view")  # SPEAKPORT1: None or the speech shape
     data = _record(view)
     for name, value in port.ViewModel._defaults.items():
         if name in _OPTIONAL and name != "transcripts" and data[name] == value:

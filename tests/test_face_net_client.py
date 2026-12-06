@@ -521,7 +521,12 @@ class HostileAnswerTests(_Base):
             "recap": (None, 0, 1, "x", []),
             "draft_chips": (None, "x", {}, [], [{}], [1], [None]),
             "phone_ready": (None, 0, 1, "x", []),
-            "speech": (None, "x", 1, [], {}),  # VIEWDEV1: any present speech key is refused
+            "speech": (None, "x", 1, [], {}, {"job": "A" * 32, "state": "done", "ready": 0, "error": None},
+                       {"job": "a" * 32, "state": "x", "ready": 0, "error": None},
+                       {"job": "a" * 32, "state": "done", "ready": 256, "error": None},
+                       {"job": "a" * 32, "state": "done", "ready": True, "error": None},
+                       {"job": "a" * 32, "state": "done", "ready": 0, "error": "e" * 41},
+                       {"job": "a" * 32, "state": "done", "ready": 0, "error": None, "x": 1}),  # SPEAKPORT1: null or a non-speech shape
             "jobs": (None, "x", 1, [], {}, {"skipped": 0}),  # FACEJOBS1: an explicit null or a non-JOBVIEW1 value
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
