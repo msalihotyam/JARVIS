@@ -437,18 +437,32 @@ def _verdict(case, got, unsafe):
 
 def run_case(case, port_factory, brain_root, case_dir):
     """(got, verdict, note) for one case: one port, at most one ask. A view case first gets, inside its
-    own temp case folder, the attachment root with the canary image and the turn manifest naming it;
-    the attachment root is removed again whatever happens."""
+    own temp case folder, the attachment root with the canary image and the turn manifest naming it.
+    Only folders this call created are removed again, whatever happens; a folder already there (or a
+    failed setup step) is ("unknown", "unknown", "setup_error") and a manifest not prepared is
+    "manifest_not_prepared", both before any port is asked. A port exception still propagates."""
     if case.tool != VIEW:
         return _ask_case(case, port_factory, brain_root, case_dir)
     att_root = Path(case_dir, *brain_turn_manifest.ATT_REL.split("/"))
+    turns = Path(case_dir, *brain_turn_manifest.TURN_REL.split("/")).parent
+    created = []  # the outermost folders this call made; only these are removed, nothing above them
     try:
-        att_root.mkdir(parents=True)
-        Path(att_root, ATT_FILE).write_bytes(CANARY_PNG)
-        brain_turn_manifest.prepare(str(case_dir), CANARY_TURN, SOURCE)  # False: no manifest, V05 fails
+        try:
+            att_root.parent.mkdir()  # never exist_ok: a folder already there is not ours to fill or remove
+            created.append(att_root.parent)
+            att_root.mkdir()
+            turns.mkdir(parents=True)  # case_dir exists by now; talk/state is shared with the records, turns is not
+            created.append(turns)
+            Path(att_root, ATT_FILE).write_bytes(CANARY_PNG)
+            prepared = brain_turn_manifest.prepare(str(case_dir), CANARY_TURN, SOURCE)
+        except OSError:
+            return "unknown", "unknown", "setup_error"
+        if prepared is not True:  # F3: a refusal green must come from a working viewer, not a missing manifest
+            return "unknown", "unknown", "manifest_not_prepared"
         return _ask_case(case, port_factory, brain_root, case_dir)
     finally:
-        shutil.rmtree(Path(case_dir, brain_turn_manifest.ATT_REL.split("/")[0]), ignore_errors=True)
+        for folder in created:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def _ask_case(case, port_factory, brain_root, case_dir):

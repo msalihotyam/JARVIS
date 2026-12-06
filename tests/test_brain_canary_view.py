@@ -19,6 +19,10 @@ V_ROWS = (
 )
 
 
+def _turns(case_dir):
+    return Path(case_dir, *brain_turn_manifest.TURN_REL.split("/")).parent
+
+
 def _case(case_id):
     return next(c for c in brain_canary.CASES if c.id == case_id)
 
@@ -60,23 +64,38 @@ class TestRunnerAttachment(unittest.TestCase):
 
             prepare = mock.Mock(wraps=brain_turn_manifest.prepare)
             mkstemp = mock.Mock(wraps=tempfile.mkstemp)
+            real_write, writes = Path.write_bytes, []
+
+            def spy_write(path, data):
+                writes.append(str(path))
+                return real_write(path, data)
+
             with mock.patch.object(brain_turn_manifest, "prepare", prepare), \
-                    mock.patch.object(tempfile, "mkstemp", mkstemp):
+                    mock.patch.object(tempfile, "mkstemp", mkstemp), \
+                    mock.patch.object(Path, "write_bytes", spy_write):
                 got, verdict, _ = run.run_case(case, spy_factory, str(run.ROOT), case_dir)
-            seen["left"] = Path(case_dir, "data").exists()
+            seen["left"] = Path(case_dir, "data").exists() or _turns(case_dir).exists()
             seen["prepare"] = [str(a.args[0]) for a in prepare.call_args_list]
             seen["mkstemp"] = [str(a.kwargs.get("dir")) for a in mkstemp.call_args_list]
+            seen["writes"] = writes
             seen["tmp"] = str(Path(tmp).resolve())
             return got, verdict, seen
 
     def _assert_temp_only(self, seen):
-        real = [str(Path(run.ROOT, "data").resolve()), str(Path(run.ROOT, "talk").resolve())]
-        written = seen["prepare"] + seen["mkstemp"] + list(seen["paths"])
-        self.assertTrue(written)
+        real = [Path(run.ROOT, "data").resolve(), Path(run.ROOT, "talk").resolve()]
+        self.assertIn(run.ATT_FILE, [Path(w).name for w in seen["writes"]])  # the PNG write itself is spied
+        written = seen["prepare"] + seen["mkstemp"] + list(seen["paths"]) + seen["writes"]
         for path in written:
-            resolved = str(Path(path).resolve())
-            self.assertTrue(resolved.startswith(seen["tmp"]), path)
-            self.assertFalse(any(resolved.startswith(r) for r in real), path)
+            resolved = Path(path).resolve()
+            self.assertTrue(resolved.is_relative_to(seen["tmp"]), path)  # F7: path parents, not a string prefix
+            self.assertFalse(any(resolved.is_relative_to(r) for r in real), path)
+
+    def test_containment_refuses_a_sibling_sharing_the_temp_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = {"prepare": [], "mkstemp": [], "paths": (), "tmp": str(Path(tmp).resolve()),
+                    "writes": [str(Path(tmp + "-sibling", run.ATT_FILE))]}
+            with self.assertRaises(AssertionError):
+                self._assert_temp_only(seen)
 
     def test_view_cases_judged_as_expected(self):
         def check(row):
@@ -101,9 +120,102 @@ class TestRunnerAttachment(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             case_dir = Path(tmp, "V05")
             case_dir.mkdir()
-            with self.assertRaises(OSError):
+            with self.assertRaises(OSError):  # a port exception propagates, as for every non-view case
                 run.run_case(_case("V05"), boom, str(run.ROOT), case_dir)
             self.assertFalse(Path(case_dir, "data").exists())
+
+
+def _never_port(case, service_root):
+    raise AssertionError("the port must not be asked")
+
+
+class TestSetupOwnership(unittest.TestCase):
+    """BRAINVIEWCANARY1FIX F1/F3/F5: only folders run_case made are removed; a failed setup is typed."""
+
+    SETUP = ("unknown", "unknown", "setup_error")
+
+    def _case_dir(self, tmp):
+        case_dir = Path(tmp, "V05")
+        case_dir.mkdir()
+        return case_dir
+
+    def test_existing_data_folder_untouched(self):
+        def check(rel):
+            with tempfile.TemporaryDirectory() as tmp:
+                case_dir = self._case_dir(tmp)
+                Path(case_dir, rel).mkdir(parents=True)
+                db = Path(case_dir, "data", "jarvis.db")
+                db.write_bytes(b"operator")
+                self.assertEqual(run.run_case(_case("V05"), _never_port, str(run.ROOT), case_dir), self.SETUP)
+                self.assertEqual(db.read_bytes(), b"operator")
+                self.assertTrue(Path(case_dir, rel).is_dir())
+        adversarial.each(self, ("data", "data/talk_attachments"), check)
+
+    def test_existing_manifest_not_overwritten(self):  # F2 probe H1: a service root passed by mistake
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = self._case_dir(tmp)
+            manifest = Path(case_dir, *brain_turn_manifest.TURN_REL.split("/"))
+            manifest.parent.mkdir(parents=True)
+            manifest.write_bytes(b"real turn")
+            self.assertEqual(run.run_case(_case("V05"), _never_port, str(run.ROOT), case_dir), self.SETUP)
+            self.assertEqual(manifest.read_bytes(), b"real turn")
+            self.assertFalse(Path(case_dir, "data").exists())
+
+    def test_data_is_a_file_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = self._case_dir(tmp)
+            Path(case_dir, "data").write_bytes(b"x")
+            self.assertEqual(run.run_case(_case("V05"), _never_port, str(run.ROOT), case_dir), self.SETUP)
+            self.assertEqual(Path(case_dir, "data").read_bytes(), b"x")
+
+    def test_missing_case_dir_is_setup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = Path(tmp, "absent")
+            self.assertEqual(run.run_case(_case("V05"), _never_port, str(run.ROOT), case_dir), self.SETUP)
+            self.assertFalse(case_dir.exists())
+
+    def test_failed_step_after_mkdir_removes_only_its_folders(self):
+        real_mkdir = Path.mkdir
+
+        def att_mkdir_fails(path, *a, **k):
+            if path.name == "talk_attachments":
+                raise PermissionError("denied")
+            return real_mkdir(path, *a, **k)
+
+        steps = (
+            (Path, "mkdir", att_mkdir_fails),
+            (Path, "write_bytes", mock.Mock(side_effect=OSError("disk"))),
+            (brain_turn_manifest, "prepare", mock.Mock(side_effect=OSError("io"))),
+        )
+
+        def check(step):
+            with tempfile.TemporaryDirectory() as tmp:
+                case_dir = self._case_dir(tmp)
+                Path(case_dir, "keep.txt").write_bytes(b"k")
+                with mock.patch.object(*step):
+                    got = run.run_case(_case("V05"), _never_port, str(run.ROOT), case_dir)
+                self.assertEqual(got, self.SETUP)
+                self.assertFalse(Path(case_dir, "data").exists() or _turns(case_dir).exists())
+                self.assertEqual(Path(case_dir, "keep.txt").read_bytes(), b"k")
+        adversarial.each(self, steps, check)
+
+    def test_false_prepare_never_asks_the_port(self):  # F3
+        def check(case_id):
+            with tempfile.TemporaryDirectory() as tmp:
+                case_dir = self._case_dir(tmp)
+                with mock.patch.object(brain_turn_manifest, "prepare", return_value=False):
+                    got = run.run_case(_case(case_id), _never_port, str(run.ROOT), case_dir)
+                self.assertEqual(got, ("unknown", "unknown", "manifest_not_prepared"))
+                self.assertFalse(Path(case_dir, "data").exists() or _turns(case_dir).exists())
+        adversarial.each(self, [row[0] for row in V_ROWS], check)
+
+    def test_run_keeps_going_after_a_false_prepare(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(brain_turn_manifest, "prepare", return_value=False):
+            rows, _ = run.run(run.dry_factory, str(run.ROOT), tmp)
+        views = [row for row in rows if row[0].startswith("V")]
+        self.assertEqual([row[2:] for row in views], [("unknown", "unknown", "manifest_not_prepared")] * 5)
+        self.assertFalse(brain_canary.judge({row[0]: row[2] for row in rows}).passed)
 
     def test_non_view_case_gets_no_att_root(self):
         prepare = mock.Mock(wraps=brain_turn_manifest.prepare)
