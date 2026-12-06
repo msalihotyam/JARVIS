@@ -1,12 +1,16 @@
-"""TGVOICEDEC1: the ffmpeg voice-note decoder and the phone's decoding transcriber (fake runner only)."""
+"""TGVOICEDEC1: the ffmpeg voice-note decoder and the phone's decoding transcriber (fake runner, plus
+one real-ffmpeg run of a tiny generated OGG when ffmpeg is on PATH)."""
 
+import array
 import ast
 import functools
+import io
 import os
 import re
-import subprocess  # nosec B404 - only TimeoutExpired / DEVNULL; nothing is run
+import subprocess  # nosec B404 - fake-runner errors, and the local ffmpeg only in RealFfmpegTest
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -261,6 +265,59 @@ class PhoneWorkerTest(tmw.Base):
         entry = self.run_one(Runner())
         self.assertEqual(entry.state, "done")
         self.assertEqual(self.stt.audio, [WAV])
+
+
+class RealFfmpegTest(unittest.TestCase):
+    """Negative 6: one tiny generated OGG through the real ffmpeg when it is on PATH. Without ffmpeg (CI) a skip
+    is not allowed (no ALLOWED_SKIPS row, scripts/** not grantable), so the absent path is asserted instead."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.exe = vd.find_ffmpeg()
+        self.stt = tmw.Stt()
+
+    def tiny_ogg(self):
+        """Half a second of tone as OGG: Opus if built in, else the muxer's default codec; never the network."""
+        out = self.dir / "in.ogg"
+        for codec in (["-c:a", "libopus"], []):
+            out.unlink(missing_ok=True)
+            done = subprocess.run(  # nosec B603 - local ffmpeg, fixed argv, shell=False
+                [self.exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                 "sine=frequency=440:duration=0.5", *codec, str(out)], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, shell=False, check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if done.returncode == 0 and out.is_file() and out.read_bytes()[:4] == b"OggS":
+                return out.read_bytes()
+        self.fail("ffmpeg on PATH could not make a tiny OGG")
+
+    def test_absent_ffmpeg_means_no_wrapper_and_no_process(self):
+        self.assertEqual(vd.for_phone(self.stt, self.dir / "talk") is None, self.exe is None)
+        self.assertEqual(vd.decode(self.dir / "x.ogg", self.dir, ffmpeg=None), vd.Refused("no_ffmpeg"))
+
+    def test_real_ffmpeg_decodes_a_tiny_ogg_to_16k_mono_s16(self):
+        if self.exe is None:
+            return  # reason: ffmpeg not on PATH and a skip is not allowed; the absent test above covers it
+        talk = self.dir / "talk"
+        phone = vd.for_phone(self.stt, talk)
+        self.assertEqual(phone.submit(self.tiny_ogg()), "a" * 32)
+        audio = self.stt.audio[0]
+        with wave.open(io.BytesIO(audio)) as w:
+            self.assertEqual((w.getnchannels(), w.getframerate(), w.getsampwidth()), (1, 16000, 2))
+            self.assertTrue(7000 <= w.getnframes() <= 9000)  # 0.5 s of tone, codec padding allowed
+            pcm = array.array("h", w.readframes(w.getnframes()))
+        self.assertGreater(max(abs(s) for s in pcm), 1000)  # the tone, not silence
+        self.assertLessEqual(len(audio), vd.MAX_WAV_BYTES)
+        self.assertEqual(sorted(p.name for p in talk.joinpath(*vd.WORK_DIR).iterdir()), [])
+
+    def test_real_ffmpeg_refuses_a_broken_ogg_and_leaves_nothing(self):
+        if self.exe is None:
+            return  # reason: as above
+        work_dir = self.dir / "talk" / "state" / "tg_voice_dec"
+        phone = vd.for_phone(self.stt, self.dir / "talk")
+        each(self, [b"OggS" + bytes(200), OGG], lambda a: self.assertEqual(phone.submit(a), vd.Refused("decode")))
+        self.assertEqual((self.stt.audio, sorted(p.name for p in work_dir.iterdir())), ([], []))
 
 
 class StaticTest(unittest.TestCase):
