@@ -13737,6 +13737,71 @@ class TestChecklistDispatch(Base):
             self.setUp()
 
 
+class TestChecklistLaunchPaths(Base):
+    """KONTROLLISTE1R-PSFIX F1/F4: the API and N6 launch paths get the same checklist step as dispatch."""
+    ITEM, BLOCK = TestChecklistDispatch.ITEM, TestChecklistDispatch.BLOCK
+    triggers = TestChecklistDispatch.triggers
+    lease, n6_claim = TestN6Lease.lease, TestN6Lease.n6_claim  # borrowed: TestN6Lease's tests run once
+
+    def refused(self, events):
+        return [e for e in events if e["event"] == "checklist_refused"]
+
+    def n6(self, data):
+        if data is not None:
+            self.triggers(data)
+        self.backlog({"id": "A", "tier": "T1", "files": ["scripts/a.py"]})
+        self.n6_claim("A")
+        self.c.n6_take({}, set())
+        (call,) = self.fake.bg_calls()
+        return call[10]
+
+    def test_n6_launch_appends_block(self):
+        text = self.n6([self.ITEM])
+        self.assertEqual(text.count(self.BLOCK), 1, text)
+        self.assertEqual(self.refused(self.events()), [])
+
+    def test_n6_corrupt_file_launches_unchanged_with_one_event(self):
+        text = self.n6(b"{")
+        self.assertNotIn("KONTROL", text)
+        self.assertEqual([e["lane"] for e in self.refused(self.events())], ["A"])
+
+    def api(self, data):
+        from tests.test_api_lane_launch import ApiLane  # lazy: that module imports this one
+        t = ApiLane()
+        t.setUp()
+        try:
+            TestChecklistDispatch.triggers(t, data)
+            self.assertTrue(t.launch(t.slice_(source_files=["scripts/a.py"])))  # files stay jarvis/x.py: the API lane refuses scripts/
+            t.c.api_proc["S1"][2].join(timeout=5)
+            return t.proc.stdin.data.decode("utf-8"), self.refused(t.events())
+        finally:
+            t.tearDown()
+            t.doCleanups()
+
+    def test_api_launch_appends_block_before_worker_line(self):
+        text, refused = self.api([self.ITEM])
+        self.assertEqual(text.count(self.BLOCK), 1, text)
+        self.assertLess(text.index(self.BLOCK), text.index("WORKER: api"))
+        self.assertEqual(refused, [])
+
+    def test_api_corrupt_file_launches_unchanged_with_one_event(self):
+        text, refused = self.api(b"\xef\xbb\xbf[]")
+        self.assertNotIn("KONTROL", text)
+        self.assertIn("WORKER: api", text)
+        self.assertEqual([e["lane"] for e in refused], ["S1"])
+
+    def test_source_files_must_be_a_list_of_str(self):  # F4
+        ok = {"id": "A", "model": "sonnet", "effort": "high", "tier": "T1", "prompt": "p.md", "files": ["scripts/a.py"]}
+        self.assertNotEqual(conveyor.validate_slice(dict(ok, source_files=["scripts/a.py"])), "bad source_files")
+        adversarial.each(self, [True, "scripts/a.py", [1], {"a": 1}, None, [None]],
+                         lambda v: self.assertEqual(conveyor.validate_slice(dict(ok, source_files=v)), "bad source_files"))
+
+    def test_bad_or_empty_source_files_fall_back_to_files(self):
+        self.triggers([self.ITEM])
+        adversarial.each(self, [True, "x", [], None, {"a": 1}], lambda v: self.assertTrue(
+            self.c.checklist_text("A", {"files": ["scripts/a.py"], "source_files": v}, "T\n").endswith(self.BLOCK)))
+
+
 class TestChecklistChain(unittest.TestCase):
     """KONTROLLISTE1R: CLREV / CDX steps carry the source slice's files; INT does not."""
 

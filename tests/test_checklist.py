@@ -87,6 +87,17 @@ class TestChecklistLoad(unittest.TestCase):
         self.refused(checklist.load(self.tmp.name))
         adversarial.each(self, [None, "a\x00b", b"a\x00b"], lambda p: self.assertIsInstance(checklist.load(p), checklist.Refused))
 
+    def test_descriptor_or_other_non_path_refused_before_open(self):  # F3
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        os.write(w, b"[]")
+        adversarial.each(self, [r, True, 0, 5.0, [str(self.path)], bytearray(b"x")],
+                         lambda p: self.assertEqual(checklist.load(p), checklist.Refused("unreadable")))
+        self.assertEqual(os.read(r, 2), b"[]")  # still open and unread
+        self.path.write_bytes(b"[]")
+        self.assertEqual(checklist.load(str(self.path)), ())
+
     def test_real_triggers_file_loads_twelve_items(self):  # N8
         got = checklist.load(REPO / checklist.PATH)
         self.assertIsInstance(got, tuple, got)
@@ -106,6 +117,17 @@ class TestChecklistMatch(unittest.TestCase):
         adversarial.each(self, [None, "scripts/x.py", 1, [None, 1]],
                          lambda f: self.assertIsInstance(checklist.match((self.A,), f), tuple))
         self.assertEqual(checklist.match(None, ["scripts/x.py"]), ())
+
+    def test_hand_made_bad_items_never_raise(self):  # F2
+        bad = [checklist.Item("CK03", None, "x", "s"), checklist.Item("CK04", (None,), "x", "s"),
+               checklist.Item("CK05", "scripts/*.py", "x", "s"), checklist.Item(5, ("scripts/*.py",), "x", "s"),
+               checklist.Item("CK06", ("scripts/*.py",), None, "s"), checklist.Item("CK07", ("scripts/*.py",), "a\nb", "s"),
+               checklist.Item("CK08", ("/abs/*.py",), "x", "s")]
+        adversarial.each(self, bad, lambda i: self.assertEqual(checklist.match((i, self.A), ["scripts/x.py"]), (self.A,)))
+        adversarial.each(self, bad, lambda i: self.assertEqual(checklist.block([i]), ""))
+        adversarial.each(self, [5, None, "x", b"x", {self.A: 1}, [None], [1, "x"]],
+                         lambda m: self.assertEqual(checklist.block(m), ""))
+        self.assertEqual(checklist.block([None, self.A]), "KONTROL (değişikliğe göre):\nCK02: two")
 
     def test_block_format(self):
         self.assertEqual(checklist.block(()), "")
@@ -142,6 +164,27 @@ class TestChecklistInject(unittest.TestCase):
     def test_missing_file_silent(self):  # N6
         self.assertEqual(self.inject("TASK\n", ["scripts/a.py"]), "TASK\n")
         self.assertEqual(self.calls, [])
+
+    def test_wrong_types_never_raise(self):  # F2
+        self.write(json.dumps([OK]).encode())
+        adversarial.each(self, [None, 5, b"x", 1.5, ["a"]],
+                         lambda r: self.assertEqual(checklist.inject(r, "TASK\n", ["scripts/a.py"], self.calls.append), "TASK\n"))
+        for text in (None, 5, b"TASK", ["TASK"]):
+            self.assertIs(self.inject(text, ["scripts/a.py"]), text)
+        self.assertEqual(self.calls, [])
+
+    def test_reinjecting_never_appends_a_second_block(self):
+        self.write(json.dumps([OK]).encode())
+        once = self.inject("TASK\n\n", ["scripts/a.py"])
+        self.assertIs(self.inject(once, ["scripts/a.py"]), once)
+
+    def test_bad_refused_callback_never_raises(self):  # F2
+        self.write(b"{")
+
+        def boom(why):
+            raise RuntimeError(why)
+        adversarial.each(self, [None, 5, "x", boom],
+                         lambda cb: self.assertEqual(checklist.inject(self.root, "TASK\n", ["scripts/a.py"], cb), "TASK\n"))
 
     def test_corrupt_file_one_callback_text_unchanged(self):  # N5
         self.write(b"\xef\xbb\xbf[]")

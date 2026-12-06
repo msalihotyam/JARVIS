@@ -10,7 +10,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 
 PATH = "dev/checklist/triggers.json"
 MAX_BYTES = 64 * 1024
@@ -84,6 +84,8 @@ def _item(i, raw, seen):
 
 def load(path):
     """Items (tuple of Item) or Refused(reason); never raises. Byte-level checks first."""
+    if not isinstance(path, (str, PurePath)):  # an int would be opened (and closed) as a file descriptor
+        return Refused("unreadable")
     try:
         with open(path, "rb") as f:
             data = f.read(MAX_BYTES + 1)
@@ -109,22 +111,28 @@ def load(path):
         return Refused("not valid JSON")
 
 
+def _valid(i):
+    return (isinstance(i, Item) and _clean(i.id) and _clean(i.text)
+            and isinstance(i.globs, (list, tuple)) and all(_glob_ok(g) for g in i.globs))
+
+
 def match(items, files):
     """Items whose globs hit any of files, ordered by id."""
     # shortcut: an owned entry that is itself a glob only hits by literal fnmatch; expand globs if lanes start owning them.
     if not isinstance(items, (list, tuple)) or not isinstance(files, (list, tuple)):
         return ()
     names = [f.replace("\\", "/") for f in files if isinstance(f, str)]
-    hits = [i for i in items if isinstance(i, Item) and any(
+    hits = [i for i in items if _valid(i) and any(
         fnmatch.fnmatchcase(n, g.replace("\\", "/")) for g in i.globs for n in names)]
     return tuple(sorted(hits, key=lambda i: i.id))
 
 
 def block(matched):
     """The prompt block for matched items; "" when nothing matched."""
-    if not matched:
+    good = [i for i in matched if _valid(i)] if isinstance(matched, (list, tuple)) else []
+    if not good:
         return ""
-    return HEADER + "\n" + "\n".join(f"{i.id}: {i.text}" for i in matched)
+    return HEADER + "\n" + "\n".join(f"{i.id}: {i.text}" for i in good)
 
 
 def inject(root, text, files, refused):
@@ -132,10 +140,17 @@ def inject(root, text, files, refused):
 
     A missing triggers file is silent; a present but refused one calls refused(reason) once.
     """
+    if not isinstance(text, str) or not isinstance(root, (str, PurePath)):
+        return text
+    if HEADER in text:  # already carries a block: an INT -R/-S re-run is built from its parent's started prompt
+        return text
     items = load(Path(root) / PATH)
     if isinstance(items, Refused):
-        if items.reason != MISSING:
-            refused(items.reason)
+        if items.reason != MISSING and callable(refused):
+            try:
+                refused(items.reason)
+            except Exception:  # the callback is the caller's; inject still never raises
+                pass
         return text
     b = block(match(items, files))
     return text.rstrip("\n") + "\n\n" + b + "\n" if b else text

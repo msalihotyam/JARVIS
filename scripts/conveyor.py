@@ -1533,7 +1533,7 @@ def validate_slice(s):
         return "bad tier"
     if not isinstance(s.get("prompt"), str) or not s["prompt"]:
         return "bad prompt"
-    for k in ("files", "depends_on"):
+    for k in ("files", "depends_on", "source_files"):
         if not isinstance(s.get(k, []), list) or not all(isinstance(x, str) for x in s.get(k, [])):
             return f"bad {k}"
     if s.get("worker", "claude") not in (*WORKERS, "auto"):  # absent = claude; "auto" = Conveyor.route
@@ -2842,6 +2842,17 @@ class Conveyor:
             self.pager_flag("credit_nag", [day, self.now()])
         return snap
 
+    def checklist_text(self, name, s, text):
+        """KONTROLLISTE1R: the one checklist step of every launch path (subscription, API, N6).
+
+        Review lanes match the source slice's files, feature lanes their own; a source_files that is
+        not a non-empty list falls back to files.
+        """
+        src = s.get("source_files")
+        files = src if isinstance(src, list) and src else s.get("files", [])
+        return checklist.inject(self.root, text, files,
+                                lambda why: self.event("checklist_refused", lane=name, reason=why))
+
     def api_launch(self, lanes, slices, view, busy):
         """APILANE2: at most one overflow (api) lane, only with build/conveyor/api_lane.json
         enabled (exactly true) and decide() OPEN. The ONLY place a metered key reaches a child:
@@ -2899,6 +2910,7 @@ class Conveyor:
                 self.api_note("CLOSED", "credential unreadable")
                 return False
             try:
+                text = self.checklist_text(name, s, text)
                 text += (f"\nWORKER: api - write the line 'WORKER: api' in your report.\n"
                          f"Your working directory is already your lane worktree {wt} on branch worktree-{name}:"
                          f" do not call EnterWorktree; build/ paths are under the main checkout {self.root}.\n")
@@ -5183,6 +5195,7 @@ class Conveyor:
             try:
                 text, base = self.slice_text(s, lanes)  # BASEAUTO1: the base slice_hold accepted
                 old = self.slice_text(s)[1]
+                text = self.checklist_text(sid, s, text)
                 lane_id = self.start(sid, s["model"], s["effort"], text, **trial)
             except Exception as exc:  # a raising start never leaves the slice started
                 self.n6_answer(epoch, sid, "refused", f"start_error: {type(exc).__name__}")
@@ -5494,9 +5507,7 @@ class Conveyor:
                 # what this launch really applies: an auto slice routed away from Claude gets neither
                 trial = {} if worker in ("codex", "jules") else \
                     {k: s[k] for k in ("advisor", "subagent_model") if k in s}
-                # KONTROLLISTE1R: review lanes match the source slice's files, feature lanes their own
-                text = checklist.inject(self.root, text, s.get("source_files") or s.get("files", []),
-                                        lambda why: self.event("checklist_refused", lane=name, reason=why))
+                text = self.checklist_text(name, s, text)
                 if worker == "jules":
                     sid = self.start_jules(name, base, text, s.get("files", []))
                 else:
