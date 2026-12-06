@@ -10,7 +10,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_port
+from jarvis import brain_port, job_sources
 from jarvis.face import local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
 
@@ -212,6 +212,31 @@ class HostTest(unittest.TestCase):
         self.assertEqual(host.stop(0.2), "still_running")
         self.assertEqual(self.log[4:7], ["stop remote", "stop loopback", "stop service"])
         self.assertFalse(any(s.listening.is_set() for s in state["servers"]))
+
+    def test_live_wiring_dictation_and_phone_send_are_jobs(self):
+        """JOBSRC1FIX: the setup point wraps the transcription queue and the phone sender's client."""
+        Ok = type("Ok", (), {})
+        sent = threading.Event()
+
+        def step(_lines, _log, client, *_a, **_k):
+            if not sent.is_set():
+                client.call("sendMessage", {"text": "secret"})
+                sent.set()
+            return None
+        queue = NS(submit=lambda _body: "d" * 32, result=lambda _id: NS(status="done"))
+        tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        tg["redact"], tg["client"] = None, NS(call=lambda _m, _b: Ok())
+        host, _ = self.host(cfg=config(telegram_enabled=True), telegram=lambda *_a: tg,
+                            phone_step=step, phone_interval=0.01, dictation=lambda _talk: queue)
+        self.assertIsNone(host.start())
+        self.assertTrue(sent.wait(5))
+        self.assertIsInstance(host._service.sink.transcriber, job_sources.Dictations)
+        self.assertEqual(host._service.sink("audio", "a.wav", b"x"), "d" * 32)
+        host._service.view()
+        jobs = {j.kind: (j.title, j.state) for j in host._jobs.jobs()}
+        self.assertEqual(jobs["send_to_phone"], ("sendMessage", "done"))
+        self.assertEqual(jobs["dictation"], ("dictation", "done"))
+        self.assertEqual(host.stop(2.0), "stopped")
 
     def test_phone_step_that_always_raises_is_counted_and_backed_off(self):
         hit = threading.Event()

@@ -228,7 +228,10 @@ class Host:
             if callable(close):
                 close()
             raise
-        self._service = dictation.DictationService(inner, stt, files=file_blobs.FileBlobs())
+        queue = stt
+        if callable(getattr(queue, "submit", None)) and isinstance(self._jobs, job_sources.Sources):
+            queue = job_sources.Dictations(queue, self._jobs, dictation._TRACKED)  # JOBSRC1FIX: upload = job
+        self._service = dictation.DictationService(inner, queue, files=file_blobs.FileBlobs())
         return None
 
     def _telegram(self, say, stt=None):
@@ -269,7 +272,10 @@ class Host:
 
     def _phone(self):
         p, tg, delay = self._p, self._tg, 0.0
-        client = talk_tg_wire.Gate(tg["client"], self._halt)  # halt is checked again before each send
+        client = tg["client"]
+        if isinstance(getattr(self, "_jobs", None), job_sources.Sources):
+            client = job_sources.PhoneSends(client, self._jobs)  # JOBSRC1FIX: each send call = a send_to_phone job
+        client = talk_tg_wire.Gate(client, self._halt)  # halt is checked again before each send (and before its job)
         log = talk_tg_wire.Gate(tg["delivery_log"], self._halt)  # no attempt record after halt: replies wait
         while not self._halt.is_set():
             if delay:
