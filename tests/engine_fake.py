@@ -1,0 +1,85 @@
+"""ENGINEPROC1 fake engine: plain Python, no engine package.
+
+argv: <mode> <work dir>. Every start appends one line to <work dir>/spawns.
+"""
+import base64
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+
+MODE, WORK = sys.argv[1], sys.argv[2]
+
+
+def wav(channels=1, bits=16, tag=1):
+    data = b"\x00\x00" * 8
+    fmt = struct.pack("<HHIIHH", tag, channels, 16000, 16000 * channels * bits // 8, channels * bits // 8, bits)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", len(data)) + data
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def send(obj=None, raw=None):
+    body = raw if raw is not None else json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
+    sys.stdout.buffer.flush()
+
+
+def read():
+    head = sys.stdin.buffer.read(4)
+    if len(head) < 4:
+        sys.exit(0)
+    return json.loads(sys.stdin.buffer.read(struct.unpack(">I", head)[0]))
+
+
+def main():
+    with open(os.path.join(WORK, "spawns"), "a", encoding="ascii") as fh:
+        fh.write(f"{os.getpid()}\n")
+    marker = os.path.join(WORK, "crashed")
+    if MODE == "crash-once" and not os.path.exists(marker):
+        open(marker, "w").close()
+        read()
+        sys.exit(3)
+    for n in range(60 if MODE == "stderr-spam" else 0):
+        sys.stderr.write(f"line {n}\n")
+    sys.stderr.flush()
+    while True:
+        req = read()
+        if MODE == "always-crash":
+            sys.exit(4)
+        elif MODE == "garbage":
+            sys.stdout.buffer.write(b"\xff\xfe garbage bytes \x00\x01")
+            sys.stdout.buffer.flush()
+            time.sleep(60)
+        elif MODE == "big":
+            sys.stdout.buffer.write(struct.pack(">I", 17 * 1024 * 1024))
+            sys.stdout.buffer.write(b"x" * (1024 * 1024))
+            sys.stdout.buffer.flush()
+            time.sleep(60)
+        elif MODE == "zero":
+            send(raw=b"")
+        elif MODE == "hang":
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(os.path.join(WORK, "grandchild"), "w", encoding="ascii") as fh:
+                fh.write(str(child.pid))
+            time.sleep(120)
+        elif MODE == "extra-key":
+            send({"ok": True, "text": "hi", "more": 1})
+        elif MODE == "error":
+            send({"ok": False, "error": "bad\x00 mic\u202e"})
+        elif MODE == "twice":
+            send({"ok": True, "text": "one"})
+            send({"ok": True, "text": "stray"})
+        elif MODE == "env":
+            send({"ok": True, "text": json.dumps(sorted(os.environ))})
+        elif MODE == "tts":
+            send({"ok": True, "wav_b64": base64.b64encode(wav()).decode("ascii")})
+        elif MODE == "stereo":
+            send({"ok": True, "wav_b64": base64.b64encode(wav(channels=2)).decode("ascii")})
+        else:
+            send({"ok": True, "text": req.get("path") or req.get("text")})
+
+
+main()
