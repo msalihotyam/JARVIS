@@ -390,6 +390,7 @@ class Engine:
         proc, self._proc = self._proc, None
         job, self._job = self._job, None
         self._stopped.set()  # frees a pump that holds a frame for the abandoned queue
+        self._replies = queue.Queue(maxsize=1)  # K68b: no queued or held frame outlives a failure
         _close_job(job)
         if proc is not None:
             _end_tree(proc)  # fallback when there is no job

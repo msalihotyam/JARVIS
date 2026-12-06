@@ -752,6 +752,210 @@ class CloseTerminalTests(unittest.TestCase):  # SPEAKPOL1 F3
         popen.assert_not_called()
 
 
+class FakePipe:  # ENGINEPOL1R: in memory; read blocks until bytes arrive or the pipe closes
+    def __init__(self):
+        self._buf, self._cond, self.closed = bytearray(), threading.Condition(), False
+
+    def write(self, data):
+        with self._cond:
+            if self.closed:
+                raise BrokenPipeError
+            self._buf += data
+            self._cond.notify_all()
+
+    def flush(self):
+        pass
+
+    def read(self, size):
+        with self._cond:
+            self._cond.wait_for(lambda: self._buf or self.closed, timeout=30)  # bounded: a broken test fails
+            data = bytes(self._buf[:size])
+            del self._buf[:size]
+            return data
+
+    def wait_closed(self):
+        with self._cond:
+            self._cond.wait_for(lambda: self.closed, timeout=30)
+
+    def close(self):
+        with self._cond:
+            self.closed = True
+            self._cond.notify_all()
+
+
+class FakeStdin(FakePipe):
+    def __init__(self, proc):
+        super().__init__()
+        self.proc = proc
+
+    def write(self, data):
+        super().write(data)
+        self.proc.answer(data[4:])
+
+
+class FakeProc:
+    """One fake engine process; script holds one mode per request, then it echoes the path."""
+
+    def __init__(self, pid, script):
+        self.pid, self.script, self.returncode, self.late, self.seen = pid, list(script), None, b"", []
+        self.stdin, self.stdout, self.stderr = FakeStdin(self), FakePipe(), io.BytesIO(b"")
+
+    def send(self, raw):
+        self.stdout.write(struct.pack(">I", len(raw)) + raw)
+
+    def answer(self, body):
+        req = json.loads(body)
+        self.seen.append(req.get("path"))
+        mode = self.script.pop(0) if self.script else "echo"
+        if mode == "zero":
+            self.stdout.write(struct.pack(">I", 0))
+        elif mode == "over_cap":
+            self.stdout.write(struct.pack(">I", ep.FRAME_CAP + 1))
+        elif mode == "bad_json":  # then a good frame the pump holds for the abandoned queue
+            self.send(b'{"ok": true, "text": ')
+            self.send(frame({"ok": True, "text": "held"}))
+        elif mode == "eof":
+            self.returncode = 3
+            self.stdout.close()
+        elif mode == "early":  # replies before reading the whole request: the writer stays blocked
+            self.send(frame({"ok": True, "text": "early"}))
+            self.send(frame({"ok": True, "text": "held"}))
+            self.stdin.wait_closed()
+            raise BrokenPipeError
+        elif mode == "late":  # silent now; the reply lands in the pipe as the process is killed
+            raw = frame({"ok": True, "text": "late"})
+            self.late = struct.pack(">I", len(raw)) + raw
+        elif mode == "echo":
+            self.send(frame({"ok": True, "text": req.get("path")}))
+        # "silent": no reply, the request times out
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        if self.returncode is None:
+            self.returncode = -9
+        if self.late and not self.stdout.closed:
+            self.stdout.write(self.late)
+        self.late = b""
+        self.stdout.close()
+        self.stdin.close()
+
+
+class FailedRequestResetTests(unittest.TestCase):  # ENGINEPOL1R K68b
+    FAILING = {"silent": "timeout", "zero": "bad_frame", "over_cap": "bad_frame", "bad_json": "bad_frame",
+               "eof": "crashed", "early": "bad_frame"}
+
+    def engine(self, script):
+        procs = []
+
+        def popen(argv, **kw):
+            self.assertIs(kw["shell"], False)
+            proc = FakeProc(4_000_001 + len(procs), script if not procs else ())
+            procs.append(proc)
+            self.addCleanup(proc.kill)
+            return proc
+
+        for patch in (mock.patch.object(ep.subprocess, "Popen", side_effect=popen),
+                      mock.patch.object(ep, "_new_job", return_value=None),  # fake pids never reach the OS
+                      mock.patch.object(ep, "_end_tree", side_effect=lambda proc: proc.kill())):
+            self.end_tree = patch.start()
+            self.addCleanup(patch.stop)
+        return ep.Engine(Path("python"), Path("engine.py"), Path("venv"), (), 10.0, lambda: 0.0), procs
+
+    def refuse(self, engine, expected, timeout=10.0):
+        """One failing request on a live engine: Refused, the process gone, the buffer replaced and empty."""
+        held = engine._replies
+        engine._timeout = timeout
+        with mock.patch.object(ep, "KILL_SECONDS", 0.05):  # the writer-alive check gives up fast
+            self.assertEqual(engine.request("stt", {"path": "b"}), expected)
+        engine._timeout = 10.0
+        self.assertIsNone(engine._proc)
+        self.assertIsNot(engine._replies, held)
+        self.assertTrue(engine._replies.empty())
+
+    def test_each_failing_path_kills_and_the_next_request_starts_fresh(self):
+        for mode, reason in self.FAILING.items():
+            with self.subTest(mode=mode):
+                engine, procs = self.engine(["echo", mode])
+                self.assertEqual(engine.request("stt", {"path": "a"}), "a")
+                self.refuse(engine, Refused(reason), 0.1 if mode == "silent" else 10.0)
+                self.assertIsNotNone(procs[0].returncode)
+                self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+                self.assertEqual([p.pid for p in procs], [4_000_001, 4_000_002])
+                self.assertIs(engine._proc, procs[1])
+                self.assertEqual((procs[0].seen, procs[1].seen), (["a", "b"], ["c"]))
+                self.assertEqual(engine._failures, 0)
+
+    def test_late_reply_after_timeout_never_reaches_the_next_request(self):
+        engine, procs = self.engine(["late"])
+        self.refuse(engine, Refused("timeout"), 0.1)
+        self.assertEqual((procs[0].late, procs[0].returncode), (b"", -9))  # the kill wrote the late reply
+        self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+        self.assertEqual(engine.request("stt", {"path": "d"}), "d")
+        self.assertEqual([p.pid for p in procs], [4_000_001, 4_000_002])
+        self.assertEqual(procs[1].seen, ["c", "d"])
+
+    def test_pre_send_refusal_keeps_the_process_and_the_buffer(self):
+        engine, procs = self.engine([])
+        self.assertEqual(engine.request("stt", {"path": "a"}), "a")
+        proc, replies, sentinel = engine._proc, engine._replies, ("frame", b"sentinel")
+        replies.put_nowait(sentinel)
+        nested = []
+        for _ in range(5000):
+            nested = [nested]
+
+        def untouched():
+            self.assertIs(engine._proc, proc)
+            self.assertIs(engine._replies, replies)
+            self.assertEqual(list(replies.queue), [sentinel])
+            self.assertIsNone(proc.returncode)
+
+        def case(payload):
+            self.assertEqual(engine.request("stt", payload), Refused("bad_request"))
+            untouched()
+
+        each(self, list(HOSTILE_NUMBERS) + list(HOSTILE_JSON) + list(HOSTILE_TEXT) + [
+            None, [1], {"n": float("nan")}, {"n": math.inf}, {"n": {1}}, {"n": b"x"}], case)
+        case({"n": nested})  # too deep to serialize; outside each(), whose subTest repr would overflow
+        self.assertEqual(engine.request("stt", {"p": "x" * ep.FRAME_CAP}), Refused("bad_input"))
+        untouched()
+        engine._failures, engine._down_until = 2, 100.0  # backoff: refused before anything is written
+        self.assertEqual(engine.request("stt", {"path": "b"}), Refused("engine_down"))
+        untouched()
+        engine._failures, engine._down_until = 0, None
+        self.assertEqual(replies.get_nowait(), sentinel)
+        self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+        self.assertEqual((len(procs), engine._proc, proc.seen), (1, proc, ["a", "c"]))
+        self.end_tree.assert_not_called()
+
+    def test_kill_that_raises_still_refuses_and_never_reuses(self):
+        engine, procs = self.engine(["echo", "silent"])
+        self.assertEqual(engine.request("stt", {"path": "a"}), "a")
+        self.end_tree.side_effect = RuntimeError("kill")
+        self.refuse(engine, Refused("crashed"), 0.1)
+        self.assertEqual(self.end_tree.call_count, 1)
+        self.assertIsNone(procs[0].returncode)  # the kill never happened; the process is still not reused
+        self.end_tree.side_effect = lambda proc: proc.kill()
+        self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+        self.assertEqual([p.pid for p in procs], [4_000_001, 4_000_002])
+        self.assertEqual((procs[0].seen, procs[1].seen), (["a", "b"], ["c"]))
+
+    def test_idle_crash_check_stays(self):
+        engine, procs = self.engine([])
+        self.assertEqual(engine.request("stt", {"path": "a"}), "a")
+        engine._replies.put_nowait(("frame", frame({"ok": True, "text": "stray"})))  # spoke while idle
+        self.assertEqual(engine.request("stt", {"path": "b"}), "b")
+        procs[1].returncode = 1  # died while idle
+        self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+        self.assertEqual([p.pid for p in procs], [4_000_001, 4_000_002, 4_000_003])
+        self.assertEqual([p.seen for p in procs], [["a"], ["b"], ["c"]])
+        self.assertEqual(self.end_tree.call_count, 2)
+
+
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "asyncio",
            "socketserver", "ftplib", "smtplib", "poplib", "imaplib", "telnetlib", "xmlrpc", "websockets"}
 
