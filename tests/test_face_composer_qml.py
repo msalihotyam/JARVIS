@@ -68,10 +68,11 @@ COLORS = {"base": "#0B0E13", "surface1": "#11161D", "surface2": "#171D26", "surf
           "line1": "#1B222C", "line2": "#232B36", "text1": "#E7ECF2", "text2": "#AAB4C0", "text3": "#8793A1",
           "text_soft": "#C4CCD6", "accent": "#5BC8F5", "accent_ink": "#06202C", "accent_surface": "#0F1C24",
           "accent_line": "#1D3A4A", "needs_you": "#F2B34A", "error": "#F2777F", "ok": "#6FD3A3",
-          "disabled_glyph": "#5E6978", "link": "#7FD3F7", "link_hover": "#A6E1FA"}
+          "disabled_glyph": "#5E6978", "link": "#7FD3F7", "link_hover": "#A6E1FA",
+          "line_menu": "#2A3442", "danger_text": "#F2B5BA"}                       # FACEATTCHIP1
 TYPE = {"body": (17, 28), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22), "small": (13, 20),
         "label": (12.5, 16), "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20)}
-RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999}
+RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "button": 10}
 SPACE = [4, 6, 8, 10, 12, 14, 16, 20, 24]
 MOTION = {"fast": 120, "medium": 200, "slow": 320}
 CURVE = {"x1": 0.2, "y1": 0, "x2": 0, "y2": 1}
@@ -87,6 +88,8 @@ def make_tokens(reduced: bool = False) -> dict:
     out.update({f"motion_{k}": 0 if reduced else v for k, v in MOTION.items()})
     out.update({f"motion_curve_{k}": v for k, v in CURVE.items()})
     out.update({"size_glyph": 18, "ring_outer_w": 1.5})                 # FACECILA5: mic and attach glyphs
+    out.update({"size_control_min": 44, "size_chip": 24, "size_attach_name_max": 240, "size_attach_menu_w": 252,
+                "type_label_weight": 600})                           # FACEATTCHIP1: chips, menu, IconButton
     return out
 
 
@@ -115,11 +118,15 @@ class FakeFace(QObject):
     talkAvailableChanged = Signal()
     attachAvailableChanged = Signal()
     levelsChanged = Signal()
+    draftChipsChanged = Signal()
+    shotBusyChanged = Signal()
+    phoneReadyChanged = Signal()
 
     def __init__(self, reduced: bool = False, **values) -> None:
         super().__init__()
         self.values = {"tokens": make_tokens(reduced), "composer": make_composer(), "link": "ok",
-                       "talkAvailable": True, "attachAvailable": True, "levels": []}
+                       "talkAvailable": True, "attachAvailable": True, "levels": [],
+                       "draftChips": [], "shotBusy": False, "phoneReady": False}
         self.values.update(values)
         self.calls: list[tuple] = []
 
@@ -135,6 +142,9 @@ class FakeFace(QObject):
     talkAvailable = Property(bool, lambda s: s.values["talkAvailable"], notify=talkAvailableChanged)
     attachAvailable = Property(bool, lambda s: s.values["attachAvailable"], notify=attachAvailableChanged)
     levels = Property("QVariantList", lambda s: s.values["levels"], notify=levelsChanged)
+    draftChips = Property("QVariant", lambda s: s.values["draftChips"], notify=draftChipsChanged)  # None: undefined
+    shotBusy = Property(bool, lambda s: s.values["shotBusy"], notify=shotBusyChanged)
+    phoneReady = Property(bool, lambda s: s.values["phoneReady"], notify=phoneReadyChanged)
 
     @Slot(str)
     def textEdited(self, text: str) -> None:
@@ -170,6 +180,18 @@ class FakeFace(QObject):
     @Slot(str)
     def linkActivated(self, url: str) -> None:
         self.calls.append(("linkActivated", url))
+
+    @Slot()
+    def attachScreenshot(self) -> None:
+        self.calls.append(("attachScreenshot",))
+
+    @Slot(str)
+    def detach(self, attachment_id: str) -> None:
+        self.calls.append(("detach", attachment_id))
+
+    @Slot(str)
+    def sendToPhone(self, attachment_id: str) -> None:
+        self.calls.append(("sendToPhone", attachment_id))
 
 
 HOST = """import QtQuick
@@ -335,7 +357,7 @@ _BANNED = re.compile(r'Clipboard|clipboard|grabWindow|grabToImage|FileDialog|Fol
                      r'QtWebSockets|WebSocket|https?://|jarvis\.db|import\s+"\.\./|bridge\.')
 COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections",
                    "caret", "splitNote"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert; FACESENDSPLIT1B
-FACE_NAMES = {"tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
+FACE_NAMES = {"draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor"}   # FACEVIEWDICT1FIX: dict notice + caret
 
@@ -660,7 +682,7 @@ class Behaviour(Rig):
     def test_n5_exact_labels_and_names(self) -> None:
         self.open_bar()
         rows = self.check_frame(WIDTHS["window"], make_composer())
-        self.assertEqual(self.names(rows), {"talkButton": "Konuş", "modeYazili": "Yazılı",
+        self.assertEqual(self.names(rows), {"attachButton": "Ek ekle", "talkButton": "Konuş", "modeYazili": "Yazılı",
                                             "modeSesli": "Sesli", "sendButton": "Gönder", "composerText": "Mesaj"})
         self.assertEqual([self.texts(rows, n) for n in ("talkButton", "modeYazili", "modeSesli", "attachButton")],
                          [["Konuş"], ["Yazılı"], ["Sesli"], []])

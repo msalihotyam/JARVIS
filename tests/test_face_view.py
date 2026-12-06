@@ -1286,5 +1286,42 @@ class FacePairCodeTest(unittest.TestCase):  # FACEVIEWPAIR1B acceptance 4-5, neg
         self.assertIsNone(re.search(r"\b(socket|subprocess)\b|\bopen\(", SOURCE))
 
 
+def drafts(n):
+    return tuple(port.Chip(f"{i}.png", "1 KB", "image", attachment_id="att_" + str(i) * 16, origin="pc")
+                 for i in range(n))
+
+
+class FaceAttachAvailableTest(unittest.TestCase):  # FACEATTCHIP1 decision 1: the K36 cap stays in Python
+    def test_open_below_cap_closed_at_cap_signal_on_change_only(self) -> None:
+        from tests import test_face_view_attach as att
+        self.assertEqual(view.DRAFT_CAP, 4)
+        for origin in ("local", "remote"):
+            face, service = att.make(att.vm(draft_chips=drafts(3)), shooter=att.Shooter(), origin=origin)
+            self.assertIs(face.attachAvailable, True, origin)
+            seen = []
+            face.attachAvailableChanged.connect(lambda f=face: seen.append(f.attachAvailable))
+            for n, want in ((4, [False]), (4, [False]), (5, [False]), (0, [False, True]), (3, [False, True])):
+                service.vm = att.vm(draft_chips=drafts(n))
+                face.refresh()
+                self.assertEqual(seen, want, (origin, n))
+            service.vm = att.vm(draft_chips=drafts(1), link="unreachable")
+            face.refresh()
+            self.assertEqual(seen, [False, True, False], origin)
+
+    def test_closed_without_shooter_service_mode_or_good_view(self) -> None:
+        from tests import test_face_view_attach as att
+        faces = [att.make(att.vm(), shooter=None)[0]]
+        for mode in ("sample", "unpaired", "", None, "LOCAL"):
+            face = att.make(att.vm(), shooter=att.Shooter())[0]
+            face.setConnection(mode, "")
+            faces.append(face)
+        late = att.make(att.vm(), shooter=att.Shooter())
+        late[1].view = lambda: (_ for _ in ()).throw(RuntimeError("down"))
+        late[0].refresh()
+        faces.append(late[0])
+        for i, face in enumerate(faces):
+            self.assertIs(face.attachAvailable, False, i)
+
+
 if __name__ == "__main__":
     unittest.main()

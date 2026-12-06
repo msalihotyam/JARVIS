@@ -51,6 +51,11 @@ EK4_TYPE = {"pane_title": (17, 26), "table": (14, 22), "pane_small": (12.5, 18),
 EK4_WEIGHT = {"pane_title_weight": 600, "table_weight": 400, "pane_small_weight": 400,
               "rail_title_weight": 500, "rail_title_selected_weight": 600}
 EK4_SIZE = {"col_part": 170, "col_status": 150, "mark": 28, "badge": 8}
+#: FACEATTCHIP1 EK (attachment chip, attach menu): line_menu equals neither line1 nor line2.
+ATTCH_COLORS = {"line_menu": ("#2A3442", "line")}
+ATTCH_SIZE = {"attach_name_max": 240, "attach_menu_w": 252}
+COLORS.update({n: v for n, (v, _) in ATTCH_COLORS.items()})
+SIZE_EXTRA.update(ATTCH_SIZE)
 #: EK3 spec names that main already holds under its own name (main's name wins, no duplicate).
 EK3_SAME = {
     "pane": ("surface3", "#0E1218"), "tile": ("surface1", "#11161D"), "ok": ("ok", "#6FD3A3"),
@@ -210,6 +215,15 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual((flat["color_error"], flat["size_control_min"]), ("#F2777F", 44))
         self.assertNotIn("color_danger_glyph", flat)
         self.assertNotIn("size_control", flat)
+
+    def test_attch_exact_values(self):
+        flat = as_qml_dict()
+        for name, (value, role) in ATTCH_COLORS.items():
+            self.assertEqual((flat[f"color_{name}"], ROLES[name]), (value, role), name)
+        self.assertEqual(ROLES["line_menu"], ROLES["line1"])
+        self.assertNotIn(flat["color_line_menu"], (flat["color_line1"], flat["color_line2"]))
+        self.assertEqual({n: flat[f"size_{n}"] for n in ATTCH_SIZE}, ATTCH_SIZE)
+        self.assertNotIn("line_menu", {n for p in PAIRS for n in p})  # a line colour: no text pair
 
     def test_ek5_pairs(self):
         self.assertEqual(PAIRS[-3:], EK5_PAIRS)

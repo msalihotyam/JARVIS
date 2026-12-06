@@ -249,6 +249,22 @@ Item {
                             color: bar.t.color_line1
                         }
                     }
+                    Flow {                                          // FACEATTCHIP1: the draft's chips above the input; full variant only
+                        id: draftFlow
+                        objectName: "draftChips"
+                        readonly property var chips: bar.variant === "full" && face.draftChips && typeof face.draftChips === "object" ? face.draftChips : []
+                        visible: chips.length > 0
+                        width: parent.width
+                        spacing: bar.t.space_6
+                        Repeater {
+                            model: draftFlow.chips
+                            AttachChip {
+                                required property var modelData
+                                item: modelData
+                                draft: true
+                            }
+                        }
+                    }
                     Item {
                         id: entry
                         width: parent.width
@@ -368,25 +384,58 @@ Item {
                                 objectName: "talkButton"
                                 visible: bar.variant !== "mini" || face.talkAvailable === true   // frame 5: always there, dim when off
                             }
-                            Item {                                          // FACECILA5: the attach slot FACEATTCHIP1 fills; inert (K41)
+                            IconButton {                                    // FACEATTCHIP1: opens the attach menu; the draft cap is face.attachAvailable (K36)
+                                id: attachBtn
                                 objectName: "attachButton"
                                 visible: bar.variant !== "mini"                         // mini unchanged: never shown there
-                                enabled: false
-                                implicitWidth: bar.hit
-                                implicitHeight: bar.hit
-                                Accessible.role: Accessible.Button
-                                Accessible.name: "Dosya, görsel ya da ekran görüntüsü ekle"
-                                Rectangle {                                 // the plus, 11 px arms at the stroke width
-                                    anchors.centerIn: parent
-                                    width: bar.t.space_10 + 1
-                                    height: bar.t.ring_outer_w
-                                    color: bar.t.color_disabled_glyph
-                                }
-                                Rectangle {
-                                    anchors.centerIn: parent
-                                    width: bar.t.ring_outer_w
-                                    height: bar.t.space_10 + 1
-                                    color: bar.t.color_disabled_glyph
+                                enabled: face.attachAvailable === true && face.shotBusy !== true
+                                icon: "plus"
+                                label: "Ek ekle"
+                                Layout.preferredWidth: bar.hit
+                                Layout.preferredHeight: bar.hit
+                                onActivated: attachMenu.shown = !attachMenu.shown
+                                onEnabledChanged: if (!enabled) attachMenu.shown = false
+                                Rectangle {                                 // a plain menu, no Popup; one item, "Dosya ekle" is not drawn (K41)
+                                    id: attachMenu
+                                    objectName: "attachMenu"
+                                    property bool shown: false
+                                    function pick() { if (!visible) return; shown = false; face.attachScreenshot() }
+                                    visible: shown && attachBtn.enabled
+                                    width: bar.t.size_attach_menu_w
+                                    height: attachShot.height + 2 * bar.t.space_6
+                                    parent: bar                                             // out of the clipped field: drawn and clicked over every later item
+                                    z: 2
+                                    x: shown ? attachBtn.mapToItem(bar, 0, 0).x : 0
+                                    y: shown ? attachBtn.mapToItem(bar, 0, 0).y - height - bar.t.space_6 : 0
+                                    radius: bar.t.radius_control
+                                    color: bar.t.color_surface2
+                                    border.color: bar.t.color_line_menu
+                                    border.width: 1
+                                    Item {
+                                        id: attachShot
+                                        objectName: "attachShot"
+                                        y: bar.t.space_6
+                                        width: parent.width
+                                        height: bar.hit
+                                        Accessible.role: Accessible.MenuItem
+                                        Accessible.name: "Ekran görüntüsü"
+                                        Accessible.onPressAction: attachMenu.pick()
+                                        Text {
+                                            x: bar.t.space_12
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "Ekran görüntüsü"
+                                            textFormat: Text.PlainText
+                                            color: shotArea.containsMouse ? bar.t.color_text1 : bar.t.color_text2
+                                            font.pixelSize: bar.t.type_control_size
+                                        }
+                                        MouseArea {
+                                            id: shotArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: attachMenu.pick()
+                                        }
+                                    }
                                 }
                             }
                             TextButton {                                    // frame 5 order: mic, attach, Vazgeç

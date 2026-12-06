@@ -22,6 +22,7 @@ TIMEOUT_SECONDS = 5.0
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 PANE_TABS = ("kalanlar", "konveyor")
 CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
+DRAFT_CAP = 4  # K36: a draft holds at most this many attachments; attachAvailable is False from here on
 PAIR_TIMEOUT_MS = 30_000
 CODE_TICK_MS = 1_000
 LOCAL_ADDRESS = "127.0.0.1"  # net_client._LOOPBACK, compared as the exact string (not 127.0.0.0/8)
@@ -188,7 +189,7 @@ class Rows(QAbstractListModel):
 
 
 def _command(effect):
-    """A composer Effect as a port command dict (attachments are not offered: attachAvailable is False)."""
+    """A composer Effect as a port command dict (attachments go through attachScreenshot and detach, not here)."""
     if effect.name == composer.SEND_TEXT:
         return {"name": "send_text", "text": effect.value[0]}
     if effect.name == composer.SET_MODE:
@@ -238,6 +239,7 @@ class FaceView(QObject):
     paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
     _pairDone = Signal(str)  # worker -> Qt thread (queued): the mapped outcome, never the code
     draftChipsChanged = Signal()
+    attachAvailableChanged = Signal()
     phoneReadyChanged = Signal()
     shotBusyChanged = Signal()
     _shoot = Signal()  # queued to _take: one later call on the UI thread
@@ -280,6 +282,7 @@ class FaceView(QObject):
         self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
+        self._attach_ok = False  # attachAvailable; _update_attach owns it
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -370,6 +373,16 @@ class FaceView(QObject):
             self.linkChanged.emit()
         self._update_status()
         self._update_panes()
+        self._update_attach()
+
+    def _update_attach(self):
+        """attachAvailable: a shooter, a local or remote service on link "ok" (port refuses any other link), a good
+        ViewModel and fewer than DRAFT_CAP draft chips. QML reads only this flag; the cap never reaches QML."""
+        ok = (self._shooter is not None and type(self._mode) is str and self._mode in ("local", "remote")
+              and self._link == "ok" and type(self._vm) is port.ViewModel and len(self._draft_chips) < DRAFT_CAP)
+        if ok != self._attach_ok:
+            self._attach_ok = ok
+            self.attachAvailableChanged.emit()
 
     def _update_panes(self):
         """board/remaining/topics from the last good ViewModel and this object's clock; never calls the service.
@@ -705,6 +718,7 @@ class FaceView(QObject):
         self._mode, self._address = mode, address
         self._update_status()
         self._update_panes()
+        self._update_attach()
 
     def _commit(self, c):
         if c != self._c:
@@ -987,7 +1001,7 @@ class FaceView(QObject):
     notices = Property("QVariantMap", lambda self: self._notice_map(), notify=noticesChanged)
     recapAvailable = Property(bool, lambda self: self._flags["recap"], notify=flagsChanged)
     topicSwitchAvailable = Property(bool, lambda self: self._flags["topic_switch"], notify=flagsChanged)
-    attachAvailable = Property(bool, lambda self: False, constant=True)
+    attachAvailable = Property(bool, lambda self: self._attach_ok, notify=attachAvailableChanged)
     draftChips = Property("QVariantList", lambda self: [dict(d) for d in self._draft_chips], notify=draftChipsChanged)
     phoneReady = Property(bool, lambda self: self._phone_ready, notify=phoneReadyChanged)
     shotBusy = Property(bool, lambda self: self._shot_busy, notify=shotBusyChanged)

@@ -21,6 +21,7 @@ TOKENS = MappingProxyType({
         "surface3": "#0E1218",
         "line1": "#1B222C",
         "line2": "#232B36",
+        "line_menu": "#2A3442",
         "text1": "#E7ECF2",
         "text2": "#AAB4C0",
         "text3": "#8793A1",
@@ -96,6 +97,8 @@ TOKENS = MappingProxyType({
         "mark": 28,
         "badge": 8,
         "chip": 24,
+        "attach_name_max": 240,
+        "attach_menu_w": 252,
         "glyph": 18,
     }),
     "motion": MappingProxyType({
@@ -142,7 +145,7 @@ TOKENS = MappingProxyType({
 ROLES = MappingProxyType({
     "base": "surface", "surface1": "surface", "surface2": "surface", "surface3": "surface",
     "accent_surface": "surface", "needs_you_surface": "surface", "danger_surface": "surface",
-    "line1": "line", "line2": "line", "accent_line": "line",
+    "line1": "line", "line2": "line", "line_menu": "line", "accent_line": "line",
     "needs_you_line": "line", "danger_line": "line",
     "text1": "text", "text2": "text", "text3": "text", "accent": "text", "accent_ink": "text",
     "needs_you": "text", "needs_you_ink": "text", "error": "text", "ok": "text",

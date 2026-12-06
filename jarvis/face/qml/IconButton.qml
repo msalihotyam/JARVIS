@@ -14,7 +14,7 @@ Rectangle {
     color: area.containsMouse ? t.color_surface2 : "transparent"
     Accessible.role: Accessible.Button
     Accessible.name: label
-    Accessible.onPressAction: btn.activated()
+    Accessible.onPressAction: if (btn.enabled) btn.activated()
     ToolTip.visible: area.containsMouse
     ToolTip.text: label
 
@@ -22,13 +22,13 @@ Rectangle {
         anchors.centerIn: parent
         name: btn.icon
         size: btn.t.space_20
-        color: area.containsMouse ? btn.t.color_text1 : btn.t.color_text2
+        color: !btn.enabled ? btn.t.color_disabled_glyph : area.containsMouse ? btn.t.color_text1 : btn.t.color_text2
     }
     MouseArea {
         id: area
         anchors.fill: parent
         hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
+        cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
         onClicked: btn.activated()
     }
 }

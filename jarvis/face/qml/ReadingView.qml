@@ -102,6 +102,7 @@ Item {
             required property int voiceSeconds
             required property int readMinutes
             required property var blocks
+            required property var chips
             required property string cardId
             readonly property int gap: index === 0 ? 0
                 : who === "jarvis" && kind !== "earlier" ? view.tk.space_24 : view.tk.space_12
@@ -126,6 +127,7 @@ Item {
                     time: row.time
                     voiceSeconds: row.voiceSeconds
                     blocks: row.blocks
+                    chips: row.chips
                 }
             }
             Component {

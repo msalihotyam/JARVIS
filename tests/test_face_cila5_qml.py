@@ -2,7 +2,7 @@
 
 Talk and attach are always shown at 640/660 (the ring dock's mini is unchanged), the mic is a vector, and while
 listening the stop square, "Bitir", the m:ss counter ticked by the one 1 s Timer (K42) and accent bars from
-face.levels. Attach is only the slot FACEATTCHIP1 fills (K41: no FaceView slot, so it is inert).
+face.levels. Attach opens the FACEATTCHIP1 menu (one item, "Ekran görüntüsü"; K41).
 """
 
 from PySide6.QtQml import QQmlProperty
@@ -107,15 +107,16 @@ class Acceptance(base.Rig):
         self.assertEqual({r["color"] for r in rest}, {base.colour("accent")})
         self.assertLessEqual(max(r["h"] for r in rest), 32)
 
-    def test_a4_attach_is_an_inert_slot(self) -> None:
+    def test_a4_attach_opens_the_menu(self) -> None:
         self.open_bar(talkAvailable=True, attachAvailable=True)
         attach = obj(self, "attachButton")
-        self.assertEqual((attach.property("visible"), attach.property("enabled")), (True, False))
+        self.assertEqual((attach.property("visible"), attach.property("enabled")), (True, True))
         self.assertGreaterEqual(min(attach.property("width"), attach.property("height")), 44)
-        self.assertEqual([c for c in attach.findChildren(QObject) if "MouseArea" in c.metaObject().className()], [])
+        self.assertNotEqual([c for c in attach.findChildren(QObject) if "MouseArea" in c.metaObject().className()], [])
         before = list(self.face.calls)
         self.click("attachButton")
         self.assertEqual((self.face.calls, self.win.property("attachCount")), (before, 0))
+        self.assertTrue(obj(self, "attachMenu").property("visible"))      # FACEATTCHIP1: the click opens the menu
 
 
 class Negative(base.Rig):

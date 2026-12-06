@@ -12,6 +12,7 @@ Item {
     property string time
     property int voiceSeconds: -1               // -1: not a voice turn
     property var blocks: []
+    property var chips: []                      // FACEATTCHIP1: the row's attachment chips
 
     function clock(seconds) {                   // m:ss, or h:mm:ss past an hour
         var d = new Date(0)
@@ -136,6 +137,20 @@ Item {
             blocks: turn.blocks
             salih: true
             hitMin: turn.hitMin
+        }
+        Flow {                                      // FACEATTCHIP1: this turn's attachment chips (row variant)
+            id: chipFlow
+            objectName: "salihChips"
+            width: content.width
+            spacing: turn.tk.space_6
+            visible: turn.chips !== null && typeof turn.chips === "object" && turn.chips.length > 0
+            Repeater {
+                model: chipFlow.visible ? turn.chips : []
+                AttachChip {
+                    required property var modelData
+                    item: modelData
+                }
+            }
         }
     }
 }
