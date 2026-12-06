@@ -1,14 +1,18 @@
 """Phone voice notes (OGG/Opus) to the 16 kHz mono 16-bit WAV the offline transcriber takes.
 
 The one module that runs ffmpeg (K46): a fixed argv without a shell, our own temp names only, a
-minimal environment, a wall-time cap and size caps on both sides. No public function raises; a
-failure is a Refused(reason). ffmpeg absent means no wrapper at all, so the phone path stays as it was.
+minimal environment, a wall-time cap, and size caps on both sides; ffmpeg itself stops the output at
+the duration and size bounds while it runs (-t, -fs). No public function raises; a failure is a
+Refused(reason). ffmpeg absent, or a queue without an engine, means no wrapper at all, so the phone
+path stays as it was.
 """
 
 import functools
 import os
+import re
 import secrets
 import shutil
+import stat
 import subprocess  # nosec B404 - ffmpeg only, fixed argv, shell=False
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +24,7 @@ MAX_WAV_BYTES = 120 * 1024 * 1024
 WAV_BYTES_PER_SECOND = 16000 * 2  # 16 kHz, mono, s16
 WAV_HEADER_SLACK = 4096  # RIFF header plus ffmpeg's LIST/INFO chunk
 WORK_DIR = ("state", "tg_voice_dec")
+_OURS = re.compile(r"[0-9a-f]{32}\.(?:ogg|wav)")  # the only names this module creates
 
 
 @dataclass(frozen=True)
@@ -46,10 +51,12 @@ def _limits_ok(limits) -> bool:
 
 
 def _exe(path):
-    """str(path) when it is an absolute existing file, else None."""
+    """str(path) when it is an absolute existing file (an .exe on Windows), else None."""
     if not isinstance(path, (str, Path)) or not str(path):
         return None
     p = Path(path)
+    if os.name == "nt" and p.suffix.lower() != ".exe":
+        return None  # a .cmd/.bat shim would run through cmd.exe
     return str(p) if p.is_absolute() and p.is_file() else None
 
 
@@ -61,9 +68,11 @@ def find_ffmpeg(config_path=None):
         return None
 
 
-def argv(ffmpeg, src, dst) -> list:
+def _argv(ffmpeg, src, dst, limits) -> list:
+    # -t and -fs one past the caps: ffmpeg stops there, and the size checks still tell too_long from too_big
     return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
-            "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-f", "wav", str(dst)]
+            "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16",
+            "-t", str(limits.max_seconds + 1), "-fs", str(limits.max_wav_bytes + 1), "-f", "wav", str(dst)]
 
 
 def _env(ffmpeg) -> dict:
@@ -76,7 +85,34 @@ def _env(ffmpeg) -> dict:
 def _drop(path):
     try:
         path.unlink(missing_ok=True)
-    except OSError:
+    except Exception:  # nosec B110 - OSError, or ValueError for a NUL in the path: nothing to remove
+        pass
+
+
+def _linked(path) -> bool:
+    """True for a symlink, junction or other reparse point (never followed); an unreadable entry counts."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return True
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _work_ok(work) -> bool:
+    return not (_linked(work.parent) or _linked(work))
+
+
+def _sweep(work):
+    """Our own temp files a stopped host left; nothing through a link, no other name."""
+    try:
+        if not _work_ok(work) or not work.is_dir():
+            return
+        for p in work.iterdir():
+            if _OURS.fullmatch(p.name) and not _linked(p) and p.is_file():
+                _drop(p)
+    except Exception:  # nosec B110 - a sweep failure leaves files, never stops the phone
         pass
 
 
@@ -97,9 +133,10 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits()):
         dst = Path(dst_dir) / (secrets.token_hex(16) + ".wav")  # not created: without -y ffmpeg will not overwrite
         try:
             # subprocess.run kills the child when the timeout expires
-            done = runner(argv(exe, src, dst), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,  # nosec B603
-                          stderr=subprocess.DEVNULL, env=_env(exe), timeout=limits.wall_seconds, shell=False,
-                          check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            done = runner(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env(exe),
+                          timeout=limits.wall_seconds, shell=False, check=False,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired:
             _drop(dst)
             return Refused("timeout")
@@ -133,7 +170,11 @@ class DecodingTranscriber:
     """The transcriber surface over inner: WAV passes through, OGG is decoded first, anything else is refused."""
 
     def __init__(self, inner, decode_fn, work_dir):
-        self._inner, self._decode, self._work = inner, decode_fn, Path(work_dir)
+        self._inner, self._decode = inner, decode_fn
+        try:
+            self._work = Path(work_dir)
+        except Exception:
+            self._work = None  # every OGG is then refused "failed"
 
     def submit(self, audio):
         """inner.submit's answer, or Refused(reason) with both temp files gone. Never raises."""
@@ -150,7 +191,11 @@ class DecodingTranscriber:
             return Refused("failed")
 
     def _decoded(self, audio):
+        if not _work_ok(self._work):
+            return Refused("workdir")
         self._work.mkdir(parents=True, exist_ok=True)
+        if not _work_ok(self._work):
+            return Refused("workdir")
         src, wav = self._work / (secrets.token_hex(16) + ".ogg"), None
         try:
             with open(src, "xb") as fh:
@@ -172,21 +217,30 @@ class DecodingTranscriber:
                 _drop(wav)
 
     def result(self, job):
-        return self._inner.result(job)
+        try:
+            return self._inner.result(job)
+        except Exception:
+            return None  # unknown job
 
     def forget(self, job):
-        return self._inner.forget(job)
+        try:
+            return self._inner.forget(job)
+        except Exception:
+            return None
 
 
 def for_phone(transcriber, talk_dir):
-    """The phone's transcriber: transcriber behind the decoder, or None (no queue or no ffmpeg). Never raises."""
+    """The phone's transcriber: transcriber behind the decoder, or None (no queue, no engine bound, or no
+    ffmpeg). Sweeps the work folder of a stopped host's temp files first. Never raises."""
     try:
-        if transcriber is None:
+        work = Path(talk_dir).joinpath(*WORK_DIR)
+        _sweep(work)
+        # talk_stt.Transcriber binds its engine only at construction: None means every upload is "no_engine"
+        if transcriber is None or getattr(transcriber, "_engine", True) is None:
             return None
         exe = find_ffmpeg()
         if exe is None:
             return None
-        return DecodingTranscriber(transcriber, functools.partial(decode, ffmpeg=exe),
-                                   Path(talk_dir).joinpath(*WORK_DIR))
+        return DecodingTranscriber(transcriber, functools.partial(decode, ffmpeg=exe), work)
     except Exception:
         return None

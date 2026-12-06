@@ -513,14 +513,18 @@ class PhoneVoiceTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root, self.log, self.closed, self.voice = Path(tmp.name), [], [], []
+        self.root, self.log, self.closed, self.voice, self.made = Path(tmp.name), [], [], [], []
         self.stt = NS(close=lambda: self.closed.append(1))
 
     def start(self, wrapped, **kw):
         def voice(stt, talk):
             self.voice.append((stt, talk))
             return wrapped
-        parts, _ = fakes(self.log, telegram=None, dictation=lambda _talk: self.stt, voice=voice, **kw)
+
+        def dictation(talk):
+            self.made.append(talk)
+            return self.stt
+        parts, _ = fakes(self.log, telegram=None, dictation=dictation, voice=voice, **kw)
         host = service_host.build(self.root, config(remote_bind=REMOTE, telegram_enabled=True), parts)
         with mock.patch.object(service_host.talk_tg_wire, "build", return_value=port.Refusal("off")) as build:
             got = host.start()
@@ -533,6 +537,9 @@ class PhoneVoiceTest(unittest.TestCase):
         self.addCleanup(host.stop, 1.0)
         self.assertIs(build.call_args.kwargs["transcriber"], wrapped)
         self.assertEqual(self.voice, [(self.stt, self.root / "talk")])
+        self.assertEqual(self.made, [self.root / "talk"])  # one queue, made once
+        self.assertIs(host._service.sink.transcriber, self.stt)  # the PC side holds the same instance
+        self.assertIs(self.voice[0][0], host._service.sink.transcriber)
         self.assertEqual(service_host.default_parts()["voice"].__module__, "jarvis.voice_decode")
 
     def test_no_decoder_gives_the_wire_no_transcriber(self):
