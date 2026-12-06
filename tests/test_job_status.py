@@ -165,6 +165,17 @@ class NegativeTests(unittest.TestCase):
         self.assertIsNone(_one(Whole(" " * 6000 + "beyond window")))
         self.assertEqual(_one(Whole("x" * 5000 + SECRET)), "x" * (FIELD_LIMIT - 1) + ELLIPSIS)
 
+    def test_raw_capped_before_cleaning(self):
+        seen = []
+        original = job_status._clean
+        job_status._clean = lambda text: seen.append(len(text)) or original(text)
+        try:
+            self.assertEqual(len(_one("\U0001f600" * 1_000_000)), FIELD_LIMIT)
+        finally:
+            job_status._clean = original
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), job_status.REDACT_WINDOW)
+
     def test_direct_card_redacted_and_marked(self):
         self.assertEqual(JobCard(next_step=SECRET).as_dict()["next_step"], SECRET_LINE)
         self.assertEqual(JobCard(next_step="/etc/x").as_dict()["next_step"], NOT_CLICKABLE + "/etc/x")
