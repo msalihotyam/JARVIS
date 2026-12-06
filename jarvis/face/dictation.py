@@ -104,14 +104,19 @@ class DictationService:
         except Exception:
             pass  # already gone, or a concurrent change; the next view drops it again
 
-    def view(self):
-        """inner.view() with the transcripts filled in; a Refusal from inner passes through. Never raises."""
+    def view(self, device=None):
+        """inner.view(device) with the transcripts filled in; a Refusal from inner passes through. Never raises.
+
+        VIEWDEV1: the device goes to the inner service unchanged (None keeps the old no-argument call).
+        """
+        if device is not None and not port.is_device(device):
+            return port.Refusal("bad_device")
         try:
             transcripts = self._transcripts()
         except Exception:
             transcripts = ()
         try:
-            got = self._inner.view()
+            got = self._inner.view() if device is None else self._inner.view(device)
         except Exception:
             got = None
         if type(got) is port.Refusal:
@@ -120,6 +125,14 @@ class DictationService:
             return port.present([], {"ring": "idle"}, None, "yazili", "ring", transcripts=transcripts)
         return port.ViewModel(**{**{s: getattr(got, s) for s in port.ViewModel.__slots__},
                                  "transcripts": transcripts})
+
+    def forget(self, device):
+        """VIEWDEV1: pass an unpaired device to the inner service; False when it keeps no layers."""
+        try:
+            forget = getattr(self._inner, "forget", None)
+            return bool(forget(device)) if callable(forget) else False
+        except Exception:
+            return False
 
     def send(self, command, device=""):
         if type(command) is not dict or command.get("name") != "transcript_clear":
