@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_speak_bind.AvailabilityTests": 1.0,
+  "tests.test_face_speak_bind.AutoRequestTests": 1.0,
+  "tests.test_face_speak_bind.PlaybackTests": 1.0,
+  "tests.test_face_speak_bind.InputContractTests": 1.0,
+  "tests.test_face_speak_bind.RaceTests": 1.0,
+  "tests.test_face_speak_bind.StaticTests": 1.0
+ }
+}

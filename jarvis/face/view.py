@@ -13,7 +13,8 @@ from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject
                             Signal, Slot)
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
-                         remaining, status_word, tokens, topics_view, dict_bind, talk_flow, draft_split)
+                         remaining, status_word, tokens, topics_view, dict_bind, talk_flow, draft_split,
+                         speak_player, speak_out_qt)
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips",
          "system")
@@ -245,9 +246,11 @@ class FaceView(QObject):
     phoneReadyChanged = Signal()
     shotBusyChanged = Signal()
     jobsChanged = Signal()  # FACEJOBS1
+    speechChanged = Signal()  # FACESPEAKBIND1A2
+    speakingChanged = Signal()
     _shoot = Signal()  # queued to _take: one later call on the UI thread
 
-    def __init__(self, service, now, parent=None, *, shooter=None):
+    def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None):
         super().__init__(parent)
         self._service, self._now = service, now
         self._tokens = tokens.as_qml_dict()
@@ -287,6 +290,12 @@ class FaceView(QObject):
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
         self._attach_ok = False  # attachAvailable; _update_attach owns it
+        self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
+        self._speak_job, self._speak_fed, self._known, self._await_answer = None, 0, None, False
+        factory, post = speech_out if type(speech_out) is tuple and len(speech_out) == 2 else (None, None)
+        self._player = speak_player.Player(speak_out_qt.QtOutput(
+            self._fetch, lambda job, index: self._play("chunk_done", job, index),
+            lambda job, index, refused: self._play("stop"), factory=factory, post=post))  # no retry
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -363,6 +372,7 @@ class FaceView(QObject):
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
+            self._speech(vm)
         except Exception:
             self._set_link("unreachable")
         if flipped:  # after link and panes, and past a raise: self._flags is already committed
@@ -741,6 +751,8 @@ class FaceView(QObject):
     def setConnection(self, mode, address):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
+        self._speak_job, self._known, self._await_answer = None, None, False  # a new link reads nothing old
+        self._play("stop")
         self._update_status()
         self._update_panes()
         self._update_attach()
@@ -749,6 +761,8 @@ class FaceView(QObject):
         if c != self._c:
             self._c = c
             self.composerChanged.emit()
+            if getattr(c, "state", None) == composer.LISTENING:
+                self._play("mic_on")  # FACESPEAKBIND1A2: the mic stops reading aloud
 
     def _refuse(self, reason):
         self.last_refusal = port.Refusal(reason)
@@ -775,6 +789,8 @@ class FaceView(QObject):
             self._reason = _wire_reason(answer)
             self._set_link("unreachable")
             return self._refuse("service")
+        if type(d) is dict and d.get("name") == "send_text":
+            self._await_answer = True  # this device asked: its next JARVIS answer may be read aloud
         return None
 
     def _step(self, name, *args, start=None, then=None):
@@ -1015,6 +1031,103 @@ class FaceView(QObject):
     status = Property("QVariantMap", lambda self: dict(self._status), notify=statusChanged)  # {word, tone}
     talkAvailable = Property(bool, lambda self: self._dict is not None and self._dict.available(self._dict_service),
                              notify=dictChanged)
+    def _fetch(self, job, index):
+        """QtOutput's source: one chunk through A's fetch path, bytes or a Refusal (QtOutput checks the bytes)."""
+        fetch = getattr(self._service, "fetch_speech", None)
+        if not callable(fetch):
+            return port.Refusal("no_engine")
+        if type(self._mode) is str and self._mode == "local":
+            return fetch(port.LOCAL_DEVICE, job, index)
+        return fetch(job, index)
+
+    def _play(self, name, *args):
+        """One Player call; speaking then follows sustur_visible. Never raises."""
+        try:
+            getattr(self._player, name)(*args)
+            now = self._player.sustur_visible() is True
+        except Exception:
+            return  # no player yet, or a failed adapter: speaking keeps its value
+        if now != self._speaking:
+            self._speaking = now
+            self.speakingChanged.emit()
+
+    def _speech(self, vm):
+        """FACESPEAKBIND1A2: the shared flag, this device's private speech field, then a new answer."""
+        try:
+            ok = getattr(vm, "speech_available", None) is True and callable(getattr(self._service, "fetch_speech",
+                                                                                    None))
+            if ok != self._speech_ok:
+                self._speech_ok = ok
+                self.speechChanged.emit()
+                if not ok:
+                    self._play("stop")
+            self._feed(getattr(vm, "speech", None))
+            self._auto(vm)
+        except Exception:
+            pass  # speech never turns a good view into a link failure
+
+    def _feed(self, sp):
+        if not port.is_canonical_speech(sp):
+            self._play("stop")  # the input contract: anything else starts nothing
+            return
+        job = sp["job"] if sp else ""
+        if job != self._speak_job:
+            first, self._speak_job, self._speak_fed = self._speak_job is None, job, 0
+            listening = getattr(self._c, "state", None) == composer.LISTENING
+            if first or not job or not self._speech_ok or listening or sp["state"] not in ("running", "done"):
+                return  # a job already there on the first view is an old reading
+            self._play("new_job", job)
+        if job and job == self._player.job_id:
+            if sp["state"] not in ("running", "done"):
+                self._play("stop")
+                return
+            for index in range(self._speak_fed, sp["ready"]):
+                self._play("chunk_ready", job, index)
+            self._speak_fed = max(self._speak_fed, sp["ready"])
+
+    def _auto(self, vm):
+        """Sesli: the first new JARVIS answer after this device sent text asks for its reading, once."""
+        rows = [r for r in vm.rows if type(r) is port.Row and type(r.entry_id) is str]
+        known, self._known = self._known, {r.entry_id for r in rows}
+        if known is None:
+            return  # the first view after start or a new connection: its answers are old
+        for r in rows:
+            if r.entry_id in known or r.who != port.WHO["jarvis"]:
+                continue
+            if not self._await_answer:
+                return
+            self._await_answer = False
+            d = {"name": "speak_request", "entry_id": r.entry_id}
+            if (self._c.mode == "sesli" and self._speech_ok and self._link == "ok"
+                    and getattr(self._c, "state", None) != composer.LISTENING
+                    and type(port.validate(d, vm)) is port.Command):
+                self._send(d)
+            return
+
+    @Slot(str)
+    def speakEntry(self, entryId):
+        """Read one JARVIS answer aloud on this device; nothing when speech is unavailable (K41)."""
+        if not self._speech_ok:
+            return None
+        if self._link != "ok":
+            return self._refuse("link_unreachable")
+        d = {"name": "speak_request", "entry_id": entryId}
+        checked = port.validate(d, self._vm)
+        if type(checked) is port.Refusal:
+            return self._refuse(checked.reason)
+        return self._send(d)
+
+    @Slot()
+    def stopSpeaking(self):
+        """Sustur: playback stops here at once, then the service stops the job."""
+        self._play("stop")
+        d = {"name": "speak_stop"}
+        if self._speech_ok and self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
+            return self._send(d)
+        return None
+
+    speechAvailable = Property(bool, lambda self: self._speech_ok, notify=speechChanged)
+    speaking = Property(bool, lambda self: self._speaking, notify=speakingChanged)
     readAloudAvailable = Property(bool, lambda self: False, constant=True)  # no read-aloud path yet: Sesli oku stays hidden
     ring = Property(str, lambda self: self._ring, notify=ringChanged)
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
