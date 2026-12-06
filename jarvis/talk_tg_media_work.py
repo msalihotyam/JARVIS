@@ -4,9 +4,11 @@ Worker works the queued Telegram media (voice notes, photos, documents) of the O
 built and handed in (K33: this module never constructs a queue), on one thread, one download at a time,
 started entries first, then the oldest queued. A voice note is downloaded to a temp file under
 talk/state/tg_voice/, handed to the injected transcriber, and the audio is deleted after done or failed.
-A photo or document is stored under a sanitized name in data/tg_media/ and is never opened, run or
-handed to the brain (data/ is a refused root there): its item is only the label line plus the caption,
-and the stored path appears in no item text. Every failure (over the K31 caps, a download error, no
+A photo or document is stored under a sanitized name in data/tg_media/ and is never run: its item is only
+the label line plus the caption, and the stored path appears in no item, log or view. TGMEDIAINDEX1: a
+stored photo whose bytes read_header calls an image (within PHOTO_MAX) is also added to the handed-in
+attachment index (K33: never built here) as device "telegram" and bound at once to its own turn's log key
+"in:pc:tg.<update_id>", so only that turn's brain manifest holds it; documents are never indexed. Every failure (over the K31 caps, a download error, no
 engine, a timeout, an empty transcript) is one failure item plus one phone line through the injected
 send. The line follows only a successful move to failed, which is terminal, so a restart never repeats
 it; an entry is tried once per process, so nothing storms. MediaSource is a raw inbox port (take/ack)
@@ -25,6 +27,10 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
+from jarvis import image_header
+
+TG_DEVICE = "telegram"  # the index origin and device of every phone photo
+TG_ENTRY = "in:pc:tg.%d"  # talk_core's log key of the phone turn (K44): "in:pc:" + talk_tg_in's "tg.<update_id>"
 VOICE_MAX = 20 * 1024 * 1024  # K31
 VOICE_SECONDS = 30 * 60
 PHOTO_MAX = 10 * 1024 * 1024
@@ -158,9 +164,10 @@ class Worker:
     """One thread over the handed-in queue: one download at a time, started entries first, then the oldest."""
 
     def __init__(self, queue, client, root, send, transcriber=None, *, is_ok, plan, is_plan, clock=time.monotonic,
-                 timeout=120.0, poll=0.5):
+                 timeout=120.0, poll=0.5, attach=None):
         # is_ok(result), plan(desc, ...) and is_plan(p) come from the wire, the only module that may name the client
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
+        self._attach = attach  # the one AttachIndex of the process (K33), or None: no photo is indexed
         self._plan_download, self._is_plan = plan, is_plan
         self._media, self._voice = Path(root).joinpath(*MEDIA_DIR), Path(root).joinpath(*VOICE_DIR)
         self._clock, self._timeout, self._poll = clock, timeout, poll
@@ -265,9 +272,30 @@ class Worker:
             os.replace(part, final)
         except OSError:
             return self._fail(entry, "store", part)
+        if entry.kind == "photo" and self._attach is not None:
+            self._index(final, name, uid)
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))
         caption = getattr(entry.descriptor, "caption", None)
         return self._done(entry, label + ("\n" + caption if type(caption) is str and caption else ""))
+
+    def _index(self, path, name, uid):
+        """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
+        Never raises: on any refusal the photo item still goes out, unindexed."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read(PHOTO_MAX + 1)
+            head = image_header.read_header(data) if len(data) <= PHOTO_MAX else None
+            if type(head) is not image_header.ImageHeader:
+                return
+            ix = self._attach
+            for stale in ix.pending(TG_DEVICE):  # a crash between add and bind must not ride into this turn
+                ix.remove(TG_DEVICE, stale.attachment_id)
+            ext = {"png": "png", "jpeg": "jpg", "webp": "webp"}[head.kind]  # the index matches name to bytes
+            rec = ix.add(data, name.rsplit(".", 1)[0] + "." + ext, TG_DEVICE, TG_DEVICE)
+            if type(getattr(rec, "attachment_id", None)) is str and type(ix.bind(TG_DEVICE, TG_ENTRY % uid)) is not tuple:
+                ix.remove(TG_DEVICE, rec.attachment_id)
+        except Exception:  # noqa: BLE001
+            return
 
     def _ok(self, result):
         return self._checked(self._is_ok, result)

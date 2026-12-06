@@ -112,8 +112,7 @@ class Core:
                 return
             question = target.text
         # K44: the entry is this turn's view Row.entry_id ("in:pc:<id>"); it only rides to the brain runtime.
-        # shortcut: phone (tg.) turns carry "" until TGMEDIAINDEX1 indexes them; then pass their key too.
-        entry = "" if stored.key.startswith("in:pc:tg.") else stored.key
+        entry = stored.key  # TGMEDIAINDEX1: a phone turn's photo is bound to this same key
         # ask + reply append + its get + ack + view: within one Core an answer is never dropped
         got = self._call(self.p.brain.ask, question, need=5, entry=entry)
         if got is NO_BUDGET:

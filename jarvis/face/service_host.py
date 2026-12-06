@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire, voice_decode
+from jarvis import brain_runtime, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire, voice_decode
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -47,11 +47,11 @@ class _NoBrain:
         return None
 
 
-def make_brain(root, settings):
+def make_brain(root, settings, attachments=None):
     """(brain, state): state is "on", "off", "config" or "unavailable"; never raises, starts no session.
 
     The one place a brain is built. Only settings.brain_live is True turns it on; the brain's read root is
-    never taken from the settings file (no brain_root is passed on)."""
+    never taken from the settings file (no brain_root is passed on). attachments is the host's one index (K33)."""
     if getattr(settings, "brain_live", None) is not True:
         return _NoBrain(), "off"
     try:
@@ -59,7 +59,7 @@ def make_brain(root, settings):
         code = getattr(config, "code", None)
         if code is not None:
             return _NoBrain(), "unavailable" if code == "unavailable" else "config"
-        port = brain_runtime.build_port(config, root)
+        port = brain_runtime.build_port(config, root, attachments=attachments)
         if getattr(port, "code", None) is not None or not callable(getattr(port, "ask", None)):
             return _NoBrain(), "config"
         return port, "on"
@@ -112,7 +112,7 @@ class Host:
         self._root, self._config, self._p = root, config, parts
         self._mutex = threading.Lock()
         self._running, self._step = False, ""
-        self._lock = self._service = self._log = self._tg = self._thread = self._registry = None
+        self._lock = self._service = self._log = self._tg = self._thread = self._registry = self._attach = None
         self._boot = ""
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
@@ -204,6 +204,9 @@ class Host:
         after = max((line.time for line in lines), default=0)
         if after > local_service.MAX_AFTER_MS:
             return StartFailure("local_service", "log_time")
+        # TGMEDIAINDEX1 / K33: the one attachment index; the media worker adds, the brain's turn manifest reads
+        self._attach = talk_attach_index.AttachIndex(root / "data" / "talk_attachments",
+                                                     talk / "state" / "attachments.jsonl", p["wall"])
         # one in-memory file store per service process; the sink puts "file" uploads into it
         # one queue for PC dictation and phone voice notes (one busy rule); no engine -> refused "no_engine"
         stt = p["dictation"](talk)
@@ -213,7 +216,7 @@ class Host:
             inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
             # the lock passes to the service here: its worker releases it when it stops
             if p["brain"] is None:  # default: built through make_brain, off unless the settings say brain_live
-                brain, state = make_brain(root, self._config)
+                brain, state = make_brain(root, self._config, self._attach)
                 say("beyin: " + state)
             else:
                 brain = p["brain"]()
@@ -234,7 +237,8 @@ class Host:
         if factory is None:
             got = talk_tg_wire.build(self._root, self._config, self._p["secret_reader"],
                                      keyed=local_service.KeyedFile, clock=_Now(self._p["wall"]), halt=self._halt,
-                                     transcriber=self._p["voice"](stt, self._root / "talk"))
+                                     transcriber=self._p["voice"](stt, self._root / "talk"),
+                                     attach=self._attach)
             if type(got) is dict:
                 say("telegram: on")
                 return got

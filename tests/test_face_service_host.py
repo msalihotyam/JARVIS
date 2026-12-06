@@ -407,8 +407,9 @@ class BrainWireTest(unittest.TestCase):
             self.calls.append(("production_config", settings, root))
             return production_config(settings, root)
 
-        def build(cfg, root):
+        def build(cfg, root, **kw):  # TGMEDIAINDEX1: make_brain now hands the host's one index as attachments=
             self.calls.append(("build_port", cfg, root))
+            self.kw = kw
             return build_port(cfg, root)
         for name, value in (("production_config", config), ("build_port", build)):
             patcher = mock.patch.object(service_host.brain_runtime, name, value)
@@ -565,8 +566,8 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire",
-                                          "voice_decode"})
+        self.assertEqual(used["jarvis"], {"brain_runtime", "talk_attach_index", "talk_boundary", "talk_tg_in",
+                                          "talk_tg_out", "talk_tg_wire", "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
                                                "local_service", "net_server", "service_config"})
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],

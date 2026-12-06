@@ -378,20 +378,22 @@ class _Buttons:
         return self._client.call(method, body)
 
 
-def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None, halt=None):
+def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None, halt=None,
+          attach=None):
     """The phone pieces as a dict with KEYS, or Off(reason); never raises.
 
     keyed(path) makes the raw keyed delivery log, clock.now() gives wall seconds; client(getter, chat) makes
     the client (default telegram_client.TelegramClient) so tests never reach the real transport.
     transcriber (default None: voice notes fail as no_engine) turns voice audio into text; halt (a host
-    threading.Event) gates the worker's failure lines like every other send."""
+    threading.Event) gates the worker's failure lines like every other send; attach (the host's one attachment
+    index, K33) goes to the worker unchanged."""
     try:
-        return _build(root, config, reader, keyed, clock, client, transcriber, halt)
+        return _build(root, config, reader, keyed, clock, client, transcriber, halt, attach)
     except Exception:  # noqa: BLE001 - no exception text: it could carry anything
         return Off("failed")
 
 
-def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None):
+def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None, attach=None):
     if getattr(config, "telegram_live", None) is not True:
         return Off("off")  # the store is not read
     chat = getattr(config, "telegram_chat", None)
@@ -421,7 +423,7 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
     worker = work.Worker(queue, tg, root, send, transcriber,
                          is_ok=lambda r: type(r) is telegram_client.Ok,
                          plan=telegram_client.plan_download,
-                         is_plan=lambda p: type(p) is telegram_client.DownloadPlan)
+                         is_plan=lambda p: type(p) is telegram_client.DownloadPlan, attach=attach)
 
     def stuck():  # a broken queue refuses every call until reopened; "internal" is a one-off raise
         got = queue.pending(1)
