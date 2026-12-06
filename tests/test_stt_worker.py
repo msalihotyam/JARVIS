@@ -1,0 +1,340 @@
+"""ENGINEWORKER1: STT worker frame protocol, spool-root path rule, offline env and isolation."""
+
+import ast
+import importlib.util
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, deep_json, each
+
+REPO = Path(__file__).resolve().parents[1]
+WORKER = REPO / "dev" / "engines" / "stt_worker.py"
+
+
+def _load():
+    with mock.patch.dict(os.environ, {"HF_HUB_OFFLINE": "0", "TRANSFORMERS_OFFLINE": "0", "HF_DATASETS_OFFLINE": "0"}):
+        spec = importlib.util.spec_from_file_location("stt_worker_under_test", WORKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        seen = {name: os.environ[name] for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")}
+    return module, seen
+
+
+W, ENV_AT_IMPORT = _load()
+
+
+def frame(obj) -> bytes:
+    body = obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")
+    return struct.pack(">I", len(body)) + body
+
+
+def replies(data: bytes) -> list:
+    out = []
+    while data:
+        (size,) = struct.unpack(">I", data[:4])
+        out.append(json.loads(data[4:4 + size]))
+        data = data[4 + size:]
+    return out
+
+
+def junction(target: str, link: str) -> None:
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(target, link)
+    else:
+        os.symlink(target, link)
+
+
+class NoRead:
+    def read(self, _size):
+        raise AssertionError("stdin was read")
+
+
+class CappedRead(io.BytesIO):
+    def read(self, size=-1):
+        if size > W.FRAME_CAP:
+            raise AssertionError("body over cap was read")
+        return super().read(size)
+
+
+class WorkerCase(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = os.path.realpath(temp.name)
+        self.root = os.path.join(base, "spool")
+        self.outside = os.path.join(base, "outside")
+        os.mkdir(self.root)
+        os.mkdir(self.outside)
+        self.audio = os.path.join(self.root, "a.wav")
+        Path(self.audio).write_bytes(b"RIFF")
+        Path(self.outside, "b.wav").write_bytes(b"RIFF")
+        self.calls = []
+
+    def fake(self, model_dir):
+        self.calls.append(("load", model_dir))
+
+        def transcribe(path):
+            self.calls.append(("stt", path))
+            return "merhaba dünya ı " + path.name
+
+        return transcribe
+
+    def run_worker(self, data: bytes, adapters=None, stdin=None):
+        out = io.BytesIO()
+        argv = ["--adapter", "fake", "--model-dir", "m", "--spool-root", self.root]
+        code = W.main(argv, stdin if stdin is not None else io.BytesIO(data), out, adapters or {"fake": self.fake})
+        return code, out.getvalue()
+
+    def ask(self, path, adapters=None):
+        code, out = self.run_worker(frame({"op": "stt", "path": path}), adapters)
+        self.assertEqual(code, 0)
+        (reply,) = replies(out)
+        return reply
+
+
+class ArgumentTests(WorkerCase):
+    def test_unknown_adapter_exits_2_before_reading_stdin(self):
+        argv = ["--adapter", "nope", "--model-dir", "m", "--spool-root", self.root]
+        self.assertEqual(W.main(argv, NoRead(), io.BytesIO(), {"fake": self.fake}), 2)
+        self.assertIn("faster_whisper", W.ADAPTERS)
+
+    def test_bad_arguments_exit_2_without_raising(self):
+        bad = (
+            [],
+            ["--help"],
+            ["--adapter", "fake", "--model-dir", "m"],
+            ["--adapt", "fake", "--model-dir", "m", "--spool-root", self.root],
+            ["--adapter", "fake", "--model-dir", "m", "--spool-root", "spool"],
+            ["--adapter", "fake", "--model-dir", "m", "--spool-root", os.path.join(self.root, "missing")],
+            ["--adapter", "fake", "--model-dir", "m", "--spool-root", self.audio],
+        )
+        each(self, bad, lambda argv: self.assertEqual(W.main(argv, NoRead(), io.BytesIO(), {"fake": self.fake}), 2))
+
+    def test_spool_root_behind_a_junction_exits_2(self):
+        link = os.path.join(os.path.dirname(self.root), "link")
+        junction(self.root, link)
+        argv = ["--adapter", "fake", "--model-dir", "m", "--spool-root", link]
+        self.assertEqual(W.main(argv, NoRead(), io.BytesIO(), {"fake": self.fake}), 2)
+
+
+class PathTests(WorkerCase):
+    def test_ok_reply_is_exact_and_ascii(self):
+        code, out = self.run_worker(frame({"op": "stt", "path": self.audio}))
+        self.assertEqual(code, 0)
+        self.assertTrue(out.isascii())
+        self.assertEqual(replies(out), [{"ok": True, "text": "merhaba dünya ı a.wav"}])
+        self.assertEqual(self.calls, [("load", Path("m")), ("stt", Path(self.audio))])
+
+    def test_dot_dot_is_path_outside(self):
+        cases = (
+            self.root + "\\..\\outside\\b.wav",
+            self.root + "/../outside/b.wav",
+            self.root + "\\sub\\..\\a.wav",
+            self.outside + "\\b.wav",
+            self.root,
+        )
+        each(self, cases, lambda p: self.assertEqual(self.ask(p), {"ok": False, "error": "path_outside"}))
+        self.assertEqual(self.calls, [])
+
+    def test_relative_path_is_refused_even_from_inside_the_root(self):
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.assertEqual(self.ask("a.wav"), {"ok": False, "error": "path_outside"})
+        finally:
+            os.chdir(cwd)
+
+    def test_junction_below_root_is_refused(self):
+        junction(self.outside, os.path.join(self.root, "out"))
+        os.mkdir(os.path.join(self.root, "real"))
+        Path(self.root, "real", "c.wav").write_bytes(b"RIFF")
+        junction(os.path.join(self.root, "real"), os.path.join(self.root, "in"))
+        cases = (os.path.join(self.root, "out", "b.wav"), os.path.join(self.root, "in", "c.wav"))
+        each(self, cases, lambda p: self.assertEqual(self.ask(p), {"ok": False, "error": "path_outside"}))
+        self.assertEqual(self.ask(os.path.join(self.root, "real", "c.wav"))["ok"], True)
+
+    def test_directory_is_not_a_file(self):
+        os.mkdir(os.path.join(self.root, "d"))
+        self.assertEqual(self.ask(os.path.join(self.root, "d")), {"ok": False, "error": "not_a_file"})
+
+    def test_hostile_path_parts_get_an_error_reply(self):
+        values = list(HOSTILE_PATH_PARTS) + [self.root + os.sep + part for part in HOSTILE_PATH_PARTS]
+        each(self, values, lambda p: self.assertIs(self.ask(p)["ok"], False))
+        self.assertEqual(self.calls, [])
+
+
+GOOD = {"op": "stt", "path": "relative"}  # answered with path_outside: one complete reply before the bad frame
+
+
+class FrameTests(WorkerCase):
+    def bad_frame_exits_with_only_earlier_replies(self, bad: bytes):
+        code, out = self.run_worker(frame(GOOD) + bad)
+        self.assertEqual(code, 3)
+        self.assertEqual(out, frame(b'{"ok":false,"error":"path_outside"}'))
+
+    def test_broken_frames_exit_without_partial_reply(self):
+        body = json.dumps({"op": "stt", "path": "x"}).encode()
+        bad = (
+            b"\x00\x00",  # partial header
+            struct.pack(">I", 100) + b"{}",  # short body
+            struct.pack(">I", len(body) - 1) + body,  # wrong length: body cut
+            struct.pack(">I", len(body) + 1) + body,  # length past EOF: whole JSON present, still refused
+            frame(b"not json"),
+            frame(b"\xff\xfe"),  # not UTF-8
+            frame(b'{"op": "stt", "path": NaN}'),
+            frame(b'{"op": "stt", "path": "a", "path": "b"}'),
+            frame({"op": "stt", "path": "a", "extra": 1}),
+            frame({"op": "stt"}),
+            frame({"path": "a"}),
+            frame(["stt", "a"]),
+            frame({"op": "STT", "path": "a"}),
+            frame({"op": "stt", "path": ["a"]}),
+            frame({"op": "stt", "path": None}),
+            frame({"op": "stt", "path": "a\x00b"}),
+            frame({"op": "stt", "path": "a" * 4097}),
+            frame(b'{"op": "stt", "path": "a\\ud800b"}'),  # lone surrogate
+            frame(deep_json().encode()),
+        ) + tuple(frame(text.encode()) for text in HOSTILE_JSON)
+        each(self, bad, self.bad_frame_exits_with_only_earlier_replies)
+
+    def test_path_at_the_cap_is_answered(self):
+        self.assertEqual(self.ask("a" * 4096), {"ok": False, "error": "path_outside"})
+
+    def test_frame_over_cap_exits_before_reading_the_body(self):
+        data = frame(GOOD) + struct.pack(">I", W.FRAME_CAP + 1) + b"x" * 8
+        code, out = self.run_worker(b"", stdin=CappedRead(data))
+        self.assertEqual(code, 3)
+        self.assertEqual(len(replies(out)), 1)
+
+    def test_pipelined_frames_get_replies_in_order(self):
+        data = frame({"op": "stt", "path": self.audio}) + frame(GOOD) + frame({"op": "stt", "path": self.audio})
+        code, out = self.run_worker(data)
+        self.assertEqual(code, 0)
+        self.assertEqual([r["ok"] for r in replies(out)], [True, False, True])
+        self.assertEqual([c[0] for c in self.calls], ["load", "stt", "stt"])  # engine loads once
+
+    def test_stdout_write_failure_exits_4(self):
+        class Broken:
+            def write(self, _data):
+                raise BrokenPipeError()
+
+        argv = ["--adapter", "fake", "--model-dir", "m", "--spool-root", self.root]
+        self.assertEqual(W.main(argv, io.BytesIO(frame(GOOD)), Broken(), {"fake": self.fake}), 4)
+
+
+class EngineTests(WorkerCase):
+    def test_engine_errors_become_error_replies(self):
+        def failing_load(_model_dir):
+            raise OSError("offline: cannot download")
+
+        def failing_stt(_model_dir):
+            def transcribe(_path):
+                raise RuntimeError("decoder")
+
+            return transcribe
+
+        def returns(value):
+            return lambda _model_dir: lambda _path: value
+
+        cases = (
+            (failing_load, "engine_unavailable"),
+            (failing_stt, "engine_failed"),
+            (returns(b"bytes"), "bad_engine_output"),
+            (returns(None), "bad_engine_output"),
+            (returns("a" * W.FRAME_CAP), "reply_too_large"),
+        )
+
+        def check(case):
+            loader, error = case
+            reply = self.ask(self.audio, {"fake": loader})
+            self.assertEqual(reply, {"ok": False, "error": error})
+            self.assertLessEqual(len(reply["error"]), 200)
+
+        each(self, cases, check)
+
+    def test_missing_package_is_an_error_reply_and_worker_keeps_serving(self):
+        with mock.patch.dict(sys.modules, {"faster_whisper": None}):
+            code, out = self.run_worker(frame({"op": "stt", "path": self.audio}) * 2, {"fake": W._faster_whisper})
+        self.assertEqual(code, 0)
+        self.assertEqual(replies(out), [{"ok": False, "error": "engine_unavailable"}] * 2)
+
+
+class OfflineTests(unittest.TestCase):
+    def test_offline_env_forced_at_import(self):
+        self.assertEqual(ENV_AT_IMPORT, {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"})
+
+    def test_engine_package_is_not_a_top_level_import(self):
+        tree = ast.parse(WORKER.read_text(encoding="utf-8"))
+        top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+        names = {a.name for n in top for a in n.names} | {n.module for n in top if isinstance(n, ast.ImportFrom)}
+        self.assertNotIn("faster_whisper", names)
+        self.assertIn("os", names)
+
+
+CHILD = """
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("stt_worker", sys.argv.pop(1))
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+def noisy(model_dir):
+    def transcribe(path):
+        print("stray print")
+        os.write(1, b"stray fd write\\n")
+        return os.environ["HF_HUB_OFFLINE"] + "|" + "x" * 243  # body 266 = 0x10A: the header holds a 0x0A byte
+    return transcribe
+worker.ADAPTERS["noisy"] = noisy
+sys.exit(worker.serve())
+"""
+
+
+class ProcessTests(WorkerCase):
+    def spawn(self, adapter: str, data: bytes):
+        env = dict(os.environ, HF_HUB_OFFLINE="0")
+        argv = [sys.executable, "-c", CHILD, str(WORKER), "--adapter", adapter, "--model-dir", "m", "--spool-root", self.root]
+        return subprocess.run(argv, input=data, capture_output=True, env=env, timeout=60, check=False)
+
+    def test_unknown_adapter_exit_code_2(self):
+        self.assertEqual(self.spawn("nope", b"").returncode, 2)
+
+    def test_stdout_carries_only_frames_and_a_broken_frame_exits(self):
+        result = self.spawn("noisy", frame({"op": "stt", "path": self.audio}) + b"\x00\x00\x00")
+        self.assertEqual(result.returncode, 3)
+        self.assertEqual(result.stdout[:4], b"\x00\x00\x01\x0a")
+        self.assertEqual(replies(result.stdout), [{"ok": True, "text": "1|" + "x" * 243}])
+        self.assertIn(b"stray print", result.stderr)
+        self.assertIn(b"stray fd write", result.stderr)
+
+
+class StaticTests(unittest.TestCase):
+    def test_no_jarvis_module_imports_the_worker_or_the_engine(self):
+        banned = ("stt_worker", "faster_whisper")
+        hits = []
+        for path in sorted((REPO / "jarvis").rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [node.module or ""] + [a.name for a in node.names]
+                elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+                    func = node.func
+                    called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                    if called in ("import_module", "__import__") and isinstance(node.args[0].value, str):
+                        names = [node.args[0].value]
+                if any(b in name for name in names for b in banned):
+                    hits.append(f"{path.relative_to(REPO)}:{node.lineno}")
+        self.assertEqual(hits, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
