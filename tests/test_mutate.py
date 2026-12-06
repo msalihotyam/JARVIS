@@ -355,7 +355,7 @@ class GuardTests(unittest.TestCase):
     def test_boundaries_and_worktree_path_styles_are_accepted(self):
         _, head = self.make()
         for extra in (["--max", "1"], ["--max", "100"], ["--budget-s", "10"], ["--budget-s", "3600"],
-                      ["--tests", *[GID] * 49], ["--label", "L" * 64]):
+                      ["--tests", *[GID] * 50], ["--label", "L" * 64]):
             with self.subTest(extra=extra):
                 self.assertEqual(self.guards("--base", head, "--head", head, *extra), (0, ["GUARDS: none"]))
         for style in (str(self.repo), self.repo.as_posix()):
@@ -373,6 +373,51 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(lines), 1, lines)
         self.assertTrue(lines[0].startswith("REFUSED: "), lines)
         self.assertEqual(list(self.scratch.iterdir()), [])
+        return lines[0]
+
+    def argv(self, base, head, *extra):
+        return ["--guards", "--repo", str(self.repo), "--scratch-root", str(self.scratch), "--tests", GID,
+                "--base", base, "--head", head, *extra]  # a later option wins
+
+    # --- MUTATE1FIX F1, F7: git failures are refused, never "GUARDS: none" ---
+    def test_git_diff_failure_and_oserror_are_refused(self):
+        base, head = self.make()
+        real = mutate._git
+
+        def failing_diff(repo, *args):
+            if args[:1] == ("diff",):
+                return subprocess.CompletedProcess(args, 128, "", "fatal")
+            return real(repo, *args)
+        with mock.patch.object(mutate, "_git", side_effect=failing_diff):
+            self.assertEqual(self.refused(self.argv(base, head)), "REFUSED: git diff failed")
+        with mock.patch.object(mutate, "_git", side_effect=OSError("no git")):
+            self.assertEqual(self.refused(self.argv(base, head)), "REFUSED: git could not be run")
+
+    # --- MUTATE1FIX F2, F4: network / device / NUL paths never reach the OS ---
+    def test_network_device_and_nul_paths_never_reach_isdir(self):
+        base, head = self.make()
+        bad = ("\\\\h\\s", "//h/s", "\\/h/s", "/\\h\\s", "\\\\?\\UNC\\h\\s", "\\\\.\\pipe\\x", "\\??\\UNC\\h\\s",
+               "/??/UNC/h/s", " \t\\\\h\\s", "a\0b")
+        with mock.patch.object(mutate.os.path, "isdir", side_effect=AssertionError("isdir reached")):
+            for opt in ("--repo", "--base", "--head", "--scratch-root"):
+                for v in bad:
+                    with self.subTest(opt=opt, v=v):
+                        self.assertTrue(self.refused(self.argv(base, head, opt, v)).startswith(f"REFUSED: {opt} "))
+
+    # --- MUTATE1FIX F3: a worktree path must be the root of this repo ---
+    def test_other_repo_root_and_subdirectory_are_refused(self):
+        base, head = self.make()
+        other = self.root / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        (other / "o.py").write_bytes(b"x = 1\n")
+        git(other, "add", "o.py")
+        git(other, "commit", "-q", "-m", "o")
+        for v in (str(other), str(self.repo / "tests")):
+            for opt in ("--base", "--head"):
+                with self.subTest(v=v, opt=opt):
+                    self.assertTrue(self.refused(self.argv(base, head, opt, v)).startswith(f"REFUSED: {opt} "))
+        self.assert_clean()
 
     def test_bad_input_is_refused_with_exit_3(self):
         base, head = self.make()
@@ -435,6 +480,30 @@ class GuardLinesTests(unittest.TestCase):
                      ("+if x:", "+    y = 1", "+    return None, 'w'")):
             with self.subTest(rows=rows):
                 self.assertEqual(g(hunk("m.py", *rows)), [])
+
+    # --- MUTATE1FIX F6: commented and multi-line if headers ---
+    def test_if_form_with_comment_or_multi_line_condition(self):
+        g = mutate.guard_lines
+        self.assertEqual(g(hunk("m.py", "+if x:  # why", "+    return None, 'w'")), [("m.py", 2, "    return None, 'w'")])
+        self.assertEqual(g(hunk("m.py", "+if (a and", "+        b):  # c", "+    return None, 'w'")),
+                         [("m.py", 3, "    return None, 'w'")])
+        self.assertEqual(g(hunk("m.py", "+if(x):", "+    return None, 'w'")), [("m.py", 2, "    return None, 'w'")])
+        for rows in (("+if x: y  # c", "+    return None, 'w'"), ("+if (a and", "+    return None, 'w'"),
+                     ("+ifx:", "+    return None, 'w'"), ("+if x:  # c", " ctx", "+    return None, 'w'"),
+                     ("+if x  # c:", "+    return None, 'w'")):
+            with self.subTest(rows=rows):
+                self.assertEqual(g(hunk("m.py", *rows)), [])
+
+    # --- MUTATE1FIX F5: hunk numbers are bounded, never int() of 5000 digits ---
+    def test_huge_hunk_start_is_skipped(self):
+        self.assertEqual(mutate.guard_lines(hunk("m.py", "+raise X", start="1" * 5000)), [])
+        self.assertEqual(mutate.guard_lines(hunk("m.py", "+raise X", start="9" * 9)), [("m.py", 999999999, "raise X")])
+        self.assertEqual(mutate.guard_lines(hunk("m.py", "+raise X", start="١")), [])  # Arabic-Indic digit
+
+    def test_never_closing_statement_join_is_bounded(self):
+        with mock.patch.object(mutate, "_open", wraps=mutate._open) as spy:
+            self.assertEqual(mutate.guard_lines(hunk("m.py", *["+if ("] * 200)), [])
+        self.assertLessEqual(spy.call_count, 200 * 50)  # uncapped: ~20000 re-tokenizations
 
     def test_multi_line_statement_is_joined(self):
         rows = ("+    raise ValueError(", "-    old", "+        'a'", "+        'b')", "+    y = 1")

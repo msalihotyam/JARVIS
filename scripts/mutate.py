@@ -223,7 +223,7 @@ def main(argv=None):
 
 
 # --- guard-line mode (MUTATE1) ---
-_HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK = re.compile(r"@@ -[0-9]{1,9}(?:,[0-9]{1,9})? \+([0-9]{1,9})(?:,[0-9]{1,9})? @@")  # bounded: int() never raises
 _GUARD = ("raise ", "return Refused(")
 _IF_BODY = re.compile(r"raise |return Refused\(|return None\s*,")
 _HEX = re.compile(r"[0-9a-fA-F]{7,40}")
@@ -255,12 +255,35 @@ def _next_added(rows, k):
     return None
 
 
+def _stmt(rows, k):
+    """(text, last row index) of the statement at added row k, joined over added rows while open."""
+    lines = [rows[k][2]]
+    while len(lines) < 50 and _open("\n".join(lines)):  # cap: re-tokenizing an ever-open join is cubic
+        nxt = _next_added(rows, k)
+        if nxt is None:
+            break
+        k = nxt
+        lines.append(rows[k][2])
+    return "\n".join(lines), k
+
+
+def _is_if(text):
+    """True for a closed ``if ...:`` header; comments ignored, brackets may span lines."""
+    skip = (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER)
+    try:
+        toks = [t.string for t in tokenize.generate_tokens(io.StringIO(text.strip() + "\n").readline)
+                if t.type not in skip]
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        return False
+    return len(toks) > 2 and toks[0] == "if" and toks[-1] == ":"
+
+
 def guard_lines(diff_text):
     """[(path, line_no, text)] of guard lines ADDED by a ``git diff`` (a/ b/ prefixes).
 
     Only *.py files outside top-level tests/. A guard is an added line whose stripped
     text starts with "raise " or "return Refused(", or the body of an added ``if ...:``
-    line when the next added line of the same hunk ('-' lines skipped, a context line
+    header (a trailing comment and a bracketed multi-line condition allowed) when the next added line of the same hunk ('-' lines skipped, a context line
     stops the search) is deeper and is a raise / return Refused( / ``return None, why``;
     the body is the entry (one per line). A statement left open by brackets continues
     over the following added lines; text is those lines joined by "\\n" (still open
@@ -294,19 +317,15 @@ def guard_lines(diff_text):
                 continue
             if s.startswith(_GUARD):
                 target = i
-            elif s.startswith("if ") and s.endswith(":"):
-                j = _next_added(rows, i)
-                if j is not None and _indent(rows[j][2]) > _indent(text) and _IF_BODY.match(rows[j][2].strip()):
+            elif s.startswith("if"):
+                header, end = _stmt(rows, i)
+                j = _next_added(rows, end)
+                if (_is_if(header) and j is not None and _indent(rows[j][2]) > _indent(text)
+                        and _IF_BODY.match(rows[j][2].strip())):
                     target = j
             if target is None:
                 continue
-            lines, k = [rows[target][2]], target
-            while _open("\n".join(lines)):
-                k = _next_added(rows, k)
-                if k is None:
-                    break
-                lines.append(rows[k][2])
-            found[(path, rows[target][1])] = "\n".join(lines)
+            found[(path, rows[target][1])] = _stmt(rows, target)[0]
     return sorted((p, n, t) for (p, n), t in found.items())
 
 
@@ -355,7 +374,7 @@ def _resolve(repo, value, common, head):
     """sha for 7-40 hex, or for a worktree root of this repo (head: with uncommitted work)."""
     if _HEX.fullmatch(value):
         return _git(repo, "rev-parse", "--verify", "--quiet", value + "^{commit}").stdout.strip() or None
-    if value.startswith(("\\\\", "//")) or not os.path.isdir(value):  # no UNC/device lookups (no network)
+    if not os.path.isdir(value):  # network/device paths were refused in guards_main
         return None
     r = _git(value, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
     lines = r.stdout.splitlines()
@@ -393,6 +412,10 @@ def guards_main(argv, clock=time.monotonic):
         return _refuse("--budget-s is an int 10..3600")
     if not _LABEL.fullmatch(a.label):
         return _refuse("--label is 1..64 of [A-Za-z0-9_-]")
+    for opt in ("repo", "base", "head", "scratch_root"):
+        n = (getattr(a, opt) or "").strip().replace("\\", "/")
+        if "\0" in n or n.startswith(("//", "/??/")):  # UNC / device / NT path in any slash mix: never reaches the OS
+            return _refuse(f"--{opt.replace('_', '-')} is a network or device path or holds NUL")
     try:
         return _guards(a, ids, clock)
     except OSError:
