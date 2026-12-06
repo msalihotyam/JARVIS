@@ -247,13 +247,25 @@ class StopTests(unittest.TestCase):
     def test_hanging_stopper_abandoned_after_limit(self):
         release = threading.Event()
         try:
-            hang = lambda j: release.wait() and js.CONFIRMED if j.id == "a" else js.CONFIRMED  # noqa: E731
-            eng = engine(step=0.5, limit=30.0, stoppers={"speech": hang})
-            eng.start(job("r"))
-            eng.start(job("a", parent="r"))
-            res = eng.stop("r")
-            self.assertEqual((res.state, res.reason), ("stop_failed", "timeout"))
-            self.assertEqual(res.items, (js.Outcome("a", "stop_failed", "timeout"), js.Outcome("r", "stopped", None)))
+            for limit in (2.0, 30.0):
+                with self.subTest(limit=limit):
+                    clock, at_r = Clock(0.5), []
+
+                    def hang(j):
+                        if j.id == "a":
+                            return release.wait() and js.CONFIRMED
+                        at_r.append(clock.t)  # the clock when a was abandoned (+ maybe r's own start read)
+                        return js.CONFIRMED
+
+                    eng = js.make_engine(FakeStore(), limit=limit, clock=clock)
+                    eng.register("speech", hang)
+                    eng.start(job("r"))
+                    eng.start(job("a", parent="r"))
+                    res = eng.stop("r")
+                    self.assertEqual((res.state, res.reason), ("stop_failed", "timeout"))
+                    self.assertEqual(res.items, (js.Outcome("a", "stop_failed", "timeout"), js.Outcome("r", "stopped", None)))
+                    self.assertGreaterEqual(at_r[0], 0.5 + limit)  # first read 0.5, then waited the full limit
+                    self.assertLessEqual(at_r[0], 1.0 + limit)  # and not one poll more
         finally:
             release.set()
 
@@ -441,24 +453,75 @@ class FinishedAncestorTests(unittest.TestCase):
         self.assertEqual(eng.states(), {"t": "running", "r": "stopped", "x": "running"})
         self.assertEqual([o.id for o in eng.stop("t").items], ["x", "t"])
 
+    def test_finished_root_with_live_work_cannot_join_another_tree(self):  # PSFIX2 F1
+        for live in ("continuation", "child"):
+            with self.subTest(live=live):
+                eng = engine()
+                eng.start(job("s"))
+                eng.start(job("r"))
+                if live == "continuation":
+                    eng.add_continuation("retry", "r", lambda: js.CONFIRMED)
+                else:
+                    eng.start(job("retry", parent="r"))
+                eng.finish("r")
+                self.assertEqual(eng.start(job("r", parent="s")), js.Refused("duplicate id"))
+                res = eng.stop("r")
+                self.assertEqual((res.root, res.state, [o.id for o in res.items]), ("r", "stopped", ["retry"]))
+                self.assertEqual(eng.states(), {"s": "running", "retry": "stopped"})
+
+    def test_finished_root_id_reuse_still_allowed_when_harmless(self):  # PSFIX2 F1: only live work blocks reuse
+        eng = engine()
+        eng.start(job("s"))
+        eng.start(job("r"))
+        eng.finish("r")
+        self.assertIsNone(eng.start(job("r", parent="s")))  # nothing left under the old root
+        eng2 = engine()
+        eng2.start(job("r"))
+        eng2.start(job("c", parent="r"))
+        eng2.finish("r")
+        self.assertIsNone(eng2.start(job("r")))  # back as its own root: the old work joins it again
+        self.assertEqual([o.id for o in eng2.stop("r").items], ["c", "r"])
+
+    def test_finished_marked_parent_refused_as_stopped_root(self):  # PSFIX2 F2
+        eng = engine()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.stop("r")
+        eng.finish("r")
+        eng.finish("a")
+        self.assertEqual(eng.start(job("k", parent="r")), js.Refused("stopped_root"))
+        self.assertEqual(eng.add_continuation("c", "r", lambda: js.CONFIRMED), js.Refused("stopped_root"))
+        self.assertEqual(eng.start(job("k", parent="a")), js.Refused("unknown parent"))  # a was never a root
+        self.assertEqual(eng.add_continuation("c", "a", lambda: js.CONFIRMED), js.Refused("unknown job"))
+        self.assertEqual(eng.states(), {})
+
+
 class RaceTests(unittest.TestCase):
     def test_start_stop_race_leaves_nothing_running(self):
         for rep in range(200):
             eng = engine()
             eng.start(job("r"))
+            first = eng.start(job("k-pre", parent="r"))  # at least one child registered before the stop
             gate = threading.Barrier(2)
-            seen = []
+            seen, answers, errors = [], [], []
 
             def starter():
-                gate.wait()
-                for n in range(20):
-                    if eng.start(job(f"k{n}", parent="r")) == js.Refused("stopped_root"):
-                        return
+                try:
+                    gate.wait()
+                    for n in range(20):
+                        answers.append(eng.start(job(f"k{n}", parent="r")))
+                        if answers[-1] == js.Refused("stopped_root"):
+                            return
+                except Exception as exc:  # noqa: BLE001 - reported by the assert below
+                    errors.append(exc)
 
             def stopper():
-                gate.wait()
-                seen.append(eng.stop("r"))
-                seen.append(eng.states())
+                try:
+                    gate.wait()
+                    seen.append(eng.stop("r"))
+                    seen.append(eng.states())
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
 
             threads = [threading.Thread(target=starter), threading.Thread(target=stopper)]
             for t in threads:
@@ -466,7 +529,13 @@ class RaceTests(unittest.TestCase):
             for t in threads:
                 t.join(10)
             with self.subTest(rep=rep):
+                self.assertIsNone(first)
+                self.assertEqual(errors, [])
+                self.assertFalse(any(t.is_alive() for t in threads))
+                self.assertTrue(answers)
+                self.assertTrue(all(a is None or a == js.Refused("stopped_root") for a in answers), answers[:3])
                 self.assertEqual(seen[0].state, "stopped")
+                self.assertIn("k-pre", [o.id for o in seen[0].items])
                 self.assertNotIn("running", seen[1].values())
                 self.assertNotIn("running", eng.states().values())
 

@@ -108,8 +108,10 @@ class StopEngine:
                 root = job.id
             elif job.parent in self._jobs:
                 root = self._jobs[job.parent][1]
-            else:
-                return Refused("unknown parent")
+            else:  # a finished parent that was a stopped root is still a stopped root
+                return Refused("stopped_root" if job.parent in self._marks else "unknown parent")
+            if root != job.id and self._under(job.id):  # a finished root id that still owns work: reuse would hide it from stop(id)
+                return Refused("duplicate id")
             if root in self._marks:
                 return Refused("stopped_root")
             if len(self._jobs) + len(self._conts) >= jr.JOB_CAP:
@@ -128,7 +130,7 @@ class StopEngine:
                 return Refused("duplicate id")
             entry = self._jobs.get(job_id) if jr._id_ok(job_id) else None
             if entry is None:
-                return Refused("unknown job")
+                return Refused("stopped_root" if jr._id_ok(job_id) and job_id in self._marks else "unknown job")
             if entry[1] in self._marks:
                 return Refused("stopped_root")
             if len(self._jobs) + len(self._conts) >= jr.JOB_CAP:
