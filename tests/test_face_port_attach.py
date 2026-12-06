@@ -156,6 +156,24 @@ class WireTests(unittest.TestCase):
         self.assertEqual((wire.MAX_VIEW_BYTES, wire.MAX_COMMAND_BYTES), (2 * 1024 * 1024, 64 * 1024))
 
 
+LAYER = {"draft_chips": (chip(attachment_id=ATT, origin="pc", phone="sending"),)}
+
+
+class LayerFake(port.FakeService):
+    """VIEWDEV1D: per-device views like LocalService: the common VIEW plus the asking device's private layer."""
+
+    def __init__(self):
+        super().__init__((VIEW,))
+        self.layers = {}
+
+    def view(self, device=None):
+        self.current = port.device_view(VIEW, self.layers.get(device, {}))
+        return self.current
+
+    def send(self, command, device=""):
+        return super().send(command)
+
+
 class OriginTests(unittest.TestCase):
     def send(self, h, key, peer, name, fields):
         return h.ask(req("POST", "/command", wire.encode_command(port.Command(name, **fields)), key=key), peer)
@@ -163,13 +181,28 @@ class OriginTests(unittest.TestCase):
     def test_remote_and_local_origins_reach_the_service(self) -> None:
         self.assertLessEqual(set(NEW), net_server.REMOTE_COMMANDS)
         for local in (False, True):
-            h = Harness(self, local=local)
-            key, peer = (h.local[1], net_server.LOOPBACK) if local else (h.pair()[1], "100.64.0.7")
+            h = Harness(self, local=local, service=LayerFake())
+            device, key, peer = (*h.local, net_server.LOOPBACK) if local else (*h.pair(), "100.64.0.7")
+            h.service.layers[device] = LAYER  # the chip lives in the asking device's private layer
             for name, fields in NEW.items():
                 with self.subTest(local=local, name=name):
                     status, out = self.send(h, key, peer, name, fields)
                     self.assertEqual((status, wire.decode_command_response(out)), (200, (None, None)))
             self.assertEqual(h.service.commands, [port.Command(n, **f) for n, f in NEW.items()])
+
+    def test_a_chip_in_another_devices_layer_is_refused(self) -> None:
+        h = Harness(self, service=LayerFake())
+        owner, owner_key = h.pair("owner")
+        _other, other_key = h.pair("other")
+        h.service.layers[owner] = LAYER
+        for name in ("detach", "attachment_to_phone"):
+            with self.subTest(name=name):
+                status, out = self.send(h, other_key, "100.64.0.7", name, {"attachment_id": ATT})
+                self.assertEqual((status, wire.decode_command_response(out)[0]),
+                                 (200, port.Refusal("chip is not in this device's view")))
+        self.assertEqual((h.service.commands, h.service.refused), ([], []))  # refused at the gate, no service call
+        status, out = self.send(h, owner_key, "100.64.0.7", "detach", {"attachment_id": ATT})
+        self.assertEqual((status, wire.decode_command_response(out)), (200, (None, None)))  # the owner still may
 
     def test_bad_ids_are_refused_for_both_origins(self) -> None:
         for local in (False, True):
