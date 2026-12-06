@@ -547,7 +547,8 @@ class Gen:
         if why is None:
             why = conveyor.check_header(body)[1]
         if why is None:
-            why = conveyor.lint_slice(entry, body, lambda p: (self.root / p).exists(), ids)
+            why = conveyor.lint_slice(entry, body, lambda p: (self.root / p).exists(), ids,
+                                      owned=True, kind=conveyor.path_kind(self.root))
         if why:
             raise Refuse(f"{entry['id']}: generated slice fails the conveyor lint: {why}")
 

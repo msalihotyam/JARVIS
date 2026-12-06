@@ -179,6 +179,27 @@ class OrchGenTest(unittest.TestCase):
         self.assert_lints("PV9")
         self.assertEqual(self.backlog()["slices"][0]["chain"], ["CLREV", "CDX", "INT"])
 
+    def test_add_lint_knows_files_from_folders(self):  # LINTOWN1FIX F1: the add path passes kind=path_kind
+        self.put("LICENSE", "x\n")
+        self.put("jarvis/face/x.py", "x = 1\n")
+        self.put("jarvis/pkg.py/mod.py", "x = 1\n")  # a folder with a file-like name
+        self.git("add", "LICENSE")
+        self.commit("more")
+        before = (self.root / "build/conveyor/backlog.json").read_bytes()
+        cases = {"LICENSE/x.py": "has LICENSE, an existing file on main, as a folder",
+                 "jarvis/face/x.py/y.py": "has jarvis/face/x.py, an existing file on main, as a folder",
+                 "jarvis/pkg.py": "is a folder on main, not a file"}
+        for path, why in cases.items():
+            with self.subTest(path):
+                rc, out = self.run_gen("slice", "--spec", self.spec(owned=["jarvis/foo.py", path]), "--write")
+                self.assertEqual(rc, 2, out)
+                self.assertIn("REFUSED", out)
+                self.assertIn(f"{path}", out)
+                self.assertIn(why, out)
+                self.assertEqual((self.root / "build/conveyor/backlog.json").read_bytes(), before)
+        rc, out = self.run_gen("slice", "--spec", self.spec(owned=["jarvis/foo.py", "jarvis/face/z.py"]))
+        self.assertEqual(rc, 0, out)  # a new file under an existing folder still passes
+
     def test_tests_list_renders_one_dash_line_per_test(self):
         rc, out = self.run_gen("slice", "--spec", self.spec(tests=["one", "two", "three"]))
         self.assertEqual(rc, 0, out)
