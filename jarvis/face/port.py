@@ -90,7 +90,7 @@ def is_canonical_jobs(value) -> bool:
     if type(value) is not dict or set(value) != {"skipped", "running", "done"}:
         return False
     skipped, running, done = value["skipped"], value["running"], value["done"]
-    return (type(skipped) is int and skipped >= 0 and type(running) is list and len(running) <= JOB_RUNNING_CAP
+    return (type(skipped) is int and 0 <= skipped <= MAX_SIZE and type(running) is list and len(running) <= JOB_RUNNING_CAP
             and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) for i in running + done))
 
 
@@ -427,7 +427,9 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
             if type(flags[name]) is not bool:  # identity: an int 1 or a bool subclass is not True
                 DROPPED[name] += 1
                 flags[name] = False
-        if not is_canonical_jobs(jobs):
+        if is_canonical_jobs(jobs) and _has_surrogate(jobs):  # FACEJOBSPOL1: one lone surrogate never fails encode_view
+            jobs = _wire_safe(jobs)  # canonical jobs hold no float, so this only strips surrogates into a new value
+        if not is_canonical_jobs(jobs):  # a strip that empties a kind leaves no JOBVIEW1 value either
             DROPPED["jobs"] += 1
             jobs = None
         return ViewModel(
