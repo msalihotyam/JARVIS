@@ -605,3 +605,78 @@ class InjectedRunnerCancelTest(Temp):
             with self.subTest(reason=reason):
                 self.assertEqual(self.decode(runner, cancel=threading.Event()), vd.Refused(reason))
                 self.assertEqual(self.left(), [self.src.name])
+
+
+class Proc:
+    """A popen fake: writes a full WAV at start; wait(timeout) runs on_wait, then answers 0."""
+
+    def __init__(self, on_wait):
+        self.on_wait, self.kills, self.pid = on_wait, 0, 4242
+
+    def __call__(self, argv, **kw):
+        self.kw = kw
+        Path(argv[-1]).write_bytes(WAV)
+        return self
+
+    def wait(self, timeout=None):
+        if self.kills:
+            return -9
+        self.on_wait()
+        return 0
+
+    def kill(self):
+        self.kills += 1
+
+
+class WatchedFailureTest(Temp):
+    """JOBSRC2POL1 F6: a failure inside the watch still ends ffmpeg's tree and leaves no WAV."""
+
+    def test_wait_raising_kills_the_tree_and_drops_the_wav(self):
+        import threading
+
+        def boom():
+            raise RuntimeError("wait failed")
+        p = Proc(boom)
+        self.assertEqual(self.decode(Runner(out=None), cancel=threading.Event(), popen=p), vd.Refused("failed"))
+        self.assertEqual((p.kills, self.left()), (1, [self.src.name]))
+        self.assertIs(p.kw["shell"], False)
+
+    def test_wrong_type_cancel_kills_the_tree_and_drops_the_wav(self):
+        def check(cancel):
+            p = Proc(lambda: None)
+            self.assertEqual(self.decode(Runner(out=None), cancel=cancel, popen=p), vd.Refused("failed"))
+            self.assertEqual((p.kills, self.left()), (1, [self.src.name]))
+        each(self, [v for v in HOSTILE_NUMBERS if v is not None] + [object(), "set"], check)
+
+
+class FinalWaitTest(Temp):
+    """JOBSRC2POL1 F9/F10: a cancel (or the deadline) reached during the last wait or a runner timeout wins."""
+
+    def test_cancel_set_during_the_final_wait_is_stopped(self):
+        import threading
+        ev = threading.Event()
+        p = Proc(ev.set)
+        self.assertEqual(self.decode(Runner(out=None), cancel=ev, popen=p), vd.Refused("stopped"))
+        self.assertEqual(self.left(), [self.src.name])
+
+    def test_watched_checks_cancel_and_deadline_after_a_clean_exit(self):
+        import threading
+        ev, ticks = threading.Event(), iter([0, 0, 0])
+        self.assertEqual(vd._watched(Proc(lambda: None), ev, 120, Runner(out=None), clock=lambda: next(ticks)), 0)
+        ticks = iter([0, 0, 121])  # start, loop check, after the wait: past the deadline
+        self.assertEqual(vd._watched(Proc(lambda: None), ev, 120, Runner(out=None), clock=lambda: next(ticks)),
+                         "timeout")
+        ticks = iter([0, 0, 0])
+        self.assertEqual(vd._watched(Proc(ev.set), ev, 120, Runner(out=None), clock=lambda: next(ticks)), "stopped")
+
+    def test_runner_timeout_with_cancel_set_is_stopped(self):
+        import threading
+        ev = threading.Event()
+
+        class Late(Runner):
+            def __call__(inner, args, **kw):
+                ev.set()  # the Stop lands while the runner times out
+                return super().__call__(args, **kw)
+        r = Late(error=subprocess.TimeoutExpired(["f"], 1))
+        self.assertEqual(self.decode(r, cancel=ev), vd.Refused("stopped"))
+        self.assertEqual(self.left(), [self.src.name])

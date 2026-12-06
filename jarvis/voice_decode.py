@@ -142,9 +142,12 @@ def _watched(proc, cancel, wall, runner, clock=time.monotonic):
             _kill_tree(proc, runner)
             return "stopped" if cancel.is_set() else "timeout"
         try:
-            return proc.wait(timeout=0.2)
+            code = proc.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
             continue
+        if cancel.is_set() or clock() >= end:  # set during the last wait: the output is not taken
+            return "stopped" if cancel.is_set() else "timeout"
+        return code
 
 
 def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), cancel=None, popen=subprocess.Popen):
@@ -170,7 +173,11 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), canc
             proc = popen(_argv(exe, src, dst, limits), stdin=subprocess.DEVNULL,  # nosec B603
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_env(exe), shell=False,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            code = _watched(proc, cancel, limits.wall_seconds, runner)
+            try:
+                code = _watched(proc, cancel, limits.wall_seconds, runner)
+            except Exception:
+                _kill_tree(proc, runner)  # no ffmpeg outlives a failure; the except below drops dst
+                raise
             if code in ("stopped", "timeout"):
                 _drop(dst)
                 return Refused(code)
@@ -186,7 +193,7 @@ def decode(src, dst_dir, *, ffmpeg, runner=subprocess.run, limits=Limits(), canc
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except subprocess.TimeoutExpired:
                 _drop(dst)
-                return Refused("timeout")
+                return Refused("stopped" if cancel is not None and cancel.is_set() else "timeout")
             if cancel is not None and cancel.is_set():
                 _drop(dst)
                 return Refused("stopped")

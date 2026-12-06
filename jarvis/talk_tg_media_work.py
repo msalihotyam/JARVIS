@@ -236,11 +236,19 @@ class Worker:
             return False
         if path is not None:
             _remove(path)
+        uid, moved = entry.update_id, False
         with self._gl:
-            self._gone.add(entry.update_id)
-            self._q.move(entry.update_id, "failed", reason="stopped")  # refused when cancel() already moved it
-        self._end(entry.update_id, False)
-        return True
+            had = uid in self._gone
+            self._gone.add(uid)
+            try:
+                moved = (getattr(self._q.move(uid, "failed", reason="stopped"), "state", None) == "failed"
+                         or getattr(self._q.get(uid), "state", None) in ("done", "failed"))  # cancel() moved it
+            finally:
+                if not moved and not had:
+                    self._gone.discard(uid)  # a refused move is not a stop: the entry stays open for a retry
+        if moved:
+            self._end(uid, False)
+        return True  # either way no done move and no phone line for an item the user stopped
 
     def stopped(self, uid):
         """True when a stop (not a failure) ended uid; the inbox says nothing for it. Never raises."""

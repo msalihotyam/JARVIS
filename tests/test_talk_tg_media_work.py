@@ -838,5 +838,49 @@ class StoppedByEventTest(Base):
         self.assertEqual(self.src.take(5), [])
 
 
+class StopMoveRefusedTest(Base):
+    """JOBSRC2POL1 F2: a stop counts only when the queue move to failed "stopped" held (or cancel() made it)."""
+
+    def run_stop(self, already_moved):
+        real, ends = self.q, []
+        test = self
+
+        class Refusing:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def move(self, uid, state, **kw):
+                if state == "failed" and kw.get("reason") == "stopped":
+                    if already_moved:
+                        real.move(uid, state, **kw)  # cancel() won: the entry is terminal already
+                    return None  # the queue refuses this write
+                return real.move(uid, state, **kw)
+
+        class Stopping(Client):
+            def get_file(self, plan):
+                test.w.cancel(1)  # the stop arrives while the item is worked
+                return super().get_file(plan)
+
+        self.q = Refusing()
+        self.w = self.worker(Stopping(), jobs=NS(end=lambda uid, ok: ends.append((uid, ok))))
+        real.put(1, photo(1))
+        self.assertTrue(self.w.step())
+        self.assertEqual(self.lines, [])  # never a phone line for a stopped item
+        self.assertEqual(self.left("talk", "inbox"), [])
+        return real, ends
+
+    def test_refused_move_is_not_a_stop_and_the_entry_stays_open(self):
+        real, ends = self.run_stop(already_moved=False)
+        self.assertIs(self.w.stopped(1), False)
+        self.assertIn(real.get(1).state, ("queued", "fetching", "transcribing"))  # retriable, not failed or done
+        self.assertEqual(ends, [])
+
+    def test_entry_already_terminal_is_a_stop(self):
+        real, ends = self.run_stop(already_moved=True)
+        self.assertIs(self.w.stopped(1), True)
+        self.assertEqual(real.get(1).state, "failed")
+        self.assertEqual(ends, [(1, False)])
+
+
 if __name__ == "__main__":
     unittest.main()

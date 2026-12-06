@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_job_sources.PhoneMediaKindTest": 1.0, "tests.test_talk_tg_media_work.StopMoveRefusedTest": 1.0, "tests.test_voice_decode.FinalWaitTest": 1.0, "tests.test_voice_decode.WatchedFailureTest": 1.0}}

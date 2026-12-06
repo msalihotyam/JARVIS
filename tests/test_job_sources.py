@@ -562,3 +562,16 @@ class TurnLinkTest(Base):
     def test_turn_without_entry_writes_no_link(self):
         self.assertEqual(self.turns.ask("q"), "answer")
         self.assertFalse((self.dir / tj.LINKS_FILE).exists())
+
+
+class PhoneMediaKindTest(Base):
+    """JOBSRC2POL1 F11: a kind that is not a str is refused before the title lookup (no TypeError)."""
+
+    def test_non_str_kind_is_bad_id(self):
+        pm = src.PhoneMedia(self.sources, lambda uid: True)
+
+        def check(kind):
+            self.assertEqual(pm.begin(1, kind), src.Refused("bad_id"))
+        each(self, [[], {}, 7, ["voice"], {"voice": 1}, b"voice", *HOSTILE_NUMBERS, *HOSTILE_TEXT, *HOSTILE_JSON],
+             check)
+        self.assertEqual(self.sources.jobs(), [])

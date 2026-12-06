@@ -394,7 +394,7 @@ class PhoneMedia:
 
     def begin(self, uid, kind):
         """The item's job id (the same one on a repeat), or Refused("bad_id")."""
-        if not _uid_ok(uid) or kind not in PHONE_MEDIA_TITLES:
+        if not _uid_ok(uid) or type(kind) is not str or kind not in PHONE_MEDIA_TITLES:
             return Refused("bad_id")
         with self._lock:
             if uid not in self._jobs:
