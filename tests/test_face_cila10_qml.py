@@ -1,10 +1,20 @@
 """FACECILA10: approval cards and notices as the canvas (frame 2, FACEDESIGNQA1 F28-F30).
 
 Acceptance 1: the chips are 500 12.5/16, Reddet is 500, Dayanağı göster is a ghost button (500, pad 0 14, hover
-    surface2) and the notice button is a ghost button at 500 with hover: Cila10ViewTests.test_cila10_*.
-Acceptance 2: tests.test_talk_card stays unchanged (run in the focused set).
-Negative 1: a 1 MiB card wraps and its buttons stay reachable: test_cila10_huge_card_buttons_reachable.
-Negative 2: one click emits exactly one existing cardTap: test_cila10_one_click_one_tap.
+    surface2) and the notice button is a ghost button at 500 with hover:
+    tests.test_face_cila10_qml.Cila10ViewTests.test_cila10_chips_are_label_type,
+    tests.test_face_cila10_qml.Cila10ViewTests.test_cila10_button_weights_and_ghost_basis,
+    tests.test_face_cila10_qml.Cila10ViewTests.test_cila10_notice_action_is_ghost and
+    tests.test_face_notice_bar_qml.NoticeBarTests.test_error_look_and_button (its own module).
+Acceptance 2: tests/test_talk_card.py is unchanged (git diff 41fc74c 28e093b -- tests/test_talk_card.py is empty) and
+    passes in the focused set. The talk_card.name guard is
+    tests.test_talk_card.SafetyTests.test_nothing_in_the_app_references_the_module; the text-binding tests are
+    tests.test_talk_card.CreateTests.test_bad_content_refused, CreateTests.test_hostile_text_refused_or_bound_exactly,
+    VerifyTests.test_any_change_fails_verify and VerifyTests.test_nfc_equivalent_text_verifies.
+Negative 1: a 1 MiB card wraps and its buttons stay reachable:
+    tests.test_face_cila10_qml.Cila10ViewTests.test_cila10_huge_card_buttons_reachable.
+Negative 2: one click emits exactly one existing cardTap:
+    tests.test_face_cila10_qml.Cila10ViewTests.test_cila10_one_click_one_tap.
 "Yeniden dene" has no retry command on main (K8), so production never draws it (K41); only its look is set here.
 """
 

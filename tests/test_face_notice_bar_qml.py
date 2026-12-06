@@ -296,6 +296,8 @@ class NoticeBarTests(unittest.TestCase):
         self.assertNear(QQmlProperty(button, "border.width").read(), 1)
         self.assertEqual(self.colour(button, "border.color"), tk("color_danger_line"))
         self.assertEqual(self.colour(label), tk("color_danger_strong"))
+        self.assertEqual(num(label.property("font").weight()), 500)                    # FACECILA10 canvas .gb: 500
+        self.assertEqual(QQmlProperty(button, "color").read().alpha(), 0)              # ghost: no fill at rest
         self.assertEqual(label.property("text"), "Yeniden dene")
         self.assertIn(label.property("font").pixelSize(), (TK["type_control_size"], -1))
         self.assertEqual(self.acc(button).property("name"), "Yeniden dene")
@@ -308,6 +310,9 @@ class NoticeBarTests(unittest.TestCase):
             QGuiApplication.sendEvent(self.view, QKeyEvent(kind, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier, " "))
         pump()
         self.assertEqual(self.face.actions, ["retry:42", "retry:42"])
+        QTest.mouseMove(self.view, QPointF(x + w / 2, y + h / 2).toPoint())             # hover after the cold click and Space
+        pump()
+        self.assertEqual(self.colour(button), tk("color_surface2"))                     # hover surface2
 
     # acceptance 4
 
