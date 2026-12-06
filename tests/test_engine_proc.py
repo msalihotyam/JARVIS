@@ -88,6 +88,12 @@ class ParseTests(unittest.TestCase):
         self.bad(frame({"ok": True, "text": "a"}), "other")
         self.bad("not bytes")
 
+    def test_lone_surrogate_text_refused(self):
+        for esc in (b"\\ud800", b"\\udcff", b"\\udc00\\ud800", b"a\\udfffb", b"x\\udbff", b"\\ud800\\ud801"):
+            self.bad(b'{"ok": true, "text": "' + esc + b'"}')
+        self.bad(b'{"ok": true, "text": "\xed\xa0\x80"}')
+        self.assertEqual(parse_reply(b'{"ok": true, "text": "\\ud83d\\ude00 \xc3\xa7"}', "stt"), "\U0001f600 ç")
+
     def test_error_capped_and_cleaned(self):
         self.assertEqual(parse_reply(frame({"ok": False, "error": "e" * 200}), "stt").detail, "e" * 200)
         self.bad(frame({"ok": False, "error": "e" * 201}))

@@ -101,7 +101,10 @@ def parse_reply(raw: bytes, kind: str):
             return Refused("bad_frame")
         if kind == "stt":
             text = reply["text"]
-            return text if type(text) is str else Refused("bad_frame")
+            if type(text) is not str:
+                return Refused("bad_frame")
+            text.encode("utf-8")  # JSON-escaped lone surrogates (Cs) raise here -> bad_frame below
+            return text
         encoded = reply["wav_b64"]
         if type(encoded) is not str or not encoded.isascii():
             return Refused("bad_frame")
