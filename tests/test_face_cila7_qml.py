@@ -44,11 +44,15 @@ class RowsFace(FakeFace):
     def __init__(self):
         super().__init__()
         self.model = QStandardItemModel()
-        self.model.setItemRoleNames({ROLE: b"who", ROLE + 1: b"kind", ROLE + 2: b"readMinutes", ROLE + 3: b"system"})
+        self.model.setItemRoleNames({ROLE: b"who", ROLE + 1: b"kind", ROLE + 2: b"readMinutes", ROLE + 3: b"system",
+                                     ROLE + 4: b"entryId"})
+        self.next_id = 0
 
-    def add(self, who, kind="answer", minutes=0, system=False):
+    def add(self, who, kind="answer", minutes=0, system=False, entry_id=None):
+        self.next_id += 1
+        entry_id = f"e{self.next_id}" if entry_id is None else entry_id
         row = QStandardItem()
-        for role, value in ((ROLE, who), (ROLE + 1, kind), (ROLE + 2, minutes), (ROLE + 3, system)):
+        for role, value in ((ROLE, who), (ROLE + 1, kind), (ROLE + 2, minutes), (ROLE + 3, system), (ROLE + 4, entry_id)):
             row.setData(value, role)
         self.model.appendRow(row)
         pump()
@@ -59,10 +63,13 @@ class RowsFace(FakeFace):
     rows = Property(QObject, _rows, constant=True)
 
 
-class DockTests(unittest.TestCase):
+class Host(unittest.TestCase):
+    """The ring window on a face whose rows model is FACE; no tests of its own."""
+    FACE = None
+
     @classmethod
     def setUpClass(cls):
-        cls.face = RowsFace()
+        cls.face = cls.FACE()
         cls.engine = QQmlEngine()
         cls.engine.rootContext().setContextProperty("face", cls.face)
         cls.comp = QQmlComponent(cls.engine)
@@ -108,6 +115,10 @@ class DockTests(unittest.TestCase):
         x, y, w, h = self.box(item)
         QTest.mouseClick(self.win, Qt.LeftButton, Qt.NoModifier, QPointF(x + w / 2, y + h / 2).toPoint())
         pump()
+
+
+class DockTests(Host):
+    FACE = RowsFace
 
     def test_a1_ring_state_is_the_dock_and_talk_calls_the_shell_slot(self):
         self.show()
@@ -215,6 +226,139 @@ class DockTests(unittest.TestCase):
         earlier = view.fold(rows, view.row_dict, cap=2)[0]
         self.assertEqual(set(view.ROLES), set(earlier))
         self.assertIs(True, earlier["system"])
+
+    def test_n10_reply_without_an_entry_id_gives_no_strip(self):
+        for entry_id in ("", 7, [], {}):
+            with self.subTest(entry_id=entry_id):
+                self.show(False)
+                self.show()
+                self.face.add("jarvis", "answer", 3, entry_id=entry_id)
+                self.assertIsNone(self.strip())
+
+    def edit(self, index, value, role):
+        self.face.model.item(index).setData(value, role)
+        pump()
+
+    def test_n11_removing_the_newest_unseen_reply_keeps_the_older_one(self):
+        self.show()
+        self.face.add("jarvis", entry_id="A")
+        self.face.add("jarvis", entry_id="B")
+        self.face.model.removeRow(1)
+        pump()
+        self.assertIsNotNone(self.strip())
+        self.face.model.removeRow(0)
+        pump()
+        self.assertIsNone(self.strip())
+
+    def reset(self):
+        self.show(False)
+        self.face.model.removeRows(0, self.face.model.rowCount())
+        pump()
+
+    def test_n12_row_edited_into_a_reply_after_entry_shows_strip(self):
+        for who, kind, role, value in (("jarvis", "transcript", ROLE + 1, "answer"), ("salih", "answer", ROLE, "jarvis")):
+            with self.subTest(who=who, kind=kind):
+                self.reset()
+                self.show()
+                self.face.add(who, kind)
+                self.assertIsNone(self.strip())
+                self.edit(0, value, role)
+                self.assertIsNotNone(self.strip())
+
+    def test_n13_shown_reply_edited_into_a_non_reply_drops_strip(self):
+        for role, value in ((ROLE + 1, "unsupported"), (ROLE + 3, True), (ROLE, "salih")):
+            with self.subTest(value=value):
+                self.reset()
+                self.show()
+                self.face.add("jarvis")
+                self.assertIsNotNone(self.strip())
+                self.edit(0, value, role)
+                self.assertIsNone(self.strip())
+
+    def test_n14_seen_reply_given_a_new_entry_id_shows_strip(self):
+        self.face.add("jarvis", entry_id="A")
+        self.show()
+        self.assertIsNone(self.strip())
+        self.edit(0, "Z", ROLE + 4)
+        self.assertIsNotNone(self.strip())
+
+    def test_n15_reply_while_the_ring_is_hidden_gives_no_strip(self):
+        self.face.add("jarvis")
+        self.assertIsNone(self.strip())
+
+
+class WindowFace(FakeFace):
+    """FakeFace whose rows are the real view.Rows, filled with Rows.apply like the view does."""
+
+    def __init__(self):
+        super().__init__()
+        self.model = view.Rows()
+
+    def _rows(self):
+        return self.model
+
+    rows = Property(QObject, _rows, constant=True)
+
+
+def row(entry_id, who, text="Tamam."):
+    return view.row_dict(port.Row(entry_id, "text", who, "", text, "09:30"))
+
+
+class WindowTests(Host):
+    """F1 (CLREV-FACECILA7-PSFIXR): the strip marks replies by entryId, so a full, sliding 30-row window still shows it."""
+    FACE = WindowFace
+    FULL = port.WINDOW_ROWS["small"]
+
+    def setUp(self):
+        super().setUp()
+        self.face.model.apply([])
+        pump()
+        self.full = [row(f"r{i}", ("JARVIS", "Salih")[i % 2]) for i in range(self.FULL)]
+        self.face.model.apply(self.full)
+        pump()
+        self.show()
+
+    def slide(self, new):
+        self.face.model.apply(self.full[1:] + [new])
+        pump()
+        self.assertEqual(self.FULL, self.face.model.rowCount())
+        self.assertEqual(new["entryId"], self.face.model.rows[-1]["entryId"])
+
+    def test_w1_full_window_drop_front_and_append_reply_shows_strip(self):
+        self.assertIsNone(self.strip())
+        self.slide(row("new", "JARVIS", "Rapor hazır."))
+        self.assertIsNotNone(self.strip())
+
+    def test_w2_full_window_salih_row_gives_no_strip(self):
+        self.slide(row("new", "Salih"))
+        self.assertIsNone(self.strip())
+
+    def test_w3_full_window_system_row_gives_no_strip(self):
+        self.slide(row("new", "Sistem", "Bu istek reddedildi."))
+        self.assertIsNone(self.strip())
+
+    def test_w4_reply_present_on_entry_that_comes_back_fresh_gives_no_strip(self):
+        self.face.model.apply(self.full[1:] + self.full[:1])   # r0 (JARVIS) moves down: removed, re-inserted as fresh
+        pump()
+        self.assertEqual("r0", self.face.model.rows[-1]["entryId"])
+        self.assertIsNone(self.strip())
+
+    def test_w5_reply_after_reentry_in_full_window_shows_strip(self):
+        self.slide(row("new", "JARVIS"))
+        self.show(False)
+        self.show()
+        self.assertIsNone(self.strip())
+        self.full = self.face.model.rows[:]
+        self.slide(row("newer", "JARVIS"))
+        self.assertIsNotNone(self.strip())
+
+    def test_w6_shown_reply_relabelled_system_by_apply_drops_strip(self):
+        self.slide(row("new", "JARVIS"))
+        self.assertIsNotNone(self.strip())
+        system = dict(self.face.model.rows[-1], system=True)
+        self.face.model.apply(self.face.model.rows[:-1] + [system])   # same entryId: Rows.apply sends dataChanged
+        pump()
+        self.assertIsNone(self.strip())
 
 
 class TalkTests(unittest.TestCase):

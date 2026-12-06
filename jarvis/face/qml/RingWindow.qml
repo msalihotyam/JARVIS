@@ -22,30 +22,51 @@ Item {
                                     : (dock.answerShown ? t.space_16 + Math.ceil(dock.stripWidth) : 0)
     readonly property int growUp: Math.max(face.talkAvailable === true ? t.space_12 + t.size_control_min : 0,
                                            dock.composerOpen ? Math.ceil(dock.boxHeight) - t.size_ring : 0)
-    property int mark: 2147483647        // no strip until the first count is taken
+    property var seen: null              // entryIds of the replies present when the ring state was entered; null = not taken yet
     property QtObject answerRow: null
     Accessible.role: Accessible.Button
     Accessible.name: accessibleName
     Accessible.onPressAction: ring.opened()
-    Component.onCompleted: mark = replies.count
+    Component.onCompleted: seen = replyIds()
     onVisibleChanged: {
-        answerRow = null
-        mark = replies.count
+        seen = replyIds()
+        pick()
     }
 
-    // shortcut: rows trimmed from the front shift indices and can hide a strip, move to a view-side "reply since" flag if it misfires.
+    function replyIds() {
+        var ids = []
+        for (var i = 0; i < replies.count; i++) {
+            var o = replies.objectAt(i)
+            if (o !== null && o.reply)
+                ids.push(o.entryId)
+        }
+        return ids
+    }
+
+    function pick() {                    // the strip is the newest present reply not seen on entry; any row change re-picks it
+        var row = null
+        if (visible && seen !== null)
+            for (var i = 0; i < replies.count; i++) {
+                var o = replies.objectAt(i)
+                if (o !== null && o.reply && o.entryId !== "" && seen.indexOf(o.entryId) < 0)
+                    row = o
+            }
+        answerRow = row
+    }
+
     Instantiator {
         id: replies
         model: typeof face.rows === "object" && face.rows !== null ? face.rows : 0
         delegate: QtObject {
+            readonly property string entryId: typeof model.entryId === "string" ? model.entryId : ""
             readonly property bool reply: model.who === "jarvis" && model.system !== true && ["transcript", "unsupported", "earlier"].indexOf(model.kind) < 0
             readonly property real minutes: typeof model.readMinutes === "number" && isFinite(model.readMinutes)
                                             ? Math.max(0, model.readMinutes) : 0
+            onReplyChanged: ring.pick()
+            onEntryIdChanged: ring.pick()
         }
-        onObjectAdded: (index, object) => {
-            if (ring.visible && index >= ring.mark && object.reply)
-                ring.answerRow = object
-        }
+        onObjectAdded: ring.pick()
+        onObjectRemoved: ring.pick()
     }
 
     Item {                       // the dock's frame-7 margins hang outside the window: the disc sits at its bottom right
@@ -56,6 +77,7 @@ Item {
             answerShown: ring.answerRow !== null
             answerMinutes: ring.answerRow !== null ? ring.answerRow.minutes : 0
             onAnswerOpened: {
+                ring.seen = ring.replyIds()
                 ring.answerRow = null
                 ring.opened()
             }
