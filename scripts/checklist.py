@@ -153,8 +153,10 @@ MAX_LINE = 4096
 _ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA)(?!\w)(.*)", re.S)  # "OK." and "OK (x)" pass, "OKAY" does not
 _SPLIT_RE = re.compile(r", *(?=CK[0-9]{2} )")  # only a comma before an id token ends an entry
 # on the folded text: a comma before an id that did not split, followed by a space, the end or an answer
-# after punctuation ("CK05: NA", "ck05=ok"; Cf chars fold away); "(see CK09, CK11)" is a cross-reference and passes
-_HIDDEN_ID_RE = re.compile(r",\s*CK[0-9]{2}(?=\s|$|[\W_]*(?:OK|NA)(?!\w))", re.I)
+# after a separator ("CK05: NA", "ck05=ok", "CK05∶NA"; Cf chars and combining marks fold away);
+# KONTROLLISTE3FIX2: closing punctuation ) ] } . , ; ends a cross-reference, so "(see CK09, CK11). OK
+# otherwise" passes; every other non-word char (quotes, ?, !, dashes, ∶ ∕ ·) still reads as an answer separator
+_HIDDEN_ID_RE = re.compile(r",\s*CK[0-9]{2}(?=\s|$|(?:[^\w)\]}.,;]|_)*(?:OK|NA)(?!\w))", re.I)
 _BLOCK_ID_RE = re.compile(r"(CK[0-9]{2}): ")
 # The ÖZDENETİM block header: the word starts the line (after optional markdown markers) and ends there
 # or before a non-word char, so the word inside an NA reason, in prose or with a Turkish suffix is not a header.
@@ -175,7 +177,10 @@ def _prompt_ids(prompt):
 
 
 def _fold(s):
-    return "".join(ch for ch in unicodedata.normalize("NFKC", s) if unicodedata.category(ch) != "Cf")
+    # drops format chars and combining marks, so ", CK05́ OK" reads as ", CK05 OK"; NFKD (not NFKC) so a
+    # mark that would compose with its letter ("NÁ", "Ḱ") is split off and dropped too
+    return "".join(ch for ch in unicodedata.normalize("NFKD", s) if unicodedata.category(ch)[0] != "M"
+                   and unicodedata.category(ch) != "Cf")
 
 
 def _reason_ok(text):
