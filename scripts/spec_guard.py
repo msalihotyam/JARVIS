@@ -42,6 +42,7 @@ _TR = "talk_" + "redact"
 _TH = "talk_" + "home"
 _BT = "brain_" + "tools"
 _BR = "brain_" + "runtime"
+_TG = "telegram_" + "client"
 
 FACE_PORT_TEST = "tests/test_face_port.py"
 TALK_HOME_TEST = "tests/test_" + _TH + ".py"
@@ -66,7 +67,7 @@ DICT: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     _BF + ".users": (("tests/test_" + _BF + ".py",), _IMPORTERS),
     _BT + ".static": (("tests/test_" + _BT + ".py",), ("jarvis/" + _BT + ".py", "jarvis/brain_*.py")),
     _BR + ".static": (("tests/test_" + _BR + ".py",), ("jarvis/" + _BR + ".py",)),
-    "telegram.nowhere": (("tests/test_telegram_client.py", "tests/test_talk_tg_media_work.py"),
+    "telegram.nowhere": (("tests/test_" + _TG + ".py", "tests/test_talk_tg_media_work.py"),
                          ("jarvis/talk_tg*.py", "jarvis/telegram_*.py")),
     _TC + ".name": (("tests/test_" + _TC + ".py",), _IMPORTERS),
     "conveyor.protected": (("tests/test_conveyor.py",), ("scripts/conveyor.py",)),

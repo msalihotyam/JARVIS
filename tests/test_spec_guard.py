@@ -544,6 +544,14 @@ class RealRepoTests(Base):
         self.assertTrue(sg._token_known(groups, "space", "4"))
         self.assertTrue(sg.check(decl() + "TOKEN: space.space_4\n", ["docs/x.md (new)"], REPO).ok)
 
+    def test_source_never_names_a_guarded_module_whole(self):
+        # Import guards scan scripts/*.py for these names (CI shard 14/16 on 4cc10bf: the telegram guard).
+        source = (REPO / "scripts" / "spec_guard.py").read_text(encoding="utf-8")
+        for name in ("telegram_" + "client", CARD, BF, "talk_" + "redact", "brain_" + "tools",
+                     "brain_" + "runtime"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, source)
+
 
 class CliTests(Base):
     def cli(self, args: list[str]):
