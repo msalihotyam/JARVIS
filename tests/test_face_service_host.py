@@ -243,6 +243,30 @@ class HostTest(unittest.TestCase):
         self.assertEqual(jobs["dictation"], ("dictation", "done"))
         self.assertEqual(host.stop(2.0), "stopped")
 
+    def test_jobs_kwarg_is_the_one_sources_or_none(self):
+        """FACEJOBS1D F2: the service gets the host's one Sources, or None when job_sources.make refused."""
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                got = []
+
+                def service(*_a, lock=None, jobs="unset", **_k):
+                    got.append(jobs)
+                    return Service(self.log, lock, "stopped")
+                with mock.patch.object(job_sources, "make", return_value=job_sources.Refused("marks_unreadable")) \
+                        if refused else mock.patch.object(job_sources, "make", wraps=job_sources.make) as made:
+                    host, _ = self.host(service=service)
+                    self.assertIsNone(host.start())
+                    try:
+                        self.assertEqual(made.call_count, 1)
+                        self.assertEqual(len(got), 1)
+                        if refused:
+                            self.assertIsNone(got[0])
+                        else:
+                            self.assertIsInstance(got[0], job_sources.Sources)
+                            self.assertIs(got[0], host._jobs)
+                    finally:
+                        self.assertEqual(host.stop(2.0), "stopped")
+
     def test_phone_step_that_always_raises_is_counted_and_backed_off(self):
         hit = threading.Event()
 

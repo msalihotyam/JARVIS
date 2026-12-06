@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_remaining_tab_qml.JobSectionTests": 12.0}}
+{"version": 1, "classes": {"tests.test_face_remaining_tab_qml.JobSectionTests": 12.0, "tests.test_face_jobs_stop.JobStopRaceTests": 1.0, "tests.test_face_jobs_stop.JobStopRefusalTests": 1.0, "tests.test_face_jobs_stop.JobStopBoundaryTests": 1.0}}
