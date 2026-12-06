@@ -11,6 +11,7 @@ from pathlib import Path
 import jarvis.face.dictation as dictation
 import jarvis.face.net_server as net_server
 import jarvis.face.port as port
+from jarvis import job_sources
 from jarvis.face import service_config, service_host
 from tests.adversarial import each
 from tests.test_face_service_host import REMOTE, fakes
@@ -199,7 +200,8 @@ class HostWiringTest(unittest.TestCase):  # ACC6: the real default queue, fake s
         got = sinks[0]("file", "a.txt", b"x", device="dev-a")
         self.assertIs(type(got), str)
         self.assertRegex(got, r"\A[0-9a-f]{32}\Z")
-        self.assertIs(type(sinks[0].transcriber), dictation.talk_stt.Transcriber)
+        self.assertIs(type(sinks[0].transcriber), job_sources.Dictations)
+        self.assertIs(type(sinks[0].transcriber._inner), dictation.talk_stt.Transcriber)
         self.assertEqual(log, ["lock", "service", "loopback", "remote"])
 
 
