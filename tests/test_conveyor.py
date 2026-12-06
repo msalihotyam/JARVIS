@@ -9542,6 +9542,22 @@ class TestChain(AutopilotBase):
         self.assertNotIn("chain_refused", self.lanes()["SRC"])
         self.assertEqual(self.ev("chain_refused"), [])
 
+    def test_tekinc_trial_through_the_pass_and_its_off_switch(self):  # TEKINC1-PS: the real pass, not chain_step alone
+        (self.base / "pace.json").write_text(json.dumps({"train": False, "prescreen": False}), encoding="utf-8")
+        orch = self.root / "build" / "orch"
+        orch.mkdir(parents=True, exist_ok=True)
+        self.commit(files=("jarvis/x.py",))
+        for sid, off, want in (("SRC", False, ["CDX-SRC"]), ("OFF", True, ["CDX-SRC", "CLREV-OFF"])):
+            with self.subTest(off=off):
+                if off:
+                    (orch / "tekinc_off").write_text("x", encoding="utf-8")
+                self.start(id=sid, files=["jarvis/x.py"], chain=["CLREV", "CDX", "INT"], tier="T1")
+                self.finish(sid, "PASS", extra=self.PICK)
+                self.assertEqual(self.ids(), want)
+                rec = self.state()["chain"][f"{sid}@{self.SHA}"]
+                self.assertEqual(rec.get("tekinc", {}).get("reviewer"), None if off else "CDX")
+                self.no_authority()
+
     def test_green_is_not_good(self):
         self.start()
         lanes = self.lanes()
