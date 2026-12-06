@@ -2,7 +2,9 @@
 
 Sources keeps one record per job (start/end, JOBREG1 Job) and owns the
 JOBSTOP1 engine. Kinds and their stop paths:
-  brain_turn     the brain runner's cancel(); BrainTurns wraps the brain port
+  brain_turn     the brain runner's cancel(); BrainTurns wraps the brain port and, before
+                 the brain call, links the turn's record key to its job root in
+                 <talk_state>/turn_jobs.jsonl (TURNJOBLINK1); no link, no turn
   speech         Speaker.speak_stop(device); speech_stopper()
   send_to_phone  cancel only before sending started, then "already_sent"
   phone_media    the media worker's cancel(uid) through queue.move; PhoneMedia
@@ -22,6 +24,7 @@ import unicodedata
 from jarvis import brain_port
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
+from jarvis import turn_jobs
 
 ELLIPSIS = "…"
 NO_CANCEL_KINDS = ("dictation",)
@@ -196,6 +199,7 @@ def make(talk_state, clock=time.time, limit=js.DEFAULT_LIMIT):
     for kind in NO_CANCEL_KINDS:
         sources.register(kind, _not_stoppable)
     sources.register("phone_media", _not_stoppable)  # refused until PhoneMedia binds its own stopper
+    sources._links = turn_jobs.FileTurnLinks(talk_state)  # no I/O until the first linked turn
     return sources
 
 
@@ -251,6 +255,10 @@ class BrainTurns:
         if isinstance(job_id, Refused):
             self._release()
             return job_id
+        if entry and self._link(entry, job_id) is not None:
+            self._release()  # no brain turn without its link on disk
+            self._sources.end(job_id, False)
+            return Refused("link_write_failed")
         if self._stoppable:
             with self._lock:
                 self._live = job_id
@@ -267,6 +275,14 @@ class BrainTurns:
         self._release()
         self._sources.end(job_id, type(got) is brain_port.Reply)
         return got
+
+    def _link(self, entry, job_id):
+        """None once entry -> job_id is durable in turn_jobs.jsonl, else the refusal."""
+        try:
+            links = getattr(self._sources, "_links", None)
+            return Refused("no links") if links is None else links.append(entry, job_id)
+        except Exception:
+            return Refused("io")
 
     def _release(self):
         if self._stoppable:

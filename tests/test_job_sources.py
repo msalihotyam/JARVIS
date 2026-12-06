@@ -8,6 +8,7 @@ import unittest
 
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
+from jarvis import turn_jobs as tj
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -511,3 +512,53 @@ class PhoneMediaDefaultTest(Base):
         pm.begin(4, "voice")
         self.sources.stop(next(j for j in self.sources.jobs() if self.sources.handle(j.id) == 4).id)
         self.assertEqual(cancels, [4])
+
+
+class LinkPort(FastPort):
+    """TURNJOBLINK1: a stoppable port whose ask() records what the link file held when it ran."""
+
+    def __init__(self, links):
+        super().__init__()
+        self.links, self.seen = links, []
+
+    def ask(self, text, entry=""):
+        self.seen.append((entry, self.links.load()))
+        return "answer"
+
+
+class TurnLinkTest(Base):
+    """TURNJOBLINK1: each brain turn's job root is linked to its record key before the call."""
+
+    PC, TG = "in:pc:0123456789abcdef-000000001", "in:pc:tg.5"  # window turn, phone turn
+
+    def setUp(self):
+        super().setUp()
+        self.port = LinkPort(tj.FileTurnLinks(self.dir))
+        self.turns = src.BrainTurns(self.port, self.sources)
+
+    def test_link_is_on_disk_before_the_brain_call(self):
+        self.assertEqual(self.turns.ask("q", entry=self.PC), "answer")
+        self.assertEqual(self.turns.ask("q", entry=self.TG), "answer")
+        roots = [j.id for j in self.sources.jobs()]
+        self.assertEqual([e for e, _ in self.port.seen], [self.PC, self.TG])
+        self.assertEqual(self.port.seen[0][1], ({self.PC: roots[0]}, 0))
+        self.assertEqual(self.port.seen[1][1], ({self.PC: roots[0], self.TG: roots[1]}, 0))
+
+    def test_unwritable_link_file_means_no_turn(self):
+        (self.dir / tj.LINKS_FILE).mkdir()
+        self.assertEqual(self.turns.ask("q", entry=self.TG), src.Refused("link_write_failed"))
+        self.assertEqual(self.port.seen, [])
+        self.assertEqual(self.record(self.sources.jobs()[-1].id).state, "failed")
+        (self.dir / tj.LINKS_FILE).rmdir()
+        self.assertEqual(self.turns.ask("q", entry=self.TG), "answer")  # the failed turn left no busy slot
+
+    def test_bad_entry_or_missing_link_store_refuses_before_the_call(self):
+        bad = tuple(v for v in HOSTILE_TEXT if v) + ("in:pc:A", "in:tg:5")
+        each(self, bad, lambda v: self.assertEqual(self.turns.ask("q", entry=v), src.Refused("link_write_failed")))
+        del self.sources._links
+        self.assertEqual(self.turns.ask("q", entry=self.TG), src.Refused("link_write_failed"))
+        self.assertEqual(self.port.seen, [])
+
+    def test_turn_without_entry_writes_no_link(self):
+        self.assertEqual(self.turns.ask("q"), "answer")
+        self.assertFalse((self.dir / tj.LINKS_FILE).exists())
