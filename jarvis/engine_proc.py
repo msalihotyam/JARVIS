@@ -303,8 +303,11 @@ class Engine:
         self._stopped = threading.Event()
         self._tail = collections.deque(maxlen=STDERR_LINES)
         self._failures, self._down_until = 0, None
+        self._closed = False  # terminal once close() runs
 
     def request(self, kind: str, payload: dict):
+        if self._closed:
+            return Refused("closed")
         try:  # serialized before any engine state or pipe is touched
             if type(payload) is not dict:
                 return Refused("bad_request")
@@ -314,6 +317,8 @@ class Engine:
         if len(body) > FRAME_CAP:  # the one size check, on the encoded bytes
             return Refused("bad_input")
         with self._lock:
+            if self._closed:  # under the lock: a call that waited out close() never starts a worker
+                return Refused("closed")
             try:
                 return self._call(kind, body)
             except Exception:  # noqa: BLE001 - e.g. the engine could not be started
@@ -329,8 +334,13 @@ class Engine:
             return []
 
     def close(self) -> None:
-        with self._lock:
-            self._stop()
+        # Latched before taking the lock: Lock is not FIFO, so a call queued behind close could win it first.
+        self._closed = True
+        try:
+            with self._lock:
+                self._stop()
+        except Exception:  # noqa: BLE001 - close is terminal and never raises
+            pass
 
     def _call(self, kind, body):
         if self._down_until is not None:
@@ -339,7 +349,8 @@ class Engine:
                 return Refused("engine_down")
             self._down_until, self._failures = None, 0
         if self._proc is not None and (self._proc.poll() is not None or not self._replies.empty()):
-            self._stop()  # died or spoke while idle: that counts as a crash
+            self._stop()  # died or spoke while idle: that counts as a crash (drops the queued frame with its pump)
+            # shortcut: a frame the pump has read but not yet queued passes this check; a request id echoed in the reply would fix it
             if self._failed():
                 return Refused("engine_down", "crashed")
         if self._proc is None:

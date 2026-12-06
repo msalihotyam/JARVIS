@@ -702,6 +702,134 @@ class HardenUnitTests(unittest.TestCase):  # ENGINEPROC1HARD
         ep._close_job((object(), 1))  # no CloseHandle: swallowed
 
 
+class PipeProc:  # ENGINEPOL1: an in-process fake worker; stdout is a real pipe, nothing is spawned
+    pid = 0
+
+    def __init__(self):
+        read, self.out = os.pipe()
+        self.stdout, self.stderr, self.stdin = os.fdopen(read, "rb"), io.BytesIO(), self
+        self.on_request = lambda: None
+
+    def write(self, data):
+        self.on_request()
+
+    def flush(self):
+        pass
+
+    def close(self):
+        pass
+
+    def poll(self):
+        return None
+
+    def send(self, obj):
+        body = frame(obj)
+        with contextlib.suppress(OSError):  # the stopped pump may already have closed the read end
+            os.write(self.out, struct.pack(">I", len(body)) + body)
+
+    def shut(self):
+        with contextlib.suppress(OSError):
+            os.close(self.out)
+
+
+class Gate:  # ENGINEPOL1: engine._lock stand-in that records waiters; "closer" enters only after another holder left
+    def __init__(self):
+        self.lock, self.waiters, self.left = threading.Lock(), [], threading.Event()
+
+    def __enter__(self):
+        self.waiters.append(threading.current_thread().name)
+        if threading.current_thread().name == "closer":
+            self.left.wait(10)
+        self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+        self.left.set()
+
+
+def until(check):
+    """Wait on state, not on time; the bound only keeps a broken build from hanging."""
+    for _ in range(1000):
+        if check():
+            return
+        threading.Event().wait(0.01)
+
+
+class ClosePolicyTests(unittest.TestCase):  # ENGINEPOL1
+    def engine(self, timeout=1.0):
+        return ep.Engine(Path("python"), Path("engine.py"), Path("venv"), (), timeout, lambda: 0.0)
+
+    def no_spawn(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        popen = stack.enter_context(mock.patch.object(ep.subprocess, "Popen"))
+        stack.enter_context(mock.patch.object(ep, "_new_job", return_value=None))
+        stack.enter_context(mock.patch.object(ep, "_end_tree"))
+        return popen
+
+    def test_close_then_call_is_refused_without_a_worker(self):
+        popen = self.no_spawn()
+        engine = self.engine()
+        engine.close()
+        engine.close()  # idempotent
+        each(self, HOSTILE_JSON, lambda v: self.assertEqual(engine.request("stt", v), Refused("closed")))
+        each(self, HOSTILE_TEXT, lambda v: self.assertEqual(engine.request("tts", {"op": "tts", "text": v}),
+                                                            Refused("closed")))
+        self.assertEqual(ep.Stt(engine)("a.wav"), Refused("closed"))
+        self.assertEqual(ep.Tts(engine).speak("merhaba"), Refused("closed"))
+        popen.assert_not_called()
+
+    def test_close_never_raises(self):
+        popen = self.no_spawn()
+        engine = self.engine()
+        with mock.patch.object(ep, "_close_job", side_effect=RuntimeError("job")):
+            self.assertIsNone(engine.close())
+            self.assertIsNone(engine.close())
+        self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused("closed"))
+        popen.assert_not_called()
+
+    def test_call_waiting_on_the_lock_during_close_is_refused(self):
+        # The race in the Predator service: Host.stop closes the Speaker / dictation engine while a request waits.
+        for kind, call in (("tts", lambda e: ep.Tts(e).speak("merhaba")), ("stt", lambda e: ep.Stt(e)("a.wav"))):
+            with self.subTest(kind=kind):
+                popen = self.no_spawn()
+                engine, gate, got = self.engine(), Gate(), []
+                engine._lock = gate
+                gate.lock.acquire()  # an in-flight request holds the engine
+                caller = threading.Thread(target=lambda: got.append(call(engine)), name="caller", daemon=True)
+                caller.start()
+                until(lambda: "caller" in gate.waiters)
+                closer = threading.Thread(target=engine.close, name="closer", daemon=True)
+                closer.start()
+                until(lambda: "closer" in gate.waiters)
+                gate.lock.release()  # the queued call wins the lock before close does (Lock is not FIFO)
+                caller.join(10)
+                closer.join(10)
+                self.assertFalse(caller.is_alive() or closer.is_alive())
+                self.assertEqual(got, [Refused("closed")])
+                popen.assert_not_called()
+
+    def test_late_reply_after_timeout_is_not_the_next_reply(self):
+        procs = []
+
+        def popen(*args, **kwargs):
+            proc = PipeProc()
+            self.addCleanup(proc.shut)
+            if procs:  # the second worker: the first one's late reply lands first, then its own reply
+                proc.on_request = lambda: (procs[0].send({"ok": True, "text": "stale"}),
+                                           proc.send({"ok": True, "text": "fresh"}))
+            procs.append(proc)
+            return proc
+
+        self.no_spawn().side_effect = popen
+        engine = self.engine(timeout=0.2)  # the only wait is the engine's own timeout; first worker never answers
+        self.addCleanup(engine.close)
+        self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused("timeout"))
+        procs[0].send({"ok": True, "text": "late"})  # the reply to the request that was given up
+        self.assertEqual(ep.Stt(engine)("b.wav"), "fresh")
+        self.assertEqual(len(procs), 2)
+
+
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "asyncio",
            "socketserver", "ftplib", "smtplib", "poplib", "imaplib", "telnetlib", "xmlrpc", "websockets"}
 
