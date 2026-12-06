@@ -182,6 +182,16 @@ class ExactKeysTests(unittest.TestCase):
         self.assertEqual(exact_keys({"a": 1, 2: 2}, ("a",), ("b",)), Refused("keys"))
         self.assertEqual(exact_keys({"a": 1, _StrSub("b"): 2}, ("a",), ("b",)), Refused("keys"))
 
+    def test_non_str_dict_key_reaches_dict_key_check(self):
+        # Control: these key lists pass _names, so each refusal below comes from d's keys.
+        ok = {"a": 1}
+        self.assertIs(exact_keys(ok, ("a",), ("b",)), ok)
+        for bad in (2, True, None, 1.5, b"b", ("b",), _StrSub("b")):
+            with self.subTest(key=bad):
+                self.assertEqual(exact_keys({"a": 1, bad: 2}, ("a",), ("b",)), Refused("keys"))
+        # str subclass only, no exact str: only the dict-key type check can refuse it.
+        self.assertEqual(exact_keys({_StrSub("a"): 1}, ("a",), ("b",)), Refused("keys"))
+
     def test_refuses_dict_subclass_and_non_dict(self):
         self.assertEqual(exact_keys(_DictSub(a=1), ("a",)), Refused("subclass"))
         self.assertEqual(exact_keys([("a", 1)], ("a",)), Refused("type"))
