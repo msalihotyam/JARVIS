@@ -1,8 +1,9 @@
 """FACEGEO1: window geometry for the face's three fixed states (ring, reader, full).
 
 Pure: screen facts in, one rect out. Work areas come in device pixels as Windows reports them
-(primary screen first); the result is whole logical pixels kept inside the work area, so Windows
-never has to move or resize the window. The saved ring position is in logical pixels.
+(primary screen first); the result is whole logical pixels. Ring and full stay inside the work
+area; the reader is the FACECILA13 floating card (K43, reading_geometry), which keeps 760 wide
+even on a narrower work area. The saved ring position is in logical pixels.
 """
 
 import math
@@ -11,9 +12,10 @@ from typing import NamedTuple
 
 STATES = ("ring", "reader", "full")
 RING = 72
-MARGIN = 24
-READER_WIDTH = 880
-READER_MIN = (360, 320)  # logical width, height; below this the reader takes the whole work area
+MARGIN = 24  # ring corner gap
+CARD_WIDTH = (760, 880)  # K43 reader card width bounds, logical px
+CARD_HEIGHT = (640, 1100)  # K43 reader card height bounds, logical px
+CARD_SAFE = (0, 0, CARD_WIDTH[0], CARD_HEIGHT[0])  # K43 negative 1: unusable input -> minimum card at the origin
 SCALE_RANGE = (1, 5)  # Windows display scale 100 % .. 500 %
 COORD_LIMIT = 2**31  # Windows screen coordinates are 32-bit
 
@@ -42,13 +44,45 @@ def rect(state: object, work_area: object, scale: object, saved_ring_pos: object
     width, height = right - left, bottom - top
     if state == "ring":
         return Rect(ring_x, ring_y, RING, RING)
-    if state == "full" or width < READER_MIN[0] or height < READER_MIN[1]:
+    if state == "full":
         return Rect(left, top, width, height)
-    gap = min(MARGIN, (height - READER_MIN[1]) // 2)  # top/bottom margin shrinks so the reader keeps its minimum height
-    if width >= READER_WIDTH:
-        side = min(MARGIN, width - READER_WIDTH)  # right margin shrinks so an 880 reader still fits
-        return Rect(right - side - READER_WIDTH, top + gap, READER_WIDTH, height - 2 * gap)
-    return Rect(left, top + gap, width, height - 2 * gap)
+    return Rect(*reading_geometry((left, top, width, height)))
+
+
+def reading_geometry(work_area: object) -> tuple:
+    """K43: logical work area (x, y, width, height), taskbar excluded -> reader card (x, y, width, height).
+
+    m = round(0.06 H); h = clamp(H - 2m, 640, 1100), or h = H - 16 and m = 8 when H - 2m < 640;
+    w = clamp(round(0.8 h), 760, 880) capped at 45 % of W, never below 760; m in from the right
+    edge (never left of the work area), vertically centred. Never raises: anything that is not a
+    finite rect with a usable height gives CARD_SAFE.
+    """
+    if not _is_seq(work_area) or len(work_area) != 4:
+        return CARD_SAFE
+    try:
+        x, y, w, h = (_number(part, "work area") for part in work_area)
+    except GeometryRefused:
+        return CARD_SAFE
+    if any(abs(edge) > COORD_LIMIT for edge in (x, y, x + w, y + h)):
+        return CARD_SAFE
+    left, top = math.ceil(x), math.ceil(y)  # whole px, rounded inward
+    width, height = math.floor(x + w) - left, math.floor(y + h) - top
+    if width <= 0 or height <= 0:
+        return CARD_SAFE
+    m = _half_up(Fraction(6, 100) * height)
+    card_h = _clamp(height - 2 * m, *CARD_HEIGHT)
+    if height - 2 * m < CARD_HEIGHT[0]:
+        card_h, m = height - 16, 8
+    if card_h <= 0:
+        return CARD_SAFE  # height <= 16: no card fits
+    cap = math.floor(Fraction(45, 100) * width)
+    card_w = max(CARD_WIDTH[0], min(_clamp(_half_up(Fraction(4, 5) * card_h), *CARD_WIDTH), cap))
+    return (max(left, left + width - m - card_w), top + (height - card_h) // 2, card_w, card_h)
+
+
+def _half_up(value: Fraction) -> int:
+    """round() half up; Python's round() is banker's rounding."""
+    return math.floor(value + Fraction(1, 2))
 
 
 def _number(value: object, what: str) -> Fraction:

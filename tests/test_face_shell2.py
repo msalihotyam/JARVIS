@@ -305,7 +305,7 @@ class ShellTests(unittest.TestCase):
 
     def test_reader_layout(self) -> None:
         self.assertEqual(self.rect("reader"), geo(self.win))
-        self.assertEqual(880, self.win.width())
+        self.assertEqual(760, self.win.width())  # FACECILA13 K43 card on 1920x1040 (was 880)
         self.assertEqual(56, self.item("header").height())
         self.assertEqual(14, self.item("panel").property("radius"))
         self.assertEqual((640, 8), (self.composer().width(), self.composer().y()))

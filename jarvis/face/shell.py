@@ -102,7 +102,8 @@ def rects(work_areas, scale, saved):
 
 def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start="reader"):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
-    if work_areas is None or scale is None:
+    live = work_areas is None or scale is None
+    if live:
         work_areas, scale = screens()
     face = view.FaceView(service, clock, engine)
     engine.rootContext().setContextProperty("face", face)
@@ -111,10 +112,52 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     if not roots:
         raise RuntimeError("FaceWindow.qml did not load")
     win = roots[-1]
+    shown = {}                                          # the rects last handed to QML
 
     def place():
-        win.setProperty("rects", rects(work_areas, scale, store.load()))
+        shown["rects"] = rects(work_areas, scale, store.load())
+        win.setProperty("rects", shown["rects"])
         win.snap()
+
+    def replace(areas, new_scale):
+        """FACECILA13: a screen or work-area change recomputes once; the same rects write nothing (no loop)."""
+        nonlocal work_areas, scale
+        try:
+            new = rects(areas, new_scale, store.load())
+        except geometry.GeometryRefused:                # a screen mid-change can report an unusable area
+            return False
+        work_areas, scale = areas, new_scale
+        if new == shown.get("rects"):
+            return False
+        shown["rects"] = new
+        win.setProperty("rects", new)
+        if not win.property("animating"):              # settle() snaps when the animation ends
+            win.snap()
+        return True
+
+    if live:                                            # injected areas (tests, --shots) stay fixed
+        watched = []
+
+        def recompute(*_):
+            replace(*screens())
+
+        def watch(screen):
+            while watched:
+                try:
+                    watched.pop().availableGeometryChanged.disconnect(recompute)
+                except (RuntimeError, TypeError):       # the old screen is already gone
+                    pass
+            if screen is not None:
+                screen.availableGeometryChanged.connect(recompute)
+                watched.append(screen)
+
+        def moved(screen):
+            watch(screen)
+            recompute()
+
+        watch(win.screen())
+        win.screenChanged.connect(moved)
+        win.destroyed.connect(lambda *_: watch(None))  # a screen outliving the window keeps no stale hook
 
     def ring_moved(x, y):
         store.save((x, y))
@@ -135,6 +178,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
     face.linkRequested.connect(link)
     face.copyRequested.connect(copy)
     win._face, win._store = face, store                 # keep Python owners alive with the window
+    win._replace = replace                              # FACECILA13: the screen-change path, drivable from tests
     return win, face
 
 
