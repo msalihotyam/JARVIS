@@ -468,7 +468,7 @@ class RealFfmpegTest(unittest.TestCase):
 
 class StaticTest(unittest.TestCase):
     def test_only_the_decoder_adds_subprocess_and_names_ffmpeg(self):
-        allowed = {"brain_runtime", "brain_session", "codex", "connectors/claude_code", "desktop_win32",
+        allowed = {"brain_runtime", "brain_session", "codex", "connectors/claude_code", "desktop_win32", "engine_proc",
                    "github_cli", "gmail_cli", "intent", "n6_ffrehearse", "owned_process", "stage_git",
                    "trusted_exec", "ui/i18n", "work_checks", "write_stage", "voice_decode"}
         users, named = set(), []
