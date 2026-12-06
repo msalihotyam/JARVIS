@@ -8,7 +8,9 @@ tuple() snapshot are each one step, and a lost race only drops or re-reads an id
 import collections
 import time
 
+import jarvis.engine_proc as engine_proc
 import jarvis.face.port as port
+import jarvis.face.service_config as service_config
 import jarvis.talk_stt as talk_stt
 
 _TRACKED = 2 * port.MAX_TRANSCRIPTS  # ids the queue may still answer; present() shows the last 8
@@ -16,10 +18,43 @@ _TRACKED = 2 * port.MAX_TRANSCRIPTS  # ids the queue may still answer; present()
 _CLEARABLE = port.ViewModel((), "idle", "", "yazili", "ring", link="ok")
 
 
-def default_transcriber(talk):
-    """The engine-less queue on <talk>/stt (every upload refused "no_engine"), or None. Never raises."""
+def _warn(reason):
+    """One line, a reason code only: a path never reaches the log."""
+    code = reason if type(reason) is str and reason.isidentifier() and len(reason) <= 32 else "refused"
     try:
-        got = talk_stt.Transcriber(None, None, time.monotonic, talk / "stt", talk_stt.Limits())
+        print(f"stt: no_engine {code}", flush=True)
+    except Exception:
+        pass  # no console: the engine is still off
+
+
+def _engine(talk):
+    """The stt engine from <talk>/state/service.json (read only), or None: no stt section, a refused
+    section (one warning line) or a refused file (the host refuses to start on that one itself)."""
+    config = service_config.load(str(talk / "state" / "service.json"))
+    if type(config) is not service_config.ServiceConfig:
+        return None
+    reason = config.stt_refused
+    if not reason and config.stt:
+        venv, script, model_dir = config.stt
+        args = ("--adapter", "faster_whisper", "--model-dir", model_dir, "--spool-root", str(talk / "stt"))
+        got = engine_proc.stt(venv, script, args=args, timeout=engine_proc.TIMEOUTS["stt"])
+        if not isinstance(got, engine_proc.Refused):
+            return got  # the worker starts on the first upload, not here
+        reason = got.reason  # never got.detail: it may hold path text
+    if reason:
+        _warn(reason)
+    return None
+
+
+def default_transcriber(talk):
+    """The queue on <talk>/stt with the configured engine; with none every upload is refused "no_engine".
+    None when the queue cannot start. Never raises. The corrector stays None, as before this engine."""
+    try:
+        engine = _engine(talk)
+    except Exception:
+        engine = None
+    try:
+        got = talk_stt.Transcriber(engine, None, time.monotonic, talk / "stt", talk_stt.Limits())
         return got if type(got) is talk_stt.Transcriber else None
     except Exception:
         return None

@@ -110,7 +110,8 @@ REMAINING_FACE_NAMES = {"port", "timefmt"}
 CARD_VIEW_NAMES = {"clock", "left"}  # FACECARDVIEW1FIX: no file may use this pair for card_view
 TALK_FLOW_FACE_NAMES = {"mic", "port"}  # FACETALK1: the dictation flow's two face siblings, nothing else
 # FACEDICT1 service-side dictation: the port, the offline transcription queue and two stdlib modules; nothing else.
-DICTATION_IMPORTS = {"collections", "time", "jarvis.face.port", "jarvis.talk_stt"}
+DICTATION_IMPORTS = {"collections", "time", "jarvis.face.port", "jarvis.talk_stt", "jarvis.engine_proc",
+                     "jarvis.face.service_config"}  # STTENGINE1: the engine from the config
 # FILEBLOB1 in-memory file store: one lock, the token source and the default clock; no port, disk, net or env.
 FILE_BLOBS_IMPORTS = {"secrets", "threading", "time"}
 # CONVRECEIPT1 control receipt reader: pure bytes in, no port, file, net, clock or datetime.

@@ -32,9 +32,12 @@ _PROTECTED = {".claude", ".github", ".git", ".jarvis", "data"}  # the settings f
 _BAD_CHARS = set('<>"|?*/:~')
 # field -> expected type; nested dicts are sections
 _SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "telegram": {"enabled": bool},
-           "brain_live": bool, "telegram_live": bool, "telegram_chat": int}
-_LENIENT = ("brain_live", "telegram_live", "telegram_chat")
+           "brain_live": bool, "telegram_live": bool, "telegram_chat": int, "stt": tuple}
+_LENIENT = ("brain_live", "telegram_live", "telegram_chat", "stt")
 CHAT_MAX = 2**52
+STT_KEYS = ("python", "script", "model_dir")
+# STTENGINE1: the venv's own interpreter, as engine_proc derives it from the venv folder
+_VENV_PYTHON = ("scripts", "python.exe") if os.name == "nt" else ("bin", "python")
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,54 @@ class ServiceConfig:
     telegram_live_ignored: bool = False
     telegram_chat: int = 0  # the one allowed private chat; 0 = none (Telegram off)
     telegram_chat_ignored: bool = False
+    stt: tuple = ()  # (venv folder, worker script, model folder); () = no engine
+    stt_refused: str = ""  # the stt section was present but refused (a reason code, never a path): no engine
+
+
+def _absolute(path: str) -> bool:
+    if os.name == "nt":  # a plain drive path only: no UNC, no \\?\, no drive-relative
+        return path[:1].isascii() and path[:1].isalpha() and path[1:3] == ":\\"
+    return path.startswith("/")
+
+
+def _stt(node) -> tuple[tuple, str]:
+    """((venv, script, model_dir), "") for a valid stt section, else ((), reason). Never raises."""
+    if type(node) is not tuple:
+        return (), "wrong_type"
+    got: dict = {}
+    for key, value in node:
+        if key in got:
+            return (), "duplicate_key"
+        if key not in STT_KEYS:
+            return (), "unknown_key"
+        got[key] = value
+    if len(got) != len(STT_KEYS):
+        return (), "missing_key"
+    for key in STT_KEYS:
+        path = got[key]
+        if type(path) is not str:
+            return (), "wrong_type"
+        if not path or len(path) > MAX_PATH or "\x00" in path:
+            return (), "bad_value"
+        if not _absolute(path):
+            return (), "relative_path"
+        if os.path.normpath(path) != path:  # ".", "..", doubled or trailing separators: one plain spelling only
+            return (), "bad_value"
+        try:
+            there = os.path.isdir(path) if key == "model_dir" else os.path.isfile(path)
+            # a symlink or junction anywhere in the path resolves elsewhere (an 8.3 short name too: refused)
+            linked = os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.normpath(path))
+        except (OSError, ValueError):
+            return (), "unreadable_path"
+        if not there:
+            return (), "missing_path"
+        if linked or os.path.islink(path):
+            return (), "link_path"
+    python = os.path.normcase(got["python"])
+    bin_dir = os.path.dirname(python)
+    if (os.path.basename(bin_dir), os.path.basename(python)) != _VENV_PYTHON:
+        return (), "python_not_in_venv"
+    return (os.path.dirname(os.path.dirname(got["python"])), got["script"], got["model_dir"]), ""
 
 
 def _valid_part(part: str) -> bool:
@@ -134,6 +185,9 @@ def _fields(node, schema: dict, prefix: str, out: dict) -> Refusal | None:
         if key not in schema:
             return Refusal("unknown_key", field)
         if field in _LENIENT:
+            if field == "stt":  # a bad engine section only turns the engine off; the service still starts
+                out["stt"], out["stt_refused"] = _stt(value)
+                continue
             if field == "telegram_chat":
                 good = type(value) is int and 1 <= value <= CHAT_MAX  # bool is not int here
                 out[field], out[field + "_ignored"] = (value if good else 0), not good
@@ -180,7 +234,8 @@ def parse(raw: bytes) -> ServiceConfig | Refusal:
                          telegram_live=out.get("telegram_live", base.telegram_live),
                          telegram_live_ignored=out.get("telegram_live_ignored", base.telegram_live_ignored),
                          telegram_chat=out.get("telegram_chat", base.telegram_chat),
-                         telegram_chat_ignored=out.get("telegram_chat_ignored", base.telegram_chat_ignored))
+                         telegram_chat_ignored=out.get("telegram_chat_ignored", base.telegram_chat_ignored),
+                         stt=out.get("stt", base.stt), stt_refused=out.get("stt_refused", base.stt_refused))
 
 
 def load(path: object) -> ServiceConfig | Refusal:
