@@ -76,6 +76,7 @@ Item {
             id: dock
             answerShown: ring.answerRow !== null
             answerMinutes: ring.answerRow !== null ? ring.answerRow.minutes : 0
+            answerEntryId: ring.answerRow !== null ? ring.answerRow.entryId : ""   // FACESPEAKBIND1B: the strip's Sesli oku
             onAnswerOpened: {
                 ring.seen = ring.replyIds()
                 ring.answerRow = null

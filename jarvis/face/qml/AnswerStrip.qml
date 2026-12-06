@@ -1,5 +1,6 @@
 // FACECILA7: the "Cevap hazır" strip of canvas frame 7: a reply arrived while the window was the ring. "Aç" opens the
-// reading state. "Sesli oku" is not drawn (K41: no FaceView counterpart).
+// reading state. FACESPEAKBIND1B: "Sesli oku" asks face.speakEntry for the strip's entryId; drawn only with a speech
+// engine, an entry id and the Yazılı mode (K41; Sesli mode reads the answer by itself).
 import QtQuick
 
 Rectangle {
@@ -7,7 +8,9 @@ Rectangle {
     objectName: "answerStrip"
     readonly property var t: face.tokens
     property real minutes: 0
+    property string entryId: ""
     signal openAsked()
+    function read() { if (answerRead.visible) face.speakEntry(strip.entryId) }
     implicitWidth: row.implicitWidth + t.space_16 + t.space_8
     implicitHeight: t.size_control_min + 2 * t.space_8
     radius: t.space_14
@@ -37,6 +40,38 @@ Rectangle {
             textFormat: Text.PlainText
             color: strip.t.color_text2
             font.pixelSize: strip.t.type_small_size
+        }
+        Rectangle {
+            id: answerRead
+            objectName: "answerRead"
+            visible: face.readAloudAvailable === true && strip.entryId !== ""
+                     && !(face.composer !== null && typeof face.composer === "object" && face.composer.mode === "sesli")
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.max(strip.t.size_control_min, readLabel.implicitWidth + 2 * strip.t.space_14)
+            height: strip.t.size_control_min
+            radius: strip.t.radius_button
+            color: readHover.containsMouse ? strip.t.color_surface2 : "transparent"
+            border.width: 1
+            border.color: strip.t.color_line2
+            Accessible.role: Accessible.Button
+            Accessible.name: "Sesli oku"
+            Accessible.onPressAction: strip.read()
+            Text {
+                id: readLabel
+                anchors.centerIn: parent
+                text: "Sesli oku"
+                textFormat: Text.PlainText
+                color: strip.t.color_text1
+                font.pixelSize: strip.t.type_small_size
+                font.weight: Font.Medium
+            }
+            MouseArea {
+                id: readHover
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: strip.read()
+            }
         }
         Rectangle {
             objectName: "answerOpen"

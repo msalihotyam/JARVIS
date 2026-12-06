@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_speak_qml.SpeechBarTests": 3.0, "tests.test_face_speak_qml.SpeechRowTests": 3.0, "tests.test_face_speak_qml.SpeechStaticTests": 1.0, "tests.test_face_speak_qml.SpeechLoaderTests": 1.0, "tests.test_face_speak_bind.RebuildFlagTests": 2.0}}

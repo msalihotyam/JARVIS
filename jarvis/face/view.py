@@ -1128,7 +1128,7 @@ class FaceView(QObject):
 
     speechAvailable = Property(bool, lambda self: self._speech_ok, notify=speechChanged)
     speaking = Property(bool, lambda self: self._speaking, notify=speakingChanged)
-    readAloudAvailable = Property(bool, lambda self: False, constant=True)  # no read-aloud path yet: Sesli oku stays hidden
+    readAloudAvailable = Property(bool, lambda self: self._speech_ok, notify=speechChanged)  # Sesli oku follows speech
     ring = Property(str, lambda self: self._ring, notify=ringChanged)
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)

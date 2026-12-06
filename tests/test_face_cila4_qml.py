@@ -63,7 +63,7 @@ class Cila4ViewTests(unittest.TestCase):
         self.click(self.one("copyButton"))
         self.click(self.one("readAloudButton"))
         reading.pump()
-        self.assertEqual(self.face.calls[before:], [("copyText", "j0"), ("talkToggle", "j0")])
+        self.assertEqual(self.face.calls[before:], [("copyText", "j0"), ("speakEntry", "j0")])   # FACESPEAKBIND1B
 
     def test_no_collapsed_turns_no_earlier_line(self):
         self.load([jarvis("j0", [reading.para("Cevap")]), reading.salih("s1", "Soru")])

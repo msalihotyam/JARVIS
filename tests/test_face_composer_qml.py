@@ -121,12 +121,15 @@ class FakeFace(QObject):
     draftChipsChanged = Signal()
     shotBusyChanged = Signal()
     phoneReadyChanged = Signal()
+    speechAvailableChanged = Signal()
+    speakingChanged = Signal()
 
     def __init__(self, reduced: bool = False, **values) -> None:
         super().__init__()
         self.values = {"tokens": make_tokens(reduced), "composer": make_composer(), "link": "ok",
                        "talkAvailable": True, "attachAvailable": True, "levels": [],
-                       "draftChips": [], "shotBusy": False, "phoneReady": False}
+                       "draftChips": [], "shotBusy": False, "phoneReady": False,
+                       "speechAvailable": True, "speaking": False}
         self.values.update(values)
         self.calls: list[tuple] = []
 
@@ -145,6 +148,12 @@ class FakeFace(QObject):
     draftChips = Property("QVariant", lambda s: s.values["draftChips"], notify=draftChipsChanged)  # None: undefined
     shotBusy = Property(bool, lambda s: s.values["shotBusy"], notify=shotBusyChanged)
     phoneReady = Property(bool, lambda s: s.values["phoneReady"], notify=phoneReadyChanged)
+    speechAvailable = Property(bool, lambda s: s.values["speechAvailable"], notify=speechAvailableChanged)
+    speaking = Property(bool, lambda s: s.values["speaking"], notify=speakingChanged)
+
+    @Slot()
+    def stopSpeaking(self) -> None:
+        self.calls.append(("stopSpeaking",))
 
     @Slot(str)
     def textEdited(self, text: str) -> None:
@@ -360,7 +369,8 @@ COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elaps
                    "caret", "splitNote"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert; FACESENDSPLIT1B
 FACE_NAMES = {"draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
-              "notices", "noticeAction", "composerCursor"}   # FACEVIEWDICT1FIX: dict notice + caret
+              "notices", "noticeAction", "composerCursor",   # FACEVIEWDICT1FIX: dict notice + caret
+              "speechAvailable", "speaking", "stopSpeaking"}  # FACESPEAKBIND1B: selector gate + Sustur
 
 
 def _view(name: str, keep_strings: bool = False) -> str:
