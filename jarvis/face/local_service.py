@@ -495,7 +495,11 @@ class LocalService:
                         if put is True:
                             ready += 1
                             last = getattr(got, "last", True) is not False
-                            self._set_speech(device, job, "done" if last else "running", min(ready, 255), None)
+                            if not last and ready >= face_outbox.MAX_INDEX:  # F10: index 255 is never written
+                                self._set_speech(device, job, "too_large", ready, "too_large")
+                                self._speech.pop(device, None)
+                                return
+                            self._set_speech(device, job, "done" if last else "running", ready, None)
                             if not last:
                                 continue
                             self._speech.pop(device, None)
@@ -505,14 +509,14 @@ class LocalService:
                     else:
                         state = "done" if reason == "no_chunk" else reason if reason in SPEECH_STATES else "engine_error"
                     error = None if state in ("done", "stopped", "expired") else _speech_error(reason)
-                    self._set_speech(device, job, state, min(ready, 255), error)
+                    self._set_speech(device, job, state, ready, error)
                     self._speech.pop(device, None)
                     return
         except Exception:  # noqa: BLE001 - the pump never raises; the job ends as engine_error
             with self._speak_lock:
                 if self._speech.get(device) == job:  # F3: compare before pop; a newer job keeps its id
                     self._speech.pop(device, None)
-                    self._set_speech(device, job, "engine_error", min(ready, 255), "engine_error")
+                    self._set_speech(device, job, "engine_error", ready, "engine_error")
 
     def _topic_open(self, command):
         """Switch the focus store to a topic the last view showed; refusal reasons never name it."""
@@ -549,7 +553,11 @@ class LocalService:
         if self._jobs is None:
             return None
         try:
-            pane = jobs_view.build(build_view(list(self._jobs.jobs())), self._stop_reasons)
+            snapshot = list(self._jobs.jobs())
+            live = {getattr(j, "id", None) for j in snapshot}
+            for gone in [oid for oid in self._stop_reasons if oid not in live]:  # F2: a gone job frees its cap slot
+                del self._stop_reasons[gone]
+            pane = jobs_view.build(build_view(snapshot), self._stop_reasons)
         except Exception:
             return None
         if type(pane) is not dict:

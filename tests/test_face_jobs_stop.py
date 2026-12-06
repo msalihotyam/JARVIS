@@ -207,3 +207,22 @@ class JobStopBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleStopReasonTests(Case):  # SPEAKPOL1: a full reason map of gone jobs never hides a new stop reason
+    def stopper(self, *_a, **_k):
+        self.stopped.append(1)
+        return "nope"  # an unknown answer: stop_failed/unknown_answer
+
+    def test_stale_reasons_are_pruned_against_the_snapshot(self):  # negative 5
+        from jarvis.face import local_service
+        stale = [f"speech-{i:016x}" for i in range(local_service._REASONS_CAP)]
+        self.svc._stop_reasons.update(dict.fromkeys(stale, "timeout"))
+        job_id = self.begin()
+        self.rebuild()  # the build prunes every id the snapshot no longer has
+        self.assertEqual(self.svc._stop_reasons, {})
+        self.assertIsInstance(self.stop(job_id), Command)
+        self.assertEqual(self.stopped, [1])
+        self.assertEqual(self.svc._stop_reasons, {job_id: "unknown_answer"})
+        items = [i for part in self.svc.view().jobs.values() if type(part) is list for i in part if i["id"] == job_id]
+        self.assertEqual([i.get("reason") for i in items], ["unknown_answer"])  # the new reason is shown

@@ -179,6 +179,7 @@ class Speaker:
                 job.thread = threading.Thread(target=self._run, args=(job,), daemon=True)
                 job.thread.start()
             except Exception:
+                job.thread = None  # F5: a never-started thread is never joined
                 self._end(job, "engine_error")
                 return Refusal("engine_error")
             return Started(job.job_id, len(texts))
