@@ -1,0 +1,303 @@
+import tempfile
+import threading
+import unittest
+import unittest.mock
+from pathlib import Path
+
+from jarvis import job_registry as jr
+from jarvis import job_stop as js
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def job(id, parent=None, kind="speech", stoppable=True):
+    return jr.make_job(id, kind, "t", "running", parent, stoppable, 1, None)
+
+
+class FakeStore:
+    def __init__(self, fail=None, marks=()):
+        self.fail = fail
+        self.marks = list(marks)
+
+    def append(self, root_id):
+        if self.fail == "raise":
+            raise OSError("disk")
+        if self.fail == "refuse":
+            return jr.Refused("io")
+        self.marks.append(root_id)
+        return None
+
+    def load(self):
+        return set(self.marks)
+
+
+class Clock:
+    """Injected clock: each read moves time by step."""
+
+    def __init__(self, step=0.0):
+        self.t, self.step = 0.0, step
+
+    def __call__(self):
+        self.t += self.step
+        return self.t
+
+
+def engine(store=None, step=0.0, limit=5.0, stoppers=None):
+    eng = js.make_engine(store or FakeStore(), limit=limit, clock=Clock(step))
+    for kind, fn in (stoppers if stoppers is not None else {"speech": lambda j: js.CONFIRMED}).items():
+        assert eng.register(kind, fn) is None
+    return eng
+
+
+class InputContractTests(unittest.TestCase):
+    def test_limit_must_be_finite_float_in_range(self):
+        bad = (*HOSTILE_NUMBERS, 0.05, 60.5, 5, -1.0)
+        each(self, bad, lambda v: self.assertEqual(js.make_engine(FakeStore(), limit=v), js.Refused("bad limit")))
+        for ok in (0.1, 5.0, 60.0):
+            self.assertIsInstance(js.make_engine(FakeStore(), limit=ok), js.StopEngine)
+
+    def test_bad_store_or_clock_refused(self):
+        self.assertEqual(js.make_engine(object()), js.Refused("bad argument"))
+        self.assertEqual(js.make_engine(FakeStore(), clock=1.0), js.Refused("bad argument"))
+        unreadable = FakeStore()
+        unreadable.load = lambda: jr.Refused("io")
+        self.assertEqual(js.make_engine(unreadable), js.Refused("marks_unreadable"))
+        raising = FakeStore()
+        raising.load = lambda: 1 / 0
+        self.assertEqual(js.make_engine(raising), js.Refused("marks_unreadable"))
+        self.assertEqual(js.make_engine(FakeStore(marks=["../x"])), js.Refused("marks_unreadable"))
+
+    def test_ids_are_jobreg1_ids(self):
+        eng = engine()
+        self.assertIsNone(eng.start(job("r")))
+        bad = [v for v in (*HOSTILE_TEXT, *HOSTILE_NUMBERS, "", "a" * 65, [], {}) if not jr._id_ok(v)]  # "1" is a JOBREG1 id
+        each(self, bad, lambda v: (
+            self.assertIsInstance(eng.stop(v), js.Refused),
+            self.assertIsInstance(eng.add_continuation(v, "r", lambda: js.CONFIRMED), js.Refused),
+            self.assertIsInstance(eng.add_continuation("c", v, lambda: js.CONFIRMED), js.Refused),
+            self.assertIsInstance(eng.finish(v), js.Refused),
+        ))
+        self.assertEqual(eng.stop("nope"), js.Refused("unknown job"))
+        self.assertEqual(eng.start("r2"), js.Refused("not a job"))
+        self.assertEqual(eng.start(jr.Job("../r", "speech", "t", "running", None, True, 1, None)), js.Refused("bad id"))
+        self.assertEqual(eng.start(job("r")), js.Refused("duplicate id"))
+        self.assertEqual(eng.start(job("k", parent="ghost")), js.Refused("unknown parent"))
+        ended = jr.make_job("d", "speech", "t", "done", None, True, 1, 2)
+        self.assertEqual(eng.start(ended), js.Refused("not running"))
+
+    def test_register_refuses_unknown_kind_and_non_callable(self):
+        eng = engine()
+        each(self, (*HOSTILE_TEXT, *HOSTILE_NUMBERS, "unknown_kind"), lambda v: self.assertEqual(
+            eng.register(v, lambda j: js.CONFIRMED), js.Refused("unknown kind")))
+        self.assertEqual(eng.register("speech", "not callable"), js.Refused("not callable"))
+        self.assertIsNone(eng.start(job("r")))
+        self.assertEqual(eng.add_continuation("c", "r", None), js.Refused("not callable"))
+        self.assertEqual(eng.add_continuation("r", "r", lambda: 0), js.Refused("duplicate id"))
+
+    def test_job_cap(self):
+        eng = engine()
+        with unittest.mock.patch.object(jr, "JOB_CAP", 2):
+            self.assertIsNone(eng.start(job("r")))
+            self.assertIsNone(eng.add_continuation("c", "r", lambda: js.CONFIRMED))
+            self.assertEqual(eng.start(job("k", parent="r")), js.Refused("too many jobs"))
+            self.assertEqual(eng.add_continuation("c2", "r", lambda: 0), js.Refused("too many jobs"))
+
+
+class StopTests(unittest.TestCase):
+    def test_mark_write_failure_calls_no_stopper(self):
+        for fail in ("raise", "refuse"):
+            calls = []
+            eng = engine(FakeStore(fail), stoppers={"speech": calls.append})
+            eng.start(job("r"))
+            eng.add_continuation("c", "r", lambda: calls.append("c"))
+            res = eng.stop("r")
+            self.assertEqual((res.state, res.reason, res.items), ("stop_failed", "mark_write_failed", ()))
+            self.assertEqual(calls, [])
+            self.assertIsNone(eng.start(job("r2", parent="r")))  # no mark: not refused
+
+    def test_depth_first_children_and_continuations_then_root(self):
+        order = []
+        stop = lambda j: order.append(j.id) or js.CONFIRMED  # noqa: E731
+        store = FakeStore()
+        eng = engine(store, stoppers={"speech": stop, "brain_turn": stop})
+        eng.start(job("r", kind="brain_turn"))
+        eng.start(job("a", parent="r"))
+        eng.start(job("a1", parent="a"))
+        eng.start(job("b", parent="r"))
+        eng.start(job("other"))
+        eng.add_continuation("retry", "a", lambda: order.append("retry") or js.CONFIRMED)
+        eng.add_continuation("sched", "r", lambda: order.append("sched") or js.CONFIRMED)
+        res = eng.stop("a1")  # any job id stops its whole root
+        self.assertEqual(order, ["sched", "retry", "a1", "a", "b", "r"])
+        self.assertEqual((res.root, res.state, res.reason), ("r", "stopped", None))
+        self.assertEqual(store.marks, ["r"])
+        states = eng.states()
+        self.assertEqual(states["other"], "running")
+        self.assertTrue(all(states[i] == "stopped" for i in ("r", "a", "a1", "b", "retry", "sched")))
+
+    def test_start_under_marked_root_refused(self):
+        eng = engine()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.stop("r")
+        self.assertEqual(eng.start(job("n", parent="a")), js.Refused("stopped_root"))
+        self.assertEqual(eng.start(job("r2", parent="r")), js.Refused("stopped_root"))
+        self.assertEqual(eng.add_continuation("c", "a", lambda: 0), js.Refused("stopped_root"))
+        self.assertEqual(eng.finish("a"), None)
+        self.assertEqual(eng.finish("a"), js.Refused("unknown job"))
+        loaded = engine(FakeStore(marks=["r"]))  # the mark is durable: a new engine refuses too
+        self.assertEqual(loaded.start(job("r")), js.Refused("stopped_root"))
+
+    def test_pending_confirmation_is_stopping(self):
+        eng = engine(stoppers={"speech": lambda j: js.PENDING if j.id == "a" else js.CONFIRMED})
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        res = eng.stop("r")
+        self.assertEqual((res.state, res.reason), ("stopping", None))
+        self.assertEqual(eng.states()["a"], "stopping")
+
+    def test_failures_are_stop_failed_never_stopped(self):
+        cases = {
+            "refused": lambda j: js.Refused("busy"),
+            "stopper_error": lambda j: 1 / 0,
+            "unknown_answer": lambda j: True,
+        }
+        for reason, fn in cases.items():
+            eng = engine(stoppers={"speech": fn})
+            eng.start(job("r"))
+            res = eng.stop("r")
+            self.assertEqual((res.state, res.reason), ("stop_failed", reason))
+            self.assertEqual(eng.states()["r"], "stop_failed")
+        eng = engine()
+        eng.start(job("r", stoppable=False))
+        self.assertEqual(eng.stop("r").reason, "not_stoppable")
+        eng = engine(stoppers={"speech": lambda j: js.CONFIRMED})
+        eng.start(job("r"))
+        eng.add_continuation("c", "r", lambda: jr.Refused("no"))
+        res = eng.stop("r")
+        self.assertEqual((res.state, res.reason, res.items[0]), ("stop_failed", "refused",
+                                                                 js.Outcome("c", "stop_failed", "refused")))
+
+    def test_missing_stopper_fails_but_others_still_stopped(self):
+        eng = engine()  # only "speech" has a stopper
+        eng.start(job("r"))
+        eng.start(job("a", parent="r", kind="dictation"))
+        eng.start(job("b", parent="r"))
+        res = eng.stop("r")
+        self.assertEqual((res.state, res.reason), ("stop_failed", "no_stopper"))
+        self.assertEqual(eng.states(), {"r": "stopped", "a": "stop_failed", "b": "stopped"})
+
+    def test_hanging_stopper_abandoned_after_limit(self):
+        release = threading.Event()
+        try:
+            hang = lambda j: release.wait() and js.CONFIRMED if j.id == "a" else js.CONFIRMED  # noqa: E731
+            eng = engine(step=0.5, limit=30.0, stoppers={"speech": hang})
+            eng.start(job("r"))
+            eng.start(job("a", parent="r"))
+            res = eng.stop("r")
+            self.assertEqual((res.state, res.reason), ("stop_failed", "timeout"))
+            self.assertEqual(res.items, (js.Outcome("a", "stop_failed", "timeout"), js.Outcome("r", "stopped", None)))
+        finally:
+            release.set()
+
+    def test_already_stopped_root_is_noop(self):
+        calls, store = [], FakeStore()
+        eng = engine(store, stoppers={"speech": lambda j: calls.append(j.id) or js.CONFIRMED})
+        eng.start(job("r"))
+        eng.add_continuation("c", "r", lambda: calls.append("c") or js.CONFIRMED)
+        first, second = eng.stop("r"), eng.stop("r")
+        self.assertEqual((second.state, second.items), ("stopped", ()))
+        self.assertEqual(first.state, "stopped")
+        self.assertEqual((calls, store.marks), (["c", "r"], ["r"]))
+        self.assertEqual(engine(FakeStore(marks=["gone"])).stop("gone").state, "stopped")
+
+    def test_two_windows_one_mark_same_result(self):
+        entered, release, store = threading.Event(), threading.Event(), FakeStore()
+
+        def slow(j):
+            entered.set()
+            release.wait(10)
+            return js.CONFIRMED
+
+        eng = engine(store, stoppers={"speech": slow})
+        eng.start(job("r"))
+        results = []
+        first = threading.Thread(target=lambda: results.append(eng.stop("r")))
+        first.start()
+        self.assertTrue(entered.wait(10))
+        second = threading.Thread(target=lambda: results.append(eng.stop("r")))
+        second.start()
+        second.join(0.2)  # the second window waits on the first stop
+        release.set()
+        first.join(10)
+        second.join(10)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0].state, "stopped")
+        self.assertEqual(store.marks, ["r"])
+
+    def test_stop_deletes_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp, "output.txt")
+            out.write_text("result", encoding="utf-8")
+            eng = engine(jr.FileStopMarkStore(tmp))
+            eng.start(job("r"))
+            self.assertEqual(eng.stop("r").state, "stopped")
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["job_stops.jsonl", "output.txt"])
+            self.assertEqual(out.read_text(encoding="utf-8"), "result")
+            self.assertEqual(jr.FileStopMarkStore(tmp).load(), {"r"})
+
+
+class RaceTests(unittest.TestCase):
+    def test_start_stop_race_leaves_nothing_running(self):
+        for rep in range(200):
+            eng = engine()
+            eng.start(job("r"))
+            gate = threading.Barrier(2)
+            seen = []
+
+            def starter():
+                gate.wait()
+                for n in range(20):
+                    if eng.start(job(f"k{n}", parent="r")) == js.Refused("stopped_root"):
+                        return
+
+            def stopper():
+                gate.wait()
+                seen.append(eng.stop("r"))
+                seen.append(eng.states())
+
+            threads = [threading.Thread(target=starter), threading.Thread(target=stopper)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+            with self.subTest(rep=rep):
+                self.assertEqual(seen[0].state, "stopped")
+                self.assertNotIn("running", seen[1].values())
+                self.assertNotIn("running", eng.states().values())
+
+
+class BoundaryTests(unittest.TestCase):
+    def test_no_telegram_module_imports_job_stop(self):
+        mods = [*ROOT.joinpath("jarvis").rglob("telegram_*.py"), *ROOT.joinpath("jarvis").rglob("talk_tg_*.py")]
+        self.assertTrue(mods)
+        for path in mods:
+            with self.subTest(path=path.name):
+                self.assertNotIn("job_stop", path.read_text(encoding="utf-8"))
+
+    def test_source_rules(self):
+        src = ROOT.joinpath("jarvis", "job_stop.py").read_text(encoding="utf-8")
+        self.assertNotIn("def heartbeat", src)
+        self.assertNotIn("project_folders", src)
+        self.assertNotIn("talk_redact", src)
+
+    def test_registry_refused_is_not_ours(self):
+        self.assertIsNot(js.Refused, jr.Refused)
+        with self.assertRaises(Exception):
+            js.Refused("x").reason = "y"
+
+
+if __name__ == "__main__":
+    unittest.main()

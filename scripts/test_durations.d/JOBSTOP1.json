@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_job_stop.InputContractTests": 1.0, "tests.test_job_stop.StopTests": 1.2, "tests.test_job_stop.RaceTests": 1.0, "tests.test_job_stop.BoundaryTests": 1.0}}
