@@ -54,7 +54,7 @@ class Service:
 
 
 def _no_home_dictation(talk):
-    """The real dictation part, but its stt.json is looked up under the temp root, never the real ~/.jarvis."""
+    """The real dictation part, but its engines.json is looked up under the temp root, never the real ~/.jarvis."""
     return dictation.default_transcriber(talk, home=str(Path(talk).parent))
 
 

@@ -8,9 +8,9 @@ tuple() snapshot are each one step, and a lost race only drops or re-reads an id
 import collections
 import time
 
+import jarvis.engine_conf as engine_conf
 import jarvis.engine_proc as engine_proc
 import jarvis.face.port as port
-import jarvis.face.service_config as service_config
 import jarvis.talk_stt as talk_stt
 
 _TRACKED = 2 * port.MAX_TRANSCRIPTS  # ids the queue may still answer; present() shows the last 8
@@ -28,9 +28,10 @@ def _warn(reason):
 
 
 def _engine(talk, home):
-    """The stt engine from the protected <home>/.jarvis/stt.json (read only; never talk/state/service.json,
-    spec A1/A3), or None: no file (silent) or a refused file or engine (one warning line, a code only)."""
-    stt, reason = service_config.load_stt(service_config.stt_path(home))
+    """The stt section of the protected <home>/.jarvis/engines.json (read only; never talk/state/service.json,
+    spec A1/A3), or None: no file or section (silent) or a refused file, section or engine (one warning line,
+    a code only)."""
+    stt, reason = engine_conf.load(engine_conf.engines_path(home))["stt"]
     if not reason and stt:
         venv, script, model_dir = stt
         args = ("--adapter", "faster_whisper", "--model-dir", model_dir, "--spool-root", str(talk / "stt"))
@@ -46,7 +47,7 @@ def _engine(talk, home):
 def default_transcriber(talk, home=None):
     """The queue on <talk>/stt with the configured engine; with none every upload is refused "no_engine".
     None when the queue cannot start. Never raises. The corrector stays None, as before this engine.
-    home: the profile folder holding .jarvis/stt.json; None = the user's own (tests always pass a temp one)."""
+    home: the profile folder holding .jarvis/engines.json; None = the user's own (tests always pass a temp one)."""
     try:
         engine = _engine(talk, home)
     except Exception:

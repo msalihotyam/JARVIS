@@ -177,7 +177,7 @@ class DictationTest(unittest.TestCase):
         names = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         self.assertFalse(any(isinstance(n, ast.ImportFrom) for n in ast.walk(tree)))
         self.assertEqual(names, {"collections", "time", "jarvis.face.port", "jarvis.talk_stt", "jarvis.engine_proc",
-                                 "jarvis.face.service_config"})  # STTENGINE1: the engine from the config
+                                 "jarvis.engine_conf"})  # STTENGINE1FIX2: the engine from engines.json
         # STTENGINE1: "faster_whisper" is now the worker's --adapter argument; a whisper import stays banned above
         for bad in ("send_text", "inbox", "local_service", "socket", "urllib", "http", "subprocess",
                     "environ", "def heartbeat", "project_folders", "import whisper", "vosk", "torch"):

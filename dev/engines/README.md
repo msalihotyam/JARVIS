@@ -28,3 +28,20 @@ Building a venv takes two steps. Lanes never do either step.
    After the install, it checks the result offline. The venv python runs `-I -c` and loads the worker's `ADAPTERS` table from `dev/engines/<engine>_worker.py`. The result is `passed`, or `skipped: worker missing` when the worker file does not exist.
 
 Exit codes: 0 done, 1 refused, 2 usage.
+
+## Engine selection (`engines.json`)
+
+The service picks an engine only from one file, `<home>\.jarvis\engines.json`, which the
+operator writes by hand; the service only reads it. Top-level keys are `stt` and `tts` only.
+A missing file or section leaves that engine off; a broken file turns every engine off with
+one `stt: no_engine <reason>` line. Every path is absolute, plain and link-free:
+
+```
+{
+  "stt": {
+    "python": "C:\\<venv>\\Scripts\\python.exe",
+    "script": "C:\\<repo>\\dev\\engines\\stt_worker.py",
+    "model_dir": "C:\\<models>\\<stt-model>"
+  }
+}
+```

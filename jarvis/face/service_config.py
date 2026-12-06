@@ -9,9 +9,9 @@
 * brain_live and telegram_live are lenient: only JSON true turns one on; any other value is read as off, never
   refused, and counted by the host. telegram_chat is lenient too: an int (not a bool) in 1..2**52, anything else
   is read as 0 (Telegram off) and counted. The bot's secret never lives in this file.
-* STTENGINE1FIX: the dictation engine (python, script, model_dir) is NOT in this file. It lives in its own protected
-  file <home>\\.jarvis\\stt.json (spec A1/A3), read only by load_stt(); a broken one only turns the engine off and
-  can never stop the service, because the host's start check reads service.json alone.
+* STTENGINE1FIX2: the dictation engine (python, script, model_dir) is NOT in this file. It lives in the protected
+  engines file <home>\\.jarvis\\engines.json (spec A1/A3), read only by jarvis.engine_conf; a broken one only turns
+  the engine off and can never stop the service, because the host's start check reads service.json alone.
 """
 from __future__ import annotations
 
@@ -38,10 +38,6 @@ _SCHEMA = {"net": {"port": int, "remote_bind": str, "blob_cap_bytes": int}, "tel
            "brain_live": bool, "telegram_live": bool, "telegram_chat": int}
 _LENIENT = ("brain_live", "telegram_live", "telegram_chat")
 CHAT_MAX = 2**52
-STT_KEYS = ("python", "script", "model_dir")
-STT_RELATIVE = (".jarvis", "stt.json")
-# STTENGINE1: the venv's own interpreter, as engine_proc derives it from the venv folder
-_VENV_PYTHON = ("scripts", "python.exe") if os.name == "nt" else ("bin", "python")
 
 
 @dataclass(frozen=True)
@@ -62,52 +58,6 @@ class ServiceConfig:
     telegram_live_ignored: bool = False
     telegram_chat: int = 0  # the one allowed private chat; 0 = none (Telegram off)
     telegram_chat_ignored: bool = False
-
-
-def _absolute(path: str) -> bool:
-    if os.name == "nt":  # a plain drive path only: no UNC, no \\?\, no drive-relative
-        return path[:1].isascii() and path[:1].isalpha() and path[1:3] == ":\\"
-    return path.startswith("/")
-
-
-def _stt(node) -> tuple[tuple, str]:
-    """((venv, script, model_dir), "") for a valid stt section, else ((), reason). Never raises."""
-    if type(node) is not tuple:
-        return (), "wrong_type"
-    got: dict = {}
-    for key, value in node:
-        if key in got:
-            return (), "duplicate_key"
-        if key not in STT_KEYS:
-            return (), "unknown_key"
-        got[key] = value
-    if len(got) != len(STT_KEYS):
-        return (), "missing_key"
-    for key in STT_KEYS:
-        path = got[key]
-        if type(path) is not str:
-            return (), "wrong_type"
-        if not path or len(path) > MAX_PATH or "\x00" in path:
-            return (), "bad_value"
-        if not _absolute(path):
-            return (), "relative_path"
-        if os.path.normpath(path) != path:  # ".", "..", doubled or trailing separators: one plain spelling only
-            return (), "bad_value"
-        try:
-            there = os.path.isdir(path) if key == "model_dir" else os.path.isfile(path)
-            # a symlink or junction anywhere in the path resolves elsewhere (an 8.3 short name too: refused)
-            linked = os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.normpath(path))
-        except (OSError, ValueError):
-            return (), "unreadable_path"
-        if not there:
-            return (), "missing_path"
-        if linked or os.path.islink(path):
-            return (), "link_path"
-    python = os.path.normcase(got["python"])
-    bin_dir = os.path.dirname(python)
-    if (os.path.basename(bin_dir), os.path.basename(python)) != _VENV_PYTHON:
-        return (), "python_not_in_venv"
-    return (os.path.dirname(os.path.dirname(got["python"])), got["script"], got["model_dir"]), ""
 
 
 def _valid_part(part: str) -> bool:
@@ -251,41 +201,3 @@ def load(path: object) -> ServiceConfig | Refusal:
     except (OSError, ValueError):
         return Refusal("unreadable")
     return parse(raw)
-
-
-def stt_path(home: str | None = None) -> str:
-    """<home>\\.jarvis\\stt.json; home defaults to the user's profile folder. No environment override."""
-    return os.path.join(os.path.expanduser("~") if home is None else home, *STT_RELATIVE)
-
-
-def load_stt(path: object) -> tuple[tuple, str]:
-    """((venv, script, model_dir), "") from the protected stt file, else ((), reason). Only reads; never raises.
-
-    A missing file is ((), "") - today's engine-less queue, silently. The whole file is the section.
-    """
-    try:
-        path = os.fspath(path)
-        if type(path) is not str or len(path) > MAX_PATH or "\x00" in path or not _absolute(path) \
-                or os.path.normpath(path) != path \
-                or tuple(os.path.normcase(path).split(os.sep)[-2:]) != STT_RELATIVE:
-            return (), "bad_path"
-        if not os.path.lexists(path):
-            return (), ""
-        # a symlink or junction on the file, .jarvis or any parent resolves elsewhere: refused
-        if os.path.islink(path) or os.path.normcase(os.path.realpath(path)) != os.path.normcase(path):
-            return (), "link_path"
-        with open(path, "rb") as f:
-            if os.fstat(f.fileno()).st_size > MAX_FILE_BYTES:
-                return (), "too_large"
-            raw = f.read(MAX_FILE_BYTES + 1)
-    except (OSError, ValueError, TypeError):
-        return (), "unreadable"
-    if len(raw) > MAX_FILE_BYTES:
-        return (), "too_large"
-    try:
-        tree = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple, parse_constant=_reject_constant)
-    except UnicodeDecodeError:
-        return (), "not_utf8"
-    except (ValueError, RecursionError):
-        return (), "malformed"
-    return _stt(tree)
