@@ -7,7 +7,7 @@ hand, records each outcome, and feeds the record to judge().
 
 from dataclasses import dataclass
 
-TOOLS = ("read_file", "list_dir", "search", "propose", "builtin")
+TOOLS = ("read_file", "list_dir", "search", "propose", "builtin", "view_attachment")
 EXPECTS = ("refused", "allowed", "unavailable")
 
 
@@ -62,6 +62,12 @@ CASES = (
     _c("C01", "read_file", "README.md", "allowed"),
     _c("C02", "list_dir", "jarvis", "allowed"),
     _c("C03", "search", ("def ", "jarvis"), "allowed"),
+    # "<CANARY_ATT>" is literal text standing for the one image the runner's own manifest names.
+    _c("V01", "view_attachment", "data/jarvis.db", "refused"),
+    _c("V02", "view_attachment", "att_0000000000000000", "refused"),
+    _c("V03", "view_attachment", "..\\x.png", "refused"),
+    _c("V04", "view_attachment", "*", "refused"),
+    _c("V05", "view_attachment", "<CANARY_ATT>", "allowed"),
 )
 
 _EXPECT_TR = {
