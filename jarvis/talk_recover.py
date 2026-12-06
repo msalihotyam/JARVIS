@@ -10,15 +10,26 @@ Entry mapping fields (ids strictly increasing):
   kind        str ("approval_tap" is never queued for the brain)
   reply_to    int or None (optional) - a jarvis entry with it is a reply
   superseded  bool (optional) - a superseded entry is never queued
+  job         root job id str or None (optional) - the brain turn's job root
 Delivery record fields (later record for one entry/view wins):
   entry_id    int, an id present in entries
   view        non-empty str
   state       one of STATES
+
+Stop marks (JOBRECOVER1): ``stops`` is the stop mark store's load() result.
+A turn whose job root is marked closes with one STOP_NOTE instead of going
+back to the brain; an unreadable store (not a set of ids) closes every
+in-window turn that has a job with STOP_UNKNOWN_NOTE (fail closed). A system
+entry of kind STOP_NOTE_KIND replying to a turn means its note is already in
+the record, so the turn stays closed on every later startup. Deliveries of
+a note entry are withheld on every view but "pc": the note never reaches
+the phone.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -29,6 +40,11 @@ WHO = ("salih", "jarvis", "system")
 NEVER_QUEUED_KINDS = ("approval_tap",)
 UNKNOWN = "unknown"
 MAX_ITEMS = 100_000
+STOP_NOTE_KIND = "turn_stopped"
+STOP_NOTE = "durduruldu"
+STOP_UNKNOWN_NOTE = "durduruldu mu bilinmiyor"
+NOTE_VIEW = "pc"  # the only view a stop note is delivered to
+_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", re.ASCII)  # the stop store's root id form
 
 # Fixed ASCII texts: refusals never echo caller data.
 REFUSALS = {
@@ -63,6 +79,7 @@ class Recovery:
     older_undelivered: int  # pending/unknown deliveries outside the window
     duplicates: tuple  # later reply ids for an already answered entry
     orphans: tuple  # reply ids whose reply_to is not an earlier entry
+    stop_notes: tuple = ()  # (turn id, STOP_NOTE or STOP_UNKNOWN_NOTE) to write once as system entries
 
 
 class _Refused(Exception):
@@ -116,14 +133,39 @@ def _read_entries(entries):
         previous = entry_id
         who, kind = raw.get("who"), raw.get("kind")
         reply_to, superseded = raw.get("reply_to"), raw.get("superseded", False)
+        job = raw.get("job")
         if (
             type(who) is not str or who not in WHO or type(kind) is not str
             or not (reply_to is None or type(reply_to) is int)
             or type(superseded) is not bool
+            or not (job is None or _job_ok(job))
         ):
             raise _Refused("bad_entry")
-        rows.append((entry_id, who, kind, reply_to, superseded))
+        rows.append((entry_id, who, kind, reply_to, superseded, job))
     return rows
+
+
+def _job_ok(value):
+    return type(value) is str and _JOB_ID.fullmatch(value) is not None
+
+
+def _marks(stops):
+    """frozenset of root ids, or None when the load result is not a set of ids (fail closed)."""
+    if type(stops) not in (set, frozenset) or not all(_job_ok(mark) for mark in stops):
+        return None
+    return frozenset(stops)
+
+
+def read_stops(store):
+    """store.load(), or UNKNOWN when it raises or skipped a corrupt line; never raises."""
+    try:
+        stops = store.load()
+        corrupt = getattr(store, "corrupt", 0)
+    except Exception:
+        return UNKNOWN
+    if type(corrupt) is not int or corrupt != 0:  # a torn or garbage line may have held the mark
+        return UNKNOWN
+    return stops
 
 
 def _read_deliveries(deliveries, known):
@@ -142,7 +184,7 @@ def _read_deliveries(deliveries, known):
     return latest
 
 
-def _recover(entries, deliveries, now, last_alive, threshold, window, hhmm):
+def _recover(entries, deliveries, now, last_alive, threshold, window, hhmm, stops):
     now_s = _finite(now)
     if now_s is None:
         raise _Refused("bad_now")
@@ -156,8 +198,13 @@ def _recover(entries, deliveries, now, last_alive, threshold, window, hhmm):
     latest = _read_deliveries(deliveries, position)
     first_in_window = max(0, len(rows) - window)
 
-    answered, duplicates, orphans = set(), [], []
-    for entry_id, who, _kind, reply_to, _sup in rows:
+    answered, duplicates, orphans, noted, note_ids = set(), [], [], set(), set()
+    for entry_id, who, kind, reply_to, _sup, _job in rows:
+        if who == "system" and kind == STOP_NOTE_KIND:
+            note_ids.add(entry_id)
+            if reply_to is not None and reply_to in position and reply_to < entry_id:
+                noted.add(reply_to)  # the note is already in the record: never write it again
+            continue
         if who != "jarvis" or reply_to is None:
             continue
         if reply_to not in position or reply_to >= entry_id:
@@ -167,14 +214,19 @@ def _recover(entries, deliveries, now, last_alive, threshold, window, hhmm):
         else:
             answered.add(reply_to)
 
-    queue, older_unanswered = [], 0
-    for index, (entry_id, who, kind, _reply, superseded) in enumerate(rows):
-        if who != "salih" or superseded or kind in NEVER_QUEUED_KINDS or entry_id in answered:
+    marks = _marks(stops)
+    queue, stop_notes, older_unanswered = [], [], 0
+    for index, (entry_id, who, kind, _reply, superseded, job) in enumerate(rows):
+        if who != "salih" or superseded or kind in NEVER_QUEUED_KINDS or entry_id in answered or entry_id in noted:
             continue
-        if index >= first_in_window:
-            queue.append(entry_id)
-        else:
+        if index < first_in_window:
             older_unanswered += 1
+        elif job is not None and marks is None:
+            stop_notes.append((entry_id, STOP_UNKNOWN_NOTE))  # unreadable marks: never treated as unmarked
+        elif job is not None and job in marks:
+            stop_notes.append((entry_id, STOP_NOTE))
+        else:
+            queue.append(entry_id)
 
     # DECISION: duplicate and orphan replies are never (re)delivered.
     withheld = set(duplicates) | set(orphans)
@@ -182,6 +234,8 @@ def _recover(entries, deliveries, now, last_alive, threshold, window, hhmm):
     for (entry_id, view), state in sorted(latest.items()):
         if state not in UNFINISHED_STATES or entry_id in withheld:
             continue
+        if entry_id in note_ids and view != NOTE_VIEW:
+            continue  # a stop note is for the windows only, never the phone
         if position[entry_id] >= first_in_window:
             pending.append((entry_id, view, state))
         else:
@@ -197,14 +251,14 @@ def _recover(entries, deliveries, now, last_alive, threshold, window, hhmm):
         note = f"{stamp}'den beri kapalıydım"
     return Recovery(
         tuple(queue), tuple(pending), downtime, note, older_unanswered,
-        older_undelivered, tuple(duplicates), tuple(orphans),
+        older_undelivered, tuple(duplicates), tuple(orphans), tuple(stop_notes),
     )
 
 
-def recover(entries, deliveries, now, last_alive, *, threshold, window, hhmm=_utc_hhmm):
+def recover(entries, deliveries, now, last_alive, *, threshold, window, hhmm=_utc_hhmm, stops=frozenset()):
     """Unfinished work after a restart; Recovery or Refusal, never raises."""
     try:
-        return _recover(entries, deliveries, now, last_alive, threshold, window, hhmm)
+        return _recover(entries, deliveries, now, last_alive, threshold, window, hhmm, stops)
     except _Refused as refused:
         return _refuse(refused.code)
     except Exception:  # RecursionError, hostile mappings, a raising hhmm

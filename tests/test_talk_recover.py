@@ -2,6 +2,7 @@
 
 import ast
 import copy
+import tempfile
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -194,6 +195,149 @@ class PurityTests(unittest.TestCase):
                 self.assertTrue(code.isascii() and text.isascii() and text.isprintable(), code)
                 refusal = tr._refuse(code)
                 print(refusal.code, refusal.text)
+
+
+class RefusedLike:
+    """Stands in for the stop store's Refused(reason): anything but a set of ids."""
+
+    def __init__(self, reason):
+        self.reason = reason
+
+
+class FakeStore:
+    def __init__(self, result=frozenset(), corrupt=0, exc=None):
+        self.result, self.corrupt, self.exc = result, corrupt, exc
+
+    def load(self):
+        if self.exc is not None:
+            raise self.exc
+        return self.result
+
+
+def note(id_, turn):
+    return entry(id_, "system", kind=tr.STOP_NOTE_KIND, reply_to=turn)
+
+
+class StopAcceptanceTests(unittest.TestCase):
+    """JOBRECOVER1: a stopped brain turn is closed, never re-queued."""
+
+    def test_1_marked_turn_not_requeued(self):
+        got = run([entry(1, job="r1"), entry(2, job="r2")], stops={"r1"})
+        self.assertEqual(got.brain_queue, (2,))
+        self.assertEqual(got.stop_notes, ((1, tr.STOP_NOTE),))
+        self.assertEqual(tr.STOP_NOTE, "durduruldu")
+
+    def test_2_one_note_and_second_startup_writes_none(self):
+        log = [entry(1, job="r1")]
+        first = run(log, stops={"r1"})
+        self.assertEqual(first.stop_notes, ((1, tr.STOP_NOTE),))
+        log.append(note(2, 1))  # the writer recorded the note
+        for stops in ({"r1"}, frozenset(), tr.UNKNOWN, RefusedLike("io")):
+            got = run(log, stops=stops)
+            self.assertEqual((got.brain_queue, got.stop_notes), ((), ()), stops)
+
+    def test_2_note_closes_only_an_earlier_existing_turn(self):
+        log = [note(1, 3), entry(3, job="r1"), note(4, 99)]
+        self.assertEqual(run(log, stops={"r1"}).stop_notes, ((3, tr.STOP_NOTE),))
+
+    def test_3_unmarked_turns_recovered_as_before(self):
+        log = [entry(1), entry(2, "jarvis", reply_to=1), entry(3, job="r3"), entry(4)]
+        before = run(log)
+        self.assertEqual(before.brain_queue, (3, 4))
+        self.assertEqual(before.stop_notes, ())
+        for stops in (frozenset(), {"other"}, frozenset({"r9"})):
+            self.assertEqual(run(log, stops=stops), before, stops)
+        self.assertEqual(run([entry(1)], stops=tr.UNKNOWN).brain_queue, (1,))  # no job: never stopped
+
+    def test_3_answered_marked_turn_stays_answered(self):
+        got = run([entry(1, job="r1"), entry(2, "jarvis", reply_to=1)], stops={"r1"})
+        self.assertEqual((got.brain_queue, got.stop_notes), ((), ()))
+
+    def test_out_of_window_marked_turn_only_counted(self):
+        got = run([entry(1, job="r1"), entry(2)], stops={"r1"}, window=1)
+        self.assertEqual((got.brain_queue, got.stop_notes, got.older_unanswered), ((2,), (), 1))
+
+
+class StopInputContractTests(unittest.TestCase):
+    """GİRDİ: the store's load() result (set or Refused); anything else fails closed."""
+
+    def test_refused_or_non_set_is_unknown_note(self):
+        def check(stops):
+            got = run([entry(1, job="r1"), entry(2)], stops=stops)
+            self.assertEqual(got.brain_queue, (2,))
+            self.assertEqual(got.stop_notes, ((1, tr.STOP_UNKNOWN_NOTE),))
+
+        bad = [RefusedLike("io"), RefusedLike("too large"), tr.UNKNOWN, None, ["r1"], ("r1",), {"r1": 1},
+               {1}, {None}, {""}, {"x" * 65}]
+        adv.each(self, bad + [{t} for t in adv.HOSTILE_TEXT if not tr._job_ok(t)], check)
+
+    def test_read_stops_fails_closed(self):
+        self.assertEqual(tr.read_stops(FakeStore({"r1"})), {"r1"})
+        for store in (FakeStore({"r1"}, corrupt=1), FakeStore({"r1"}, corrupt="0"),
+                      FakeStore({"r1"}, corrupt=None), FakeStore(exc=OSError()),
+                      FakeStore(exc=RecursionError()), object()):
+            self.assertEqual(tr.read_stops(store), tr.UNKNOWN, store)
+
+    def test_real_mark_file_bytes(self):
+        from jarvis import job_registry as jr
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = jr.FileStopMarkStore(tmp)
+            path = Path(tmp) / jr.STOPS_FILE
+            self.assertEqual(tr.read_stops(store), set())  # absent file: nothing stopped
+            self.assertEqual(run([entry(1, job="r1")], stops=tr.read_stops(store)).brain_queue, (1,))
+            self.assertIsNone(store.append("r1"))
+            got = run([entry(1, job="r1")], stops=tr.read_stops(store))
+            self.assertEqual(got.stop_notes, ((1, tr.STOP_NOTE),))
+            for raw in (b'{"root":"r1"}\n{"root":"r', b'{"root":"r1"}\n\xff\xfe\n', b"garbage\n"):
+                path.write_bytes(raw)
+                got = run([entry(1, job="r1"), entry(2, job="r2")], stops=tr.read_stops(store))
+                self.assertEqual(got.stop_notes, ((1, tr.STOP_UNKNOWN_NOTE), (2, tr.STOP_UNKNOWN_NOTE)), raw)
+            path.unlink()
+            path.mkdir()  # not a plain file -> Refused
+            got = run([entry(1, job="r1")], stops=tr.read_stops(store))
+            self.assertEqual(got.stop_notes, ((1, tr.STOP_UNKNOWN_NOTE),))
+
+    def test_hostile_job_field_refused(self):
+        bad = [v for v in adv.HOSTILE_TEXT if not tr._job_ok(v)] + ["", "x" * 65, "-a", 1, True, ["r1"]]
+        adv.each(self, bad, lambda v: self.assertEqual(run([entry(1, job=v)]).code, "bad_entry"))
+        self.assertEqual(run([entry(1, job="a" * 64)]).brain_queue, (1,))
+
+
+class StopNegativeTests(unittest.TestCase):
+    def test_1_broken_mark_file_is_not_unmarked(self):
+        got = run([entry(1, job="r1")], stops=tr.read_stops(FakeStore(set(), corrupt=1)))
+        self.assertEqual((got.brain_queue, got.stop_notes), ((), ((1, tr.STOP_UNKNOWN_NOTE),)))
+
+    def test_2_no_half_answer_text_in_result(self):
+        def check(text):
+            got = run([entry(1, job="r1", text=text + "HALF-ANSWER-MARKER")], stops={"r1"})
+            self.assertNotIn("HALF-ANSWER-MARKER", repr(got))
+            self.assertEqual(got.stop_notes, ((1, tr.STOP_NOTE),))
+
+        adv.each(self, adv.HOSTILE_TEXT, check)
+        self.assertTrue(tr.STOP_NOTE.isascii() and tr.STOP_UNKNOWN_NOTE.isascii())
+
+    def test_3_note_never_delivered_to_the_phone(self):
+        log = [entry(1, job="r1"), note(2, 1), entry(3, "system")]
+        deliveries = [dlv(2, "telegram", "pending"), dlv(2, "pc", "pending"), dlv(2, "ui", "unknown"),
+                      dlv(3, "telegram", "pending")]
+        got = run(log, deliveries, stops={"r1"})
+        self.assertEqual(got.pending_deliveries, ((2, "pc", "pending"), (3, "telegram", "pending")))
+
+
+class StopRestartSetupTests(unittest.TestCase):
+    """GERÇEK KURULUM: service restarts twice; the windows see one note, the phone none."""
+
+    def test_two_restarts(self):
+        log = [entry(1, job="r1"), entry(2, job="r2")]
+        first = run(log, stops={"r1"})
+        self.assertEqual((first.brain_queue, first.stop_notes), ((2,), ((1, tr.STOP_NOTE),)))
+        log += [note(3, 1), entry(4, "jarvis", reply_to=2)]
+        deliveries = [dlv(3, "pc", "pending"), dlv(3, "telegram", "pending"), dlv(4, "telegram", "pending")]
+        second = run(log, deliveries, stops={"r1"})
+        self.assertEqual((second.brain_queue, second.stop_notes), ((), ()))
+        self.assertEqual(second.pending_deliveries, ((3, "pc", "pending"), (4, "telegram", "pending")))
 
 
 if __name__ == "__main__":
