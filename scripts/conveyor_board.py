@@ -370,8 +370,13 @@ def build(root, now, write_samples=True):
     own = []
     try:
         with open(samples_path, "rb") as fh:
-            fh.seek(max(0, fh.seek(0, 2) - SAMPLES_MAX_BYTES))   # tail only: a cut first line is skipped below
-            for line in fh.read().splitlines():
+            start = max(0, fh.seek(0, 2) - SAMPLES_MAX_BYTES)   # tail only
+            fh.seek(max(0, start - 1))
+            cut = start > 0 and fh.read(1) != b"\n"   # the tail starts mid-line
+            data = fh.read(SAMPLES_MAX_BYTES)   # bounded even if the file grows after the seek
+            if cut:
+                data = data[data.find(b"\n") + 1:] if b"\n" in data else b""   # drop the partial first line
+            for line in data.splitlines():
                 try:
                     o = json.loads(line.decode("utf-8"))   # undecodable bytes drop this line only
                 except (ValueError, RecursionError):
@@ -586,15 +591,18 @@ def build(root, now, write_samples=True):
         rec = lanes.get(sid)
         if rec is not None and rec.get("finished"):
             continue
-        members = []
+        members, all_done = [], True
         for d in as_list(s.get("depends_on")):
-            cid = clean_id(d) if isinstance(d, str) and not d.upper().startswith("INT") else None
-            if cid and d not in [m["id"] for m in members]:   # a blank id is dropped
+            if not isinstance(d, str) or d.upper().startswith("INT"):
+                continue
+            all_done = all_done and is_done(d)   # every member counts, blank or past the display cap too
+            cid = clean_id(d)
+            if cid and cid not in [m["id"] for m in members]:   # a blank id is not drawn
                 members.append({"id": cid, "state": member_state(d)})
         members = members[:MAX_MEMBERS]
         n_done = sum(1 for m in members if m["state"] == "done")
         waves.append({"id": clean_id(sid), "running": running(sid), "members": members,
-                      "done": n_done, "total": len(members), "ready": n_done == len(members)})
+                      "done": n_done, "total": len(members), "ready": all_done})
         if len(waves) >= MAX_WAVES:
             break
 

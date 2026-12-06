@@ -565,20 +565,24 @@ class HardeningTests(TreeCase):
         adversarial.each(self, ("", "  ", "\t"), one)
 
     def test_overflowing_pace_gives_no_rate_and_no_projection(self):
-        def one(pair):
-            lo, hi = pair
+        span_h = (board_mod.parse_time("2026-12-03T11:59:30") - board_mod.parse_time("2026-12-03T10:00:00")
+                  ).total_seconds() / 3600
+
+        def one(case):
+            lo, hi, rate = case
             pace = [{"event": "pace", "usage_pct": lo, "ts": "2026-12-03T10:00:00"},
                     {"event": "pace", "usage_pct": hi, "ts": "2026-12-03T11:59:30"}]
             (self.conv / "events.jsonl").write_text(
                 "\n".join(json.dumps(e) for e in [*EVENTS[:1], *pace]) + "\n", encoding="utf-8")
             usage = self.board()["usage"]
+            self.assertEqual(usage["rate_pct_per_h"], rate)   # BOARDPOL1 F10: rate and projection pinned per pair
             self.assertIsNone(usage["projected_pct_at_reset"])
-            rate = usage["rate_pct_per_h"]
-            self.assertTrue(rate is None or math.isfinite(rate), rate)
 
+        finite = round(1e308 / span_h, 2)   # the difference fits a float; only the projection overflows
+        self.assertTrue(math.isfinite(finite))
         # PANOBOARDHARD1FIX: 309-digit JSON ints each fit a float but their difference does not
-        adversarial.each(self, ((-1e308, 1e308), (0, 1e308), (-1e308, 40), (-10**308, 10**308),
-                                (-10**308, 1e308), (-1e308, 10**308)), one)
+        adversarial.each(self, ((-1e308, 1e308, None), (0, 1e308, finite), (-1e308, 40, finite),
+                                (-10**308, 10**308, None), (-10**308, 1e308, None), (-1e308, 10**308, None)), one)
 
     def test_overflowing_sample_pair_gives_no_rate(self):
         (self.conv / "events.jsonl").write_text("", encoding="utf-8")
@@ -619,8 +623,11 @@ class HardeningTests(TreeCase):
             self.assertEqual(board_mod.check(board), [])
             self.assertEqual(board["usage"]["rate_pct_per_h"], want["rate_pct_per_h"])
 
-        adversarial.each(self, (b"\xff\xfe\xfd", b'{"t": "2026-12-03T10:30:00+03:00", "pct": 25, "x": "\xc3"}',
-                                b"\xed\xa0\x80", b"\x80" * 70000), one)
+        # BOARDPOL1 F11: pct 5 after 20 reads as a quota reset, so admitting this record would change usage
+        record = b'{"t": "2026-12-03T10:30:00+03:00", "pct": 5, "x": "%s"}'
+        self.put_samples(self.SAMPLE_LINES[0] + b"\n" + record % b"\xc3\xa7" + b"\n" + self.SAMPLE_LINES[1] + b"\n")
+        self.assertNotEqual(self.board()["usage"], want)   # positive control: the valid-UTF-8 twin is admitted
+        adversarial.each(self, (b"\xff\xfe\xfd", record % b"\xc3", b"\xed\xa0\x80", b"\x80" * 70000), one)
 
     def test_samples_read_is_capped_to_the_tail(self):
         (self.conv / "events.jsonl").write_text("", encoding="utf-8")
@@ -631,6 +638,110 @@ class HardeningTests(TreeCase):
         self.put_samples(head + tail)
         with mock.patch.object(board_mod, "SAMPLES_MAX_BYTES", len(tail) + 50):
             self.assertEqual(self.board()["usage"], want)  # the 09:30 head sample is past the cap, never read
+
+
+class BoardPolishTests(TreeCase):
+    """BOARDPOL1: the samples tail read stays bounded and line-aligned; wave rows count the right members."""
+
+    TAIL = (b'{"t": "2026-12-03T10:00:00+03:00", "pct": 20}\n'
+            b'{"t": "2026-12-03T11:00:00+03:00", "pct": 30}\n')
+    RESET = b'{"t": "2026-12-03T10:30:00+03:00", "pct": 5}\n'   # after 20 this reads as a reset: changes usage
+
+    def setUp(self):
+        super().setUp()
+        (self.conv / "events.jsonl").write_text("", encoding="utf-8")
+
+    def usage(self, data):
+        Path(self.root, "build", "pano", "usage_samples.jsonl").write_bytes(data)
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board_mod.check(board), [])
+        return board["usage"]
+
+    def test_append_during_read_stays_under_the_cap(self):
+        want = self.usage(self.TAIL)
+        path = Path(self.root, "build", "pano", "usage_samples.jsonl")
+        real_open, reads = builtins.open, []
+
+        class Growing:   # appends a usage-changing line right after the reader finds EOF
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+            def seek(self, *args):
+                pos = self.fh.seek(*args)
+                if args == (0, 2):
+                    with real_open(path, "ab") as w:
+                        w.write(b'{"t": "2026-12-03T11:30:00+03:00", "pct": 90}\n' * 50)
+                return pos
+
+            def read(self, n=-1):
+                data = self.fh.read(n)
+                reads.append(len(data))
+                return data
+
+        def fake_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            return Growing(fh) if isinstance(file, (str, os.PathLike)) and Path(file) == path else fh
+
+        def one(head):
+            reads.clear()
+            path.write_bytes(head + self.TAIL)
+            with mock.patch.object(board_mod, "SAMPLES_MAX_BYTES", len(self.TAIL)), \
+                    mock.patch.object(board_mod, "open", fake_open, create=True):
+                board = board_mod.build(self.root, NOW, write_samples=False)
+            self.assertTrue(reads, "the samples file was not read through the proxy")
+            self.assertLessEqual(max(reads), len(self.TAIL), reads)
+            self.assertEqual(board["usage"], want)
+
+        adversarial.each(self, (b"", b"\n", b'{"t": "2026-12-03T09:00:00+03:00", "pct": 0}\n'), one)
+
+    def test_leading_partial_line_is_dropped_and_a_whole_line_is_kept(self):
+        want = self.usage(self.TAIL)
+        kept = self.usage(self.RESET + self.TAIL)
+        self.assertNotEqual(kept, want)   # positive control: the reset line changes usage when it is read whole
+        cap = len(self.RESET) + len(self.TAIL)
+        with mock.patch.object(board_mod, "SAMPLES_MAX_BYTES", cap):
+            # the cut lands on "{": the fragment is valid JSON but the line was cut, so it is dropped
+            self.assertEqual(self.usage(b"xxxx" + self.RESET + self.TAIL), want)
+            # the byte before the cut is a newline: the first line is whole and is kept
+            self.assertEqual(self.usage(b"zz\n" + self.RESET + self.TAIL), kept)
+
+    def put_wave(self, deps):
+        (self.conv / "backlog.json").write_text(json.dumps({"slices": [
+            {"id": "INT9", "title": "int nine", "approved": True, "depends_on": deps}]}), encoding="utf-8")
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board_mod.check(board), [])
+        return next(w for w in board["waves"] if w["id"] == "INT9")
+
+    def test_wave_dedup_compares_cleaned_ids(self):
+        def one(deps):
+            wave = self.put_wave(deps)
+            self.assertEqual([m["id"] for m in wave["members"]], ["DONE1"])
+            self.assertEqual(wave["total"], 1)
+
+        adversarial.each(self, ([" DONE1 ", "DONE1"], ["DONE1", " DONE1 "], [" DONE1 ", " DONE1 "],
+                                ["DONE1", "\tDONE1\t", "DONE1"]), one)
+
+    def test_wave_ready_counts_hidden_and_blank_members(self):
+        Path(self.root, "build", "reports", "D2.md").write_text("STATUS: PASS\n", encoding="utf-8")
+        with mock.patch.object(board_mod, "MAX_MEMBERS", 2):
+            wave = self.put_wave(["DONE1", "D2"])
+            self.assertTrue(wave["ready"])   # positive control: all members done
+            wave = self.put_wave(["DONE1", "D2", "RUN1"])   # RUN1 is past the display cap and still running
+            self.assertEqual((wave["done"], wave["total"]), (2, 2))
+            self.assertFalse(wave["ready"])
+
+        def one(blank):
+            wave = self.put_wave(["DONE1", blank])
+            self.assertEqual([m["id"] for m in wave["members"]], ["DONE1"])
+            self.assertFalse(wave["ready"])   # a blank dep is never done, as in the queue
+
+        adversarial.each(self, ("", "  ", "\t"), one)
 
 
 if __name__ == "__main__":
