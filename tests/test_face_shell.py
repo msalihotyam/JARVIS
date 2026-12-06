@@ -199,6 +199,9 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module == "math" and names == {"math"}
     if file_name == "topics_view.py":  # FACETOPICSVIEW1B: regex + the age phrase only
         return (module == "re" and names == {"re"}) or (module == "jarvis.face.timefmt" and names == {"ago"})
+    if file_name == "jobs_view.py":  # JOBVIEW1 gap-only
+        return {"collections.abc": {"Mapping"}, "dataclasses": {"dataclass"}, "unicodedata": {"unicodedata"},
+                "jarvis.job_registry": {"DONE_LIMIT", "Job", "View"}}.get(module) == names
     if file_name == "draft_insert.py":
         return module == "dataclasses"
     if file_name == "dict_bind.py":  # FACEDICTBIND1 gap-only: the draft_insert sibling plus dataclasses
