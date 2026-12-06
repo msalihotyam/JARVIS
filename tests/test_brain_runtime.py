@@ -815,8 +815,10 @@ class StaticTest(unittest.TestCase):
         # Acceptance 3: the cancel path (threading, ctypes, taskkill.exe) adds no package, no new jarvis module
         # and no outside executable; lazy imports inside functions count too (ast.walk sees them).
         # The program set is pinned too: the CLI lookup, the built argv and taskkill from System32 only.
+        # K51 a approved exactly one more module: jarvis.brain_turn_manifest (BRAINVIEWSRV1).
         self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")),
                          {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
+                          "jarvis.brain_turn_manifest",
                           "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"})
 
     def test_dependency_scan_catches_every_spelling(self):

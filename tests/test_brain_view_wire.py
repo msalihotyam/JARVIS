@@ -1,5 +1,5 @@
 """BRAINVIEWSRV1: the brain turn manifest around each ask() and the tool server's --turn/--att-root pair.
-Fake subprocess.run, fake attachment source and temp folders only; no process, CLI or network."""
+Fake subprocess.Popen, fake attachment source and temp folders only; no process, CLI or network."""
 
 import json
 import unittest
@@ -41,18 +41,19 @@ class WireTest(Base):
 
     def wired(self, source):
         port = br.build_port(self.config(), str(self.home), attachments=source)
-        patcher = mock.patch.object(br.subprocess, "run", side_effect=self.fake_run)
+        # Popen runner: FakeProc.communicate calls fake_run, so the manifest is read mid-turn as before.
+        patcher = mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen)
         patcher.start()
         self.addCleanup(patcher.stop)
         return port
 
-    def after(self):
+    def left(self):  # Base owns self.after (the Popen hook)
         return json.loads(self.manifest.read_bytes())
 
     def test_no_attachments_is_an_empty_list(self):  # N1
         self.wired(Source({})).ask(PACKET, "e1")
         self.assertEqual(self.seen, [{"version": 1, "turn": "e1", "attachments": []}])
-        self.assertEqual(self.after(), brain_turn_manifest.EMPTY)
+        self.assertEqual(self.left(), brain_turn_manifest.EMPTY)
 
     def test_documents_never_enter_and_jpg_is_jpeg(self):  # N2, N9
         kinds = ["pdf", "xlsx", "docx", "txt", "md", "csv", "json", "jpg", "png", "webp", "JPG", None, 5]
@@ -106,7 +107,7 @@ class WireTest(Base):
         self.outcome = OSError("boom")
         port.ask(PACKET, "e1")
         self.assertEqual(self.seen[0]["turn"], "e1")
-        self.assertEqual(self.after(), brain_turn_manifest.EMPTY)
+        self.assertEqual(self.left(), brain_turn_manifest.EMPTY)
 
     def test_unexcluded_paths_refuse_the_port(self):
         with mock.patch.object(brain_turn_manifest.brain_fs, "resolve", return_value=object()):

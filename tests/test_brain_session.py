@@ -321,7 +321,10 @@ class RefusalTest(Base):
     def mentions(paths):
         # BRAINRUNTIME1C grant: the runtime adapter is the one app user, exempt by its exact path only.
         runtime = Path(bs.__file__).parent / "brain_runtime.py"
-        return [p for p in paths if p.name != "brain_session.py" and p != runtime and "brain_session" in p.read_text(encoding="utf-8", errors="replace")]
+        # K51 a: the turn manifest uses only brain_session.Refused; exempt by its exact path only.
+        manifest = Path(bs.__file__).parent / "brain_turn_manifest.py"
+        return [p for p in paths if p.name != "brain_session.py" and p not in (runtime, manifest)
+                and "brain_session" in p.read_text(encoding="utf-8", errors="replace")]
 
     def test_nothing_in_app_imports_module(self):
         package = Path(bs.__file__).parent
