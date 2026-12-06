@@ -77,6 +77,7 @@ Item {
         implicitHeight: face.tokens.type_control_line + 2 * face.tokens.space_12
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
+        Accessible.onPressAction: tb.activated()
         Rectangle {
             anchors.centerIn: parent
             width: parent.width
@@ -460,9 +461,15 @@ Item {
                             Item {
                                 Layout.fillWidth: true
                             }
-                            ModeSwitch {
+                            TextButton {                                    // FACESPEAKBIND1B: one stop control, only while playing
+                                objectName: "susturButton"
+                                visible: face.speechAvailable === true && face.speaking === true
+                                label: "Sustur"
+                                onActivated: face.stopSpeaking()
+                            }
+                            ModeSwitch {                                    // K41: no speech engine, no selector
                                 objectName: "modeSwitch"
-                                visible: !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: Bitir + Vazgeç + Send only
+                                visible: face.speechAvailable === true && !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: Bitir + Vazgeç + Send only
                             }
                             SendButton {
                                 objectName: "sendButton"

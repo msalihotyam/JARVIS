@@ -24,6 +24,7 @@ Item {
     }
     property bool answerShown: false
     property real answerMinutes: 0
+    property string answerEntryId: ""           // FACESPEAKBIND1B: the strip's Sesli oku reads this entry
     property real boxHeight: 0
     property real stripWidth: 0
     signal answerOpened()
@@ -131,6 +132,7 @@ Item {
         onWidthChanged: dock.stripWidth = width
         sourceComponent: AnswerStrip {
             minutes: dock.answerMinutes
+            entryId: dock.answerEntryId
             onOpenAsked: dock.answerOpened()
         }
     }

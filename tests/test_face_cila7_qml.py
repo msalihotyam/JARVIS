@@ -380,7 +380,7 @@ class TalkTests(unittest.TestCase):
 
 class StaticTests(unittest.TestCase):
     def test_contract_and_banned_text(self):
-        for name, clickable in (("AnswerStrip.qml", ("answerOpen",)), ("RingDock.qml", ("ringMic",)),
+        for name, clickable in (("AnswerStrip.qml", ("answerRead", "answerOpen")), ("RingDock.qml", ("ringMic",)),
                                 ("RingWindow.qml", ("ringArea", "quitItem")), ("FaceWindow.qml", ())):
             with self.subTest(name=name):
                 text = read(name)

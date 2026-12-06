@@ -16,6 +16,8 @@ import jarvis.face.view as view  # noqa: E402
 import tests.adversarial as adversarial  # noqa: E402
 from tests.test_face_dictation import FakeTranscriber  # noqa: E402
 from tests.test_face_speak_out_qt import FakeFactory, wav  # noqa: E402
+from jarvis.face import outbox  # noqa: E402
+from tests import test_face_local_service as ls, test_face_speak_port as sp  # noqa: E402 - module aliases: no TestCase rerun
 
 APP = QGuiApplication.instance() or QGuiApplication([])
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -312,6 +314,28 @@ class RaceTests(unittest.TestCase):
 
     def test_other_first(self):
         self.run_order(("predator", "nitro"))
+
+
+class RebuildFlagTests(ls.Case):
+    """FACESPEAKBIND1B acceptance 5 (CLREV/CDX-FACESPEAKBIND1A): the flag survives the view rebuild that
+    set_mode and resize trigger (the rebuild lives in LocalService, which feeds FaceView)."""
+    STEPS = ({"name": "set_mode", "mode": "sesli"}, {"name": "resize", "size": "large"},
+             {"name": "set_mode", "mode": "yazili"}, {"name": "resize", "size": "ring"})
+
+    def flags_after_each_step(self, svc):
+        out = []
+        for cmd in self.STEPS:
+            self.assertIsNot(type(svc.send(cmd)), port.Refusal, cmd)
+            out.append([svc.view(device).speech_available for device in (None, sp.A, sp.B)])
+        return out
+
+    def test_flag_survives_set_mode_and_resize(self):
+        svc = self.service(speaker=sp.FakeSpeaker([]), said=[], outbox=outbox.Outbox(clock=lambda: 0.0),
+                           speak_wait=0.0)
+        self.assertEqual(self.flags_after_each_step(svc), [[True] * 3] * len(self.STEPS))
+
+    def test_no_speaker_stays_false_after_rebuild(self):
+        self.assertEqual(self.flags_after_each_step(self.service()), [[False] * 3] * len(self.STEPS))
 
 
 class StaticTests(unittest.TestCase):

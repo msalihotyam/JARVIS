@@ -138,6 +138,10 @@ class Face(QObject):
     def talkToggle(self, origin: str) -> None:
         self.calls.append(("talkToggle", origin))
 
+    @Slot(str)
+    def speakEntry(self, entry_id: str) -> None:
+        self.calls.append(("speakEntry", entry_id))
+
     @Slot()
     def talkCancel(self) -> None:
         self.calls.append(("talkCancel",))
@@ -597,7 +601,7 @@ class ReadingViewTests(unittest.TestCase):
         self.face.set_read_aloud(True)
         pump()
         self.click(self.one("readAloudButton"))
-        self.assertEqual(self.face.calls, [("copyText", "j0"), ("talkToggle", "j0")])
+        self.assertEqual(self.face.calls, [("copyText", "j0"), ("speakEntry", "j0")])   # FACESPEAKBIND1B
 
     def answer(self, index):                      # bring row `index` to the top: its button, blocks shown, label
         self.js(self.flick, f"positionViewAtIndex({index}, 0)")

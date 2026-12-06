@@ -118,11 +118,13 @@ Item {
             }
             TextButton {
                 objectName: "readAloudButton"
-                visible: face.readAloudAvailable === true   // its own flag: talkAvailable is dictation
+                // FACESPEAKBIND1B: Yazılı only; in Sesli mode the answer is read by itself
+                visible: face.readAloudAvailable === true && !(face.composer !== null && typeof face.composer === "object"
+                                                               && face.composer.mode === "sesli")
                 hitMin: turn.hitMin
                 icon: "readAloud"
                 label: qsTr("Sesli oku")
-                onActivated: face.talkToggle(turn.entryId)
+                onActivated: face.speakEntry(turn.entryId)
             }
         }
     }
@@ -141,6 +143,7 @@ Item {
         implicitHeight: hitMin
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
+        Accessible.onPressAction: button.activated()
         Text {
             id: caption
             x: button.lead
