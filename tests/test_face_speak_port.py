@@ -307,6 +307,34 @@ class SpeakServiceTests(ls.Case):  # F3, F4 N4/N5: LocalService speak_request / 
                 self.assertEqual((got["state"], got["ready"], got["error"]), (state, 0, error))
                 self.assertTrue(port.is_canonical_speech(got))
 
+    def _long(self, total):  # SPEAKPOL1 F10: a fake speaker of `total` chunks, the last one tagged
+        svc, fake, eid = self.speaking()
+
+        def chunk(device, job, i):
+            if fake.active.get(device) != job:
+                return SimpleNamespace(reason="stopped", ok=False)
+            if i >= total:
+                return SimpleNamespace(reason="no_chunk", ok=False)
+            return SimpleNamespace(index=i, audio=b"%d" % i, last=i == total - 1)
+        fake.chunk = chunk
+        with mock.patch.object(svc.outbox, "put", wraps=svc.outbox.put) as put:
+            self.ask(svc, eid, A)
+            self.settle(svc)
+        return svc.view(A).speech, [c.args[3] for c in put.call_args_list]
+
+    def test_more_than_255_chunks_end_too_large_without_index_255(self):  # SPEAKPOL1 F10, negative 2
+        speech, indexes = self._long(256)
+        self.assertEqual((speech["state"], speech["ready"], speech["error"]), ("too_large", 255, "too_large"))
+        self.assertEqual(indexes, list(range(255)))  # ready == chunks written; 255 never written
+        self.assertNotIn(255, indexes)
+        self.assertTrue(port.is_canonical_speech(speech))
+
+    def test_exactly_255_chunks_are_done(self):  # SPEAKPOL1 F10: the cap is not hit by a job that fits
+        speech, indexes = self._long(255)
+        self.assertEqual((speech["state"], speech["ready"], speech["error"]), ("done", 255, None))
+        self.assertEqual(indexes, list(range(255)))
+        self.assertTrue(port.is_canonical_speech(speech))
+
     def test_ended_pumps_are_not_kept(self):  # F6: nothing grows with each request
         svc, _fake, eid = self.speaking()
         for device in (A, B, A, B):

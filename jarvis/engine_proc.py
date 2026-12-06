@@ -303,6 +303,7 @@ class Engine:
         self._stopped = threading.Event()
         self._tail = collections.deque(maxlen=STDERR_LINES)
         self._failures, self._down_until = 0, None
+        self._closed = False
 
     def request(self, kind: str, payload: dict):
         try:  # serialized before any engine state or pipe is touched
@@ -329,10 +330,17 @@ class Engine:
             return []
 
     def close(self) -> None:
+        """Terminal: later requests refuse "engine_down" and never start a process. Idempotent, never raises."""
         with self._lock:
-            self._stop()
+            self._closed = True
+            try:
+                self._stop()
+            except Exception:  # noqa: BLE001 - a broken kill; the engine stays closed  # nosec B110 - close never raises
+                pass
 
     def _call(self, kind, body):
+        if self._closed:  # F3: no worker after close()
+            return Refused("engine_down")
         if self._down_until is not None:
             now = self._now()
             if now is None or now < self._down_until:

@@ -82,6 +82,12 @@ def _read(resp, cap, deadline):
         parts.append(chunk)
 
 
+def _why(exc):
+    """The str reason a ServiceUnavailable carries, or None for no args or a non-str first arg."""
+    why = exc.args[0] if exc.args else None
+    return why if type(why) is str and why else None
+
+
 def _decoded(decode, *args, **kwargs):
     try:
         return decode(*args, **kwargs)
@@ -192,8 +198,11 @@ class RemoteService:
                 return self._unpair(key)
             refusal, result = _decoded(wire.decode_command_response, data, pair_code=True)
         except ServiceUnavailable as exc:
-            if exc.args[0] in ("malformed", "too_large"):
+            why = _why(exc)
+            if why in ("malformed", "too_large"):
                 return face_port.Refusal("malformed")
+            if why is None:
+                return face_port.Refusal("unreachable")
             raise
         return refusal or result or face_port.Refusal("malformed")  # ok without a code is not a code
 
@@ -235,7 +244,7 @@ class RemoteService:
                 return self._unpair(key)
             return face_port.Refusal(_SPEECH_REFUSED.get(status, "status"))
         except ServiceUnavailable as exc:
-            return face_port.Refusal(exc.args[0])
+            return face_port.Refusal(_why(exc) or "unreachable")
         except Exception:  # noqa: BLE001 - a hostile answer or transport is a refusal, never an exception
             return face_port.Refusal("unreachable")
 

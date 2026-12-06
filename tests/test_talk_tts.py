@@ -552,3 +552,20 @@ class SpeechJobTest(unittest.TestCase):
     def test_bad_jobs_refused(self):
         for bad in (object(), 1, "x"):
             self.assertEqual(tts.Speaker(None, lambda: [], lambda t: None, jobs=bad), tts.Refusal("bad_config"))
+
+
+class UnstartedThreadTests(Base):  # SPEAKPOL1 F5, negative 3
+    def test_a_thread_that_never_started_is_never_joined(self):
+        class NoStart(threading.Thread):  # a real Thread: join() before start() raises RuntimeError
+            def start(self):
+                raise RuntimeError("cannot start")
+        sp = self.make(Engine())
+        with mock.patch.object(tts.threading, "Thread", NoStart):
+            self.assertEqual(sp.start("predator", self.ids["answer"]), tts.Refusal("engine_error"))
+        self.assertEqual([job.status for job in sp._jobs.values()], ["engine_error"])
+        self.assertIsInstance(sp.speak_stop("predator"), tts.Stopped)
+        self.clock.now += tts.TTL_SECONDS + 1  # _prune walks the unstarted job
+        started, _state = self.run_job(sp, "nitro", "answer")
+        self.assertIsInstance(started, tts.Started)
+        self.assertIsNone(sp.close())  # the unstarted thread is never joined
+        self.assertIsNone(sp.close())

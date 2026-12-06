@@ -664,3 +664,39 @@ urllib_request = net_client.urllib.request
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BareUnavailableTests(unittest.TestCase):  # SPEAKPOL1: no except site reads a missing or non-str reason
+    BARE = ((), (5,), (None,), ("",), (b"malformed",))
+
+    def service(self):
+        return net_client.RemoteService("127.0.0.1", 8765, KEY, opener=_Spy())
+
+    def test_pair_code_site(self):  # negative 4
+        for args in self.BARE:
+            with self.subTest(args=args):
+                svc = self.service()
+                svc._post = mock.Mock(side_effect=net_client.ServiceUnavailable(*args))
+                self.assertEqual(svc.submit({"name": "pair_code"}), face_port.Refusal("unreachable"))
+                svc._post.assert_called_once()
+        svc = self.service()
+        svc._post = mock.Mock(side_effect=net_client.ServiceUnavailable("too_large"))
+        self.assertEqual(svc.submit({"name": "pair_code"}), face_port.Refusal("malformed"))  # unchanged
+
+    def test_fetch_speech_site(self):  # negative 4
+        for args in self.BARE:
+            with self.subTest(args=args):
+                svc = self.service()
+                svc._call = mock.Mock(side_effect=net_client.ServiceUnavailable(*args))
+                self.assertEqual(svc.fetch_speech("a" * 32, 0), face_port.Refusal("unreachable"))
+                svc._call.assert_called_once()
+        svc = self.service()
+        svc._call = mock.Mock(side_effect=net_client.ServiceUnavailable("slow"))
+        self.assertEqual(svc.fetch_speech("a" * 32, 0), face_port.Refusal("slow"))  # unchanged
+
+    def test_why_reads_only_a_non_empty_str(self):  # the shared guard both sites use
+        each = [(net_client.ServiceUnavailable(*args), None) for args in self.BARE]
+        each += [(net_client.ServiceUnavailable("x", 1), "x")]
+        for exc, want in each:
+            with self.subTest(args=exc.args):
+                self.assertEqual(net_client._why(exc), want)

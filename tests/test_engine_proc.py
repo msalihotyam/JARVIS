@@ -702,6 +702,56 @@ class HardenUnitTests(unittest.TestCase):  # ENGINEPROC1HARD
         ep._close_job((object(), 1))  # no CloseHandle: swallowed
 
 
+class CloseTerminalTests(unittest.TestCase):  # SPEAKPOL1 F3
+    def engine(self):
+        return ep.Engine(Path("python"), Path("engine.py"), Path("venv"), (), 1.0, lambda: 0.0)
+
+    def test_request_after_close_is_refused_and_starts_no_process(self):
+        engine = self.engine()
+        with mock.patch.object(ep.subprocess, "Popen", side_effect=OSError("no engine")) as popen:
+            self.assertEqual(engine.request("stt", {"op": "stt"}), Refused("crashed"))
+            self.assertEqual(popen.call_count, 1)
+            self.assertIsNone(engine.close())
+            self.assertIsNone(engine.close())  # idempotent
+            for payload in ({"op": "stt"}, {"op": "tts", "text": "a"}):
+                self.assertEqual(engine.request("stt", payload), Refused("engine_down"))
+            engine._down_until = None  # an ended backoff does not reopen a closed engine
+            self.assertEqual(engine.request("stt", {"op": "stt"}), Refused("engine_down"))
+            self.assertEqual(popen.call_count, 1)
+
+    def test_close_before_any_request_and_a_raising_stop_never_raise(self):
+        engine = self.engine()
+        with mock.patch.object(ep.subprocess, "Popen") as popen, \
+                mock.patch.object(engine, "_stop", side_effect=RuntimeError("kill")):
+            self.assertIsNone(engine.close())
+            self.assertEqual(engine.request("stt", {"op": "stt"}), Refused("engine_down"))
+        popen.assert_not_called()
+
+    def test_close_racing_a_request_leaves_the_engine_closed(self):
+        engine, entered, gate = self.engine(), threading.Event(), threading.Event()
+
+        def slow_call(kind, body):
+            entered.set()
+            gate.wait(30)  # bounded: a broken test fails, never hangs
+            return "ok"
+
+        got = []
+        with mock.patch.object(ep.subprocess, "Popen") as popen:
+            with mock.patch.object(engine, "_call", side_effect=slow_call):
+                first = threading.Thread(target=lambda: got.append(engine.request("stt", {"op": "stt"})))
+                first.start()
+                self.assertTrue(entered.wait(30))
+                closer = threading.Thread(target=engine.close)
+                closer.start()
+                gate.set()
+                first.join(30)
+                closer.join(30)
+            self.assertFalse(first.is_alive() or closer.is_alive())
+            self.assertEqual(got, ["ok"])  # the request in flight finished; close waited for it
+            self.assertEqual(engine.request("stt", {"op": "stt"}), Refused("engine_down"))
+        popen.assert_not_called()
+
+
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "asyncio",
            "socketserver", "ftplib", "smtplib", "poplib", "imaplib", "telnetlib", "xmlrpc", "websockets"}
 
