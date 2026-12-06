@@ -260,6 +260,19 @@ class CheckTests(Base):
         self.refused(got, "guard_missing: backlog.crlf")
         self.assertTrue(self.run_check(decl(), ["scripts/w.py"]).ok)
 
+    def test_new_marker_on_existing_path(self):
+        w = {"scripts/w.py": 'P = "build/conveyor/backlog.json"\n'}
+        self.refused(self.run_check(decl(), ["scripts/w.py (new)"], w), "owned_new_exists: scripts/w.py")
+        self.refused(self.run_check(decl("backlog.crlf"), ["scripts/w.py (new)"], w), "owned_new_exists: scripts/w.py")
+        face = {"jarvis/face/old.py": "from jarvis.face import port\n"}
+        self.refused(self.run_check(decl(), ["jarvis/face/old.py (new)"], face), "owned_new_exists: jarvis/face/old.py")
+        self.refused(self.run_check(decl(), ["jarvis/talk_stt.py (new)"], {"jarvis/talk_stt.py": "x = 1\n"}),
+                     "owned_new_exists: jarvis/talk_stt.py")
+        root = self.root()
+        (root / "docs" / "d.md").mkdir(parents=True)
+        self.assertIn("owned_new_exists: docs/d.md", sg.check(decl(), ["docs/d.md (new)"], root).reasons)
+        self.assertTrue(sg.check(decl(), ["docs/fresh.md (new)"], root).ok)
+
     def test_case_folding(self):
         self.refused(self.run_check(decl(), ["Jarvis/Face/Port.py"]), "guard_missing: port.commands")
         got = self.run_check(decl("tokens"), ["jarvis/face/qml/X.qml (new)", "TESTS/test_face_tokens.py"])
@@ -278,9 +291,19 @@ class ReaderFailureTests(Base):
                 self.fails(decl("tokens"), self.FACE, {sg.FACE_PORT_TEST: body}, sg.FACE_PORT_TEST)
 
     def test_talk_home_reader(self):
-        for body in (None, "x = 1\n", 'self._users(REPO / "jarvis"), []\n', "def (\n"):
+        line = 'self.assertEqual(self._users(REPO / "jarvis"), {})\n'
+        for body in (None, "x = 1\n", 'self._users(REPO / "jarvis"), []\n', "def (\n", line.format("[]"),
+                     line.format("[name]"), line.format('["a.py", 1]'), line.format('["a.py"]') + line.format('["b.py"]'),
+                     '# _users(REPO / "jarvis"), ["talk_stt.py"]\n', 'S = \'_users(REPO / "jarvis"), ["a.py"]\'\n',
+                     'self.assertEqual(self._users(REPO / "other"), ["a.py"])\n'):
             with self.subTest(body=body):
                 self.fails(decl("tokens"), self.FACE, {sg.TALK_HOME_TEST: body}, sg.TALK_HOME_TEST)
+
+    def test_talk_home_reader_ignores_comments(self):
+        body = '# self.assertEqual(self._users(REPO / "jarvis"), ["other.py"])\n' + SYNTH[sg.TALK_HOME_TEST]
+        self.assertEqual(sg._th_users(body), {"talk_box_store.py", "talk_stt.py"})
+        same = SYNTH[sg.TALK_HOME_TEST] * 2
+        self.assertEqual(sg._th_users(same), {"talk_box_store.py", "talk_stt.py"})
 
     def test_tokens_reader(self):
         for body in (None, "def (\n", "x = 1\n", "TOKENS = {**A}\n", 'TOKENS = {"c": {**A}}\n',
@@ -361,6 +384,22 @@ class RedosTests(Base):
                 self.assertLess(time.perf_counter() - start, 2.0)
                 self.assertFalse(got.ok)
                 self.assertNotIn("internal_error", got.reasons)
+
+    def test_talk_home_reader_megabyte(self):
+        n = 1 << 20
+        needle = '_users(REPO / "jarvis"), ['
+        valid = SYNTH[sg.TALK_HOME_TEST]
+        bodies = [needle * (n // len(needle)), (needle + '"a.py"') * (n // (len(needle) + 6)),
+                  valid * (n // len(valid))]
+        for i, body in enumerate(bodies):
+            with self.subTest(i=i):
+                self.assertGreater(len(body), n - 100)
+                root = self.root(overrides={sg.TALK_HOME_TEST: body})
+                start = time.perf_counter()
+                got = sg.check(decl(), ["jarvis/talk_stt.py"], root)
+                self.assertLess(time.perf_counter() - start, 2.0)
+                want = "guard_missing: " + TH + ".consumers" if i == 2 else "reader_failed: " + sg.TALK_HOME_TEST
+                self.assertIn(want, got.reasons)
 
 
 class RealRepoTests(Base):
