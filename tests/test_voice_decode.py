@@ -239,7 +239,7 @@ class FindTest(Temp):
 
     def test_engine_less_queue_gets_no_wrapper(self):
         import jarvis.face.dictation as dictation
-        queue = dictation.default_transcriber(self.dir / "talk")
+        queue = dictation.default_transcriber(self.dir / "talk", home=str(self.dir))  # never the real ~/.jarvis
         self.assertIsNotNone(queue)
         self.addCleanup(lambda: getattr(queue, "close", lambda: None)())
         with mock.patch.object(vd, "find_ffmpeg", return_value=str(self.ff)):

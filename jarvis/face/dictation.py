@@ -27,15 +27,12 @@ def _warn(reason):
         pass  # no console: the engine is still off
 
 
-def _engine(talk):
-    """The stt engine from <talk>/state/service.json (read only), or None: no stt section, a refused
-    section (one warning line) or a refused file (the host refuses to start on that one itself)."""
-    config = service_config.load(str(talk / "state" / "service.json"))
-    if type(config) is not service_config.ServiceConfig:
-        return None
-    reason = config.stt_refused
-    if not reason and config.stt:
-        venv, script, model_dir = config.stt
+def _engine(talk, home):
+    """The stt engine from the protected <home>/.jarvis/stt.json (read only; never talk/state/service.json,
+    spec A1/A3), or None: no file (silent) or a refused file or engine (one warning line, a code only)."""
+    stt, reason = service_config.load_stt(service_config.stt_path(home))
+    if not reason and stt:
+        venv, script, model_dir = stt
         args = ("--adapter", "faster_whisper", "--model-dir", model_dir, "--spool-root", str(talk / "stt"))
         got = engine_proc.stt(venv, script, args=args, timeout=engine_proc.TIMEOUTS["stt"])
         if not isinstance(got, engine_proc.Refused):
@@ -46,11 +43,12 @@ def _engine(talk):
     return None
 
 
-def default_transcriber(talk):
+def default_transcriber(talk, home=None):
     """The queue on <talk>/stt with the configured engine; with none every upload is refused "no_engine".
-    None when the queue cannot start. Never raises. The corrector stays None, as before this engine."""
+    None when the queue cannot start. Never raises. The corrector stays None, as before this engine.
+    home: the profile folder holding .jarvis/stt.json; None = the user's own (tests always pass a temp one)."""
     try:
-        engine = _engine(talk)
+        engine = _engine(talk, home)
     except Exception:
         engine = None
     try:

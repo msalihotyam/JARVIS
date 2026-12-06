@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import brain_port, job_sources
-from jarvis.face import local_service, port, service_config, service_host, wire
+from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
 
 DEVICE = NS(device_id="a" * 16)
@@ -53,6 +53,11 @@ class Service:
         return self.result
 
 
+def _no_home_dictation(talk):
+    """The real dictation part, but its stt.json is looked up under the temp root, never the real ~/.jarvis."""
+    return dictation.default_transcriber(talk, home=str(Path(talk).parent))
+
+
 def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped", **extra):
     where, how = fault
     state = {"lock": Lock(log), "serves": [], "servers": [], "blobs": []}
@@ -81,7 +86,7 @@ def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped",
     parts = {"lock": take, "registry": lambda _root: NS(list=lambda: piece("registry", (NS(revoked=False),))),
              "store": lambda: piece("store", object()), "pair": lambda *_a: piece("pair", DEVICE),
              "service": lambda *_a, lock=None, **_k: piece("service", None) or Service(log, lock, stop_result),
-             "serve": serve, "brain": object, "listen_wait": 0.05, **extra}
+             "serve": serve, "brain": object, "listen_wait": 0.05, "dictation": _no_home_dictation, **extra}
     return parts, state
 
 
@@ -299,7 +304,7 @@ class EndToEndTest(unittest.TestCase):
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda key: keys.append(key), save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": Brain, "clock": clock, "wall": lambda: 1_700_000_000,
-                 "server_options": {"auth_delay": 0}}
+                 "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation}
         host = service_host.build(Path(tmp.name), service_config.ServiceConfig(port=free), parts)
         self.assertIsNone(host.start())
         self.addCleanup(host.stop, 5.0)
@@ -377,7 +382,8 @@ class RemoteServeTest(unittest.TestCase):
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda _key: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": Brain, "wall": lambda: 1_700_000_000,
-                 "server_options": {"auth_delay": 0, "socket_factory": lambda: TailnetSocket(binds, up)}, **extra}
+                 "server_options": {"auth_delay": 0, "socket_factory": lambda: TailnetSocket(binds, up)},
+                 "dictation": _no_home_dictation, **extra}
         return service_host.build(Path(tmp.name), service_config.ServiceConfig(remote_bind=bind), parts), binds
 
     def test_tailnet_address_that_is_up_listens(self):

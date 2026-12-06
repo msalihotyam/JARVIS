@@ -1,10 +1,13 @@
-"""STTENGINE1: the dictation STT engine comes from talk\\state\\service.json (read only), run through engine_proc.
+"""STTENGINE1 + STTENGINE1FIX: the dictation STT engine comes only from the protected <home>\\.jarvis\\stt.json
+(read only, spec A1/A3), never from talk\\state\\service.json, and a broken one never stops the service.
 
-Temp roots, an empty fake interpreter and a fake worker script only; no process starts (engine_proc.build is
-lazy), no network, no model, never the real ~/.jarvis, data/ or talk/ folder.
+Temp roots stand in for the profile folder (home is always injected), an empty fake interpreter and a fake worker
+script only; no process starts (engine_proc.build is lazy), no network, no model, never the real ~/.jarvis, data/
+or talk/ folder.
 """
 import ast
 import contextlib
+import functools
 import io
 import json
 import os
@@ -15,20 +18,37 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import engine_proc
-from jarvis.face import dictation
+from jarvis.face import dictation, service_host
 from jarvis.face import service_config as sc
-from tests.adversarial import HOSTILE_PATH_PARTS, each
+from tests.adversarial import HOSTILE_PATH_PARTS, each, narrow_stdout
+from tests.test_face_service_host import fakes
 
 BIN, EXE = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+
+
+def _link(target, link):
+    """A directory symlink, else a junction; False when neither is allowed here."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        try:
+            import _winapi
+            _winapi.CreateJunction(target, link)
+            return True
+        except (ImportError, OSError):
+            return False
 
 
 class _Root(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = os.path.realpath(tmp.name)  # long names: an 8.3 TEMP would be refused
+        self.root = os.path.realpath(tmp.name)  # long names: an 8.3 TEMP would be refused; also the fake home
         self.talk = Path(self.root) / "talk"
         os.makedirs(self.talk / "state")
+        self.home = os.path.join(self.root, "home")  # the fake profile folder
+        os.makedirs(os.path.join(self.home, ".jarvis"))
         self.venv = os.path.join(self.root, "venv")
         os.makedirs(os.path.join(self.venv, BIN))
         self.python = os.path.join(self.venv, BIN, EXE)
@@ -37,19 +57,19 @@ class _Root(unittest.TestCase):
         os.makedirs(self.model)
         for name in (self.python, self.script):
             Path(name).write_bytes(b"")
-        self.config = str(self.talk / "state" / "service.json")
+        self.config = os.path.join(self.home, ".jarvis", "stt.json")
 
     def stt(self, **changes):
         section = {"python": self.python, "script": self.script, "model_dir": self.model}
         section.update(changes)
         return {k: v for k, v in section.items() if v is not None}
 
-    def write(self, data):
+    def write(self, data, path=None):
         raw = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
-        Path(self.config).write_bytes(raw)
+        Path(path or self.config).write_bytes(raw)
 
-    def start(self, factory=None):
-        """default_transcriber(talk) -> (transcriber, printed lines, factory calls)."""
+    def start(self, factory=None, home=None):
+        """default_transcriber(talk, home) -> (transcriber, printed lines, factory calls)."""
         calls, real = [], engine_proc.stt
 
         def fake(*args, **kwargs):
@@ -58,7 +78,7 @@ class _Root(unittest.TestCase):
 
         out = io.StringIO()
         with mock.patch.object(dictation.engine_proc, "stt", fake), contextlib.redirect_stdout(out):
-            got = dictation.default_transcriber(self.talk)
+            got = dictation.default_transcriber(self.talk, home=self.home if home is None else home)
         if got is not None:
             self.addCleanup(got.close)
         return got, out.getvalue().splitlines(), calls
@@ -70,27 +90,22 @@ class _Root(unittest.TestCase):
 
 
 class SttConfigTests(_Root):
-    def test_no_stt_section_is_todays_engine_less_queue_and_prints_nothing(self):
-        for data in (None, {}, {"net": {"port": 50000}}):
-            with self.subTest(data=data):
-                if data is not None:
-                    self.write(data)
-                got, lines, calls = self.start()
-                self.assert_no_engine(got)
-                self.assertEqual((lines, calls), ([], []))
-                got.close()
-        self.assertEqual((sc.ServiceConfig().stt, sc.ServiceConfig().stt_refused), ((), ""))  # no default
-        self.assertEqual(sc.load(self.config), sc.ServiceConfig(port=50000))
+    def test_no_file_is_todays_engine_less_queue_and_prints_nothing(self):
+        self.assertEqual(sc.load_stt(self.config), ((), ""))
+        got, lines, calls = self.start()
+        self.assert_no_engine(got)
+        self.assertEqual((lines, calls), ([], []))
+        self.assertFalse(hasattr(sc.ServiceConfig(), "stt"))  # the service's own file has no engine field
 
-    def test_a_valid_section_gives_the_venv_script_and_model_folder(self):
-        self.write({"stt": self.stt()})
-        self.assertEqual(sc.load(self.config).stt, (self.venv, self.script, self.model))
+    def test_a_valid_file_gives_the_venv_script_and_model_folder(self):
+        self.write(self.stt())
+        self.assertEqual(sc.load_stt(self.config), ((self.venv, self.script, self.model), ""))
 
     def test_a_relative_path_is_no_engine_and_one_warning_line_without_path_text(self):
         for key, value in (("python", os.path.join("venv", BIN, EXE)), ("script", "worker.py"),
                            ("model_dir", "model"), ("model_dir", "\\model" if os.name == "nt" else "model/")):
             with self.subTest(key=key, value=value):
-                self.write({"stt": self.stt(**{key: value})})
+                self.write(self.stt(**{key: value}))
                 got, lines, calls = self.start()
                 self.assert_no_engine(got)
                 self.assertEqual(lines, ["stt: no_engine relative_path"])
@@ -101,25 +116,19 @@ class SttConfigTests(_Root):
 
     def test_a_symlinked_or_junctioned_model_dir_or_parent_is_refused(self):
         link = os.path.join(self.root, "link")
-        try:
-            os.symlink(self.model, link, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            try:
-                import _winapi
-                _winapi.CreateJunction(self.model, link)
-            except (ImportError, OSError):
-                self.skipTest("no symlink or junction allowed here")
+        if not _link(self.model, link):
+            self.skipTest("no symlink or junction allowed here")
         os.makedirs(os.path.join(self.model, "inner"))
         for model_dir in (link, os.path.join(link, "inner")):
             with self.subTest(model_dir=model_dir):
-                self.write({"stt": self.stt(model_dir=model_dir)})
-                self.assertEqual(sc.load(self.config).stt_refused, "link_path")
+                self.write(self.stt(model_dir=model_dir))
+                self.assertEqual(sc.load_stt(self.config), ((), "link_path"))
                 got, lines, calls = self.start()
                 self.assert_no_engine(got)
                 self.assertEqual((lines, calls), (["stt: no_engine link_path"], []))
                 got.close()
 
-    def test_a_broken_section_turns_the_engine_off_but_the_service_still_starts(self):
+    def test_a_broken_section_turns_the_engine_off_with_one_line(self):
         long = "C:\\" + "a" * 300 if os.name == "nt" else "/" + "a" * 300
         cases = [([], "wrong_type"), ("x", "wrong_type"), (None, "wrong_type"), (1, "wrong_type"),
                  ({}, "missing_key"), (self.stt(script=None), "missing_key"),
@@ -132,52 +141,144 @@ class SttConfigTests(_Root):
 
         def check(case):
             section, reason = case
-            self.write({"net": {"port": 50000}, "stt": section})
-            config = sc.load(self.config)
-            self.assertIsInstance(config, sc.ServiceConfig)  # the host's start check passes
-            self.assertEqual((config.port, config.stt, config.stt_refused), (50000, (), reason))
+            self.write(json.dumps(section).encode("utf-8"))
+            self.assertEqual(sc.load_stt(self.config), ((), reason))
             got, lines, calls = self.start()
             self.assert_no_engine(got)
             self.assertEqual((lines, calls), ([f"stt: no_engine {reason}"], []))
             got.close()
 
         each(self, cases, check)
-        raw = b'{"stt": {"python": "%s", "python": "%s", "script": "", "model_dir": ""}}' % (
-            (json.dumps(self.python)[1:-1].encode(),) * 2)
-        self.write(raw)
-        self.assertEqual(sc.load(self.config).stt_refused, "duplicate_key")
 
     def test_hostile_path_parts_never_give_an_engine(self):
         def check(part):
-            self.write({"stt": self.stt(model_dir=self.root + os.sep + part)})  # join would drop root on "\\"
-            config = sc.load(self.config)
-            if isinstance(config, sc.ServiceConfig):
-                self.assertEqual(config.stt, ())
-                self.assertNotEqual(config.stt_refused, "")
+            self.write(self.stt(model_dir=self.root + os.sep + part))  # join would drop root on "\\"
+            stt, reason = sc.load_stt(self.config)
+            self.assertEqual(stt, ())
+            self.assertNotEqual(reason, "")
 
         each(self, HOSTILE_PATH_PARTS, check)
 
-    def test_a_broken_file_gives_the_engine_less_queue_and_no_extra_line(self):
-        for raw in (b"{", b'{"stt": {"token": "x"}}', b"\xff"):
-            with self.subTest(raw=raw):
-                self.write(raw)
-                self.assertIsInstance(sc.load(self.config), sc.Refusal)
-                got, lines, calls = self.start()
+    def test_a_broken_file_is_no_engine_and_one_line(self):
+        py = json.dumps(self.python)[1:-1].encode()
+        cases = [(b"{", "malformed"), (b"[" * min(sc.MAX_FILE_BYTES, 50_000), "malformed"), (b'{"python": NaN}', "malformed"),
+                 (b"\xff", "not_utf8"), (b" " * (sc.MAX_FILE_BYTES + 1), "too_large"),
+                 (b'{"token": "x"}', "unknown_key"),
+                 (b'{"python": "%s", "python": "%s", "script": "", "model_dir": ""}' % (py, py), "duplicate_key")]
+
+        def check(case):
+            raw, reason = case
+            self.write(raw)
+            self.assertEqual(sc.load_stt(self.config), ((), reason))
+            got, lines, calls = self.start()
+            self.assert_no_engine(got)
+            self.assertEqual((lines, calls), ([f"stt: no_engine {reason}"], []))
+            got.close()
+
+        each(self, cases, check)
+        os.remove(self.config)
+        os.makedirs(self.config)  # a folder where the file should be
+        got, lines, _ = self.start()
+        self.assert_no_engine(got)
+        self.assertEqual(lines, ["stt: no_engine unreadable"])
+
+    def test_a_linked_jarvis_folder_or_file_is_refused(self):
+        self.write(self.stt())
+        home = os.path.join(self.root, "home2")
+        os.makedirs(home)
+        if not _link(os.path.join(self.home, ".jarvis"), os.path.join(home, ".jarvis")):
+            self.skipTest("no symlink or junction allowed here")
+        self.assertEqual(sc.load_stt(sc.stt_path(home)), ((), "link_path"))
+        got, lines, calls = self.start(home=home)
+        self.assert_no_engine(got)
+        self.assertEqual((lines, calls), (["stt: no_engine link_path"], []))
+        other = os.path.join(self.root, "other")
+        os.makedirs(os.path.join(other, ".jarvis"))
+        try:
+            os.symlink(self.config, sc.stt_path(other))
+        except (OSError, NotImplementedError):
+            return  # file symlinks need a privilege; the folder case above is the reachable one
+        self.assertEqual(sc.load_stt(sc.stt_path(other)), ((), "link_path"))
+
+    def test_a_bad_home_is_bad_path(self):
+        for home in ("~", "relative", "", self.root + os.sep + ".." + os.sep + "x", "C:\\" + "a" * 300):
+            with self.subTest(home=home):
+                got, lines, calls = self.start(home=home)
                 self.assert_no_engine(got)
-                self.assertEqual((lines, calls), ([], []))
+                self.assertEqual((lines, calls), (["stt: no_engine bad_path"], []))
                 got.close()
+        for path in (os.path.join(self.root, ".jarvis", "service.json"), os.path.join(self.root, "stt.json"),
+                     self.config + "\x00", 7, None):
+            with self.subTest(path=path):
+                stt, reason = sc.load_stt(path)
+                self.assertEqual(stt, ())
+                self.assertIn(reason, ("bad_path", "unreadable"))
 
     def test_the_config_file_is_only_read(self):
-        self.write({"stt": self.stt()})
+        self.write(self.stt())
         before = (Path(self.config).read_bytes(), os.stat(self.config).st_mtime_ns)
         got, _, _ = self.start()
         self.assertIsNotNone(got)
         self.assertEqual((Path(self.config).read_bytes(), os.stat(self.config).st_mtime_ns), before)
 
 
+class SttLocationTests(_Root):
+    def test_the_path_is_home_dot_jarvis_stt_json(self):
+        self.write(self.stt())
+        with mock.patch.object(sc.os.path, "expanduser", return_value=self.home) as home, \
+                mock.patch.dict(os.environ, {"JARVIS_STT": os.path.join(self.root, "nowhere.json")}):
+            self.assertEqual(sc.stt_path(), self.config)
+            got, lines, calls = self.start()  # injected home; then the default home:
+            got.close()
+            calls_default = []
+            with mock.patch.object(dictation.engine_proc, "stt", lambda *a, **k: calls_default.append(a)):
+                default = dictation.default_transcriber(self.talk)
+        self.addCleanup(default.close)
+        home.assert_called_with("~")
+        self.assertEqual((len(calls), len(calls_default)), (1, 1))
+        self.assertEqual(calls_default[0], (self.venv, self.script))
+
+    def test_service_json_never_selects_an_engine(self):
+        service = str(self.talk / "state" / "service.json")
+        self.write({"stt": self.stt()}, service)
+        self.assertEqual(sc.load(service), sc.Refusal("unknown_key", "stt"))
+        got, lines, calls = self.start()  # no stt.json under home: service.json is never consulted
+        self.assert_no_engine(got)
+        self.assertEqual((lines, calls), ([], []))
+
+    def test_no_environment_override_exists(self):
+        source = Path(sc.__file__).read_text(encoding="utf-8")
+        for text in ("os.environ", "getenv", "expandvars"):
+            self.assertNotIn(text, source)
+        self.assertEqual(source.count("expanduser("), 1)
+
+
+class SttHostStartTests(_Root):
+    def test_a_broken_stt_file_never_stops_the_service(self):
+        cases = [(b"{", "malformed"), (b"\xff", "not_utf8"), (b'{"python": 1}', "missing_key"),
+                 (b'{"token": "x"}', "unknown_key")]
+
+        def check(case):
+            raw, reason = case
+            self.write(raw)
+            parts, _ = fakes([], dictation=functools.partial(dictation.default_transcriber, home=self.home))
+            quit = threading.Event()
+            quit.set()
+            with narrow_stdout() as out:
+                code = service_host.main(["--root", self.root], parts=parts, quit=quit)
+                out.flush()
+            lines = out.buffer.getvalue().decode("cp1252").splitlines()
+            self.assertEqual((code, lines[-1]), (0, "stopped"))
+            self.assertIn("running", lines)
+            self.assertEqual([line for line in lines if line.startswith("stt:")], [f"stt: no_engine {reason}"])
+            self.assertFalse(any(line.startswith("start_failure") for line in lines))
+
+        each(self, cases, check)
+
+
 class SttEngineWiringTests(_Root):
     def test_the_worker_gets_the_engine_proc_args_and_the_stt_timeout(self):
-        self.write({"stt": self.stt()})
+        self.write(self.stt())
         got, lines, calls = self.start()
         self.assertEqual(lines, [])
         self.assertEqual(calls, [((self.venv, self.script), {
@@ -188,12 +289,12 @@ class SttEngineWiringTests(_Root):
         self.assertIsInstance(got._engine, engine_proc.Stt)  # built lazily: no process yet
 
     def test_the_glossary_corrector_stays_as_today(self):
-        self.write({"stt": self.stt()})
+        self.write(self.stt())
         got, _, _ = self.start()
         self.assertIsNone(got._corrector)  # TALKGLOSS1 is wired nowhere on this path today; unchanged
 
     def test_an_engine_proc_refusal_is_no_engine_and_its_detail_never_printed(self):
-        self.write({"stt": self.stt()})
+        self.write(self.stt())
         refused = engine_proc.Refused("no_engine", detail=self.root)
         got, lines, calls = self.start(factory=lambda *a, **k: refused)
         self.assert_no_engine(got)
@@ -206,12 +307,12 @@ class SttEngineWiringTests(_Root):
 
     def test_two_setups_on_one_talk_folder_get_one_queue(self):
         # CK10: the host and a second start race for the same spool; exactly one wins, neither raises
-        self.write({"stt": self.stt()})
+        self.write(self.stt())
         barrier, results = threading.Barrier(2), []
 
         def run():
             barrier.wait()
-            results.append(dictation.default_transcriber(self.talk))
+            results.append(dictation.default_transcriber(self.talk, home=self.home))
 
         with contextlib.redirect_stdout(io.StringIO()):
             threads = [threading.Thread(target=run) for _ in range(2)]
@@ -237,6 +338,7 @@ class SttStaticTests(unittest.TestCase):
         for module in ("subprocess", "os", "socket", "multiprocessing", "jarvis.talk_glossary"):
             self.assertNotIn(module, used)
         self.assertNotIn("subprocess", source)
+        self.assertNotIn("service.json", source.replace("never talk/state/service.json", ""))
 
 
 if __name__ == "__main__":
