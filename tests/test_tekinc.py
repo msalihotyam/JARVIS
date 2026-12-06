@@ -1,6 +1,8 @@
 """TEKINC1: one review by the provider opposite the writer for in-scope T1 product slices, sampled."""
 import json
 import os
+import stat
+from unittest import mock
 
 from tests import adversarial
 from tests import test_conveyor as tc
@@ -85,13 +87,21 @@ class TestTekinc(tc.TestChain):
 
     # negative 2: FIX / -PS / redo keep the chain
     def test_fix_ps_and_redo_slices_unchanged(self):
-        for sid in ("SRCFIX", "SRC-PS", "SRCREDO", "SRC-AFX"):
+        for sid in ("SRCFIX", "SRC-PS", "SRCREDO"):  # TEKINC1PSFIX F6: each must reach CLREV
             with self.subTest(sid):
-                ap = {}
-                r = self.run_step(ap, sid)
-                if r is None:
-                    self.assertEqual(self.made(ap), [f"CLREV-{sid}"])
-                    self.assertNotIn("tekinc", self.rec(ap, sid))
+                self.double({}, sid)
+        ap = {}
+        self.assertEqual(self.run_step(ap, "SRC-AFX"), "an INT, CLREV, CDX or AFX lane is never chained")
+        self.assertEqual(self.made(ap), [])
+
+    # TEKINC1PSFIX F7: a granted path is checked in its canonical form too
+    def test_scope_normalizes_granted_paths(self):
+        s = {"id": "S", "tier": "T1", "chain": list(FULL)}
+        self.assertTrue(conveyor.tekinc_scope({**s, "files": ["jarvis/y.py"]}, ["jarvis/x.py"]))
+        for p in ("tests//adversarial.py", "./scripts/x.py", "jarvis/../scripts/x.py", "/scripts/x.py",
+                  "jarvis\\..\\data\\x.py", "../x.py", "jarvis//face//wire.py"):
+            with self.subTest(p):
+                self.assertFalse(conveyor.tekinc_scope({**s, "files": [p]}, ["jarvis/x.py"]))
 
     # negative 3: tekinc_off
     def test_off_switch_is_read_per_decision(self):
@@ -117,6 +127,28 @@ class TestTekinc(tc.TestChain):
         self.assertFalse(conveyor.tekinc_state(self.root)[0])
         self.double({}, "SB")
 
+    # TEKINC1PSFIX F1/F2/F9/F10: lines that would hide a recorded miss are bad lines
+    def test_hiding_lines_are_bad(self):
+        big = "9" * 4300
+        bad = ['{"slice": "B", "missed_blocker": 1, "missed_blocker": 0}', '{"slice": "B", "slice": "C"}',
+               '{"slice": "B", "missed_blocker": %s}' % big, '{"slice": "B", "missed_major": 1001}', "{}",
+               '{"missed_blocker": 0}', '{"slice": 7}', '{"slice": null}',
+               '{"slice": "B"}\x0b{"slice": "C", "missed_blocker": 1}']
+        for i, line in enumerate(bad):
+            with self.subTest(i):
+                (self.orch / "tekinc.jsonl").write_text('{"slice": "A"}\n' + line + "\n", encoding="utf-8")
+                self.assertEqual(conveyor.tekinc_state(self.root),
+                                 (False, "tekinc.jsonl corrupt: 1 bad line(s) skipped"))
+        (self.orch / "tekinc.jsonl").write_text(('{"slice": "B", "missed_blocker": %s}\n' % big) * 2,
+                                               encoding="utf-8")
+        self.assertEqual(conveyor.tekinc_state(self.root), (False, "tekinc.jsonl corrupt: 2 bad line(s) skipped"))
+        (self.orch / "tekinc.jsonl").write_text("{}\n" * 20 + '{"slice": "B", "missed_blocker": 1}\n',
+                                               encoding="utf-8")
+        self.assertFalse(conveyor.tekinc_state(self.root)[0])
+        (self.orch / "tekinc.jsonl").write_text(
+            '{"slice": "A B", "missed_minor": 1000}\r\n{"slice": "C"}\n', encoding="utf-8")
+        self.assertEqual(conveyor.tekinc_state(self.root), (True, "2 sampled rows"))
+
     def test_oversized_jsonl_turns_trial_off(self):
         p = self.orch / "tekinc.jsonl"
         p.write_bytes(b"")
@@ -132,7 +164,8 @@ class TestTekinc(tc.TestChain):
     # acceptance 4: auto-stop over the first 20 sampled rows, evented once
     def test_auto_stop(self):
         def rows(*r):
-            (self.orch / "tekinc.jsonl").write_text("".join(json.dumps(x) + "\n" for x in r), encoding="utf-8")
+            (self.orch / "tekinc.jsonl").write_text("".join(json.dumps({"slice": "A", **x}) + "\n" for x in r),
+                                                    encoding="utf-8")
         z = {"missed_blocker": 0, "missed_major": 0, "missed_minor": 3}
         rows(z, {"missed_major": 1})
         self.assertTrue(conveyor.tekinc_state(self.root)[0])
@@ -140,6 +173,9 @@ class TestTekinc(tc.TestChain):
         self.assertTrue(conveyor.tekinc_state(self.root)[0])
         rows(z, {"missed_major": 1}, {"missed_major": 1})
         self.assertFalse(conveyor.tekinc_state(self.root)[0])
+        rows(*[{"missed_blocker": 1000}] * 20)
+        self.assertEqual(conveyor.tekinc_state(self.root),
+                         (False, "auto-stop: missed_blocker=20000 missed_major=0 in the first 20 sampled rows"))
         rows(z, {"missed_blocker": 1})
         ap = {}
         self.double(ap, "S1")
@@ -197,7 +233,7 @@ class TestTekinc(tc.TestChain):
         self.assertEqual((r["steps"], r["tekinc"]["second"]), (["CDX-SRC", "INT-SRC"], "CLREV-SRC"))
         lines = (self.orch / "tekinc.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual([json.loads(x) for x in lines], [{"slice": "OLD"}, {
-            "slice": "SRC", "reviewer": "CDX", "second": "CLREV", "missed_blocker": None, "missed_major": None,
+            "slice": "SRC", "sha": self.SHA, "reviewer": "CDX", "second": "CLREV", "missed_blocker": None, "missed_major": None,
             "missed_minor": None}])
         self.assertEqual(conveyor.tekinc_state(self.root), (True, "2 sampled rows"))
         self.assertIsNone(self.run_step(ap))  # once only
@@ -211,7 +247,7 @@ class TestTekinc(tc.TestChain):
         ap = self.sampled(landed=LANDED, files="jarvis/x.py")
         self.assertIsNone(self.run_step(ap))
         self.assertEqual(self.made(ap), [])
-        for bad in ("x", {"reviewer": "INT"}, []):
+        for bad in ("x", {"reviewer": "INT"}, [], {"reviewer": ["CDX"]}, {"reviewer": {"CDX": 1}}):  # F8
             with self.subTest(bad):
                 ap = {"chain": {f"SRC@{self.SHA}": {"steps": ["CDX-SRC"], "at": 1, "tekinc": bad}}}
                 self.assertEqual(self.run_step(ap), f"malformed chain record SRC@{self.SHA}")
@@ -221,6 +257,45 @@ class TestTekinc(tc.TestChain):
         ap = self.sampled(landed=LANDED)
         self.assertEqual(self.run_step(ap), "build/orch/tekinc.jsonl not writable")
         self.assertNotIn("second", self.rec(ap)["tekinc"])
+
+    # TEKINC1PSFIX F5: a link (or any non-regular file) is never written through
+    def test_sample_row_symlink_is_refused(self):
+        tj = self.orch / "tekinc.jsonl"
+        tj.write_text('{"slice": "OLD"}\n', encoding="utf-8")
+        real = conveyor.Path.lstat
+
+        def lstat(p, *a, **k):
+            return os.stat_result((stat.S_IFLNK | 0o777,) + (0,) * 9) if p.name == "tekinc.jsonl" else real(p, *a, **k)
+        ap = self.sampled(landed=LANDED)
+        with mock.patch.object(conveyor.Path, "lstat", lstat):
+            self.assertEqual(self.run_step(ap), "build/orch/tekinc.jsonl not writable")
+        self.assertNotIn("second", self.rec(ap)["tekinc"])
+        self.assertEqual(tj.read_text(encoding="utf-8"), '{"slice": "OLD"}\n')
+
+    # TEKINC1PSFIX F4: a retried pass (prompt write failed, or the record was lost) writes one row
+    def test_sample_row_written_once_across_retries(self):
+        ap = self.sampled(landed=LANDED)
+        with mock.patch.object(self.c, "write_atomic", return_value=False):
+            with self.assertRaises(OSError):
+                self.run_step(ap)
+        self.assertFalse((self.orch / "tekinc.jsonl").exists())
+        for _ in range(2):  # the second pass stands for a pass whose autopilot.json save was lost
+            ap = self.sampled(landed=LANDED)
+            self.assertIsNone(self.run_step(ap))
+            self.assertEqual(self.rec(ap)["tekinc"]["second"], "CLREV-SRC")
+        self.assertEqual(conveyor.tekinc_state(self.root), (True, "1 sampled rows"))
+
+    # TEKINC1PSFIX F3: with the train off a sample lands by its own INT, which never stamps "landed"
+    def test_train_off_int_drops_the_sample(self):
+        tk = {"reviewer": "CDX", "n": 4, "sample": True, "files": ["jarvis/x.py"]}
+        ap = {"chain": {f"SRC@{self.SHA}": {"steps": ["CDX-SRC"], "at": 1, "tekinc": dict(tk)}}}
+        self.assertIsNone(self.run_step(ap, lanes={"CDX-SRC": self.step_ln("CDX-SRC")}))
+        self.assertEqual(self.made(ap), ["INT-SRC"])
+        self.assertEqual(self.rec(ap)["tekinc"], dict(tk, sample=False, dropped="train off"))
+        self.pace(train=True)
+        ap = {"chain": {f"SRC@{self.SHA}": {"steps": ["CDX-SRC"], "at": 1, "tekinc": dict(tk)}}}
+        self.assertIsNone(self.run_step(ap, lanes={"CDX-SRC": self.step_ln("CDX-SRC")}))
+        self.assertIs(self.rec(ap)["tekinc"]["sample"], True)
 
 
 for _n in dir(tc.TestChain):  # run only the TEKINC1 rows here; TestChain runs in tests.test_conveyor

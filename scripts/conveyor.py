@@ -1581,8 +1581,36 @@ TEKINC_DENY_RE = re.compile(  # identity/key/pairing/gate, brain, Telegram, reda
     r"|(^|/)(net_server|net_client|wire|devices)\.py$")
 
 
+TEKINC_COUNT_MAX = 1000  # TEKINC1PSFIX: a bigger missed_* count is a bad line, so the sums stay small
+
+
 def _tekinc_const(x):
     raise ValueError(f"{x} is not strict JSON")
+
+
+def _tekinc_pairs(pairs):
+    """TEKINC1PSFIX: a repeated key is a bad line, so {"missed_blocker": 1, "missed_blocker": 0} cannot hide a blocker."""
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise ValueError("duplicate key")
+    return d
+
+
+def tekinc_has_row(text, src, sha):
+    """TEKINC1PSFIX: a retried pass finds its own sample row and does not count the slice twice."""
+    for line in text.split("\n"):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and row.get("slice") == src and row.get("sha") == sha:
+            return True
+    return False
+
+
+def _tekinc_path(p):
+    """TEKINC1PSFIX: the canonical form the scope checks see, so tests//adversarial.py or ./scripts/x match."""
+    return posixpath.normpath(p.replace("\\", "/")).lstrip("/")
 
 
 def tekinc_scope(s, files):
@@ -1593,8 +1621,10 @@ def tekinc_scope(s, files):
         return (s.get("tier") == "T1" and s.get("chain") == ["CLREV", "CDX", "INT"] and not s.get("stack")
                 and isinstance(s.get("id"), str) and not TEKINC_FIX_RE.search(s["id"])
                 and not CHAIN_SUFFIX_RE.search(s["id"]) and bool(paths)
-                and all(isinstance(p, str) and not (protected_path(p) or codex_veto(p) or a18_refused(p)
-                                                    or TEKINC_DENY_RE.search(p.replace("\\", "/")))
+                and all(isinstance(p, str) and not any(protected_path(q) or codex_veto(q) or a18_refused(q)
+                                                       or TEKINC_DENY_RE.search(q.replace("\\", "/"))
+                                                       for q in (p, _tekinc_path(p)))
+                        and _tekinc_path(p).split("/")[0] != ".."
                         for p in paths))
     except (AttributeError, TypeError, KeyError):
         return False
@@ -1626,15 +1656,16 @@ def tekinc_state(root):
     if text is None:
         return False, "tekinc.jsonl over 1 MiB"
     rows, bad = [], 0
-    for line in text.splitlines():
+    for line in text.split("\n"):  # TEKINC1PSFIX: "\n" only; U+2028 / VT / FF stay inside a line
         if not line.strip():
             continue
         try:
-            row = json.loads(line, parse_constant=_tekinc_const)
+            row = json.loads(line, parse_constant=_tekinc_const, object_pairs_hook=_tekinc_pairs)
         except (ValueError, RecursionError):
             row = None
-        if not isinstance(row, dict) or not all(
-                row.get(k) is None or (type(row.get(k)) is int and row[k] >= 0) for k in TEKINC_MISSED):
+        if not isinstance(row, dict) or not isinstance(row.get("slice"), str) or not all(
+                row.get(k) is None or (type(row.get(k)) is int and 0 <= row[k] <= TEKINC_COUNT_MAX)
+                for k in TEKINC_MISSED):
             bad += 1
             continue
         rows.append(row)
@@ -6473,7 +6504,8 @@ class Conveyor:
         chain = ap.get("chain", {})
         rec = chain.get(key)
         tk = rec.get("tekinc") if isinstance(rec, dict) else None  # TEKINC1: the recorded plan outlives the switch
-        if tk is not None and not (isinstance(tk, dict) and tk.get("reviewer") in TEKINC_OTHER):
+        if tk is not None and not (isinstance(tk, dict) and isinstance(tk.get("reviewer"), str)
+                                   and tk["reviewer"] in TEKINC_OTHER):
             return f"malformed chain record {key}"
         plan = [tk["reviewer"], "INT"] if tk else s["chain"]
         wanted = [f"{x}-{src}" for x in plan]
@@ -6601,22 +6633,33 @@ class Conveyor:
                 return "build/orch/POLISH.md not writable"
         # TRAIN1: with the train on (pace.json "train", default on) the checked INT is not dispatched
         # per slice: the slice joins the ready set and chain_train lands it with others in one INT
-        if post:  # TEKINC1: one sample row; the orchestrator fills the missed_* counts
-            row = json.dumps({"slice": src, "reviewer": tk["reviewer"], "second": step, "missed_blocker": None,
-                              "missed_major": None, "missed_minor": None})
-            tj = self.root / "build" / "orch" / "tekinc.jsonl"
-            try:
-                tj.parent.mkdir(parents=True, exist_ok=True)
-                old = tj.read_bytes() if tj.exists() else b""
-                with tj.open("a", encoding="utf-8", newline="\n") as f:
-                    f.write(("\n" if old and not old.endswith(b"\n") else "") + row + "\n")
-            except OSError:
-                return "build/orch/tekinc.jsonl not writable"
         train = step == "INT" and self.load_pace()[0].get("train") is not False
+        if step == "INT" and tk and tk.get("sample") is True and not train:
+            # TEKINC1PSFIX: only TRAIN-LANDED stamps "landed", so a standalone INT would strand the sample
+            tk = dict(tk, sample=False, dropped="train off")
         if not train:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if not self.write_atomic(dest, text):
                 raise OSError(f"{new['prompt']} not written")
+        if post:  # TEKINC1: one sample row; the orchestrator fills the missed_* counts
+            # TEKINC1PSFIX: after the prompt is written, once per slice@sha, never through a link or a non-file
+            row = json.dumps({"slice": src, "sha": sha, "reviewer": tk["reviewer"], "second": step,
+                              "missed_blocker": None, "missed_major": None, "missed_minor": None})
+            tj = self.root / "build" / "orch" / "tekinc.jsonl"
+            try:
+                tj.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    st = tj.lstat()
+                except FileNotFoundError:
+                    st = None
+                if st is not None and not stat.S_ISREG(st.st_mode):
+                    return "build/orch/tekinc.jsonl not writable"
+                old = tj.read_text(encoding="utf-8") if st else ""
+                if not tekinc_has_row(old, src, sha) and not self.write_atomic(
+                        tj, old + ("\n" if old and not old.endswith("\n") else "") + row + "\n"):
+                    return "build/orch/tekinc.jsonl not writable"
+            except (OSError, UnicodeDecodeError):
+                return "build/orch/tekinc.jsonl not writable"
         record = {"steps": done + [nid], "at": rec["at"] if rec else self.now()}
         if tk:  # TEKINC1: a sample keeps its finished steps and records its second review
             record = dict(rec, tekinc=dict(tk, second=nid)) if post else dict(record, tekinc=tk)
