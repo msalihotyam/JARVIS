@@ -1,13 +1,14 @@
 """STTENGINE1FIX2 (ÖN K63): the ONE engine configuration file <home>\\.jarvis\\engines.json and its ONE loader.
 
 Top-level "stt" and "tts" only; a broken file is no engine for every engine, a broken or missing section only for
-its own; "tts" is accepted but not parsed yet. Temp roots and empty fake files only: no process, network or model,
-never the real ~/.jarvis, data/ or talk/ folder.
+its own; "tts" (TTSENGINE1) is the stt path rules plus a voice name. Temp roots and empty fake files only: no
+process, network or model, never the real ~/.jarvis, data/ or talk/ folder.
 """
 import ast
 import builtins
 import json
 import os
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,7 +16,7 @@ from unittest import mock
 from jarvis import engine_conf
 from jarvis.face import dictation
 from jarvis.face import service_config as sc
-from tests.adversarial import HOSTILE_PATH_PARTS, each
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 from tests.test_stt_engine import _link, _Root
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,7 +43,7 @@ class EngineConfFileTests(_Conf):
         self.write({"stt": self.stt()})
         self.assertEqual(self.load(), {"stt": self.good(), "tts": OFF})
         self.write({"stt": self.stt(), "tts": {}})
-        self.assertEqual(self.load(), {"stt": self.good(), "tts": OFF})
+        self.assertEqual(self.load(), {"stt": self.good(), "tts": ((), "missing_key")})
 
     def test_a_missing_file_is_silent_for_every_engine(self):
         self.assert_all("")
@@ -163,13 +164,13 @@ class EngineConfSectionTests(_Conf):
         def check(case):
             section, reason = case
             self.write({"stt": section, "tts": {}})
-            self.assertEqual(self.load(), {"stt": ((), reason), "tts": OFF})
+            self.assertEqual(self.load(), {"stt": ((), reason), "tts": ((), "missing_key")})
 
         each(self, cases, check)
         dup = '{"stt": {"python": %s, "python": %s, "script": %s, "model_dir": %s}, "tts": {}}' % tuple(
             json.dumps(p) for p in (self.python, self.python, self.script, self.model))
         self.write(dup.encode("utf-8"))
-        self.assertEqual(self.load(), {"stt": ((), "duplicate_key"), "tts": OFF})
+        self.assertEqual(self.load(), {"stt": ((), "duplicate_key"), "tts": ((), "missing_key")})
 
     def test_v6_hostile_path_parts_never_give_an_engine(self):
         def check(part):
@@ -186,20 +187,95 @@ class EngineConfSectionTests(_Conf):
         if not _link(self.model, link):
             self.skipTest("no symlink or junction allowed here")
         self.write({"stt": self.stt(model_dir=link), "tts": {}})
-        self.assertEqual(self.load(), {"stt": ((), "link_path"), "tts": OFF})
+        self.assertEqual(self.load(), {"stt": ((), "link_path"), "tts": ((), "missing_key")})
 
     def test_v7_any_tts_section_leaves_a_valid_stt_alone(self):
-        cases = [{}, [], "x", None, 1, {"python": self.python}, {"stt": self.stt()}, {"model_dir": ["a"]}]
-        each(self, cases, lambda tts: (self.write({"tts": tts, "stt": self.stt()}),
-                                       self.assertEqual(self.load(), {"stt": self.good(), "tts": OFF})))
+        cases = [({}, "missing_key"), ([], "wrong_type"), ("x", "wrong_type"), (None, "wrong_type"),
+                 (1, "wrong_type"), ({"python": self.python}, "missing_key"), ({"stt": self.stt()}, "unknown_key"),
+                 ({"model_dir": ["a"]}, "missing_key")]
+        each(self, cases, lambda case: (self.write({"tts": case[0], "stt": self.stt()}),
+                                        self.assertEqual(self.load(), {"stt": self.good(), "tts": ((), case[1])})))
 
     def test_v8_a_missing_section_is_silent(self):
-        for data in ({}, {"tts": {}}, {"tts": "x"}):
+        for data, tts in (({}, OFF), ({"tts": {}}, ((), "missing_key")), ({"tts": "x"}, ((), "wrong_type"))):
             with self.subTest(data=data):
                 self.write(data)
-                self.assertEqual(self.load(), {"stt": OFF, "tts": OFF})
+                self.assertEqual(self.load(), {"stt": OFF, "tts": tts})
         self.write({"stt": {}})
         self.assertEqual(self.load(), {"stt": ((), "missing_key"), "tts": OFF})
+
+
+_VOICE = re.compile(r"[A-Za-z0-9_.-]{1,64}")  # the spec's ^...$ rule, kept apart from the code under test
+
+
+class EngineConfTtsTests(_Conf):
+    """TTSENGINE1: the tts section is the three stt paths plus a voice name; stt stays as it was."""
+
+    def tts(self, **changes):
+        voice = changes.pop("voice", "nl")
+        section = self.stt(**changes)
+        return section if voice is None else {**section, "voice": voice}
+
+    def tts_of(self, section):
+        self.write({"tts": section})
+        got = self.load()
+        self.assertEqual(got["stt"], OFF)
+        return got["tts"]
+
+    def test_a_valid_tts_section_gives_the_venv_script_model_folder_and_voice(self):
+        for voice in ("nl", "a_b.c-1", "A" * engine_conf.MAX_VOICE, "0", "en_US-lessac-medium"):
+            with self.subTest(voice=voice):
+                self.assertEqual(self.tts_of(self.tts(voice=voice)), ((self.venv, self.script, self.model, voice), ""))
+        self.write({"stt": self.stt(), "tts": self.tts()})
+        self.assertEqual(self.load(), {"stt": self.good(), "tts": ((self.venv, self.script, self.model, "nl"), "")})
+
+    def test_a_bad_voice_is_refused(self):
+        cases = [("../x", "bad_value"), ("..\\x", "bad_value"), ("a/b", "bad_value"), ("", "bad_value"),
+                 ("a" * (engine_conf.MAX_VOICE + 1), "bad_value"), ("nl ", "bad_value"), ("nl\x00", "bad_value"),
+                 ("ı", "bad_value"), ("né", "bad_value"), ("C:x", "bad_value"), ("Ａ", "bad_value"),
+                 (7, "wrong_type"), (["nl"], "wrong_type"), ({}, "wrong_type"), (True, "wrong_type")]
+        each(self, cases, lambda case: self.assertEqual(self.tts_of(self.tts(voice=case[0])), ((), case[1])))
+
+    def test_hostile_text_as_voice_is_an_engine_only_when_it_matches_the_rule(self):
+        def check(text):
+            if len(text) > engine_conf.MAX_FILE_BYTES:  # the whole file is refused before any section is read
+                self.write({"tts": self.tts(voice=text)})
+                self.assertEqual(self.load()["tts"], ((), "too_large"))
+                return
+            want = ((self.venv, self.script, self.model, text), "") if _VOICE.fullmatch(text) else ((), "bad_value")
+            self.assertEqual(self.tts_of(self.tts(voice=text)), want)
+
+        each(self, HOSTILE_TEXT, check)
+
+    def test_the_tts_keys_and_paths_follow_the_stt_rules(self):
+        cases = [(self.tts(voice=None), "missing_key"), (self.tts(script=None), "missing_key"),
+                 ({**self.tts(), "extra": "x"}, "unknown_key"), ({}, "missing_key"), ([], "wrong_type"),
+                 (self.tts(model_dir="model"), "relative_path"), (self.tts(script="worker.py"), "relative_path"),
+                 (self.tts(script=7), "wrong_type"), (self.tts(script=""), "bad_value"),
+                 (self.tts(model_dir=os.path.join(self.root, "absent")), "missing_path"),
+                 (self.tts(python=self.script), "python_not_in_venv"),
+                 (self.tts(model_dir=self.model + os.sep + "." + os.sep), "bad_value")]
+        each(self, cases, lambda case: self.assertEqual(self.tts_of(case[0]), ((), case[1])))
+        dup = '{"tts": {"voice": "nl", "python": %s, "voice": "nl", "script": %s, "model_dir": %s}}' % tuple(
+            json.dumps(p) for p in (self.python, self.script, self.model))
+        self.write(dup.encode("utf-8"))
+        self.assertEqual(self.load(), {"stt": OFF, "tts": ((), "duplicate_key")})
+
+    def test_hostile_path_parts_never_give_a_tts_engine(self):
+        def check(part):
+            value = self.root + os.sep + part if isinstance(part, str) else part
+            tts, reason = self.tts_of(self.tts(model_dir=value))
+            self.assertEqual(tts, ())
+            self.assertNotEqual(reason, "")
+
+        each(self, HOSTILE_PATH_PARTS, check)
+
+    def test_a_linked_model_dir_is_link_path_for_tts(self):
+        link = os.path.join(self.root, "link")
+        if not _link(self.model, link):
+            self.skipTest("no symlink or junction allowed here")
+        self.write({"stt": self.stt(), "tts": self.tts(model_dir=link)})
+        self.assertEqual(self.load(), {"stt": self.good(), "tts": ((), "link_path")})
 
 
 class EngineConfStaticTests(unittest.TestCase):

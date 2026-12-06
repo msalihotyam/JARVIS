@@ -287,6 +287,68 @@ class PiperTests(WorkerCase):
         self.assertIn(b"native noise", p.stderr)
 
 
+class VoiceTests(WorkerCase):
+    """TTSENGINE1: --voice NAME (^[A-Za-z0-9_.-]{1,64}$) picks <model-dir>/NAME.onnx + .json; absent: the first."""
+    VOICE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+    def model(self, name, sidecar=True):
+        (self.models / f"{name}.onnx").write_bytes(b"x")
+        if sidecar:
+            (self.models / f"{name}.onnx.json").write_text("{}", encoding="utf-8")
+
+    def code(self, voice, adapter="fake"):
+        class NoRead(io.BytesIO):
+            def read(self, *_args):
+                raise AssertionError("stdin read")
+
+        err = io.StringIO()
+        argv = ["--adapter", adapter, "--model-dir", str(self.models), f"--voice={voice}"]
+        with contextlib.redirect_stderr(err):
+            got = W.main(argv, NoRead() if not self.VOICE.fullmatch(voice) else io.BytesIO(), io.BytesIO())
+        return got, err.getvalue()
+
+    def test_a_bad_voice_exits_2_before_reading_stdin_and_never_echoes_it(self):
+        for voice in ("../x", "", "a" * 65, "a/b", "a\\b", "x\x00", "ünl", "secret name"):
+            with self.subTest(voice=voice):
+                got, err = self.code(voice)
+                self.assertEqual(got, 2)
+                if voice:
+                    self.assertNotIn(voice, err)
+        for voice in ("nl", "a_b.c-1", "a" * 64, "-", "..", "--"):
+            with self.subTest(voice=voice):
+                self.assertEqual(self.code(voice)[0], 0)
+
+    def test_hostile_text_as_voice_runs_only_when_it_matches_the_rule(self):
+        each(self, HOSTILE_TEXT, lambda t: self.assertEqual(
+            self.code(t)[0], 0 if self.VOICE.fullmatch(t) else 2))
+
+    def piper(self):
+        fake = mock.Mock()
+        fake.PiperVoice.load.side_effect = lambda path: path
+        return fake, mock.patch.dict(sys.modules, {"piper": fake})
+
+    def test_the_voice_selects_its_own_model_and_no_voice_keeps_the_first(self):
+        self.model("a")
+        self.model("nl")
+        fake, patch = self.piper()
+        with patch:
+            self.assertEqual(W.main(["--adapter", "piper", "--model-dir", str(self.models), "--voice", "nl"],
+                                    io.BytesIO(), io.BytesIO()), 0)
+            self.assertEqual(fake.PiperVoice.load.call_args.args, (str(self.models / "nl.onnx"),))
+            self.assertTrue(callable(W.piper_adapter(str(self.models))))
+            self.assertEqual(fake.PiperVoice.load.call_args.args, (str(self.models / "a.onnx"),))
+
+    def test_a_missing_voice_model_or_sidecar_is_not_configured(self):
+        self.model("a")
+        self.model("nl", sidecar=False)
+        fake, patch = self.piper()
+        with patch:
+            self.assertEqual(W.piper_adapter(str(self.models), "nl"), "not_configured")
+            self.assertEqual(W.piper_adapter(str(self.models), "de"), "not_configured")
+            self.assertEqual(W.piper_adapter("a\x00b", "nl"), "not_configured")
+        fake.PiperVoice.load.assert_not_called()
+
+
 class StaticTests(unittest.TestCase):
     def test_jarvis_never_imports_worker_or_piper(self):
         pattern = re.compile(r"tts_worker|^\s*(import|from)\s+piper\b", re.M)

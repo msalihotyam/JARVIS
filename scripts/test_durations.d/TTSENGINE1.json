@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_tts_engine.TtsEngineConfigTests": 1.0,
+    "tests.test_tts_engine.TtsEngineBuildTests": 1.0,
+    "tests.test_tts_engine.TtsEngineStaticTests": 1.0,
+    "tests.test_engine_conf.EngineConfFileTests": 1.0,
+    "tests.test_engine_conf.EngineConfSectionTests": 1.0,
+    "tests.test_engine_conf.EngineConfTtsTests": 1.0,
+    "tests.test_engine_conf.EngineConfStaticTests": 1.0,
+    "tests.test_tts_worker.ProtocolTests": 1.0,
+    "tests.test_tts_worker.ArgsTests": 1.0,
+    "tests.test_tts_worker.BadFrameCorpusTests": 1.0,
+    "tests.test_tts_worker.AnswerTests": 1.0,
+    "tests.test_tts_worker.PiperTests": 1.0,
+    "tests.test_tts_worker.VoiceTests": 1.0,
+    "tests.test_tts_worker.StaticTests": 1.0,
+    "tests.test_engine_proc.ParseTests": 1.0,
+    "tests.test_engine_proc.ProcessTests": 37.1,
+    "tests.test_engine_proc.BuildTests": 2.8,
+    "tests.test_engine_proc.HardenProcessTests": 7.7,
+    "tests.test_engine_proc.HardenUnitTests": 1.0,
+    "tests.test_engine_proc.StaticTests": 1.0
+  }
+}

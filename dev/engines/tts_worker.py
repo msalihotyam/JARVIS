@@ -5,7 +5,8 @@ speech engine: the piper adapter imports it lazily, inside this process only.
 Frame: 4-byte big-endian length + strict UTF-8 JSON. Request exactly
 {"op":"tts","text":str}; reply exactly {"ok":true,"wav_b64":str} or
 {"ok":false,"error":str}. stdout carries only frames.
-Usage: python tts_worker.py --adapter fake|piper --model-dir PATH
+Usage: python tts_worker.py --adapter fake|piper --model-dir PATH [--voice NAME]
+--voice (TTSENGINE1, ^[A-Za-z0-9_.-]{1,64}$) selects <model-dir>/NAME.onnx + NAME.onnx.json; absent: the first model.
 """
 
 import argparse
@@ -13,6 +14,7 @@ import base64
 import io
 import json
 import os
+import re
 import struct
 import sys
 import unicodedata
@@ -28,6 +30,7 @@ ERROR_CHARS = 200
 EXIT_BAD_FRAME = 3
 _BAD_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
 _HEADER = struct.Struct(">I")
+_VOICE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
 def _wav(frames, rate=16000):
@@ -40,15 +43,16 @@ def _wav(frames, rate=16000):
     return buf.getvalue()
 
 
-def fake_adapter(model_dir):
+def fake_adapter(model_dir, voice=None):
     """Test engine: 10 ms of PCM16 silence per character."""
     return lambda text: _wav(b"\x00\x00" * 160 * len(text))
 
 
-def piper_adapter(model_dir):
-    """Skeleton: a speak callable, or "not_configured" when the model or package is missing."""
+def piper_adapter(model_dir, voice=None):
+    """Skeleton: a speak callable, or "not_configured" when the model or package is missing.
+    voice: only <model_dir>/<voice>.onnx (main checked the name); None: the first model with a sidecar."""
     try:
-        models = sorted(Path(model_dir).glob("*.onnx"))
+        models = [Path(model_dir) / f"{voice}.onnx"] if voice is not None else sorted(Path(model_dir).glob("*.onnx"))
     except (OSError, ValueError):
         return "not_configured"
     model = next((m for m in models if m.with_name(m.name + ".json").is_file()), None)
@@ -154,16 +158,23 @@ def serve(inp, out, speak):
         out.flush()
 
 
+def _voice(text):
+    if not _VOICE.fullmatch(text):
+        raise argparse.ArgumentTypeError("bad voice")  # never echo the value
+    return text
+
+
 def main(argv, inp, out):
-    """Parse args (unknown adapter -> 2 before stdin is read), load the adapter, serve; never raises."""
+    """Parse args (unknown adapter or bad voice -> 2 before stdin is read), load the adapter, serve; never raises."""
     parser = argparse.ArgumentParser(description="JARVIS TTS worker")
     parser.add_argument("--adapter", required=True, choices=sorted(ADAPTERS))
     parser.add_argument("--model-dir", required=True)
+    parser.add_argument("--voice", type=_voice)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
-    speak = ADAPTERS[args.adapter](args.model_dir)
+    speak = ADAPTERS[args.adapter](args.model_dir, args.voice)
     try:
         return serve(inp, out, speak)
     except OSError:

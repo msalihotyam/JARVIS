@@ -4,8 +4,8 @@
 * Top-level keys: "stt" and "tts" only; anything else refuses the whole file.
 * A broken or unreadable file gives ((), reason) for every engine; a broken section only for its own engine.
   A missing file or a missing section is ((), ""): that engine is simply off, silently.
-* "stt" -> ((venv, script, model_dir), ""). "tts" is accepted as present but not parsed here yet (TTSENGINE1 adds
-  its validator in this module).
+* "stt" -> ((venv, script, model_dir), ""). "tts" -> ((venv, script, model_dir, voice), "") (TTSENGINE1): the
+  same path rules as stt plus a voice name matching ^[A-Za-z0-9_.-]{1,64}$.
 * No environment override: the location comes from engines_path(home) alone.
 """
 from __future__ import annotations
@@ -18,6 +18,10 @@ SECTIONS = ("stt", "tts")
 MAX_FILE_BYTES = 64 * 1024
 MAX_PATH = 260
 STT_KEYS = ("python", "script", "model_dir")
+TTS_KEYS = ("python", "script", "model_dir", "voice")
+MAX_VOICE = 64
+# TTSENGINE1: ^[A-Za-z0-9_.-]{1,64}$ spelled out (ASCII only; str.isalnum would accept other scripts)
+_VOICE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
 # STTENGINE1: the venv's own interpreter, as engine_proc derives it from the venv folder
 _VENV_PYTHON = ("scripts", "python.exe") if os.name == "nt" else ("bin", "python")
 
@@ -68,11 +72,30 @@ def _stt(node) -> tuple[tuple, str]:
     return (os.path.dirname(os.path.dirname(got["python"])), got["script"], got["model_dir"]), ""
 
 
-def _unparsed(node) -> tuple[tuple, str]:
-    return (), ""  # tts: present is fine; TTSENGINE1 replaces this with its validator
+def _tts(node) -> tuple[tuple, str]:
+    """((venv, script, model_dir, voice), "") for a valid tts section, else ((), reason). Never raises.
+    The three paths follow the stt rules exactly (_stt itself checks them); voice is ^[A-Za-z0-9_.-]{1,64}$."""
+    if type(node) is not tuple:
+        return (), "wrong_type"
+    got: dict = {}
+    for key, value in node:
+        if key in got:
+            return (), "duplicate_key"
+        if key not in TTS_KEYS:
+            return (), "unknown_key"
+        got[key] = value
+    if len(got) != len(TTS_KEYS):
+        return (), "missing_key"
+    voice = got["voice"]
+    if type(voice) is not str:
+        return (), "wrong_type"
+    if not 0 < len(voice) <= MAX_VOICE or not set(voice) <= _VOICE_CHARS:
+        return (), "bad_value"
+    paths, reason = _stt(tuple((key, got[key]) for key in STT_KEYS))
+    return ((*paths, voice), "") if not reason else ((), reason)
 
 
-_PARSERS = {"stt": _stt, "tts": _unparsed}
+_PARSERS = {"stt": _stt, "tts": _tts}
 
 
 def _all(reason: str) -> dict[str, tuple[tuple, str]]:

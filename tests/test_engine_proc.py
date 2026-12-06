@@ -717,7 +717,9 @@ def top_imports(source):
 
 
 def importers(paths):
-    return [p for p in paths if "engine_proc" in p.read_text(encoding="utf-8", errors="replace")]
+    """Files naming engine_proc or (TTSENGINE1) tts_engine, the module that builds on it."""
+    return [p for p in paths if any(name in p.read_text(encoding="utf-8", errors="replace")
+                                    for name in ("engine_proc", "tts_engine"))]
 
 
 class StaticTests(unittest.TestCase):
@@ -735,9 +737,11 @@ class StaticTests(unittest.TestCase):
         self.assertTrue(brain and telegram)
         self.assertEqual(importers(brain + telegram), [])
         with tempfile.TemporaryDirectory() as tmp:  # the detector itself sees both import forms
-            probe = [Path(tmp, "a.py"), Path(tmp, "b.py")]
+            probe = [Path(tmp, "a.py"), Path(tmp, "b.py"), Path(tmp, "c.py"), Path(tmp, "d.py")]
             probe[0].write_text("import jarvis.engine_proc\n", encoding="utf-8")
             probe[1].write_text("from jarvis import engine_proc\n", encoding="utf-8")
+            probe[2].write_text("import jarvis.tts_engine\n", encoding="utf-8")
+            probe[3].write_text("from jarvis import tts_engine\n", encoding="utf-8")
             self.assertEqual(importers(probe), probe)
 
     def test_forbidden_tokens_absent(self):
