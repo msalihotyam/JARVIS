@@ -9,6 +9,7 @@ from unittest import mock
 
 from jarvis import talk_redact
 from jarvis.talk_redact import FIXED_LINE, RedactResult, Refusal, redact
+from tests import adversarial
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TG = "7123456789:AAEfAkE0tOkEnForTestsOnly1234567890ab"
@@ -426,6 +427,86 @@ def _guard_outcomes(check, root):
     # An error outside any subTest has no params: key it by test id so its text is not lost.
     return tuple(sorted(getattr(test, "params", {}).get("path", test.id()) for test, _ in found)
                  for found in (result.failures, result.errors))
+
+
+# TALKREDACT3 canonical-view table: every chars that shows as nothing, one per class.
+HIDDEN = {
+    "Cf": ("​", "­", "⁠", "﻿", "‎", "؜", "᠎", "⁦",
+           "￹", "\U000110bd", "\U0001d173", "\U000e0001"),
+    "Cc": ("\x00", "\x01", "\x07", "\x1b", "\x1f", "\x7f", "\x9b", "\x9f"),
+    "filler": ("ᅟ", "ㅤ", "ﾠ"),  # non-Zs blank letters
+    "mark": ("̶", "⃝", "ः", "︀", "͏"),  # Mn / Me / Mc, non-composing
+    "Co": ("", "\U000f0000"),
+    "Cs": ("\ud800", "\udc80"),
+    "Cn": ("͸", "￿", "\U000e0080", "\U0010fffe"),
+}
+# Plus every hidden middle char of the shared hostile "a?b" rows (line breaks excluded).
+HIDDEN["hostile"] = tuple(sorted({t[1] for t in adversarial.HOSTILE_TEXT if len(t) == 3
+                                  and t[0] == "a" and t[2] == "b" and t[1] not in "\r\x85"}))
+SPLITTERS = tuple(c for chars in HIDDEN.values() for c in chars)
+BREAKS = ("\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " ")
+TABLE_WORDS = talk_redact._WORDS + ("şifre", "ŞİFRE", "api_key", "apikey", "PASSWORD")
+
+
+def _held(text):
+    result = redact(text)
+    if isinstance(result, Refusal):  # callers send nothing on a refusal
+        return True
+    return result.flagged and result.text == FIXED_LINE and "unter2" not in result.text
+
+
+class CanonicalViewTableTests(unittest.TestCase):
+    """TALKREDACT3: a keyword split or glued by hidden chars is held whole."""
+
+    def _leaks(self, texts):
+        return [ascii(t) for t in texts if not _held(t)]
+
+    def test_split_keyword_hidden_separator_every_pair(self):
+        def check(word):
+            mid = len(word) // 2
+            self.assertEqual(self._leaks(
+                word[:mid] + x + word[mid:] + y + "hunter2" for x in SPLITTERS for y in SPLITTERS), [])
+        adversarial.each(self, TABLE_WORDS, check)
+
+    def test_jobcard1r_example_rows(self):
+        for text in ("pa​ssword­hunter2", "password\nhunter2", "şi​fre­hunter2",
+                     "api⁠ key​hunter2", "to​ken­hunter2", "passwordhunter2",
+                     "pass\x1fword\x9bhunter2", "pass؀word​hunter2"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(_held(text))
+
+    def test_glued_split_and_prose_shapes_hold(self):
+        def check(word):
+            mid = len(word) // 2
+            split = [word[:mid] + x + word[mid:] for x in SPLITTERS]
+            self.assertEqual(self._leaks(word + x + "hunter2" for x in SPLITTERS), [])
+            self.assertEqual(self._leaks(s + " hunter2" for s in split), [])
+            self.assertEqual(self._leaks("the " + s + "­hunter2 ok" for s in split), [])
+            self.assertEqual(self._leaks(s + "​Hunter2 more" for s in split), [])
+        adversarial.each(self, TABLE_WORDS, check)
+
+    def test_line_breaks_are_separators(self):
+        def check(word):
+            mid = len(word) // 2
+            self.assertEqual(self._leaks(word + b + "hunter2" for b in BREAKS), [])
+            self.assertEqual(self._leaks(
+                word[:mid] + x + word[mid:] + b + "hunter2" for x in SPLITTERS for b in BREAKS), [])
+        adversarial.each(self, TABLE_WORDS, check)
+
+    def test_hostile_text_around_keyword_never_raises(self):
+        def check(value):
+            for text in (value, "password" + value + "hunter2", value + "​token=" + value):
+                self.assertIsInstance(redact(text), (RedactResult, Refusal))
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+
+    def test_visible_prose_without_hidden_chars_stays_clean(self):
+        for text in ("the password policy changed", "token budget is low", "password\tpolicy",
+                     "Şifrenizi güncellediniz mi? \U0001f512 Evet.",
+                     "Toplantı çarşamba ☕️ saat 10'da"):
+            with self.subTest(text=ascii(text)):
+                result = redact(text)
+                self.assertFalse(result.flagged)
+                self.assertIs(result.text, text)
 
 
 class StaticTests(unittest.TestCase):

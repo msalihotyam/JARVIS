@@ -116,7 +116,8 @@ _COLON_NAME = re.compile(r"\b(?:COLON|EQUALS)\b")
 
 # Complement rule skeleton: "\x00" = other Latin letter (wildcard), "\x01" = mark or
 # format char (skippable between a word's letters), "\x02" = non-Latin letter. Input
-# never holds \x00-\x02 (_IGNORABLE drops them first).
+# never holds \x00-\x02 (_IGNORABLE drops them, or turns them into "\x01" for the
+# canonical view).
 _WORDS = ("password", "passwd", "passphrase", "pwd", "token", "secret", "credential",
           "api key", "private key", "access key", "authorization", "cookie", "sifre", "parola")
 # One pattern per word: a shared alternation would let "pwd" shadow "private key".
@@ -147,7 +148,8 @@ def _fold(text):
 
 @lru_cache(maxsize=None)
 def _skeleton_char(c):
-    if _category(c) in _DROP:
+    # Private-use, surrogate and unassigned chars show as nothing too (TALKREDACT3).
+    if _category(c) in _DROP or _category(c) in ("Co", "Cs", "Cn"):
         return "\x01"
     if not c.isalpha():
         return c
@@ -159,8 +161,17 @@ def _skeleton_char(c):
 
 
 def _complement(text):
+    # Canonical view (TALKREDACT3): removed chars kept as "\x01" instead of deleted, so
+    # "pa<ZWSP>ssword<SHY>hunter2" cannot glue into a clean-looking "passwordhunter2".
+    # Both views are checked: the stripped one alone keeps every earlier hold.
+    hidden = _IGNORABLE.sub("\x01", text).replace("\x1f", "\x01")
+    return _complement_view(_IGNORABLE.sub("", text)) or _complement_view(hidden)
+
+
+def _complement_view(s):
     # Clean only at the end or before ASCII spaces/tabs + an ASCII letter; else a marker.
-    s = _IGNORABLE.sub("", text).replace("İ", "i")
+    # A removed char inside a secret word or right after it also holds.
+    s = s.replace("İ", "i")
     s = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", s).casefold())
     if not s.isascii():
         s = s.translate({ord(c): _skeleton_char(c) for c in set(s) if not c.isascii()})
@@ -174,7 +185,7 @@ def _complement(text):
                 scanned = match.end()
                 stop = _TAIL_STOP.search(s, scanned)
                 tail = stop.start() if stop else size
-            if tail < size and not _CLEAN_FOLLOW.match(s, tail):
+            if tail < size and not _CLEAN_FOLLOW.match(s, tail) or "\x01" in match.group():
                 return True
             pos = match.start() + 1
     return False
