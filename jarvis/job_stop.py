@@ -81,7 +81,7 @@ class StopEngine:
         self._lock = threading.Lock()
         self._stoppers = {}  # kind -> callable(job)
         self._jobs = {}  # id -> [Job, root id, state]
-        self._conts = {}  # id -> [job id, cancel(), state]
+        self._conts = {}  # id -> [job id, cancel(), state, root id]
         self._flights = {}  # root id -> _Flight while a stop runs
 
     def register(self, kind, stopper):
@@ -133,7 +133,7 @@ class StopEngine:
                 return Refused("stopped_root")
             if len(self._jobs) + len(self._conts) >= jr.JOB_CAP:
                 return Refused("too many jobs")
-            self._conts[cont_id] = [job_id, cancel, "scheduled"]
+            self._conts[cont_id] = [job_id, cancel, "scheduled", entry[1]]  # the root outlives finish() of the owner
         return None
 
     def finish(self, item_id):
@@ -159,7 +159,7 @@ class StopEngine:
         with self._lock:
             entry = self._jobs.get(job_id)
             root = entry[1] if entry else job_id
-            if entry is None and root not in self._marks:
+            if entry is None and root not in self._marks and not self._under(root):  # a finished root id still reaches its live subtree
                 return Refused("unknown job")
             flight = self._flights.get(root)
             owner = flight is None
@@ -191,12 +191,10 @@ class StopEngine:
                 self._marks.add(root)
             plan = self._plan(root)
         items = []
-        for item_id, table, fn, args, reason in plan:
+        for item_id, entry, fn, args, reason in plan:
             state, why = ("stop_failed", reason) if fn is None else self._call(fn, args)
-            with self._lock:
-                entry = table.get(item_id)
-                if entry is not None:
-                    entry[2] = state
+            with self._lock:  # the planned entry itself: an id finished and reused meanwhile keeps its own state
+                entry[2] = state
             items.append(Outcome(item_id, state, why))
         failed = [o.reason for o in items if o.state == "stop_failed"]
         if failed:
@@ -204,34 +202,64 @@ class StopEngine:
         state = "stopping" if any(o.state == "stopping" for o in items) else "stopped"
         return StopResult(root, state, None, tuple(items))
 
+    def _under(self, root):
+        """True when a registered job or continuation belongs to root. Caller holds the lock."""
+        return any(e[1] == root for e in self._jobs.values()) or any(e[3] == root for e in self._conts.values())
+
     def _plan(self, root):
-        """Depth-first, per job: its continuations, its children, then the job. Caller holds the lock."""
-        kids, conts = {}, {}
+        """Depth-first, per job: its continuations, its children, then the job. Caller holds the lock.
+
+        Every registered job and continuation of root is planned, also when finish() removed an ancestor
+        or owner: first continuations whose owner ended, then each orphaned subtree, then the root's own
+        tree, then what only a reused-id cycle holds; the root job itself is stopped last."""
+        none = (None, None)
+        kids, conts, leftover = {}, {}, []
         for i, (job, r, _) in self._jobs.items():
             if r == root and job.parent is not None:
                 kids.setdefault(job.parent, []).append(i)
-        for i, (owner, _, _) in self._conts.items():
-            conts.setdefault(owner, []).append(i)
-        plan = []
-        stack = [(root, "visit")] if root in self._jobs else []
-        while stack:  # iterative: a 10 000 deep chain must not hit the recursion limit
-            item_id, tag = stack.pop()
-            if tag == "visit":
-                stack.append((item_id, "job"))
-                stack.extend((k, "visit") for k in reversed(kids.get(item_id, ())))
-                stack.extend((c, "cont") for c in reversed(conts.get(item_id, ())))
-            elif tag == "cont":
-                _, cancel, state = self._conts[item_id]
-                if state != "stopped":
-                    plan.append((item_id, self._conts, cancel, (), None))
-            else:
-                job, _, state = self._jobs[item_id]
-                if state == "stopped":
-                    continue
-                fn = self._stoppers.get(job.kind) if job.stoppable else None
-                reason = "no_stopper" if job.stoppable else "not_stoppable"
-                plan.append((item_id, self._jobs, fn, (job,), reason))
+        for i, (owner, _, _, r) in self._conts.items():
+            if r == root and self._jobs.get(owner, none)[1] == root:
+                conts.setdefault(owner, []).append(i)
+            elif r == root:  # its owner ended (finish) before the stop
+                leftover.append(i)
+        mine = [i for i, e in self._jobs.items() if e[1] == root]
+        tops = [i for i in mine if self._jobs[i][0].parent is not None and self._jobs.get(self._jobs[i][0].parent, none)[1] != root]
+        top_root = root if self._jobs.get(root, none)[1] == root and self._jobs[root][0].parent is None else None
+        plan, seen = [], set()
+        for i in leftover:
+            self._plan_cont(i, plan)
+        for start in tops + mine:
+            stack = [(start, "visit")]
+            while stack:  # iterative: a 10 000 deep chain must not hit the recursion limit
+                item_id, tag = stack.pop()
+                if tag == "visit":
+                    if item_id in seen:  # reached already, or a parent cycle made by a reused id
+                        continue
+                    seen.add(item_id)
+                    stack.append((item_id, "job"))
+                    stack.extend((k, "visit") for k in reversed(kids.get(item_id, ())))
+                    stack.extend((c, "cont") for c in reversed(conts.get(item_id, ())))
+                elif tag == "cont":
+                    self._plan_cont(item_id, plan)
+                elif item_id != top_root:
+                    self._plan_job(item_id, plan)
+        if top_root is not None:
+            self._plan_job(top_root, plan)  # after every descendant, also an orphaned one
         return plan
+
+    def _plan_cont(self, item_id, plan):
+        entry = self._conts[item_id]
+        if entry[2] != "stopped":
+            plan.append((item_id, entry, entry[1], (), None))
+
+    def _plan_job(self, item_id, plan):
+        entry = self._jobs[item_id]
+        job = entry[0]
+        if entry[2] == "stopped":
+            return
+        fn = self._stoppers.get(job.kind) if job.stoppable else None
+        reason = "no_stopper" if job.stoppable else "not_stoppable"
+        plan.append((item_id, entry, fn, (job,), reason))
 
     def _call(self, fn, args):
         """(state, reason) of one stopper run in its own thread; abandoned after the limit."""

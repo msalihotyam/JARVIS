@@ -317,6 +317,130 @@ class StopTests(unittest.TestCase):
             self.assertEqual(jr.FileStopMarkStore(tmp).load(), {"r"})
 
 
+class FinishedAncestorTests(unittest.TestCase):
+    """PSFIX: finish() of an ancestor or owner never hides live work under the marked root."""
+
+    def recorder(self):
+        order = []
+        stop = lambda j: order.append(j.id) or js.CONFIRMED  # noqa: E731
+        return order, engine(stoppers={"speech": stop})
+
+    def test_finished_root_then_stop_a_grandchild(self):  # V1, review repro 1
+        order, eng = self.recorder()
+        for j in (job("r"), job("a", parent="r"), job("a1", parent="a")):
+            eng.start(j)
+        self.assertIsNone(eng.finish("r"))
+        res = eng.stop("a1")
+        self.assertEqual((res.root, res.state, [o.id for o in res.items]), ("r", "stopped", ["a1", "a"]))
+        self.assertEqual(order, ["a1", "a"])
+        self.assertEqual(eng.states(), {"a": "stopped", "a1": "stopped"})
+        self.assertEqual(eng.start(job("n", parent="a")), js.Refused("stopped_root"))
+
+    def test_finished_middle_ancestor_subtree_still_stopped_depth_first(self):  # V2, V7
+        order, eng = self.recorder()
+        for j in (job("r"), job("a", parent="r"), job("a1", parent="a"), job("a2", parent="a1"),
+                  job("b", parent="r"), job("other")):
+            eng.start(j)
+        eng.finish("a")
+        res = eng.stop("r")
+        self.assertEqual(order, ["a2", "a1", "b", "r"])  # the orphan subtree first, children before parents, root last
+        self.assertEqual(res.state, "stopped")
+        self.assertEqual(eng.states()["other"], "running")
+
+    def test_continuation_of_finished_owner_is_cancelled(self):  # V3, review repro 2
+        cancelled, eng = [], engine()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.start(job("x"))
+        eng.add_continuation("retry", "a", lambda: cancelled.append("retry") or js.CONFIRMED)
+        eng.add_continuation("foreign", "x", lambda: cancelled.append("foreign") or js.CONFIRMED)
+        eng.finish("a")
+        res = eng.stop("r")
+        self.assertEqual(cancelled, ["retry"])
+        self.assertEqual([(o.id, o.state) for o in res.items], [("retry", "stopped"), ("r", "stopped")])
+        self.assertEqual(eng.states(), {"r": "stopped", "x": "running", "retry": "stopped", "foreign": "scheduled"})
+
+    def test_pending_continuation_of_finished_owner_fails_honestly(self):  # V3: no confirmation -> never "stopped"
+        eng = engine()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.add_continuation("retry", "a", lambda: "maybe")
+        eng.finish("a")
+        res = eng.stop("r")
+        self.assertEqual((res.state, res.reason), ("stop_failed", "unknown_answer"))
+
+    def test_stop_by_finished_unmarked_root_id_reaches_its_subtree(self):  # V4
+        order, eng = self.recorder()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.finish("r")
+        res = eng.stop("r")
+        self.assertEqual((res.root, res.state, order), ("r", "stopped", ["a"]))
+        self.assertEqual(eng.stop("gone"), js.Refused("unknown job"))  # nothing under it: still unknown
+        only_cont = engine()
+        only_cont.start(job("q"))
+        only_cont.add_continuation("c", "q", lambda: js.CONFIRMED)
+        only_cont.finish("q")
+        self.assertEqual(only_cont.stop("q").state, "stopped")
+        self.assertEqual(only_cont.states(), {"c": "stopped"})
+
+    def test_reused_parent_id_under_another_root_is_untouched(self):  # V5
+        order, eng = self.recorder()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.start(job("a1", parent="a"))
+        eng.finish("a")
+        eng.start(job("a"))  # the id comes back as a new root
+        eng.add_continuation("c", "a", lambda: order.append("c") or js.CONFIRMED)
+        eng.stop("r")
+        self.assertEqual(order, ["a1", "r"])
+        self.assertEqual(eng.states(), {"r": "stopped", "a1": "stopped", "a": "running", "c": "scheduled"})
+
+    def test_reused_id_parent_cycle_ends_and_stops_both(self):  # V6
+        order, eng = self.recorder()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.start(job("a1", parent="a"))
+        eng.finish("a")
+        eng.start(job("a", parent="a1"))  # a1 -> a -> a1: a cycle only a reused id can make
+        res = eng.stop("r")
+        self.assertEqual(sorted(order), ["a", "a1", "r"])
+        self.assertEqual(res.state, "stopped")
+        self.assertEqual(set(eng.states().values()), {"stopped"})
+
+
+    def test_root_stopped_after_orphaned_descendants_and_their_continuations(self):  # F2 order
+        eng = engine()
+        for j in (job("r"), job("a", parent="r"), job("b", parent="a")):
+            eng.start(j)
+        eng.add_continuation("c", "b", lambda: js.CONFIRMED)
+        eng.finish("a")
+        self.assertEqual([o.id for o in eng.stop("r").items], ["c", "b", "r"])
+        eng = engine()
+        eng.start(job("r"))
+        eng.start(job("a", parent="r"))
+        eng.add_continuation("c", "a", lambda: js.CONFIRMED)
+        eng.finish("a")
+        eng.start(job("a2", parent="r"))
+        self.assertEqual([o.id for o in eng.stop("r").items], ["c", "a2", "r"])
+
+    def test_id_finished_and_reused_during_stop_keeps_its_own_state(self):  # F2: write-back to the planned entry
+        eng = engine()
+        eng.start(job("t"))
+
+        def swap(j):  # the stopper ends x itself and x comes back under another root
+            if j.id == "x":
+                eng.finish("x")
+                eng.start(job("x", parent="t"))
+            return js.CONFIRMED
+
+        eng.register("speech", swap)
+        eng.start(job("r"))
+        eng.start(job("x", parent="r"))
+        self.assertEqual(eng.stop("r").state, "stopped")
+        self.assertEqual(eng.states(), {"t": "running", "r": "stopped", "x": "running"})
+        self.assertEqual([o.id for o in eng.stop("t").items], ["x", "t"])
+
 class RaceTests(unittest.TestCase):
     def test_start_stop_race_leaves_nothing_running(self):
         for rep in range(200):
