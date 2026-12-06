@@ -23,7 +23,7 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
-from jarvis.face.port import Refusal, ViewModel, present, validate
+from jarvis.face.port import Refusal, ViewModel, common_view, device_view, is_device, present, validate
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
 from jarvis.talk_focus import Action, Decision, Intent, Proposal
@@ -255,6 +255,7 @@ class LocalService:
         self._send_lock, self._vlock, self._count_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._wake, self._stop = threading.Event(), threading.Event()
         self._busy, self._took = False, 0
+        self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
@@ -300,9 +301,19 @@ class LocalService:
             lock.release()
             raise
 
-    def view(self):
-        """The latest ViewModel: one reference read, never blocks."""
-        return self._view
+    def view(self, device=None):
+        """The latest ViewModel, never blocks. VIEWDEV1: None is the common view (private fields
+        empty); a device id adds that device's private layer; any other value is Refusal("bad_device").
+        """
+        if device is not None and not is_device(device):
+            return Refusal("bad_device")
+        if device is None:
+            return common_view(self._view)
+        return device_view(self._view, self._private.get(device, {}))
+
+    def forget(self, device):
+        """VIEWDEV1: drop an unpaired device's private layer; True when one was held."""
+        return is_device(device) and self._private.pop(device, None) is not None
 
     def fetch(self, kind, job_id, index):
         """SPEAKBLOB0 local origin, in-process: (status, bytes | b"") with the network route's codes."""

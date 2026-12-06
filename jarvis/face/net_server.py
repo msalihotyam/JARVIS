@@ -188,7 +188,7 @@ class Server:
         self._stop = threading.Event()
         self.listening = threading.Event()
         self._threads, self._active, self._failures, self._locked_until, self._waiters = [], 0, {}, {}, {}
-        self._version, self._last = 0, None
+        self._version, self._views = 0, {}  # VIEWDEV1: device -> (version, view); _version is the shared tick
         self._boot = hashlib.sha256(f"{time.time_ns()}-{id(self)}".encode("ascii")).hexdigest()[:16]
         self.counts = {"requests": 0, "crashes": 0, "busy": 0, "unauthorized": 0, "bind_retries": 0}
         self._sock = None
@@ -474,14 +474,41 @@ class Server:
             self._fail(peer)  # every pairing error is one 401; the registry burns the code after its attempt cap
         return wire.STATUS_OK, wire.encode_pair_response(paired.device.id, paired.key), paired.device.id
 
-    def _current(self):
+    def _current(self, device):
+        """(version, view) for one device. VIEWDEV1: the cache is per device; one monotonic tick
+        numbers every change, so another device's change never moves this device's version and an
+        evicted device never restarts below a version its window already holds."""
         with self._view_lock:
-            view = self._service.view()
+            view = self._service.view(device)
             if type(view) is not port.ViewModel:
                 raise TypeError("view")
-            if view != self._last:
-                self._version, self._last = self._version + 1, view
-            return self._version, view
+            held = self._views.get(device)
+            if held is None or view != held[1]:
+                self._version += 1
+                held = self._views[device] = (self._version, view)
+            return held
+
+    def _prune(self, device):
+        """VIEWDEV1: drop cache entries and private layers of devices no longer paired (bound: paired + local)."""
+        try:
+            listed = self._registry.list()
+            live = {d.id for d in listed if type(d) is devices.Device and not d.revoked} if type(listed) is tuple else None
+        except Exception:
+            live = None  # unreadable registry: auth refuses every key anyway, so no entry can be added
+        if live is None:
+            return
+        live |= {device, self._local}
+        with self._view_lock:
+            gone = [d for d in self._views if d not in live]
+            for d in gone:
+                del self._views[d]
+        forget = getattr(self._service, "forget", None)
+        for d in gone:
+            try:
+                if callable(forget):
+                    forget(d)
+            except Exception:
+                pass  # the cache entry is gone; a service that cannot forget keeps nothing it shows
 
     def _view(self, query, device):
         try:
@@ -499,7 +526,7 @@ class Server:
         try:
             end = self._monotonic() + self._view_wait
             while True:
-                version, view = self._current()
+                version, view = self._current(device)
                 if version > since:
                     return wire.STATUS_OK, wire.encode_view(self._boot, version, view)
                 if waiter["released"] or self._stop.is_set() or self._monotonic() >= end:
@@ -520,7 +547,7 @@ class Server:
         if origin != "local" and name not in REMOTE_COMMANDS:
             outcome = port.Refusal("local_only")  # no service call for a name a remote window may not send
         else:
-            outcome = port.validate(mapping, self._service.view(), origin)
+            outcome = port.validate(mapping, self._service.view(device), origin, device=device)
             if type(outcome) is port.Command and name == "pair_code":
                 # the window service refuses pair_code; only this process's registry can issue a code
                 result = {"code": self._registry.issue_code(self._clock()), "expires_in": devices.CODE_TTL}

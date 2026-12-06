@@ -177,12 +177,13 @@ class Transcript(_Record):
 class ViewModel(_Record):
     __slots__ = (
         "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
-        "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready",
+        "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready", "speech",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
         "board": {}, "remaining": None, "topics": {"group": "", "topics": []},
         "topic_switch": False, "recap": False, "draft_chips": (), "phone_ready": False,
+        "speech": None,  # VIEWDEV1: an empty private place; SPEAKPORT1 fills it
     }
 
     def __init__(self, *args, **kwargs):
@@ -441,12 +442,50 @@ def _command(command, view, origin):
     return Command(name, **args)
 
 
-def validate(command, view=None, origin="local"):
-    """Typed Command for one window command, or a Refusal. Never raises."""
+LOCAL_DEVICE = "local"  # VIEWDEV1: the in-process window's fixed device id
+PRIVATE_FIELDS = ("draft_chips", "speech")  # VIEWDEV1: the one list of per-device view fields
+
+
+def is_device(value) -> bool:
+    """A NETDEVICE1 id (16 lowercase hex chars) or LOCAL_DEVICE; type first, so no __eq__ runs."""
+    if type(value) is not str:
+        return False
+    return value == LOCAL_DEVICE or (len(value) == 16 and all(ch in _HEX for ch in value))
+
+
+def common_view(view):
+    """The view with every private field at its default: what any device may see."""
+    fields = {name: getattr(view, name) for name in ViewModel.__slots__}
+    return ViewModel(**{**fields, **{f: ViewModel._defaults[f] for f in PRIVATE_FIELDS}})
+
+
+def device_view(view, layer):
+    """The common view plus one device's private layer (only PRIVATE_FIELDS are taken)."""
+    fields = {name: getattr(view, name) for name in ViewModel.__slots__}
+    return ViewModel(**{**fields, **{f: ViewModel._defaults[f] for f in PRIVATE_FIELDS},
+                        **{f: layer[f] for f in PRIVATE_FIELDS if f in layer}})
+
+
+def _chip_ids(view):
+    chips = (*view.draft_chips, *(c for r in view.rows for c in r.chips))
+    return {c.attachment_id for c in chips if type(c) is Chip}
+
+
+def validate(command, view=None, origin="local", device=None):
+    """Typed Command for one window command, or a Refusal. Never raises.
+
+    With a device, the view is that device's view: a chip command must name a chip in it.
+    """
     try:
         if not _known(origin, ORIGINS):
             return Refusal("origin")
-        return _command(command, view, origin)
+        if device is not None and not is_device(device):
+            return Refusal("bad_device")
+        result = _command(command, view, origin)
+        if device is not None and type(result) is Command and result.name in ("detach", "attachment_to_phone"):
+            if type(view) is not ViewModel or result.attachment_id not in _chip_ids(view):
+                return Refusal("chip is not in this device's view")
+        return result
     except Exception:
         return Refusal("command could not be validated")
 
@@ -467,7 +506,7 @@ class FakeService:
         self.commands = []
         self.refused = []
 
-    def view(self):
+    def view(self, device=None):  # VIEWDEV1: one shared view; the device is accepted and ignored
         """Next scripted view model; the last one repeats; None when nothing is scripted."""
         if self.views:
             self.current = self.views.pop(0) if len(self.views) > 1 else self.views[0]
