@@ -13,6 +13,8 @@ Item {
     readonly property bool listening: phase === "listening"
     readonly property bool transcribing: phase === "transcribing"
     readonly property bool still: t.motion_medium === 0
+    // FACECILA11: hover fades with motion_fast on the token curve; reduced motion makes it 0
+    readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
     readonly property real inset: t.space_16 + 2                           // 18 px text inset (FACETOKENS1 EK14)
     readonly property int maxLines: 2 * 2 * 2
@@ -77,6 +79,13 @@ Item {
             height: tb.pill
             radius: face.tokens.space_10                            // 10 px (FACETOKENS1 EK)
             color: area.containsMouse ? face.tokens.color_surface2 : "transparent"
+            Behavior on color {
+                ColorAnimation {
+                    objectName: "textButtonFillMotion"; duration: face.tokens.motion_fast; easing.type: Easing.BezierSpline
+                    easing.bezierCurve: [face.tokens.motion_curve_x1, face.tokens.motion_curve_y1,
+                                         face.tokens.motion_curve_x2, face.tokens.motion_curve_y2, 1, 1]
+                }
+            }
         }
         Text {
             id: glyph
@@ -426,6 +435,7 @@ Item {
                                             text: "Ekran görüntüsü"
                                             textFormat: Text.PlainText
                                             color: shotArea.containsMouse ? bar.t.color_text1 : bar.t.color_text2
+                                            Behavior on color { ColorAnimation { objectName: "attachShotMotion"; duration: bar.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: bar.curve } }
                                             font.pixelSize: bar.t.type_control_size
                                         }
                                         MouseArea {

@@ -291,6 +291,10 @@ class TabSource(Rig):
     def test_face_pane_switches(self) -> None:
         self.set(pane={"tab": "konveyor"})
         self.assertEqual(self.pane.property("active"), "konveyor")
+        for _ in range(100):        # FACECILA11 (F50): the tab label fades over motion_medium; wait for its end, bounded
+            if (self.color("paneTabKonveyorLabel"), self.color("paneTabKalanlarLabel")) == (T["color_text1"], T["color_text2"]):
+                break
+            QTest.qWait(10)
         self.assertEqual(self.color("paneTabKonveyorLabel"), T["color_text1"])
         self.assertEqual(self.color("paneTabKalanlarLabel"), T["color_text2"])
         self.assertEqual(self.face.calls, [])

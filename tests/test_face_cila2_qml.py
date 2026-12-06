@@ -116,6 +116,10 @@ class Cila2Tests(unittest.TestCase):
         self.assertEqual(1, len(tips))
         QTest.mouseMove(win, self.centre(self.find(win, "header")))
         QTest.qWait(100)
+        for _ in range(100):        # FACECILA11 (F50): the ghost fill fades over motion_fast; wait for its end, bounded
+            if button.property("color").alpha() == 0:
+                break
+            QTest.qWait(10)
         self.assertEqual(0, button.property("color").alpha())
 
     def test_no_topic_or_search_button_is_drawn(self) -> None:                        # acc 2, acc 3 (K41)

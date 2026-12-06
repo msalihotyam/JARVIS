@@ -9,12 +9,16 @@ Rectangle {
     readonly property var t: face.tokens
     readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
     readonly property bool live: face.composer.canSend === true && face.link !== "unreachable"
+    // FACECILA11: send-enable fades with motion_fast on the token curve; reduced motion makes it 0
+    readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     implicitWidth: hit
     implicitHeight: hit
     radius: t.radius_control
     color: live ? t.color_accent : t.color_surface2
+    Behavior on color { ColorAnimation { objectName: "sendFillMotion"; duration: send.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: send.curve } }
     border.width: 1
     border.color: live ? t.color_accent : t.color_line2
+    Behavior on border.color { ColorAnimation { objectName: "sendBorderMotion"; duration: send.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: send.curve } }
     Accessible.role: Accessible.Button
     Accessible.name: "Gönder"
 
@@ -22,6 +26,7 @@ Rectangle {
         id: arrow
         objectName: "sendGlyph"
         property color color: send.live ? send.t.color_accent_ink : send.t.color_disabled_glyph
+        Behavior on color { ColorAnimation { objectName: "sendGlyphMotion"; duration: send.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: send.curve } }
         anchors.centerIn: parent
         width: send.t.space_20
         height: width

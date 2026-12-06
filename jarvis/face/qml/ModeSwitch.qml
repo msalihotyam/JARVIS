@@ -7,6 +7,8 @@ Rectangle {
     id: sw
     readonly property var t: face.tokens
     readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
+    // FACECILA11: a selection change fades with motion_medium on the token curve; reduced motion makes it 0
+    readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     implicitWidth: segs.implicitWidth + 2 * segs.x
     implicitHeight: hit
     radius: t.radius_control
@@ -46,6 +48,7 @@ Rectangle {
                     text: seg.modelData.label
                     textFormat: Text.PlainText
                     color: seg.selected ? sw.t.color_text1 : sw.t.color_text2
+                    Behavior on color { ColorAnimation { objectName: "modeLabelMotion"; duration: sw.t.motion_medium; easing.type: Easing.BezierSpline; easing.bezierCurve: sw.curve } }
                     font.pixelSize: sw.t.type_small_size
                     font.weight: seg.selected ? Font.DemiBold : Font.Medium
                 }

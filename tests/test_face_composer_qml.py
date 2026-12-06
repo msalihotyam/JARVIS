@@ -328,7 +328,8 @@ class Rig(unittest.TestCase):
         return next(r for r in rows if r["s"] == name)
 
     def texts(self, rows: list, name: str) -> list:
-        return [r["text"] for r in rows if r["n"] == name and r["k"].startswith("QQuickText(") and r["v"]]
+        # FACECILA11: a Text with a colour Behavior reports QQuickText_QML_<n>(...)
+        return [r["text"] for r in rows if r["n"] == name and re.match(r"QQuickText(?:_QML_\d+)?\(", r["k"]) and r["v"]]
 
     def check_frame(self, width: int, composer: dict, link: str = "ok") -> list:
         """Plain text everywhere, accent only where allowed, every control named, 44 x 44, inside the bar."""
@@ -342,7 +343,7 @@ class Rig(unittest.TestCase):
             tag = f'{r["k"]} {r["n"]}'
             if r["color"].lower() in ACCENTS or r["bc"].lower() in ACCENTS:
                 self.assertIn(r["s"] or r["n"], allowed, tag)
-            if r["k"].startswith(("QQuickText(", "QQuickTextEdit(")):
+            if re.match(r"QQuickText(?:Edit)?(?:_QML_\d+)?\(", r["k"]):
                 self.assertEqual(r["fmt"], 0, tag)
             if "on" in r:
                 self.assertTrue(r["on"] and r["acc"], tag)
@@ -385,7 +386,7 @@ class StaticContract(unittest.TestCase):
         for name in OWNED:
             with self.subTest(name):
                 code = _view(name)
-                for pattern in (r"\bBehavior\b", r"PressAndHold", r"\bShortcut\b",
+                for pattern in (r"\bBehavior\s+on\s+(?!(?:color|border\.color|opacity)\b)", r"PressAndHold", r"\bShortcut\b",
                                 r"\bConnections\b", r"\bStates?\s*\{", r"face(?:\.\w+)+\s*=(?!=)"):
                     self.assertIsNone(re.search(pattern, code), pattern)
                 self.assertEqual(len(re.findall(r"\bKeys\.", code)), 1 if name == "Composer.qml" else 0)
@@ -495,6 +496,11 @@ class Look(Rig):
         self.assertEqual(self.row("sendButton", rows)["color"], colour("surface2"))
         self.assertEqual(self.row("sendGlyph", rows)["color"], colour("disabled_glyph"))
         self.set(composer=VIEW["typing"])
+        for _ in range(100):        # FACECILA11 (F50): send-enable fades over motion_fast; wait for its end, bounded
+            rows = self.rows()
+            if (self.row("sendButton", rows)["color"], self.row("sendGlyph", rows)["color"]) == (colour("accent"), colour("accent_ink")):
+                break
+            QTest.qWait(10)
         rows = self.check_frame(WIDTHS["window"], VIEW["typing"])
         self.assertEqual(self.row("sendButton", rows)["color"], colour("accent"))
         self.assertEqual(self.row("sendGlyph", rows)["color"], colour("accent_ink"))
