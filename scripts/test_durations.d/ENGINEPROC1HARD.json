@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_engine_proc.HardenProcessTests": 9.0,
+    "tests.test_engine_proc.HardenUnitTests": 1.0
+  }
+}

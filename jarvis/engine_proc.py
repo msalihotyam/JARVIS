@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import collections
+import ctypes
 import json
 import os
 import queue
@@ -32,7 +33,10 @@ TIMEOUTS = {"stt": 120.0, "tts": 20.0}
 KILL_SECONDS = 5.0
 ERROR_CHARS = 200
 _READ_CHUNK = 1024 * 1024
+_PUMP_POLL = 0.2  # how soon a pump holding a frame notices the engine was stopped
 _REPLY_KEYS = {"stt": {"ok", "text"}, "tts": {"ok", "wav_b64"}}
+_JOB_EXTENDED_LIMITS = 9  # JobObjectExtendedLimitInformation
+_JOB_KILL_ON_CLOSE = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 # Unicode control, format (bidi, zero-width) and lone surrogate code points.
 _DROPPED = {"Cc", "Cf", "Cs"}
 
@@ -61,6 +65,8 @@ def _no_constant(name):
 def _pcm16_mono(wav: bytes) -> bool:
     if len(wav) < 44 or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
         return False
+    if struct.unpack_from("<I", wav, 4)[0] != len(wav) - 8:  # RIFF size must match the real length
+        return False
     pos, fmt_ok = 12, False
     while pos + 8 <= len(wav):
         chunk, size = wav[pos:pos + 4], struct.unpack_from("<I", wav, pos + 4)[0]
@@ -75,7 +81,7 @@ def _pcm16_mono(wav: bytes) -> bool:
             if not fmt_ok:
                 return False
         elif chunk == b"data":
-            return fmt_ok
+            return fmt_ok and not size & 1  # PCM16 samples are 2 bytes each
         pos = body + size + (size & 1)
     return False
 
@@ -140,12 +146,17 @@ def _read_exact(stream, size):
     return b"".join(parts)
 
 
-def _pump_frames(stream, replies):
-    while True:
+def _pump_frames(stream, replies, stopped):
+    kind = "frame"
+    while kind == "frame" and not stopped.is_set():
         kind, body = read_frame(stream)
-        replies.put((kind, body))
-        if kind != "frame":
-            break
+        # bounded: one item queued and this one held; later frames stay unread in the pipe and die with the process
+        while not stopped.is_set():
+            try:
+                replies.put((kind, body), timeout=_PUMP_POLL)  # wakes as soon as the queued item is taken
+                break
+            except queue.Full:
+                pass
     try:
         stream.close()
     except Exception:  # noqa: BLE001, S110  # nosec B110 - closing a dead pipe
@@ -166,7 +177,72 @@ def _write(stream, data, replies):
         stream.write(data)
         stream.flush()
     except Exception:  # noqa: BLE001 - a dead engine reads as end of stream
-        replies.put(("eof", None))
+        try:
+            replies.put_nowait(("eof", None))
+        except queue.Full:  # a reply is already waiting; the caller reads that one
+            pass
+
+
+class _JobLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32)]
+
+
+class _JobInfo(ctypes.Structure):
+    _fields_ = [("BasicLimitInformation", _JobLimits), ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+
+def _kernel32():
+    """The kernel32 seam for the job object: a private WinDLL, None off Windows. Never raises."""
+    if sys.platform != "win32":
+        return None
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.argtypes, k.CreateJobObjectW.restype = [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_void_p
+        k.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        k.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        return k
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _new_job(proc):
+    """(kernel32, job handle) with kill-on-close holding proc, or None; the engine runs without it. Never raises."""
+    try:
+        k = _kernel32()
+        if k is None:
+            return None
+        job = k.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        try:
+            info = _JobInfo()
+            info.BasicLimitInformation.LimitFlags = _JOB_KILL_ON_CLOSE
+            if k.SetInformationJobObject(job, _JOB_EXTENDED_LIMITS, ctypes.byref(info), ctypes.sizeof(info)) \
+                    and k.AssignProcessToJobObject(job, int(getattr(proc, "_handle", proc.pid))):  # pid: fakes only
+                return k, job
+        except Exception:  # noqa: BLE001, S110  # nosec B110 - the handle is closed below
+            pass
+        _close_job((k, job))
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _close_job(job):
+    """Closing the last job handle kills every process in it, grandchildren outside the /T tree too."""
+    if job is None:
+        return
+    try:
+        job[0].CloseHandle(job[1])
+    except Exception:  # noqa: BLE001, S110  # nosec B110 - taskkill /T and proc.kill still run
+        pass
 
 
 def _taskkill():
@@ -223,7 +299,8 @@ class Engine:
         self._venv, self._cwd = venv, script.parent
         self._timeout, self._clock = timeout, clock
         self._lock = threading.Lock()
-        self._proc, self._replies = None, queue.Queue()
+        self._proc, self._replies, self._job = None, queue.Queue(maxsize=1), None
+        self._stopped = threading.Event()
         self._tail = collections.deque(maxlen=STDERR_LINES)
         self._failures, self._down_until = 0, None
 
@@ -234,6 +311,8 @@ class Engine:
             body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("ascii")
         except Exception:  # noqa: BLE001 - NaN/inf, not serializable, too deep
             return Refused("bad_request")
+        if len(body) > FRAME_CAP:  # the one size check, on the encoded bytes
+            return Refused("bad_input")
         with self._lock:
             try:
                 return self._call(kind, body)
@@ -255,11 +334,10 @@ class Engine:
 
     def _call(self, kind, body):
         if self._down_until is not None:
-            if self._clock() < self._down_until:
+            now = self._now()
+            if now is None or now < self._down_until:
                 return Refused("engine_down")
             self._down_until, self._failures = None, 0
-        if len(body) > FRAME_CAP:
-            return Refused("bad_input")
         if self._proc is not None and (self._proc.poll() is not None or not self._replies.empty()):
             self._stop()  # died or spoke while idle: that counts as a crash
             if self._failed():
@@ -293,15 +371,20 @@ class Engine:
                                 stderr=subprocess.PIPE, env=child_env(self._venv), cwd=str(self._cwd),
                                 shell=False, start_new_session=not win,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if win else 0)
-        self._proc, self._replies = proc, queue.Queue()
+        # shortcut: the engine runs briefly before it joins the job; fine while it spawns children only per request
+        self._job = _new_job(proc)
+        self._proc, self._replies, self._stopped = proc, queue.Queue(maxsize=1), threading.Event()
         self._tail = collections.deque(maxlen=STDERR_LINES)
-        threading.Thread(target=_pump_frames, args=(proc.stdout, self._replies), daemon=True).start()
+        threading.Thread(target=_pump_frames, args=(proc.stdout, self._replies, self._stopped), daemon=True).start()
         threading.Thread(target=_pump_stderr, args=(proc.stderr, self._tail), daemon=True).start()
 
     def _stop(self):
         proc, self._proc = self._proc, None
+        job, self._job = self._job, None
+        self._stopped.set()  # frees a pump that holds a frame for the abandoned queue
+        _close_job(job)
         if proc is not None:
-            _end_tree(proc)
+            _end_tree(proc)  # fallback when there is no job
 
     def _fault(self, reason):
         self._stop()
@@ -310,9 +393,21 @@ class Engine:
     def _failed(self) -> bool:
         self._failures += 1
         if self._failures >= 2:
-            self._down_until = self._clock() + BACKOFF_SECONDS
+            now = self._now()
+            self._down_until = float("inf") if now is None else now + BACKOFF_SECONDS  # a broken clock stays down
             return True
         return False
+
+    def _now(self):
+        """One clock reading as a finite float, or None when the clock raises or is not a finite number."""
+        try:
+            now = self._clock()
+            if type(now) not in (int, float):
+                return None
+            now = float(now)
+            return now if now - now == 0 else None  # nan and inf fail this
+        except Exception:  # noqa: BLE001 - a broken clock
+            return None
 
 
 def build(venv, script, *, args=(), timeout, clock=time.monotonic):

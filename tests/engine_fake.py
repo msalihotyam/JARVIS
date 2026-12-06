@@ -92,6 +92,18 @@ def main():
             send({"ok": True, "text": json.dumps(sorted(os.environ))})
         elif MODE == "tts":
             send({"ok": True, "wav_b64": base64.b64encode(wav()).decode("ascii")})
+        elif MODE == "detached":  # a detached grandchild whose parent exits: outside the taskkill /T tree
+            code = ("import subprocess,sys;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],"
+                    "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,"
+                    "creationflags=0x8|0x200 if sys.platform=='win32' else 0);open(sys.argv[1],'w').write(str(p.pid))")
+            subprocess.Popen([sys.executable, "-c", code, os.path.join(WORK, "grandchild")],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait()
+            send({"ok": True, "text": req.get("path")})
+        elif MODE == "flood":  # answer, then keep talking while idle
+            send({"ok": True, "text": req.get("path")})
+            for n in range(50):
+                send({"ok": True, "text": f"stray {n}"})
+            time.sleep(120)
         elif MODE == "stereo":
             send({"ok": True, "wav_b64": base64.b64encode(wav(channels=2)).decode("ascii")})
         else:

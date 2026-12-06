@@ -1,8 +1,13 @@
 import ast
 import base64
+import contextlib
+import decimal
+import io
 import json
 import math
 import os
+import queue
+import struct
 import sys
 import tempfile
 import threading
@@ -198,7 +203,10 @@ class ProcessTests(unittest.TestCase):
     def test_orphan_holding_stdin_cannot_block_teardown(self):
         tts = self.make("orphan", kind="tts", timeout=3.0)
         orphan = self.work / "grandchild"
-        self.addCleanup(lambda: orphan.exists() and os.kill(int(orphan.read_text("ascii")), 9))
+        def kill_orphan():  # ENGINEPROC1HARD: the job object may already have killed it (dead pid -> OSError)
+            with contextlib.suppress(OSError):
+                os.kill(int(orphan.read_text("ascii")), 9)
+        self.addCleanup(lambda: orphan.exists() and kill_orphan())
         self.assertEqual(self.bounded(tts.speak, "d" * 1_000_000, 30), Refused("timeout"))
         self.assertTrue(gone(self.spawns()[0]))
         self.assertEqual(self.bounded(lambda _: tts.engine.close(), None, 10), None)
@@ -379,6 +387,319 @@ class BuildTests(unittest.TestCase):
                 self.assertIsInstance(engine, ep.Engine)
                 for _ in range(4):
                     self.assertIsInstance(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused)
+
+
+class FakeKernel32:  # ENGINEPROC1HARD: records the job calls; nothing reaches Windows
+    def __init__(self, create=True, set_ok=1, assign_ok=1):
+        self.create, self.set_ok, self.assign_ok, self.calls, self.handles = create, set_ok, assign_ok, [], 0
+
+    def names(self):
+        return [call[0] for call in self.calls]
+
+    def CreateJobObjectW(self, attrs, name):
+        self.calls.append(("create",))
+        if isinstance(self.create, Exception):
+            raise self.create
+        if not self.create:
+            return 0
+        self.handles += 1
+        return 1000 + self.handles
+
+    def SetInformationJobObject(self, job, info_class, info, size):
+        self.calls.append(("set", job, info_class, info._obj.BasicLimitInformation.LimitFlags, size))
+        return self.set_ok
+
+    def AssignProcessToJobObject(self, job, handle):
+        self.calls.append(("assign", job))
+        return self.assign_ok
+
+    def CloseHandle(self, handle):
+        self.calls.append(("close", handle))
+        return 1
+
+
+def chunk(tag, data, size=None):
+    return tag + struct.pack("<I", len(data) if size is None else size) + data + b"\x00" * (len(data) & 1)
+
+
+def riff(*chunks, size=None, wave=b"WAVE"):
+    body = wave + b"".join(chunks)
+    return b"RIFF" + struct.pack("<I", len(body) if size is None else size) + body
+
+
+FMT = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+PCM = b"\x00\x00" * 8
+
+
+class HardenProcessTests(unittest.TestCase):  # ENGINEPROC1HARD
+    setUpClass = ProcessTests.__dict__["setUpClass"]
+    tearDownClass = ProcessTests.__dict__["tearDownClass"]
+    make, spawns, sent_paths, wait_for = ProcessTests.make, ProcessTests.spawns, ProcessTests.sent_paths, \
+        ProcessTests.wait_for
+
+    def test_job_create_fails_engine_runs_and_taskkill_ends_it(self):
+        for create in (0, OSError("no job")):
+            fake = FakeKernel32(create=create)
+            with mock.patch.object(ep, "_kernel32", return_value=fake), \
+                    mock.patch.object(ep, "_end_tree", wraps=ep._end_tree) as end:
+                stt = self.make("echo")
+                self.assertEqual(stt("a.wav"), "a.wav")
+                self.assertIsNone(stt.engine._job)
+                stt.engine.close()
+                self.assertEqual(fake.names(), ["create"])
+                self.assertEqual(end.call_count, 1)
+            self.assertTrue(gone(self.spawns()[0]))
+
+    def test_job_assigned_at_start_and_closed_once_at_stop(self):
+        fake = FakeKernel32()
+        with mock.patch.object(ep, "_kernel32", return_value=fake), \
+                mock.patch.object(ep, "_end_tree", wraps=ep._end_tree) as end:
+            stt = self.make("crash-once")
+            self.assertEqual(stt("a.wav"), Refused("crashed"))  # the crash stops the first job
+            self.assertEqual(stt("b.wav"), "b.wav")
+            self.assertEqual(stt.engine._job, (fake, 1002))
+            stt.engine.close()
+            stt.engine.close()
+        flags = (ep._JOB_EXTENDED_LIMITS, ep._JOB_KILL_ON_CLOSE, ep.ctypes.sizeof(ep._JobInfo))
+        self.assertEqual(fake.calls, [("create",), ("set", 1001, *flags), ("assign", 1001), ("close", 1001),
+                                      ("create",), ("set", 1002, *flags), ("assign", 1002), ("close", 1002)])
+        self.assertEqual(end.call_count, 2)
+
+    def test_job_set_or_assign_fails_closes_handle_and_runs(self):
+        for fake, names in ((FakeKernel32(assign_ok=0), ["create", "set", "assign", "close"]),
+                            (FakeKernel32(set_ok=0), ["create", "set", "close"])):
+            with mock.patch.object(ep, "_kernel32", return_value=fake):
+                stt = self.make("echo")
+                self.assertEqual(stt("a.wav"), "a.wav")
+                self.assertIsNone(stt.engine._job)
+                stt.engine.close()
+            self.assertEqual(fake.names(), names)
+
+    @unittest.skipUnless(sys.platform == "win32", "job objects are Windows only")
+    def test_detached_grandchild_dies_with_job(self):
+        stt = self.make("detached")
+        self.assertEqual(stt("a.wav"), "a.wav")
+        self.assertIsNotNone(stt.engine._job)
+        pid = int((self.work / "grandchild").read_text("ascii"))
+
+        def kill():
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+
+        self.addCleanup(kill)
+        self.assertFalse(gone(pid, 0))  # outside the taskkill /T tree: its parent already exited
+        stt.engine.close()
+        self.assertTrue(gone(pid, int(ep.KILL_SECONDS)))
+
+    def test_idle_flood_keeps_one_item_then_restarts(self):
+        for failures, want, pids in ((0, "b.wav", 2), (1, Refused("engine_down", "crashed"), 1)):
+            stt = self.make("flood")
+            self.assertEqual(stt("a.wav"), "a.wav")
+            engine = stt.engine
+            self.assertTrue(self.wait_for(lambda: not engine._replies.empty()))
+            self.assertEqual(engine._replies.maxsize, 1)
+            self.assertLessEqual(engine._replies.qsize(), 1)
+            engine._failures = failures
+            old = engine._proc
+            self.assertEqual(stt("b.wav"), want)
+            self.assertTrue(self.wait_for(lambda: old.stdout.closed))  # the pump holding a frame was released
+            self.assertTrue(gone(self.spawns()[0]))
+            self.assertEqual(len(self.spawns()), pids)
+            self.assertEqual(engine._failures, 0 if failures == 0 else 2)
+
+    def test_oversize_payload_refused_before_pipe(self):
+        stt = self.make("echo")
+        self.assertEqual(stt("a.wav"), "a.wav")
+        engine, pid = stt.engine, self.spawns()[0]
+        with mock.patch.object(ep.json, "dumps", wraps=json.dumps) as dumps:
+            self.assertEqual(engine.request("stt", {"op": "stt", "path": "x" * (17 * 1024 * 1024)}),
+                             Refused("bad_input"))
+        self.assertEqual(dumps.call_count, 1)
+        self.assertEqual((engine._failures, engine._down_until), (0, None))
+        self.assertIsNone(engine._proc.poll())
+        self.assertEqual(stt("y" * (17 * 1024 * 1024)), Refused("bad_input"))
+        self.assertEqual(stt("b.wav"), "b.wav")
+        self.assertEqual((self.spawns(), self.sent_paths()), ([pid], ["a.wav", "b.wav"]))
+
+    def test_broken_clock_at_backoff_counts_once(self):
+        for value in (RuntimeError("clock"), float("nan"), decimal.Decimal(5)):  # Decimal: finite but not a float
+            calls, healed = [], []
+
+            def clock(v=value):
+                calls.append(1)
+                if healed:
+                    return 100.0
+                if isinstance(v, Exception):
+                    raise v
+                return v
+
+            stt = self.make("always-crash", clock=clock)
+            self.assertEqual(stt("a.wav"), Refused("crashed"))
+            self.assertEqual(stt("a.wav"), Refused("engine_down", "crashed"))
+            self.assertEqual((stt.engine._failures, len(calls)), (2, 1))
+            self.assertEqual(stt("a.wav"), Refused("engine_down"))
+            healed.append(1)  # a clock that recovers later does not end the down state (inf, not 0)
+            self.assertEqual(stt("a.wav"), Refused("engine_down"))
+            self.assertEqual(len(self.spawns()), 2)
+
+
+class HardenUnitTests(unittest.TestCase):  # ENGINEPROC1HARD
+    def engine(self, clock=lambda: 0.0):
+        return ep.Engine(Path("python"), Path("engine.py"), Path("venv"), (), 1.0, clock)
+
+    def test_pump_keeps_one_pending_item(self):
+        bodies = [frame({"n": n}) for n in range(50)]
+        stream, replies, stopped = io.BytesIO(b"".join(struct.pack(">I", len(f)) + f for f in bodies)), \
+            queue.Queue(maxsize=1), threading.Event()
+        pump = threading.Thread(target=ep._pump_frames, args=(stream, replies, stopped), daemon=True)
+        pump.start()
+        self.assertEqual(replies.get(timeout=10), ("frame", bodies[0]))
+        self.assertEqual(replies.get(timeout=10), ("frame", bodies[1]))  # the held frame is delivered, in order
+        self.assertLessEqual(replies.qsize(), 1)
+        stopped.set()
+        pump.join(10)
+        self.assertFalse(pump.is_alive())  # a stop frees the pump that holds a frame
+        self.assertTrue(stream.closed)
+        self.assertEqual(self.engine()._replies.maxsize, 1)
+
+    def test_pump_reads_at_most_two_frames_ahead(self):
+        bodies = [frame({"n": n}) for n in range(50)]
+        frames = [struct.pack(">I", len(f)) + f for f in bodies]
+
+        class Counted(io.BytesIO):
+            def read(self, size=-1):
+                data = super().read(size)
+                reads.append(self.tell())
+                return data
+
+        reads = []
+        stream, replies, stopped = Counted(b"".join(frames)), queue.Queue(maxsize=1), threading.Event()
+        pump = threading.Thread(target=ep._pump_frames, args=(stream, replies, stopped), daemon=True)
+        pump.start()
+        self.assertEqual(replies.get(timeout=10), ("frame", bodies[0]))
+        self.assertEqual(replies.get(timeout=10), ("frame", bodies[1]))
+        stopped.set()
+        pump.join(10)
+        self.assertFalse(pump.is_alive())
+        # two taken, at most one queued and one held: memory is bounded however much the engine wrote
+        self.assertLessEqual(max(reads), sum(len(f) for f in frames[:4]))
+
+    def test_write_failure_with_full_queue_returns(self):
+        class Broken:
+            def write(self, data):
+                raise BrokenPipeError
+
+        replies = queue.Queue(maxsize=1)
+        replies.put(("frame", b"x"))
+        writer = threading.Thread(target=ep._write, args=(Broken(), b"data", replies), daemon=True)
+        writer.start()
+        writer.join(10)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(replies.get_nowait(), ("frame", b"x"))
+        empty = queue.Queue(maxsize=1)
+        ep._write(Broken(), b"data", empty)
+        self.assertEqual(empty.get_nowait(), ("eof", None))
+
+    def test_size_check_on_encoded_bytes_at_cap(self):
+        engine = self.engine()
+        with mock.patch.object(engine, "_call", return_value="ok") as call:
+            self.assertEqual(engine.request("stt", {"p": "x" * (ep.FRAME_CAP - 9)}), "ok")
+            self.assertEqual(len(call.call_args[0][1]), ep.FRAME_CAP)
+            self.assertEqual(engine.request("stt", {"p": "x" * (ep.FRAME_CAP - 8)}), Refused("bad_input"))
+            self.assertEqual(engine.request("stt", {"p": "ç" * (ep.FRAME_CAP // 6 + 1)}), Refused("bad_input"))
+        self.assertEqual(call.call_count, 1)
+
+    def test_oversize_payload_leaves_down_state(self):
+        calls = []
+        engine = self.engine(clock=lambda: calls.append(1) or 0.0)
+        engine._failures, engine._down_until = 2, 100.0
+        self.assertEqual(engine.request("stt", {"p": "x" * ep.FRAME_CAP}), Refused("bad_input"))
+        self.assertEqual((engine._failures, engine._down_until, engine._proc, calls), (2, 100.0, None, []))
+
+    def test_frame_contract(self):
+        def read(raw):
+            return ep.read_frame(io.BytesIO(raw))
+
+        self.assertEqual(read(struct.pack(">I", 0)), ("bad", None))
+        self.assertEqual(read(struct.pack(">I", ep.FRAME_CAP + 1)), ("bad", None))
+        self.assertEqual(read(struct.pack(">I", ep.FRAME_CAP) + b"x"), ("eof", None))  # at the cap: read, not refused
+        self.assertEqual(read(struct.pack(">I", 1) + b"1"), ("frame", b"1"))
+        self.assertEqual(read(struct.pack("<I", 2) + b"{}"), ("bad", None))  # little-endian 2 reads as over the cap
+        self.assertEqual(read(b"\x00\x00"), ("eof", None))
+        for raw in (b"{'ok': true}", b'{"ok": true, "text": "a",}', b'{"ok": true, "text": "a"} x'):
+            self.assertEqual(parse_reply(raw, "stt"), Refused("bad_frame"))
+        self.assertEqual(parse_reply(frame({"ok": True, "text": "a"}), "stt"), "a")
+        self.assertEqual(parse_reply(frame({"ok": False, "error": "e"}), "tts"), Refused("engine_error", "e"))
+        self.assertEqual(parse_reply(frame({"ok": False, "error": "e", "text": "a"}), "stt"), Refused("bad_frame"))
+
+    def test_strict_wav_forms(self):
+        good = riff(chunk(b"fmt ", FMT), chunk(b"data", PCM))
+        self.assertEqual(good, wav())
+        bad = {
+            "odd data": riff(chunk(b"fmt ", FMT), chunk(b"data", b"\x00" * 15)),
+            "data past end": riff(chunk(b"fmt ", FMT), chunk(b"data", PCM, size=32)),
+            "short fmt": riff(chunk(b"fmt ", FMT[:14]), chunk(b"data", PCM)),
+            "short fmt, bits from next chunk": riff(chunk(b"fmt ", FMT[:14]), chunk(b"\x10\x00ab", b""), chunk(b"data", PCM)),
+            "WAVX": riff(chunk(b"fmt ", FMT), chunk(b"data", PCM), wave=b"WAVX"),
+            "data before fmt": riff(chunk(b"data", PCM), chunk(b"fmt ", FMT)),
+            "no data": riff(chunk(b"fmt ", FMT), chunk(b"LIST", PCM * 2)),
+        }
+        for size in (len(good) - 9, len(good) - 7, 0, 0xFFFFFFFF):
+            bad[f"riff size {size}"] = riff(chunk(b"fmt ", FMT), chunk(b"data", PCM), size=size)
+        for name, data in bad.items():
+            self.assertEqual(parse_reply(frame({"ok": True, "wav_b64": b64(data)}), "tts"), Refused("bad_frame"), name)
+            self.assertFalse(ep._pcm16_mono(data), name)
+        for data in (good, riff(chunk(b"fmt ", FMT), chunk(b"LIST", b"abc"), chunk(b"data", PCM)),
+                     riff(chunk(b"fmt ", FMT + b"\x00\x00"), chunk(b"data", PCM))):
+            self.assertEqual(parse_reply(frame({"ok": True, "wav_b64": b64(data)}), "tts"), data)
+
+    def test_broken_clock_sweep_never_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = BuildTests().fake_venv(tmp)  # python is not runnable: every request crashes
+
+            def case(value):
+                calls = []
+
+                def clock():
+                    calls.append(1)
+                    if isinstance(value, BaseException):
+                        raise value
+                    return value
+
+                engine = ep.build(fake, FAKE, timeout=1, clock=clock)
+                self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused("crashed"))
+                self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}),
+                                 Refused("engine_down", "crashed"))
+                self.assertEqual((engine._failures, len(calls)), (2, 1))
+                self.assertIsInstance(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused)
+                self.assertLessEqual(len(calls), 2)
+
+            each(self, [RuntimeError("x"), ValueError("x"), float("nan"), float("inf"), float("-inf"), "5",
+                        True, None, 10 ** 400, b"1", [1]] + list(HOSTILE_NUMBERS), case)
+
+    def test_broken_clock_at_down_check_stays_down(self):
+        for value in (float("nan"), "x", None, OverflowError("x")):
+            def clock(v=value):
+                if isinstance(v, Exception):
+                    raise v
+                return v
+
+            engine = self.engine(clock)
+            engine._failures, engine._down_until = 2, 100.0
+            self.assertEqual(engine.request("stt", {"op": "stt"}), Refused("engine_down"))
+            self.assertEqual((engine._failures, engine._down_until, engine._proc), (2, 100.0, None))
+
+    def test_kernel32_seam(self):
+        if sys.platform != "win32":
+            self.assertIsNone(ep._kernel32())
+            return
+        self.assertTrue(callable(ep._kernel32().CreateJobObjectW))
+        with mock.patch.object(ep.ctypes, "WinDLL", side_effect=OSError("no kernel32")):
+            self.assertIsNone(ep._kernel32())
+        with mock.patch.object(ep, "_kernel32", side_effect=RuntimeError("seam")):
+            self.assertIsNone(ep._new_job(object()))
+        ep._close_job(None)
+        ep._close_job((object(), 1))  # no CloseHandle: swallowed
 
 
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "asyncio",
