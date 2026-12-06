@@ -328,5 +328,70 @@ class TestStatic(unittest.TestCase):
         self.assertEqual(names, {"os", "re", "shutil", "stat", "subprocess", "sys", "dataclasses", "pathlib"})
 
 
+class TestTwoStepFlow(unittest.TestCase):
+    """Acceptance 4: ESKİ makes the lock once (step 1), setup_venv only consumes it (step 2); README says so."""
+
+    def steps(self):
+        text = (ROOT / "dev" / "engines" / "README.md").read_text(encoding="utf-8")
+        one, two = text.find("\n1. **"), text.find("\n2. **")
+        self.assertTrue(0 <= one < two, "README needs step 1 then step 2")
+        return text, text[one:two], text[two:]
+
+    def command(self, section, prefix):
+        lines = [ln.strip() for ln in section.splitlines() if ln.strip().startswith(prefix)]
+        self.assertEqual(len(lines), 1, prefix)
+        return lines[0].split()
+
+    def test_readme_names_lock_then_setup_and_who_runs_them(self):
+        text, one, two = self.steps()
+        self.assertIn("Lanes never do either step.", text)
+        self.assertEqual(text.lower().count("lane"), 1)  # no other sentence hands a step to a lane
+        self.assertIn("ESKİ, once, with network permission", one.splitlines()[1])
+        self.assertIn("Salih or ESKİ", two.splitlines()[1])
+        self.assertNotIn("setup_venv.py", one)
+        self.assertNotIn("pip-compile", two)
+
+    def test_readme_commands_fit_the_lock_rules_and_the_cli_contract(self):
+        _, one, two = self.steps()
+        compile_argv = self.command(one, "pip-compile ")
+        self.assertIn("--generate-hashes", compile_argv)
+        lock = compile_argv[compile_argv.index("-o") + 1]
+        setup_argv = self.command(two, "python dev/engines/setup_venv.py ")
+        self.assertEqual(setup_argv[-1], "[--replace]")
+        for extra, replace in (([], False), (["--replace"], True)):
+            with self.subTest(replace=replace):
+                args = sv.parse_args(setup_argv[2:-1] + extra)
+                self.assertEqual(args, {"engine": "stt", "lock": lock, "replace": replace})
+        self.assertIn("pip install " + " ".join(sv.PIP_FLAGS), " ".join(two.split()))
+
+    def test_setup_never_produces_or_rewrites_a_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "build").mkdir()
+            worker = repo / "dev" / "engines" / "stt_worker.py"
+            worker.parent.mkdir(parents=True)
+            worker.write_text("ADAPTERS = {'x': len}\n")
+            lock = repo / "stt.lock"
+            target = repo / "build" / "stt_venv"
+
+            def files():
+                return {p for p in repo.rglob("*") if target not in (p, *p.parents)}
+
+            for data, replace in ((None, False), (GOOD.replace(HASH.encode(), b""), False), (GOOD, False), (GOOD, True)):
+                with self.subTest(data=data and data[-20:], replace=replace):
+                    if data is not None:
+                        lock.write_bytes(data)
+                    before, runner = files(), FakeRunner()
+                    with no_network():
+                        sv.setup("stt", str(lock), repo=repo, runner=runner, replace=replace)
+                    self.assertEqual(files(), before)
+                    self.assertEqual(lock.read_bytes() if data is not None else lock.exists(), data or False)
+                    flat = " ".join(" ".join(map(str, c)) for c in runner.calls).lower()
+                    for word in ("compile", "piptools", "--generate-hashes", "freeze", " lock"):
+                        self.assertNotIn(word, flat)
+            self.assertEqual([p.name for p in target.rglob("*.lock")], ["requirements.lock"])
+            self.assertEqual((target / "requirements.lock").read_bytes(), GOOD)  # the lock as given, not regenerated
+
+
 if __name__ == "__main__":
     unittest.main()
