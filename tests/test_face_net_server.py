@@ -20,6 +20,7 @@ LINE = re.compile(r"face_net route=\S+ device=\S+ status=\d+ bytes=\d+ ms=\d+")
 DEVICE_FIELD = re.compile(r" device=\S+ ")
 DIGIT_ID = "1234567890123456"  # hex-valid device id made of digits only
 SOURCE = Path(net_server.__file__)
+PAIRING_RUNS = 200  # NETSRVFLAKY1 acceptance 3: the flake loop, committed
 
 
 def assert_code_never_logged(case, lines, code):
@@ -206,6 +207,16 @@ class RouteTests(unittest.TestCase):
         with self.assertRaises(AssertionError):  # any other 8-digit run outside the device field still fails
             assert_code_never_logged(self, h.lines + [f"face_net route=/x device={DIGIT_ID} status=200 bytes=87654321 ms=0"],
                                      code)
+
+    def test_pair_code_log_check_holds_over_200_fresh_pairings(self):
+        """NETSRVFLAKY1 A3 as a named test: 200 fresh random device ids and codes, the log check never flakes."""
+        runs = 0
+        for i in range(PAIRING_RUNS):
+            with self.subTest(run=i):
+                h = Harness(self, local=True)
+                assert_code_never_logged(self, h.lines, self.ask_pair_code(h))
+                runs += 1
+        self.assertEqual(runs, 200)
 
     def test_local_key_from_a_tailnet_peer_is_401(self):
         h = Harness(self, local=True)
