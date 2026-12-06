@@ -1,0 +1,236 @@
+"""JOBSRC1: real job sources for JOBREG1 and their stoppers for JOBSTOP1.
+
+Sources keeps one record per job (start/end, JOBREG1 Job) and owns the
+JOBSTOP1 engine. Kinds and their stop paths:
+  brain_turn     the brain runner's cancel(); BrainTurns wraps the brain port
+  speech         Speaker.speak_stop(device); speech_stopper()
+  send_to_phone  cancel only before sending started, then "already_sent"
+  dictation, phone_media  no cancel path: stoppable=False -> "not_stoppable"
+Public functions never raise; a refusal is this module's Refused(reason).
+"""
+
+import dataclasses
+import secrets
+import threading
+import time
+import unicodedata
+
+from jarvis import brain_port
+from jarvis import job_registry as jr
+from jarvis import job_stop as js
+
+ELLIPSIS = "…"
+NO_CANCEL_KINDS = ("dictation", "phone_media")
+Refused = js.Refused  # the engine reads only its own Refused as a stopper refusal
+
+
+def title(text, default="job"):
+    """JOBREG1 title from record text: control/invisible chars -> space, <= 120 chars cut with "…"."""
+    if type(text) is not str:
+        return default
+    clean = "".join(" " if unicodedata.category(c).startswith("C") or c in jr._INVISIBLE else c for c in text)
+    clean = " ".join(clean.split())
+    if len(clean) > jr.TITLE_CAP:
+        clean = clean[:jr.TITLE_CAP - 1].rstrip() + ELLIPSIS
+    return clean if jr._title_ok(clean) else default
+
+
+def _not_stoppable(job):
+    return Refused("not_stoppable")
+
+
+class Sources:
+    """Job records + the stop engine; one per service."""
+
+    def __init__(self, engine, clock):
+        self._engine, self._clock = engine, clock
+        self._lock = threading.Lock()
+        self._jobs = {}  # id -> jr.Job, insertion order
+        self._handles = {}  # id -> what the kind's stopper needs (a speech device)
+        self._sent, self._cancelled = set(), set()
+
+    def _now(self):
+        try:
+            now = self._clock()
+            if type(now) not in (int, float):
+                return None
+            ms = int(now * 1000)
+            return ms if 0 <= ms < 2**63 else None
+        except Exception:  # a broken clock (also OverflowError/ValueError) refuses, never raises
+            return None
+
+    def register(self, kind, stopper):
+        """Bind the stopper for kind; None or Refused."""
+        got = self._engine.register(kind, stopper)
+        return Refused(got.reason) if got is not None else None
+
+    def begin(self, kind, text, *, stoppable, parent=None, handle=None):
+        """Start a running job; its id, or Refused (e.g. "stopped_root")."""
+        now = self._now()
+        if now is None:
+            return Refused("clock_error")
+        job = jr.make_job(f"{kind}-{secrets.token_hex(8)}", kind, title(text, kind), "running",
+                          parent, stoppable, now, None)
+        if isinstance(job, jr.Refused):
+            return Refused(job.reason)
+        with self._lock:
+            got = self._engine.start(job)
+            if got is not None:
+                return Refused(got.reason)
+            self._jobs[job.id] = job
+            if handle is not None:
+                self._handles[job.id] = handle
+        return job.id
+
+    def _set(self, job, state, now):
+        ended = max(now if now is not None else job.started, job.started) if state in jr.ENDED_STATES else None
+        got = jr.make_job(job.id, job.kind, job.title, state, job.parent, job.stoppable, job.started, ended)
+        if not isinstance(got, jr.Refused):
+            self._jobs[job.id] = got
+
+    def _prune(self):
+        ended = [i for i, j in self._jobs.items() if j.state in jr.ENDED_STATES]
+        for job_id in ended[:max(0, len(ended) - jr.DONE_LIMIT)]:
+            del self._jobs[job_id]
+            self._handles.pop(job_id, None)
+            self._sent.discard(job_id)
+            self._cancelled.discard(job_id)
+
+    def end(self, job_id, ok):
+        """The job ended on its own: done/failed, or stopped when a stop reached it."""
+        now = self._now()
+        with self._lock:
+            job = self._jobs.get(job_id) if type(job_id) is str else None
+            if job is None:
+                return Refused("unknown job")
+            if job.state not in jr.ENDED_STATES:
+                stopped = job_id in self._cancelled or self._engine.states().get(job_id) in (js.PENDING, js.CONFIRMED)
+                self._set(job, "stopped" if stopped or job.state == "stopping" else ("done" if ok is True else "failed"), now)
+            self._engine.finish(job_id)
+            self._prune()
+        return None
+
+    def stop(self, job_id):
+        """Stop a job tree (JOBSTOP1); the StopResult, or Refused."""
+        result = self._engine.stop(job_id)
+        if isinstance(result, (js.Refused, jr.Refused)):
+            return Refused(result.reason)
+        now = self._now()
+        with self._lock:
+            items = tuple(dataclasses.replace(o, reason="already_sent")
+                          if o.state == "stop_failed" and o.id in self._sent else o for o in result.items)
+            if items != result.items:
+                reason = result.reason
+                if reason == "refused" and not any(o.reason == "refused" for o in items):
+                    reason = "already_sent"
+                result = dataclasses.replace(result, reason=reason, items=items)
+            for o in result.items:
+                job = self._jobs.get(o.id)
+                if job is None:
+                    continue
+                if o.state == js.CONFIRMED:
+                    self._set(job, "stopped", now if job.ended is None else job.ended)  # stopped wins over failed
+                elif job.state not in jr.ENDED_STATES and o.state in ("stopping", "stop_failed"):
+                    self._set(job, o.state, now)
+        return result
+
+    def handle(self, job_id):
+        with self._lock:
+            return self._handles.get(job_id)
+
+    def jobs(self):
+        """Job records (feed jr.build_view)."""
+        with self._lock:
+            return list(self._jobs.values())
+
+    # send_to_phone: cancel only before sending started; no recall afterwards.
+    def sending(self, job_id):
+        """Mark that sending starts now; Refused("stopped") if a stop came first (then do not send)."""
+        with self._lock:
+            if job_id in self._cancelled:
+                return Refused("stopped")
+            if job_id not in self._jobs:
+                return Refused("unknown job")
+            self._sent.add(job_id)
+        return None
+
+    def _phone_stopper(self, job):
+        with self._lock:
+            if job.id in self._sent:
+                return Refused("already_sent")
+            self._cancelled.add(job.id)
+        return js.CONFIRMED
+
+    def send_to_phone(self, text, send):
+        """Run one phone send as a job; send's answer, or Refused."""
+        job_id = self.begin("send_to_phone", text, stoppable=True)
+        if isinstance(job_id, Refused):
+            return job_id
+        gate = self.sending(job_id)
+        if gate is not None:
+            self.end(job_id, False)
+            return gate
+        try:
+            got = send(text)
+        except Exception:
+            self.end(job_id, False)
+            return Refused("send_error")
+        self.end(job_id, True)
+        return got
+
+
+def make(talk_state, clock=time.time, limit=js.DEFAULT_LIMIT):
+    """Sources over <talk_state>/job_stops.jsonl with the fixed stoppers bound; or Refused."""
+    engine = js.make_engine(jr.FileStopMarkStore(talk_state), limit)
+    if isinstance(engine, (js.Refused, jr.Refused)):
+        return Refused(engine.reason)
+    if not callable(clock):
+        return Refused("bad argument")
+    sources = Sources(engine, clock)
+    sources.register("send_to_phone", sources._phone_stopper)
+    for kind in NO_CANCEL_KINDS:
+        sources.register(kind, _not_stoppable)
+    return sources
+
+
+def speech_stopper(speaker, sources):
+    """Stopper for speech jobs begun with handle=<device>: Speaker.speak_stop(device)."""
+    def stop(job):
+        got = speaker.speak_stop(sources.handle(job.id))
+        return js.CONFIRMED if getattr(got, "ok", False) is True else Refused(getattr(got, "reason", "refused"))
+    return stop
+
+
+class BrainTurns:
+    """The brain port, each ask() a brain_turn job; stoppable when the runner has cancel()."""
+
+    def __init__(self, port, sources):
+        self._port, self._sources = port, sources
+        try:
+            cancel = getattr(getattr(port, "_runner", None), "cancel", None)
+        except Exception:
+            cancel = None
+        self._stoppable = callable(cancel)
+        if self._stoppable:
+            sources.register("brain_turn", lambda job: js.CONFIRMED if cancel() is True else Refused("not_running"))
+        else:
+            sources.register("brain_turn", _not_stoppable)
+
+    def ask(self, text, entry=""):
+        """The port's answer (Reply/Failure), or Refused; never raises."""
+        job_id = self._sources.begin("brain_turn", text, stoppable=self._stoppable)
+        if isinstance(job_id, Refused):
+            return job_id
+        try:
+            if not entry:
+                got = self._port.ask(text)
+            else:
+                try:
+                    got = self._port.ask(text, entry=entry)
+                except TypeError:
+                    got = self._port.ask(text)
+        except Exception:
+            self._sources.end(job_id, False)
+            return Refused("brain_error")
+        self._sources.end(job_id, type(got) is brain_port.Reply)
+        return got

@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import brain_runtime, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire, voice_decode
+from jarvis import brain_runtime, job_sources, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire, voice_decode
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -217,6 +217,9 @@ class Host:
                 say("beyin: " + state)
             else:
                 brain = p["brain"]()
+            self._jobs = job_sources.make(talk / "state")  # JOBSRC1: a refused engine leaves the brain unwrapped
+            if brain is not None and isinstance(self._jobs, job_sources.Sources):
+                brain = job_sources.BrainTurns(brain, self._jobs)
             inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
                                                  local_service._Clock(p["clock"], after),
                                                  view=self._wake, lock=self._lock, boot=self._boot)
