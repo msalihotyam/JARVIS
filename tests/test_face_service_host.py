@@ -1,5 +1,6 @@
 """FACEHOST1: the service host process - start order, unwind, phone-copy loop, stop, status, CLI."""
 import ast
+import functools
 import http.client
 import socket
 import tempfile
@@ -10,7 +11,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_port, job_sources
+from jarvis import brain_port, job_sources, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
 
@@ -58,9 +59,14 @@ def _no_home_dictation(talk):
     return dictation.default_transcriber(talk, home=str(Path(talk).parent))
 
 
+def _no_tts():
+    """SPEAKPORT1U: no speech engine, and the real ~/.jarvis is never read."""
+    return None, "no_engine"
+
+
 def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped", **extra):
     where, how = fault
-    state = {"lock": Lock(log), "serves": [], "servers": [], "blobs": []}
+    state = {"lock": Lock(log), "serves": [], "servers": [], "blobs": [], "options": []}
 
     def piece(name, value):
         if where == name and how == "raise":
@@ -75,6 +81,7 @@ def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped",
         name = "loopback" if bind == "127.0.0.1" else "remote"
         state["serves"].append((bind, local_device))
         state["blobs"].append(_blob)
+        state["options"].append(_options)
         got = piece(name, None)
         if got is None:
             got = Server(log, name, listening=name == "remote" and remote_listening
@@ -86,7 +93,8 @@ def fakes(log, fault=(None, None), remote_listening=True, stop_result="stopped",
     parts = {"lock": take, "registry": lambda _root: NS(list=lambda: piece("registry", (NS(revoked=False),))),
              "store": lambda: piece("store", object()), "pair": lambda *_a: piece("pair", DEVICE),
              "service": lambda *_a, lock=None, **_k: piece("service", None) or Service(log, lock, stop_result),
-             "serve": serve, "brain": object, "listen_wait": 0.05, "dictation": _no_home_dictation, **extra}
+             "serve": serve, "brain": object, "listen_wait": 0.05, "dictation": _no_home_dictation,
+             "tts": _no_tts, **extra}
     return parts, state
 
 
@@ -328,7 +336,7 @@ class EndToEndTest(unittest.TestCase):
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda key: keys.append(key), save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": Brain, "clock": clock, "wall": lambda: 1_700_000_000,
-                 "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation}
+                 "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation, "tts": _no_tts}
         host = service_host.build(Path(tmp.name), service_config.ServiceConfig(port=free), parts)
         self.assertIsNone(host.start())
         self.addCleanup(host.stop, 5.0)
@@ -407,7 +415,7 @@ class RemoteServeTest(unittest.TestCase):
                    save=lambda _key: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": Brain, "wall": lambda: 1_700_000_000,
                  "server_options": {"auth_delay": 0, "socket_factory": lambda: TailnetSocket(binds, up)},
-                 "dictation": _no_home_dictation, **extra}
+                 "dictation": _no_home_dictation, "tts": _no_tts, **extra}
         return service_host.build(Path(tmp.name), service_config.ServiceConfig(remote_bind=bind), parts), binds
 
     def test_tailnet_address_that_is_up_listens(self):
@@ -637,6 +645,152 @@ class PhoneVoiceTest(unittest.TestCase):
                     self.assertEqual(host.stop(1.0), "stopped")
 
 
+class SpeakerHostTest(unittest.TestCase):
+    """SPEAKPORT1U F1 / K41-b: the host builds the one PC Speaker and hands it to the service."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.log, self.lines, self.kw, self.svcs = Path(tmp.name), [], [], [], []
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+
+    def start(self, tts=None):
+        def speak(_text):
+            return b"RIFF" if self.gate.wait(5) else b""
+
+        def service(*_a, lock=None, **kw):
+            self.kw.append(kw)
+            svc = Service(self.log, lock, "stopped")
+            svc.outbox = object()
+            self.svcs.append(svc)
+            return svc
+
+        ticks = [1000.0]
+
+        def clock():  # CK12: injected, never read for timing asserts
+            ticks[0] += 0.001
+            return ticks[0]
+
+        parts, state = fakes(self.log, service=service, clock=clock, tts=tts or (lambda: (NS(speak=speak), "")))
+        host = service_host.build(self.root, config(remote_bind=REMOTE), parts)
+        self.addCleanup(host.stop)
+        return host, host.start(self.lines.append), state
+
+    def ses(self):
+        return [line for line in self.lines if str(line).startswith("ses:")]
+
+    def test_one_speaker_reads_said_uses_the_phone_redactor_the_one_sources_and_the_outbox(self):
+        _host, started, state = self.start()
+        self.assertIsNone(started)
+        kw = self.kw[-1]
+        speaker = kw["speaker"]
+        self.assertIsInstance(speaker, talk_tts.Speaker)
+        self.assertIs(speaker._read(), kw["said"])
+        self.assertIs(speaker._redact, talk_tg_wire.speech_redactor())
+        self.assertIsInstance(kw["jobs"], job_sources.Sources)
+        self.assertIs(speaker._src, kw["jobs"])
+        self.assertEqual(self.ses(), [])
+        self.assertTrue(state["options"])
+        for options in state["options"]:
+            self.assertIs(options["outbox"], self.svcs[-1].outbox)
+
+    def test_the_jobs_panel_stops_speech_while_the_service_starts_it(self):
+        """CK10: the one Speaker is reached from the service path and the jobs stopper path at once."""
+        host, _started, _state = self.start()
+        kw = self.kw[-1]
+        speaker, jobs = kw["speaker"], kw["jobs"]
+        kw["said"][:] = [{"id": 0, "who": "jarvis", "kind": "text", "text": "merhaba"}]
+        self.assertNotIsInstance(speaker.start("a" * 16, 0), talk_tts.Refusal)
+        speech = [j for j in jobs.jobs() if j.kind == "speech"]
+        self.assertEqual(len(speech), 1)
+        self.assertNotIsInstance(jobs.stop(speech[0].id), job_sources.Refused)
+        errors, barrier = [], threading.Barrier(2)
+
+        def run(work):
+            try:
+                barrier.wait(5)
+                work()
+            except Exception as exc:
+                errors.append(exc)
+
+        def starts():
+            for device in ("b" * 16, "c" * 16):
+                speaker.start(device, 0)
+
+        def stops():
+            for _ in range(20):
+                for job in jobs.jobs():
+                    if job.kind == "speech":
+                        jobs.stop(job.id)
+
+        threads = [threading.Thread(target=run, args=(work,)) for work in (starts, stops)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.gate.set()
+        self.assertEqual(errors, [])
+        host.stop()
+        self.assertEqual(speaker.start("a" * 16, 0).reason, "closed")
+
+    def test_no_engine_starts_the_service_with_one_ses_line(self):
+        _host, started, _state = self.start(tts=lambda: (None, "no_engine"))
+        self.assertIsNone(started)
+        self.assertIsNone(self.kw[-1]["speaker"])
+        self.assertEqual(self.ses(), ["ses: no_engine"])
+
+    def test_the_default_part_reads_only_the_given_home(self):
+        _host, started, _state = self.start(tts=functools.partial(tts_engine.make_tts, home=str(self.root)))
+        self.assertIsNone(started)
+        self.assertIsNone(self.kw[-1]["speaker"])
+        self.assertEqual(len(self.ses()), 1)
+        self.assertTrue(self.ses()[0].startswith("ses: no_engine"))
+
+    def test_a_broken_redactor_accessor_builds_no_speaker(self):
+        for broken in (None, lambda: "not callable"):
+            with self.subTest(broken=broken):
+                self.kw.clear()
+                self.lines.clear()
+                with mock.patch.object(service_host.talk_tg_wire, "speech_redactor", new=broken):
+                    host, started, _state = self.start()
+                    self.assertIsNone(started)
+                    self.assertIsNone(self.kw[-1]["speaker"])
+                    self.assertEqual(self.ses(), ["ses: no_redactor"])
+                    host.stop()
+
+    def test_a_refused_speech_register_closes_the_built_speaker(self):
+        real_register, real_close, closed = job_sources.Sources.register, talk_tts.Speaker.close, []
+
+        def register(src, kind, *a, **k):
+            return job_sources.Refused("taken") if kind == "speech" else real_register(src, kind, *a, **k)
+
+        def close(speaker, *a, **k):
+            closed.append(speaker)
+            return real_close(speaker, *a, **k)
+
+        with mock.patch.object(job_sources.Sources, "register", register), \
+                mock.patch.object(talk_tts.Speaker, "close", close):
+            _host, started, _state = self.start()
+        self.assertIsNone(started)
+        self.assertIsNone(self.kw[-1]["speaker"])
+        self.assertEqual(self.ses(), ["ses: register"])
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(closed[0].start("a" * 16, 0).reason, "closed")
+
+    def test_stop_closes_the_speaker_and_a_restart_builds_a_new_one(self):
+        host, _started, _state = self.start()
+        first = self.kw[-1]["speaker"]
+        host.stop()
+        self.assertEqual(first.start("a" * 16, 0).reason, "closed")
+        self.assertIsNone(host.start(self.lines.append))
+        second = self.kw[-1]["speaker"]
+        self.assertIsInstance(second, talk_tts.Speaker)
+        self.assertIsNot(second, first)
+        self.assertIs(second._src, self.kw[-1]["jobs"])
+        self.assertEqual(self.ses(), [])
+
+
 class StaticTest(unittest.TestCase):
     def test_imports_and_forbidden_text(self):
         source = Path(service_host.__file__).read_text(encoding="utf-8")
@@ -649,7 +803,8 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
         self.assertEqual(used["jarvis"], {"brain_runtime", "job_sources", "talk_attach_index", "talk_boundary",
-                                          "talk_tg_in", "talk_tg_out", "talk_tg_wire", "voice_decode"})
+                                          "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine",
+                                          "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
                                                "local_service", "net_server", "service_config"})
         each(self, ["subprocess", "os.system", "environ", "getenv", "token", "credential", "jarvis.face.port"],

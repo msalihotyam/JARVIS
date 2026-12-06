@@ -135,7 +135,7 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                         "jarvis": {"brain_runtime", "job_sources", "talk_attach_index", "talk_boundary", "talk_tg_in",
-                                   "talk_tg_out", "talk_tg_wire", "voice_decode"},
+                                   "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine", "voice_decode"},
                         "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
                                         "net_server", "service_config"}}
 

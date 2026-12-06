@@ -17,6 +17,11 @@ SECRET = "123456789:AAH" + "s3cretVALUE_never-shown" * 2
 NOW = NS(now=lambda: 1700000000)
 
 
+class SpeechRedactorTest(unittest.TestCase):
+    def test_the_accessor_is_the_phone_redactor(self):  # SPEAKPORT1U K41-d
+        self.assertIs(talk_tg_wire.speech_redactor(), talk_redact.redact)
+
+
 def no_socket(case):
     """Any real socket use fails the test; the fake client never needs one."""
     trip = mock.Mock(side_effect=AssertionError("socket opened"))

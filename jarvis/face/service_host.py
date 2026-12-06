@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from jarvis import (brain_runtime, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
-                    voice_decode)
+                    talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
 LOOPBACK = "127.0.0.1"
@@ -100,7 +100,7 @@ def default_parts() -> dict:
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone}
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts}
 
 
 def build(root, config, parts=None) -> Host:
@@ -114,6 +114,7 @@ class Host:
         self._mutex = threading.Lock()
         self._running, self._step = False, ""
         self._lock = self._service = self._log = self._tg = self._thread = self._registry = self._attach = None
+        self._speaker = self._outbox = None
         self._boot = ""
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
@@ -232,9 +233,13 @@ class Host:
                 brain = p["brain"]()
             if brain is not None and jobs is not None:  # JOBSRC1: a refused engine leaves the brain unwrapped
                 brain = job_sources.BrainTurns(brain, jobs)
+            said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
+            self._speaker = self._make_speaker(say, said, jobs)
             inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
                                                  local_service._Clock(p["clock"], after),
-                                                 view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs)
+                                                 view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs,
+                                                 speaker=self._speaker, said=said)
+            self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
         except BaseException:
             close = getattr(stt, "close", None)  # a failed service leaves no queue
             if callable(close):
@@ -244,6 +249,40 @@ class Host:
             stt = job_sources.Dictations(stt, self._jobs, dictation._TRACKED)  # JOBSRC1FIX: upload = job
         self._service = dictation.DictationService(inner, stt, files=file_blobs.FileBlobs())
         return None
+
+    def _make_speaker(self, say, said, jobs):
+        """K41-b: the one PC Speaker, or None with one "ses: <reason>" line; the service starts either way.
+        read is the list LocalService(said=) fills; redact is the phone redactor, Telegram on or off."""
+        try:
+            redact = talk_tg_wire.speech_redactor()
+        except Exception:  # noqa: BLE001 - a missing or broken accessor builds no Speaker
+            redact = None
+        if not callable(redact):
+            say("ses: no_redactor")
+            return None
+        speaker = None
+        try:
+            engine, reason = self._p["tts"]()
+            if engine is None:
+                say("ses: " + (reason if type(reason) is str and reason else "no_engine"))
+                return None
+            speaker = talk_tts.Speaker(engine, lambda: said, redact, clock=self._p["clock"], jobs=jobs)
+            if not isinstance(speaker, talk_tts.Speaker):
+                say("ses: " + (speaker.reason if _refused(speaker) else "refused"))
+                return None
+            if jobs is not None and jobs.register("speech", job_sources.speech_stopper(speaker, jobs)) is not None:
+                speaker.close(0)  # the jobs panel could not stop it: no Speaker
+                say("ses: register")
+                return None
+            return speaker
+        except Exception:  # noqa: BLE001 - a broken engine part is one line, the service still starts
+            if isinstance(speaker, talk_tts.Speaker):
+                try:
+                    speaker.close(0)
+                except Exception:  # noqa: BLE001
+                    pass
+            say("ses: error")
+            return None
 
     def _telegram(self, say, stt=None, jobs=None):
         """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory.
@@ -281,7 +320,7 @@ class Host:
         # that is not up yet fails sock.bind inside the server's retry/backoff
         interfaces = (bind,) if p["interfaces"] is None else p["interfaces"]
         return p["serve"](self._service, self._registry, bind, port, interfaces, self._service.sink,
-                          local_device=device, **p["server_options"])
+                          local_device=device, **{"outbox": self._outbox, **p["server_options"]})
 
     def _phone(self):
         p, tg, delay = self._p, self._tg, 0.0
@@ -330,6 +369,11 @@ class Host:
                 close()
             except Exception:
                 ok = False
+        if self._speaker is not None:  # K41-b: stops any playback; a closed Speaker refuses "closed"
+            try:
+                ok = self._speaker.close(min(talk_tts.MAX_WAIT, max(0.0, end - time.monotonic()))) is None and ok
+            except Exception:
+                ok = False
         if self._thread is not None:
             self._thread.join(max(0.0, end - time.monotonic()))
             if self._thread.is_alive():
@@ -345,6 +389,7 @@ class Host:
             if self._service is None and self._lock is not None:
                 self._lock.release()  # never handed to a service: release it here
             self._lock = self._service = self._thread = self._tg = None
+            self._speaker = self._outbox = None
 
     def stop(self, timeout=5.0):
         """Servers, then the phone-copy loop, then the core: "stopped" or "still_running"."""
@@ -357,6 +402,7 @@ class Host:
                 got = "still_running"
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
+                self._speaker = self._outbox = None
             return got
 
     def status(self):

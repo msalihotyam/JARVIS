@@ -443,3 +443,8 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
     slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped), worker, queue)
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}
+
+
+def speech_redactor():
+    """K41-d: the one phone redactor, for the PC speech path (Telegram on or off)."""
+    return talk_redact.redact
