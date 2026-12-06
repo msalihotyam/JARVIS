@@ -3,12 +3,14 @@ import QtQuick
 // FACEPANE1B: the right pane's frame. It only shows face.pane / face.board; a tab click asks face.paneTab.
 Rectangle {
     id: pane
+    objectName: "rightPane"                                         // FACECILA11B: tests read motionMs here
 
     readonly property var t: face.tokens
     readonly property var board: face.board || ({})
     readonly property string tab: face.pane && face.pane.tab !== undefined ? String(face.pane.tab) : ""
     // FACECILA11: a tab change fades with motion_medium on the token curve; reduced motion makes it 0
-    readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
+    readonly property int motionMs: t.motion_medium
+    readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     readonly property bool known: isKnown(tab)
     readonly property string active: known ? tab : "kalanlar"
     readonly property string updatedLabel: board.updatedLabel !== undefined && board.updatedLabel !== null
@@ -89,7 +91,7 @@ Rectangle {
                         font.pixelSize: t.type_control_size
                         font.weight: tabItem.on ? Font.DemiBold : Font.Medium   // Tam: unselected 500
                         color: tabItem.on ? t.color_text1 : t.color_text2
-                        Behavior on color { ColorAnimation { objectName: "paneTabLabelMotion"; duration: t.motion_medium; easing.type: Easing.BezierSpline; easing.bezierCurve: pane.curve } }
+                        Behavior on color { ColorAnimation { objectName: "paneTabLabelMotion"; duration: pane.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: pane.motionCurve } }
                     }
                     MouseArea {
                         id: hit

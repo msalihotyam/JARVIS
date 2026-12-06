@@ -9,12 +9,13 @@ Rectangle {
     signal activated()
     readonly property var t: face.tokens
     // FACECILA11: hover fades with motion_fast on the token curve; reduced motion makes it 0
-    readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
+    readonly property int motionMs: t.motion_fast
+    readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     width: t.size_control_min
     height: t.size_control_min
     radius: t.radius_button
     color: area.containsMouse ? t.color_surface2 : "transparent"
-    Behavior on color { ColorAnimation { objectName: "iconButtonFillMotion"; duration: btn.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: btn.curve } }
+    Behavior on color { ColorAnimation { objectName: "iconButtonFillMotion"; duration: btn.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: btn.motionCurve } }
     Accessible.role: Accessible.Button
     Accessible.name: label
     Accessible.onPressAction: if (btn.enabled) btn.activated()
@@ -26,7 +27,7 @@ Rectangle {
         name: btn.icon
         size: btn.t.space_20
         color: !btn.enabled ? btn.t.color_disabled_glyph : area.containsMouse ? btn.t.color_text1 : btn.t.color_text2
-        Behavior on color { ColorAnimation { objectName: "iconButtonGlyphMotion"; duration: btn.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: btn.curve } }
+        Behavior on color { ColorAnimation { objectName: "iconButtonGlyphMotion"; duration: btn.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: btn.motionCurve } }
     }
     MouseArea {
         id: area

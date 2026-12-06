@@ -5,6 +5,7 @@ import QtQuick.Layouts
 // It draws face.composer and calls face slots; every decision (canSend, labels, corrections) is the model's.
 Item {
     id: bar
+    objectName: "composer"                                          // FACECILA11B: tests read motionMs here
     property string variant: "window"                               // window | full | mini
     signal attachRequested()                                        // the QML contract has no attach slot yet
     readonly property var t: face.tokens
@@ -14,7 +15,8 @@ Item {
     readonly property bool transcribing: phase === "transcribing"
     readonly property bool still: t.motion_medium === 0
     // FACECILA11: hover fades with motion_fast on the token curve; reduced motion makes it 0
-    readonly property var curve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
+    readonly property int motionMs: t.motion_fast
+    readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
     readonly property real inset: t.space_16 + 2                           // 18 px text inset (FACETOKENS1 EK14)
     readonly property int maxLines: 2 * 2 * 2
@@ -68,6 +70,8 @@ Item {
         property real size: face.tokens.type_small_size
         property real pad: face.tokens.space_12
         property real pill: implicitHeight
+        readonly property int motionMs: face.tokens.motion_fast
+        readonly property var motionCurve: [face.tokens.motion_curve_x1, face.tokens.motion_curve_y1, face.tokens.motion_curve_x2, face.tokens.motion_curve_y2, 1, 1]
         signal activated()
         implicitWidth: Math.max(implicitHeight, glyph.implicitWidth + 2 * pad)
         implicitHeight: face.tokens.type_control_line + 2 * face.tokens.space_12
@@ -81,9 +85,7 @@ Item {
             color: area.containsMouse ? face.tokens.color_surface2 : "transparent"
             Behavior on color {
                 ColorAnimation {
-                    objectName: "textButtonFillMotion"; duration: face.tokens.motion_fast; easing.type: Easing.BezierSpline
-                    easing.bezierCurve: [face.tokens.motion_curve_x1, face.tokens.motion_curve_y1,
-                                         face.tokens.motion_curve_x2, face.tokens.motion_curve_y2, 1, 1]
+                    objectName: "textButtonFillMotion"; duration: tb.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: tb.motionCurve
                 }
             }
         }
@@ -435,7 +437,7 @@ Item {
                                             text: "Ekran görüntüsü"
                                             textFormat: Text.PlainText
                                             color: shotArea.containsMouse ? bar.t.color_text1 : bar.t.color_text2
-                                            Behavior on color { ColorAnimation { objectName: "attachShotMotion"; duration: bar.t.motion_fast; easing.type: Easing.BezierSpline; easing.bezierCurve: bar.curve } }
+                                            Behavior on color { ColorAnimation { objectName: "attachShotMotion"; duration: bar.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: bar.motionCurve } }
                                             font.pixelSize: bar.t.type_control_size
                                         }
                                         MouseArea {
