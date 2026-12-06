@@ -144,6 +144,10 @@ class ProcessTests(unittest.TestCase):
         path = self.work / "spawns"
         return [int(n) for n in path.read_text("ascii").split()] if path.exists() else []
 
+    def sent_paths(self):  # every request frame the fake read, in order (tests/engine_fake.py "requests")
+        path = self.work / "requests"
+        return [json.loads(line).get("path") for line in path.read_bytes().splitlines()] if path.exists() else []
+
     def wait_for(self, check):
         for _ in range(100):
             if check():
@@ -284,6 +288,7 @@ class ProcessTests(unittest.TestCase):
         self.assertIsNone(engine._proc.poll())
         self.assertEqual(stt("b.wav"), "b.wav")
         self.assertEqual(self.spawns(), [pid])
+        self.assertEqual(self.sent_paths(), ["a.wav", "b.wav"])  # no refused payload reached the engine
 
     def test_unserializable_payload_leaves_failure_counter(self):  # F8: one crash stays one
         stt = self.make("crash-once")
@@ -292,6 +297,7 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(stt.engine.request("stt", {"op": "stt", "path": float("nan")}), Refused("bad_request"))
         self.assertEqual((stt.engine._failures, len(self.spawns())), (1, 1))
         self.assertEqual(stt("b.wav"), "b.wav")
+        self.assertEqual(self.sent_paths(), ["a.wav", "b.wav"])
 
     def test_dotted_absolute_script_runs(self):  # F9: resolved at build, cwd is the real parent
         stt = ep.stt(self.venv, FAKE.parent / ".." / FAKE.parent.name / FAKE.name,

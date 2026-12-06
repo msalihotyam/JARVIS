@@ -1,6 +1,7 @@
 """ENGINEPROC1 fake engine: plain Python, no engine package.
 
-argv: <mode> <work dir>. Every start appends one line to <work dir>/spawns.
+argv: <mode> <work dir>. Every start appends one line to <work dir>/spawns;
+every request frame read appends its raw body as one line to <work dir>/requests.
 """
 import base64
 import json
@@ -30,7 +31,10 @@ def read():
     head = sys.stdin.buffer.read(4)
     if len(head) < 4:
         sys.exit(0)
-    return json.loads(sys.stdin.buffer.read(struct.unpack(">I", head)[0]))
+    body = sys.stdin.buffer.read(struct.unpack(">I", head)[0])
+    with open(os.path.join(WORK, "requests"), "ab") as fh:
+        fh.write(body + b"\n")
+    return json.loads(body)
 
 
 def main():
