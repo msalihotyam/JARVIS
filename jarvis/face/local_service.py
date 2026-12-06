@@ -258,7 +258,7 @@ class LocalService:
         # SPEAKPORT1S: speaker is a talk_tts.Speaker built by the host (None refuses no_engine); its read()
         # returns the said list, filled with the one requested row only while start() runs.
         self._speaker, self._said, self._speak_wait = speaker, said if said is not None else [], speak_wait
-        self._speak_lock, self._speech, self._pumps = threading.Lock(), {}, []  # device -> its current job id
+        self._speak_lock, self._speech = threading.Lock(), {}  # device -> its current job id
         self._focus = _holder(focus)  # FACETOPICSVC1: None keeps topic_switch False
         self._jobs, self._stop_reasons = _job_source(jobs), {}  # FACEJOBS1: no source draws no job section
         self.outbox = outbox if outbox is not None else face_outbox.Outbox()  # SPEAKBLOB0, memory only
@@ -328,10 +328,11 @@ class LocalService:
 
     def forget(self, device):
         """VIEWDEV1: drop an unpaired device's private layer; True when one was held."""
-        if is_device(device):
-            with self._speak_lock:  # its pump stops writing, so the layer is not made again
-                self._speech.pop(device, None)
-        return is_device(device) and self._private.pop(device, None) is not None
+        if not is_device(device):
+            return False
+        with self._speak_lock:  # F7: both pops under the lock, so no request or pump makes the layer again
+            self._speech.pop(device, None)
+            return self._private.pop(device, None) is not None
 
     def fetch(self, kind, job_id, index):
         """SPEAKBLOB0 local origin, in-process: (status, bytes | b"") with the network route's codes."""
@@ -413,9 +414,8 @@ class LocalService:
                 return self._refuse(Refusal(reason if type(reason) is str else "engine_error"))
             self._speech[device] = job
             self._set_speech(device, job, "running", 0, None)
-            pump = threading.Thread(target=self._pump, args=(device, job), daemon=True)
-            self._pumps.append(pump)
-            pump.start()
+            # F6: no list keeps the pump; it ends with its job
+            threading.Thread(target=self._pump, args=(device, job), name="speak-pump", daemon=True).start()
         return command
 
     def _speak_stop(self, command, device):
@@ -471,7 +471,8 @@ class LocalService:
                     return
         except Exception:  # noqa: BLE001 - the pump never raises; the job ends as engine_error
             with self._speak_lock:
-                if self._speech.pop(device, None) == job:
+                if self._speech.get(device) == job:  # F3: compare before pop; a newer job keeps its id
+                    self._speech.pop(device, None)
                     self._set_speech(device, job, "engine_error", min(ready, 255), "engine_error")
 
     def _topic_open(self, command):

@@ -177,6 +177,7 @@ def jarvis_row(svc):
 
 class SpeakServiceTests(ls.Case):  # F3, F4 N4/N5: LocalService speak_request / speak_stop
     def speaking(self, **kw):
+        self._old = set(threading.enumerate())  # F6: settle joins only the pumps this test made
         said = []
         fake = FakeSpeaker(said, **kw)
         svc = self.service(speaker=fake, said=said, outbox=outbox.Outbox(clock=lambda: 0.0), speak_wait=0.0)
@@ -184,8 +185,8 @@ class SpeakServiceTests(ls.Case):  # F3, F4 N4/N5: LocalService speak_request / 
         self.assertIsNotNone(eid)
         return svc, fake, eid
 
-    def settle(self, svc):
-        for pump in list(svc._pumps):
+    def settle(self, _svc):  # F6: the service keeps no pump list; its pump threads are named
+        for pump in [t for t in threading.enumerate() if t.name == "speak-pump" and t not in self._old]:
             pump.join(10)
             self.assertFalse(pump.is_alive())
 
@@ -305,6 +306,68 @@ class SpeakServiceTests(ls.Case):  # F3, F4 N4/N5: LocalService speak_request / 
                 got = svc.view(device).speech
                 self.assertEqual((got["state"], got["ready"], got["error"]), (state, 0, error))
                 self.assertTrue(port.is_canonical_speech(got))
+
+    def test_ended_pumps_are_not_kept(self):  # F6: nothing grows with each request
+        svc, _fake, eid = self.speaking()
+        for device in (A, B, A, B):
+            self.ask(svc, eid, device)
+            self.settle(svc)
+        self.assertFalse(hasattr(svc, "_pumps"))
+        held = [name for name, v in vars(svc).items() if isinstance(v, (list, tuple, set, dict)) and any(
+            isinstance(t, threading.Thread) for t in (v.values() if isinstance(v, dict) else v))]
+        self.assertEqual(held, [])
+        self.assertEqual(svc._speech, {})
+
+    def test_a_raising_old_pump_leaves_the_newer_job_alone(self):  # F3: compare before pop
+        svc, fake, eid = self.speaking()
+        newer = "f" * 32
+
+        def chunk(device, _job, _i):
+            svc._speech[device] = newer  # a newer request took the device before the old pump raised
+            raise RuntimeError("boom")
+        fake.chunk = chunk
+        self.ask(svc, eid, A)
+        self.settle(svc)
+        self.assertEqual(svc._speech.get(A), newer)
+        self.assertEqual(svc.view(A).speech["state"], "running")  # the old job's engine_error is not written
+
+    def test_forget_drops_the_layer_inside_the_speak_lock(self):  # F7
+        svc, _fake, eid = self.speaking()
+        self.ask(svc, eid, A)
+        self.settle(svc)
+        real, seen = svc._speak_lock, []
+
+        class Spy:
+            def __enter__(_s):
+                return real.__enter__()
+
+            def __exit__(_s, *exc):
+                seen.append(A in svc._private)
+                return real.__exit__(*exc)
+        svc._speak_lock = Spy()
+        self.assertTrue(svc.forget(A))
+        self.assertEqual(seen, [False])
+        self.assertFalse(svc.forget(A))
+        self.assertFalse(svc.forget("X"))
+        self.assertEqual(seen, [False, False])
+
+    def test_forget_while_a_pump_waits_never_makes_the_layer_again(self):  # F7, CK10: forget vs pump
+        svc, fake, eid = self.speaking()
+        fake.gate = threading.Event()
+        self.ask(svc, eid, A)
+        barrier = threading.Barrier(2)
+
+        def forget():
+            barrier.wait(10)
+            self.assertTrue(svc.forget(A))
+        thread = threading.Thread(target=forget)
+        thread.start()
+        barrier.wait(10)
+        thread.join(10)
+        fake.gate.set()
+        self.settle(svc)
+        self.assertIsNone(svc.view(A).speech)
+        self.assertNotIn(A, svc.devices())
 
 
 class SpeakNetTests(unittest.TestCase):  # F4 N1/N2 through the existing net_server gate

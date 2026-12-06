@@ -225,20 +225,27 @@ class Speaker:
         return Stopped(job.job_id)
 
     def close(self, wait=2.0):
-        """Stop every job; later starts refuse "closed". A bad wait refuses and closes nothing."""
+        """Stop every job; later starts refuse "closed". A bad wait refuses and closes nothing.
+        F4: one wait budget covers every join; a job thread not ended by its own synthesis (running,
+        stopped or expired: it may still be inside engine.speak) and alive after it refuses "still_running"."""
         if type(wait) not in (int, float) or not 0 <= wait <= MAX_WAIT:
             return Refusal("bad_request")
         with self._lock:
             self._closed = True
             self._active.clear()
             jobs = list(self._jobs.values())
+            busy = [job for job in jobs if job.status in ("running", "stopped", "expired")]
             for job in jobs:
                 if job.status != "expired":
                     self._end(job, "stopped")
         self._flush()
-        for job in jobs:
-            if job.thread is not None and job.thread is not threading.current_thread():
-                job.thread.join(wait)
+        end, mine = time.monotonic() + wait, threading.current_thread()
+        threads = [job.thread for job in jobs if job.thread is not None and job.thread is not mine]
+        for thread in threads:
+            thread.join(max(0.0, end - time.monotonic()))
+        if any(job.thread in threads and job.thread.is_alive() for job in busy):
+            return Refusal("still_running")
+        return None
 
     def _texts(self, entry_id):
         try:

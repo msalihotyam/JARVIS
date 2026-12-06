@@ -652,7 +652,7 @@ class SpeakerHostTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root, self.log, self.lines, self.kw, self.svcs = Path(tmp.name), [], [], [], []
-        self.gate = threading.Event()
+        self.gate, self.boom = threading.Event(), False
         self.addCleanup(self.gate.set)
 
     def start(self, tts=None):
@@ -661,6 +661,8 @@ class SpeakerHostTest(unittest.TestCase):
 
         def service(*_a, lock=None, **kw):
             self.kw.append(kw)
+            if self.boom:
+                raise RuntimeError("boom")
             svc = Service(self.log, lock, "stopped")
             svc.outbox = object()
             self.svcs.append(svc)
@@ -789,6 +791,94 @@ class SpeakerHostTest(unittest.TestCase):
         self.assertIsNot(second, first)
         self.assertIs(second._src, self.kw[-1]["jobs"])
         self.assertEqual(self.ses(), [])
+
+    def engines(self, close=None):
+        """F16: a tts part that keeps its closable worker in .engine, as engine_proc.Tts does."""
+        made, closed = [], []
+
+        def tts():
+            inner = NS()
+            inner.close = close or (lambda: closed.append(inner))
+            made.append(inner)
+            return NS(speak=lambda _text: b"RIFF" if self.gate.wait(5) else b"", engine=inner), ""
+        return tts, made, closed
+
+    def test_stop_closes_the_tts_engine_once_and_a_restart_closes_the_new_one(self):  # F16
+        tts, made, closed = self.engines()
+        host, _started, _state = self.start(tts=tts)
+        self.assertEqual(closed, [])
+        self.assertEqual(host.stop(), "stopped")
+        self.assertEqual(closed, made)
+        self.assertEqual(host.stop(), "stopped")
+        self.assertEqual(len(closed), 1)  # a second stop closes nothing again
+        self.assertIsNone(host.start(self.lines.append))
+        self.assertEqual(host.stop(), "stopped")
+        self.assertEqual(len(made), 2)
+        self.assertEqual(closed, made)
+
+    def test_an_engine_no_speaker_keeps_is_closed(self):  # F16: refused or raising register, an unwound start
+        real_register = job_sources.Sources.register
+
+        def refused(src, kind, *a, **k):
+            return job_sources.Refused("taken") if kind == "speech" else real_register(src, kind, *a, **k)
+
+        def raising(src, kind, *a, **k):
+            if kind == "speech":
+                raise RuntimeError("x")
+            return real_register(src, kind, *a, **k)
+        for register in (refused, raising):
+            with self.subTest(register=register.__name__):
+                tts, made, closed = self.engines()
+                with mock.patch.object(job_sources.Sources, "register", register):
+                    host, started, _state = self.start(tts=tts)
+                self.assertIsNone(started)
+                self.assertIsNone(self.kw[-1]["speaker"])
+                self.assertEqual((len(made), closed), (1, made))
+                self.assertEqual(host.stop(), "stopped")
+                self.assertEqual(len(closed), 1)  # the stop does not close it again
+        self.boom = True
+        tts, made, closed = self.engines()
+        _host, started, _state = self.start(tts=tts)
+        self.assertIsNotNone(started)  # the service raised: start unwinds
+        self.assertEqual((len(made), closed), (1, made))
+        self.assertEqual(self.kw[-1]["speaker"].start("a" * 16, 0).reason, "closed")
+
+    def test_a_stuck_synthesis_keeps_the_stop_open_until_it_ends(self):  # F4: Speaker.close and Host stop
+        entered = threading.Event()
+
+        def speak(_text):
+            entered.set()
+            return b"RIFF" if self.gate.wait(5) else b""
+        host, _started, _state = self.start(tts=lambda: (NS(speak=speak), ""))
+        kw = self.kw[-1]
+        speaker = kw["speaker"]
+        kw["said"][:] = [{"id": 0, "who": "jarvis", "kind": "text", "text": "merhaba"}]
+        self.assertNotIsInstance(speaker.start("a" * 16, 0), talk_tts.Refusal)
+        self.assertTrue(entered.wait(5))
+        self.assertEqual(speaker.close(0).reason, "still_running")  # running, inside engine.speak
+        self.assertEqual(speaker.close(0).reason, "still_running")  # stopped but still inside: a retry is not done
+        self.assertEqual(host.stop(0), "still_running")
+        self.gate.set()
+        self.assertIsNone(speaker.close(talk_tts.MAX_WAIT))
+        self.assertEqual(host.stop(), "stopped")
+
+    def test_a_slow_engine_close_is_waited_for_and_never_doubled(self):  # F16: one closer per engine
+        release, calls, old = threading.Event(), [], set(threading.enumerate())
+
+        def close():
+            release.wait(30)
+            calls.append(1)
+        tts, _made, _closed = self.engines(close=close)
+        host, _started, _state = self.start(tts=tts)
+        self.addCleanup(release.set)  # LIFO: runs before start()'s host.stop cleanup
+        self.assertEqual(host.stop(0), "still_running")
+        self.assertEqual(host.stop(0), "still_running")
+        closers = [t for t in threading.enumerate() if t.name == "tts-close" and t not in old]
+        self.assertEqual((len(closers), calls), (1, []))
+        release.set()
+        self.assertEqual(host.stop(), "stopped")
+        self.assertEqual(calls, [1])
+        self.assertFalse(closers[0].is_alive())
 
 
 class StaticTest(unittest.TestCase):

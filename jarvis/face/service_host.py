@@ -28,6 +28,16 @@ PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wake
 PHONE_BUDGET = 100
 BACKOFF_START, BACKOFF_MAX = 0.5, 30.0
 LISTEN_WAIT = 2.0
+
+
+def _engine_close(tts):
+    """F16: close the tts worker; engine_proc.Tts keeps it in .engine, a bare engine closes itself."""
+    try:
+        close = getattr(getattr(tts, "engine", tts), "close", None)
+        if callable(close):
+            close()
+    except Exception:  # noqa: BLE001, S110 - a broken close never breaks the stop path
+        pass
 TELEGRAM_KEYS = ("client", "tg_inbox", "delivery_log", "chat_id", "redact")
 
 
@@ -115,6 +125,7 @@ class Host:
         self._running, self._step = False, ""
         self._lock = self._service = self._log = self._tg = self._thread = self._registry = self._attach = None
         self._speaker = self._outbox = None
+        self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
         self._boot = ""
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
@@ -260,7 +271,7 @@ class Host:
         if not callable(redact):
             say("ses: no_redactor")
             return None
-        speaker = None
+        speaker = engine = None
         try:
             engine, reason = self._p["tts"]()
             if engine is None:
@@ -269,12 +280,12 @@ class Host:
             speaker = talk_tts.Speaker(engine, lambda: said, redact, clock=self._p["clock"], jobs=jobs)
             if not isinstance(speaker, talk_tts.Speaker):
                 say("ses: " + (speaker.reason if _refused(speaker) else "refused"))
-                return None
-            if jobs is not None and jobs.register("speech", job_sources.speech_stopper(speaker, jobs)) is not None:
+            elif jobs is not None and jobs.register("speech", job_sources.speech_stopper(speaker, jobs)) is not None:
                 speaker.close(0)  # the jobs panel could not stop it: no Speaker
                 say("ses: register")
-                return None
-            return speaker
+            else:
+                self._tts = engine  # F16: _stop_all closes it after the Speaker
+                return speaker
         except Exception:  # noqa: BLE001 - a broken engine part is one line, the service still starts
             if isinstance(speaker, talk_tts.Speaker):
                 try:
@@ -282,7 +293,8 @@ class Host:
                 except Exception:  # noqa: BLE001
                     pass
             say("ses: error")
-            return None
+        _engine_close(engine)  # F16: an engine no kept Speaker owns is closed here (no job ever used it)
+        return None
 
     def _telegram(self, say, stt=None, jobs=None):
         """The phone pieces, or None (off): from talk_tg_wire by default, else from the injected factory.
@@ -374,6 +386,16 @@ class Host:
                 ok = self._speaker.close(min(talk_tts.MAX_WAIT, max(0.0, end - time.monotonic()))) is None and ok
             except Exception:
                 ok = False
+        if self._tts is not None:  # F16: after the Speaker; one closer per engine, a retried stop waits for it
+            try:
+                if self._closer is None:
+                    closer = threading.Thread(target=_engine_close, args=(self._tts,), name="tts-close", daemon=True)
+                    closer.start()
+                    self._closer = closer  # kept only once started: a failed start is tried again
+                self._closer.join(max(0.0, end - time.monotonic()))
+                ok = not self._closer.is_alive() and ok
+            except Exception:  # noqa: BLE001 - no thread to close it with: the stop is not done
+                ok = False
         if self._thread is not None:
             self._thread.join(max(0.0, end - time.monotonic()))
             if self._thread.is_alive():
@@ -389,7 +411,7 @@ class Host:
             if self._service is None and self._lock is not None:
                 self._lock.release()  # never handed to a service: release it here
             self._lock = self._service = self._thread = self._tg = None
-            self._speaker = self._outbox = None
+            self._speaker = self._outbox = self._tts = self._closer = None
 
     def stop(self, timeout=5.0):
         """Servers, then the phone-copy loop, then the core: "stopped" or "still_running"."""
@@ -402,7 +424,7 @@ class Host:
                 got = "still_running"
             if got == "stopped":
                 self._running, self._lock, self._service, self._thread, self._tg = False, None, None, None, None
-                self._speaker = self._outbox = None
+                self._speaker = self._outbox = self._tts = self._closer = None
             return got
 
     def status(self):
