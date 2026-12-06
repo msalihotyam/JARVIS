@@ -132,7 +132,83 @@ def block(matched):
     good = [i for i in matched if _valid(i)] if isinstance(matched, (list, tuple)) else []
     if not good:
         return ""
-    return HEADER + "\n" + "\n".join(f"{i.id}: {i.text}" for i in good)
+    return HEADER + "\n" + "\n".join(f"{i.id}: {i.text}" for i in good) + "\n" + INSTRUCTION
+
+
+# KONTROLLISTE2: the lane's report answers the block; chain_step refuses the review step until it does.
+INSTRUCTION = ('Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above (OK or NA with a reason).'
+               ' Reviewers: verify each entry; a false OK is a finding.')
+MAX_REPORT = 1 << 20  # conveyor.REPORT_PIN_MAX, the cap on a report the chain reads
+_ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA(?: \((.*)\))?)")  # strict ASCII: a fullwidth or zero-width id never matches
+_BLOCK_ID_RE = re.compile(r"(CK[0-9]{2}): ")
+_SELF_RE = re.compile(r"[ÖO]ZDENET[İI]M")
+# The LANE_RULES C13 rule asks for the ÖZDENETİM block; a prompt naming either asks for it.
+_C13_RE = re.compile(r"\bC13\b|ÖZDENETİM")
+
+
+def _prompt_ids(prompt):
+    """Ids of the injected block, read from its lines between HEADER and INSTRUCTION."""
+    lines = prompt.splitlines()
+    end = max((n for n, ln in enumerate(lines) if ln == INSTRUCTION), default=-1)
+    start = max((n for n, ln in enumerate(lines[:end]) if ln == HEADER), default=-1) if end > 0 else -1
+    if start < 0:
+        return None
+    ids = [m[1] for ln in lines[start + 1:end] if (m := _BLOCK_ID_RE.match(ln))]
+    return ids if len(ids) == end - start - 1 and len(set(ids)) == len(ids) else None
+
+
+def _checklist_problem(report, want):
+    shown = [ln.strip() for ln in report.splitlines()]
+    # a fullwidth or zero-width spoofed "CHECKLIST:" still counts as a line, so it cannot hide a second one
+    found = [ln for ln in shown if "".join(ch for ch in unicodedata.normalize("NFKC", ln)
+                                           if unicodedata.category(ch) != "Cf").startswith("CHECKLIST:")]
+    if not found:
+        return "missing CHECKLIST line"
+    if len(found) > 1:
+        return "two CHECKLIST lines"
+    if not found[0].startswith("CHECKLIST:"):
+        return "CHECKLIST line not plain ASCII"
+    seen = []
+    # shortcut: entries split on "," so an NA reason cannot hold a comma; quote reasons if lanes need one.
+    for entry in found[0][len("CHECKLIST:"):].split(","):
+        m = _ENTRY_RE.fullmatch(entry.strip())
+        if not m:
+            return "bad CHECKLIST entry"
+        cid, why = m[1], m[3]
+        if m[2] != "OK" and (why is None or not _clean(why.strip()) or len(why) > MAX_TEXT):
+            return f"{cid} NA without reason"
+        if cid in seen:
+            return f"duplicate id {cid}"
+        if cid not in want:
+            return f"unknown id {cid}"
+        seen.append(cid)
+    missing = [i for i in want if i not in seen]
+    return f"missing id {missing[0]}" if missing else None
+
+
+def report_problem(report_text, prompt_text):
+    """KONTROLLISTE2: why a code lane's report may not go to review, or None. Never raises.
+
+    The CHECKLIST line is checked only when the prompt carries INSTRUCTION; the ÖZDENETİM line
+    when it carries INSTRUCTION or the C13 marker. A reason is one line of at most 200 chars.
+    """
+    if not isinstance(prompt_text, str):
+        return "prompt not text"
+    if not isinstance(report_text, str):
+        return "report not text"
+    report, prompt = str.__str__(report_text), str.__str__(prompt_text)  # a str subclass cannot override the reads
+    if len(report) > MAX_REPORT or len(prompt) > MAX_REPORT:
+        return "report or prompt too large"
+    if INSTRUCTION in prompt:
+        want = _prompt_ids(prompt)
+        if not want:
+            return "prompt KONTROL block unreadable"
+        why = _checklist_problem(report, want)
+        if why:
+            return why
+    if (INSTRUCTION in prompt or _C13_RE.search(prompt)) and not _SELF_RE.search(unicodedata.normalize("NFKC", report)):
+        return "missing ÖZDENETİM line"
+    return None
 
 
 def inject(root, text, files, refused):

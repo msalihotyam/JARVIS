@@ -6602,6 +6602,13 @@ class Conveyor:
                          and isinstance(tk.get("files"), list) and all(isinstance(p, str) for p in tk["files"])
                          if tk else False):
             return None
+        if not done and not src.upper().startswith("ORCH-") and isinstance(ln.get("prompt"), str):
+            try:  # KONTROLLISTE2: the source's report answers its prompt's checklist before the first review step
+                why = checklist.report_problem(src_text, (self.base / ln["prompt"]).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                why = "prompt unreadable"
+            if why:
+                return f"checklist: {why}"
         polish = []  # U1RULE1/U1RULE2B: (step, MINOR/NIT line) of a T1/T2 chain, checked against its files below
         for d in [] if post else done:  # every earlier step, so the INT stands on all of its reviews
             prev = lanes.get(d)

@@ -13694,7 +13694,8 @@ class TestChecklistDispatch(Base):
     """KONTROLLISTE1R: the change-triggered checklist block is appended at dispatch."""
     ITEM = {"id": "CK09", "globs": ["scripts/*.py"], "text": "validate bytes", "source": "test"}
     HEAD = "@jarvis lane=A model=sonnet effort=medium base=main\n"  # the header dispatch adds
-    BLOCK = "KONTROL (değişikliğe göre):\nCK09: validate bytes\n"
+    BLOCK = ("KONTROL (değişikliğe göre):\nCK09: validate bytes\nReport: one line \"CHECKLIST: CK01 OK, CK05 NA (reason)\""
+             " naming every id above (OK or NA with a reason). Reviewers: verify each entry; a false OK is a finding.\n")
 
     def triggers(self, data):
         d = self.root / "dev" / "checklist"

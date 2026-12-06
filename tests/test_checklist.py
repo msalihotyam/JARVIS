@@ -127,11 +127,19 @@ class TestChecklistMatch(unittest.TestCase):
         adversarial.each(self, bad, lambda i: self.assertEqual(checklist.block([i]), ""))
         adversarial.each(self, [5, None, "x", b"x", {self.A: 1}, [None], [1, "x"]],
                          lambda m: self.assertEqual(checklist.block(m), ""))
-        self.assertEqual(checklist.block([None, self.A]), "KONTROL (değişikliğe göre):\nCK02: two")
+        self.assertEqual(checklist.block([None, self.A]), "KONTROL (değişikliğe göre):\nCK02: two\n" + checklist.INSTRUCTION)
 
     def test_block_format(self):
         self.assertEqual(checklist.block(()), "")
-        self.assertEqual(checklist.block((self.B, self.A)), "KONTROL (değişikliğe göre):\nCK01: one\nCK02: two")
+        self.assertEqual(checklist.block((self.B, self.A)),
+                         "KONTROL (değişikliğe göre):\nCK01: one\nCK02: two\n" + checklist.INSTRUCTION)
+
+    def test_instruction_is_one_fixed_line(self):  # KONTROLLISTE2 acceptance 1
+        self.assertEqual(checklist.INSTRUCTION,
+                         'Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming every id above'
+                         ' (OK or NA with a reason). Reviewers: verify each entry; a false OK is a finding.')
+        self.assertEqual(checklist.HEADER, "KONTROL (değişikliğe göre):")
+        self.assertEqual(checklist.block([self.A]).splitlines()[-1], checklist.INSTRUCTION)
 
 
 class TestChecklistInject(unittest.TestCase):
@@ -152,7 +160,7 @@ class TestChecklistInject(unittest.TestCase):
     def test_hit_appends_block(self):
         self.write(json.dumps([OK]).encode())
         self.assertEqual(self.inject("TASK\n\n", ["scripts/a.py"]),
-                         "TASK\n\nKONTROL (değişikliğe göre):\nCK01: check it\n")
+                         "TASK\n\nKONTROL (değişikliğe göre):\nCK01: check it\n" + checklist.INSTRUCTION + "\n")
         self.assertEqual(self.calls, [])
 
     def test_no_hit_is_byte_identical(self):  # N4
@@ -190,6 +198,132 @@ class TestChecklistInject(unittest.TestCase):
         self.write(b"\xef\xbb\xbf[]")
         self.assertEqual(self.inject("TASK\n", ["scripts/a.py"]), "TASK\n")
         self.assertEqual(self.calls, ["byte order mark"])
+
+
+def _items(*ids):
+    return [checklist.Item(i, ("scripts/*.py",), f"text {i}", "LESSONS") for i in ids]
+
+
+PROMPT = "@jarvis lane=X\nTASK\n\n" + checklist.block(_items("CK01", "CK05")) + "\n"
+GOOD = "STATUS: PASS\nCHECKLIST: CK01 OK, CK05 NA (no byte path here)\nÖZDENETİM:\n  GİRDİ: x\n"
+
+
+class TestChecklistReport(unittest.TestCase):
+    """KONTROLLISTE2: report_problem(report, prompt) - CHECKLIST and ÖZDENETİM lines."""
+
+    def why(self, report, prompt=PROMPT):
+        out = checklist.report_problem(report, prompt)
+        if out is not None:  # GİRDİ: a reason is 1..200 chars on one line
+            self.assertIsInstance(out, str)
+            self.assertTrue(1 <= len(out) <= 200, out)
+            self.assertEqual(out.splitlines(), [out])
+        return out
+
+    def test_valid_report_passes(self):
+        self.assertIsNone(self.why(GOOD))
+        self.assertIsNone(self.why(GOOD.replace("ÖZDENETİM", "OZDENETIM")))  # ASCII spelling
+        self.assertIsNone(self.why("```\n  CHECKLIST: CK05 NA (a (b) c) , CK01 OK  \nÖZDENETİM\n```\n"))
+
+    def test_ids_come_from_the_block_lines_not_the_instruction(self):
+        prompt = "TASK\n\n" + checklist.block(_items("CK02")) + "\n"  # INSTRUCTION itself names CK01 and CK05
+        self.assertIsNone(self.why("CHECKLIST: CK02 OK\nÖZDENETİM\n", prompt))
+        self.assertEqual(self.why(GOOD, prompt), "unknown id CK01")
+
+    def test_negative_missing_id(self):  # negative 1
+        self.assertEqual(self.why(GOOD.replace(", CK05 NA (no byte path here)", "")), "missing id CK05")
+
+    def test_negative_two_checklist_lines(self):  # negative 2
+        self.assertEqual(self.why(GOOD + "CHECKLIST: CK01 OK, CK05 OK\n"), "two CHECKLIST lines")
+
+    def test_negative_na_without_reason(self):  # negative 3
+        for na in ("CK05 NA", "CK05 NA ()", "CK05 NA ( )", "CK05 NA (\u200b)", "CK05 NA (a\x07b)", f"CK05 NA ({'x' * 201})"):
+            with self.subTest(na=na[:20]):
+                self.assertEqual(self.why(f"CHECKLIST: CK01 OK, {na}\nÖZDENETİM\n"), "CK05 NA without reason")
+
+    def test_negative_extra_id(self):  # negative 4
+        self.assertEqual(self.why("CHECKLIST: CK01 OK, CK05 OK, CK09 OK\nÖZDENETİM\n"), "unknown id CK09")
+
+    def test_duplicate_id(self):
+        self.assertEqual(self.why("CHECKLIST: CK01 OK, CK01 OK, CK05 OK\nÖZDENETİM\n"), "duplicate id CK01")
+
+    def test_negative_missing_self_check(self):  # negative 5
+        self.assertEqual(self.why(GOOD.replace("ÖZDENETİM", "SELF")), "missing ÖZDENETİM line")
+        c13 = "TASK\nC13: write the ÖZDENETİM block\n"  # C13 marker, no KONTROL block: only the ÖZDENETİM line
+        self.assertEqual(self.why("STATUS: PASS\n", c13), "missing ÖZDENETİM line")
+        self.assertIsNone(self.why("STATUS: PASS\nÖZDENETİM\n", c13))
+        self.assertEqual(self.why("STATUS: PASS\n", "rules C13 apply\n"), "missing ÖZDENETİM line")
+
+    def test_negative_old_prompt_not_checked(self):  # negative 6
+        for prompt in ("", "TASK\nbody\n", "TASK\n\nKONTROL (değişikliğe göre):\nCK01: check it\n", "XC13 C130\n"):
+            with self.subTest(prompt=prompt[:30]):
+                self.assertIsNone(self.why("STATUS: PASS\n", prompt))
+                self.assertIsNone(self.why("", prompt))
+
+    def test_negative_spoofed_ids_and_lines(self):  # negative 8
+        bad_entry = ("CK\uff105 OK", "CK0\u200b5 OK", "CK05\u200b OK", "\uff23K05 OK", "CK05 \uff2fK", "CK05 ok", "CK05")
+        adversarial.each(self, bad_entry, lambda e: self.assertEqual(
+            self.why(f"CHECKLIST: CK01 OK, {e}\nÖZDENETİM\n"), "bad CHECKLIST entry"))
+        self.assertEqual(self.why("CHECKLIST:\nÖZDENETİM\n"), "bad CHECKLIST entry")
+        for spoof in ("\uff23HECKLIST: CK01 OK, CK05 OK", "CHECK\u200bLIST: CK01 OK, CK05 OK", "\ufeffCHECKLIST: CK01 OK"):
+            with self.subTest(spoof=spoof[:12]):
+                self.assertEqual(self.why(spoof + "\nÖZDENETİM\n"), "CHECKLIST line not plain ASCII")
+                self.assertEqual(self.why(GOOD + spoof + "\n"), "two CHECKLIST lines")  # cannot hide a second line
+        self.assertEqual(self.why("STATUS: PASS\nÖZDENETİM\n"), "missing CHECKLIST line")
+
+    def test_unreadable_prompt_block(self):
+        bad = ["TASK\n" + checklist.INSTRUCTION + "\n",  # no HEADER
+               checklist.HEADER + "\n" + checklist.INSTRUCTION + "\n",  # no ids
+               checklist.HEADER + "\nCK01: a\nCK01: b\n" + checklist.INSTRUCTION + "\n",  # duplicate ids
+               checklist.HEADER + "\nCK01: a\nnot an id line\n" + checklist.INSTRUCTION + "\n",
+               checklist.HEADER + "\nCK\uff101: a\n" + checklist.INSTRUCTION + "\n",
+               "x " + checklist.INSTRUCTION + "\n"]  # INSTRUCTION not a whole line
+        adversarial.each(self, bad, lambda p: self.assertEqual(self.why(GOOD, p), "prompt KONTROL block unreadable"))
+
+    def test_girdi_non_str_inputs(self):
+        class Boom:
+            def __str__(self):
+                raise AssertionError("str() called")
+        values = [None, 5, 1.5, b"CHECKLIST: CK01 OK", bytearray(b"x"), ["CHECKLIST: CK01 OK"], Boom()] + list(adversarial.HOSTILE_NUMBERS[:7])
+        adversarial.each(self, values, lambda v: self.assertEqual(self.why(GOOD, v), "prompt not text"))
+        adversarial.each(self, values, lambda v: self.assertEqual(self.why(v), "report not text"))
+
+    def test_girdi_str_subclass_cannot_override_reads(self):
+        class Lying(str):
+            def splitlines(self, *a, **k):
+                return ["CHECKLIST: CK01 OK, CK05 OK", "ÖZDENETİM"]
+
+            def __contains__(self, x):
+                return False
+
+            def __len__(self):
+                return 0
+        self.assertEqual(self.why(Lying("STATUS: PASS\n")), "missing CHECKLIST line")
+        self.assertEqual(self.why(GOOD, Lying(PROMPT)), None)
+        self.assertEqual(self.why("STATUS: PASS\n", Lying(PROMPT)), "missing CHECKLIST line")
+        self.assertEqual(self.why(Lying("x" * (checklist.MAX_REPORT + 1))), "report or prompt too large")
+
+    def test_girdi_size_cap(self):
+        self.assertEqual(checklist.MAX_REPORT, 1 << 20)
+        big = "x" * (checklist.MAX_REPORT + 1)
+        self.assertEqual(self.why(GOOD + big), "report or prompt too large")
+        self.assertEqual(self.why(GOOD, PROMPT + big), "report or prompt too large")
+        self.assertIsNone(self.why(GOOD + "x" * (checklist.MAX_REPORT - len(GOOD))))
+
+    def test_girdi_hostile_text_never_raises(self):
+        def check(t):
+            self.why(t)
+            self.why(GOOD, t)
+            self.why(GOOD + t)
+            self.why(GOOD, PROMPT + t)
+            self.why(f"CHECKLIST: CK01 OK, CK05 NA ({t})\nÖZDENETİM\n")
+            self.why(t + "\n" + GOOD)
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+
+    def test_reasons_carry_no_report_text(self):  # a hostile NA reason is never echoed into the refusal
+        for bad in ("\x1b[31mred", "a\u202eb", "<script>alert(1)</script>\x07"):
+            with self.subTest(bad=bad[:10]):
+                out = self.why(f"CHECKLIST: CK01 OK, CK05 NA ({bad})\nÖZDENETİM\n")
+                self.assertEqual(out, "CK05 NA without reason")
 
 
 class TestChecklistPure(unittest.TestCase):
