@@ -264,6 +264,29 @@ def band_tr(st):
 
 # ---------------------------------------------------------------- the board
 
+_CTL_ACTIONS = ("pause", "resume", "set_lanes", "hold_slice", "release_slice", "stop_slice",
+                "prio_up", "prio_down")  # jarvis.conv_request.ACTIONS; the board stays stdlib-only
+
+
+def _ctl_receipts(root):
+    """CONVCTLAPPLY1: the last 20 window control receipts from conveyor_ctl's ledger; [] on any error."""
+    try:
+        with open(os.path.join(root, "build", "conveyor", "ctl_seen.jsonl"), "rb") as f:
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        out = []
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("action") in _CTL_ACTIONS
+                    and r.get("result") in ("applied", "refused")):
+                out.append({k: r.get(k) for k in ("id", "action", "result", "reason", "at")})
+        return out[-20:]
+    except Exception:
+        return []
+
+
 def build(root, now, write_samples=True):
     B = os.path.join(root, "build")
     status = as_dict(load_json(os.path.join(B, "conveyor", "status.json")))
@@ -628,6 +651,7 @@ def build(root, now, write_samples=True):
         "attention": attention,
         "events": evs,
         "today": {"finished": fin, "passed": passed},
+        "control_receipts": _ctl_receipts(root),
     }
     # keep it small: trim the long lists if ever needed
     while len(dumps(board).encode("utf-8")) > SIZE_CAP:
@@ -813,7 +837,8 @@ def check(board):
         elif isinstance(v, str):
             if _SECRET_CHECK.search(v):
                 errs.append(f"secret guard: {path} contains a forbidden word")
-            if _LONG_RUN.search(v):
+            if _LONG_RUN.search(v) and not (re.fullmatch(r"board\.control_receipts\[\d+\]\.id", path)
+                                            and re.fullmatch(r"[0-9a-f]{32}", v)):  # CONVCTLAPPLY1: request ids
                 errs.append(f"secret guard: {path} has a 32+ char token-like run")
     walk(board, "board")
 
