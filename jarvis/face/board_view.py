@@ -85,8 +85,8 @@ def _lanes(values, now):
         model = " / ".join(text for text in (_board_text(_get(lane, key), 20) for key in ("model", "effort"))
                            if text.strip())
         rows.append({"id": lane_id, "title": _or_unknown(_board_text(_get(lane, "title"), 60)),
-                     "model": _or_unknown(model), "doing": _board_text(_get(lane, "doing"), 60),
-                     "age": _clean(age)})
+                     "model": _or_unknown(model), "doing": _or_unknown(_board_text(_get(lane, "doing"), 60)),
+                     "age": _clean(_or_unknown(age))})
         if len(rows) == 8:
             break
     return rows

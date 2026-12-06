@@ -11,7 +11,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from jarvis.face import board, board_src, board_view
+from jarvis.face import board, board_src, board_view, pane_values
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 SOURCE = Path(board_src.__file__)
@@ -223,6 +223,101 @@ class LoaderTests(Watched):
         local = tuple(p for p in HOSTILE_PATH_PARTS if not p.startswith(("\\\\", "//")))  # no UNC / network path
         each(self, local, lambda part: self.assertEqual(
             self.watch(board_src.loader(self.pano / part, Clock(), pano_dir=self.pano)), {"stale": True}))
+
+    def test_loader_through_pane_values_to_face_incl_unreadable(self) -> None:  # FACECONVROWS1CFIX F1
+        load = board_src.loader(self.path, Clock(), pano_dir=self.pano)
+        good = self.watch(load)
+        self.assertEqual(pane_values.board(good), good)  # every key the loader emits survives the port
+        face = board_view.to_face(pane_values.board(good), NOW.timestamp())
+        self.assertEqual(face["lanes"], [
+            {"id": "A1", "title": "Örnek iş", "model": "bilinmiyor", "doing": "Kontrol", "age": "bilinmiyor"},
+            {"id": "A2", "title": "Örnek iki", "model": "bilinmiyor", "doing": "Hazırlık", "age": "bilinmiyor"}])
+        self.assertEqual(face["queue"], [{"title": "Sonraki iş", "state": "bilinmiyor", "wait": ""}])
+        self.assertEqual(face["conveyorLabel"], "canlı · bant normal · hata: örnek hata")
+        self.assertEqual(face["readError"], "")
+        self.path.write_bytes(b"{")
+        broken = board_view.to_face(pane_values.board(self.watch(load)), NOW.timestamp())
+        self.assertEqual(broken["readError"], "pano okunamadı")
+        self.assertEqual(broken["lanes"], face["lanes"])
+        self.assertEqual(broken["queue"], face["queue"])
+
+
+SINCE = 1795728601.0
+RAW = {"stale": False, "paused": True, "alive": False, "unreadable": True, "band": "b" * 40, "error": "e" * 100,
+       "lanes": [{"id": "A1", "doing": "iş", "title": "t" * 400, "model": "opus", "effort": "high", "since": SINCE}],
+       "queue_rows": [{"title": "Q", "why": "w" * 400, "state": "waiting", "wait_on": ["A1", "A2", "A3"]},
+                      {"state": "ready"}, {}]}
+
+
+class PaneValuesBoardTests(unittest.TestCase):
+    """FACECONVROWS1CFIX F1: pane_values.board keeps each new key only when valid."""
+
+    def board(self, **patch):
+        return pane_values.board(RAW | patch)
+
+    def lane(self, **patch):
+        return self.board(lanes=[{"id": "A1"} | patch])["lanes"][0]
+
+    def row(self, **patch):
+        return self.board(queue_rows=[{"title": "Q"} | patch])["queue_rows"][0]
+
+    def test_every_new_key_passes_through_and_reaches_the_view(self) -> None:
+        out = pane_values.board(RAW)
+        self.assertEqual(out, RAW)
+        self.assertIsNot(out["queue_rows"][0]["wait_on"], RAW["queue_rows"][0]["wait_on"])  # a copy
+        face = board_view.to_face(out, SINCE + 60)
+        self.assertEqual(face["lanes"], [{"id": "A1", "title": "t" * 60, "model": "opus / high", "doing": "iş",
+                                          "age": "1 dk"}])
+        self.assertEqual(face["queue"][0], {"title": "Q", "state": "bekliyor", "wait": "bekliyor: A1, A2, A3"})
+        self.assertEqual(face["queue"][1]["state"], "hazır")
+        self.assertEqual(face["conveyorLabel"], f"durmuş · duraklatıldı · bant {'b' * 40} · hata: {'e' * 100}")
+        self.assertEqual(face["readError"], "pano okunamadı")
+
+    def test_missing_keys_stay_absent(self) -> None:
+        self.assertEqual(pane_values.board({}), {})
+        self.assertEqual(pane_values.board({"lanes": [{"id": "A"}], "queue_rows": [{}]}),
+                         {"lanes": [{"id": "A", "doing": ""}], "queue_rows": [{}]})
+
+    def test_flags_must_be_bool(self) -> None:
+        for key in ("stale", "paused", "alive", "unreadable"):
+            each(self, ("true", 1, 0, None, 1.0, [True]), lambda value: self.assertNotIn(key, self.board(**{key: value})))
+        self.assertIs(self.board(unreadable=False)["unreadable"], False)
+
+    def test_band_and_error_text_bounds(self) -> None:
+        for key, size in (("band", 40), ("error", 100)):
+            each(self, ("", "x" * (size + 1), 5, None, b"x", ["x"]),
+                 lambda value: self.assertNotIn(key, self.board(**{key: value})))
+
+    def test_lane_title_model_effort_bounds(self) -> None:
+        for key in ("title", "model", "effort"):
+            each(self, ("", "x" * 401, 1, None, ["x"]),
+                 lambda value: self.assertEqual(self.lane(**{key: value}), {"id": "A1", "doing": ""}))
+
+    def test_lane_doing_and_since_bounds(self) -> None:
+        each(self, ("x" * 201, 5, None, b"x"), lambda value: self.assertEqual(self.lane(doing=value)["doing"], ""))
+        each(self, (-1, 4_102_444_801, float("nan"), float("inf"), True, "1", None),
+             lambda value: self.assertNotIn("since", self.lane(since=value)))
+        self.assertEqual(self.lane(since=0)["since"], 0)
+
+    def test_queue_state_must_be_ready_or_waiting(self) -> None:
+        each(self, ("odd", "READY", "", 1, None, True, type("S", (str,), {})("ready")),
+             lambda value: self.assertEqual(self.row(state=value), {"title": "Q"}))
+
+    def test_bad_wait_on_drops_the_whole_key(self) -> None:
+        each(self, (["A", "B", "C", "D"], [None], ["A", ""], ["A", "x" * 401], ("A",), "A", None, [1]),
+             lambda value: self.assertEqual(self.row(wait_on=value, why="w"), {"title": "Q", "why": "w"}))
+        self.assertEqual(self.row(wait_on=[])["wait_on"], [])
+        self.assertEqual(self.row(wait_on=["x" * 400])["wait_on"], ["x" * 400])
+
+    def test_row_title_and_why_bounds(self) -> None:
+        each(self, ("", "x" * 401, 1, None), lambda value: self.assertEqual(
+            pane_values.board({"queue_rows": [{"title": value, "why": value}]})["queue_rows"], [{}]))
+
+    def test_non_mapping_rows_skipped_order_kept_and_capped(self) -> None:
+        rows = [None, 1, "x", [1], ("title", "a")] + [{"title": f"r{i}"} for i in range(20)]
+        self.assertEqual(self.board(queue_rows=rows)["queue_rows"], [{"title": f"r{i}"} for i in range(8)])
+        lanes = [{"id": f"L{i}"} for i in range(20)]
+        self.assertEqual([lane["id"] for lane in self.board(lanes=lanes)["lanes"]], [f"L{i}" for i in range(16)])
 
 
 class StaticTests(unittest.TestCase):

@@ -623,7 +623,7 @@ class BoardTabTests(unittest.TestCase):
     def test_end_to_end_from_board_view(self):    # A6: null fields show "bilinmiyor"
         self.load(self.board(1_000_000 + 10))
         self.assertEqual(len(self.drawn("bilinmiyor · bilinmiyor")), 1)   # lane title · model
-        self.assertEqual(len(self.drawn("bilinmiyor")), 2)                # queue title and state of row 1
+        self.assertEqual(len(self.drawn("bilinmiyor")), 3)                # lane doing, queue title and state of row 1
         self.assertEqual(len(self.drawn("Q2")), 1)
         self.assertEqual(len(self.drawn("hazır")), 1)
         self.assertEqual(len(self.drawn("canlı")), 1)

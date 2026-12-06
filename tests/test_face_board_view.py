@@ -30,6 +30,7 @@ EMPTY = dict.fromkeys(EXPECTED, "") | {
     "lanes": [], "queue": [], "plan": [],
 }
 UNKNOWN_LANE = {"title": "bilinmiyor", "model": "bilinmiyor"}
+UNKNOWN_ROW = UNKNOWN_LANE | {"doing": "bilinmiyor", "age": "bilinmiyor"}
 UNKNOWN_PATCHES = {
     "updated": {"state": "unknown", "updatedLabel": "Veri yok"},
     "stale": {"state": "ok", "updatedLabel": "Çalışıyor · 2 dk önce"},
@@ -100,7 +101,7 @@ class BoardViewTests(unittest.TestCase):
         lanes = [None, {"id": _Text("L")}, {"id": "\x00 \n"}]
         lanes += [{"id": f"L{i}", "doing": False, "since": NOW + 1} for i in range(100)]
         self.assertEqual(to_face({"lanes": lanes}, NOW)["lanes"],
-                         [{"id": f"L{i}", "doing": "", "age": ""} | UNKNOWN_LANE for i in range(8)])
+                         [{"id": f"L{i}"} | UNKNOWN_ROW for i in range(8)])
 
     def test_display_text_is_cleaned_and_bounded(self):
         for text in (*HOSTILE_TEXT, "x\ny\t" + "z" * 80):
@@ -111,12 +112,22 @@ class BoardViewTests(unittest.TestCase):
                 label = clean(short, 40, newlines=False)
                 self.assertEqual(result["idleLabel"], f"sıradaki: {label}" if label.strip() else "")
                 self.assertEqual(result["lanes"][0],
-                                 {"id": "L", "doing": clean(short, 60, newlines=False), "age": ""} | UNKNOWN_LANE)
+                                 {"id": "L"} | UNKNOWN_ROW | ({"doing": clean(short, 60, newlines=False)}
+                                                           if clean(short, 60, newlines=False).strip() else {}))
                 self.assertEqual(result["lanes"][1:],
-                                 [{"id": label, "doing": "", "age": ""} | UNKNOWN_LANE] if label.strip() else [])
+                                 [{"id": label} | UNKNOWN_ROW] if label.strip() else [])
                 self.assertEqual(to_face({"queue_rows": [{"title": text}]}, NOW)["queue"][0]["title"],
                                  clean(short, 60, newlines=False) if clean(short, 60, newlines=False).strip()
                                  else "bilinmiyor")
+
+    def test_null_doing_and_since_show_bilinmiyor(self):   # FACECONVROWS1CFIX F2
+        for lane in ({"id": "L"}, {"id": "L", "doing": None, "since": None}, {"id": "L", "doing": " \n", "since": -1}):
+            with self.subTest(lane=lane):
+                self.assertEqual(to_face({"lanes": [lane]}, NOW)["lanes"], [{"id": "L"} | UNKNOWN_ROW])
+        lane = {"id": "L", "doing": "koşuyor", "since": NOW - 60}
+        self.assertEqual(to_face({"lanes": [lane]}, None)["lanes"][0]["age"], "bilinmiyor")
+        self.assertEqual(to_face({"lanes": [lane]}, NOW)["lanes"][0] | {}, {"id": "L", "doing": "koşuyor", "age": "1 dk"}
+                         | UNKNOWN_LANE)
 
     def test_stale_mark_after_five_minutes(self):
         for age, mark in ((300, ""), (301, "pano eski")):
