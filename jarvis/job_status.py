@@ -21,16 +21,23 @@ FIELD_LIMIT = 280
 ELLIPSIS = "…"
 SECRET_LINE = "[gizli içerik var; PC'de bak]"  # equals the redaction module's fixed line
 NOT_CLICKABLE = "[tıklanamaz] "
-# Text past this point is never shown; the margin still catches a secret straddling the cut.
+# Redaction sees REDACT_WINDOW raw chars but only the first SHOW_WINDOW can be shown, so a secret
+# straddling the show cut is still whole for redaction. shortcut: a secret over 1024 chars starting
+# just before the show cut may show its head; widen the margin if such secrets appear.
 REDACT_WINDOW = 4096
+SHOW_WINDOW = REDACT_WINDOW - 1024
 TEXT_FIELDS = ("last_verified_step", "current_blocker", "next_step", "latest_output")
 
 _RECEIPT = re.compile(r"[a-f0-9]{8,64}")
 _COMMIT = re.compile(r"[0-9a-f]{7,40}")
 _BREAKS = re.compile(r"[\t\n\r\x0b\x0c\x1c-\x1e\x85  ]+")
+# Fail-closed, run on the NFKC form: any "scheme:" glued to text (tel:, sms:, also "ratio:x"), any
+# slash/backslash look-alike, a dotted name (example.com, README.md) and an email are marked.
+_COLON = ":∶︓﹕：꞉ː"
 _LINK = re.compile(
-    r"[a-z][a-z0-9+.-]*://|\bwww\.|\b(?:javascript|file|mailto|data):"  # URL
-    r"|\b[a-z]:|\\\\|\S[\\/／∕]\S|(?:^|\s)[\\/~]",  # path
+    rf"[a-z][a-z0-9+.-]*[{_COLON}](?!\s|$)|(?:javascript|vbscript|data)\s*[{_COLON}]|\b[a-z]:"  # URL, drive
+    r"|www\.|\w\.[a-z]{2,}\b|\w@\w"  # domain, email
+    r"|[\\/⁄∕⧸⧵∖﹨／＼]|(?:^|\s)~",  # path
     re.IGNORECASE,
 )
 
@@ -58,12 +65,16 @@ class JobCard:
     verified_what: Optional[Evidence] = None
 
     def as_dict(self):
-        """The card with empty fields absent."""
-        out = {name: getattr(self, name) for name in TEXT_FIELDS if getattr(self, name) is not None}
-        if self.verified_what is not None:
-            ev = self.verified_what
-            out["verified_what"] = {"test_count": ev.test_count, "receipt_id": ev.receipt_id, "commit": ev.commit}
-        return out
+        """The card with empty fields absent; a directly built card is made card-safe here too."""
+        try:
+            texts = {name: _card_text(getattr(self, name)) for name in TEXT_FIELDS}
+            out = {name: text for name, text in texts.items() if text is not None}
+            ev = _verified(self.verified_what)
+            if ev is not None:
+                out["verified_what"] = {"test_count": ev.test_count, "receipt_id": ev.receipt_id, "commit": ev.commit}
+            return out
+        except Exception:
+            return {}
 
 
 def _clean(text):
@@ -72,29 +83,37 @@ def _clean(text):
     return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn")).strip()
 
 
+def _held(text):
+    result = redact(text)
+    return getattr(result, "flagged", True) is not False  # a refusal counts as flagged
+
+
 def _card_text(value) -> Optional[str]:
-    """Card-safe form of one text field; None when empty or not text."""
+    """Card-safe form of one text field; None when empty or not text. Idempotent on its own output.
+
+    Every shown char comes from raw; raw keeps the breaks and dropped chars redact
+    holds on, the cleaned text has the joins cleaning makes, the final text the cut.
+    """
     if not isinstance(value, str):
         return None
-    text = _clean(value)[:REDACT_WINDOW]
+    raw = str.__getitem__(value, slice(0, REDACT_WINDOW))  # a real str; a subclass cannot widen the cap
+    text = _clean(raw[:SHOW_WINDOW])
     if not text:
         return None
-    result = redact(text)
-    if getattr(result, "flagged", True) is not False:  # a refusal counts as flagged
+    if _held(raw) or _held(_clean(raw)):
         return SECRET_LINE
-    text = result.text
-    if _LINK.search(text):
+    if not text.startswith(NOT_CLICKABLE) and _LINK.search(unicodedata.normalize("NFKC", text)):
         text = NOT_CLICKABLE + text
     if len(text) > FIELD_LIMIT:
         text = text[: FIELD_LIMIT - 1] + ELLIPSIS
-    return text
+    return SECRET_LINE if _held(text) else text
 
 
 def _verified(evidence) -> Optional[Evidence]:
     """The Evidence when every part is valid, else None; anything that is not an Evidence is None."""
     if type(evidence) is not Evidence:
         return None
-    count, receipt, commit = evidence.test_count, evidence.receipt_id, evidence.commit
+    count, receipt, commit = (getattr(evidence, name, None) for name in ("test_count", "receipt_id", "commit"))
     if type(count) is not int or count < 0:
         return None
     if type(receipt) is not str or not _RECEIPT.fullmatch(receipt):

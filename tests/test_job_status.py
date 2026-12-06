@@ -28,6 +28,8 @@ def _import_problems(source):
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
+            if "jarvis.talk_redact" in modules:
+                problems.append("plain talk_redact import")
         elif isinstance(node, ast.ImportFrom):
             modules = [node.module or ""]
             if node.module == "jarvis.talk_redact" and [a.name for a in node.names] != ["redact"]:
@@ -71,10 +73,12 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_url_and_path_marked_not_clickable(self):
         for text in ("see https://example.invalid/x", "www.example.invalid", "[x](javascript:alert(1))",
-                     "C:\\dev\\x", "\\\\host\\share", "jarvis/job_status.py", "/etc/x", "~/x"):
+                     "C:\\dev\\x", "\\\\host\\share", "jarvis/job_status.py", "/etc/x", "~/x",
+                     "tel:+905551234567", "sms:5551234", "tel\uff1a+905551234567", "..\\", "logs/"):
             with self.subTest(text=text):
                 self.assertEqual(_one(text), NOT_CLICKABLE + text)
-        self.assertEqual(_one("all green"), "all green")
+        for text in ("all green", "tests: 12 ok", "at 12:30"):
+            self.assertEqual(_one(text), text)
 
     def test_marker_survives_truncation(self):
         text = _one("https://x.invalid/" + "a" * 400)
@@ -96,9 +100,11 @@ class AcceptanceTests(unittest.TestCase):
         job_status.redact = lambda text: seen.append(len(text)) or original(text)
         try:
             self.assertEqual(_one("a" * 100_000), "a" * (FIELD_LIMIT - 1) + ELLIPSIS)
+            self.assertEqual(len(_one("\U0001f600" * 1_000_000)), FIELD_LIMIT)  # raw is capped before cleaning
         finally:
             job_status.redact = original
-        self.assertEqual(seen, [job_status.REDACT_WINDOW])
+        self.assertTrue(seen)
+        self.assertLessEqual(max(seen), job_status.REDACT_WINDOW)
 
     def test_board_not_mapping_refused(self):
         each(self, ("text", ["next_step"], None, 1, object()),
@@ -136,6 +142,60 @@ class NegativeTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertEqual(_one(SECRET, field), "[gizli i\u00e7erik var; PC'de bak]")
 
+    def test_held_text_not_shown_after_cleaning(self):
+        # A break or a dropped char between secret word and value is a hold signal; cleaning must not erase it.
+        for text in ("password\nhunter2", "password\r\nhunter2", "password\u2028hunter2", "password\x0chunter2",
+                     "password\x0bhunter2", "password\x85hunter2", "\u015fifre\x0chunter2", "PASSWORD\nhunter2",
+                     "password\ue000hunter2", "pass\ue000word: hunter2", "AKI\ue000A" + "A" * 16,
+                     "\x00" * 3000 + "password\nhunter2", " " * 3000 + SECRET):
+            with self.subTest(text=text):
+                self.assertEqual(_one(text), SECRET_LINE)
+
+    def test_leading_control_flood_shows_nothing_past_the_window(self):
+        self.assertIsNone(_one("\x00" * 5000 + "password\nhunter2"))
+        # Stripped pad must not pull a secret cut at the redaction window into view.
+        for pad in (" ", "\x00", "\n", "​"):
+            with self.subTest(pad=pad):
+                self.assertIsNone(_one(pad * 4077 + "ghp_" + "Z" * 45))
+
+    def test_str_subclass_cannot_widen_the_cap(self):
+        class Whole(str):
+            def __getitem__(self, key):
+                return str.__str__(self)
+        self.assertIsNone(_one(Whole(" " * 6000 + "beyond window")))
+        self.assertEqual(_one(Whole("x" * 5000 + SECRET)), "x" * (FIELD_LIMIT - 1) + ELLIPSIS)
+
+    def test_direct_card_redacted_and_marked(self):
+        self.assertEqual(JobCard(next_step=SECRET).as_dict()["next_step"], SECRET_LINE)
+        self.assertEqual(JobCard(next_step="/etc/x").as_dict()["next_step"], NOT_CLICKABLE + "/etc/x")
+        self.assertEqual(JobCard(verified_what=object.__new__(Evidence)).as_dict(), {})
+        once = _one("see https://x.invalid")
+        self.assertEqual(JobCard(next_step=once).as_dict()["next_step"], once)  # idempotent
+
+    def test_link_look_alikes_marked(self):
+        for text in ("tel∶+905551234567", "mailto︓a@b.example", "∖∖host∖share",
+                     "﹨﹨host﹨share", "ｗｗｗ．evil．com", "evil.example.com",
+                     "admin@evil.example", "1javascript:alert(1)", "_tel:+905551234567", "javascript: alert(1)",
+                     "evil.example⁄login"):
+            with self.subTest(text=text):
+                self.assertEqual(_one(text), NOT_CLICKABLE + text)
+
+    def test_cut_forming_a_key_shape_held(self):
+        value = "x" * 258 + " AKIA" + "A" * 16 + "BC"
+        self.assertEqual(_one(value), SECRET_LINE)
+        self.assertEqual(build_card({"next_step": value}).next_step, SECRET_LINE)  # the builder alone holds it
+
+    def test_join_past_the_cut_held(self):
+        value = "x" * 300 + " password: hunter2"  # only cleaning joins it, and the cut drops it all
+        self.assertEqual(build_card({"next_step": value}).next_step, SECRET_LINE)
+
+    def test_hollow_evidence_does_not_refuse_the_card(self):
+        self.assertEqual(build_card({"next_step": "ok"}, object.__new__(Evidence)).next_step, "ok")
+
+    def test_as_dict_on_direct_card_does_not_raise(self):
+        self.assertEqual(JobCard(next_step=b"x", current_blocker=1, verified_what="proof").as_dict(), {})
+        self.assertEqual(JobCard(verified_what=Evidence(1, "bad", "e43b032")).as_dict(), {})
+
 
 class AdversarialTests(unittest.TestCase):
     def _safe(self, text):
@@ -172,7 +232,8 @@ class StaticTests(unittest.TestCase):
     def test_import_check_catches_offenders(self):
         for source in ("import socket", "from jarvis.talk_redact import redact, FIXED_LINE", "import jarvis.talk_tg_out",
                        "from jarvis import talk_redact", "from jarvis.telegram_client import x", "import os",
-                       "from jarvis.record_writer import w", "import urllib.request"):
+                       "from jarvis.record_writer import w", "import urllib.request",
+                       "import jarvis.talk_redact as redaction", "import jarvis.talk_redact"):
             with self.subTest(source=source):
                 self.assertNotEqual(_import_problems(source), [])
 
