@@ -10,9 +10,11 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
 import jarvis.face.composer as composer  # noqa: E402
+import jarvis.face.dictation as dictation  # noqa: E402
 import jarvis.face.port as port  # noqa: E402
 import jarvis.face.view as view  # noqa: E402
 import tests.adversarial as adversarial  # noqa: E402
+from tests.test_face_dictation import FakeTranscriber  # noqa: E402
 from tests.test_face_speak_out_qt import FakeFactory, wav  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
@@ -21,7 +23,7 @@ JOB_A, JOB_B = "a" * 32, "b" * 32
 
 
 def row(eid, who="JARVIS"):
-    return port.Row(entry_id=eid, kind="turn", who=who, label=who, text="metin", time="12:00")
+    return port.Row(entry_id=eid, kind="text", who=who, label=who, text="metin", time="12:00")
 
 
 def speech(job=JOB_A, state="running", ready=0, error=None):
@@ -111,6 +113,33 @@ class AvailabilityTests(Rig, unittest.TestCase):
         self.assertFalse(f.speechAvailable)
         self.assertIsNone(f.speakEntry("e2"))
         self.assertEqual(self.requests(), [])
+
+    def test_rows_the_port_refuses_are_never_requested(self):
+        """F1 class: a row that is no phone entry (kind outside KINDS, a card, not JARVIS) is never requested."""
+        def make(eid, **kw):
+            return port.Row(**{"entry_id": eid, "kind": "text", "who": "JARVIS", "label": "JARVIS",
+                               "text": "metin", "time": "12:00", **kw})
+
+        def check(kw):
+            shared = Shared([make("x1", **kw)])
+            f, _, posted = window(Device(shared))
+            self.assertIs(type(f.speakEntry("x1")), port.Refusal)
+            self.assertIsNone(f._send({"name": "send_text", "text": "merhaba"}))
+            shared.rows.append(make("x2", **kw))
+            f.refresh()
+            drain(posted)
+            self.assertEqual([d for _, d in shared.sent if d.get("name") == "speak_request"], [])
+        adversarial.each(self, [{"kind": "turn"}, {"kind": "approval_card"}, {"card_id": "c1"},
+                                {"who": "Salih", "label": "Salih"}], check)
+
+    def test_predator_window_over_dictation_wrapper(self):
+        """F3: the local window's service is the DictationService wrapper; it must expose the inner fetch."""
+        f = window(dictation.DictationService(Device(self.shared), FakeTranscriber()))[0]
+        self.assertTrue(f.speechAvailable)
+        f._mode = "local"
+        f._fetch(JOB_A, 0)
+        self.assertEqual(self.shared.fetched[-1], ("nitro", port.LOCAL_DEVICE, JOB_A, 0))
+        self.assertFalse(window(dictation.DictationService(NoFetch(self.shared), FakeTranscriber()))[0].speechAvailable)
 
     def test_flag_true_reads_one_entry_on_request(self):
         self.assertTrue(self.face.speechAvailable)
