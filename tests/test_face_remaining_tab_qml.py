@@ -1,7 +1,8 @@
 """FACEKALAN1B: canvas frame 4, the Kalanlar tab - a read-only three-column list drawn from face.remaining.
 
 * Title, "JARVIS günceller" meta line, then a Parça / Kalan iş / Durum table, one row per entry, at most 20.
-* Nothing is clickable; it runs against a fake `face` (no backend). Bad input draws as normal or is skipped.
+* FACEJOBS1: Sürüyor and Bitti job sections from face.jobs; the one clickable thing is Durdur -> face.stopJob(id).
+* It runs against a fake `face` (no backend). Bad input draws as normal or is skipped.
 * One QML warning fails a test; huge values elide or wrap and never widen the tab.
 """
 from __future__ import annotations
@@ -15,7 +16,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, Qt, Slot, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QFont, QGuiApplication, QImage  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
@@ -45,12 +46,17 @@ SOFT = {"normal": TK["color_text_soft"], "needs_you": TK["color_needs_you"], "la
 class Face(QObject):
     """The fake `face`: the locked tokens and one face.remaining value."""
 
-    def __init__(self, remaining) -> None:
+    def __init__(self, remaining, jobs=None) -> None:
         super().__init__()
-        self._remaining = remaining
+        self._remaining, self._jobs, self.stopped = remaining, jobs, []
 
     tokens = Property("QVariantMap", lambda self: TK, constant=True)
     remaining = Property("QVariant", lambda self: self._remaining, constant=True)
+    jobs = Property("QVariant", lambda self: self._jobs, constant=True)
+
+    @Slot(str)
+    def stopJob(self, job_id):                    # FACEJOBS1: records each Durdur; the real one is view.FaceModel.stopJob
+        self.stopped.append(job_id)
 
 
 class Bare(QObject):
@@ -124,9 +130,16 @@ class StaticContractTests(unittest.TestCase):
         contexts = set(re.findall(r"\b([a-z]\w*)\.(?:tokens|remaining)\b", code_only(self.text)))
         self.assertEqual(contexts, {"face"})
 
-    def test_nothing_clickable_or_hoverable(self):
-        self.assertIsNone(re.search(r"MouseArea|TapHandler|Button|HoverHandler|hoverEnabled|containsMouse|"
-                                    r"DragHandler|onClicked", self.text))
+    def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C): only the one jobStop MouseArea
+        text = no_comments(self.text)
+        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 1)
+        area = text[text.index("MouseArea {"):]
+        self.assertEqual(re.findall(r'objectName:\s*"(\w+)"', area)[:1], ["jobStop"])
+        self.assertEqual(re.findall(r"\bonClicked:\s*(.+)", text), ["face.stopJob(jobRow.modelData.id)"])
+        self.assertEqual(set(re.findall(r"\bface\.stopJob\(([^)]*)\)", text)), {"jobRow.modelData.id"})
+        self.assertEqual(set(re.findall(r"\bface\.(\w+)\s*\(", text)), {"stopJob"})       # no other face call
+        self.assertIsNone(re.search(r"TapHandler|\bButton\s*\{|HoverHandler|hoverEnabled|containsMouse|DragHandler|"
+                                    r"\bon(?:Pressed|Released|DoubleClicked|Wheel|PositionChanged)\b", text))
 
     def test_colours_and_sizes_come_from_tokens(self):
         text = no_comments(self.text)
@@ -183,9 +196,9 @@ class RemainingTabTests(unittest.TestCase):
             self.view = None
             pump(10)
 
-    def load(self, remaining=None, bare=False, width=W):
+    def load(self, remaining=None, bare=False, width=W, jobs=None):
         self._close()
-        self.face = Bare() if bare else Face(remaining)
+        self.face = Bare() if bare else Face(remaining, jobs)
         self.view = QQuickView()
         self.view.engine().warnings.connect(lambda found: self.warnings.extend(w.toString() for w in found))
         self.view.rootContext().setContextProperty("face", self.face)
@@ -404,6 +417,115 @@ class RemainingTabTests(unittest.TestCase):
         for py in range(image.height()):
             strip = data[py * stride + 3 * first:py * stride + 3 * image.width()]
             self.assertEqual(strip, bg * (len(strip) // 3), py)
+
+
+from jarvis.face.jobs_view import _STATE_TEXT  # noqa: E402
+
+LIVE = {_STATE_TEXT["running"], _STATE_TEXT["stop_failed"]}
+
+
+def job(n, state=_STATE_TEXT["running"], stoppable=True, **more):
+    return {"id": "j%d" % n, "kind": "speak", "title": "iş %d" % n, "state": state, "stoppable": stoppable,
+            "parent": None, **more}
+
+
+class JobSectionTests(unittest.TestCase):
+    """FACEJOBS1C: Sürüyor / Bitti from face.jobs; one Durdur per live stoppable row calls face.stopJob(id)."""
+
+    T = RemainingTabTests  # borrowed helpers only, so the tab's own tests do not run twice
+    setUp, tearDown, _close, load, items, at, color, font, assertNear = (
+        T.setUp, T.tearDown, T._close, T.load, T.items, T.at, T.color, T.font, T.assertNear)
+
+    def show(self, running=(), done=(), **kw):
+        self.load({"rows": []}, jobs={"skipped": 0, "running": list(running), "done": list(done)}, **kw)
+
+    def live(self, name):
+        return [i for i in self.items(name) if i.isVisible()]
+
+    def kids(self, row):
+        return {c.objectName(): c for c in row.childItems()}
+
+    def row(self, title):
+        found = [self.kids(r) for r in self.live("jobRow") if self.kids(r)["jobTitle"].property("text") == title]
+        self.assertEqual(len(found), 1, title)
+        return found[0]
+
+    def click(self, item):
+        p = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+        QTest.mouseClick(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+        pump(20)
+
+    def test_two_titled_sections_and_no_scheduled(self):
+        self.show([job(1)], [job(2, _STATE_TEXT["done"], False)])
+        self.assertEqual([i.property("text") for i in self.live("jobRunningTitle") + self.live("jobDoneTitle")],
+                         ["Sürüyor", "Bitti"])
+        self.assertLess(self.at(self.live("jobRunning")[0])[1], self.at(self.live("jobDone")[0])[1])
+        self.assertEqual(len(self.live("jobRow")), 2)
+        self.assertNotIn("Zamanlanmış", [i.property("text") for i in walk(self.root)])
+
+    def test_empty_or_hostile_jobs_draw_no_section(self):
+        for jobs in (None, {}, {"running": [], "done": []}, "x", 5, [], {"running": "x", "done": 7},
+                     {"running": [None, 3, "x", [1]], "done": None}):
+            with self.subTest(jobs=jobs):
+                self.load({"rows": []}, jobs=jobs)
+                self.assertEqual(self.live("jobRunning") + self.live("jobDone") + self.live("jobRow"), [])
+        self.load({"rows": []}, bare=True)
+        self.assertEqual(self.live("jobRow") + self.live("jobStop"), [])
+
+    def test_durdur_only_on_a_running_or_stop_failed_stoppable_job(self):
+        for stoppable in (True, False, "true", 1, None, "yes"):
+            with self.subTest(stoppable=stoppable):
+                self.show([job(n, state, stoppable) for n, state in enumerate(_STATE_TEXT.values())])
+                rows = [self.kids(r) for r in self.live("jobRow")]
+                self.assertEqual(len(rows), len(_STATE_TEXT))
+                for kids in rows:
+                    state = kids["jobState"].property("text")
+                    self.assertEqual(kids["jobStop"].isVisible(), stoppable is True and state in LIVE, state)
+
+    def test_click_calls_stop_job_with_the_id_and_a_hidden_durdur_does_nothing(self):
+        self.show([job(1), job(2, _STATE_TEXT["stop_failed"], reason="r")], [job(3, _STATE_TEXT["done"])])
+        self.assertEqual(len(self.live("jobStop")), 2)
+        self.click(self.row("iş 3")["jobStop"])
+        self.assertEqual(self.face.stopped, [])
+        self.click(self.row("iş 2")["jobStop"])
+        self.click(self.row("iş 1")["jobStop"])
+        self.assertEqual(self.face.stopped, ["j2", "j1"])
+
+    def test_state_text_is_honest_and_the_reason_shows_only_when_stop_failed(self):
+        failed, stopping, stopped = _STATE_TEXT["stop_failed"], _STATE_TEXT["stopping"], _STATE_TEXT["stopped"]
+        self.show([job(1, stopping, reason="x"), job(2, failed, reason="erişim yok")], [job(3, stopped, reason="y")])
+        soft, bad, ended = (self.row(t)["jobState"] for t in ("iş 1", "iş 2", "iş 3"))
+        self.assertEqual([i.property("text") for i in (soft, bad, ended)],
+                         [stopping, failed + " · erişim yok", stopped])
+        self.assertEqual(self.color(bad), TK["color_error"].upper())
+        self.assertEqual(self.color(soft), self.color(ended))
+        self.assertNotEqual(self.color(soft), self.color(bad))
+
+    def test_hostile_values_never_show_a_stop_widen_or_warn(self):
+        huge = "ş" * 4000
+        self.show([{"id": 5, "title": None, "state": [1], "stoppable": "yes"},
+                   {"id": "", "title": "boş", "state": _STATE_TEXT["running"], "stoppable": True},
+                   {"title": "kimliksiz", "state": _STATE_TEXT["running"], "stoppable": True},
+                   None, [], "x", 7, job(9, _STATE_TEXT["stop_failed"], title=huge, reason=huge)])
+        self.assertEqual(len(self.live("jobRow")), 4)
+        stops = self.live("jobStop")
+        self.assertEqual(len(stops), 1)
+        x, _, w, _ = self.at(stops[0])
+        self.assertLessEqual(x + w, self.root.width() + 0.5)
+
+    def test_at_most_twenty_rows_per_section(self):
+        self.show([job(n) for n in range(25)], [job(n, _STATE_TEXT["done"], False) for n in range(25, 50)])
+        self.assertEqual(len(self.live("jobRow")), 40)
+        self.assertEqual(len(self.live("jobStop")), 20)
+
+    def test_durdur_size_and_type_come_from_tokens(self):
+        self.show([job(1)])
+        stop = self.row("iş 1")["jobStop"]
+        self.assertNear(stop.height(), TK["size_control_min"])
+        self.assertNear(stop.width(), 2 * TK["size_control_min"])
+        label = [c for c in walk(stop) if c.objectName() == "jobStopText"][0]
+        self.assertEqual(label.property("text"), "Durdur")
+        self.assertEqual(self.font(label).pixelSize(), TK["type_control_size"])
 
 
 if __name__ == "__main__":

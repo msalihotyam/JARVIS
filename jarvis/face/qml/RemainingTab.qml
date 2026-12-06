@@ -1,7 +1,9 @@
 import QtQuick
 
 // FACEKALAN1B: canvas frame 4, the Kalanlar tab. A read-only three-column list drawn from face.remaining.
-// Nothing here is clickable; colours, type and spacing come from face.tokens.
+// FACEJOBS1: below it the Sürüyor and Bitti job sections from face.jobs (no Zamanlanmış); an empty one is not drawn.
+// The one clickable thing is Durdur (jobStop): face.stopJob(id), only on a running or stop-failed stoppable job.
+// Colours, type and spacing come from face.tokens.
 Item {
     id: tab
     objectName: "remainingTab"
@@ -12,6 +14,11 @@ Item {
     readonly property string updated: tab.text(src.updatedLabel)
     readonly property var rows: tab.clean(src.rows)
     readonly property real workWidth: Math.max(0, body.width - tk.size_col_part - tk.size_col_status)
+    readonly property var jobSrc: tab.read(face.jobs)       // JOBVIEW1's pane as is; read once like src
+    readonly property var running: tab.jobs(jobSrc.running)
+    readonly property var done: tab.jobs(jobSrc.done)
+    readonly property real stopWidth: tk.size_control_min * 2
+    readonly property real jobWidth: Math.max(0, body.width - tk.size_col_status - stopWidth)
     readonly property int longRun: 64           // a run of this many non-spaces breaks anywhere: word wrap of a huge run stalls
     readonly property var longRunRe: new RegExp("\\S{" + longRun + "}")
 
@@ -32,6 +39,20 @@ Item {
             var tone = text(row.tone)
             out.push({ part: text(row.part), work: text(row.work), status: text(row.status),
                        tone: tone === "needs_you" || tone === "later" ? tone : "normal" })
+        }
+        return out
+    }
+    function jobs(list) {                       // face.jobs running/done, cleaned like rows; a reason only on durdurulamadı
+        var out = []
+        if (list === null || typeof list !== "object" || typeof list.length !== "number")
+            return out
+        for (var i = 0; i < Math.min(list.length, maxRows); i++) {
+            var job = list[i]
+            if (job === null || typeof job !== "object" || typeof job.length === "number")
+                continue
+            var now = text(job.state)
+            out.push({ id: text(job.id), title: text(job.title), state: now, stoppable: job.stoppable === true,
+                       reason: now === "durdurulamadı" ? text(job.reason) : "" })
         }
         return out
     }
@@ -204,6 +225,130 @@ Item {
                             font.weight: tab.tk.type_table_weight
                             lineHeight: tab.tk.type_table_line
                             lineHeightMode: Text.FixedHeight
+                        }
+                    }
+                }
+            }
+
+            Repeater {                          // FACEJOBS1: Sürüyor then Bitti; a section with no job is not drawn
+                model: [{ key: "jobRunning", title: qsTr("Sürüyor"), items: tab.running },
+                        { key: "jobDone", title: qsTr("Bitti"), items: tab.done }]
+                delegate: Column {
+                    id: section
+                    required property var modelData
+                    objectName: modelData.key
+                    visible: modelData.items.length > 0
+                    width: body.width
+                    topPadding: tab.tk.space_12
+
+                    Text {
+                        objectName: section.modelData.key + "Title"
+                        width: section.width
+                        topPadding: tab.tk.space_8
+                        bottomPadding: tab.tk.space_8
+                        text: section.modelData.title
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignLeft
+                        elide: Text.ElideRight
+                        color: tab.tk.color_text3
+                        font.pixelSize: tab.tk.type_label_size
+                        font.weight: tab.tk.type_label_weight
+                        font.letterSpacing: tab.tk.type_label_size * tab.tk.type_label_spacing_em
+                        lineHeight: tab.tk.type_label_line
+                        lineHeightMode: Text.FixedHeight
+                    }
+                    Repeater {
+                        model: section.modelData.items
+                        delegate: Item {
+                            id: jobRow
+                            required property var modelData
+                            readonly property bool failed: modelData.state === "durdurulamadı"
+                            objectName: "jobRow"
+                            width: section.width
+                            height: 1 + Math.max(jobTitle.height, jobState.height, tab.tk.size_control_min)
+
+                            Rectangle {
+                                objectName: "jobRule"
+                                width: jobRow.width
+                                height: 1
+                                color: tab.tk.color_line1
+                            }
+                            Text {
+                                id: jobTitle
+                                objectName: "jobTitle"
+                                y: 1
+                                width: tab.jobWidth
+                                topPadding: tab.tk.space_8 + 1
+                                bottomPadding: tab.tk.space_8 + 1
+                                rightPadding: tab.tk.space_12
+                                text: jobRow.modelData.title
+                                textFormat: Text.PlainText
+                                elide: Text.ElideRight
+                                maximumLineCount: 1
+                                color: tab.tk.color_text1
+                                font.pixelSize: tab.tk.type_table_size
+                                font.weight: tab.tk.type_table_weight
+                                lineHeight: tab.tk.type_table_line
+                                lineHeightMode: Text.FixedHeight
+                            }
+                            Text {                  // the honest result: durduruluyor / durduruldu / durdurulamadı · reason
+                                id: jobState
+                                objectName: "jobState"
+                                x: tab.jobWidth
+                                y: 1
+                                width: tab.tk.size_col_status
+                                topPadding: tab.tk.space_8 + 1
+                                bottomPadding: tab.tk.space_8 + 1
+                                rightPadding: tab.tk.space_12
+                                text: jobRow.modelData.state
+                                    + (jobRow.modelData.reason !== "" ? " · " + jobRow.modelData.reason : "")
+                                textFormat: Text.PlainText
+                                wrapMode: tab.longRunRe.test(text) ? Text.WrapAnywhere : Text.Wrap
+                                color: jobRow.failed ? tab.tk.color_error : tab.tk.color_text_soft
+                                font.pixelSize: tab.tk.type_table_size
+                                font.weight: tab.tk.type_table_weight
+                                lineHeight: tab.tk.type_table_line
+                                lineHeightMode: Text.FixedHeight
+                            }
+                            MouseArea {             // the one Durdur: only a stoppable job that runs or failed to stop
+                                id: stop
+                                objectName: "jobStop"
+                                visible: jobRow.modelData.stoppable === true && jobRow.modelData.id !== ""
+                                    && (jobRow.modelData.state === "sürüyor" || jobRow.failed)
+                                x: tab.jobWidth + tab.tk.size_col_status
+                                y: 1 + Math.max(0, (jobRow.height - 1 - height) / 2)
+                                width: tab.stopWidth
+                                height: tab.tk.size_control_min
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Durdur") + " " + jobRow.modelData.title
+                                Accessible.onPressAction: face.stopJob(jobRow.modelData.id)
+                                Keys.onSpacePressed: face.stopJob(jobRow.modelData.id)
+                                Keys.onReturnPressed: face.stopJob(jobRow.modelData.id)
+                                onClicked: face.stopJob(jobRow.modelData.id)
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: tab.tk.radius_button
+                                    color: "transparent"
+                                    border.width: 1
+                                    border.color: stop.activeFocus ? tab.tk.color_accent : tab.tk.color_line2
+                                }
+                                Text {
+                                    objectName: "jobStopText"
+                                    width: stop.width
+                                    height: stop.height
+                                    text: qsTr("Durdur")
+                                    textFormat: Text.PlainText
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    color: tab.tk.color_text1
+                                    font.pixelSize: tab.tk.type_control_size
+                                    font.weight: Font.Medium
+                                    lineHeight: tab.tk.type_control_line
+                                    lineHeightMode: Text.FixedHeight
+                                }
+                            }
                         }
                     }
                 }
