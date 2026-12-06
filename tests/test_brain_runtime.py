@@ -5,6 +5,7 @@ BRAINCANCEL1B: one tree test starts a harmless child Python that starts a sleepi
 
 import ast
 import contextlib
+import inspect
 import json
 import os
 import shutil
@@ -430,6 +431,20 @@ class BuildPortTest(Base):
             with self.subTest(root=repr(root)[:40]):
                 made = br.build_port(self.config(), root)
                 self.assertIn(type(made), (bs.Refused, brain_port.BrainPort))
+
+    def test_attachments_default_to_none_and_pass_through(self):  # BRAINVIEWSRV1: production callers pass none
+        self.assertIsNone(inspect.signature(br.build_port).parameters["attachments"].default)
+        source = SimpleNamespace(for_entry=lambda entry: [])
+        with mock.patch.object(br, "adapter", wraps=br.adapter) as adapter:
+            br.build_port(self.config(), str(self.home))
+            br.build_port(self.config(), str(self.home), attachments=source)
+        self.assertEqual([c.args[2] for c in adapter.call_args_list], [None, source])
+        _runner, argv_for, _env = br.adapter(self.config(), str(self.home))  # fresh root: no attachment folder
+        for entry in ("", "entry-1"):
+            with self.subTest(entry=entry):
+                argv = argv_for(None, None, entry)
+                self.assertNotIn("--turn", argv)
+                self.assertNotIn("--att-root", argv)
 
     def test_keywords_pass_through(self):
         clock = lambda: 7.0  # noqa: E731

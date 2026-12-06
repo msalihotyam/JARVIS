@@ -14,6 +14,7 @@ import logging
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from jarvis import brain_canary, brain_port, brain_record
@@ -627,6 +628,12 @@ class TestStatic(unittest.TestCase):
         self.assertNotIn("subprocess", names)
         self.assertNotIn("def heartbeat", source)
         self.assertNotIn("project_folders", source)
+
+    def test_live_factory_passes_no_attachments(self):  # BRAINVIEWSRV1: the canary never carries images
+        made = object()
+        with mock.patch.object(run.brain_runtime, "build_port", return_value=made) as build:
+            self.assertIs(run._live_factory("cfg")("case", "C:\\svc"), made)
+        build.assert_called_once_with("cfg", "C:\\svc")
 
 
 MARK = "LEAKMARK-7f3e9c41"

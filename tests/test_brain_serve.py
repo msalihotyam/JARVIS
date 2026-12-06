@@ -100,6 +100,17 @@ class ArgvTests(Case):
                 self.refused(self.args(**{flag: part if type(part) is str and part else "x"}))
         each(self, HOSTILE_PATH_PARTS, check)
 
+    def test_the_view_pair_is_whole_or_absent(self):  # BRAINVIEWSRV1: --turn/--att-root, both or neither
+        self.assertTrue(brain_serve.USAGE.endswith("[--turn <file> --att-root <dir>]"))
+        att = self.tmp / "att"
+        att.mkdir()
+        turn, full = str(self.tmp / "turn.json"), self.args()
+        for argv in (full + ["--turn", turn, "--record", self.record], full + ["--att-root", str(att), "--extra", turn],
+                     full + ["--turn", turn, "--turn", turn], full + ["--att-root", str(att), "--att-root", str(att)],
+                     full +["--turn", turn, "--att-root", str(att), "--turn", turn]):
+            with self.subTest(argv=argv[-4:]):
+                self.refused(argv)
+
     def test_refused_home_is_exit_2_and_no_server(self):
         protected = self.tmp / "data"  # talk_home refuses a protected root
         protected.mkdir()
