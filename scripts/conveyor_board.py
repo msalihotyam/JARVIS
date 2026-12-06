@@ -398,7 +398,7 @@ def build(root, now, write_samples=True):
     if len(win) >= 2:
         span_h = (win[-1][0] - win[0][0]).total_seconds() / 3600
         if span_h >= RATE_MIN_SPAN_H:
-            r = max(0.0, (win[-1][1] - win[0][1]) / span_h)
+            r = max(0.0, (float(win[-1][1]) - float(win[0][1])) / span_h)   # int - int can leave float range
             rate = round(r, 2) if math.isfinite(r) else None   # huge finite samples can overflow to inf
     projected = None
     if rate is not None and pct is not None:

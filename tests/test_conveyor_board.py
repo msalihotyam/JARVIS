@@ -576,7 +576,22 @@ class HardeningTests(TreeCase):
             rate = usage["rate_pct_per_h"]
             self.assertTrue(rate is None or math.isfinite(rate), rate)
 
-        adversarial.each(self, ((-1e308, 1e308), (0, 1e308), (-1e308, 40)), one)
+        # PANOBOARDHARD1FIX: 309-digit JSON ints each fit a float but their difference does not
+        adversarial.each(self, ((-1e308, 1e308), (0, 1e308), (-1e308, 40), (-10**308, 10**308),
+                                (-10**308, 1e308), (-1e308, 10**308)), one)
+
+    def test_overflowing_sample_pair_gives_no_rate(self):
+        (self.conv / "events.jsonl").write_text("", encoding="utf-8")
+
+        def one(pair):
+            lo, hi = pair
+            self.put_samples(json.dumps({"t": "2026-12-03T10:00:00+03:00", "pct": lo}).encode() + b"\n"
+                             + json.dumps({"t": "2026-12-03T11:59:30+03:00", "pct": hi}).encode() + b"\n")
+            usage = self.board()["usage"]
+            self.assertIsNone(usage["rate_pct_per_h"])
+            self.assertIsNone(usage["projected_pct_at_reset"])
+
+        adversarial.each(self, ((-10**308, 10**308), (-17 * 10**307, 17 * 10**307)), one)
 
     def test_finite_pace_keeps_rate_and_projection(self):
         (self.conv / "events.jsonl").write_text(json.dumps(
