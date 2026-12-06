@@ -235,6 +235,24 @@ class StopTests(unittest.TestCase):
         self.assertEqual((res.state, res.reason, res.items[0]), ("stop_failed", "refused",
                                                                  js.Outcome("c", "stop_failed", "refused")))
 
+    def test_mixed_answers_first_failure_wins_and_restop_retries(self):
+        """A3: a failure beats a pending answer, the first failure (depth-first) is the reason, and a
+        second stop retries what is not confirmed instead of calling it stopped."""
+        answer = {"a": js.PENDING, "b": js.Refused("busy"), "c": None, "r": js.CONFIRMED}
+        eng = engine(stoppers={"speech": lambda j: 1 / 0 if answer[j.id] is None else answer[j.id]})
+        for i in ("r", "a", "b", "c"):
+            eng.start(job(i, parent=None if i == "r" else "r"))
+        res = eng.stop("r")
+        self.assertEqual((res.state, res.reason), ("stop_failed", "refused"))
+        self.assertEqual(res.items, (js.Outcome("a", "stopping", None), js.Outcome("b", "stop_failed", "refused"),
+                                     js.Outcome("c", "stop_failed", "stopper_error"), js.Outcome("r", "stopped", None)))
+        res = eng.stop("r")  # nothing changed: still not stopped
+        self.assertEqual((res.state, res.reason, [o.id for o in res.items]), ("stop_failed", "refused", ["a", "b", "c"]))
+        answer.update(a=js.CONFIRMED, b=js.CONFIRMED, c=js.CONFIRMED)
+        res = eng.stop("r")
+        self.assertEqual((res.state, [o.id for o in res.items]), ("stopped", ["a", "b", "c"]))
+        self.assertEqual(set(eng.states().values()), {"stopped"})
+
     def test_missing_stopper_fails_but_others_still_stopped(self):
         eng = engine()  # only "speech" has a stopper
         eng.start(job("r"))
@@ -247,7 +265,7 @@ class StopTests(unittest.TestCase):
     def test_hanging_stopper_abandoned_after_limit(self):
         release = threading.Event()
         try:
-            for limit in (2.0, 30.0):
+            for limit in (2.0, 30.0, None):  # None: the spec default, 5 s
                 with self.subTest(limit=limit):
                     clock, at_r = Clock(0.5), []
 
@@ -257,7 +275,10 @@ class StopTests(unittest.TestCase):
                         at_r.append(clock.t)  # the clock when a was abandoned (+ maybe r's own start read)
                         return js.CONFIRMED
 
-                    eng = js.make_engine(FakeStore(), limit=limit, clock=clock)
+                    if limit is None:
+                        eng, limit = js.make_engine(FakeStore(), clock=clock), 5.0
+                    else:
+                        eng = js.make_engine(FakeStore(), limit=limit, clock=clock)
                     eng.register("speech", hang)
                     eng.start(job("r"))
                     eng.start(job("a", parent="r"))
