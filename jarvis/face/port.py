@@ -455,6 +455,8 @@ def is_device(value) -> bool:
 
 def common_view(view):
     """The view with every private field at its default: what any device may see."""
+    if all(getattr(view, f) == ViewModel._defaults[f] for f in PRIVATE_FIELDS):
+        return view  # nothing private: the same object, so an unchanged view stays identical
     fields = {name: getattr(view, name) for name in ViewModel.__slots__}
     return ViewModel(**{**fields, **{f: ViewModel._defaults[f] for f in PRIVATE_FIELDS}})
 

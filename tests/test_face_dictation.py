@@ -133,10 +133,10 @@ class DictationTest(unittest.TestCase):
         self.assertLessEqual(len(many.view().transcripts), port.MAX_TRANSCRIPTS)
 
     def current(self, server):
-        return net_server.Server._current(server)  # the server's own versioning, run on a stand-in
+        return net_server.Server._current(server, None)  # the server's own versioning, run on a stand-in
 
     def test_transcript_change_releases_a_waiting_view(self):  # ACC4
-        server = types.SimpleNamespace(_view_lock=threading.Lock(), _service=self.svc, _version=0, _last=None)
+        server = types.SimpleNamespace(_view_lock=threading.Lock(), _service=self.svc, _version=0, _views={})
         since, _ = self.current(server)
         job = self.svc.sink("audio", "", b"1")
         steps = [lambda: None, lambda: self.t.jobs.__setitem__(job, result("done", "merhaba")),
@@ -149,7 +149,7 @@ class DictationTest(unittest.TestCase):
             since = version
 
     def test_version_never_goes_backwards(self):  # NEG5 property: seeded random changes
-        server = types.SimpleNamespace(_view_lock=threading.Lock(), _service=self.svc, _version=0, _last=None)
+        server = types.SimpleNamespace(_view_lock=threading.Lock(), _service=self.svc, _version=0, _views={})
         rng, other = random.Random(0x1D1C), port.present([], {"ring": "idle"}, None, "yazili", "ring", link="ok")
         version, view = self.current(server)
         for _ in range(400):

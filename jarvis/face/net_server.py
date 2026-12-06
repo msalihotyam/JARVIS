@@ -515,6 +515,7 @@ class Server:
             since, boot = wire.parse_view_query(query)
         except wire.WireError:
             raise _Bad(wire.STATUS_MALFORMED) from None
+        self._prune(device)  # once per request, not per poll: an unpaired device's entry goes here
         if boot is not None and boot != self._boot:
             since = -1  # versions from another server run mean nothing here: send the view now
         waiter = {"released": False}
@@ -542,6 +543,7 @@ class Server:
             command = wire.decode_command(body)
         except wire.WireError:
             raise _Bad(wire.STATUS_MALFORMED) from None
+        self._prune(device)
         name, result = command.name, None
         mapping = {"name": name, **{f: getattr(command, f) for f in port.COMMANDS[name]}}
         if origin != "local" and name not in REMOTE_COMMANDS:
