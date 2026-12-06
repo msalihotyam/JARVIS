@@ -181,11 +181,12 @@ def adapter(config, service_root):
 
     def cancel():
         """Ends the running call's process tree; that call returns CANCELLED. False (a no-op) when no call is
-        running or it is already cancelled. Never raises.
+        running, it is already cancelled, or communicate() has reaped it (returncode set; its answer stands).
+        Not poll(): an exited CLI whose pipes a grandchild still holds stays cancellable. Never raises.
         shortcut: a cancel before the process has started is a no-op; queue it when a caller needs that."""
         with guard:
             proc = live["proc"]
-            if proc is None or live["cancelled"]:
+            if proc is None or live["cancelled"] or proc.returncode is not None:
                 return False
             live["cancelled"] = True
         _end_tree(proc)

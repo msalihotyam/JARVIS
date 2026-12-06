@@ -41,6 +41,7 @@ class FakeProc:
     def __init__(self, test, args, kwargs):
         self.test, self.args, self.kwargs = test, args, kwargs
         self.returncode, self.killed, self.talks = None, 0, 0
+        self.reaps, self.exited = [], None  # reap timeouts; exited: the CLI is gone but its pipes are still held
 
     def __enter__(self):
         return self
@@ -48,7 +49,9 @@ class FakeProc:
     def __exit__(self, *exc):
         return False
 
-    def poll(self):
+    def poll(self):  # like Popen.poll: a seen exit sets returncode
+        if self.returncode is None:
+            self.returncode = self.exited
         return self.returncode
 
     def wait(self, timeout=None):
@@ -60,12 +63,16 @@ class FakeProc:
     def communicate(self, input=None, timeout=None):
         self.talks += 1
         if self.args is None or self.talks > 1:  # taskkill, or the reap after a kill
+            if self.args is not None:
+                self.reaps.append(timeout)
             self.returncode = 0 if self.returncode is None else self.returncode
             return b"", b""
         if self.test.during is not None:
             self.test.during()
         done = self.test.fake_run(self.args, **{**self.kwargs, "input": input, "timeout": timeout})
         self.returncode = done.returncode
+        if self.test.after is not None:  # communicate has reaped the CLI; the runner has not cleared its slot yet
+            self.test.after()
         return done.stdout, done.stderr
 
 
@@ -85,7 +92,7 @@ class Base(unittest.TestCase):
         self.addCleanup(environ.stop)
         self.calls = []
         self.outcome = (0, result_line())
-        self.kills, self.procs, self.during = [], [], None
+        self.kills, self.procs, self.during, self.after, self.launch_error = [], [], None, None, None
 
     def config(self, **over):
         with mock.patch.object(br.shutil, "which", return_value=self.cli):
@@ -104,6 +111,9 @@ class Base(unittest.TestCase):
         if str(argv[0]).lower().endswith("taskkill.exe"):
             self.kills.append(argv)
             return FakeProc(self, None, kwargs)
+        if self.launch_error is not None:  # Popen itself fails: no process exists
+            self.calls.append((argv, kwargs))
+            raise self.launch_error
         proc = FakeProc(self, argv, kwargs)
         self.procs.append(proc)
         return proc
@@ -218,7 +228,8 @@ class AskTest(Base):
         cases = [
             ((3, result_line()), "exit", None),
             (subprocess.TimeoutExpired(["claude"], 1), "timeout", None),
-            (OSError("no such file"), "runner_failed", None),
+            (("launch", OSError("no such file")), "runner_failed", None),  # raised by Popen
+            (OSError("pipe broke"), "runner_failed", None),  # raised by communicate
             ((0, result_line(is_error=True)), "exit", None),
             ((0, result_line(is_error=None)), "exit", None),
             ((0, result_line(result=None)), "exit", None),
@@ -232,13 +243,18 @@ class AskTest(Base):
         ]
         for outcome, code, config in cases:
             with self.subTest(code=code, outcome=repr(outcome)[:60]):
-                self.outcome = outcome
+                launch = type(outcome) is tuple and outcome[0] == "launch"
+                self.launch_error, self.outcome = (outcome[1], (0, result_line())) if launch else (None, outcome)
+                self.procs = []
                 failure = br.build_port(config or self.config(), str(self.home))
                 with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
                     failure = failure.ask(PACKET)
                 self.assertIs(type(failure), brain_port.Failure, failure)
                 self.assertEqual(failure.code, code)
                 self.assertNotIn("STDERR", repr(failure))
+                self.assertEqual(len(self.procs), 0 if launch else 1)
+                if isinstance(outcome, OSError):  # a communicate error ends the tree before it propagates
+                    self.assertEqual(self.procs[0].killed, 1)
 
     def test_runner_contract(self):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
@@ -254,13 +270,14 @@ class AskTest(Base):
             with self.assertRaises(TimeoutError):
                 runner(argv, stdin=b"soru", timeout=5)
             argv = argv_for(None, None)
-            self.outcome = PermissionError("denied")
+            self.launch_error = PermissionError("denied")  # raised by Popen
             with self.assertRaises(PermissionError):
                 runner(argv, stdin=b"soru", timeout=5)
+            self.assertFalse(runner.cancel())  # a failed launch leaves no process to cancel
             with self.assertRaises(RuntimeError):  # no argv built for this call: nothing runs
                 runner(argv, stdin=b"soru", timeout=5)
         self.assertEqual(len(self.calls), 4)
-        self.assertEqual(len(self.procs), 4)  # the unbuilt call starts no process
+        self.assertEqual(len(self.procs), 3)  # neither the failed launch nor the unbuilt call has a process
 
     def test_stdout_none_without_timeout_is_failed_not_timeout(self):
         # communicate may hand back stdout None (a failed reader thread on Windows): a failed result, never a timeout
@@ -582,6 +599,39 @@ class CancelTest(Base):
         self.assertEqual(self.procs[0].killed, 0)
         self.assertEqual(self.run_once(runner, argv_for)[0], 0)
 
+    def test_cancel_after_exit_before_the_slot_clears_is_a_no_op(self):
+        runner, argv_for = self.adapter()
+        seen = []
+        self.after = lambda: seen.append(runner.cancel())  # the race window: reaped, slot still published
+        self.assertEqual(self.run_once(runner, argv_for), (0, "cevap".encode(), None, False, result_line()))
+        self.assertEqual(seen, [False])
+        self.assertEqual(self.procs[0].killed, 0)
+        self.assertEqual(self.kills, [])
+
+    def test_cancel_while_an_exited_cli_still_holds_its_pipes_is_honoured(self):
+        runner, argv_for = self.adapter()
+        seen = []
+
+        def during():  # the CLI exited, a grandchild still holds stdout: communicate has not returned
+            self.procs[0].exited = 0
+            seen.append(runner.cancel())
+        self.during = during
+        self.assertIs(self.run_once(runner, argv_for), br.CANCELLED)
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.procs[0].killed, 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "taskkill is the Windows tree kill")
+    def test_tree_kill_runs_the_absolute_system32_taskkill(self):
+        runner, argv_for = self.adapter()
+        self.during = runner.cancel
+        self.assertIs(self.run_once(runner, argv_for), br.CANCELLED)
+        self.assertEqual(len(self.kills), 1)
+        exe = self.kills[0][0]
+        self.assertTrue(Path(exe).is_absolute(), exe)
+        expected = Path(os.environ["SYSTEMROOT"], "System32", "taskkill.exe")
+        self.assertEqual(os.path.normcase(exe), os.path.normcase(str(expected)))
+        self.assertEqual(self.kills[0][1:], ["/F", "/T", "/PID", str(FakeProc.pid)])
+
     def test_cancel_twice_gives_one_result(self):
         runner, argv_for = self.adapter()
         seen = []
@@ -601,6 +651,7 @@ class CancelTest(Base):
             self.run_once(runner, argv_for)
         self.assertEqual(self.procs[0].killed, 1)
         self.assertEqual(len(self.kills), int(sys.platform == "win32"))
+        self.assertEqual(self.procs[0].reaps, [br.KILL_SECONDS])  # one bounded reap after the kill
 
     def test_cancel_ends_the_child_and_its_grandchild(self):
         real = subprocess.Popen
