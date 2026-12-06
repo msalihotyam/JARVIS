@@ -253,6 +253,38 @@ class TestChecklistReport(unittest.TestCase):
         self.assertIsNone(self.why("STATUS: PASS\nÖZDENETİM\n", c13))
         self.assertEqual(self.why("STATUS: PASS\n", "rules C13 apply\n"), "missing ÖZDENETİM line")
 
+    def test_negative_self_check_word_is_not_a_header_line(self):  # CLREV-KONTROLLISTE2R F1
+        for report in (
+            "CHECKLIST: CK01 OK, CK05 NA (OZDENETIM not needed)\n",  # inside an NA reason
+            "CHECKLIST: CK01 OK, CK05 OK\nNOTES: self-check (ÖZDENETİM) skipped\n",  # mid-line prose
+            "CHECKLIST: CK01 OK, CK05 OK\nno ÖZDENETİM here\n",
+            "CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİMSİZ geçti\n",  # Turkish suffix: another word
+            "CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİMİ atladım\n",
+            "CHECKLIST: CK01 OK, CK05 OK\nOZDENETIMX\n",
+            "CHECKLIST: CK01 OK, CK05 OK\nözdenetim\n",  # strict case
+            "CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİM\n".replace("Z", "Z\u200b", 1),  # zero-width inside
+            "CHECKLIST: CK01 OK, CK05 OK\n\u200bÖZDENETİM\n",  # zero-width before
+            "CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİM\u200bi atladım\n",  # zero-width glues a suffix on
+            "CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİM\u2060\n",  # word joiner after
+            "CHECKLIST: CK01 OK, CK05 OK\nÖZDENETİM\u0300\n",  # combining mark after (no precomposed form)
+            "CHECKLIST: CK01 OK, CK05 OK\n",
+        ):
+            with self.subTest(report=report[-30:]):
+                self.assertEqual(self.why(report), "missing ÖZDENETİM line")
+        c13 = "TASK\nC13 applies\n"
+        self.assertEqual(self.why("STATUS: PASS\nskipped the ÖZDENETİM block\n", c13), "missing ÖZDENETİM line")
+        for sep in ("\u2028", "\u2029", "\x1c", "\x85", "\r", "\x0b", "\x0c"):  # not a report line break
+            with self.subTest(sep=repr(sep)):
+                self.assertEqual(self.why(f"STATUS: PASS\nprose{sep}ÖZDENETİM\n", c13), "missing ÖZDENETİM line")
+        self.assertIsNone(self.why("STATUS: PASS\r\nÖZDENETİM\r\n", c13))  # CRLF report
+
+    def test_self_check_header_line_forms(self):  # CLREV-KONTROLLISTE2R F1: a header, after optional markdown markers
+        for head in ("ÖZDENETİM", "ÖZDENETİM:", "  OZDENETIM", "## ÖZDENETİM", "**ÖZDENETİM**", "- ÖZDENETİM:",
+                     "> ÖZDENETİM", "`ÖZDENETİM`", "ÖZDENETİM (C13)", "ÖZDENETİM",  # decomposed -> NFKC
+                     "ＯZDENETIM"):  # fullwidth O folds to O under NFKC
+            with self.subTest(head=head):
+                self.assertIsNone(self.why(f"CHECKLIST: CK01 OK, CK05 OK\n{head}\n  GİRDİ: x\n"))
+
     def test_negative_old_prompt_not_checked(self):  # negative 6
         for prompt in ("", "TASK\nbody\n", "TASK\n\nKONTROL (değişikliğe göre):\nCK01: check it\n", "XC13 C130\n"):
             with self.subTest(prompt=prompt[:30]):

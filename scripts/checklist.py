@@ -141,7 +141,9 @@ INSTRUCTION = ('Report: one line "CHECKLIST: CK01 OK, CK05 NA (reason)" naming e
 MAX_REPORT = 1 << 20  # conveyor.REPORT_PIN_MAX, the cap on a report the chain reads
 _ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA(?: \((.*)\))?)")  # strict ASCII: a fullwidth or zero-width id never matches
 _BLOCK_ID_RE = re.compile(r"(CK[0-9]{2}): ")
-_SELF_RE = re.compile(r"[ÖO]ZDENET[İI]M")
+# The ÖZDENETİM block header: the word starts the line (after optional markdown markers) and ends there
+# or before a non-word char, so the word inside an NA reason, in prose or with a Turkish suffix is not a header.
+_SELF_RE = re.compile(r"[\s#*_>`-]*[ÖO]ZDENET[İI]M(?!\w)")
 # The LANE_RULES C13 rule asks for the ÖZDENETİM block; a prompt naming either asks for it.
 _C13_RE = re.compile(r"\bC13\b|ÖZDENETİM")
 
@@ -206,9 +208,16 @@ def report_problem(report_text, prompt_text):
         why = _checklist_problem(report, want)
         if why:
             return why
-    if (INSTRUCTION in prompt or _C13_RE.search(prompt)) and not _SELF_RE.search(unicodedata.normalize("NFKC", report)):
+    if (INSTRUCTION in prompt or _C13_RE.search(prompt)) and not any(
+            _self_header(ln) for ln in unicodedata.normalize("NFKC", report).split("\n")):  # only "\n" breaks a line: not U+2028, \x1c or \r
         return "missing ÖZDENETİM line"
     return None
+
+
+def _self_header(ln):
+    # (?!\w) lets a zero-width (Cf) or combining (M*) char glue a suffix onto the word; refuse those too
+    m = _SELF_RE.match(ln)
+    return bool(m) and (m.end() == len(ln) or not re.match(r"Cf|M", unicodedata.category(ln[m.end()])))
 
 
 def inject(root, text, files, refused):
