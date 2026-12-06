@@ -47,6 +47,9 @@ def _lanes(items):
             continue
         doing = fields.get("doing")
         lane = {"id": fields["id"], "doing": doing if _text(doing, 200) else ""}
+        for key in ("title", "model", "effort"):
+            if _text(fields.get(key), 400, 1):
+                lane[key] = fields[key]
         since = fields.get("since")
         if _number(since, _MAX_TIME):
             lane["since"] = since
@@ -66,6 +69,25 @@ def _queue(items):
     return ids
 
 
+def _queue_rows(items):
+    rows = []
+    for item in items:
+        fields = _fields(item)
+        if fields is None:
+            continue
+        row = {key: fields[key] for key in ("title", "why") if _text(fields.get(key), 400, 1)}
+        state = fields.get("state")
+        if type(state) is str and state in ("ready", "waiting"):
+            row["state"] = state
+        waits = fields.get("wait_on")
+        if type(waits) is list and len(waits) <= 3 and all(_text(name, 400, 1) for name in waits):
+            row["wait_on"] = list(waits)
+        rows.append(row)
+        if len(rows) == 8:
+            break
+    return rows
+
+
 def board(value) -> dict:
     """Keep valid board fields in pane order."""
     try:
@@ -80,10 +102,13 @@ def board(value) -> dict:
                 item = fields.get(key)
                 if _number(item, maximum):
                     out[key] = item
-        stale = fields.get("stale")
-        if type(stale) is bool:
-            out["stale"] = stale
-        for key, normalize in (("lanes", _lanes), ("queue_head", _queue)):
+        for key in ("stale", "paused", "alive", "unreadable"):
+            if type(fields.get(key)) is bool:
+                out[key] = fields[key]
+        for key, maximum in (("band", 40), ("error", 100)):
+            if _text(fields.get(key), maximum, 1):
+                out[key] = fields[key]
+        for key, normalize in (("lanes", _lanes), ("queue_head", _queue), ("queue_rows", _queue_rows)):
             items = fields.get(key)
             if isinstance(items, list):
                 out[key] = normalize(items)

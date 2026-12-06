@@ -11,22 +11,25 @@ VALUES = {
     "updated": NOW - 120, "stale": True, "lanes_running": 2, "lanes_max": 4,
     "waiting_for_salih": 0, "ready_count": 3, "today_passed": 5,
     "usage_pct": 99.9, "plan_pct": 110, "projected_pct": 125.5, "reset_at": NOW + 3600,
-    "lanes": [{"id": "L1", "doing": "inceleme", "since": NOW - 3700}],
+    "lanes": [{"id": "L1", "title": "Dilim", "model": "opus", "effort": "high", "doing": "inceleme",
+               "since": NOW - 3700}],
     "queue_head": ["NEXT", "LATER"],
 }
 EXPECTED = {
     "state": "stale", "updatedLabel": "Eski veri · 2 dk önce", "lanesRunning": "2",
-    "lanesMax": "4", "readyLabel": "hazır bekleyen 3 dilim", "waiting": "0", "usagePct": 99.9,
+    "lanesMax": "4", "readyLabel": "hazır bekleyen 3 dilim", "waiting": "", "usagePct": 99.9,
     "planPct": 100, "limitPct": 95, "usageLabel": "%99",
     "usageDetail": "plan çizgisi %110 · sıfırlanmada tahmin %125.5",
     "resetLabel": "sıfırlanma Prş 04:00 · 1 sa kaldı", "todayCount": "5", "todayDetail": "",
-    "lanes": [{"id": "L1", "doing": "inceleme", "age": "1 sa 1 dk"}],
-    "idleLabel": "2 hat boşta · sıradaki: NEXT", "plan": [], "summary": "",
+    "lanes": [{"id": "L1", "title": "Dilim", "model": "opus / high", "doing": "inceleme", "age": "1 sa 1 dk"}],
+    "idleLabel": "2 hat boşta · sıradaki: NEXT", "staleMark": "", "readError": "", "conveyorLabel": "",
+    "queue": [], "plan": [], "summary": "",
 }
 EMPTY = dict.fromkeys(EXPECTED, "") | {
     "state": "unknown", "updatedLabel": "Veri yok", "usagePct": -1, "planPct": -1, "limitPct": 95,
-    "lanes": [], "plan": [],
+    "lanes": [], "queue": [], "plan": [],
 }
+UNKNOWN_LANE = {"title": "bilinmiyor", "model": "bilinmiyor"}
 UNKNOWN_PATCHES = {
     "updated": {"state": "unknown", "updatedLabel": "Veri yok"},
     "stale": {"state": "ok", "updatedLabel": "Çalışıyor · 2 dk önce"},
@@ -65,7 +68,8 @@ class BoardViewTests(unittest.TestCase):
         ):
             with self.subTest(offset=offset):
                 self.assertEqual(to_face({"updated": NOW + offset, "stale": False}, NOW),
-                                 EMPTY | {"state": state, "updatedLabel": label})
+                                 EMPTY | {"state": state, "updatedLabel": label,
+                                          "staleMark": "pano eski" if offset < -300 else ""})
 
     def test_wrong_shape_only_changes_its_own_fields(self):
         long_text = "x" * (1024 * 1024)
@@ -96,7 +100,7 @@ class BoardViewTests(unittest.TestCase):
         lanes = [None, {"id": _Text("L")}, {"id": "\x00 \n"}]
         lanes += [{"id": f"L{i}", "doing": False, "since": NOW + 1} for i in range(100)]
         self.assertEqual(to_face({"lanes": lanes}, NOW)["lanes"],
-                         [{"id": f"L{i}", "doing": "", "age": ""} for i in range(8)])
+                         [{"id": f"L{i}", "doing": "", "age": ""} | UNKNOWN_LANE for i in range(8)])
 
     def test_display_text_is_cleaned_and_bounded(self):
         for text in (*HOSTILE_TEXT, "x\ny\t" + "z" * 80):
@@ -106,8 +110,40 @@ class BoardViewTests(unittest.TestCase):
                 short = text if len(text) <= 4000 else ""
                 label = clean(short, 40, newlines=False)
                 self.assertEqual(result["idleLabel"], f"sıradaki: {label}" if label.strip() else "")
-                self.assertEqual(result["lanes"][0], {"id": "L", "doing": clean(short, 60, newlines=False), "age": ""})
-                self.assertEqual(result["lanes"][1:], [{"id": label, "doing": "", "age": ""}] if label.strip() else [])
+                self.assertEqual(result["lanes"][0],
+                                 {"id": "L", "doing": clean(short, 60, newlines=False), "age": ""} | UNKNOWN_LANE)
+                self.assertEqual(result["lanes"][1:],
+                                 [{"id": label, "doing": "", "age": ""} | UNKNOWN_LANE] if label.strip() else [])
+                self.assertEqual(to_face({"queue_rows": [{"title": text}]}, NOW)["queue"][0]["title"],
+                                 clean(short, 60, newlines=False) if clean(short, 60, newlines=False).strip()
+                                 else "bilinmiyor")
+
+    def test_stale_mark_after_five_minutes(self):
+        for age, mark in ((300, ""), (301, "pano eski")):
+            with self.subTest(age=age):
+                self.assertEqual(to_face({"updated": NOW - age}, NOW)["staleMark"], mark)
+        self.assertEqual(to_face({"updated": NOW - 900}, None)["staleMark"], "")
+
+    def test_queue_rows_and_conveyor_state(self):
+        rows = [{"title": "Sonraki", "state": "waiting", "wait_on": ["L1", None], "why": "x"},
+                {"why": "çakışma", "state": "odd", "extra": "yok sayılır"}, None, [1], {"state": "ready"}]
+        result = to_face({"alive": False, "paused": True, "band": "B2", "error": "kırık", "queue_rows": rows}, NOW)
+        self.assertEqual(result["conveyorLabel"], "durmuş · duraklatıldı · bant B2 · hata: kırık")
+        self.assertEqual(result["queue"], [
+            {"title": "Sonraki", "state": "bekliyor", "wait": "bekliyor: L1"},
+            {"title": "bilinmiyor", "state": "bilinmiyor", "wait": "çakışma"},
+            {"title": "bilinmiyor", "state": "hazır", "wait": ""},
+        ])
+        self.assertEqual(to_face({"alive": True, "paused": False}, NOW)["conveyorLabel"], "canlı")
+        self.assertEqual(len(to_face({"queue_rows": [{}] * 20}, NOW)["queue"]), 8)
+        each(self, (None, 1, "x", [None], [[1]], {}, True),
+             lambda value: self.assertEqual(to_face({"queue_rows": value}, NOW)["queue"], []))
+
+    def test_unreadable_and_waiting_are_never_counts(self):
+        self.assertEqual(to_face({"unreadable": True}, NOW)["readError"], "pano okunamadı")
+        each(self, (1, "true", None, False),
+             lambda value: self.assertEqual(to_face({"unreadable": value}, NOW)["readError"], ""))
+        self.assertEqual(to_face(VALUES | {"waiting_for_salih": 10}, NOW)["waiting"], "")
 
     def test_same_input_and_clock_produce_same_output(self):
         self.assertEqual(to_face(VALUES, NOW), to_face(VALUES, NOW))

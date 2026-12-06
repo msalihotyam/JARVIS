@@ -25,13 +25,24 @@ class Lane:
     id: str | None
     title: str | None
     doing: str | None
+    model: str | None = UNKNOWN
+    effort: str | None = UNKNOWN
+    started: datetime | None = UNKNOWN
+
+
+@dataclass(frozen=True, slots=True)
+class Queued:
+    title: str | None = UNKNOWN
+    state: str | None = UNKNOWN
+    wait_on: tuple[str | None, ...] | None = UNKNOWN
+    why: str | None = UNKNOWN
 
 
 @dataclass(frozen=True, slots=True)
 class Board:
     lanes_running: int | None = UNKNOWN
     lanes_max: int | None = UNKNOWN
-    waiting_for_salih: int | None = UNKNOWN
+    waiting_for_salih: int | None = UNKNOWN  # The board has no Salih-facing source (K41).
     usage_pct: int | float | None = UNKNOWN
     plan_pct: int | float | None = UNKNOWN
     reset_at: datetime | None = UNKNOWN
@@ -42,6 +53,11 @@ class Board:
     queue_head: tuple[str | None, ...] | None = UNKNOWN
     updated: datetime | None = UNKNOWN
     stale: bool = True
+    queue: tuple[Queued, ...] | None = UNKNOWN
+    paused: bool | None = UNKNOWN
+    alive: bool | None = UNKNOWN
+    band: str | None = UNKNOWN
+    error: str | None = UNKNOWN
 
 
 def _inside_pano(path: str | Path, pano_dir: str | Path) -> Path | None:
@@ -121,6 +137,26 @@ def _timestamp(value: object) -> datetime | None:
     return UNKNOWN
 
 
+def _short(value: object, limit: int) -> str | None:
+    text = _text(value)
+    return text if text is not UNKNOWN and len(text) <= limit else UNKNOWN
+
+
+def _flag(value: object) -> bool | None:
+    return value if type(value) is bool else UNKNOWN
+
+
+def _queued(row: dict) -> Queued:
+    state = row.get("state")
+    waits = row.get("wait_on")
+    return Queued(
+        title=_text(row.get("title")),
+        state=state if type(state) is str and state in ("ready", "waiting") else UNKNOWN,
+        wait_on=tuple(map(_text, waits)) if type(waits) is list and len(waits) <= 3 else UNKNOWN,
+        why=_text(row.get("why")),
+    )
+
+
 def _stale(updated: datetime | None, now: datetime) -> bool:
     if updated is UNKNOWN or type(now) is not datetime:
         return True
@@ -152,10 +188,10 @@ def read(path: str | Path, now: datetime, *, pano_dir: str | Path = PANO_DIR) ->
 
     usage = _mapping(payload.get("usage"))
     today = _mapping(payload.get("today"))
-    lanes_max = _count(_mapping(payload.get("conveyor")).get("lanes_max"))
+    conveyor = _mapping(payload.get("conveyor"))
+    lanes_max = _count(conveyor.get("lanes_max"))
     lanes = _records(payload.get("lanes"))
     queue = _records(payload.get("queue"))
-    attention = _records(payload.get("attention"))
     updated = _timestamp(payload.get("updated"))
     running = len(lanes) if lanes is not UNKNOWN else UNKNOWN
     if running is not UNKNOWN and lanes_max is not UNKNOWN and running > lanes_max:
@@ -163,18 +199,23 @@ def read(path: str | Path, now: datetime, *, pano_dir: str | Path = PANO_DIR) ->
     return Board(
         lanes_running=running,
         lanes_max=lanes_max,
-        waiting_for_salih=len(attention) if attention is not UNKNOWN else UNKNOWN,
         usage_pct=_percent(usage.get("pct")),
         plan_pct=_percent(usage.get("plan_pct")),
         reset_at=_timestamp(usage.get("reset_at")),
         projected_pct=_percent(usage.get("projected_pct_at_reset")),
         today_finished=_count(today.get("finished")),
         today_passed=_count(today.get("passed")),
-        lanes=tuple(Lane(_text(row.get("id")), _text(row.get("title")), _text(row.get("activity")))
+        lanes=tuple(Lane(_text(row.get("id")), _text(row.get("title")), _text(row.get("activity")),
+                         _text(row.get("model")), _text(row.get("effort")), _timestamp(row.get("started")))
                     for row in lanes[:8]) if lanes is not UNKNOWN else UNKNOWN,
         queue_head=tuple(_text(row.get("title")) for row in queue[:5]) if queue is not UNKNOWN else UNKNOWN,
         updated=updated,
         stale=_stale(updated, now),
+        queue=tuple(map(_queued, queue[:8])) if queue is not UNKNOWN else UNKNOWN,
+        paused=_flag(conveyor.get("paused")),
+        alive=_flag(conveyor.get("alive")),
+        band=_short(conveyor.get("band"), 40),
+        error=_short(conveyor.get("error"), 100),
     )
 
 

@@ -15,7 +15,9 @@ Flickable {
     readonly property string state_: board.state === "ok" || board.state === "stale" ? board.state : "unknown"
     // entries with nothing to draw are dropped here, so no blank row, stray arrow or bare heading appears
     readonly property var lanes: tab.list(board.lanes).filter(function (e) {
-        return ["id", "doing", "age"].some(function (k) { return tab.has(tab.field(e, k)) }) })
+        return ["id", "title", "model", "doing", "age"].some(function (k) { return tab.has(tab.field(e, k)) }) })
+    readonly property var queue: tab.list(board.queue).filter(function (e) {
+        return ["title", "state", "wait"].some(function (k) { return tab.has(tab.field(e, k)) }) })
     readonly property var plan: tab.list(board.plan).filter(function (e) { return tab.has(tab.field(e, "label")) })
     readonly property real usage: tab.pct(board.usagePct)
     readonly property real planAt: tab.pct(board.planPct)
@@ -29,6 +31,7 @@ Flickable {
     function field(o, k) { return o && typeof o === "object" ? o[k] : undefined }
     // a Python list arrives as a sequence, not a JS Array; the producer caps lanes at 8 and plan at 6
     function list(v) { return v && typeof v === "object" && typeof v.length === "number" ? Array.prototype.slice.call(v) : [] }
+    function joined(a, b) { return [a, b].filter(function (s) { return s.trim() !== "" }).join(" · ") }
 
     contentWidth: width
     contentHeight: tab.state_ === "unknown" ? unknownText.height + tk.space_20 * 2 : content.height + tk.space_20 * 2
@@ -45,7 +48,7 @@ Flickable {
         lineHeightMode: Text.FixedHeight
         color: tab.tk.color_text1
         elide: Text.ElideRight
-        visible: text !== ""
+        visible: text.trim() !== ""
     }
     component Caption: Line {
         role: "label"
@@ -182,26 +185,44 @@ Flickable {
         spacing: tab.tk.space_20
 
         Column {
+            objectName: "boardStatus"
+            width: content.width
+            visible: tab.has(tab.board.readError) || tab.has(tab.board.staleMark) || tab.has(tab.board.conveyorLabel)
+            spacing: tab.tk.space_4
+            Line {
+                objectName: "boardReadError"
+                role: "meta"
+                text: tab.str(tab.board.readError)
+                color: tab.tk.color_needs_you
+                width: parent.width
+            }
+            Line {
+                objectName: "boardStaleMark"
+                role: "meta"
+                text: tab.str(tab.board.staleMark)
+                color: tab.tk.color_needs_you
+                width: parent.width
+            }
+            Line {
+                objectName: "conveyorState"
+                role: "meta"
+                text: tab.str(tab.board.conveyorLabel)
+                color: tab.tk.color_text2
+                width: parent.width
+            }
+        }
+
+        Column {
             id: grid
             width: content.width
             spacing: tab.tk.space_12
-            readonly property real half: (width - tab.tk.space_12) / 2
-            Row {
-                spacing: tab.tk.space_12
-                Tile {
-                    objectName: "tileHat"
-                    width: grid.half
-                    caption: "HAT"
-                    sub: tab.str(tab.board.readyLabel)
-                    Value { value: tab.count(tab.board.lanesRunning); unit: tab.count(tab.board.lanesMax) === "" ? "" : " / " + tab.count(tab.board.lanesMax) }
-                }
-                Tile {
-                    objectName: "tileWaiting"
-                    width: grid.half
-                    caption: "SENDEN BEKLEYEN"
-                    sub: "olunca halka kehribara döner"
-                    Value { value: tab.count(tab.board.waiting) }
-                }
+            // K41: the board has no Salih-facing count, so no tile reads one
+            Tile {
+                objectName: "tileHat"
+                width: grid.width
+                caption: "HAT"
+                sub: tab.str(tab.board.readyLabel)
+                Value { value: tab.count(tab.board.lanesRunning); unit: tab.count(tab.board.lanesMax) === "" ? "" : " / " + tab.count(tab.board.lanesMax) }
             }
             Tile {
                 objectName: "tileQuota"
@@ -285,30 +306,41 @@ Flickable {
                     delegate: Item {
                         required property var modelData
                         objectName: "laneRow"
+                        id: lane
                         width: now.width
-                        height: tab.tk.size_control_min
+                        height: Math.max(tab.tk.size_control_min, laneText.height + tab.tk.space_8)
                         Rule {}
                         Mono {
                             id: laneId
-                            text: tab.str(tab.field(parent.modelData, "id"))
+                            text: tab.str(tab.field(lane.modelData, "id"))
                             width: tab.idWidth
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Mono {
                             id: laneAge
-                            text: tab.str(tab.field(parent.modelData, "age"))
+                            text: tab.str(tab.field(lane.modelData, "age"))
                             color: tab.tk.color_text3
                             width: Math.min(implicitWidth, tab.idWidth)
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                         }
-                        Line {
-                            role: "table"
-                            text: tab.str(tab.field(parent.modelData, "doing"))
-                            color: tab.tk.color_text_soft
+                        Column {
+                            id: laneText
                             x: tab.idWidth + tab.tk.space_12
-                            width: Math.max(0, parent.width - x - laneAge.width - tab.tk.space_12)
+                            width: Math.max(0, lane.width - x - laneAge.width - tab.tk.space_12)
                             anchors.verticalCenter: parent.verticalCenter
+                            Line {
+                                role: "table"
+                                text: tab.joined(tab.str(tab.field(lane.modelData, "title")),
+                                                 tab.str(tab.field(lane.modelData, "model")))
+                                width: parent.width
+                            }
+                            Line {
+                                role: "table"
+                                text: tab.str(tab.field(lane.modelData, "doing"))
+                                color: tab.tk.color_text_soft
+                                width: parent.width
+                            }
                         }
                     }
                 }
@@ -328,6 +360,51 @@ Flickable {
                         anchors.verticalCenter: parent.verticalCenter
                     }
                     Rule { anchors.bottom: parent.bottom }
+                }
+            }
+        }
+
+        Column {
+            id: queue
+            objectName: "sectionQueue"
+            width: content.width
+            visible: tab.queue.length > 0
+            spacing: tab.tk.space_8
+            Caption { text: "HAZIR KUYRUK" }
+            Column {
+                width: queue.width
+                Repeater {
+                    model: tab.queue
+                    delegate: Item {
+                        id: queued
+                        required property var modelData
+                        objectName: "queueRow"
+                        width: queue.width
+                        height: tab.tk.size_control_min
+                        Rule {}
+                        Mono {
+                            text: tab.str(tab.field(queued.modelData, "state"))
+                            color: tab.tk.color_text3
+                            width: tab.idWidth
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Line {
+                            id: wait
+                            role: "meta"
+                            text: tab.str(tab.field(queued.modelData, "wait"))
+                            color: tab.tk.color_text3
+                            width: Math.min(implicitWidth, (queued.width - tab.idWidth) / 2)
+                            horizontalAlignment: Text.AlignRight
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Line {
+                            text: tab.str(tab.field(queued.modelData, "title"))
+                            x: tab.idWidth + tab.tk.space_12
+                            width: Math.max(0, queued.width - x - wait.width - tab.tk.space_12)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
                 }
             }
         }

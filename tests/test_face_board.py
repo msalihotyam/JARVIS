@@ -42,11 +42,12 @@ class BoardTests(unittest.TestCase):
     def test_maps_the_producer_shape_and_formats_turkish(self):
         result = self.load()
         self.assertEqual(board.Board(
-            lanes_running=2, lanes_max=8, waiting_for_salih=1, usage_pct=63, plan_pct=60,
+            lanes_running=2, lanes_max=8, waiting_for_salih=None, usage_pct=63, plan_pct=60,
             reset_at=datetime.fromisoformat(GOOD["usage"]["reset_at"]), projected_pct=105.5,
             today_finished=9, today_passed=7,
             lanes=(board.Lane("A1", "Örnek iş", "Kontrol"), board.Lane("A2", "Örnek iki", "Hazırlık")),
             queue_head=("Sonraki iş",), updated=datetime.fromisoformat(GOOD["updated"]), stale=False,
+            queue=(board.Queued("Sonraki iş"),),
         ), result)
         with self.assertRaises(AttributeError):
             result.lanes[0].doing = "changed"
@@ -65,7 +66,7 @@ class BoardTests(unittest.TestCase):
             (("updated",), {"updated": None, "stale": True}, 3),
             (("conveyor",), {"lanes_max": None}, "bad"),
             (("conveyor", "lanes_max"), {"lanes_max": None}, "8"),
-            (("attention",), {"waiting_for_salih": None}, {}),
+            (("attention",), {}, {}),  # K41: attention never feeds waiting_for_salih
             (("usage",), dict.fromkeys(("usage_pct", "plan_pct", "reset_at", "projected_pct")), "bad"),
             (("usage", "pct"), {"usage_pct": None}, "63"),
             (("usage", "plan_pct"), {"plan_pct": None}, "60"),
@@ -78,8 +79,8 @@ class BoardTests(unittest.TestCase):
             (("lanes", 0, "id"), {"lanes": (replace(baseline.lanes[0], id=None), *baseline.lanes[1:])}, {}),
             (("lanes", 0, "title"), {"lanes": (replace(baseline.lanes[0], title=None), *baseline.lanes[1:])}, {}),
             (("lanes", 0, "activity"), {"lanes": (replace(baseline.lanes[0], doing=None), *baseline.lanes[1:])}, {}),
-            (("queue",), {"queue_head": None}, {}),
-            (("queue", 0, "title"), {"queue_head": (None,)}, {}),
+            (("queue",), {"queue_head": None, "queue": None}, {}),
+            (("queue", 0, "title"), {"queue_head": (None,), "queue": (board.Queued(None),)}, {}),
         )
         self.assertIs(board.UNKNOWN, None)
         for keys, changes, wrong_type in matrix:
@@ -97,6 +98,32 @@ class BoardTests(unittest.TestCase):
                     else:
                         obj[keys[-1]] = value
                     self.assertEqual(replace(baseline, **changes), self.load(payload))
+
+    def test_waiting_for_salih_is_unknown_whatever_attention_holds(self):
+        payload = deepcopy(GOOD)
+        payload["attention"] = [dict(GOOD["attention"][0], id=f"A{n}") for n in range(10)]
+        self.assertIs(board.UNKNOWN, self.load(payload).waiting_for_salih)
+        self.assertIs(board.UNKNOWN, self.load().waiting_for_salih)
+        self.assertEqual(1024 * 1024, board.MAX_BYTES)
+
+    def test_conveyor_state_lane_details_and_queue_rows(self):
+        payload = deepcopy(GOOD)
+        payload["conveyor"].update(paused=True, alive=False, band="dar", error="hata", extra="yok")
+        payload["lanes"][0].update(model="opus", effort="high", started=GOOD["updated"])
+        payload["queue"] = [{"title": "Q", "state": "waiting", "wait_on": ["A1", 3], "why": "sebep", "extra": 1},
+                            {"title": "R", "state": "odd", "wait_on": ["a", "b", "c", "d"]}] * 5
+        result = self.load(payload)
+        self.assertEqual((True, False, "dar", "hata"), (result.paused, result.alive, result.band, result.error))
+        lane = result.lanes[0]
+        self.assertEqual(("opus", "high", datetime.fromisoformat(GOOD["updated"])),
+                         (lane.model, lane.effort, lane.started))
+        self.assertEqual(8, len(result.queue))
+        self.assertEqual(board.Queued("Q", "waiting", ("A1", None), "sebep"), result.queue[0])
+        self.assertEqual(board.Queued("R"), result.queue[1])
+        for value in (1, "yes", None, [True]):
+            payload["conveyor"].update(paused=value, alive=value)
+            found = self.load(payload)
+            self.assertEqual((None, None), (found.paused, found.alive))
 
     def test_caps_display_lists_and_refuses_inconsistent_counts_and_percentages(self):
         payload = deepcopy(GOOD)

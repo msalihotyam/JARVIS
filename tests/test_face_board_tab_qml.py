@@ -23,6 +23,7 @@ from PySide6.QtQml import QQmlExpression  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from jarvis.face import board_view  # noqa: E402
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
@@ -39,9 +40,13 @@ FULL = {
     "usagePct": 40, "planPct": 55, "limitPct": 95,
     "usageLabel": "%40", "usageDetail": "plan %55", "resetLabel": "Pzt 09:00 sıfırlanır",
     "todayCount": 5, "todayDetail": "son: 14:20",
-    "lanes": [{"id": "FACEBOARDTAB1", "doing": "test koşuyor", "age": "4 dk"},
-              {"id": "FACEPANE1", "doing": "rapor yazıyor", "age": "12 dk"}],
+    "lanes": [{"id": "FACEBOARDTAB1", "title": "Konveyör satırları", "model": "opus / high",
+               "doing": "test koşuyor", "age": "4 dk"},
+              {"id": "FACEPANE1", "title": "Pano", "model": "bilinmiyor", "doing": "rapor yazıyor", "age": "12 dk"}],
     "idleLabel": "1 hat boşta",
+    "staleMark": "", "readError": "", "conveyorLabel": "canlı · bant B2",
+    "queue": [{"title": "FACESHELL2", "state": "hazır", "wait": ""},
+              {"title": "FACEPANE2", "state": "bekliyor", "wait": "bekliyor: FACEPANE1"}],
     "plan": [{"label": "FACEPANE1", "current": False}, {"label": "FACEBOARDTAB1", "current": True},
              {"label": "FACESHELL2", "current": False}],
     "summary": "Bugün beş dilim main'e girdi; kota planın altında.",
@@ -144,6 +149,15 @@ class StaticContractTests(unittest.TestCase):
                             r"\w*Animation|MouseArea|TapHandler|\w*Button|onClicked|Accessible\.role)\b")
         self.assertIsNone(banned.search(code_only(self.text)))
 
+    def test_k41_waiting_not_read_and_phone_text_untouched(self):   # A1, A5, N4, N5 (FACECONVROWS1B)
+        self.assertNotIn("waiting", code_only(self.text))
+        self.assertNotIn("Senden bekleyen", self.text)
+        self.assertNotIn("SENDEN BEKLEYEN", self.text)   # FACECONVROWS1C: the FACECILA9 caption is gone too
+        conveyor = (ROOT / "scripts" / "conveyor.py").read_text(encoding="utf-8")
+        self.assertIn("def durum_text", conveyor)
+        for name in ("board_view", "staleMark", "readError", "conveyorLabel", "jarvis.face", "BoardTab"):
+            self.assertNotIn(name, conveyor)
+
 
 class BoardTabTests(unittest.TestCase):
     """The tab against the fake face: layout, hiding, states, width and the accent colour."""
@@ -205,7 +219,10 @@ class BoardTabTests(unittest.TestCase):
     # -- acceptance ---------------------------------------------------------
 
     def test_warning_free_states(self):           # negative 1: every state loads and switches without a warning
-        cases = {"full": FULL, "missing": {}, "empty lists": {**FULL, "lanes": [], "plan": [], "idleLabel": ""},
+        cases = {"full": FULL, "missing": {},
+                 "empty lists": {**FULL, "lanes": [], "plan": [], "queue": [], "idleLabel": ""},
+                 "marks": {**FULL, "staleMark": "pano eski", "readError": "pano okunamadı"},
+                 "bad lists": {**FULL, "queue": "x", "lanes": 5, "conveyorLabel": None},
                  "unknown pct": {**FULL, "usagePct": -1, "planPct": -1, "limitPct": -1},
                  "unknown": {**FULL, "state": "unknown"}, "stale": {**FULL, "state": "stale"}}
         self.load(FULL)
@@ -219,27 +236,25 @@ class BoardTabTests(unittest.TestCase):
         self.load(FULL)
         content = self.one("boardContent")
         self.assertEqual(self.rect(content)[:2], (TOKENS["space_24"], TOKENS["space_20"]))
-        hat, waiting = self.one("tileHat"), self.one("tileWaiting")
-        hx, hy, hw, _ = self.rect(hat)
-        wx, wy, ww, _ = self.rect(waiting)
-        self.assertEqual(hy, wy)
-        self.assertEqual(wx - (hx + hw), TOKENS["space_12"])
-        self.assertAlmostEqual(hw, ww)
-        for name in ("tileHat", "tileWaiting", "tileQuota", "tileToday"):
+        self.assertEqual(self.items("tileWaiting"), [])   # K41: no "Senden bekleyen" tile (FACECONVROWS1B)
+        hw = self.rect(self.one("tileHat"))[2]
+        for name in ("tileHat", "tileQuota", "tileToday"):
             tile = self.one(name)
             self.assertEqual(self.colour(tile), TOKENS["color_surface1"].lower())
             self.assertEqual(self.colour(tile, "border.color"), TOKENS["color_line1"].lower())
             self.assertEqual(self.ev(tile, "border.width"), 1)
             self.assertEqual(self.ev(tile, "radius"), TOKENS["radius_panel"])
-        for name in ("tileQuota", "tileToday"):   # these two span both columns
-            self.assertAlmostEqual(self.rect(self.one(name))[2], hw + ww + TOKENS["space_12"])
+        for name in ("tileQuota", "tileToday"):   # every tile spans the full width
+            self.assertAlmostEqual(self.rect(self.one(name))[2], hw)
+        self.assertAlmostEqual(hw, self.one("boardContent").width())
 
     def test_tile_values(self):                   # acceptance 2, 4
         self.load(FULL)
         texts = self.texts()
-        for want in ("HAT", "3", " / 4", "1 hazır", "SENDEN BEKLEYEN", "2", "olunca halka kehribara döner",
-                     "BUGÜN MAİN'E GİREN", "5", " yeni dilim", "son: 14:20"):
+        for want in ("HAT", "3", " / 4", "1 hazır", "BUGÜN MAİN'E GİREN", "5", " yeni dilim", "son: 14:20"):
             self.assertIn(want, texts)
+        for gone in ("SENDEN BEKLEYEN", "Senden bekleyen", "2", "olunca halka kehribara döner"):   # K41 (FACECONVROWS1C)
+            self.assertNotIn(gone, texts)
 
     def test_quota_bar_and_ticks(self):           # acceptance 3
         self.load(FULL)
@@ -269,7 +284,14 @@ class BoardTabTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         for row in rows:
             self.assertGreaterEqual(row.height(), TOKENS["size_control_min"])
-            rule, lane_id, age, doing = row.childItems()
+            rule, lane_id, age, middle = row.childItems()
+            title, doing = middle.childItems()
+            self.assertEqual(self.colour(title), TOKENS["color_text1"].lower())
+            self.assertEqual(self.ev(title, "textFormat"), 0)            # Text.PlainText
+            self.assertEqual(self.ev(title, "elide"), 1)
+            self.assertGreaterEqual(self.rect(title)[0], self.rect(lane_id)[0] + lane_id.width())
+            self.assertLessEqual(self.rect(title)[0] + title.width(), self.rect(age)[0])
+            self.assertLess(self.rect(title)[1], self.rect(doing)[1])
             self.assertEqual((rule.y(), rule.height(), rule.width()), (0, 1, row.width()))
             self.assertEqual(self.colour(rule), TOKENS["color_line1"].lower())
             self.assertEqual(lane_id.width(), 150)
@@ -280,6 +302,8 @@ class BoardTabTests(unittest.TestCase):
             self.assertEqual(self.ev(age, "font.family"), TOKENS["type_family_mono"])
             self.assertEqual(self.colour(age), TOKENS["color_text3"].lower())
             self.assertAlmostEqual(self.rect(age)[0] + age.width(), self.rect(row)[0] + row.width())
+        self.assertEqual([self.ev(r.childItems()[3].childItems()[0], "text") for r in rows],
+                         ["Konveyör satırları · opus / high", "Pano · bilinmiyor"])
         idle = self.one("idleRow")
         top, text, bottom = idle.childItems()
         self.assertEqual(self.ev(text, "text"), "1 hat boşta")
@@ -324,7 +348,7 @@ class BoardTabTests(unittest.TestCase):
                     pump(30)
                 self.assertTrue(self.one("sectionSummary").isVisible())
                 texts = self.texts()
-                for want in ("3", " / 4", "2", "5", " yeni dilim", FULL["summary"]):
+                for want in ("3", " / 4", "5", " yeni dilim", FULL["summary"]):
                     self.assertIn(want, texts)
                 self.face.set_board({**FULL, "lanesRunning": None, "summary": ""})   # and data going away still hides
                 pump(30)
@@ -337,11 +361,11 @@ class BoardTabTests(unittest.TestCase):
 
     def test_hiding_rule(self):                   # acceptance 8
         self.load({"state": "ok"})
-        for name in ("sectionNow", "sectionPlan", "sectionSummary", "quotaFill", "tickPlan", "tickLimit"):
+        for name in ("sectionNow", "sectionQueue", "boardStatus", "sectionPlan", "sectionSummary",
+                     "quotaFill", "tickPlan", "tickLimit"):
             self.assertFalse(self.one(name).isVisible(), name)
         self.assertEqual(sorted(t for t in self.texts() if t), sorted(
-            ["HAT", "SENDEN BEKLEYEN", "olunca halka kehribara döner", "HAFTALIK KOTA",
-             "Beyaz çizgi: plan · kehribar çizgi: %95 sınırı", "BUGÜN MAİN'E GİREN"]))
+            ["HAT", "HAFTALIK KOTA", "Beyaz çizgi: plan · kehribar çizgi: %95 sınırı", "BUGÜN MAİN'E GİREN"]))
         self.face.set_board({**FULL, "lanes": [], "idleLabel": ""})
         pump(30)
         self.assertFalse(self.one("sectionNow").isVisible())
@@ -415,8 +439,7 @@ class BoardTabTests(unittest.TestCase):
         good = {"7": "7", 7: "7", "7 hat": "7 hat", 0: "0", "0": "0", 2.5: "2.5"}
         bad = ("", "   ", None, True, False, float("nan"), float("inf"), [], {})
         self.load(FULL)
-        cases = (("waiting", "tileWaiting", lambda v: [v]),
-                 ("lanesRunning", "tileHat", lambda v: [v, " / 4"]),
+        cases = (("lanesRunning", "tileHat", lambda v: [v, " / 4"]),
                  ("lanesMax", "tileHat", lambda v: [" / " + v]),
                  ("todayCount", "tileToday", lambda v: [v, " yeni dilim"]))
         for key, tile, adds in cases:
@@ -461,10 +484,13 @@ class BoardTabTests(unittest.TestCase):
                 self.assertEqual(self.one("sectionNow").isVisible(), bool(rows or idle))
 
     def test_long_text_never_widens(self):        # negative 3
-        lanes = [{"id": MEGA, "doing": MEGA, "age": MEGA} for _ in range(8)]
+        lanes = [{"id": MEGA, "title": MEGA, "model": MEGA, "doing": MEGA, "age": MEGA} for _ in range(8)]
         plan = [{"label": MEGA, "current": i == 2} for i in range(6)]
-        self.load({**FULL, "lanes": lanes, "plan": plan, "idleLabel": MEGA})
+        queue = [{"title": MEGA, "state": MEGA, "wait": MEGA} for _ in range(8)]
+        self.load({**FULL, "lanes": lanes, "plan": plan, "idleLabel": MEGA, "queue": queue,
+                   "staleMark": MEGA, "readError": MEGA, "conveyorLabel": MEGA})
         self.assertEqual(len(self.items("laneRow")), 8)
+        self.assertEqual(len(self.items("queueRow")), 8)
         self.assertEqual(len(self.items("planChip")), 6)
         self.assertEqual(self.view.grabWindow().width(), WIDTH)
         for item in shown(self.root):
@@ -472,6 +498,145 @@ class BoardTabTests(unittest.TestCase):
             with self.subTest(item=item.objectName() or type(item).__name__):
                 self.assertGreaterEqual(x, -0.5)
                 self.assertLessEqual(x + w, WIDTH + 0.5)
+
+    # -- FACECONVROWS1B: conveyor rows, state and marks ----------------------
+
+    def test_conveyor_state_line(self):           # objective: alive, paused, band, error
+        for label in ("canlı · bant B2", "durmuş · duraklatıldı · bant B2 · hata: kırık"):
+            with self.subTest(label=label):
+                self.fresh({**FULL, "conveyorLabel": label})
+                line = self.drawn(label)
+                self.assertEqual(len(line), 1)
+                self.assertEqual(line[0].objectName(), "conveyorState")
+                self.assertEqual(self.colour(line[0]), TOKENS["color_text2"].lower())
+                self.assertEqual(self.ev(line[0], "textFormat"), 0)
+        self.face.set_board({**FULL, "conveyorLabel": ""})
+        pump(20)
+        self.assertFalse(self.one("conveyorState").isVisible())
+        self.assertFalse(self.one("boardStatus").isVisible())
+
+    def test_blank_text_draws_no_line(self):      # F2 #07: whitespace is not text
+        lane = {**FULL["lanes"][0], "title": "   ", "model": "m"}
+        self.load({**FULL, "readError": " ", "staleMark": "\t", "conveyorLabel": "canlı", "lanes": [lane]})
+        self.assertFalse(self.one("boardReadError").isVisible())
+        self.assertFalse(self.one("boardStaleMark").isVisible())
+        self.assertTrue(self.one("conveyorState").isVisible())
+        self.assertEqual(len(self.drawn("m")), 1)
+        self.assertEqual(self.drawn("    · m"), [])
+
+    def test_queue_rows(self):                    # objective: ready queue title, state, wait_on / why
+        self.load(FULL)
+        self.assertTrue(self.one("sectionQueue").isVisible())
+        self.assertEqual(len(self.drawn("HAZIR KUYRUK")), 1)
+        rows = self.items("queueRow")
+        self.assertEqual(len(rows), 2)
+        for row, want in zip(rows, FULL["queue"]):
+            self.assertGreaterEqual(row.height(), TOKENS["size_control_min"])
+            rule, state, wait, title = row.childItems()
+            self.assertEqual((rule.y(), rule.height(), rule.width()), (0, 1, row.width()))
+            self.assertEqual(self.colour(rule), TOKENS["color_line1"].lower())
+            self.assertEqual([self.ev(i, "text") for i in (title, state, wait)],
+                             [want["title"], want["state"], want["wait"]])
+            self.assertEqual(state.width(), 150)
+            self.assertEqual(self.ev(state, "font.family"), TOKENS["type_family_mono"])
+            self.assertEqual(self.colour(state), TOKENS["color_text3"].lower())
+            self.assertEqual(self.colour(title), TOKENS["color_text1"].lower())
+            self.assertEqual(self.colour(wait), TOKENS["color_text3"].lower())
+            self.assertEqual(wait.isVisible(), bool(want["wait"]))
+            for item in (state, wait, title):
+                self.assertEqual(self.ev(item, "textFormat"), 0)
+                self.assertEqual(self.ev(item, "elide"), 1)
+            self.assertLessEqual(self.rect(title)[0] + title.width(), self.rect(wait)[0] + 0.5)
+            self.assertAlmostEqual(self.rect(wait)[0] + wait.width(), self.rect(row)[0] + row.width())
+        self.assertLess(self.rect(self.one("sectionNow"))[1], self.rect(self.one("sectionQueue"))[1])
+
+    def test_empty_lists_draw_nothing(self):      # A3: no row, no empty header
+        for name, queue in (("empty", []), ("missing", None), ("not a list", "x"),
+                            ("junk", [None, 5, "x", {}, {"title": " ", "state": "", "wait": None}])):
+            with self.subTest(name):
+                board = {**FULL, "queue": queue, "lanes": [], "idleLabel": ""}
+                self.fresh({k: v for k, v in board.items() if v is not None})
+                self.assertEqual(self.items("queueRow") + self.items("laneRow"), [])
+                self.assertFalse(self.one("sectionQueue").isVisible())
+                self.assertFalse(self.one("sectionNow").isVisible())
+                for header in ("HAZIR KUYRUK", "ŞU AN"):
+                    self.assertNotIn(header, self.texts())
+
+    def test_new_rows_are_plain_text(self):       # A4: inert plain text
+        mark = "<b>kalın</b> <a href=\"https://x\">bağ</a> <img src=x>"
+        self.load({**FULL, "conveyorLabel": mark, "staleMark": mark, "readError": mark,
+                   "lanes": [{"id": "A", "title": mark, "model": mark, "doing": mark, "age": "1 dk"}],
+                   "queue": [{"title": mark, "state": mark, "wait": mark}]})
+        found = [i for i in shown(self.root) if i.inherits("QQuickText") and mark in i.property("text")]
+        self.assertEqual(len(found), 8)                   # three marks, lane title and doing, queue row
+        for item in found:
+            self.assertEqual(self.ev(item, "textFormat"), 0)
+            self.assertEqual(self.ev(item, "hoveredLink"), "")
+
+    def test_waiting_never_drawn(self):           # A1, A5, N4: waiting is UNKNOWN, never a count
+        for waiting in ("17", 17, "senden 9", ""):
+            with self.subTest(waiting=waiting):
+                self.fresh({**FULL, "waiting": waiting})
+                texts = self.texts()
+                self.assertEqual(self.items("tileWaiting"), [])
+                for gone in ("SENDEN BEKLEYEN", "Senden bekleyen", "olunca halka kehribara döner", "17", "senden 9"):
+                    self.assertNotIn(gone, texts)
+
+    def test_unknown_field_ignored(self):         # N2, A1: a field outside the map is never drawn
+        self.load(FULL)
+        want = sorted(t for t in self.texts() if t)
+        extra = {**FULL, "attention": ["GİZLİ"] * 10, "out_now": "GİZLİ", "waiting_for_salih": 10,
+                 "lanes": [{**lane, "secret": "GİZLİ", "branch": "GİZLİ"} for lane in FULL["lanes"]],
+                 "queue": [{**row, "why": "GİZLİ", "wait_on": ["GİZLİ"]} for row in FULL["queue"]]}
+        self.fresh(extra)
+        self.assertEqual(sorted(t for t in self.texts() if t), want)
+
+    def board(self, now, **more):                 # the real board_view output, clock injected
+        values = {"updated": 1_000_000, "lanes_running": 1, "lanes_max": 4, "ready_count": 2, "alive": True,
+                  "lanes": [{"id": "L1", "title": None, "model": None, "since": 999_400}],
+                  "queue_rows": [{"title": None, "state": None}, {"title": "Q2", "state": "ready"}], **more}
+        return board_view.to_face(values, now)
+
+    def test_stale_mark_above_rows(self):         # A2: over five minutes, injected clock
+        self.load(self.board(1_000_000 + 300))
+        self.assertEqual(self.drawn("pano eski"), [])
+        self.face.set_board(self.board(1_000_000 + 301))
+        pump(30)
+        mark = self.drawn("pano eski")
+        self.assertEqual(len(mark), 1)
+        self.assertEqual(self.colour(mark[0]), TOKENS["color_needs_you"].lower())
+        y = self.rect(mark[0])[1]
+        for name in ("laneRow", "queueRow", "tileHat"):
+            self.assertLess(y, min(self.rect(i)[1] for i in self.items(name)), name)
+
+    def test_unreadable_keeps_view_and_marks(self):   # N1: previous view plus "pano okunamadı"
+        self.load(self.board(1_000_000 + 10, unreadable=True))
+        mark = self.drawn("pano okunamadı")
+        self.assertEqual(len(mark), 1)
+        self.assertEqual(self.colour(mark[0]), TOKENS["color_needs_you"].lower())
+        self.assertEqual((len(self.items("laneRow")), len(self.items("queueRow"))), (1, 2))
+        self.assertLess(self.rect(mark[0])[1], self.rect(self.one("tileHat"))[1])
+        self.face.set_board(self.board(1_000_000 + 10))
+        pump(30)
+        self.assertEqual(self.drawn("pano okunamadı"), [])
+
+    def test_end_to_end_from_board_view(self):    # A6: null fields show "bilinmiyor"
+        self.load(self.board(1_000_000 + 10))
+        self.assertEqual(len(self.drawn("bilinmiyor · bilinmiyor")), 1)   # lane title · model
+        self.assertEqual(len(self.drawn("bilinmiyor")), 2)                # queue title and state of row 1
+        self.assertEqual(len(self.drawn("Q2")), 1)
+        self.assertEqual(len(self.drawn("hazır")), 1)
+        self.assertEqual(len(self.drawn("canlı")), 1)
+
+    def test_rows_never_exceed_board(self):       # A6: at most what the board holds
+        many = self.board(1_000_000 + 10, lanes=[{"id": f"L{i}"} for i in range(20)],
+                          queue_rows=[{"title": f"Q{i}", "state": "ready"} for i in range(20)])
+        self.load(many)
+        self.assertEqual((len(self.items("laneRow")), len(self.items("queueRow"))), (8, 8))
+        for count in (0, 1, 3):
+            with self.subTest(count=count):
+                self.fresh({**FULL, "queue": FULL["queue"][:1] * count})
+                self.assertEqual(len(self.items("queueRow")), count)
 
     def test_accent_only_in_fill(self):           # negative 5
         plain = [{"label": "FACEPANE1", "current": False}, {"label": "FACESHELL2", "current": False}]

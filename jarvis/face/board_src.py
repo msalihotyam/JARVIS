@@ -2,7 +2,7 @@
 from jarvis.face import board
 
 # Board fields that already hold board_view's units (counts, 0-200 percentages) and pass through unchanged.
-_SAME = ("lanes_running", "lanes_max", "waiting_for_salih", "today_passed", "usage_pct", "plan_pct", "projected_pct")
+_SAME = ("lanes_running", "lanes_max", "today_passed", "usage_pct", "plan_pct", "projected_pct")
 
 
 def _epoch(stamp):
@@ -13,13 +13,24 @@ def _epoch(stamp):
     return seconds if type(seconds) is float else None
 
 
+def _known(item, keys):
+    return {key: value for key in keys if (value := getattr(item, key, None)) is not None}
+
+
 def _lane(lane):
-    row = {}
-    for key in ("id", "doing"):
-        value = getattr(lane, key, None)
-        if value is not None:
-            row[key] = value
-    return row  # board.Lane has no start time, so "since" stays out.
+    row = _known(lane, ("id", "title", "doing", "model", "effort"))
+    since = _epoch(getattr(lane, "started", None))
+    if since is not None:
+        row["since"] = since
+    return row
+
+
+def _queued(item):
+    row = _known(item, ("title", "state", "why"))
+    waits = getattr(item, "wait_on", None)
+    if type(waits) is tuple:
+        row["wait_on"] = [name for name in waits if name is not None]
+    return row
 
 
 def values(found) -> dict:
@@ -39,17 +50,34 @@ def values(found) -> dict:
         queue = getattr(found, "queue_head", None)
         if type(queue) is tuple:
             out["queue_head"] = list(queue)  # unknown titles stay as None so positions keep their order
+        rows = getattr(found, "queue", None)
+        if type(rows) is tuple:
+            out["queue_rows"] = [_queued(row) for row in rows]
+        for key, kind in (("paused", bool), ("alive", bool), ("band", str), ("error", str)):
+            value = getattr(found, key, None)
+            if type(value) is kind:
+                out[key] = value
         return out
     except Exception:
         return {}
 
 
 def loader(path, clock, *, pano_dir=board.PANO_DIR):
-    """Return a no-argument callable that reads the board file at path with a fresh clock() time on each call."""
+    """Return a no-argument callable that reads the board file at path with a fresh clock() time on each call.
+
+    A read without an updated time after a good read returns the last good values marked unreadable.
+    """
+    last = {}
+
     def load() -> dict:
         try:
             now = clock()
         except Exception:
             now = None  # the reader marks an unknown time as stale
-        return values(board.read(path, now, pano_dir=pano_dir))
+        found = values(board.read(path, now, pano_dir=pano_dir))
+        if "updated" in found:
+            last.clear()
+            last.update(found)
+            return found
+        return {**last, "unreadable": True} if last else found
     return load

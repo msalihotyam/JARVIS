@@ -26,12 +26,14 @@ def _topic(topic_id, title, age, summary, current=False, needs_you=False):
 def _board():
     return {
         "state": "ok", "updatedLabel": "Çalışıyor · 2 dk önce", "lanesRunning": "2", "lanesMax": "4",
-        "readyLabel": "hazır bekleyen 3 dilim", "waiting": "1", "usagePct": 42, "planPct": 55, "limitPct": 95,
+        "readyLabel": "hazır bekleyen 3 dilim", "waiting": "", "usagePct": 42, "planPct": 55, "limitPct": 95,
         "usageLabel": "%42", "usageDetail": "plan çizgisi %55 · sıfırlanmada tahmin %70",
         "resetLabel": "sıfırlanma Pzt 11:00 · 3 gün kaldı", "todayCount": "5", "todayDetail": "",
-        "lanes": [{"id": "FACEDEMO1", "doing": "test koşuyor", "age": "4 dk"},
-                  {"id": "TALKDEMO2", "doing": "rapor yazıyor", "age": "12 dk"}],
-        "idleLabel": "2 hat boşta · sıradaki: FACEDEMO3", "plan": [], "summary": "",
+        "lanes": [{"id": "FACEDEMO1", "title": "bilinmiyor", "model": "bilinmiyor", "doing": "test koşuyor", "age": "4 dk"},
+                  {"id": "TALKDEMO2", "title": "bilinmiyor", "model": "bilinmiyor", "doing": "rapor yazıyor",
+                   "age": "12 dk"}],
+        "idleLabel": "2 hat boşta · sıradaki: FACEDEMO3", "staleMark": "", "readError": "", "conveyorLabel": "",
+        "queue": [], "plan": [], "summary": "",
     }
 
 
@@ -175,12 +177,14 @@ def _canvas():
         "f5_talk_available": {"composer": _composer(), "talkAvailable": True},
         "f6_konveyor_quota": {"pane": {"tab": "konveyor"}, "board": {
             **_board(), "updatedLabel": "Çalışıyor · 3 dk önce", "lanesMax": "8", "readyLabel": "hazır bekleyen 6 dilim",
-            "waiting": "0", "usagePct": 79, "planPct": 76, "usageLabel": "%79",
+            "usagePct": 79, "planPct": 76, "usageLabel": "%79",
             "usageDetail": "plan çizgisi %76 · sıfırlanmada tahmin %94",
             "resetLabel": "sıfırlanma Prş 22:00 · 20 sa kaldı", "todayCount": "14",
             "todayDetail": "dün 16 · önceki gün 17",
-            "lanes": [{"id": "TALKCORE1", "doing": "yazılıyor", "age": "18 dk"},
-                      {"id": "INT-TRAIN70", "doing": "CI bekliyor", "age": "28 dk"}],
+            "lanes": [{"id": "TALKCORE1", "title": "Konuşma çekirdeği", "model": "opus / high", "doing": "yazılıyor",
+                       "age": "18 dk"},
+                      {"id": "INT-TRAIN70", "title": "Entegrasyon", "model": "sonnet", "doing": "CI bekliyor",
+                       "age": "28 dk"}],
             "idleLabel": "6 hat boşta · sıradaki: BRAINPORT1",
             "plan": [{"label": label, "current": False} for label in ("TALKCORE1", "BRAINPORT1", "FACEMD1 · FACEGEO1", "N6")],
             "summary": "Yeni yüz ve beyin öne alındı. Büyük konuşma servisi parkta, küçük çekirdek sırada."}},

@@ -5,6 +5,9 @@ from jarvis.face import port, timefmt
 
 _MAX_COUNT = 2**53  # Board counts fit within the exact integer range of a QML number.
 _MAX_EPOCH = 4102444800  # Last epoch accepted by the time formatters.
+_UNKNOWN = "bilinmiyor"
+_STALE_AFTER = 300  # Seconds after which the board is marked "pano eski".
+_STATES = {"ready": "hazır", "waiting": "bekliyor"}
 
 
 def _get(values, key):
@@ -35,6 +38,10 @@ def _board_text(value, limit):
     if type(value) is str and len(value) <= port.MAX_TEXT_CHARS:
         return _clean(value, limit)
     return ""
+
+
+def _or_unknown(text):
+    return text if text.strip() else _UNKNOWN
 
 
 def _count_text(count):
@@ -75,10 +82,47 @@ def _lanes(values, now):
             continue
         since = _number(_get(lane, "since"), _MAX_EPOCH)
         age = timefmt.age(now - since) if now is not None and since is not None else ""
-        rows.append({"id": lane_id, "doing": _board_text(_get(lane, "doing"), 60), "age": _clean(age)})
+        model = " / ".join(text for text in (_board_text(_get(lane, key), 20) for key in ("model", "effort"))
+                           if text.strip())
+        rows.append({"id": lane_id, "title": _or_unknown(_board_text(_get(lane, "title"), 60)),
+                     "model": _or_unknown(model), "doing": _board_text(_get(lane, "doing"), 60),
+                     "age": _clean(age)})
         if len(rows) == 8:
             break
     return rows
+
+
+def _queue(values):
+    rows = []
+    if type(values) is not list:
+        return rows
+    for item in values:
+        if not isinstance(item, Mapping):
+            continue
+        state, waits = _get(item, "state"), _get(item, "wait_on")
+        names = [_board_text(name, 40) for name in waits[:3]] if type(waits) is list else []
+        names = [name for name in names if name.strip()]
+        wait = f"bekliyor: {', '.join(names)}" if names else _board_text(_get(item, "why"), 80)
+        rows.append({"title": _or_unknown(_board_text(_get(item, "title"), 60)),
+                     "state": _STATES.get(state, _UNKNOWN) if type(state) is str else _UNKNOWN,
+                     "wait": _clean(wait)})
+        if len(rows) == 8:
+            break
+    return rows
+
+
+def _conveyor_label(values):
+    alive = _get(values, "alive")
+    parts = [("canlı" if alive else "durmuş")] if type(alive) is bool else []
+    if _get(values, "paused") is True:
+        parts.append("duraklatıldı")
+    band = _board_text(_get(values, "band"), 40)
+    if band.strip():
+        parts.append(f"bant {band}")
+    error = _board_text(_get(values, "error"), 100)
+    if error.strip():
+        parts.append(f"hata: {error}")
+    return " · ".join(parts)
 
 
 def _idle_label(maximum, running, queue):
@@ -111,7 +155,7 @@ def to_face(values, now, tz=180) -> dict:
         "lanesRunning": _clean(_count_text(running)),
         "lanesMax": _clean(_count_text(maximum)),
         "readyLabel": _clean(f"hazır bekleyen {ready} dilim" if ready is not None else ""),
-        "waiting": _clean(_count_text(_count(_get(values, "waiting_for_salih")))),
+        "waiting": _clean(""),  # The board has no Salih-facing source (K41).
         "usagePct": min(usage, 100) if usage is not None else -1,
         "planPct": min(plan, 100) if plan is not None else -1,
         "limitPct": 95,
@@ -122,6 +166,11 @@ def to_face(values, now, tz=180) -> dict:
         "todayDetail": _clean(""),
         "lanes": _lanes(_get(values, "lanes"), now),
         "idleLabel": _clean(_idle_label(maximum, running, _get(values, "queue_head"))),
+        "staleMark": _clean("pano eski" if updated is not None and now is not None
+                            and now - updated > _STALE_AFTER else ""),
+        "readError": _clean("pano okunamadı" if _get(values, "unreadable") is True else ""),
+        "conveyorLabel": _clean(_conveyor_label(values)),
+        "queue": _queue(_get(values, "queue_rows")),
         "plan": [],
         "summary": _clean(""),
     }

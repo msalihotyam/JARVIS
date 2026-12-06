@@ -23,7 +23,7 @@ from tests.qml_contract import check_file
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 TK = as_qml_dict()
-CAPTIONS = ("HAT", "SENDEN BEKLEYEN", "HAFTALIK KOTA", "BUGÜN MAİN'E GİREN", "ŞU AN", "PLAN", "ÖZET")
+CAPTIONS = ("HAT", "HAFTALIK KOTA", "BUGÜN MAİN'E GİREN", "ŞU AN", "HAZIR KUYRUK", "PLAN", "ÖZET")
 PADS = ("leftPadding", "topPadding", "bottomPadding", "rightPadding")
 MIXED = 0                                           # Font.MixedCase
 
@@ -91,26 +91,25 @@ class Cila9BoardTests(board_mod.BoardTabTests):
         for got, want in ((x, TK["space_24"]), (y, TK["space_20"]), (w, board_mod.WIDTH - 2 * TK["space_24"])):
             self.near(got, want)
         self.assertEqual(self.ev(content, "spacing"), TK["space_20"])
-        hat, waiting = self.rect(self.one("tileHat")), self.rect(self.one("tileWaiting"))
-        self.near(hat[2], (w - TK["space_12"]) / 2)
-        self.near(waiting[2], hat[2])
-        self.near(waiting[0] - (hat[0] + hat[2]), TK["space_12"])
-        self.near(waiting[1], hat[1])
+        hat = self.rect(self.one("tileHat"))
+        self.assertEqual(self.items("tileWaiting"), [])   # K41 (FACECONVROWS1C): no waiting tile, HAT is full width
+        self.assertEqual(self.drawn("SENDEN BEKLEYEN"), [])
         quota = self.rect(self.one("tileQuota"))
-        self.near(quota[1] - (hat[1] + max(hat[3], waiting[3])), TK["space_12"])
-        for name in ("tileQuota", "tileToday"):
+        self.near(quota[1] - (hat[1] + hat[3]), TK["space_12"])
+        for name in ("tileHat", "tileQuota", "tileToday"):
             self.near(self.rect(self.one(name))[2], w)
-        for name in ("tileHat", "tileWaiting", "tileQuota", "tileToday"):
+        for name in ("tileHat", "tileQuota", "tileToday"):
             tile = self.rect(self.one(name))
-            caption = self.rect(self.drawn(CAPTIONS[("tileHat", "tileWaiting", "tileQuota", "tileToday").index(name)])[0])
+            caption = self.rect(self.drawn(CAPTIONS[("tileHat", "tileQuota", "tileToday").index(name)])[0])
             self.near(caption[0] - tile[0], TK["space_16"])
             self.near(caption[1] - tile[1], TK["space_14"])
         for name, gap in (("sectionNow", "space_8"), ("sectionPlan", "space_10"), ("sectionSummary", "space_6")):
             self.assertEqual(self.ev(self.one(name), "spacing"), TK[gap], name)
         rows = self.items("laneRow")
         self.assertEqual(len(rows), len(board_mod.FULL["lanes"]))
-        for row in rows:
-            self.assertEqual(row.height(), TK["size_control_min"])
+        for row in rows:                                     # FACECONVROWS1C: two lines, so min 44 or text + space_8
+            text = [c for c in row.childItems() if "Column" in c.metaObject().className()][0]
+            self.assertEqual(row.height(), max(TK["size_control_min"], text.height() + TK["space_8"]))
         self.quiet()
 
     def test_cila9_konveyor_headers(self):                    # acceptance 2, frame 6
@@ -144,7 +143,7 @@ class Cila9BoardTests(board_mod.BoardTabTests):
                 texts = self.texts()
                 for caption in ("ŞU AN", "PLAN", "ÖZET"):
                     self.assertNotIn(caption, texts)
-                for caption in CAPTIONS[:4]:
+                for caption in CAPTIONS[:3]:                   # the three tiles (no waiting tile, K41)
                     self.assertIn(caption, texts)
                 self.quiet()
         self.reload(dict(bare, idleLabel="1 hat boşta"))

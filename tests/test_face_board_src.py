@@ -19,17 +19,24 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 NOW = datetime.fromisoformat("2026-11-27T00:35:00+03:00")
 UPDATED = datetime.fromisoformat("2026-11-27T00:30:01+03:00")
 RESET = datetime.fromisoformat("2026-12-03T22:00:00+03:00")
-KEYS = {"lanes_running", "lanes_max", "waiting_for_salih", "ready_count", "today_passed", "usage_pct", "plan_pct",
-        "projected_pct", "reset_at", "updated", "stale", "lanes", "queue_head"}
-FULL = board.Board(lanes_running=2, lanes_max=8, waiting_for_salih=1, usage_pct=63, plan_pct=60.0, reset_at=RESET,
+KEYS = {"lanes_running", "lanes_max", "ready_count", "today_passed", "usage_pct", "plan_pct",
+        "projected_pct", "reset_at", "updated", "stale", "lanes", "queue_head",
+        "queue_rows", "paused", "alive", "band", "error", "unreadable"}
+FULL = board.Board(lanes_running=2, lanes_max=8, usage_pct=63, plan_pct=60.0, reset_at=RESET,
                    projected_pct=105.5, today_finished=9, today_passed=7,
                    lanes=(board.Lane("A1", "Örnek iş", "Kontrol"), board.Lane("A2", "Örnek iki", "Hazırlık")),
-                   queue_head=("Sonraki iş", None), updated=UPDATED, stale=False)
-FULL_VALUES = {"lanes_running": 2, "lanes_max": 8, "waiting_for_salih": 1, "today_passed": 7, "usage_pct": 63,
+                   queue_head=("Sonraki iş", None), updated=UPDATED, stale=False,
+                   queue=(board.Queued("Sonraki iş"), board.Queued(None)), paused=False, alive=True,
+                   band="normal", error="örnek hata")
+FULL_VALUES = {"lanes_running": 2, "lanes_max": 8, "today_passed": 7, "usage_pct": 63,
                "plan_pct": 60.0, "projected_pct": 105.5, "reset_at": RESET.timestamp(), "updated": UPDATED.timestamp(),
-               "stale": False, "lanes": [{"id": "A1", "doing": "Kontrol"}, {"id": "A2", "doing": "Hazırlık"}],
-               "queue_head": ["Sonraki iş", None]}
-GOOD = {"v": 1, "updated": "2026-11-27T00:30:01+03:00", "conveyor": {"lanes_max": 8},
+               "stale": False, "lanes": [{"id": "A1", "title": "Örnek iş", "doing": "Kontrol"},
+                         {"id": "A2", "title": "Örnek iki", "doing": "Hazırlık"}],
+               "queue_head": ["Sonraki iş", None],
+               "queue_rows": [{"title": "Sonraki iş"}, {}], "paused": False, "alive": True, "band": "normal",
+               "error": "örnek hata"}
+GOOD = {"v": 1, "updated": "2026-11-27T00:30:01+03:00", "conveyor": {"lanes_max": 8, "paused": False, "alive": True,
+                                                                   "band": "normal", "error": "örnek hata"},
         "usage": {"pct": 63, "plan_pct": 60.0, "reset_at": "2026-12-03T22:00:00+03:00", "projected_pct_at_reset": 105.5},
         "lanes": [{"id": "A1", "title": "Örnek iş", "activity": "Kontrol"},
                   {"id": "A2", "title": "Örnek iki", "activity": "Hazırlık"}],
@@ -83,8 +90,9 @@ class ValuesTests(Watched):
 
     def test_n2_full_shape_and_types_match_board_view_input(self) -> None:
         result = board_src.values(FULL)
-        self.assertEqual(KEYS - result.keys(), {"ready_count"})  # no board source
-        for key in ("lanes_running", "lanes_max", "waiting_for_salih", "today_passed"):
+        self.assertEqual(KEYS - result.keys(), {"ready_count", "unreadable"})  # no board source
+        self.assertNotIn("waiting_for_salih", result)  # K41: no source
+        for key in ("lanes_running", "lanes_max", "today_passed"):
             self.assertIs(type(result[key]), int, key)
         for key in ("usage_pct", "plan_pct", "projected_pct"):
             self.assertIn(type(result[key]), (int, float), key)
@@ -96,11 +104,11 @@ class ValuesTests(Watched):
         self.assertIs(type(result["queue_head"]), list)
         for lane in result["lanes"]:
             self.assertIs(type(lane), dict)
-            self.assertLessEqual(lane.keys(), {"id", "doing", "since"})
+            self.assertLessEqual(lane.keys(), {"id", "title", "model", "effort", "doing", "since"})
             self.assertNotIn("since", lane)  # board.Lane has no start time
         face = board_view.to_face(result, NOW.timestamp())
         self.assertEqual((face["state"], face["lanesRunning"], face["lanesMax"], face["waiting"], face["todayCount"]),
-                         ("ok", "2", "8", "1", "7"))
+                         ("ok", "2", "8", "", "7"))
         self.assertEqual([(r["id"], r["doing"]) for r in face["lanes"]], [("A1", "Kontrol"), ("A2", "Hazırlık")])
         self.assertIn("sıradaki: Sonraki iş", face["idleLabel"])
         self.assertTrue(face["resetLabel"])
@@ -111,6 +119,8 @@ class ValuesTests(Watched):
     def test_n1_each_missing_source_field_drops_only_its_key(self) -> None:
         emitted = {f.name: f.name for f in dataclasses.fields(board.Board)}
         emitted["today_finished"] = None  # not a board_view key
+        emitted["waiting_for_salih"] = None  # K41: never emitted
+        emitted["queue"] = "queue_rows"
         for field in dataclasses.fields(board.Board):
             if field.name == "stale":
                 continue
@@ -124,7 +134,7 @@ class ValuesTests(Watched):
     def test_n1_lane_without_id_or_doing_keeps_its_row_without_that_key(self) -> None:
         lanes = (board.Lane(None, "t", "Kontrol"), board.Lane("A2", "t", None), board.Lane(None, None, None))
         result = board_src.values(dataclasses.replace(FULL, lanes=lanes, queue_head=()))
-        self.assertEqual(result["lanes"], [{"doing": "Kontrol"}, {"id": "A2"}, {}])
+        self.assertEqual(result["lanes"], [{"title": "t", "doing": "Kontrol"}, {"id": "A2", "title": "t"}, {}])
         self.assertEqual(result["queue_head"], [])
         self.assertEqual(board_src.values(dataclasses.replace(FULL, lanes=()))["lanes"], [])
 
@@ -171,10 +181,22 @@ class LoaderTests(Watched):
         self.assertEqual(clock.calls, 0)
         result = self.watch(load)
         self.assertEqual(result, board_src.values(board.read(self.path, NOW, pano_dir=self.pano)))
-        expected = dict(FULL_VALUES, queue_head=["Sonraki iş"])
+        expected = dict(FULL_VALUES, queue_head=["Sonraki iş"], queue_rows=[{"title": "Sonraki iş"}])
         self.assertEqual(result, expected)
         self.watch(load)
         self.assertEqual(clock.calls, 2)  # a fresh time on every call
+
+    def test_broken_json_after_a_good_read_keeps_the_last_view_marked_unreadable(self) -> None:
+        load = board_src.loader(self.path, Clock(), pano_dir=self.pano)
+        good = load()
+        self.assertNotIn("unreadable", good)
+        for raw in (b"{", b"\xff", b"x" * (board.MAX_BYTES + 1)):
+            with self.subTest(raw=raw[:4]):
+                self.path.write_bytes(raw)
+                self.assertEqual(self.watch(load), {**good, "unreadable": True})
+        self.assertEqual(board_src.loader(self.path, Clock(), pano_dir=self.pano)(), {"stale": True})
+        self.path.write_text(json.dumps(dict(GOOD, extra={"x": 1}, out_now=[1])), encoding="utf-8")
+        self.assertEqual(load(), good)  # unknown fields are ignored
 
     def test_a1_the_clock_decides_stale_on_each_call(self) -> None:
         clock = Clock()
@@ -204,6 +226,14 @@ class LoaderTests(Watched):
 
 
 class StaticTests(unittest.TestCase):
+    def test_k41_no_attention_or_out_now_source_in_the_board_path(self) -> None:
+        from jarvis.face import pane_values
+        for module in (board, board_src, board_view, pane_values):
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            texts = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and type(n.value) is str]
+            with self.subTest(module=module.__name__):
+                self.assertEqual([t for t in texts if "attention" in t or "out_now" in t], [])
+
     def test_n3_no_write_mode_no_network_or_process_import(self) -> None:
         text = SOURCE.read_text(encoding="utf-8")
         tree = ast.parse(text)

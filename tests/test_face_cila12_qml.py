@@ -21,7 +21,7 @@ from jarvis.face import shot_samples  # noqa: E402
 from tests.adversarial import each, narrow_stdout  # noqa: E402
 
 CANVAS = sorted(n for n in shot_samples.samples() if re.fullmatch(r"f[1-7]_[a-z_]+", n))
-OLD_SHA = "8b88bea44d4f23bfac209189f304582f1f9f8aeab3b0a1dcd0a9fd2776d8b9ad"  # the 13 samples at base fbad4c4
+OLD_SHA = "aa18e1888b6c90bb4ee45bb5dc9974c92fa287487228458870e16b01ac126d28"  # the 13 samples; FACECONVROWS1BFIX: pane_konveyor board follows board_view shape
 LEAKS = re.compile(r"[A-Za-z]:[\\/]|[\\/]{2}[\w.?]|100\.|\d{8,}")
 K42 = re.compile(r"clipboard|\bTimer\s*\{|onPressAndHold|console\.log")
 
