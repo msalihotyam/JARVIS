@@ -104,6 +104,8 @@ class StopEngine:
         with self._lock:
             if job.id in self._jobs or job.id in self._conts:
                 return Refused("duplicate id")
+            if job.id in self._marks:  # a marked id never comes back, also not as a child: stop(id) must keep meaning that root
+                return Refused("stopped_root")
             if job.parent is None:
                 root = job.id
             elif job.parent in self._jobs:
@@ -126,8 +128,10 @@ class StopEngine:
         if not callable(cancel):
             return Refused("not callable")
         with self._lock:
-            if cont_id in self._jobs or cont_id in self._conts:
+            if cont_id in self._jobs or cont_id in self._conts or self._under(cont_id):  # a finished root id that still owns work, as in start()
                 return Refused("duplicate id")
+            if cont_id in self._marks:
+                return Refused("stopped_root")
             entry = self._jobs.get(job_id) if jr._id_ok(job_id) else None
             if entry is None:
                 return Refused("stopped_root" if jr._id_ok(job_id) and job_id in self._marks else "unknown job")

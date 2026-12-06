@@ -465,6 +465,7 @@ class FinishedAncestorTests(unittest.TestCase):
                     eng.start(job("retry", parent="r"))
                 eng.finish("r")
                 self.assertEqual(eng.start(job("r", parent="s")), js.Refused("duplicate id"))
+                self.assertEqual(eng.add_continuation("r", "s", lambda: js.CONFIRMED), js.Refused("duplicate id"))  # PSFIX3 review A5
                 res = eng.stop("r")
                 self.assertEqual((res.root, res.state, [o.id for o in res.items]), ("r", "stopped", ["retry"]))
                 self.assertEqual(eng.states(), {"s": "running", "retry": "stopped"})
@@ -495,29 +496,61 @@ class FinishedAncestorTests(unittest.TestCase):
         self.assertEqual(eng.add_continuation("c", "a", lambda: js.CONFIRMED), js.Refused("unknown job"))
         self.assertEqual(eng.states(), {})
 
+    def test_marked_id_never_comes_back(self):  # PSFIX3 F1: as child, as root, after a restart, as continuation id
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                store = FakeStore()
+                order, eng = [], engine(store, stoppers={"speech": lambda j: order.append(j.id) or js.CONFIRMED})
+                eng.start(job("s"))
+                eng.start(job("r"))
+                eng.stop("r")
+                eng.finish("r")
+                if restart:
+                    eng = engine(store, stoppers={"speech": lambda j: order.append(j.id) or js.CONFIRMED})
+                    eng.start(job("s"))
+                for again in (job("r", parent="s"), job("r")):
+                    self.assertEqual(eng.start(again), js.Refused("stopped_root"))
+                self.assertEqual(eng.add_continuation("r", "s", lambda: js.CONFIRMED), js.Refused("stopped_root"))
+                self.assertEqual(eng.start(job("g", parent="r")), js.Refused("stopped_root"))
+                self.assertEqual(eng.add_continuation("c", "r", lambda: js.CONFIRMED), js.Refused("stopped_root"))
+                del order[:]
+                res = eng.stop("r")
+                self.assertEqual((res.root, res.state, res.items, order), ("r", "stopped", (), []))
+                self.assertEqual(eng.states(), {"s": "running"})
+                self.assertEqual(store.marks, ["r"])  # the unrelated tree s was never marked
+
 
 class RaceTests(unittest.TestCase):
     def test_start_stop_race_leaves_nothing_running(self):
+        raced = 0
         for rep in range(200):
-            eng = engine()
+            admitted, marked = threading.Event(), threading.Event()
+            eng = engine(stoppers={"speech": lambda j, m=marked: m.set() or js.CONFIRMED})  # first stopper call = mark done
             eng.start(job("r"))
             first = eng.start(job("k-pre", parent="r"))  # at least one child registered before the stop
             gate = threading.Barrier(2)
-            seen, answers, errors = [], [], []
+            seen, answers, late, errors = [], [], [], []
 
             def starter():
                 try:
                     gate.wait()
                     for n in range(20):
-                        answers.append(eng.start(job(f"k{n}", parent="r")))
-                        if answers[-1] == js.Refused("stopped_root"):
-                            return
+                        answers.append((f"k{n}", eng.start(job(f"k{n}", parent="r"))))
+                        admitted.set()
+                        if answers[-1][1] == js.Refused("stopped_root"):
+                            break
+                    marked.wait(10)
+                    late.append(eng.start(job("k-late", parent="r")))  # after the mark: always refused
                 except Exception as exc:  # noqa: BLE001 - reported by the assert below
                     errors.append(exc)
+                finally:
+                    admitted.set()
 
             def stopper():
                 try:
                     gate.wait()
+                    if rep % 2 == 0:  # even reps: a racing child is admitted before the stop begins
+                        admitted.wait(10)
                     seen.append(eng.stop("r"))
                     seen.append(eng.states())
                 except Exception as exc:  # noqa: BLE001
@@ -533,11 +566,18 @@ class RaceTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertFalse(any(t.is_alive() for t in threads))
                 self.assertTrue(answers)
-                self.assertTrue(all(a is None or a == js.Refused("stopped_root") for a in answers), answers[:3])
+                self.assertTrue(all(a is None or a == js.Refused("stopped_root") for _, a in answers), answers[:3])
+                self.assertEqual(late, [js.Refused("stopped_root")])
                 self.assertEqual(seen[0].state, "stopped")
-                self.assertIn("k-pre", [o.id for o in seen[0].items])
+                stopped = {o.id for o in seen[0].items}
+                ins = {k for k, a in answers if a is None}
+                self.assertLessEqual({"k-pre", "r"} | ins, stopped)  # every child admitted before the mark is stopped
+                if rep % 2 == 0:
+                    self.assertIn("k0", ins)
+                raced += bool(ins)
                 self.assertNotIn("running", seen[1].values())
                 self.assertNotIn("running", eng.states().values())
+        self.assertGreaterEqual(raced, 100)
 
 
 class BoundaryTests(unittest.TestCase):
