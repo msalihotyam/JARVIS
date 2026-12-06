@@ -15,6 +15,7 @@ from jarvis.face import local_service as ls
 from jarvis.face import wire
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from jarvis.face.port import Command, validate
+from jarvis.talk_tg_media_work import TG_ENTRY
 from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_brain_runtime import Base
 from tests.test_face_local_service import Tick, text, until
@@ -75,12 +76,13 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(row_id)
         self.assertEqual(got, (row_id,))
 
-    def test_phone_turn_gets_no_entry_and_still_runs(self):  # Telegram, until TGMEDIAINDEX1
+    def test_phone_turn_gets_its_photo_bound_entry(self):  # Telegram, TGMEDIAINDEX1 acceptance 2
         inbox = Inbox()
         inbox.put({"id": "tg.42", "kind": "text", "text": "from phone"})
         svc = self.service(inbox)
         _, got = self.entry_of(svc, "from phone")
-        self.assertEqual(got, ())
+        self.assertEqual(got, ("in:pc:tg.42",))
+        self.assertEqual(got, (TG_ENTRY % 42,))  # the entry the media worker binds the photo to
         self.assertEqual(self.rig.stdins and len(self.rig.stdins), 1)
 
 

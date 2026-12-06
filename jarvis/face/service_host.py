@@ -205,8 +205,14 @@ class Host:
         if after > local_service.MAX_AFTER_MS:
             return StartFailure("local_service", "log_time")
         # TGMEDIAINDEX1 / K33: the one attachment index; the media worker adds, the brain's turn manifest reads
-        self._attach = talk_attach_index.AttachIndex(root / "data" / "talk_attachments",
-                                                     talk / "state" / "attachments.jsonl", p["wall"])
+        # TGMEDIAINDEX1FIX: intake refuses a missing store root, so it is made here; cannot -> no index (fail closed)
+        store = root / "data" / "talk_attachments"
+        try:
+            store.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            store = None
+        self._attach = None if store is None else talk_attach_index.AttachIndex(
+            store, talk / "state" / "attachments.jsonl", p["wall"])
         # one in-memory file store per service process; the sink puts "file" uploads into it
         # one queue for PC dictation and phone voice notes (one busy rule); no engine -> refused "no_engine"
         stt = p["dictation"](talk)

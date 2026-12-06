@@ -15,6 +15,7 @@ from jarvis import talk_tg_wire
 from jarvis.face import service_host
 from jarvis.talk_boundary import ABSENT, OK
 from tests import adversarial
+from tests import test_face_service_host as fsh
 from tests import test_talk_tg_media_work as tmw
 from tests.test_talk_attach_index import Clock
 
@@ -191,6 +192,35 @@ class RaceTest(Base):
         self.assertEqual([len(x) for x in loaded], [1] * 200)  # nothing lost
         self.assertEqual(len({x[0] for x in loaded}), 200)  # nothing doubled
         self.assertEqual((again.pending(DEV), again.pending("pc")), ((), ()))
+
+
+class FreshRootTest(tmw.Base):
+    """TGMEDIAINDEX1FIX F2: the real host makes the store root itself; no test pre-creates data/talk_attachments."""
+
+    def host(self):
+        parts, _state = fsh.fakes([])
+        host = service_host.build(self.root, fsh.config(remote_bind=fsh.REMOTE), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop)
+        return host
+
+    def test_fresh_root_host_binds_a_phone_photo(self):  # GERÇEK KURULUMLAR: the Predator service, acceptance 1
+        store = self.root / "data" / "talk_attachments"
+        self.assertFalse(store.exists())
+        host = self.host()
+        self.assertTrue(store.is_dir())
+        w = self.worker(tmw.Client(PNG), attach=host._attach)
+        rec = tmw.photo(1, size=len(PNG))
+        self.q.put(rec.message_id, rec)
+        self.assertTrue(w.step())
+        self.assertEqual(self.q.get(rec.message_id).state, "done")
+        self.assertEqual([(r.kind, r.device_id) for r in host._attach.for_entry("in:pc:tg.1")], [("png", DEV)])
+
+    def test_store_root_that_cannot_be_made_is_no_index_and_still_serves(self):  # fail closed
+        (self.root / "data").mkdir()
+        (self.root / "data" / "talk_attachments").write_bytes(b"")  # a file where the folder goes: mkdir raises
+        host = self.host()
+        self.assertIsNone(host._attach)
 
 
 class Ports:
