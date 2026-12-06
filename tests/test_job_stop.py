@@ -32,6 +32,25 @@ class FakeStore:
         return set(self.marks)
 
 
+class Bomb:
+    """Raises from every attribute lookup, call, comparison, hash and truth test."""
+
+    def __getattr__(self, name):
+        raise RuntimeError(name)
+
+    def __call__(self, *a):
+        raise RuntimeError("call")
+
+    def __eq__(self, other):
+        raise RuntimeError("eq")
+
+    def __hash__(self):
+        raise RuntimeError("hash")
+
+    def __bool__(self):
+        raise RuntimeError("bool")
+
+
 class Clock:
     """Injected clock: each read moves time by step."""
 
@@ -94,6 +113,43 @@ class InputContractTests(unittest.TestCase):
         self.assertIsNone(eng.start(job("r")))
         self.assertEqual(eng.add_continuation("c", "r", None), js.Refused("not callable"))
         self.assertEqual(eng.add_continuation("r", "r", lambda: 0), js.Refused("duplicate id"))
+
+    def test_no_public_function_raises(self):
+        """A7: every public entry point answers hostile input with a value, never an exception."""
+        weird = (*HOSTILE_TEXT, *HOSTILE_NUMBERS, None, "", [], {}, set(), object(), Bomb(), "speech", "r",
+                 jr.Job(Bomb(), "speech", "t", "running", None, True, 1, None),
+                 jr.Job("x", "speech", "t", "running", "r", Bomb(), 1, None))
+        eng = engine(stoppers={"speech": Bomb()})  # a callable that raises when called
+        self.assertIsNone(eng.start(job("r")))
+        answers = (type(None), js.Refused, js.StopResult, js.StopEngine)
+
+        def calm(fn, *args):
+            try:
+                out = fn(*args)
+            except Exception as exc:  # noqa: BLE001 - the contract under test
+                self.fail(f"{fn.__name__}{tuple(map(type, args))} raised {type(exc).__name__}")
+            self.assertIsInstance(out, answers)
+
+        def probe(v):
+            calm(js.make_engine, v)
+            calm(js.make_engine, FakeStore(), v)
+            calm(js.make_engine, FakeStore(), 5.0, v)
+            calm(eng.register, v, lambda j: js.CONFIRMED)
+            calm(eng.register, "dictation", v)
+            calm(eng.start, v)
+            calm(eng.add_continuation, v, "r", lambda: js.CONFIRMED)
+            calm(eng.add_continuation, "c", v, lambda: js.CONFIRMED)
+            calm(eng.add_continuation, "c2", "r", v)
+            calm(eng.finish, v)
+            calm(eng.stop, v)
+
+        each(self, weird, probe)
+        self.assertIsInstance(eng.states(), dict)
+        self.assertIsInstance(js.make_engine(Bomb()), js.Refused)  # attribute access itself raises
+        bad_clock = js.make_engine(FakeStore(), clock=Bomb())
+        bad_clock.register("speech", lambda j: js.CONFIRMED)
+        bad_clock.start(job("q"))
+        self.assertEqual(bad_clock.stop("q").state, "stop_failed")  # a raising clock is an answer, not an exception
 
     def test_job_cap(self):
         eng = engine()
@@ -198,6 +254,18 @@ class StopTests(unittest.TestCase):
             res = eng.stop("r")
             self.assertEqual((res.state, res.reason), ("stop_failed", "timeout"))
             self.assertEqual(res.items, (js.Outcome("a", "stop_failed", "timeout"), js.Outcome("r", "stopped", None)))
+        finally:
+            release.set()
+
+    def test_nan_or_backwards_clock_times_out(self):
+        release = threading.Event()
+        try:
+            for clock in (lambda: float("nan"), Clock(-1.0)):
+                eng = js.make_engine(FakeStore(), clock=clock)
+                eng.register("speech", lambda j: release.wait() and js.CONFIRMED)
+                eng.start(job("r"))
+                res = eng.stop("r")
+                self.assertEqual((res.state, res.reason), ("stop_failed", "timeout"))
         finally:
             release.set()
 

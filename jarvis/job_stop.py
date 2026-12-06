@@ -53,9 +53,9 @@ def make_engine(store, limit=DEFAULT_LIMIT, clock=time.monotonic):
     """A StopEngine over store with the marks it already holds, or Refused."""
     if not _limit_ok(limit):
         return Refused("bad limit")
-    if not callable(clock) or not callable(getattr(store, "append", None)):
-        return Refused("bad argument")
-    try:
+    try:  # a hostile store may raise from attribute access itself, not only from load()
+        if not callable(clock) or not callable(getattr(store, "append", None)):
+            return Refused("bad argument")
         marks = store.load()
     except Exception:
         marks = None
@@ -249,7 +249,7 @@ class StopEngine:
         threading.Thread(target=run, name="job-stop", daemon=True).start()
         began = self._clock()
         while not done.wait(_POLL):
-            if self._clock() - began >= self._limit:
+            if not 0 <= self._clock() - began < self._limit:  # nan or a clock running backwards times out too
                 return "stop_failed", "timeout"
         return _answer(box[0] if box else _RAISED)
 
