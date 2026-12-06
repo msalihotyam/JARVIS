@@ -6,6 +6,9 @@ JOBSTOP1 engine. Kinds and their stop paths:
   speech         Speaker.speak_stop(device); speech_stopper()
   send_to_phone  cancel only before sending started, then "already_sent"
   dictation, phone_media  no cancel path: stoppable=False -> "not_stoppable"
+Wrappers at the service setup point: BrainTurns (brain port), Dictations (transcription
+queue), PhoneSends (Telegram client of the phone sender); they pass the wrapped object's
+own answers and exceptions through.
 Public functions never raise; a refusal is this module's Refused(reason).
 """
 
@@ -202,25 +205,52 @@ def speech_stopper(speaker, sources):
 
 
 class BrainTurns:
-    """The brain port, each ask() a brain_turn job; stoppable when the runner has cancel()."""
+    """The brain port, each ask() a brain_turn job; stoppable when the runner has cancel().
+
+    The runner's cancel() ends whatever call is running, so the stopper cancels only while
+    its own job is the live turn, and a second turn is answered "busy" before it reaches
+    the runner (the port answers the same while one call runs)."""
+
+    _RESERVED = object()  # an ask between its check and its begin(): never a job id
 
     def __init__(self, port, sources):
         self._port, self._sources = port, sources
+        self._lock = threading.Lock()  # never held while taking the Sources or engine lock
+        self._live = None
         try:
             cancel = getattr(getattr(port, "_runner", None), "cancel", None)
         except Exception:
             cancel = None
+        self._cancel = cancel
         self._stoppable = callable(cancel)
-        if self._stoppable:
-            sources.register("brain_turn", lambda job: js.CONFIRMED if cancel() is True else Refused("not_running"))
-        else:
-            sources.register("brain_turn", _not_stoppable)
+        sources.register("brain_turn", self._stop if self._stoppable else _not_stoppable)
+
+    def _stop(self, job):
+        with self._lock:  # ask() clears _live before end(): a stale or other turn's stop never cancels
+            if self._live is None or self._live != job.id:
+                return Refused("not_running")
+            return js.CONFIRMED if self._cancel() is True else Refused("not_running")
+
+    def _busy(self):
+        try:
+            return brain_port.Failure("busy", brain_port.FAILURES["busy"], self._port.counters())
+        except Exception:
+            return Refused("busy")
 
     def ask(self, text, entry=""):
         """The port's answer (Reply/Failure), or Refused; never raises."""
+        if self._stoppable:
+            with self._lock:
+                if self._live is not None:
+                    return self._busy()
+                self._live = self._RESERVED
         job_id = self._sources.begin("brain_turn", text, stoppable=self._stoppable)
         if isinstance(job_id, Refused):
+            self._release()
             return job_id
+        if self._stoppable:
+            with self._lock:
+                self._live = job_id
         try:
             if not entry:
                 got = self._port.ask(text)
@@ -230,7 +260,98 @@ class BrainTurns:
                 except TypeError:
                     got = self._port.ask(text)
         except Exception:
-            self._sources.end(job_id, False)
-            return Refused("brain_error")
+            got = Refused("brain_error")
+        self._release()
         self._sources.end(job_id, type(got) is brain_port.Reply)
+        return got
+
+    def _release(self):
+        if self._stoppable:
+            with self._lock:
+                self._live = None
+
+
+class Dictations:
+    """The transcription queue, each accepted upload a dictation job until its result is final.
+
+    Same shape as the queue (submit/result/forget/close). The view polls result() for at most
+    `limit` ids, so older jobs end "failed" when a newer one pushes them out."""
+
+    def __init__(self, transcriber, sources, limit):
+        self._inner, self._sources, self._limit = transcriber, sources, max(1, limit)
+        self._lock = threading.Lock()
+        self._jobs = {}  # upload id -> job id, insertion order
+
+    def submit(self, body):
+        got = self._inner.submit(body)
+        if not (type(got) is str and len(got) == 32 and set(got) <= set("0123456789abcdef")):
+            return got  # a refusal (the sink's own id rule): no job
+        job_id = self._sources.begin("dictation", "dictation", stoppable=False)
+        if isinstance(job_id, Refused):
+            return got  # the upload stands; only its record is missing
+        with self._lock:
+            ended = [self._jobs.pop(got)] if got in self._jobs else []
+            self._jobs[got] = job_id
+            while len(self._jobs) > self._limit:
+                ended.append(self._jobs.pop(next(iter(self._jobs))))
+        for old in ended:
+            self._sources.end(old, False)
+        return got
+
+    def _finish(self, blob_id, ok):
+        if type(blob_id) is not str:
+            return
+        with self._lock:
+            job_id = self._jobs.pop(blob_id, None)
+        if job_id is not None:
+            self._sources.end(job_id, ok)
+
+    def result(self, blob_id):
+        try:
+            got = self._inner.result(blob_id)
+            status = getattr(got, "status", None)
+        except BaseException:
+            self._finish(blob_id, False)  # the view drops an id whose result raised: never polled again
+            raise
+        if status != "pending":
+            self._finish(blob_id, status == "done")
+        return got
+
+    def forget(self, blob_id):
+        self._finish(blob_id, False)  # cleared before its result: never polled again
+        forget = getattr(self._inner, "forget", None)
+        return forget(blob_id) if callable(forget) else None
+
+    def close(self):
+        with self._lock:
+            ended, self._jobs = list(self._jobs.values()), {}
+        for job_id in ended:
+            self._sources.end(job_id, False)  # the closed queue drops its results: never final
+        close = getattr(self._inner, "close", None)
+        return close() if callable(close) else None
+
+
+class PhoneSends:
+    """The Telegram client, each call() a send_to_phone job titled by the method (no message text).
+
+    A stop before the call starts means it is never sent (Refused: the sender reads "failed");
+    the client's own answer and exceptions pass through unchanged."""
+
+    def __init__(self, client, sources):
+        self._client, self._sources = client, sources
+
+    def call(self, method, body):
+        job_id = self._sources.begin("send_to_phone", method, stoppable=True)
+        if isinstance(job_id, Refused):
+            return job_id
+        gate = self._sources.sending(job_id)
+        if gate is not None:
+            self._sources.end(job_id, False)
+            return gate
+        try:
+            got = self._client.call(method, body)
+        except BaseException:
+            self._sources.end(job_id, False)
+            raise
+        self._sources.end(job_id, type(got).__name__ == "Ok")  # the client's result class, by name
         return got

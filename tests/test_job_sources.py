@@ -8,7 +8,6 @@ import unittest
 
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
-from jarvis import job_stop as js
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -216,6 +215,154 @@ class NegativeTest(Base):
         self.assertEqual(len(marks), 200)
 
 
+ID1, ID2, ID3 = "a" * 32, "b" * 32, "c" * 32
+
+
+class Result:
+    def __init__(self, status):
+        self.status = status
+
+
+class Queue:
+    """Fake talk_stt.Transcriber: submit answers the next id; result answers by id."""
+
+    def __init__(self, ids=(ID1, ID2, ID3)):
+        self.ids, self.status, self.calls = list(ids), {}, []
+
+    def submit(self, body):
+        return self.ids.pop(0)
+
+    def result(self, blob_id):
+        if self.status.get(blob_id) == "boom":
+            raise RuntimeError("x")
+        return Result(self.status.get(blob_id, "pending"))
+
+    def forget(self, blob_id):
+        self.calls.append(("forget", blob_id))
+
+    def close(self):
+        self.calls.append(("close",))
+
+
+class Ok:
+    pass
+
+
+class Client:
+    def __init__(self, answer=None, boom=False):
+        self.calls, self.answer, self.boom = [], answer, boom
+
+    def call(self, method, body):
+        self.calls.append(method)
+        if self.boom:
+            raise OSError("net")
+        return self.answer if self.answer is not None else Ok()
+
+
+class FastPort:
+    """Answers at once; its runner counts cancel() calls."""
+
+    def __init__(self):
+        self._runner, self.cancels = self, 0
+
+    def cancel(self):
+        self.cancels += 1
+        return True
+
+    def ask(self, text):
+        return "answer"
+
+
+class WrapperTest(Base):
+    """JOBSRC1FIX: the service-setup wrappers (F1) and the brain stopper bound to its call (F2)."""
+
+    def states(self, kind):
+        return [j.state for j in self.sources.jobs() if j.kind == kind]
+
+    def test_stop_after_the_turn_ended_does_not_cancel(self):
+        port = FastPort()
+        turns = src.BrainTurns(port, self.sources)
+        self.assertEqual(turns.ask("q"), "answer")
+        job = self.sources.jobs()[-1]
+        self.assertEqual(turns._stop(job), src.Refused("not_running"))
+        self.assertEqual(port.cancels, 0)
+        self.assertEqual(self.record(job.id).state, "failed")  # a non-Reply answer
+
+    def test_second_turn_is_busy_and_its_stop_spares_the_live_one(self):
+        port = Port()
+        turns = src.BrainTurns(port, self.sources)
+        out = []
+        t = threading.Thread(target=lambda: out.append(turns.ask("first")))
+        t.start()
+        self.assertTrue(port.asked.wait(10))
+        self.assertEqual(turns.ask("second"), src.Refused("busy"))  # the fake port has no counters()
+        self.assertEqual(len(self.sources.jobs()), 1)
+        stale = type("J", (), {"id": "other"})()
+        self.assertEqual(turns._stop(stale), src.Refused("not_running"))
+        self.assertFalse(port._runner.cancelled.is_set())
+        self.assertEqual(self.sources.stop(self.sources.jobs()[-1].id).state, "stopped")
+        t.join(10)
+        self.assertEqual(out, ["cancelled"])
+
+    def test_dictation_upload_is_a_job_until_its_result_is_final(self):
+        queue = Queue()
+        d = src.Dictations(queue, self.sources, 16)
+        self.assertEqual((d.submit(b"1"), d.submit(b"2"), d.submit(b"3")), (ID1, ID2, ID3))
+        self.assertEqual(self.states("dictation"), ["running"] * 3)
+        self.assertEqual(d.result(ID1).status, "pending")
+        queue.status.update({ID1: "done", ID2: "failed"})
+        d.result(ID1)
+        d.result(ID2)
+        d.forget(ID3)
+        self.assertEqual(self.states("dictation"), ["done", "failed", "failed"])
+        self.assertEqual([j.title for j in self.sources.jobs()], ["dictation"] * 3)  # no transcript text
+        d.close()
+        self.assertEqual(queue.calls, [("forget", ID3), ("close",)])
+
+    def test_dictation_negative_paths(self):
+        refused = src.Dictations(type("Q", (), {"submit": lambda self, b: src.Refused("no_engine")})(),
+                                 self.sources, 16)
+        self.assertEqual(refused.submit(b"x"), src.Refused("no_engine"))
+        self.assertEqual(src.Dictations(Queue(["A" * 32]), self.sources, 16).submit(b"x"), "A" * 32)
+        self.assertFalse(self.sources.jobs())  # neither a refusal nor a bad id is a job
+        queue = Queue()
+        d = src.Dictations(queue, self.sources, 2)
+        d.submit(b"1"), d.submit(b"2"), d.submit(b"3")
+        self.assertEqual(self.states("dictation"), ["failed", "running", "running"])  # pushed out of view
+        queue.status[ID2] = "boom"
+        with self.assertRaises(RuntimeError):
+            d.result(ID2)
+        self.assertEqual(self.states("dictation"), ["failed", "failed", "running"])
+        d.result(ID1), d.result(None), d.forget(None)  # untracked ids change nothing
+        self.assertEqual(self.states("dictation"), ["failed", "failed", "running"])
+        d.close()  # the closed queue never answers again: no job stays running
+        self.assertEqual(self.states("dictation"), ["failed", "failed", "failed"])
+        self.assertEqual(queue.calls[-1], ("close",))
+
+    def test_phone_send_is_a_job_titled_by_its_method(self):
+        client = Client()
+        sends = src.PhoneSends(client, self.sources)
+        self.assertIsInstance(sends.call("sendMessage", {"text": "secret"}), Ok)
+        self.assertEqual(self.states("send_to_phone"), ["done"])
+        self.assertEqual(self.sources.jobs()[-1].title, "sendMessage")
+        refused = type("Refused", (), {})()
+        self.assertIs(src.PhoneSends(Client(refused), self.sources).call("sendMessage", {}), refused)
+        with self.assertRaises(OSError):
+            src.PhoneSends(Client(boom=True), self.sources).call("sendPhoto", {})
+        self.assertEqual(self.states("send_to_phone"), ["done", "failed", "failed"])
+
+    def test_phone_send_stopped_before_the_call_is_never_sent(self):
+        client = Client()
+        self.sources.sending = lambda job_id: (self.sources.stop(job_id), src.Refused("stopped"))[1]
+        got = src.PhoneSends(client, self.sources).call("sendMessage", {})
+        self.assertEqual(got, src.Refused("stopped"))
+        self.assertEqual(client.calls, [])
+        self.assertEqual(self.states("send_to_phone"), ["stopped"])
+        broken = src.make(self.dir, clock=lambda: float("nan"))
+        self.assertEqual(src.PhoneSends(client, broken).call("sendMessage", {}), src.Refused("clock_error"))
+        self.assertEqual(client.calls, [])
+
+
 class StaticTest(unittest.TestCase):
     def test_imports_and_wiring(self):
         text = (ROOT / "jarvis" / "job_sources.py").read_text("utf-8")
@@ -224,6 +371,8 @@ class StaticTest(unittest.TestCase):
         host = (ROOT / "jarvis" / "face" / "service_host.py").read_text("utf-8")
         self.assertEqual(host.count("job_sources.BrainTurns("), 1)
         self.assertEqual(host.count("job_sources.make("), 1)
+        self.assertEqual(host.count("job_sources.Dictations("), 1)
+        self.assertEqual(host.count("job_sources.PhoneSends("), 1)
 
 
 if __name__ == "__main__":
