@@ -1571,6 +1571,82 @@ def validate_slice(s):
     return None
 
 
+TEKINC_MAX = 1 << 20  # TEKINC1: build/orch/tekinc.jsonl is orchestrator input; a bigger file turns the trial off
+TEKINC_OTHER = {"CLREV": "CDX", "CDX": "CLREV"}
+TEKINC_MISSED = ("missed_blocker", "missed_major", "missed_minor")
+TEKINC_FIX_RE = re.compile(r"(?i)fix|-ps|redo")
+TEKINC_DENY_RE = re.compile(  # identity/key/pairing/gate, brain, Telegram, redaction, card/approval, infra, conveyor
+    r"(?i)^(scripts|\.github|\.claude|build|data)/|^tests/adversarial\.py$|^jarvis/(brain_|talk_tg|telegram_)"
+    r"|talk_redact|card|approv|(^|[/_])gate|(^|/)pair|keystore|identity|durations"
+    r"|(^|/)(net_server|net_client|wire|devices)\.py$")
+
+
+def _tekinc_const(x):
+    raise ValueError(f"{x} is not strict JSON")
+
+
+def tekinc_scope(s, files):
+    """TEKINC1: a T1 product slice whose every granted and changed file is in the trial; FIX, -PS and redo
+    slices, stacks and any other chain keep today's double review."""
+    try:
+        paths = [*s.get("files", []), *files]
+        return (s.get("tier") == "T1" and s.get("chain") == ["CLREV", "CDX", "INT"] and not s.get("stack")
+                and isinstance(s.get("id"), str) and not TEKINC_FIX_RE.search(s["id"])
+                and not CHAIN_SUFFIX_RE.search(s["id"]) and bool(paths)
+                and all(isinstance(p, str) and not (protected_path(p) or codex_veto(p) or a18_refused(p)
+                                                    or TEKINC_DENY_RE.search(p.replace("\\", "/")))
+                        for p in paths))
+    except (AttributeError, TypeError, KeyError):
+        return False
+
+
+def tekinc_reviewer(s, ln):
+    """TEKINC1: the provider opposite the writer (Codex wrote -> CLREV, Claude wrote -> CDX); None otherwise."""
+    w = ln.get("worker") or s.get("worker") or "claude"
+    return {"codex": "CLREV", "claude": "CDX"}.get(w) if isinstance(w, str) else None
+
+
+def tekinc_state(root):
+    """TEKINC1: (trial on, why), read per decision. Off when build/orch/tekinc_off exists, tekinc.jsonl is over
+    1 MiB, unreadable or has a bad line (each skipped and counted; any one turns the trial off), or the first
+    20 sampled rows missed a blocker or two majors."""
+    orch = root / "build" / "orch"
+    try:
+        if (orch / "tekinc_off").exists():
+            return False, "build/orch/tekinc_off exists"
+        p = orch / "tekinc.jsonl"
+        if not p.exists():
+            return True, "0 sampled rows"
+        if p.stat().st_size > TEKINC_MAX:
+            return False, "tekinc.jsonl over 1 MiB"
+        raw = p.read_bytes()
+        text = raw.decode("utf-8") if len(raw) <= TEKINC_MAX else None
+    except (OSError, UnicodeDecodeError) as e:
+        return False, f"tekinc.jsonl unreadable: {type(e).__name__}"
+    if text is None:
+        return False, "tekinc.jsonl over 1 MiB"
+    rows, bad = [], 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line, parse_constant=_tekinc_const)
+        except (ValueError, RecursionError):
+            row = None
+        if not isinstance(row, dict) or not all(
+                row.get(k) is None or (type(row.get(k)) is int and row[k] >= 0) for k in TEKINC_MISSED):
+            bad += 1
+            continue
+        rows.append(row)
+    if bad:
+        return False, f"tekinc.jsonl corrupt: {bad} bad line(s) skipped"
+    first = rows[:20]
+    b, m = (sum(r.get(k) or 0 for r in first) for k in TEKINC_MISSED[:2])
+    if b >= 1 or m >= 2:
+        return False, f"auto-stop: missed_blocker={b} missed_major={m} in the first {len(first)} sampled rows"
+    return True, f"{len(rows)} sampled rows"
+
+
 def chain_report(ln):
     """CONVCHAIN1FIXA: a lane's report text, None if it has none; a read that fails otherwise
     (a locked file) raises, so chain_walk defers instead of refusing for good."""
@@ -6221,6 +6297,10 @@ class Conveyor:
                            (m["key"] for m in ap["train_ready"])):
                     ap.pop("train_cap", None)  # the failed combination is drained: full trains again
                 kind = "TRAIN-LANDED"
+                for k in keys:  # TEKINC1: a sampled slice gets its second review only after its train landed
+                    tr = ap.get("chain", {}).get(k)
+                    if isinstance(tr, dict) and isinstance(tr.get("tekinc"), dict) and tr["tekinc"].get("sample"):
+                        tr["tekinc"]["landed"] = om
             elif om != open_["start"]:
                 kind = "TRAIN-INVALID"  # CAS lost: rebuilt from the same ready set, nothing blamed
             elif st is None or st in ("GREEN", CI_PENDING):
@@ -6372,6 +6452,14 @@ class Conveyor:
         commits = [*stack, sha]
         return rc == 0 and [x.split() for x in out.splitlines()] == [[c, p] for c, p in zip(commits, [rb, *commits])]
 
+    def tekinc_on(self, ap):
+        """TEKINC1: the trial state, read per decision; an auto-stop is evented once as "tekinc_off"."""
+        on, why = tekinc_state(self.root)
+        if not on and why.startswith("auto-stop") and not ap.get("tekinc_stopped"):
+            ap["tekinc_stopped"] = self.now()
+            self.event("tekinc_off", reason=why)
+        return on
+
     def chain_step(self, s, ln, lanes, ap, ids):
         """One source slice: None (nothing to do, or its next step written) or why it is refused."""
         src = s["id"]
@@ -6384,17 +6472,24 @@ class Conveyor:
         key = f"{src}@{sha}"
         chain = ap.get("chain", {})
         rec = chain.get(key)
-        wanted = [f"{x}-{src}" for x in s["chain"]]
+        tk = rec.get("tekinc") if isinstance(rec, dict) else None  # TEKINC1: the recorded plan outlives the switch
+        if tk is not None and not (isinstance(tk, dict) and tk.get("reviewer") in TEKINC_OTHER):
+            return f"malformed chain record {key}"
+        plan = [tk["reviewer"], "INT"] if tk else s["chain"]
+        wanted = [f"{x}-{src}" for x in plan]
         done = []
         if key in chain:
             done = rec.get("steps") if isinstance(rec, dict) else None
             if (not isinstance(done, list) or not done or done != wanted[:len(done)]
                     or not isinstance(rec.get("at"), (int, float))):
                 return f"malformed chain record {key}"
-        if len(done) >= len(wanted):
+        post = len(done) >= len(wanted)  # TEKINC1: a sampled slice's second review, after its train landed
+        if post and not (tk.get("sample") is True and "second" not in tk and SHA_RE.fullmatch(str(tk.get("landed")))
+                         and isinstance(tk.get("files"), list) and all(isinstance(p, str) for p in tk["files"])
+                         if tk else False):
             return None
         polish = []  # U1RULE1/U1RULE2B: (step, MINOR/NIT line) of a T1/T2 chain, checked against its files below
-        for d in done:  # every earlier step, so the INT stands on all of its reviews
+        for d in [] if post else done:  # every earlier step, so the INT stands on all of its reviews
             prev = lanes.get(d)
             if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
                 return None  # not dispatched yet, still running, or its report changed after the decision
@@ -6412,18 +6507,26 @@ class Conveyor:
                 return f'{d} report needs exactly one "FINDINGS: none" line'
             if d.startswith("CDX-") and not chain_codex_ran(text):
                 return f"{d} report does not prove Codex ran"
-        step = s["chain"][len(done)]
+        step = TEKINC_OTHER[tk["reviewer"]] if post else plan[len(done)]
         nid = f"{step}-{src}"
-        main, files = self.chain_verify(s, ln, sha)
+        main, files = (tk["landed"], list(tk["files"])) if post else self.chain_verify(s, ln, sha)
         if main is None:
             return files
+        if not done and not tk and tekinc_scope(s, files):  # TEKINC1: one review by the provider opposite the writer
+            rev = tekinc_reviewer(s, ln)
+            if rev and self.tekinc_on(ap):
+                n = ap.get("tekinc_count")
+                n = (n if type(n) is int and n >= 0 else 0) + 1
+                tk = {"reviewer": rev, "n": n, "sample": n % 4 == 0, "files": list(files)}
+                plan, step = [rev, "INT"], rev
+                nid = f"{step}-{src}"
         if any(a18_refused(p) for p in files):  # SEEDGUARD1 A18
             return "touches build/conveyor/notes/ or .claude/: refused before INT"
         if polish and chain_strict(s.get("tier"), files):
             return f"{polish[0][0]} report has a finding line"
         if nid in lanes or nid in ids or self.find_report(nid):
             return f"{nid} already exists"
-        if step == "CLREV" and self.load_pace()[0].get("prescreen") is not False:  # PRESCREEN2
+        if step == "CLREV" and not post and self.load_pace()[0].get("prescreen") is not False:  # PRESCREEN2
             held = self.prescreen_gate(s, src, sha, ln, files, main, ap, ids, lanes)
             if held:
                 return held
@@ -6468,7 +6571,7 @@ class Conveyor:
         new = {"id": nid, "title": f"{step} of {src}", "tier": s["tier"], "model": model, "effort": effort,
                "route": route,
                "files": ["@main-checkout"] if step == "INT" else [f"build/reports/{nid}.md"],
-               "depends_on": [done[-1] if done else src], "prompt": f"build/conveyor/prompts/{nid}.md"}
+               "depends_on": [done[-1] if done and not post else src], "prompt": f"build/conveyor/prompts/{nid}.md"}
         if step != "INT":  # KONTROLLISTE1R: the review checklist matches what the source slice changed
             new["source_files"] = list(s.get("files", []))
         if s.get("approved") is True:  # the orchestrator approved the chain with its source slice
@@ -6498,16 +6601,33 @@ class Conveyor:
                 return "build/orch/POLISH.md not writable"
         # TRAIN1: with the train on (pace.json "train", default on) the checked INT is not dispatched
         # per slice: the slice joins the ready set and chain_train lands it with others in one INT
+        if post:  # TEKINC1: one sample row; the orchestrator fills the missed_* counts
+            row = json.dumps({"slice": src, "reviewer": tk["reviewer"], "second": step, "missed_blocker": None,
+                              "missed_major": None, "missed_minor": None})
+            tj = self.root / "build" / "orch" / "tekinc.jsonl"
+            try:
+                tj.parent.mkdir(parents=True, exist_ok=True)
+                old = tj.read_bytes() if tj.exists() else b""
+                with tj.open("a", encoding="utf-8", newline="\n") as f:
+                    f.write(("\n" if old and not old.endswith(b"\n") else "") + row + "\n")
+            except OSError:
+                return "build/orch/tekinc.jsonl not writable"
         train = step == "INT" and self.load_pace()[0].get("train") is not False
         if not train:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if not self.write_atomic(dest, text):
                 raise OSError(f"{new['prompt']} not written")
         record = {"steps": done + [nid], "at": rec["at"] if rec else self.now()}
+        if tk:  # TEKINC1: a sample keeps its finished steps and records its second review
+            record = dict(rec, tekinc=dict(tk, second=nid)) if post else dict(record, tekinc=tk)
         event = dict(src=src, step=step, id=nid, sha=sha)
+        if tk:
+            event["tekinc"] = f"TEKINC1 sample: second review {step} after the train" if post else tk["reviewer"]
         if polish:  # U1RULE2B: the event names the tier whose MINOR/NIT lines went to POLISH.md
             event["polish"] = f"{s['tier']}: {len(polish)} MINOR/NIT line(s) to build/orch/POLISH.md"
-        if step == "INT" and "CDX" not in s["chain"]:  # non-T2 only (validate_slice)
+        if step == "INT" and tk:
+            record["g3"] = event["g3"] = f"low-risk exception: single {tk['reviewer']} review (TEKINC1 trial)"
+        elif step == "INT" and "CDX" not in s["chain"]:  # non-T2 only (validate_slice)
             record["g3"] = event["g3"] = ("low-risk exception: separate-session review" if "CLREV" in s["chain"]
                                           else "low-risk exception: no review")
         if train:
@@ -6524,6 +6644,8 @@ class Conveyor:
         else:
             ap["chain_slices"] = ap.get("chain_slices", []) + [new]
         ap.setdefault("chain", {})[key] = record
+        if tk and not done:
+            ap["tekinc_count"] = tk["n"]
         self.chain_pending.append(event)
         return None
 
