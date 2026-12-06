@@ -439,6 +439,11 @@ class TestChecklistRealWording(unittest.TestCase):
             "CK01 OK., CK05 OK,",
             "CK01 OK,CK05 OK",
             "CK01 OK (see CK05), CK05 OK",
+            "CK01 OK (x, CK05), CK05 OK",  # KONTROLLISTE3FIX: an id cross-reference after a comma is free text
+            "CK01 OK (see CK09, CK11), CK05 OK",
+            "CK01 OK (CK05,CK09), CK05 OK",
+            "CK01 OK (a, CK05-related; b, CK05.), CK05 OK",
+            "CK05 NA (see CK09, CK11), CK01 OK",
             "CK01 OK, CK05 NA (no byte path, no file, nothing)",
             "CK01 OK, CK05 NA no byte path, no file",
             "CK01 OK, CK05 NA: no byte path",
@@ -461,8 +466,21 @@ class TestChecklistRealWording(unittest.TestCase):
             "CK01 OK, CK05 OKAY": "bad CHECKLIST entry",
             "CK01 OK, CK05 NAH no": "bad CHECKLIST entry",
             "CK01 OK, CK05": "bad CHECKLIST entry",
-            "CK01 OK (x, CK05), CK05 OK": "bad CHECKLIST entry",  # an id glued to a comma never hides in free text
             "CK01 OK, CK\uff105 OK, CK05 OK": "bad CHECKLIST entry",
+            # KONTROLLISTE3FIX: an id after a comma that did not split, then a space, the end or an answer, is refused
+            "CK01 OK, CK05\u00a0OK, CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK, CK05\tOK, CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK, CK05\u2003NA (x), CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK, CK05\u200bOK, CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK, CK05\u200bNA (x), CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK\uff0c CK05 OK, CK05 OK": "bad CHECKLIST entry",
+            "CK01 OK (x), CK05": "bad CHECKLIST entry",
+            "CK01 OK, CK05 OK, CK05: NA (x)": "bad CHECKLIST entry",
+            "CK01 OK, CK05 OK, CK05=NA (x)": "bad CHECKLIST entry",
+            "CK01 OK, CK05 OK, CK05/NA (x)": "bad CHECKLIST entry",
+            "CK01 OK, CK05 OK, CK01⁠: NA": "bad CHECKLIST entry",
+            "CK01 OK, CK05 OK, ck01 NA (x)": "bad CHECKLIST entry",
+            "CK01 OK, CK05 OK, CK01_na": "bad CHECKLIST entry",
             "CK01 OK " + "x" * checklist.MAX_LINE + ", CK05 OK": CAPPED,
         }
         adversarial.each(self, list(cases), lambda e: self.assertEqual(self.line(e), cases[e]))

@@ -152,7 +152,9 @@ MAX_LINE = 4096
 # KONTROLLISTE3: an entry is an id, OK or NA, then free text; strict ASCII, a fullwidth or zero-width id never matches
 _ENTRY_RE = re.compile(r"(CK[0-9]{2}) (OK|NA)(?!\w)(.*)", re.S)  # "OK." and "OK (x)" pass, "OKAY" does not
 _SPLIT_RE = re.compile(r", *(?=CK[0-9]{2} )")  # only a comma before an id token ends an entry
-_HIDDEN_ID_RE = re.compile(r",\s*CK[0-9]{2}")  # on the folded text: a comma before an id that did not split
+# on the folded text: a comma before an id that did not split, followed by a space, the end or an answer
+# after punctuation ("CK05: NA", "ck05=ok"; Cf chars fold away); "(see CK09, CK11)" is a cross-reference and passes
+_HIDDEN_ID_RE = re.compile(r",\s*CK[0-9]{2}(?=\s|$|[\W_]*(?:OK|NA)(?!\w))", re.I)
 _BLOCK_ID_RE = re.compile(r"(CK[0-9]{2}): ")
 # The ÖZDENETİM block header: the word starts the line (after optional markdown markers) and ends there
 # or before a non-word char, so the word inside an NA reason, in prose or with a Turkish suffix is not a header.
