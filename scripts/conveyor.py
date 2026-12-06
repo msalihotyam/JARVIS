@@ -2172,6 +2172,22 @@ class Conveyor:
         self.save_pager(p)
 
     # ---- reports ------------------------------------------------------
+    def ctl_tick(self):
+        """CONVCTLAPPLY1 (K49): apply the window's control requests; receipts go to the board."""
+        import conveyor_ctl
+        lanes = None
+
+        def queued(sid):  # ready queue: not running and not finished
+            nonlocal lanes
+            if lanes is None:
+                lanes = self.load_lanes()
+            return sid not in lanes and not self.find_report(sid)
+
+        def gates():  # only asked when a request would raise the pace
+            return {"breaker": bool(self.breaker), "usage": self.usage, "usage_hold": bool(self.usage_hold),
+                    "pace_closed": not self.max_lanes or self.pace_gate(self.load_lanes(), "opus") is not None}
+        return conveyor_ctl.tick(self.root, int(self.now()), gates, queued=queued)
+
     def find_report(self, name, since=0.0, cwd=None):
         """Newest <name>.md with a STATUS line, written at/after `since`, in the
         canonical build/reports, any .claude/worktrees/*/build/reports or the lane cwd."""
@@ -5437,6 +5453,8 @@ class Conveyor:
         found = self.find_report(sid)
         if found:
             return found[1]
+        if s.get("held") is True:
+            return "held: window"  # CONVCTLAPPLY1: hold_slice from the window
         if sid in getattr(self, "lint_ids", ()) and (why := self.backlog_lint(s, ids, lanes)):
             return "held: " + why  # CONVLINT: never dispatched, the others still are
         if s["tier"] == "T2" and s.get("approved") is not True:
@@ -8462,6 +8480,8 @@ class Conveyor:
                 except Exception as e:  # never the text
                     with contextlib.suppress(Exception):
                         self.event("night_run", state="error", error=type(e).__name__)
+                with contextlib.suppress(Exception):
+                    self.ctl_tick()  # CONVCTLAPPLY1: window control requests, never raises
             try:
                 if owned:
                     self.note_pass(ok)
