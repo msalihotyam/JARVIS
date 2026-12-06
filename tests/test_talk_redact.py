@@ -1,9 +1,11 @@
 """TALKREDACT2: whole-message replace when any secret marker is present."""
 
 import ast
+import functools
 import pathlib
 import tempfile
 import time
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -455,8 +457,81 @@ def _held(text):
     return result.flagged and result.text == FIXED_LINE and "unter2" not in result.text
 
 
+# Base rule oracle: _skeleton_char and _complement as they were before TALKREDACT3
+# (3a60d9f), pinned verbatim so "nothing held before is shown now" is testable.
+@functools.lru_cache(maxsize=None)
+def _base_skeleton_char(c):
+    tr = talk_redact
+    if tr._category(c) in tr._DROP:
+        return "\x01"
+    if not c.isalpha():
+        return c
+    base = "".join(x for x in unicodedata.normalize("NFKD", c)
+                   if tr._category(x) not in tr._DROP).translate(tr._LOOKALIKE)
+    if base.isascii() and base.isalpha():
+        return base.lower()
+    return "\x00" if tr._latin(c) else "\x02"
+
+
+def _base_complement(text):
+    tr = talk_redact
+    s = tr._IGNORABLE.sub("", text).replace("İ", "i")
+    s = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", s).casefold())
+    if not s.isascii():
+        s = s.translate({ord(c): _base_skeleton_char(c) for c in set(s) if not c.isascii()})
+    size = len(s)
+    for word in tr._SKELETON_WORDS:
+        pos, scanned, tail = 0, -1, -1
+        while match := word.search(s, pos):
+            if not scanned <= match.end() <= tail:
+                scanned = match.end()
+                stop = tr._TAIL_STOP.search(s, scanned)
+                tail = stop.start() if stop else size
+            if tail < size and not tr._CLEAN_FOLLOW.match(s, tail):
+                return True
+            pos = match.start() + 1
+    return False
+
+
+def _strengthening_corpus():
+    """One block per defect-class variant; yields (variant, text)."""
+    visible = (":", "=", "%3a", " ", "\t", "_", "-", ".", "")
+    odd = ("", "\U000f0000", "\ud800", "͸", "￿")  # Co/Cs/Cn: skeleton change
+    words = TABLE_WORDS + ("şifreniz", "Parola", "pаssword", "tоken",
+                           "ｐａｓｓｗｏｒｄ")
+    for word in words:
+        mid = len(word) // 2
+        for x in SPLITTERS + odd:
+            yield "split", word[:mid] + x + word[mid:] + "hunter2"
+            yield "split_spaced", word[:mid] + x + word[mid:] + " hunter2"
+            yield "tail", word + x + "hunter2"
+            yield "tail_prose", "the " + word + x + " Hunter2 ok"
+            yield "ordering", "hunter2" + x + word
+            yield "truncation", word[:mid] + x
+            yield "raw", x
+        for sep in visible + BREAKS:
+            for cased in (word, word.upper(), word.title()):
+                yield "separator_case", cased + sep + "hunter2"
+            yield "ordering_twice", word + sep + word + sep + "hunter2"
+            yield "truncation_end", "my " + word + sep
+    yield "empty", ""
+
+
 class CanonicalViewTableTests(unittest.TestCase):
     """TALKREDACT3: a keyword split or glued by hidden chars is held whole."""
+
+    def test_strengthening_only_base_holds_still_hold(self):
+        # Acceptance 3: every text the base rule held is still held (old held => new held).
+        corpus = list(_strengthening_corpus())
+        with mock.patch.object(talk_redact, "_complement", _base_complement):
+            base_held = {text for _, text in corpus if _held(text)}
+        new_held = {text for _, text in corpus if _held(text)}
+        shown = sorted({(variant, ascii(text)[:80]) for variant, text in corpus
+                        if text in base_held and text not in new_held})
+        self.assertEqual(shown, [])
+        variants = {variant for variant, text in corpus if text in base_held}
+        self.assertGreaterEqual(len(variants), 8, variants)  # the oracle holds in each block
+        self.assertGreater(len(new_held), len(base_held))  # oracle is not the new rule
 
     def _leaks(self, texts):
         return [ascii(t) for t in texts if not _held(t)]
