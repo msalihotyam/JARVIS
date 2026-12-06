@@ -528,13 +528,15 @@ class HostileAnswerTests(_Base):
                        {"job": "a" * 32, "state": "done", "ready": 0, "error": "e" * 41},
                        {"job": "a" * 32, "state": "done", "ready": 0, "error": None, "x": 1}),  # SPEAKPORT1: null or a non-speech shape
             "jobs": (None, "x", 1, [], {}, {"skipped": 0}),  # FACEJOBS1: an explicit null or a non-JOBVIEW1 value
+            "speech_available": (None, 0, 1, "x", []),  # FACESPEAKBIND1A: a view flag, bool or absent
         }
         self.assertEqual(set(shapes), set(face_port.ViewModel.__slots__))
         cases = []
         for field, values in shapes.items():
             cases += [{**good, "view": {**good["view"], field: v}} for v in values]
             if field not in ("transcripts", "board", "remaining", "topics", "topic_switch", "recap",
-                             "draft_chips", "phone_ready", "speech", "jobs"):  # the optional keys (FACEPORTGAP3)
+                             "draft_chips", "phone_ready", "speech", "jobs",
+                             "speech_available"):  # the optional keys (FACEPORTGAP3)
                 cases.append({**good, "view": {k: v for k, v in good["view"].items() if k != field}})
         cases += [{**good, "view": {**good["view"], "extra": 1}}, {**good, "extra": 1}, {**good, "view": []},
                   {k: v for k, v in good.items() if k != "boot"}, {k: v for k, v in good.items() if k != "view"}]

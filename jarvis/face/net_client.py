@@ -22,6 +22,8 @@ VIEW_TIMEOUT = 30  # long poll: the server holds GET /view for wire.VIEW_WAIT_SE
 CALL_TIMEOUT = 10
 BACKOFF_MAX = 30
 _CHUNK = 64 * 1024
+MAX_SPEECH_BYTES = 2 * 1024 * 1024  # FACEPLAYQT1's cap (speak_out_qt.MAX_BYTES), enforced by _read while reading
+_SPEECH_REFUSED = {404: "gone", 410: "gone", 409: "not_ready", 429: "busy"}  # FACESPEAKBIND1A: never retried
 _AUTH_HEADER = "Authorization"
 _AUTH_SCHEME = "Bearer "
 _LOOPBACK = "127.0.0.1"  # net_server.LOOPBACK, compared as the exact string: the only peer the server calls local
@@ -212,6 +214,30 @@ class RemoteService:
             return self._unpair(key)
         refusal, blob_id = _decoded(wire.decode_blob_response, answer)
         return refusal or blob_id
+
+    def fetch_speech(self, job, index):
+        """FACESPEAKBIND1A: one speech chunk of this device's job as bytes, or a Refusal; never raises.
+        One GET, no retry, no cache: the bytes are only returned, never kept, written or logged."""
+        try:
+            if type(job) is not str or type(index) is not int or not 0 <= index <= 255:
+                return face_port.Refusal("malformed")
+            route = "/blob/out/speech/%s/%d" % (job, index)
+            if wire.parse_outbox_path(route) != ("speech", job, index):  # 32 lowercase hex, before any request
+                return face_port.Refusal("malformed")
+            with self._lock:
+                key = self._key
+            if key is None:
+                return face_port.Refusal("unpaired")
+            status, data = self._call("GET", route, None, {}, MAX_SPEECH_BYTES, CALL_TIMEOUT, key)
+            if status == wire.STATUS_OK:
+                return data
+            if status == wire.STATUS_UNAUTHORIZED:
+                return self._unpair(key)
+            return face_port.Refusal(_SPEECH_REFUSED.get(status, "status"))
+        except ServiceUnavailable as exc:
+            return face_port.Refusal(exc.args[0])
+        except Exception:  # noqa: BLE001 - a hostile answer or transport is a refusal, never an exception
+            return face_port.Refusal("unreachable")
 
     def pair(self, code, name):
         """(device_id, key) and the service is paired, Refusal("unpaired") on a refused code, or ServiceUnavailable."""

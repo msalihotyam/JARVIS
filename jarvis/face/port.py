@@ -162,7 +162,8 @@ DROPPED = {"transcripts": 0}  # bad transcript entries present() dropped; the ca
 DROPPED.update(board=0, remaining=0, topics=0)  # pane values present() had to clean (FACEPORTGAP3)
 DROPPED.update(topic_switch=0, recap=0)  # non-bool view flags present() turned into False (FACETOPICCMD1B)
 DROPPED.update(jobs=0)  # a jobs value that is not JOBVIEW1 output, turned into None (FACEJOBS1)
-_FLAGS = ("topic_switch", "recap")
+DROPPED.update(speech_available=0)  # FACESPEAKBIND1A: a non-bool speech flag, turned into False
+_FLAGS = ("topic_switch", "recap", "speech_available")
 _PANES = (
     ("board", pane_values.board, pane_values.is_canonical_board),
     ("remaining", pane_values.remaining, pane_values.is_canonical_remaining),
@@ -232,6 +233,7 @@ class ViewModel(_Record):
     __slots__ = (
         "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
         "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready", "speech", "jobs",
+        "speech_available",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -239,6 +241,7 @@ class ViewModel(_Record):
         "topic_switch": False, "recap": False, "draft_chips": (), "phone_ready": False,
         "speech": None,  # VIEWDEV1: an empty private place; SPEAKPORT1 fills it
         "jobs": None,  # FACEJOBS1: JOBVIEW1 output as is; None = no job source, nothing drawn
+        "speech_available": False,  # FACESPEAKBIND1A: True only when the service built a Speaker; shared
     }
 
     def __init__(self, *args, **kwargs):
@@ -396,7 +399,8 @@ def _pane(name, value, normalize, canonical):
 
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
-            board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None):
+            board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None,
+            speech_available=False):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
@@ -418,7 +422,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
         open_cards = frozenset(r.card_id for r in rows if r.buttons)
         given = {"board": board, "remaining": remaining, "topics": topics}
         panes = [_pane(name, given[name], normalize, canonical) for name, normalize, canonical in _PANES]
-        flags = {"topic_switch": topic_switch, "recap": recap}
+        flags = {"topic_switch": topic_switch, "recap": recap, "speech_available": speech_available}
         for name in _FLAGS:
             if type(flags[name]) is not bool:  # identity: an int 1 or a bool subclass is not True
                 DROPPED[name] += 1

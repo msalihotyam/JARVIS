@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_speak_fetch.RemoteFetchTests": 1.0, "tests.test_face_speak_fetch.LocalFetchTests": 1.0, "tests.test_face_speak_fetch.SpeechFlagTests": 1.0, "tests.test_face_speak_fetch.FetchRaceTests": 2.0, "tests.test_face_speak_fetch.NoDiskTests": 1.0}}

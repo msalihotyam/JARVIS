@@ -253,7 +253,8 @@ _PANES = (
     ("topics", port.is_canonical_topics),
     ("jobs", port.is_canonical_jobs),  # FACEJOBS1: None (no job source) is the default, never written
 )
-_FLAGS = ("topic_switch", "recap", "phone_ready")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B): written only when True
+_FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
+# FACESPEAKBIND1A): written only when True
 _OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 

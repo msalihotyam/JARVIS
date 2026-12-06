@@ -274,7 +274,8 @@ class LocalService:
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
-                             topic_switch=self._focus is not None, jobs=self._job_pane())
+                             topic_switch=self._focus is not None, jobs=self._job_pane(),
+                             speech_available=self._speaker is not None)
         cfg = config(max_pc, budget)
         if cfg.refused:
             raise ValueError("bad max_pc / budget")
@@ -343,6 +344,26 @@ class LocalService:
         finally:
             self.outbox.release("local")
         return (200, data) if type(data) is bytes else (face_outbox.status(data), b"")
+
+    def fetch_speech(self, device, job, index):
+        """FACESPEAKBIND1A: device's own speech chunk as bytes, or a Refusal; never raises, never on disk.
+        Another device's job is Refusal("gone"), the same answer as a missing one (the outbox owner check)."""
+        try:
+            if not (is_device(device) is True and type(job) is str and len(job) == 32
+                    and all(c in "0123456789abcdef" for c in job)
+                    and type(index) is int and 0 <= index <= face_outbox.MAX_INDEX):
+                return Refusal("malformed")
+            if self.outbox.acquire(device) is not True:
+                return Refusal("busy")
+            try:
+                data = self.outbox.get(device, "speech", job, index)
+            finally:
+                self.outbox.release(device)
+            if type(data) is bytes:
+                return data if len(data) <= face_outbox.ITEM_CAP else Refusal("too_large")
+            return Refusal("not_ready" if getattr(data, "reason", None) == "not_ready" else "gone")
+        except Exception:  # noqa: BLE001 - a broken outbox answers like a missing chunk
+            return Refusal("gone")
 
     def devices(self):
         """VIEWDEV1C: the device ids holding a private layer, so a prune needs no per-Server cache."""
@@ -628,7 +649,8 @@ class LocalService:
         pane = self._pane or {}
         vm = present(_entries(self._model), {"ring": ring}, None, self._mode, self._window, link=link,
                      board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
-                     topic_switch=self._focus is not None, recap=False, jobs=self._job_pane())
+                     topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
+                     speech_available=self._speaker is not None)  # FACESPEAKBIND1A: shared, not private
         if type(vm) is ViewModel:
             self._view = vm
         return vm
