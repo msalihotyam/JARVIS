@@ -292,6 +292,24 @@ class CheckTests(Base):
         self.assertNotIn("owned_directory: jarvis/face/port.py",
                          sg.check(decl(), ["jarvis/face/port.py"], root).reasons)
 
+    def test_new_extensionless_refused(self):
+        # CLREV-SPECGUARD2FIX2 F1: a missing extensionless "(new)" entry owns everything below it by prefix
+        root = self.root(overrides={"jarvis/face/port.py": "x = 1\n", "LICENSE": "x\n"})
+        cases = {"jarvis/face/newpkg (new)": "jarvis/face/newpkg", "jarvis/newpkg (new)": "jarvis/newpkg",
+                 "tests/test_tuicrash (new)": "tests/test_tuicrash",
+                 "dev/n6/acceptance/SHA256SUMS (new)": "dev/n6/acceptance/SHA256SUMS",
+                 "jarvis\\face\\newpkg (new)": "jarvis/face/newpkg", "  Jarvis/Face/NewPkg   (new) ": "Jarvis/Face/NewPkg",
+                 "newtop (new)": "newtop", ".github (new)": ".github", "docs/.hidden (new)": "docs/.hidden"}
+        for entry, name in cases.items():
+            with self.subTest(entry=entry):
+                self.refused(sg.check(decl(), [entry], root), "owned_directory: " + name)
+                self.refused(sg.check(decl(), ["docs/x.md (new)", entry], root), "owned_directory: " + name)
+        self.refused(sg.check(decl(), ["jarvis/face/newpkg.py (new)"], root), "guard_missing: face_shell.allow")
+        self.assertNotIn("owned_directory: jarvis/face/newpkg.py",
+                         sg.check(decl(), ["jarvis/face/newpkg.py (new)"], root).reasons)
+        self.assertTrue(sg.check(decl(), ["LICENSE"], root).ok)
+        self.assertTrue(sg.check(decl(), ["docs/fresh.md (new)"], root).ok)
+
     def test_owned_link_refused(self):
         # SPECGUARD2FIX2 F2 probe: a link inside the root named jarvis/face/port.py by an unguarded path and passed
         root = self.root(overrides={"jarvis/face/port.py": "x = 1\n"})
