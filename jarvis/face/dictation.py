@@ -134,6 +134,14 @@ class DictationService:
         except Exception:
             return False
 
+    def devices(self):
+        """VIEWDEV1C: inner's devices holding a private layer; () when it keeps none or fails."""
+        try:
+            devices = getattr(self._inner, "devices", None)
+            return tuple(devices()) if callable(devices) else ()
+        except Exception:
+            return ()
+
     def send(self, command, device=""):
         if type(command) is not dict or command.get("name") != "transcript_clear":
             return self._inner.send(command, device=device)

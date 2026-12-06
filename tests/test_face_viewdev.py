@@ -7,11 +7,11 @@ import threading
 import unittest
 from pathlib import Path
 
-from jarvis.face import dictation, net_server, port, wire
+from jarvis.face import devices, dictation, net_server, port, wire
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 from tests.test_face_local_service import Brain, Tick
-from tests.test_face_net_server import TAIL, Harness, req
+from tests.test_face_net_server import NOW, TAIL, FakeConn, Harness, req
 
 ATT = "att_" + "1" * 16
 CHIP = port.Chip("a.txt", 10, "file", attachment_id=ATT)
@@ -187,6 +187,118 @@ class GateTests(unittest.TestCase):
         for name in ("b", "local"):
             self.assertEqual(len(seen[name]), 200)
             self.assertTrue(all(s == 200 and ATT.encode() not in body for s, body in seen[name]), name)
+
+    # VIEWDEV1C: a revoke through a second Registry on the same root stands in for the CLI process,
+    # so the in-process revoke hook cannot hide the other paths.
+    def revoke_elsewhere(self, device_id):
+        self.assertTrue(devices.Registry(self.h.registry.path.parents[2]).revoke(device_id).revoked)
+
+    def test_a_command_only_device_layer_is_forgotten_on_prune(self):  # V1: never in _views
+        self.assertEqual(self.h.ask(req("POST", "/command", DETACH, key=self.a[1]))[0], 200)
+        self.assertNotIn(self.a[0], self.h.server._views)
+        self.revoke_elsewhere(self.a[0])
+        self.assertEqual(self.get(self.b)[0], 200)
+        self.assertNotIn(self.a[0], self.svc._private)
+
+    def test_an_in_process_revoke_forgets_at_once(self):  # V2: no request needed
+        self.assertEqual(self.get(self.a)[0], 200)
+        self.assertIsNotNone(self.h.registry.revoke(self.a[0]))
+        self.assertNotIn(self.a[0], self.h.server._views)
+        self.assertNotIn(self.a[0], self.svc._private)
+
+    def test_a_prune_on_one_server_forgets_a_layer_only_the_other_server_saw(self):  # V3
+        remote = net_server.Server(self.svc, self.h.registry, net_server.LOOPBACK, 0, (), self.h.sink, None,
+                                   view_wait=0, poll=0, clock=lambda: NOW, monotonic=lambda: 0.0,
+                                   sleep=lambda _s: None, log=lambda _l: None)
+        conn = FakeConn(req("GET", "/view?since=0", key=self.a[1]))
+        remote.handle_connection(conn, TAIL)
+        self.assertTrue(conn.sent.startswith(b"HTTP/1.1 200 "))
+        self.assertIn(self.a[0], remote._views)
+        self.assertNotIn(self.a[0], self.h.server._views)
+        self.revoke_elsewhere(self.a[0])
+        self.assertEqual(self.get(self.b)[0], 200)  # the loopback server prunes
+        self.assertNotIn(self.a[0], self.svc._private)
+        self.assertNotIn(self.a[0], remote._views)
+
+    def test_a_revoked_device_own_request_forgets_its_layer(self):  # V4: 401 comes before any prune
+        self.assertEqual(self.get(self.a)[0], 200)
+        self.revoke_elsewhere(self.a[0])
+        self.assertEqual(self.get(self.a)[0], 401)
+        self.assertNotIn(self.a[0], self.h.server._views)
+        self.assertNotIn(self.a[0], self.svc._private)
+
+    def test_a_long_poll_in_flight_ends_401_and_never_re_adds(self):  # V5
+        h = Harness(self, service=self.svc, view_wait=60, poll=0.01)
+        self.addCleanup(h.server._stop.set)
+        device, key = h.pair("c")
+        self.svc._private[device] = {"draft_chips": (CHIP,)}
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        version = json.loads(body)["version"]
+        polling, got = threading.Event(), []
+        view = self.svc.view
+
+        def watched(*args):
+            polling.set()
+            return view(*args)
+        self.svc.view = watched
+        thread = threading.Thread(target=lambda: got.append(h.ask(req("GET", f"/view?since={version}", key=key))))
+        thread.start()
+        self.assertTrue(polling.wait(5))
+        devices.Registry(h.registry.path.parents[2]).revoke(device)
+        thread.join(5)
+        h.server._stop.set()
+        thread.join(5)
+        self.assertEqual(got, [(401, b"")])
+        self.assertNotIn(device, h.server._views)
+        self.assertNotIn(device, self.svc._private)
+
+    def test_hostile_service_keys_never_raise_or_forget_a_live_device(self):  # V6
+        forgotten = []
+        self.svc.forget = forgotten.append
+        self.svc.devices = lambda: [*bad_devices(), self.b[0], self.h.local[0], port.LOCAL_DEVICE, self.a[0]]
+        self.assertEqual(self.get(self.b)[0], 200)
+        self.assertEqual(forgotten, [])
+
+        def broken():
+            raise RuntimeError("devices")
+        self.svc.devices = broken
+        self.assertEqual(self.get(self.b)[0], 200)
+        self.revoke_elsewhere(self.a[0])
+        self.svc.devices = lambda: [self.a[0]]
+        self.h.registry.list = lambda: devices.Refusal("registry_unreadable")
+        self.assertEqual(self.get(self.b)[0], 200)
+        self.assertEqual(forgotten, [])  # an unreadable registry forgets nothing
+
+    def test_a_raising_revoke_callback_does_not_break_revoke(self):  # V7
+        def boom(_device):
+            raise RuntimeError("callback")
+        self.h.registry.on_revoke(boom)
+        self.h.registry.on_revoke(boom)
+        self.assertTrue(self.h.registry.revoke(self.a[0]).revoked)
+        self.assertNotIn(self.a[0], self.svc._private)
+        self.assertEqual(self.get(self.a)[0], 401)
+
+    def test_a_cache_only_entry_on_the_other_server_is_forgotten(self):  # review R4: no private layer
+        remote = net_server.Server(self.svc, self.h.registry, net_server.LOOPBACK, 0, (), self.h.sink, None,
+                                   view_wait=0, poll=0, clock=lambda: NOW, monotonic=lambda: 0.0,
+                                   sleep=lambda _s: None, log=lambda _l: None)
+        remote.handle_connection(FakeConn(req("GET", "/view?since=0", key=self.a[1])), TAIL)
+        self.assertIn(self.a[0], remote._views)
+        self.svc._private.pop(self.a[0], None)
+        self.revoke_elsewhere(self.a[0])
+        self.assertEqual(self.get(self.b)[0], 200)  # the loopback server prunes
+        self.assertNotIn(self.a[0], remote._views)
+
+    def test_a_device_paired_while_prune_lists_is_never_forgotten(self):  # review R5: stale list() race
+        stale = self.h.registry.list()
+        c = self.h.pair("c")
+
+        def racing():  # c pairs and is seen after list() read the file
+            self.svc._private[c[0]] = {"draft_chips": (CHIP,)}
+            return stale
+        self.h.registry.list = racing
+        self.assertEqual(self.get(self.b)[0], 200)
+        self.assertIn(c[0], self.svc._private)
 
 
 class WireTests(unittest.TestCase):

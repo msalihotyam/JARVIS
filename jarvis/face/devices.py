@@ -147,6 +147,7 @@ class Registry:
         self.path = Path(root) / "talk" / "state" / "devices.json"
         self._code: _Code | None = None
         self._mutex = threading.Lock()  # one pair/issue at a time, so parallel guesses cannot pass the attempt cap
+        self._on_revoke = []  # VIEWDEV1C: every Server sharing this registry forgets a revoked device's state
 
     def __repr__(self) -> str:
         return f"Registry({str(self.path)!r})"
@@ -283,16 +284,28 @@ class Registry:
         return found["id"]
 
     def revoke(self, device_id):
+        """Mark device_id revoked; then (VIEWDEV1C) every on_revoke callback hears it, outside the file lock."""
         with self._locked():
             records = self._load()
             if records is None:
                 return Refusal("registry_unreadable")
-            for record in records:
-                if type(device_id) is str and record["id"] == device_id:
-                    record["revoked"] = True
-                    self._write(records)
-                    return _device(record)
-            return Refusal("unknown_device")
+            found = next((r for r in records if type(device_id) is str and r["id"] == device_id), None)
+            if found is None:
+                return Refusal("unknown_device")
+            found["revoked"] = True
+            self._write(records)
+        self.gone(device_id)
+        return _device(found)
+
+    def on_revoke(self, callback):
+        """VIEWDEV1C: callback(device_id) runs on each revoke through this object and on each gone()."""
+        self._on_revoke.append(callback)
+
+    def gone(self, device_id):
+        """Tell every on_revoke callback device_id is no longer paired. A raising callback never stops the rest."""
+        for callback in tuple(self._on_revoke):
+            with contextlib.suppress(Exception):
+                callback(device_id)
 
     def list(self):
         records = self._load()
