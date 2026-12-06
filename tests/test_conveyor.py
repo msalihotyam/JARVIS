@@ -13847,5 +13847,50 @@ class TestChecklistChain(unittest.TestCase):
         self.assertNotIn("source_files", new)
 
 
+class TestCtlApply(Base):
+    """CONVCTLAPPLY1-PS: Conveyor.ctl_tick wiring and the "held: window" hold."""
+
+    def ctl_req(self, k, action, **kw):
+        folder = self.root / "talk" / "state" / "conveyor_requests"
+        folder.mkdir(parents=True, exist_ok=True)
+        rid = f"{k:032x}"
+        created = int(self.t) - 10
+        rec = {"v": 1, "id": rid, "action": action, "slice": None, "n": None, "origin": "local", "device": None,
+               "created": created, "expires": created + 600, "expect": "2026-12-06T10:00:00Z", **kw}
+        (folder / f"{rid}.json").write_text(json.dumps(rec), encoding="utf-8")
+        return rid
+
+    def ids(self):
+        return [s["id"] for s in json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]]
+
+    def test_ctl_tick_applies_and_gates(self):
+        from unittest import mock
+        self.backlog({"id": "A"}, {"id": "B"})
+        rid = self.ctl_req(1, "prio_up", slice="B")
+        out = self.c.ctl_tick()
+        self.assertEqual([(r["id"], r["result"]) for r in out], [(rid, "applied")])
+        self.assertEqual(self.ids(), ["B", "A"])
+        self.assertEqual(self.c.ctl_tick(), [])  # same id: never again
+        self.report("A", "PASS")  # finished: no longer in the ready queue
+        self.ctl_req(2, "hold_slice", slice="A")
+        self.assertEqual(self.c.ctl_tick()[0]["reason"], "not_in_queue")
+        (self.base / "PAUSE").write_text("pencere: x", encoding="utf-8")
+        self.c.breaker = {"reason": "x", "since": self.t}
+        self.c.usage = 10
+        self.ctl_req(3, "resume")
+        with mock.patch.object(self.c, "pace_gate", return_value=None):
+            self.assertEqual(self.c.ctl_tick()[0]["reason"], "breaker_open")
+        self.assertTrue((self.base / "PAUSE").exists())
+
+    def test_held_slice_shows_held_window_and_is_not_picked(self):
+        self.backlog({"id": "A", "held": True}, {"id": "B"})
+        slices = json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+        choice, view = self.c.pick_slice(slices, {}, set())
+        self.assertEqual(view["A"], "held: window")
+        self.assertNotEqual((choice or {}).get("id"), "A")
+        slices[0].pop("held")
+        self.assertNotEqual(self.c.pick_slice(slices, {}, set())[1]["A"], "held: window")
+
+
 if __name__ == "__main__":
     unittest.main()

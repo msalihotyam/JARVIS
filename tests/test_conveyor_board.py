@@ -506,5 +506,26 @@ class StdlibOnlyTests(unittest.TestCase):
         self.assertEqual(non_stdlib_imports("import os.path\nfrom __future__ import annotations"), [])
 
 
+class CtlReceiptTests(TreeCase):
+    """CONVCTLAPPLY1-PS: control_receipts on the board, only enum actions, request ids pass check."""
+
+    def test_control_receipts_build_and_check(self):
+        recs = [{"id": "a" * 32, "action": "pause", "result": "applied", "reason": None, "at": "2026-12-03T09:00:00Z"},
+                {"id": "b" * 32, "action": None, "result": "refused", "reason": "action", "at": "2026-12-03T09:00:01Z"},
+                {"id": "c" * 32, "action": "push", "result": "refused", "reason": "action", "at": "2026-12-03T09:00:02Z"}]
+        Path(self.conv, "ctl_seen.jsonl").write_bytes(
+            b"not json\n" + b"".join(json.dumps(r).encode("utf-8") + b"\n" for r in recs))
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board["control_receipts"], [recs[0]])
+        self.assertEqual(board_mod.check(board), [])
+        board["control_receipts"][0]["reason"] = "d" * 32  # a long run anywhere but the id is still flagged
+        self.assertTrue(any("control_receipts[0].reason" in e for e in board_mod.check(board)))
+        board["control_receipts"][0].update(reason=None, id="A" * 32)  # the id exemption is lowercase hex only
+        self.assertTrue(any("control_receipts[0].id" in e for e in board_mod.check(board)))
+
+    def test_control_receipts_absent_is_empty(self):
+        self.assertEqual(board_mod.build(self.root, NOW, write_samples=False)["control_receipts"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

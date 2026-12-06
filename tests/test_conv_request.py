@@ -436,5 +436,25 @@ def reach(package, roots):
     return seen, hits
 
 
+class ClosedActionTests(unittest.TestCase):
+    """CONVCTLAPPLY1-PS acceptance 6b: the action enum is the whole surface; nothing else parses."""
+
+    def test_closed_action_list(self):
+        self.assertEqual(cr.ACTIONS, frozenset({"pause", "resume", "set_lanes", "hold_slice", "release_slice",
+                                                "stop_slice", "prio_up", "prio_down"}))
+        for w in ("key1", "push", "breaker", "set_pace", "codex_max", "model", "tier", "api_lane", "approve"):
+            with self.subTest(action=w):
+                got = cr.parse(raw(action=w), NOW)
+                self.assertIsInstance(got, cr.Refused)
+                self.assertEqual(got.reason, "action")
+        for extra in ("key1", "push", "breaker", "max_lanes", "codex_max"):
+            with self.subTest(extra=extra):
+                rec = valid_for("set_lanes")
+                rec[extra] = True
+                got = cr.parse(json.dumps(rec).encode("utf-8"), NOW)
+                self.assertIsInstance(got, cr.Refused)
+                self.assertEqual(got.reason, "schema")
+
+
 if __name__ == "__main__":
     unittest.main()

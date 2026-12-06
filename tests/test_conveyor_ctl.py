@@ -35,11 +35,11 @@ class CtlTests(unittest.TestCase):
         self.pause = self.base / "PAUSE"
         self.k = 0
 
-    def req(self, action, *, slice=None, n=None, created=NOW - 10, rid=None):
+    def req(self, action, *, slice=None, n=None, created=NOW - 10, rid=None, expect="2027-01-15T08:00:00Z"):
         self.k += 1
         name = f"{self.k:032x}"
         rec = {"v": 1, "id": rid or name, "action": action, "slice": slice, "n": n, "origin": "local",
-               "device": None, "created": created, "expires": created + 600, "expect": "2027-01-15T08:00:00Z"}
+               "device": None, "created": created, "expires": created + 600, "expect": expect}
         p = self.folder / f"{name}.json"
         p.write_bytes(json.dumps(rec).encode("utf-8"))
         t = (NOW - 1000 + self.k) * 10**9
@@ -236,6 +236,91 @@ class CtlTests(unittest.TestCase):
         with mock.patch.object(ctl, "MAX_SEEN", 3):
             self.assertEqual(len(self.tick()), 5)
         self.assertEqual(len((self.base / "ctl_seen.jsonl").read_bytes().splitlines()), 3)
+
+    # CONVCTLAPPLY1-PS: acceptance items 5 and 6, one named test each
+
+    def snapshot(self, skip=()):
+        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*")
+                if p.is_file() and p.name not in skip and self.folder not in p.parents}
+
+    def order(self):
+        return [(s["id"], s.get("held")) for s in json.loads((self.base / "backlog.json").read_bytes())["slices"]]
+
+    def test_expect_is_freshness_only(self):
+        # acceptance 5a: expect is never compared with any state; a stale or odd stamp still applies
+        (self.base / "pace.json").write_bytes(crlf({"max_lanes": 4}))
+        for expect in ("2000-01-01T00:00:00Z", "0", "9999-12-31T23:59:59Z"):
+            with self.subTest(expect=expect):
+                self.req("pause", expect=expect)
+                self.assertEqual(self.one()["result"], "applied")
+                self.assertTrue(self.pause.exists())
+                self.pause.unlink()
+                self.req("set_lanes", n=2, expect=expect)
+                self.assertEqual(self.one()["result"], "applied")
+                self.assertEqual(json.loads((self.base / "pace.json").read_bytes())["max_lanes"], 2)
+                (self.base / "pace.json").write_bytes(crlf({"max_lanes": 4}))
+
+    def test_prio_applies_once_per_id(self):
+        # acceptance 5b: a prio request moves the slice once; the same id never moves it again
+        backlog = self.base / "backlog.json"
+        for action, want in (("prio_up", ["A", "C", "B"]), ("prio_down", ["A", "C", "B"])):
+            with self.subTest(action=action):
+                backlog.write_bytes(crlf({"slices": [{"id": "A"}, {"id": "B"}, {"id": "C"}]}))
+                rid = self.req(action, slice="C" if action == "prio_up" else "B")
+                self.assertEqual(self.one()["result"], "applied")
+                self.assertEqual([i for i, _ in self.order()], want)
+                backlog.write_bytes(crlf({"slices": [{"id": "A"}, {"id": "B"}, {"id": "C"}]}))
+                t = (NOW + 5) * 10**9
+                os.utime(self.folder / f"{rid}.json", ns=(t, t))  # touched: still the same id
+                self.assertEqual(self.tick(), [])
+                self.assertEqual([i for i, _ in self.order()], ["A", "B", "C"])
+                self.req(action, slice="C" if action == "prio_up" else "B")  # a new id moves it again
+                self.assertEqual(self.one()["result"], "applied")
+                self.assertEqual([i for i, _ in self.order()], want)
+
+    def test_authority_never_changes(self):
+        # acceptance 6a (B1): every action reaches only PAUSE, pace.max_lanes and backlog held/order
+        pace0 = {"mode": "full_burn", "max_lanes": 4, "codex_max": 2, "opus_max": 3, "model": "opus"}
+        (self.base / "pace.json").write_bytes(crlf(pace0))
+        back0 = {"other": 1, "slices": [{"id": "A", "tier": "T2", "model": "opus", "approved": False},
+                                        {"id": "B", "tier": "T1"}, {"id": "C", "tier": "T1"}]}
+        (self.base / "backlog.json").write_bytes(crlf(back0))
+        for rel in ("build/conveyor/breaker.json", "build/conveyor/lanes.json", "build/conveyor/approvals/A.ok",
+                    "build/conveyor/key1", ".claude/settings.json", "talk/state/board.json"):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b'{"sentinel": true}')
+        before = self.snapshot(skip=("pace.json", "backlog.json"))
+        for action, kw in (("pause", {}), ("resume", {}), ("set_lanes", {"n": 8}), ("set_lanes", {"n": 1}),
+                           ("hold_slice", {"slice": "A"}), ("release_slice", {"slice": "A"}),
+                           ("prio_up", {"slice": "C"}), ("prio_down", {"slice": "A"}), ("stop_slice", {"slice": "B"})):
+            self.req(action, **kw)
+        out = self.tick()
+        self.assertEqual(len(out), 9)
+        self.assertEqual({r["action"] for r in out}, ctl.conv_request.ACTIONS)
+        after = self.snapshot(skip=("pace.json", "backlog.json", "ctl_seen.jsonl"))
+        self.assertEqual(after, {k: v for k, v in before.items() if not k.endswith("ctl_seen.jsonl")})
+        pace = json.loads((self.base / "pace.json").read_bytes())
+        self.assertEqual({k: v for k, v in pace.items() if k != "max_lanes"},
+                         {k: v for k, v in pace0.items() if k != "max_lanes"})
+        back = json.loads((self.base / "backlog.json").read_bytes())
+        strip = lambda s: {k: v for k, v in s.items() if k != "held"}  # noqa: E731
+        self.assertEqual(back["other"], 1)
+        self.assertEqual(sorted(map(json.dumps, map(strip, back["slices"]))),
+                         sorted(map(json.dumps, back0["slices"])))
+
+    def test_non_enum_actions_refused_off_board(self):
+        # acceptance 6b: a word outside the action enum is refused by parse and never reaches the board
+        before = self.snapshot()
+        words = ("key1", "push", "breaker", "set_pace", "codex_max", "model", "tier", "api_lane", "approve",
+                 "Pause", "pause ", "")
+        for w in words:
+            self.req(w)
+        out = self.tick()
+        self.assertEqual([(r["action"], r["result"], r["reason"]) for r in out], [(None, "refused", "action")] * len(words))
+        self.assertEqual(ctl.receipts(self.root), [])
+        self.assertEqual(conveyor_board._ctl_receipts(self.root), [])
+        self.assertEqual({k: v for k, v in self.snapshot().items() if not k.endswith("ctl_seen.jsonl")}, before)
 
 
 if __name__ == "__main__":
