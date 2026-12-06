@@ -37,6 +37,7 @@ TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
               f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
 _FAILED = (1, b"", None, False, None)
+_TIMED_OUT = object()  # _wait's timeout marker: communicate itself may hand back stdout None
 PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
 KILL_SECONDS = 10  # bound on ending a process tree and reaping it
 
@@ -160,14 +161,14 @@ def adapter(config, service_root):
         with guard:
             live["proc"], live["cancelled"] = proc, False
         try:
-            out = _wait(proc, line.encode("utf-8"), timeout)  # None: timed out, the tree already ended
+            out = _wait(proc, line.encode("utf-8"), timeout)  # _TIMED_OUT: the tree already ended
         finally:
             with guard:
                 cancelled = live["cancelled"]
                 live["proc"], live["cancelled"] = None, False
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
-        if out is None:
+        if out is _TIMED_OUT:
             raise TimeoutError("brain call ran past its time limit")
         if type(proc.returncode) is not int or proc.returncode != 0 or type(out) is not bytes:
             return _FAILED
@@ -196,7 +197,7 @@ def adapter(config, service_root):
 
 
 def _wait(proc, data, timeout):
-    """proc's stdout after it exits, or None when it ran past timeout (its tree is ended and reaped, bounded)."""
+    """proc's stdout after it exits, or _TIMED_OUT when it ran past timeout (its tree is ended and reaped, bounded)."""
     try:
         return proc.communicate(input=data, timeout=timeout)[0]
     except subprocess.TimeoutExpired:
@@ -205,7 +206,7 @@ def _wait(proc, data, timeout):
             proc.communicate(timeout=KILL_SECONDS)  # a process outside the tree may still hold the pipes
         except Exception:  # noqa: BLE001, S110 - the call has already failed as a timeout  # nosec B110
             pass
-        return None
+        return _TIMED_OUT
     except BaseException:
         _end_tree(proc)
         raise

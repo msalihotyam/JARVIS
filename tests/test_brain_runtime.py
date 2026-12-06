@@ -183,6 +183,7 @@ class AskTest(Base):
                 with self.subTest(stdin=repr(stdin)[:20]), self.assertRaises(ValueError):
                     runner(argv_for(None, None), stdin, 5)
         self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.procs), 1)  # a refused packet starts no process (calls fill only in communicate)
 
     def test_valid_result_is_the_reply(self):
         self.outcome = (0, b'{"type":"system"}\n' + result_line("merhaba \u2028 d\u00fcnya") + b"\n")
@@ -259,6 +260,20 @@ class AskTest(Base):
             with self.assertRaises(RuntimeError):  # no argv built for this call: nothing runs
                 runner(argv, stdin=b"soru", timeout=5)
         self.assertEqual(len(self.calls), 4)
+        self.assertEqual(len(self.procs), 4)  # the unbuilt call starts no process
+
+    def test_stdout_none_without_timeout_is_failed_not_timeout(self):
+        # communicate may hand back stdout None (a failed reader thread on Windows): a failed result, never a timeout
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        self.outcome = (0, None)
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+            self.assertEqual(runner(argv_for(None, None), stdin=b"soru", timeout=5), (1, b"", None, False, None))
+        self.assertEqual((len(self.procs), self.kills), (1, []))
+        port = br.build_port(self.config(), str(self.home))
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen):
+            failure = port.ask(PACKET)
+        self.assertIs(type(failure), brain_port.Failure, failure)
+        self.assertEqual(failure.code, "exit")
 
     def test_reply_carries_stdout_in_memory_only(self):  # BRAINCLIJSON1 K27 1
         reply = self.port().ask(PACKET)  # port() patches Popen; a nested with-patch would leak its mock
@@ -296,6 +311,7 @@ class AskTest(Base):
                 self.assertIs(type(failure), brain_port.Failure, failure)
                 self.assertEqual(failure.code, "internal")
         self.assertEqual(self.calls, [])
+        self.assertEqual(self.procs, [])
 
 
 class ArgvTest(Base):
@@ -338,6 +354,7 @@ class ArgvTest(Base):
         with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen), self.assertRaises(RuntimeError):
             runner(("claude",), stdin=b"x", timeout=1)
         self.assertEqual(self.calls, [])
+        self.assertEqual((self.procs, self.kills), ([], []))
 
     def test_argv_mismatch_runs_nothing(self):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
@@ -345,6 +362,7 @@ class ArgvTest(Base):
         with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen), self.assertRaises(RuntimeError):
             runner(argv[:-1], stdin=b"x", timeout=1)
         self.assertEqual(self.calls, [])
+        self.assertEqual((self.procs, self.kills), ([], []))
 
     def test_records_file_is_refused_to_the_brain(self):
         record = self.home / "talk" / "state" / "brain_records" / "x.jsonl"
@@ -768,6 +786,17 @@ class StaticTest(unittest.TestCase):
             "os.startfile('x')": "dynamic:startfile",
             "try:\n    import psutil\nexcept ImportError:\n    psutil = None": "psutil",
             "if TYPE_CHECKING:\n    import psutil": "psutil",
+            # BRAINCANCEL1B-PSFIX2 F3: a launch spelled with keywords is pinned too
+            "subprocess.Popen(args=['pskill', '1'])": "run:'pskill'",
+            "subprocess.run(args='wsl kill', shell=True)": "run:'wsl kill'",
+            "subprocess.check_output(args=(exe, '-c'))": "run:exe",
+            "subprocess.Popen(['x'], executable='psexec')": "run:'psexec'",
+            "subprocess.Popen(executable=helper, args=['x'])": "run:helper",
+            "shutil.which(cmd='wsl')": "which:'wsl'",
+            "os.system(command='pskill 1')": "run:'pskill 1'",
+            "os.execv(path=tool, argv=['t'])": "run:tool",
+            "subprocess.run(**opts)": "run:opts",
+            "subprocess.run(*parts)": "run:*parts",
         }
         for code, found in cases.items():
             with self.subTest(code=code):
@@ -786,6 +815,7 @@ _DYNAMIC = {"__import__", "import_module", "exec", "eval", "startfile", "CDLL", 
             "LoadLibrary", "resolve_name", "spec_from_file_location", "run_module", "run_path", "modules"}
 _LAUNCH = {"Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "which", "system",
            "popen", "spawnv", "spawnl", "execv", "execl"}
+_PROGRAM_KEYWORDS = {"args", "executable", "cmd", "command", "file", "path"}  # Popen/run, which, os.system/execv
 _IMPORT_MACHINERY = {"importlib", "runpy", "pkgutil", "builtins", "zipimport"}
 _DLL_ROOTS = ("windll", "oledll", "cdll", "pydll")
 _PROGRAMS = {"powershell", "pwsh", "wmic", "cmd", "pskill", "taskkill", "schtasks", "wsl"}
@@ -807,10 +837,11 @@ def _dependencies(text):
             modules = [f"{node.module}.{a.name}" if node.module == "jarvis" else node.module for a in node.names]
         elif isinstance(node, ast.Call):
             name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
-            if name in _LAUNCH and node.args:  # pin what every process start / tool lookup names
-                arg = node.args[0]
-                arg = arg.elts[0] if isinstance(arg, (ast.List, ast.Tuple)) and arg.elts else arg
-                found.add(f"{'which' if name == 'which' else 'run'}:{ast.unparse(arg)}")
+            if name in _LAUNCH:  # pin what every process start / tool lookup names, positional or keyword
+                named = [k.value for k in node.keywords if k.arg in _PROGRAM_KEYWORDS or k.arg is None]  # None: **
+                for arg in node.args[:1] + named:
+                    arg = arg.elts[0] if isinstance(arg, (ast.List, ast.Tuple)) and arg.elts else arg
+                    found.add(f"{'which' if name == 'which' else 'run'}:{ast.unparse(arg)}")
             continue
         elif isinstance(node, (ast.Name, ast.Attribute)):  # also catches an alias: imp = importlib.import_module
             name = getattr(node, "attr", None) or getattr(node, "id", None)
