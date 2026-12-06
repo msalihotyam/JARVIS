@@ -200,6 +200,58 @@ class NegativeTests(unittest.TestCase):
         value = "x" * 300 + " password: hunter2"  # only cleaning joins it, and the cut drops it all
         self.assertEqual(build_card({"next_step": value}).next_step, SECRET_LINE)
 
+    def test_dropped_char_splitting_a_secret_word_before_a_break_held(self):
+        # CDX F1: a dropped char hides the word from redact(raw), cleaning flattens the break; the canonical
+        # view (dropped chars out, breaks kept) must hold every secret word redaction knows, per splitter class.
+        words = []
+        for alt in talk_redact._WORD.pattern.split("|"):
+            self.assertRegex(alt, r"^[a-z]+(\[_\. -\]\?[a-z]+)?$")  # a new pattern shape must extend this table
+            words += [alt.replace("[_. -]?", sep) for sep in ("", " ", "_", ".", "-")]
+        words = sorted(set(words)) + ["şifre", "ŞİFRE", "PASSWORD", "Api Key"]
+        splitters = ("", "\U000f0000", "\ud800", "\udfff", "͸", "￾", "\x00", "\x7f", "\x9b",
+                     "​", "⁦", "\U000e0001")
+        breaks = ("\n", "\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " ")
+        for word in words:
+            mid = len(word) // 2
+            for s in splitters:
+                for br in breaks:
+                    for text in (word[:mid] + s + word[mid:] + br + "hunter2",
+                                 word[0] + s + word[1:-1] + s + word[-1] + br + "hunter2",
+                                 "x " + word[:mid] + s + word[mid:] + br + ": hunter2"):
+                        with self.subTest(text=ascii(text)):
+                            self.assertEqual(_one(text), SECRET_LINE)
+
+    def test_tab_stays_a_same_line_separator(self):
+        # Redaction treats a tab like a space; the canonical view must not make a split word stricter or looser than plain.
+        self.assertEqual(_one("password\thunter2"), "password hunter2")
+        self.assertEqual(_one("password\thunter2"), "password hunter2")
+
+    def test_canonical_view_drops_once_and_keeps_breaks(self):
+        self.assertEqual(job_status._canon("a\x00\n​b \ud800c"), "a\nb c")
+        self.assertEqual(_one("a\n\x00\nb"), "a b")
+
+    def test_non_ascii_domain_suffix_marked(self):
+        # CDX F2
+        for text in ("пример.рф", "see π.ελ", "x.çöm",
+                     "a.中国", "a．ｒｆ"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(_one(text), NOT_CLICKABLE + text)
+        for text in ("v1.2", "3.14", "e.g ok", "a._b"):
+            self.assertEqual(_one(text), text)
+
+    def test_cut_creating_a_domain_marked(self):
+        # CDX F3: the cut turns "example.com123" into "example.com…"; marked, within the limit, idempotent.
+        for value in ("x" * 267 + " example.com123", "x" * 274 + " a.bc12345678", "x" * 275 + " wwwabc"):
+            with self.subTest(value=value[-20:]):
+                text = job_status._card_text(value)  # one pass; as_dict would run a second
+                self.assertTrue(text.startswith(NOT_CLICKABLE))
+                self.assertEqual(len(text), FIELD_LIMIT)
+                self.assertTrue(text.endswith(ELLIPSIS))
+                self.assertEqual(job_status._card_text(text), text)
+                self.assertEqual(build_card({"next_step": value}).next_step, text)
+        once = job_status._card_text("x" * 300)
+        self.assertEqual(job_status._card_text(once), once)
+
     def test_hollow_evidence_does_not_refuse_the_card(self):
         self.assertEqual(build_card({"next_step": "ok"}, object.__new__(Evidence)).next_step, "ok")
 

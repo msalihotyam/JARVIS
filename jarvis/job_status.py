@@ -36,7 +36,7 @@ _BREAKS = re.compile(r"[\t\n\r\x0b\x0c\x1c-\x1e\x85  ]+")
 _COLON = ":∶︓﹕：꞉ː"
 _LINK = re.compile(
     rf"[a-z][a-z0-9+.-]*[{_COLON}](?!\s|$)|(?:javascript|vbscript|data)\s*[{_COLON}]|\b[a-z]:"  # URL, drive
-    r"|www\.|\w\.[a-z]{2,}\b|\w@\w"  # domain, email
+    r"|www\.|\w\.[^\W\d_]{2,}\b|\w@\w"  # domain (any-letter suffix: пример.рф), email
     r"|[\\/⁄∕⧸⧵∖﹨／＼]|(?:^|\s)~",  # path
     re.IGNORECASE,
 )
@@ -77,10 +77,25 @@ class JobCard:
             return {}
 
 
+_DROPPED = ("Cc", "Cf", "Cs", "Co", "Cn")
+
+
+def _canon(text):
+    """The one canonical view: breaks kept as they are, every other control/format/surrogate/private/unassigned char dropped."""
+    return "".join(ch for ch in text if _BREAKS.fullmatch(ch) or unicodedata.category(ch) not in _DROPPED)
+
+
 def _clean(text):
-    """One card line: breaks become a space, every other control/format/surrogate char is dropped."""
-    text = _BREAKS.sub(" ", text)
-    return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn")).strip()
+    """One card line: the canonical view with its breaks as a space."""
+    return _BREAKS.sub(" ", _canon(text)).strip()
+
+
+def _cut(text):
+    return text if len(text) <= FIELD_LIMIT else text[: FIELD_LIMIT - 1] + ELLIPSIS
+
+
+def _linked(text):
+    return _LINK.search(unicodedata.normalize("NFKC", text)) is not None
 
 
 def _held(text):
@@ -100,12 +115,12 @@ def _card_text(value) -> Optional[str]:
     text = _clean(raw[:SHOW_WINDOW])
     if not text:
         return None
-    if _held(raw) or _held(_clean(raw)):
+    if _held(raw) or _held(_canon(raw)) or _held(_clean(raw)):
         return SECRET_LINE
-    if not text.startswith(NOT_CLICKABLE) and _LINK.search(unicodedata.normalize("NFKC", text)):
-        text = NOT_CLICKABLE + text
-    if len(text) > FIELD_LIMIT:
-        text = text[: FIELD_LIMIT - 1] + ELLIPSIS
+    linked = _linked(text)
+    text = _cut(text)
+    if not text.startswith(NOT_CLICKABLE) and (linked or _linked(text)):  # the cut can make a link shape
+        text = _cut(NOT_CLICKABLE + text)
     return SECRET_LINE if _held(text) else text
 
 
