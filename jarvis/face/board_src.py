@@ -26,7 +26,7 @@ def _lane(lane):
 
 
 def _queued(item):
-    row = _known(item, ("title", "state", "why"))
+    row = _known(item, ("title", "state", "why", "id"))
     waits = getattr(item, "wait_on", None)
     if type(waits) is tuple:
         row["wait_on"] = [name for name in waits if name is not None]
@@ -57,6 +57,9 @@ def values(found) -> dict:
             value = getattr(found, key, None)
             if type(value) is kind:
                 out[key] = value
+        receipts = getattr(found, "control_receipts", None)
+        if type(receipts) is tuple:  # emitted only when the board carries the list
+            out["control_receipts"] = [dict(item) for item in receipts]
         return out
     except Exception:
         return {}

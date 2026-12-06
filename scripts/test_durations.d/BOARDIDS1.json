@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_board.BoardTests": 1.0, "tests.test_face_board_src.LoaderTests": 1.0, "tests.test_face_board_src.PaneValuesBoardTests": 1.0, "tests.test_face_board_src.StaticTests": 1.0, "tests.test_face_board_src.ValuesTests": 1.0}}

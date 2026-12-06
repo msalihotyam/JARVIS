@@ -39,6 +39,22 @@ class BoardTests(unittest.TestCase):
         self.path.write_text(json.dumps(payload), encoding="utf-8")
         return board.read(self.path, now, pano_dir=self.pano)
 
+    def test_boardids1_queue_id_kept_bad_id_drops_only_the_id(self):
+        rows = [{"title": "A", "id": "S-1_a"}, {"title": "B", "id": "../x"}, {"title": "C", "id": "x" * 65},
+                {"title": "D", "id": 7}, {"title": "E", "id": True}]
+        queue = self.load(dict(GOOD, queue=rows)).queue
+        self.assertEqual([(q.title, q.id) for q in queue],
+                         [("A", "S-1_a"), ("B", None), ("C", None), ("D", None), ("E", None)])
+
+    def test_boardids1_control_receipts_become_a_tuple_and_non_list_is_unknown(self):
+        good = {"id": "f" * 32, "action": "prio_up", "result": "refused", "reason": "not_in_queue",
+                "at": "2026-12-06T10:00:00Z"}
+        found = self.load(dict(GOOD, control_receipts=[good, dict(good, at=1795728601), dict(good, extra=1)]))
+        self.assertEqual(found.control_receipts, (good, good))
+        self.assertIsNone(self.load(GOOD).control_receipts)
+        for value in ({"a": good}, "x", None, 1):
+            self.assertIsNone(self.load(dict(GOOD, control_receipts=value)).control_receipts)
+
     def test_maps_the_producer_shape_and_formats_turkish(self):
         result = self.load()
         self.assertEqual(board.Board(

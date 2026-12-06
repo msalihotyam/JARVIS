@@ -121,6 +121,7 @@ class ValuesTests(Watched):
         emitted["today_finished"] = None  # not a board_view key
         emitted["waiting_for_salih"] = None  # K41: never emitted
         emitted["queue"] = "queue_rows"
+        emitted["control_receipts"] = None  # FULL carries none: emitted only when present (K41)
         for field in dataclasses.fields(board.Board):
             if field.name == "stale":
                 continue
@@ -241,12 +242,50 @@ class LoaderTests(Watched):
         self.assertEqual(broken["lanes"], face["lanes"])
         self.assertEqual(broken["queue"], face["queue"])
 
+    def write_ids(self) -> None:
+        self.path.write_text(json.dumps(dict(GOOD, queue=[{"title": "Sonraki iş", "id": "S-1"},
+                                                                        {"title": "İkinci", "id": "../x"}],
+                                             control_receipts=[RECEIPT, dict(RECEIPT, action="odd")])),
+                             encoding="utf-8")
+
+    def test_boardids1_slice_id_and_receipts_are_forwarded_and_survive_the_port(self) -> None:
+        self.write_ids()
+        good = self.watch(board_src.loader(self.path, Clock(), pano_dir=self.pano))
+        self.assertEqual(good["queue_rows"], [{"title": "Sonraki iş", "id": "S-1"}, {"title": "İkinci"}])
+        self.assertEqual(good["control_receipts"], [RECEIPT])
+        self.assertEqual(pane_values.board(good), good)
+        self.assertTrue(pane_values.is_canonical_board(good))
+
+    def test_boardids1_board_reader_rules_equal_the_pane_rules(self) -> None:
+        for name in ("_SLICE_ID", "_RECEIPT_ID", "_AT"):
+            self.assertEqual(getattr(board, name).pattern, getattr(pane_values, name).pattern)
+        for name in ("_ACTIONS", "_RESULTS", "_MAX_REASON", "_MAX_RECEIPTS", "_DAYS"):
+            self.assertEqual(getattr(board, name), getattr(pane_values, name))
+        samples = [RECEIPT, dict(RECEIPT, action="odd"), dict(RECEIPT, result="ok"), dict(RECEIPT, at=1),
+                   dict(RECEIPT, at=True), dict(RECEIPT, at="2026-02-30T10:00:00Z"), dict(RECEIPT, id="0" * 31),
+                   dict(RECEIPT, reason="x" * 81), dict(RECEIPT, reason="ok"), dict(RECEIPT, extra=1), 7]
+        self.assertEqual(list(board._receipts(samples)), pane_values.receipts(samples))
+        for hostile in HOSTILE_TEXT:
+            items = [dict(RECEIPT, reason=hostile), dict(RECEIPT, at=hostile)]
+            self.assertEqual(list(board._receipts(items)), pane_values.receipts(items))
+
+    def test_two_loaders_on_one_file_render_the_same_board(self) -> None:  # CK10: Predator local, Nitro remote
+        self.write_ids()
+        local = board_src.loader(self.path, Clock(), pano_dir=self.pano)
+        remote = board_src.loader(self.path, Clock(), pano_dir=self.pano)
+        first, second = local(), remote()
+        self.assertEqual(first, second)
+        self.assertEqual(board_view.to_face(pane_values.board(first), NOW.timestamp()),
+                         board_view.to_face(pane_values.board(second), NOW.timestamp()))
+
 
 SINCE = 1795728601.0
 RAW = {"stale": False, "paused": True, "alive": False, "unreadable": True, "band": "b" * 40, "error": "e" * 100,
        "lanes": [{"id": "A1", "doing": "iş", "title": "t" * 400, "model": "opus", "effort": "high", "since": SINCE}],
        "queue_rows": [{"title": "Q", "why": "w" * 400, "state": "waiting", "wait_on": ["A1", "A2", "A3"]},
                       {"state": "ready"}, {}]}
+RECEIPT = {"id": "0123456789abcdef0123456789abcdef", "action": "hold_slice", "result": "applied", "reason": None,
+           "at": "2026-12-06T10:00:00Z"}
 
 
 class PaneValuesBoardTests(unittest.TestCase):
@@ -318,6 +357,58 @@ class PaneValuesBoardTests(unittest.TestCase):
         self.assertEqual(self.board(queue_rows=rows)["queue_rows"], [{"title": f"r{i}"} for i in range(8)])
         lanes = [{"id": f"L{i}"} for i in range(20)]
         self.assertEqual([lane["id"] for lane in self.board(lanes=lanes)["lanes"]], [f"L{i}" for i in range(16)])
+
+    def test_boardids1_queue_row_keeps_a_valid_slice_id_only(self) -> None:
+        for good in ("S", "A1", "BOARDIDS1R", "a-b_c", "x" * 64):
+            self.assertEqual(self.row(id=good), {"title": "Q", "id": good})
+        each(self, ("../x", "x" * 65, "", "-a", "_a", "a.b", "a b", "a/b", 1, True, None, ["A1"],
+                    type("S", (str,), {})("A1")) + HOSTILE_TEXT + HOSTILE_PATH_PARTS,
+             lambda value: self.assertEqual(self.row(id=value), {"title": "Q"}) if not (
+                 type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value)) else None)
+
+    def receipts(self, items):
+        return self.board(control_receipts=items).get("control_receipts")
+
+    def test_boardids1_valid_receipts_are_kept_with_exactly_five_keys(self) -> None:
+        refused = dict(RECEIPT, result="refused", reason="r" * 80, at="2028-02-29T23:59:59.123456+00:00")
+        self.assertEqual(self.receipts([RECEIPT, refused]), [RECEIPT, refused])
+        self.assertEqual(self.receipts([dict(RECEIPT, extra=1, attn=None)]), [RECEIPT])  # extra keys ignored
+        self.assertEqual(self.receipts([]), [])
+        out = self.board(control_receipts=[RECEIPT])
+        self.assertTrue(pane_values.is_canonical_board(out))
+        self.assertFalse(pane_values.is_canonical_board(dict(out, control_receipts=[dict(RECEIPT, x=1)])))
+
+    def test_boardids1_bad_receipt_is_dropped_and_the_rest_kept(self) -> None:
+        bad = {"id": ("a" * 31, "A" * 32, "g" * 32, "a" * 33, 1, None), "action": ("odd", "PAUSE", "", 1, None),
+               "result": ("ok", "Applied", "", None, True), "reason": ("r" * 81, 1, True, "a\nb", b"r"),
+               "at": ("x", "2026-13-01T00:00:00Z", "2027-02-29T00:00:00Z", "2026-12-06 00:00:00Z",
+                      "2026-12-06T00:00:00+03:00", 1795728601, 1795728601.0, True, None)}
+        for key, values in bad.items():
+            each(self, values, lambda value: self.assertEqual(
+                self.receipts([dict(RECEIPT, **{key: value}), RECEIPT]), [RECEIPT]))
+        each(self, (None, 1, "x", [RECEIPT], {k: v for k, v in RECEIPT.items() if k != "at"}),
+             lambda value: self.assertEqual(self.receipts([value, RECEIPT]), [RECEIPT]))
+
+    def test_boardids1_receipts_keep_the_last_twenty(self) -> None:
+        items = [dict(RECEIPT, id=f"{i:032x}") for i in range(25)]
+        self.assertEqual(self.receipts(items), items[5:])
+
+    def test_boardids1_non_list_receipts_leave_the_key_absent(self) -> None:
+        each(self, (None, {"a": RECEIPT}, "x", (RECEIPT,), 1, True) + HOSTILE_NUMBERS,
+             lambda value: self.assertNotIn("control_receipts", self.board(control_receipts=value)))
+        self.assertEqual(pane_values.receipts((RECEIPT,)), [])
+
+    def test_boardids1_at_rule_is_the_receipt_reader_rule(self) -> None:
+        from jarvis.face import conv_receipts
+        self.assertEqual(pane_values._AT.pattern, conv_receipts._AT.pattern)
+        self.assertEqual(pane_values._DAYS, conv_receipts._DAYS)
+        self.assertEqual((pane_values._MAX_REASON, pane_values._MAX_RECEIPTS), (conv_receipts.MAX_REASON,
+                                                                                conv_receipts.MAX_ITEMS))
+        self.assertEqual(pane_values._ACTIONS, conv_receipts.ACTIONS)
+        self.assertEqual(pane_values._RECEIPT_ID.pattern, conv_receipts._ID.pattern)
+        for at in ("2026-12-06T00:00:00Z", "2028-02-29T00:00:00Z", "2100-02-29T00:00:00Z", "2026-04-31T00:00:00Z",
+                   "2026-12-06T24:00:00Z", "2026-12-06T00:00:00.1+00:00", "x", 1, True, None):
+            self.assertIs(pane_values._at(at), conv_receipts._at(at), at)
 
 
 class StaticTests(unittest.TestCase):

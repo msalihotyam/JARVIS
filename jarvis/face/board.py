@@ -18,6 +18,16 @@ _ISO_TIMESTAMP = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+# BOARDIDS1: same rules as pane_values (pinned equal by a test); copied because this reader imports no face module.
+_SLICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_RECEIPT_ID = re.compile(r"[0-9a-f]{32}")
+_ACTIONS = frozenset({"pause", "resume", "set_lanes", "hold_slice", "release_slice", "stop_slice",
+                      "prio_up", "prio_down"})
+_RESULTS = ("applied", "refused")
+_MAX_REASON = 80
+_MAX_RECEIPTS = 20
+_AT = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
+_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +46,7 @@ class Queued:
     state: str | None = UNKNOWN
     wait_on: tuple[str | None, ...] | None = UNKNOWN
     why: str | None = UNKNOWN
+    id: str | None = UNKNOWN
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +69,7 @@ class Board:
     alive: bool | None = UNKNOWN
     band: str | None = UNKNOWN
     error: str | None = UNKNOWN
+    control_receipts: tuple[dict, ...] | None = UNKNOWN
 
 
 def _inside_pano(path: str | Path, pano_dir: str | Path) -> Path | None:
@@ -149,12 +161,42 @@ def _flag(value: object) -> bool | None:
 def _queued(row: dict) -> Queued:
     state = row.get("state")
     waits = row.get("wait_on")
+    sid = row.get("id")
     return Queued(
         title=_text(row.get("title")),
         state=state if type(state) is str and state in ("ready", "waiting") else UNKNOWN,
         wait_on=tuple(map(_text, waits)) if type(waits) is list and len(waits) <= 3 else UNKNOWN,
         why=_text(row.get("why")),
+        id=sid if type(sid) is str and _SLICE_ID.fullmatch(sid) else UNKNOWN,
     )
+
+
+def _receipt_at(value: object) -> bool:
+    match = _AT.fullmatch(value) if type(value) is str else None
+    if match is None:
+        return False
+    year, month, day, hour, minute, second = (int(part) for part in match.groups())
+    if not 1 <= month <= 12 or hour > 23 or minute > 59 or second > 59:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    return 1 <= day <= (_DAYS[month - 1] if month != 2 or leap else 28)
+
+
+def _receipts(items: list) -> tuple[dict, ...]:
+    kept = []
+    for item in items:
+        if type(item) is not dict:
+            continue
+        rid, action, result, reason, at = (item.get(key) for key in ("id", "action", "result", "reason", "at"))
+        if not (type(rid) is str and _RECEIPT_ID.fullmatch(rid)):
+            continue
+        if not (type(action) is str and action in _ACTIONS and type(result) is str and result in _RESULTS):
+            continue
+        if reason is not None and not (type(reason) is str and len(reason) <= _MAX_REASON and reason.isprintable()):
+            continue
+        if _receipt_at(at):
+            kept.append({"id": rid, "action": action, "result": result, "reason": reason, "at": at})
+    return tuple(kept[-_MAX_RECEIPTS:])
 
 
 def _stale(updated: datetime | None, now: datetime) -> bool:
@@ -193,7 +235,8 @@ def read(path: str | Path, now: datetime, *, pano_dir: str | Path = PANO_DIR) ->
     lanes = _records(payload.get("lanes"))
     queue = _records(payload.get("queue"))
     updated = _timestamp(payload.get("updated"))
-    running = len(lanes) if lanes is not UNKNOWN else UNKNOWN
+    receipts = payload.get("control_receipts")
+    running =len(lanes) if lanes is not UNKNOWN else UNKNOWN
     if running is not UNKNOWN and lanes_max is not UNKNOWN and running > lanes_max:
         running = UNKNOWN
     return Board(
@@ -216,6 +259,7 @@ def read(path: str | Path, now: datetime, *, pano_dir: str | Path = PANO_DIR) ->
         alive=_flag(conveyor.get("alive")),
         band=_short(conveyor.get("band"), 40),
         error=_short(conveyor.get("error"), 100),
+        control_receipts=_receipts(receipts) if type(receipts) is list else UNKNOWN,
     )
 
 

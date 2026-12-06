@@ -13,6 +13,16 @@ _ROW_KEYS = {*_ROW_FIELDS, "tone"}
 _DOCUMENT_KEYS = {"v", "title", "updated", "rows"}
 _TONES = {"normal", "needs_you", "later"}
 _TOPIC_ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+_SLICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_RECEIPT_ID = re.compile(r"[0-9a-f]{32}")
+_ACTIONS = frozenset({"pause", "resume", "set_lanes", "hold_slice", "release_slice", "stop_slice",
+                      "prio_up", "prio_down"})
+_RESULTS = ("applied", "refused")
+_MAX_REASON = 80
+_MAX_RECEIPTS = 20
+# Same rule as the window's receipt reader (pinned equal by a test); copied so this packed module stays standalone.
+_AT = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
+_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 
 def _fields(value, exact_keys=None):
@@ -82,10 +92,51 @@ def _queue_rows(items):
         waits = fields.get("wait_on")
         if type(waits) is list and len(waits) <= 3 and all(_text(name, 400, 1) for name in waits):
             row["wait_on"] = list(waits)
+        sid = fields.get("id")
+        if type(sid) is str and _SLICE_ID.fullmatch(sid):
+            row["id"] = sid
         rows.append(row)
         if len(rows) == 8:
             break
     return rows
+
+
+def _at(value):
+    if type(value) is not str:
+        return False
+    match = _AT.fullmatch(value)
+    if match is None:
+        return False
+    year, month, day, hour, minute, second = (int(part) for part in match.groups())
+    if not 1 <= month <= 12 or hour > 23 or minute > 59 or second > 59:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    return 1 <= day <= (_DAYS[month - 1] if month != 2 or leap else 28)
+
+
+def receipts(items) -> list:
+    """Keep the valid control receipts (exact five fields each), the last twenty in order."""
+    try:
+        if type(items) is not list:
+            return []
+        kept = []
+        for item in items:
+            fields = _fields(item)
+            if fields is None:
+                continue
+            rid, action, result, reason, at = (fields.get(key) for key in ("id", "action", "result", "reason", "at"))
+            if not (type(rid) is str and _RECEIPT_ID.fullmatch(rid)):
+                continue
+            if not (type(action) is str and action in _ACTIONS and type(result) is str and result in _RESULTS):
+                continue
+            if reason is not None and not (_text(reason, _MAX_REASON) and reason.isprintable()):
+                continue
+            if not _at(at):
+                continue
+            kept.append({"id": rid, "action": action, "result": result, "reason": reason, "at": at})
+        return kept[-_MAX_RECEIPTS:]
+    except Exception:
+        return []
 
 
 def board(value) -> dict:
@@ -108,7 +159,8 @@ def board(value) -> dict:
         for key, maximum in (("band", 40), ("error", 100)):
             if _text(fields.get(key), maximum, 1):
                 out[key] = fields[key]
-        for key, normalize in (("lanes", _lanes), ("queue_head", _queue), ("queue_rows", _queue_rows)):
+        for key, normalize in (("lanes", _lanes), ("queue_head", _queue), ("queue_rows", _queue_rows),
+                               ("control_receipts", receipts)):
             items = fields.get(key)
             if isinstance(items, list):
                 out[key] = normalize(items)
