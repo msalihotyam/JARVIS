@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_jobs_polish.SkippedBoundTests": 1.0, "tests.test_face_jobs_polish.SurrogateStripTests": 1.0, "tests.test_face_jobs_polish.NormalValueTests": 1.0, "tests.test_face_jobs_polish.TwoSetupRaceTests": 1.0}}
+{"version": 1, "classes": {"tests.test_face_jobs_polish.SkippedBoundTests": 1.0, "tests.test_face_jobs_polish.SurrogateStripTests": 1.0, "tests.test_face_jobs_polish.NormalValueTests": 1.0, "tests.test_face_jobs_polish.PriorContractTests": 1.0, "tests.test_face_jobs_polish.TwoSetupRaceTests": 1.0}}

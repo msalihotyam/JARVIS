@@ -4,6 +4,7 @@ F5: skipped is an int in 0..MAX_SIZE. F6: present() strips lone surrogates from 
 like the sibling panes; a strip that breaks the JOBVIEW1 shape turns jobs into None.
 """
 import copy
+import json
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -113,6 +114,60 @@ class NormalValueTests(_Dropped):
         self.assertEqual(encoded, wire.encode_view("b", 1, view(copy.deepcopy(jobs))))
         self.assertIn("Rapor".encode(), encoded)
         self.assertIn("izin yok".encode(), encoded)
+
+
+class PriorContractTests(_Dropped):
+    """Acceptance 4: what the existing jobs tests rely on is unchanged (default, valid values, refused shapes)."""
+
+    def reencode(self, jobs):
+        data = json.loads(wire.encode_view("b", 1, view(jobs_value())))
+        data["view"]["jobs"] = jobs
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
+    def test_default_jobs_keeps_the_view_bytes(self):
+        before = port.DROPPED["jobs"]
+        plain = port.present([], {"ring": "idle"}, "Odak", "yazili", "small", "ok")
+        out = wire.encode_view("b", 1, view(None))
+        self.assertEqual(out, wire.encode_view("b", 1, plain))
+        self.assertNotIn(b'"jobs"', out)
+        self.assertIsNone(view(None).jobs)
+        self.assertEqual(port.DROPPED["jobs"], before)
+
+    def test_values_valid_before_pass_as_is_and_round_trip(self):
+        many = [item(id=f"j{i}") for i in range(port.JOB_RUNNING_CAP)]
+        values = [jobs_value(skipped=n) for n in (0, 1, 2**31, port.MAX_SIZE)]
+        values += [jobs_value(running=[], done=[]), jobs_value(running=many, done=[failed(id=f"d{i}") for i in range(20)]),
+                   jobs_value(running=[item(id="j3", parent="j1")]), jobs_value(done=[item(state="bitti", stoppable=False)]),
+                   jobs_value(running=[item(title="t" * 120, kind="k" * 32, id="a" * 64)], done=[failed(reason="r" * 80)]),
+                   jobs_value(running=[item(title="")])]
+        for jobs in values:
+            with self.subTest(skipped=jobs["skipped"], running=len(jobs["running"]), done=len(jobs["done"])):
+                result, delta = self.dropped_by(jobs)
+                self.assertIs(result.jobs, jobs)
+                self.assertEqual(delta, 0)
+                out = wire.encode_view("b", 1, result)
+                self.assertEqual(wire.decode_view(out)[2].jobs, jobs)
+                self.assertEqual(wire.decode_view(self.reencode(jobs))[2].jobs, jobs)  # the control for the refusals below
+
+    def test_shapes_refused_before_are_still_refused(self):
+        shapes = ["x", 1, [], {}, {"skipped": 0}, jobs_value(skipped=True), jobs_value(skipped=3.0), jobs_value(skipped="0"),
+                  {**jobs_value(), "extra": 1}, jobs_value(running=[item(id=f"j{i}") for i in range(port.JOB_RUNNING_CAP + 1)]),
+                  jobs_value(done=[failed(id=f"d{i}") for i in range(21)]), jobs_value(running=[{**item(), "x": 1}]),
+                  {**jobs_value(), "running": (item(),)}, {**jobs_value(), "done": (failed(),)}]
+        shapes += [jobs_value(running=[item(**bad)]) for bad in (
+            {"title": "t" * 121}, {"kind": "k" * 33}, {"kind": ""}, {"id": "a" * 65}, {"state": "x"}, {"stoppable": 1},
+            {"parent": "_x"})]
+        shapes += [jobs_value(done=[failed(reason="r" * 81)]), jobs_value(done=[{**item(state="bitti"), "reason": "x"}])]
+
+        def check(jobs):
+            self.assertFalse(port.is_canonical_jobs(jobs))
+            result, delta = self.dropped_by(jobs)
+            self.assertIsNone(result.jobs)
+            self.assertEqual(delta, 1)
+            if json.loads(json.dumps(jobs)) == jobs:  # a tuple arrives as a list on the wire, so only present() can see it
+                with self.assertRaises(wire.WireError):
+                    wire.decode_view(self.reencode(jobs))
+        adversarial.each(self, shapes, check)
 
 
 class TwoSetupRaceTests(_Dropped):
