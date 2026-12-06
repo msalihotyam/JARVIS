@@ -16,17 +16,35 @@ Exit: 0 all CAUGHT, 1 any MISSED, 2 any NOT APPLIED, 3 baseline red, restore
 or cleanup failed ("SCRATCH LEFT: <path>"). Highest applicable code wins.
 No network, no commit or push, never data/ or uv.lock, files over 64 MiB refused.
 
+Guard-line mode (MUTATE1):
+
+    python scripts/mutate.py --guards --base <sha-or-worktree> --head <sha-or-worktree>
+                             --tests <id> [<id> ...] [--max 10] [--budget-s 300] [--label <lane>]
+
+Each guard line ADDED in ``git diff <base> <head>`` (see guard_lines) becomes one
+mutation that replaces it with ``pass``, run by the machinery above at <head>.
+A worktree --head includes its uncommitted (not ignored) files through an
+unreferenced snapshot commit built in a temporary index: no ref, index or file
+of that worktree changes. More guards than --max: every k-th (sorted by path,
+line), "sampled N of M". --budget-s stops starting new mutations ("NOT RUN
+(budget)"). Last line: "GUARDS: caught X, missed Y, not applied Z, not run W"
+(caught includes ERROR-CAUGHT); "GUARDS: none" (exit 0, no worktree) when the
+diff adds no guard. Exit codes as above; a refused input is one line, exit 3.
+
 The git-safety probe set (fake_git, grid, interleave, fake_clock, fake_scandir,
 bad_values, sparse_file, held_file_replace) is at the end of this file.
 """
 
 import argparse
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
+import tokenize
 from pathlib import Path
 
 MAX_BYTES = 64 * 1024 * 1024  # C11
@@ -103,7 +121,7 @@ def _restore(path, original, scratch):
     return path.read_bytes() == original and not st
 
 
-def _body(repo, specs, base, scratch, python, timeout, out):
+def _body(repo, specs, base, scratch, python, timeout, out, stop=None):
     sha = _git(repo, "rev-parse", "--verify", base + "^{commit}")
     if sha.returncode:
         out(f"BASE NOT FOUND: {base}")
@@ -117,6 +135,9 @@ def _body(repo, specs, base, scratch, python, timeout, out):
     with tempfile.TemporaryDirectory(prefix="mut-pyc-") as pyc:
         for i, spec in enumerate(specs, 1):
             name, ids = spec.get("name") or f"M{i}", list(spec.get("tests") or [])
+            if stop is not None and stop():  # --guards budget: start no new mutation
+                out(f"{name} NOT RUN (budget)")
+                continue
             path, why = check_target(scratch, spec.get("file", ""))
             mutated = None
             if path and not ids:
@@ -152,11 +173,11 @@ def _body(repo, specs, base, scratch, python, timeout, out):
 
 
 def run_specs(repo, specs, base="HEAD", label="mut", python=None, scratch_root=None,
-              timeout=600, out=print):
+              timeout=600, out=print, stop=None):
     """Run the specs in one scratch worktree; return the exit code."""
     scratch = Path(scratch_root or tempfile.gettempdir()) / f"mut-{label}-{os.getpid()}"
     try:
-        code = _body(repo, specs, base, scratch, python or sys.executable, timeout, out)
+        code = _body(repo, specs, base, scratch, python or sys.executable, timeout, out, stop)
     finally:
         if scratch.exists():
             _git(repo, "worktree", "remove", str(scratch))  # never --force
@@ -167,6 +188,9 @@ def run_specs(repo, specs, base="HEAD", label="mut", python=None, scratch_root=N
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if "--guards" in argv:
+        return guards_main(argv)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--file")
     ap.add_argument("--old")
@@ -196,6 +220,249 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("INTERRUPTED (scratch cleaned up)")
         return 3
+
+
+# --- guard-line mode (MUTATE1) ---
+_HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_GUARD = ("raise ", "return Refused(")
+_IF_BODY = re.compile(r"raise |return Refused\(|return None\s*,")
+_HEX = re.compile(r"[0-9a-fA-F]{7,40}")
+_TEST_ID = re.compile(r"tests(?:\.[A-Za-z0-9_]+)+")
+_LABEL = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_SNAP_ENV = {"GIT_AUTHOR_NAME": "mutate", "GIT_AUTHOR_EMAIL": "mutate@localhost",
+             "GIT_COMMITTER_NAME": "mutate", "GIT_COMMITTER_EMAIL": "mutate@localhost"}
+
+
+def _open(text):
+    """True while text is an unfinished statement (open bracket, string or backslash)."""
+    try:
+        for _ in tokenize.generate_tokens(io.StringIO(text + "\n").readline):
+            pass
+    except (tokenize.TokenError, SyntaxError, ValueError):  # NUL / surrogates: not a closed statement
+        return True
+    return False
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip())
+
+
+def _next_added(rows, k):
+    """Index of the next added row after k ('-' rows skipped); None at a context row or hunk end."""
+    for x in range(k + 1, len(rows)):
+        if rows[x][0] != "-":
+            return x if rows[x][0] == "+" else None
+    return None
+
+
+def guard_lines(diff_text):
+    """[(path, line_no, text)] of guard lines ADDED by a ``git diff`` (a/ b/ prefixes).
+
+    Only *.py files outside top-level tests/. A guard is an added line whose stripped
+    text starts with "raise " or "return Refused(", or the body of an added ``if ...:``
+    line when the next added line of the same hunk ('-' lines skipped, a context line
+    stops the search) is deeper and is a raise / return Refused( / ``return None, why``;
+    the body is the entry (one per line). A statement left open by brackets continues
+    over the following added lines; text is those lines joined by "\\n" (still open
+    when the diff does not close it). line_no is in the new file; sorted by path, line.
+    """
+    if not isinstance(diff_text, str):
+        return []
+    hunks, path, rows, header, no = [], None, None, False, 0
+    for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            path, rows, header = None, None, True
+        elif header and raw.startswith("+++ "):
+            p = raw[4:].strip().replace("\\", "/")
+            keep = p.startswith("b/") and p.endswith(".py") and p.split("/")[1] != "tests"
+            path = p[2:] if keep else None  # shortcut: git-quoted (non-ASCII) paths are skipped
+        elif raw.startswith("@@ "):
+            header, m = False, _HUNK.match(raw)
+            rows = [] if (path and m) else None
+            if rows is not None:
+                hunks.append((path, rows))
+                no = int(m.group(1))
+        elif rows is not None and raw[:1] in ("", " ", "+", "-"):
+            kind = raw[:1] or " "
+            rows.append((kind, None if kind == "-" else no, raw[1:]))
+            no += kind != "-"
+    found = {}
+    for path, rows in hunks:
+        for i, (kind, _, text) in enumerate(rows):
+            s, target = text.strip(), None
+            if kind != "+":
+                continue
+            if s.startswith(_GUARD):
+                target = i
+            elif s.startswith("if ") and s.endswith(":"):
+                j = _next_added(rows, i)
+                if j is not None and _indent(rows[j][2]) > _indent(text) and _IF_BODY.match(rows[j][2].strip()):
+                    target = j
+            if target is None:
+                continue
+            lines, k = [rows[target][2]], target
+            while _open("\n".join(lines)):
+                k = _next_added(rows, k)
+                if k is None:
+                    break
+                lines.append(rows[k][2])
+            found[(path, rows[target][1])] = "\n".join(lines)
+    return sorted((p, n, t) for (p, n), t in found.items())
+
+
+class _Refused(Exception):
+    pass
+
+
+class _Args(argparse.ArgumentParser):
+    def error(self, message):
+        raise _Refused(message)  # never SystemExit: guards_main answers one line, exit 3
+
+
+def _refuse(why):
+    print("REFUSED: " + why)  # never echoes the input (it may hold CR/LF or controls)
+    return 3
+
+
+def _int(value, lo, hi):
+    if not re.fullmatch(r"[0-9]{1,6}", value or ""):  # ASCII digits only: no "1_0", no U+0661
+        return None
+    n = int(value)
+    return n if lo <= n <= hi else None
+
+
+def _snapshot(wt):
+    """Commit-ish of worktree wt with its uncommitted, not-ignored files: an unreferenced
+    commit built in a temporary index, so no ref, index or file of wt changes."""
+    with tempfile.TemporaryDirectory(prefix="mut-idx-") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"), **_SNAP_ENV)
+
+        def g(*args):
+            return subprocess.run(["git", *args], cwd=str(wt), env=env, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace")
+
+        head = g("rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+        if not head or g("read-tree", head).returncode or g("add", "-A").returncode:
+            return None
+        tree = g("write-tree").stdout.strip()
+        if not tree or tree == g("rev-parse", head + "^{tree}").stdout.strip():
+            return head if tree else None
+        snap = g("commit-tree", tree, "-p", head, "-m", "mutate --guards snapshot (unreferenced)")
+        return snap.stdout.strip() or None
+
+
+def _resolve(repo, value, common, head):
+    """sha for 7-40 hex, or for a worktree root of this repo (head: with uncommitted work)."""
+    if _HEX.fullmatch(value):
+        return _git(repo, "rev-parse", "--verify", "--quiet", value + "^{commit}").stdout.strip() or None
+    if value.startswith(("\\\\", "//")) or not os.path.isdir(value):  # no UNC/device lookups (no network)
+        return None
+    r = _git(value, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+    lines = r.stdout.splitlines()
+    if (r.returncode or len(lines) != 2 or Path(lines[0]).resolve() != Path(value).resolve()
+            or Path(lines[1]).resolve() != common):
+        return None
+    if head:
+        return _snapshot(value)
+    return _git(value, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip() or None
+
+
+def guards_main(argv, clock=time.monotonic):
+    """--guards mode; returns the exit code. A refused input is one line and exit 3."""
+    if not isinstance(argv, (list, tuple)) or not all(isinstance(x, str) for x in argv):
+        return _refuse("arguments must be strings")
+    ap = _Args(prog="mutate.py --guards", add_help=False, allow_abbrev=False)
+    ap.add_argument("--guards", action="store_true")
+    ap.add_argument("--tests", nargs="+")
+    for opt, default in (("--base", None), ("--head", None), ("--max", "10"), ("--budget-s", "300"),
+                         ("--label", "guards"), ("--repo", "."), ("--scratch-root", None)):
+        ap.add_argument(opt, default=default)
+    try:
+        a = ap.parse_args(argv)
+    except _Refused:
+        return _refuse("unknown or malformed argument (--guards takes --base --head --tests "
+                       "--max --budget-s --label --repo --scratch-root)")
+    ids = a.tests or []
+    if not a.base or not a.head:
+        return _refuse("--base and --head are required")
+    if not 1 <= len(ids) <= 50 or not all(_TEST_ID.fullmatch(t) for t in ids):
+        return _refuse(r"--tests takes 1..50 ids matching ^tests(\.[A-Za-z0-9_]+)+$")
+    if _int(a.max, 1, 100) is None:
+        return _refuse("--max is an int 1..100")
+    if _int(a.budget_s, 10, 3600) is None:
+        return _refuse("--budget-s is an int 10..3600")
+    if not _LABEL.fullmatch(a.label):
+        return _refuse("--label is 1..64 of [A-Za-z0-9_-]")
+    try:
+        return _guards(a, ids, clock)
+    except OSError:
+        return _refuse("git could not be run")
+
+
+def _guards(a, ids, clock):
+    if not os.path.isdir(a.repo) or _git(a.repo, "rev-parse", "--show-toplevel").returncode:
+        return _refuse("--repo is not a git repo")
+    top = _git(a.repo, "rev-parse", "--show-toplevel").stdout.strip()
+    common = Path(_git(top, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()).resolve()
+    base = _resolve(top, a.base, common, head=False)
+    if not base:
+        return _refuse("--base is not a commit (7-40 hex) or a worktree root of this repo")
+    head = _resolve(top, a.head, common, head=True)
+    if not head:
+        return _refuse("--head is not a commit (7-40 hex) or a worktree root of this repo")
+    diff = _git(top, "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", base, head)
+    if diff.returncode:
+        return _refuse("git diff failed")
+    found = guard_lines(diff.stdout)
+    if not found:
+        print("GUARDS: none")
+        return 0
+    total, cap = len(found), _int(a.max, 1, 100)
+    if total > cap:  # deterministic: every k-th of the (path, line) order
+        found = [found[i * total // cap] for i in range(cap)]
+        print(f"sampled {cap} of {total}")
+    tally = dict.fromkeys(("caught", "missed", "not applied", "not run"), 0)
+    specs = []
+    for i, (path, no, text) in enumerate(found, 1):
+        name = f"G{i} {path}:{no}"
+        if _open(text):  # replacing part of a statement is a SyntaxError, a false "caught"
+            print(f"{name} NOT APPLIED: multi-line guard not closed in the diff")
+            tally["not applied"] += 1
+            continue
+        indent = text[:_indent(text)]
+        # "\n" anchors: a guard must match a whole line, not the tail of a deeper one.
+        # shortcut: a guard on line 1 is NOT APPLIED (0 matches); fine for real modules.
+        specs.append({"name": name, "file": path, "old": "\n" + text + "\n",
+                      "new": "\n" + indent + "pass\n", "tests": list(ids)})
+    names = [s["name"] + " " for s in specs]
+    verdicts = (("ERROR-CAUGHT", "caught"), ("CAUGHT", "caught"), ("MISSED", "missed"),
+                ("NOT APPLIED", "not applied"), ("NOT RUN", "not run"))
+
+    def out(line):
+        if line.endswith(" RESTORED: True"):
+            return  # one line per mutation; a failed restore still prints
+        print(line)
+        for nm in names:
+            if line.startswith(nm):
+                key = next((k for v, k in verdicts if line[len(nm):].startswith(v)), None)
+                if key:
+                    tally[key] += 1
+
+    t0, budget = clock(), _int(a.budget_s, 10, 3600)
+
+    def spent():
+        return clock() - t0 >= budget
+
+    code = 2 if tally["not applied"] else 0
+    if specs:
+        try:
+            code = max(code, run_specs(top, specs, head, a.label, None, a.scratch_root, out=out, stop=spent))
+        except KeyboardInterrupt:
+            print("INTERRUPTED (scratch cleaned up)")
+            code = 3
+    print("GUARDS: caught {caught}, missed {missed}, not applied {not applied}, "
+          "not run {not run}".format(**tally))
+    return code
 
 
 # --- git-safety probe set: importable helpers for hand-built review probes ---

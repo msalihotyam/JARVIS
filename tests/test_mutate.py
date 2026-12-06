@@ -13,6 +13,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import mutate  # noqa: E402
 
+from tests import adversarial  # noqa: E402
+
 CALC = "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n\n\ndef dup():\n    return 1 + 1\n"
 TEST = (
     "import unittest\nimport calc\n\n\nclass CalcTests(unittest.TestCase):\n"
@@ -221,6 +223,235 @@ class MutateTests(unittest.TestCase):
         self.assertIsInstance(replaced, bool)
         if not replaced:
             self.assertTrue(winerror is None or isinstance(winerror, int))
+
+
+# --- MUTATE1: --guards mode ---
+G_BASE = "def div(a, b):\n    return a / b\n\n\ndef neg(a):\n    return a, None\n"
+G_HEAD = ('def div(a, b):\n    if b == 0:\n        raise ValueError(\n            "b is zero")\n'
+          '    return a / b\n\n\ndef neg(a):\n    if a < 0:\n        return None, "negative"\n'
+          '    return a, None\n')  # guards: line 3 (two-line raise, tested), line 10 (if-form, untested)
+G_TEST = ("import unittest\nimport calc\n\n\nclass CalcTests(unittest.TestCase):\n"
+          "    def test_div(self):\n        with self.assertRaises(ValueError):\n            calc.div(1, 0)\n")
+GID = "tests.test_calc.CalcTests.test_div"
+SUMMARY = "GUARDS: caught {}, missed {}, not applied {}, not run {}"
+
+
+def hunk(path, *rows, start=1):
+    return (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -1,1 +{start},{len(rows)} @@\n" + "\n".join(rows) + "\n")
+
+
+class GuardTests(unittest.TestCase):
+    setUp = MutateTests.setUp
+
+    def commit(self, files, msg):
+        for rel, text in files.items():
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_bytes(text.encode())
+        git(self.repo, "add", *files)
+        git(self.repo, "commit", "-q", "-m", msg)
+        return git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+    def make(self, head=G_HEAD, base=G_BASE, extra=None):
+        git(self.repo, "init", "-q")
+        b = self.commit({"calc.py": base, "tests/__init__.py": "", "tests/test_calc.py": G_TEST}, "base")
+        return b, self.commit({"calc.py": head, **(extra or {})}, "head")
+
+    def guards(self, *argv, clock=None):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = mutate.guards_main(["--guards", "--repo", str(self.repo), "--scratch-root", str(self.scratch),
+                                       "--label", "t", "--tests", GID, *argv], clock=clock or mutate.fake_clock(0.0))
+        return code, buf.getvalue().splitlines()
+
+    def assert_clean(self):
+        self.assertEqual(list(self.scratch.iterdir()), [])
+        self.assertEqual(len(git(self.repo, "worktree", "list").stdout.strip().splitlines()), 1)
+
+    # --- acceptance 1, 2, 5; negative 2, 5 ---
+    def test_multiline_raise_caught_if_form_missed(self):
+        base, head = self.make(extra={"tests/helper.py": "raise RuntimeError('t')\n", "notes.txt": "raise X\n"})
+        code, lines = self.guards("--base", base, "--head", head)
+        self.assertEqual(code, 1, lines)
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(lines[0].startswith("G1 calc.py:3 CAUGHT "), lines)  # not ERROR-CAUGHT: whole statement
+        self.assertEqual(lines[1:], ["G2 calc.py:10 MISSED", SUMMARY.format(1, 1, 0, 0)])
+        self.assertEqual((self.repo / "calc.py").read_bytes(), G_HEAD.encode())
+        self.assert_clean()
+
+    # --- acceptance 4; negative 4 ---
+    def test_budget_stops_new_mutations(self):
+        base, head = self.make()
+        code, lines = self.guards("--base", base, "--head", head, "--budget-s", "10", clock=mutate.fake_clock(6.0))
+        self.assertEqual(code, 0, lines)  # G2 would be MISSED, but it never ran
+        self.assertTrue(lines[0].startswith("G1 calc.py:3 CAUGHT "), lines)
+        self.assertEqual(lines[1:], ["G2 calc.py:10 NOT RUN (budget)", SUMMARY.format(1, 0, 0, 1)])
+        self.assert_clean()
+
+    # --- negative 3 ---
+    def test_guard_text_twice_is_not_applied(self):
+        f = '\n\ndef f{}(x):\n    if x:\n        raise ValueError("bad")\n'
+        base, head = self.make(head=G_BASE + f.format(1) + f.format(2))
+        code, lines = self.guards("--base", base, "--head", head)
+        self.assertEqual(code, 2, lines)
+        self.assertEqual(lines, ["G1 calc.py:11 NOT APPLIED: 2 matches", "G2 calc.py:16 NOT APPLIED: 2 matches",
+                                 SUMMARY.format(0, 0, 2, 0)])
+        self.assert_clean()
+
+    # --- negative 1, 5 (via main) ---
+    def test_no_guards_prints_none_and_makes_no_worktree(self):
+        base, head = self.make(head=G_BASE + "\n\nX = 1\n", extra={"tests/helper.py": "raise RuntimeError('t')\n"})
+        buf = io.StringIO()
+        with mock.patch.object(mutate, "run_specs", side_effect=AssertionError("no worktree")), \
+                contextlib.redirect_stdout(buf):
+            code = mutate.main(["--guards", "--repo", str(self.repo), "--scratch-root", str(self.scratch),
+                                "--base", base, "--head", head, "--tests", GID])
+        self.assertEqual((code, buf.getvalue()), (0, "GUARDS: none\n"))
+        self.assert_clean()
+
+    # --- acceptance 3 ---
+    def test_more_guards_than_max_is_sampled(self):
+        base, head = self.make(head="".join(f"def f{n}():\n    raise ValueError({n})\n\n\n" for n in range(5)))
+        code, lines = self.guards("--base", base, "--head", head, "--max", "2", "--budget-s", "10",
+                                  clock=mutate.fake_clock(100.0))
+        self.assertEqual((code, lines), (0, ["sampled 2 of 5", "G1 calc.py:2 NOT RUN (budget)",
+                                             "G2 calc.py:10 NOT RUN (budget)", SUMMARY.format(0, 0, 0, 2)]))
+        self.assert_clean()
+
+    def test_unclosed_multiline_guard_is_not_applied(self):
+        tail = '\n\ndef f():\n    {}(\n        "msg")\n'
+        base, head = self.make(base=G_BASE + tail.format("foo"), head=G_BASE + tail.format("raise ValueError"))
+        code, lines = self.guards("--base", base, "--head", head)
+        self.assertEqual((code, lines), (2, ["G1 calc.py:10 NOT APPLIED: multi-line guard not closed in the diff",
+                                             SUMMARY.format(0, 0, 1, 0)]))
+        self.assert_clean()
+
+    def test_ctrl_c_mid_mutation_cleans_up(self):
+        base, head = self.make()
+        with mock.patch.object(mutate, "run_tests", side_effect=[(0, ""), KeyboardInterrupt]):
+            code, lines = self.guards("--base", base, "--head", head)
+        self.assertEqual((code, lines[-2:]), (3, ["INTERRUPTED (scratch cleaned up)", SUMMARY.format(0, 0, 0, 0)]))
+        self.assertEqual((self.repo / "calc.py").read_bytes(), G_HEAD.encode())
+        self.assert_clean()
+
+    # --- head as a worktree path: both path styles; nothing of the repo changes ---
+    def test_head_worktree_path_takes_uncommitted_work_and_changes_nothing(self):
+        _, head = self.make()
+        (self.repo / "extra.py").write_bytes(b'def g(x):\n    if not x:\n        raise KeyError("x")\n')
+
+        def state():
+            return [git(self.repo, *a).stdout for a in (("status", "--porcelain"), ("for-each-ref",),
+                                                         ("rev-parse", "HEAD"), ("stash", "list"))]
+        before, index = state(), (self.repo / ".git" / "index").read_bytes()
+        for style in (str(self.repo), self.repo.as_posix()):
+            code, lines = self.guards("--base", head, "--head", style, "--budget-s", "10",
+                                      clock=mutate.fake_clock(100.0))
+            self.assertEqual((code, lines), (0, ["G1 extra.py:3 NOT RUN (budget)", SUMMARY.format(0, 0, 0, 1)]))
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual(state(), before)
+        self.assert_clean()
+
+    # --- GİRDİ SÖZLEŞMESİ: boundaries accepted (clean tree: no guards) ---
+    def test_boundaries_and_worktree_path_styles_are_accepted(self):
+        _, head = self.make()
+        for extra in (["--max", "1"], ["--max", "100"], ["--budget-s", "10"], ["--budget-s", "3600"],
+                      ["--tests", *[GID] * 49], ["--label", "L" * 64]):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.guards("--base", head, "--head", head, *extra), (0, ["GUARDS: none"]))
+        for style in (str(self.repo), self.repo.as_posix()):
+            with self.subTest(style=style):
+                self.assertEqual(self.guards("--base", style, "--head", style), (0, ["GUARDS: none"]))
+        self.assert_clean()
+
+    # --- GİRDİ SÖZLEŞMESİ: everything else is refused, exit 3, one line, input not echoed ---
+    def refused(self, argv):
+        with adversarial.narrow_stdout() as s:
+            code = mutate.guards_main(argv, clock=mutate.fake_clock(0.0))
+        s.flush()
+        lines = s.buffer.getvalue().decode("cp1252").splitlines()
+        self.assertEqual(code, 3)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("REFUSED: "), lines)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_bad_input_is_refused_with_exit_3(self):
+        base, head = self.make()
+        pre = ["--guards", "--repo", str(self.repo), "--scratch-root", str(self.scratch)]
+        ok = {"--base": base, "--head": head, "--tests": [GID]}
+
+        def argv(**over):
+            got = {**ok, **over}
+            return pre + [x for k, v in got.items() if v is not None
+                          for x in ([k, *v] if isinstance(v, list) else [k, v])]
+        hostile = adversarial.HOSTILE_PATH_PARTS + adversarial.HOSTILE_TEXT
+        bad_sha = hostile + ("HEAD", "abc12", "g" * 7, "a" * 41, "deadbeef", "-x")
+        adversarial.each(self, bad_sha, lambda v: self.refused(argv(**{"--base": v})))
+        adversarial.each(self, bad_sha, lambda v: self.refused(argv(**{"--head": v})))
+        bad_ids = [None, [], [GID] * 51, ["tests"], ["test_calc.X"], ["tests."], ["tests..a"], ["tests.a\n"],
+                   ["tests.a-b"], ["tests.а"], *[[v] for v in adversarial.HOSTILE_TEXT]]
+        adversarial.each(self, bad_ids, lambda v: self.refused(argv(**{"--tests": v})))
+        bad_int = [str(v) for v in adversarial.HOSTILE_NUMBERS if v != "1"] + [
+            "0", "1_0", "١", " 5", "+5", "0x5", "", "-1", "1" * 400]
+        adversarial.each(self, bad_int + ["101"], lambda v: self.refused(argv(**{"--max": v})))
+        adversarial.each(self, bad_int + ["9", "3601"], lambda v: self.refused(argv(**{"--budget-s": v})))
+        adversarial.each(self, ["", "a b", "../x", "x" * 65, *adversarial.HOSTILE_TEXT],
+                         lambda v: self.refused(argv(**{"--label": v})))
+        for junk in (["--file", "x"], ["--spec", "[]"], ["--old", "x"], ["pos"], ["--max"], ["--ma", "2"]):
+            with self.subTest(junk=junk):  # valid argv + one unknown: the _Refused raise path
+                self.refused(argv() + junk)
+        self.refused(argv(**{"--base": None}))
+        for bad in (["--guards", 5], ["--guards", None], "--guards", None, 5):
+            with self.subTest(bad=bad):
+                self.refused(bad)
+        self.refused(argv(**{"--repo": str(self.root)}))  # not a git repo
+        self.assertEqual(len(git(self.repo, "worktree", "list").stdout.strip().splitlines()), 1)
+
+
+class GuardLinesTests(unittest.TestCase):
+    def test_plain_guards_found_and_non_guards_ignored(self):
+        g = mutate.guard_lines
+        self.assertEqual(g(hunk("m.py", "+    raise ValueError(1)")), [("m.py", 1, "    raise ValueError(1)")])
+        self.assertEqual(g(hunk("m.py", "+    return Refused('x')")), [("m.py", 1, "    return Refused('x')")])
+        for diff in (hunk("tests/t.py", "+raise X"), hunk("notes.txt", "+raise X"), hunk("m.py", " raise X"),
+                     hunk("m.py", "-raise X"), hunk("m.py", "+raised = 1"), hunk("m.py", "+return None, 'w'"),
+                     "+++ b/m.py\n+raise X\n", ""):
+            with self.subTest(diff=diff):
+                self.assertEqual(g(diff), [])
+        self.assertEqual(g(hunk("m.py", "+raise X", start=10)), [("m.py", 10, "raise X")])
+        self.assertEqual(g(hunk("pkg/tests/m.py", "+raise X")), [("pkg/tests/m.py", 1, "raise X")])
+        back = "diff --git a/x b/x\n--- a/x\n+++ b/{}\n@@ -1,1 +1,1 @@\n+raise X\n"
+        self.assertEqual(g(back.format("pkg\\m.py")), [("pkg/m.py", 1, "raise X")])
+        self.assertEqual(g(back.format("tests\\x.py")), [])
+        two = hunk("b.py", "+raise B") + hunk("a.py", "+x = 1", "+raise A")
+        self.assertEqual(g(two), [("a.py", 2, "raise A"), ("b.py", 1, "raise B")])
+
+    def test_if_form(self):
+        g = mutate.guard_lines
+        self.assertEqual(g(hunk("m.py", "+if x:", "+    return None, 'why'")), [("m.py", 2, "    return None, 'why'")])
+        self.assertEqual(g(hunk("m.py", "+if x:", "-    old()", "+    raise E")), [("m.py", 2, "    raise E")])
+        self.assertEqual(g(hunk("m.py", "+if x:", "+    raise E")), [("m.py", 2, "    raise E")])  # one entry
+        for rows in (("+if x:", "+    return None"), (" if x:", "+    return None, 'w'"),
+                     ("+if x:", "     y = 1", "+    return None, 'w'"), ("+if x:", "+return None, 'w'"),
+                     ("+if x:", "+    y = 1", "+    return None, 'w'")):
+            with self.subTest(rows=rows):
+                self.assertEqual(g(hunk("m.py", *rows)), [])
+
+    def test_multi_line_statement_is_joined(self):
+        rows = ("+    raise ValueError(", "-    old", "+        'a'", "+        'b')", "+    y = 1")
+        self.assertEqual(mutate.guard_lines(hunk("m.py", *rows)),
+                         [("m.py", 1, "    raise ValueError(\n        'a'\n        'b')")])
+        self.assertEqual(mutate.guard_lines(hunk("m.py", "+raise E(", " ctx)")), [("m.py", 1, "raise E(")])
+
+    def test_hostile_input_never_raises(self):
+        values = (adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS + adversarial.HOSTILE_JSON
+                  + (adversarial.deep_json(), b"+raise X", ["+raise X"]))
+
+        def check(v):
+            self.assertIsInstance(mutate.guard_lines(v), list)
+            if isinstance(v, str):
+                self.assertIsInstance(mutate.guard_lines(hunk("m.py", "+raise " + v, "+if " + v + ":", "+ " + v)),
+                                      list)
+        adversarial.each(self, values, check)
 
 
 if __name__ == "__main__":
