@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_spec_guard.CheckTests": 15.1,
+    "tests.test_spec_guard.CliTests": 1.3,
+    "tests.test_spec_guard.DeclarationTests": 2.3,
+    "tests.test_spec_guard.FailClosedEdgeTests": 1.5,
+    "tests.test_spec_guard.FixtureTests": 2.9,
+    "tests.test_spec_guard.InputContractTests": 1.8,
+    "tests.test_spec_guard.OwnedShapeTests": 4.8,
+    "tests.test_spec_guard.ReaderFailureTests": 5.2,
+    "tests.test_spec_guard.RealRepoTests": 1.0,
+    "tests.test_spec_guard.RedosTests": 2.0
+  }
+}

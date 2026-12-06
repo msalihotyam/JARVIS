@@ -8,6 +8,7 @@ import io
 import os
 import shutil
 import subprocess  # nosec B404 - local git init/update-index in temp roots only
+import sys
 import tempfile
 import time
 import unittest
@@ -453,6 +454,49 @@ class ReaderFailureTests(Base):
         root = self.root(self.FACE)
         os.truncate(root / sg.FACE_PORT_TEST, sg.MAX_GUARD + 1)
         self.refused(sg.check(decl("tokens"), self.FACE, root), "reader_failed: " + sg.FACE_PORT_TEST)
+
+
+class FailClosedEdgeTests(Base):
+    """SPECGUARDPOL1: four edge cases that used to pass silently now refuse."""
+
+    def test_bare_new_marker_refused(self):  # F5
+        root = self.root()
+        cases = [["(new)"], [" (new) "], ["(new)", "docs/x.md (new)"], ["docs/x.md (new)", "  (new)"]]
+        each(self, cases, lambda v: self.assertEqual(sg.check(decl(), v, root).reasons, ("bad_owned",)))
+        self.assertTrue(sg.check(decl(), ["", "docs/n.md (new)"], root).ok)  # blank comma field stays skipped
+
+    def test_protected_py_never_opened(self):  # F7
+        owned = ["data/x.py", "scripts/y.py"]
+        root = self.root(owned, {"data/x.py": "import os\n", "scripts/y.py": "import os\n"})
+        real, seen = Path.open, []
+
+        def spy(path, *a, **k):
+            seen.append(Path(path).resolve())
+            return real(path, *a, **k)
+        with mock.patch.object(Path, "open", spy):
+            got = sg.check(decl("protected_paths"), owned, root)
+        self.refused(got, "protected_path: data/x.py")
+        self.assertNotIn((root / "data" / "x.py").resolve(), seen)
+        self.assertIn((root / "scripts" / "y.py").resolve(), seen)  # the spy does see owned sources
+
+    def test_ls_files_deadline_kills_and_reaps(self):  # F11
+        root, procs, real = self.root(), [], subprocess.Popen
+
+        def hang(argv, **kw):
+            procs.append(real([sys.executable, "-c", "import time; time.sleep(30)"], **kw))  # nosec B603
+            return procs[-1]
+        with mock.patch.object(sg, "LS_TIMEOUT", 0.5), mock.patch.object(sg.subprocess, "Popen", side_effect=hang):
+            got = sg.check(decl(), ["docs/x.md (new)"], root)
+        self.refused(got, "reader_failed: git ls-files")
+        self.assertEqual(len(procs), 1)
+        self.assertIsNotNone(procs[0].poll())  # killed and reaped, not left running
+
+    def test_tokens_unpack_refused_whole(self):  # F12
+        token = decl() + "TOKEN: color.base\n"
+        for body in ('TOKENS = {"color": {"base": "#000"}, **X}\n', 'TOKENS = {"color": {"base": "#000"}, K: {"a": 1}}\n'):
+            with self.subTest(body=body):
+                self.assertEqual(sg._token_groups(body), {})
+                self.refused(self.run_check(token, [], {sg.TOKENS_PY: body}), "reader_failed: " + sg.TOKENS_PY)
 
 
 class FixtureTests(Base):

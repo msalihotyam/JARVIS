@@ -14,17 +14,20 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fnmatch
 import os
 import re
 import subprocess  # nosec B404 - local `git ls-files` only, fixed argv, no shell
 import sys
+import threading
 from pathlib import Path
 from typing import NamedTuple
 
 MAX_PROMPT = 1024 * 1024
 MAX_GUARD = 4 * 1024 * 1024
 MAX_LS = 64 * 1024 * 1024
+LS_TIMEOUT = 60.0  # seconds for `git ls-files` to finish; past it the process is killed and the check refuses
 # K62: a "(new)" owned entry is a file with one of these extensions; anything else is refused (one place)
 NEW_EXTENSIONS = (".py", ".qml", ".json", ".md", ".txt", ".ps1", ".toml", ".csv", ".svg", ".png")
 MAX_PATH = 200
@@ -258,11 +261,12 @@ def _token_groups(src: str) -> dict[str, set[str]]:
     groups = {}
     try:
         for k, v in zip(table.keys, table.values):
-            if isinstance(k, ast.Constant) and isinstance(k.value, str):
-                keys = _keys(_unwrap(v, top))
-                if keys is None:
-                    return {}
-                groups[k.value] = keys
+            if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                return {}  # F12: a ** unpack (key None) or computed key: refuse the whole table
+            keys = _keys(_unwrap(v, top))
+            if keys is None:
+                return {}
+            groups[k.value] = keys
     except (ValueError, TypeError, SyntaxError, RecursionError, MemoryError):
         return {}
     return groups
@@ -301,6 +305,8 @@ def _owned_entry(entry: object) -> tuple[str, bool] | None:
     if new:
         text = text[:-5].strip()
     if not text:
+        if new:  # F5: a bare "(new)" names no file; refuse, never drop
+            raise _Bad
         return None
     if len(text) > MAX_PATH:
         raise _Bad
@@ -354,17 +360,34 @@ def _tracked(root: Path) -> set[str] | None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     argv = ["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-files", "-z"]
     try:
-        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # nosec B603 B607
-                              stderr=subprocess.DEVNULL, env=env) as proc:
-            data = proc.stdout.read(MAX_LS + 1)
-            if len(data) > MAX_LS:
-                proc.kill()
-                return None
-            if proc.wait(timeout=60) != 0:
-                return None
-        return {p.casefold() for p in data.decode("utf-8").split("\0") if p}
-    except (OSError, ValueError, UnicodeDecodeError, subprocess.SubprocessError):
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # nosec B603 B607
+                                stderr=subprocess.DEVNULL, env=env)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
+    out: list[bytes] = []
+
+    def pump() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            out.append(proc.stdout.read(MAX_LS + 1))
+
+    # F11: the capped read runs on a daemon thread so a git that never exits is cut at LS_TIMEOUT
+    reader = threading.Thread(target=pump, name="spec_guard-ls-files", daemon=True)
+    try:
+        reader.start()
+        reader.join(LS_TIMEOUT)
+        if reader.is_alive() or not out or len(out[0]) > MAX_LS or proc.wait(timeout=LS_TIMEOUT) != 0:
+            return None
+        return {p.casefold() for p in out[0].decode("utf-8").split("\0") if p}
+    except (OSError, ValueError, UnicodeDecodeError, RuntimeError, subprocess.SubprocessError):
+        return None
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.SubprocessError):
+            proc.wait(timeout=LS_TIMEOUT)  # reap; bounded even if the kill did not land
+        if not reader.is_alive():
+            proc.stdout.close()
 
 
 def _owned_shape(owned: list[tuple[str, bool]], root: Path, reasons: list[str]) -> None:
@@ -480,7 +503,8 @@ def _required(owned: list[tuple[str, bool]], root: Path, reasons: list[str]) -> 
             req.add("face_port.exempt")
         if _glob(p, "jarvis/*.py") and key.split("/")[-1] in users:
             req.add(_TH + ".consumers")
-        if new or not key.endswith(".py") or key.startswith("tests/") or _inside(root, p) is None:
+        # F7: a protected path is refused by _check and never opened here
+        if new or _protected(p) or not key.endswith(".py") or key.startswith("tests/") or _inside(root, p) is None:
             continue
         src = _read(root, p)
         tree = _parse(src) if src is not None else None
