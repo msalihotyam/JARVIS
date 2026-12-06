@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_job_sources.TitleTest": 1.0, "tests.test_job_sources.AcceptanceTest": 1.0, "tests.test_job_sources.NegativeTest": 3.0, "tests.test_job_sources.StaticTest": 1.0}}
