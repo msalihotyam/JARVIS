@@ -264,8 +264,8 @@ class WiringTest(unittest.TestCase):
         self.assertIn("build_port(config, root, attachments=attachments)", src)
         wire_src = Path(talk_tg_wire.__file__).read_text(encoding="utf-8")
         self.assertIsNone(inspect.signature(talk_tg_wire.build).parameters["attach"].default)
-        self.assertEqual(wire_src.count("attach=attach)"), 1)  # Worker(...)
-        self.assertIn("transcriber, halt, attach)", wire_src)  # build -> _build
+        self.assertEqual(wire_src.count("attach=attach,"), 1)  # Worker(...)
+        self.assertIn("transcriber, halt, attach, jobs)", wire_src)  # build -> _build
         self.assertIsNone(inspect.signature(work.Worker).parameters["attach"].default)
 
 
