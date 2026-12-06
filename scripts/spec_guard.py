@@ -300,14 +300,15 @@ def _owned_entry(entry: object) -> tuple[str, bool] | None:
     if len(text) > MAX_PATH:
         raise _Bad
     path = text.replace("\\", "/")
-    if len(path) > 1 and path.endswith("/"):
+    slash = path.endswith("/")
+    if slash:
         path = path[:-1]
     if not _SAFE.fullmatch(path):
         raise _Bad
     for seg in path.split("/"):
         if seg in ("", ".", "..") or seg.endswith(".") or _RESERVED.fullmatch(seg):
             raise _Bad
-    return path, new
+    return path + "/" * slash, new  # the trailing "/" marks a directory spelling for owned_directory
 
 
 def _root(root: object) -> Path | None:
@@ -465,6 +466,18 @@ def _check(spec_text: object, owned_in: object, root_in: object) -> list[str]:
         return ["bad_root"]
 
     reasons: list[str] = []
+    # specs own files only: a directory matches no file glob and skips the code read (fail-open), so refuse it
+    reasons.extend("owned_directory: " + p.rstrip("/") for p, _ in owned
+                   if p.endswith("/") or os.path.isdir(root / p))
+    # a symlink or junction alias names a guarded file by an unguarded path (F2 probe), so refuse any link on the way
+    for p, _ in owned:
+        lexical = root / p.rstrip("/")
+        try:
+            aliased = os.path.normcase(lexical.resolve()) != os.path.normcase(lexical)
+        except (OSError, RuntimeError, ValueError):
+            aliased = True
+        if aliased:
+            reasons.append("owned_link: " + p.rstrip("/"))
     lines = spec_text.splitlines()
     declared = _declared(lines, reasons)
     tokens = _tokens(lines, reasons)

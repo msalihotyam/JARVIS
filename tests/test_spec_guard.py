@@ -273,6 +273,42 @@ class CheckTests(Base):
         self.assertIn("owned_new_exists: docs/d.md", sg.check(decl(), ["docs/d.md (new)"], root).reasons)
         self.assertTrue(sg.check(decl(), ["docs/fresh.md (new)"], root).ok)
 
+    def test_owned_directory_refused(self):
+        # CLREV-SPECGUARD2FIXR F1: a directory entry matched no guard glob and passed with "yok"
+        root = self.root(overrides={"jarvis/face/port.py": "x = 1\n", "jarvis/face/qml/A.qml": "x\n",
+                                    "scripts/w.py": "x = 1\n", "pkg.py/m.py": "x = 1\n"})
+        cases = {"jarvis/face": "jarvis/face", "jarvis/face/": "jarvis/face", "jarvis": "jarvis",
+                 "scripts": "scripts", "jarvis/face/qml": "jarvis/face/qml", "jarvis\\face\\": "jarvis/face",
+                 "jarvis/face (new)": "jarvis/face", "jarvis/face/ (new)": "jarvis/face",
+                 "newdir/ (new)": "newdir", "docs/new/ (new)": "docs/new", "pkg.py": "pkg.py", "pkg.py/": "pkg.py"}
+        for entry, name in cases.items():
+            with self.subTest(entry=entry):
+                self.refused(sg.check(decl(), [entry], root), "owned_directory: " + name)
+                self.refused(sg.check(decl(), ["docs/x.md (new)", entry], root), "owned_directory: " + name)
+        self.assertFalse(sg.check(decl(), ["JARVIS/FACE"], root).ok)
+        self.assertEqual(sg.check(decl(), ["jarvis/face", "jarvis/face/"], root).reasons.count(
+            "owned_directory: jarvis/face"), 1)
+        self.assertTrue(sg.check(decl(), ["docs/fresh.md (new)"], root).ok)
+        self.assertNotIn("owned_directory: jarvis/face/port.py",
+                         sg.check(decl(), ["jarvis/face/port.py"], root).reasons)
+
+    def test_owned_link_refused(self):
+        # SPECGUARD2FIX2 F2 probe: a link inside the root named jarvis/face/port.py by an unguarded path and passed
+        root = self.root(overrides={"jarvis/face/port.py": "x = 1\n"})
+        cases = ["lnk/port.py", "lnk/new.py (new)", "lnk"]
+        try:
+            os.symlink(root / "jarvis" / "face", root / "lnk", target_is_directory=True)
+            os.symlink(root / "jarvis" / "face" / "port.py", root / "flink.py")
+            cases.append("flink.py")
+        except OSError:  # no symlink privilege on Windows: a junction needs none (directories only)
+            import _winapi
+            _winapi.CreateJunction(str(root / "jarvis" / "face"), str(root / "lnk"))
+        for entry in cases:
+            with self.subTest(entry=entry):
+                self.refused(sg.check(decl(), [entry], root), "owned_link: " + entry.removesuffix(" (new)"))
+        self.assertTrue(sg.check(decl(), ["docs/fresh.md (new)"], root).ok)
+        self.assertNotIn("owned_link: JARVIS/FACE", sg.check(decl(), ["JARVIS/FACE"], root).reasons)
+
     def test_case_folding(self):
         self.refused(self.run_check(decl(), ["Jarvis/Face/Port.py"]), "guard_missing: port.commands")
         got = self.run_check(decl("tokens"), ["jarvis/face/qml/X.qml (new)", "TESTS/test_face_tokens.py"])
