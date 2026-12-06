@@ -1,6 +1,7 @@
 import ast
 import base64
 import json
+import math
 import os
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from unittest import mock
 
 import jarvis.engine_proc as ep
 from jarvis.engine_proc import Refused, parse_reply
-from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
 FAKE = Path(__file__).with_name("engine_fake.py")
 JARVIS = Path(ep.__file__).parent
@@ -266,6 +267,39 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(self.spawns(), [])
         self.assertEqual((ep.stt.__kwdefaults__["timeout"], ep.tts.__kwdefaults__["timeout"]), (120.0, 20.0))
 
+    def test_unserializable_payload_refused_before_send(self):  # CDX-ENGINEPROC1FIX2 F8
+        stt = self.make("echo")
+        self.assertEqual(stt("a.wav"), "a.wav")
+        engine, pid = stt.engine, self.spawns()[0]
+        deep = []
+        for _ in range(100_000):
+            deep = [deep]
+        bad = [float("nan"), float("inf"), float("-inf"), {1}, object(), b"x", {float("nan"): 1}]
+        bad += [n for n in HOSTILE_NUMBERS if type(n) is float and not math.isfinite(n)]
+        each(self, bad, lambda v: self.assertEqual(engine.request("stt", {"op": "stt", "path": v}),
+                                                   Refused("bad_request")))
+        self.assertEqual(engine.request("stt", {"op": "stt", "path": deep}), Refused("bad_request"))  # repr recurses
+        each(self, [None, [], "x", 5], lambda v: self.assertEqual(engine.request("stt", v), Refused("bad_request")))
+        self.assertEqual((engine._failures, engine._down_until), (0, None))
+        self.assertIsNone(engine._proc.poll())
+        self.assertEqual(stt("b.wav"), "b.wav")
+        self.assertEqual(self.spawns(), [pid])
+
+    def test_unserializable_payload_leaves_failure_counter(self):  # F8: one crash stays one
+        stt = self.make("crash-once")
+        self.assertEqual(stt("a.wav"), Refused("crashed"))
+        for _ in range(2):
+            self.assertEqual(stt.engine.request("stt", {"op": "stt", "path": float("nan")}), Refused("bad_request"))
+        self.assertEqual((stt.engine._failures, len(self.spawns())), (1, 1))
+        self.assertEqual(stt("b.wav"), "b.wav")
+
+    def test_dotted_absolute_script_runs(self):  # F9: resolved at build, cwd is the real parent
+        stt = ep.stt(self.venv, FAKE.parent / ".." / FAKE.parent.name / FAKE.name,
+                     args=("echo", str(self.root)), clock=lambda: 0.0)
+        self.addCleanup(stt.engine.close)
+        self.assertEqual(stt.engine._argv[1], str(FAKE.resolve()))
+        self.assertEqual(stt("a.wav"), "a.wav")
+
 
 class BuildTests(unittest.TestCase):
     def test_no_engine_when_unconfigured_or_missing(self):
@@ -295,6 +329,50 @@ class BuildTests(unittest.TestCase):
             engine = ep.build(fake, FAKE, timeout=1, clock=lambda: 0.0)  # python is not runnable: no raise
             self.assertEqual(ep.Stt(engine)("a.wav"), Refused("crashed"))
             self.assertEqual(ep.Stt(engine)("a.wav"), Refused("engine_down", "crashed"))
+
+    def fake_venv(self, tmp):
+        fake = Path(tmp, "venv")
+        python = ep._bin_dir(fake) / ("python.exe" if sys.platform == "win32" else "python")
+        python.parent.mkdir(parents=True)
+        python.write_bytes(b"not a program")
+        return fake
+
+    def test_relative_script_refused_at_build(self):  # CDX-ENGINEPROC1FIX2 F9
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = self.fake_venv(tmp)
+            rel = os.path.relpath(FAKE.resolve())  # an existing file, named relative to this process's cwd
+            rels = [rel, Path(rel)]
+            if sys.platform == "win32":  # drive-relative and root-relative forms of the same file
+                drive = FAKE.resolve().drive
+                rels += [drive + rel, str(FAKE.resolve())[len(drive):]]
+            each(self, rels, lambda s: (self.assertFalse(Path(s).is_absolute()), self.assertTrue(Path(s).is_file()),
+                                        self.assertEqual(ep.build(fake, s, timeout=1), Refused("relative_path"))))
+            for make in (ep.stt, ep.tts):
+                self.assertEqual(make(fake, rel), Refused("relative_path"))
+            self.assertEqual(ep.build(fake, "engines/fake.py", timeout=1), Refused("no_engine"))  # missing: as before
+            engine = ep.build(Path(tmp, "x", "..", "venv"), FAKE.parent / ".." / FAKE.parent.name / FAKE.name,
+                              timeout=1)
+            self.assertIsInstance(engine, ep.Engine)
+            self.assertEqual(engine._argv[1], str(FAKE.resolve()))
+            self.assertEqual((engine._cwd, engine._venv), (FAKE.resolve().parent, fake.resolve()))
+            self.assertTrue(Path(engine._argv[0]).is_absolute() and ".." not in Path(engine._argv[0]).parts)
+
+    def test_clock_checked_at_build_and_request_never_raises(self):  # CDX-ENGINEPROC1FIX2 F10
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = self.fake_venv(tmp)
+            each(self, [None, 5, "x", 0.0], lambda c: self.assertEqual(
+                ep.build(fake, FAKE, timeout=1, clock=c), Refused("no_engine")))
+            for make in (ep.stt, ep.tts):
+                self.assertEqual(make(fake, FAKE, clock=None), Refused("no_engine"))
+
+            def boom():
+                raise RuntimeError("clock")
+
+            for clock in (boom, lambda: None):  # callable but broken; python is not runnable: every call crashes
+                engine = ep.build(fake, FAKE, timeout=1, clock=clock)
+                self.assertIsInstance(engine, ep.Engine)
+                for _ in range(4):
+                    self.assertIsInstance(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused)
 
 
 NETWORK = {"socket", "ssl", "http", "urllib", "urllib3", "requests", "httpx", "aiohttp", "asyncio",

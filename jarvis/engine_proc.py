@@ -228,11 +228,20 @@ class Engine:
         self._failures, self._down_until = 0, None
 
     def request(self, kind: str, payload: dict):
+        try:  # serialized before any engine state or pipe is touched
+            if type(payload) is not dict:
+                return Refused("bad_request")
+            body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("ascii")
+        except Exception:  # noqa: BLE001 - NaN/inf, not serializable, too deep
+            return Refused("bad_request")
         with self._lock:
             try:
-                return self._call(kind, payload)
+                return self._call(kind, body)
             except Exception:  # noqa: BLE001 - e.g. the engine could not be started
-                return self._fault("crashed")
+                try:
+                    return self._fault("crashed")
+                except Exception:  # noqa: BLE001 - a clock that raises; the process is already stopped
+                    return Refused("crashed")
 
     def stderr_tail(self) -> list:
         try:
@@ -244,12 +253,11 @@ class Engine:
         with self._lock:
             self._stop()
 
-    def _call(self, kind, payload):
+    def _call(self, kind, body):
         if self._down_until is not None:
             if self._clock() < self._down_until:
                 return Refused("engine_down")
             self._down_until, self._failures = None, 0
-        body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("ascii")
         if len(body) > FRAME_CAP:
             return Refused("bad_input")
         if self._proc is not None and (self._proc.poll() is not None or not self._replies.empty()):
@@ -308,16 +316,23 @@ class Engine:
 
 
 def build(venv, script, *, args=(), timeout, clock=time.monotonic):
-    """Engine, or Refused("no_engine") when unconfigured or missing. Never raises."""
+    """Engine, Refused("relative_path") for an existing script given by a relative path, or
+    Refused("no_engine") when unconfigured, missing or the clock is not callable. Never raises."""
     try:
         if not venv or not script or type(args) is not tuple or any(type(a) is not str for a in args):
             return Refused("no_engine")
         if type(timeout) not in (int, float) or not 0 < timeout <= 3600:
             return Refused("no_engine")
+        if not callable(clock):
+            return Refused("no_engine")
         venv, script = Path(venv), Path(script)
         python = _bin_dir(venv) / ("python.exe" if sys.platform == "win32" else "python")
         if not venv.is_dir() or not python.is_file() or not script.is_file():
             return Refused("no_engine")
+        if not script.is_absolute():  # argv runs with cwd=script.parent, so a relative path would resolve twice
+            return Refused("relative_path")
+        venv, script = venv.resolve(), script.resolve()
+        python = _bin_dir(venv) / ("python.exe" if sys.platform == "win32" else "python")
         return Engine(python, script, venv, args, float(timeout), clock)
     except Exception:  # noqa: BLE001
         return Refused("no_engine")
