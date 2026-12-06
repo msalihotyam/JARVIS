@@ -155,6 +155,7 @@ COMMANDS = {
     "stop_job": ("job_id",),  # FACEJOBS1: view class, local and remote; no confirmation, no card
     "speak_request": ("entry_id",),  # SPEAKPORT1: view class, local and remote; the requesting device only
     "speak_stop": (),
+    "conveyor_control": ("action", "slice", "n"),  # FACECONVCTL1: view class, local and remote
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -234,6 +235,7 @@ class ViewModel(_Record):
         "rows", "ring", "focus_label", "mode", "window", "open_cards", "link", "transcripts",
         "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready", "speech", "jobs",
         "speech_available",
+        "conveyor_requests",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -242,6 +244,7 @@ class ViewModel(_Record):
         "speech": None,  # VIEWDEV1: an empty private place; SPEAKPORT1 fills it
         "jobs": None,  # FACEJOBS1: JOBVIEW1 output as is; None = no job source, nothing drawn
         "speech_available": False,  # FACESPEAKBIND1A: True only when the service built a Speaker; shared
+        "conveyor_requests": (),  # FACECONVCTL1: private, this device's last twenty conveyor requests
     }
 
     def __init__(self, *args, **kwargs):
@@ -256,9 +259,9 @@ class ViewModel(_Record):
 
 class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
-                 "attachment_id", "job_id")
+                 "attachment_id", "job_id", "action", "slice", "n")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
-                 "topic_id": "", "attachment_id": "", "job_id": ""}
+                 "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -476,8 +479,12 @@ def _command(command, view, origin):
     if set(command) != {"name", *fields}:
         return Refusal("unexpected or missing command fields")
     args = {f: command[f] for f in fields}
-    if any(type(value) is not str for field, value in args.items() if field != "entry_id"):
+    if any(type(value) is not str for field, value in args.items() if field not in ("entry_id", "n")):
         return Refusal("command fields must be strings")
+    if (args.get("n") is not None or args.get("action")) and not (  # FACECONVCTL1: n is an int 0..8, never a bool
+            args.get("action") in CONTROL_ACTIONS and len(args.get("slice", "")) <= 64
+            and set(args.get("slice", "")) <= _SLICE_CHARS and type(args.get("n")) is int and 0 <= args["n"] <= 8):
+        return Refusal("conveyor control fields out of range")
     if name == "send_text" and not (args["text"].strip() and len(args["text"]) <= MAX_SEND_CHARS):
         return Refusal("text must be non-empty and within the cap")
     if name == "attach_file" and not (args["path"] and len(args["path"]) <= MAX_PATH_CHARS):
@@ -511,7 +518,7 @@ def _command(command, view, origin):
 
 
 LOCAL_DEVICE = "local"  # VIEWDEV1: the in-process window's fixed device id
-PRIVATE_FIELDS = ("draft_chips", "speech")  # VIEWDEV1: the one list of per-device view fields
+PRIVATE_FIELDS = ("draft_chips", "speech", "conveyor_requests")  # VIEWDEV1: the one list of per-device view fields
 
 
 def is_device(value) -> bool:
@@ -587,3 +594,32 @@ class FakeService:
         result = validate(command, self.current)
         (self.refused if isinstance(result, Refusal) else self.commands).append(result)
         return result
+
+
+# FACECONVCTL1: the conveyor controls the Konveyor tab offers; stop_slice is never offered (K41).
+CONTROL_ACTIONS = ("pause", "resume", "set_lanes", "hold_slice", "release_slice", "prio_up", "prio_down")
+_SLICE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_REQUEST_KEYS = frozenset({"id", "action", "slice", "created"})
+
+
+def is_canonical_conveyor_requests(value):
+    """FACECONVCTL1: this device's last twenty conveyor requests, each exactly
+    {id, action, slice, created}; never raises."""
+    try:
+        if type(value) is not tuple or len(value) > 20:
+            return False
+        for item in value:
+            if type(item) is not dict or set(item) != _REQUEST_KEYS:
+                return False
+            rid, action, sid, created = item["id"], item["action"], item["slice"], item["created"]
+            if type(rid) is not str or not 1 <= len(rid) <= 64 or not set(rid) <= _SLICE_CHARS:
+                return False
+            if type(action) is not str or action not in CONTROL_ACTIONS:
+                return False
+            if type(sid) is not str or len(sid) > 64 or not set(sid) <= _SLICE_CHARS:
+                return False
+            if type(created) is not int or not 0 <= created <= 4_102_444_800:
+                return False
+        return True
+    except Exception:
+        return False

@@ -120,3 +120,23 @@ def read(raw):
         return Receipts(results)
     except Exception:
         return Receipts()
+
+
+def receipts(items):
+    """FACECONVCTL1: the board's control receipts as a lookup, at most MAX_ITEMS;
+    a refused receipt wins over any other for the same id. Never raises."""
+    try:
+        if type(items) not in (list, tuple) or len(items) > MAX_ITEMS:
+            return Receipts({})
+        results = {}
+        for item in items:
+            found = _item(item)
+            if found is None:
+                continue
+            request_id, outcome = found
+            if isinstance(results.get(request_id), Refused):
+                continue
+            results[request_id] = outcome
+        return Receipts(results)
+    except Exception:
+        return Receipts({})

@@ -1,7 +1,7 @@
 """Display values for the conveyor tab, using only the supplied board and clock."""
 from collections.abc import Mapping
 
-from jarvis.face import port, timefmt
+from jarvis.face import conv_receipts, port, timefmt
 
 _MAX_COUNT = 2**53  # Board counts fit within the exact integer range of a QML number.
 _MAX_EPOCH = 4102444800  # Last epoch accepted by the time formatters.
@@ -106,6 +106,9 @@ def _queue(values):
         rows.append({"title": _or_unknown(_board_text(_get(item, "title"), 60)),
                      "state": _STATES.get(state, _UNKNOWN) if type(state) is str else _UNKNOWN,
                      "wait": _clean(wait)})
+        sid = _get(item, "id")
+        if type(sid) is str and 1 <= len(sid) <= 64 and sid.isascii() and all(c.isalnum() or c in "_-" for c in sid):
+            rows[-1]["id"] = sid  # FACECONVCTL1: the slice the row controls name
         if len(rows) == 8:
             break
     return rows
@@ -174,3 +177,58 @@ def to_face(values, now, tz=180) -> dict:
         "plan": [],
         "summary": _clean(""),
     }
+
+
+def _ctl_reason(reason):
+    """FACECONVCTL1: a receipt reason as one short printable line."""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(reason)).split())[:60]
+
+
+def _ctl_is(outcome, name):
+    kind = getattr(conv_receipts, name, None)
+    return outcome is kind or (isinstance(kind, type) and isinstance(outcome, kind))
+
+
+def _ctl_status(outcome):
+    """FACECONVCTL1: the word one request shows; only a receipt says applied or refused."""
+    if _ctl_is(outcome, "Refused"):
+        reason = _ctl_reason(getattr(outcome, "reason", ""))
+        return f"reddedildi: {reason}" if reason else "reddedildi"
+    if _ctl_is(outcome, "Applied"):
+        return "uyguland\u0131"
+    if _ctl_is(outcome, "Pending"):
+        return "istendi"
+    return "yan\u0131t yok"
+
+
+def _no_controls():
+    return {"controls": False, "paused": False, "lanesUp": -1, "lanesDown": -1,
+            "controlStatus": "", "rowStatus": {}}
+
+
+def controls(values, now, requests=()):
+    """FACECONVCTL1: the Konveyor control strip from the board values and this
+    device's requests (each {id, action, slice, created}); the state comes from
+    receipts only. Hidden when the board is unreadable; never raises."""
+    try:
+        if not hasattr(values, "get") or not values or values.get("unreadable"):
+            return _no_controls()
+        strip = _no_controls()
+        strip["controls"] = True
+        strip["paused"] = values.get("paused") is True
+        lanes = values.get("lanes_max")
+        if type(lanes) is int and 0 <= lanes <= 8:
+            strip["lanesUp"] = lanes + 1 if lanes < 8 else -1
+            strip["lanesDown"] = lanes - 1 if lanes > 0 else -1
+        found = conv_receipts.receipts(values.get("control_receipts"))
+        rows = {}
+        for request in requests or ():
+            word = _ctl_status(found.lookup(request["id"], int(now), request["created"]))
+            if request.get("slice"):
+                rows[request["slice"]] = word
+            else:
+                strip["controlStatus"] = word
+        strip["rowStatus"] = rows
+        return strip
+    except Exception:
+        return _no_controls()

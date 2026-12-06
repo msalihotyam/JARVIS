@@ -1,6 +1,7 @@
 import QtQuick
+import QtQuick.Templates as T
 
-// FACEBOARDTAB1: canvas frame 6, the Konveyör tab. A read-only summary drawn from face.board; nothing is clickable.
+// FACEBOARDTAB1: canvas frame 6, the Konveyör tab. A read-only summary drawn from face.board; only the conveyor controls are clickable.
 // Spec colour names map to main's names: tile=surface1, muted=text3, faint=disabled_glyph,
 // chip_now_fill=accent_surface, chip_now_line=accent_line.
 Flickable {
@@ -12,6 +13,18 @@ Flickable {
     readonly property int full: tk.space_10 * tk.space_10        // the percentage scale (100); bare numbers stop at 2
 
     readonly property var board: (face.board && typeof face.board === "object") ? face.board : ({})
+
+    readonly property var ctl: (face && face.conveyor && typeof face.conveyor === "object") ? face.conveyor : ({})
+
+    component Ctl: T.AbstractButton {
+        id: ctlButton
+        property var tk: null
+        implicitWidth: ctlLabel.implicitWidth + (ctlButton.tk ? ctlButton.tk.space_8 : 0) * 2
+        implicitHeight: ctlLabel.implicitHeight + (ctlButton.tk ? ctlButton.tk.space_8 : 0)
+        Accessible.role: Accessible.Button
+        Accessible.name: text
+        contentItem: Line { id: ctlLabel; role: "meta"; text: ctlButton.text }
+    }
     readonly property string state_: board.state === "ok" || board.state === "stale" ? board.state : "unknown"
     // entries with nothing to draw are dropped here, so no blank row, stray arrow or bare heading appears
     readonly property var lanes: tab.list(board.lanes).filter(function (e) {
@@ -365,6 +378,49 @@ Flickable {
         }
 
         Column {
+            id: ctlStrip
+            objectName: "controlStrip"
+            width: parent.width
+            spacing: tab.tk.space_8
+            visible: tab.ctl.controls === true
+
+            Line { role: "meta"; text: "KONTROL" }
+
+            Row {
+                spacing: tab.tk.space_8
+
+                Ctl {
+                    id: ctlPause
+                    tk: tab.tk
+                    text: tab.ctl.paused === true ? "Devam" : "Duraklat"
+                    onClicked: face.conveyorControl(tab.ctl.paused === true ? "resume" : "pause", "", 0)
+                }
+                Ctl {
+                    id: ctlLanesDown
+                    tk: tab.tk
+                    text: "\u2212"
+                    Accessible.name: "Lane azalt"
+                    enabled: tab.ctl.lanesDown >= 0
+                    onClicked: face.conveyorControl("set_lanes", "", tab.ctl.lanesDown)
+                }
+                Ctl {
+                    id: ctlLanesUp
+                    tk: tab.tk
+                    text: "+"
+                    Accessible.name: "Lane art\u0131r"
+                    enabled: tab.ctl.lanesUp >= 0
+                    onClicked: face.conveyorControl("set_lanes", "", tab.ctl.lanesUp)
+                }
+                Line {
+                    id: ctlStatus
+                    objectName: "controlStatus"
+                    role: "meta"
+                    text: String(tab.ctl.controlStatus || "")
+                }
+            }
+        }
+
+        Column {
             id: queue
             objectName: "sectionQueue"
             width: content.width
@@ -388,6 +444,21 @@ Flickable {
                             width: tab.idWidth
                             anchors.verticalCenter: parent.verticalCenter
                         }
+                        Row {
+                            id: ctlRow
+                            objectName: "queueControls"
+                            readonly property string sliceId: String((queued.modelData || {}).id || "")
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: tab.tk.space_8
+                            visible: sliceId !== "" && tab.ctl.controls === true
+
+                            Ctl { id: ctlHold; tk: tab.tk; text: "Beklet"; onClicked: face.conveyorControl("hold_slice", ctlRow.sliceId, 0) }
+                            Ctl { id: ctlRelease; tk: tab.tk; text: "B\u0131rak"; onClicked: face.conveyorControl("release_slice", ctlRow.sliceId, 0) }
+                            Ctl { id: ctlUp; tk: tab.tk; text: "\u2191"; Accessible.name: "\u00d6ne al"; onClicked: face.conveyorControl("prio_up", ctlRow.sliceId, 0) }
+                            Ctl { id: ctlDown; tk: tab.tk; text: "\u2193"; Accessible.name: "Geri al"; onClicked: face.conveyorControl("prio_down", ctlRow.sliceId, 0) }
+                            Line { id: ctlRowStatus; objectName: "queueControlStatus"; role: "meta"; text: String((tab.ctl.rowStatus || {})[ctlRow.sliceId] || "") }
+                        }
                         Line {
                             id: wait
                             role: "meta"
@@ -395,13 +466,13 @@ Flickable {
                             color: tab.tk.color_text3
                             width: Math.min(implicitWidth, (queued.width - tab.idWidth) / 2)
                             horizontalAlignment: Text.AlignRight
-                            anchors.right: parent.right
+                            anchors.right: ctlRow.visible ? ctlRow.left : parent.right
                             anchors.verticalCenter: parent.verticalCenter
                         }
                         Line {
                             text: tab.str(tab.field(queued.modelData, "title"))
                             x: tab.idWidth + tab.tk.space_12
-                            width: Math.max(0, queued.width - x - wait.width - tab.tk.space_12)
+                            width: Math.max(0, queued.width - x - wait.width - tab.tk.space_12 - (ctlRow.visible ? ctlRow.width + tab.tk.space_12 : 0))
                             anchors.verticalCenter: parent.verticalCenter
                         }
                     }

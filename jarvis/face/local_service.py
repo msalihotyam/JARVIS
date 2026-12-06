@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+import jarvis.conv_request as conv_request
 import jarvis.face.board_src as board_src
 import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
@@ -271,7 +272,7 @@ class LocalService:
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
-                 speaker=None, said=None, speak_wait=0.2):
+                 speaker=None, said=None, speak_wait=0.2, requests=None, wall=None):
         # SPEAKPORT1S: speaker is a talk_tts.Speaker built by the host (None refuses no_engine); its read()
         # returns the said list, filled with the one requested row only while start() runs.
         self._speaker, self._said, self._speak_wait = speaker, said if said is not None else [], speak_wait
@@ -288,6 +289,7 @@ class LocalService:
         self._wake, self._stop = threading.Event(), threading.Event()
         self._busy, self._took = False, 0
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
+        self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
@@ -330,7 +332,8 @@ class LocalService:
                                       talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock)
                 feed = feed if type(feed) is pane_feed.Feed else None
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
-                       view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus)
+                       view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus,
+                       requests=conv_request.Writer(Path(talk) / "state"))
         except BaseException:
             lock.release()
             raise
@@ -429,6 +432,8 @@ class LocalService:
             return self._topic_open(result)
         if result.name == "stop_job":
             return self._stop_job(result)
+        if result.name == "conveyor_control":
+            return self._conveyor_control(result, device, shown)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -470,6 +475,58 @@ class LocalService:
                     old = self._private.get(device, {}).get("speech") or {}
                     self._set_speech(device, job, "stopped", old.get("ready", 0), None)
         return command
+
+    def _conveyor_control(self, command, device, shown):
+        """FACECONVCTL1: one conveyor request for this device through the request
+        writer; the conveyor answers with a receipt on the board. A refused click
+        writes no file. Typed refusal, never raises."""
+        try:
+            key = "" if device in ("", None, "local") else device
+            if key == "":
+                origin, remote = "local", None
+            elif type(key) is str and len(key) == 16 and all(c in "0123456789abcdefABCDEF" for c in key):
+                origin, remote = "remote", key
+            else:
+                return self._refuse(Refusal("bad_device"))
+            if command.action not in ("pause", "resume", "set_lanes", "hold_slice", "release_slice", "prio_up", "prio_down"):
+                return self._refuse(Refusal("unsupported_action"))
+            if self._requests is None:
+                return self._refuse(Refusal("not_available"))
+            board = getattr(shown, "board", None)
+            board = board if hasattr(board, "get") else {}
+            updated = board.get("updated")
+            if type(updated) is str:
+                expect = updated
+            elif type(updated) in (int, float):
+                expect = str(updated)
+            else:
+                expect = ""
+            if not 1 <= len(expect) <= 40 or not set(expect) <= set("0123456789TZ:. +-"):
+                return self._refuse(Refusal("no_board"))
+            rows = board.get("queue_rows")
+            ids = {row.get("id") for row in rows if hasattr(row, "get")} if type(rows) in (list, tuple) else set()
+            if command.action in ("hold_slice", "release_slice", "prio_up", "prio_down"):
+                if not command.slice or command.slice not in ids:
+                    return self._refuse(Refusal("unknown_slice"))
+            elif command.slice:
+                return self._refuse(Refusal("unknown_slice"))
+            request = self._requests.submit(
+                command.action, slice=command.slice or None,
+                n=command.n if command.action == "set_lanes" else None,
+                origin=origin, device=remote, expect=expect,
+                now=self._wall() if self._wall else None)
+            if not isinstance(request, conv_request.Request):
+                return self._refuse(Refusal(str(getattr(request, "reason", "refused"))))
+            entry = {"id": request.id, "action": request.action, "slice": command.slice,
+                     "created": request.created}
+            with self._lock:
+                mine = dict(self._private.get(key) or {})
+                mine["conveyor_requests"] = (*(mine.get("conveyor_requests") or ()), entry)[-20:]
+                self._private[key] = mine
+            self._wake.set()
+            return command
+        except Exception:
+            return self._refuse(Refusal("internal"))
 
     def _set_speech(self, device, job, state, ready, error):
         """Replace (never mutate) the device's private layer so a reader sees one whole speech value."""

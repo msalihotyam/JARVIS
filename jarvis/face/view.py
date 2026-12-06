@@ -228,6 +228,8 @@ class FaceView(QObject):
     statusChanged = Signal()
     paneChanged = Signal()
     boardChanged = Signal()
+    conveyorChanged = Signal()  # FACECONVCTL1: the Konveyor control strip
+    _conveyor = board_view.controls(None, 0)  # replaced, never mutated
     remainingChanged = Signal()
     topicsChanged = Signal()
     cardsChanged = Signal()
@@ -411,7 +413,9 @@ class FaceView(QObject):
                     ("_board", self.boardChanged, board_view.to_face(getattr(vm, "board", None), now)),
                     ("_remaining", self.remainingChanged, remaining.to_view(getattr(vm, "remaining", None), now)),
                     ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now)),
-                    ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {}))):
+                    ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
+                    ("_conveyor", self.conveyorChanged,
+                     board_view.controls(getattr(vm, "board", None), now, getattr(vm, "conveyor_requests", ())))):
                 if value != getattr(self, attr):
                     setattr(self, attr, value)
                     signal.emit()
@@ -717,6 +721,26 @@ class FaceView(QObject):
             self.pairCodeHide()
         else:
             self.pairCodeChanged.emit()
+
+    @Slot(str, str, int)
+    def conveyorControl(self, action, slice_id, n):
+        """FACECONVCTL1: one conveyor control click from the Konveyor tab; the strip
+        reads "istendi" until a receipt answers. No card, no confirmation."""
+        try:
+            if action not in port.CONTROL_ACTIONS:
+                return self._refuse("unsupported_action")
+            if action in ("hold_slice", "release_slice", "prio_up", "prio_down"):
+                rows = self._board.get("queue") or ()
+                ids = {row.get("id") for row in rows if isinstance(row, dict)}
+                if not slice_id or slice_id not in ids:
+                    return self._refuse("unknown_slice")
+            else:
+                slice_id = ""
+            d = {"name": "conveyor_control", "action": action, "slice": slice_id,
+                 "n": n if action == "set_lanes" else 0}
+            return self._submit(("conveyor", action, slice_id), d, "conveyor_busy")
+        except Exception:
+            return self._refuse("internal")
 
     def _submit(self, key, d, busy):
         """cardTap's tail: one in flight per key, link ok, validate, then _send."""
@@ -1132,6 +1156,7 @@ class FaceView(QObject):
     ring = Property(str, lambda self: self._ring, notify=ringChanged)
     pane = Property("QVariantMap", lambda self: dict(self._pane), notify=paneChanged)  # {tab}
     board = Property("QVariantMap", lambda self: dict(self._board), notify=boardChanged)
+    conveyor = Property("QVariantMap", lambda self: dict(self._conveyor), notify=conveyorChanged)  # FACECONVCTL1
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
     jobs = Property("QVariantMap", lambda self: dict(self._jobs), notify=jobsChanged)  # FACEJOBS1
     topics = Property("QVariantMap", lambda self: {k: [dict(i) for i in v] if k == "items" else v for k, v in self._topics.items()},

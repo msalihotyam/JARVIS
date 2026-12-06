@@ -2,7 +2,7 @@
 
 * Display-ready data only: empty text hides its line, an empty list its section, -1 its tick or fill.
 * "unknown" draws one line; "stale" draws everything at 60%.
-* Nothing is clickable, nothing scrolls sideways, and the accent colour is the quota fill only.
+* Only the conveyor controls are clickable, nothing scrolls sideways, and the accent colour is the quota fill only.
 * It runs against a fake `face` (no backend); one QML warning fails the test.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, Signal, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import QObject, QPointF, Property, QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QColor, QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlExpression  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
@@ -61,10 +61,15 @@ class Face(QObject):
     def __init__(self, board) -> None:
         super().__init__()
         self._board = board
+        self.calls = []
 
     def set_board(self, board) -> None:
         self._board = board
         self.boardChanged.emit()
+
+    @Slot(str, str, int)
+    def conveyorControl(self, action, slice_id, n):
+        self.calls.append((action, slice_id, n))  # FACECONVCTL1: records the conveyor clicks
 
     tokens = Property("QVariantMap", lambda self: TOKENS, constant=True)
     board = Property("QVariantMap", lambda self: self._board, notify=boardChanged)
@@ -146,8 +151,13 @@ class StaticContractTests(unittest.TestCase):
 
     def test_no_motion_timer_press_or_clickable(self):
         banned = re.compile(r"\b(?:Timer|onPressAndHold|pressAndHold|Behavior|Transition|transitions|states|"
-                            r"\w*Animation|MouseArea|TapHandler|\w*Button|onClicked|Accessible\.role)\b")
-        self.assertIsNone(banned.search(code_only(self.text)))
+                            r"\w*Animation|MouseArea|TapHandler)\b")
+        code = code_only(self.text)
+        self.assertIsNone(banned.search(code))
+        # FACECONVCTL1: only the conveyor controls are clickable; each is a ctl-named object.
+        self.assertEqual(re.findall(r"\bT\.AbstractButton\b", code), ["T.AbstractButton"])
+        for found in re.finditer(r"\bonClicked\b|\bAccessible\.role\b", code):
+            self.assertRegex(code[:found.start()].rsplit("id:", 1)[-1], r"^\s*ctl")
 
     def test_k41_waiting_not_read_and_phone_text_untouched(self):   # A1, A5, N4, N5 (FACECONVROWS1B)
         self.assertNotIn("waiting", code_only(self.text))

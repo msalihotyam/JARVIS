@@ -255,7 +255,7 @@ _PANES = (
 )
 _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
 # FACESPEAKBIND1A): written only when True
-_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 def _panes(data):
@@ -278,6 +278,7 @@ def _view(data):
     _check(all(type(data[name]) is bool for name in _FLAGS if name in data), "view")
     _check("speech" not in data or (data["speech"] is not None and port.is_canonical_speech(data["speech"])), "view")  # SPEAKPORT1: absent means none; an explicit null is not canonical
     _check(data.get("jobs", 0) is not None, "view")  # FACEJOBS1: absent means no source; an explicit null is not canonical
+    _check("conveyor_requests" not in data or (type(data["conveyor_requests"]) is list and data["conveyor_requests"] != [] and port.is_canonical_conveyor_requests(tuple(data["conveyor_requests"]))), "view")  # FACECONVCTL1: present means non-empty
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     drafts = data.get("draft_chips", [None])  # present means non-empty: an empty list is never written
@@ -295,7 +296,7 @@ def _view(data):
     rows = tuple(_row(r) for r in rows)
     _check(set(cards) == {r.card_id for r in rows if r.buttons}, "open_cards")
     return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards), "transcripts": transcripts,
-                             "draft_chips": drafts, **panes})
+                             "draft_chips": drafts, "conveyor_requests": tuple(data.get("conveyor_requests", ())), **panes})
 
 
 @_public
@@ -318,6 +319,7 @@ def encode_view(boot, version, view):
     _check(all(canonical(getattr(view, name)) for name, canonical in _PANES), "view")
     _check(all(type(getattr(view, name)) is bool for name in _FLAGS), "view")  # 0 == False would hide a non-bool
     _check(port.is_canonical_speech(view.speech), "view")  # SPEAKPORT1: None or the speech shape
+    _check(port.is_canonical_conveyor_requests(view.conveyor_requests), "view")  # FACECONVCTL1
     data = _record(view)
     for name, value in port.ViewModel._defaults.items():
         if name in _OPTIONAL and name != "transcripts" and data[name] == value:
@@ -327,6 +329,8 @@ def encode_view(boot, version, view):
         del data["transcripts"]  # omitted when empty: views without transcripts stay byte-identical
     if view.draft_chips:
         data["draft_chips"] = [_chip_data(c) for c in view.draft_chips]
+    if view.conveyor_requests:
+        data["conveyor_requests"] = [dict(r) for r in view.conveyor_requests]
     data["rows"] = [_row_data(r) for r in view.rows]
     data["open_cards"] = sorted(view.open_cards)
     out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})
@@ -355,7 +359,7 @@ def decode_command(body):
     name, fields = data["name"], data["fields"]
     _check(_one(name, tuple(port.COMMANDS)), "name")
     _check(type(fields) is dict and set(fields) == set(port.COMMANDS[name]), "fields")
-    _check(all(type(v) is str or (f == "entry_id" and type(v) is int) for f, v in fields.items()), "fields")
+    _check(all(type(v) is str or (f in ("entry_id", "n") and type(v) is int) for f, v in fields.items()), "fields")
     try:
         return port.Command(name, **fields)
     except TypeError:

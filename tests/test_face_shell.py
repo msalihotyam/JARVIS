@@ -68,7 +68,7 @@ LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "secrets", "threading", "ti
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
-                         "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry"}
+                         "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry", "jarvis.conv_request"}
 
 
 def _imports(source: str):
@@ -193,7 +193,7 @@ def _import_ok(file_name: str, module, names: set) -> bool:
             module == "jarvis.face" and names == {"cached_source", "pane_values", "remaining"})
     if file_name == "board_view.py":
         return (module == "collections.abc" and names == {"Mapping"}) or (
-            module == "jarvis.face" and names == {"port", "timefmt"})
+            module == "jarvis.face" and names == {"conv_receipts", "port", "timefmt"})
     if file_name == "board_src.py":  # FACEBOARDSRC1: the board reader only
         return module == "jarvis.face" and names == {"board"}
     if file_name == "card_view.py":  # FACECARDVIEW1FIX: maps the port Row as is, imports nothing
