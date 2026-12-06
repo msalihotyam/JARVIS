@@ -779,6 +779,10 @@ AUTOFIX_ID_RE = re.compile(r"[A-Z0-9][A-Z0-9-]{2,40}")  # CONVAUTOFIX: a review-
 AUTOFIX_F_RE = re.compile(r"(?m)^[ \t>*`-]*F\d+[ \t]+(BLOCKER|MAJOR|MINOR|NIT)\b.*$")
 AUTOFIX_FIX_RE = re.compile(r"(?m)^[ \t>*`-]*FIX SLICE:[ \t]*(\S+)[ \t]+-[ \t]+(.+)$")
 AUTOFIX_MAX = 2  # auto FIX slices per series (a root slice and its stacked fixes)
+SERIES_PARK = "series_park.jsonl"  # SERIECAP1: appended only; only the orchestrator removes a line
+SERIES_PARK_TAIL = 1 << 20
+SERIES_PARK_LINE = 4096
+SERIES_PARK_F_RE = re.compile(r"(?m)^[ \t>*`-]*(F[0-9]{1,3})[ \t]+(?:BLOCKER|MAJOR)\b")  # [0-9]: \d takes other scripts' digits
 AUTOFIX_TPL = """@jarvis lane={ID} model={MODEL} effort={EFFORT} base=main
 LANE RULES: build/conveyor/notes/LANE_RULES.md (CORE + FIX). SMALL (<= 35 tool calls).
 {CHAIN}{TIER}. BASE AT {SHA} ({SRC}; stack {STACK}; review base {RB}). After EnterWorktree: git switch -c {BRANCH} {SHA}; git log -1 must equal it.
@@ -1568,6 +1572,8 @@ def validate_slice(s):
         rb = s.get("review_base")
         if not isinstance(rb, str) or not SHA_RE.fullmatch(rb) or rb in st:
             return "bad review_base"
+    if "last_round" in s and s["last_round"] is not True:  # SERIECAP1: exactly true or absent
+        return "bad last_round"
     return None
 
 
@@ -6871,6 +6877,58 @@ class Conveyor:
         self.event("autofix_queued", src=src, id=nid, stack=stack, model=model, route="ön tarama", auto_fix=n)
         return "prescreen fix queued"
 
+    def series_park_read(self):
+        """SERIECAP1: the park records in the last SERIES_PARK_TAIL bytes, and those raw bytes.
+        A line over SERIES_PARK_LINE, not UTF-8 or not a JSON object is skipped. Never raises."""
+        try:
+            with open(self.base / SERIES_PARK, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                f.seek(max(0, size - SERIES_PARK_TAIL - 1))
+                raw = f.read(SERIES_PARK_TAIL + 1)
+        except (OSError, ValueError):
+            return [], b""
+        lines = raw.split(b"\n")
+        if size > SERIES_PARK_TAIL:
+            lines = lines[1:]  # the cut first line is not a whole record
+        recs = []
+        for b in lines:
+            if not b.strip() or len(b) > SERIES_PARK_LINE:
+                continue
+            try:
+                r = json.loads(b.decode("utf-8"))
+            except (ValueError, RecursionError):  # ValueError covers UnicodeDecodeError
+                continue
+            if isinstance(r, dict):
+                recs.append(r)
+        return recs, raw
+
+    def series_park(self, series, review, sha, reason, text):
+        """SERIECAP1: park a series visibly, once per series + reviewed sha: one appended
+        series_park.jsonl record (F-line ids only), a series_park event and one page line.
+        Nothing removes a record. A failed write still sends the event and the page. Never raises."""
+        recs, raw = self.series_park_read()
+        if any(r.get("series") == series and r.get("sha") == sha for r in recs):
+            return
+        rec = {"series": series, "src": review, "sha": sha, "reason": reason,
+               "findings": list(dict.fromkeys(SERIES_PARK_F_RE.findall(text or "")))[:100], "at": self.now()}
+        try:
+            line = json.dumps(rec, ensure_ascii=False).encode("utf-8") + b"\n"
+            with open(self.base / SERIES_PARK, "ab") as f:  # append only, never a rewrite
+                f.write((b"\n" if raw and not raw.endswith(b"\n") else b"") + line)
+        except (OSError, ValueError, TypeError) as e:
+            try:
+                self.event("series_park_write_failed", series=series, src=review, error=type(e).__name__)
+            except (OSError, ValueError, TypeError):
+                pass
+        try:
+            self.event("series_park", series=series, src=review, reason=reason)
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            self.page(f"series parked: {series}")
+        except (OSError, ValueError, TypeError, AttributeError):  # AttributeError: a non-object pager file
+            pass
+
     def review_autofix(self, name, ln, ap, lanes):
         """CONVAUTOFIX: a BLOCKED chain review (CLREV-/CDX-<src>) whose report has a BLOCKER or
         MAJOR finding and exactly one 'FIX SLICE: <ID> - <text>' line queues that stacked FIX
@@ -6945,7 +7003,13 @@ class Conveyor:
         mine = [r for r in done.values() if isinstance(r, dict) and r.get("series") == series]
         n = max(s.get("auto_fix") or 0, sum(1 for r in mine if "id" in r)) + 1
         if n > AUTOFIX_MAX:
+            self.series_park(series, name, sha, "series_cap", text)
             return skip(f"series cap: {series} has {n - 1} auto FIX slices", key)
+        # SERIECAP1: the series root or any member (the reviewed slice is one) declared its last round
+        if any(isinstance(x, dict) and x.get("last_round") is True
+               and (x.get("id") == series or x.get("series") == series) for x in slices):
+            self.series_park(series, name, sha, "last_round", text)
+            return skip(f"last round: {series}", key)
         rb = s.get("review_base")
         if not rb:
             rc, out = self.cmd([*GIT_PIN, "rev-list", "--parents", "-n", "1", sha])
