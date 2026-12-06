@@ -325,6 +325,10 @@ class LocalService:
             self.outbox.release("local")
         return (200, data) if type(data) is bytes else (face_outbox.status(data), b"")
 
+    def devices(self):
+        """VIEWDEV1C: the device ids holding a private layer, so a prune needs no per-Server cache."""
+        return tuple(self._private.copy())  # copy() is one step; iterating the live dict could race a pop
+
     def counters(self):
         """Counts and the last error class name; never message text."""
         with self._count_lock:

@@ -193,6 +193,12 @@ class Server:
         self.counts = {"requests": 0, "crashes": 0, "busy": 0, "unauthorized": 0, "bind_retries": 0}
         self._sock = None
         self._main = threading.Thread(target=self._run, name="face-net", daemon=True)
+        try:  # VIEWDEV1C: an in-process revoke forgets at once, on every Server sharing this registry
+            hook = getattr(registry, "on_revoke", None)
+            if callable(hook):
+                hook(self._forget)
+        except Exception:
+            pass  # a registry without the hook still has the per-request prune
 
     def start(self):
         self._main.start()
@@ -408,7 +414,7 @@ class Server:
         if method == "GET":
             if headers.get("content-length", "0") != "0" or rest:
                 raise _Bad(wire.STATUS_MALFORMED)
-            return (*self._view(query, found), found)
+            return (*self._view(query, found, _bearer(headers)), found)
         body = self._body(conn, deadline, path, headers, rest)
         if path == "/command":
             return wire.STATUS_OK, self._command(body, "local" if local else "remote", found), found
@@ -455,6 +461,8 @@ class Server:
                 found = self._registry.check(key, self._clock())
             except Exception:
                 found = None
+        if type(found) is devices.Refusal and found.reason == "revoked":
+            self._prune()  # VIEWDEV1C: a revoke from another process; its device's own request forgets it
         if type(found) is not str or (self._local is not None and found == self._local and peer != LOOPBACK):
             self._fail(peer)  # the local window's key is only good from 127.0.0.1
         with self._lock:
@@ -488,8 +496,29 @@ class Server:
                 held = self._views[device] = (self._version, view)
             return held
 
-    def _prune(self, device):
-        """VIEWDEV1: drop cache entries and private layers of devices no longer paired (bound: paired + local)."""
+    def _forget(self, device):
+        """VIEWDEV1C: drop this Server's cache entry and the shared service's private layer of device."""
+        with self._view_lock:
+            self._views.pop(device, None)
+        try:
+            forget = getattr(self._service, "forget", None)
+            if callable(forget):
+                forget(device)
+        except Exception:
+            pass  # the cache entry is gone; a service that cannot forget keeps nothing it shows
+
+    def _prune(self, device=None):
+        """VIEWDEV1: forget devices no longer paired (bound: paired + local). VIEWDEV1C: the candidates
+        are this Server's cache keys and the service's own layer keys, so a device another Server (or
+        only /command) saw is found too; registry.gone tells every Server sharing the registry."""
+        # the candidates are read before the registry: a device in them was paired before list() ran
+        with self._view_lock:
+            seen = list(self._views)
+        try:
+            held = getattr(self._service, "devices", None)
+            seen += list(held()) if callable(held) else []
+        except Exception:
+            pass  # a service that cannot list its layers still has its cache keys pruned
         try:
             listed = self._registry.list()
             live = {d.id for d in listed if type(d) is devices.Device and not d.revoked} if type(listed) is tuple else None
@@ -497,20 +526,28 @@ class Server:
             live = None  # unreadable registry: auth refuses every key anyway, so no entry can be added
         if live is None:
             return
-        live |= {device, self._local}
-        with self._view_lock:
-            gone = [d for d in self._views if d not in live]
-            for d in gone:
-                del self._views[d]
-        forget = getattr(self._service, "forget", None)
+        # a revoked record goes too: another Server may cache it although nothing here holds it
+        seen += [d.id for d in listed if type(d) is devices.Device and d.revoked]
+        live |= {device, self._local, port.LOCAL_DEVICE}
+        gone = {d for d in seen if port.is_device(d) and d not in live}  # is_device checks the type first
+        fan_out = getattr(self._registry, "gone", None)
         for d in gone:
-            try:
-                if callable(forget):
-                    forget(d)
-            except Exception:
-                pass  # the cache entry is gone; a service that cannot forget keeps nothing it shows
+            if callable(fan_out):
+                try:
+                    fan_out(d)
+                except Exception:
+                    pass
+            self._forget(d)  # also when this Server's hook is missing; forgetting twice is harmless
 
-    def _view(self, query, device):
+    def _revoked(self, key):
+        """VIEWDEV1C: True only when the registry definitely refuses key now; an unreadable registry is not a revoke."""
+        try:
+            found = self._registry.check(key, self._clock())
+        except Exception:
+            return False
+        return type(found) is devices.Refusal and found.reason in ("revoked", "unknown_key")
+
+    def _view(self, query, device, key=None):
         try:
             since, boot = wire.parse_view_query(query)
         except wire.WireError:
@@ -528,6 +565,10 @@ class Server:
             end = self._monotonic() + self._view_wait
             while True:
                 version, view = self._current(device)
+                if key is not None and self._revoked(key):
+                    # VIEWDEV1C: revoked while waiting: drop what _current just re-added and answer 401
+                    self._forget(device)
+                    raise _Bad(wire.STATUS_UNAUTHORIZED)
                 if version > since:
                     return wire.STATUS_OK, wire.encode_view(self._boot, version, view)
                 if waiter["released"] or self._stop.is_set() or self._monotonic() >= end:
