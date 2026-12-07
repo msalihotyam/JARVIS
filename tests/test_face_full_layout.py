@@ -42,8 +42,8 @@ class FullFace(view.FaceView):
     remainingChanged = Signal()
     topicsChanged = Signal()
 
-    def __init__(self, *args) -> None:
-        super().__init__(*args)
+    def __init__(self, *args, **kw) -> None:  # FACECONVCTL1TFIX4: shell.build passes wall= by keyword
+        super().__init__(*args, **kw)
         self.values = {"pane": {"tab": "kalanlar"}, "board": {"state": "ok", "updatedLabel": "şimdi"},
                        "remaining": {"rows": []}, "topics": {"groupLabel": "Konular", "items": []}}
 
@@ -114,6 +114,12 @@ class FullLayoutTests(unittest.TestCase):
         QTest.qWait(50)
         self.assertEqual("full", win.property("shellState"))
         return win, face
+
+    def test_full_face_forwards_keyword_arguments(self) -> None:                           # FIX4 F1
+        wall = lambda: 1.0  # noqa: E731
+        face = FullFace(shell.sample_service(), lambda: 0.0, wall=wall)
+        self.addCleanup(face.deleteLater)
+        self.assertIs(wall, face._wall)
 
     def test_zero_warnings_at_every_size_with_and_without_items_11_to_14(self) -> None:   # negative 1
         for width, height in SIZES:
