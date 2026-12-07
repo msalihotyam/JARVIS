@@ -1052,6 +1052,66 @@ class SplitCounterTests(unittest.TestCase):
         with mock.patch.object(talk_redact, "_split_counter", side_effect=ValueError):
             self.assertEqual(redact("pass\tword\thunter2"), Refusal("redaction_failed"))
 
+    # TALKREDACT5DFIX (CLREV-TALKREDACT5D F1): the counter folds like the plain scan;
+    # each group pins one folding step (plain .lower() releases every one of them).
+    FOLDED_SPLITS = {
+        "nfkd": ("ｐａｓｓ\tｗｏｒｄ\thunter2",
+                 "\U0001d429\U0001d41a\U0001d42c\U0001d42c\t\U0001d430\U0001d428\U0001d42b\U0001d41d\thunter2",
+                 "ⓟⓐⓢⓢ\tⓦⓞⓡⓓ\thunter2",
+                 "ſe\tcret\thunter2"),
+        "mark_drop": ("páss\tword\thunter2", "páss\tword\thunter2",
+                      "şif\tre\thunter2", "ŞİF\tRE\thunter2", "credent\tİal\thunter2"),
+        "lookalike": ("ᴘass\tword\thunter2", "credent\tıal\thunter2"),
+        "casefold": ("paß\tword\thunter2", "PAẞ\tWORD\thunter2"),
+        "extra_keywords": ("to\tkｅn\thunter2", "ｂear\ter\thunter2", "api\tｓecret\thunter2"),
+    }
+
+    def _assert_folded_held(self, group):
+        for text in self.FOLDED_SPLITS[group]:
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(talk_redact._split_counter(text, talk_redact._joined(text)))
+                self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, ("split_keyword",)))
+
+    def test_fullwidth_and_compatibility_split_keywords_are_held(self):
+        self._assert_folded_held("nfkd")
+
+    def test_combining_mark_split_keywords_are_held(self):
+        self._assert_folded_held("mark_drop")
+
+    def test_latin_lookalike_split_keywords_are_held(self):
+        self._assert_folded_held("lookalike")
+
+    def test_casefold_only_split_keywords_are_held(self):
+        self._assert_folded_held("casefold")
+
+    def test_folded_bearer_and_compound_split_keywords_are_held(self):
+        self._assert_folded_held("extra_keywords")
+
+    def test_counter_maps_lookalikes_before_and_after_casefold(self):
+        # Greek capital sigma maps only before casefold, U+1C82 (casefolds to Cyrillic o) only
+        # after; redact holds both as mixed_script, so ask the counter.
+        for text in ("passw\tᲂrd\thunter2", "ᲄo\tken\thunter2", "paΣΣ\tword\thunter2",
+                     "ᲀear\ter\thunter2"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(talk_redact._split_counter(text, talk_redact._joined(text)))
+
+    def test_counter_drops_every_mark_class_and_ignorable(self):
+        # Mc (U+0903, U+1D165), Me (U+20DD) and Hangul fillers (U+3164, U+FFA0); unicode_separator
+        # holds these in redact, so ask the counter.
+        for mark in ("ः", "\U0001d165", "⃝", "ㅤ", "ﾠ"):
+            text = "pa" + mark + "ss\tword\thunter2"
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(talk_redact._split_counter(text, talk_redact._joined(text)))
+
+    def test_folded_keyword_free_splits_stay_clean(self):
+        for text in ("ｈｅｌｌｏ\tｗｏｒｌｄ",
+                     "Café\tcrème\tbrûlée", "Şu\tan\tTamam"):
+            with self.subTest(text=ascii(text)):
+                self.assertFalse(talk_redact._split_counter(text, talk_redact._joined(text)))
+                result = redact(text)
+                self.assertEqual(result, RedactResult(text, False, ()))
+                self.assertIs(result.text, text)
+
 
 if __name__ == "__main__":
     unittest.main()
