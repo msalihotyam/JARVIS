@@ -311,6 +311,7 @@ class FaceView(QObject):
         self._attach_ok = False  # attachAvailable; _update_attach owns it
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed, self._known, self._await_answer = None, 0, None, False
+        self._paging = False  # FACECILA4CFIX2: this device's page may differ from the newest; nothing is read
         factory, post = speech_out if type(speech_out) is tuple and len(speech_out) == 2 else (None, None)
         self._player = speak_player.Player(speak_out_qt.QtOutput(
             self._fetch, lambda job, index: self._play("chunk_done", job, index),
@@ -390,7 +391,7 @@ class FaceView(QObject):
                 self._phone_ready = ready
                 self.phoneReadyChanged.emit()
             folded = getattr(vm, "folded", 0)  # FACECILA4C
-            folded = folded if type(folded) is int and folded >= 0 else 0
+            folded = folded if type(folded) is int and 0 <= folded <= 2**31 - 1 else 0  # F5: a Qt int holds it
             if folded != self._folded:
                 self._folded = folded
                 self.foldedChanged.emit()
@@ -800,7 +801,7 @@ class FaceView(QObject):
     def setConnection(self, mode, address):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
-        self._speak_job, self._known, self._await_answer = None, None, False  # a new link reads nothing old
+        self._speak_job, self._known, self._await_answer, self._paging = None, None, False, False  # new link
         self._play("stop")
         self._update_status()
         self._update_panes()
@@ -1138,8 +1139,17 @@ class FaceView(QObject):
         """Sesli: the first new JARVIS answer after this device sent text asks for its reading, once."""
         rows = [r for r in vm.rows if type(r) is port.Row and type(r.entry_id) is str]
         known, self._known = self._known, {r.entry_id for r in rows}
+        folded = getattr(vm, "folded", 0)
+        folded = folded if type(folded) is int else 0
         if known is None:
+            self._paging = self._paging or folded > 0  # a new link onto a held page
             return  # the first view after start or a new connection: its answers are old
+        if self._paging or folded > 0:
+            # FACECILA4CFIX2 F1 F2: a stale pull or a paged view (this window's click or another's) only rebaselines;
+            # the newest again (show_newest or the service's own reset) ends paging, and it is a baseline too
+            seen = [r.entry_id in known for r in rows]
+            self._paging = folded > 0 or (True in seen and seen[-1])
+            return
         for r in rows:
             if r.entry_id in known or r.who != port.WHO["jarvis"]:
                 continue
@@ -1166,23 +1176,22 @@ class FaceView(QObject):
             return self._refuse(checked.reason)
         return self._send(d)
 
-    @Slot()
-    def showOlder(self):
-        """FACECILA4C: page this device's view (show_older); no fields."""
-        d = {"name": "show_older"}
+    def _page_click(self, name):
+        d = {"name": name}
         if self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
-            self._known = None  # F2: paging changes which old rows show; the next pull is only a baseline
+            self._paging = True  # F1: no pull reads until one shows the newest again, a stale cached one included
             return self._send(d)
         return None
 
     @Slot()
+    def showOlder(self):
+        """FACECILA4C: page this device's view (show_older); no fields."""
+        return self._page_click("show_older")
+
+    @Slot()
     def showNewest(self):
         """FACECILA4C: page this device's view (show_newest); no fields."""
-        d = {"name": "show_newest"}
-        if self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
-            self._known = None  # F2: paging changes which old rows show; the next pull is only a baseline
-            return self._send(d)
-        return None
+        return self._page_click("show_newest")
 
     @Property(int, notify=foldedChanged)
     def folded(self):
