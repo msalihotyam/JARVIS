@@ -118,6 +118,16 @@ class DictationService:
         """The file store the sink puts into (None: files refused "not_available")."""
         return self.sink.files
 
+    def put_file(self, name, data):
+        """ATTINTAKE1SFIX F1: inner's local in-process file intake, so the host-built window service reaches it.
+        (blob_id, "") or ("", reason); ("", "not_available") when inner has none or fails; never raises."""
+        try:
+            put = getattr(self._inner, "put_file", None)
+            got = put(name, data) if callable(put) else ("", "not_available")
+        except Exception:
+            got = ("", "not_available")
+        return got if type(got) is tuple and len(got) == 2 else ("", "not_available")
+
     def _transcripts(self):
         items = []
         for blob_id in tuple(self.sink.ids):

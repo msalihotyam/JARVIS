@@ -200,6 +200,19 @@ def _command(effect):
     return {"name": effect.name}
 
 
+def _takes_device(service):
+    """ATTINTAKE1SFIX F4: True when service.view takes a positional device argument (old fakes take none), read
+    from its code object (view.py's import set is closed: no inspect); no code object (C builtin, partial,
+    mock) = the old no-argument call. Never raises."""
+    try:
+        view = service.view
+        code = view.__code__
+        positional = code.co_argcount - (getattr(view, "__self__", None) is not None)
+        return positional >= 1 or bool(code.co_flags & 0x04)  # 0x04: CO_VARARGS (*args)
+    except Exception:
+        return False
+
+
 def _wire_reason(failure):
     """"wire_version" when a service failure (a Refusal or a raise) carried that reason, else ""."""
     try:
@@ -256,6 +269,7 @@ class FaceView(QObject):
         super().__init__(parent)
         self._service, self._now = service, now
         self._wall = wall  # FACECONVCTL1TFIX2: epoch clock for request ages; now may be monotonic
+        self._view_takes_device = _takes_device(service)  # ATTINTAKE1SFIX F4: decided once, a TypeError inside view is not swallowed
         self._tokens = tokens.as_qml_dict()
         self._rows = Rows(self)
         self._c = composer.Composer(link="unreachable")
@@ -331,11 +345,8 @@ class FaceView(QObject):
         """Pull one ViewModel; a raise, a late answer or a wrong type marks the link unreachable, rows kept."""
         t0 = self._clock()
         try:  # ATTINTAKE1R: the local window pulls its own device's view (its draft chips); old fakes take none
-            local = type(self._mode) is str and self._mode == "local"
-            try:
-                vm = self._service.view(port.LOCAL_DEVICE) if local else self._service.view()
-            except TypeError:
-                vm = self._service.view()
+            local = type(self._mode) is str and self._mode == "local" and self._view_takes_device
+            vm = self._service.view(port.LOCAL_DEVICE) if local else self._service.view()
         except Exception as exc:
             vm = exc
         t1 = self._clock()

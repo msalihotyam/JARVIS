@@ -1323,5 +1323,68 @@ class FaceAttachAvailableTest(unittest.TestCase):  # FACEATTCHIP1 decision 1: th
             self.assertIs(face.attachAvailable, False, i)
 
 
+class FaceViewDeviceCallTest(unittest.TestCase):
+    """ATTINTAKE1SFIX F4: the local window's view call is picked by signature once, never by catching TypeError."""
+
+    class Dev:
+        def __init__(self, answer):
+            self.answer, self.calls = answer, []
+
+        def view(self, device=None):
+            self.calls.append(device)
+            return self.answer()
+
+    class Old:
+        def __init__(self):
+            self.calls = 0
+
+        def view(self):
+            self.calls += 1
+            return vm(row(1))
+
+    def test_signature_picks_the_call(self):
+        self.assertTrue(view._takes_device(self.Dev(lambda: vm())))
+        self.assertTrue(view._takes_device(port.FakeService(views=(vm(),))))
+        self.assertFalse(view._takes_device(self.Old()))
+        for odd in (object(), None, type("NoCall", (), {"view": 5})()):
+            self.assertFalse(view._takes_device(odd), odd)  # never raises
+        star = type("Star", (), {"view": lambda self, *args: vm()})()
+        kwonly = type("KwOnly", (), {"view": lambda self, *, device=None: vm()})()
+        plain = type("Plain", (), {})()
+        plain.view = lambda device=None: vm()  # instance attribute: no __self__ to subtract
+        self.assertTrue(view._takes_device(star))
+        self.assertFalse(view._takes_device(kwonly))
+        self.assertTrue(view._takes_device(plain))
+
+    def test_local_asks_its_device_remote_asks_common(self):
+        s = self.Dev(lambda: vm(row(1)))
+        face = view.FaceView(s, Clock())
+        face.setConnection("local", "")
+        face.refresh()
+        face.setConnection("remote", "")
+        face.refresh()
+        self.assertEqual(s.calls[-2:], [port.LOCAL_DEVICE, None])
+
+    def test_old_fake_local_still_works(self):
+        s = self.Old()
+        face = view.FaceView(s, Clock())
+        face.setConnection("local", "")
+        face.refresh()
+        self.assertEqual((face.link, [r["entryId"] for r in face.rows.rows]), ("ok", ["1"]))
+
+    def test_type_error_inside_local_view_is_unreachable_not_common(self):
+        def boom():
+            raise TypeError("bug inside view")
+        s = self.Dev(lambda: vm(row(1)))
+        face = view.FaceView(s, Clock())
+        face.setConnection("local", "")
+        face.refresh()
+        self.assertEqual(face.link, "ok")
+        s.answer, s.calls = boom, []
+        face.refresh()
+        self.assertEqual((face.link, s.calls), ("unreachable", [port.LOCAL_DEVICE]))  # no fallback to view()
+        self.assertEqual([r["entryId"] for r in face.rows.rows], ["1"])  # rows kept
+
+
 if __name__ == "__main__":
     unittest.main()

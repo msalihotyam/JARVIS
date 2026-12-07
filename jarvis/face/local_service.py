@@ -360,7 +360,8 @@ class LocalService:
         return device_view(shown, layer)
 
     def _with_turn_chips(self, vm):
-        """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids, origin "pc"); never a path."""
+        """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
+        record, else "pc"); never a path."""
         if self._attach is None:
             return vm
         rows, changed = [], False
@@ -919,4 +920,4 @@ def _chip(rec):
     """A view chip for one index record: never its stored path."""
     phone = rec.phone if rec.phone in PHONE_STATES else ""
     return Chip(name=rec.name, size=rec.bytes, kind=rec.kind if rec.kind in CHIP_KINDS else "txt",
-                attachment_id=rec.attachment_id, origin="pc", phone=phone)
+                attachment_id=rec.attachment_id, origin="phone" if rec.origin == "telegram" else "pc", phone=phone)
