@@ -1161,13 +1161,18 @@ class FaceView(QObject):
         if turn is None or (type(newer) is int and newer > 0):
             return None
         rid = "reply:" + turn[6:]
-        if vm is self._auto_stale or not any(getattr(r, "entry_id", None) == rid for r in (getattr(vm, "rows", None) or ())):
+        rows = getattr(vm, "rows", None) or ()
+        hit = [r for r in rows if type(r) is port.Row and r.entry_id == rid]  # A4
+        if vm is self._auto_stale or not hit:
             return None
         prev = self._answer_id
         self._await_turn = None  # one reply row per turn: it triggers once
         self._set_answer(rid)
         if self._c.mode == "sesli" and self._link == "ok" and self._c.state != composer.LISTENING and self.speechAvailable:
-            out = self.speakEntry(rid)  # the port refuses a row that is no JARVIS answer: nothing is read
+            # A1: a row that is no JARVIS answer (a failure reply) is skipped silently, no refusal the user never caused
+            if hit[0].failed is not False or type(port.validate({"name": "speak_request", "entry_id": rid}, vm)) is not port.Command:
+                return None
+            out = self.speakEntry(rid)
             # F4: a JARVIS row in this snapshot the service no longer shows (a page command was newer): keep the turn
             if getattr(out, "reason", None) == "unknown_entry" and port._phone_entry(rid, vm):
                 self._await_turn, self._auto_stale = turn, vm
@@ -1207,13 +1212,16 @@ class FaceView(QObject):
         rows = getattr(vm, "rows", None) or ()
         if name == "show_newest" and self._newer == 0 and not self._older_sent:
             return None
-        if name == "show_older" and self._folded == 0 and len(rows) < port.WINDOW_ROWS.get(getattr(vm, "window", None), 0):
+        window = getattr(vm, "window", None)
+        full = port.WINDOW_ROWS.get(window, 0) if type(window) is str else 0  # A3: an unhashable window never raises
+        if name == "show_older" and self._folded == 0 and len(rows) < full:
             return None
         d = {"name": name}
         if self._link == "ok" and type(port.validate(d, vm)) is port.Command:
             out = self._send(d)
             if out is None:  # F6: a showNewest before the next refresh is not dropped
-                self._older_sent = name == "show_older"
+                # A2: an accepted page command makes the next answer a new decision, even on the same view object
+                self._older_sent, self._auto_stale = name == "show_older", None
             return out
         return None
 

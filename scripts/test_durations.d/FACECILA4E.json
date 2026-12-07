@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_show_older.ShowOlderUnitTests": 1.0,
+    "tests.test_face_show_older.ShowOlderHostTests": 2.4,
+    "tests.test_face_show_older.ShowOlderNetTests": 1.0,
+    "tests.test_face_show_older.ShowOlderServiceTests": 1.0,
+    "tests.test_face_show_older.ShowOlderFaceTests": 1.0,
+    "tests.test_face_show_older.TurnKeyedReadTests": 1.0,
+    "tests.test_face_show_older.NewerServiceTests": 1.0,
+    "tests.test_face_show_older.TurnKeyedHostTests": 2.3,
+    "tests.test_face_show_older.RealPagingTests": 1.0,
+    "tests.test_face_shell2.ShellTests": 7.5,
+    "tests.test_face_shell2.StaticTests": 1.0,
+    "tests.test_face_shell2.ShotsTests": 1.0,
+    "tests.test_face_shell2.BusyTests": 1.0
+  }
+}

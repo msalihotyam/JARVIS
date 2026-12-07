@@ -216,12 +216,22 @@ class ShellTests(unittest.TestCase):
         pump(10)
         self.go("ring")
         rows = shell.sample_service().views[0].rows + (view.port.Row("j2", "text", "JARVIS", "", "Rapor hazır.", "09:25"),)
-        self.face._service.views = [view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")]
+        self.face._service.views = [view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader", link="ok")]
         self.face.refresh()                                        # K74: a reply no turn of this device asked for ...
         pump(10)
         ring = self.item("ringView")
         self.assertEqual(0, ring.property("growLeft"))             # ... shows no strip (ORCH-FACECILA4DFIX2 F1)
-        self.face._await_turn = "in:pc:t-000000009"                # the turn this device sent ...
+        real_send, slots = self.face._service.send, view.port.Command.__slots__
+
+        def send(command, *a):                                     # FACECILA4E T4: a service that gives a receipt
+            got = real_send(command, *a)
+            if type(got) is view.port.Command and command.get("name") == "send_text":
+                return view.port.Command(**{**{s: getattr(got, s) for s in slots}, "entry_id": "in:pc:t-000000009"})
+            return got
+        self.face._service.send = send
+        self.face.textEdited("Rapor?")                             # the turn this device sent through the composer ...
+        self.face.send()
+        self.assertEqual("in:pc:t-000000009", self.face._await_turn)
         rows += (view.port.Row("reply:t-000000009", "text", "JARVIS", "", "Rapor hazır.", "09:26"),)
         self.face._service.views = [view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")]
         self.face.refresh()                                        # ... its reply in the ring shows the strip: growLeft

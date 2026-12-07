@@ -530,6 +530,69 @@ class TurnKeyedReadTests(unittest.TestCase):
     def ask(self):
         self.assertIsNone(self.face._send({"name": "send_text", "text": "merhaba"}))
 
+    def test_a1_a_failure_reply_sets_no_refusal(self):
+        """CLREV-FACECILA4DFIX F1 (FACECILA4E A1): the awaited row is a failure reply, no JARVIS answer; the automatic
+        read skips it silently: no speak_request, no lastRefusal the user never caused, the turn spent."""
+        self.rig(0)
+        self.ask()
+        self.shared.rows.append(_row(_R1, "Sistem"))
+        self.pull()
+        self.assertEqual(([], "", None, _R1),
+                         (self.asked(), self.face.lastRefusal, self.face._await_turn, self.face.answerId))
+
+    def test_a1_a_jarvis_row_marked_failed_is_never_read(self):
+        """FACECILA4EC review break 1: a JARVIS row with failed=True is a failure reply too; it is not read."""
+        self.rig(0)
+        self.ask()
+        r = _row(_R1, "JARVIS")
+        self.shared.rows.append(type(r)(**{**{s: getattr(r, s) for s in type(r).__slots__}, "failed": True}))
+        self.pull()
+        self.assertEqual(([], "", None, _R1),
+                         (self.asked(), self.face.lastRefusal, self.face._await_turn, self.face.answerId))
+
+    def test_a3_a_hostile_window_never_raises_on_show_older(self):
+        """CDX F6 (FACECILA4E A3): a window that is no str (unhashable included) never reaches the WINDOW_ROWS
+        lookup; showOlder answers None, it never raises."""
+        def check(value):
+            self.rig(0)
+            real = self.shared.vm
+            self.shared.vm = lambda device: (lambda got: (object.__setattr__(got, "window", value), got)[1])(real(device))
+            self.pull()
+            self.assertIsNone(self.face.showOlder())
+        each(self, [[], {}, set(), bytearray(b"small"), ["small"], None] + list(HOSTILE_NUMBERS), check)
+
+    def test_a4_a_non_row_with_the_awaited_id_is_never_read(self):
+        """CDX F7 (FACECILA4E A4): only a port.Row binds the awaited turn; a look-alike object with the reply id
+        sets no answer and keeps the turn."""
+        self.rig(0)
+        self.ask()
+        vm = self.face._service.view()
+        object.__setattr__(vm, "rows", (NS(entry_id=_R1, who="JARVIS", kind="text", text="x"),))
+        self.assertIsNone(self.face._auto(vm))
+        self.assertEqual(("in:pc:t-000000001", "", []), (self.face._await_turn, self.face.answerId, self.asked()))
+
+    def test_k77_a_reply_pushed_out_of_the_small_window_is_spent_unread(self):
+        """K77 (FACECILA4E T5): rule - the awaited reply lands while paged and 31 newer rows follow it before
+        showNewest; the small window holds 30 rows, so back at the newest the reply is not shown: no read, no strip
+        (answerId stays empty), the turn is spent - more refreshes never read it; the next turn's reply is read."""
+        self.rig(40, "small")
+        self.ask()
+        self.assertIsNone(self.face.showOlder())
+        self.shared.page = (0, 30)
+        self.pull()
+        self.shared.rows += [_reply(1)] + [_row("new-%04d" % i, "Salih" if i % 2 else "JARVIS") for i in range(31)]
+        self.pull()  # still paged: nothing is read
+        self.shared.page = None
+        self.assertIsNone(self.face.showNewest())
+        self.pull()
+        self.pull()
+        self.assertEqual(([], ""), (self.asked(), self.face.answerId))
+        self.ask()
+        self.shared.rows.append(_reply(2))
+        self.pull()
+        self.pull()
+        self.assertEqual(([_R2], _R2), (self.asked(), self.face.answerId))
+
     def test_f6_older_then_newest_before_a_refresh_sends_both(self):
         """ORCH-FACECILA4DFIX2 F6: showOlder then showNewest before the next refresh: both clicks are sent."""
         self.rig(40)
@@ -748,36 +811,41 @@ class TurnKeyedHostTests(HostCase):
         local.setConnection("local", "")
         local.refresh()
         remote = self.remote_face(run)
+        svc._speaker = FakeSpeaker(svc._said)  # FACECILA4E T2: the host accepts a read, no engine needed
         said = ([], [])
-        local.speakEntry, remote.speakEntry = said[0].append, said[1].append
-        base = turns(n, "reply")
+        for i, face in enumerate((local, remote)):  # record each read and what the host answered
+            face.speakEntry = lambda eid, i=i, real=face.speakEntry: (said[i].append((eid, real(eid))), said[i][-1][1])[1]
+        # FACECILA4EC: the long history goes into the talk log the core reads, so every model the worker
+        # publishes carries it (a direct _publish is replaced by the worker's next step); older than any send
+        raw = svc._core.p.log._raw
+        for k in range(n):
+            for key, kind in ((f"in:pc:k69h-{k}", "text"), (f"reply:k69h-{k}", "reply")):
+                self.assertEqual("ok", raw.append(key, {"key": key, "kind": kind, "text": f"h{k}", "time": k}))
+        svc._wake.set()
+        self.assertTrue(until(lambda: len(svc._model.get("turns", [])) >= n))
         for size in ("small", "large"):
             with self.subTest(size=size):
                 self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
-                # each device's last sent turn (K74); set directly: a host send_text gets the host's own reply
-                sent = [f"in:pc:k69-{size}-{who}" for who in ("local", "remote")]
-                local._await_turn, remote._await_turn = sent
-                pending = [{"id": t[6:], "kind": "text", "state": "pending", "text": "x", "reply": "cevap"}
-                           for t in sent]
-                svc._publish({"turns": base + pending})
                 for face in (local, remote):  # both slots on both paths: a page older, then back to the newest
                     self.assertIsNone(face.showOlder())
                     self.assertTrue(until(lambda f=face: (f.refresh(), f.newer > 0)[1]),
-                                    (face is local, face._link, face._folded, face.newer, getattr(face._vm, "window", None),
-                                     len(getattr(face._vm, "rows", ()) or ())))
+                                    (face is local, face._link, face._folded, face.newer))
                     self.assertIsNone(face.showNewest())
                     self.assertTrue(until(lambda f=face: (f.refresh(), f.newer == 0)[1]))
-                self.assertEqual(([], []), said)
-                done = [{**p, "state": "reply"} for p in pending]
-                svc._publish({"turns": base + done})
+                self.assertEqual(([], []), said)  # paging reads nothing
+                for face in (local, remote):  # FACECILA4E T2: each device really sends its turn (K74)
+                    self.assertIsNone(face._send({"name": "send_text", "text": f"k69 {size}"}))
+                sent = [local._await_turn, remote._await_turn]
+                self.assertTrue(all(type(t) is str and t.startswith("in:pc:") for t in sent) and sent[0] != sent[1],
+                                sent)
                 replies = ["reply:" + t[6:] for t in sent]
-                for i, face in enumerate((local, remote)):  # the remote rows hold both replies; each reads its own
-                    self.assertTrue(until(lambda f=face: (f.refresh(),
-                                                          set(replies) <= {r["entryId"] for r in f._rows.rows})[1]))
+                for i, face in enumerate((local, remote)):  # each reads only its own reply, once
+                    self.assertTrue(until(lambda f=face, r=replies[i]: (f.refresh(), f.answerId == r)[1]))
                     face.refresh()
-                    self.assertEqual(([replies[i]], None, replies[i]), (said[i], face._await_turn, face.answerId))
-                    said[i].clear()
-                base = base + done
+                self.assertEqual(([(replies[0], None)], [(replies[1], None)]), said)  # the host accepted each id
+                self.assertEqual((None, None), (local._await_turn, remote._await_turn))
+                said[0].clear()
+                said[1].clear()
 
 
 class RealPagingTests(Case):
@@ -786,10 +854,11 @@ class RealPagingTests(Case):
     settle = ShowOlderServiceTests.settle
 
     def open_face(self, svc, stale):
-        """The local FaceView; stale holds views a poll cached before a command, one per view call."""
+        """The local FaceView; stale holds views a poll cached before a command, one per view call (the service's
+        own speak check calls view too); a None entry passes that call to the real view."""
         real_view, real_send, asked = svc.view, svc.send, []
-        svc.view = lambda *a, **k: fields(stale.pop(0) if stale else real_view(*a, **k),
-                                          mode="sesli", speech_available=True)
+        svc.view = lambda *a, **k: (stale.pop(0) if stale else None) or fields(real_view(*a, **k), mode="sesli",
+                                                                               speech_available=True)
 
         def spy(command, device=""):
             out = real_send(command, device)
@@ -815,15 +884,20 @@ class RealPagingTests(Case):
                     model = turns(n + 1, "reply")
                     reply = "reply:" + model[-1]["id"]
                     face._await_turn = "in:pc:" + model[-1]["id"]  # this device sent the next turn (K74)
-                    clicks = 0
-                    while face._folded > 0 and clicks < 10:  # to the record start
+                    newest = ids(face._vm)
+                    total, w = len(ls._entries(svc._model, svc._notes)), port.WINDOW_ROWS[size]
+                    self.assertIsNone(face.showOlder())  # FACECILA4E T1: the first click really pages
+                    face.refresh()
+                    clicks = 1
+                    while face.newer < max(0, total - w) and clicks < total // STEP + 3:  # to the record start
                         self.assertIsNone(face.showOlder())
                         face.refresh()
                         clicks += 1
-                    self.assertEqual((0, clicks > 0), (face._folded, face.newer > 0))
+                    self.assertEqual((ShowOlderHostTests.expected(self, svc, min(total, w)), max(0, total - w)),
+                                     (ids(face._vm), face.newer))  # the oldest row ids
                     self.assertIsNone(face.showNewest())
                     face.refresh()
-                    self.assertEqual((face.newer, asked, face.answerId), (0, [], ""))
+                    self.assertEqual((face.newer, asked, face.answerId, ids(face._vm)), (0, [], "", newest))
                     svc._publish({"turns": model})
                     self.assertTrue(until(lambda f=face, r=reply: (f.refresh(), f.answerId == r)[1]))
                     face.refresh()
@@ -841,11 +915,15 @@ class RealPagingTests(Case):
         face._await_turn = turn  # this device sent the last turn (K74)
         svc._publish({"turns": model})
         self.assertTrue(until(lambda: reply in ids(real_view(port.LOCAL_DEVICE))))
-        stale.append(real_view(port.LOCAL_DEVICE))  # the poll caught the reply with newer 0 ...
+        snap = fields(real_view(port.LOCAL_DEVICE), mode="sesli", speech_available=True)
+        # the poll caught the reply with newer 0; RemoteService hands the same object to two refreshes (FACECILA4E
+        # T3); None lets the service's own speak check see its real, paged view
+        stale += [snap, None, snap]
         self.assertEqual(0, stale[0].newer)
         self.assertIsNone(face.showOlder())  # ... just before the click
         face.refresh()  # decides on that snapshot: the service's page lacks the row
-        self.assertEqual([(reply, "Refusal")], asked)
+        face.refresh()  # the same cached object again asks nothing
+        self.assertEqual(([(reply, "Refusal")], []), (asked, stale))
         self.assertEqual((turn, ""), (face._await_turn, face.answerId))
         self.assertTrue(until(lambda: (face.refresh(), face.newer > 0)[1]))
         self.assertEqual(1, len(asked))  # no read while paged
@@ -854,6 +932,31 @@ class RealPagingTests(Case):
         face.refresh()
         self.settle()
         self.assertEqual([(reply, "Refusal"), (reply, "Command")], asked)
+
+    def test_a2_an_accepted_page_command_clears_the_stale_snapshot(self):
+        """CDX F5 (FACECILA4E A2): RemoteService keeps one cached view object until its poll replaces it; after a
+        refusal marks that object stale, an accepted showNewest clears the mark, so the same object (now the
+        newest page again) reads the kept turn once. Emulated on the local service: the identical object is
+        handed back as RemoteService.view would."""
+        svc = self.rig(turns(150, "reply"), speaker=True)
+        stale = []
+        face, asked, real_view = self.open_face(svc, stale)
+        model = turns(151, "reply")
+        reply, turn = "reply:" + model[-1]["id"], "in:pc:" + model[-1]["id"]
+        face._await_turn = turn
+        svc._publish({"turns": model})
+        self.assertTrue(until(lambda: reply in ids(real_view(port.LOCAL_DEVICE))))
+        cached = fields(real_view(port.LOCAL_DEVICE), mode="sesli", speech_available=True)
+        stale.append(cached)
+        self.assertIsNone(face.showOlder())
+        face.refresh()  # the paged service refuses: the turn is kept, cached is marked stale
+        self.assertEqual(([(reply, "Refusal")], turn), (asked, face._await_turn))
+        self.assertIsNone(face.showNewest())  # accepted: the service is back at the newest
+        stale.append(cached)  # the poll has not replaced the object yet
+        face.refresh()
+        self.settle()
+        self.assertEqual(([(reply, "Refusal"), (reply, "Command")], None, reply),
+                         (asked, face._await_turn, face.answerId))
         self.assertIsNone(face._await_turn)
 
     def test_f7_the_view_docstring_says_a_device_view_can_wait_for_a_topic_open(self):
