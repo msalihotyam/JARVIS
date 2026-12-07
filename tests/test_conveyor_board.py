@@ -863,5 +863,103 @@ class BoardTailTests(TreeCase):
         adversarial.each(self, (b"xxxx", b'{"x": ', b"\xc3"), lambda cut: self.assertIsNone(doing(cut)))
 
 
+class BoardHardTests(TreeCase):
+    """BOARDHARD2: blank ids/titles, overflowing rates and undecodable samples never raise or fail check()."""
+
+    BLANKS = ("", "  ", "\t\n", "　", " ")
+
+    def setUp(self):
+        super().setUp()
+        (self.conv / "events.jsonl").write_text("", encoding="utf-8")
+
+    def put(self, name, obj):
+        (self.conv / name).write_text(json.dumps(obj), encoding="utf-8")
+
+    def built(self):
+        board = board_mod.build(self.root, NOW, write_samples=False)
+        self.assertEqual(board_mod.check(board), [])
+        return board
+
+    def queue_row(self, sid):
+        return next(q for q in self.built()["queue"] if q["id"] == sid)
+
+    def test_f1_blank_or_non_str_dep_is_skipped_and_counted(self):
+        def one(case):
+            dep, n_shown, why = case
+            self.put("backlog.json", {"slices": [{"id": "Q1", "title": "q one", "approved": True},
+                                                 {"id": "Q3", "title": "q", "approved": True,
+                                                  "depends_on": ["Q1", dep]}]})
+            q = self.queue_row("Q3")
+            self.assertEqual((q["wait_on"][0], len(q["wait_on"])), ("Q1", n_shown))
+            self.assertNotIn(None, q["wait_on"])
+            self.assertNotIn("None", q["why"])
+            if why:
+                self.assertEqual(q["why"], why)
+
+        cases = [(b, 1, "bekliyor: Q1 +1") for b in self.BLANKS]
+        cases += [(v, 1, "bekliyor: Q1") for v in (None, 7, [], {})]   # non-str deps never count as open
+        cases += [("sk-ant-x", 2, None), ("a" * 40, 2, None)]   # cleaned, never joined raw
+        adversarial.each(self, cases, one)
+
+    def usage(self, status_pct, samples):
+        self.put("status.json", {"updated_at": "2026-12-03T11:59:00", "usage_pct": status_pct})
+        Path(self.root, "build", "pano", "usage_samples.jsonl").write_bytes(
+            b"".join(json.dumps({"t": t, "pct": p}).encode() + b"\n" for t, p in samples))
+        return self.built()["usage"]
+
+    def test_f2_overflowing_rate_or_projection_is_unknown(self):
+        big = 1.7e308
+        u = self.usage(big, [("2026-12-03T10:00:00+03:00", -big), ("2026-12-03T11:00:00+03:00", big)])
+        self.assertEqual((u["rate_pct_per_h"], u["projected_pct_at_reset"]), (None, None))   # rate is inf
+        u = self.usage(big, [("2026-12-03T10:00:00+03:00", 0), ("2026-12-03T11:00:00+03:00", 1e308)])
+        self.assertIsNotNone(u["rate_pct_per_h"])   # positive control: a finite rate, only the projection is inf
+        self.assertIsNone(u["projected_pct_at_reset"])
+        u = self.usage(10 ** 400, [("2026-12-03T10:00:00+03:00", 10 ** 400), ("2026-12-03T11:00:00+03:00", 1)])
+        self.assertIsNone(u["pct"])   # an int past float range is unknown
+        adversarial.each(self, (1e308, -1e308, -big), lambda p: self.usage(
+            p, [("2026-12-03T10:00:00+03:00", -p), ("2026-12-03T11:00:00+03:00", p)]))
+
+    def test_f3_undecodable_sample_line_drops_only_that_line(self):
+        tail = (b'{"t": "2026-12-03T10:00:00+03:00", "pct": 20}\n'
+                b'{"t": "2026-12-03T11:00:00+03:00", "pct": 30}\n')
+        bad = b'{"t": "2026-12-03T11:30:00+03:00", "pct": 90, "x": "%s"}\n'
+        path = Path(self.root, "build", "pano", "usage_samples.jsonl")
+
+        def usage(data):
+            path.write_bytes(data)
+            return self.built()["usage"]
+
+        want = usage(tail)
+        self.assertNotEqual(usage(tail + bad % b"ok"), want)   # positive control: the line is read when it decodes
+        adversarial.each(self, (b"\xff", b"\xc3", b"\xed\xa0\x80", b"\xfe\xff"),
+                         lambda junk: self.assertEqual(usage(tail + bad % junk), want))
+
+    def test_f4_blank_title_falls_back_to_the_id(self):
+        def one(title):
+            self.put("backlog.json", {"slices": [{"id": "RUN1", "title": title},
+                                                 {"id": "Q3", "title": title, "approved": True}]})
+            board = self.built()
+            self.assertEqual(self.queue_row("Q3")["title"], "Q3")
+            self.assertEqual([(lane["id"], lane["title"]) for lane in board["lanes"]], [("RUN1", "RUN1")])
+
+        adversarial.each(self, self.BLANKS + (None, 5), one)
+
+    def test_f4_blank_slice_id_drops_only_that_row(self):
+        def one(sid):
+            self.put("backlog.json", {"slices": [{"id": sid, "title": "t", "approved": True},
+                                                 {"id": "Q3", "title": "q", "approved": True}]})
+            self.assertEqual([q["id"] for q in self.built()["queue"]], ["Q3"])
+
+        adversarial.each(self, self.BLANKS[1:], one)   # "" is already filtered by as_str
+
+    def test_f4_blank_lane_key_drops_only_that_row(self):
+        def one(lid):
+            self.put("lanes.json", {lid: {"started_at": "2026-12-03T10:00:00", "files": ["scripts/b.py"]},
+                                    "RUN1": {"started_at": "2026-12-03T11:00:00"}})
+            self.assertEqual([lane["id"] for lane in self.built()["lanes"]], ["RUN1"])
+
+        adversarial.each(self, self.BLANKS, one)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -496,8 +496,9 @@ def build(root, now, write_samples=True):
 
     def title_of(sid):
         m = meta.get(sid)
-        if m and as_str(m.get("title")):
-            return clean(m["title"], 120)
+        t = clean(m["title"], 120) if m and as_str(m.get("title")) else None
+        if t:   # a blank title falls back to the id
+            return t
         if sid in extra_title:
             return clean(extra_title[sid], 120)
         mm = re.match(r"^(INT\w*?)-AFX$", sid)
@@ -530,6 +531,8 @@ def build(root, now, write_samples=True):
     run.sort(key=lambda x: (x[0], x[1]))
     lanes_out, running_files = [], {}
     for _, lid, rec, started in run:
+        if not (clean_id(lid) and title_of(lid)):   # F4: a blank lane key would blank the whole board in check()
+            continue
         m = meta.get(lid) or {}
         if lid == ui_lane:
             activity = "testte"
@@ -556,7 +559,7 @@ def build(root, now, write_samples=True):
     ready, waiting = [], []
     for s in slices:
         sid = s["id"]
-        if s.get("approved") is not True or sid in lanes or is_done(sid):
+        if s.get("approved") is not True or sid in lanes or is_done(sid) or not (clean_id(sid) and title_of(sid)):
             continue
         deps = [d for d in as_list(s.get("depends_on")) if isinstance(d, str)]
         open_deps = [d for d in deps if not is_done(d)]
