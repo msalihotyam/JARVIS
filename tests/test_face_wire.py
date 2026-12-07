@@ -722,5 +722,40 @@ class TopicRecapWireTests(WireCase):
                     self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, name: value}))
 
 
+class ShowOlderWireTests(WireCase):
+    """FACECILA4C: show_older / show_newest commands and the folded view field on the wire."""
+
+    def test_both_commands_round_trip_and_refuse_any_field(self) -> None:
+        for name in ("show_older", "show_newest"):
+            with self.subTest(name=name):
+                out = wire.encode_command(port.Command(name))
+                self.assertEqual(wire.decode_command(out), port.Command(name))
+                self.assertEqual(wire.encode_command(wire.decode_command(out)), out)
+                for fields in ({"text": "a"}, {"n": 1}, {"topic_id": "a"}):
+                    self.assertReason("fields", wire.decode_command, body(name=name, fields=fields))
+
+    def test_folded_zero_is_omitted_and_old_views_decode_to_zero(self) -> None:
+        out = wire.encode_view("b", 1, VIEW)
+        self.assertNotIn("folded", json.loads(out)["view"])
+        old = json.loads(out)
+        self.assertEqual(wire.decode_view(out)[2].folded, 0)
+        explicit = {**old, "view": {**old["view"], "folded": 0}}
+        self.assertEqual(wire.decode_view(json.dumps(explicit).encode())[2], VIEW)
+
+    def test_folded_round_trips_and_a_non_int_is_refused_both_ways(self) -> None:
+        fields = dict(zip(port.ViewModel.__slots__, VIEW._key()))
+        for good in (1, 100, port.MAX_SIZE):
+            view = port.ViewModel(**{**fields, "folded": good})
+            out = wire.encode_view("b", 1, view)
+            self.assertEqual(wire.decode_view(out), ("b", 1, view))
+            self.assertEqual(json.loads(out)["view"]["folded"], good)
+        data = json.loads(wire.encode_view("b", 1, VIEW))
+        for bad in (True, False, -1, 1.5, port.MAX_SIZE + 1, "1", None, [], {}):
+            with self.subTest(value=repr(bad)[:40]):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "folded": bad}))
+                with self.assertRaises(WireError):  # the number rules may answer first; any WireError is a refusal
+                    wire.decode_view(json.dumps({**data, "view": {**data["view"], "folded": bad}}).encode())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """FACENET1: the face port's network end. Fake connections drive handle_connection; one real loopback socket."""
 import ast
 import ipaddress
+import json
 import re
 import socket
 import tempfile
@@ -167,6 +168,25 @@ class RouteTests(unittest.TestCase):
             status, body = h.ask(req("POST", "/command", cmd(name, **fields), key=key))
             self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)), name)
         self.assertEqual([c.name for c in h.service.commands], list(D2))
+
+    def test_paging_names_reach_the_service_from_both_setups_and_folded_comes_back(self):
+        """FACECILA4C: show_older / show_newest are remote and local; a field never passes; folded rides /view."""
+        paged = port.ViewModel(**{**dict(zip(port.ViewModel.__slots__, VIEW._key())), "folded": 7})
+        h = Harness(self, local=True, service=DeviceFake((paged,)))
+        device, key = h.pair()
+        for who, peer in ((key, TAIL), (h.local[1], net_server.LOOPBACK)):
+            for name in ("show_older", "show_newest"):
+                status, body = h.ask(req("POST", "/command", cmd(name), key=who), peer)
+                self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)), name)
+        self.assertEqual([c.name for c in h.service.commands], ["show_older", "show_newest"] * 2)
+        self.assertEqual(h.service.devices, [device] * 2 + [h.local[0]] * 2)  # each device pages only itself
+        for fields in ({"text": "x"}, {"n": 1}):
+            raw = json.dumps({"wire": 1, "name": "show_older", "fields": fields}).encode()
+            status, _body = h.ask(req("POST", "/command", raw, key=key))
+            self.assertEqual(status, wire.STATUS_MALFORMED, fields)
+        self.assertEqual(len(h.service.commands), 4)  # a field-bearing show_older reached nothing
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual((status, wire.decode_view(body)[2].folded), (200, 7))
 
     def test_remote_forbidden_names_never_reach_the_service(self):
         h = Harness(self, local=True)
