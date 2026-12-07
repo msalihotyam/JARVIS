@@ -537,6 +537,65 @@ class SnapshotDayTest(Base):
         self.spend((d(20, 8), 10.0))
         self.refused(lambda: self.check(self.NOW20, 2.000001), "credit exhausted")  # 4.00 less 2.00 margin
 
+    # APICREDITFIX5 F1: only spend proven billed before "at" is put back
+    def put(self, *rows, day=20, ultra=40.0):
+        self.ledger.write_text("".join(json.dumps({"purpose": "night", **r}) + "\n" for r in rows),
+                               encoding="utf-8")
+        self.noon(ultra=ultra, day=day)
+        return self.target(d(day, 14))
+
+    def test_neg_review_pending_batch_stop_11_43_refuses_8_usd(self):
+        sent = {"ts": d(20, 8), "usd": 4.105801, "status": "sent", "batch": "b1"}
+        target = self.put(sent, {"ts": d(20, 8), "usd": 0.0, "server": "x", "status": "batch submitted"})
+        self.assertEqual(f"{2 * target:.4f}", "11.4286")  # 12.6017 when the open batch was put back
+        self.refused(lambda: self.check(self.NOW20, 8.0), "daily stop: 2x target")
+
+    def test_neg_review_dec25_pending_3_leaves_1_usd(self):
+        self.assertAlmostEqual(self.put({"ts": d(25, 8), "usd": 3.0, "status": "sent"}, day=25, ultra=4.0),
+                               2.0, places=9)  # stop 4, today 3: 1 USD free (3.5 / 2 USD before)
+
+    def test_neg_open_or_unpriced_reserve_is_not_put_back(self):
+        sent = {"ts": d(20, 8), "usd": 10.0, "status": "sent"}
+        for what, rows in {
+                "transport failed": [sent],
+                "unpriced answer": [sent, {"ts": d(20, 8), "usd": 0.0, "release": 0.0, "status": 200}],
+                "batch unaccepted": [sent, {"ts": d(20, 8), "usd": 0.0, "status": "batch unaccepted", "final": True}],
+                "batch expired": [sent, {"ts": d(20, 8), "at": d(20, 9), "usd": 0.0, "release": 0.0,
+                                         "status": "batch expired", "final": True}],
+                "settle may land after at": [{**sent, "ts": d(20, 12) - 30},
+                                             {"ts": d(20, 12) - 30, "usd": 3.0, "release": 10.0, "status": 200}],
+        }.items():
+            with self.subTest(what):
+                self.assertAlmostEqual(self.put(*rows), 40 / 7, places=9)
+
+    def test_billed_before_at_is_put_back(self):
+        sent = {"ts": d(20, 8), "usd": 10.0, "status": "sent"}
+        for what, settle in {"priced call": {"status": 200},
+                             "batch ended before at": {"at": d(20, 11), "status": "batch ended", "final": True}}.items():
+            with self.subTest(what):
+                self.assertAlmostEqual(self.put(sent, {"ts": d(20, 8), "usd": 3.0, "release": 10.0, **settle}),
+                                       43 / 7, places=9)
+
+    def test_neg_batch_settled_at_or_after_at_is_not_put_back(self):
+        for at in (d(20, 12), d(20, 13)):
+            with self.subTest(at=at):
+                self.assertAlmostEqual(self.put({"ts": d(20, 8), "usd": 10.0, "status": "sent", "batch": "b1"},
+                                                {"ts": d(20, 8), "at": at, "usd": 3.0, "release": 10.0,
+                                                 "status": "batch ended", "final": True}), 40 / 7, places=9)
+
+    def test_neg_put_back_order_latest_credit_first(self):
+        # F3: Dec 17, max (Dec 18) empty at noon, 40 spent at 08: forward order would refill max and its
+        # near deadline would set the target; latest first refills ultra and leaves max at 0
+        now = d(17, 14)
+        self.noon(max_=0.0, ultra=40.0, day=17)
+        self.spend((d(17, 8), 40.0))
+        put = self.target(now)
+        self.ledger.write_text("", encoding="utf-8")
+        self.noon(max_=0.0, ultra=80.0, day=17)
+        self.assertAlmostEqual(put, self.target(now), places=9)
+        self.noon(max_=40.0, ultra=40.0, day=17)
+        self.assertLess(put, self.target(now))  # what reversed() removed would give
+
 
 class DamagedLedgerTest(Base):
     """APICREDITFIX4 F2: a nesting bomb, an over-range number or an oversized ledger refuses
@@ -591,6 +650,27 @@ class DamagedLedgerTest(Base):
             self.assertEqual([r["usd"] for r in self.rows()], [0.5, 0.25])  # CRLF / CR lines as before
         with mock.patch.object(api, "LEDGER_MAX_BYTES", size - 1):
             self.cli_refuses(f"ledger over {size - 1} bytes")
+
+    def test_neg_two_rows_whose_sum_overflows_refuse(self):
+        # APICREDITFIX5 F2: each 10**308 is finite, their sum is not
+        self.write('{"ts": 1, "usd": 1' + "0" * 308 + '}\n{"ts": 2, "usd": 1' + "0" * 308 + "}\n")
+        self.cli_refuses("ledger row invalid")
+        for field in ("usd", "release", "ceiling"):
+            with self.subTest(field=field):
+                self.write(json.dumps({"ts": 1, "usd": 0, field: api.LEDGER_MAX_USD * 1.0000001}) + "\n")
+                self.cli_refuses("ledger row invalid")
+        self.write(json.dumps({"ts": 1, "usd": api.LEDGER_MAX_USD}) + "\n")
+        self.assertEqual(self.rows()[0]["usd"], api.LEDGER_MAX_USD)  # the bound itself reads
+
+    def test_neg_ledger_at_the_cap_refuses_a_booking_it_could_not_settle(self):
+        # APICREDITFIX5 F4: a booking that reads fine but whose settle row would pass the cap
+        self.write('{"ts": 1, "usd": 0}\n')
+        with mock.patch.object(api, "LEDGER_MAX_BYTES", self.ledger.stat().st_size):
+            self.assertEqual(len(self.rows()), 1)
+            for what, fn in self.bookings().items():
+                with self.subTest(booking=what):
+                    self.refused(fn, "no room to settle")
+            self.assertEqual(self.ledger.stat().st_size, api.LEDGER_MAX_BYTES)  # nothing reserved
 
 
 class StaticTest(unittest.TestCase):

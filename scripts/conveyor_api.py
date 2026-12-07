@@ -41,6 +41,7 @@ METER_PRICES = {**PRICES, "claude-opus-5-5": (4.0, 20.0)}  # the lane meter only
 MAX_TOKENS_CAP = 8192
 PURPOSE_MAX = 80
 LEDGER_NAME = "api_ledger.jsonl"
+LEDGER_MAX_USD = 1e9  # APICREDITFIX5: per field; 32 MiB of rows at this bound cannot sum past float range
 LEDGER_MAX_BYTES = 32 << 20  # APICREDITFIX4: a larger ledger refuses (the live one is far below it)
 CAPS_NAME = "api_caps.json"
 KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
@@ -247,8 +248,9 @@ def read_ledger(path):
         except (ValueError, RecursionError):  # APICREDITFIX4: a nesting bomb refuses, never a traceback
             raise ApiRefused("ledger row unreadable") from None
         try:
-            bad = (not isinstance(r, dict) or not _num(r.get("ts")) or not _num(r.get("usd"))
-                   or not _num(r.get("release", 0)) or not _num(r.get("ceiling", 0))
+            bad = (not isinstance(r, dict) or not _num(r.get("ts")) or not _num(r.get("at", 0))
+                   or not all(_num(r.get(f, 0)) and r.get(f, 0) <= LEDGER_MAX_USD for f in ("usd", "release", "ceiling"))
+                   or "usd" not in r
                    or not isinstance(r.get("envelope", ""), str) or not isinstance(r.get("purpose", ""), str))
         except OverflowError:  # APICREDITFIX4: an int past float range (10**400) is not a number here
             bad = True
@@ -366,9 +368,16 @@ def _back(snap, rows, day0):
     """APICREDITFIX4: [(name, left, expires)] at day0 for a snapshot taken later today: the snapshot
     plus the spend booked from day0 to its "at", put back where the earliest-first draw took it last
     (the first credit still holding a balance, then the earlier ones, each capped at its grant; any
-    rest is dropped). The lowest start-of-day balance the snapshot allows: never above the true one."""
+    rest is dropped). The lowest start-of-day balance the snapshot allows: never above the true one.
+    APICREDITFIX5: only spend proven billed before "at" is put back; a reserve ("sent") whose ts has
+    no priced settle (release > 0) written before "at" - a pending batch, a failed transport, an
+    unpriced answer, a batch settled at or after "at" - may not be in the snapshot yet: left out."""
     at, bal = snap["at"], dict(snap["remaining"])
-    back = max(sum(n for ts, n in _nets(rows) if day0 <= ts < at), 0.0)
+    sent = {r["ts"] for r in rows if r.get("status") == "sent"}
+    # a call's settle carries no "at": written within TIMEOUT_S of its reserve
+    billed = {r["ts"] for r in rows if r.get("release", 0) > 0 and r.get("at", r["ts"] + TIMEOUT_S) < at}
+    back = max(sum(n for ts, n in _nets([r for r in rows if day0 <= r["ts"] < at
+                                         and (r["ts"] not in sent or r["ts"] in billed)])), 0.0)
     alive = [k for k in _order() if CREDIT_GRANTS[k][1].timestamp() > at]
     held = [k for k in alive if bal[k] > 0]
     for k in reversed(alive[:alive.index(held[0]) + 1] if held else alive):
@@ -493,6 +502,15 @@ def _append(path, row):
         os.close(fd)
 
 
+def _room(path, row):
+    """APICREDITFIX5: refuse (under the lock, before reserving) a booking whose reserve, settle and
+    batch final rows could carry the ledger past LEDGER_MAX_BYTES: read_ledger would then refuse it
+    and the booking could never be settled."""
+    need = 3 * (len(json.dumps(row, separators=(",", ":"))) + 512)  # ascii JSON: chars are bytes
+    if (os.path.getsize(path) if os.path.lexists(path) else 0) + need > LEDGER_MAX_BYTES:
+        raise ApiRefused(f"ledger near {LEDGER_MAX_BYTES} bytes: no room to settle a booking")
+
+
 def _text_messages(messages):
     return isinstance(messages, list) and bool(messages) and all(
         isinstance(m, dict) and set(m) == {"role", "content"} and m["role"] in ("user", "assistant")
@@ -522,8 +540,10 @@ def open_envelope(ceiling_usd, purpose, *, root=None, clock=None):
         now = (clock or time.time)()
         _guard(now, read_ledger(ledger), root, caller_cap(root, name, now), name, ceiling_usd)
         eid = secrets.token_hex(8)
-        _append(ledger, {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "envelope": eid,
-                         "ceiling": ceiling_usd, "usd": 0.0, "status": "envelope"})
+        row = {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "envelope": eid,
+               "ceiling": ceiling_usd, "usd": 0.0, "status": "envelope"}
+        _room(ledger, row)
+        _append(ledger, row)
     return eid
 
 
@@ -554,15 +574,16 @@ def call(model, system, messages, max_tokens, purpose, *, root=None, clock=None,
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
         _guard(now, read_ledger(ledger), root, caller_cap(root, name, now), name, reserve, envelope)
+        row = {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "model": model, "in": 0, "out": 0}
+        if envelope is not None:
+            row["envelope"] = envelope  # every row of this call debits the envelope
+        _room(ledger, row)
         try:
             key = (reader or read_credential)()
         except Exception:
             key = ""
         if not isinstance(key, str) or not KEY_RE.fullmatch(key):
             raise ApiRefused("credential unreadable") from None
-        row = {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "model": model, "in": 0, "out": 0}
-        if envelope is not None:
-            row["envelope"] = envelope  # every row of this call debits the envelope
         # booked BEFORE sending: a kill, Ctrl+C or failed append after the request keeps the estimate
         _append(ledger, {**row, "usd": reserve, "status": "sent"})
         try:
@@ -838,8 +859,9 @@ def _booked(purpose, model, url, raw, reserve, settle, *, root, clock, reader, p
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
         _pool_guard(root, now, read_ledger(ledger), purpose, reserve)
-        key = _key(reader)
         row = {"ts": now, "purpose": purpose, "model": model, "in": 0, "out": 0, **(extra or {})}
+        _room(ledger, row)
+        key = _key(reader)
         _append(ledger, {**row, "usd": reserve, "status": "sent"})
         status, data, failed = _exchange(post or https_post, url, key, raw)
         del key
