@@ -258,9 +258,12 @@ _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view fl
 _OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
+FOLDED_MAX = 2**31 - 1
+
+
 def _folded(value):
-    """FACECILA4C: rows above a paged window, a plain int 0..port.MAX_SIZE (a bool is not an int here)."""
-    return type(value) is int and 0 <= value <= port.MAX_SIZE
+    """FACECILA4C: rows above a paged window, a plain int 0..FOLDED_MAX (F5: a Qt int; a bool is not one here)."""
+    return type(value) is int and 0 <= value <= FOLDED_MAX
 
 
 def _panes(data):

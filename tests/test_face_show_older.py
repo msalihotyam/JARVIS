@@ -92,13 +92,14 @@ class ShowOlderUnitTests(unittest.TestCase):
 
     def test_contract_folded_is_a_strict_int_on_the_wire(self):
         vm = self.vm()
-        for good in (1, 100, port.MAX_SIZE):
+        self.assertEqual(2**31 - 1, wire.FOLDED_MAX)  # F5: a Qt int holds every folded
+        for good in (1, 100, wire.FOLDED_MAX):
             self.assertEqual(good, wire.decode_view(wire.encode_view("b1", 1, fields(vm, folded=good)))[2].folded)
         self.assertEqual(0, wire.decode_view(wire.encode_view("b1", 1, vm))[2].folded)  # absent means newest
         body5 = wire.encode_view("b1", 1, fields(vm, folded=5))
         self.assertRegex(body5, rb'"folded":\s*5')
-        bad = [True, False, 1.5, -1, port.MAX_SIZE + 1, "1", None, [], {}]
-        bad += [v for v in HOSTILE_NUMBERS if not (type(v) is int and 0 <= v <= port.MAX_SIZE)]
+        bad = [True, False, 1.5, -1, wire.FOLDED_MAX + 1, port.MAX_SIZE, "1", None, [], {}]
+        bad += [v for v in HOSTILE_NUMBERS if not (type(v) is int and 0 <= v <= wire.FOLDED_MAX)]
 
         def check(value):
             self.assertTrue(refused(lambda: wire.encode_view("b1", 1, fields(vm, folded=value))))
@@ -206,6 +207,49 @@ class ShowOlderHostTests(HostCase):
         self.assertEqual({}, svc._ends)
         self.assertEqual((0, 0), (run.remote_view().folded, svc.view(port.LOCAL_DEVICE).folded))
 
+    def test_f6_host_built_local_faceview_survives_a_page_reset(self):
+        run = self.boot()
+        svc = run.svc
+        svc._publish({"turns": turns(250, "reply")})
+        face = window(svc)[0]
+        face.setConnection("local", "")
+        face.refresh()
+        face.showOlder()
+        face.refresh()
+        self.assertGreater(face.folded, 0)
+        face._await_answer = True
+        snap = {"board": None, "remaining": None, **(svc._pane or {}), "topics": {"group": "", "topics": [
+            {"id": "b", "title": "t", "summary": "", "current": True, "needs_you": False}]}}
+        svc._feed, svc._fed_at = NS(snapshot=lambda: snap), ls._NEVER_FED
+        svc._poll_feed()  # the production reset: a topic change from the feed
+        self.assertEqual({}, svc._ends)
+        face.refresh()
+        self.assertEqual((0, True), (face.folded, face._await_answer))  # the newer rows are not a new answer
+        svc._publish({"turns": turns(251, "reply")})
+        face.refresh()
+        self.assertFalse(face._await_answer)
+
+    def test_f6_remote_speak_request_checks_the_paged_view(self):
+        run = self.boot()
+        svc = run.svc
+        svc._publish({"turns": turns(250, "reply")})
+        self.remote(run, "show_older")
+        phone, newest = run.remote_view(), svc.view(None)
+        self.assertGreater(phone.folded, 0)
+        jarvis = port.WHO["jarvis"]
+        paged_only = [r.entry_id for r in phone.rows if r.who == jarvis and r.entry_id not in ids(newest)]
+        newest_only = [r.entry_id for r in newest.rows if r.who == jarvis and r.entry_id not in ids(phone)]
+        self.assertTrue(paged_only and newest_only)
+
+        def speak(vm, entry):
+            command = port.validate({"name": "speak_request", "entry_id": entry}, vm)
+            self.assertIs(type(command), port.Command)
+            return run.ask(req("POST", "/command", wire.encode_command(command), key=run.key))[1]
+        self.assertIn(b"no_engine", speak(phone, paged_only[0]))  # validated against the page: passes to the engine
+        body = speak(newest, newest_only[0])
+        self.assertNotIn(b"no_engine", body)  # not on this device's page: refused before the engine
+        self.assertIn(b"unknown_entry", body)
+
     def test_ck10_paging_races_new_answers_without_error(self):
         run = self.boot()
         svc, errors = run.svc, []
@@ -239,6 +283,7 @@ class ShowOlderNetTests(unittest.TestCase):
                 self.assertEqual([], h.service.commands)
                 loop = Harness(self, local=True)  # F12: the loopback server's own key, 401 only for TAIL
                 self.assertEqual((401, b""), loop.ask(req("POST", "/command", cmd(name), key=loop.local[1]), TAIL))
+                self.assertEqual([], loop.service.commands)  # F7: the TAIL 401 reached no command
                 self.assertEqual(200, loop.ask(req("POST", "/command", cmd(name), key=loop.local[1]),
                                                net_server.LOOPBACK)[0])
                 self.assertEqual(200, h.ask(req("POST", "/command", cmd(name), key=h.pair()[1]))[0])
@@ -309,6 +354,33 @@ class ShowOlderServiceTests(Case):
         self.assertEqual((newest, 0), (ids(got[0]), got[0].folded))
         self.assertIn("reply:t259", ids(got[0]))
 
+    def test_f3_forget_waits_for_a_view_read(self):
+        svc = self.rig(turns(250, "reply"))
+        svc.send({"name": "show_older"}, LOCAL)
+        with svc._vlock:  # a view read in progress: forget may not pop the page under it
+            worker = threading.Thread(target=svc.forget, args=(LOCAL,))
+            worker.start()
+            worker.join(0.2)
+            waited = worker.is_alive()
+            self.assertIn(LOCAL, svc._ends)
+        worker.join(5)
+        self.assertTrue(waited)
+        self.assertNotIn(LOCAL, svc._ends)
+        self.assertEqual(0, svc.view(LOCAL).folded)
+
+    def test_f4_show_older_never_raises_the_end(self):
+        svc = self.rig(turns(250, "reply"))
+        self.assertIs(type(svc.send({"name": "resize", "size": "small"})), port.Command)
+        for _ in range(8):
+            svc.send({"name": "show_older"}, LOCAL)
+        start = ids(svc.view(LOCAL))
+        self.assertEqual(port.WINDOW_ROWS["small"], len(start))  # the record start at the small size
+        self.assertIs(type(svc.send({"name": "resize", "size": "large"})), port.Command)
+        last = ids(svc.view(LOCAL))[-1]
+        self.assertEqual(start[-1], last)
+        self.assertIs(type(svc.send({"name": "show_older"}, LOCAL)), port.Command)
+        self.assertEqual(last, ids(svc.view(LOCAL))[-1])  # older or the same, never newer rows
+
     def test_f11_a_bad_device_or_field_is_refused_and_reaches_nothing(self):
         rec = RecInbox()
         svc = self.rig(turns(250), inbox=rec)
@@ -367,3 +439,43 @@ class ShowOlderFaceTests(Case):
         svc._publish({"turns": turns(251, "reply")})
         face.refresh()
         self.assertFalse(face._await_answer)  # a real new answer still spends it
+
+    def test_f1_a_stale_pull_after_a_page_click_reads_no_old_answer(self):
+        svc, face = self.rig()
+        face._await_answer = True
+        real, stale = svc.view, []
+        svc.view = lambda *a, **k: stale.pop() if stale else real(*a, **k)
+        for slot in (face.showOlder, face.showNewest):
+            stale.append(real(LOCAL))  # the pull cached before the click lands first
+            slot()
+            face.refresh()
+            face.refresh()
+            self.assertEqual([], stale)
+            self.assertTrue(face._await_answer)
+        self.assertEqual(0, face.folded)
+        svc._publish({"turns": turns(251, "reply")})
+        face.refresh()
+        self.assertFalse(face._await_answer)  # a real new answer still spends it
+
+    def test_f2_a_service_reset_of_the_page_reads_no_old_answer(self):
+        svc, face = self.rig()
+        face.showOlder()
+        face.refresh()
+        self.assertGreater(face.folded, 0)
+        face._await_answer = True
+        with svc._vlock:
+            svc._ends.clear()  # what a topic change or a feed topic change does to every device
+        face.refresh()
+        self.assertEqual((0, True), (face.folded, face._await_answer))
+        svc._publish({"turns": turns(251, "reply")})
+        face.refresh()
+        self.assertFalse(face._await_answer)
+
+    def test_f5_faceview_clamps_an_oversize_folded(self):
+        svc, face = self.rig()
+        real, folded = svc.view, []
+        svc.view = lambda *a, **k: fields(real(*a, **k), folded=folded[0])
+        for value, want in ((2**31, 0), (2**53, 0), (2**31 - 1, 2**31 - 1)):
+            folded[:] = [value]
+            face.refresh()
+            self.assertEqual(want, face.folded)

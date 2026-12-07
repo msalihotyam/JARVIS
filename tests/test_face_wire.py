@@ -744,13 +744,13 @@ class ShowOlderWireTests(WireCase):
 
     def test_folded_round_trips_and_a_non_int_is_refused_both_ways(self) -> None:
         fields = dict(zip(port.ViewModel.__slots__, VIEW._key()))
-        for good in (1, 100, port.MAX_SIZE):
+        for good in (1, 100, wire.FOLDED_MAX):
             view = port.ViewModel(**{**fields, "folded": good})
             out = wire.encode_view("b", 1, view)
             self.assertEqual(wire.decode_view(out), ("b", 1, view))
             self.assertEqual(json.loads(out)["view"]["folded"], good)
         data = json.loads(wire.encode_view("b", 1, VIEW))
-        for bad in (True, False, -1, 1.5, port.MAX_SIZE + 1, "1", None, [], {}):
+        for bad in (True, False, -1, 1.5, wire.FOLDED_MAX + 1, port.MAX_SIZE, "1", None, [], {}):
             with self.subTest(value=repr(bad)[:40]):
                 self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "folded": bad}))
                 with self.assertRaises(WireError):  # the number rules may answer first; any WireError is a refusal

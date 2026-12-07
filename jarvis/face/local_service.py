@@ -423,9 +423,10 @@ class LocalService:
         """VIEWDEV1: drop an unpaired device's private layer; True when one was held."""
         if not is_device(device):
             return False
+        with self._vlock:  # FACECILA4CFIX2 F3: _ends is read under _vlock; a re-paired device starts at the newest
+            self._ends.pop(device, None)
         with self._speak_lock:  # F7: both pops under the lock, so no request or pump makes the layer again
             self._speech.pop(device, None)
-            self._ends.pop(device, None)  # FACECILA4C: a re-paired device starts at the newest
             return self._private.pop(device, None) is not None
 
     def fetch(self, kind, job_id, index):
@@ -932,19 +933,21 @@ class LocalService:
                 return command
             entries = _entries(self._model, self._notes)
             n = len(entries)
-            cur = _anchor_end(self._ends[device], entries) if device in self._ends else None
+            held = self._ends.get(device)
+            cur = _anchor_end(held, entries) if held is not None else None
             cur = n if cur is None else cur
-            end = max(min(n, WINDOW_ROWS[self._window]), cur - PAGE_ROWS)
+            end = min(cur, max(min(n, WINDOW_ROWS[self._window]), cur - PAGE_ROWS))  # F4: never toward newer rows
             if end < n:
                 self._ends[device] = entries[end - 1]["id"]
         return command
 
     def _paged(self, device):
         """FACECILA4C: (view, folded) for a paged device, or (self._view, 0) at the newest. Caller holds _vlock."""
-        if device not in self._ends:
+        held = self._ends.get(device)  # F3: read once
+        if held is None:
             return self._view, 0
         entries = _entries(self._model, self._notes)
-        end = _anchor_end(self._ends[device], entries)
+        end = _anchor_end(held, entries)
         if end is None:
             return self._view, 0
         vm = self._present(entries[:end])
