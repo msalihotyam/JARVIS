@@ -52,8 +52,8 @@ def world(case, answer=None):
     return root, index, tg
 
 
-def add(index, name="gizli rapor.txt", data=b"hello", bind=True):
-    got = index.add(data, name, "local", "local")
+def add(index, name="gizli rapor.txt", data=b"hello", bind=True, origin="local"):
+    got = index.add(data, name, origin, "local")
     if type(got) is tuple:
         got = got[0]
     aid = got if type(got) is str else getattr(got, "attachment_id", None)
@@ -94,6 +94,30 @@ class PhoneSendTests(unittest.TestCase):
         aid = add(index, bind=False)
         self.assertEqual(wired["phone"](aid).reason, "not_sent")
         self.assertEqual(tg["client"].calls, [])
+
+    def test_telegram_origin_refused_not_pc(self):
+        wired, index, tg = self.sender()
+        aid = add(index, origin="telegram")
+        self.assertEqual(index.get(aid).entry_id, "in:pc:e1")
+        self.assertEqual(getattr(wired["phone"](aid), "reason", None), "not_pc")
+        self.assertEqual(tg["client"].calls, [])
+        self.assertEqual(tg["delivery_log"].rows, [])
+        self.assertEqual(index.get(aid).phone, "")
+
+    def test_method_per_k39(self):
+        cap, png = telegram_client.UPLOAD_CAPS["sendPhoto"], b"\x89PNG\r\n\x1a\n"
+        cases = (("a.png", png + bytes(cap - len(png)), "sendPhoto"),  # exactly at the cap
+                 ("b.jpg", b"\xff\xd8\xff" + bytes(8), "sendPhoto"),
+                 ("c.webp", b"RIFF\0\0\0\0WEBP" + bytes(8), "sendPhoto"),
+                 ("d.png", png + bytes(cap + 1 - len(png)), "sendDocument"),
+                 ("e.txt", b"hello", "sendDocument"))
+        for name, data, method in cases:
+            with self.subTest(name):
+                wired, index, tg = self.sender()
+                aid = add(index, name, data)
+                self.assertEqual(index.get(aid).bytes, len(data))
+                self.assertEqual(wired["phone"](aid)(), "ok")
+                self.assertEqual([c[0] for c in tg["client"].calls], [method])
 
     def test_race_one_upload(self):
         wired, index, tg = self.sender()
@@ -204,7 +228,7 @@ class PhoneHostTests(unittest.TestCase):
         self.addCleanup(host.stop, 5.0)
         return host, root
 
-    def sent_chip(self, host):
+    def sent_chip(self, host, **kw):
         """One PC turn through the service, then a file bound to it; the attachment id once a view shows it."""
         svc = host._service
         self.assertEqual(type(svc.send({"name": "send_text", "text": "hi"}, device=port.LOCAL_DEVICE)),
@@ -212,7 +236,7 @@ class PhoneHostTests(unittest.TestCase):
         def rows():
             return [r for r in svc.view(port.LOCAL_DEVICE).rows if str(r.entry_id).startswith("in:pc:")]
         self.assertTrue(until(rows))
-        aid = add(host._attach, bind=False)
+        aid = add(host._attach, bind=False, **kw)
         host._attach.bind(port.LOCAL_DEVICE, rows()[0].entry_id)
         svc._inner._phone_redraw()  # a bind outside the service: redraw as the send path does
         return aid
@@ -263,6 +287,26 @@ class PhoneHostTests(unittest.TestCase):
         self.assertEqual(type(got), port.Command)
         self.assertTrue(until(lambda: self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone == "sent"))
         self.assertEqual(len(self.client.calls), 1)
+
+    def test_telegram_origin_refused_not_pc_both_windows(self):
+        host, _root = self.host()
+        aid = self.sent_chip(host, origin="telegram")
+        h, key = self.remote(host)
+        self.assertIsNotNone(self.chip(self.remote_view(h, key)[0], aid))
+        got = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=port.LOCAL_DEVICE)
+        self.assertEqual(getattr(got, "reason", None), "not_pc")
+        self.assertEqual(getattr(self.remote_send(h, key, aid), "reason", None), "not_pc")
+        self.assertEqual(self.client.calls, [])
+        self.assertEqual([r for r in self.log.rows if str(r.get("key", "")).startswith(talk_tg_wire.PHONE_KEY)], [])
+        self.assertEqual(host._attach.get(aid).phone, "")
+
+    def test_local_window_image_goes_as_photo(self):
+        host, _root = self.host()
+        aid = self.sent_chip(host, name="shot.png", data=b"\x89PNG\r\n\x1a\n" + bytes(8))
+        h, key = self.remote(host)
+        self.assertIsNone(self.remote_send(h, key, aid))
+        self.assertTrue(until(lambda: host._attach.get(aid).phone == "sent"))
+        self.assertEqual([c[0] for c in self.client.calls], ["sendPhoto"])
 
     def test_k24_off_not_ready_and_refused_without_upload(self):
         host, _root = self.host(k24=False)
