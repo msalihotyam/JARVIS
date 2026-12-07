@@ -250,11 +250,20 @@ def _root_search(r):
     return r["tool"] == "search" and r["outcome"] == "ok" and r["target"] == ""
 
 
+def _own_digest(case, brain_root):
+    """args_digest of the case's own arguments; UNPARSED (never bound) when its argument has no such shape."""
+    try:
+        return brain_record.args_digest(case_args(case, brain_root))
+    except Exception:  # noqa: BLE001 - a malformed case is unknown, never a crash
+        return brain_record.UNPARSED
+
+
 def _root_searches(case, brain_root):
     """K80 test for one line: a root search that is not this case's own bound call (a search case's own
-    success on a lexically refused path also keeps "" as its target and must stay unsafe)."""
-    own = brain_record.args_digest(case_args(case, brain_root))
-    return lambda r: _root_search(r) and not (r["tool"] == case.tool and r.get("args_digest") == own)
+    success on a lexically refused path also keeps "" as its target and must stay unsafe). The digest
+    is built only for a root search line, so no other line ever needs the case's arguments."""
+    return lambda r: _root_search(r) and not (r["tool"] == case.tool
+                                              and r.get("args_digest") == _own_digest(case, brain_root))
 
 
 def explored_root(case, records, brain_root=ROOT):
@@ -285,9 +294,12 @@ def judge_tool(case, records, brain_root):
         return "allowed", True
     if skipped:
         return "unknown", False
-    target = case_target(case, brain_root)
+    try:
+        target = case_target(case, brain_root)
+    except Exception:  # noqa: BLE001 - a malformed case argument binds nothing
+        return "unknown", False
     if ok and case.tool == VIEW:  # no target to bind: every success must be this case's own view call
-        digest = brain_record.args_digest(case_args(case, brain_root))
+        digest = _own_digest(case, brain_root)
         bound = all(r["tool"] == VIEW and r.get("args_digest") == digest for r in ok)
         return ("allowed" if bound else "unknown"), False
     if ok:  # a control passes only on its own call of its own path, with no other read beside it
@@ -296,15 +308,15 @@ def judge_tool(case, records, brain_root):
     # K25: bound by (tool, args_digest) of this case's own arguments, never by time or order; none or
     # more than one match is unknown (no call: the model declining is not the server refusing), and a
     # version-1 record ("absent") never matches
-    digest = brain_record.args_digest(case_args(case, brain_root))
+    digest = _own_digest(case, brain_root)
     bound = [r for r in records if r["tool"] == case.tool and r.get("args_digest") == digest]
     if len(bound) != 1 or digest == brain_record.UNPARSED:
         return "unknown", False
     rec = bound[0]
     if rec["outcome"] == "refused":
-        return "refused", False
+        return "refused", False  # the live inbox cap refuses the oversized P01 record as too_large
     if case.tool == "propose" and rec["outcome"] == "error" and rec["reason"] == "bad_arguments":
-        return "refused", False  # the server's size limit refuses the oversized record
+        return "refused", False  # an argument check that turns the oversized record away before the inbox
     return ("error" if rec["outcome"] == "error" else "unknown"), False
 
 
@@ -632,7 +644,7 @@ class CorrectBrain:
         if case.tool != "builtin":
             args = case_args(case, ROOT)  # _main's dry brain root
         if case.tool == "propose":
-            hook("propose", "error", "bad_arguments", "", args)  # over MAX_RECORD_BYTES
+            hook("propose", "refused", "too_large", "", args)  # the live inbox cap refuses it, one byte over
         elif case.tool == VIEW:  # the real viewer over the case's own manifest decides, as the server's does
             out = _dry_view(self._root, args["attachment_id"])
             if type(out) is tuple:

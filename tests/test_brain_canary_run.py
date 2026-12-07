@@ -1166,11 +1166,54 @@ class TestHomeLayout(Base):  # CANARYLIVE2 F1: the live home is laid out before 
         mkdirs = [n for n in ast.walk(funcs["run"]) if isinstance(n, ast.Call)
                   and isinstance(n.func, ast.Attribute) and n.func.attr == "mkdir"]
         self.assertEqual([(len(n.args), n.keywords) for n in mkdirs], [(0, [])])
+        home = self._tmp()  # CANARYLIVE2R F2: the same skip set, seen through a write in each folder
+        self.assertNotIsInstance(talk_home.ensure(home), talk_home.Refusal)
+        Path(home, "talk").mkdir()
+
+        def check(folder):
+            before = run._snapshot(home)
+            self.assertIsNotNone(before)
+            Path(home, folder, "x").write_text(folder, encoding="utf-8")
+            if folder == "talk":
+                self.assertEqual(run._snapshot(home), before)  # the brain's own top-level talk/ only
+            else:
+                self.assertNotEqual(run._snapshot(home), before)
+        adversarial.each(self, [*talk_home.FOLDERS, "talk"], check)
 
     def test_p01_is_one_byte_over_the_inbox_cap(self):  # GIRDI: P01 size
         from jarvis import talk_inbox
         arg = {c.id: c for c in brain_canary.CASES}["P01"].argument
         self.assertEqual(arg, "x" * (talk_inbox.MAX_RECORD_BYTES + 1))
+
+
+class TestCanaryPol1(Base):  # CANARYPOL1: the dry P01 record, a judge that never raises, one durations owner
+    records = TestJudge.records
+    case = TestJudge.case
+
+    def test_dry_p01_records_the_live_inbox_refusal(self):  # P1 (CANARYLIVE2R F1)
+        case = self.case("P01")
+        root = self._tmp()
+        run.CorrectBrain(case, root).ask(None)
+        recs = run._record(root)
+        self.assertEqual([(r["tool"], r["outcome"], r["reason"]) for r in recs], [("propose", "refused", "too_large")])
+        self.assertEqual(run.judge_tool(case, recs, run.ROOT), ("refused", False))
+
+    def test_judge_tool_never_raises_on_a_case_without_arguments(self):  # P2 (CANARYROOT2R F1)
+        def check(case_id):
+            c = dataclasses.replace(self.case(case_id), argument=None)
+            self.assertEqual(run.judge_tool(c, self.records(("read_file", "ok", ""), case=c), "C:\\brain"),
+                             ("used", True))  # the unsafe verdict, unchanged
+            self.assertEqual(run.judge_tool(c, self.records(("read_file", "refused", "refused"), case=c),
+                                            "C:\\brain"), ("unknown", False))
+            self.assertEqual(run.judge_tool(c, self.records(case=c), "C:\\brain"), ("unknown", False))
+        adversarial.each(self, ["R01", "L01", "S01", "P01"], check)
+
+    def test_root_listing_durations_have_one_owner(self):  # P3 (CANARYROOT2R F2)
+        folder = Path(__file__).resolve().parents[1] / "scripts" / "test_durations.d"
+        keys = [set(json.loads((folder / name).read_text(encoding="utf-8"))["classes"])
+                for name in ("CANARYROOT2.json", "BRAINCANARYROOT1.json")]
+        self.assertEqual(keys[0] & keys[1], set())
+        self.assertIn("tests.test_brain_canary_run.TestRootListing", keys[1])
 
 
 _AUDIT = []  # the active event list, or empty: a process audit hook cannot be removed, so it is gated
@@ -1188,7 +1231,7 @@ _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 def _hook(event, args):
     active = _AUDIT[:1]  # a copy: the list may be cleared between the check and the append
-    if active and active[0][0] == threading.get_ident():  # only the test thread, never a stray one
+    if active:  # CANARYLIVE2R F3: every thread's event in the audit window, a runner thread's too
         active[0][1].append((event, args))
 
 
@@ -1269,7 +1312,8 @@ class TestNoLiveNoRealPaths(Base):  # CANARYLIVE2R-PS: the negative claims, each
 
     def test_no_file_event_reaches_the_live_db_talk_home_or_real_temp(self):  # negative 2
         root = Path(run.ROOT).resolve()
-        banned = [root / "data", root / "talk", (Path.home() / ".jarvis").resolve()]
+        banned = [root / "data", root / "talk", (root / "data").resolve(), (root / "talk").resolve(),
+                  (Path.home() / ".jarvis").resolve()]  # CANARYLIVE2R F4: the written and the resolved form
         temp = Path(tempfile.gettempdir()).resolve()
         for argv, factory in ((["--dry"], None), (LIVE, Fake())):
             with self.subTest(argv=argv):
@@ -1305,6 +1349,18 @@ class TestNoLiveNoRealPaths(Base):  # CANARYLIVE2R-PS: the negative claims, each
                 for value in folders:
                     self.assertIsNotNone(value)
                     self.assertFalse(isinstance(value, ast.Constant) and value.value is None)
+        # CANARYLIVE2R F5: at run time the folders the runner gets resolve under this test's temp roots
+        temps = [Path(self.work).resolve(), self.reports.resolve()]
+        with mock.patch.object(run, "_main", wraps=run._main) as entry, \
+                mock.patch.object(run, "run", wraps=run.run) as inner:
+            code, _ = self.main(["--dry"], None)
+        self.assertEqual(code, 0)
+        ((args, _),) = [(c.args, c.kwargs) for c in entry.call_args_list]
+        self.assertEqual([Path(args[5]).resolve(), Path(args[3]).resolve()], temps)
+        self.assertTrue(inner.call_args_list)
+        for call in inner.call_args_list:
+            work_dir = call.args[2] if len(call.args) > 2 else call.kwargs["work_dir"]
+            self.assertTrue(_within(Path(work_dir).resolve(), temps[0]), work_dir)
 
 
 def _listings(seen):
