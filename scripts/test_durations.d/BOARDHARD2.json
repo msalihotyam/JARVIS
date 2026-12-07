@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_conveyor_board.BoardHardTests": 1.0}}
+{"version": 1, "classes": {"tests.test_conveyor_board.BoardHardTests": 1.0, "tests.test_conveyor_board.BoardHardPsTests": 1.0}}

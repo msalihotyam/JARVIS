@@ -2,13 +2,19 @@
 
 Never reads the real build/, data/ or the user's .claude folder; the clock is always fixed.
 """
+import ast
 import builtins
+import copy
 import datetime as dt
+import hashlib
 import importlib.util
 import io
 import json
 import math
 import os
+import socket
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -959,6 +965,140 @@ class BoardHardTests(TreeCase):
             self.assertEqual([lane["id"] for lane in self.built()["lanes"]], ["RUN1"])
 
         adversarial.each(self, self.BLANKS, one)
+
+
+# BOARDHARD2-PS: pinned from e09d89c (before BOARDHARD2) and ed1d382 (after); both give the same values.
+# Literal, not read from board_mod, so a changed constant cannot move the expectation with it.
+_ACTS = ("çalışıyor", "testte", "UI kilidi bekliyor", "boşta")
+_KINDS = ("başladı", "bitti", "CI", "push", "düzeltme", "hata")
+FIXTURE_BOARD_SHA256 = "37bb431397512fa2d5813ecd4e30f45462fd7673a03d2d34931010b87c8c0910"
+CHECK_MESSAGES = [f"{k}: missing or not {kind}" for k, kind in (
+    ("updated", "str"), ("conveyor", "dict"), ("usage", "dict"), ("memory", "dict"), ("tests", "dict"),
+    ("lanes", "list"), ("queue", "list"), ("waves", "list"), ("attention", "list"), ("events", "list"),
+    ("today", "dict"))] + [
+    "conveyor.alive: not bool", "conveyor.paused: not bool", "conveyor.error: not a short string or null",
+    "conveyor.band: missing or > 40 chars", "conveyor.lanes_max: not int/null", "conveyor.lanes_min: not int/null",
+    "conveyor.seen: not ISO +03:00/null", "usage.pct: not number/null", "usage.reset_at: not ISO +03:00",
+    "usage.hours_to_reset: not number/null", "usage.rate_pct_per_h: not number/null",
+    "usage.projected_pct_at_reset: not number/null", "memory.free_gb: not number/null",
+    "memory.commit_pct: not number/null", "memory.limit_commit_pct: not number/null",
+    "memory.min_free_gb: not number/null", "memory.hold: not bool", "tests.pool_used: not int/null",
+    "tests.pool_total: not int/null", "tests.ui_lock: not a lane id/null", "lanes[0].id",
+    "lanes[0].title: missing or > 140", "lanes[0].model", "lanes[0].effort", "lanes[0].tier", "lanes[0].wave",
+    "lanes[0].started: not ISO +03:00", f"lanes[0].activity: not one of {_ACTS}", "queue[0].id",
+    "queue[0].title", "queue[0].why: missing or > 120", "queue[0].state", "queue[0].wait_on",
+    "attention[0]: needs id and reason <= 120", "events[0].time", "events[0].lane",
+    f"events[0].kind: not one of {_KINDS}", "events[0].status", "today.finished/passed"]
+# every str field -> "x" * 1000, int -> -1, float -> nan (pins the length bounds and the secret guard too)
+EDGE_MESSAGES = [
+    "conveyor.error: not a short string or null", "conveyor.band: missing or > 40 chars",
+    "conveyor.seen: not ISO +03:00/null", "usage.reset_at: not ISO +03:00", "lanes[0].id",
+    "lanes[0].title: missing or > 140", "lanes[0].model", "lanes[0].effort", "lanes[0].tier", "lanes[0].wave",
+    "lanes[0].started: not ISO +03:00", f"lanes[0].activity: not one of {_ACTS}", "queue[0].id",
+    "queue[0].title", "queue[0].why: missing or > 120", "queue[0].state", "attention[0]: needs id and reason <= 120",
+    "events[0].time", f"events[0].kind: not one of {_KINDS}", "events[0].status",
+    "today.finished/passed"] + [f"secret guard: board.{p} has a 32+ char token-like run" for p in (
+        "conveyor.error", "conveyor.band", "conveyor.seen", "usage.reset_at", "memory.seen", "lanes[0].id",
+        "lanes[0].title", "lanes[0].model", "lanes[0].effort", "lanes[0].tier", "lanes[0].wave", "lanes[0].started",
+        "lanes[0].activity", "queue[0].id", "queue[0].title", "queue[0].model", "queue[0].effort", "queue[0].tier",
+        "queue[0].state", "queue[0].why", "attention[0].id", "attention[0].reason", "attention[0].since",
+        "events[0].time", "events[0].kind", "events[0].status")]
+NET_FNS = {socket: ("socket", "create_connection", "getaddrinfo", "gethostbyname", "gethostbyname_ex"),
+           subprocess: ("Popen",), os: ("system", "startfile")}
+# code paths that could reach scripts/conveyor.py without a plain import or a spied os/io call
+BANNED_NAMES = {"runpy", "run_path", "run_module", "exec", "exec_module", "import_module", "__import__",
+                "spec_from_file_location", "open_code", "Popen", "system"}
+
+
+class BoardHardPsTests(TreeCase):
+    """BOARDHARD2-PS: one named test per BOARDHARD2 acceptance / negative item the review found unmapped."""
+
+    spy_run = ContainmentTests.spy_run
+
+    def board(self):
+        return board_mod.build(self.root, NOW, write_samples=False)
+
+    def test_fixture_board_output_is_unchanged(self):
+        board = self.board()
+        self.assertEqual([(r["id"], r["title"], r["wave"]) for r in board["lanes"]], [("RUN1", "run one", "INT9")])
+        self.assertEqual([(q["id"], q["state"], q["wait_on"], q["why"]) for q in board["queue"]],
+                         [("Q1", "ready", [], "sırada"), ("Q2", "waiting", ["Q1"], "bekliyor: Q1"),
+                          ("INT9", "waiting", ["RUN1"], "bekliyor: RUN1")])
+        self.assertEqual([(w["id"], w["done"], w["total"], w["ready"]) for w in board["waves"]], [("INT9", 1, 2, False)])
+        self.assertEqual(hashlib.sha256(board_mod.dumps(board).encode("utf-8")).hexdigest(), FIXTURE_BOARD_SHA256)
+
+    def test_check_schema_is_unchanged(self):
+        board = self.board()
+        self.assertEqual((board_mod.SCHEMA_VERSION, board_mod.check(board)), (1, []))
+        msgs = []
+        for k in TOP_KEYS[1:]:
+            b = copy.deepcopy(board)
+            del b[k]
+            msgs += board_mod.check(b)
+        for key, spec in SECTION4.items():
+            for f in spec:
+                board[key][f] = [f]
+        for key, spec in SECTION4_ITEMS.items():
+            for f in spec:
+                board[key][0][f] = {"x": 1} if f == "wait_on" else [f]
+        self.assertEqual(msgs + board_mod.check(board), CHECK_MESSAGES)
+        board = self.board()
+        for key, spec in list(SECTION4.items()) + list(SECTION4_ITEMS.items()):
+            tgt = board[key] if key in SECTION4 else board[key][0]
+            for f in spec:
+                v = tgt.get(f)
+                if isinstance(v, str):
+                    tgt[f] = "x" * 1000
+                elif isinstance(v, int) and not isinstance(v, bool):
+                    tgt[f] = -1
+                elif isinstance(v, float):
+                    tgt[f] = math.nan
+        self.assertEqual(board_mod.check(board), EDGE_MESSAGES)
+
+    def test_no_network_call(self):
+        calls = []
+
+        def refuse(name):
+            def f(*a, **k):
+                calls.append(name)   # recorded first: a mutation that swallows the raise is still seen
+                raise OSError("network refused in test")
+            return f
+
+        patches = [mock.patch.object(owner, fn, refuse(fn)) for owner, fns in NET_FNS.items()
+                   for fn in fns if hasattr(owner, fn)]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(OSError):   # positive control: the patch trips and records
+                socket.create_connection(("127.0.0.1", 9))
+            self.assertEqual(calls, ["create_connection"])
+            calls.clear()
+            self.assertEqual(board_mod.check(self.board()), [])
+            for argv in ([self.root, "--now", NOW_ISO], [self.root, "--no-samples"], [self.root]):
+                self.assertEqual(self.run_main(argv)[0], 0, argv)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual(calls, [])
+
+    def test_never_reads_real_build_or_conveyor_py(self):
+        real_build, before = str(REPO / "build"), set(sys.modules)
+        for argv in ([self.root], [self.root, "--now", NOW_ISO], [self.root, "--no-samples"]):
+            touched, _ = self.spy_run(argv)
+            # positive control: the spy does see the temp tree's build/conveyor reads
+            self.assertTrue([p for p in touched if not outside([p], self.conv)], argv)
+            self.assertEqual([p for p in touched if not outside([p], real_build)], [], argv)
+            self.assertEqual([p for p in touched if os.path.basename(p).lower() == "conveyor.py"], [], argv)
+        self.assertNotIn("conveyor", set(sys.modules) - before)
+        src = Path(board_mod.__file__).read_text(encoding="utf-8")
+        self.assertEqual(non_stdlib_imports(src), [])   # no `import conveyor`, no dynamic import
+        tree = ast.parse(src)
+        names = {getattr(n, "id", getattr(n, "attr", None)) for n in ast.walk(tree)} | {
+            a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+            for a in n.names} | {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        self.assertEqual(names & BANNED_NAMES, set())
+        self.assertEqual([n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
+                          and isinstance(n.value, str) and "conveyor.py" in n.value.lower()], [])
 
 
 if __name__ == "__main__":
