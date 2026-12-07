@@ -1,6 +1,7 @@
 """KONTROLLISTE2: chain_step refuses the first review step until the source report answers its checklist."""
 import threading
 import unittest
+from pathlib import Path
 
 from tests import adversarial
 from tests import test_conveyor as tc
@@ -136,6 +137,32 @@ class TestChecklistChainGate(unittest.TestCase):
             stop.set()
             th.join()
         self.assertEqual(errors, [])
+
+
+class TestRealTriggersCK13(unittest.TestCase):
+    """KONTROLLISTE5: the real triggers file puts CK13 in the KONTROL block of a service-host change only."""
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def ids(self, files):
+        refused = []
+        text = checklist.inject(self.ROOT, "TASK\n\n", files, refused.append)
+        self.assertEqual(refused, [])
+        return [ln.split(":", 1)[0] for ln in text.splitlines() if ln[:2] == "CK"]
+
+    def test_service_host_change_gets_ck13(self):  # acceptance 1
+        for f in ("jarvis/face/service_host.py", "jarvis\\face\\local_service.py"):
+            with self.subTest(f=f):
+                self.assertIn("CK13", self.ids([f, "tests/test_face_net_server.py"]))
+        self.assertIn("CK13: A component a window sees", checklist.inject(self.ROOT, "", ["jarvis/face/service_host.py"], None))
+
+    def test_tests_only_change_has_no_ck13(self):  # acceptance 1 negative
+        for files in (["tests/test_face_net_server.py"], ["tests/test_face_host_parity.py", "tests/test_checklist.py"]):
+            with self.subTest(files=files):
+                got = self.ids(files)
+                self.assertNotIn("CK13", got)
+                self.assertIn("CK05", got)  # the block itself is still injected
+        adversarial.each(self, ["jarvis/face/service_host.pyc", "jarvis/face/other/service_host.py", None, 1],
+                         lambda f: self.assertNotIn("CK13", self.ids([f])))
 
 
 if __name__ == "__main__":

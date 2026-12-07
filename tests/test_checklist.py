@@ -101,11 +101,11 @@ class TestChecklistLoad(unittest.TestCase):
         self.path.write_bytes(b"[]")
         self.assertEqual(checklist.load(str(self.path)), ())
 
-    def test_real_triggers_file_loads_twelve_items(self):  # N8
+    def test_real_triggers_file_loads_thirteen_items(self):  # N8
         got = checklist.load(REPO / checklist.PATH)
         self.assertIsInstance(got, tuple, got)
-        self.assertEqual([i.id for i in got], [f"CK{n:02d}" for n in range(1, 13)])
-        self.assertEqual({i.source for i in got}, {"ÖN 0105"})
+        self.assertEqual([i.id for i in got], [f"CK{n:02d}" for n in range(1, 14)])
+        self.assertEqual({i.source for i in got}, {"ÖN 0105", "ÖN 0600 K69"})
 
 
 class TestChecklistMatch(unittest.TestCase):

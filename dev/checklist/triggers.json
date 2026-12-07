@@ -10,5 +10,6 @@
   {"id": "CK09", "globs": ["jarvis/talk_*.py", "jarvis/face/local_service.py", "jarvis/face/board*.py", "scripts/*.py"], "text": "Code reading a file another process writes: validate at byte level and cap its size before parsing (0850 EK 1).", "source": "ÖN 0105"},
   {"id": "CK10", "globs": ["jarvis/face/*.py", "jarvis/talk_*.py"], "text": "An object reached from two setups (Predator local, Nitro remote, phone): add a race test (LANE_RULES C12, GERÇEK KURULUMLAR).", "source": "ÖN 0105"},
   {"id": "CK11", "globs": ["tests/*.py", "data/*", "uv.lock", ".env*"], "text": "Never touch data/, data/jarvis.db, uv.lock or .env*; tests use an isolated TEMP and never open the live DB, the real talk/ or the Credential Manager.", "source": "ÖN 0105"},
-  {"id": "CK12", "globs": ["tests/*.py"], "text": "A test using wall clock or sleep: inject the clock; it must stay stable under load (no timing-only asserts).", "source": "ÖN 0105"}
+  {"id": "CK12", "globs": ["tests/*.py"], "text": "A test using wall clock or sleep: inject the clock; it must stay stable under load (no timing-only asserts).", "source": "ÖN 0105"},
+  {"id": "CK13", "globs": ["jarvis/face/local_service.py", "jarvis/face/service_host.py"], "text": "A component a window sees (local_service.py, service_host.py): prove acceptance on service_host.build via the net_server Harness (remote) and port.LOCAL_DEVICE (local); LANE_RULES C12b.", "source": "ÖN 0600 K69"}
 ]
