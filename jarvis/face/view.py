@@ -316,6 +316,7 @@ class FaceView(QObject):
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
         self._await_turn, self._answer_id = None, ""  # FACECILA4D K74: the turn this device last sent, its reply row
+        self._older_sent, self._auto_stale = False, None  # F6: _page_click; F4: _auto
         factory, post = speech_out if type(speech_out) is tuple and len(speech_out) == 2 else (None, None)
         self._player = speak_player.Player(speak_out_qt.QtOutput(
             self._fetch, lambda job, index: self._play("chunk_done", job, index),
@@ -401,6 +402,8 @@ class FaceView(QObject):
                 self.foldedChanged.emit()
             newer = getattr(vm, "newer", 0)  # FACECILA4D K72: rows below this device's page; > 0 means paged
             newer = min(newer, 2**31 - 1) if type(newer) is int and newer > 0 else 0  # a Qt int holds it
+            if newer > 0:
+                self._older_sent = False  # F6: the page shows; showNewest is allowed by newer itself
             if newer != self._newer:
                 self._newer = newer
                 self.newerChanged.emit()
@@ -811,6 +814,7 @@ class FaceView(QObject):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
         self._speak_job, self._await_turn = None, None  # new link: no turn of the old link is awaited
+        self._older_sent, self._auto_stale = False, None
         self._set_answer("")
         self._play("stop")
         self._update_status()
@@ -1157,12 +1161,17 @@ class FaceView(QObject):
         if turn is None or (type(newer) is int and newer > 0):
             return None
         rid = "reply:" + turn[6:]
-        if not any(getattr(r, "entry_id", None) == rid for r in (getattr(vm, "rows", None) or ())):
+        if vm is self._auto_stale or not any(getattr(r, "entry_id", None) == rid for r in (getattr(vm, "rows", None) or ())):
             return None
+        prev = self._answer_id
         self._await_turn = None  # one reply row per turn: it triggers once
         self._set_answer(rid)
         if self._c.mode == "sesli" and self._link == "ok" and self._c.state != composer.LISTENING and self.speechAvailable:
-            self.speakEntry(rid)  # the port refuses a row that is no JARVIS answer: nothing is read
+            out = self.speakEntry(rid)  # the port refuses a row that is no JARVIS answer: nothing is read
+            # F4: a JARVIS row in this snapshot the service no longer shows (a page command was newer): keep the turn
+            if getattr(out, "reason", None) == "unknown_entry" and port._phone_entry(rid, vm):
+                self._await_turn, self._auto_stale = turn, vm
+                self._set_answer(prev)
         return None
 
     @Slot(str)
@@ -1196,13 +1205,16 @@ class FaceView(QObject):
         nothing and changes no state; whether this device pages is the service's (K72: newer > 0)."""
         vm = self._vm
         rows = getattr(vm, "rows", None) or ()
-        if name == "show_newest" and self._newer == 0:
+        if name == "show_newest" and self._newer == 0 and not self._older_sent:
             return None
         if name == "show_older" and self._folded == 0 and len(rows) < port.WINDOW_ROWS.get(getattr(vm, "window", None), 0):
             return None
         d = {"name": name}
         if self._link == "ok" and type(port.validate(d, vm)) is port.Command:
-            return self._send(d)
+            out = self._send(d)
+            if out is None:  # F6: a showNewest before the next refresh is not dropped
+                self._older_sent = name == "show_older"
+            return out
         return None
 
     @Slot()
