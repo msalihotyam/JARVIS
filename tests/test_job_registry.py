@@ -513,5 +513,68 @@ class LockWaitTests(unittest.TestCase):
         self.assertEqual(store.corrupt, 0)
 
 
+_HOLDER = (
+    "import os, sys\nfrom jarvis import job_registry as jr\n"
+    "fd = jr._open_plain(os.path.join(sys.argv[1], jr.STOPS_FILE), os.O_RDWR | os.O_APPEND | os.O_CREAT)\n"
+    "jr._lock(fd)\nprint('held', flush=True)\nsys.stdin.readline()\n"
+    "jr._unlock(fd)\nos.close(fd)\n")
+_WAITER = (
+    "import sys, time\nfrom jarvis import job_registry as jr\n"
+    "s = jr.FileStopMarkStore(sys.argv[1])\nprint('go', flush=True)\n"
+    "t = time.monotonic()\nr = s.append('w')\nprint(time.monotonic() - t, flush=True)\n"
+    "sys.exit(r is not None)\n")
+
+
+def _reap(p):
+    if p.poll() is None:
+        p.kill()
+    p.wait()
+    for stream in (p.stdin, p.stdout):
+        if stream:
+            stream.close()
+
+
+class LockContentionTests(unittest.TestCase):
+    """Real processes: one holds the job-file lock, a second must wait for it, not fail at once."""
+
+    HOLD = 1.5
+    SLACK = 0.5
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def _spawn(self, code):
+        p = subprocess.Popen([sys.executable, "-c", code, self.dir], cwd=ROOT, text=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(_reap, p)  # LIFO: every child is killed and waited before the temp dir goes
+        return p
+
+    def _line(self, p):
+        got = []
+        t = threading.Thread(target=lambda: got.append(p.stdout.readline()), daemon=True)
+        t.start()
+        t.join(120)
+        return got[0].strip() if got else ""
+
+    def test_second_process_waits_for_the_held_lock_then_appends(self):
+        holder = self._spawn(_HOLDER)
+        self.assertEqual(self._line(holder), "held")
+        waiter = self._spawn(_WAITER)
+        self.assertEqual(self._line(waiter), "go")
+        threading.Event().wait(self.HOLD)
+        # The lock is still held: nothing may have been written and the waiter must not have given up.
+        self.assertEqual(jr.FileStopMarkStore(self.dir).load(), set())
+        self.assertIsNone(waiter.poll())
+        holder.stdin.write("release\n")
+        holder.stdin.flush()
+        self.assertEqual(holder.wait(timeout=120), 0)
+        out, _ = waiter.communicate(timeout=120)
+        self.assertEqual(waiter.returncode, 0)
+        self.assertGreaterEqual(float(out.strip()), self.HOLD - self.SLACK)  # lower bound only: load only adds
+        self.assertEqual(jr.FileStopMarkStore(self.dir).load(), {"w"})
+
+
 if __name__ == "__main__":
     unittest.main()
