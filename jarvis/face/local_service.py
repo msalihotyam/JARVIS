@@ -67,6 +67,19 @@ def _no_time():
     return None  # no datetime clock here: the board pane shows its values flagged stale
 
 
+def default_feed(root, clock, focus=None):
+    """FACEPANEHOOK1 / HOSTFEED1: one pane feed over <root>/build/pano's board file, the topics of
+    focus (none: an empty topics pane) and <root>/talk/state. Builds without reading; a Feed or None, never raises.
+    """
+    try:
+        pano, talk = Path(root) / "build" / "pano", Path(root) / "talk"
+        feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
+                              talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock)
+        return feed if type(feed) is pane_feed.Feed else None
+    except Exception:  # a bad root or a raising source factory: no feed, the service still starts
+        return None
+
+
 def _speech_error(reason):
     """A speech error the view shape accepts (a clean str of 1..40 chars), else engine_error."""
     ok = type(reason) is str and 0 < len(reason) <= 40 and reason.isascii() and reason.isprintable()
@@ -331,11 +344,8 @@ class LocalService:
             if after > MAX_AFTER_MS:
                 lock.release()
                 return Refusal("log_time")
-            if feed is None:  # FACEPANEHOOK1: one feed over the board file, topics and <root>/talk/state
-                pano = Path(root) / "build" / "pano"
-                feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
-                                      talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock)
-                feed = feed if type(feed) is pane_feed.Feed else None
+            if feed is None:
+                feed = default_feed(root, clock, focus)
             # ATTINTAKE1R: service_host injects the blob store and the index (import allowance); none -> not_available
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
                        view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus,

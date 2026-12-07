@@ -237,7 +237,7 @@ class ConvctlHostTests(unittest.TestCase):
                          "topics": pane_values.topics({"group": "g", "topics": []})})
 
         def service(*args, **kwargs):  # the host's own kwargs (requests=, wall=) pass through unchanged
-            inner.append(LocalService(*args, feed=feed, feed_clock=lambda: 0.0, **kwargs))
+            inner.append(LocalService(*args, **{**kwargs, "feed": feed, "feed_clock": lambda: 0.0}))
             return inner[-1]
 
         def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
