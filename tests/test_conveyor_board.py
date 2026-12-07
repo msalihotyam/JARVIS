@@ -744,5 +744,124 @@ class BoardPolishTests(TreeCase):
         adversarial.each(self, ("", "  ", "\t"), one)
 
 
+class BoardTailTests(TreeCase):
+    """BOARDTAIL1: every tail read of an appended file is capped and drops a cut first line."""
+
+    def rec(self, rid, action="pause"):
+        return json.dumps({"id": rid, "action": action, "result": "applied"}).encode() + b"\n"
+
+    def test_tail_bytes_stays_under_the_cap_when_the_file_grows(self):
+        path, line = Path(self.root, "grow.jsonl"), self.rec("r1")
+        real_open, reads = builtins.open, []
+
+        class Growing:   # appends right after the reader finds EOF
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+
+            def seek(self, *args):
+                pos = self.fh.seek(*args)
+                if args == (0, 2):
+                    with real_open(path, "ab") as w:
+                        w.write(self_rec * 50)
+                return pos
+
+            def read(self, n=-1):
+                data = self.fh.read(n)
+                reads.append(len(data))
+                return data
+
+        self_rec = self.rec("r9", "resume")
+
+        def fake_open(file, *args, **kwargs):
+            fh = real_open(file, *args, **kwargs)
+            return Growing(fh) if Path(file) == path else fh
+
+        def one(head):
+            reads.clear()
+            path.write_bytes(head + line)
+            with mock.patch.object(board_mod, "open", fake_open, create=True):
+                got = board_mod._tail_bytes(str(path), len(line))
+            self.assertTrue(reads, "the file was not read through the proxy")
+            self.assertLessEqual(max(reads), len(line), reads)
+            self.assertEqual(got, line)
+
+        adversarial.each(self, (b"", b"\n", b"x" * 5000 + b"\n", self.rec("r0")), one)
+
+    def test_tail_bytes_edges(self):
+        path = Path(self.root, "edge.jsonl")
+
+        def one(case):
+            data, cap, want = case
+            path.write_bytes(data)
+            self.assertEqual(board_mod._tail_bytes(str(path), cap), want)
+
+        adversarial.each(self, ((b"", 10, b""), (b"abc", 10, b"abc"), (b"abcdef", 3, b""),
+                                (b"ab\ncd\n", 3, b"cd\n"), (b"ab\ncd\n", 4, b"cd\n"),
+                                (b"\xff\xfe\n\x00\n", 2, b"\x00\n")), one)
+        self.assertEqual(board_mod._tail_bytes(str(Path(self.root, "missing.jsonl")), 10), b"")
+        self.assertEqual(board_mod._tail_bytes(self.root, 10), b"")   # a directory is an OS error, not a raise
+
+    def test_ctl_receipts_read_only_the_capped_tail(self):
+        path, r1, r2 = Path(self.conv, "ctl_seen.jsonl"), self.rec("r1"), self.rec("r2", "resume")
+        ids = lambda: [r["id"] for r in board_mod._ctl_receipts(self.root)]  # noqa: E731
+        path.write_bytes(self.rec("r0") + r1 + r2)
+        self.assertEqual(ids(), ["r0", "r1", "r2"])   # positive control: uncapped, all three
+        path.write_bytes(r1 + b"[" * 200000 + b"\n" + r2)
+        self.assertEqual(ids(), ["r1", "r2"])   # a too-deep line is skipped, not fatal to the rest
+        with mock.patch.object(board_mod, "CTL_TAIL_BYTES", len(r1 + r2)):
+            def one(case):
+                head, want = case
+                path.write_bytes(head + r1 + r2)
+                self.assertEqual(ids(), want)
+
+            adversarial.each(self, ((self.rec("r0"), ["r1", "r2"]), (b"zz\n", ["r1", "r2"]),
+                                    (b"xxxx", ["r2"])), one)
+
+    def test_ledger_drops_a_cut_first_line(self):
+        Path(self.root, "build", "ledger").mkdir()
+        path = Path(self.root, "build", "ledger", "slices.jsonl")
+        row = b'{"end": "2026-12-03T11:00:00+03:00", "seven_day": {"end": 1}}\n'
+        other = b'{"end": "2026-12-03T11:30:00+03:00"}\n'
+
+        def usage(data):
+            path.write_bytes(data)
+            board = board_mod.build(self.root, NOW, write_samples=False)
+            self.assertEqual(board_mod.check(board), [])
+            return board["usage"]["measured_by"]
+
+        self.assertIsNone(usage(other))
+        with mock.patch.object(board_mod, "LEDGER_TAIL_BYTES", len(row + other)):
+            self.assertEqual(usage(b"zz\n" + row + other), "hat bitişi")   # positive control: whole row is read
+            adversarial.each(self, (b"xxxx", b'{"wrap": 1, "r": ', b"\xff"),
+                             lambda head: self.assertIsNone(usage(head + row + other)))
+
+    def test_live_tail_drops_a_cut_first_line(self):
+        proj = Path(self.root, "projects", "c--dev-jarvis-x")
+        proj.mkdir(parents=True)
+        path = proj / "s1.jsonl"
+        head = json.dumps({"type": "user", "sessionId": "S1", "message": {"content": "@jarvis lane=RUN1"}}) + "\n"
+        read = json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}]}}) + "\n"
+        tail = json.dumps({"type": "user", "sessionId": "S1", "message": {"content": "ok"}}) + "\n"
+
+        def doing(cut):
+            path.write_bytes(head.encode() + cut + read.encode() + tail.encode())
+            os.utime(path, (NOW.timestamp(), NOW.timestamp()))
+            board = {"lanes": [{"id": "RUN1"}]}
+            with mock.patch.object(board_mod, "_live_projects", lambda: str(Path(self.root, "projects"))), \
+                    mock.patch.object(board_mod, "LIVE_TAIL_BYTES", len((read + tail).encode())):
+                board_mod.lane_live(board, NOW)
+            return board["lanes"][0].get("doing")
+
+        self.assertEqual(doing(b"zz\n"), "okuyor: a.py")   # positive control: the whole line is read
+        adversarial.each(self, (b"xxxx", b'{"x": ', b"\xc3"), lambda cut: self.assertIsNone(doing(cut)))
+
+
 if __name__ == "__main__":
     unittest.main()

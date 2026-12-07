@@ -46,6 +46,8 @@ RATE_WINDOW_H = 3.0           # usage rate from the last ~3 h of samples
 RATE_MIN_SPAN_H = 1.0         # ... and only when they span at least 1 h
 SAMPLES_KEEP_H = 48
 SAMPLES_MAX_BYTES = 1 << 20    # read cap for usage_samples.jsonl (48 h of samples is ~25 KB)
+CTL_TAIL_BYTES = 1 << 20       # read cap for ctl_seen.jsonl (only the last 20 receipts are shown)
+LEDGER_TAIL_BYTES = 65536      # read cap for ledger/slices.jsonl (only the last measured row is used)
 RESET_WEEKDAY, RESET_HOUR = 3, 22   # Salih 2026-10-14: the weekly limit renews Thursday 22:00 (+03:00)
 
 MAX_QUEUE, MAX_WAVES, MAX_EVENTS, MAX_ATTENTION, MAX_LANES, MAX_MEMBERS = 8, 6, 10, 10, 16, 40
@@ -161,6 +163,21 @@ def load_json(path):
         return None
 
 
+def _tail_bytes(path, cap):
+    """Last <= cap bytes of an appended file, partial first line dropped; b"" on any OS error."""
+    try:
+        with open(path, "rb") as fh:
+            start = max(0, fh.seek(0, 2) - cap)   # tail only
+            fh.seek(max(0, start - 1))
+            cut = start > 0 and fh.read(1) != b"\n"   # the tail starts mid-line
+            data = fh.read(cap)   # bounded even if the file grows after the seek
+    except OSError:
+        return b""
+    if cut:
+        data = data[data.find(b"\n") + 1:] if b"\n" in data else b""   # drop the partial first line
+    return data
+
+
 def tail_lines(path, n):
     """Last n lines of a text file without reading the whole file."""
     try:
@@ -273,13 +290,13 @@ _CTL_ACTIONS = ("pause", "resume", "set_lanes", "hold_slice", "release_slice", "
 def _ctl_receipts(root):
     """CONVCTLAPPLY1: the last 20 window control receipts from conveyor_ctl's ledger; [] on any error."""
     try:
-        with open(os.path.join(root, "build", "conveyor", "ctl_seen.jsonl"), "rb") as f:
-            lines = f.read().decode("utf-8", "replace").splitlines()
+        lines = _tail_bytes(os.path.join(root, "build", "conveyor", "ctl_seen.jsonl"),
+                            CTL_TAIL_BYTES).decode("utf-8", "replace").splitlines()
         out = []
         for line in lines:
             try:
                 r = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):   # one hostile line must not blank every receipt
                 continue
             if (isinstance(r, dict) and isinstance(r.get("id"), str) and r.get("action") in _CTL_ACTIONS
                     and r.get("result") in ("applied", "refused")):
@@ -368,24 +385,14 @@ def build(root, now, write_samples=True):
     hours_to_reset = round((reset - now).total_seconds() / 3600, 1)
     samples_path = os.path.join(B, "pano", "usage_samples.jsonl")
     own = []
-    try:
-        with open(samples_path, "rb") as fh:
-            start = max(0, fh.seek(0, 2) - SAMPLES_MAX_BYTES)   # tail only
-            fh.seek(max(0, start - 1))
-            cut = start > 0 and fh.read(1) != b"\n"   # the tail starts mid-line
-            data = fh.read(SAMPLES_MAX_BYTES)   # bounded even if the file grows after the seek
-            if cut:
-                data = data[data.find(b"\n") + 1:] if b"\n" in data else b""   # drop the partial first line
-            for line in data.splitlines():
-                try:
-                    o = json.loads(line.decode("utf-8"))   # undecodable bytes drop this line only
-                except (ValueError, RecursionError):
-                    continue
-                t, p = parse_time(as_dict(o).get("t")), num(as_dict(o).get("pct"))
-                if t and p is not None:
-                    own.append((t, p))
-    except OSError:
-        pass
+    for line in _tail_bytes(samples_path, SAMPLES_MAX_BYTES).splitlines():
+        try:
+            o = json.loads(line.decode("utf-8"))   # undecodable bytes drop this line only
+        except (ValueError, RecursionError):
+            continue
+        t, p = parse_time(as_dict(o).get("t")), num(as_dict(o).get("pct"))
+        if t and p is not None:
+            own.append((t, p))
     pts = list(own)
     for e in events:
         if e.get("event") == "pace" and num(e.get("usage_pct")) is not None:
@@ -412,19 +419,15 @@ def build(root, now, write_samples=True):
     # Ajan Ofisi (Salih 2026-10-30, "kota daha doğru"): when the % was measured, from which lane family, and where
     # the pace plan says it should be now (latest pace event's pace_line). Read-only, usage fields only.
     meas_at, meas_src = None, None
-    try:
-        with open(os.path.join(B, "ledger", "slices.jsonl"), "rb") as fh:
-            fh.seek(max(0, fh.seek(0, 2) - 65536))
-            for line in reversed(fh.read().decode("utf-8", "replace").splitlines()):
-                try:
-                    row = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if isinstance(row, dict) and isinstance(as_dict(row.get("seven_day")).get("end"), (int, float)):
-                    meas_at, meas_src = parse_time(row.get("end")), "hat bitişi"
-                    break
-    except OSError:
-        pass
+    ledger = _tail_bytes(os.path.join(B, "ledger", "slices.jsonl"), LEDGER_TAIL_BYTES)
+    for line in reversed(ledger.decode("utf-8", "replace").splitlines()):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and isinstance(as_dict(row.get("seven_day")).get("end"), (int, float)):
+            meas_at, meas_src = parse_time(row.get("end")), "hat bitişi"
+            break
     for fam in ("opus", "sonnet", "haiku", "fable"):
         d = load_json(os.path.join(B, "lanes", fam + ".json"))
         if isinstance(d, dict) and isinstance(d.get("seven_pct"), (int, float)):
@@ -1020,12 +1023,7 @@ def lane_live(board, now):
             l["tokens"] = {"out": out, "total": tot, "tools": tools}
         if main:
             doing = at = None
-            try:
-                with open(main[1], "rb") as fh:
-                    fh.seek(max(0, os.path.getsize(main[1]) - LIVE_TAIL_BYTES))
-                    tail = fh.read().decode("utf-8", errors="replace").splitlines()
-            except OSError:
-                tail = []
+            tail = _tail_bytes(main[1], LIVE_TAIL_BYTES).decode("utf-8", errors="replace").splitlines()
             for line in reversed(tail):
                 try:
                     d = json.loads(line)
