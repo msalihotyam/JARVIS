@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_brain_canary_view.TestCases": 1.0, "tests.test_brain_canary_view.TestRunnerAttachment": 2.0, "tests.test_brain_canary_view.TestNegatives": 3.0, "tests.test_brain_canary_view.TestLiveFactory": 1.0}}
+{"version": 1, "classes": {"tests.test_brain_canary_view.TestCases": 1.0, "tests.test_brain_canary_view.TestRunnerAttachment": 2.0, "tests.test_brain_canary_view.TestNegatives": 3.0, "tests.test_brain_canary_view.TestLiveFactory": 1.0, "tests.test_brain_canary_view.TestSetupOwnership": 1.2}}
