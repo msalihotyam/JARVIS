@@ -1,14 +1,17 @@
 """FACECONVCTL1T: the FACECONVCTL1 plan's tests (A1-A3, N1, N3, N4) and the guards around them."""
 from __future__ import annotations
 
+import itertools
+import json
 import threading
 import unittest
 from pathlib import Path
 
 from jarvis import conv_request
-from jarvis.face import board_view, pane_values, port
+from jarvis.face import board_view, pane_values, port, wire
+from jarvis.face.local_service import LocalService
 from jarvis.face.port import Command, Refusal, validate
-from tests.test_face_local_service import Case, FakeFeed, until
+from tests.test_face_local_service import Case, FakeFeed, Port, until
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1_800_000_000
@@ -178,6 +181,45 @@ class ConvctlServiceTests(Case):
         answers = [receipt(local[0]["id"], "applied"), receipt(remote[0]["id"], "refused", "paused", "resume")]
         self.assertEqual(controls(local, local[0]["created"], answers)["controlStatus"], "uygulandı")
         self.assertEqual(controls(remote, remote[0]["created"], answers)["controlStatus"], "reddedildi: paused")
+
+    def test_default_service_writes_one_request(self):  # CLREV F1 / CDX F1: default() wires the wall clock
+        root = self.tmp()
+        feed = FakeFeed({"board": BOARD, "remaining": None,
+                         "topics": pane_values.topics({"group": "g", "topics": []})})
+        svc = LocalService.default(root, Port(), clock=itertools.count(1).__next__, feed=feed)
+        self.addCleanup(svc.stop)
+        self.assertTrue(until(lambda: svc.feed_counters()["changes"] >= 1))
+        self.assertIsInstance(svc.send(ctl("pause"), device=REMOTE), Command)
+        self.assertEqual(len(list(root.rglob("conveyor_requests/*.json"))), 1)
+
+
+class ConvctlFixTests(unittest.TestCase):
+    """FACECONVCTL1TFIX2: CDX F2-F5."""
+
+    def test_wire_decode_refuses_bad_n_and_slice(self):  # CDX F2
+        good = {"action": "pause", "slice": "S1", "n": 0}
+        self.assertEqual(wire.decode_command(wire.encode_command(Command("conveyor_control", **good))).n, 0)
+        for bad in ({"n": "3"}, {"n": 9}, {"n": -1}, {"slice": "Sç1"}, {"slice": "x" * 65}, {"slice": "S 1"}):
+            with self.subTest(bad=bad):
+                body = json.dumps({"wire": wire.WIRE, "name": "conveyor_control", "fields": {**good, **bad}}).encode()
+                with self.assertRaises(wire.WireError):
+                    wire.decode_command(body)
+
+    def test_empty_action_with_no_n_is_refused(self):  # CDX F3
+        self.assertIsInstance(validate(ctl("", n=None)), Refusal)
+
+    def test_request_ids_are_32_lowercase_hex(self):  # CDX F4
+        def ok(rid):
+            return port.is_canonical_conveyor_requests(({"id": rid, "action": "pause", "slice": "", "created": NOW},))
+        self.assertTrue(ok("0123456789abcdef" * 2))
+        for rid in ("x", "a" * 31, "a" * 33, "A" * 32, "g" * 32, 7):
+            with self.subTest(rid=rid):
+                self.assertFalse(ok(rid))
+
+    def test_refusal_without_reason_reads_plain(self):  # CDX F5
+        rid = ConvctlControlsTests.ID
+        req = ({"id": rid, "action": "pause", "slice": "", "created": NOW},)
+        self.assertEqual(controls(req, NOW, [receipt(rid, "refused", None)])["controlStatus"], "reddedildi")
 
 
 if __name__ == "__main__":

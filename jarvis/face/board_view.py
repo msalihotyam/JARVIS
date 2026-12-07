@@ -181,6 +181,8 @@ def to_face(values, now, tz=180) -> dict:
 
 def _ctl_reason(reason):
     """FACECONVCTL1: a receipt reason as one short printable line."""
+    if reason is None:  # a refusal without a reason reads plain "reddedildi"
+        return ""
     return " ".join("".join(c if c.isprintable() else " " for c in str(reason)).split())[:60]
 
 

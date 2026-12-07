@@ -481,7 +481,7 @@ def _command(command, view, origin):
     args = {f: command[f] for f in fields}
     if any(type(value) is not str for field, value in args.items() if field not in ("entry_id", "n")):
         return Refusal("command fields must be strings")
-    if (args.get("n") is not None or args.get("action")) and not (  # FACECONVCTL1: n is an int 0..8, never a bool
+    if (name == "conveyor_control" or args.get("n") is not None or args.get("action")) and not (  # FACECONVCTL1: n is an int 0..8, never a bool
             args.get("action") in CONTROL_ACTIONS and len(args.get("slice", "")) <= 64
             and set(args.get("slice", "")) <= _SLICE_CHARS and type(args.get("n")) is int and 0 <= args["n"] <= 8):
         return Refusal("conveyor control fields out of range")
@@ -612,7 +612,7 @@ def is_canonical_conveyor_requests(value):
             if type(item) is not dict or set(item) != _REQUEST_KEYS:
                 return False
             rid, action, sid, created = item["id"], item["action"], item["slice"], item["created"]
-            if type(rid) is not str or not 1 <= len(rid) <= 64 or not set(rid) <= _SLICE_CHARS:
+            if not _blob_id(rid):  # conv_request ids are 32 lowercase hex
                 return False
             if type(action) is not str or action not in CONTROL_ACTIONS:
                 return False

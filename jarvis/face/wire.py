@@ -360,6 +360,8 @@ def decode_command(body):
     _check(_one(name, tuple(port.COMMANDS)), "name")
     _check(type(fields) is dict and set(fields) == set(port.COMMANDS[name]), "fields")
     _check(all(type(v) is str or (f in ("entry_id", "n") and type(v) is int) for f, v in fields.items()), "fields")
+    _check(name != "conveyor_control" or (type(fields["n"]) is int and 0 <= fields["n"] <= 8 and type(fields["slice"]) is str
+                                         and len(fields["slice"]) <= 64 and set(fields["slice"]) <= port._SLICE_CHARS), "fields")
     try:
         return port.Command(name, **fields)
     except TypeError:

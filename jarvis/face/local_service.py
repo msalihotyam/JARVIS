@@ -333,7 +333,7 @@ class LocalService:
                 feed = feed if type(feed) is pane_feed.Feed else None
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
                        view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus,
-                       requests=conv_request.Writer(Path(talk) / "state"))
+                       requests=conv_request.Writer(Path(talk) / "state"), wall=time.time)
         except BaseException:
             lock.release()
             raise

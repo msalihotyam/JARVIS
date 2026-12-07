@@ -100,12 +100,12 @@ def rects(work_areas, scale, saved):
     return out
 
 
-def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start="reader"):
+def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start="reader", wall=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
     live = work_areas is None or scale is None
     if live:
         work_areas, scale = screens()
-    face = view.FaceView(service, clock, engine)
+    face = view.FaceView(service, clock, engine, wall=wall)
     engine.rootContext().setContextProperty("face", face)
     engine.load(QML)
     roots = engine.rootObjects()
@@ -256,7 +256,7 @@ def main(argv=None) -> int:
             print(BUSY, file=sys.stderr)
             return 3
     win, _face = build(engine, choice.service, time.monotonic,
-                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample")
+                       FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time)
     win.setProperty("connectMode", choice.mode)
     win.setProperty("connectAddress", choice.address)
     if _face is not None:                               # build always returns a face; a stubbed build may not

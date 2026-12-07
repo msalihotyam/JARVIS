@@ -457,7 +457,7 @@ Flickable {
                             Ctl { id: ctlRelease; tk: tab.tk; text: "B\u0131rak"; onClicked: face.conveyorControl("release_slice", ctlRow.sliceId, 0) }
                             Ctl { id: ctlUp; tk: tab.tk; text: "\u2191"; Accessible.name: "\u00d6ne al"; onClicked: face.conveyorControl("prio_up", ctlRow.sliceId, 0) }
                             Ctl { id: ctlDown; tk: tab.tk; text: "\u2193"; Accessible.name: "Geri al"; onClicked: face.conveyorControl("prio_down", ctlRow.sliceId, 0) }
-                            Line { id: ctlRowStatus; objectName: "queueControlStatus"; role: "meta"; text: String((tab.ctl.rowStatus || {})[ctlRow.sliceId] || "") }
+                            Line { id: ctlRowStatus; objectName: "queueControlStatus"; role: "meta"; width: Math.min(implicitWidth, tab.idWidth); text: String((tab.ctl.rowStatus || {})[ctlRow.sliceId] || "") }
                         }
                         Line {
                             id: wait

@@ -252,9 +252,10 @@ class FaceView(QObject):
     speakingChanged = Signal()
     _shoot = Signal()  # queued to _take: one later call on the UI thread
 
-    def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None):
+    def __init__(self, service, now, parent=None, *, shooter=None, speech_out=None, wall=None):
         super().__init__(parent)
         self._service, self._now = service, now
+        self._wall = wall  # FACECONVCTL1TFIX2: epoch clock for request ages; now may be monotonic
         self._tokens = tokens.as_qml_dict()
         self._rows = Rows(self)
         self._c = composer.Composer(link="unreachable")
@@ -302,9 +303,9 @@ class FaceView(QObject):
 
     # --- service -> view ---------------------------------------------------------------------------------
 
-    def _clock(self):
+    def _clock(self, source=None):
         try:
-            t = self._now()
+            t = (source or self._now)()
             return float(t) if type(t) in (int, float) and math.isfinite(t) else None
         except Exception:
             return None
@@ -409,13 +410,15 @@ class FaceView(QObject):
             if now is None:
                 return
             vm = self._vm if type(self._vm) is port.ViewModel else None
+            wall = self._clock(self._wall) if self._wall else None
             for attr, signal, value in (
                     ("_board", self.boardChanged, board_view.to_face(getattr(vm, "board", None), now)),
                     ("_remaining", self.remainingChanged, remaining.to_view(getattr(vm, "remaining", None), now)),
                     ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now)),
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
                     ("_conveyor", self.conveyorChanged,
-                     board_view.controls(getattr(vm, "board", None), now, getattr(vm, "conveyor_requests", ())))):
+                     board_view.controls(getattr(vm, "board", None), now if wall is None else wall,
+                                         getattr(vm, "conveyor_requests", ())))):
                 if value != getattr(self, attr):
                     setattr(self, attr, value)
                     signal.emit()

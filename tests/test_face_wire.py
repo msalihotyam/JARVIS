@@ -479,7 +479,8 @@ class ContractTests(WireCase):
                     out = wire.encode_command(command)
                 except WireError:
                     risky = [v for v in values.values() if (type(v) is int and v > 2**53)
-                             or (type(v) is str and (re.search("[\ud800-\udfff]", v) or len(v) > 60000))]
+                             or (type(v) is str and (re.search("[\ud800-\udfff]", v) or len(v) > 60000))
+                             or name == "conveyor_control"]  # CDX F2: its n must be an int 0-8 on the wire
                     self.assertTrue(risky, values)
                     continue
                 ok += 1
