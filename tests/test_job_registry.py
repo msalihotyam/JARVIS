@@ -400,5 +400,118 @@ class JobRegHardTests(unittest.TestCase):
         self.assertEqual(self.store.corrupt, 0)
 
 
+class _FakeTime:
+    """Injected clock: sleep() only advances monotonic(); nothing waits in real time."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if len(self.sleeps) > 100_000:
+            raise AssertionError("no deadline: the lock loop never gives up")  # fail, never hang the suite
+
+
+class LockWaitTests(unittest.TestCase):
+    """JOBLOCKWAIT1: the Windows lock polls LK_NBLCK until LOCK_WAIT_S instead of LK_LOCK's 10 fixed tries."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.fd = os.open(self.dir / "lockfile", os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        self.addCleanup(os.close, self.fd)
+        self.clock = _FakeTime()
+        self.calls = []
+        # replace jr's time binding only: the real time module stays untouched for every other user
+        patcher = mock.patch.object(jr, "time", SimpleNamespace(monotonic=self.clock.monotonic, sleep=self.clock.sleep))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fake_msvcrt(self, fails, error=lambda: PermissionError(13, "Permission denied")):
+        """fails(call_index) -> True when that locking() call should fail (default: a lock violation)."""
+
+        def locking(fd, mode, nbytes):
+            self.calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), nbytes))
+            if mode != 0 and fails(len(self.calls) - 1):
+                raise error()
+
+        fake = SimpleNamespace(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2, LK_RLCK=3, LK_NBRLCK=4, locking=locking)
+        return mock.patch.object(jr, "msvcrt", fake)
+
+    def test_more_than_ten_failures_then_success_takes_the_lock(self):
+        with self.fake_msvcrt(lambda i: i < 15):
+            self.assertIsNone(jr._lock(self.fd))
+        self.assertEqual(len(self.calls), 16)
+        self.assertEqual(set(self.calls), {(2, jr._LOCK_AT, 1)})  # always LK_NBLCK, re-seeked to the lock byte
+        self.assertEqual(len(self.clock.sleeps), 15)
+        self.assertTrue(all(0.01 <= s <= 0.05 for s in self.clock.sleeps))
+
+    def test_a_non_contention_error_fails_at_once_without_waiting(self):
+        with self.fake_msvcrt(lambda i: True, error=lambda: OSError(22, "Invalid argument")):
+            with self.assertRaises(OSError) as caught:
+                jr._lock(self.fd)
+        self.assertNotIsInstance(caught.exception, PermissionError)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_a_lock_freed_just_before_the_deadline_is_still_taken(self):
+        start = self.clock.now
+        with self.fake_msvcrt(lambda i: self.clock.now < start + jr.LOCK_WAIT_S - 0.1):
+            self.assertIsNone(jr._lock(self.fd))
+        self.assertGreater(len(self.calls), 10)
+
+    def test_always_failing_raises_oserror_at_the_deadline(self):
+        start = self.clock.now
+        with self.fake_msvcrt(lambda i: True):
+            with self.assertRaises(OSError):
+                jr._lock(self.fd)
+        self.assertEqual(jr.LOCK_WAIT_S, 30)
+        self.assertGreaterEqual(self.clock.now, start + jr.LOCK_WAIT_S)  # never gives up early
+        self.assertLess(self.clock.now, start + jr.LOCK_WAIT_S + 0.05)  # nor long after
+        self.assertEqual(len(self.calls), len(self.clock.sleeps) + 1)
+        self.assertEqual({c[0] for c in self.calls}, {2})
+
+    def test_append_maps_the_deadline_to_a_refusal_and_writes_nothing(self):
+        store = jr.FileStopMarkStore(self.dir)
+        with self.fake_msvcrt(lambda i: True):
+            self.assertEqual(store.append("root-1"), jr.Refused("io"))
+        self.assertEqual((self.dir / jr.STOPS_FILE).read_bytes(), b"")
+        self.assertNotIn(0, {c[0] for c in self.calls})  # a lock never taken is never released
+        with self.fake_msvcrt(lambda i: False):
+            self.assertIsNone(store.append("root-1"))
+        self.assertEqual(store.load(), {"root-1"})
+
+    def test_lock_byte_and_unlock_are_unchanged(self):
+        self.assertEqual(jr._LOCK_AT, jr.FILE_CAP + jr.LINE_CAP)
+        with self.fake_msvcrt(lambda i: False):
+            jr._unlock(self.fd)
+        self.assertEqual(self.calls, [(0, jr._LOCK_AT, 1)])
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_posix_flock_path_is_unchanged(self):
+        flock = mock.Mock()
+        fcntl = SimpleNamespace(LOCK_EX=2, flock=flock)
+        with mock.patch.object(jr, "msvcrt", None), mock.patch.object(jr, "fcntl", fcntl, create=True):
+            jr._lock(self.fd)
+        flock.assert_called_once_with(self.fd, 2)
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_four_processes_append_without_loss(self):
+        code = ("import sys\nfrom jarvis import job_registry as jr\n"
+                "s = jr.FileStopMarkStore(sys.argv[1])\n"
+                "sys.exit(sum(s.append(f'{sys.argv[2]}-{i}') is not None for i in range(60)))\n")
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(self.dir), f"p{n}"], cwd=ROOT) for n in range(4)]
+        self.assertEqual([p.wait(timeout=300) for p in procs], [0, 0, 0, 0])
+        store = jr.FileStopMarkStore(self.dir)
+        self.assertEqual(store.load(), {f"p{n}-{i}" for n in range(4) for i in range(60)})
+        self.assertEqual(store.corrupt, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

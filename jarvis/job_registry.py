@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Protocol
@@ -35,6 +36,8 @@ _INVISIBLE = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0") | frozenset
 )
 _REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
 _LOCK_AT = FILE_CAP + LINE_CAP  # Windows byte-range locks are mandatory: keep the lock byte off any legal content
+LOCK_WAIT_S = 30  # Windows lock wait deadline; LK_LOCK alone gives up after 10 one-second tries
+_LOCK_POLL_S = 0.02
 _APPEND_LOCK = threading.Lock()
 try:
     import msvcrt
@@ -230,8 +233,16 @@ def _open_plain(path, flags):
 def _lock(fd):
     """Cross-process exclusive lock; the Windows lock byte lies past FILE_CAP so reads and writes never touch it."""
     if msvcrt:
-        os.lseek(fd, _LOCK_AT, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            os.lseek(fd, _LOCK_AT, os.SEEK_SET)  # locking() starts at the current position
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except PermissionError:  # EACCES = held by another process; any other OSError fails at once
+                if time.monotonic() >= deadline:
+                    raise
+            time.sleep(_LOCK_POLL_S)
     else:
         fcntl.flock(fd, fcntl.LOCK_EX)
 
