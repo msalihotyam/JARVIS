@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_speak_canary.ProductionPathTests": 1.0, "tests.test_speak_canary.LocalPathTests": 1.0, "tests.test_speak_canary.RaceTests": 1.0}}
