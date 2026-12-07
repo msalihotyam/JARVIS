@@ -155,8 +155,9 @@ class WrapperDeviceTests(unittest.TestCase):
         self.addCleanup(svc.stop)
         self.addCleanup(gate.set)  # runs before stop
         forged = "dev-netdevice1-marker"
-        self.assertEqual(svc.send({"name": "send_text", "text": "hi"}, device=forged),
-                         port.Command("send_text", text="hi"))
+        receipt = svc.send({"name": "send_text", "text": "hi"}, device=forged)  # FACECILA4D K74: the turn receipt
+        self.assertEqual(receipt, port.Command("send_text", text="hi", entry_id=receipt.entry_id))
+        self.assertRegex(receipt.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
         self.assertEqual(inbox.take(10), [{"id": "b00t-000000001", "kind": "text", "text": "hi"}])
         self.assertNotIn(forged, log.read_text("ascii") if log.exists() else "")
 

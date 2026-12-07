@@ -597,6 +597,9 @@ class Server:
                 result = {"code": self._registry.issue_code(self._clock()), "expires_in": devices.CODE_TTL}
             elif type(outcome) is port.Command:
                 outcome = self._service.send(mapping, device=device)
+                if (name == "send_text" and type(outcome) is port.Command and type(outcome.entry_id) is str
+                        and wire._TURN_RE.fullmatch(outcome.entry_id)):
+                    result = {"turn": outcome.entry_id}  # FACECILA4D K74: the window waits for this turn's answer
         if type(outcome) not in (port.Command, port.Refusal):
             raise TypeError("outcome")
         return wire.encode_command_response(outcome, origin, name, result)

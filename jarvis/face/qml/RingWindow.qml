@@ -43,12 +43,15 @@ Item {
         return ids
     }
 
+    property var answerKey: face.answerId  // FACECILA4D K74: the reply bound to this device's last turn
+    onAnswerKeyChanged: pick()
     function pick() {                    // the strip is the newest present reply not seen on entry; any row change re-picks it
         var row = null
         if (visible && seen !== null)
             for (var i = 0; i < replies.count; i++) {
                 var o = replies.objectAt(i)
-                if (o !== null && o.reply && o.entryId !== "" && seen.indexOf(o.entryId) < 0)
+                if (o !== null && o.reply && o.entryId !== "" && seen.indexOf(o.entryId) < 0
+                            && (typeof answerKey !== "string" || o.entryId === answerKey))
                     row = o
             }
         answerRow = row
