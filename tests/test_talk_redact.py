@@ -854,6 +854,47 @@ class ThreeViewsTests(unittest.TestCase):
                     self.assertIsInstance(redact(text), RedactResult)
         cc_only.assert_not_called()
 
+    def test_keyword_free_corpus_stays_byte_identical_through_view_c(self):
+        # ORCH-TALKREDACT5C-PS F1: view C runs only with a Cc/Zl/Zp and a Cf char, so add a ZWSP after each space.
+        calls = []
+        real = talk_redact._cc_only
+
+        def spy(text):
+            calls.append(text)
+            return real(text)
+        lines = KEYWORD_FREE.split("\n")
+        texts = (KEYWORD_FREE, KEYWORD_FREE.replace(" ", " ​"),
+                 *lines, *(line.replace(" ", " ​") for line in lines))
+        with mock.patch.object(talk_redact, "_cc_only", spy):
+            for text in texts:
+                with self.subTest(text=ascii(text)[:60]):
+                    calls.clear()
+                    result = redact(text)
+                    self.assertEqual(result, RedactResult(text, False, ()))
+                    self.assertIs(result.text, text)
+                    if "​" in text and any(c in text for c in "\t\n"):
+                        self.assertEqual(calls, [text])  # view C really ran and stayed clean
+
+    def test_verdict_is_monotonic_across_the_three_views(self):
+        # ORCH-TALKREDACT5C-PS F1: view C only adds holds; A and B verdicts are never changed or undone.
+        import random
+        rng = random.Random(7)
+        pieces = ("pass", "word", "api", "key", "to", "ken", "şif", "re", "private", "access", ": ",
+                  "hunter2", " ", "\t", "\n", "\x03", "\x85", " ", "​", "\xad", "⁠",
+                  "﻿", "\xa0", "ͅ", "-", "_", "a", "ı", "\U0001f600")
+        for _ in range(3000):
+            text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 12)))
+            a, b, c = self._views(text)
+            result = redact(text)
+            with self.subTest(text=ascii(text)):
+                if a or b:
+                    self.assertEqual(result, RedactResult(FIXED_LINE, True, a or b))
+                elif c:
+                    self.assertEqual(result, RedactResult(FIXED_LINE, True, c))
+                else:
+                    self.assertEqual(result, RedactResult(text, False, ()))
+                    self.assertIs(result.text, text)
+
 
 if __name__ == "__main__":
     unittest.main()
