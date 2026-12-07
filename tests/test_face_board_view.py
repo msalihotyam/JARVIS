@@ -2,7 +2,7 @@
 import unittest
 from collections import UserDict
 
-from jarvis.face.board_view import to_face
+from jarvis.face.board_view import controls, to_face
 from jarvis.face.port import clean
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -159,3 +159,53 @@ class BoardViewTests(unittest.TestCase):
     def test_same_input_and_clock_produce_same_output(self):
         self.assertEqual(to_face(VALUES, NOW), to_face(VALUES, NOW))
         self.assertEqual(to_face(VALUES, NOW), EXPECTED)
+
+
+FRESH = {"updated": NOW - 60, "paused": True, "lanes_max": 2}
+REQUESTS = ({"id": "r1", "action": "pause", "slice": "", "created": NOW - 5},
+            {"id": "r2", "action": "drop", "slice": "S1", "created": NOW - 5})
+
+
+class BoardControlsFreshnessTests(unittest.TestCase):
+    """BOARDVIEWFIX1 F2: the buttons are enabled only on a fresh board stamp; text is unchanged."""
+
+    def setUp(self):
+        self.enabled = controls(FRESH, NOW, REQUESTS)
+        self.assertIs(self.enabled["controls"], True)
+        self.disabled = self.enabled | {"controls": False}
+
+    def test_missing_or_unusable_stamp_disables_only_the_buttons(self):
+        missing = {key: value for key, value in FRESH.items() if key != "updated"}
+        self.assertEqual(controls(missing, NOW, REQUESTS), self.disabled)
+        each(self, HOSTILE_NUMBERS + (None, "x", str(NOW), [NOW], {}, -1, NOW + 0.5j, 4102444801),
+             lambda value: self.assertEqual(controls(FRESH | {"updated": value}, NOW, REQUESTS), self.disabled))
+
+    def test_unusable_clock_disables_only_the_buttons(self):
+        each(self, (None, True, float("nan"), float("inf"), -1, "1767225600", 4102444801),
+             lambda now: self.assertIs(controls(FRESH, now)["controls"], False))
+        self.assertIs(controls(FRESH, float(NOW))["controls"], True)
+
+    def test_buttons_follow_the_pane_staleness_text(self):
+        for offset in (-901, -900, -301, -300, -1, 0, 60, 61):
+            with self.subTest(offset=offset):
+                values = FRESH | {"updated": NOW + offset}
+                face = to_face(values, NOW)
+                self.assertIs(controls(values, NOW)["controls"],
+                              face["state"] == "ok" and face["staleMark"] == "")
+                self.assertIs(controls(values, NOW)["controls"], -300 <= offset <= 60)
+        self.assertEqual(controls(FRESH | {"stale": True}, NOW, REQUESTS), self.disabled)
+        self.assertIs(controls(FRESH | {"stale": 1}, NOW)["controls"], True)
+
+    def test_pane_text_does_not_depend_on_the_buttons(self):
+        for values in (FRESH, FRESH | {"updated": NOW - 301}, {"paused": True}):
+            with self.subTest(values=values):
+                before = to_face(values, NOW)
+                controls(values, NOW, REQUESTS)
+                self.assertEqual(to_face(values, NOW), before)
+
+    def test_concurrent_callers_see_the_same_strip(self):
+        from concurrent.futures import ThreadPoolExecutor
+        cases = [(FRESH, REQUESTS), (FRESH | {"updated": NOW - 301}, REQUESTS[:1]), (FRESH, ())] * 20
+        with ThreadPoolExecutor(8) as pool:
+            got = list(pool.map(lambda case: controls(case[0], NOW, case[1]), cases))
+        self.assertEqual(got, [controls(values, NOW, requests) for values, requests in cases])

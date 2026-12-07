@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_board_view.BoardControlsFreshnessTests": 1.0,
+  "tests.test_face_board_view.BoardViewTests": 1.0
+ }
+}

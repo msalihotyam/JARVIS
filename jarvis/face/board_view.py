@@ -208,15 +208,26 @@ def _no_controls():
             "controlStatus": "", "rowStatus": {}}
 
 
+def _fresh(values, now):
+    """BOARDVIEWFIX1: True only when the pane shows neither "Eski veri" nor "pano eski"."""
+    now = _number(now, _MAX_EPOCH)
+    updated = _number(_get(values, "updated"), _MAX_EPOCH)
+    if now is None or updated is None:
+        return False
+    state, _ = _updated_label(updated, _get(values, "stale") is True, now, 180)
+    return state == "ok" and now - updated <= _STALE_AFTER
+
+
 def controls(values, now, requests=()):
     """FACECONVCTL1: the Konveyor control strip from the board values and this
     device's requests (each {id, action, slice, created}); the state comes from
-    receipts only. Hidden when the board is unreadable; never raises."""
+    receipts only. Hidden when the board is unreadable; the buttons stay
+    disabled while the board stamp is missing or stale; never raises."""
     try:
         if not hasattr(values, "get") or not values or values.get("unreadable"):
             return _no_controls()
         strip = _no_controls()
-        strip["controls"] = True
+        strip["controls"] = _fresh(values, now)
         strip["paused"] = values.get("paused") is True
         lanes = values.get("lanes_max")
         if type(lanes) is int and 0 <= lanes <= 8:
