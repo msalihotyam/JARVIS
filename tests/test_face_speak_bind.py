@@ -38,6 +38,7 @@ class Shared:
     def __init__(self, rows=(), mode="sesli", available=True):
         self.rows, self.mode, self.available = list(rows), mode, available
         self.speech, self.sent, self.fetched, self.refuse = {}, [], [], set()
+        self.turn = 0  # FACECILA4D K74: the fake service's turn counter (receipt in:pc:t-<n>)
 
     def vm(self, device):
         got = port.ViewModel(tuple(self.rows), "idle", "", self.mode, "reader", link="ok",
@@ -55,7 +56,12 @@ class Device:
 
     def send(self, d):
         self.shared.sent.append((self.name, d))
-        return port.validate(d, self.view())
+        got = port.validate(d, self.view())
+        if type(d) is dict and d.get("name") == "send_text" and type(got) is port.Command:  # FACECILA4D K74
+            self.shared.turn += 1
+            got = port.Command(**{**{s: getattr(got, s) for s in port.Command.__slots__},
+                                  "entry_id": "in:pc:t-%09d" % self.shared.turn})
+        return got
 
     def fetch_speech(self, *args):
         self.shared.fetched.append((self.name,) + args)
@@ -104,7 +110,7 @@ class AvailabilityTests(Rig, unittest.TestCase):
         self.assertIsNone(self.face.speakEntry("e2"))
         self.assertIsNone(self.face.stopSpeaking())
         self.ask()
-        self.shared.rows.append(row("e3"))
+        self.shared.rows.append(row("reply:t-000000001"))  # FACECILA4D K74: the reply bound to this turn
         self.pull(ready=2)
         self.assertEqual(self.requests(), [])
         self.assertEqual(self.shared.fetched, [])
@@ -127,7 +133,7 @@ class AvailabilityTests(Rig, unittest.TestCase):
             f, _, posted = window(Device(shared))
             self.assertIs(type(f.speakEntry("x1")), port.Refusal)
             self.assertIsNone(f._send({"name": "send_text", "text": "merhaba"}))
-            shared.rows.append(make("x2", **kw))
+            shared.rows.append(make("reply:t-000000001", **kw))  # FACECILA4D K74: bound to this turn
             f.refresh()
             drain(posted)
             self.assertEqual([d for _, d in shared.sent if d.get("name") == "speak_request"], [])
@@ -160,9 +166,12 @@ class AutoRequestTests(Rig, unittest.TestCase):
         self.shared.rows.append(row("e4", "Salih"))
         self.pull()
         self.assertEqual(self.requests(), [])
-        self.shared.rows.append(row("e5"))
+        self.shared.rows.append(row("e5"))  # FACECILA4D K74: a JARVIS row bound to no turn of this device
         self.pull()
-        self.assertEqual(self.requests(), [{"name": "speak_request", "entry_id": "e5"}])
+        self.assertEqual(self.requests(), [])
+        self.shared.rows.append(row("reply:t-000000001"))  # the reply row bound to the turn this device sent
+        self.pull()
+        self.assertEqual(self.requests(), [{"name": "speak_request", "entry_id": "reply:t-000000001"}])
         self.shared.rows.append(row("e6"))
         self.pull()
         self.assertEqual(len(self.requests()), 1)
@@ -180,14 +189,14 @@ class AutoRequestTests(Rig, unittest.TestCase):
         self.shared.mode = "yazili"
         self.pull()
         self.ask()
-        self.shared.rows.append(row("e3"))
+        self.shared.rows.append(row("reply:t-000000001"))  # FACECILA4D K74: the reply bound to this turn
         self.pull()
         self.assertEqual(self.requests(), [])
 
     def test_a_new_connection_reads_nothing_old(self):
         self.ask()
         self.face.setConnection("remote", "10.0.0.2")
-        self.shared.rows.append(row("e3"))
+        self.shared.rows.append(row("reply:t-000000001"))  # FACECILA4D K74: bound to the old link's turn
         self.pull()
         self.assertEqual(self.requests(), [])
 
@@ -294,11 +303,11 @@ class RaceTests(unittest.TestCase):
         shared = Shared([row("e1", "Salih"), row("e2")])
         faces = {name: window(Device(shared, name)) for name in ("predator", "nitro")}
         self.assertIsNone(faces["nitro"][0]._send({"name": "send_text", "text": "merhaba"}))
-        shared.rows += [row("e3", "Salih"), row("e4")]
+        shared.rows += [row("e3", "Salih"), row("e4"), row("reply:t-000000001")]  # FACECILA4D K74: e4 is unbound
         for name in order:
             faces[name][0].refresh()
         asked = [(n, d) for n, d in shared.sent if d.get("name") == "speak_request"]
-        self.assertEqual(asked, [("nitro", {"name": "speak_request", "entry_id": "e4"})])
+        self.assertEqual(asked, [("nitro", {"name": "speak_request", "entry_id": "reply:t-000000001"})])
         shared.speech["nitro"] = speech(ready=1)
         for _ in range(2):
             for name in order:

@@ -239,6 +239,7 @@ class ViewModel(_Record):
         "speech_available",
         "conveyor_requests",
         "folded",
+        "newer",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -249,6 +250,7 @@ class ViewModel(_Record):
         "speech_available": False,  # FACESPEAKBIND1A: True only when the service built a Speaker; shared
         "conveyor_requests": (),  # FACECONVCTL1: private, this device's last twenty conveyor requests
         "folded": 0,  # FACECILA4C: rows above this device's paged window; 0 = newest (only a device view sets it)
+        "newer": 0,  # FACECILA4D K72: rows below this device's paged window; > 0 = paged, 0 = newest
     }
 
     def __init__(self, *args, **kwargs):

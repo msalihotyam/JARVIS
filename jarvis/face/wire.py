@@ -255,15 +255,22 @@ _PANES = (
 )
 _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
 # FACESPEAKBIND1A): written only when True
-_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 FOLDED_MAX = 2**31 - 1
+_TURN_RE = re.compile(r"in:pc:[A-Za-z0-9_.-]{1,128}", re.ASCII)  # FACECILA4D K74: the turn id a send_text made
 
 
 def _folded(value):
-    """FACECILA4C: rows above a paged window, a plain int 0..FOLDED_MAX (F5: a Qt int; a bool is not one here)."""
+    """FACECILA4C: rows above (folded) or below (newer, K72) a paged window, a plain int 0..FOLDED_MAX (F5: a Qt int; a bool is not one here)."""
     return type(value) is int and 0 <= value <= FOLDED_MAX
+
+
+def _turn(value):
+    """FACECILA4D K74: a send_text result names the turn it made, {"turn": "in:pc:<boot>-<n>"}, nothing else."""
+    return (type(value) is dict and set(value) == {"turn"} and type(value["turn"]) is str
+            and _TURN_RE.fullmatch(value["turn"]) is not None)
 
 
 def _panes(data):
@@ -288,6 +295,7 @@ def _view(data):
     _check(data.get("jobs", 0) is not None, "view")  # FACEJOBS1: absent means no source; an explicit null is not canonical
     _check("conveyor_requests" not in data or (type(data["conveyor_requests"]) is list and data["conveyor_requests"] != [] and port.is_canonical_conveyor_requests(tuple(data["conveyor_requests"]))), "view")  # FACECONVCTL1: present means non-empty
     _check(_folded(data.get("folded", 0)), "view")  # FACECILA4C: absent means newest
+    _check(_folded(data.get("newer", 0)), "view")  # FACECILA4D K72: absent means newest (not paged)
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     drafts = data.get("draft_chips", [None])  # present means non-empty: an empty list is never written
@@ -330,6 +338,7 @@ def encode_view(boot, version, view):
     _check(port.is_canonical_speech(view.speech), "view")  # SPEAKPORT1: None or the speech shape
     _check(port.is_canonical_conveyor_requests(view.conveyor_requests), "view")  # FACECONVCTL1
     _check(_folded(view.folded), "view")  # FACECILA4C: 0 is omitted below, so the newest view's bytes stay as before
+    _check(_folded(view.newer), "view")  # FACECILA4D K72: likewise
     data = _record(view)
     for name, value in port.ViewModel._defaults.items():
         if name in _OPTIONAL and name != "transcripts" and data[name] == value:
@@ -398,7 +407,7 @@ def _result(value):
 
 @_public
 def encode_command_response(outcome, origin, name, result=None):
-    """200 body for a validated Command or a Refusal; result only for a local pair_code."""
+    """200 body for a validated Command or a Refusal; result only for a local pair_code or a send_text turn (K74)."""
     if type(outcome) is port.Refusal:
         return _refused_body(outcome)
     _check(type(outcome) is port.Command, "outcome")
@@ -406,19 +415,22 @@ def encode_command_response(outcome, origin, name, result=None):
     if _one(origin, ("local",)) and _one(name, ("pair_code",)) and result is not None:
         _check(_result(result), "bad_result")
         data["result"] = {"code": result["code"], "expires_in": result["expires_in"]}
+    elif _one(name, ("send_text",)) and result is not None:
+        _check(_turn(result), "bad_result")
+        data["result"] = {"turn": result["turn"]}
     return _dumps(data)
 
 
 @_public
-def decode_command_response(body, pair_code=False):
-    """(Refusal, None), (None, None) or (None, result); a result only when the request was pair_code."""
+def decode_command_response(body, pair_code=False, send_text=False):
+    """(Refusal, None), (None, None) or (None, result); a result only for a pair_code or (K74) a send_text turn."""
     data = _message(body, MAX_COMMAND_BYTES, {"refused"}, {"ok"}, {"ok", "result"})
     if "refused" in data:
         return _refused(data), None
     _check(data["ok"] is True, "shape")
     if "result" not in data:
         return None, None
-    _check(pair_code is True and _result(data["result"]), "bad_result")
+    _check((pair_code is True and _result(data["result"])) or (send_text is True and _turn(data["result"])), "bad_result")
     return None, data["result"]
 
 

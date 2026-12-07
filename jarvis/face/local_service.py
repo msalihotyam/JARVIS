@@ -26,8 +26,8 @@ import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
-                              SPEECH_STATES, WINDOW_ROWS, Chip, Refusal, Row, ViewModel, common_view, device_view,
-                              is_device, present, validate)
+                              SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
+                              device_view, is_device, present, validate)
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -380,21 +380,24 @@ class LocalService:
             raise
 
     def view(self, device=None):
-        """The latest ViewModel, never blocks. VIEWDEV1: None is the common view (private fields
-        empty); a device id adds that device's private layer; any other value is Refusal("bad_device").
+        """The latest ViewModel. VIEWDEV1: None is the common view (private fields empty) and never blocks;
+        a device id adds that device's private layer and waits briefly on _vlock (the worker holds it only
+        while it presents one view); any other value is Refusal("bad_device").
         """
         if device is not None and not is_device(device):
             return Refusal("bad_device")
         if device is None:
-            return common_view(self._with_turn_chips(self._view))  # FACECILA4C: never paged, folded stays 0
+            return common_view(self._with_turn_chips(self._view))  # FACECILA4C: never paged, folded/newer stay 0
         with self._vlock:  # F6: _ends/_model/_notes read as one consistent set
-            paged, folded = self._paged(device)
+            paged, folded, newer = self._paged(device)
         shown = self._with_turn_chips(paged)
         layer = self._private.get(device, {})
         if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
             layer = {**layer, "draft_chips": tuple(_chip(r) for r in self._attach.pending(device))}
         vm = device_view(shown, layer)
-        return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "folded": folded}) if folded else vm
+        if not (folded or newer):
+            return vm
+        return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "folded": folded, "newer": newer})
 
     def _with_turn_chips(self, vm):
         """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
@@ -768,7 +771,8 @@ class LocalService:
         if item is None:
             return self._refuse(Refusal("inbox_unavailable"))
         self._wake.set()
-        return command
+        # FACECILA4D K74: the receipt names the turn this send made, so a window waits for that answer only
+        return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": "in:pc:" + item["id"]})
 
     def _attach_command(self, command, device):
         """ATTINTAKE1R: attach_blob / detach / attach_screenshot for one device; a Refusal with a fixed word."""
@@ -936,23 +940,30 @@ class LocalService:
             cur = _anchor_end(held, entries) if held is not None else None
             cur = n if cur is None else cur
             end = min(cur, max(min(n, WINDOW_ROWS[self._window]), cur - PAGE_ROWS))  # F4: never toward newer rows
-            if end < n:
+            if 1 <= end < n:  # FACECILA4D F4: end 0 has no last shown entry (entries[-1] would be the newest)
                 self._ends[device] = entries[end - 1]["id"]
         return command
 
     def _paged(self, device):
-        """FACECILA4C: (view, folded) for a paged device, or (self._view, 0) at the newest. Caller holds _vlock."""
+        """FACECILA4C: (view, folded, newer) for a paged device, or (self._view, 0, 0) at the newest.
+
+        FACECILA4D K72: newer counts the rows below the window; newer == 0 means not paged, so an anchor
+        that reaches the newest entry is dropped here. Caller holds _vlock.
+        """
         held = self._ends.get(device)  # F3: read once
         if held is None:
-            return self._view, 0
+            return self._view, 0, 0
         entries = _entries(self._model, self._notes)
         end = _anchor_end(held, entries)
         if end is None:
-            return self._view, 0
+            return self._view, 0, 0
+        if end >= len(entries):
+            self._ends.pop(device, None)
+            return self._view, 0, 0
         vm = self._phone_view(self._present(entries[:end]))
         if type(vm) is not ViewModel:
-            return self._view, 0
-        return vm, min(max(0, end - WINDOW_ROWS[vm.window]), MAX_SIZE)
+            return self._view, 0, 0
+        return vm, min(max(0, end - WINDOW_ROWS[vm.window]), MAX_SIZE), min(len(entries) - end, MAX_SIZE)
 
     def _poll_feed(self):
         """Worker only, never raises: at most every FEED_SECONDS, show a changed pane snapshot.

@@ -217,17 +217,17 @@ class ShowOlderHostTests(HostCase):
         face.showOlder()
         face.refresh()
         self.assertGreater(face.folded, 0)
-        face._await_answer = True
+        face._await_turn = "in:pc:t250"
         snap = {"board": None, "remaining": None, **(svc._pane or {}), "topics": {"group": "", "topics": [
             {"id": "b", "title": "t", "summary": "", "current": True, "needs_you": False}]}}
         svc._feed, svc._fed_at = NS(snapshot=lambda: snap), ls._NEVER_FED
         svc._poll_feed()  # the production reset: a topic change from the feed
         self.assertEqual({}, svc._ends)
         face.refresh()
-        self.assertEqual((0, True), (face.folded, face._await_answer))  # the newer rows are not a new answer
+        self.assertEqual((0, "in:pc:t250", ""), (face.folded, face._await_turn, face.answerId))  # the newer rows are not a new answer
         svc._publish({"turns": turns(251, "reply")})
         face.refresh()
-        self.assertFalse(face._await_answer)
+        self.assertEqual((None, "reply:t250"), (face._await_turn, face.answerId))
 
     def test_f6_remote_speak_request_checks_the_paged_view(self):
         run = self.boot()
@@ -429,20 +429,20 @@ class ShowOlderFaceTests(Case):
 
     def test_f2_paging_does_not_spend_the_await_answer_on_old_rows(self):
         svc, face = self.rig()
-        face._await_answer = True
+        face._await_turn = "in:pc:t250"
         for slot in (face.showOlder, face.showNewest, face.showOlder):
             slot()
             face.refresh()
-            self.assertTrue(face._await_answer)
+            self.assertEqual(("in:pc:t250", ""), (face._await_turn, face.answerId))
         face.showNewest()
         face.refresh()
         svc._publish({"turns": turns(251, "reply")})
         face.refresh()
-        self.assertFalse(face._await_answer)  # a real new answer still spends it
+        self.assertEqual((None, "reply:t250"), (face._await_turn, face.answerId))  # a real new answer still spends it
 
     def test_f1_a_stale_pull_after_a_page_click_reads_no_old_answer(self):
         svc, face = self.rig()
-        face._await_answer = True
+        face._await_turn = "in:pc:t250"
         real, stale = svc.view, []
         svc.view = lambda *a, **k: stale.pop() if stale else real(*a, **k)
         for slot in (face.showOlder, face.showNewest):
@@ -451,25 +451,25 @@ class ShowOlderFaceTests(Case):
             face.refresh()
             face.refresh()
             self.assertEqual([], stale)
-            self.assertTrue(face._await_answer)
+            self.assertEqual(("in:pc:t250", ""), (face._await_turn, face.answerId))
         self.assertEqual(0, face.folded)
         svc._publish({"turns": turns(251, "reply")})
         face.refresh()
-        self.assertFalse(face._await_answer)  # a real new answer still spends it
+        self.assertEqual((None, "reply:t250"), (face._await_turn, face.answerId))  # a real new answer still spends it
 
     def test_f2_a_service_reset_of_the_page_reads_no_old_answer(self):
         svc, face = self.rig()
         face.showOlder()
         face.refresh()
         self.assertGreater(face.folded, 0)
-        face._await_answer = True
+        face._await_turn = "in:pc:t250"
         with svc._vlock:
             svc._ends.clear()  # what a topic change or a feed topic change does to every device
         face.refresh()
-        self.assertEqual((0, True), (face.folded, face._await_answer))
+        self.assertEqual((0, "in:pc:t250", ""), (face.folded, face._await_turn, face.answerId))
         svc._publish({"turns": turns(251, "reply")})
         face.refresh()
-        self.assertFalse(face._await_answer)
+        self.assertEqual((None, "reply:t250"), (face._await_turn, face.answerId))
 
     def test_f5_faceview_clamps_an_oversize_folded(self):
         svc, face = self.rig()
@@ -479,3 +479,285 @@ class ShowOlderFaceTests(Case):
             folded[:] = [value]
             face.refresh()
             self.assertEqual(want, face.folded)
+
+
+# ---- FACECILA4D: K72 newer field, K74 turn-keyed auto-read and answer strip, F3 idle clicks (view side) ----
+from tests.test_face_speak_bind import Shared as _Shared, Device as _Device, row as _row, drain as _drain, window as _window  # noqa: E402
+
+_SIZE = {"small": 30, "large": 200}
+_R1, _R2 = "reply:t-000000001", "reply:t-000000002"
+
+
+def _reply(n):
+    """The reply row bound to this device's n-th turn on the fake (the fake's receipt is in:pc:t-<n>)."""
+    return _row("reply:t-%09d" % n)
+
+
+class _Paged(_Shared):
+    """The fake service's page: the newest rows of the window, or rows[lo:hi] once paged, with folded and newer
+    around it as the service sends them (K72: newer > 0 means paged)."""
+
+    def __init__(self, rows=(), win="small", **kw):
+        super().__init__(rows, **kw)
+        self.win, self.page = win, None
+
+    def vm(self, device):
+        got = super().vm(device)
+        n = len(self.rows)
+        lo, hi = (max(0, n - _SIZE[self.win]), n) if self.page is None else self.page
+        for name, value in (("rows", tuple(self.rows[lo:hi])), ("window", self.win), ("folded", lo),
+                            ("newer", n - hi)):
+            object.__setattr__(got, name, value)
+        return got
+
+
+class TurnKeyedReadTests(unittest.TestCase):
+    """K74 (CLREV F1, CDX F1 F2 F3): only the reply row bound to the turn this device last sent is read, once."""
+
+    def rig(self, n=0, win="small", mode="sesli"):
+        rows = [_row("old-%04d" % i, "Salih" if i % 2 else "JARVIS") for i in range(n)]
+        self.shared = _Paged(rows, win, mode=mode)
+        self.face, self.factory, self.posted = _window(_Device(self.shared))
+        self.pull()
+
+    def pull(self):
+        self.face.refresh()
+        _drain(self.posted)
+
+    def asked(self):
+        return [d["entry_id"] for _, d in self.shared.sent if d.get("name") == "speak_request"]
+
+    def ask(self):
+        self.assertIsNone(self.face._send({"name": "send_text", "text": "merhaba"}))
+
+    def test_a_page_reset_reads_no_old_answer(self):
+        """CLREV F1 / CDX F1: at n=40/100/150, small and large, paging and a page reset read no old answer."""
+        for n in (40, 100, 150):
+            for win in ("small", "large"):
+                with self.subTest(n=n, win=win):
+                    self.rig(n, win)
+                    self.ask()
+                    self.shared.page = (max(0, n // 2 - _SIZE[win]), n // 2)
+                    self.pull()
+                    self.assertGreater(self.face.newer, 0)
+                    self.shared.page = None  # the service resets the page to the newest
+                    self.pull()
+                    self.assertEqual((self.face.newer, self.asked(), self.face.answerId), (0, [], ""))
+                    self.shared.rows.append(_reply(1))
+                    self.pull()
+                    self.pull()
+                    self.assertEqual((self.asked(), self.face.answerId), ([_R1], _R1))
+
+    def test_a_stale_snapshot_reads_nothing_again(self):
+        """CDX F2: a stale snapshot shows an answer already read; it is never read again, the next one once."""
+        self.rig(40)
+        self.ask()
+        self.shared.rows.append(_reply(1))
+        self.pull()
+        self.assertEqual(self.asked(), [_R1])
+        stale = list(self.shared.rows)
+        self.ask()
+        self.assertEqual(self.face.answerId, "")
+        self.shared.page = (0, 20)
+        self.pull()
+        self.shared.page, self.shared.rows = None, stale  # a cached newest snapshot of before
+        self.pull()
+        self.shared.rows = stale + [_row("e-late")]
+        self.pull()
+        self.assertEqual((self.asked(), self.face.answerId), ([_R1], ""))
+        self.shared.rows.append(_reply(2))
+        self.pull()
+        self.pull()
+        self.assertEqual((self.asked(), self.face.answerId), ([_R1, _R2], _R2))
+
+    def test_a_reply_landing_while_paged_is_read_once_on_the_newest(self):
+        """CDX F3: the reply lands while this device pages; nothing is decided until newer returns to 0."""
+        for win in ("small", "large"):
+            with self.subTest(win=win):
+                self.rig(100, win)
+                self.ask()
+                self.shared.page = (0, 30)
+                self.pull()
+                self.shared.rows += [_reply(1), _row("e-after", "Salih")]
+                n = len(self.shared.rows)
+                self.shared.page = (max(0, n - 1 - _SIZE[win]), n - 1)  # shows the reply, newer == 1
+                self.pull()
+                self.assertEqual((self.face.newer, self.asked(), self.face.answerId), (1, [], ""))
+                self.shared.page = None
+                self.pull()
+                self.pull()
+                self.assertEqual((self.face.newer, self.asked(), self.face.answerId), (0, [_R1], _R1))
+
+    def test_a_failure_reply_reads_nothing_and_spends_the_turn(self):
+        self.rig(0)
+        self.ask()
+        self.shared.rows.append(_row(_R1, "Sistem"))
+        self.pull()
+        self.shared.rows.append(_row("e-later"))
+        self.pull()
+        self.assertEqual((self.asked(), self.face.answerId, self.face._await_turn), ([], _R1, None))
+
+    def test_yazili_shows_the_strip_reads_nothing(self):
+        self.rig(0, mode="yazili")
+        self.ask()
+        self.shared.rows.append(_reply(1))
+        self.pull()
+        self.assertEqual((self.asked(), self.face.answerId), ([], _R1))
+        self.ask()
+        self.assertEqual(self.face.answerId, "")
+
+    def test_a_new_link_clears_the_answer(self):
+        self.rig(0)
+        self.ask()
+        self.shared.rows.append(_reply(1))
+        self.pull()
+        self.assertEqual(self.face.answerId, _R1)
+        self.face.setConnection("remote", "10.0.0.2")
+        self.pull()
+        self.assertEqual((self.face.answerId, self.asked()), ("", [_R1]))
+
+    def test_newer_reaches_the_window_clamped(self):
+        self.rig(0)
+        orig = self.shared.vm
+        for raw, want in ((5, 5), (0, 0), (-1, 0), (True, 0), ("3", 0), (None, 0), (2**40, 2**31 - 1)):
+            with self.subTest(raw=raw):
+                def vm(device, raw=raw):
+                    got = orig(device)
+                    object.__setattr__(got, "newer", raw)
+                    return got
+                self.shared.vm = vm
+                self.pull()
+                self.assertEqual(self.face.newer, want)
+        self.shared.vm = orig
+
+    def test_f3_clicks_that_change_nothing_send_nothing(self):
+        self.rig(2)  # fewer rows than the window on the newest page: nothing older, nothing newer
+        self.ask()
+        self.assertEqual((self.face.newer, self.face.folded), (0, 0))
+        self.assertIsNone(self.face._page_click("show_newest"))
+        self.assertIsNone(self.face._page_click("show_older"))
+        self.assertEqual([d["name"] for _, d in self.shared.sent], ["send_text"])
+        self.shared.rows.append(_reply(1))
+        self.pull()
+        self.assertEqual(self.asked(), [_R1])  # the idle clicks spent no state
+
+    def test_f3_clicks_that_page_are_sent(self):
+        self.rig(40)
+        self.assertEqual((self.face.folded, self.face.newer), (10, 0))
+        self.face._page_click("show_older")
+        self.shared.page = (0, 10)
+        self.pull()
+        self.assertEqual(self.face.newer, 30)
+        self.face._page_click("show_newest")
+        self.assertEqual([d["name"] for _, d in self.shared.sent], ["show_older", "show_newest"])
+
+
+class NewerServiceTests(Case):
+    """FACECILA4D K72: `newer` = rows below this device's window, from the service; F4: no anchor for end 0."""
+    rig = ShowOlderServiceTests.rig
+
+    def test_k72_newer_counts_the_rows_below_the_window_at_small_and_large(self):
+        for size in ("small", "large"):
+            with self.subTest(size=size):
+                svc = self.rig(turns(150, "reply"))
+                self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
+                n, w = len(ls._entries(svc._model, svc._notes)), port.WINDOW_ROWS[size]
+                v0 = svc.view(LOCAL)
+                self.assertEqual((0, 0, w), (v0.folded, v0.newer, len(v0.rows)))
+                self.assertNotIn(b'"newer"', wire.encode_view("b1", 1, v0))  # the newest bytes carry no newer
+                end = n
+                for _ in range(n // STEP + 2):
+                    end = max(w, end - STEP)
+                    self.assertIs(type(svc.send({"name": "show_older"}, LOCAL)), port.Command)
+                    v = svc.view(LOCAL)
+                    self.assertEqual((max(0, end - w), n - end, n), (v.folded, v.newer, v.folded + len(v.rows) + v.newer))
+                    self.assertEqual(n - end, wire.decode_view(wire.encode_view("b1", 1, v))[2].newer)
+                self.assertIs(type(svc.send({"name": "show_newest"}, LOCAL)), port.Command)
+                self.assertEqual((0, 0), (svc.view(LOCAL).folded, svc.view(LOCAL).newer))
+                self.assertEqual(0, svc.view(None).newer)  # another device never sees this page
+
+    def test_f4_no_anchor_for_end_zero_and_no_cycle_at_the_record_start(self):
+        svc = self.rig(turns(10, "reply"))
+        self.assertEqual(20, len(ls._entries(svc._model, svc._notes)))
+        sizes = [s for s in ("ring", "small", "large")
+                 if type(svc.send({"name": "resize", "size": s})) is port.Command]
+        self.assertTrue({"small", "large"} <= set(sizes))
+        for size in sizes:
+            with self.subTest(size=size):
+                self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
+                before = ids(svc.view(LOCAL))
+                for _ in range(3):
+                    self.assertIs(type(svc.send({"name": "show_older"}, LOCAL)), port.Command)
+                    self.assertNotIn(LOCAL, svc._ends)  # end 0 or end >= n: never an anchor
+                    v = svc.view(LOCAL)
+                    self.assertEqual((before, 0, 0), (ids(v), v.folded, v.newer))
+        big = self.rig(turns(250, "reply"))
+        self.assertIs(type(big.send({"name": "resize", "size": "small"})), port.Command)
+        for _ in range(8):
+            big.send({"name": "show_older"}, LOCAL)
+        start = big.view(LOCAL)
+        self.assertEqual(0, start.folded)
+        self.assertGreater(start.newer, 0)
+        for _ in range(3):  # the record start: more clicks never wrap back to the newest
+            self.assertIs(type(big.send({"name": "show_older"}, LOCAL)), port.Command)
+            v = big.view(LOCAL)
+            self.assertEqual((ids(start), 0, start.newer), (ids(v), v.folded, v.newer))
+
+    def test_k72_newer_is_a_strict_optional_int_on_the_wire(self):
+        vm = ShowOlderUnitTests.vm(self)
+        body = wire.encode_view("a" * 16, 7, vm)
+        self.assertEqual(FIXTURE, (len(body), hashlib.sha256(body).hexdigest()))
+        self.assertEqual(0, wire.decode_view(body)[2].newer)  # absent means newest
+        for good in (1, 100, 2**31 - 1):
+            self.assertEqual(good, wire.decode_view(wire.encode_view("b1", 1, fields(vm, newer=good)))[2].newer)
+        body5 = wire.encode_view("b1", 1, fields(vm, newer=5))
+        self.assertRegex(body5, rb'"newer":\s*5')
+        for bad in (True, False, 1.5, -1, "1", port.MAX_SIZE + 1):
+            with self.subTest(bad=bad):
+                self.assertTrue(refused(lambda: wire.encode_view("b1", 1, fields(vm, newer=bad))))
+                self.assertTrue(refused(lambda: wire.decode_view(
+                    re.sub(rb'"newer":\s*5', b'"newer":' + json.dumps(bad).encode(), body5))))
+
+
+class TurnKeyedHostTests(HostCase):
+    """FACECILA4D K69/K74: host-built service + net_server; the remote receipt and the local face key on the turn."""
+    boot = ShowOlderHostTests.boot
+
+    def test_k69_a_real_text_on_both_paths_reads_only_its_own_reply_once(self):
+        run = self.boot(40)
+        svc = run.svc
+        real = svc.view
+        svc.view = lambda *a, **k: fields(real(*a, **k), mode="sesli", speech_available=True)
+        face = window(svc)[0]
+        face.setConnection("local", "")
+        face.refresh()
+        said = []
+        face.speakEntry = said.append
+        base = turns(40, "reply")
+        for size in ("small", "large"):
+            with self.subTest(size=size):
+                self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
+                command = port.validate({"name": "send_text", "text": f"uzak {size}"}, svc.view(port.LOCAL_DEVICE))
+                self.assertIs(type(command), port.Command)
+                status, body = run.ask(req("POST", "/command", wire.encode_command(command), key=run.key))[:2]
+                self.assertEqual(200, status)
+                remote_turn = re.search(rb'"turn":\s*"(in:pc:[A-Za-z0-9_.-]+)"', body).group(1).decode()
+                self.assertIn(remote_turn, repr(wire.decode_command_response(body, send_text=True)))
+                self.assertIsNone(face._send({"name": "send_text", "text": f"yerel {size}"}))
+                local_turn = face._await_turn
+                self.assertRegex(local_turn, r"^in:pc:[A-Za-z0-9_.-]+$")
+                self.assertNotEqual(remote_turn, local_turn)
+                pending = [{"id": t[6:], "kind": "text", "state": "pending", "text": "x", "reply": "cevap"}
+                           for t in (remote_turn, local_turn)]
+                svc._publish({"turns": base + pending})
+                face.refresh()
+                self.assertEqual(([], local_turn, ""), (said, face._await_turn, face.answerId))
+                done = [{**p, "state": "reply"} for p in pending]
+                svc._publish({"turns": base + done})
+                face.refresh()
+                face.refresh()
+                reply = "reply:" + local_turn[6:]
+                self.assertIn(reply, [r["entryId"] for r in face._rows.rows])
+                self.assertEqual(([reply], None, reply), (said, face._await_turn, face.answerId))
+                said.clear()
+                base = base + done

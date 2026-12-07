@@ -113,7 +113,9 @@ class SendTests(Case):
         inbox = Inbox()
         svc = self.service(Brain(gate), inbox=inbox, boot="b00t")
         self.unblock(gate)
-        self.assertEqual(svc.send(text("secret words")), Command("send_text", text="secret words"))
+        receipt = svc.send(text("secret words"))  # FACECILA4D K74: the receipt names the turn
+        self.assertEqual(receipt, Command("send_text", text="secret words", entry_id=receipt.entry_id))
+        self.assertRegex(receipt.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
         items = inbox.take(10)
         self.assertEqual(items, [{"id": "b00t-000000001", "kind": "text", "text": "secret words"}])
         self.assertNotIn("secret", items[0]["id"])
@@ -157,7 +159,9 @@ class SendTests(Case):
     def test_a_running_view_has_link_ok_and_a_stopped_one_refuses_send_text(self):
         svc = self.service()
         self.assertEqual(svc.view().link, "ok")
-        self.assertEqual(svc.send(text("hi")), Command("send_text", text="hi"))
+        receipt = svc.send(text("hi"))  # FACECILA4D K74: the receipt names the turn
+        self.assertEqual(receipt, Command("send_text", text="hi", entry_id=receipt.entry_id))
+        self.assertRegex(receipt.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
         self.assertTrue(until(lambda: "ok:hi" in self.texts(svc)))
         self.assertEqual(svc.view().link, "ok")
         self.assertEqual(svc.stop(5), "stopped")
@@ -311,7 +315,9 @@ class WorkerTests(Case):
         svc.send(text("a"))
         self.assertTrue(until(lambda: brain.asked == ["a"]))  # the worker is busy: it cannot take "b"
         inbox.svc = svc
-        self.assertEqual(svc.send(text("b")), Command("send_text", text="b"))
+        receipt = svc.send(text("b"))  # FACECILA4D K74: the receipt names the turn
+        self.assertEqual(receipt, Command("send_text", text="b", entry_id=receipt.entry_id))
+        self.assertRegex(receipt.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
         self.assertEqual(seen, [False])
         self.assertTrue(until(svc._stop.is_set))
         self.assertEqual([i["id"] for i in inbox.take(10)], ["b00t-000000001", "b00t-000000002"])
@@ -766,7 +772,9 @@ class TopicOpenTests(Case):
                 self.assertEqual(Refusal("topic_switch_failed"), svc.send(topic_open(IDS[2])))
                 self.assertIs(before, svc.view())
                 self.assertEqual(TITLES[0], store.focus.topic)
-                self.assertEqual(Command("send_text", text="hi"), svc.send(text("hi")))
+                receipt = svc.send(text("hi"))  # FACECILA4D K74: the receipt names the turn
+                self.assertEqual(Command("send_text", text="hi", entry_id=receipt.entry_id), receipt)
+                self.assertRegex(receipt.entry_id, r"^in:pc:[A-Za-z0-9_.-]+$")
                 self.assertTrue(until(lambda: "ok:hi" in " ".join(self.texts(svc))))
 
     def test_no_holder_or_a_holder_without_apply_has_no_topic_switch(self):

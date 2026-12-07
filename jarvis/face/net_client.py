@@ -185,7 +185,12 @@ class RemoteService:
         data = self._post("/command", body, "application/json", key)
         if data is None:
             return self._unpair(key)
-        refusal, result = _decoded(wire.decode_command_response, data)
+        refusal, result = _decoded(wire.decode_command_response, data,
+                                   send_text=getattr(checked, "name", None) == "send_text")
+        if (refusal is None and type(checked) is face_port.Command and type(result) is dict
+                and type(result.get("turn")) is str):  # FACECILA4D K74: the turn receipt names this device's turn
+            slots = {s: getattr(checked, s) for s in face_port.Command.__slots__}
+            return face_port.Command(**{**slots, "entry_id": result["turn"]})
         return refusal or result or checked
 
     send = submit
