@@ -2,6 +2,7 @@ import ast
 import importlib.util
 import io
 import itertools
+import os
 import shutil
 import subprocess
 import sys
@@ -279,6 +280,56 @@ class StaticTests(unittest.TestCase):
             self.assertIsInstance(func, ast.Attribute)  # no builtin open()
             self.assertEqual((func.value.id, func.attr), ("wave", "open"))
             self.assertTrue(is_bytes_io(first) or (isinstance(first, ast.Name) and first.id in memory))
+
+
+FAKE_PIPER = f'''
+import wave
+
+
+class PiperVoice:
+    @classmethod
+    def load(cls, model_path, config_path=None):
+        return cls()
+
+    def synthesize_wav(self, text, wav_file):
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate({RATE})
+        wav_file.writeframes(b"\\x01\\x00" * 100)
+'''
+
+
+class EntryPointTests(WrapperCase):
+    """TTSWRAPTEST1: the __main__ guard and the default sys.stdin.buffer / sys.stdout.buffer, in a real child process."""
+
+    def setUp(self):
+        super().setUp()
+        self.site = Path(self._tmp.name) / "site"  # the fake piper lives only in this temp dir
+        (self.site / "piper").mkdir(parents=True)
+        (self.site / "piper" / "__init__.py").write_text(FAKE_PIPER, encoding="utf-8")
+
+    def run_child(self, data, isolated):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env["PYTHONPATH"] = str(self.site)  # -I must ignore it; without -I it is the only piper
+        argv = [sys.executable, *(["-I"] if isolated else []), str(self.folder / "run.py")]
+        done = subprocess.run(argv, input=data, capture_output=True, cwd=self._tmp.name, env=env, timeout=120, check=False)
+        return done.returncode, done.stdout
+
+    def test_isolated_empty_stdin_is_refused(self):
+        def check(raw):
+            self.assertEqual(self.run_child(raw, isolated=True), (2, b""))
+
+        each(self, (b"", b"   ", b"\n\t\r\n"), check)
+
+    def test_isolated_without_piper_is_missing(self):
+        self.assertEqual(self.run_child("Merhaba".encode("utf-8"), isolated=True), (3, b""))
+
+    def test_fake_piper_on_pythonpath_writes_a_wav_the_bench_accepts(self):
+        code, data = self.run_child("Merhaba, bugün hava güzel.".encode("utf-8"), isolated=False)
+        self.assertEqual(code, 0)
+        self.assertIsNone(bench.check_wav(data))
+        with wave.open(io.BytesIO(data), "rb") as stream:
+            self.assertEqual((stream.getnchannels(), stream.getsampwidth(), stream.getframerate()), (1, 2, RATE))
 
 
 if __name__ == "__main__":
