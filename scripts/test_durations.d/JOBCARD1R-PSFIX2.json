@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_job_status.K58Tests": 1.0}}
+{"version": 1, "classes": {"tests.test_job_status.K58Tests": 1.0, "tests.test_job_status.InjectedRedactTests": 1.0}}

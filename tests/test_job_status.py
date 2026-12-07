@@ -4,18 +4,25 @@ import ast
 import pathlib
 import unicodedata
 import unittest
+from types import SimpleNamespace
 
 from jarvis import job_status, talk_redact
-from jarvis.job_status import ELLIPSIS, FIELD_LIMIT, NOT_CLICKABLE, SECRET_LINE, Evidence, JobCard, Refused, build_card
+from jarvis.job_status import ELLIPSIS, FIELD_LIMIT, NOT_CLICKABLE, SECRET_LINE, Evidence, JobCard, Refused
+from jarvis.job_status import build_card as _build_card
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "jarvis" / "job_status.py").read_text(encoding="utf-8")
 GOOD = Evidence(test_count=12, receipt_id="0123abcd", commit="e43b032")
 SECRET = "token ghp_abcdefghijklmnop1234 leaked"
-ALLOWED_IMPORTS = {"re", "unicodedata", "collections.abc", "dataclasses", "typing", "jarvis.talk_redact"}
+ALLOWED_IMPORTS = {"re", "unicodedata", "collections.abc", "dataclasses", "typing"}
 FORBIDDEN_PARTS = ("telegram", "talk_tg", "socket", "http", "urllib", "requests", "sqlite", "record", "store",
                    "os", "pathlib", "subprocess", "project_folders")
+
+
+def build_card(board, evidence=None, redact=talk_redact.redact):
+    """The builder with the redactor the host hands the Telegram copy."""
+    return _build_card(board, evidence, redact)
 
 
 def _one(value, field="next_step"):
@@ -23,19 +30,13 @@ def _one(value, field="next_step"):
 
 
 def _import_problems(source):
-    """Imports outside the allowed set or naming a forbidden part, and any talk_redact name but redact."""
+    """Imports outside the allowed set (no jarvis module: the redactor is injected) or naming a forbidden part."""
     problems = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
-            if "jarvis.talk_redact" in modules:
-                problems.append("plain talk_redact import")
         elif isinstance(node, ast.ImportFrom):
             modules = [node.module or ""]
-            if node.module == "jarvis.talk_redact" and [a.name for a in node.names] != ["redact"]:
-                problems.append("talk_redact names: " + ",".join(a.name for a in node.names))
-            if node.module == "jarvis" and any(a.name == "talk_redact" for a in node.names):
-                problems.append("whole talk_redact module")
         else:
             continue
         for module in modules:
@@ -96,13 +97,14 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_redaction_sees_at_most_the_window(self):
         seen = []
-        original = job_status.redact
-        job_status.redact = lambda text: seen.append(len(text)) or original(text)
-        try:
-            self.assertEqual(_one("a" * 100_000), "a" * (FIELD_LIMIT - 1) + ELLIPSIS)
-            self.assertEqual(len(_one("\U0001f600" * 1_000_000)), FIELD_LIMIT)  # raw is capped before cleaning
-        finally:
-            job_status.redact = original
+
+        def spy(text):
+            seen.append(len(text))
+            return talk_redact.redact(text)
+        self.assertEqual(build_card({"next_step": "a" * 100_000}, redact=spy).as_dict()["next_step"],
+                         "a" * (FIELD_LIMIT - 1) + ELLIPSIS)
+        self.assertEqual(len(build_card({"next_step": "\U0001f600" * 1_000_000}, redact=spy).next_step),
+                         FIELD_LIMIT)  # raw is capped before cleaning
         self.assertTrue(seen)
         self.assertLessEqual(max(seen), job_status.REDACT_WINDOW)
 
@@ -117,12 +119,8 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(build_card(Bad()), Refused("build_failed"))
 
     def test_redaction_refusal_counts_as_secret(self):
-        original = job_status.redact
-        job_status.redact = lambda text: talk_redact.Refusal("redaction_failed")
-        try:
-            self.assertEqual(_one("plain"), SECRET_LINE)
-        finally:
-            job_status.redact = original
+        card = build_card({"next_step": "plain"}, redact=lambda text: talk_redact.Refusal("redaction_failed"))
+        self.assertEqual(card.as_dict(), {"next_step": SECRET_LINE})
 
 
 class NegativeTests(unittest.TestCase):
@@ -154,7 +152,7 @@ class NegativeTests(unittest.TestCase):
     def test_leading_control_flood_shows_nothing_past_the_window(self):
         self.assertIsNone(_one("\x00" * 5000 + "password\nhunter2"))
         # Stripped pad must not pull a secret cut at the redaction window into view.
-        for pad in (" ", "\x00", "\n", "​"):
+        for pad in (" ", "\x00", "\n", "\u200b"):
             with self.subTest(pad=pad):
                 self.assertIsNone(_one(pad * 4077 + "ghp_" + "Z" * 45))
 
@@ -177,11 +175,12 @@ class NegativeTests(unittest.TestCase):
         self.assertLessEqual(max(seen), job_status.REDACT_WINDOW)
 
     def test_direct_card_redacted_and_marked(self):
-        self.assertEqual(JobCard(next_step=SECRET).as_dict()["next_step"], SECRET_LINE)
-        self.assertEqual(JobCard(next_step="/etc/x").as_dict()["next_step"], NOT_CLICKABLE + "/etc/x")
+        redact = talk_redact.redact
+        self.assertEqual(JobCard(next_step=SECRET, redact=redact).as_dict()["next_step"], SECRET_LINE)
+        self.assertEqual(JobCard(next_step="/etc/x", redact=redact).as_dict()["next_step"], NOT_CLICKABLE + "/etc/x")
         self.assertEqual(JobCard(verified_what=object.__new__(Evidence)).as_dict(), {})
         once = _one("see https://x.invalid")
-        self.assertEqual(JobCard(next_step=once).as_dict()["next_step"], once)  # idempotent
+        self.assertEqual(JobCard(next_step=once, redact=redact).as_dict()["next_step"], once)  # idempotent
 
     def test_link_look_alikes_marked(self):
         for text in ("tel∶+905551234567", "mailto︓a@b.example", "∖∖host∖share",
@@ -197,7 +196,7 @@ class NegativeTests(unittest.TestCase):
         self.assertEqual(build_card({"next_step": value}).next_step, SECRET_LINE)  # the builder alone holds it
 
     def test_join_past_the_cut_held(self):
-        value = "x" * 300 + " password: hunter2"  # only cleaning joins it, and the cut drops it all
+        value = "x" * 300 + " pass\ue000word: hunter2"  # only cleaning joins it, and the cut drops it all
         self.assertEqual(build_card({"next_step": value}).next_step, SECRET_LINE)
 
     def test_dropped_char_splitting_a_secret_word_before_a_break_held(self):
@@ -208,8 +207,8 @@ class NegativeTests(unittest.TestCase):
             self.assertRegex(alt, r"^[a-z]+(\[_\. -\]\?[a-z]+)?$")  # a new pattern shape must extend this table
             words += [alt.replace("[_. -]?", sep) for sep in ("", " ", "_", ".", "-")]
         words = sorted(set(words)) + ["şifre", "ŞİFRE", "PASSWORD", "Api Key"]
-        splitters = ("", "\U000f0000", "\ud800", "\udfff", "͸", "￾", "\x00", "\x7f", "\x9b",
-                     "​", "⁦", "\U000e0001")
+        splitters = ("\ue000", "\U000f0000", "\ud800", "\udfff", "\u0378", "\ufffe", "\x00", "\x7f", "\x9b",
+                     "\u200b", "\u2066", "\U000e0001")
         breaks = ("\n", "\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", " ", " ")
         for word in words:
             mid = len(word) // 2
@@ -229,7 +228,7 @@ class NegativeTests(unittest.TestCase):
         self.assertEqual(_one("dep\ue000loy\tnext step"), "deploy next step")
 
     def test_canonical_view_drops_once_and_keeps_breaks(self):
-        self.assertEqual(job_status._canon("a\x00\n​b \ud800c"), "a\nb c")
+        self.assertEqual(job_status._canon("a\ue000\x00\n\u200bb \ud800c"), "a\nb c")
         self.assertEqual(_one("a\n\x00\nb"), "a b")
 
     def test_non_ascii_domain_suffix_marked(self):
@@ -245,14 +244,14 @@ class NegativeTests(unittest.TestCase):
         # CDX F3: the cut turns "example.com123" into "example.com…"; marked, within the limit, idempotent.
         for value in ("x" * 267 + " example.com123", "x" * 274 + " a.bc12345678", "x" * 275 + " wwwabc"):
             with self.subTest(value=value[-20:]):
-                text = job_status._card_text(value)  # one pass; as_dict would run a second
+                text = job_status._card_text(value, talk_redact.redact)  # one pass; as_dict would run a second
                 self.assertTrue(text.startswith(NOT_CLICKABLE))
                 self.assertEqual(len(text), FIELD_LIMIT)
                 self.assertTrue(text.endswith(ELLIPSIS))
-                self.assertEqual(job_status._card_text(text), text)
+                self.assertEqual(job_status._card_text(text, talk_redact.redact), text)
                 self.assertEqual(build_card({"next_step": value}).next_step, text)
-        once = job_status._card_text("x" * 300)
-        self.assertEqual(job_status._card_text(once), once)
+        once = job_status._card_text("x" * 300, talk_redact.redact)
+        self.assertEqual(job_status._card_text(once, talk_redact.redact), once)
 
     def test_hollow_evidence_does_not_refuse_the_card(self):
         self.assertEqual(build_card({"next_step": "ok"}, object.__new__(Evidence)).next_step, "ok")
@@ -363,9 +362,82 @@ class K58Tests(unittest.TestCase):
         each(self, values, lambda value: self.assertIsInstance(build_card({n: value for n in job_status.TEXT_FIELDS}), JobCard))
 
 
+class InjectedRedactTests(unittest.TestCase):
+    """F1: the redactor is injected; an unusable one hides every non-empty text field."""
+
+    BOARD = {"last_verified_step": "tests green", "current_blocker": "none", "next_step": "commit",
+             "latest_output": "OK (12 tests)"}
+    CLOSED = {**{name: SECRET_LINE for name in job_status.TEXT_FIELDS},
+              "verified_what": {"test_count": 12, "receipt_id": "0123abcd", "commit": "e43b032"}}
+
+    def test_unusable_redactor_hides_every_text_field(self):
+        def boom(text):
+            raise RuntimeError("redactor down")
+        calls = []
+
+        def fails_later(text):  # clean for the first field, broken for a later one: the whole card closes
+            calls.append(text)
+            if len(calls) > 5:
+                raise ValueError("late")
+            return talk_redact.redact(text)
+        bad = (None, "redact", 1, object(), boom, fails_later, lambda text: None, lambda text: "text",
+               lambda text: True, lambda text: False, lambda text: object(), lambda text: (text, False),
+               lambda text: SimpleNamespace(flagged=0), lambda text: SimpleNamespace(flagged="no"),
+               lambda text: SimpleNamespace(flagged=None), lambda text: SimpleNamespace(reason=1),
+               lambda text: SimpleNamespace(text=text), lambda: None)
+        for redact in bad:
+            with self.subTest(redact=redact):
+                calls.clear()
+                card = _build_card(dict(self.BOARD), GOOD, redact)
+                self.assertIsInstance(card, JobCard)
+                self.assertEqual(card.as_dict(), self.CLOSED)
+        self.assertEqual(_build_card(dict(self.BOARD), GOOD).as_dict(), self.CLOSED)  # redact missing
+
+    def test_empty_fields_stay_absent_when_closed(self):
+        card = _build_card({"next_step": "plain", "current_blocker": " \u200b\n", "latest_output": 7}, None, None)
+        self.assertEqual(card.as_dict(), {"next_step": SECRET_LINE})
+
+    def test_direct_card_without_redactor_closed(self):
+        self.assertEqual(JobCard(next_step="plain", latest_output="ok").as_dict(),
+                         {"next_step": SECRET_LINE, "latest_output": SECRET_LINE})
+
+    def test_refusal_holds_only_its_field(self):
+        def redact(text):
+            return talk_redact.Refusal("redaction_failed") if "hold" in text else talk_redact.redact(text)
+        card = _build_card({"next_step": "hold me", "current_blocker": "fine"}, None, redact)
+        self.assertEqual(card.as_dict(), {"next_step": SECRET_LINE, "current_blocker": "fine"})
+
+    def test_the_injected_callable_decides(self):
+        # No hidden default redactor: a fake that flags only "zz" shows a real secret and hides plain text.
+        def fake(text):
+            return talk_redact.RedactResult(text, "zz" in text, ())
+        self.assertEqual(_build_card({"next_step": SECRET}, None, fake).next_step, SECRET)
+        self.assertEqual(_build_card({"next_step": "plain zz"}, None, fake).next_step, SECRET_LINE)
+
+    def test_hold_parity_with_the_telegram_copy(self):
+        # Same input, same redactor: the card holds exactly when the Telegram copy is flagged or refused.
+        values = ("tokenizer works", "my token", "passwordhunter2", "password hunter2", "the cookie jar is full",
+                  "token ghp_abcdefghijklmnop1234", "password: hunter2", "deploy next step", "api key=abc123",
+                  "AKIA" + "A" * 16, "\u015fifre: gizli123", "secret abc", "all green", "OK (12 tests)",
+                  "bearer abc.def.ghi", "see https://example.invalid/x")
+
+        def check(value):
+            telegram = talk_redact.redact(value)
+            held = not isinstance(telegram, talk_redact.RedactResult) or telegram.flagged
+            card = _build_card({n: value for n in job_status.TEXT_FIELDS}, None, talk_redact.redact).as_dict()
+            for name in job_status.TEXT_FIELDS:
+                self.assertEqual(card[name] == SECRET_LINE, held)
+        each(self, values, check)
+
+
 class StaticTests(unittest.TestCase):
     def test_imports_only_redact_no_telegram_network_or_record(self):
         self.assertEqual(_import_problems(SOURCE), [])
+
+    def test_redaction_module_never_named(self):
+        # The running-app guard scans the module; the redactor arrives injected.
+        self.assertNotIn("talk_redact", SOURCE)
+        self.assertNotIn("import redact", SOURCE)
 
     def test_import_check_catches_offenders(self):
         for source in ("import socket", "from jarvis.talk_redact import redact, FIXED_LINE", "import jarvis.talk_tg_out",

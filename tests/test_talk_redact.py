@@ -411,7 +411,7 @@ class PerformanceTests(unittest.TestCase):
 def _talk_redact_candidates(root):
     for path in sorted((root / "jarvis").rglob("*.py")):
         relative_path = path.relative_to(root).as_posix()
-        if path.name != "talk_redact.py" and relative_path not in ("jarvis/talk_tg_wire.py", "jarvis/job_status.py"):
+        if path.name != "talk_redact.py" and relative_path != "jarvis/talk_tg_wire.py":
             yield path, relative_path
 
 

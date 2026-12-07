@@ -7,15 +7,15 @@ path, and cut to FIELD_LIMIT. verified_what comes only from an Evidence
 record, never from text. For a conveyor slice the only source is the board
 fields; this module never reads the reports folder (ADR K5). The Predator
 service builds the card and the PC windows show it; it never goes to the phone.
+The redactor is injected (the same callable the host hands the Telegram copy);
+a missing, raising or odd redactor shows SECRET_LINE in every non-empty field.
 """
 
 import re
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Optional
-
-from jarvis.talk_redact import redact
+from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 FIELD_LIMIT = 280
 ELLIPSIS = "…"
@@ -63,11 +63,12 @@ class JobCard:
     next_step: Optional[str] = None
     latest_output: Optional[str] = None
     verified_what: Optional[Evidence] = None
+    redact: Optional[Callable] = field(default=None, repr=False, compare=False)  # injected, never shown
 
     def as_dict(self):
         """The card with empty fields absent; a directly built card is made card-safe here too."""
         try:
-            texts = {name: _card_text(getattr(self, name)) for name in TEXT_FIELDS}
+            texts = _texts({name: getattr(self, name) for name in TEXT_FIELDS}, self.redact)
             out = {name: text for name, text in texts.items() if text is not None}
             ev = _verified(self.verified_what)
             if ev is not None:
@@ -103,12 +104,27 @@ def _linked(text):
 _MARK = str.maketrans(dict.fromkeys("\n\r\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029", "\u200b"))
 
 
-def _held(text):
+def _held(text, redact):
+    """The injected redactor's decision; anything but a bool flag or a refusal raises (the card fails closed)."""
     result = redact(text)
-    return getattr(result, "flagged", True) is not False  # a refusal counts as flagged
+    flagged = getattr(result, "flagged", None)
+    if type(flagged) is bool:
+        return flagged
+    if type(getattr(result, "reason", None)) is str:
+        return True  # a refusal holds the field
+    raise TypeError("unexpected redaction result")
 
 
-def _card_text(value) -> Optional[str]:
+def _texts(values, redact):
+    """Card-safe text fields; any redactor failure (missing, not callable, raising, odd result) closes every field."""
+    try:
+        return {name: _card_text(value, redact) for name, value in values.items()}
+    except Exception:
+        return {name: SECRET_LINE if isinstance(value, str) and _clean(str.__getitem__(value, slice(0, SHOW_WINDOW)))
+                else None for name, value in values.items()}
+
+
+def _card_text(value, redact) -> Optional[str]:
     """Card-safe form of one text field; None when empty or not text. Idempotent on its own output.
 
     Every shown char comes from raw; raw keeps the breaks and dropped chars redact
@@ -121,13 +137,13 @@ def _card_text(value) -> Optional[str]:
     text = _clean(raw[:SHOW_WINDOW])
     if not text:
         return None
-    if _held(raw) or _held(raw.translate(_MARK)) or _held(_canon(raw)) or _held(_clean(raw)):
+    if any(_held(view, redact) for view in (raw, raw.translate(_MARK), _canon(raw), _clean(raw))):
         return SECRET_LINE
     linked = _linked(text)
     text = _cut(text)
     if not text.startswith(NOT_CLICKABLE) and (linked or _linked(text)):  # the cut can make a link shape
         text = _cut(NOT_CLICKABLE + text)
-    return SECRET_LINE if _held(text) else text
+    return SECRET_LINE if _held(text, redact) else text
 
 
 def _verified(evidence) -> Optional[Evidence]:
@@ -144,12 +160,15 @@ def _verified(evidence) -> Optional[Evidence]:
     return evidence
 
 
-def build_card(board, evidence=None):
-    """JobCard from board fields plus an optional Evidence; Refused instead of raising."""
+def build_card(board, evidence=None, redact=None):
+    """JobCard from board fields plus an optional Evidence; Refused instead of raising.
+
+    redact is the injected redaction callable; without a usable one every non-empty text field is SECRET_LINE.
+    """
     if not isinstance(board, Mapping):
         return Refused("board_not_mapping")
     try:
-        texts = {name: _card_text(board.get(name)) for name in TEXT_FIELDS}
-        return JobCard(**texts, verified_what=_verified(evidence))
+        texts = _texts({name: board.get(name) for name in TEXT_FIELDS}, redact)
+        return JobCard(**texts, verified_what=_verified(evidence), redact=redact)
     except Exception:
         return Refused("build_failed")
