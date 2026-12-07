@@ -513,6 +513,37 @@ class LockWaitTests(unittest.TestCase):
         self.assertEqual(store.corrupt, 0)
 
 
+# Prepended to every child: exit 97 on any network use, on any write outside the temp dir (argv[1]),
+# and on any open of a jarvis.db, of <repo>/data or of a talk/state path. os._exit so nothing can swallow it.
+# ctypes and sqlite3 are allowed only while jarvis is imported here; any later use exits 97.
+_GUARD = (
+    "import os, sys\nsys.dont_write_bytecode = True\n"
+    "_T = os.path.realpath(sys.argv[1])\n_D = os.path.realpath(os.path.join(os.getcwd(), 'data'))\n"
+    "def _no(why):\n    os.write(2, ('GUARD ' + why + '\\n').encode())\n    os._exit(97)\n"
+    "_A = []\n"
+    "def _hook(ev, a):\n"
+    "    if ev == 'sqlite3.connect' and (_A or a[0] != ':memory:'):  # import: jarvis.memory's fts5 probe\n"
+    "        _no(ev)\n"
+    "    if _A and ev.startswith('ctypes.'):  # import: jarvis loads kernel32/ntdll\n"
+    "        _no(ev)\n"
+    "    if ev.startswith('socket.') or ev in ('subprocess.Popen', 'os.system', 'os.startfile',\n"
+    "            'os.posix_spawn', 'os.spawn', 'os.exec', 'urllib.Request', 'os.chdir'):\n"
+    "        _no(ev)\n"
+    "    if ev in ('os.remove', 'os.rename', 'os.mkdir', 'os.rmdir', 'os.truncate', 'os.chmod', 'os.link',\n"
+    "              'os.symlink', 'os.utime', 'os.chown', 'os.mknod', 'os.mkfifo', 'os.setxattr',\n"
+    "              'os.removexattr', 'shutil.copyfile', 'shutil.move', 'shutil.rmtree'):\n"
+    "        for x in a:\n"
+    "            if isinstance(x, (str, bytes, os.PathLike)) and not os.path.realpath(os.fsdecode(x)).startswith(_T + os.sep):\n"
+    "                _no(ev)\n"
+    "    if ev != 'open' or not isinstance(a[0], (str, bytes, os.PathLike)):\n        return\n"
+    "    p = os.path.realpath(os.fsdecode(a[0]))\n    parts = os.path.normcase(p).split(os.sep)\n"
+    "    if parts[-1] == 'jarvis.db' or p == _D or p.startswith(_D + os.sep) or any(\n"
+    "            parts[i:i + 2] == ['talk', 'state'] for i in range(len(parts))):\n        _no(p)\n"
+    "    flags = a[2] if isinstance(a[2], int) else 0\n"
+    "    write = any(c in a[1] for c in 'wax+') if isinstance(a[1], str) else False\n"
+    "    write = write or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC))\n"
+    "    if write and not p.startswith(_T + os.sep):\n        _no(p)\n"
+    "sys.addaudithook(_hook)\nfrom jarvis import job_registry\n_A.append(1)\n")
 _HOLDER = (
     "import os, sys\nfrom jarvis import job_registry as jr\n"
     "fd = jr._open_plain(os.path.join(sys.argv[1], jr.STOPS_FILE), os.O_RDWR | os.O_APPEND | os.O_CREAT)\n"
@@ -546,7 +577,7 @@ class LockContentionTests(unittest.TestCase):
         self.dir = tmp.name
 
     def _spawn(self, code):
-        p = subprocess.Popen([sys.executable, "-c", code, self.dir], cwd=ROOT, text=True,
+        p = subprocess.Popen([sys.executable, "-c", _GUARD + code, self.dir], cwd=ROOT, text=True,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(_reap, p)  # LIFO: every child is killed and waited before the temp dir goes
         return p
@@ -574,6 +605,83 @@ class LockContentionTests(unittest.TestCase):
         self.assertEqual(waiter.returncode, 0)
         self.assertGreaterEqual(float(out.strip()), self.HOLD - self.SLACK)  # lower bound only: load only adds
         self.assertEqual(jr.FileStopMarkStore(self.dir).load(), {"w"})
+
+    def _guarded(self, code):
+        p = self._spawn(code)
+        p.stdin.close()
+        return p.wait(timeout=120)
+
+    def test_child_guard_stops_network_live_paths_and_writes_outside_the_temp_dir(self):
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        # Positive control: a write inside the temp dir passes the guard.
+        self.assertEqual(self._guarded("open(os.path.join(sys.argv[1], 'ok'), 'w').close()\n"), 0)
+        # A broken guard never reaches a live file here: every refused path is fake, missing or in a temp dir.
+        for name, code in (
+                ("socket", "import socket\nsocket.socket()\n"),
+                ("getaddrinfo", "import socket\nsocket.getaddrinfo('localhost', 80)\n"),
+                ("write elsewhere", "open(os.path.join(%r, 'x'), 'w')\n" % other.name),
+                ("os.open elsewhere", "os.open(os.path.join(%r, 'x'), os.O_RDWR | os.O_CREAT)\n" % other.name),
+                ("jarvis.db name", "open(os.path.join(sys.argv[1], 'jarvis.db'), 'a')\n"),
+                ("data read", "open(os.path.join('data', 'joblocktest1-ps-missing'), 'rb')\n"),
+                ("sqlite3", "import sqlite3\nsqlite3.connect(os.path.join(sys.argv[1], 'x.sqlite'))\n"),
+                ("subprocess", "import subprocess\nsubprocess.Popen([sys.executable, '-c', 'pass']).wait()\n"),
+                ("remove elsewhere", "os.remove(os.path.join(%r, 'missing'))\n" % other.name),
+                ("talk/state", "os.open(os.path.join(sys.argv[1], 'talk', 'state', 'x'), os.O_RDONLY)\n"),
+                ("sqlite3 :memory: after import (ATTACH/VACUUM INTO)", "import sqlite3\nsqlite3.connect(':memory:')\n"),
+                ("ctypes", "import ctypes\nctypes.string_at(id(0), 1)\n"),
+                ("utime elsewhere", "os.utime(os.path.join(%r, 'missing'))\n" % other.name),
+                ("chdir", "os.chdir(sys.argv[1])\n"),
+                ("O_TRUNC elsewhere", "os.open(os.path.join(%r, 'x'), os.O_RDONLY | os.O_TRUNC)\n" % other.name)):
+            with self.subTest(name):
+                self.assertEqual(self._guarded(code), 97)
+
+
+class PosixFlockTests(unittest.TestCase):
+    """The POSIX branch of _lock on every OS (CI is Windows): a blocking flock(LOCK_EX), released by close."""
+
+    def test_append_blocks_in_flock_until_the_holder_releases(self):
+        held = threading.Lock()
+        held.acquire()  # another process holds the flock
+        entered = threading.Event()
+        ops = []
+
+        def flock(fd, op):
+            # the job file itself, still empty: nothing is read or written before the lock is taken
+            st, path = os.fstat(fd), os.path.join(tmp.name, jr.STOPS_FILE)
+            ops.append((op, os.path.samestat(st, os.stat(path)), st.st_size))
+            entered.set()
+            if not held.acquire(blocking=not op & fake.LOCK_NB):
+                raise BlockingIOError(11, "Resource temporarily unavailable")
+            held.release()
+
+        fake = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=flock)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store, result = jr.FileStopMarkStore(tmp.name), []
+        with mock.patch.object(jr, "msvcrt", None), mock.patch.object(jr, "fcntl", fake, create=True):
+            t = threading.Thread(target=lambda: result.append(store.append("w")), daemon=True)
+            t.start()
+            self.assertTrue(entered.wait(120))
+            self.assertEqual(jr.FileStopMarkStore(tmp.name).load(), set())
+            self.assertTrue(t.is_alive())  # blocked inside flock, not refused
+            held.release()
+            t.join(120)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(result, [None])
+        self.assertEqual(ops, [(fake.LOCK_EX, True, 0)])  # blocking, and no LOCK_UN: close releases it
+        self.assertEqual(jr.FileStopMarkStore(tmp.name).load(), {"w"})
+
+    def test_flock_error_refuses_with_io_and_writes_nothing(self):
+        def flock(fd, op):
+            raise OSError(5, "Input/output error")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=flock)
+        with mock.patch.object(jr, "msvcrt", None), mock.patch.object(jr, "fcntl", fake, create=True):
+            self.assertEqual(jr.FileStopMarkStore(tmp.name).append("w"), jr.Refused("io"))
+        self.assertEqual(jr.FileStopMarkStore(tmp.name).load(), set())
 
 
 if __name__ == "__main__":
