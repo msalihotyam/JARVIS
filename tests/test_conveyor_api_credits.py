@@ -15,6 +15,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from tests import adversarial
+
 _SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 _SPEC = importlib.util.spec_from_file_location("conveyor_api_credits_under_test", _SCRIPTS / "conveyor_api.py")
 api = importlib.util.module_from_spec(_SPEC)
@@ -465,6 +467,130 @@ class PresentButUnreadableTest(Base):
         with mock.patch.object(api, "open", side_effect=FileNotFoundError, create=True), \
                 self.assertRaisesRegex(api.ApiRefused, "ledger unreadable"):
             self.rows()
+
+
+class SnapshotDayTest(Base):
+    """APICREDITFIX4 F1: on the day of a mid-day snapshot the spend booked before its "at" is put
+    back once (the snapshot already holds it), never twice and never more than the true balance."""
+
+    NOW20 = d(20, 14)  # only ultra alive: 12-20..12-27, 7 days
+
+    def noon(self, max_=0.0, ultra=40.0, day=20):
+        self.snap(good(at=f"2026-12-{day}T12:00:00Z", remaining={"max": max_, "ultra": ultra}))
+
+    def target(self, now=None):
+        return api.daily_target(self.root, now or self.NOW20)[1]
+
+    def test_review_example_stop_14_29_and_2_usd_booking_fits(self):
+        self.noon()
+        self.spend((d(20, 8), 10.0))
+        today, target, _ = api.daily_target(self.root, self.NOW20)
+        self.assertEqual(today, 10.0)
+        self.assertAlmostEqual(target, 50 / 7, places=9)
+        self.assertEqual(f"{2 * target:.2f}", "14.29")
+        self.envelope(2.0, now=self.NOW20)  # refused before the fix (stop 11.43); a ceiling, no spend row
+        self.refused(lambda: self.check(self.NOW20, 2 * 50 / 7 - 10 + 1e-5), "daily stop: 2x target")
+        self.check(self.NOW20, 2 * 50 / 7 - 10)
+
+    def test_neg_exact_never_looser_than_a_midnight_snapshot(self):
+        self.snap(good(at="2026-12-20T00:00:00Z", remaining={"max": 0.0, "ultra": 50.0}))
+        self.spend((d(20, 8), 10.0))
+        exact = self.target()
+        self.noon()
+        self.assertAlmostEqual(self.target(), exact, places=9)
+
+    def test_snapshot_today_without_earlier_spend_is_unchanged(self):
+        self.noon()
+        self.assertAlmostEqual(self.target(), 40 / 7, places=9)
+        self.spend((d(20, 13), 1.0))  # after "at": today's spend, never put back
+        today, target, _ = api.daily_target(self.root, self.NOW20)
+        self.assertEqual(today, 1.0)
+        self.assertAlmostEqual(target, 40 / 7, places=9)
+
+    def test_neg_snapshot_on_an_earlier_day_is_unchanged(self):
+        self.noon(day=19)
+        self.spend((d(19, 8), 10.0), (d(20, 8), 3.0))
+        today, target, _ = api.daily_target(self.root, self.NOW20)
+        self.assertEqual(today, 3.0)
+        self.assertAlmostEqual(target, 40 / 7, places=9)  # the 19th's pre-"at" spend is in the snapshot
+
+    def test_neg_only_the_settled_net_is_put_back(self):
+        self.noon()
+        with open(self.ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": d(20, 8), "usd": 10.0, "purpose": "night"}) + "\n")
+            f.write(json.dumps({"ts": d(20, 8), "usd": 3.0, "release": 10.0, "purpose": "night"}) + "\n")
+            f.write(json.dumps({"ts": d(20, 9), "usd": 0.0, "release": 5.0, "purpose": "night"}) + "\n")
+        self.assertAlmostEqual(self.target(), 43 / 7, places=9)  # an unpaired release takes nothing back
+
+    def test_neg_put_back_caps_at_the_grant_then_spills_earlier(self):
+        now = d(10, 14)
+        self.noon(max_=0.0, ultra=125.0, day=10)
+        self.spend((d(10, 8), 10.0))
+        # ultra back to its 130.14 grant, the other 4.86 to max (8 days), then 135/17
+        self.assertAlmostEqual(self.target(now), max(4.86 / 8, 135 / 17), places=9)
+        self.noon(max_=95.0, ultra=130.14, day=10)
+        # max holds a balance: back to its 100 grant; the 5 over it has no credit before max: dropped
+        self.assertAlmostEqual(self.target(now), max(100 / 8, 230.14 / 17), places=9)
+
+    def test_neg_hard_stop_still_uses_the_snapshot(self):
+        self.noon(ultra=4.0)
+        self.spend((d(20, 8), 10.0))
+        self.refused(lambda: self.check(self.NOW20, 2.000001), "credit exhausted")  # 4.00 less 2.00 margin
+
+
+class DamagedLedgerTest(Base):
+    """APICREDITFIX4 F2: a nesting bomb, an over-range number or an oversized ledger refuses
+    (bookings and the credits CLI, exit 2); never a traceback."""
+
+    def setUp(self):
+        super().setUp()
+        self.snap()
+
+    def write(self, text):
+        self.ledger.write_text(text, encoding="utf-8")
+
+    def cli_refuses(self, needle):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, out = CliTest.run_cli(self)
+        self.assertEqual((rc, err.getvalue()), (2, ""))
+        self.assertTrue(out.startswith(f"refused: {needle}"), out)
+        for what, fn in self.bookings().items():
+            with self.subTest(booking=what):
+                self.refused(fn, needle)
+
+    def test_neg_nesting_bomb_row_refuses(self):
+        for row in (adversarial.deep_json(), '{"ts": 1, "usd": ' + adversarial.deep_json(100000) + "}"):
+            with self.subTest(len=len(row)):
+                self.write('{"ts": 1, "usd": 0}\n' + row + "\n")
+                self.cli_refuses("ledger row unreadable")
+
+    def test_neg_huge_number_in_any_field_refuses(self):
+        for field in ("ts", "usd", "release", "ceiling"):
+            with self.subTest(field=field):
+                row = {"ts": 1, "usd": 0, field: 0}
+                self.write(json.dumps(row).replace(f'"{field}": 0', f'"{field}": 1{"0" * 400}') + "\n")
+                self.cli_refuses("ledger row invalid")
+
+    def test_neg_hostile_numbers_and_json_refuse(self):
+        def usd(v):
+            self.write(json.dumps({"ts": 1, "usd": v}) + "\n")
+            self.cli_refuses("ledger row")
+        adversarial.each(self, [v for v in adversarial.HOSTILE_NUMBERS if not (type(v) is float and v == 0)], usd)  # -0.0 is 0 USD
+
+        def line(text):
+            self.write(text + "\n")
+            self.cli_refuses("ledger row")
+        adversarial.each(self, adversarial.HOSTILE_JSON, line)
+
+    def test_neg_oversized_ledger_refuses_and_the_cap_itself_reads(self):
+        data = b'{"ts": 1, "usd": 0.5}\r\n{"ts": 2, "usd": 0.25}\r'
+        self.ledger.write_bytes(data)
+        size = len(data)
+        with mock.patch.object(api, "LEDGER_MAX_BYTES", size):
+            self.assertEqual([r["usd"] for r in self.rows()], [0.5, 0.25])  # CRLF / CR lines as before
+        with mock.patch.object(api, "LEDGER_MAX_BYTES", size - 1):
+            self.cli_refuses(f"ledger over {size - 1} bytes")
 
 
 class StaticTest(unittest.TestCase):

@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_conveyor_api_credits.CliTest": 1.0,
+    "tests.test_conveyor_api_credits.DailyStopTest": 1.0,
+    "tests.test_conveyor_api_credits.DamagedLedgerTest": 1.8,
+    "tests.test_conveyor_api_credits.DrawOrderTest": 1.0,
+    "tests.test_conveyor_api_credits.HardStopTest": 1.0,
+    "tests.test_conveyor_api_credits.ModelTest": 1.0,
+    "tests.test_conveyor_api_credits.PresentButUnreadableTest": 1.0,
+    "tests.test_conveyor_api_credits.SnapshotDayTest": 1.0,
+    "tests.test_conveyor_api_credits.SnapshotShapeTest": 2.6,
+    "tests.test_conveyor_api_credits.StaticTest": 1.0,
+    "tests.test_conveyor_api_credits.TargetTest": 1.0
+  }
+}

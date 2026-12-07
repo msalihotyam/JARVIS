@@ -10,6 +10,7 @@ logged or put in an exception. Stdlib only.
 import base64
 import contextlib
 import ctypes
+import io
 import json
 import math
 import os
@@ -40,6 +41,7 @@ METER_PRICES = {**PRICES, "claude-opus-5-5": (4.0, 20.0)}  # the lane meter only
 MAX_TOKENS_CAP = 8192
 PURPOSE_MAX = 80
 LEDGER_NAME = "api_ledger.jsonl"
+LEDGER_MAX_BYTES = 32 << 20  # APICREDITFIX4: a larger ledger refuses (the live one is far below it)
 CAPS_NAME = "api_caps.json"
 KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
 CALLER_CAPS_VERSION = 1  # bump on every change to the table below
@@ -230,8 +232,11 @@ def read_ledger(path):
         return []
     rows = []
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = list(f)
+        with open(path, "rb") as f:
+            data = f.read(LEDGER_MAX_BYTES + 1)  # APICREDITFIX4: bounded read before any parse
+        if len(data) > LEDGER_MAX_BYTES:
+            raise ApiRefused(f"ledger over {LEDGER_MAX_BYTES} bytes")
+        lines = list(io.StringIO(data.decode("utf-8"), newline=None))  # the same lines text-mode open gave
     except (OSError, UnicodeDecodeError):
         raise ApiRefused("ledger unreadable") from None
     for line in lines:
@@ -239,11 +244,15 @@ def read_ledger(path):
             continue
         try:
             r = json.loads(line, parse_constant=_no_constant)
-        except ValueError:
+        except (ValueError, RecursionError):  # APICREDITFIX4: a nesting bomb refuses, never a traceback
             raise ApiRefused("ledger row unreadable") from None
-        if (not isinstance(r, dict) or not _num(r.get("ts")) or not _num(r.get("usd"))
-                or not _num(r.get("release", 0)) or not _num(r.get("ceiling", 0))
-                or not isinstance(r.get("envelope", ""), str) or not isinstance(r.get("purpose", ""), str)):
+        try:
+            bad = (not isinstance(r, dict) or not _num(r.get("ts")) or not _num(r.get("usd"))
+                   or not _num(r.get("release", 0)) or not _num(r.get("ceiling", 0))
+                   or not isinstance(r.get("envelope", ""), str) or not isinstance(r.get("purpose", ""), str))
+        except OverflowError:  # APICREDITFIX4: an int past float range (10**400) is not a number here
+            bad = True
+        if bad:
             raise ApiRefused("ledger row invalid")
         rows.append(r)
     return rows
@@ -353,6 +362,22 @@ def credit_left(root, now, rows):
     return _lefts(snap, rows, now)
 
 
+def _back(snap, rows, day0):
+    """APICREDITFIX4: [(name, left, expires)] at day0 for a snapshot taken later today: the snapshot
+    plus the spend booked from day0 to its "at", put back where the earliest-first draw took it last
+    (the first credit still holding a balance, then the earlier ones, each capped at its grant; any
+    rest is dropped). The lowest start-of-day balance the snapshot allows: never above the true one."""
+    at, bal = snap["at"], dict(snap["remaining"])
+    back = max(sum(n for ts, n in _nets(rows) if day0 <= ts < at), 0.0)
+    alive = [k for k in _order() if CREDIT_GRANTS[k][1].timestamp() > at]
+    held = [k for k in alive if bal[k] > 0]
+    for k in reversed(alive[:alive.index(held[0]) + 1] if held else alive):
+        add = min(back, max(CREDIT_GRANTS[k][0] - bal[k], 0.0))
+        bal[k] += add
+        back -= add
+    return [(k, bal[k], CREDIT_GRANTS[k][1]) for k in _order()]
+
+
 def _day(now, rows, snap):
     """(day0 ts, spent today, target T, lefts now); refuses after the last expiry."""
     if now >= max(e for _, e in CREDIT_GRANTS.values()).timestamp():
@@ -360,7 +385,11 @@ def _day(now, rows, snap):
     d = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     day0 = d.timestamp()
     target, acc = 0.0, 0.0
-    for k, left, exp in _lefts(snap, [r for r in rows if r["ts"] < day0], day0):
+    if snap["at"] > day0:  # APICREDITFIX4: a snapshot taken today already holds today's earlier spend
+        lefts0 = _back(snap, rows, day0)
+    else:
+        lefts0 = _lefts(snap, [r for r in rows if r["ts"] < day0], day0)
+    for k, left, exp in lefts0:
         if exp <= d:
             continue  # already expired at the start of today
         acc += max(left, 0.0)
