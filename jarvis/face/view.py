@@ -259,6 +259,8 @@ class FaceView(QObject):
     draftChipsChanged = Signal()
     attachAvailableChanged = Signal()
     phoneReadyChanged = Signal()
+    foldedChanged = Signal()  # FACECILA4C
+    _folded = 0  # FACECILA4C: rows above the paged window
     shotBusyChanged = Signal()
     jobsChanged = Signal()  # FACEJOBS1
     speechChanged = Signal()  # FACESPEAKBIND1A2
@@ -387,6 +389,11 @@ class FaceView(QObject):
             if ready != self._phone_ready:
                 self._phone_ready = ready
                 self.phoneReadyChanged.emit()
+            folded = getattr(vm, "folded", 0)  # FACECILA4C
+            folded = folded if type(folded) is int and folded >= 0 else 0
+            if folded != self._folded:
+                self._folded = folded
+                self.foldedChanged.emit()
             if type(vm.mode) is str and vm.mode in composer.MODES and vm.mode != self._c.mode:
                 self._commit(composer.step(self._c, composer.event("mode_set", vm.mode))[0])
             self._set_link(vm.link if type(vm.link) is str and vm.link in port.LINK_STATES else "unknown")
@@ -1158,6 +1165,26 @@ class FaceView(QObject):
         if type(checked) is port.Refusal:
             return self._refuse(checked.reason)
         return self._send(d)
+
+    @Slot()
+    def showOlder(self):
+        """FACECILA4C: page this device's view (show_older); no fields."""
+        d = {"name": "show_older"}
+        if self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
+            return self._send(d)
+        return None
+
+    @Slot()
+    def showNewest(self):
+        """FACECILA4C: page this device's view (show_newest); no fields."""
+        d = {"name": "show_newest"}
+        if self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
+            return self._send(d)
+        return None
+
+    @Property(int, notify=foldedChanged)
+    def folded(self):
+        return self._folded
 
     @Slot()
     def stopSpeaking(self):

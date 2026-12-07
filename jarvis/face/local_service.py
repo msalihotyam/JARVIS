@@ -25,8 +25,9 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
-from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, PHONE_STATES, SPEECH_STATES,
-                              Chip, Refusal, Row, ViewModel, common_view, device_view, is_device, present, validate)
+from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
+                              SPEECH_STATES, WINDOW_ROWS, Chip, Refusal, Row, ViewModel, common_view, device_view,
+                              is_device, present, validate)
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -49,6 +50,7 @@ FEED_SECONDS = 5.0  # FACEPANEHOOK1: the pane feed is read at most this often
 _NEVER_FED = object()  # not None: a clock that returns None must not reopen the gate
 PANE_KEYS = frozenset({"board", "remaining", "topics"})
 BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
+PAGE_ROWS = 100  # FACECILA4C: one show_older step
 
 
 class _NoFocus:
@@ -307,6 +309,7 @@ class LocalService:
         self._wake, self._stop = threading.Event(), threading.Event()
         self._busy, self._took = False, 0
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
+        self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
         self._phone, self._phone_ready, self._attach = phone, phone_ready, attachments  # PHONESENDSVC1: host-wired
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
@@ -364,13 +367,15 @@ class LocalService:
         """
         if device is not None and not is_device(device):
             return Refusal("bad_device")
-        shown = self._with_turn_chips(self._view)
         if device is None:
-            return common_view(shown)
+            return common_view(self._with_turn_chips(self._view))  # FACECILA4C: never paged, folded stays 0
+        paged, folded = self._paged(device)
+        shown = self._with_turn_chips(paged)
         layer = self._private.get(device, {})
         if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
             layer = {**layer, "draft_chips": tuple(_chip(r) for r in self._attach.pending(device))}
-        return device_view(shown, layer)
+        vm = device_view(shown, layer)
+        return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "folded": folded}) if folded else vm
 
     def _with_turn_chips(self, vm):
         """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
@@ -401,6 +406,7 @@ class LocalService:
             return False
         with self._speak_lock:  # F7: both pops under the lock, so no request or pump makes the layer again
             self._speech.pop(device, None)
+            self._ends.pop(device, None)  # FACECILA4C: a re-paired device starts at the newest
             return self._private.pop(device, None) is not None
 
     def fetch(self, kind, job_id, index):
@@ -487,6 +493,8 @@ class LocalService:
             return self._conveyor_control(result, device, shown)
         if result.name == "attachment_to_phone":
             return self._to_phone(result)
+        if result.name in ("show_older", "show_newest"):
+            return self._page(result, device)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -653,6 +661,8 @@ class LocalService:
             vm = self._rebuild()
             if type(vm) is not ViewModel:
                 self._pane = last
+            else:
+                self._ends.clear()  # FACECILA4C: a topic change returns every device to the newest
             self._fed_at = _NEVER_FED  # the next worker wake re-reads the pane from the store
         self._wake.set()
         self._draw(vm)
@@ -867,17 +877,51 @@ class LocalService:
 
         This in-window service is the service: its link is "ok" while it runs, "unknown" once stopped.
         """
-        ring = "thinking" if self._busy else "idle"
-        link = "unknown" if self._stop.is_set() else "ok"
-        pane = self._pane or {}
-        vm = present(_entries(self._model, self._notes), {"ring": ring}, None, self._mode, self._window, link=link,
-                     board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
-                     topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
-                     speech_available=self._speaker is not None)  # FACESPEAKBIND1A: shared, not private
-        vm = self._phone_view(vm)
+        vm = self._present(_entries(self._model, self._notes))
         if type(vm) is ViewModel:
             self._view = vm
         return vm
+
+    def _present(self, entries):
+        ring = "thinking" if self._busy else "idle"
+        link = "unknown" if self._stop.is_set() else "ok"
+        pane = self._pane or {}
+        return self._phone_view(present(
+            entries, {"ring": ring}, None, self._mode, self._window, link=link,
+            board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
+            topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
+            speech_available=self._speaker is not None))  # FACESPEAKBIND1A: shared, not private
+
+    def _page(self, command, device):
+        """FACECILA4C: move this device's window one step older or back to the newest; never another device's.
+
+        The held value is an absolute end index into the entries, so a new answer never moves a paged window.
+        At the record start show_older changes nothing and is still accepted.
+        """
+        device = LOCAL_DEVICE if device in ("", None) else device
+        if not is_device(device):
+            return self._refuse(Refusal("bad_device"))
+        with self._vlock:
+            if command.name == "show_newest":
+                self._ends.pop(device, None)
+                return command
+            n = len(_entries(self._model, self._notes))
+            end = max(min(n, WINDOW_ROWS[self._window]), self._ends.get(device, n) - PAGE_ROWS)
+            if end < n:
+                self._ends[device] = end
+        return command
+
+    def _paged(self, device):
+        """FACECILA4C: (view, folded) for a paged device, or (self._view, 0) at the newest."""
+        end = self._ends.get(device)
+        if end is None:
+            return self._view, 0
+        entries = _entries(self._model, self._notes)
+        end = min(end, len(entries))
+        vm = self._present(entries[:end])
+        if type(vm) is not ViewModel:
+            return self._view, 0
+        return vm, min(max(0, end - WINDOW_ROWS[vm.window]), MAX_SIZE)
 
     def _poll_feed(self):
         """Worker only, never raises: at most every FEED_SECONDS, show a changed pane snapshot.

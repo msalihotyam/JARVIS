@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_show_older.ShowOlderUnitTests": 1.0,
+    "tests.test_face_show_older.ShowOlderHostTests": 1.0,
+    "tests.test_face_show_older.ShowOlderNetTests": 1.0
+  }
+}

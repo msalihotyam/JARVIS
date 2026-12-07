@@ -156,6 +156,8 @@ COMMANDS = {
     "speak_request": ("entry_id",),  # SPEAKPORT1: view class, local and remote; the requesting device only
     "speak_stop": (),
     "conveyor_control": ("action", "slice", "n"),  # FACECONVCTL1: view class, local and remote
+    "show_older": (),  # FACECILA4C: view class, local and remote; pages the requesting device only
+    "show_newest": (),
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -236,6 +238,7 @@ class ViewModel(_Record):
         "board", "remaining", "topics", "topic_switch", "recap", "draft_chips", "phone_ready", "speech", "jobs",
         "speech_available",
         "conveyor_requests",
+        "folded",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -245,6 +248,7 @@ class ViewModel(_Record):
         "jobs": None,  # FACEJOBS1: JOBVIEW1 output as is; None = no job source, nothing drawn
         "speech_available": False,  # FACESPEAKBIND1A: True only when the service built a Speaker; shared
         "conveyor_requests": (),  # FACECONVCTL1: private, this device's last twenty conveyor requests
+        "folded": 0,  # FACECILA4C: rows above this device's paged window; 0 = newest (only a device view sets it)
     }
 
     def __init__(self, *args, **kwargs):
