@@ -3,13 +3,14 @@
 import ast
 import functools
 import pathlib
+import re
 import tempfile
 import time
 import unicodedata
 import unittest
 from unittest import mock
 
-from jarvis import talk_redact
+from jarvis import contracts, talk_redact
 from jarvis.talk_redact import FIXED_LINE, RedactResult, Refusal, redact
 from tests import adversarial
 
@@ -980,6 +981,27 @@ COUNTER_CITED = (
     "--refresh-\ttoken\thunter2", "--session-\tcookie\thunter2", "--api-\tsecret\thunter2",
 )
 COUNTER_SEPS = ("\t", "\n", "\x0b", "\x85", " ", "​")
+# TALKREDACT5DFIX2: CDX-TALKREDACT5DFIX F1 (access key id) and F2 (secret key).
+COUNTER_ACCESS_KEY_ID = ("--access_key_i\td\thunter2", "--accesskeyi\td\thunter2",
+                         "--access_key_\tid\thunter2", "--secret_access_key_i\td\thunter2")
+COUNTER_SECRET_KEY = ("--secret_k\tey\thunter2",)
+
+
+def _flat_scan_keywords(pattern):
+    # Expands one flat-scan alternation into its keywords, a space for each separator slot;
+    # anything else in the pattern (a new regex feature) is yielded raw and fails the caller.
+    for alt in pattern.split("|"):
+        alt = re.sub(r"\[_[^\]]*\]\?", " ", alt)
+        opt = re.fullmatch(r"(.*)\(\?:([^()]*)\)\?", alt)
+        yield from ((opt[1], opt[1] + opt[2]) if opt else (alt,))
+
+
+# (source pattern, the separator-slot forms it allows, the prefix it needs)
+FLAT_SCAN_SOURCES = (
+    (contracts._CREDENTIAL_LABEL, ("_", "-", " ", ""), ""),
+    (contracts._CLI_CREDENTIAL_FLAG, ("_", "-", ""), "--"),
+    (talk_redact._WORD.pattern, ("_", ".", " ", "-", ""), ""),
+)
 
 
 def _counter_keywords():
@@ -1047,6 +1069,37 @@ class SplitCounterTests(unittest.TestCase):
         text = "password ok\tpass\tword\thunter2"
         self.assertTrue(talk_redact._split_counter(text, talk_redact._joined(text)))
         self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, ("split_keyword",)))
+
+    def test_split_access_key_id_is_held(self):
+        for text in COUNTER_ACCESS_KEY_ID:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, ("split_keyword",)))
+        self.assertTrue(redact("--access_key_id\thunter2").flagged)
+
+    def test_split_secret_key_is_held(self):
+        for text in COUNTER_SECRET_KEY:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, ("split_keyword",)))
+
+    def test_flat_scan_parity_every_keyword_split_at_every_position_is_held(self):
+        # ORCH-TALKREDACT5DFIX2 F3: every keyword and compound the flat scan holds, in each
+        # separator form its pattern allows (and upper case), TAB-split at every inner position.
+        seen = set()
+        for pattern, slots, prefix in FLAT_SCAN_SOURCES:
+            for keyword in _flat_scan_keywords(pattern):
+                self.assertRegex(keyword, r"\A[a-z]+(?: [a-z]+)*\Z")
+                seen.add(keyword)
+                for slot in slots:
+                    for word in {keyword.replace(" ", slot), keyword.replace(" ", slot).upper()}:
+                        for i in range(1, len(word)):
+                            text = prefix + word[:i] + "\t" + word[i:] + "\thunter2"
+                            with self.subTest(text=ascii(text)):
+                                result = redact(text)
+                                self.assertTrue(result.flagged)
+                                self.assertEqual(result.text, FIXED_LINE)
+        # The expansion really reached the compounds (a parse slip would empty the table).
+        self.assertLessEqual({"secret access key id", "access key id", "session cookie",
+                              "bearer", "sifre", "credential"}, seen)
 
     def test_counter_failure_fails_closed(self):
         with mock.patch.object(talk_redact, "_split_counter", side_effect=ValueError):

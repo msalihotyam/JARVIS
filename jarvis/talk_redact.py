@@ -285,10 +285,14 @@ def _cc_only(text):
 
 
 # Split counter (TALKREDACT5D): plain substring counts, no boundary, value or separator.
-# Bearer and the compound names of the contracts regexes are counted too (CDX F1/F2).
+# Bearer and the compound names of the contracts regexes are counted too (CDX F1/F2); a
+# compound whose parts are counted on their own still needs its own entry, since a split
+# between the parts leaves their counts equal (secret_\taccess_key, access_key_i\td).
+# tests/test_talk_redact.py checks this list against the flat-scan alternations.
 _COUNTED = tuple(re.compile(p) for p in _WORD.pattern.split("|") + [
     "bearer", r"client[_. -]?secret", r"api[_. -]?secret", r"access[_. -]?token",
-    r"auth[_. -]?token", r"refresh[_. -]?token", r"session[_. -]?cookie", r"secret[_. -]?key"])
+    r"auth[_. -]?token", r"refresh[_. -]?token", r"session[_. -]?cookie", r"secret[_. -]?key",
+    r"access[_. -]?key[_. -]?id", r"secret[_. -]?access[_. -]?key"])
 
 
 def _split_counter(text, joined):
