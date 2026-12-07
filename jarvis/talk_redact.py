@@ -28,7 +28,9 @@ again on view B, the text with every Cc/Cf/Zl/Zp char deleted (Zs kept), so a
 keyword split by a tab, newline or ZWSP is held. When B is clean too, view C
 (TALKREDACT5C) deletes only the Cc/Zl/Zp chars (Cf and Zs kept), so a keyword
 split by a control char whose Cf char B fused with the secret is held. The text
-is held if A, B or C holds; views B and C only give the verdict.
+is held if A, B or C holds; views B and C only give the verdict. View A itself lets
+whitespace controls and Zl/Zp stand between a keyword's letters (TALKREDACT5-PSFIX):
+B and C delete them, fusing "pass<TAB>word<TAB>1234" into a clean "password1234".
 
 Pure: no I/O, no network, deterministic, linear time. A non-str input, a
 too-deep input or any detector exception gives a typed Refusal, never the text.
@@ -89,6 +91,10 @@ _WORD = re.compile(
 # A quote-comma also counts (["password", "v"]); over-masks prose like '"the token", he said'.
 _SEP = re.compile(r"[:=]|%3[ad]|[\"'`]\s*,")
 _NEXT_SEP = re.compile(r"\s*(?:[:=]|%3[ad]|,)")
+# Whitespace controls and line/paragraph separators that survive folding; allowed
+# between a keyword's letters so "pass\tword\t1234" keeps its keyword-value boundary
+# (views B/C delete them and fuse "password1234" into a clean tail; TALKREDACT5-PSFIX).
+_SPLIT = "\t\n\x0b\x0c\r\x1c-\x1f\x85  "
 # Split id is bounded (a start at every digit of "1 1 1 ..."); classes are disjoint
 # from whitespace, so each attempt is bounded and the scan stays linear.
 _LOWER_SHAPES = (
@@ -102,7 +108,7 @@ _LOWER_SHAPES = (
     ("jwt", re.compile(
         r"(?<![a-z0-9_-])(?:(?!eyj)[a-z0-9_-])*+eyj[a-z0-9_-]{2,}+\.eyj[a-z0-9_-]{2,}+\.")),
     ("pem", re.compile(r"-----\s*begin")),
-    ("bearer", re.compile(r"(?<![a-z0-9])bearer\s+[a-z0-9._~+/-]{16,}")),
+    ("bearer", re.compile(r"(?<![a-z0-9])" + f"[{_SPLIT}]*+".join("bearer") + r"\s+[a-z0-9._~+/=-]{8,}")),
 )
 # Case matters for these prefixes ("asia" is a word); run on the folded, uncased copy.
 _CASED_SHAPES = (
@@ -128,7 +134,7 @@ _WORDS = ("password", "passwd", "passphrase", "pwd", "token", "secret", "credent
           "api key", "private key", "access key", "authorization", "cookie", "sifre", "parola")
 # One pattern per word: a shared alternation would let "pwd" shadow "private key".
 _SKELETON_WORDS = tuple(re.compile(
-    "\x01*+".join("[_. \t-]*+" if c == " " else f"[{c}\x00]" for c in word)) for word in _WORDS)
+    f"[\x01{_SPLIT}]*+".join(f"[_. {_SPLIT}-]*+" if c == " " else f"[{c}\x00]" for c in word)) for word in _WORDS)
 _TAIL_STOP = re.compile(r"[^a-z0-9_]")
 _CLEAN_FOLLOW = re.compile(r"[ \t]++[a-z]")
 

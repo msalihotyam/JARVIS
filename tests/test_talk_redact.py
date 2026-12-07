@@ -719,10 +719,12 @@ class TwoViewsTests(unittest.TestCase):
 
     def test_known_cost_pass_newline_word_is_held(self):
         # K76 b: a line ending in "pass" followed by one starting with "word" is held.
-        for text in ("Result: pass\nword count: 3", "pass\nword."):
-            with self.subTest(text=ascii(text)):
-                self.assertEqual(talk_redact._kinds(text), ())
-                self.assertTrue(redact(text).flagged)
+        text = "Result: pass\nword count: 3"
+        self.assertEqual(talk_redact._kinds(text), ())
+        self.assertTrue(redact(text).flagged)
+        # TALKREDACT5-PSFIX: view A now reads "pass\nword" as the keyword itself.
+        self.assertTrue(talk_redact._kinds("pass\nword."))
+        self.assertTrue(redact("pass\nword.").flagged)
 
     def test_verdict_is_monotonic_over_generated_set(self):
         import random
@@ -795,6 +797,66 @@ class ViewBNeverOutTests(unittest.TestCase):
         _check_no_telegram_client_references(self, ROOT)
 
 
+# TALKREDACT5-PSFIX: a keyword split by a whitespace control, Zl or Zp with the same kind
+# of char before the value; views B/C fuse "password1234". Each split form beside its twin.
+SPLIT_TWINS = (
+    ("pass\tword\t1234", "password\t1234"),
+    ("pass\tword\t1234 is the pin", "password\t1234 is the pin"),
+    ("pass\nword\n1234\nnext line", "password\n1234\nnext line"),
+    ("pass word 1234", "password 1234"),
+    ("to\tken\t123abc", "token\t123abc"),
+    ("api k\ney\n9f8e7d6c", "api key\n9f8e7d6c"),
+    ("pass\r\nword\r\n1234", "password\r\n1234"),
+    ("PASS\x0bWORD\x0b1234", "PASSWORD\x0b1234"),
+    ("pass\x0cword\x0c1234", "password\x0c1234"),
+    ("pass\rword\r1234", "password\r1234"),
+    ("pass\x1fword\x1f1234", "password\x1f1234"),
+    ("pass\x85word\x851234", "password\x851234"),
+    ("pass word 1234", "password 1234"),
+    ("pass\tword\n1234", "password\n1234"),
+    ("şif\tre\t1234", "şifre\t1234"),
+    ("pa\nrola\n1234", "parola\n1234"),
+    ("private\nkey\n1234", "private key\n1234"),
+    ("acc\x1eess key\x1e1234", "access key\x1e1234"),
+    ("api \n key\n1234", "api key\n1234"),
+    ("private \t\n key\t1234", "private key\t1234"),
+    ("bea\trer\tabcdefghijklmnop1234", "bearer\tabcdefghijklmnop1234"),
+    ("Bea\trer\tabcdefgh12", "Bearer\tabcdefgh12"),
+)
+
+
+class SplitTwinTests(unittest.TestCase):
+    def test_split_forms_and_their_twins_are_held(self):
+        def check(text):
+            result = redact(text)
+            self.assertTrue(result.flagged)
+            self.assertEqual(result.text, FIXED_LINE)
+        adversarial.each(self, tuple(text for pair in SPLIT_TWINS for text in pair), check)
+
+    def test_split_form_is_held_whenever_its_twin_is(self):
+        seps = ("\t", "\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85",
+                " ", " ", "\r\n", "\t\n")
+        words = ("password", "token", "secret", "api key", "parola", "şifre", "private key")
+        values = ("1234", "9f8e7d6c", "hunter2", "123abc", "1234 is the pin", "1234\nnext")
+        for word in words:
+            for i in range(1, len(word)):
+                for sep in seps:
+                    for value in values:
+                        twin = word + sep + value
+                        split = word[:i] + sep + word[i:] + sep + value
+                        if redact(twin).flagged:
+                            with self.subTest(split=ascii(split)):
+                                self.assertTrue(redact(split).flagged)
+
+    def test_letter_value_after_tab_stays_clean_like_its_twin(self):
+        # By design (_CLEAN_FOLLOW): "password\thunter2" reads as prose, so its split form does too.
+        for text in ("pass\tword\thunter2", "password\thunter2"):
+            with self.subTest(text=ascii(text)):
+                result = redact(text)
+                self.assertFalse(result.flagged)
+                self.assertIs(result.text, text)
+
+
 # TALKREDACT5C: a Cc/Zl/Zp split plus a Cf char that view B fuses with the secret.
 VIEW_C_ONLY = ("api \x03 key​hunter2", "ap\ni key​hunter2", "ap\x85i key\xadhunter2",
                "to ken​hunter2", "pass word⁠hunter2")
@@ -825,7 +887,16 @@ class ThreeViewsTests(unittest.TestCase):
             self.assertTrue(c)
             self.assertEqual((a, b), ((), ()))
             self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, c))
-        adversarial.each(self, VIEW_C_ONLY, check)
+        adversarial.each(self, VIEW_C_ONLY[:1], check)
+
+    def test_view_c_cases_with_a_whitespace_split_are_now_held_by_view_a(self):
+        # TALKREDACT5-PSFIX: view A reads a keyword split by \n, NEL, Zl or Zp.
+        def check(text):
+            a, b, _ = self._views(text)
+            self.assertTrue(a)
+            self.assertEqual(b, ())
+            self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, a))
+        adversarial.each(self, VIEW_C_ONLY[1:], check)
 
     def test_view_c_is_never_the_output(self):
         seen = []
