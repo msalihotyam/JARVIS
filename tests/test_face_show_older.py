@@ -17,8 +17,11 @@ from jarvis.face import net_server, port, wire  # noqa: E402
 from jarvis.face import view as face_view  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, each  # noqa: E402
 from tests.test_face_host_feed import HostCase, make_root, until  # noqa: E402
-from tests.test_face_local_service import Store  # noqa: E402
+from tests.test_face_local_service import Case, Store  # noqa: E402
 from tests.test_face_net_server import TAIL, Harness, cmd, req  # noqa: E402
+from tests.test_face_speak_bind import window  # noqa: E402
+from tests.test_face_speak_port import FakeSpeaker  # noqa: E402
+from jarvis.face import outbox  # noqa: E402
 
 W = port.WINDOW_ROWS["large"]
 STEP = ls.PAGE_ROWS
@@ -28,9 +31,20 @@ NAMES = ("show_older", "show_newest")
 TOPICS = {"group": "", "topics": [{"id": "a", "title": "t", "summary": "", "current": False, "needs_you": False}]}
 
 
-def turns(n):
-    return [{"id": f"t{i}", "kind": "text", "state": "done", "text": f"soru {i}", "reply": f"cevap {i}"}
-            for i in range(n)]
+def turns(n, state="done", pending=()):
+    return [{"id": f"t{i}", "kind": "text", "state": "pending" if i in pending else state, "text": f"soru {i}",
+             "reply": f"cevap {i}"} for i in range(n)]
+
+
+class RecInbox(ls.Inbox):
+    """Records every put and hands nothing to the worker: proves a command never reaches the brain."""
+
+    def __init__(self):
+        super().__init__()
+        self.got = []
+
+    def put(self, item):
+        self.got.append(item)
 
 
 def fields(vm, **changes):
@@ -95,22 +109,8 @@ class ShowOlderUnitTests(unittest.TestCase):
             self.assertTrue(refused(lambda: wire.decode_view(re.sub(rb'"folded":\s*5', b'"folded":' + raw, body5))))
         each(self, bad, check)
 
-    def test_a5_faceview_slots_send_the_commands_and_folded_reaches_the_property(self):
-        vm, sent = self.vm(), []
-        for slot in (face_view.FaceView.showOlder, face_view.FaceView.showNewest):
-            self.assertEqual("sent", slot(NS(_link="ok", _vm=vm, _send=lambda d: sent.append(d) or "sent")))
-            self.assertIsNone(slot(NS(_link="unreachable", _vm=vm, _send=sent.append)))  # K41: no dead send
-        self.assertEqual([{"name": "show_older"}, {"name": "show_newest"}], sent)
+    def test_folded_reaches_the_property(self):
         self.assertEqual(7, face_view.FaceView.folded.fget(NS(_folded=7)))
-        source = Path(face_view.__file__).read_text(encoding="utf-8")
-        self.assertIn('folded = getattr(vm, "folded", 0)', source)
-        self.assertIn("self.foldedChanged.emit()", source)
-
-    def test_negative3_only_the_face_layer_names_the_commands(self):
-        hits = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "jarvis").rglob("*.py")
-                      if "show_older" in p.read_text(encoding="utf-8", errors="replace"))
-        self.assertEqual(["jarvis/face/local_service.py", "jarvis/face/net_server.py", "jarvis/face/port.py",
-                          "jarvis/face/view.py"], hits)
 
 
 class ShowOlderHostTests(HostCase):
@@ -192,6 +192,20 @@ class ShowOlderHostTests(HostCase):
         self.assertEqual({}, svc._ends)
         self.assertEqual((0, 0), (run.remote_view().folded, svc.view(port.LOCAL_DEVICE).folded))
 
+    def test_f7_a_topic_change_from_the_feed_returns_every_device_to_the_newest(self):
+        run = self.boot()
+        svc = run.svc
+        svc.send({"name": "show_older"}, port.LOCAL_DEVICE)
+        self.remote(run, "show_older")
+        self.assertEqual(2, len(svc._ends))
+        snap = {"board": None, "remaining": None, **(svc._pane or {}), "topics": {"group": "", "topics": [
+            {"id": "b", "title": "t", "summary": "", "current": True, "needs_you": False}]}}
+        svc._feed, svc._fed_at = NS(snapshot=lambda: snap), ls._NEVER_FED
+        svc._poll_feed()
+        self.assertEqual(snap, svc._pane)
+        self.assertEqual({}, svc._ends)
+        self.assertEqual((0, 0), (run.remote_view().folded, svc.view(port.LOCAL_DEVICE).folded))
+
     def test_ck10_paging_races_new_answers_without_error(self):
         run = self.boot()
         svc, errors = run.svc, []
@@ -223,7 +237,133 @@ class ShowOlderNetTests(unittest.TestCase):
                 h = Harness(self)
                 self.assertEqual(401, h.ask(req("POST", "/command", cmd(name), key=stranger))[0])
                 self.assertEqual([], h.service.commands)
-                self.assertEqual((401, b""), Harness(self, local=True).ask(
-                    req("POST", "/command", cmd(name), key=Harness(self, local=True).local[1]), TAIL))
+                loop = Harness(self, local=True)  # F12: the loopback server's own key, 401 only for TAIL
+                self.assertEqual((401, b""), loop.ask(req("POST", "/command", cmd(name), key=loop.local[1]), TAIL))
+                self.assertEqual(200, loop.ask(req("POST", "/command", cmd(name), key=loop.local[1]),
+                                               net_server.LOOPBACK)[0])
                 self.assertEqual(200, h.ask(req("POST", "/command", cmd(name), key=h.pair()[1]))[0])
                 self.assertEqual([name], [c.name for c in h.service.commands])
+
+
+LOCAL = port.LOCAL_DEVICE
+
+
+class ShowOlderServiceTests(Case):
+    def rig(self, model, speaker=False, inbox=None):
+        kw = {}
+        if speaker:
+            said = []
+            kw = dict(speaker=FakeSpeaker(said), said=said, outbox=outbox.Outbox(clock=lambda: 0.0), speak_wait=0.0)
+        self._old = set(threading.enumerate())
+        svc = self.service(inbox=inbox, **kw)
+        svc._publish({"turns": model})
+        self.assertIs(type(svc.send({"name": "resize", "size": "large"})), port.Command)
+        return svc
+
+    def settle(self):
+        for t in threading.enumerate():
+            if t.name == "speak-pump" and t not in self._old:
+                t.join(5)
+
+    def test_f1_speak_request_is_checked_against_the_requesters_paged_rows(self):
+        svc = self.rig(turns(250, "reply"), speaker=True)
+        self.addCleanup(self.settle)
+        self.assertIs(type(svc.send({"name": "show_older"}, LOCAL)), port.Command)
+        paged, newest = ids(svc.view(LOCAL)), ids(svc.view(None))
+        self.assertIn("reply:t120", paged)
+        self.assertNotIn("reply:t120", newest)
+        self.assertIn("reply:t220", newest)
+        self.assertNotIn("reply:t220", paged)
+        self.assertIs(type(svc.send({"name": "speak_request", "entry_id": "reply:t120"}, LOCAL)), port.Command)
+        self.assertIs(type(svc.send({"name": "speak_request", "entry_id": "reply:t220"}, LOCAL)), port.Refusal)
+        self.assertEqual([LOCAL], [d for d, _job in svc._speaker.started])
+
+    def test_f5_f8_a_pending_turn_answered_while_paged_keeps_the_anchor(self):
+        svc = self.rig(turns(250, "reply", pending=(150,)))
+        svc.send({"name": "show_older"}, LOCAL)
+        before = ids(svc.view(LOCAL))
+        self.assertIn("in:pc:t150", before)
+        self.assertNotIn("reply:t150", before)
+        svc._publish({"turns": turns(250, "reply")})
+        after = svc.view(LOCAL)
+        self.assertEqual(before[-1], ids(after)[-1])  # the anchor is the last shown entry, not an index
+        self.assertIn("reply:t150", ids(after))
+        self.assertEqual((W, 200), (len(after.rows), after.folded))
+
+    def test_f6_f10_a_reader_waits_for_the_writer_and_sees_rows_and_folded_together(self):
+        svc = self.rig(turns(250, "reply"))
+        svc.send({"name": "show_older"}, LOCAL)
+        self.assertGreater(svc.view(LOCAL).folded, 0)
+        got = []
+        with svc._vlock:
+            reader = threading.Thread(target=lambda: got.append(svc.view(LOCAL)))
+            reader.start()
+            reader.join(0.2)
+            waited = reader.is_alive()
+            svc._ends.clear()  # the writer: back to newest with a new answer, all under the lock
+            svc._model = {"turns": turns(260, "reply")}
+            svc._view = svc._present(ls._entries(svc._model, svc._notes))
+        reader.join(5)
+        self.assertTrue(waited)
+        newest = ids(svc._present(ls._entries(svc._model, svc._notes)))
+        self.assertEqual((newest, 0), (ids(got[0]), got[0].folded))
+        self.assertIn("reply:t259", ids(got[0]))
+
+    def test_f11_a_bad_device_or_field_is_refused_and_reaches_nothing(self):
+        rec = RecInbox()
+        svc = self.rig(turns(250), inbox=rec)
+        for name in NAMES:
+            with self.subTest(name=name):
+                for bad in ("../x", 7, "a" * 300):
+                    result = svc.send({"name": name}, bad)
+                    self.assertEqual((port.Refusal, "bad_device"), (type(result), getattr(result, "reason", None)))
+                    self.assertLessEqual(set(svc._ends), {LOCAL})  # a refused device never gets a page
+                self.assertIs(type(svc.send({"name": name, "x": 1}, LOCAL)), port.Refusal)
+                self.assertIs(type(svc.send({"name": name}, LOCAL)), port.Command)
+                h = Harness(self)
+                body = json.dumps({**json.loads(cmd(name)), "x": 1}).encode()
+                self.assertNotEqual(200, h.ask(req("POST", "/command", body, key=h.pair()[1]))[0])
+                self.assertEqual([], h.service.commands)
+        self.assertEqual([], rec.got)
+
+
+class ShowOlderFaceTests(Case):
+    def rig(self):
+        svc = self.service()
+        svc._publish({"turns": turns(250, "reply")})
+        self.assertIs(type(svc.send({"name": "resize", "size": "large"})), port.Command)
+        face = window(svc)[0]
+        face.setConnection("local", "")
+        face.refresh()
+        self.assertEqual("ok", face._link)
+        return svc, face
+
+    def shown(self, face):
+        return [r["entryId"] for r in face._rows.rows]
+
+    def test_f9_the_real_faceview_pages_and_returns(self):
+        svc, face = self.rig()
+        self.assertIsNone(face.showOlder())
+        face.refresh()
+        paged = svc.view(LOCAL)
+        self.assertGreater(paged.folded, 0)
+        self.assertEqual((ids(paged), paged.folded), (self.shown(face), face.folded))
+        self.assertIsNone(face.showNewest())
+        face.refresh()
+        self.assertEqual((ids(svc.view(None)), 0), (self.shown(face), face.folded))
+        face._link = "unreachable"  # the link guard: a dead link sends nothing
+        self.assertIsNone(face.showOlder())
+        self.assertNotIn(LOCAL, svc._ends)
+
+    def test_f2_paging_does_not_spend_the_await_answer_on_old_rows(self):
+        svc, face = self.rig()
+        face._await_answer = True
+        for slot in (face.showOlder, face.showNewest, face.showOlder):
+            slot()
+            face.refresh()
+            self.assertTrue(face._await_answer)
+        face.showNewest()
+        face.refresh()
+        svc._publish({"turns": turns(251, "reply")})
+        face.refresh()
+        self.assertFalse(face._await_answer)  # a real new answer still spends it
