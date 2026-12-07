@@ -98,6 +98,11 @@ def _linked(text):
     return _LINK.search(unicodedata.normalize("NFKC", text)) is not None
 
 
+# K58: a line break inside a secret word joins it on the card line; as an invisible char (U+200B,
+# same length) redact's own hidden-char check holds it. Tab stays a same-line separator.
+_MARK = str.maketrans(dict.fromkeys("\n\r\x0b\x0c\x1c\x1d\x1e\x1f\x85\u2028\u2029", "\u200b"))
+
+
 def _held(text):
     result = redact(text)
     return getattr(result, "flagged", True) is not False  # a refusal counts as flagged
@@ -107,7 +112,8 @@ def _card_text(value) -> Optional[str]:
     """Card-safe form of one text field; None when empty or not text. Idempotent on its own output.
 
     Every shown char comes from raw; raw keeps the breaks and dropped chars redact
-    holds on, the cleaned text has the joins cleaning makes, the final text the cut.
+    holds on, the marked view its breaks as hidden chars, the cleaned text has the
+    joins cleaning makes, the final text the cut. Any hold hides the whole field.
     """
     if not isinstance(value, str):
         return None
@@ -115,7 +121,7 @@ def _card_text(value) -> Optional[str]:
     text = _clean(raw[:SHOW_WINDOW])
     if not text:
         return None
-    if _held(raw) or _held(_canon(raw)) or _held(_clean(raw)):
+    if _held(raw) or _held(raw.translate(_MARK)) or _held(_canon(raw)) or _held(_clean(raw)):
         return SECRET_LINE
     linked = _linked(text)
     text = _cut(text)

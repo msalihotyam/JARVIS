@@ -224,7 +224,9 @@ class NegativeTests(unittest.TestCase):
     def test_tab_stays_a_same_line_separator(self):
         # Redaction treats a tab like a space; the canonical view must not make a split word stricter or looser than plain.
         self.assertEqual(_one("password\thunter2"), "password hunter2")
-        self.assertEqual(_one("password\thunter2"), "password hunter2")
+        # K58: a secret word split by a removed char hides the whole field, tab or not.
+        self.assertEqual(_one("pass\ue000word\thunter2"), SECRET_LINE)
+        self.assertEqual(_one("dep\ue000loy\tnext step"), "deploy next step")
 
     def test_canonical_view_drops_once_and_keeps_breaks(self):
         self.assertEqual(job_status._canon("a\x00\n​b \ud800c"), "a\nb c")
@@ -286,6 +288,79 @@ class AdversarialTests(unittest.TestCase):
         hostile = HOSTILE_TEXT + HOSTILE_JSON + HOSTILE_PATH_PARTS + HOSTILE_NUMBERS
         each(self, hostile, lambda value: self.assertIsNone(build_card({}, Evidence(1, value, "e43b032")).verified_what))
         each(self, hostile, lambda value: self.assertIsNone(build_card({}, Evidence(1, "0123abcd", value)).verified_what))
+
+
+_LINE_BREAKS = ("\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\u2028", "\u2029", "\n\n\r\n")
+
+
+def _splits(*joins):
+    """A secret word split by each join, between every letter pair of the word or once mid-word."""
+    out = []
+    for join in joins:
+        out += ["pass" + join + "word" + join + "hunter2", "to" + join + "ken abc123", "co" + join + "okie=abc",
+                join.join("secret") + " abc", "api" + join + "key=abc", "pass" + join + "word hunter2"]
+    return tuple(out)
+
+
+class K58Tests(unittest.TestCase):
+    """K58: a secret word in the canonical view (removed chars gone, breaks as separators) hides the whole field."""
+
+    def _hidden(self, values):
+        def check(value):
+            self.assertEqual(_one(value), SECRET_LINE)
+            self.assertEqual(build_card({"latest_output": value}).as_dict(), {"latest_output": SECRET_LINE})
+        each(self, values, check)
+
+    def test_cdx_f1_private_use_split_hidden(self):
+        self._hidden(("pass\ue000word\ue001hunter2", "pass\ue000word\ue001hunter2\nnext") + _splits("\ue000", "\U000f0000"))
+
+    def test_line_break_split_hidden(self):
+        self._hidden(_splits(*_LINE_BREAKS) + ("p\na\ns\ns\nw\no\nr\nd x", "to\r\nken\r\nabc"))
+
+    def test_zero_width_joiner_split_hidden(self):
+        self._hidden(_splits("\u200d", "\u200c", "\u200b", "\u2060", "\u200d\u200d\u200d\u200d"))
+
+    def test_soft_hyphen_split_hidden(self):
+        self._hidden(_splits("\xad", "\xad\xad"))
+
+    def test_bidi_split_hidden(self):
+        self._hidden(_splits(*(chr(c) for c in (0x200E, 0x200F, 0x061C, *range(0x202A, 0x202F), *range(0x2066, 0x206A)))))
+
+    def test_unassigned_split_hidden(self):
+        self._hidden(_splits("\u0378", "\U000e0080"))
+
+    def test_surrogate_split_hidden(self):
+        self._hidden(_splits("\ud800", "\udfff"))
+
+    def test_combining_mark_split_hidden(self):
+        self._hidden(_splits("\u20d0", "\u034f"))
+
+    def test_separator_and_homoglyph_forms_hidden(self):
+        self._hidden(("api key=abc123", "api-key=abc123", "api.key: abc123", "private_key=abc", "\uff30\uff21\uff33\uff33\uff37\uff2f\uff32\uff24=hunter2",
+                      "\uff34\uff2f\uff2b\uff25\uff2e: abc"))
+
+    def test_mixed_runs_of_removed_chars_and_breaks_hidden(self):
+        self._hidden(_splits("\n\u200b\ue000\n", "\u2029\xad\u2066", "\r\n\u202e\ud800\u0378", "\x1f\ufeff\n"))
+
+    def test_same_decision_as_the_telegram_copy_without_a_split(self):
+        # Parity: no split, so the card decision is talk_redact's own decision on the same text.
+        values = ("tokenizer works", "my token", "passwordhunter2", "password hunter2", "the cookie jar is full",
+                  "tokenizer", "token ghp_abcdefghijklmnop1234", "password: hunter2", "deploy next step")
+
+        def check(value):
+            flagged = getattr(talk_redact.redact(value), "flagged", True) is not False
+            self.assertEqual(_one(value) == SECRET_LINE, flagged)
+        each(self, values, check)
+        self.assertEqual(_one("tokenizer works"), "tokenizer works")
+
+    def test_no_keyword_shows_as_before(self):
+        each(self, (("a\nb", "a b"), ("deploy\nnext step", "deploy next step"), ("password\thunter2", "password hunter2"),
+                    ("to\u200bmorrow\nok", "tomorrow ok")),
+             lambda pair: self.assertEqual(_one(pair[0]), pair[1]))
+
+    def test_build_card_never_raises_on_split_inputs(self):
+        values = _splits(*_LINE_BREAKS, "\ue000", "\ud800", "\u200d") + HOSTILE_TEXT
+        each(self, values, lambda value: self.assertIsInstance(build_card({n: value for n in job_status.TEXT_FIELDS}), JobCard))
 
 
 class StaticTests(unittest.TestCase):
