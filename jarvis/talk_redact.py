@@ -23,6 +23,9 @@ base, marks skippable between a word's letters, other Latin letters wildcards) a
 secret word plus its ``[a-z0-9_]`` tail is clean only at the end of the text or
 before ASCII spaces/tabs and an ASCII letter; anything else holds ("şifre." too).
 It also holds a single-script foreign word (all-Lisu "PASSWORD") before a separator.
+Two views, one scanner (TALKREDACT5): when the text is clean, the same scan runs
+again on view B, the text with every Cc/Cf/Zl/Zp char deleted (Zs kept), so a
+keyword split by a tab, newline or ZWSP is held. View B only gives the verdict.
 
 Pure: no I/O, no network, deterministic, linear time. A non-str input, a
 too-deep input or any detector exception gives a typed Refusal, never the text.
@@ -131,6 +134,7 @@ _CLEAN_FOLLOW = re.compile(r"[ \t]++[a-z]")
 # unicodedata.name call otherwise dominates non-Latin text (CLREV F1).
 _name = lru_cache(maxsize=None)(lambda c: unicodedata.name(c, ""))
 _category = lru_cache(maxsize=None)(unicodedata.category)
+_JOIN_DROP = frozenset(("Cc", "Cf", "Zl", "Zp"))
 
 
 @lru_cache(maxsize=None)
@@ -257,11 +261,20 @@ def _kinds(text):
     return tuple(sorted(found))
 
 
+def _joined(text):
+    # View B: verdict only, never returned, logged or sent.
+    return text.translate({ord(c): None for c in set(text) if _category(c) in _JOIN_DROP})
+
+
 def redact(text):
     if not isinstance(text, str):
         return Refusal("input_not_text")
     try:
         kinds = _kinds(text)
+        if not kinds:
+            joined = _joined(text)
+            if joined != text:
+                kinds = _kinds(joined)
     except RecursionError:
         return Refusal("input_too_deep")
     except Exception:  # fail closed: a broken detector never lets the text out

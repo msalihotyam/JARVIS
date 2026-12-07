@@ -637,5 +637,164 @@ class StaticTests(unittest.TestCase):
                              (offenders, ["jarvis/m_bytes.py", "jarvis/n_folder.py"]))
 
 
+# TALKREDACT5: keywords split by Cc/Cf/Zl/Zp chars (K73 list, PS/FIX/FIX2/FIX3 reports).
+SPLIT_LEAKS = (
+    "pass\tword: hunter2", "to\tken=abc123def", "sec\tret: hunter2", "\u015fif\tre: hunter2",
+    "\u015fif\tre: x", "pass\x0bword: hunter2", "pass\x0cword: x", "pass\rword: x",
+    "pass\x85word: hunter2", "pass\u2028word: hunter2", "pass\u2029word: x",
+    "pass\nword: hunter2", "ap\ni  key: hunter2", "ap\n\u200bi key: hunter2",
+    "api\u2013\nkey: hunter2", "api\u2011k\ney: hunter2", "private\u2013\nkey: hunter2",
+    "access\u2010\nkey: hunter2", "p\u0345ass\tword: hunter2",
+    "ap\u0345key\u200bhunter2 text\nmore", "cook\u0345e\u200bhunter2 text\nmore",
+    "pr\u0345vate key\u200bhunter2 text\nmore", "s\u0345fre\u200bhunter2 text\nmore",
+    "author\u0345zation\u200bhunter2 text\nmore", "credent\u0345al\u200bhunter2 text\nmore",
+    "api\n \u200b key: hunter2", "api\n-\u200b.key: hunter2", "private\n \u200b key: hunter2",
+    "access\n \u200b key: hunter2", "\u03c2\tecret: hunter2", "\u1fb3\tpi key: hunter2",
+    "ap\u0345\nkey: hunter2", "AP\u0345\nKEY: hunter2", "ap\u0345 \nkey: hunter2",
+    "ap\u0345\x0bkey: hunter2", "cook\u0345\ne: hunter2", "cook\n\u0345e: hunter2",
+    "s\u0345\nfre: hunter2", "s\u0345f\nre: hunter2", "pr\u0345\nvate key: hunter2",
+    "credent\u0345\x85al: hunter2", "credent\u0345\nal: hunter2", "author\u0345\nzation: x",
+    # CDX-TALKREDACT4FIX3 F1.
+    "ap\ni \u200b key: hunter2", "pri\nvate \u200b key: hunter2", "api \u200b ke\ny: hunter2",
+    "ap\ni \xad key: hunter2",
+)
+
+SPLIT_CLEAN = (
+    "Yeni \u015fifre belirleyin.\nDevam edin.",
+    "\u015fifre nedir\nTamam",
+    "s\xe9cret santa\nplans",
+    "Merhaba\tD\xfcnya\n\xa0\U0001f600 nas\u0131ls\u0131n?",
+    "api \u200b key",
+)
+
+# >= 40 keyword-free lines: tabs, newlines, NBSP, emoji, Turkish letters.
+KEYWORD_FREE = "\n".join((
+    "Merhaba\tD\xfcnya", "G\xfcnayd\u0131n \U0001f600", "\u00c7ar\u015famba\xa0g\xfcn\xfc toplant\u0131 var",
+    "\u0130stanbul\tAnkara\t\u0130zmir", "\u015eeker\xa0\u00e7ay \u2615", "\u00d6\u011fle yeme\u011fi saat 12:30",
+    "Hava bug\xfcn g\xfczel \u2600\ufe0f", "Kitap okudum.\tSonra uyudum.", "\u0131\u015f\u0131k \u00e7\xf6p \u015f\xfc\u011f\xfc",
+    "Market listesi:\tsu, ekmek, peynir", "Toplant\u0131\xa0ertelendi \U0001f44d", "Yar\u0131n g\xf6r\xfc\u015f\xfcr\xfcz",
+    "The weather is nice today", "Lunch at noon\twith the team", "See you tomorrow \U0001f44b",
+    "Plans for the weekend:\thiking", "Coffee\xa0break at three", "The meeting moved to Friday",
+    "Bah\xe7ede \xe7i\xe7ekler a\xe7t\u0131 \U0001f33c", "Ak\u015fam yeme\u011fi haz\u0131r", "Otob\xfcs ge\xe7 kald\u0131",
+    "\u00dc\xe7 elma, iki armut", "Saat\xa010:45\tbulu\u015fal\u0131m", "K\u0131\u015f geldi \u2744\ufe0f",
+    "Numbers: 1\t2\t3\t4", "Tabs\tand\tmore\ttabs", "NBSP\xa0between\xa0words",
+    "Emoji row \U0001f389\U0001f388\U0001f381", "Pazartesi i\u015f ba\u015f\u0131", "Cuma g\xfcn\xfc izin",
+    "Okul\tservis\tsaat 7", "Spor salonu kapal\u0131", "Yolda trafik var \U0001f697",
+    "Read the report later", "Call mom on Sunday", "Water the plants\t\U0001f331",
+    "\u015eehir merkezi kalabal\u0131k", "Deniz kenar\u0131nda y\xfcr\xfcy\xfc\u015f", "Ya\u011fmur ya\u011f\u0131yor \u2614",
+    "Final line ✅", "",
+))
+
+
+class TwoViewsTests(unittest.TestCase):
+    def test_split_keyword_leaks_are_held(self):
+        def check(text):
+            result = redact(text)
+            self.assertIsInstance(result, RedactResult)
+            self.assertTrue(result.flagged)
+            self.assertEqual(result.text, FIXED_LINE)
+            self.assertNotIn("hunter2", result.text)
+        adversarial.each(self, SPLIT_LEAKS, check)
+
+    @unittest.expectedFailure
+    def test_cdx_fix_f4_cc_and_zwsp_split(self):
+        # Known gap, DECISION NEEDED: view B fuses "key" with "hunter2" at text end.
+        self.assertTrue(redact("api \x03 key\u200bhunter2").flagged)
+
+    def test_clean_texts_are_the_same_object(self):
+        def check(text):
+            self.assertEqual(talk_redact._kinds(text), ())  # main is clean on it too
+            result = redact(text)
+            self.assertFalse(result.flagged)
+            self.assertIs(result.text, text)
+        adversarial.each(self, SPLIT_CLEAN, check)
+
+    def test_keyword_free_corpus_is_byte_identical(self):
+        self.assertGreaterEqual(KEYWORD_FREE.count("\n"), 40)
+        for text in (KEYWORD_FREE, *KEYWORD_FREE.split("\n")):
+            with self.subTest(text=ascii(text)[:60]):
+                self.assertEqual(talk_redact._kinds(text), ())
+                result = redact(text)
+                self.assertEqual(result, RedactResult(text, False, ()))
+                self.assertIs(result.text, text)
+
+    def test_known_cost_pass_newline_word_is_held(self):
+        # K76 b: a line ending in "pass" followed by one starting with "word" is held.
+        for text in ("Result: pass\nword count: 3", "pass\nword."):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(talk_redact._kinds(text), ())
+                self.assertTrue(redact(text).flagged)
+
+    def test_verdict_is_monotonic_over_generated_set(self):
+        import random
+        rng = random.Random(5)
+        pieces = ("pass", "word", "api", "key", "token", "\u015fif", "re", "sec", "ret", ": ", "=",
+                  "hunter2", " ", "\t", "\n", "\x0b", "\x85", "\u2028", "\u200b", "\xad", "\xa0",
+                  "\u0345", "-", "{", "\"", "a", "\u0131", "\U0001f600", "Bearer ", "sk-", "0123456789")
+        for _ in range(3000):
+            text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 12)))
+            main_kinds = talk_redact._kinds(text)
+            result = redact(text)
+            with self.subTest(text=ascii(text)):
+                self.assertIsInstance(result, RedactResult)
+                if main_kinds:
+                    self.assertEqual(result, RedactResult(FIXED_LINE, True, main_kinds))
+                elif not result.flagged:
+                    self.assertIs(result.text, text)
+
+
+class ViewBNeverOutTests(unittest.TestCase):
+    def test_view_b_is_never_the_output(self):
+        seen = []
+
+        def spy(text):
+            joined = real(text)
+            seen.append(joined)
+            return joined
+        real = talk_redact._joined
+        with mock.patch.object(talk_redact, "_joined", spy):
+            for text in SPLIT_LEAKS + SPLIT_CLEAN + ("pass\nword", "plain text"):
+                with self.subTest(text=ascii(text)):
+                    seen.clear()
+                    result = redact(text)
+                    self.assertIn(result.text, (FIXED_LINE, text))
+                    if not result.flagged:
+                        self.assertIs(result.text, text)
+                    for joined in seen:
+                        if joined != text:
+                            self.assertNotEqual(result.text, joined)
+
+    def test_view_b_runs_only_when_view_a_is_clean(self):
+        with mock.patch.object(talk_redact, "_joined", side_effect=AssertionError) as joined:
+            self.assertTrue(redact("password: hunter2").flagged)
+        joined.assert_not_called()
+
+    def test_any_unicode_str_returns_result_or_refusal(self):
+        def check(value):
+            result = redact(value)
+            self.assertIsInstance(result, (RedactResult, Refusal))
+            if isinstance(result, RedactResult):
+                self.assertIn(result.text, (FIXED_LINE, value))
+        adversarial.each(self, adversarial.HOSTILE_TEXT + tuple(chr(c) for c in range(0, 0x3000, 97)), check)
+        self.assertEqual(redact(b"pass\tword: x"), Refusal("input_not_text"))
+
+    def test_concurrent_callers_get_the_serial_verdicts(self):
+        # CK10: the shared category cache is reached from many threads at once.
+        from concurrent.futures import ThreadPoolExecutor
+        texts = (SPLIT_LEAKS + SPLIT_CLEAN) * 8
+        serial = [redact(text) for text in texts]
+        talk_redact._category.cache_clear()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            parallel = list(pool.map(redact, texts))
+        self.assertEqual(parallel, serial)
+
+    def test_importers_guard_unchanged(self):
+        _check_no_talk_redact_references(self, ROOT)
+
+    def test_telegram_nowhere_guard_unchanged(self):
+        from tests.test_telegram_client import _check_no_telegram_client_references
+        _check_no_telegram_client_references(self, ROOT)
+
+
 if __name__ == "__main__":
     unittest.main()
