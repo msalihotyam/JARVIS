@@ -88,8 +88,14 @@ class Resp:
 class Bridge:
     """RemoteService opener: each urllib Request becomes raw HTTP handed to the Harness as the tablet peer."""
 
-    def __init__(self, harness):
-        self.h, self.seen, self.lock = harness, [], threading.Lock()
+    def __init__(self, harness, case):
+        self.h, self.seen, self.lock, self.shut = harness, [], threading.Lock(), False
+        case.addCleanup(self.close)  # after Harness(): runs before its temp dir is removed (LIFO)
+
+    def close(self):
+        """Wait out the in-flight request (the poll thread may be reading devices.json); refuse every later one."""
+        with self.lock:
+            self.shut = True
 
     def open(self, r, timeout=None):
         body = r.data or b""
@@ -97,9 +103,11 @@ class Bridge:
         lines += ["%s: %s" % kv for kv in r.header_items()]
         if r.get_method() == "POST":
             lines.append("Content-Length: %d" % len(body))
-        with self.lock:
+        with self.lock:  # the whole request: close() waits for it
+            if self.shut:
+                raise OSError("bridge closed")
             self.seen.append((r.get_method(), r.selector.split("?")[0], body))
-        return Resp(*self.h.ask(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body, peer=TAIL))
+            return Resp(*self.h.ask(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body, peer=TAIL))
 
 
 class As:
@@ -153,7 +161,7 @@ class Stack(ls.Case):
         return path
 
     def setUp(self):
-        self.roots, self.telegram, self.grab = [], [], Grab()  # telegram: the fake client; this stack has no path to it
+        self.roots, self.grab = [], Grab()
         root = logging.getLogger()
         level = root.level
         root.addHandler(self.grab)
@@ -208,11 +216,16 @@ class Body:
         self.assertTrue(ls.until(lambda: bool(found())))
         return found()[0]
 
-    def play(self, win, engine, first=0):
-        """Refresh until this device's job is done and every chunk of it played; each sink ends idle."""
+    def play(self, win, engine, first=0, also=()):
+        """Refresh until this device's job is done and every chunk of it played; each sink ends idle.
+
+        Windows in also refresh in the same loop, so a wrongly routed chunk reaches them while this one plays."""
         idled = set()
 
         def step():
+            for other in also:
+                other.face.refresh()
+                drain(other.posted)
             win.face.refresh()
             drain(win.posted)
             for sink in list(win.factory.sinks):
@@ -294,7 +307,7 @@ class Body:
         self.start(rig.other, "sesli")
         self.start(rig.me, "sesli")
         self.ask(rig.me, "soru")
-        self.play(rig.me, rig.engine)
+        self.play(rig.me, rig.engine, also=(rig.other,))
         for _ in range(5):
             rig.other.face.refresh()
             drain(rig.other.posted)
@@ -311,7 +324,9 @@ class Body:
         self.assertEqual(rig.engine.calls, ["Gizli içerik yazıda."])
         self.assertEqual(played, rig.engine.pcm)
 
-    def test_a6_no_disk_no_log_no_telegram(self):
+    def test_a6_no_disk_no_log_text(self):
+        # Telegram: structural only - the canary stack builds no Telegram client (service_host's _telegram factory
+        # path is not used), so there is nothing to assert against here.
         rig = self.rig()
         self.start(rig.me, "yazili")
         self.ask(rig.me, "soru")
@@ -324,7 +339,6 @@ class Body:
         for line in rig.lines + self.grab.got:
             for text in spoken:
                 self.assertNotIn(text, line)
-        self.assertEqual(self.telegram, [])
 
 
 class ProductionPathTests(Body, Stack):
@@ -334,7 +348,7 @@ class ProductionPathTests(Body, Stack):
         svc, ob, engine, jobs, said = self.service()
         h = Harness(self, service=svc, sink=svc.sink, outbox=ob)
         _device, key = h.pair("tablet")
-        bridge = Bridge(h)
+        bridge = Bridge(h, self)
         remote = net_client.RemoteService("100.64.0.1", 8765, key=key, opener=bridge)
         self.addCleanup(remote.close)
         face, factory, posted = window(remote)
@@ -361,7 +375,7 @@ class RaceTests(Stack):
         svc, ob, engine, jobs, _said = self.service()
         h = Harness(self, service=svc, sink=svc.sink, outbox=ob)
         _device, key = h.pair("tablet")
-        remote = net_client.RemoteService("100.64.0.1", 8765, key=key, opener=Bridge(h))
+        remote = net_client.RemoteService("100.64.0.1", 8765, key=key, opener=Bridge(h, self))
         self.addCleanup(remote.close)
         face, factory, posted = window(remote)
         me = Win(face, factory, posted, lambda: getattr(remote.view(), "speech", None))
