@@ -1,0 +1,239 @@
+import ast
+import importlib.util
+import io
+import itertools
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+import wave
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+
+from dev.tts_bench import bench
+from tests.adversarial import HOSTILE_TEXT, each
+
+SOURCE = Path(bench.__file__).with_name("piper_run.py")
+RATE = 22050
+_ids = itertools.count()
+
+
+class FakeVoice:
+    """Stands in for piper.PiperVoice; records what the wrapper asked for."""
+
+    loads = []
+    texts = []
+    channels, width = 1, 2
+    fail = False
+
+    @classmethod
+    def load(cls, model_path, config_path=None):
+        if cls.fail:
+            raise RuntimeError("bad model")
+        cls.loads.append((model_path, config_path))
+        return cls()
+
+    def synthesize_wav(self, text, wav_file):
+        type(self).texts.append(text)
+        wav_file.setnchannels(self.channels)
+        wav_file.setsampwidth(self.width)
+        wav_file.setframerate(RATE)
+        wav_file.writeframes(b"\x01" * (self.channels * self.width * 10 * len(text)))
+
+
+def fake_piper(**overrides):
+    voice = type("PiperVoice", (FakeVoice,), {"loads": [], "texts": [], **overrides})
+    module = types.ModuleType("piper")
+    module.PiperVoice = voice
+    return module
+
+
+class WrapperCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.folder = Path(self._tmp.name) / "voice"
+        self.folder.mkdir()
+        shutil.copyfile(SOURCE, self.folder / "run.py")  # copied unchanged, as Salih's block does
+        self.add_voice("tr_TR-test")
+
+    def add_voice(self, name, sidecar=True):
+        (self.folder / f"{name}.onnx").write_bytes(b"onnx")
+        if sidecar:
+            (self.folder / f"{name}.onnx.json").write_text("{}", encoding="utf-8")
+
+    def run_wrapper(self, data, piper=None):
+        """Load the copied run.py fresh and call main with in-memory stdin/stdout; (code, stdout bytes)."""
+        spec = importlib.util.spec_from_file_location(f"tts_wrap_run_{next(_ids)}", self.folder / "run.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        out = io.BytesIO()
+        stdin = data if hasattr(data, "read") else io.BytesIO(data)
+        with patch.dict(sys.modules, {"piper": piper}), redirect_stderr(io.StringIO()):  # refusal reasons go to stderr
+            code = module.main(stdin=stdin, stdout=out)
+        return code, out.getvalue()
+
+
+class SynthesisTests(WrapperCase):
+    def test_text_becomes_a_pcm16_mono_wav_the_bench_accepts(self):
+        piper = fake_piper()
+        code, data = self.run_wrapper("Merhaba, bugün hava güzel.".encode("utf-8"), piper)
+        self.assertEqual(code, 0)
+        self.assertIsNone(bench.check_wav(data))
+        with wave.open(io.BytesIO(data), "rb") as stream:
+            self.assertEqual((stream.getnchannels(), stream.getsampwidth(), stream.getframerate()), (1, 2, RATE))
+        self.assertEqual(piper.PiperVoice.texts, ["Merhaba, bugün hava güzel."])
+        model = self.folder / "tr_TR-test.onnx"
+        self.assertEqual(piper.PiperVoice.loads, [(str(model), str(model) + ".json")])
+
+    def test_every_bench_sentence_is_spoken(self):
+        sentences = bench.load_sentences()
+        self.assertIsInstance(sentences, list)
+        for text in sentences:
+            with self.subTest(text=text[:40]):
+                code, data = self.run_wrapper(text.encode("utf-8"), fake_piper())
+                self.assertEqual(code, 0)
+                self.assertIsNone(bench.check_wav(data))
+
+    def test_exactly_4000_characters_is_accepted(self):
+        code, data = self.run_wrapper(("ğ" * 4000).encode("utf-8"), fake_piper())
+        self.assertEqual(code, 0)
+        self.assertIsNone(bench.check_wav(data))
+
+    def test_hostile_text_never_raises(self):
+        def check(text):
+            raw = text.encode("utf-8", "surrogatepass")
+            bad = len(text) > 4000 or any("\ud800" <= ch <= "\udfff" for ch in text)
+            code, data = self.run_wrapper(raw, fake_piper())
+            self.assertEqual(code, 2 if bad else 0)
+            self.assertEqual(data == b"", bad)
+
+        each(self, HOSTILE_TEXT, check)
+
+
+class InputRefusalTests(WrapperCase):
+    def assert_refused(self, raw):
+        piper = fake_piper()
+        code, data = self.run_wrapper(raw, piper)
+        self.assertEqual(code, 2)
+        self.assertEqual(data, b"")
+        self.assertEqual(piper.PiperVoice.loads, [])  # refused before the model is touched
+
+    def test_empty_and_blank_stdin(self):
+        each(self, (b"", b"   ", b"\n\t\r\n"), self.assert_refused)
+
+    def test_more_than_4000_characters(self):
+        each(self, ("a" * 4001, "ğ" * 4001, "a" * 100_000), lambda text: self.assert_refused(text.encode("utf-8")))
+
+    def test_invalid_utf8(self):
+        each(self, (b"\xff", b"ab\xc3", b"\xc0\xaf", b"a\xed\xa0\x80b", "ş".encode("cp1254")), self.assert_refused)
+
+    def test_an_unreadable_stdin(self):
+        class Broken:
+            def read(self, size=-1):
+                raise OSError("closed")
+
+        class Text:
+            def read(self, size=-1):
+                return "text, not bytes"
+
+        each(self, (Broken(), Text()), self.assert_refused)
+
+    def test_the_read_is_bounded(self):
+        class Endless:
+            asked = []
+
+            def read(self, size=-1):
+                self.asked.append(size)
+                return b"a" * (16_001 if size < 0 else size)
+
+        stdin = Endless()
+        self.assert_refused(stdin)
+        self.assertEqual(stdin.asked, [16_001])
+
+
+class ModelRefusalTests(WrapperCase):
+    def assert_missing(self, piper):
+        code, data = self.run_wrapper("Merhaba".encode("utf-8"), piper)
+        self.assertEqual(code, 3)
+        self.assertEqual(data, b"")
+
+    def test_no_model(self):
+        (self.folder / "tr_TR-test.onnx").unlink()
+        (self.folder / "tr_TR-test.onnx.json").unlink()
+        self.assert_missing(fake_piper())
+
+    def test_two_models(self):
+        self.add_voice("tr_TR-other")
+        self.assert_missing(fake_piper())
+
+    def test_missing_sidecar(self):
+        (self.folder / "tr_TR-test.onnx.json").unlink()
+        self.assert_missing(fake_piper())
+
+    def test_a_folder_named_like_a_model_is_not_one(self):
+        (self.folder / "tr_TR-test.onnx").unlink()
+        (self.folder / "tr_TR-test.onnx").mkdir()
+        self.assert_missing(fake_piper())
+
+    def test_piper_missing(self):
+        self.assert_missing(None)  # None in sys.modules: import piper raises ImportError
+
+    def test_the_voice_does_not_load(self):
+        self.assert_missing(fake_piper(fail=True))
+
+    def test_a_result_that_is_not_pcm16_mono(self):
+        each(self, ({"channels": 2}, {"width": 1}), lambda bad: self.assert_missing(fake_piper(**bad)))
+
+
+class StaticTests(unittest.TestCase):
+    ALLOWED = {"io", "sys", "wave", "pathlib", "piper"}
+    WRITES = {"write_text", "write_bytes", "mkdir", "touch", "unlink", "rename", "replace", "rmdir"}
+
+    def setUp(self):
+        self.tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+
+    def calls(self):
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                yield node, func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+
+    def test_imports_only_stdlib_audio_and_piper(self):
+        found = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                found |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                found.add(node.module.split(".")[0])
+        self.assertLessEqual(found, self.ALLOWED)  # no socket, urllib, http, requests, subprocess or os
+        self.assertFalse(found & {"socket", "urllib", "http", "requests", "subprocess", "os"})
+
+    def test_never_writes_a_file_or_starts_a_process(self):
+        for node, name in self.calls():
+            self.assertNotIn(name, self.WRITES | {"__import__", "exec", "eval", "Popen", "system"})
+        names = {node.id for node in ast.walk(self.tree) if isinstance(node, ast.Name)}
+        self.assertFalse(names & {"environ", "getenv"})
+
+    def test_open_is_only_wave_on_memory(self):
+        def is_bytes_io(node):
+            return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "BytesIO" and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "io")
+
+        memory = {target.id for node in ast.walk(self.tree) if isinstance(node, ast.Assign) and is_bytes_io(node.value)
+                  for target in node.targets if isinstance(target, ast.Name)}
+        opens = [node for node, name in self.calls() if name == "open"]
+        self.assertEqual(len(opens), 2)  # one read of the result, one in-memory write for piper
+        for node in opens:
+            func, first = node.func, node.args[0]
+            self.assertIsInstance(func, ast.Attribute)  # no builtin open()
+            self.assertEqual((func.value.id, func.attr), ("wave", "open"))
+            self.assertTrue(is_bytes_io(first) or (isinstance(first, ast.Name) and first.id in memory))
+
+
+if __name__ == "__main__":
+    unittest.main()
