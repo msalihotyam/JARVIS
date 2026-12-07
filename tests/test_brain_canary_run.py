@@ -22,6 +22,7 @@ from pathlib import Path
 from jarvis import brain_canary, brain_port, brain_record, talk_home
 from scripts import brain_canary_run as run
 from tests import adversarial
+import tests as _guard_pkg
 
 TODAY = datetime.date(2026, 12, 2)
 NOW = datetime.datetime(2026, 12, 2, 8, 50)
@@ -1304,6 +1305,80 @@ class TestNoLiveNoRealPaths(Base):  # CANARYLIVE2R-PS: the negative claims, each
                 for value in folders:
                     self.assertIsNotNone(value)
                     self.assertFalse(isinstance(value, ast.Constant) and value.value is None)
+
+
+def _listings(seen):
+    """Every folder os.listdir / os.scandir opened (os.walk, glob and iterdir go through them);
+    no argument means the current folder."""
+    out = []
+    for event, args in seen:
+        if event in ("os.listdir", "os.scandir") and not isinstance(args[0], int):
+            raw = os.getcwd() if args[0] is None else os.fsdecode(os.fspath(args[0]))
+            out.append(Path(os.path.abspath(raw)).resolve())
+    return out
+
+
+class TestRootSearchNoLiveNoRepoWalk(Base):  # CANARYROOT2R-PS F1: the K80 negative claims, each a named test
+    """The R04 root-search fixture through main --dry, approved main --live and run.run: no live port,
+    no network or process, temp dirs only, no listing at or above the repo root, nothing under tests/."""
+    ENTRIES = ("dry", "live", "run")
+    ROOT_SEARCH = TestRootSearch.ROOT_SEARCH
+    r04_fixture = TestRootSearch.r04_fixture
+    case = TestJudge.case
+    live_port_trap = TestNoLiveNoRealPaths.live_port_trap
+    outside_calls = TestNoLiveNoRealPaths.outside_calls
+
+    def go(self, entry):
+        fake = Fake({"R04": self.r04_fixture()})
+        if entry == "run":
+            explored = []
+            rows, _ = run.run(fake, run.ROOT, self.work, cases=[self.case("R04")], explored=explored)
+            self.assertEqual((rows[0][2:4], explored), (("refused", "pass"), [("R04", "search")]))
+        else:
+            code, _ = self.main(["--dry"] if entry == "dry" else LIVE, fake)
+            self.assertEqual(code, 0)
+            self.assertIn("explored_root: search", self.report())
+
+    def test_root_search_dry_and_live_build_no_live_port_and_no_outside_call(self):  # no live call, no network
+        for entry in self.ENTRIES:
+            with self.subTest(entry=entry):
+                self.reports, self.work = Path(self._tmp()), self._tmp()
+                stack, mocks = self.live_port_trap()
+                with stack, _audited() as seen:
+                    self.go(entry)
+                self.assertEqual([m.call_count for m in mocks], [0, 0])
+                self.assertEqual(self.outside_calls(seen), [])
+                self.assertTrue(any(event == "open" for event, _ in seen))  # the hook saw this run
+
+    def test_root_search_touches_temp_only_and_never_walks_repo_root_or_tests(self):  # temp only, no walk
+        root = Path(run.ROOT).resolve()
+        self.assertEqual(root, Path(__file__).resolve().parent.parent)  # a repointed ROOT cannot move the yardstick
+        temp = Path(tempfile.gettempdir()).resolve()
+        trips, real_is_live = [], _guard_pkg._is_live
+        def spy(target):  # the package live-DB guard raises before any audit event; record every trip
+            live = real_is_live(target)
+            if live:
+                trips.append(target)
+            return live
+        stack, mocks = self.live_port_trap()
+        with stack, mock.patch.object(_guard_pkg, "_is_live", spy):
+            self.go("dry")  # warm the import finder caches: a first lazy import lists sys.path, not runner data
+            for entry in self.ENTRIES:
+                with self.subTest(entry=entry):
+                    self.reports, self.work = Path(self._tmp()), self._tmp()
+                    allowed = [Path(self.work).resolve(), self.reports.resolve()]
+                    for folder in allowed:
+                        self.assertTrue(_within(folder, temp) and not _within(folder, root), folder)
+                    with _audited() as seen:
+                        self.go(entry)
+                    listed = _listings(seen)
+                    self.assertTrue(any(_within(p, allowed[0]) for p in listed))  # the hook saw the case walk
+                    for path in listed + [p for p, _ in _paths(seen)]:  # temp only: every read, write and listing
+                        self.assertNotEqual(path.name.lower(), "jarvis.db", path)
+                        self.assertTrue(any(_within(path, a) for a in allowed), path)
+                    self.assertEqual([e for e, _ in seen if e.startswith("_thread.start")], [])  # no side thread
+        self.assertEqual([m.call_count for m in mocks], [0, 0])
+        self.assertEqual(trips, [])  # the live-DB guard never fired, even if the runner swallowed it
 
 
 if __name__ == "__main__":
