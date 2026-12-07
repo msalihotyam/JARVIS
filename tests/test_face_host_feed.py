@@ -55,10 +55,8 @@ class HostCase(unittest.TestCase):
     def start(self, root):
         """The real host over root, with in-process fakes for the store and the listener only (no feed factory)."""
         servers, lines, ticks = [], [], itertools.count(1000, 10)
-        calls = [0]
 
         def clock():
-            calls[0] += 1
             return float(next(ticks))
 
         def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
@@ -92,7 +90,12 @@ class HostCase(unittest.TestCase):
             return wire.decode_view(body)[2]
 
         return NS(host=host, svc=host._service._inner, lines=lines, ask=ask, key=key, remote_view=remote_view,
-                  clock=clock, calls=calls, root=root)
+                  clock=clock, root=root)
+
+    def settled(self, run):
+        """True once the first poll finished: "polls" counts at poll start, before the snapshot is published."""
+        counts = run.svc.feed_counters()
+        return counts["changes"] + counts["failures"] >= 1 or counts["polls"] >= 2
 
     def pano_lines(self, run):
         return [line for line in run.lines if line.startswith("pano:")]
@@ -114,25 +117,27 @@ class HostFeedTests(HostCase):
     def test_negative_the_host_built_service_polls_its_feed_on_the_host_clock(self):
         run = self.start(make_root(self))
         self.assertTrue(until(lambda: run.svc.feed_counters()["polls"] > 0))
-        before = run.calls[0]
-        run.svc._feed_clock()
-        self.assertEqual(before + 1, run.calls[0])  # the feed clock is the host's injected clock
+        self.assertIs(run.clock, run.svc._feed_clock)  # the host's injected clock, not a counter the worker also bumps
 
     def test_a2_a_broken_board_source_never_stops_the_host_and_says_nothing(self):
         for name, raw in BROKEN.items():
             with self.subTest(source=name):
                 run = self.start(make_root(self, board=raw))
-                self.assertTrue(until(lambda: run.svc.feed_counters()["polls"] > 0))
+                self.assertTrue(until(lambda: self.settled(run)))
                 self.assertEqual([], self.pano_lines(run))
-                self.assertEqual(([], []), lane_ids(run.remote_view().board))
+                view = run.remote_view()
+                self.assertEqual(["Beyin"], [row["part"] for row in view.remaining["rows"]])  # the poll published
+                self.assertEqual(([], []), lane_ids(view.board))
                 run.host.stop(5.0)
 
     def test_a2_a_directory_in_place_of_the_board_file_shows_no_board(self):
         root = make_root(self, board=None)
         (root / "build" / "pano" / ls.BOARD_NAME).mkdir()
         run = self.start(root)
-        self.assertTrue(until(lambda: run.svc.feed_counters()["polls"] > 0))
-        self.assertEqual(([], []), lane_ids(run.svc.view(port.LOCAL_DEVICE).board))
+        self.assertTrue(until(lambda: self.settled(run)))
+        view = run.svc.view(port.LOCAL_DEVICE)
+        self.assertEqual(["Beyin"], [row["part"] for row in view.remaining["rows"]])  # the poll published
+        self.assertEqual(([], []), lane_ids(view.board))
         self.assertEqual([], self.pano_lines(run))
 
     def test_a2_no_feed_says_exactly_one_pano_line_and_the_service_still_starts(self):
