@@ -33,36 +33,21 @@ TURN = "in:pc:c1-1"
 CONTROL = "in:pc:c1-2"  # unlinked and unanswered: the restart must requeue it, proving the path runs
 
 
-SKIP_DIRS = (".git", "build", "__pycache__", ".venv", "node_modules")
-CI_OUTPUTS = ("shard-summary.txt", "shard-report.json")  # the test runner rewrites these at the repo root
+GUARDED = ("talk", "data")  # the repo-root dirs the code under test must never write into
 
 
-def ours(rel, name, is_dir):
-    """False for what other processes legitimately write during a run; names compare case-blind (Windows)."""
-    low = name.lower()
-    if not is_dir:
-        return not (rel == "." and low in CI_OUTPUTS)
-    if low in SKIP_DIRS or low.endswith("_cache"):
-        return False
-    return not (rel == "." and low == "data") and (rel.lower(), low) != (".claude", "worktrees")
-
-
-def snapshot(root=ROOT):
-    """(rel path, size, mtime_ns) of each file we own, (rel path, -1, 0) of each dir we own."""
-    out = set()
-    for top, dirs, files in os.walk(root):
-        rel = os.path.relpath(top, root)
-        dirs[:] = [d for d in dirs if ours(rel, d, True)]
-        out.update((os.path.join(rel, d), -1, 0) for d in dirs)
-        for name in files:
-            if not ours(rel, name, False):
-                continue
-            try:
-                st = os.stat(os.path.join(top, name))
-            except OSError:
-                continue
-            out.add((os.path.join(rel, name), st.st_size, st.st_mtime_ns))
-    return out
+def snapshot(root=ROOT, temps=()):
+    """(repo, own): repo = {(name, mtime_ns or None when absent)} of each guarded dir, never a walk of the
+    repo (parallel test processes write under tests/ and the root meanwhile); own = rel paths of the files
+    under the temp roots this test made."""
+    repo = set()
+    for name in GUARDED:
+        try:
+            repo.add((name, os.stat(os.path.join(root, name)).st_mtime_ns))
+        except OSError:
+            repo.add((name, None))
+    own = {os.path.relpath(os.path.join(top, f), t) for t in temps for top, _dirs, files in os.walk(t) for f in files}
+    return repo, own
 
 
 class FakeRunner:
@@ -267,7 +252,7 @@ class JobCanaryTests(unittest.TestCase):
         return stop, got, puts
 
     def test_restart_does_not_resend_and_keeps_one_stop_note(self):
-        before, replies = snapshot(), talk_tg_out._replies(self.log.read())
+        (before, _own), replies = snapshot(), talk_tg_out._replies(self.log.read())
         self.stop_from_both_windows()
         self.svc.stop()
         self.runner.hold = False
@@ -288,7 +273,9 @@ class JobCanaryTests(unittest.TestCase):
         after = talk_tg_out._replies(log.read())
         self.assertEqual({k: after[k] for k in replies}, replies)
         self.assertEqual(set(after) - set(replies), {"reply:" + CONTROL[6:]})  # no reply for the stopped turn
-        self.assertEqual(snapshot(), before)  # acceptance 6
+        repo, own = snapshot(temps=(self.tmp,))
+        self.assertEqual(repo, before)  # acceptance 6: the repo-root talk/ and data/ are untouched
+        self.assertLessEqual({os.path.join("talk", "state", jr.STOPS_FILE), os.path.join("talk", LOG_NAME)}, own)
 
     def test_restart_with_a_damaged_stop_file_is_unknown_and_not_resent(self):
         self.stop_from_both_windows()
@@ -330,17 +317,18 @@ class Box:
         self.items.append(item)
 
 
-class SnapshotTests(unittest.TestCase):
-    """F1 (ORCH-JOBCANARY1): writes other processes own are not ours; a write into our tree is."""
+OLD_NS = 10**18  # 2001: a guarded dir is stamped with it, so any later entry change moves its mtime
+
+
+class RepoGuardTests(unittest.TestCase):
+    """JOBCANARY1FIX2: only an entry change in the repo-root talk/ or data/ is caught; other processes' writes are not."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for rel in ("jarvis/a.py", "scripts/a.py", "tests/a.py", "dev/a.py", "talk/a.txt", "data/a", "shard-summary.txt"):
+        for rel in ("jarvis/a.py", "tests/a.py", "tests/fixtures/old/x", "shard-summary.txt", "talk/a.txt", "data/a"):
             self.write(rel)
-        for rel in ("jarvis/sub", ".claude"):  # parents of excluded dirs are ours, so they exist before
-            (self.root / rel).mkdir()
 
     def write(self, rel, text="x"):
         path = self.root / rel
@@ -348,36 +336,48 @@ class SnapshotTests(unittest.TestCase):
         with open(path, "a", encoding="ascii") as handle:
             handle.write(text)
 
-    def check(self, rels, equal):
-        for rel in rels:
-            with self.subTest(rel):
-                before = snapshot(self.root)
-                self.write(rel, "grown")
-                (self.assertEqual if equal else self.assertNotEqual)(snapshot(self.root), before)
-
-    def test_ci_shard_outputs_at_the_root_are_not_ours(self):
-        self.check(("shard-summary.txt", "shard-report.json", "Shard-Report.JSON"), True)
-
-    def test_cache_dirs_at_any_depth_and_case_are_not_ours(self):
-        self.check((".ruff_cache/0/x", ".pytest_cache/v/lastfailed", ".mypy_cache/x", "X_CACHE/y",
-                    "tests/.pytest_cache/x", "jarvis/sub/foo_cache/x"), True)
-
-    def test_data_and_the_kept_exclusions_are_not_ours(self):
-        self.check(("data/talk/x.jsonl", "Data/y", "build/x", "jarvis/__pycache__/a.pyc", ".git/index",
-                    ".venv/x", "node_modules/x", ".claude/worktrees/other/x"), True)
-
-    def test_writes_into_our_tree_are_seen(self):
-        self.check(("jarvis/a.py", "scripts/b.py", "tests/b.py", "dev/b.py", "talk/state/job_stops.jsonl"), False)
-
-    def test_nested_shard_files_and_data_like_names_are_seen(self):
-        self.check(("tests/shard-summary.txt", "jarvis/shard-report.json", "jarvis/data/x", "data2/x", "database/x",
-                    "data.txt", "cache/x", "cachedir/x", "x_cache", ".claude/x", ".claude/worktreesx/y"), False)
-
-    def test_a_new_top_level_entry_is_seen(self):
-        self.check(("new.txt",), False)
+    def check(self, change, equal):
+        for name in GUARDED:  # re-stamped each time: two changes within one clock tick would share an mtime
+            if (self.root / name).exists():
+                os.utime(self.root / name, ns=(OLD_NS, OLD_NS))
         before = snapshot(self.root)
-        (self.root / "newdir").mkdir()
-        self.assertNotEqual(snapshot(self.root), before)
+        change()
+        (self.assertEqual if equal else self.assertNotEqual)(snapshot(self.root), before)
+
+    def test_a_new_or_removed_entry_in_root_talk_or_data_is_caught(self):
+        for name in GUARDED:
+            with self.subTest(name):
+                self.check(lambda: self.write(f"{name}/new.jsonl"), False)
+                self.check(lambda: (self.root / name / "new.jsonl").unlink(), False)
+                self.check(lambda: (self.root / name / "sub").mkdir(), False)
+
+    def test_an_absent_talk_or_data_created_is_caught(self):
+        for name in GUARDED:
+            with self.subTest(name):
+                shutil.rmtree(self.root / name)
+                self.assertIn((name, None), snapshot(self.root)[0])  # absent stays absent
+                self.check(lambda: self.write(f"{name}/x"), False)
+
+    def test_writes_elsewhere_in_the_repo_are_not_caught(self):
+        def churn():  # what parallel test processes and the runner do meanwhile
+            fixture = tempfile.TemporaryDirectory(dir=self.root / "tests" / "fixtures")
+            self.write(os.path.relpath(fixture.name, self.root) + "/talk/stt/talk.lock.guard")
+            fixture.cleanup()
+
+        for rel in ("tests/fixtures/tmp84vu3za3/talk/stt/talk.lock.guard", "shard-summary.txt", "shard-report.json",
+                    "jarvis/x", "tests/a.py", "talk.txt", "database/x", "newdir/talk/x"):
+            with self.subTest(rel):
+                self.check(lambda: self.write(rel, "grown"), True)
+        self.check(churn, True)
+        self.check(lambda: shutil.rmtree(self.root / "tests" / "fixtures" / "old"), True)
+
+    def test_own_lists_files_under_the_given_temp_roots_only(self):
+        self.write("t1/talk/state/s.jsonl")
+        self.write("t2/log.jsonl")
+        repo, own = snapshot(self.root, temps=(self.root / "t1", self.root / "t2"))
+        self.assertEqual(own, {os.path.join("talk", "state", "s.jsonl"), "log.jsonl"})
+        self.assertEqual({n for n, _ in repo}, set(GUARDED))
+        self.assertEqual(snapshot(self.root)[1], set())
 
 
 if __name__ == "__main__":
