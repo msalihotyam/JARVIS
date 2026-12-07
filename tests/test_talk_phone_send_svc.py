@@ -318,8 +318,12 @@ class PhoneHostTests(unittest.TestCase):
         self.assertEqual(getattr(got, "reason", None), "kanal kapalı")
         far = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=h.dev)
         self.assertEqual(getattr(far, "reason", None), "kanal kapalı")
-        # over HTTP no chip is drawn while K24 is off, so net_server's view check refuses first (not owned)
-        self.assertEqual(self.remote_send(h, key, aid).reason, "chip is not in this device's view")
+        # ATTINTAKE1R draws the turn's chip in the remote view, so over HTTP the service refuses
+        self.assertEqual(self.remote_send(h, key, aid).reason, "kanal kapalı")
+        # a chip in no row of this device's view is still refused by net_server before the service
+        other = add(host._attach, name="other.txt", bind=False)
+        self.assertIsNone(self.chip(self.remote_view(h, key)[0], other))
+        self.assertEqual(self.remote_send(h, key, other).reason, "chip is not in this device's view")
         self.assertEqual(self.client.calls, [])
         self.assertEqual(host._attach.get(aid).phone, "")
 

@@ -18,7 +18,7 @@ class HostTgTest(unittest.TestCase):
         no_socket(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root, self.log, self.lines, self.seen, self.made = Path(tmp.name), [], [], [], []
+        self.root, self.log, self.lines, self.seen, self.made, self.roots = Path(tmp.name), [], [], [], [], []
         self.stepped = threading.Event()
         (self.root / "talk" / "state").mkdir(parents=True)
 
@@ -37,7 +37,8 @@ class HostTgTest(unittest.TestCase):
             if block is not None:
                 block.wait(10.0)
         parts, _ = fakes(self.log, service=service, secret_reader=reader, phone_step=phone_step, phone_interval=0.01)
-        def make(getter, chat):
+        def make(getter, chat, store_root=None):
+            self.roots.append(store_root)
             return self.client(getter, chat, **client_kw)
         with mock.patch("jarvis.talk_tg_wire.telegram_client.TelegramClient", make):
             host = service_host.build(self.root, cfg, parts)
@@ -84,6 +85,7 @@ class HostTgTest(unittest.TestCase):
         self.assertIs(type(self.seen[0]), service_host._Inbox)
         self.assertIn("telegram: on", self.lines)
         self.assertEqual((reader.targets, len(self.made)), (["telegram-bot"], 1))
+        self.assertEqual(self.roots, [str(self.root / "data" / "talk_attachments")])  # upload stays inside the store
         self.assertEqual(host.status()["telegram"], "on")
         self.assertNotIn(SECRET, repr(self.lines) + repr(host.status()))
         self.assertTrue(self.stepped.wait(5.0))
