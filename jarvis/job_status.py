@@ -79,11 +79,18 @@ class JobCard:
 
 
 _DROPPED = ("Cc", "Cf", "Cs", "Co", "Cn")
+# K73: the removed set adds every non-Zs whitespace (Zl, Zp); with Cc that is tab and VT too.
+_REMOVED = _DROPPED + ("Zl", "Zp")
 
 
 def _canon(text):
-    """The one canonical view: breaks kept as they are, every other control/format/surrogate/private/unassigned char dropped."""
+    """The break-kept view: breaks kept as they are, every other control/format/surrogate/private/unassigned char dropped."""
     return "".join(ch for ch in text if _BREAKS.fullmatch(ch) or unicodedata.category(ch) not in _DROPPED)
+
+
+def _removed(text):
+    """The canonical removed view: every _REMOVED char gone, so a secret word split by tab, VT or a break joins."""
+    return "".join(ch for ch in text if unicodedata.category(ch) not in _REMOVED)
 
 
 def _clean(text):
@@ -125,11 +132,15 @@ def _texts(values, redact):
 
 
 def _card_text(value, redact) -> Optional[str]:
-    """Card-safe form of one text field; None when empty or not text. Idempotent on its own output.
+    """Card-safe form of one text field; None when empty or not text. Idempotent on its own output, except a
+    cut output whose ELLIPSIS form the redactor holds: that is hidden on a re-run (fail closed; an ELLIPSIS
+    in the input cannot be told from the cut's own).
 
     Every shown char comes from raw; raw keeps the breaks and dropped chars redact
-    holds on, the marked view its breaks as hidden chars, the cleaned text has the
-    joins cleaning makes, the final text the cut. Any hold hides the whole field.
+    holds on, the marked view its breaks as hidden chars, the removed view the joins
+    any removed char makes, the cleaned text the joins cleaning makes, the final
+    text the cut (without the added ELLIPSIS, which is not text). Any hold hides the
+    whole field.
     """
     if not isinstance(value, str):
         return None
@@ -137,13 +148,14 @@ def _card_text(value, redact) -> Optional[str]:
     text = _clean(raw[:SHOW_WINDOW])
     if not text:
         return None
-    if any(_held(view, redact) for view in (raw, raw.translate(_MARK), _canon(raw), _clean(raw))):
+    added = ""
+    if any(_held(view, redact) for view in (raw, raw.translate(_MARK), _canon(raw), _removed(raw), _clean(raw))):
         return SECRET_LINE
-    linked = _linked(text)
-    text = _cut(text)
-    if not text.startswith(NOT_CLICKABLE) and (linked or _linked(text)):  # the cut can make a link shape
-        text = _cut(NOT_CLICKABLE + text)
-    return SECRET_LINE if _held(text, redact) else text
+    if not text.startswith(NOT_CLICKABLE) and (_linked(text + added) or _linked(_cut(text + added))):
+        text = NOT_CLICKABLE + text  # the cut can make a link shape
+    if len(text + added) > FIELD_LIMIT:
+        text, added = text[: FIELD_LIMIT - 1], ELLIPSIS
+    return SECRET_LINE if _held(text, redact) else text + added
 
 
 def _verified(evidence) -> Optional[Evidence]:

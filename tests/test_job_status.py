@@ -2,6 +2,8 @@
 
 import ast
 import pathlib
+import re
+import sys
 import unicodedata
 import unittest
 from types import SimpleNamespace
@@ -428,6 +430,99 @@ class InjectedRedactTests(unittest.TestCase):
             for name in job_status.TEXT_FIELDS:
                 self.assertEqual(card[name] == SECRET_LINE, held)
         each(self, values, check)
+
+
+# K73: every Cc and every non-Zs whitespace, generated over the whole range (no hand list).
+_REMOVED_CHARS = tuple(chr(c) for c in range(sys.maxunicode + 1) if unicodedata.category(chr(c)) == "Cc"
+                       or (chr(c).isspace() and unicodedata.category(chr(c)) != "Zs"))
+_REMOVED_SET = frozenset(_REMOVED_CHARS)
+_KEYWORDS = talk_redact._WORDS + ("şifre",)  # the secret words main's redactor recognises
+
+
+def _blind(text):
+    """main's redactor, blind to any text still holding a removed char: only the card's joined view can hold."""
+    if _REMOVED_SET.intersection(text):
+        return talk_redact.RedactResult(text, False, ())
+    return talk_redact.redact(text)
+
+
+def _keyword_fake(text):
+    """A redactor that flags only a whole secret word right before ':' or '='."""
+    return talk_redact.RedactResult(text, re.search(r"(password|token|secret|şifre)\s*[:=]", text) is not None, ())
+
+
+class K73RemovedSetTests(unittest.TestCase):
+    """K73: tab, VT and every other Cc or non-Zs whitespace is removed in the canonical view."""
+
+    F1 = tuple(form.replace("|", join) for form in ("pass|word: hunter2", "to|ken=abc123def", "sec|ret: hunter2",
+                                                     "şif|re: hunter2") for join in ("\t", "\x0b"))
+
+    def test_removed_set_is_generated(self):
+        for ch in ("\t", "\x0b", "\n", "\x00", "\x7f", "\x9f", " ", " "):
+            self.assertIn(ch, _REMOVED_SET)
+        self.assertNotIn(" ", _REMOVED_SET)
+        self.assertNotIn("　", _REMOVED_SET)
+
+    def test_f1_tab_or_vt_inside_a_secret_word_hidden(self):
+        def check(value):
+            self.assertEqual(_build_card({"next_step": value}, None, _keyword_fake).as_dict(), {"next_step": SECRET_LINE})
+            self.assertEqual(_build_card({"next_step": value}, None, _blind).as_dict(), {"next_step": SECRET_LINE})
+            self.assertEqual(_one(value), SECRET_LINE)
+        each(self, self.F1, check)
+
+    def test_f3_parity_every_removed_char_inside_every_keyword(self):
+        held, misses = 0, []
+        for word in _KEYWORDS:
+            for at in range(1, len(word)):
+                for ch in _REMOVED_CHARS:
+                    text = word[:at] + ch + word[at:] + ": hunter2"
+                    telegram = talk_redact.redact(text)
+                    if isinstance(telegram, talk_redact.RedactResult) and not telegram.flagged:
+                        continue
+                    held += 1
+                    for redact in (talk_redact.redact, _blind):
+                        if job_status._card_text(text, redact) != SECRET_LINE:
+                            misses.append((text, redact.__name__))
+        self.assertGreater(held, 1000)
+        self.assertEqual(misses, [])
+        for text in ("pass\tword: hunter2", "api\x1fkey: hunter2", "coo kie: hunter2", "pa\x85rola: hunter2"):
+            self.assertEqual(_build_card({n: text for n in job_status.TEXT_FIELDS}, None, _blind).as_dict(),
+                             {n: SECRET_LINE for n in job_status.TEXT_FIELDS})
+
+    def test_k58_clean_turkish_text_with_tab_or_line_break_shown(self):
+        pairs = (("bugün\tdeploy\nyarın test", "bugün deploy yarın test"),
+                 ("Testler\tgeçti\nyarın deploy", "Testler geçti yarın deploy"),
+                 ("Çalışma\tbitti\r\nöğle arası", "Çalışma bitti öğle arası"),
+                 ("dep\tloy\x0bsonra", "dep loy sonra"))
+        each(self, pairs, lambda pair: self.assertEqual(_one(pair[0]), pair[1]))
+        each(self, pairs, lambda pair: self.assertEqual(_build_card({"next_step": pair[0]}, None, _blind).next_step, pair[1]))
+
+
+class K73CutDecisionTests(unittest.TestCase):
+    """F2: the final hold check runs on the cut text without the added ELLIPSIS."""
+
+    VALUE = "x" * 269 + " tokenizer works"
+
+    def test_f2_added_ellipsis_does_not_change_the_decision(self):
+        self.assertIs(talk_redact.redact(self.VALUE).flagged, False)
+        shown = "x" * 269 + " tokenizer" + ELLIPSIS
+        self.assertEqual(job_status._card_text(self.VALUE, talk_redact.redact), shown)
+        self.assertEqual(len(shown), FIELD_LIMIT)
+        # the one idempotence exception: the redactor holds the shown text's ELLIPSIS form, so a re-run
+        # (as_dict re-checks the built field) hides it, fail closed
+        self.assertEqual(job_status._card_text(shown, talk_redact.redact), SECRET_LINE)
+        self.assertEqual(_one(self.VALUE), SECRET_LINE)
+
+    def test_input_ellipsis_is_text(self):
+        for value in ("x" * 271 + "password…", "b" + "a " * 135 + "my token…", "x" * 270 + " tokenabc…"):
+            with self.subTest(value=value[-12:]):
+                self.assertEqual(len(value), FIELD_LIMIT)
+                self.assertIsNot(talk_redact.redact(value).flagged, False)
+                self.assertEqual(_one(value), SECRET_LINE)
+
+    def test_cut_text_secret_still_held(self):
+        self.assertEqual(_one("x" * 270 + " password: hunter2"), SECRET_LINE)
+        self.assertEqual(_one("x" * 258 + " AKIA" + "A" * 16 + "BC"), SECRET_LINE)
 
 
 class StaticTests(unittest.TestCase):
