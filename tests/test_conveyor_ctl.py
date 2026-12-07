@@ -323,5 +323,48 @@ class CtlTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in self.snapshot().items() if not k.endswith("ctl_seen.jsonl")}, before)
 
 
+class StopSliceTests(unittest.TestCase):
+    """CONVSTOPSLICE1: stop_slice goes to the stop(sid) callback; reducing, never gated."""
+    setUp, req, tick, one = CtlTests.setUp, CtlTests.req, CtlTests.tick, CtlTests.one
+
+    def stop_tick(self, stop, gates=None):
+        return ctl.tick(self.root, NOW, gates or (lambda: dict(OPEN)), stop=stop)
+
+    def test_without_callback_not_supported(self):
+        self.req("stop_slice", slice="A")
+        self.assertEqual(self.one()["reason"], "not_supported")
+
+    def test_callback_words(self):
+        seen = []
+        for ret, want in ((None, ("applied", None)), ("not_running", ("refused", "not_running")),
+                          ("not_stoppable", ("refused", "not_stoppable")), ("stop_failed", ("refused", "stop_failed"))):
+            self.req("stop_slice", slice="A")
+            out = self.stop_tick(lambda sid, r=ret: seen.append(sid) or r)
+            self.assertEqual([(r["action"], r["result"], r["reason"]) for r in out], [("stop_slice", *want)], ret)
+        self.assertEqual(seen, ["A"] * 4)
+
+    def test_hostile_returns_and_raises_are_stop_failed(self):
+        for v in adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS + (0, False, "", ["not_running"]):
+            with self.subTest(v=repr(v)[:40]):
+                self.req("stop_slice", slice="A")
+                self.assertEqual(self.stop_tick(lambda sid, v=v: v)[0]["reason"], None if v is None else "stop_failed")
+        for exc in (OSError("x"), ValueError("x"), RuntimeError("x"), KeyError("x")):
+            self.req("stop_slice", slice="A")
+
+            def boom(sid, e=exc):
+                raise e
+            self.assertEqual(self.stop_tick(boom)[0]["reason"], "stop_failed")
+
+    def test_accepted_paused_by_other_breaker_usage_pace_never_gated(self):
+        self.pause.write_text("bot: usage")
+        for g in ({"breaker": True}, {"usage_hold": True, "usage": 99}, {"pace_closed": True}):
+            gates = mock.Mock(return_value={**OPEN, **g})
+            self.req("stop_slice", slice="A")
+            r = self.stop_tick(lambda sid: None, gates=gates)[0]
+            self.assertEqual((r["result"], r["reason"]), ("applied", None), g)
+            gates.assert_not_called()
+        self.assertEqual(self.pause.read_text(), "bot: usage")
+
+
 if __name__ == "__main__":
     unittest.main()

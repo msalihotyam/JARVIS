@@ -105,7 +105,7 @@ def _gate(root, gates):
     return None
 
 
-def _apply(req, root, gates, queued):
+def _apply(req, root, gates, queued, stop=None):
     """None (applied) or the refusal reason for one parsed request."""
     base = root / "build" / "conveyor"
     pause = base / "PAUSE"
@@ -152,8 +152,14 @@ def _apply(req, root, gates, queued):
             pace["max_lanes"] = target  # the only pace key reachable from the window (B1)
             _rewrite(path, raw, pace)
         return None
-    if req.action == "stop_slice":
-        return "not_supported"  # v1: no lane-stop path that returns the slice to the queue held
+    if req.action == "stop_slice":  # reducing: no gate, no PAUSE check
+        if stop is None:
+            return "not_supported"
+        try:
+            why = stop(req.slice)
+        except Exception:
+            return "stop_failed"
+        return why if why in (None, "not_running", "not_stoppable") else "stop_failed"
     path = base / "backlog.json"
     try:
         raw = path.read_bytes()
@@ -231,19 +237,21 @@ def _ledger(path):
     return out
 
 
-def tick(root, now, gates, *, queued=lambda sid: True):
+def tick(root, now, gates, *, queued=lambda sid: True, stop=None):
     """One round: apply at most MAX_PER_ROUND new requests; returns the receipts written. Never raises.
 
     gates() -> {"breaker", "usage", "usage_hold", "pace_closed"} is called only when a request would
-    raise the pace (resume, more lanes); queued(sid) says whether a backlog slice is in the ready queue.
+    raise the pace (resume, more lanes); queued(sid) says whether a backlog slice is in the ready queue;
+    stop(sid) -> None (stopped, requeued held) | "not_running" | "not_stoppable" | "stop_failed"
+    (anything else or a raise: "stop_failed"). Without stop, stop_slice is "not_supported".
     """
     try:
-        return _tick(Path(root), now, gates, queued)
+        return _tick(Path(root), now, gates, queued, stop)
     except Exception:
         return []
 
 
-def _tick(root, now, gates, queued):
+def _tick(root, now, gates, queued, stop=None):
     folder = root / "talk" / "state" / conv_request.FOLDER
     try:
         if conv_request._linked(os.lstat(folder)):
@@ -283,7 +291,7 @@ def _tick(root, now, gates, queued):
         if why is None:
             req, action = action, action.action
             try:
-                why = _apply(req, root, gates, queued)
+                why = _apply(req, root, gates, queued, stop)
             except Exception:
                 why = "io"
         rec = {"id": stem, "action": action, "result": "refused" if why else "applied", "reason": why,

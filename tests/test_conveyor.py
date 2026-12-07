@@ -13894,6 +13894,76 @@ class TestCtlApply(Base):
         slices[0].pop("held")
         self.assertNotEqual(self.c.pick_slice(slices, {}, set())[1]["A"], "held: window")
 
+    def test_stop_slice_stops_requeues_held_and_release_redispatches(self):
+        """CONVSTOPSLICE1: stop once, held true (CRLF kept), worktree kept, ungated; release dispatches again."""
+        self.backlog({"id": "A"}, {"id": "B", "held": True})
+        path = self.base / "backlog.json"
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        crlf = lambda o: (json.dumps(o, indent=2, ensure_ascii=False) + "\n").replace("\n", "\r\n").encode()  # noqa: E731
+        path.write_bytes(crlf(obj))
+        self.c.pass_once()
+        old = self.lanes()["A"]["id"]
+        wt = self.root / ".claude" / "worktrees" / "A"
+        wt.mkdir(parents=True, exist_ok=True)
+        (wt / "keep.txt").write_text("x", encoding="utf-8")
+        (self.base / "PAUSE").write_text("bot: x", encoding="utf-8")
+        self.c.breaker = {"reason": "x", "since": self.t}
+        self.c.usage_hold = True
+        n = len(self.fake.calls)
+        self.ctl_req(1, "stop_slice", slice="A")
+        ctl = importlib.import_module("conveyor_ctl")  # the module ctl_tick imports locally
+        with mock.patch.object(ctl, "_gate", side_effect=AssertionError("gated")) as gate:
+            out = self.c.ctl_tick()
+        gate.assert_not_called()
+        self.assertEqual([(r["result"], r["reason"]) for r in out], [("applied", None)])
+        stops = [c for c in self.fake.calls[n:] if "stop" in list(c)]
+        self.assertEqual(len(stops), 1)
+        self.assertIn(old, list(stops[0]))
+        obj["slices"][0]["held"] = True
+        self.assertEqual(path.read_bytes(), crlf(obj))
+        self.assertTrue((wt / "keep.txt").exists())
+        self.assertEqual(self.lanes()["A"]["id"], old)
+        self.assertTrue(self.lanes()["A"]["window_stopped"])
+        ev = [e for e in self.events() if e.get("event") == "stop_slice"]
+        self.assertEqual([(e["lane"], e["id"], e["rc"]) for e in ev], [("A", old, 0)])
+        self.assertIn("worktree", ev[0])
+        self.assertFalse(self.c.find_report("A"))
+        (self.base / "PAUSE").unlink()
+        self.c.breaker = None
+        self.c.usage_hold = False
+        self.t += 7200
+        n = len(self.fake.calls)
+        self.c.pass_once()  # held: not re-dispatched, respawned, stopped or removed
+        self.assertEqual(self.lanes()["A"]["id"], old)
+        self.assertFalse([c for c in self.fake.calls[n:] if {"stop", "rm", "--bg"} & set(map(str, c))])
+        self.assertTrue((wt / "keep.txt").exists())
+        self.ctl_req(2, "release_slice", slice="A")
+        self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        self.c.pass_once()
+        self.assertNotEqual(self.lanes()["A"]["id"], old)
+        self.assertIn(old, self.lanes()["A"].get("prev_ids", []))
+
+    def test_stop_slice_refusals_leave_backlog_and_lane(self):
+        """CONVSTOPSLICE1: not_running / not_stoppable never call stop; a failed stop keeps held and the lane."""
+        self.backlog({"id": "A"}, {"id": "B"}, {"id": "INT-TRAIN1"})
+        self.c.save_lanes({"A": {"id": "a1", "slice": True, "worktree": "wA"},
+                           "INT-TRAIN1": {"id": "t1", "slice": True, "worktree": "wT"}})
+        path = self.base / "backlog.json"
+        before, lanes0 = path.read_bytes(), self.lanes()
+        self.ctl_req(1, "stop_slice", slice="B")
+        self.ctl_req(2, "stop_slice", slice="INT-TRAIN1")
+        with mock.patch.object(self.c, "run", side_effect=AssertionError("stop called")) as run:
+            out = self.c.ctl_tick()
+        self.assertEqual([r["reason"] for r in out], ["not_running", "not_stoppable"])
+        run.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+        for k, kw in ((3, {"return_value": (1, "x")}), (4, {"side_effect": OSError("boom")})):
+            self.ctl_req(k, "stop_slice", slice="A")
+            with mock.patch.object(self.c, "run", **kw):
+                self.assertEqual(self.c.ctl_tick()[0]["reason"], "stop_failed")
+            self.assertIs(json.loads(path.read_text(encoding="utf-8"))["slices"][0]["held"], True)
+            self.assertEqual(self.lanes(), lanes0)
+
 
 if __name__ == "__main__":
     unittest.main()

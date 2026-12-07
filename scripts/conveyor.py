@@ -2241,16 +2241,55 @@ class Conveyor:
         import conveyor_ctl
         lanes = None
 
-        def queued(sid):  # ready queue: not running and not finished
+        def get():
             nonlocal lanes
             if lanes is None:
-                lanes = self.load_lanes()
-            return sid not in lanes and not self.find_report(sid)
+                lanes = self.lanes_unsaved if self.lanes_unsaved is not None else self.load_lanes()
+            return lanes
+
+        def queued(sid):  # ready queue: not running and not finished (a window-stopped lane is queued)
+            ls = get()
+            return (sid not in ls or bool(ls[sid].get("window_stopped"))) and not self.find_report(sid)
+
+        def stop(sid):
+            """CONVSTOPSLICE1: held true on the backlog slice FIRST, then stop the session; the worktree stays."""
+            ls = get()
+            ln = ls.get(sid)
+            if self.lanes_bad or not isinstance(ln, dict) or ln.get("finished"):
+                return "not_running"
+            if ln.get("slice") is not True or ln.get("worker") or lane_type(sid) != "code" or TRAIN_RE.match(sid):
+                return "not_stoppable"  # INT-TRAIN*, chain/review/fix lanes, codex/jules/api workers
+            path = self.root / "build" / "conveyor" / "backlog.json"
+            try:
+                raw = path.read_bytes()
+                blob = json.loads(raw.decode("utf-8-sig"))
+            except (OSError, ValueError):
+                return "stop_failed"
+            s = next((x for x in (blob.get("slices") if isinstance(blob, dict) else None) or []
+                      if isinstance(x, dict) and x.get("id") == sid), None)
+            if s is None:
+                return "not_stoppable"  # not a backlog slice
+            if s.get("held") is not True:
+                s["held"] = True
+                try:
+                    conveyor_ctl._rewrite(path, raw, blob)
+                except OSError:
+                    return "stop_failed"
+            try:
+                rc, _ = self.run(["stop", ln["id"]])
+            except Exception as e:
+                rc = type(e).__name__
+            self.event("stop_slice", lane=sid, id=ln["id"], rc=rc, worktree=ln.get("worktree"))
+            if rc != 0:
+                return "stop_failed"  # held stays; the lane entry is untouched
+            ln.update(finished=True, window_stopped=int(self.now()))  # never tracked, respawned or cleaned
+            self.save_lanes(ls)
+            return None
 
         def gates():  # only asked when a request would raise the pace
             return {"breaker": bool(self.breaker), "usage": self.usage, "usage_hold": bool(self.usage_hold),
                     "pace_closed": not self.max_lanes or self.pace_gate(self.load_lanes(), "opus") is not None}
-        return conveyor_ctl.tick(self.root, int(self.now()), gates, queued=queued)
+        return conveyor_ctl.tick(self.root, int(self.now()), gates, queued=queued, stop=stop)
 
     def find_report(self, name, since=0.0, cwd=None):
         """Newest <name>.md with a STATUS line, written at/after `since`, in the
@@ -3473,6 +3512,8 @@ class Conveyor:
         for name, ln in lanes.items():
             if ln.get("worker") in ("codex", "jules", "api"):
                 continue  # codex_track / jules_track / api_track
+            if ln.get("window_stopped"):
+                continue  # CONVSTOPSLICE1: stopped by the window, requeued held; never respawned
             a = by_id.get(ln["id"])
             state = "missing" if a is None else a.get("state") or a.get("status") or "unknown"
             alive = a is not None and "pid" in a
@@ -5510,7 +5551,7 @@ class Conveyor:
         """N6-WIRE2FIX3: pick_slice's per-slice gates, in its order, shared with n6_take: the
         view state that holds s back, or None (only pick_slice's n6_lease/ready remain)."""
         sid = s["id"]
-        if sid in lanes:
+        if sid in lanes and not lanes[sid].get("window_stopped"):  # CONVSTOPSLICE1: back in the queue
             ln = lanes[sid]
             return "ci_pending" if ln.get("status") == CI_PENDING else \
                 ln.get("status") or ("finished" if ln.get("finished") else "running")
@@ -8010,7 +8051,7 @@ class Conveyor:
                 done += 1
                 self.beat()
                 self.release_preserved(name, ln, pv)
-            if (not ln.get("finished") or "preserved" in ln or name in attention_ids
+            if (not ln.get("finished") or "preserved" in ln or "window_stopped" in ln or name in attention_ids
                     or (c and self.now() < c.get("retry_ts", float("inf")))):
                 continue
             self.beat()  # each removal is several slow CLI calls
