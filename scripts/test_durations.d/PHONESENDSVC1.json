@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_talk_phone_send_svc.PhoneSendTests": 1.0}}
+{"version": 1, "classes": {"tests.test_talk_phone_send_svc.PhoneSendTests": 1.0, "tests.test_talk_phone_send_svc.PhoneHostTests": 1.0}}

@@ -563,8 +563,9 @@ def phone_recover(index, delivery_log):
         return 0
     done = 0
     for line in lines if type(lines) in (list, tuple) else ():
-        key = line.get("key") if type(line) is dict else None
-        aid = line.get("attachment_id")
+        if type(line) is not dict:  # a foreign log line is skipped, never the whole recovery
+            continue
+        key, aid = line.get("key"), line.get("attachment_id")
         if type(key) is not str or not key.startswith(PHONE_KEY) or len(key) > 256 or type(aid) is not str:
             continue
         rec = index.get(aid)

@@ -6,8 +6,12 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 from jarvis import talk_attach_index, talk_tg_wire, telegram_client
+from jarvis.face import port, service_config, service_host, wire
+from tests.test_face_net_server import Harness, req
+from tests.test_face_service_host import Brain, _no_home_dictation, _no_tts, until
 
 NOW = 1_800_000_000.0
 TOKEN = "123456:SECRET-TOKEN-VALUE"
@@ -143,6 +147,215 @@ class PhoneSendTests(unittest.TestCase):
         for value in (None, "", "x" * 5000, "../etc/passwd", 7, b"\x00", "in:pc:e1"):
             self.assertFalse(callable(wired["phone"](value)))
         self.assertEqual(tg["client"].calls, [])
+
+
+class Gate(Client):
+    """A client whose upload waits for release(), so "sending" can be seen in a view."""
+
+    def __init__(self, answer=None):
+        super().__init__(answer)
+        self.entered, self.go = threading.Event(), threading.Event()
+
+    def upload(self, *args):
+        self.entered.set()
+        self.go.wait(10)
+        return super().upload(*args)
+
+
+class TgInbox:
+    def take(self, _limit):
+        return []
+
+    def close(self):
+        pass
+
+
+def _store():
+    return NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+              save=lambda _key: None, save_address=lambda *_a: None)
+
+
+def _serve(*_a, **_k):
+    listening = threading.Event()
+    listening.set()
+    return NS(listening=listening, stop=lambda *_a: "stopped")
+
+
+class PhoneHostTests(unittest.TestCase):
+    """PHONESENDSVC1FIX: the host-built service (service_host.build, fake Telegram, no socket), driven from
+    the local window (port.LOCAL_DEVICE) and from a paired remote device through the net_server Harness."""
+
+    def host(self, k24=True, client=None, root=None, log=None):
+        if root is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            root = Path(tmp.name)
+        self.client = client if client is not None else Client()
+        self.log = log if log is not None else Log()
+        ticks = iter(range(10 ** 9))
+        tg = {"client": self.client, "tg_inbox": TgInbox(), "delivery_log": self.log, "chat_id": 4242,
+              "redact": lambda text: str(text).replace(TOKEN, "<redacted>")}
+        parts = {"store": _store, "brain": Brain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+                 "serve": _serve, "server_options": {}, "dictation": _no_home_dictation, "tts": _no_tts,
+                 "telegram": lambda *_a: tg, "phone_step": lambda *_a, **_k: None}
+        self.said = []
+        host = service_host.build(root, service_config.ServiceConfig(telegram_enabled=k24), parts)
+        self.assertIsNone(host.start(self.said.append))
+        self.addCleanup(host.stop, 5.0)
+        return host, root
+
+    def sent_chip(self, host):
+        """One PC turn through the service, then a file bound to it; the attachment id once a view shows it."""
+        svc = host._service
+        self.assertEqual(type(svc.send({"name": "send_text", "text": "hi"}, device=port.LOCAL_DEVICE)),
+                         port.Command)
+        def rows():
+            return [r for r in svc.view(port.LOCAL_DEVICE).rows if str(r.entry_id).startswith("in:pc:")]
+        self.assertTrue(until(rows))
+        aid = add(host._attach, bind=False)
+        host._attach.bind(port.LOCAL_DEVICE, rows()[0].entry_id)
+        svc._inner._phone_redraw()  # a bind outside the service: redraw as the send path does
+        return aid
+
+    def remote(self, host):
+        h = Harness(self, service=host._service)
+        h.dev, key = h.pair("nitro")
+        return h, key
+
+    def remote_view(self, h, key):
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        return wire.decode_view(body)[2], body
+
+    def remote_send(self, h, key, aid):
+        raw = wire.encode_command(port.Command(name="attachment_to_phone", attachment_id=aid))
+        status, body = h.ask(req("POST", "/command", raw, key))
+        return wire.decode_command_response(body)[0]
+
+    @staticmethod
+    def chip(view, aid):
+        return next((c for r in view.rows for c in r.chips if c.attachment_id == aid), None)
+
+    def test_k24_on_both_windows_one_upload_sending_then_sent(self):
+        host, _root = self.host(client=Gate())
+        aid = self.sent_chip(host)
+        h, key = self.remote(host)
+        local = host._service.view(port.LOCAL_DEVICE)
+        far = self.remote_view(h, key)[0]
+        self.assertIs(local.phone_ready, True)
+        self.assertIs(far.phone_ready, True)
+        self.assertEqual(self.chip(far, aid).phone, "")
+        self.assertIsNone(self.remote_send(h, key, aid))
+        self.assertTrue(self.client.entered.wait(5))
+        self.assertEqual(self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone, "sending")
+        self.assertEqual(self.chip(self.remote_view(h, key)[0], aid).phone, "sending")
+        again = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=port.LOCAL_DEVICE)
+        self.assertEqual(getattr(again, "reason", None), "already")
+        self.client.go.set()
+        self.assertTrue(until(lambda: self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone == "sent"))
+        self.assertEqual(self.chip(self.remote_view(h, key)[0], aid).phone, "sent")
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_local_window_sends_once(self):
+        host, _root = self.host()
+        aid = self.sent_chip(host)
+        got = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=port.LOCAL_DEVICE)
+        self.assertEqual(type(got), port.Command)
+        self.assertTrue(until(lambda: self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone == "sent"))
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_k24_off_not_ready_and_refused_without_upload(self):
+        host, _root = self.host(k24=False)
+        aid = self.sent_chip(host)
+        h, key = self.remote(host)
+        self.assertIs(host._service.view(port.LOCAL_DEVICE).phone_ready, False)
+        self.assertIs(self.remote_view(h, key)[0].phone_ready, False)
+        got = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=port.LOCAL_DEVICE)
+        self.assertEqual(getattr(got, "reason", None), "kanal kapalı")
+        far = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=h.dev)
+        self.assertEqual(getattr(far, "reason", None), "kanal kapalı")
+        # over HTTP no chip is drawn while K24 is off, so net_server's view check refuses first (not owned)
+        self.assertEqual(self.remote_send(h, key, aid).reason, "chip is not in this device's view")
+        self.assertEqual(self.client.calls, [])
+        self.assertEqual(host._attach.get(aid).phone, "")
+
+    def test_race_local_and_remote_one_upload(self):
+        host, _root = self.host(client=Gate())
+        aid = self.sent_chip(host)
+        h, key = self.remote(host)
+        start, got = threading.Barrier(2), {}
+
+        def local():
+            start.wait(5)
+            got["local"] = host._service.send({"name": "attachment_to_phone", "attachment_id": aid},
+                                              device=port.LOCAL_DEVICE)
+
+        def far():
+            start.wait(5)
+            got["remote"] = self.remote_send(h, key, aid)
+        threads = [threading.Thread(target=local), threading.Thread(target=far)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.client.go.set()
+        self.assertTrue(until(lambda: host._attach.get(aid).phone == "sent"))
+        refused = [g for g in got.values() if type(g) is port.Refusal]
+        self.assertEqual(len(refused), 1, got)
+        self.assertIn(refused[0].reason, ("already", "already_on_phone"))
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(len([r for r in self.log.rows if r.get("kind") == "attempt"]), 1)
+
+    def test_upload_fails_chip_failed_one_attempt_no_retry(self):
+        host, _root = self.host(client=Client(answer="boom"))
+        aid = self.sent_chip(host)
+        h, key = self.remote(host)
+        self.assertIsNone(self.remote_send(h, key, aid))
+        self.assertTrue(until(lambda: self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone == "failed"))
+        self.assertEqual(self.chip(self.remote_view(h, key)[0], aid).phone, "failed")
+        host._service._inner._phone_redraw()
+        self.assertEqual(len(self.client.calls), 1)
+        self.assertEqual(len([r for r in self.log.rows if r.get("kind") == "attempt"]), 1)
+
+    def test_restart_while_sending_is_failed_on_reload(self):
+        gate = Gate()
+        self.addCleanup(gate.go.set)
+        first, root = self.host(client=gate)
+        aid = self.sent_chip(first)
+        self.assertEqual(type(first._service.send({"name": "attachment_to_phone", "attachment_id": aid},
+                                                  device=port.LOCAL_DEVICE)), port.Command)
+        self.assertTrue(gate.entered.wait(5))
+        first.stop(5.0)
+        self.log.rows.insert(0, "not a record")  # a foreign line in the log never stops the recovery
+        again, _root = self.host(client=Client(), root=root, log=self.log)
+        self.assertEqual(again._attach.get(aid).phone, "failed")
+        self.assertIs(again._service.view(port.LOCAL_DEVICE).phone_ready, True)
+        self.assertEqual(self.client.calls, [])
+        gate.go.set()  # let the stopped host's sender finish before the temp root is removed
+        self.assertTrue(until(lambda: not any(t.name == "face-phone-send" and t.is_alive()
+                                              for t in threading.enumerate())))
+
+    def test_no_token_or_path_in_view_log_or_refusal(self):
+        class Leaky(Client):
+            def upload(self, method, chat_id, path, name):
+                super().upload(method, chat_id, path, name)
+                raise RuntimeError("https://api.telegram.org/bot" + TOKEN + "/sendDocument " + str(path))
+        host, root = self.host(client=Leaky())
+        aid = self.sent_chip(host)
+        rel = host._attach.get(aid).rel_path
+        h, key = self.remote(host)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            first = self.remote_send(h, key, aid)
+            self.assertTrue(until(lambda: host._attach.get(aid).phone == "failed"))
+            refusals = [first, self.remote_send(h, key, "att_" + "0" * 16),
+                        host._service.send({"name": "attachment_to_phone", "attachment_id": aid}),
+                        host._service.send({"name": "attachment_to_phone", "attachment_id": "../" + rel})]
+        body = self.remote_view(h, key)[1].decode("utf-8")
+        seen = "\n".join([out.getvalue(), body, repr(host._service.view(port.LOCAL_DEVICE)), repr(refusals),
+                          repr(self.log.rows), *map(str, h.lines), *map(str, self.said)])
+        for secret in (TOKEN, "SECRET-TOKEN", Path(rel).name, root.name):  # no separators: escaped "\\" never hides a leak
+            self.assertNotIn(secret, seen)
 
 
 if __name__ == "__main__":
