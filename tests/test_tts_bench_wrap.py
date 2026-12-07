@@ -286,9 +286,13 @@ FAKE_PIPER = f'''
 import wave
 
 
+import sys
+
+
 class PiperVoice:
     @classmethod
     def load(cls, model_path, config_path=None):
+        sys.stderr.write(f"PIPER {{__file__}}\\nLOAD {{model_path}}\\nLOAD {{config_path}}\\n")
         return cls()
 
     def synthesize_wav(self, text, wav_file):
@@ -297,6 +301,43 @@ class PiperVoice:
         wav_file.setframerate({RATE})
         wav_file.writeframes(b"\\x01\\x00" * 100)
 '''
+
+# Loaded from PYTHONPATH without -I: logs every socket event (and refuses it) and every path the child opens or lists.
+AUDIT = '''
+import os
+import sys
+
+
+def _hook(event, args):
+    if event.startswith("socket."):
+        sys.stderr.write("NET " + event + "\\n")
+        raise RuntimeError("network blocked in test")
+    if event in ("open", "os.scandir", "os.listdir", "glob.glob") and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        sys.stderr.write(("LIST " if event != "open" else "OPEN ") + os.fsdecode(args[0]) + "\\n")
+
+
+sys.addaudithook(_hook)
+sys.stderr.write("AUDIT-ON\\n")
+'''
+
+EARLIER_TESTS = {  # every test of 08ccf25, before TTSWRAPTEST1
+    "SynthesisTests": {"test_every_bench_sentence_is_spoken", "test_exactly_4000_characters_is_accepted",
+                       "test_hostile_text_never_raises", "test_text_becomes_a_pcm16_mono_wav_the_bench_accepts"},
+    "InputRefusalTests": {"test_an_unreadable_stdin", "test_empty_and_blank_stdin", "test_invalid_utf8",
+                          "test_more_than_4000_characters", "test_the_read_is_bounded"},
+    "ModelRefusalTests": {"test_a_folder_named_like_a_model_is_not_one", "test_a_result_that_is_not_pcm16_mono",
+                          "test_missing_sidecar", "test_no_model", "test_piper_missing", "test_the_voice_does_not_load",
+                          "test_two_models"},
+    "UnchangedNeighbourTests": {"test_a_wrapper_refusal_becomes_an_empty_bench_result",
+                                "test_the_unchanged_bench_drives_the_copied_wrapper",
+                                "test_the_wrapper_reaches_no_repo_code"},
+    "StaticTests": {"test_imports_only_stdlib_audio_and_piper", "test_never_writes_a_file_or_starts_a_process",
+                    "test_open_is_only_wave_on_memory"},
+}
+
+
+def lines(stderr, tag):
+    return [line[len(tag) + 1:] for line in stderr.decode("utf-8", "replace").splitlines() if line.startswith(tag + " ")]
 
 
 class EntryPointTests(WrapperCase):
@@ -308,12 +349,59 @@ class EntryPointTests(WrapperCase):
         (self.site / "piper").mkdir(parents=True)
         (self.site / "piper" / "__init__.py").write_text(FAKE_PIPER, encoding="utf-8")
 
-    def run_child(self, data, isolated):
+    def child(self, data, isolated, script=None):
         env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
         env["PYTHONPATH"] = str(self.site)  # -I must ignore it; without -I it is the only piper
-        argv = [sys.executable, *(["-I"] if isolated else []), str(self.folder / "run.py")]
-        done = subprocess.run(argv, input=data, capture_output=True, cwd=self._tmp.name, env=env, timeout=120, check=False)
+        argv = [sys.executable, *(["-I"] if isolated else []), *(script or [str(self.folder / "run.py")])]
+        return subprocess.run(argv, input=data, capture_output=True, cwd=self._tmp.name, env=env, timeout=120, check=False)
+
+    def run_child(self, data, isolated):
+        done = self.child(data, isolated)
         return done.returncode, done.stdout
+
+    def audited_run(self):
+        (self.site / "sitecustomize.py").write_text(AUDIT, encoding="utf-8")
+        probe = self.child(b"", isolated=False, script=["-c", "import socket; socket.socket()"])
+        self.assertIn("NET socket.__new__", probe.stderr.decode("utf-8", "replace"))  # the hook is armed and refuses
+        done = self.child("Merhaba".encode("utf-8"), isolated=False)
+        self.assertEqual(done.returncode, 0)
+        self.assertIsNone(bench.check_wav(done.stdout))
+        self.assertIn("AUDIT-ON", done.stderr.decode("utf-8", "replace").splitlines())
+        return done.stderr
+
+    def test_earlier_tests_are_all_still_here(self):
+        for name, tests in EARLIER_TESTS.items():
+            with self.subTest(name):
+                case = globals()[name]
+                self.assertLessEqual(tests, {t for t in dir(case) if t.startswith("test_")})
+                for test in tests:  # still a real, runnable test, not None or skipped
+                    self.assertTrue(callable(getattr(case, test)), test)
+                    self.assertFalse(getattr(getattr(case, test), "__unittest_skip__", False), test)
+
+    def test_the_child_opens_no_socket(self):
+        self.assertEqual(lines(self.audited_run(), "NET"), [])
+
+    def test_the_child_lists_and_loads_only_temp_paths(self):
+        stderr = self.audited_run()
+        temp = Path(self._tmp.name).resolve()
+        piper, loads, listed = lines(stderr, "PIPER"), lines(stderr, "LOAD"), lines(stderr, "LIST")
+        self.assertEqual(len(piper), 1)
+        self.assertTrue(Path(piper[0]).resolve().is_relative_to((temp / "site").resolve()), piper[0][:80])
+        self.assertEqual([Path(p).resolve() for p in loads],
+                         [(self.folder / "tr_TR-test.onnx").resolve(), (self.folder / "tr_TR-test.onnx.json").resolve()])
+        self.assertIn(self.folder.resolve(), [Path(p).resolve() for p in listed])
+        stdlib = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}  # the import system lists its own install
+        for path in listed + lines(stderr, "OPEN"):
+            where = Path(path).resolve()
+            self.assertTrue(where.is_relative_to(temp) or any(where.is_relative_to(root) for root in stdlib), path[:80])
+
+    def test_the_child_never_touches_the_real_voice_or_venv(self):
+        self.assertNotIn("tts_venv", sys.executable)
+        stderr = self.audited_run()
+        self.assertTrue(lines(stderr, "OPEN"))
+        for path in lines(stderr, "OPEN") + lines(stderr, "LIST"):
+            for name in ("tts_models", "tts_venv"):
+                self.assertNotIn(name, str(Path(path).resolve()).lower(), path[:80])
 
     def test_isolated_empty_stdin_is_refused(self):
         def check(raw):
