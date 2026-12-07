@@ -349,10 +349,12 @@ class EntryPointTests(WrapperCase):
         (self.site / "piper").mkdir(parents=True)
         (self.site / "piper" / "__init__.py").write_text(FAKE_PIPER, encoding="utf-8")
 
-    def child(self, data, isolated, script=None):
+    def child(self, data, isolated, script=None, extra_env=None):
         env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env.update(extra_env or {})
         env["PYTHONPATH"] = str(self.site)  # -I must ignore it; without -I it is the only piper
-        argv = [sys.executable, *(["-I"] if isolated else []), *(script or [str(self.folder / "run.py")])]
+        # -s: without -I the machine's user site (APPDATA / ~/.local) would still load; PYTHONPATH is the only extra path
+        argv = [sys.executable, "-I" if isolated else "-s", *(script or [str(self.folder / "run.py")])]
         return subprocess.run(argv, input=data, capture_output=True, cwd=self._tmp.name, env=env, timeout=120, check=False)
 
     def run_child(self, data, isolated):
@@ -402,6 +404,22 @@ class EntryPointTests(WrapperCase):
         for path in lines(stderr, "OPEN") + lines(stderr, "LIST"):
             for name in ("tts_models", "tts_venv"):
                 self.assertNotIn(name, str(Path(path).resolve()).lower(), path[:80])
+
+    def test_the_child_ignores_the_user_site(self):
+        home = str(Path(self._tmp.name) / "home")  # a user site of the machine (APPDATA / ~/.local) must not leak in
+        extra = {"APPDATA": home, "HOME": home, "USERPROFILE": home}
+        probe = self.child(b"", isolated=False, extra_env=extra,
+                           script=["-c", "import site; print(site.getusersitepackages())"])
+        user_site = Path(probe.stdout.decode("utf-8").strip())
+        self.assertTrue(user_site.is_relative_to(Path(home)), str(user_site)[:80])
+        user_site.mkdir(parents=True)
+        (user_site / "usercustomize.py").write_text('import sys\nsys.stderr.write("USER-SITE\\n")\n', encoding="utf-8")
+        (user_site / "leak.pth").write_text('import sys; sys.stderr.write("USER-PTH\\n")\n', encoding="utf-8")
+        done = self.child("Merhaba".encode("utf-8"), isolated=False, extra_env=extra)
+        self.assertEqual(done.returncode, 0)
+        self.assertIsNone(bench.check_wav(done.stdout))
+        for marker in ("USER-SITE", "USER-PTH"):
+            self.assertNotIn(marker, done.stderr.decode("utf-8", "replace").splitlines())
 
     def test_isolated_empty_stdin_is_refused(self):
         def check(raw):
