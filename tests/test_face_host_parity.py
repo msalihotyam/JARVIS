@@ -1,0 +1,281 @@
+"""HOSTPARITY1: the service service_host.build builds carries every window-facing component.
+
+ROWS is the one list: a new window-facing component adds a row here. Each row says how the component is
+reached, what "present" means in the view and what "absent (reason)" looks like. parity() checks every row
+in the remote view (through the net server) and in the local window's view (port.LOCAL_DEVICE): each row
+is present, or absent with the reason the table gives, never silently empty.
+"""
+from __future__ import annotations
+
+import itertools
+import threading
+import unittest
+from collections import namedtuple
+from types import SimpleNamespace as NS
+
+from jarvis.face import net_server, port, service_config, service_host, wire
+from jarvis.face.port import Command
+from tests.test_face_host_feed import EMPTY_TOPICS, NOW, lane_ids, make_root
+from tests.test_face_local_service import until
+from tests.test_face_net_server import TAIL, FakeConn, req
+from tests.test_face_service_host import Brain
+
+SIDES = ("remote", "local")
+JOB = "0123456789abcdef0123456789abcdef"
+AUDIO = {"remote": "a" * 32, "local": "b" * 32}  # the fake transcriber's upload id is the audio body itself
+SPEECH = {"remote": (0, b"RIFF-remote"), "local": (1, b"RIFF-local")}  # outbox index and bytes per side
+FILE = {"remote": "uzak.txt", "local": "yerel.txt"}
+SLICE = "S1"  # the board's queue row: a conveyor control the view accepts
+
+Row = namedtuple("Row", "name reached present absent act probe")
+
+
+class Transcriber:
+    """Fake dictation engine: submit answers the body as the id, every result is done; no model, no home."""
+
+    def submit(self, body):
+        return body.decode("ascii")
+
+    def result(self, _blob_id):
+        return NS(status="done", text="merhaba", truncated=False, reason="")
+
+    def forget(self, _blob_id):
+        return None
+
+    def close(self):
+        return None
+
+
+def _speaking_tts():
+    """A built speech engine with no model and no audio device: the host makes its Speaker from it."""
+    return NS(speak=lambda _text: b""), ""
+
+
+def _raising_tts():
+    raise RuntimeError("tts construction failed")
+
+
+# --- how each row is reached (done once per side, before the views are read) ---
+
+def _upload(run, kind, name, body):
+    head = "".join(f"{k}: {v}\r\n" for k, v in wire.encode_blob_headers(kind, name).items())
+    status, raw = run.ask(req("POST", "/blob", body, run.key, net_server.BLOB_TYPE, head))
+    return wire.decode_blob_response(raw)[1] if status == 200 else None
+
+
+def _command(run, side, command):
+    if side == "remote":
+        return run.ask(req("POST", "/command", wire.encode_command(command), run.key))
+    fields = {f: getattr(command, f) for f in port.COMMANDS[command.name]}
+    return run.service.send({"name": command.name, **fields}, device="")
+
+
+def act_outbox(run, side):
+    index, data = SPEECH[side]
+    run.svc.outbox.put(run.device if side == "remote" else port.LOCAL_DEVICE, "speech", JOB, index, data)
+
+
+def act_dictation(run, side):
+    body = AUDIO[side].encode("ascii")
+    if side == "remote":
+        _upload(run, "audio", "a.wav", body)
+    else:
+        run.service.sink("audio", "a.wav", body)  # the in-process window's route into the same sink
+
+
+def act_conv(run, side):
+    _command(run, side, Command("conveyor_control", action="hold_slice", slice=SLICE, n=0))
+
+
+def act_attach(run, side):
+    data = f"{side} not\n".encode()
+    blob = _upload(run, "file", FILE[side], data) if side == "remote" else run.service.put_file(FILE[side], data)[0]
+    _command(run, side, Command("attach_blob", blob_id=blob))
+
+
+# --- what "present" means in one side's view ---
+
+def probe_pane_feed(_run, _side, view):
+    return (lane_ids(view.board) == (["A1"], [SLICE]) and type(view.remaining) is dict
+            and [row["part"] for row in view.remaining["rows"]] == ["Beyin"] and view.topics == EMPTY_TOPICS)
+
+
+def probe_speaker(_run, _side, view):
+    return view.speech_available is True
+
+
+def probe_jobs(_run, _side, view):
+    return type(view.jobs) is dict and type(view.jobs.get("running")) is list
+
+
+def probe_outbox(run, side, _view):
+    index, data = SPEECH[side]
+    if side == "remote":
+        return run.ask(req("GET", f"/blob/out/speech/{JOB}/{index}", key=run.key)) == (200, data)
+    return run.svc.fetch("speech", JOB, index) == (200, data)
+
+
+def probe_dictation(_run, side, view):
+    return any((t.blob_id, t.state, t.text) == (AUDIO[side], "done", "merhaba") for t in view.transcripts)
+
+
+def probe_conv(_run, _side, view):
+    return SLICE in [row.get("slice") for row in view.conveyor_requests]
+
+
+def probe_attach(_run, side, view):
+    return any(c.name == FILE[side] and c.attachment_id.startswith("att_") for c in view.draft_chips)
+
+
+def probe_phone_ready(_run, _side, view):
+    return view.phone_ready is True
+
+
+ROWS = (
+    Row("pane_feed", "local_service.default_feed(root, clock), polled by the host (HOSTFEED1)",
+        "board lanes/queue, kalanlar rows and the Konular pane in the view", None, None, probe_pane_feed),
+    Row("speaker", "parts['tts'] -> talk_tts.Speaker (SPEAKPORT1S)", "speech_available is True", None, None,
+        probe_speaker),
+    Row("jobs", "job_sources.make(talk/state) -> Sources feeding view.jobs", "view.jobs is the JOBVIEW1 pane",
+        None, None, probe_jobs),
+    Row("outbox", "the net servers serve the service's own outbox (SPEAKBLOB0)",
+        "a chunk put for the device comes back on its fetch route", None, act_outbox, probe_outbox),
+    Row("dictation", "dictation.DictationService over parts['dictation'] (transcripts, put_file)",
+        "an uploaded audio's transcript is in the view", None, act_dictation, probe_dictation),
+    Row("conv_receipts", "conv_request.Writer(talk/state) behind conveyor_control (FACECONVCTL1)",
+        "the device's conveyor_requests carry its request", None, act_conv, probe_conv),
+    Row("attachments", "file_blobs.FileBlobs + talk_attach_index.AttachIndex behind attach_blob (ATTINTAKE1S)",
+        "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
+    Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
+        "phone_ready is True", "not wired", None, probe_phone_ready),
+)
+
+
+def parity(run, views=None):
+    """One "<row> <side>: ..." line per row that is not as the table says; [] when every row holds."""
+    views = views or {"remote": run.remote_view(), "local": run.local_view()}
+    failures = []
+    for row in ROWS:
+        for side in SIDES:
+            try:
+                seen = "present" if row.probe(run, side, views[side]) is True else "absent"
+            except Exception as exc:  # noqa: BLE001 - a probe that raises is a failed row, reported by name
+                seen = f"error {exc!r}"
+            want = "present" if row.absent is None else "absent"
+            if seen != want:
+                failures.append(f"{row.name} {side}: want {want}, saw {seen}")
+    return failures
+
+
+class ParityCase(unittest.TestCase):
+    def start(self, tts=_speaking_tts):
+        """The real host over a temp root; fakes for the store, listener, brain, dictation engine and tts only."""
+        servers, lines, ticks = [], [], itertools.count(1000, 10)
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": Brain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+                 "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve}
+        host = service_host.build(make_root(self), service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start(say=lines.append))
+        self.addCleanup(host.stop, 5.0)
+        paired = host._registry.pair(host._registry.issue_code(NOW), "phone", NOW)
+
+        def ask(raw):
+            conn = FakeConn(raw)
+            servers[0].handle_connection(conn, TAIL)
+            head, _, body = conn.sent.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), body
+
+        def remote_view():
+            status, body = ask(req("GET", "/view?since=0", key=paired.key))
+            return wire.decode_view(body)[2] if status == 200 else None
+
+        run = NS(host=host, service=host._service, svc=host._service._inner, servers=servers, lines=lines,
+                 ask=ask, key=paired.key, device=paired.device.id, remote_view=remote_view,
+                 local_view=lambda: host._service.view(port.LOCAL_DEVICE))
+        self.assertTrue(until(lambda: run.svc.feed_counters()["changes"] >= 1))  # the pane feed published once
+        for row in ROWS:
+            for side in SIDES:
+                if row.act is not None:
+                    row.act(run, side)
+        return run
+
+
+class HostParityTests(ParityCase):
+    def test_a1_every_row_is_present_or_absent_with_its_reason_in_both_views(self):
+        run = self.start()
+        self.assertEqual([], parity(run))
+
+    def test_a1_the_components_are_the_hosts_own(self):
+        run = self.start()
+        self.assertIs(run.svc._jobs, run.host._jobs)
+        self.assertIs(run.svc._speaker, run.host._speaker)
+        self.assertIs(run.svc._files, run.service.files)
+        self.assertIs(run.svc._attach, run.host._attach)
+        self.assertEqual([run.svc.outbox], [server._outbox for server in run.servers])
+
+    def test_a1_phone_ready_is_absent_not_wired(self):
+        row = {r.name: r for r in ROWS}["phone_ready"]
+        self.assertEqual("not wired", row.absent)
+        run = self.start()
+        self.assertEqual([False, False], [run.remote_view().phone_ready, run.local_view().phone_ready])
+
+    def test_a2_the_table_is_one_list_with_a_reach_and_a_present_rule_per_row(self):
+        names = [row.name for row in ROWS]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual({"pane_feed", "speaker", "jobs", "outbox", "dictation", "conv_receipts", "attachments",
+                          "phone_ready"}, set(names))
+        for row in ROWS:
+            with self.subTest(row=row.name):
+                self.assertTrue(row.reached and row.present)
+                self.assertTrue(callable(row.probe))
+                self.assertIn(type(row.absent), (type(None), str))
+
+    def test_negative_a_raising_tts_part_turns_the_speaker_row_red_by_name(self):
+        run = self.start(tts=_raising_tts)  # the host degrades: start succeeds, the speaker is never built
+        self.assertIn("ses: error", run.lines)
+        failures = parity(run)
+        self.assertEqual(["speaker remote: want present, saw absent", "speaker local: want present, saw absent"],
+                         failures)
+        with self.assertRaisesRegex(AssertionError, "speaker"):
+            self.assertEqual([], failures)
+
+    def test_negative_a_probe_that_raises_is_a_named_failure_not_a_pass(self):
+        run = self.start()
+        views = {"remote": run.remote_view(), "local": NS(**{s: getattr(run.local_view(), s)
+                                                            for s in port.ViewModel.__slots__ if s != "jobs"})}
+        want = "jobs local: want present, saw error AttributeError(\"'types.SimpleNamespace' object has no attribute 'jobs'\")"
+        self.assertEqual([want], parity(run, views))
+
+    def test_ck10_remote_and_local_views_read_together_keep_every_row(self):
+        run = self.start()
+        seen, problems = [], []
+
+        def read():
+            try:
+                for _ in range(10):
+                    seen.append(parity(run, {"remote": run.remote_view(), "local": run.local_view()}))
+            except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
+                problems.append(repr(exc))
+
+        workers = [threading.Thread(target=read) for _ in range(2)]  # two readers: the outbox's per-device slots
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+        self.assertEqual([], problems)
+        self.assertEqual([[]] * 20, seen)
+
+
+if __name__ == "__main__":
+    unittest.main()
