@@ -824,5 +824,46 @@ class TopicOpenTests(Case):
                 self.assertIs(holder is not None, svc.view().topic_switch)
 
 
+class Sent:
+    """One attachment index record already sent to the phone."""
+
+    def __init__(self, entry):
+        self.name, self.bytes, self.kind = f"{entry}.txt", 12, "txt"
+        self.attachment_id, self.origin, self.phone = "a" + entry.replace(":", "-"), "pc", "sent"
+
+
+class SentIndex:
+    """Attachment index stand-in: one sent chip on every PC turn row, no pending drafts."""
+
+    def for_entry(self, entry):
+        return (Sent(entry),)
+
+    def pending(self, device):
+        return ()
+
+
+class PagedPhoneViewTests(Case):
+    """PHONEVIEWTEST1: a paged device keeps phone_ready and the sent-row chips of the newest view."""
+
+    def test_paged_view_matches_newest_phone_fields(self):
+        for device in (ls.LOCAL_DEVICE, "0123456789abcdef"):  # Predator local window, Nitro remote window
+            with self.subTest(device=device):
+                svc = self.service(phone=lambda aid: None, phone_ready=lambda: True, attachments=SentIndex())
+                svc._publish({"turns": [{"id": f"t{i}", "kind": "text", "state": "reply", "text": f"soru {i}",
+                                         "reply": f"cevap {i}"} for i in range(250)]})
+                self.assertIs(type(svc.send({"name": "resize", "size": "large"})), Command)
+                self.assertIs(type(svc.send({"name": "show_older"}, device)), Command)
+                paged, newest = svc.view(device), svc.view(None)
+                self.assertGreater(paged.newer, 0)
+                self.assertIs(newest.phone_ready, True)
+                self.assertIs(paged.phone_ready, newest.phone_ready)
+                chips = {r.entry_id: r.chips for r in newest.rows if r.entry_id.startswith("in:pc:")}
+                both = [r for r in paged.rows if r.entry_id in chips]
+                self.assertTrue(both)
+                for row in both:
+                    self.assertEqual(chips[row.entry_id], row.chips)
+                    self.assertEqual(("sent",), tuple(c.phone for c in row.chips))
+
+
 if __name__ == "__main__":
     unittest.main()
