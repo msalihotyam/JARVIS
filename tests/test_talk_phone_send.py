@@ -512,11 +512,16 @@ class GuardTests(unittest.TestCase):
         self.assertNotIn("def " + "heartbeat", source)
         self.assertNotIn("project_" + "folders", source)
 
-    def test_nothing_in_the_app_imports_it(self):
-        for folder in ("jarvis", "scripts"):
-            for path in (ROOT / folder).rglob("*.py"):
-                if path != MODULE:
-                    self.assertNotIn("talk_phone_send", path.read_text(encoding="utf-8", errors="replace"), path)
+    def test_only_talk_tg_wire_imports_it(self):
+        # PHONESENDSVC1 wires the send step through talk_tg_wire alone (CK04 shape).
+        wire = ROOT / "jarvis" / "talk_tg_wire.py"
+        users = {path for folder in ("jarvis", "scripts") for path in (ROOT / folder).rglob("*.py")
+                 if path != MODULE and path.is_file() and "talk_phone_send" in path.read_text(encoding="utf-8", errors="replace")}
+        self.assertEqual(users, {wire})
+        # Imported once and unaliased, so no re-export under another name can hide a second user.
+        imports = [(a.name, a.asname) for node in ast.walk(ast.parse(wire.read_text(encoding="utf-8")))
+                   if isinstance(node, (ast.Import, ast.ImportFrom)) for a in node.names if "talk_phone_send" in a.name]
+        self.assertEqual(imports, [("talk_phone_send", None)])
 
 
 if __name__ == "__main__":
