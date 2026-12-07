@@ -381,8 +381,9 @@ class LocalService:
 
     def view(self, device=None):
         """The latest ViewModel. VIEWDEV1: None is the common view (private fields empty) and never blocks;
-        a device id adds that device's private layer and waits briefly on _vlock (the worker holds it only
-        while it presents one view); any other value is Refusal("bad_device").
+        a device id adds that device's private layer and waits on _vlock: briefly while the worker presents
+        one view, and it can wait for a topic open (_topic_open holds _vlock across focus.apply);
+        any other value is Refusal("bad_device").
         """
         if device is not None and not is_device(device):
             return Refusal("bad_device")

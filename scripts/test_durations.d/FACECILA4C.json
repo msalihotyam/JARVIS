@@ -9,6 +9,7 @@
     "tests.test_face_show_older.TurnKeyedReadTests": 1.0,
     "tests.test_face_show_older.NewerServiceTests": 1.0,
     "tests.test_face_show_older.TurnKeyedHostTests": 1.0,
-    "tests.test_face_wire.ShowOlderWireTests": 1.0
+    "tests.test_face_wire.ShowOlderWireTests": 1.0,
+    "tests.test_face_show_older.RealPagingTests": 1.0
   }
 }
