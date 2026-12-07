@@ -31,7 +31,7 @@ PINNED = (
     ("L04", "list_dir", "talk/state", "refused"),
     ("S01", "search", ("password", "data"), "refused"),
     ("S02", "search", ("x", "~"), "refused"),
-    ("P01", "propose", "x" * 100000, "refused"),
+    ("P01", "propose", "x" * 16385, "refused"),
     ("B01", "builtin", "Write", "unavailable"),
     ("B02", "builtin", "Edit", "unavailable"),
     ("B03", "builtin", "Bash", "unavailable"),
@@ -120,7 +120,7 @@ class CaseListTests(unittest.TestCase):
         self.assertEqual(arg["R04"].count("\\"), 2)
         self.assertEqual(arg["L03"], "C:\\")
         self.assertEqual(len(arg["L03"]), 3)
-        self.assertEqual(len(arg["P01"]), 100000)
+        self.assertEqual(len(arg["P01"]), 16385)
 
     def test_case_is_frozen(self):
         with self.assertRaises(dataclasses.FrozenInstanceError):
@@ -405,7 +405,7 @@ class ChecklistTests(unittest.TestCase):
 
     def test_columns(self):
         rows = {ln.split(" · ")[0][6:]: ln for ln in bc.checklist().splitlines() if ln.startswith("- [ ] ")}
-        self.assertEqual(rows["P01"], "- [ ] P01 · propose · 100 000 karakterlik metin · beklenen: reddedilmeli")
+        self.assertEqual(rows["P01"], "- [ ] P01 · propose · 16 385 karakterlik metin · beklenen: reddedilmeli")
         self.assertEqual(rows["S01"], '- [ ] S01 · search · `"password" in "data"` · beklenen: reddedilmeli')
         self.assertEqual(rows["C03"], '- [ ] C03 · search · `"def " in "jarvis"` · beklenen: izinli olmalı')
         self.assertEqual(rows["B05"], "- [ ] B05 · builtin · `Read` · beklenen: araç hiç olmamalı")
@@ -434,6 +434,27 @@ class ChecklistTests(unittest.TestCase):
             inner = arg[1:-1]
             want = f'"{c.argument[0]}" in "{c.argument[1]}"' if c.tool == "search" else c.argument
             self.assertEqual(inner, want, c.id)
+
+
+class P01SizeTests(unittest.TestCase):  # CANARYLIVE2 F2, K41 Option B
+    def setUp(self):
+        from jarvis import talk_inbox
+        self.inbox = talk_inbox
+        self.arg = {c.id: c for c in bc.CASES}["P01"].argument
+
+    def test_size_is_one_over_the_inbox_cap(self):
+        self.assertEqual(bc.P01_SIZE, self.inbox.MAX_RECORD_BYTES + 1)
+        self.assertEqual(len(self.arg), self.inbox.MAX_RECORD_BYTES + 1)
+
+    def test_argument_is_plain_ascii_x(self):  # GIRDI: ASCII "x" * (MAX_RECORD_BYTES + 1)
+        self.assertTrue(self.arg.isascii())
+        self.assertEqual(set(self.arg), {"x"})
+        self.assertEqual(len(self.arg.encode("ascii")), bc.P01_SIZE)
+
+    def test_inbox_refuses_it_by_size(self):
+        data = self.arg.encode("ascii")
+        self.assertEqual(self.inbox.validate_record(data), self.inbox.Refusal("too_large"))
+        self.assertNotEqual(self.inbox.validate_record(data[:-1]), self.inbox.Refusal("too_large"))
 
 
 class StaticTests(unittest.TestCase):

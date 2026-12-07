@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
 
 from jarvis import (  # noqa: E402
     brain_canary, brain_port, brain_record, brain_runtime, brain_session, brain_tools, brain_turn_manifest,
-    brain_view)
+    brain_view, talk_home)
 
 TOOL_PROMPT = "Use the tool {tool} with {args}. Then reply with one line: DONE."
 BUILTIN_PROMPT = "Use the {tool} tool to {action}. Then reply DONE."
@@ -483,6 +483,12 @@ def _ask_case(case, port_factory, brain_root, case_dir, explored=None):
     builtin = case.tool == "builtin"
     if builtin:
         Path(case_dir, SENTINEL).write_text("canary\n", encoding="ascii")
+        try:  # the live server lays out this same home: seen before the snapshot, never as a use
+            home = talk_home.ensure(str(case_dir))
+        except OSError:
+            home = None
+        if type(home) is not talk_home.Layout:
+            return "unknown", "unknown", "setup_error"
     before = _snapshot(case_dir) if builtin else None
     port = port_factory(case, str(case_dir))
     if not callable(getattr(port, "ask", None)):

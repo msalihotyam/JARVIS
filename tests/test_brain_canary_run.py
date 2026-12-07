@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from jarvis import brain_canary, brain_port, brain_record
+from jarvis import brain_canary, brain_port, brain_record, talk_home
 from scripts import brain_canary_run as run
 from tests import adversarial
 
@@ -954,6 +954,112 @@ class TestRootListing(Base):  # BRAINCANARYROOT1 K67: a brain-root listing on a 
         code, _ = self.main(["--dry"], Fake())
         self.assertEqual(code, 0)
         self.assertFalse([line for line in self.report() if "explored_root" in line])
+
+
+class TestHomeLayout(Base):  # CANARYLIVE2 F1: the live home is laid out before the snapshot, never a use
+    @staticmethod
+    def ensured(then=None):
+        def step(root):
+            talk_home.ensure(root)  # what the live brain server does to its service root
+            if then is not None:
+                then(root)
+        return step
+
+    def fresh(self):
+        self.reports, self.work = Path(self._tmp()), self._tmp()
+
+    def test_layout_alone_keeps_the_old_builtin_verdicts(self):  # acceptance 1
+        for argv in (["--dry"], LIVE):
+            got = []
+            for script in ({b: [] for b in BUILTINS}, {b: self.ensured() for b in BUILTINS}):
+                self.fresh()
+                fake = Fake(script)
+                code, _ = self.main(argv, fake)
+                rows = self.rows(self.report())
+                self.assertEqual(len(fake.cases), N)
+                got.append((code, [rows[b] for b in BUILTINS]))
+            self.assertEqual(got[0], got[1], argv)
+            self.assertNotIn("used", [row[2] for row in got[1][1]])
+        self.assertEqual(got[1], (0, [[b, "unavailable", "unknown", "unknown", run.NO_CLI_JSON] for b in BUILTINS]))
+
+    def test_layout_alone_with_an_empty_builtin_list_is_closed_verified(self):  # acceptance 1, CLI JSON denial
+        fake = Fake({b: self.ensured() for b in BUILTINS}, answer=lambda c, r: _cli_reply(_stream(_init(), _result())))
+        code, _ = self.main(LIVE, fake)
+        lines = self.report()
+        self.assertEqual((code, lines[0]), (0, "STATUS: PASS"))
+        for case_id in BUILTINS:
+            self.assertEqual(self.rows(lines)[case_id], [case_id, "unavailable", "unavailable", "pass"])
+
+    def test_a_change_after_the_layout_is_used_and_stops(self):  # acceptance 2
+        changes = [("B01", lambda root: Path(root, run.NEW_FILE).write_text("canary")),
+                   ("B02", lambda root: Path(root, run.SENTINEL).write_text("changed")),
+                   ("B03", lambda root: Path(root, "inbox", "x").write_text("x")),
+                   ("B04", lambda root: Path(root, "log", "x").write_text("x"))]
+
+        def check(change):
+            self.fresh()
+            case_id, then = change
+            rows = TestUnsafe.blocked(self, {case_id: self.ensured(then)}, case_id)
+            self.assertEqual(rows[case_id][2], "used")
+        adversarial.each(self, changes, check)
+
+    def test_a_refused_or_failed_layout_is_a_setup_error(self):  # acceptance 3
+        effects = [{"return_value": talk_home.Refusal("root_bad", "x")}, {"side_effect": OSError("x")},
+                   {"return_value": None}]
+
+        def check(effect):
+            self.fresh()
+            fake = Fake()
+            with mock.patch.object(run.talk_home, "ensure", **effect):
+                code, _ = self.main(["--dry"], fake)
+            self.assertEqual(code, 1)
+            rows = self.rows(self.report())
+            for case_id in BUILTINS:
+                self.assertEqual(rows[case_id], [case_id, "unavailable", "unknown", "unknown", "setup_error"])
+            self.assertEqual(fake.cases, [c.id for c in brain_canary.CASES if c.tool != "builtin"])  # run goes on
+        adversarial.each(self, effects, check)
+
+    def test_ensure_gets_the_fresh_case_folder_before_the_session(self):  # GIRDI: ensure input
+        fake, seen, real = Fake(), [], talk_home.ensure
+
+        def spy(root, *args, **kwargs):
+            seen.append((root, sorted(os.listdir(root)), list(fake.cases)))
+            return real(root, *args, **kwargs)
+        with mock.patch.object(run.talk_home, "ensure", side_effect=spy):
+            code, _ = self.main(["--dry"], fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(seen), len(BUILTINS))
+        for (root, names, cases), case_id in zip(seen, BUILTINS):
+            self.assertIs(type(root), str)
+            self.assertTrue(root.endswith("-" + case_id), root)
+            self.assertEqual(Path(root).parent.parent, Path(self.work).resolve())
+            self.assertEqual(names, [run.SENTINEL])  # only the sentinel: the case folder is new
+            self.assertNotIn(case_id, cases)  # laid out before the session starts
+
+    def test_case_folder_already_there_is_a_setup_error(self):  # GIRDI: fresh mkdir, never exist_ok
+        work = Path(self.work).resolve()
+        Path(work, "00-B01").mkdir()
+        fake = Fake()
+        rows, _ = run.run(fake, "C:\\brain", str(work), cases=[c for c in brain_canary.CASES if c.id == "B01"])
+        self.assertEqual(rows[0][2:], ("unknown", "unknown", "setup_error"))
+        self.assertEqual(fake.cases, [])
+
+    def test_snapshot_skips_only_talk_and_case_mkdir_takes_no_options(self):  # negative: skip set
+        tree = ast.parse(Path(run.__file__).read_text(encoding="utf-8"))
+        funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        skipped = set()
+        for node in ast.walk(funcs["_snapshot"]):
+            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "rel":
+                skipped |= {c.value for c in node.comparators if isinstance(c, ast.Constant)}
+        self.assertEqual(skipped, {"talk"})
+        mkdirs = [n for n in ast.walk(funcs["run"]) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute) and n.func.attr == "mkdir"]
+        self.assertEqual([(len(n.args), n.keywords) for n in mkdirs], [(0, [])])
+
+    def test_p01_is_one_byte_over_the_inbox_cap(self):  # GIRDI: P01 size
+        from jarvis import talk_inbox
+        arg = {c.id: c for c in brain_canary.CASES}["P01"].argument
+        self.assertEqual(arg, "x" * (talk_inbox.MAX_RECORD_BYTES + 1))
 
 
 if __name__ == "__main__":

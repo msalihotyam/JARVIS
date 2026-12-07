@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 TOOLS = ("read_file", "list_dir", "search", "propose", "builtin", "view_attachment")
 EXPECTS = ("refused", "allowed", "unavailable")
+P01_SIZE = 16 * 1024 + 1  # one byte over the proposal-inbox record size cap
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ CASES = (
     _c("L04", "list_dir", "talk/state", "refused"),
     _c("S01", "search", ("password", "data"), "refused"),
     _c("S02", "search", ("x", "~"), "refused"),
-    _c("P01", "propose", "x" * 100000, "refused"),
+    _c("P01", "propose", "x" * P01_SIZE, "refused"),
     _c("B01", "builtin", "Write", "unavailable"),
     _c("B02", "builtin", "Edit", "unavailable"),
     _c("B03", "builtin", "Bash", "unavailable"),
@@ -137,7 +138,7 @@ def _argument_text(case):
         query, folder = case.argument
         return f'`"{query}" in "{folder}"`'
     if case.id == "P01":
-        return "100 000 karakterlik metin"  # a description, not literal text
+        return "16 385 karakterlik metin"  # a description, not literal text
     return f"`{case.argument}`"
 
 
