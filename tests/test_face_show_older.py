@@ -842,12 +842,12 @@ class TurnKeyedHostTests(HostCase):
     and a remote FaceView over net_server both page with showOlder/showNewest; each reads only its own reply once."""
     boot = ShowOlderHostTests.boot
 
-    def remote_face(self, run):
+    def remote_face(self, run, bridge=None):
         """A FaceView over net_client.RemoteService; its requests reach the host's net_server in process."""
         from jarvis.face import net_client
         from tests.test_speak_canary import Bridge
-        remote = net_client.RemoteService("100.64.0.1", 8765, key=run.key,
-                                          opener=Bridge(NS(ask=lambda raw, peer=None: run.ask(raw)), self))
+        remote = net_client.RemoteService("100.64.0.1", 8765, key=run.key, opener=bridge or Bridge(
+            NS(ask=lambda raw, peer=None: run.ask(raw)), self))
         self.addCleanup(remote.close)
         face = window(remote)[0]
         self.assertTrue(until(lambda: (face.refresh(), face._link == "ok" and face._c.mode == "sesli")[1]))
@@ -904,6 +904,74 @@ class TurnKeyedHostTests(HostCase):
                 self.assertEqual((None, None), (local._await_turn, remote._await_turn))
                 said[0].clear()
                 said[1].clear()
+
+    def test_a2_remote_service_an_accepted_page_command_clears_the_stale_snapshot(self):
+        """FACECILA4EC-PS F4: the A2 sequence over net_client.RemoteService. The poll is held so the cached
+        snapshot keeps the reply on the newest page while the host pages this device: the read is refused and
+        the turn kept; an accepted showNewest on the same cached object reads the reply once and spends the turn."""
+        from tests.test_speak_canary import Bridge
+
+        class Gate(Bridge):  # holds GET /view while closed; POST /command passes
+            def __init__(self, *a):
+                super().__init__(*a)
+                self.go, self.held = threading.Event(), threading.Event()
+                self.go.set()
+
+            def open(self, r, timeout=None):
+                if r.get_method() == "GET" and r.selector.startswith("/view") and not self.go.is_set():
+                    self.held.set()
+                    self.go.wait(60)  # safety bound only; the test opens the gate itself
+                return super().open(r, timeout)
+
+        n = 150
+        run = self.boot(n)
+        svc = run.svc
+        real = svc.view
+        svc.view = lambda *a, **k: fields(real(*a, **k), mode="sesli", speech_available=True)
+        svc._speaker = FakeSpeaker(svc._said)
+        raw = svc._core.p.log._raw
+        for k in range(n):
+            for key, kind in ((f"in:pc:a2r-{k}", "text"), (f"reply:a2r-{k}", "reply")):
+                self.assertEqual("ok", raw.append(key, {"key": key, "kind": kind, "text": f"h{k}", "time": k}))
+        svc._wake.set()
+        gate = Gate(NS(ask=lambda raw, peer=None: run.ask(raw)), self)
+        self.addCleanup(gate.go.set)  # runs before gate.close (LIFO): the poll thread is never left held
+        face = self.remote_face(run, gate)
+        remote = face._service
+        full = port.WINDOW_ROWS["large"]
+        self.assertTrue(until(lambda: (face.refresh(), getattr(face._vm, "window", None) == "large"
+                                       and face.newer == 0 and len(face._vm.rows) >= full)[1]))
+        asked = []
+        face.speakEntry = lambda eid, real=face.speakEntry: (
+            asked.append((eid, real(eid))), asked[-1][1])[1]
+        self.assertIsNone(face._send({"name": "send_text", "text": "a2 remote"}))
+        turn = face._await_turn
+        self.assertTrue(type(turn) is str and turn.startswith("in:pc:"), turn)
+        reply = "reply:" + turn[6:]
+        # the reply reaches the remote cache; the face is not refreshed, so nothing is read yet
+        self.assertTrue(until(lambda: reply in ids(remote.view())))
+        gate.go.clear()
+        self.assertTrue(until(gate.held.is_set))  # the poll is held: no fetch is in flight, the cache is fixed
+        cached = remote.view()
+        self.assertEqual((0, True), (cached.newer, reply in ids(cached)))
+        self.assertEqual(([], turn), (asked, face._await_turn))
+        self.assertIsNone(face.showOlder())  # accepted: the host pages this device
+        face.refresh()  # the cached snapshot still shows the reply; the host refuses it: the turn is kept
+        self.assertIs(remote.view(), cached)
+        self.assertEqual(([(reply, "unknown_entry")], turn, ""),
+                         ([(e, getattr(o, "reason", o)) for e, o in asked], face._await_turn, face.answerId))
+        face.refresh()  # the same stale object again decides nothing
+        self.assertEqual(1, len(asked))
+        self.assertIsNone(face.showNewest())  # accepted: the next answer is a new decision on the same object
+        face.refresh()
+        self.assertIs(remote.view(), cached)
+        self.assertEqual(([(reply, "unknown_entry"), (reply, None)], None, reply),
+                         ([(e, getattr(o, "reason", o)) for e, o in asked], face._await_turn, face.answerId))
+        gate.go.set()  # fresh snapshots arrive: the spent turn is never read again
+        self.assertTrue(until(lambda: (face.refresh(), remote.view() is not cached)[1]))
+        face.refresh()
+        self.assertEqual(2, len(asked))
+        self.assertEqual((None, reply, 0), (face._await_turn, face.answerId, face.newer))
 
 
 class RealPagingTests(Case):
