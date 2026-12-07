@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_talk_redact.TwoViewsTests": 1.0, "tests.test_talk_redact.ViewBNeverOutTests": 1.0, "tests.test_talk_redact.ThreeViewsTests": 1.0, "tests.test_talk_redact.SplitTwinTests": 1.0}}
+{"version": 1, "classes": {"tests.test_talk_redact.TwoViewsTests": 1.0, "tests.test_talk_redact.ViewBNeverOutTests": 1.0, "tests.test_talk_redact.ThreeViewsTests": 1.0, "tests.test_talk_redact.SplitTwinTests": 1.0, "tests.test_talk_redact.SplitCounterTests": 1.0}}

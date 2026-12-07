@@ -31,6 +31,9 @@ split by a control char whose Cf char B fused with the secret is held. The text
 is held if A, B or C holds; views B and C only give the verdict. View A itself lets
 whitespace controls and Zl/Zp stand between a keyword's letters (TALKREDACT5-PSFIX):
 B and C delete them, fusing "pass<TAB>word<TAB>1234" into a clean "password1234".
+Split counter (TALKREDACT5D): if a keyword occurs more often in folded view B than
+in folded view A, a char B deletes split it, and the text is held even when A, B and
+C are clean.
 
 Pure: no I/O, no network, deterministic, linear time. A non-str input, a
 too-deep input or any detector exception gives a typed Refusal, never the text.
@@ -281,6 +284,19 @@ def _cc_only(text):
     return text.translate({ord(c): None for c in set(text) if _category(c) in _CC_DROP})
 
 
+# Split counter (TALKREDACT5D): plain substring counts, no boundary, value or separator.
+# Bearer and the compound names of the contracts regexes are counted too (CDX F1/F2).
+_COUNTED = tuple(re.compile(p) for p in _WORD.pattern.split("|") + [
+    "bearer", r"client[_. -]?secret", r"api[_. -]?secret", r"access[_. -]?token",
+    r"auth[_. -]?token", r"refresh[_. -]?token", r"session[_. -]?cookie", r"secret[_. -]?key"])
+
+
+def _split_counter(text, joined):
+    a = _lower(_fold(text)[1])
+    b = _lower(_fold(joined)[1])
+    return any(len(k.findall(b)) > len(k.findall(a)) for k in _COUNTED)
+
+
 def redact(text):
     if not isinstance(text, str):
         return Refusal("input_not_text")
@@ -294,6 +310,8 @@ def redact(text):
                     cc_only = _cc_only(text)
                     if cc_only != text and cc_only != joined:
                         kinds = _kinds(cc_only)
+                if not kinds and _split_counter(text, joined):
+                    kinds = ("split_keyword",)
     except RecursionError:
         return Refusal("input_too_deep")
     except Exception:  # fail closed: a broken detector never lets the text out

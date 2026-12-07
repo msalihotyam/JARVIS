@@ -849,12 +849,13 @@ class SplitTwinTests(unittest.TestCase):
                                 self.assertTrue(redact(split).flagged)
 
     def test_letter_value_after_tab_stays_clean_like_its_twin(self):
-        # By design (_CLEAN_FOLLOW): "password\thunter2" reads as prose, so its split form does too.
-        for text in ("pass\tword\thunter2", "password\thunter2"):
-            with self.subTest(text=ascii(text)):
-                result = redact(text)
-                self.assertFalse(result.flagged)
-                self.assertIs(result.text, text)
+        # By design (_CLEAN_FOLLOW): "password\thunter2" reads as prose; its split form is
+        # held by the split counter (TALKREDACT5D: no value check, ORCH F1 "--pass\tword\thunter2").
+        self.assertEqual(redact("pass\tword\thunter2"), RedactResult(FIXED_LINE, True, ("split_keyword",)))
+        text = "password\thunter2"
+        result = redact(text)
+        self.assertFalse(result.flagged)
+        self.assertIs(result.text, text)
 
 
 # TALKREDACT5C: a Cc/Zl/Zp split plus a Cf char that view B fuses with the secret.
@@ -962,9 +963,94 @@ class ThreeViewsTests(unittest.TestCase):
                     self.assertEqual(result, RedactResult(FIXED_LINE, True, a or b))
                 elif c:
                     self.assertEqual(result, RedactResult(FIXED_LINE, True, c))
+                elif talk_redact._split_counter(text, talk_redact._joined(text)):  # TALKREDACT5D
+                    self.assertEqual(result, RedactResult(FIXED_LINE, True, ("split_keyword",)))
                 else:
                     self.assertEqual(result, RedactResult(text, False, ()))
                     self.assertIs(result.text, text)
+
+
+# TALKREDACT5D: the split counter. CLREV-TALKREDACT5-PS F1 and CDX-TALKREDACT5-PSFIX F1/F2.
+COUNTER_CITED = (
+    "pass\tword\t1234", "pass\nword\n1234\nnext line", "to\tken\t123abc", "api k\ney\n9f8e7d6c",
+    "--pass\tword\thunter2", "--to\tken\tabcdef", "curl --api-k\tey\tdeadbeef", "--b\nearer\n1234",
+    "client-\tsecret\thunter2", "access-\ttoken\thunter2", "auth-\ttoken\thunter2",
+    "refresh-\ttoken\thunter2", "session-\tcookie\thunter2", "api-\tsecret\thunter2",
+    "--client-\tsecret\thunter2", "--access-\ttoken\thunter2", "--auth-\ttoken\thunter2",
+    "--refresh-\ttoken\thunter2", "--session-\tcookie\thunter2", "--api-\tsecret\thunter2",
+)
+COUNTER_SEPS = ("\t", "\n", "\x0b", "\x85", " ", "​")
+
+
+def _counter_keywords():
+    # Every plain-scan keyword; a two-word one in each form its [_. -]? slot allows.
+    for word in talk_redact._WORDS:
+        if " " in word:
+            head, tail = word.split(" ")
+            yield from (head + slot + tail for slot in ("_", ".", " ", "-", ""))
+        else:
+            yield word
+
+
+class SplitCounterTests(unittest.TestCase):
+    def test_cited_review_inputs_are_held(self):
+        def check(text):
+            result = redact(text)
+            self.assertIsInstance(result, RedactResult)
+            self.assertTrue(result.flagged)
+            self.assertEqual(result.text, FIXED_LINE)
+        adversarial.each(self, COUNTER_CITED, check)
+
+    def test_generated_table_every_keyword_position_and_separator_is_held(self):
+        for word in _counter_keywords():
+            for i in range(1, len(word)):
+                for sep in COUNTER_SEPS:
+                    for gap in ("", sep, sep + " "):
+                        text = word[:i] + sep + word[i:] + gap + "1234"
+                        with self.subTest(text=ascii(text)):
+                            result = redact(text)
+                            self.assertTrue(result.flagged)
+                            self.assertEqual(result.text, FIXED_LINE)
+
+    def test_clean_turkish_examples_keep_main_verdict(self):
+        for text in ("Yeni şifre belirleyin.\nDevam edin.", "şifre nedir\nTamam"):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(talk_redact._kinds(text), ())
+                result = redact(text)
+                self.assertEqual(result, RedactResult(text, False, ()))
+                self.assertIs(result.text, text)
+
+    def test_counter_does_not_fire_on_clean_texts(self):
+        texts = ("Yeni şifre belirleyin.\nDevam edin.", "şifre nedir\nTamam",
+                 *SPLIT_CLEAN, KEYWORD_FREE, *KEYWORD_FREE.split("\n"))
+        for text in texts:
+            with self.subTest(text=ascii(text)[:60]):
+                self.assertFalse(talk_redact._split_counter(text, talk_redact._joined(text)))
+
+    def test_keyword_free_corpus_stays_byte_identical(self):
+        for text in (KEYWORD_FREE, *KEYWORD_FREE.split("\n")):
+            with self.subTest(text=ascii(text)[:60]):
+                result = redact(text)
+                self.assertEqual(result, RedactResult(text, False, ()))
+                self.assertIs(result.text, text)
+
+    def test_known_cost_pass_newline_word_is_held(self):
+        # K76 b: "pass" ending a line and "word" starting the next is held.
+        for text in ("Result: pass\nword count: 3", "the test will pass\nword of the day"):
+            with self.subTest(text=ascii(text)):
+                self.assertTrue(redact(text).flagged)
+        self.assertTrue(talk_redact._split_counter("the test will pass\nword of the day",
+                                                   "the test will password of the day"))
+
+    def test_counter_counts_occurrences_not_presence(self):
+        # A keyword already in view A does not mask a second one fused in view B.
+        text = "password ok\tpass\tword\thunter2"
+        self.assertTrue(talk_redact._split_counter(text, talk_redact._joined(text)))
+        self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, ("split_keyword",)))
+
+    def test_counter_failure_fails_closed(self):
+        with mock.patch.object(talk_redact, "_split_counter", side_effect=ValueError):
+            self.assertEqual(redact("pass\tword\thunter2"), Refusal("redaction_failed"))
 
 
 if __name__ == "__main__":
