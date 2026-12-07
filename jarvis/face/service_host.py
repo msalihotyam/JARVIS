@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_runtime, conv_request, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (brain_runtime, conv_job_source, conv_request, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -231,7 +231,9 @@ class Host:
         stt = p["dictation"](talk)
         try:
             # JOBSRC1 / K41-b: ONE Sources, made before the phone so the wire and the service share it
-            self._jobs = job_sources.make(talk / "state")
+            # JOBSRCCONV1R: plus the conveyor board's slices (read-only, not stoppable)
+            self._jobs = conv_job_source.attach(job_sources.make(talk / "state"),
+                                                root / "build" / "pano" / local_service.BOARD_NAME)
             jobs = self._jobs if isinstance(self._jobs, job_sources.Sources) else None  # refused: no jobs anywhere
             self._log, self._tg = log, self._telegram(say, stt, jobs)
             pc = local_service.Inbox()
