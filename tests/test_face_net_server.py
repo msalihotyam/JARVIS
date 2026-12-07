@@ -240,7 +240,7 @@ class RouteTests(unittest.TestCase):
 
 class BindTests(unittest.TestCase):
     def test_bind_matrix(self):
-        never = ("0.0.0.0", "::", "8.8.8.8", "10.0.0.5", "172.16.0.1", "192.168.1.2", "localhost", "127.0.0.2",
+        never = ("0.0.0.0", "::", "8.8.8.8", "10.0.0.5", "172.16.0.1", "192.168.1.2", "localhost", "127.0.0.2",  # nosec B104 - refused-bind negative case, never bound
                  "::ffff:100.64.0.7", "100.128.0.1", "100.064.0.7", " 100.64.0.7", None, 1)
         each(self, never, lambda bind: self.assertEqual(net_server.bind_check(bind, [bind]), "bind"))
         self.assertEqual(net_server.bind_check("", [TAIL]), "disabled")
@@ -254,7 +254,7 @@ class BindTests(unittest.TestCase):
 
     def test_serve_refusals_never_open_a_socket(self):
         opened = []
-        cases = (("0.0.0.0", 0, {}, "bind"), ("", 0, {}, "disabled"), (net_server.LOOPBACK, 70000, {}, "port"),
+        cases = (("0.0.0.0", 0, {}, "bind"), ("", 0, {}, "disabled"), (net_server.LOOPBACK, 70000, {}, "port"),  # nosec B104 - refused-bind negative case, never bound
                  (net_server.LOOPBACK, 0, {"bogus": 1}, "options"))
         for bind, number, extra, why in cases:
             got = net_server.serve(port.FakeService((VIEW,)), None, bind, number, (), None,

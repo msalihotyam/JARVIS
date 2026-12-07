@@ -505,7 +505,7 @@ class HostileAnswerTests(_Base):
         shapes = {
             "rows": (None, "x", {}, [{}], [1], [None], [[]]),
             "ring": (None, 1, "", "asleep", ["idle"], "IDLE"),
-            "focus_label": (None, 1, ["x"], "a‮b", "x" * 10000, "a\x00b"),
+            "focus_label": (None, 1, ["x"], "a\u202eb", "x" * 10000, "a\x00b"),
             "mode": (None, 0, "", "loud", ["sesli"]),
             "window": (None, 1, "", "huge", ["ring"]),
             "open_cards": (None, "x", {}, ["a"], [1], ["b", "a"]),

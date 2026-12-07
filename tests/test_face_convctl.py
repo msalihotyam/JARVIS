@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import itertools
 import json
+import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 from jarvis import conv_request
-from jarvis.face import board_view, pane_values, port, wire
+from jarvis.face import board_view, net_server, pane_values, port, service_config, service_host, wire
 from jarvis.face.local_service import LocalService
 from jarvis.face.port import Command, Refusal, validate
 from tests.test_face_local_service import Case, FakeFeed, Port, until
+from tests.test_face_net_server import TAIL, FakeConn, req
+from tests.test_face_service_host import Brain, _no_home_dictation, _no_tts
 
 ROOT = Path(__file__).resolve().parents[1]
 NOW = 1_800_000_000
@@ -220,6 +224,79 @@ class ConvctlFixTests(unittest.TestCase):
         rid = ConvctlControlsTests.ID
         req = ({"id": rid, "action": "pause", "slice": "", "created": NOW},)
         self.assertEqual(controls(req, NOW, [receipt(rid, "refused", None)])["controlStatus"], "reddedildi")
+
+
+class ConvctlHostTests(unittest.TestCase):
+    """FACECONVCTL1TFIX3 F1 (CLREV F2): the service_host service takes a remote click through net_server."""
+
+    def test_remote_click_through_the_host_writes_one_request_and_shows_istendi(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root, servers, inner = Path(tmp.name), [], []
+        feed = FakeFeed({"board": BOARD, "remaining": None,
+                         "topics": pane_values.topics({"group": "g", "topics": []})})
+
+        def service(*args, **kwargs):  # the host's own kwargs (requests=, wall=) pass through unchanged
+            inner.append(LocalService(*args, feed=feed, feed_clock=lambda: 0.0, **kwargs))
+            return inner[-1]
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        ticks = itertools.count(1000)
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": Brain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+                 "dictation": _no_home_dictation, "tts": _no_tts, "service": service, "serve": serve}
+        host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+        self.assertTrue(until(lambda: inner[0].feed_counters()["changes"] >= 1))
+        registry = host._registry
+        key = registry.pair(registry.issue_code(NOW), "phone", NOW).key
+
+        def ask(raw):
+            conn = FakeConn(raw)
+            servers[0].handle_connection(conn, TAIL)
+            head, _, body = conn.sent.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), body
+
+        click = wire.encode_command(Command("conveyor_control", action="hold_slice", slice="S1", n=0))
+        status, body = ask(req("POST", "/command", click, key))
+        self.assertEqual((status, wire.decode_command_response(body)), (200, (None, None)))
+        self.assertEqual(len(list((root / "talk" / "state" / "conveyor_requests").glob("*.json"))), 1)
+        status, body = ask(req("GET", "/view?since=0", key=key))
+        view = wire.decode_view(body)[2]
+        self.assertEqual([r["slice"] for r in view.conveyor_requests], ["S1"])
+        self.assertEqual(board_view.controls(view.board, NOW, view.conveyor_requests)["rowStatus"], {"S1": "istendi"})
+
+
+class ConvctlViewClockTests(unittest.TestCase):
+    """FACECONVCTL1TFIX3 F2 (CLREV F3): request ages run on the wall clock, never the monotonic window clock."""
+
+    def test_request_age_uses_wall_not_the_monotonic_window_clock(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QGuiApplication
+        from jarvis.face import view
+        QGuiApplication.instance() or QGuiApplication([])
+        vm = port.ViewModel(rows=(), ring="idle", focus_label="", mode="yazili", window="normal", link="ok",
+                            board=BOARD, conveyor_requests=({"id": ConvctlControlsTests.ID, "action": "pause",
+                                                             "slice": "", "created": NOW},))
+        wall = [NOW]
+        face = view.FaceView(port.FakeService(views=(vm,)), lambda: 1234.5, wall=lambda: wall[0])
+        face.refresh()
+        for at, status in ((NOW, "istendi"), (NOW + 599, "istendi"), (NOW + 600, "yanıt yok")):
+            with self.subTest(at=at):
+                wall[0] = at
+                face._update_panes()
+                self.assertEqual(face.conveyor["controlStatus"], status)
 
 
 if __name__ == "__main__":

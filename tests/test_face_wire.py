@@ -197,7 +197,7 @@ class ViewTests(WireCase):
                     wire.encode_view("b", 1, view)
         # documented, kept: a present() view wire would refuse raises a typed WireError (the server answers 500);
         # wire never repairs or drops a row to make it sendable (contract item i)
-        for entry_id, reason in (("a‮b", "row"), ("", "row"), (10**400, "int_range"), (2**53 + 1, "int_range")):
+        for entry_id, reason in (("a\u202eb", "row"), ("", "row"), (10**400, "int_range"), (2**53 + 1, "int_range")):
             view = port.present([{"id": entry_id, "kind": "text", "who": "jarvis"}], {"ring": "idle"}, "", "sesli", "small")
             with self.subTest(entry_id=repr(entry_id)[:20]):
                 self.assertEqual(view.rows[0].entry_id, entry_id)

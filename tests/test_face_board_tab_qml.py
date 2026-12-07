@@ -561,6 +561,33 @@ class BoardTabTests(unittest.TestCase):
             self.assertAlmostEqual(self.rect(wait)[0] + wait.width(), self.rect(row)[0] + row.width())
         self.assertLess(self.rect(self.one("sectionNow"))[1], self.rect(self.one("sectionQueue"))[1])
 
+    def test_long_refusal_keeps_controls_in_the_row(self):  # FACECONVCTL1TFIX3 F3: a 200-char reason stays bounded
+        class ConvFace(Face):
+            conveyor = Property("QVariantMap", lambda self: {"controls": True, "controlStatus": "",
+                                                             "rowStatus": {"S1": "reddedildi: " + "x" * 200}},
+                                constant=True)
+
+        board = {**FULL, "queue": [{**FULL["queue"][0], "id": "S1"}]}
+        self.view, self.face = QQuickView(), ConvFace(board)
+        self.view.engine().warnings.connect(lambda found: self.warnings.extend(w.toString() for w in found))
+        self.view.rootContext().setContextProperty("face", self.face)
+        self.view.setResizeMode(QQuickView.ResizeMode.SizeRootObjectToView)
+        self.view.resize(WIDTH, HEIGHT)
+        self.view.setSource(QUrl.fromLocalFile(str(FILE)))
+        self.view.show()
+        pump(80)
+        self.root = self.view.rootObject()
+        row, ctl, status = self.one("queueRow"), self.one("queueControls"), self.one("queueControlStatus")
+        self.assertTrue(ctl.isVisible())
+        self.assertLessEqual(status.width(), TOKENS["size_col_status"])
+        self.assertEqual(self.ev(status, "elide"), 1)
+        rx, _, rw, _ = self.rect(row)
+        for item in ctl.childItems():
+            with self.subTest(item=self.ev(item, "text")):
+                x, _, w, _ = self.rect(item)
+                self.assertGreaterEqual(x, rx - 0.5)
+                self.assertLessEqual(x + w, rx + rw + 0.5)
+
     def test_empty_lists_draw_nothing(self):      # A3: no row, no empty header
         for name, queue in (("empty", []), ("missing", None), ("not a list", "x"),
                             ("junk", [None, 5, "x", {}, {"title": " ", "state": "", "wait": None}])):
