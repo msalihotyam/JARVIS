@@ -845,10 +845,15 @@ class SentIndex:
 class PagedPhoneViewTests(Case):
     """PHONEVIEWTEST1: a paged device keeps phone_ready and the sent-row chips of the newest view."""
 
+    # The worker republishes Core's own model on every pass; parked for the whole test (stop's wake
+    # still ends it), no idle re-pass wipes the published turns. resize/show_older never wake it.
+    @mock.patch.object(ls, "IDLE_SECONDS", 3600.0)
     def test_paged_view_matches_newest_phone_fields(self):
         for device in (ls.LOCAL_DEVICE, "0123456789abcdef"):  # Predator local window, Nitro remote window
             with self.subTest(device=device):
                 svc = self.service(phone=lambda aid: None, phone_ready=lambda: True, attachments=SentIndex())
+                self.assertTrue(until(lambda: svc.counters()["steps"] >= 1))  # its own publish is done
+                self.assertEqual(0, svc.counters()["errors"])
                 svc._publish({"turns": [{"id": f"t{i}", "kind": "text", "state": "reply", "text": f"soru {i}",
                                          "reply": f"cevap {i}"} for i in range(250)]})
                 self.assertIs(type(svc.send({"name": "resize", "size": "large"})), Command)
