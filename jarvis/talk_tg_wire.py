@@ -30,16 +30,18 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import stat
 import tempfile
 import threading
 import weakref
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from jarvis import job_sources
 from jarvis import talk_boundary as tb
-from jarvis import talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
+from jarvis import talk_attach_index, talk_phone_send, talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
 from jarvis import telegram_client, telegram_offset, telegram_token
 from jarvis.telegram_out import MAX_CALLBACK_BYTES, Request, build_request
 
@@ -406,7 +408,8 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
     if type(got) is not telegram_token.Token:
         reason = getattr(got, "reason", None)
         return Off(reason if reason in _STORE_REASONS else "failed")
-    make = telegram_client.TelegramClient if client is None else client
+    store = str(Path(root) / "data" / "talk_attachments")  # PHONESENDSVC1: upload reads only inside the store
+    make = (lambda value, c: telegram_client.TelegramClient(value, c, store_root=store)) if client is None else client
     tg = make(got.value, chat)  # the bound getter: the raw value is never held here
     if tg is None:
         return Off("failed")
@@ -448,3 +451,123 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
 def speech_redactor():
     """K41-d: the one phone redactor, for the PC speech path (Telegram on or off)."""
     return talk_redact.redact
+
+
+# -- PHONESENDSVC1 / K39: one PC attachment to the operator's chat, at most once --------------------------------
+
+PHONE_ORIGINS = ("local", "remote")  # a Telegram-origin file came from the phone: never sent back
+PHONE_IMAGES = ("png", "jpg", "webp")
+PHONE_KEY = "phone:"  # delivery-log key prefix; reply keys never start with it
+_SENDABLE = ("", "failed")
+
+
+@dataclass(frozen=True)
+class PhoneRefused:
+    reason: str
+    note: str = ""
+
+
+def _iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+
+
+class PhoneSender:
+    """claim() runs on the command thread: index checks, talk_phone_send.decide, mark "sending", then the
+    attempt record (TALKDLV1: before the upload). It answers PhoneRefused or a thunk; the thunk uploads once
+    and marks "sent" | "failed" (no retry) and is run off the command thread. The upload path comes only from
+    the index record under store_root, never from the request. Never raises."""
+
+    def __init__(self, index, tg, clock, store_root, *, jobs=None, token=secrets.token_hex):
+        self._index, self._tg, self._clock, self._root = index, tg, clock, str(store_root)
+        self._jobs, self._token, self._used = jobs, token, set()
+
+    def claim(self, attachment_id):
+        try:
+            return self._claim(attachment_id)
+        except Exception:  # noqa: BLE001 - no exception text: it could carry a path
+            return PhoneRefused("internal")
+
+    def __call__(self, attachment_id):
+        """phone_send: claim, then the upload on this thread; "ok" or PhoneRefused."""
+        got = self.claim(attachment_id)
+        return got if type(got) is PhoneRefused else got()
+
+    def _claim(self, attachment_id):
+        rec = self._index.get(attachment_id)
+        if type(rec) is not talk_attach_index.AttachRecord:
+            return PhoneRefused("not_found")
+        if rec.origin not in PHONE_ORIGINS:
+            return PhoneRefused("not_pc")
+        if not rec.entry_id:
+            return PhoneRefused("not_sent")  # a draft chip: the file goes only with its sent message
+        if rec.phone not in _SENDABLE:
+            return PhoneRefused("already")
+        rid = self._token(16)
+        request = {"id": rid, "source": "pc_view", "by": "salih", "command": "send_to_phone",
+                   "at": _iso(self._clock()), "attachment_id": rec.attachment_id}
+        attachment = {"id": rec.attachment_id, "origin": "pc", "on_phone": rec.phone == "sent",
+                      "kind": rec.kind, "bytes": rec.bytes, "path": rec.rel_path, "display_name": rec.name}
+        config = {"telegram_enabled": True, "chat_id": self._tg["chat_id"], "kinds": list(talk_attach_index.KINDS),
+                  "max_bytes": telegram_client.UPLOAD_CAPS["sendDocument"]}
+        got = talk_phone_send.decide(request, attachment, config, redact=self._tg["redact"], used=self._used)
+        if got.get("ok") is not True:
+            return PhoneRefused("already_on_phone" if got.get("pointless") else str(got.get("reason")),
+                                got.get("note") or "")
+        self._used.add(rid)
+        marked = self._index.mark_phone(rec.attachment_id, "sending")
+        if type(marked) is talk_attach_index.Refused:
+            return PhoneRefused("already" if marked.reason == "bad_transition" else marked.reason)
+        action, log = got["action"], dict(got["log"])
+        key = PHONE_KEY + rec.attachment_id + ":" + rid
+        if self._tg["delivery_log"].append(key, {**log, "key": key, "kind": "attempt"}) != "ok":
+            self._index.mark_phone(rec.attachment_id, "failed")  # no record, no upload (at most once)
+            return PhoneRefused("log")
+        method = "sendPhoto" if rec.kind in PHONE_IMAGES and rec.bytes <= telegram_client.UPLOAD_CAPS["sendPhoto"] \
+            else "sendDocument"
+        path = os.path.join(self._root, rec.rel_path)
+
+        def upload(_title=None):
+            return self._tg["client"].upload(method, action["chat_id"], path, action["file_name"])
+
+        def run():
+            try:
+                sent = upload() if self._jobs is None else self._jobs.send_to_phone("dosya", upload)
+            except Exception:  # noqa: BLE001
+                sent = None
+            ok = type(sent) is telegram_client.Ok or type(sent).__name__ == "Ok"
+            self._index.mark_phone(rec.attachment_id, "sent" if ok else "failed")
+            return "ok" if ok else PhoneRefused("failed")
+        return run
+
+
+def phone_wiring(index, tg, wall, root, *, jobs=None):
+    """service_host: LocalService's phone kwargs, {} when K24 is off (no client) or there is no index. An attempt
+    a stopped process left "sending" turns "failed" first. The upload goes through PhoneSends' job gate
+    (JOBSRC1FIX) when jobs is the Sources: the wrap covers call() only, so the sender asks send_to_phone itself."""
+    try:
+        if type(tg) is not dict or tg.get("client") is None or index is None:
+            return {}
+        phone_recover(index, tg["delivery_log"])
+        sender = PhoneSender(index, tg, wall, Path(root) / "data" / "talk_attachments",
+                             jobs=jobs if type(jobs) is job_sources.Sources else None)
+        return {"phone": sender.claim, "phone_ready": lambda: True, "attachments": index}
+    except Exception:  # noqa: BLE001 - phone off, Telegram unchanged
+        return {}
+
+
+def phone_recover(index, delivery_log):
+    """At start: an attempt left "sending" by a stopped process is "failed" (never re-sent); the count."""
+    try:
+        lines = delivery_log.read()
+    except Exception:  # noqa: BLE001
+        return 0
+    done = 0
+    for line in lines if type(lines) in (list, tuple) else ():
+        key = line.get("key") if type(line) is dict else None
+        aid = line.get("attachment_id")
+        if type(key) is not str or not key.startswith(PHONE_KEY) or len(key) > 256 or type(aid) is not str:
+            continue
+        rec = index.get(aid)
+        if type(rec) is talk_attach_index.AttachRecord and rec.phone == "sending":
+            done += type(index.mark_phone(aid, "failed")) is talk_attach_index.AttachRecord
+    return done

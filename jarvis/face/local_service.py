@@ -25,8 +25,9 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
-from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, PHONE_STATES, SPEECH_STATES, Chip, Refusal,
-                              Row, ViewModel, common_view, device_view, is_device, present, validate)
+from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, PHONE_STATES, SPEECH_STATES,
+                              Chip, Refusal, Row, ViewModel, common_view, device_view, is_device, present, validate)
+from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
@@ -286,7 +287,7 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
-                 files=None, attachments=None):
+                 files=None, phone=None, phone_ready=None, attachments=None):
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -307,12 +308,14 @@ class LocalService:
         self._busy, self._took = False, 0
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
+        self._phone, self._phone_ready, self._attach = phone, phone_ready, attachments  # PHONESENDSVC1: host-wired
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
                              topic_switch=self._focus is not None, jobs=self._job_pane(),
                              speech_available=self._speaker is not None)
+        self._view = self._phone_view(self._view)
         cfg = config(max_pc, budget)
         if cfg.refused:
             raise ValueError("bad max_pc / budget")
@@ -451,6 +454,8 @@ class LocalService:
         """
         if self._stop.is_set():  # before validate: a stopped view's link is "unknown"
             return self._refuse(Refusal("stopped"))
+        if type(command) is dict and command.get("name") == "attachment_to_phone" and not self._phone_on():
+            return self._refuse(Refusal("kanal kapalı"))  # PHONESENDSVC1: before validate (no chip then)
         shown = self._view
         if type(command) is dict and command.get("name") in _ATTACH_COMMANDS:
             return self._attach_command(command, device)
@@ -480,6 +485,8 @@ class LocalService:
             return self._stop_job(result)
         if result.name == "conveyor_control":
             return self._conveyor_control(result, device, shown)
+        if result.name == "attachment_to_phone":
+            return self._to_phone(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -753,6 +760,64 @@ class LocalService:
         self._wake.set()
         return result
 
+    def _phone_on(self):
+        """PHONESENDSVC1: K24 on and a client wired (the host passes both only then)."""
+        if self._phone is None or self._phone_ready is None:
+            return False
+        try:
+            return self._phone_ready() is True
+        except Exception:
+            return False
+
+    def _phone_view(self, vm):
+        """phone_ready plus each sent PC row's chips from the attachment index, state included; vm on any fault."""
+        if type(vm) is not ViewModel or self._phone is None or self._phone_ready is None:
+            return vm
+        try:
+            rows = tuple(self._phone_chips(row) for row in vm.rows)
+            return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "rows": rows,
+                                "phone_ready": self._phone_on()})
+        except Exception:
+            return vm
+
+    def _phone_chips(self, row):
+        entry = getattr(row, "entry_id", None)
+        if type(row) is not Row or type(entry) is not str or not entry.startswith("in:pc:") or self._attach is None:
+            return row
+        chips = tuple(Chip(name=_clean_text(rec.name, MAX_LABEL_CHARS, newlines=False), size=rec.bytes,
+                           kind=rec.kind if rec.kind in CHIP_KINDS else "file", attachment_id=rec.attachment_id,
+                           origin="phone" if rec.origin == "telegram" else "pc", phone=rec.phone)
+                      for rec in self._attach.for_entry(entry) or ())
+        return Row(**{**{s: getattr(row, s) for s in Row.__slots__}, "chips": chips}) if chips else row
+
+    def _to_phone(self, result):
+        """K39: the claim runs here (index checks, decide, "sending", attempt record); the upload on its own
+        thread, never under _vlock; the command answers at once and the view shows "sending", then the result."""
+        if not self._phone_on():
+            return self._refuse(Refusal("kanal kapalı"))
+        try:
+            got = self._phone(result.attachment_id)
+        except Exception:
+            got = None
+        if not callable(got):
+            reason = getattr(got, "reason", None)
+            return self._refuse(Refusal(reason if type(reason) is str and reason else "not_available"))
+
+        def run():
+            try:
+                got()
+            except Exception:
+                pass  # the sender marks "failed" itself
+            self._phone_redraw()
+        threading.Thread(target=run, name="face-phone-send", daemon=True).start()
+        self._phone_redraw()
+        return result
+
+    def _phone_redraw(self):
+        with self._vlock:
+            vm = self._rebuild()
+        self._draw(vm)
+
     def _refuse(self, refusal):
         self._count("refusals")
         return refusal
@@ -809,6 +874,7 @@ class LocalService:
                      board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
                      topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
                      speech_available=self._speaker is not None)  # FACESPEAKBIND1A: shared, not private
+        vm = self._phone_view(vm)
         if type(vm) is ViewModel:
             self._view = vm
         return vm
