@@ -13957,12 +13957,98 @@ class TestCtlApply(Base):
         self.assertEqual([r["reason"] for r in out], ["not_running", "not_stoppable"])
         run.assert_not_called()
         self.assertEqual(path.read_bytes(), before)
-        for k, kw in ((3, {"return_value": (1, "x")}), (4, {"side_effect": OSError("boom")})):
+        for k, kw in ((3, {"return_value": (1, "x")}), (4, {"side_effect": OSError("boom")}),
+                      (5, {"side_effect": subprocess.TimeoutExpired("claude", 30)})):
+            path.write_bytes(before)  # CONVSTOPSLICE1FIX (CDX F7): every failure case starts not held
             self.ctl_req(k, "stop_slice", slice="A")
             with mock.patch.object(self.c, "run", **kw):
                 self.assertEqual(self.c.ctl_tick()[0]["reason"], "stop_failed")
             self.assertIs(json.loads(path.read_text(encoding="utf-8"))["slices"][0]["held"], True)
             self.assertEqual(self.lanes(), lanes0)
+
+    def test_stop_slice_redispatch_fresh_worktree_new_base_old_work_kept(self):
+        """CONVSTOPSLICE1FIX (CLREV F1, CDX F2-F4, F6): an INTERIM report at stop time does not wedge;
+        release refreshes base= on a moved main; the new attempt gets <id>-W<ts> and a note; old work stays."""
+        self.backlog({"id": "A"})
+        (self.base / "prompts" / "A.md").write_text(
+            f"@jarvis lane=A model=opus effort=high base={self.git.main}\nTASK\n", encoding="utf-8")
+        self.c.pass_once()
+        old = self.lanes()["A"]["id"]
+        wt = self.root / ".claude" / "worktrees" / "A"
+        wt.mkdir(parents=True, exist_ok=True)
+        (wt / "keep.txt").write_text("x", encoding="utf-8")
+        self.report("A", "PASS (interim)", where="A", mtime=self.t - 5)
+        self.ctl_req(1, "stop_slice", slice="A")
+        self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        ws = self.lanes()["A"]["window_stopped"]
+        self.git.main = "c" * 40
+        self.t += 60
+        self.ctl_req(2, "release_slice", slice="A")
+        self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        self.c.pass_once()
+        self.assertNotEqual(self.lanes()["A"]["id"], old)
+        prompt = self.fake.bg_calls()[-1][-1]
+        self.assertIn(f"A-W{ws}", prompt)
+        self.assertIn("base=" + "c" * 40, prompt)
+        self.assertTrue(self.lanes()["A"]["worktree"].endswith(f"A-W{ws}"))
+        self.assertTrue((wt / "keep.txt").exists())
+        self.assertTrue((wt / "build" / "reports" / "A.md").exists())
+        self.report("A", "PASS", where=f"A-W{ws}", mtime=self.t + 10)
+        self.assertEqual(self.c.find_report("A")[1], "PASS")
+
+    def test_stop_slice_refuses_review_chain_finished_offbacklog_and_final_report(self):
+        """CONVSTOPSLICE1FIX (CDX F1, F4, F7): review/chain/INT-TRAIN, finished, off-backlog and
+        final-report lanes are refused without a stop and without a backlog write."""
+        ids = ("CLREV-X", "X-AFX", "INT-TRAIN1", "F", "D")
+        self.backlog(*({"id": i} for i in ids))
+        lanes = {i: {"id": i.lower(), "slice": True, "worktree": f"w{i}", "started_ts": self.t - 100} for i in ids}
+        lanes["F"]["finished"] = True
+        lanes["N"] = {"id": "n", "slice": True, "worktree": "wN"}
+        self.c.save_lanes(lanes)
+        self.report("D", "PASS", where="wD", mtime=self.t - 50)
+        path = self.base / "backlog.json"
+        before = path.read_bytes()
+        for k, sid in enumerate(("CLREV-X", "X-AFX", "INT-TRAIN1", "F", "N", "D"), 1):
+            self.ctl_req(k, "stop_slice", slice=sid)
+        with mock.patch.object(self.c, "run", side_effect=AssertionError("stop called")) as run:
+            out = self.c.ctl_tick()
+        self.assertEqual([r["reason"] for r in out], ["not_stoppable"] * 3 + ["not_running", "not_stoppable",
+                                                                              "not_running"])
+        run.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_stop_slice_fix_named_backlog_slice_held_before_stop(self):
+        """CONVSTOPSLICE1FIX (CDX F1, F7): a FIX-named backlog slice stops; held is on disk before the stop."""
+        self.backlog({"id": "CAPFIX"})
+        self.c.save_lanes({"CAPFIX": {"id": "c1", "slice": True, "worktree": "wC", "started_ts": self.t - 100}})
+        path = self.base / "backlog.json"
+
+        def held_then_stop(argv):
+            s = next(x for x in json.loads(path.read_text(encoding="utf-8"))["slices"] if x["id"] == "CAPFIX")
+            self.assertIs(s.get("held"), True)  # held is on disk before the stop runs
+            return 0, ""
+        self.ctl_req(10, "stop_slice", slice="CAPFIX")
+        with mock.patch.object(self.c, "run", side_effect=held_then_stop) as run:
+            self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        run.assert_called_once()
+        self.assertTrue(self.lanes()["CAPFIX"]["window_stopped"])
+
+    def test_stop_slice_event_oserror_still_marks_lane(self):
+        """CONVSTOPSLICE1FIX (CDX F5): the lane is marked and saved before the event; an event OSError
+        after a good stop still answers applied."""
+        self.backlog({"id": "G"})
+        self.c.save_lanes({"G": {"id": "g1", "slice": True, "worktree": "wG", "started_ts": self.t - 100}})
+        event = self.c.event
+
+        def bad_event(name, **kw):
+            if name == "stop_slice":
+                raise OSError("disk full")
+            return event(name, **kw)
+        self.ctl_req(11, "stop_slice", slice="G")
+        with mock.patch.object(self.c, "run", return_value=(0, "")), \
+                mock.patch.object(self.c, "event", side_effect=bad_event):
+            self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        self.assertTrue(self.lanes()["G"]["window_stopped"])
 
 
 if __name__ == "__main__":

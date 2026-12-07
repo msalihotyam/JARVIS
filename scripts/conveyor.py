@@ -2249,7 +2249,8 @@ class Conveyor:
 
         def queued(sid):  # ready queue: not running and not finished (a window-stopped lane is queued)
             ls = get()
-            return (sid not in ls or bool(ls[sid].get("window_stopped"))) and not self.find_report(sid)
+            ws = self.stop_since(ls.get(sid))  # CONVSTOPSLICE1FIX: reports from before the stop do not count
+            return (sid not in ls or ws is not None) and not self.find_report(sid, ws or 0.0)
 
         def stop(sid):
             """CONVSTOPSLICE1: held true on the backlog slice FIRST, then stop the session; the worktree stays."""
@@ -2257,8 +2258,14 @@ class Conveyor:
             ln = ls.get(sid)
             if self.lanes_bad or not isinstance(ln, dict) or ln.get("finished"):
                 return "not_running"
-            if ln.get("slice") is not True or ln.get("worker") or lane_type(sid) != "code" or TRAIN_RE.match(sid):
-                return "not_stoppable"  # INT-TRAIN*, chain/review/fix lanes, codex/jules/api workers
+            # CONVSTOPSLICE1FIX: record + backlog membership decide, not lane_type (a FIX-named backlog slice
+            # stops); INT/INT-TRAIN, review and chain lanes stay refused (auto-fix chains live in autopilot.json)
+            if (ln.get("slice") is not True or ln.get("worker") or INT_RE.match(sid) or TRAIN_RE.match(sid)
+                    or re.match(r"(?i)(clrev|cdx)(?![a-z])", sid) or CHAIN_SUFFIX_RE.search(sid)):
+                return "not_stoppable"  # also codex/jules/api workers
+            found = self.find_report(sid, ln.get("report_since") or self.started_ts(ln), ln.get("worktree"))
+            if found and found[1] != INTERIM:
+                return "not_running"  # a final report: track() finishes the lane; a stop would wedge it
             path = self.root / "build" / "conveyor" / "backlog.json"
             try:
                 raw = path.read_bytes()
@@ -2279,12 +2286,14 @@ class Conveyor:
                 rc, _ = self.run(["stop", ln["id"]])
             except Exception as e:
                 rc = type(e).__name__
-            self.event("stop_slice", lane=sid, id=ln["id"], rc=rc, worktree=ln.get("worktree"))
-            if rc != 0:
-                return "stop_failed"  # held stays; the lane entry is untouched
-            ln.update(finished=True, window_stopped=int(self.now()))  # never tracked, respawned or cleaned
-            self.save_lanes(ls)
-            return None
+            if rc == 0:  # CONVSTOPSLICE1FIX: mark and save first; a failed event never unmarks a dead session
+                ln.update(finished=True, window_stopped=int(self.now()))  # never tracked, respawned or cleaned
+                self.save_lanes(ls)
+            try:
+                self.event("stop_slice", lane=sid, id=ln["id"], rc=rc, worktree=ln.get("worktree"))
+            except OSError:
+                pass
+            return None if rc == 0 else "stop_failed"  # held stays; on failure the lane entry is untouched
 
         def gates():  # only asked when a request would raise the pace
             return {"breaker": bool(self.breaker), "usage": self.usage, "usage_hold": bool(self.usage_hold),
@@ -2462,6 +2471,12 @@ class Conveyor:
             return float(raw.split()[0]), raw
         except (ValueError, IndexError):
             return mtime + 60 * 60, raw or str(mtime)
+
+    @staticmethod
+    def stop_since(ln):
+        """CONVSTOPSLICE1FIX: a window-stopped lane counts only reports written after the stop
+        (+1 s: the mark is whole seconds), else None."""
+        return ln["window_stopped"] + 1 if isinstance(ln, dict) and ln.get("window_stopped") else None
 
     def started_ts(self, ln):
         if "started_ts" in ln:
@@ -4394,7 +4409,8 @@ class Conveyor:
                        "started_at": iso(self.now()), "started_ts": self.now(),
                        "updated_at": iso(self.now()), "state": "working",
                        "prompt": str(prompt.relative_to(self.base)), "files": files or [],
-                       "slice": slice_, "worktree": str(self.root / ".claude" / "worktrees" / name)}
+                       "slice": slice_, "worktree": str(self.root / ".claude" / "worktrees" / (
+                           f"{name}-W{old['window_stopped']}" if old and old.get("window_stopped") else name))}
         self.last_start = self.now()  # the post-memory-hold dispatch throttle (hold())
         if INT_RE.match(name):  # auto-fix owns the files of the commits this lane picks
             lanes[name]["main_at_start"] = self.main_head()
@@ -5555,7 +5571,7 @@ class Conveyor:
             ln = lanes[sid]
             return "ci_pending" if ln.get("status") == CI_PENDING else \
                 ln.get("status") or ("finished" if ln.get("finished") else "running")
-        found = self.find_report(sid)
+        found = self.find_report(sid, self.stop_since(lanes.get(sid)) or 0.0)  # CONVSTOPSLICE1FIX: not pre-stop
         if found:
             return found[1]
         if s.get("held") is True:
@@ -5623,7 +5639,9 @@ class Conveyor:
                 or CHAIN_SUFFIX_RE.search(sid)):
             return False
         try:  # a lane record carries any CI receipt; a review lane or report names the slice
-            if any(n in lanes or self.find_report(n) for n in (sid, f"CLREV-{sid}", f"CDX-{sid}", f"INT-{sid}")):
+            since = self.stop_since(lanes.get(sid))  # CONVSTOPSLICE1FIX: a window-stopped lane counts as unstarted
+            if ((since is None and sid in lanes) or self.find_report(sid, since or 0.0)
+                    or any(n in lanes or self.find_report(n) for n in (f"CLREV-{sid}", f"CDX-{sid}", f"INT-{sid}"))):
                 return False
         except (OSError, ValueError):
             return False
@@ -5664,6 +5682,12 @@ class Conveyor:
         note = (f"NOTE: this lane runs with CLAUDE_CODE_SUBAGENT_MODEL={s['subagent_model']}: the default "
                 "subagent model; an agent's own model: frontmatter and a per-spawn model still win.\n"
                 if "subagent_model" in s else "")
+        if lanes is not None and (ws := self.stop_since(lanes.get(s["id"]))):  # CONVSTOPSLICE1FIX (CLREV F1)
+            w, i = f"{s['id']}-W{ws - 1}", s["id"]
+            note += (f"NOTE: re-dispatch after a window stop. The earlier attempt's worktree .claude/worktrees/{i} "
+                     f"and branch {i.lower()} are kept: never use, change or delete them. Wherever the prompt or "
+                     f"the lane rules name worktree {i} or branch {i.lower()}, use EnterWorktree name={w} and "
+                     f"a new branch {w.lower()} at the base= sha instead. The report stays build/reports/{i}.md.\n")
         return (f"@jarvis lane={s['id']} model={s['model']} effort={s['effort']} base={base}\n"
                 + note + (rest if hdr else body)), base
 
