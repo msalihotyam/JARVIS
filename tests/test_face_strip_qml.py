@@ -12,7 +12,9 @@ from __future__ import annotations
 import sys
 import unittest
 
-from PySide6.QtCore import Property, Signal, Slot
+from PySide6.QtCore import Property, QPoint, QPointF, Qt, Signal, Slot
+from PySide6.QtGui import QGuiApplication, QWheelEvent
+from PySide6.QtTest import QTest
 
 from tests import qml_contract
 from tests import test_face_reading_qml as reading
@@ -56,6 +58,27 @@ class PagedFace(FieldsOnlyFace):
 
 def paged(newer, answer=""):
     return lambda rows, talk: PagedFace(rows, talk, newer, answer)
+
+
+class PagedCardFace(reading.CardFace):
+    """The card fake plus the paging fields and slots: the approval buttons the strip may cover.
+    Written out, not mixed in: PySide keeps only the first QObject base's properties in the meta-object."""
+
+    newerChanged = Signal()
+    answerIdChanged = Signal()
+
+    def __init__(self, rows, talk=False):
+        super().__init__(rows, talk)
+        self._newer, self._answer = 0, ""
+
+    newer = Property(int, lambda self: self._newer, notify=newerChanged)
+    answerId = Property(str, lambda self: self._answer, notify=answerIdChanged)
+    page = FieldsOnlyFace.page
+    showOlder, showNewest = PagedFace.showOlder, PagedFace.showNewest
+
+
+CARD_AREAS = ("cardApproveArea", "cardRejectArea", "cardBasisArea")
+CARD_CHAT = [r for i in range(6) for r in (salih(f"s{i}", "Soru"), jarvis(f"j{i}", [para("Cevap.")], cardId=f"c{i}"))]
 
 
 class StripStaticTests(unittest.TestCase):
@@ -211,6 +234,97 @@ class StripViewTests(unittest.TestCase):
         self.assertTrue(self.warnings, "engine warnings not captured")
         self.warnings.clear()
         reading._NOISE.clear()
+
+    # PSFIX: input on the strip body outside "Gizle" never reaches the card button drawn under it.
+
+    def body_over_a_card_button(self):
+        """Scrolls a card button under the strip body (left of "Gizle"); returns (button, point in the window)."""
+        body, hide = self.one("pagedStripBody"), self.one("pagedHide")
+        bx, by, bw, bh = self.at(body)
+        hx = self.at(hide)[0]
+        y = by + bh / 2
+
+        def under():                                    # card buttons whose x span meets the body left of "Gizle"
+            for area in self.items(kind="QQuickMouseArea"):
+                ax, ay, aw, ah = self.at(area)
+                lo, hi = max(ax, bx + 2), min(ax + aw, hx - 2)
+                if area.objectName() in CARD_AREAS and hi - lo >= 4:
+                    yield area, ay + ah / 2, QPoint(int((lo + hi) / 2), int(y))
+
+        for _ in range(4):                              # scroll one such button's centre onto the body's centre line
+            for area, mid, point in under():
+                if abs(mid - y) <= 2:
+                    return area, point
+            area, mid, _ = min(under(), key=lambda found: abs(found[1] - y))
+            self.flick.setProperty("contentY", self.flick.property("contentY") + mid - y)
+            pump(30)
+        self.fail("no card button can sit under the strip body")
+
+    def press_all_ways(self, point):
+        for button in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            QTest.mouseClick(self.view, button, Qt.KeyboardModifier.NoModifier, point)
+            pump()
+        QTest.mouseDClick(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump()
+        QTest.mousePress(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump(30)                                        # press and hold
+        QTest.mouseRelease(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+        pump()
+
+    def test_strip_body_eats_input_meant_for_the_card_under_it(self):
+        self.load(CARD_CHAT, face=PagedCardFace)
+        self.face.set_maps({f"c{i}": dict(reading.CARD, cardId=f"c{i}") for i in range(6)}, None)
+        # with and without "Cevap hazır" the strip width differs; at 900 the short strip covers no card button
+        for width, answer in ((900, "j99"), (480, "j99"), (480, "")):
+            self.view.resize(width, 700)
+            self.face.page(3, answer)
+            pump(80)
+            case = (width, answer)
+            self.assertEqual(self.answer_shown(), ["Cevap hazır"] if answer else [], case)
+            card, point = self.body_over_a_card_button()
+            self.press_all_ways(point)
+            bx = self.at(self.one("pagedStripBody"))[0]
+            for x in range(int(bx) + 1, int(self.at(self.one("pagedHide"))[0]), 6):   # every x left of "Gizle"
+                QTest.mouseClick(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(x, point.y()))
+            pump()
+            self.assertEqual(self.face.calls, [], case)
+            QTest.mouseMove(self.view, point)
+            pump()
+            self.assertEqual(self.view.cursor().shape(), Qt.CursorShape.ArrowCursor, case)   # no hand from below
+            self.assertFalse(card.property("containsMouse"), case)                          # no hover fill from below
+            self.face.page(0, "")                       # the strip goes: the same point reaches the card (probe live)
+            pump(30)
+            self.no_strip()
+            QTest.mouseMove(self.view, point + QPoint(0, 1))
+            pump()
+            self.assertEqual(self.view.cursor().shape(), Qt.CursorShape.PointingHandCursor, case)
+            QTest.mouseClick(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+            pump()
+            self.assertEqual([c[0] for c in self.face.calls], ["cardBasis" if "Basis" in card.objectName()
+                                                                else "cardTap"], case)
+            self.face.calls.clear()
+
+    def test_wheel_on_the_strip_still_scrolls_and_gizle_still_works(self):
+        self.load(CARD_CHAT, face=PagedCardFace)
+        self.face.page(3, "j99")
+        pump(80)
+        x, y, w, h = self.at(self.one("pagedStripBody"))
+        pos, before = QPointF(x + 4, y + h / 2), self.flick.property("contentY")
+        QGuiApplication.sendEvent(self.view, QWheelEvent(pos, pos, QPoint(0, 0), QPoint(0, 120 * 3), Qt.MouseButton.NoButton,
+                                                         Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+        pump()
+        self.assertLess(self.flick.property("contentY"), before)
+        self.click(self.one("pagedHide"))
+        self.assertEqual(self.face.calls, [("showNewest",)])
+
+    def test_strip_never_wider_than_the_view(self):     # PSFIX F2: an overflowing sink would eat the next pane's clicks
+        self.load(CARD_CHAT, face=PagedCardFace)
+        self.face.page(3, "j99")
+        self.view.resize(200, 700)
+        pump(80)
+        x, _, w, _ = self.at(self.one("pagedStrip"))
+        self.assertGreaterEqual(x, 0)
+        self.assertLessEqual(x + w, 200)
 
 
 class StripLoaderTests(unittest.TestCase):

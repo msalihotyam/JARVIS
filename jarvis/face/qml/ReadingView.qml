@@ -253,7 +253,7 @@ Item {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: view.tk.space_14
         height: view.hitMin
-        width: stripRow.implicitWidth + view.tk.space_16 * 2
+        width: Math.min(view.width, stripRow.implicitWidth + view.tk.space_16 * 2)   // PSFIX: the sink never leaves the view
         Rectangle {                             // drawn like the pill it replaces
             objectName: "pagedStripBody"
             width: parent.width
@@ -263,6 +263,12 @@ Item {
             color: view.tk.color_surface2
             border.color: view.tk.color_line2
             border.width: 1
+        }
+        MouseArea {                             // PSFIX: eats every press, hover and cursor on the body, so no control under it fires; wheel still scrolls
+            anchors.fill: parent
+            acceptedButtons: Qt.AllButtons
+            hoverEnabled: true
+            cursorShape: Qt.ArrowCursor
         }
         Row {
             id: stripRow
