@@ -182,7 +182,7 @@ Item {
                         lineHeight: view.tk.type_meta_line
                         lineHeightMode: Text.FixedHeight
                     }
-                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: face.showOlder() }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (typeof face.showOlder === "function") face.showOlder() }
                 }
             }
         }
@@ -294,7 +294,7 @@ Item {
                     font.weight: Font.Medium
                     font.pixelSize: view.tk.type_meta_size
                 }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: face.showNewest() }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (typeof face.showNewest === "function") face.showNewest() }
             }
         }
     }

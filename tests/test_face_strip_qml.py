@@ -23,8 +23,8 @@ EARLIER = {"entryId": "e0", "kind": "earlier", "readMinutes": 6, "time": "09:10 
 PAGE = [EARLIER, salih("s1", "Soru"), jarvis("j1", [para("Cevap.")])]
 
 
-class PagedFace(reading.Face):
-    """The reading fake plus view.py's paging fields and its two paging slots."""
+class FieldsOnlyFace(reading.Face):
+    """The reading fake plus view.py's paging fields but no paging slots: a click must not throw."""
 
     newerChanged = Signal()
     answerIdChanged = Signal()
@@ -40,6 +40,10 @@ class PagedFace(reading.Face):
         self._newer, self._answer = newer, answer
         self.newerChanged.emit()
         self.answerIdChanged.emit()
+
+
+class PagedFace(FieldsOnlyFace):
+    """The reading fake plus view.py's paging fields and its two paging slots."""
 
     @Slot()
     def showOlder(self):
@@ -169,6 +173,44 @@ class StripViewTests(unittest.TestCase):
             pump(40)
             drawn = [n for n in ("newAnswerPill", "pagedStrip") if self.items(n)]
             self.assertEqual(drawn, ["pagedStrip"] if newer else ["newAnswerPill"], newer)
+
+    def no_warnings(self, step):
+        self.assertEqual(self.warnings + reading._NOISE, [], step)
+
+    def test_every_paging_state_draws_zero_qml_warnings(self):
+        """Acceptance 'zero QML warnings': each face kind and each paging move, checked after every step."""
+        for name, face in (("old face", reading.Face), ("newer 0", paged(0)), ("paged", paged(3)),
+                           ("paged answer", paged(2, "j9")), ("fields, no slots", FieldsOnlyFace)):
+            self.load(PAGE, face=face)
+            self.no_warnings(name + " load")
+            if isinstance(self.face, FieldsOnlyFace):
+                for newer, answer in ((1, "j9"), (4, ""), (2, "j1"), (0, "j9"), (5, HOSTILE_TEXT[0]), (0, "")):
+                    self.face.page(newer, answer)
+                    self.rows.append(jarvis(f"w{self.rows.rowCount()}", [para("Kısa.")]))
+                    pump(20)
+                    self.no_warnings((name, newer, answer))
+                self.face.page(3, "")
+                pump(20)
+                self.click(self.one("pagedHide"))
+            self.rows.reset(PAGE)
+            pump(20)
+            self.click(self.one("earlierShow"))
+            pump(20)
+            self.no_warnings(name + " clicks")
+            self._close()
+            self.no_warnings(name + " close")
+
+    def test_warning_capture_is_live(self):
+        """The zero-warnings asserts above would pass vacuously if the capture were dead: prove both paths catch."""
+        self.load(PAGE, face=paged(3))
+        self.js(self.root, "console.warn('ReadingView.qml canary')")
+        pump(10)
+        self.assertTrue(any("canary" in m for m in reading._NOISE), reading._NOISE[:3])
+        self.js(self.flick, "Qt.createQmlObject('import QtQuick; Item { width: face.noSuchField.x }', contentItem)")
+        pump(10)
+        self.assertTrue(self.warnings, "engine warnings not captured")
+        self.warnings.clear()
+        reading._NOISE.clear()
 
 
 class StripLoaderTests(unittest.TestCase):
