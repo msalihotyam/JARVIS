@@ -25,7 +25,10 @@ before ASCII spaces/tabs and an ASCII letter; anything else holds ("şifre." too
 It also holds a single-script foreign word (all-Lisu "PASSWORD") before a separator.
 Two views, one scanner (TALKREDACT5): when the text is clean, the same scan runs
 again on view B, the text with every Cc/Cf/Zl/Zp char deleted (Zs kept), so a
-keyword split by a tab, newline or ZWSP is held. View B only gives the verdict.
+keyword split by a tab, newline or ZWSP is held. When B is clean too, view C
+(TALKREDACT5C) deletes only the Cc/Zl/Zp chars (Cf and Zs kept), so a keyword
+split by a control char whose Cf char B fused with the secret is held. The text
+is held if A, B or C holds; views B and C only give the verdict.
 
 Pure: no I/O, no network, deterministic, linear time. A non-str input, a
 too-deep input or any detector exception gives a typed Refusal, never the text.
@@ -135,6 +138,7 @@ _CLEAN_FOLLOW = re.compile(r"[ \t]++[a-z]")
 _name = lru_cache(maxsize=None)(lambda c: unicodedata.name(c, ""))
 _category = lru_cache(maxsize=None)(unicodedata.category)
 _JOIN_DROP = frozenset(("Cc", "Cf", "Zl", "Zp"))
+_CC_DROP = frozenset(("Cc", "Zl", "Zp"))
 
 
 @lru_cache(maxsize=None)
@@ -266,6 +270,11 @@ def _joined(text):
     return text.translate({ord(c): None for c in set(text) if _category(c) in _JOIN_DROP})
 
 
+def _cc_only(text):
+    # View C: verdict only, never returned, logged or sent.
+    return text.translate({ord(c): None for c in set(text) if _category(c) in _CC_DROP})
+
+
 def redact(text):
     if not isinstance(text, str):
         return Refusal("input_not_text")
@@ -273,8 +282,12 @@ def redact(text):
         kinds = _kinds(text)
         if not kinds:
             joined = _joined(text)
-            if joined != text:
+            if joined != text:  # equal means no Cc/Cf/Zl/Zp, so view C equals the text too
                 kinds = _kinds(joined)
+                if not kinds:
+                    cc_only = _cc_only(text)
+                    if cc_only != text and cc_only != joined:
+                        kinds = _kinds(cc_only)
     except RecursionError:
         return Refusal("input_too_deep")
     except Exception:  # fail closed: a broken detector never lets the text out

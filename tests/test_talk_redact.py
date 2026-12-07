@@ -696,9 +696,8 @@ class TwoViewsTests(unittest.TestCase):
             self.assertNotIn("hunter2", result.text)
         adversarial.each(self, SPLIT_LEAKS, check)
 
-    @unittest.expectedFailure
     def test_cdx_fix_f4_cc_and_zwsp_split(self):
-        # Known gap, DECISION NEEDED: view B fuses "key" with "hunter2" at text end.
+        # View B fuses "key" with "hunter2" at text end; view C (Cc only deleted) holds it.
         self.assertTrue(redact("api \x03 key\u200bhunter2").flagged)
 
     def test_clean_texts_are_the_same_object(self):
@@ -794,6 +793,66 @@ class ViewBNeverOutTests(unittest.TestCase):
     def test_telegram_nowhere_guard_unchanged(self):
         from tests.test_telegram_client import _check_no_telegram_client_references
         _check_no_telegram_client_references(self, ROOT)
+
+
+# TALKREDACT5C: a Cc/Zl/Zp split plus a Cf char that view B fuses with the secret.
+VIEW_C_ONLY = ("api \x03 key​hunter2", "ap\ni key​hunter2", "ap\x85i key\xadhunter2",
+               "to ken​hunter2", "pass word⁠hunter2")
+
+
+class ThreeViewsTests(unittest.TestCase):
+    def _views(self, text):
+        return (talk_redact._kinds(text), talk_redact._kinds(talk_redact._joined(text)),
+                talk_redact._kinds(talk_redact._cc_only(text)))
+
+    def test_view_a_only_case(self):
+        text = "password\nhunter2"
+        a, b, c = self._views(text)
+        self.assertTrue(a)
+        self.assertEqual((b, c), ((), ()))
+        self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, a))
+
+    def test_view_b_only_case(self):
+        text = "-​\xadBearer ͅ"
+        a, b, c = self._views(text)
+        self.assertTrue(b)
+        self.assertEqual((a, c), ((), ()))
+        self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, b))
+
+    def test_view_c_only_cases(self):
+        def check(text):
+            a, b, c = self._views(text)
+            self.assertTrue(c)
+            self.assertEqual((a, b), ((), ()))
+            self.assertEqual(redact(text), RedactResult(FIXED_LINE, True, c))
+        adversarial.each(self, VIEW_C_ONLY, check)
+
+    def test_view_c_is_never_the_output(self):
+        seen = []
+
+        def spy(text):
+            cc_only = real(text)
+            seen.append(cc_only)
+            return cc_only
+        real = talk_redact._cc_only
+        with mock.patch.object(talk_redact, "_cc_only", spy):
+            for text in VIEW_C_ONLY + SPLIT_LEAKS + SPLIT_CLEAN + ("pass\nword", "plain text"):
+                with self.subTest(text=ascii(text)):
+                    seen.clear()
+                    result = redact(text)
+                    self.assertIn(result.text, (FIXED_LINE, text))
+                    if not result.flagged:
+                        self.assertIs(result.text, text)
+                    for cc_only in seen:
+                        if cc_only != text:
+                            self.assertNotEqual(result.text, cc_only)
+
+    def test_view_c_runs_only_when_views_a_and_b_are_clean(self):
+        with mock.patch.object(talk_redact, "_cc_only", side_effect=AssertionError) as cc_only:
+            for text in ("password: hunter2", "pass\tword: hunter2", "plain text"):
+                with self.subTest(text=ascii(text)):
+                    self.assertIsInstance(redact(text), RedactResult)
+        cc_only.assert_not_called()
 
 
 if __name__ == "__main__":
