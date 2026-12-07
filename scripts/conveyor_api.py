@@ -371,11 +371,12 @@ def _back(snap, rows, day0):
     rest is dropped). The lowest start-of-day balance the snapshot allows: never above the true one.
     APICREDITFIX5: only spend proven billed before "at" is put back; a reserve ("sent") whose ts has
     no priced settle (release > 0) written before "at" - a pending batch, a failed transport, an
-    unpriced answer, a batch settled at or after "at" - may not be in the snapshot yet: left out."""
+    unpriced answer, a batch settled at or after "at" - may not be in the snapshot yet: left out.
+    APICREDITFIX6: billed only by the settle row's recorded "at" (the clock at its append)."""
     at, bal = snap["at"], dict(snap["remaining"])
     sent = {r["ts"] for r in rows if r.get("status") == "sent"}
-    # a call's settle carries no "at": written within TIMEOUT_S of its reserve
-    billed = {r["ts"] for r in rows if r.get("release", 0) > 0 and r.get("at", r["ts"] + TIMEOUT_S) < at}
+    # a settle without "at" (written before APICREDITFIX6) has no proven time: not put back
+    billed = {r["ts"] for r in rows if r.get("release", 0) > 0 and r.get("at", at) < at}
     back = max(sum(n for ts, n in _nets([r for r in rows if day0 <= r["ts"] < at
                                          and (r["ts"] not in sent or r["ts"] in billed)])), 0.0)
     alive = [k for k in _order() if CREDIT_GRANTS[k][1].timestamp() > at]
@@ -502,11 +503,17 @@ def _append(path, row):
         os.close(fd)
 
 
-def _room(path, row):
+def _room(path, row, rows):
     """APICREDITFIX5: refuse (under the lock, before reserving) a booking whose reserve, settle and
     batch final rows could carry the ledger past LEDGER_MAX_BYTES: read_ledger would then refuse it
-    and the booking could never be settled."""
-    need = 3 * (len(json.dumps(row, separators=(",", ":"))) + 512)  # ascii JSON: chars are bytes
+    and the booking could never be settled. APICREDITFIX6: room is also kept for the final row of
+    every submitted batch not yet settled (`rows`: the ledger as read under the same lock)."""
+    size = lambda r: len(json.dumps(r, separators=(",", ":"))) + 512  # ascii JSON: chars are bytes
+    done = {r["batch"] for r in rows if r.get("final") and isinstance(r.get("batch"), str)}
+    # the submit settle row carries "server" and is a superset of the final row's fields
+    open_ = {r["batch"]: r for r in rows if isinstance(r.get("batch"), str) and r["batch"] not in done
+             and isinstance(r.get("server"), str)}
+    need = 3 * size(row) + sum(size(r) for r in open_.values())
     if (os.path.getsize(path) if os.path.lexists(path) else 0) + need > LEDGER_MAX_BYTES:
         raise ApiRefused(f"ledger near {LEDGER_MAX_BYTES} bytes: no room to settle a booking")
 
@@ -538,11 +545,12 @@ def open_envelope(ceiling_usd, purpose, *, root=None, clock=None):
     ledger = root / LEDGER_NAME
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
-        _guard(now, read_ledger(ledger), root, caller_cap(root, name, now), name, ceiling_usd)
+        rows = read_ledger(ledger)
+        _guard(now, rows, root, caller_cap(root, name, now), name, ceiling_usd)
         eid = secrets.token_hex(8)
         row = {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "envelope": eid,
                "ceiling": ceiling_usd, "usd": 0.0, "status": "envelope"}
-        _room(ledger, row)
+        _room(ledger, row, rows)
         _append(ledger, row)
     return eid
 
@@ -573,11 +581,12 @@ def call(model, system, messages, max_tokens, purpose, *, root=None, clock=None,
     ledger = root / LEDGER_NAME
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
-        _guard(now, read_ledger(ledger), root, caller_cap(root, name, now), name, reserve, envelope)
+        rows = read_ledger(ledger)
+        _guard(now, rows, root, caller_cap(root, name, now), name, reserve, envelope)
         row = {"ts": now, "purpose": scrub(purpose)[:PURPOSE_MAX], "model": model, "in": 0, "out": 0}
         if envelope is not None:
             row["envelope"] = envelope  # every row of this call debits the envelope
-        _room(ledger, row)
+        _room(ledger, row, rows)
         try:
             key = (reader or read_credential)()
         except Exception:
@@ -596,28 +605,23 @@ def call(model, system, messages, max_tokens, purpose, *, root=None, clock=None,
         del key  # no key in this frame's locals for any later traceback
         if failed:
             raise ApiError(f"transport failed: {failed}")  # maybe billed: the reserve stays booked
-        try:
-            resp = json.loads(data)
-        except (TypeError, ValueError):
-            resp = None
+        resp = _json(data)  # APICREDITFIX6: a deeply nested answer keeps the reserve, not a traceback
         row["status"] = status if isinstance(status, int) else "?"
+        # APICREDITFIX6: every settle row records "at", the clock at its append (see _back)
         if not (isinstance(status, int) and 200 <= status < 300):
-            _append(ledger, {**row, "usd": 0.0, "release": reserve})  # not billed
+            _append(ledger, {**row, "at": (clock or time.time)(), "usd": 0.0, "release": reserve})  # not billed
             err = resp.get("error") if isinstance(resp, dict) else None
             kind = scrub(err.get("type", ""))[:40] if isinstance(err, dict) else ""
             raise ApiError(f"API status {row['status']} {kind}".strip())
-        usage = resp.get("usage") if isinstance(resp, dict) else None
-        content = resp.get("content") if isinstance(resp, dict) else None
-        n_in = usage.get("input_tokens") if isinstance(usage, dict) else None
-        n_out = usage.get("output_tokens") if isinstance(usage, dict) else None
-        if not (isinstance(n_in, int) and isinstance(n_out, int) and _num(n_in) and _num(n_out)
-                and isinstance(content, list)):
-            _append(ledger, {**row, "usd": 0.0, "release": 0.0})  # answered, unpriceable: reserve stays
+        got = _usage(resp)  # APICREDITFIX6: the same token bound as send and batch
+        if got is None:  # answered, unpriceable: reserve stays
+            _append(ledger, {**row, "at": (clock or time.time)(), "usd": 0.0, "release": 0.0})
             raise ApiError("API response without usage/content")
+        (n_in, n_out), text = got
         row.update({"in": n_in, "out": n_out})
-        _append(ledger, {**row, "usd": round((n_in * p_in + n_out * p_out) / 1e6, 6), "release": reserve})
-    return "".join(b["text"] for b in content
-                   if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+        _append(ledger, {**row, "at": (clock or time.time)(),
+                         "usd": round((n_in * p_in + n_out * p_out) / 1e6, 6), "release": reserve})
+    return text
 
 
 # --- Per-purpose monthly envelopes, Batch and image input (APIBROKER2). The one ledger, its lock,
@@ -858,9 +862,10 @@ def _booked(purpose, model, url, raw, reserve, settle, *, root, clock, reader, p
     ledger = root / LEDGER_NAME
     with _locked(root / (LEDGER_NAME + ".lock")):
         now = (clock or time.time)()
-        _pool_guard(root, now, read_ledger(ledger), purpose, reserve)
+        rows = read_ledger(ledger)
+        _pool_guard(root, now, rows, purpose, reserve)
         row = {"ts": now, "purpose": purpose, "model": model, "in": 0, "out": 0, **(extra or {})}
-        _room(ledger, row)
+        _room(ledger, row, rows)
         key = _key(reader)
         _append(ledger, {**row, "usd": reserve, "status": "sent"})
         status, data, failed = _exchange(post or https_post, url, key, raw)
@@ -870,12 +875,12 @@ def _booked(purpose, model, url, raw, reserve, settle, *, root, clock, reader, p
         resp = _json(data)
         row["status"] = status if isinstance(status, int) and not isinstance(status, bool) else "?"
         if not _ok(status):
-            _append(ledger, {**row, "usd": 0.0, "release": reserve})
+            _append(ledger, {**row, "at": (clock or time.time)(), "usd": 0.0, "release": reserve})
             err = resp.get("error") if isinstance(resp, dict) else None
             kind = err.get("type") if isinstance(err, dict) and isinstance(err.get("type"), str) else ""
             raise ApiError(f"API status {row['status']} {scrub(kind)[:40]}".strip())
         fields, result = settle(resp, reserve)
-        _append(ledger, {**row, **fields})
+        _append(ledger, {**row, **fields, "at": (clock or time.time)()})
     if isinstance(result, ApiError):
         raise result
     return result
@@ -1034,7 +1039,8 @@ def collect(ref, *, root=None, clock=None, reader=None, get=None):
 
         def final(status, usd, release, results=None):
             # ts of the submit: the spend stays on the day (and month) it was reserved
-            _append(ledger, {"ts": sent["ts"], "at": now, "purpose": sent.get("purpose", ""),
+            # "at": the clock at this append, not the poll start (APICREDITFIX6)
+            _append(ledger, {"ts": sent["ts"], "at": (clock or time.time)(), "purpose": sent.get("purpose", ""),
                              "model": sent.get("model", ""), "in": 0, "out": 0, "batch": ref,
                              "usd": usd, "release": release, "status": "batch " + status, "final": True})
             return {"status": status, **({} if results is None else {"results": results})}

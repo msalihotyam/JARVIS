@@ -39,6 +39,11 @@ def d(day, hour=12):
 NOW = d(3)
 
 
+def ticks(*ts):  # an injected clock: each reading the next value, the last one repeats
+    ts = list(ts)
+    return lambda: ts.pop(0) if len(ts) > 1 else ts[0]
+
+
 def ok_body():
     return json.dumps({"content": [{"type": "text", "text": "hello"}],
                        "usage": {"input_tokens": 10, "output_tokens": 5}}).encode()
@@ -564,13 +569,15 @@ class SnapshotDayTest(Base):
                                          "status": "batch expired", "final": True}],
                 "settle may land after at": [{**sent, "ts": d(20, 12) - 30},
                                              {"ts": d(20, 12) - 30, "usd": 3.0, "release": 10.0, "status": 200}],
+                # APICREDITFIX6 F1: a settle without a recorded "at" has no proven time
+                "settle without at": [sent, {"ts": d(20, 8), "usd": 3.0, "release": 10.0, "status": 200}],
         }.items():
             with self.subTest(what):
                 self.assertAlmostEqual(self.put(*rows), 40 / 7, places=9)
 
     def test_billed_before_at_is_put_back(self):
         sent = {"ts": d(20, 8), "usd": 10.0, "status": "sent"}
-        for what, settle in {"priced call": {"status": 200},
+        for what, settle in {"priced call": {"at": d(20, 9), "status": 200},
                              "batch ended before at": {"at": d(20, 11), "status": "batch ended", "final": True}}.items():
             with self.subTest(what):
                 self.assertAlmostEqual(self.put(sent, {"ts": d(20, 8), "usd": 3.0, "release": 10.0, **settle}),
@@ -582,6 +589,35 @@ class SnapshotDayTest(Base):
                 self.assertAlmostEqual(self.put({"ts": d(20, 8), "usd": 10.0, "status": "sent", "batch": "b1"},
                                                 {"ts": d(20, 8), "at": at, "usd": 3.0, "release": 10.0,
                                                  "status": "batch ended", "final": True}), 40 / 7, places=9)
+
+    def test_neg_real_settle_time_decides_put_back(self):
+        # APICREDITFIX6 F1: reserved 11:58, settled 12:01: not in a noon snapshot, not put back
+        noon = d(20)
+        book = {"call": lambda c: api.call(HAIKU, "sys", MSG, 100, "orch test", root=self.root, clock=c,
+                                           reader=self.reader, post=self.post),
+                "send": lambda c: api.send("prescreen", HAIKU, "sys", MSG, 100, root=self.root, clock=c,
+                                           reader=self.reader, post=self.post)}
+        for what, fn in book.items():
+            for settled in (noon + 60, noon, noon - 60):
+                with self.subTest(what, settled=settled - noon):
+                    self.ledger.write_text("", encoding="utf-8")
+                    self.snap()
+                    fn(ticks(noon - 120, settled))
+                    row = self.rows()[-1]
+                    self.assertEqual(row["at"], settled)
+                    self.assertGreater(row["usd"], 0)
+                    self.noon()
+                    self.assertAlmostEqual(self.target(), (40 + row["usd"] * (settled < noon)) / 7, places=9)
+
+    def test_neg_batch_final_records_its_own_append_time(self):
+        # APICREDITFIX6 F1: the final row's "at" is read at its append, not at the poll start
+        self.snap()
+        self.reply = (200, json.dumps({"id": "msgbatch_01"}).encode())
+        ref = self.submit()
+        poll = NOW + api.BATCH_EXPIRE_S + 1
+        self.assertEqual(api.collect(ref, root=self.root, clock=ticks(poll, poll + 5), reader=self.reader,
+                                     get=self.get)["status"], "expired")
+        self.assertEqual(self.rows()[-1]["at"], poll + 5)
 
     def test_neg_put_back_order_latest_credit_first(self):
         # F3: Dec 17, max (Dec 18) empty at noon, 40 spent at 08: forward order would refill max and its
@@ -671,6 +707,68 @@ class DamagedLedgerTest(Base):
                 with self.subTest(booking=what):
                     self.refused(fn, "no room to settle")
             self.assertEqual(self.ledger.stat().st_size, api.LEDGER_MAX_BYTES)  # nothing reserved
+
+    def test_neg_cap_fits_the_reserve_but_not_its_settle_row(self):
+        # APICREDITFIX6 F4: room for the reserve row alone is not room to book
+        base = '{"ts": 1, "usd": 0}\n'
+        for what, fn in self.bookings().items():
+            with self.subTest(booking=what):
+                self.write(base)
+                size = self.ledger.stat().st_size
+                with contextlib.suppress(api.ApiError):
+                    fn()
+                reserve = len(self.ledger.read_bytes()[size:].splitlines(keepends=True)[0])
+                self.write(base)
+                self.sent = []
+                with mock.patch.object(api, "LEDGER_MAX_BYTES", size + reserve + 1):
+                    self.refused(fn, "no room to settle")
+                self.assertEqual(self.ledger.stat().st_size, size)  # nothing written
+
+    def test_neg_room_keeps_space_for_pending_batch_finals(self):
+        # APICREDITFIX6 F3: a submitted, unsettled batch still owes its final row
+        big = {"ts": 1, "usd": 0.0, "purpose": "night", "batch": "b1", "server": "msgbatch_x",
+               "status": "batch submitted", "models": {f"c{i}": HAIKU for i in range(2000)}}
+        for pending in (False, True):
+            final = {"ts": 1, "usd": 0.0, "release": 0.0, "purpose": "night", "batch": "b2" if pending else "b1",
+                     "status": "batch ended", "final": True}  # same size either way
+            text = json.dumps(big) + "\n" + json.dumps(final) + "\n"
+            for what, fn in self.bookings().items():
+                with self.subTest(pending=pending, booking=what):
+                    self.write(text)
+                    self.sent = []
+                    size = self.ledger.stat().st_size
+                    with mock.patch.object(api, "LEDGER_MAX_BYTES", size + 20000):  # the booking alone fits
+                        if pending:
+                            self.refused(fn, "no room to settle")
+                            self.assertEqual(self.ledger.stat().st_size, size)
+                        else:
+                            with contextlib.suppress(api.ApiError):
+                                fn()
+                            self.assertGreater(self.ledger.stat().st_size, size)
+
+    def test_neg_call_token_counts_out_of_bound_keep_the_reserve(self):
+        # APICREDITFIX6 F2: call() bounds counts like send and batch; the reserve stays booked
+        for bad in (True, -1, 10**12 + 1, 10**15, 10**400, 1.5, None):
+            for field in ("input_tokens", "output_tokens"):
+                with self.subTest(bad=str(bad)[:16], field=field):
+                    self.write("")
+                    usage = {"input_tokens": 10, "output_tokens": 5, field: bad}
+                    self.reply = (200, json.dumps({"content": [], "usage": usage}).encode())
+                    with self.assertRaises(api.ApiError):
+                        self.call()
+                    sent, settle = self.rows()
+                    self.assertGreater(sent["usd"], 0)
+                    self.assertEqual((settle["usd"], settle["release"], settle["in"]), (0.0, 0.0, 0))
+        self.write("")
+        self.reply = (200, json.dumps({"content": [], "usage": {"input_tokens": 10**12, "output_tokens": 0}}).encode())
+        self.assertEqual(self.call(), "")  # the bound itself prices
+        self.assertEqual(self.rows()[-1]["in"], 10**12)
+        self.write("")
+        self.reply = (200, b"[" * 100000)  # nested past the recursion limit: unpriced, reserve kept
+        with self.assertRaises(api.ApiError):
+            self.call()
+        sent, settle = self.rows()
+        self.assertEqual((sent["status"], settle["status"], settle["usd"], settle["release"]), ("sent", 200, 0.0, 0.0))
 
 
 class StaticTest(unittest.TestCase):
