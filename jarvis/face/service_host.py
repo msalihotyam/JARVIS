@@ -236,6 +236,7 @@ class Host:
                                                 root / "build" / "pano" / local_service.BOARD_NAME)
             jobs = self._jobs if isinstance(self._jobs, job_sources.Sources) else None  # refused: no jobs anywhere
             self._log, self._tg = log, self._telegram(say, stt, jobs)
+            phone = talk_tg_wire.phone_wiring(self._attach, self._tg, p["wall"], self._root, jobs=jobs)  # K39: K24 only
             pc = local_service.Inbox()
             inbox = pc if self._tg is None else _Inbox(pc, talk_tg_in.MergedInbox(pc, self._tg["tg_inbox"]))
             # the lock passes to the service here: its worker releases it when it stops
@@ -266,8 +267,8 @@ class Host:
                                                  view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs,
                                                  speaker=self._speaker, said=said,
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
-                                                 files=files, attachments=self._attach,
-                                                 feed=feed, feed_clock=p["clock"])
+                                                 files=files, feed=feed, feed_clock=p["clock"],
+                                                 **{"attachments": self._attach, **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
         except BaseException:
             close = getattr(stt, "close", None)  # a failed service leaves no queue
