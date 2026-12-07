@@ -3,6 +3,7 @@ import importlib.util
 import io
 import itertools
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -186,6 +187,51 @@ class ModelRefusalTests(WrapperCase):
 
     def test_a_result_that_is_not_pcm16_mono(self):
         each(self, ({"channels": 2}, {"width": 1}), lambda bad: self.assert_missing(fake_piper(**bad)))
+
+
+class UnchangedNeighbourTests(WrapperCase):
+    """A4: the wrapper plugs into the bench as it is; bench.py, tts_worker.py and jarvis/* need no change."""
+
+    def bench_speaker(self, piper, runs):
+        """The unchanged bench.process_engine, its child process replaced by the copied run.py in-process."""
+
+        def fake_run(argv, *, input, capture_output, timeout, check):
+            runs.append(argv)
+            code, out = self.run_wrapper(input, piper)
+            return subprocess.CompletedProcess(argv, code, out, b"")
+
+        venv = Path(self._tmp.name) / "venv"
+        speak = bench.process_engine(self.folder.name, venv=venv, models=self.folder.parent)
+        self.assertTrue(callable(speak), speak)
+        return lambda text: self._speak(speak, fake_run, text)
+
+    @staticmethod
+    def _speak(speak, fake_run, text):
+        with patch.object(bench.subprocess, "run", fake_run):
+            return speak(text)
+
+    def test_the_unchanged_bench_drives_the_copied_wrapper(self):
+        runs = []
+        speak = self.bench_speaker(fake_piper(), runs)
+        for text in bench.load_sentences():
+            with self.subTest(text=text[:40]):
+                self.assertIsNone(bench.check_wav(speak(text)))
+        folder = str(self.folder.parent.resolve() / self.folder.name)
+        self.assertEqual({tuple(argv[1:]) for argv in runs}, {("-I", str(Path(folder) / "run.py"), folder)})
+
+    def test_a_wrapper_refusal_becomes_an_empty_bench_result(self):
+        each(self, ((fake_piper(), " "), (fake_piper(), "a" * 4001), (None, "Merhaba"), (fake_piper(fail=True), "Merhaba")),
+             lambda case: self.assertEqual(self.bench_speaker(case[0], [])(case[1]), b""))
+
+    def test_the_wrapper_reaches_no_repo_code(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        roots = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+        roots |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
+        self.assertFalse(roots & {"jarvis", "dev", "tests", "tts_worker", "engines", "bench"})
+        used = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        used |= {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "sys"
+                 for alias in node.names}  # from sys import path
+        self.assertFalse(used & {"path", "meta_path", "path_hooks", "modules"})  # -I gives it no repo; it must not add one
 
 
 class StaticTests(unittest.TestCase):

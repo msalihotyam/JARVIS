@@ -4,6 +4,7 @@
   "tests.test_tts_bench_wrap.SynthesisTests": 1.0,
   "tests.test_tts_bench_wrap.InputRefusalTests": 1.0,
   "tests.test_tts_bench_wrap.ModelRefusalTests": 1.0,
+  "tests.test_tts_bench_wrap.UnchangedNeighbourTests": 1.0,
   "tests.test_tts_bench_wrap.StaticTests": 1.0
  }
 }
