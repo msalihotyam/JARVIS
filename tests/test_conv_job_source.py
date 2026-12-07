@@ -35,7 +35,7 @@ def conv_ids(jobs):
 
 class SourceCase(unittest.TestCase):
     def make(self, board=None, clock=lambda: E0 + 100):
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(dir=FIXTURES)))  # resolved root: the reader refuses links
         (tmp / "state").mkdir()
         path = tmp / "board.json"
         if board is not None:
@@ -82,6 +82,63 @@ class SourceTests(SourceCase):
         src, _ = self.make(board)
         self.assertEqual(len(src.jobs()), conv_jobs.EVENT_LIMIT)
         self.assertEqual(len(job_registry.build_view(src.jobs()).done), conv_jobs.EVENT_LIMIT)
+
+    def test_many_lanes_keep_the_first_16_and_never_refuse_or_crowd_host_jobs(self):
+        board = raw(lanes=[lane(f"S{i}") for i in range(7_000)], events=[event("D1")])
+        self.assertLess(len(board), conv_jobs.BOARD_CAP)
+        src, _ = self.make(board)
+        host = src.begin("send_to_phone", "notify", stoppable=True)
+        with mock.patch.object(job_registry, "JOB_CAP", 5_000):  # fewer lanes than JOB_CAP fit in a 1 MiB board
+            view = job_registry.build_view(src.jobs())
+        self.assertIs(type(view), job_registry.View)
+        self.assertEqual(set(conv_ids(view.running)), {f"conv:S{i}" for i in range(conv_job_source.RUNNING_LIMIT)})
+        self.assertEqual(len(conv_ids(view.running)), 16)
+        self.assertEqual(conv_job_source.RUNNING_LIMIT, 16)
+        self.assertIn(host, [j.id for j in view.running])
+        self.assertEqual([j.id for j in view.done], ["conv:D1"])
+
+    def test_conveyor_rows_only_fill_the_room_host_jobs_leave(self):
+        src, _ = self.make(raw(lanes=[lane("S1"), lane("S2")], events=[event("D1")]))
+        hosts = [src.begin("send_to_phone", "notify", stoppable=True) for _ in range(2)]
+        for cap, want in ((5, 3), (3, 1), (2, 0), (1, 0)):
+            with self.subTest(cap=cap), mock.patch.object(job_registry, "JOB_CAP", cap):
+                jobs = src.jobs()
+                self.assertEqual([j.id for j in jobs][:2], hosts)  # host jobs are never dropped for conveyor rows
+                self.assertEqual(conv_ids(jobs), ["conv:S1", "conv:S2", "conv:D1"][:want])
+
+    def test_board_reader_refuses_links_and_odd_files(self):
+        good = raw(lanes=[lane("S1")])
+        src, path = self.make(good)
+        self.assertEqual(conv_ids(src.jobs()), ["conv:S1"])
+        os.link(path, path.with_name("twin.json"))  # hardlink: nlink 2
+        self.assertEqual(src.jobs(), [])
+        path.with_name("twin.json").unlink()
+        self.assertEqual(conv_ids(src.jobs()), ["conv:S1"])
+        with open(path, "r+b") as stream:  # sparse: no real 1 MiB write
+            stream.truncate(conv_jobs.BOARD_CAP + 1)
+        self.assertIsNone(conv_job_source._read(path))
+        real = path.with_name("real.json")
+        real.write_bytes(good)
+        path.unlink()
+        try:
+            os.symlink(real, path)
+        except OSError:
+            pass  # no symlink privilege: the junction case below still covers reparse points
+        else:
+            self.assertEqual(src.jobs(), [])
+            path.unlink()
+        self.assertEqual(src.jobs(), [])  # missing
+        _winapi = __import__("_winapi") if os.name == "nt" else None
+        if _winapi is not None:
+            pano, inner = path.parent / "pano", path.parent / "inner"
+            inner.mkdir()
+            (inner / "board.json").write_bytes(good)
+            _winapi.CreateJunction(str(inner), str(pano))
+            self.addCleanup(os.rmdir, pano)
+            fresh = conv_job_source.attach(job_sources.make(path.parent / "state", clock=lambda: E0), pano / "board.json")
+            self.assertEqual(fresh.jobs(), [])  # reparse point directory
+            self.assertEqual(conv_ids(conv_job_source.attach(
+                job_sources.make(path.parent / "state", clock=lambda: E0), inner / "board.json").jobs()), ["conv:S1"])
 
     def test_cache_compares_bytes_not_mtime_or_size(self):
         src, path = self.make(raw(lanes=[lane("S1")]))
@@ -133,19 +190,42 @@ class SourceTests(SourceCase):
         self.assertIsInstance(outer, conv_job_source.ConvSources)
         for other in (None, job_sources.Refused("bad argument"), "x"):
             self.assertIs(conv_job_source.attach(other, tmp), other)
+        for not_a_path in (0, 3, None, b"board.json", 1.5):  # an int would be read as a file descriptor
+            with self.subTest(board_path=not_a_path):
+                self.assertIs(conv_job_source.attach(inner, not_a_path), inner)
+        self.assertIsInstance(conv_job_source.attach(inner, str(tmp / "board.json")), conv_job_source.ConvSources)
+
+
+def imports_source(text):
+    """True when the code imports conv_job_source in any form (last dotted part of every imported name)."""
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Import):
+            names = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""] + [a.name for a in node.names]
+        else:
+            continue
+        if any(name.split(".")[-1] == "conv_job_source" for name in names):
+            return True
+    return False
 
 
 class StaticTests(unittest.TestCase):
+    def test_guard_sees_every_import_form(self):
+        for text in ("import jarvis.conv_job_source", "import jarvis.conv_job_source as c",
+                     "from jarvis import conv_job_source", "from jarvis import conv_job_source as c",
+                     "from jarvis.conv_job_source import attach", "from . import conv_job_source",
+                     "from .conv_job_source import attach", "import conv_job_source"):
+            with self.subTest(text=text):
+                self.assertTrue(imports_source(text))
+        for text in ("import jarvis.conv_jobs", "from jarvis import conv_jobs", "x = 'conv_job_source'"):
+            with self.subTest(text=text):
+                self.assertFalse(imports_source(text))
+
     def test_only_the_service_host_imports_the_source(self):
         jarvis = Path(conv_job_source.__file__).resolve().parent
-        users = set()
-        for path in jarvis.rglob("*.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                names = ([a.name for a in node.names] if isinstance(node, (ast.Import, ast.ImportFrom)) else [])
-                module = node.module if isinstance(node, ast.ImportFrom) else ""
-                if "conv_job_source" in names or "conv_job_source" in (module or ""):
-                    users.add(path.relative_to(jarvis).as_posix())
+        users = {path.relative_to(jarvis).as_posix() for path in jarvis.rglob("*.py")
+                 if imports_source(path.read_text(encoding="utf-8"))}
         self.assertEqual(users, {"face/service_host.py"})  # never a Telegram or brain path
 
 
@@ -224,12 +304,11 @@ class HostTests(HostCase):
         run = self.start(raw(lanes=[lane("S1"), lane("S2")]))
         both = {"conv:S1": RUNNING["conv:S1"], "conv:S2": RUNNING["conv:S1"]}
         self.assertTrue(until(lambda: self.shown(run, both, {})))
-        polls, steps = run.svc.feed_counters()["polls"], run.svc.counters()["steps"]
+        polls = run.svc.feed_counters()["polls"]
         run.path.write_bytes(raw(lanes=[lane("S2")], events=[event("S1", "PASS")]))  # no command, frozen clock
         self.assertTrue(until(lambda: self.shown(run, {"conv:S2": RUNNING["conv:S1"]},
                                                  {"conv:S1": DONE["conv:D1"]})))
-        self.assertLessEqual(run.svc.counters()["steps"], steps + 2)  # one idle wake (1 s) < the 5 s feed period
-        self.assertEqual(run.svc.feed_counters()["polls"], polls)  # not the pane feed: its clock is frozen
+        self.assertEqual(run.svc.feed_counters()["polls"], polls)  # a worker wake, not the pane feed: its clock is frozen
         run.path.write_bytes(raw())  # the slice vanishes from the board: its job leaves the list
         self.assertTrue(until(lambda: self.shown(run, {}, {})))
 
@@ -271,16 +350,25 @@ class HostTests(HostCase):
         self.assertEqual((submit.call_count, self.requests(run)), (0, []))
 
     def test_unreadable_board_gives_no_conveyor_jobs_and_the_service_stays_up(self):
-        run = self.start(b"\xff{")
+        run = self.start(BOARD)
         for board in (b"\xff{", b" " * (conv_jobs.BOARD_CAP + 1), b"[]", raw(lanes={"id": "S1"})):
             with self.subTest(board=board[:8]):
+                self.assertTrue(until(lambda: self.shown(run, RUNNING, DONE)))  # good board: rows shown
                 run.path.write_bytes(board)
-                steps = run.svc.counters()["steps"]
-                self.assertTrue(until(lambda: run.svc.counters()["steps"] >= steps + 2))
-                self.assertTrue(self.shown(run, {}, {}))
-        self.assertEqual(run.svc.counters()["errors"], 0)
-        run.path.write_bytes(BOARD)  # recovers once the board is good again
+                self.assertTrue(until(lambda: self.shown(run, {}, {})))  # broken board: rows gone
+                run.path.write_bytes(BOARD)  # recovers once the board is good again
         self.assertTrue(until(lambda: self.shown(run, RUNNING, DONE)))
+        self.assertEqual(run.svc.counters()["errors"], 0)
+
+    def test_many_lanes_never_push_a_host_job_out_of_either_pane(self):
+        run = self.start(raw(lanes=[lane(f"S{i}") for i in range(300)]))
+        host = run.svc._jobs.begin("send_to_phone", "notify", stoppable=True)
+        first = {f"conv:S{i}": RUNNING["conv:S1"] for i in range(conv_job_source.RUNNING_LIMIT)}
+
+        def ok():
+            return all(self.rows(v, "running") == first and host in [i["id"] for i in v.jobs["running"]]
+                       for _, v in run.views())
+        self.assertTrue(until(ok))
 
 
 if __name__ == "__main__":

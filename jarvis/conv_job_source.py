@@ -10,11 +10,28 @@ leaves the board leaves the list. A board that is missing, too large or
 malformed gives no conveyor jobs. Never raises.
 """
 
+import os
 import threading
+from pathlib import Path
+from stat import S_ISREG
 
 from jarvis import conv_jobs, job_registry, job_sources, job_stop
+from jarvis.face import board
 
 PREFIX = "conv:"
+RUNNING_LIMIT = 16  # the producer's MAX_LANES: more running rows would crowd host jobs out of the 200-row pane
+
+
+def _read(path):
+    """The board bytes, or None for a link / reparse point / non-regular / hardlinked / oversize file (face board reader's checks)."""
+    target = board._inside_pano(path, Path(path).parent)
+    if target is board.UNKNOWN:
+        return None
+    info = target.stat()
+    if not S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > conv_jobs.BOARD_CAP:
+        return None
+    with target.open("rb") as stream:
+        return stream.read(conv_jobs.BOARD_CAP + 1)
 
 
 def _ms(job):
@@ -30,24 +47,28 @@ class ConvSources(job_sources.Sources):
 
     def _conv_jobs(self):
         try:
-            with open(self._conv_board, "rb") as handle:
-                raw = handle.read(conv_jobs.BOARD_CAP + 1)
+            raw = _read(self._conv_board)
         except (OSError, ValueError, TypeError):
+            return []
+        if raw is None:
             return []
         with self._conv_lock:
             if self._conv_cache is not None and self._conv_cache[0] == raw:  # same bytes: same jobs
                 return list(self._conv_cache[1])
             made = conv_jobs.jobs_from_board(raw)
             jobs = [] if type(made) is not conv_jobs.ConvJobs else [j for j in map(_ms, made.jobs) if j is not None]
+            running = [j for j in jobs if j.state == "running"][:RUNNING_LIMIT]  # board order, as the producer cuts
+            jobs = running + [j for j in jobs if j.state != "running"]
             self._conv_cache = (raw, tuple(jobs))
             return jobs
 
     def jobs(self):
-        base = super().jobs()
+        base = list(super().jobs())
         try:
-            return list(base) + self._conv_jobs()
+            room = max(job_registry.JOB_CAP - len(base), 0)  # host jobs first: the view never refuses for conveyor rows
+            return base + self._conv_jobs()[:room]
         except Exception:
-            return list(base)
+            return base
 
     def stop(self, job_id):
         if type(job_id) is str and job_id.startswith(PREFIX):  # never a request: the conveyor cannot stop a slice
@@ -59,8 +80,8 @@ class ConvSources(job_sources.Sources):
 def attach(inner, board_path):
     """ConvSources sharing inner's state, or inner unchanged when it is not a Sources. Never raises."""
     try:
-        if not isinstance(inner, job_sources.Sources):
-            return inner
+        if not isinstance(inner, job_sources.Sources) or not isinstance(board_path, (str, os.PathLike)):
+            return inner  # an int would be opened as a file descriptor
         outer = object.__new__(ConvSources)
         outer.__dict__.update(vars(inner))  # same lock, engine and job dict: one Sources, two names
         outer._conv_lock, outer._conv_board, outer._conv_cache = threading.Lock(), board_path, None
