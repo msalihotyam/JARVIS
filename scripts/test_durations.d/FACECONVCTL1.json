@@ -3,6 +3,9 @@
   "classes": {
     "tests.test_face_board_tab_qml.BoardTabTests": 5.0,
     "tests.test_face_board_tab_qml.StaticContractTests": 5.0,
+    "tests.test_face_convctl.ConvctlControlsTests": 1.0,
+    "tests.test_face_convctl.ConvctlGuardTests": 1.0,
+    "tests.test_face_convctl.ConvctlServiceTests": 1.0,
     "tests.test_face_net_server.RouteTests": 2.0,
     "tests.test_face_port.CommandTests": 2.0,
     "tests.test_face_shell.StaticTests": 2.0

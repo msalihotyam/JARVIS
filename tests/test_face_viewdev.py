@@ -62,7 +62,7 @@ class LayerTests(unittest.TestCase):
     def test_none_is_common_and_a_device_adds_only_its_own_layer(self):  # acceptance 1, 2; negative 5
         svc, a, b = service(self), "a" * 16, "b" * 16
         svc._private[a] = {"draft_chips": (CHIP,)}
-        self.assertEqual(port.PRIVATE_FIELDS, ("draft_chips", "speech"))
+        self.assertEqual(port.PRIVATE_FIELDS, ("draft_chips", "speech", "conveyor_requests"))
         self.assertTrue(private_empty(svc.view()) and private_empty(svc.view(None)))
         self.assertEqual(svc.view(a).draft_chips, (CHIP,))
         self.assertTrue(private_empty(svc.view(b)) and private_empty(svc.view(port.LOCAL_DEVICE)))

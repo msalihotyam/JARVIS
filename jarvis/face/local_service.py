@@ -481,8 +481,8 @@ class LocalService:
         writer; the conveyor answers with a receipt on the board. A refused click
         writes no file. Typed refusal, never raises."""
         try:
-            key = "" if device in ("", None, "local") else device
-            if key == "":
+            key = LOCAL_DEVICE if device in ("", None, LOCAL_DEVICE) else device  # view(LOCAL_DEVICE) reads it
+            if key == LOCAL_DEVICE:
                 origin, remote = "local", None
             elif type(key) is str and len(key) == 16 and all(c in "0123456789abcdefABCDEF" for c in key):
                 origin, remote = "remote", key
@@ -519,7 +519,7 @@ class LocalService:
                 return self._refuse(Refusal(str(getattr(request, "reason", "refused"))))
             entry = {"id": request.id, "action": request.action, "slice": command.slice,
                      "created": request.created}
-            with self._lock:
+            with self._speak_lock:  # the private-layer lock (forget uses it too); _lock may be None
                 mine = dict(self._private.get(key) or {})
                 mine["conveyor_requests"] = (*(mine.get("conveyor_requests") or ()), entry)[-20:]
                 self._private[key] = mine

@@ -226,7 +226,7 @@ class RouteTests(unittest.TestCase):
 
     def test_local_key_from_a_tailnet_peer_is_401_conveyor_control(self):
         h = Harness(self, local=True)
-        self.assertEqual(h.ask(req("POST", "/command", cmd("conveyor_control"), key=h.local[1]), TAIL), (401, b""))
+        self.assertEqual(h.ask(req("POST", "/command", cmd("conveyor_control", action="pause", slice="", n=0), key=h.local[1]), TAIL), (401, b""))
         self.assertEqual((h.sleeps, h.service.commands, h.server.counts["unauthorized"]), ([0.25], [], 1))
         self.assertIsNone(h.registry._code)
 
