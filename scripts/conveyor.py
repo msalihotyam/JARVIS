@@ -4419,9 +4419,9 @@ class Conveyor:
         # CONVSTOPSLICE1FIX2 (CLREV F1): a window-stopped session and its worktree are kept, never in prev_ids
         # (cleanup, early stop and archive read those); they go under "kept", which nothing cleans
         kept = [*(old or {}).get("kept", [])]
-        if old and old.get("window_stopped"):
-            prev = [] if "cleanup" in old or "preserved" in old else [*old.get("prev_ids", [])]
-            kept.append({"id": old["id"], "worktree": old.get("worktree")})
+        if old and old.get("window_stopped"):  # FIX2C: its earlier copies (nudge/redispatch) share that worktree
+            kept += [{"id": i, "worktree": old.get("worktree")} for i in [i for i in prev if i != old["id"]] + [old["id"]]]
+            prev = []
         # PACERAMP1FIX3: earlier Claude starts of this name stay in the ramp count (pace_gate);
         # the newest ramp_starts-max are enough to fill any ramp
         starts = [*old.get("prev_starts", []), *([self.started_ts(old)] if old.get("worker") not in (

@@ -14025,6 +14025,55 @@ class TestCtlApply(Base):
         self.report("A", "PASS", where=f"A-W{ws}", mtime=self.t + 10)
         self.assertEqual(self.c.find_report("A")[1], "PASS")
 
+    def test_stop_slice_redispatch_cleanup_never_removes_kept_session(self):
+        """CONVSTOPSLICE1FIX2C (CLREV-CONVSTOPSLICE1FIX F1 / CDX F2): the real cleanup of the re-dispatched
+        lane, with the window-stopped session listed as this lane's stopped background agent, stops/rms
+        only the new session; the stopped one and its worktree stay."""
+        self.backlog({"id": "A"})
+        self.c.pass_once()
+        old = self.lanes()["A"]["id"]
+        wt = self.root / ".claude" / "worktrees" / "A"
+        wt.mkdir(parents=True, exist_ok=True)
+        (wt / "keep.txt").write_text("x", encoding="utf-8")
+        # F2 review HIT 2: an earlier session of the same attempt (a resume copy, nudge 4044) ran in the kept worktree
+        copy = "c0ffee00-0000-0000-0000-000000000000"
+        self.fake.agents.insert(0, {**self.fake.agent("A"), "id": copy, "sessionId": copy, "state": "stopped", "status": "idle"})
+        self.fake.agents[0].pop("pid", None)  # first in the list: fake.agent("A") keeps finding the newest
+        lanes = self.c.load_lanes()
+        lanes["A"]["prev_ids"] = [copy]
+        self.c.save_lanes(lanes)
+        self.ctl_req(1, "stop_slice", slice="A")
+        self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        next(a for a in self.fake.agents if a["id"] == old).update(state="stopped", status="idle")
+        self.t += 60
+        self.ctl_req(2, "release_slice", slice="A")
+        self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        self.c.pass_once()
+        new = self.lanes()["A"]["id"]
+        self.assertNotEqual(new, old)
+        self.fake.agent("A").update(state="done", status="idle")  # the new attempt finished
+        rep = self.root / "rep-A.md"
+        rep.write_text("STATUS: PASS\n", encoding="utf-8")
+        lanes = self.c.load_lanes()
+        lanes["A"].update(finished=True, report=str(rep), finished_ts=self.t)
+        self.t += conveyor.CLEANUP_S
+        steps = []
+        n = len(self.fake.calls)
+        with mock.patch.object(self.c, "ledger_has", return_value=True), \
+                mock.patch.object(self.c, "unintegrated", return_value=None), \
+                mock.patch.object(self.c, "not_owner", return_value=False), \
+                mock.patch.object(self.c, "worktree_step", side_effect=lambda nm, ln: steps.append(ln["worktree"])):
+            self.c.cleanup(lanes, self.fake.agents, set())
+        calls = [c for c in self.fake.calls[n:] if c[0] in ("stop", "rm")]
+        self.assertEqual(calls, [["stop", new], ["rm", new]])  # the real stop/rm path ran, new session only
+        self.assertIn(old, [a["id"] for a in self.fake.agents])
+        self.assertIn(copy, [a["id"] for a in self.fake.agents])
+        self.assertEqual([k["id"] for k in lanes["A"]["kept"]], [copy, old])
+        self.assertEqual(lanes["A"]["cleanup"]["ids"], [new])
+        self.assertEqual(steps, [lanes["A"]["worktree"]])
+        self.assertNotEqual(Path(steps[0]), wt)
+        self.assertTrue((wt / "keep.txt").exists())
+
     def test_stop_slice_refuses_review_chain_finished_offbacklog_and_final_report(self):
         """CONVSTOPSLICE1FIX (CDX F1, F4, F7): review/chain/INT-TRAIN, finished, off-backlog and
         final-report lanes are refused without a stop and without a backlog write."""
