@@ -1,5 +1,5 @@
 import QtQuick
-import QtQuick.Templates as T
+import QtQuick.Controls as T
 
 // FACEBOARDTAB1: canvas frame 6, the Konveyör tab. A read-only summary drawn from face.board; only the conveyor controls are clickable.
 // Spec colour names map to main's names: tile=surface1, muted=text3, faint=disabled_glyph,

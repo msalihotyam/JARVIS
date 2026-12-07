@@ -128,7 +128,7 @@ class StaticContractTests(unittest.TestCase):
 
     def test_imports_and_no_outside_world(self):
         imports = {line.strip() for line in self.text.splitlines() if line.strip().startswith("import ")}
-        self.assertLessEqual(imports, {"import QtQuick", "import QtQuick.Templates as T"})
+        self.assertLessEqual(imports, {"import QtQuick", "import QtQuick.Controls as T"})
         banned = re.compile(r"openUrlExternally|XMLHttpRequest|LocalStorage|FileDialog|WebSocket|"
                             r"\bQt\.(?:include|createComponent|createQmlObject|resolvedUrl)\b|\bsource\s*:|\bfetch\s*\(")
         self.assertIsNone(banned.search(code_only(self.text)))
@@ -542,7 +542,8 @@ class BoardTabTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         for row, want in zip(rows, FULL["queue"]):
             self.assertGreaterEqual(row.height(), TOKENS["size_control_min"])
-            rule, state, wait, title = row.childItems()
+            rule, state, ctl, wait, title = row.childItems()
+            self.assertEqual(ctl.objectName(), "queueControls")  # FACECONVCTL1: the row's control strip
             self.assertEqual((rule.y(), rule.height(), rule.width()), (0, 1, row.width()))
             self.assertEqual(self.colour(rule), TOKENS["color_line1"].lower())
             self.assertEqual([self.ev(i, "text") for i in (title, state, wait)],

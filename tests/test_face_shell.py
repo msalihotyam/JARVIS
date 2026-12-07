@@ -631,7 +631,7 @@ class StaticTests(unittest.TestCase):
 
     def test_board_view_import_allowance_is_exact_and_scoped(self) -> None:
         imports = dict(_imports((FACE / "board_view.py").read_text(encoding="utf-8")))
-        self.assertEqual(imports, {"collections.abc": {"Mapping"}, "jarvis.face": {"port", "timefmt"}})
+        self.assertEqual(imports, {"collections.abc": {"Mapping"}, "jarvis.face": {"conv_receipts", "port", "timefmt"}})
         for path in FACE.glob("*.py"):
             if path.name != "board_view.py":
                 with self.subTest(file=path.name):
