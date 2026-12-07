@@ -6518,6 +6518,18 @@ class TestN6Lease(Base):
         self.assertEqual(self.n6_refused(worker="auto"), "route not claude")
         self.assertFalse((self.base / "lanes.json").exists())
 
+    def test_n6_claims_released_window_stopped_slice(self):
+        # CONVSTOPSLICE1FIX2 (CDX F1): the kept lane record of a released window-stopped slice is no
+        # "already running"; the restart goes on claude and keeps the stopped session out of prev_ids
+        self.backlog({"id": "A", "tier": "T1"})
+        lanes = {"A": {"id": "a1", "slice": True, "worktree": "wA", "window_stopped": int(self.t) - 10}}
+        self.c.save_lanes(lanes)
+        self.n6_claim("A")
+        self.c.n6_take(lanes, set())
+        self.assertEqual(self.n6_result()["state"], "started")
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertNotIn("a1", self.lanes()["A"].get("prev_ids", []))
+
     def test_neg_claim_overlapping_a_running_lane_is_refused(self):
         self.c.max_lanes = 5
         lanes = {"X": {"files": ["jarvis/a.py"]}}  # running: not finished
@@ -13939,9 +13951,26 @@ class TestCtlApply(Base):
         self.assertTrue((wt / "keep.txt").exists())
         self.ctl_req(2, "release_slice", slice="A")
         self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
-        self.c.pass_once()
+        with mock.patch.object(self.c, "route", return_value=("codex", "x")):  # FIX2 (CLREV F2 / CDX F3)
+            self.c.pass_once()
         self.assertNotEqual(self.lanes()["A"]["id"], old)
-        self.assertIn(old, self.lanes()["A"].get("prev_ids", []))
+        self.assertNotIn(self.lanes()["A"].get("worker"), ("codex", "jules", "api"))  # restarts on claude
+        self.assertEqual(self.fake.bg_names()[-1], "A")
+        # CONVSTOPSLICE1FIX2 (CLREV F1 / CDX F2): the stopped session is kept, never this lane's prev copy
+        self.assertNotIn(old, self.lanes()["A"].get("prev_ids", []))
+        self.assertEqual([k["id"] for k in self.lanes()["A"]["kept"]], [old])
+        lanes = self.c.load_lanes()
+        lanes["A"]["finished"] = True
+        seen = []
+        n = len(self.fake.calls)
+        with mock.patch.object(self.c, "collected_ts", return_value=self.t - 10 ** 7), \
+                mock.patch.object(self.c, "lane_sessions", side_effect=lambda nm, ids, *a: seen.append(ids) or
+                                  ([], None)):
+            self.c.cleanup(lanes, [], set())
+        self.assertTrue(seen)
+        self.assertFalse([ids for ids in seen if old in ids])
+        self.assertFalse([c for c in self.fake.calls[n:] if old in list(map(str, c))])
+        self.assertTrue((wt / "keep.txt").exists())
 
     def test_stop_slice_refusals_leave_backlog_and_lane(self):
         """CONVSTOPSLICE1: not_running / not_stoppable never call stop; a failed stop keeps held and the lane."""
@@ -14049,6 +14078,65 @@ class TestCtlApply(Base):
                 mock.patch.object(self.c, "event", side_effect=bad_event):
             self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
         self.assertTrue(self.lanes()["G"]["window_stopped"])
+
+    def test_stop_slice_event_sees_saved_mark(self):
+        """CONVSTOPSLICE1FIX2 (CDX F8): the stop_slice event runs only after the mark is on disk."""
+        self.backlog({"id": "G"})
+        self.c.save_lanes({"G": {"id": "g1", "slice": True, "worktree": "wG", "started_ts": self.t - 100}})
+        event, seen = self.c.event, []
+
+        def spy(name, **kw):
+            if name == "stop_slice":
+                seen.append(self.lanes()["G"].get("window_stopped"))
+                raise OSError("disk full")
+            return event(name, **kw)
+        self.ctl_req(12, "stop_slice", slice="G")
+        with mock.patch.object(self.c, "run", return_value=(0, "")), \
+                mock.patch.object(self.c, "event", side_effect=spy):
+            self.assertEqual(self.c.ctl_tick()[0]["result"], "applied")
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0])
+
+    def test_stop_slice_report_written_during_stop_is_not_lost(self):
+        """CONVSTOPSLICE1FIX2 (CDX F5): a final report that lands while the stop runs answers not_running;
+        the lane stays unmarked so track() finishes it from that report."""
+        self.backlog({"id": "G"})
+        self.c.save_lanes({"G": {"id": "g1", "slice": True, "worktree": "wG", "started_ts": self.t - 100}})
+
+        def late(argv):
+            self.report("G", "PASS", where="wG", mtime=self.t)
+            return 0, ""
+        self.ctl_req(13, "stop_slice", slice="G")
+        with mock.patch.object(self.c, "run", side_effect=late):
+            self.assertEqual(self.c.ctl_tick()[0]["reason"], "not_running")
+        self.assertNotIn("window_stopped", self.lanes()["G"])
+        self.assertEqual(self.c.find_report("G")[1], "PASS")
+
+    def test_stop_slice_done_ignores_pre_stop_report(self):
+        """CONVSTOPSLICE1FIX2 (CDX F6): slice_done counts only reports newer than the window stop."""
+        lanes = {"A": {"id": "a1", "slice": True, "worktree": "wA", "window_stopped": int(self.t)}}
+        self.report("A", "PASS", where="wA", mtime=self.t - 50)
+        self.assertFalse(self.c.slice_done("A", lanes))
+        self.report("A", "PASS", where="wA", mtime=self.t + 50)
+        self.assertTrue(self.c.slice_done("A", lanes))
+
+    def test_stop_slice_note_name_cap_and_every_kept_attempt(self):
+        """CONVSTOPSLICE1FIX2 (CDX F4, F7): <id>-W<ts> stays within 64 characters; a second stop names
+        both kept worktrees and the BASE AT rule."""
+        long_id = "L" * 60
+        name = conveyor.wt_name(long_id, {"window_stopped": 1765000000})
+        self.assertLessEqual(len(name), 64)
+        self.assertTrue(name.endswith("-W1765000000"))
+        self.assertEqual(conveyor.wt_name("A", {}), "A")
+        self.backlog({"id": "A"})
+        s = json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"][0]
+        wtd = self.root / ".claude" / "worktrees"
+        lanes = {"A": {"id": "a2", "slice": True, "worktree": str(wtd / "A-W100"), "window_stopped": 200,
+                       "kept": [{"id": "a1", "worktree": str(wtd / "A")}]}}
+        text = self.c.slice_text(s, lanes)[0]
+        for part in ("worktree .claude/worktrees/A with branch a,", "worktree .claude/worktrees/A-W100 with "
+                     "branch a-w100", "EnterWorktree name=A-W200", "branch a-w200", "BASE AT"):
+            self.assertIn(part, text)
 
 
 if __name__ == "__main__":
