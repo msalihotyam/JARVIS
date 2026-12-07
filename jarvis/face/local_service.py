@@ -267,6 +267,24 @@ def _notes(log):
         return {}
 
 
+def _anchor_end(anchor, entries):
+    """F5: the end index just past the anchored entry id; a note gone with its reply anchors on the reply, then the turn; None if gone."""
+    pos = {e["id"]: i for i, e in enumerate(entries)}
+    keys = (anchor,) + (("reply:" + anchor[5:], "in:pc:" + anchor[5:]) if anchor.startswith("note:") else ())
+    for key in keys:
+        if key in pos:
+            return pos[key] + 1
+    return None
+
+
+def _current_topic(pane):
+    """F7: the id of the current topic in a feed snapshot, or None."""
+    try:
+        return next((t.get("id") for t in pane["topics"]["topics"] if t.get("current") is True), None)
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
 def _entries(model, notes=None):
     """The core's turns as port.present entries: ids and roles only, the text as data."""
     rows = []
@@ -369,7 +387,8 @@ class LocalService:
             return Refusal("bad_device")
         if device is None:
             return common_view(self._with_turn_chips(self._view))  # FACECILA4C: never paged, folded stays 0
-        paged, folded = self._paged(device)
+        with self._vlock:  # F6: _ends/_model/_notes read as one consistent set
+            paged, folded = self._paged(device)
         shown = self._with_turn_chips(paged)
         layer = self._private.get(device, {})
         if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
@@ -465,6 +484,12 @@ class LocalService:
         shown = self._view
         if type(command) is dict and command.get("name") in _ATTACH_COMMANDS:
             return self._attach_command(command, device)
+        if type(command) is dict and command.get("name") == "speak_request":  # F1: the requester's (maybe paged) rows
+            who = LOCAL_DEVICE if device == "" or device is None else device
+            if is_device(who):
+                mine = self.view(who)
+                if type(mine) is ViewModel:
+                    shown = mine
         result = validate(command, shown)
         if type(result) is Refusal:
             return self._refuse(result)
@@ -895,8 +920,8 @@ class LocalService:
     def _page(self, command, device):
         """FACECILA4C: move this device's window one step older or back to the newest; never another device's.
 
-        The held value is an absolute end index into the entries, so a new answer never moves a paged window.
-        At the record start show_older changes nothing and is still accepted.
+        The held value is the id of the last shown entry (F5), so a new answer or a row inserted before it
+        never moves a paged window. At the record start show_older changes nothing and is still accepted.
         """
         device = LOCAL_DEVICE if device in ("", None) else device
         if not is_device(device):
@@ -905,19 +930,23 @@ class LocalService:
             if command.name == "show_newest":
                 self._ends.pop(device, None)
                 return command
-            n = len(_entries(self._model, self._notes))
-            end = max(min(n, WINDOW_ROWS[self._window]), self._ends.get(device, n) - PAGE_ROWS)
+            entries = _entries(self._model, self._notes)
+            n = len(entries)
+            cur = _anchor_end(self._ends[device], entries) if device in self._ends else None
+            cur = n if cur is None else cur
+            end = max(min(n, WINDOW_ROWS[self._window]), cur - PAGE_ROWS)
             if end < n:
-                self._ends[device] = end
+                self._ends[device] = entries[end - 1]["id"]
         return command
 
     def _paged(self, device):
-        """FACECILA4C: (view, folded) for a paged device, or (self._view, 0) at the newest."""
-        end = self._ends.get(device)
-        if end is None:
+        """FACECILA4C: (view, folded) for a paged device, or (self._view, 0) at the newest. Caller holds _vlock."""
+        if device not in self._ends:
             return self._view, 0
         entries = _entries(self._model, self._notes)
-        end = min(end, len(entries))
+        end = _anchor_end(self._ends[device], entries)
+        if end is None:
+            return self._view, 0
         vm = self._present(entries[:end])
         if type(vm) is not ViewModel:
             return self._view, 0
@@ -948,6 +977,8 @@ class LocalService:
                 vm = self._rebuild()
                 if type(vm) is not ViewModel:
                     self._pane = last
+                elif _current_topic(last) != _current_topic(snap):
+                    self._ends.clear()  # F7: a topic change from the feed returns every device to the newest
             if type(vm) is not ViewModel:
                 raise ValueError("pane values")
             self._feed_count("changes")

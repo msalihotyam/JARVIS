@@ -1171,6 +1171,7 @@ class FaceView(QObject):
         """FACECILA4C: page this device's view (show_older); no fields."""
         d = {"name": "show_older"}
         if self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
+            self._known = None  # F2: paging changes which old rows show; the next pull is only a baseline
             return self._send(d)
         return None
 
@@ -1179,6 +1180,7 @@ class FaceView(QObject):
         """FACECILA4C: page this device's view (show_newest); no fields."""
         d = {"name": "show_newest"}
         if self._link == "ok" and type(port.validate(d, self._vm)) is port.Command:
+            self._known = None  # F2: paging changes which old rows show; the next pull is only a baseline
             return self._send(d)
         return None
 
