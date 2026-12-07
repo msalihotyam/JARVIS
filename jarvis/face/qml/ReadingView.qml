@@ -16,6 +16,22 @@ Item {
     property bool unseen: false                 // something arrived while the user was scrolled up
     property bool settling: false               // true while the view itself moves to the bottom
     property var collapsedIds: ({})             // Daralt state per entryId: off-screen delegates die, this map does not
+    // FACESTRIP1: face.newer / face.answerId are view.py's bounded int / str; a face without them is never paged
+    readonly property bool paged: typeof face.newer === "number" && face.newer > 0
+    readonly property string answerKey: typeof face.answerId === "string" ? face.answerId : ""
+    property bool answerReady: false            // paged, an answer bound, and that row not on this page
+    onPagedChanged: pickAnswer()
+    onAnswerKeyChanged: pickAnswer()
+
+    function pickAnswer() {
+        var shown = false
+        for (var i = 0; i < shownIds.count; i++) {
+            var o = shownIds.objectAt(i)
+            if (o !== null && o.entryId === answerKey)
+                shown = true
+        }
+        answerReady = paged && answerKey !== "" && !shown
+    }
 
     function toggleCollapsed(id) {              // reassigned, never mutated, so the delegates' bindings see it
         if (typeof id !== "string" || id === "")
@@ -145,16 +161,28 @@ Item {
             }
             Component {
                 id: earlier
-                Text {
-                    objectName: "earlierLine"
-                    textFormat: Text.PlainText
-                    horizontalAlignment: Text.AlignHCenter
-                    wrapMode: Text.Wrap
-                    text: qsTr("Önceki %1 tur · %2 · Göster").arg(row.readMinutes).arg(row.time)
-                    color: view.tk.color_text3
-                    font.pixelSize: view.tk.type_meta_size
-                    lineHeight: view.tk.type_meta_line
-                    lineHeightMode: Text.FixedHeight
+                Item {                          // FACESTRIP1: the fold line is a button for this device's older page
+                    objectName: "earlierShow"
+                    property string accessibleName: qsTr("Önceki turları göster")
+                    Accessible.role: Accessible.Button
+                    Accessible.name: accessibleName
+                    height: Math.max(view.hitMin, earlierText.implicitHeight)
+                    Text {
+                        id: earlierText
+                        objectName: "earlierLine"
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.Wrap
+                        text: qsTr("Önceki %1 tur · %2 · Göster").arg(row.readMinutes).arg(row.time)
+                        color: view.tk.color_text3
+                        font.pixelSize: view.tk.type_meta_size
+                        lineHeight: view.tk.type_meta_line
+                        lineHeightMode: Text.FixedHeight
+                    }
+                    MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: face.showOlder() }
                 }
             }
         }
@@ -171,7 +199,7 @@ Item {
         property string accessibleName: qsTr("En sona git")
         Accessible.role: Accessible.Button
         Accessible.name: accessibleName
-        visible: view.unseen && !view.following
+        visible: view.unseen && !view.following && !view.paged   // FACESTRIP1: the paged strip takes this place
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: view.tk.space_14
@@ -204,5 +232,70 @@ Item {
             }
         }
         MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: view.toEnd() }
+    }
+
+    Instantiator {                              // FACESTRIP1: the shown rows' ids, kept only while paged
+        id: shownIds
+        model: view.paged ? face.rows : 0
+        delegate: QtObject {
+            readonly property string entryId: typeof model.entryId === "string" ? model.entryId : ""
+            onEntryIdChanged: Qt.callLater(view.pickAnswer)
+        }
+        onObjectAdded: Qt.callLater(view.pickAnswer)
+        onObjectRemoved: Qt.callLater(view.pickAnswer)
+    }
+
+    Item {                                      // FACESTRIP1 K72: pinned to the bottom while this device is paged
+        id: strip
+        objectName: "pagedStrip"
+        visible: view.paged
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: view.tk.space_14
+        height: view.hitMin
+        width: stripRow.implicitWidth + view.tk.space_16 * 2
+        Rectangle {                             // drawn like the pill it replaces
+            objectName: "pagedStripBody"
+            width: parent.width
+            height: view.tk.space_20 * 2
+            anchors.verticalCenter: parent.verticalCenter
+            radius: view.tk.radius_pill
+            color: view.tk.color_surface2
+            border.color: view.tk.color_line2
+            border.width: 1
+        }
+        Row {
+            id: stripRow
+            anchors.centerIn: parent
+            spacing: view.tk.space_12
+            Text {
+                objectName: "pagedAnswer"
+                visible: view.answerReady
+                anchors.verticalCenter: parent.verticalCenter
+                text: qsTr("Cevap hazır")       // K74: the reply to this device's turn is below the page
+                textFormat: Text.PlainText
+                color: view.tk.color_text1
+                font.weight: Font.Medium
+                font.pixelSize: view.tk.type_meta_size
+            }
+            Item {
+                objectName: "pagedHide"
+                property string accessibleName: qsTr("Eski turları gizle")
+                Accessible.role: Accessible.Button
+                Accessible.name: accessibleName
+                height: view.hitMin
+                width: Math.max(view.hitMin, hideText.implicitWidth)
+                Text {
+                    id: hideText
+                    anchors.centerIn: parent
+                    text: qsTr("Gizle")
+                    textFormat: Text.PlainText
+                    color: view.tk.color_accent
+                    font.weight: Font.Medium
+                    font.pixelSize: view.tk.type_meta_size
+                }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: face.showNewest() }
+            }
+        }
     }
 }

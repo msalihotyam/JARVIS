@@ -1,0 +1,187 @@
+"""FACESTRIP1: the paged strip (K72, K74) and the earlier line as a button, against a fake face.
+
+* Static: ReadingView keeps the QML contract.
+* The earlier line is a 44 hit "Önceki turları göster" that calls face.showOlder().
+* face.newer 0: no strip, the "En sona git" pill keeps its rule.
+* face.newer > 0: a bottom strip with "Gizle" (face.showNewest()) and, only when face.answerId names a row
+  not on the page, "Cevap hazır". The pill hides while the strip shows, so the two never overlap.
+* A face without newer / answerId (every older fake) is never paged.
+"""
+from __future__ import annotations
+
+import sys
+import unittest
+
+from PySide6.QtCore import Property, Signal, Slot
+
+from tests import qml_contract
+from tests import test_face_reading_qml as reading
+from tests.adversarial import HOSTILE_TEXT
+from tests.test_face_reading_qml import HIT, QML, chat, jarvis, para, pump, salih
+
+EARLIER = {"entryId": "e0", "kind": "earlier", "readMinutes": 6, "time": "09:10 – 09:40"}
+PAGE = [EARLIER, salih("s1", "Soru"), jarvis("j1", [para("Cevap.")])]
+
+
+class PagedFace(reading.Face):
+    """The reading fake plus view.py's paging fields and its two paging slots."""
+
+    newerChanged = Signal()
+    answerIdChanged = Signal()
+
+    def __init__(self, rows, talk=False, newer=0, answer=""):
+        super().__init__(rows, talk)
+        self._newer, self._answer = newer, answer
+
+    newer = Property(int, lambda self: self._newer, notify=newerChanged)
+    answerId = Property(str, lambda self: self._answer, notify=answerIdChanged)
+
+    def page(self, newer, answer):
+        self._newer, self._answer = newer, answer
+        self.newerChanged.emit()
+        self.answerIdChanged.emit()
+
+    @Slot()
+    def showOlder(self):
+        self.calls.append(("showOlder",))
+
+    @Slot()
+    def showNewest(self):
+        self.calls.append(("showNewest",))
+
+
+def paged(newer, answer=""):
+    return lambda rows, talk: PagedFace(rows, talk, newer, answer)
+
+
+class StripStaticTests(unittest.TestCase):
+    def test_reading_view_keeps_the_qml_contract(self):
+        found = [f for f in qml_contract.check_file(QML / "ReadingView.qml") if f.detail != "import QtQuick.Templates"]
+        self.assertEqual(found, [])
+
+
+class StripViewTests(unittest.TestCase):
+    """Borrows the reading view harness without rerunning its tests."""
+    setUp, tearDown, load, _close, at, items, one, js, click, wheel = (
+        getattr(reading.ReadingViewTests, n)
+        for n in ("setUp", "tearDown", "load", "_close", "at", "items", "one", "js", "click", "wheel"))
+
+    def no_strip(self):
+        for name in ("pagedStrip", "pagedHide", "pagedAnswer"):
+            self.assertEqual(self.items(name), [], name)
+
+    def answer_shown(self):
+        return [i.property("text") for i in self.items("pagedAnswer")]
+
+    def test_earlier_line_is_a_button_that_shows_older(self):
+        self.load(PAGE, face=paged(0))
+        button = self.one("earlierShow")
+        self.assertGreaterEqual(button.width(), HIT)
+        self.assertGreaterEqual(button.height(), HIT)
+        self.assertEqual(button.property("accessibleName"), "Önceki turları göster")
+        self.assertEqual(self.one("earlierLine", under=button).property("text"), "Önceki 6 tur · 09:10 – 09:40 · Göster")
+        self.click(button)
+        self.assertEqual(self.face.calls, [("showOlder",)])
+
+    def test_newer_zero_draws_no_strip(self):
+        self.load(PAGE, face=paged(0, "zzz"))
+        self.no_strip()
+        self.assertEqual(self.face.calls, [])
+
+    def test_face_without_paging_fields_draws_no_strip(self):
+        self.load(PAGE)                                 # the reading fake: no newer, no answerId
+        self.no_strip()
+
+    def test_paged_strip_hides_through_show_newest(self):
+        self.load(PAGE, face=paged(3))
+        strip, hide = self.one("pagedStrip"), self.one("pagedHide")
+        self.assertEqual((hide.width() >= HIT, hide.height() >= HIT), (True, True))
+        self.assertEqual(hide.property("accessibleName"), "Eski turları gizle")
+        self.assertEqual(hide.childItems()[0].property("text"), "Gizle")
+        x, y, w, h = self.at(strip)
+        self.assertAlmostEqual(y + h, 700 - reading.TOKENS["space_14"], delta=0.5)   # pinned to the bottom
+        self.assertAlmostEqual(x + w / 2, 450, delta=0.5)
+        self.assertEqual(self.answer_shown(), [])       # answerId "": no "Cevap hazır"
+        self.click(hide)
+        self.assertEqual(self.face.calls, [("showNewest",)])
+
+    def test_answer_not_on_the_page_shows_cevap_hazir(self):
+        self.load(PAGE, face=paged(2, "j9"))
+        self.assertEqual(self.answer_shown(), ["Cevap hazır"])
+        self.one("pagedHide")
+
+    def test_answer_already_shown_draws_no_cevap_hazir(self):
+        self.load(PAGE, face=paged(2, "j1"))
+        self.assertEqual(self.answer_shown(), [])
+        self.one("pagedHide")
+
+    def test_answer_follows_the_page_and_the_fields(self):
+        self.load(PAGE, face=paged(0))
+        self.face.page(2, "j9")
+        pump(30)
+        self.assertEqual(self.answer_shown(), ["Cevap hazır"])
+        self.rows.append(jarvis("j9", [para("Geldi.")]))  # the answer row lands on the page
+        pump(30)
+        self.assertEqual(self.answer_shown(), [])
+        self.rows.reset(PAGE)                           # a page without it again
+        pump(30)
+        self.assertEqual(self.answer_shown(), ["Cevap hazır"])
+        self.face.page(2, "")
+        pump(30)
+        self.assertEqual(self.answer_shown(), [])
+        self.face.page(0, "j9")
+        pump(30)
+        self.no_strip()
+
+    def test_hostile_answer_ids_stay_plain(self):
+        self.load(PAGE, face=paged(1))
+        for text in HOSTILE_TEXT:
+            if not isinstance(text, str) or text == "":
+                continue
+            self.face.page(1, text)
+            pump(10)
+            self.assertEqual(self.answer_shown(), ["Cevap hazır"], repr(text))
+        self.assertEqual(self.face.calls, [])
+
+    def test_pill_hides_while_the_strip_shows(self):
+        self.load(chat(40), face=paged(0))
+        self.wheel(3)
+        self.rows.append(jarvis("j40", [para("Kısa.")]))
+        pump(60)
+        self.one("newAnswerPill")                       # newer 0: the pill keeps its rule
+        self.no_strip()
+        self.face.page(2, "j99")
+        pump(30)
+        self.assertEqual(self.items("newAnswerPill"), [])
+        self.one("pagedStrip")
+        self.assertEqual(self.answer_shown(), ["Cevap hazır"])
+        self.face.page(0, "")
+        pump(30)
+        self.one("newAnswerPill")
+        self.no_strip()
+
+    def test_strip_and_pill_never_both_drawn(self):
+        self.load(chat(40), face=paged(0))
+        self.wheel(3)
+        for step, newer in enumerate((0, 1, 0, 5)):
+            self.face.page(newer, "j99")
+            self.rows.append(jarvis(f"n{step}", [para("Kısa.")]))
+            pump(40)
+            drawn = [n for n in ("newAnswerPill", "pagedStrip") if self.items(n)]
+            self.assertEqual(drawn, ["pagedStrip"] if newer else ["newAnswerPill"], newer)
+
+
+class StripLoaderTests(unittest.TestCase):
+    def test_module_collects_only_its_own_tests(self):
+        def tests(suite):
+            for t in suite:
+                yield from tests(t) if isinstance(t, unittest.TestSuite) else [t]
+        found = list(tests(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+        self.assertTrue(found)
+        foreign = [t.id() for t in found
+                   if not t.id().startswith(__name__ + ".Strip") or isinstance(t, reading.ReadingViewTests)]
+        self.assertEqual(foreign, [], "borrowed TestCase names rerun their tests here")
+
+
+if __name__ == "__main__":
+    unittest.main()
