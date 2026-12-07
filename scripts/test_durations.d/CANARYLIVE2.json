@@ -4,6 +4,7 @@
     "tests.test_brain_canary.CaseListTests": 1.0,
     "tests.test_brain_canary.ChecklistTests": 1.0,
     "tests.test_brain_canary.P01SizeTests": 1.0,
-    "tests.test_brain_canary_run.TestHomeLayout": 5.0
+    "tests.test_brain_canary_run.TestHomeLayout": 5.0,
+    "tests.test_brain_canary_run.TestNoLiveNoRealPaths": 5.0
   }
 }

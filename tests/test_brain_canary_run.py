@@ -12,7 +12,9 @@ import io
 import json
 import logging
 import os
+import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1060,6 +1062,140 @@ class TestHomeLayout(Base):  # CANARYLIVE2 F1: the live home is laid out before 
         from jarvis import talk_inbox
         arg = {c.id: c for c in brain_canary.CASES}["P01"].argument
         self.assertEqual(arg, "x" * (talk_inbox.MAX_RECORD_BYTES + 1))
+
+
+_AUDIT = []  # the active event list, or empty: a process audit hook cannot be removed, so it is gated
+_AUDIT_HOOKED = []
+_FILE_EVENTS = {"open", "os.mkdir", "os.listdir", "os.scandir", "os.remove", "os.rmdir", "os.rename",
+                "shutil.rmtree", "os.chmod", "os.link", "os.symlink", "os.truncate", "os.utime",
+                "shutil.copyfile", "_winapi.CopyFile2"}
+_TWO_PATHS = {"os.rename", "os.link", "os.symlink", "shutil.copyfile", "_winapi.CopyFile2"}
+_COPIES = {"shutil.copyfile", "_winapi.CopyFile2"}  # source read, destination write
+_OUTSIDE = ("socket.", "subprocess.", "urllib.", "http.client.", "sqlite3.", "winreg.", "os.system",
+            "os.startfile", "os.spawn", "os.posix_spawn", "os.exec", "_winapi.CreateProcess", "webbrowser.",
+            "os.chdir", "_winapi.CreateJunction")  # a chdir would make a later relative path unreadable here
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+
+def _hook(event, args):
+    active = _AUDIT[:1]  # a copy: the list may be cleared between the check and the append
+    if active and active[0][0] == threading.get_ident():  # only the test thread, never a stray one
+        active[0][1].append((event, args))
+
+
+@contextlib.contextmanager
+def _audited():
+    if not _AUDIT_HOOKED:
+        sys.addaudithook(_hook)
+        _AUDIT_HOOKED.append(True)
+    seen = []
+    threads = threading.active_count()
+    _AUDIT.append((threading.get_ident(), seen))
+    try:
+        yield seen
+    finally:
+        _AUDIT.clear()
+    assert threading.active_count() == threads, "the runner left a thread the hook does not watch"
+
+
+def _paths(seen):
+    """(path, is_write) for every file event with a path, absolute and long-named."""
+    out = []
+    for event, args in seen:
+        if event not in _FILE_EVENTS:
+            continue
+        if event == "open":
+            mode, flags = args[1], args[2]
+            write = any(c in mode for c in "wax+") if isinstance(mode, str) else bool(flags & _WRITE_FLAGS)
+        else:
+            write = event not in ("os.listdir", "os.scandir")
+        for i, raw in enumerate(args[:2] if event in _TWO_PATHS else args[:1]):
+            if isinstance(raw, int) or raw is None:
+                continue  # an open file descriptor or the current folder: no new path
+            raw = os.fsdecode(os.fspath(raw))
+            if raw.endswith(".pyc") and "__pycache__" in raw:
+                continue  # a lazy import's byte-code cache, not runner data
+            out.append((Path(os.path.abspath(raw)).resolve(), i == 1 if event in _COPIES else write))
+    return out
+
+
+def _within(path, root):
+    return path == root or root in path.parents
+
+
+class TestNoLiveNoRealPaths(Base):  # CANARYLIVE2R-PS: the negative claims, each a named test
+    def live_port_trap(self):
+        source = Path(run.__file__).read_text(encoding="utf-8")  # an alias would bypass the patch below
+        self.assertNotIn("from jarvis.brain_runtime import", source)
+        self.assertNotIn("from jarvis.brain_port import", source)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        mocks = [stack.enter_context(mock.patch.object(run.brain_runtime, name, side_effect=AssertionError(name)))
+                 for name in ("build_port", "production_config")]
+        return stack, mocks
+
+    def outside_calls(self, seen):
+        bad = [event for event, args in seen if event.startswith(_OUTSIDE)]
+        bad += [event for event, args in seen if event == "ctypes.dlsym" and "cred" in str(args[1]).lower()]
+        return bad
+
+    def test_dry_run_builds_no_live_port_and_makes_no_network_or_process_call(self):  # negative 1
+        stack, mocks = self.live_port_trap()
+        with stack, _audited() as seen:
+            code, _ = self.main(["--dry"], None)  # the runner's own default dry factory
+        self.assertEqual(code, 0)
+        self.assertEqual([m.call_count for m in mocks], [0, 0])
+        self.assertEqual(self.outside_calls(seen), [])
+        self.assertTrue(any(event == "open" for event, _ in seen))  # the hook saw this run
+
+    def test_approved_live_with_an_injected_port_builds_no_live_port(self):  # negative 1
+        stack, mocks = self.live_port_trap()
+        fake = Fake()
+        with stack, _audited() as seen:
+            code, _ = self.main(LIVE, fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(fake.cases), N)
+        self.assertEqual([m.call_count for m in mocks], [0, 0])
+        self.assertEqual(self.outside_calls(seen), [])
+
+    def test_no_file_event_reaches_the_live_db_talk_home_or_real_temp(self):  # negative 2
+        root = Path(run.ROOT).resolve()
+        banned = [root / "data", root / "talk", (Path.home() / ".jarvis").resolve()]
+        temp = Path(tempfile.gettempdir()).resolve()
+        for argv, factory in ((["--dry"], None), (LIVE, Fake())):
+            with self.subTest(argv=argv):
+                self.reports, self.work = Path(self._tmp()), self._tmp()
+                with _audited() as seen:
+                    code, _ = self.main(argv, factory)
+                self.assertEqual(code, 0)
+                paths = _paths(seen)
+                allowed = [Path(self.work).resolve(), self.reports.resolve()]
+                self.assertTrue(any(write and _within(p, allowed[0]) for p, write in paths))
+                for path, write in paths:
+                    self.assertNotEqual(path.name.lower(), "jarvis.db", path)
+                    self.assertFalse(any(_within(path, b) for b in banned), path)
+                    if _within(path, temp) and path != temp:
+                        self.assertFalse(path.relative_to(temp).parts[0].lower().startswith("brain-canary-"), path)
+                    if write:
+                        self.assertTrue(any(_within(path, a) for a in allowed), path)
+
+    def test_every_runner_call_here_injects_its_work_root_and_report_dir(self):  # negative 2: no default
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                 and isinstance(n.func.value, ast.Name) and n.func.value.id == "run"
+                 and n.func.attr in ("main", "_main", "run")]
+        self.assertGreater(len(calls), 2)
+        for call in calls:
+            with self.subTest(line=call.lineno):
+                self.assertNotEqual(call.func.attr, "_main")
+                given = {k.arg: k.value for k in call.keywords}
+                if call.func.attr == "main":
+                    folders = [given.get("work_root"), given.get("report_dir")]
+                else:
+                    folders = [call.args[2] if len(call.args) > 2 else given.get("work_dir")]
+                for value in folders:
+                    self.assertIsNotNone(value)
+                    self.assertFalse(isinstance(value, ast.Constant) and value.value is None)
 
 
 if __name__ == "__main__":
