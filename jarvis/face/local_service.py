@@ -25,8 +25,8 @@ import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import Reply
-from jarvis.face.port import (JOB_RUNNING_CAP, LOCAL_DEVICE, SPEECH_STATES, Refusal, ViewModel, common_view,
-                              device_view, is_device, present, validate)
+from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, PHONE_STATES, SPEECH_STATES, Chip, Refusal,
+                              Row, ViewModel, common_view, device_view, is_device, present, validate)
 from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
@@ -272,7 +272,11 @@ class LocalService:
 
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
-                 speaker=None, said=None, speak_wait=0.2, requests=None, wall=None):
+                 speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
+                 files=None, attachments=None):
+        # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
+        # either None refuses attach_blob / detach "not_available".
+        self._files, self._attach = files, attachments
         # SPEAKPORT1S: speaker is a talk_tts.Speaker built by the host (None refuses no_engine); its read()
         # returns the said list, filled with the one requested row only while start() runs.
         self._speaker, self._said, self._speak_wait = speaker, said if said is not None else [], speak_wait
@@ -304,7 +308,8 @@ class LocalService:
         self._thread.start()
 
     @classmethod
-    def default(cls, root, brain, clock=time.monotonic, view=None, feed=None, focus=None):
+    def default(cls, root, brain, clock=time.monotonic, view=None, feed=None, focus=None, files=None,
+                attachments=None):
         """The real ports under <root>/talk, or a Refusal with the lock released.
 
         Refusal("busy") while another service holds them; "log_unavailable" when the log cannot
@@ -331,9 +336,11 @@ class LocalService:
                 feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
                                       talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock)
                 feed = feed if type(feed) is pane_feed.Feed else None
+            # ATTINTAKE1R: service_host injects the blob store and the index (import allowance); none -> not_available
             return cls(Inbox(), log, _PortBrain(brain), _Clock(clock, after),
                        view=view, lock=lock, boot=boot, feed=feed, feed_clock=clock, focus=focus,
-                       requests=conv_request.Writer(Path(talk) / "state"), wall=time.time)
+                       requests=conv_request.Writer(Path(talk) / "state"), wall=time.time,
+                       files=files, attachments=attachments)
         except BaseException:
             lock.release()
             raise
@@ -344,9 +351,35 @@ class LocalService:
         """
         if device is not None and not is_device(device):
             return Refusal("bad_device")
+        shown = self._with_turn_chips(self._view)
         if device is None:
-            return common_view(self._view)
-        return device_view(self._view, self._private.get(device, {}))
+            return common_view(shown)
+        layer = self._private.get(device, {})
+        if self._attach is not None:  # ATTINTAKE1R: this device's pending chips only
+            layer = {**layer, "draft_chips": tuple(_chip(r) for r in self._attach.pending(device))}
+        return device_view(shown, layer)
+
+    def _with_turn_chips(self, vm):
+        """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids, origin "pc"); never a path."""
+        if self._attach is None:
+            return vm
+        rows, changed = [], False
+        for row in vm.rows:
+            bound = self._attach.for_entry(row.entry_id) if str(row.entry_id).startswith("in:pc:") else ()
+            if bound:
+                row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
+                                      "chips": tuple(_chip(r) for r in bound)}), True
+            rows.append(row)
+        if not changed:
+            return vm
+        return ViewModel(**{**{s: getattr(vm, s) for s in ViewModel.__slots__}, "rows": tuple(rows)})
+
+    def put_file(self, name, data):
+        """ATTINTAKE1R local intake: the local window's file, in process, into the same store and caps as an
+        upload (no HTTP). (blob_id, "") or ("", reason); never raises."""
+        if self._files is None:
+            return "", "not_available"
+        return self._files.put(LOCAL_DEVICE, name, data)
 
     def forget(self, device):
         """VIEWDEV1: drop an unpaired device's private layer; True when one was held."""
@@ -408,6 +441,8 @@ class LocalService:
         if self._stop.is_set():  # before validate: a stopped view's link is "unknown"
             return self._refuse(Refusal("stopped"))
         shown = self._view
+        if type(command) is dict and command.get("name") in _ATTACH_COMMANDS:
+            return self._attach_command(command, device)
         result = validate(command, shown)
         if type(result) is Refusal:
             return self._refuse(result)
@@ -419,7 +454,7 @@ class LocalService:
                 return self._speak_stop(result, device)
             return self._speak_request(result, device, shown)
         if result.name == "send_text":
-            return self._send_text(result)
+            return self._send_text(result, LOCAL_DEVICE if device == "" or device is None else device)
         if result.name in ("set_mode", "resize"):
             with self._vlock:
                 if result.name == "set_mode":
@@ -659,7 +694,7 @@ class LocalService:
         self._draw(vm)
         return command
 
-    def _send_text(self, command):
+    def _send_text(self, command, device=LOCAL_DEVICE):
         try:
             command.text.encode("utf-8")
         except UnicodeError:
@@ -673,10 +708,39 @@ class LocalService:
                 self._inbox.put(item)
             except Exception:
                 item = None
+            if item is not None and self._attach is not None and is_device(device):
+                # ATTINTAKE1R: the turn is made as before; then this device's draft chips belong to it
+                self._attach.bind(device, "in:pc:" + item["id"])
         if item is None:
             return self._refuse(Refusal("inbox_unavailable"))
         self._wake.set()
         return command
+
+    def _attach_command(self, command, device):
+        """ATTINTAKE1R: attach_blob / detach / attach_screenshot for one device; a Refusal with a fixed word."""
+        device = LOCAL_DEVICE if device == "" or device is None else device
+        if not is_device(device):
+            return self._refuse(Refusal("bad_device"))
+        if command.get("name") == "attach_screenshot":
+            return self._refuse(Refusal("use_blob"))
+        if self._files is None or self._attach is None:
+            return self._refuse(Refusal("not_available"))
+        result = validate(command, self.view(device))  # shape only: remove() answers not_yours itself
+        if type(result) is Refusal:
+            return self._refuse(result)
+        if result.name == "detach":
+            got = self._attach.remove(device, result.attachment_id)
+        else:
+            taken = self._files.take(result.blob_id, device)  # once: the blob is gone, accepted or refused
+            if taken is None:
+                return self._refuse(Refusal("unknown_blob"))
+            name, data = taken
+            got = self._attach.add(bytes(data), name, "local" if device == LOCAL_DEVICE else "remote", device)
+        if not isinstance(getattr(got, "attachment_id", None), str):  # the index's Refused carries only a reason
+            reason = str(getattr(got, "reason", "kind"))
+            return self._refuse(Refusal(_ATTACH_REASONS.get(reason, reason)))
+        self._wake.set()
+        return result
 
     def _refuse(self, refusal):
         self._count("refusals")
@@ -843,3 +907,16 @@ class _Sink:
 
     def show(self, model):
         self._s._publish(model)
+
+
+# ATTINTAKE1R: attachment commands answered per device; index refusals become the port's fixed words
+_ATTACH_COMMANDS = ("attach_blob", "detach", "attach_screenshot")
+_ATTACH_REASONS = {"too_large": "too_big", "empty": "kind", "unsupported_extension": "kind",
+                   "kind_mismatch": "kind", "invalid_content": "kind"}
+
+
+def _chip(rec):
+    """A view chip for one index record: never its stored path."""
+    phone = rec.phone if rec.phone in PHONE_STATES else ""
+    return Chip(name=rec.name, size=rec.bytes, kind=rec.kind if rec.kind in CHIP_KINDS else "txt",
+                attachment_id=rec.attachment_id, origin="pc", phone=phone)

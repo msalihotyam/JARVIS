@@ -330,8 +330,12 @@ class FaceView(QObject):
     def _pull(self):
         """Pull one ViewModel; a raise, a late answer or a wrong type marks the link unreachable, rows kept."""
         t0 = self._clock()
-        try:
-            vm = self._service.view()
+        try:  # ATTINTAKE1R: the local window pulls its own device's view (its draft chips); old fakes take none
+            local = type(self._mode) is str and self._mode == "local"
+            try:
+                vm = self._service.view(port.LOCAL_DEVICE) if local else self._service.view()
+            except TypeError:
+                vm = self._service.view()
         except Exception as exc:
             vm = exc
         t1 = self._clock()

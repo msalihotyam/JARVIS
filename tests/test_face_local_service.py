@@ -145,10 +145,11 @@ class SendTests(Case):
         self.assertEqual(svc.view().mode, "sesli")
         self.assertEqual(svc.send({"name": "resize", "size": "large"}).size, "large")
         self.assertEqual(svc.view().window, "large")
-        others = [{"name": "talk_start"}, {"name": "talk_stop"}, {"name": "attach_screenshot"},
-                  {"name": "attach_file", "path": "C:\\x.txt"}]
+        others = [{"name": "talk_start"}, {"name": "talk_stop"}, {"name": "attach_file", "path": "C:\\x.txt"}]
         for command in others:
             self.assertEqual(svc.send(command), Refusal("not_available"), command)
+        # ATTINTAKE1R: a screenshot now goes through a blob upload; the command itself says so
+        self.assertEqual(svc.send({"name": "attach_screenshot"}), Refusal("use_blob"))
         tap = svc.send({"name": "card_tap", "card_id": "card-1", "choice": "approve"})
         self.assertIs(type(tap), Refusal)
         self.assertEqual(svc.counters()["refusals"], 5)
