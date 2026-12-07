@@ -315,7 +315,7 @@ class FaceView(QObject):
         self._attach_ok = False  # attachAvailable; _update_attach owns it
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
-        self._await_turn, self._answer_id = None, ""  # FACECILA4D K74: the turn this device last sent, its reply row
+        self._await_turn, self._answer_id, self._await_anchor = None, "", None  # FACECILA4D K74: the turn this device last sent, its reply row
         self._older_sent, self._auto_stale = False, None  # F6: _page_click; F4: _auto
         factory, post = speech_out if type(speech_out) is tuple and len(speech_out) == 2 else (None, None)
         self._player = speak_player.Player(speak_out_qt.QtOutput(
@@ -813,7 +813,7 @@ class FaceView(QObject):
     def setConnection(self, mode, address):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
-        self._speak_job, self._await_turn = None, None  # new link: no turn of the old link is awaited
+        self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
         self._older_sent, self._auto_stale = False, None
         self._set_answer("")
         self._play("stop")
@@ -856,6 +856,10 @@ class FaceView(QObject):
         if type(d) is dict and d.get("name") == "send_text":  # FACECILA4D K74: await this turn's reply row only
             turn = answer.entry_id if type(answer) is port.Command else None
             self._await_turn = turn if type(turn) is str and turn.startswith("in:pc:") and len(turn) > 6 else None
+            # K77: the newest row before this turn (no note row, a reply replaces it); the turn's rows follow it
+            newer = getattr(self._vm, "newer", None)
+            seen = self._vm_ids(self._vm) if type(newer) is int and newer == 0 else []
+            self._await_anchor = next((i for i in reversed(seen) if not i.startswith("note:")), None)
             self._set_answer("")
         return None
 
@@ -1151,19 +1155,35 @@ class FaceView(QObject):
                 self._play("chunk_ready", job, index)
             self._speak_fed = max(self._speak_fed, sp["ready"])
 
+    @staticmethod
+    def _vm_ids(vm):
+        """K77: the exact-str entry ids of a snapshot's Row rows, in order."""
+        return [r.entry_id for r in (getattr(vm, "rows", None) or ()) if type(r) is port.Row and type(r.entry_id) is str]
+
     def _auto(self, vm):
         """FACECILA4D K74: read aloud only the reply row bound to the turn this device last sent, once.
 
         No other row is read: no older answer, no other device's answer, no row a page reset or a stale
         snapshot shows again. While this device's page is not the newest (newer > 0) nothing is decided;
-        the reply is read when the newest page shows it. A failure reply spends the turn, reads nothing."""
+        the reply is read when the newest page shows it. A failure reply spends the turn, reads nothing.
+        K77: a full newest window that no longer shows the row before the turn nor any row of the turn has
+        evicted the reply (it sits right after its input row); the turn is spent unread, a wider window never
+        reads it. A turn whose rows are shown or not logged yet stays armed."""
         turn, newer = self._await_turn, getattr(vm, "newer", 0)
         if turn is None or (type(newer) is int and newer > 0):
             return None
         rid = "reply:" + turn[6:]
         rows = getattr(vm, "rows", None) or ()
         hit = [r for r in rows if type(r) is port.Row and r.entry_id == rid]  # A4
-        if vm is self._auto_stale or not hit:
+        if vm is self._auto_stale:
+            return None
+        if not hit:
+            seen, window = self._vm_ids(vm), getattr(vm, "window", None)
+            full = port.WINDOW_ROWS.get(window, 0) if type(window) is str else 0
+            mine = (turn, "note:" + turn[6:])
+            if (newer == 0 and type(newer) is int and full and len(seen) >= full and self._await_anchor is not None
+                    and self._await_anchor not in seen and not any(i in mine for i in seen)):
+                self._await_turn = None  # K77: the reply fell off the newest page; it is never read
             return None
         prev = self._answer_id
         self._await_turn = None  # one reply row per turn: it triggers once

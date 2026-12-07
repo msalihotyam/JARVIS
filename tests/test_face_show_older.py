@@ -586,12 +586,64 @@ class TurnKeyedReadTests(unittest.TestCase):
         self.assertIsNone(self.face.showNewest())
         self.pull()
         self.pull()
-        self.assertEqual(([], ""), (self.asked(), self.face.answerId))
+        self.assertEqual(([], "", None), (self.asked(), self.face.answerId, self.face._await_turn))  # CDX F2
+        self.shared.win = "large"  # CDX F1: a wider window shows the old reply again; it is spent, never read
+        self.pull()
+        self.pull()
+        self.assertIn(_R1, ids(self.face._vm))
+        self.assertEqual(([], "", None), (self.asked(), self.face.answerId, self.face._await_turn))
         self.ask()
         self.shared.rows.append(_reply(2))
         self.pull()
         self.pull()
         self.assertEqual(([_R2], _R2), (self.asked(), self.face.answerId))
+
+    def test_k77_negative_a_turn_whose_rows_are_shown_stays_armed(self):
+        """FACECILA4ECFIX: the row before the turn is pushed out but the turn's input or note row is still on the
+        full newest page (the reply is pending): the turn stays armed and its reply is read once it lands."""
+        for own in ("in:pc:t-000000001", "note:t-000000001"):
+            with self.subTest(own=own):
+                self.rig(40, "small")
+                self.ask()
+                self.shared.rows += [_row(own, "Salih")] + [_row("new-%04d" % i) for i in range(29)]
+                self.pull()
+                self.assertNotIn("old-0039", ids(self.face._vm))
+                self.assertEqual("in:pc:t-000000001", self.face._await_turn)
+                self.shared.rows.append(_reply(1))
+                self.pull()
+                self.assertEqual(([_R1], _R1, None), (self.asked(), self.face.answerId, self.face._await_turn))
+
+    def test_k77_negative_a_window_that_is_not_full_keeps_the_turn(self):
+        """FACECILA4ECFIX: rows that leave a window that is not full were not pushed out by newer rows (a reset, a
+        cleared log): the turn is kept and a reply that shows up later is read."""
+        self.rig(5, "small")
+        self.ask()
+        del self.shared.rows[:]
+        self.shared.rows += [_row("new-%04d" % i) for i in range(29)]
+        self.pull()
+        self.assertEqual("in:pc:t-000000001", self.face._await_turn)
+        self.shared.rows.append(_reply(1))
+        self.pull()
+        self.assertEqual([_R1], self.asked())
+
+    def test_k77_negative_a_stale_paged_or_hostile_snapshot_never_spends(self):
+        """FACECILA4ECFIX: a snapshot with the turn's rows pushed out spends the turn only when it is a fresh newest
+        page of a known window: a stale one, a paged one, a non-int newer or an unknown window keeps it, no raise."""
+        self.rig(40, "small")
+        self.ask()
+        self.shared.rows += [_row("new-%04d" % i) for i in range(31)]
+        vm = self.face._service.view()
+        self.face._auto_stale = vm
+        self.assertIsNone(self.face._auto(vm))
+        self.face._auto_stale = None
+        for name, values in (("newer", (1, True, False, "0", 0.0, None)), ("window", ("tiny", None, [], {}, 30))):
+            for value in values:
+                bad = self.face._service.view()
+                object.__setattr__(bad, name, value)
+                self.assertIsNone(self.face._auto(bad))
+        self.assertEqual(("in:pc:t-000000001", []), (self.face._await_turn, self.asked()))
+        self.assertIsNone(self.face._auto(self.face._service.view()))  # a fresh newest page of the same rows spends
+        self.assertEqual((None, [], ""), (self.face._await_turn, self.asked(), self.face.answerId))
 
     def test_f6_older_then_newest_before_a_refresh_sends_both(self):
         """ORCH-FACECILA4DFIX2 F6: showOlder then showNewest before the next refresh: both clicks are sent."""
@@ -826,7 +878,11 @@ class TurnKeyedHostTests(HostCase):
         for size in ("small", "large"):
             with self.subTest(size=size):
                 self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
+                full = port.WINDOW_ROWS[size]
                 for face in (local, remote):  # both slots on both paths: a page older, then back to the newest
+                    # CDX F3: a click on a snapshot older than the seeded log sends nothing; wait for a full page
+                    self.assertTrue(until(lambda f=face: (f.refresh(), getattr(f._vm, "window", None) == size
+                                                          and f.newer == 0 and len(f._vm.rows) >= full)[1]))
                     self.assertIsNone(face.showOlder())
                     self.assertTrue(until(lambda f=face: (f.refresh(), f.newer > 0)[1]),
                                     (face is local, face._link, face._folded, face.newer))
@@ -839,6 +895,8 @@ class TurnKeyedHostTests(HostCase):
                 self.assertTrue(all(type(t) is str and t.startswith("in:pc:") for t in sent) and sent[0] != sent[1],
                                 sent)
                 replies = ["reply:" + t[6:] for t in sent]
+                for face in (local, remote):  # CDX F6: both replies are on both faces before any read is judged
+                    self.assertTrue(until(lambda f=face: (f.refresh(), all(r in ids(f._vm) for r in replies))[1]))
                 for i, face in enumerate((local, remote)):  # each reads only its own reply, once
                     self.assertTrue(until(lambda f=face, r=replies[i]: (f.refresh(), f.answerId == r)[1]))
                     face.refresh()
@@ -888,6 +946,10 @@ class RealPagingTests(Case):
                     total, w = len(ls._entries(svc._model, svc._notes)), port.WINDOW_ROWS[size]
                     self.assertIsNone(face.showOlder())  # FACECILA4E T1: the first click really pages
                     face.refresh()
+                    if total > w:  # CDX F5: the first step's effect, not only its None return
+                        self.assertGreater(face.newer, 0)
+                    else:  # every row fits the window: the click is an explicit no-op
+                        self.assertEqual((0, newest), (face.newer, ids(face._vm)))
                     clicks = 1
                     while face.newer < max(0, total - w) and clicks < total // STEP + 3:  # to the record start
                         self.assertIsNone(face.showOlder())
@@ -932,6 +994,7 @@ class RealPagingTests(Case):
         face.refresh()
         self.settle()
         self.assertEqual([(reply, "Refusal"), (reply, "Command")], asked)
+        self.assertIsNone(face._await_turn)  # CDX F7: the retry spent the turn
 
     def test_a2_an_accepted_page_command_clears_the_stale_snapshot(self):
         """CDX F5 (FACECILA4E A2): RemoteService keeps one cached view object until its poll replaces it; after a
@@ -957,7 +1020,6 @@ class RealPagingTests(Case):
         self.settle()
         self.assertEqual(([(reply, "Refusal"), (reply, "Command")], None, reply),
                          (asked, face._await_turn, face.answerId))
-        self.assertIsNone(face._await_turn)
 
     def test_f7_the_view_docstring_says_a_device_view_can_wait_for_a_topic_open(self):
         """ORCH-FACECILA4DFIX2 F7 (CDX-FACECILA4CFIX2 F7): _topic_open holds _vlock across focus.apply."""
