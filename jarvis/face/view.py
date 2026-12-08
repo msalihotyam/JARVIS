@@ -837,7 +837,8 @@ class FaceView(QObject):
         dring = self._dict.ring() if self._dict is not None else None
         if type(dring) is tuple and dring:
             ring = dring[0]  # dictation owns the ring while it is not None
-        status = status_word.word(self._mode, self._link, ring, self._address, self._reason)
+        waiting = 0 if type(dring) is tuple and dring else getattr(self._vm, "waiting", 0)  # TURNQUEUE1R: dictation's ring is not the queue
+        status = status_word.word(self._mode, self._link, ring, self._address, self._reason, waiting)
         mood = ring if type(ring) is str and ring else "idle"
         if mood != self._ring:
             self._ring = mood

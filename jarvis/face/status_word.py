@@ -28,8 +28,8 @@ def _text(value: object) -> str:
     return ""
 
 
-def word(mode, link, ring, address="", reason="") -> dict[str, str]:
-    """Return the first matching header status."""
+def word(mode, link, ring, address="", reason="", waiting=0) -> dict[str, str]:
+    """Return the first matching header status. waiting: typed turns queued (TURNQUEUE1R)."""
     mode = _text(mode)
     if mode == "sample":
         return {"word": "Örnek veri", "tone": "busy"}
@@ -50,6 +50,8 @@ def word(mode, link, ring, address="", reason="") -> dict[str, str]:
     if ring == "needs_you":
         return {"word": "Senden bekliyor", "tone": "needs_you"}
     if ring in ("thinking", "understanding"):
+        if type(waiting) is int and 1 <= waiting <= 3:  # a plain int only; port caps it at WAITING_MAX
+            return {"word": f"sırada ({waiting})", "tone": "busy"}
         return {"word": "Düşünüyor", "tone": "busy"}
     if ring == "listening":
         return {"word": "Dinliyor", "tone": "busy"}

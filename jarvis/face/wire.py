@@ -255,7 +255,7 @@ _PANES = (
 )
 _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
 # FACESPEAKBIND1A): written only when True
-_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 FOLDED_MAX = 2**31 - 1
@@ -298,6 +298,7 @@ def _view(data):
     _check(_folded(data.get("newer", 0)), "view")  # FACECILA4D K72: absent means newest (not paged)
     _check("proposals" not in data or (type(data["proposals"]) is list and data["proposals"] != []
                                        and port.is_canonical_proposals(tuple(data["proposals"]))), "view")  # REMAININGADD1
+    _check(port.is_waiting(data.get("waiting", 0)), "view")  # TURNQUEUE1R: absent (an old server) means 0
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     drafts = data.get("draft_chips", [None])  # present means non-empty: an empty list is never written
@@ -343,6 +344,7 @@ def encode_view(boot, version, view):
     _check(port.is_canonical_proposals(view.proposals), "view")  # REMAININGADD1
     _check(_folded(view.folded), "view")  # FACECILA4C: 0 is omitted below, so the newest view's bytes stay as before
     _check(_folded(view.newer), "view")  # FACECILA4D K72: likewise
+    _check(port.is_waiting(view.waiting), "view")  # TURNQUEUE1R: 0 is omitted below, likewise
     data = _record(view)
     for name, value in port.ViewModel._defaults.items():
         if name in _OPTIONAL and name != "transcripts" and data[name] == value:

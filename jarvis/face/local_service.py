@@ -91,16 +91,25 @@ def _speech_error(reason):
     return reason if ok else "engine_error"
 
 
+QUEUE_DEPTH = 3  # TURNQUEUE1R: typed turns that may wait behind the one being asked
+
+
 class Inbox:
     """In-memory PC inbox: take() never removes an item, only ack(id) does."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._items = []
+        self.duplicates = 0  # TURNQUEUE1R: re-puts of an id already waiting, dropped
 
     def put(self, item):
+        new = dict(item)
         with self._lock:
-            self._items.append(dict(item))
+            rid = new.get("id")
+            if type(rid) is str and any(type(old.get("id")) is str and old["id"] == rid for old in self._items):
+                self.duplicates += 1  # TURNQUEUE1R: a recovery re-put racing its send is one turn, never asked twice
+                return
+            self._items.append(new)
 
     def take(self, limit):
         with self._lock:
@@ -361,6 +370,7 @@ class LocalService:
         self._send_lock, self._vlock, self._count_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._wake, self._stop = threading.Event(), threading.Event()
         self._busy, self._took = False, 0
+        self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
         self._requests, self._wall = requests, wall  # FACECONVCTL1: the conveyor request writer, an injectable wall clock
@@ -816,10 +826,13 @@ class LocalService:
         with self._send_lock:  # stop() sets its flag under this lock: never between the check and the put
             if self._stop.is_set():
                 return self._refuse(Refusal("stopped"))
+            if len(self._queued) > QUEUE_DEPTH:  # TURNQUEUE1R: one asked + QUEUE_DEPTH waiting; no id consumed
+                return self._refuse(Refusal("busy"))
             self._n += 1
             item = {"id": f"{self._boot}-{self._n:09d}", "kind": "text", "text": command.text}
             try:
                 self._inbox.put(item)
+                self._queued.add(item["id"])
             except Exception:
                 item = None
             if item is not None:  # TTSBARGE1: stop only on an accepted text; the core takes it under this lock order
@@ -829,6 +842,8 @@ class LocalService:
                 self._attach.bind(device, "in:pc:" + item["id"])
         if item is None:
             return self._refuse(Refusal("inbox_unavailable"))
+        if self._busy:
+            self._redraw()  # TURNQUEUE1R: the core is blocked in ask; show the waiting count now
         self._wake.set()
         # FACECILA4D K74: the receipt names the turn this send made, so a window waits for that answer only
         return Command(**{**{s: getattr(command, s) for s in Command.__slots__}, "entry_id": "in:pc:" + item["id"]})
@@ -924,6 +939,11 @@ class LocalService:
             vm = self._rebuild()
         self._draw(vm)
 
+    def _redraw(self):
+        with self._vlock:
+            vm = self._rebuild()
+        self._draw(vm)
+
     def _refuse(self, refusal):
         self._count("refusals")
         return refusal
@@ -1011,12 +1031,13 @@ class LocalService:
 
     def _present(self, entries):
         ring = "thinking" if self._busy else "idle"
+        waiting = min(QUEUE_DEPTH, max(0, len(self._queued) - 1)) if self._busy else 0  # TURNQUEUE1R: minus the one asked
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
         return present(entries, {"ring": ring}, None, self._mode, self._window, link=link,
                        board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"), proposals=pane.get("proposals"),
                        topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
-                       speech_available=self._speaker is not None)  # FACESPEAKBIND1A: shared, not private
+                       speech_available=self._speaker is not None, waiting=waiting)  # FACESPEAKBIND1A: shared, not private
 
     def _page(self, command, device):
         """FACECILA4C: move this device's window one step older or back to the newest; never another device's.
@@ -1170,6 +1191,10 @@ class _Taking:
         return item if ok else {**item, "text": DORA_NOTE}
 
     def ack(self, item_id):
+        try:
+            self._s._queued.discard(item_id)  # TURNQUEUE1R: an answered turn frees its queue place
+        except TypeError:  # an unhashable id from a hostile source
+            pass
         return self._s._inbox.ack(item_id)
 
 

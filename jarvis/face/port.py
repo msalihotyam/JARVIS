@@ -243,6 +243,7 @@ class ViewModel(_Record):
         "folded",
         "newer",
         "proposals",
+        "waiting",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -255,6 +256,7 @@ class ViewModel(_Record):
         "folded": 0,  # FACECILA4C: rows above this device's paged window; 0 = newest (only a device view sets it)
         "newer": 0,  # FACECILA4D K72: rows below this device's paged window; > 0 = paged, 0 = newest
         "proposals": (),  # REMAININGADD1: the newest deferred inbox records, () = none
+        "waiting": 0,  # TURNQUEUE1R: typed turns queued behind the one being asked, 0..WAITING_MAX; shared
     }
 
     def __init__(self, *args, **kwargs):
@@ -413,9 +415,11 @@ def _pane(name, value, normalize, canonical):
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
             board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None,
-            speech_available=False, proposals=None):
+            speech_available=False, proposals=None, waiting=0):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
+        if not is_waiting(waiting):
+            return Refusal("waiting")
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
             return Refusal("entries must be a list")
         if not _plain(status) or not _known(status.get("ring"), RING_STATES):
@@ -448,9 +452,18 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
             open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)),
+            waiting=waiting,
         )
     except Exception:
         return Refusal("view model could not be built")
+
+
+WAITING_MAX = 3  # TURNQUEUE1R: the local service's QUEUE_DEPTH
+
+
+def is_waiting(value):
+    """True for a plain int 0..WAITING_MAX (bool is not int)."""
+    return type(value) is int and 0 <= value <= WAITING_MAX
 
 
 def _phone_entry(entry_id, view):
