@@ -1,0 +1,223 @@
+{
+  "version": 1,
+  "risk_classes": {
+    "low": "Reads only; nothing on the machine changes.",
+    "medium": "Writes only inside the trial folder %USERPROFILE%\\Documents\\jarvis-cuse-trial; undone by deleting that folder.",
+    "high": "Changes a user setting outside the trial folder; needs an approval and the undo step written in the task."
+  },
+  "tasks": [
+    {
+      "id": "explorer-make-trial-folder",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents.",
+        "Create a new folder named jarvis-cuse-trial."
+      ],
+      "verify": {"kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial", "expect": "folder"},
+      "risk": "medium"
+    },
+    {
+      "id": "notepad-new-note",
+      "app": "Notepad",
+      "steps": [
+        "Open Notepad from the Start menu.",
+        "Type the line: cuse trial note 1",
+        "Save as %USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt and close Notepad."
+      ],
+      "verify": {"kind": "file_text", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt", "expect": "cuse trial note 1"},
+      "risk": "medium"
+    },
+    {
+      "id": "notepad-append-line",
+      "app": "Notepad",
+      "steps": [
+        "Open %USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt in Notepad.",
+        "Move to the end of the file and add a new line: second line",
+        "Save with Ctrl+S and close Notepad."
+      ],
+      "verify": {"kind": "file_text", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt", "expect": "second line"},
+      "risk": "medium"
+    },
+    {
+      "id": "notepad-replace-word",
+      "app": "Notepad",
+      "steps": [
+        "Open %USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt in Notepad.",
+        "Open Edit, Replace and replace every 'trial' with 'test'.",
+        "Save with Ctrl+S and close Notepad."
+      ],
+      "verify": {"kind": "file_text", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt", "expect": "cuse test note 1"},
+      "risk": "medium"
+    },
+    {
+      "id": "notepad-read-line-count",
+      "app": "Notepad",
+      "steps": [
+        "Open %USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt in Notepad.",
+        "Press Ctrl+End and read the line number in the status bar.",
+        "Close Notepad without saving."
+      ],
+      "verify": {"kind": "window_text", "target": "Notepad status bar", "expect": "Ln 2"},
+      "risk": "low"
+    },
+    {
+      "id": "explorer-rename-file",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents\\jarvis-cuse-trial.",
+        "Rename note1.txt to renamed.txt."
+      ],
+      "verify": {"kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\renamed.txt", "expect": "file"},
+      "risk": "medium"
+    },
+    {
+      "id": "explorer-copy-file",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents\\jarvis-cuse-trial.",
+        "Copy renamed.txt and paste it in the same folder.",
+        "Rename the copy to copy.txt."
+      ],
+      "verify": {"kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\copy.txt", "expect": "file"},
+      "risk": "medium"
+    },
+    {
+      "id": "explorer-zip-file",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents\\jarvis-cuse-trial.",
+        "Select copy.txt, right click and choose Compress to ZIP file.",
+        "Name the archive copy.zip."
+      ],
+      "verify": {"kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\copy.zip", "expect": "file"},
+      "risk": "medium"
+    },
+    {
+      "id": "explorer-delete-to-recycle-bin",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents\\jarvis-cuse-trial.",
+        "Select copy.txt and press Delete (it goes to the Recycle Bin)."
+      ],
+      "verify": {"kind": "file_absent", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\copy.txt", "expect": "absent"},
+      "risk": "medium"
+    },
+    {
+      "id": "explorer-read-file-size",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents\\jarvis-cuse-trial.",
+        "Switch to Details view and read the Size column of renamed.txt."
+      ],
+      "verify": {"kind": "window_text", "target": "File Explorer Size column for renamed.txt", "expect": "1 KB"},
+      "risk": "low"
+    },
+    {
+      "id": "calculator-add",
+      "app": "Calculator",
+      "steps": [
+        "Open Calculator in Standard mode.",
+        "Enter 1234 + 5678 and press =."
+      ],
+      "verify": {"kind": "window_text", "target": "Calculator result display", "expect": "6,912"},
+      "risk": "low"
+    },
+    {
+      "id": "calculator-multiply",
+      "app": "Calculator",
+      "steps": [
+        "Open Calculator in Standard mode.",
+        "Enter 37 * 23 and press =."
+      ],
+      "verify": {"kind": "window_text", "target": "Calculator result display", "expect": "851"},
+      "risk": "low"
+    },
+    {
+      "id": "paint-save-rectangle",
+      "app": "Paint",
+      "steps": [
+        "Open Paint with a new canvas.",
+        "Choose the Rectangle shape and draw one rectangle.",
+        "Save as PNG to %USERPROFILE%\\Documents\\jarvis-cuse-trial\\shape.png and close Paint."
+      ],
+      "verify": {"kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\shape.png", "expect": "file"},
+      "risk": "medium"
+    },
+    {
+      "id": "settings-read-windows-version",
+      "app": "Settings",
+      "steps": [
+        "Open Settings, System, About.",
+        "Read the Edition and Version lines under Windows specifications."
+      ],
+      "verify": {"kind": "window_text", "target": "Settings About page, Windows specifications", "expect": "Version"},
+      "risk": "low"
+    },
+    {
+      "id": "settings-read-display-scale",
+      "app": "Settings",
+      "steps": [
+        "Open Settings, System, Display.",
+        "Read the Scale value."
+      ],
+      "verify": {"kind": "window_text", "target": "Settings Display page, Scale", "expect": "%"},
+      "risk": "low"
+    },
+    {
+      "id": "settings-toggle-dark-mode",
+      "app": "Settings",
+      "steps": [
+        "Open Settings, Personalization, Colors.",
+        "Note the current Choose your mode value.",
+        "Set Choose your mode to Dark.",
+        "Undo: set Choose your mode back to the noted value."
+      ],
+      "verify": {"kind": "setting_value", "target": "Settings Colors page, Choose your mode", "expect": "Dark"},
+      "risk": "high"
+    },
+    {
+      "id": "explorer-show-file-extensions",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer.",
+        "Note whether View, Show, File name extensions is checked.",
+        "Check View, Show, File name extensions.",
+        "Undo: restore the noted state."
+      ],
+      "verify": {"kind": "setting_value", "target": "File Explorer View, Show, File name extensions", "expect": "checked"},
+      "risk": "high"
+    },
+    {
+      "id": "clock-start-timer",
+      "app": "Clock",
+      "steps": [
+        "Open Clock and go to Timer.",
+        "Add a timer of 5 minutes named cuse trial and start it.",
+        "Undo: stop and delete the cuse trial timer."
+      ],
+      "verify": {"kind": "window_text", "target": "Clock Timer list", "expect": "cuse trial"},
+      "risk": "high"
+    },
+    {
+      "id": "task-manager-read-cpu",
+      "app": "Task Manager",
+      "steps": [
+        "Open Task Manager with Ctrl+Shift+Esc.",
+        "Go to Performance and read the CPU utilization.",
+        "Close Task Manager without ending any task."
+      ],
+      "verify": {"kind": "window_text", "target": "Task Manager Performance, CPU", "expect": "%"},
+      "risk": "low"
+    },
+    {
+      "id": "explorer-remove-trial-folder",
+      "app": "File Explorer",
+      "steps": [
+        "Open File Explorer at %USERPROFILE%\\Documents.",
+        "Select the jarvis-cuse-trial folder and press Delete (it goes to the Recycle Bin)."
+      ],
+      "verify": {"kind": "file_absent", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial", "expect": "absent"},
+      "risk": "medium"
+    }
+  ]
+}

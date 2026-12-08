@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_cuse_catalog.TestCatalogFile": 1.0,
+    "tests.test_cuse_catalog.TestValidatorRejects": 1.0,
+    "tests.test_cuse_catalog.TestStaticOnly": 1.0
+  }
+}
