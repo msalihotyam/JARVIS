@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import threading
 import time
 import unicodedata
@@ -48,7 +49,29 @@ COUNT_KEYS = ("done", "failed", "lines", "line_errors", "move_refused", "errors"
 _REASON_RE = re.compile(r"[a-z0-9_]{1,40}")
 _EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}")
 _SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
-_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+_REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: a symlink or a junction
+
+
+def _is_plain(st):
+    return stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE
+
+
+def _plain(path):
+    """True when lstat of path shows a regular file, no link or reparse point."""
+    try:
+        return _is_plain(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _same(fd, path):
+    """True when the open fd is the plain file now at path: nothing was opened through a link."""
+    try:
+        a, b = os.fstat(fd), os.lstat(path)
+    except OSError:
+        return False
+    return _is_plain(b) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
 @dataclass(frozen=True)
@@ -125,11 +148,22 @@ class _Sink:
 
     def __init__(self, path, cap, stop=None):
         self.path, self.cap, self.size, self.over, self.bad = path, cap, 0, False, False
-        self._stop = stop
+        self._stop, self._fd = stop, None
         try:
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if not _is_plain(st):
+                    raise OSError("not a plain file")  # a link or junction is never opened
+                os.remove(path)  # a stale .part (or a hard link) is unlinked, never written through
             self._fd = os.open(path, _FLAGS, 0o600)
+            if not _same(self._fd, path):
+                raise OSError("opened through a link")  # a link planted between the check and the open
         except OSError:
-            self._fd, self.bad = None, True
+            self.close()
+            self.bad = True
 
     def write(self, chunk):
         if self._fd is None or self.over:
@@ -179,7 +213,8 @@ class Worker:
         self._q, self._client, self._send, self._stt, self._is_ok = queue, client, send, transcriber, is_ok
         self._attach = attach  # the one AttachIndex of the process (K33), or None: no photo is indexed
         self._plan_download, self._is_plan = plan, is_plan
-        self._media, self._voice = Path(root).joinpath(*MEDIA_DIR), Path(root).joinpath(*VOICE_DIR)
+        self._root = Path(root)
+        self._media, self._voice = self._root.joinpath(*MEDIA_DIR), self._root.joinpath(*VOICE_DIR)
         self._clock, self._timeout, self._poll = clock, timeout, poll
         self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
         self._tried, self._thread = set(), None
@@ -330,7 +365,8 @@ class Worker:
         if not self._checked(self._is_plan, plan):
             return self._fail(entry, _reason(plan, "refused"))
         if entry.kind == "voice" and self._stt is None:
-            return self._fail(entry, "no_engine")
+            path = self._voice / safe_name(None, entry.update_id, plan.extension)
+            return self._fail(entry, "no_engine", path if self._real(path) else None)  # a resumed note's audio goes too
         uid, state = entry.update_id, entry.state
         stop = _Either(self._stop, self._event(uid))
         if state == "queued":
@@ -341,7 +377,8 @@ class Worker:
         if entry.kind == "voice":
             path = self._voice / safe_name(None, uid, plan.extension)
             if state == "transcribing":
-                return self._transcribe(entry, path) if path.is_file() else self._fail(entry, "lost")
+                ok = self._real(path) and _plain(path)  # never read through a link
+                return self._transcribe(entry, path) if ok else self._fail(entry, "lost")
             reason = self._fetch(plan, path, stop)
             if reason:
                 return self._fail(entry, reason)
@@ -394,19 +431,37 @@ class Worker:
         except Exception:  # noqa: BLE001 - a broken check refuses, never raises
             return False
 
+    def _real(self, path):
+        """True when every folder below root down to path's own folder is a real folder, no link or junction."""
+        try:
+            cur = self._root
+            for part in path.parent.relative_to(self._root).parts:
+                cur = cur / part
+                st = os.lstat(cur)
+                if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
+                    return False
+            return True
+        except (OSError, ValueError):
+            return False
+
     def _fetch(self, plan, path, stop=None):
         """None when path holds the whole file (1..plan.size bytes); else the reason, with no file left."""
         get, down = getattr(self._client, "get_file", None), getattr(self._client, "download", None)
         if not callable(get) or not callable(down):
             return "no_client"
+        stop = stop or self._stop
         got = get(plan)
         if not self._ok(got):
             return _reason(got, "download")
+        if stop.is_set():
+            return "stopped"  # a stop during get_file: no sink is opened
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
             return "store"
-        sink = _Sink(path, plan.size, stop or self._stop)
+        if not self._real(path):
+            return "store"  # a linked media or voice folder is never written into
+        sink = _Sink(path, plan.size, stop)
         if sink.bad:
             return "store"
         try:
@@ -428,9 +483,16 @@ class Worker:
         try:
             try:
                 with open(path, "rb") as fh:
-                    audio = fh.read(VOICE_MAX + 1)
+                    plain = _same(fh.fileno(), path)
+                    audio = fh.read(VOICE_MAX + 1) if plain else b""
             except OSError:
                 return self._fail(entry, "lost", path)
+            if not plain:
+                return self._fail(entry, "lost")  # opened through a link: nothing read, the link is not followed
+            if not audio:
+                return self._fail(entry, "empty", path)
+            if len(audio) > VOICE_MAX:
+                return self._fail(entry, "size_over_cap", path)
             cancel = self._event(entry.update_id)
             if getattr(self._stt, "cancellable", False) is True:
                 job = self._stt.submit(audio, cancel=cancel)  # the decoder ends its process tree on a stop
@@ -469,10 +531,10 @@ class Worker:
         if self._stopped(entry, path):
             return None
         got = self._q.move(entry.update_id, "done", text=_clip(text))
+        if getattr(got, "state", None) != "done":
+            return self._fail(entry, "text")  # the audio stays: a refused move after a stop resumes it on restart
         if path is not None:
             _remove(path)
-        if getattr(got, "state", None) != "done":
-            return self._fail(entry, "text")
         self.counts["done"] += 1
         self._end(entry.update_id, True)
         return None
@@ -551,7 +613,7 @@ class MediaSource:
                     self._ids[item["id"]] = entry.update_id
                     out.append(item)
                 if skipped:
-                    self._advance()
+                    self._after, self._acked = self._advance(self._after, self._acked)
                 return out
         except Exception:  # noqa: BLE001
             return []
@@ -560,33 +622,38 @@ class MediaSource:
         """True when the cursor took the item; never raises."""
         try:
             with self._lock:
-                uid = self._ids.pop(value, None) if type(value) is str else None
+                uid = self._ids.get(value) if type(value) is str else None
                 if uid is None:
                     return False
-                self._acked.add(uid)
-                self._advance()
+                after, acked = self._advance(self._after, self._acked | {uid})
                 extra = ""
-                for n in sorted(self._acked):
-                    if len(str(self._after)) + len(extra) + len(" %d" % n) > 64:
+                for n in sorted(acked):
+                    if len(str(after)) + len(extra) + len(" %d" % n) > 64:
                         break  # shortcut: acks past 64 chars are kept in memory only; a restart may re-offer them
                     extra += " %d" % n
-                return self._cursor.save(str(self._after) + extra) is True
+                if self._cursor.save(str(after) + extra) is not True:
+                    return False  # nothing committed: the handle stays usable for a retry
+                self._ids.pop(value, None)
+                self._after, self._acked = after, acked
+                return True
         except Exception:  # noqa: BLE001
             return False
 
-    def _advance(self):
+    def _advance(self, after, acked):
+        """The (after, acked) the acked set moves the cursor to; reads the queue, changes nothing."""
         # pending first: an entry moving queued -> fetching between the reads is seen in one of them
         busy = [e.update_id for got in (self._q.pending(200), self._q.unfinished(200))
                 for e in (got if isinstance(got, list) else ())]
         low = min(busy) if busy else None
-        got = self._q.finished(self._after, 200)
+        acked = set(acked)
+        got = self._q.finished(after, 200)
         for entry in got if isinstance(got, list) else ():
             uid = entry.update_id
-            if uid not in self._acked or (low is not None and uid > low):
+            if uid not in acked or (low is not None and uid > low):
                 break
-            self._after = uid
-            self._acked.discard(uid)
-        self._acked = {n for n in self._acked if n > self._after}
+            after = uid
+            acked.discard(uid)
+        return after, {n for n in acked if n > after}
 
     def close(self):
         try:
