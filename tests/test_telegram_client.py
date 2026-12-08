@@ -557,3 +557,32 @@ class PressRestartTests(unittest.TestCase):
         self.assertEqual(again.counts.get("button_stale"), 1)
         self.assertTrue(again.ack("tg.10"))
         self.assertEqual(store.offset, 12)
+
+    def _replay(self, lose_log):
+        """Run the press, rebuild the inbox, replay the same update; return (core, card id, decide results)."""
+        from tests import test_talk_tg_card_in as cards
+        from tests.test_talk_tg_in import Store, text
+
+        core, results = cards.Core(), []
+        cid = core.card()
+        decide = core.decide
+        record = lambda req: results.append(decide(req)) or results[-1]  # noqa: E731
+        batch, store = [text(10), cards.press(11, cid + ":a")], Store()
+        cards.box(cards.Client(batch), core, store=store, decide=record).take(10)
+        if lose_log:
+            core.log = cards.FakeLog()  # a port that forgets its keyed log on restart
+        cards.box(cards.Client(batch), core, store=store, decide=record).take(10)
+        self.assertEqual(len(core.calls), len(results))  # no decision route bypasses the recorded port
+        return core, cid, results
+
+    def test_replayed_press_is_never_decided_twice(self):
+        # acceptance 2 (decide applied twice -> STOP): the replay must stop at the keyed log, before resolve
+        core, cid, results = self._replay(lose_log=False)
+        self.assertEqual([r[0] for r in results], ["approved", "exists"])
+        self.assertEqual((core.seq, core.decisions, core.status(cid)), (1, 1, "APPROVED"))
+
+    def test_replayed_press_without_keyed_log_is_refused_by_terminal_card(self):
+        # second layer: with the keyed log lost, the already-resolved card refuses the replayed tap
+        core, cid, results = self._replay(lose_log=True)
+        self.assertEqual([r[0] for r in results], ["approved", "refused"])
+        self.assertEqual((core.seq, core.decisions, core.status(cid)), (2, 1, "APPROVED"))
