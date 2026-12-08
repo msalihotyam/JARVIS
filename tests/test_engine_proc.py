@@ -677,6 +677,23 @@ class HardenUnitTests(unittest.TestCase):  # ENGINEPROC1HARD
             each(self, [RuntimeError("x"), ValueError("x"), float("nan"), float("inf"), float("-inf"), "5",
                         True, None, 10 ** 400, b"1", [1]] + list(HOSTILE_NUMBERS), case)
 
+    def test_numeric_text_clock_stays_down(self):  # ENGINECLOCK1: float("5") would pass without the type(now) check
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = BuildTests().fake_venv(tmp)  # python is not runnable: every request crashes
+
+            def case(value):
+                reading = [value]
+                engine = ep.build(fake, FAKE, timeout=1, clock=lambda: reading[0])
+                self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused("crashed"))
+                self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}),
+                                 Refused("engine_down", "crashed"))
+                self.assertEqual((engine._failures, engine._down_until), (2, float("inf")))
+                reading[0] = "1e12"  # past any finite backoff from 5: only an unparsed clock keeps it down
+                self.assertEqual(engine.request("stt", {"op": "stt", "path": "a.wav"}), Refused("engine_down"))
+                self.assertEqual((engine._failures, engine._down_until, engine._proc), (2, float("inf"), None))
+
+            each(self, ["5", "5.0", " 5 ", "1e0", b"5", bytearray(b"5")], case)
+
     def test_broken_clock_at_down_check_stays_down(self):
         for value in (float("nan"), "x", None, OverflowError("x")):
             def clock(v=value):
