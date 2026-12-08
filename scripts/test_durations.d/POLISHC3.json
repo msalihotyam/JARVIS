@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_canary_k81.TestLiveSkip": 5.2,
+  "tests.test_canary_k81.TestRunSkipRefusal": 4.4
+ }
+}

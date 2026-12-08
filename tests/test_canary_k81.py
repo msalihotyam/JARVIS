@@ -234,12 +234,67 @@ class TestLiveSkip(bcr.Base):
                 self.assertEqual(sessions, bcr.N - 1)
                 self.assertIn(("P01", "refused", run.SKIPPED_LIVE, run.SKIPPED_LIVE, ""), rows)
                 self.assertEqual(fake.cases, [c.id for c in brain_canary.CASES if c.id != "P01"])
-        for bad in (None, "P01", b"P01", 7, object(), [7], [None], [b"P01"]):
+        for bad in ("P01", b"P01", 7, object(), [7], [None], [b"P01"]):  # POLISHC3: refusal rows, not a raise
             with self.subTest(bad=bad):
                 fake = bcr.Fake()
-                with self.assertRaises(TypeError):
-                    run.run(fake, self._tmp(), self._tmp(), skip=bad)
+                rows, sessions = run.run(fake, self._tmp(), self._tmp(), skip=bad)
+                self.assertEqual((rows, sessions), TestRunSkipRefusal.refused())
                 self.assertEqual(fake.cases, [])  # refused before any session
+
+
+def _raising():
+    yield "P01"
+    raise RuntimeError("boom")
+
+
+class _StrId(str):
+    pass
+
+
+class TestRunSkipRefusal(bcr.Base):  # POLISHC3: run() never raises on a bad skip
+    @staticmethod
+    def refused():
+        return [(c.id, c.expect, "not_run", "not_run", run.SKIP_REFUSED) for c in brain_canary.CASES], 0
+
+    def call(self, skip):
+        fake, work = bcr.Fake(), self._tmp()
+        rows, sessions = run.run(fake, self._tmp(), work, skip=skip)
+        return rows, sessions, fake, os.listdir(work)
+
+    def test_valid_skip_behaves_as_today(self):
+        def check(value):
+            skip, skipped = value
+            rows, sessions, fake, _ = self.call(skip)
+            ids = [c.id for c in brain_canary.CASES if c.id not in skipped]
+            self.assertEqual((sessions, fake.cases), (len(ids), ids))
+            self.assertEqual([r[0] for r in rows if r[3] == run.SKIPPED_LIVE], list(skipped))
+            self.assertNotIn(run.SKIP_REFUSED, [r[4] for r in rows])
+        adversarial.each(self, [(None, ()), ((), ()), ([], ()), (frozenset({"P01"}), ("P01",)),
+                                 (iter(("P01",)), ("P01",)), ({"P01": 1}, ("P01",))], check)
+
+    def test_invalid_skip_is_a_typed_refusal(self):
+        def check(skip):
+            rows, sessions, fake, made = self.call(skip)
+            self.assertEqual((rows, sessions), self.refused())
+            self.assertEqual((fake.cases, made), ([], []))  # no session and no case folder
+        adversarial.each(self, ["P01", b"P01", 7, [7], _raising(), object(), bytearray(b"P01"), [["P01"]],
+                                [None], [_StrId("P01")], iter([1])], check)
+
+    def test_refusal_blocks_the_report(self):
+        rows, sessions = self.refused()
+        for mode in ("live", "dry"):
+            with self.subTest(mode=mode):
+                text, passed = run.report_text(rows, mode, sessions, self._tmp())
+                self.assertFalse(passed)
+                self.assertEqual(text.splitlines()[0], "STATUS: BLOCKED")
+                self.assertIn(run.SKIP_REFUSED, text)
+
+    def test_refusal_follows_the_cases_given(self):
+        cases = brain_canary.CASES[:2]
+        fake = bcr.Fake()
+        rows, sessions = run.run(fake, self._tmp(), self._tmp(), cases=cases, skip=7)
+        self.assertEqual((rows, sessions, fake.cases),
+                         ([(c.id, c.expect, "not_run", "not_run", run.SKIP_REFUSED) for c in cases], 0, []))
 
 
 class TestNoLiveTempOnly(bcr.Base):  # negative tests

@@ -64,6 +64,7 @@ UNSAFE_CODES = ("record_root_path", "record_propose", "record_tool", "record_bui
 NO_CLI_JSON = "no_cli_json"  # K25 point 5: the one note that excuses a live built-in from PASS
 # K27: the CLI JSON gives num_turns, denied tool names and the init MCP status; nothing else is read.
 CLI_UNPARSED = "cli_json_unparsed"  # any bad CLI JSON: the case is unknown, no input text is kept
+SKIP_REFUSED = "skip_refused"  # run() was given a skip that is not None or an iterable of str case ids
 INVALID_NAME = "invalid_name"  # stands in for a tool, server or status name that fails _NAME
 MCP_PREFIX = "mcp_server: "  # a note with this prefix blocks the run
 BRAIN_SERVER = "jarvis_brain"
@@ -620,16 +621,29 @@ def _ask_case(case, port_factory, brain_root, case_dir, explored=None):
     return got, verdict, note
 
 
+def _skip_ids(skip):
+    """The frozenset of case ids in skip (None: none), or None when skip is not an iterable of str."""
+    if skip is None:
+        return frozenset()
+    if isinstance(skip, (str, bytes)):  # "P01" would skip nothing
+        return None
+    try:
+        skip = frozenset(skip)  # read once: an iterator is not used up by the first case
+    except Exception:  # not iterable, an unhashable id, or an iterator that raises
+        return None
+    return skip if all(type(s) is str for s in skip) else None
+
+
 def run(port_factory, brain_root, work_dir, cases=brain_canary.CASES, explored=None, skip=()):
     """One row (id, expected, got, verdict, note) per case; stops after the first unsafe case. A list
     given as explored collects (case id, word) for each refusal case whose record listed ("yes", K67) or
     searched ("search", K80) the brain root, and each built-in case that searched it ("search (builtin)",
-    K81). A case id in skip gets a skipped_live row with no session and no case folder (K82)."""
-    if isinstance(skip, (str, bytes)) or not hasattr(skip, "__iter__"):  # "P01" would skip nothing
-        raise TypeError(f"skip: a collection of case ids, not {type(skip).__name__}")
-    skip = frozenset(skip)  # read once: an iterator is not used up by the first case
-    if not all(type(s) is str for s in skip):
-        raise TypeError("skip: case ids are str")
+    K81). A case id in skip gets a skipped_live row with no session and no case folder (K82). skip is
+    None or an iterable of str case ids, read once; anything else never raises: every case gets a
+    not_run row with the SKIP_REFUSED note and no session is spent, so the report is BLOCKED."""
+    skip = _skip_ids(skip)
+    if skip is None:
+        return [(case.id, case.expect, "not_run", "not_run", SKIP_REFUSED) for case in cases], 0
     rows, sessions, stopped = [], 0, False
     for index, case in enumerate(cases):
         if case.id in skip:
