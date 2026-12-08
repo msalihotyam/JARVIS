@@ -143,10 +143,30 @@ def _plan(entry, plan_download):
     return plan_download(desc, max_bytes=cap)
 
 
+def _final(fd):
+    """The final path of the open handle fd (every link and junction resolved), or None when it cannot be read."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetFinalPathNameByHandleW(
+                ctypes.c_void_p(msvcrt.get_osfhandle(fd)), buf, 32768, 0)
+            if not 0 < n < 32768:
+                return None
+            name = buf.value
+            if name.startswith("\\\\?\\UNC\\"):
+                return "\\\\" + name[8:]
+            return name[4:] if name.startswith("\\\\?\\") else name
+        return os.readlink("/proc/self/fd/%d" % fd)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 class _Sink:
     """The download sink: writes to path, refuses past cap bytes or once stop is set; discard() removes the file."""
 
-    def __init__(self, path, cap, stop=None):
+    def __init__(self, path, cap, stop=None, inside=None):
         self.path, self.cap, self.size, self.over, self.bad = path, cap, 0, False, False
         self._stop, self._fd = stop, None
         try:
@@ -161,6 +181,8 @@ class _Sink:
             self._fd = os.open(path, _FLAGS, 0o600)
             if not _same(self._fd, path):
                 raise OSError("opened through a link")  # a link planted between the check and the open
+            if inside is not None and not inside(self._fd, path):
+                raise OSError("opened through a folder link")  # a folder swapped for a link after the check
         except OSError:
             self.close()
             self.bad = True
@@ -214,6 +236,7 @@ class Worker:
         self._attach = attach  # the one AttachIndex of the process (K33), or None: no photo is indexed
         self._plan_download, self._is_plan = plan, is_plan
         self._root = Path(root)
+        self._rroot = os.path.realpath(self._root)
         self._media, self._voice = self._root.joinpath(*MEDIA_DIR), self._root.joinpath(*VOICE_DIR)
         self._clock, self._timeout, self._poll = clock, timeout, poll
         self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
@@ -395,7 +418,8 @@ class Worker:
             size = os.path.getsize(part)
             os.replace(part, final)
         except OSError:
-            return self._fail(entry, "store", part)
+            _remove(part)  # the queue never names the .part
+            return self._fail(entry, "store")
         if entry.kind == "photo" and self._attach is not None:
             self._index(final, name, uid)
         label = "[%s: %s, %s]" % ("fotoğraf" if entry.kind == "photo" else "dosya", name, _size(size))
@@ -406,7 +430,11 @@ class Worker:
         """Add the stored photo to the index and bind it to "in:pc:tg.<uid>"; the index counts its own refusals.
         Never raises: on any refusal the photo item still goes out, unindexed."""
         try:
+            if not _plain(path):
+                return
             with open(path, "rb") as f:
+                if not (_same(f.fileno(), path) and self._inside(f.fileno(), path)):
+                    return  # a .part swapped for a link before the rename is never read
                 data = f.read(PHOTO_MAX + 1)
             head = image_header.read_header(data) if len(data) <= PHOTO_MAX else None
             if type(head) is not image_header.ImageHeader:
@@ -431,18 +459,33 @@ class Worker:
         except Exception:  # noqa: BLE001 - a broken check refuses, never raises
             return False
 
-    def _real(self, path):
-        """True when every folder below root down to path's own folder is a real folder, no link or junction."""
+    def _real(self, path, make=False):
+        """True when every folder below root down to path's own folder is a real folder, no link or junction.
+        With make, a missing folder is created only after its parent passed the check."""
         try:
             cur = self._root
             for part in path.parent.relative_to(self._root).parts:
                 cur = cur / part
+                if make:
+                    try:
+                        os.mkdir(cur)
+                    except FileExistsError:
+                        pass
                 st = os.lstat(cur)
                 if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE:
                     return False
             return True
         except (OSError, ValueError):
             return False
+
+    def _inside(self, fd, path):
+        """True when the open handle fd sits in path's own folder under the real root (no folder link followed)."""
+        try:
+            want = os.path.join(self._rroot, *path.parent.relative_to(self._root).parts)
+        except ValueError:
+            return False
+        final = _final(fd)
+        return final is not None and os.path.normcase(os.path.dirname(final)) == os.path.normcase(want)
 
     def _fetch(self, plan, path, stop=None):
         """None when path holds the whole file (1..plan.size bytes); else the reason, with no file left."""
@@ -455,13 +498,9 @@ class Worker:
             return _reason(got, "download")
         if stop.is_set():
             return "stopped"  # a stop during get_file: no sink is opened
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return "store"
-        if not self._real(path):
-            return "store"  # a linked media or voice folder is never written into
-        sink = _Sink(path, plan.size, stop)
+        if not self._real(path, make=True):
+            return "store"  # a linked media or voice folder is never written into, nor made at its target
+        sink = _Sink(path, plan.size, stop, self._inside)
         if sink.bad:
             return "store"
         try:
@@ -483,7 +522,7 @@ class Worker:
         try:
             try:
                 with open(path, "rb") as fh:
-                    plain = _same(fh.fileno(), path)
+                    plain = _same(fh.fileno(), path) and self._inside(fh.fileno(), path)
                     audio = fh.read(VOICE_MAX + 1) if plain else b""
             except OSError:
                 return self._fail(entry, "lost", path)
@@ -518,21 +557,22 @@ class Worker:
                     return self._fail(entry, "stopped", path)
                 if self._stop.wait(self._poll):
                     return None  # stopping: the entry stays transcribing and its audio stays for the restart
+        except Exception:  # noqa: BLE001 - a raising transcriber fails the entry; its audio goes with the move
+            self.counts["errors"] += 1
+            return self._fail(entry, "error", path)
         finally:
             if type(job) is str:
                 try:
                     self._stt.forget(job)
                 except Exception:  # noqa: BLE001
                     pass
-            if not self._stop.is_set():
-                _remove(path)  # a raising transcriber leaves no audio; a stop keeps it for the restart
 
     def _done(self, entry, text, path=None):
         if self._stopped(entry, path):
             return None
         got = self._q.move(entry.update_id, "done", text=_clip(text))
         if getattr(got, "state", None) != "done":
-            return self._fail(entry, "text")  # the audio stays: a refused move after a stop resumes it on restart
+            return self._fail(entry, "text", path)  # the audio goes only with an accepted failed move
         if path is not None:
             _remove(path)
         self.counts["done"] += 1
@@ -541,17 +581,18 @@ class Worker:
 
     def _fail(self, entry, reason, path=None):
         """Move to failed and send one phone line; a refused move (already finished) sends nothing.
+        path is removed only once the queue accepted failed: a refused move keeps it for the restart.
 
         Once stop is set nothing moves, is removed or is sent: the entry stays unfinished and the next start
         resumes it."""
         if self._stopped(entry, path) or self._stop.is_set():
             return None
-        if path is not None:
-            _remove(path)
         reason = reason if type(reason) is str and _REASON_RE.fullmatch(reason) else "error"
         if getattr(self._q.move(entry.update_id, "failed", reason=reason), "state", None) != "failed":
             self.counts["move_refused"] += 1
             return None
+        if path is not None:
+            _remove(path)
         self.counts["failed"] += 1
         self._end(entry.update_id, False)
         line = SIZE_LINE if reason in SIZE_REASONS else VOICE_LINE if entry.kind == "voice" else FILE_LINE

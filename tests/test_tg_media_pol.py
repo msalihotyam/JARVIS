@@ -3,17 +3,20 @@
 Temp dirs, a fake Telegram client and a fake transcriber only; no socket (tw.no_socket)."""
 import ast
 import contextlib
+import inspect
 import os
 import sys
 import tempfile
 import threading
+import unittest
 from pathlib import Path
 from unittest import mock
 
 from jarvis import talk_tg_media_queue, talk_tg_media_work as work, telegram_client
 from tests import adversarial
 from tests import test_talk_tg_wire as tw  # noqa: F401 - Base.setUp blocks sockets through it
-from tests.test_talk_tg_media_work import AUDIO, Base, Client, Cursor, Stt, doc, done, voice
+from tests.test_talk_tg_media_work import AUDIO, Base, Client, Cursor, Stt, doc, done, photo, voice
+from tests.test_tg_media_index import PNG, FakeIx
 
 SECRET = b"outside-secret"
 
@@ -23,6 +26,28 @@ class Pol(Base):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         return Path(tmp.name)
+
+    def links(self):
+        """F5: a link test skips with the OS error (never passes silently) when this account cannot make a symlink."""
+        probe = self.outside()
+        try:
+            os.symlink(probe / "t", probe / "l")
+        except (OSError, NotImplementedError) as e:
+            self.skipTest("symlink: %s" % e)
+
+    def swap_after_check(self, w, out):
+        """F2: the first _real that passes is followed by a swap of path's folder for a link to out."""
+        real_check, swapped = w._real, []
+
+        def checked(path, *a, **kw):
+            ok = real_check(path, *a, **kw)
+            if ok and not swapped:
+                swapped.append(path)
+                os.rename(path.parent, path.parent.with_name(path.parent.name + "-moved"))
+                os.symlink(out, path.parent, target_is_directory=True)
+            return ok
+        w._real = checked
+        return swapped
 
     def fresh(self):
         """A new empty root and queue: one per hostile layout."""
@@ -50,6 +75,7 @@ class LinkTest(Pol):
     """P1: no sink and no resumed read ever goes through a link at the file or at a parent folder."""
 
     def test_planted_part_is_never_written_through(self):
+        self.links()
         out = self.outside()
         w = self.worker(Client(b"12345"))
         uids = iter(range(1, 100))
@@ -75,6 +101,7 @@ class LinkTest(Pol):
         adversarial.each(self, ("file", "dir", "hard"), check)
 
     def test_linked_media_folder_is_never_written_into(self):
+        self.links()
         def check(parts):
             self.fresh()
             out = self.outside()
@@ -85,9 +112,11 @@ class LinkTest(Pol):
             self.assertTrue(w.step())
             self.assertEqual((self.q.get(1).state, self.q.get(1).reason), ("failed", "store"))
             self.assertEqual([f for _, _, fs in os.walk(out) for f in fs], [])  # no byte lands outside
+            self.assertEqual(os.listdir(out), [])  # F4: no folder is made at the link target either
         adversarial.each(self, (("data",), ("data", "tg_media")), check)
 
     def test_resumed_audio_behind_a_link_is_never_read(self):
+        self.links()
         def check(layout):
             self.fresh()
             out = self.outside()
@@ -106,11 +135,25 @@ class LinkTest(Pol):
             self.assertEqual((out / "1.ogg").read_bytes(), SECRET)  # the link target is neither read nor removed
         adversarial.each(self, ("file", "dir"), check)
 
+    def test_without_symlink_rights_every_link_test_skips(self):
+        """F5: with os.symlink refused every test that plants a link is skipped with the OS error."""
+        src = {(c, n): inspect.getsource(getattr(c, n)) for c in (LinkTest, RaceTest, StopTest, EngineTest)
+               for n in dir(c) if n.startswith("test_") and n != self._testMethodName}
+        names = [k for k, v in src.items() if "os.symlink(" in v or "swap_after_check(" in v]
+        self.assertEqual([k for k in names if "self.links()" not in src[k]], [])  # every link test probes first
+        self.assertGreaterEqual(len(names), 8)
+        result = unittest.TestResult()
+        with mock.patch("os.symlink", side_effect=OSError("no privilege")):
+            unittest.TestSuite(c(n) for c, n in names).run(result)
+        self.assertEqual((result.failures, result.errors, result.testsRun), ([], [], len(names)))
+        self.assertEqual([r for _, r in result.skipped], ["symlink: no privilege"] * len(names))
+
 
 class RaceTest(Pol):
     """CK10: a link planted between the lstat and the open is never written through."""
 
     def test_link_planted_at_the_open_is_refused(self):
+        self.links()
         out, real_open = self.outside(), os.open
 
         def check(when):
@@ -136,9 +179,63 @@ class RaceTest(Pol):
             self.assertEqual(target.read_bytes(), SECRET)
         adversarial.each(self, ("before", "after"), check)
 
+    def test_folder_swapped_for_a_link_after_the_check_is_never_written(self):
+        """F2: a media folder swapped for a link after _real passes: the sink is refused, no byte lands outside."""
+        self.links()
+        out = self.outside()
+        (out / "keep").write_bytes(SECRET)
+        w = self.worker(Client(b"12345"))
+        swapped = self.swap_after_check(w, out)
+        self.q.put(1, doc(1))
+        self.assertTrue(w.step())
+        self.assertEqual(len(swapped), 1)
+        self.assertEqual((self.q.get(1).state, self.q.get(1).reason), ("failed", "store"))
+        self.assertEqual((out / "keep").read_bytes(), SECRET)
+        self.assertEqual([f for f in os.listdir(out) if f != "keep" and os.path.getsize(out / f)], [])
+
+    def test_voice_folder_swapped_for_a_link_after_the_check_is_never_read(self):
+        """F2: the resumed-audio read refuses a voice folder swapped for a link after _real passes."""
+        self.links()
+        out = self.outside()
+        (out / "1.ogg").write_bytes(SECRET)
+        path = self.resumed()
+        path.parent.mkdir()
+        path.write_bytes(AUDIO)
+        stt = Stt([done("x")])
+        w = self.worker(Client(AUDIO), stt)
+        swapped = self.swap_after_check(w, out)
+        self.assertTrue(w.step())
+        self.assertEqual(len(swapped), 1)
+        self.assertEqual((self.q.get(1).state, self.q.get(1).reason), ("failed", "lost"))
+        self.assertEqual(stt.audio, [])
+        self.assertEqual((out / "1.ogg").read_bytes(), SECRET)  # neither read nor removed
+
+    def test_part_swapped_for_a_link_before_the_rename_is_not_indexed(self):
+        """F3: a .part swapped for a link between the sink close and os.replace is never read for the index."""
+        self.links()
+        out, real_replace = self.outside(), os.replace
+        (out / "x.png").write_bytes(PNG)
+        seen = []
+
+        def swapping(src, dst, *a, **kw):
+            if str(src).endswith(".part"):
+                seen.append(src)
+                os.rename(src, str(src) + "-moved")
+                os.symlink(out / "x.png", src)
+            return real_replace(src, dst, *a, **kw)
+        fake = FakeIx()
+        w = self.worker(Client(PNG), None, attach=fake)
+        self.q.put(1, photo(1, size=len(PNG)))
+        with mock.patch.object(work.os, "replace", swapping):
+            self.assertTrue(w.step())
+        self.assertEqual(len(seen), 1)
+        self.assertEqual([c for c in fake.calls if c[0] == "add"], [])
+        self.assertEqual((out / "x.png").read_bytes(), PNG)
+
 
 class StopTest(Pol):
-    """P2: a stop during get_file opens no sink; a refused done move after a stop keeps the audio."""
+    """P2: a stop during get_file opens no sink; a refused done move after a stop keeps the audio.
+    F1: without a stop the audio goes only once the queue accepted done or failed."""
 
     def test_stop_during_get_file_opens_no_sink(self):
         def check(which):
@@ -173,6 +270,74 @@ class StopTest(Pol):
         self.q = talk_tg_media_queue.MediaQueue(state)
         self.assertEqual(self.q.get(1).state, "transcribing")  # the restart resumes it with its audio
 
+    def refusing(self, *states):
+        real = self.q
+
+        class Refusing:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def move(self, uid, state, **kw):
+                return None if state in states else real.move(uid, state, **kw)
+        return real, Refusing()
+
+    def restart(self, q):
+        """A new worker over q transcribes the kept audio to done."""
+        self.q = q
+        stt = Stt([done("y")])
+        self.assertTrue(self.worker(Client(AUDIO), stt).step())
+        self.assertEqual((q.get(1).state, stt.audio), ("done", [AUDIO]))
+        self.assertEqual(self.left("talk", "state", "tg_voice"), [])
+
+    def test_refused_terminal_moves_keep_the_audio_without_a_stop(self):
+        real, self.q = self.refusing("done", "failed")
+        w = self.worker(Client(AUDIO), Stt([done("x")]))
+        real.put(1, voice(1))
+        w.step()
+        self.assertFalse(w._stop.is_set())
+        self.assertEqual(self.left("talk", "state", "tg_voice"), ["1.ogg"])
+        self.assertEqual((real.get(1).state, self.lines), ("transcribing", []))
+        self.restart(real)
+
+    def test_refused_done_then_accepted_failed_removes_the_audio(self):
+        real, self.q = self.refusing("done")
+        w = self.worker(Client(AUDIO), Stt([done("x")]))
+        real.put(1, voice(1))
+        w.step()
+        self.assertEqual((real.get(1).state, real.get(1).reason), ("failed", "text"))
+        self.assertEqual(self.left("talk", "state", "tg_voice"), [])
+
+    def test_queue_closed_under_the_worker_keeps_the_audio(self):
+        state = self.root / "talk" / "state" / "telegram_media.jsonl"
+        stt = Stt([done("x")])
+        w = self.worker(Client(AUDIO), stt)
+
+        def result(job):
+            self.q.close()  # every later move is refused: no stop is set
+            return done("x")
+        stt.result = result
+        self.q.put(1, voice(1))
+        w.step()
+        self.assertFalse(w._stop.is_set())
+        self.assertEqual(self.left("talk", "state", "tg_voice"), ["1.ogg"])
+        q = talk_tg_media_queue.MediaQueue(state)
+        self.addCleanup(q.close)
+        self.assertEqual(q.get(1).state, "transcribing")
+        self.restart(q)
+
+    def test_raising_transcriber_fails_error_and_removes_the_audio(self):
+        stt = Stt([done("x")])
+        w = self.worker(Client(AUDIO), stt)
+
+        def result(job):
+            raise RuntimeError("engine")
+        stt.result = result
+        self.q.put(1, voice(1))
+        self.assertTrue(w.step())
+        self.assertEqual((self.q.get(1).state, self.q.get(1).reason), ("failed", "error"))
+        self.assertEqual((self.left("talk", "state", "tg_voice"), self.lines), ([], [work.VOICE_LINE]))
+        self.assertEqual(w.counts["errors"], 1)
+
 
 class AckTest(Pol):
     """P3: the cursor is saved before memory changes; a failed save leaves the handle usable."""
@@ -200,6 +365,7 @@ class EngineTest(Pol):
     """P4: a resumed note with no engine fails no_engine and its audio goes, by the same link rule."""
 
     def test_resumed_note_without_engine_removes_its_audio(self):
+        self.links()
         def check(layout):
             self.fresh()
             out = self.outside()
