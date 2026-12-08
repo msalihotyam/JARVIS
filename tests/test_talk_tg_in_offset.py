@@ -5,7 +5,10 @@ no real talk/ folder.
 """
 
 import ast
+import hashlib
+import io
 import pathlib
+import subprocess
 import unittest
 from unittest import mock
 
@@ -280,6 +283,35 @@ class IsolationTests(unittest.TestCase):
                 names |= {"%s.%s" % (node.module, a.name) for a in node.names}
         banned = {"socket", "urllib", "http", "requests", "telegram_client", "talk_tg_wire"}
         self.assertEqual(sorted(n for n in names if banned & set(n.split("."))), [])
+
+
+def _git_status():
+    out = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                         capture_output=True, check=True, timeout=60).stdout
+    entries = [e for e in out.decode("utf-8", "replace").split("\0") if e]
+
+    def digest(entry):  # a rewrite of an already dirty or untracked file keeps its status line; its bytes change
+        path = ROOT / entry[3:]
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+    return sorted((e, digest(e)) for e in entries)
+
+
+class GitStatusTests(unittest.TestCase):
+    """Negative 1: running every flow of this module leaves `git status --short` exactly as it was."""
+
+    def test_module_flows_leave_git_status_unchanged(self):
+        before = _git_status()
+        classes = [c for c in globals().values() if isinstance(c, type) and issubclass(c, unittest.TestCase)
+                   and c is not GitStatusTests]
+        self.assertGreaterEqual(len(classes), 5)  # a later class joins by itself; this only guards the scan
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in classes)
+        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        self.assertTrue(result.wasSuccessful(), (result.failures + result.errors)[:1])
+        self.assertGreater(result.testsRun, 0)
+        self.assertEqual(result.skipped, [])  # a skipped flow would prove nothing
+        after = _git_status()
+        self.assertEqual([e for e in after if e not in before], [])  # nothing new: tracked or untracked
+        self.assertEqual([e for e in before if e not in after], [])  # nothing deleted or reverted
 
 
 if __name__ == "__main__":
