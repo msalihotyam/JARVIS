@@ -1,8 +1,12 @@
 """TGMEDIAPOL1: media worker link refusal, stop before the sink, ack order and resumed audio cleanup.
 
 Temp dirs, a fake Telegram client and a fake transcriber only; no socket (tw.no_socket)."""
+import ast
+import contextlib
 import os
+import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -234,6 +238,167 @@ class ResumeSizeTest(Pol):
             self.assertEqual(self.left("talk", "state", "tg_voice"), [])
         adversarial.each(self, ((0, "empty", work.VOICE_LINE),
                                 (work.VOICE_MAX + 1, "size_over_cap", work.SIZE_LINE)), check)
+
+
+MODULE = Path(work.__file__)
+REPO = MODULE.parent.parent
+
+
+def _inside(path, root):
+    """True when path is root or below it (real paths, case-folded; another drive is never inside)."""
+    p, r = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(root))
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+
+
+def _imports(path):
+    """Every dotted part and imported name a source file imports (ast, no execution)."""
+    names = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                names.update(a.name.split("."))
+        elif isinstance(node, ast.ImportFrom):
+            names.update((node.module or "").split("."))
+            names.update(a.name for a in node.names)
+    return names
+
+
+_TRACE = {}  # thread id -> [(event, args)] while trace() is open on that thread
+PROCESS = ("subprocess.", "os.system", "os.spawn", "os.exec", "os.posix_spawn", "os.startfile", "_winapi.CreateProcess")
+NETWORK = ("socket.", "urllib.", "http.client.")
+
+
+def _audit(event, args):
+    log = _TRACE.get(threading.get_ident())
+    if log is not None:
+        log.append((event, args))
+
+
+sys.addaudithook(_audit)  # one process-wide hook (cannot be removed); it only records on a traced thread
+
+
+@contextlib.contextmanager
+def trace():
+    """Audit events (open, os.remove, os.rename, os.mkdir, processes, sockets, sqlite3) raised on this thread."""
+    me = threading.get_ident()
+    _TRACE[me] = log = []
+    try:
+        yield log
+    finally:
+        _TRACE.pop(me, None)
+
+
+def _hits(log, prefixes):
+    return [e for e, _ in log if e.startswith(prefixes)]
+
+
+class GuardTest(Pol):
+    """DOKUNULAN KORUMALAR: K33 single writer, K46 ffmpeg boundary and VOICE_MAX (K31) stay as they were."""
+
+    def test_voice_max_is_still_the_k31_cap(self):
+        self.assertEqual(work.VOICE_MAX, 20 * 1024 * 1024)
+        plans = []
+        w = self.worker(Client(AUDIO), Stt([done("x")]),
+                        plan=lambda desc, **kw: plans.append(kw) or telegram_client.plan_download(desc, **kw))
+        self.q.put(1, voice(1))
+        self.assertTrue(w.step())
+        self.assertEqual(plans[0]["max_bytes"], 20 * 1024 * 1024)
+
+    def test_k33_the_worker_never_builds_a_queue(self):
+        trip = mock.Mock(side_effect=AssertionError("queue built"))
+        self.q.put(1, voice(1))
+        self.q.put(2, doc(2))
+        real = talk_tg_media_queue.MediaQueue
+        with mock.patch.object(real, "__init__", trip), \
+                mock.patch.object(talk_tg_media_queue, "MediaQueue", trip):  # __init__ catches aliases and type(q)(...)
+            w = self.worker(Client(AUDIO), Stt([done("x")]))
+            self.assertTrue(w.step())
+            self.assertTrue(w.step())
+        trip.assert_not_called()
+        self.assertNotIn("MediaQueue(", MODULE.read_text(encoding="utf-8"))
+        builders = sorted(p.name for p in (REPO / "jarvis").glob("*.py")
+                          if p.name != "talk_tg_media_queue.py" and "MediaQueue(" in p.read_text(encoding="utf-8"))
+        self.assertEqual(builders, ["talk_tg_wire.py"])  # the one queue of the process
+
+    def test_k46_the_worker_never_runs_ffmpeg(self):
+        self.assertTrue({"subprocess", "voice_decode", "shutil", "importlib", "multiprocessing", "asyncio"}
+                        .isdisjoint(_imports(MODULE)))
+        source = MODULE.read_text(encoding="utf-8")
+        self.assertNotIn("ffmpeg", source.lower())
+        self.assertNotIn("__import__", source)
+        w = self.worker(Client(AUDIO), Stt([done("x")]))
+        self.q.put(1, voice(1))
+        with trace() as log:  # the audit hook sees every process start, whatever API made it
+            self.assertTrue(w.step())
+        self.assertEqual(_hits(log, PROCESS), [])
+        self.assertEqual(self.q.get(1).state, "done")
+
+
+class IsolationTest(Pol):
+    """negative_tests: no network, no Telegram call (fakes only), temp dirs only, never data/jarvis.db or the real talk/."""
+
+    def run_all(self):
+        """One document and one voice note through the worker (on this thread).
+
+        Sets self.log (audit events) and returns (call, path) for every path a file call named: audit open,
+        os.remove, os.rename (os.replace too), os.mkdir, os.rmdir, plus spied os.lstat / os.stat, which raise none."""
+        me, seen, real = threading.get_ident(), [], {n: getattr(os, n) for n in ("lstat", "stat")}
+
+        def spy(name):
+            def call(p, *a, **kw):
+                if threading.get_ident() == me and isinstance(p, (str, bytes, os.PathLike)):
+                    seen.append((name, Path(os.fsdecode(p))))
+                return real[name](p, *a, **kw)
+            return call
+        stt = Stt([done("x")])
+        w = self.worker(Client(AUDIO), stt)
+        self.q.put(1, voice(1))
+        self.q.put(2, doc(2, size=len(AUDIO)))  # the fake serves the same bytes to both
+        with mock.patch.object(os, "lstat", spy("lstat")), mock.patch.object(os, "stat", spy("stat")), \
+                trace() as self.log:
+            self.assertTrue(w.step())
+            self.assertTrue(w.step())
+        self.assertEqual((self.q.get(1).state, self.q.get(2).state), ("done", "done"))
+        self.assertEqual(stt.audio, [AUDIO])
+        for event, args in self.log:
+            n = 2 if event == "os.rename" else 1 if event in ("open", "os.remove", "os.mkdir", "os.rmdir") else 0
+            seen += [(event, Path(os.fsdecode(a))) for a in args[:n] if isinstance(a, (str, bytes, os.PathLike))]
+        return seen
+
+    def test_no_network(self):
+        trip = mock.Mock(side_effect=AssertionError("network"))
+        with mock.patch("urllib.request.urlopen", trip), mock.patch("http.client.HTTPConnection.connect", trip), \
+                mock.patch("socket.socket.connect", trip), mock.patch("socket.create_connection", trip):
+            self.run_all()
+        trip.assert_not_called()
+        self.assertEqual(_hits(self.log, NETWORK), [])  # raw socket / getaddrinfo / urlopen audit events too
+
+    def test_no_telegram_call_only_the_fake_client(self):
+        trip = mock.Mock(side_effect=AssertionError("telegram"))
+        with mock.patch.object(telegram_client, "_default_transport", trip), \
+                mock.patch.object(telegram_client, "default_opener", trip), \
+                mock.patch.object(telegram_client.TelegramClient, "__init__", trip):
+            self.run_all()
+        trip.assert_not_called()
+        self.assertEqual(sorted(self.client.seen), ["doc-2", "voice-1"])  # the fake answered every get_file
+
+    def test_temp_dirs_only(self):
+        seen = self.run_all()
+        self.assertIn("open", {op for op, _ in seen})
+        for op, p in seen:  # every call stays under the test root; path resolution may lstat the root's own parents
+            ok = _inside(p, self.root) or (op in ("lstat", "stat") and _inside(self.root, p))
+            self.assertTrue(ok, f"{op} {str(p)[:80]}")
+        self.assertTrue(_inside(self.root, tempfile.gettempdir()))  # the root itself is a temp dir
+
+    def test_never_opens_the_live_db_or_the_real_talk_folder(self):
+        trip = mock.Mock(side_effect=AssertionError("sqlite"))
+        with mock.patch("sqlite3.connect", trip):
+            seen = self.run_all()
+        trip.assert_not_called()
+        self.assertEqual(_hits(self.log, ("sqlite3.",)), [])  # any sqlite3 import path, not only the patched name
+        for _, p in seen:
+            self.assertNotIn("jarvis.db", p.name)
+            self.assertFalse(_inside(p, REPO / "data") or _inside(p, REPO / "talk"), str(p)[:80])
 
 
 if __name__ == "__main__":
