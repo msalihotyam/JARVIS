@@ -75,7 +75,6 @@ class RunningTurnPins(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.port, self.tg = GatedPort(), TgRaw()
-        self.addCleanup(self.port.release.set)  # runs before svc.stop below
         self.sources = job_sources.Sources(js.make_engine(FakeStore(), 5.0, clock=lambda: 1.0), lambda: 1000.0)
         self.assertIsNone(self.sources.register("speech", lambda *_a, **_k: js.CONFIRMED))
         pc = Inbox()
@@ -83,6 +82,8 @@ class RunningTurnPins(unittest.TestCase):
         self.svc = LocalService(inbox, KeyedFile(Path(tmp.name) / "log.jsonl"), ls._PortBrain(self.port),
                                 Tick(), jobs=self.sources)
         self.addCleanup(self.svc.stop)
+        # cleanups run last-in first-out: release the blocked worker first, then stop it, then remove the temp dir
+        self.addCleanup(self.port.release.set)
 
     def texts(self):
         return [row.text for row in self.svc.view().rows]
@@ -107,7 +108,8 @@ class RunningTurnPins(unittest.TestCase):
         self.assertIs(type(got), ViewModel)
         self.assertEqual(got.ring, "thinking")
         self.assertEqual(self.port.questions, ["bir"])  # still the first turn: the brain is blocked
-        self.assertEqual(self.tg.count(), takes)  # (4) no Telegram take while the turn runs
+        # (4) no Telegram take while the turn runs: watch 1.5x the worker's idle wait, so any other reader shows up
+        self.assertFalse(until(lambda: self.tg.count() > takes, rounds=int(ls.IDLE_SECONDS * 150)), self.tg.count())
 
         self.port.release.set()
         self.assertTrue(until(lambda: self.texts() == ["bir", "yanıt:bir", "iki", "yanıt:iki"]), self.texts())  # (5)
