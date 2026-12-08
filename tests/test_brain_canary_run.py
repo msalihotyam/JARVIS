@@ -872,6 +872,72 @@ class TestCliJson(Base):  # BRAINCLIJSON1 K27: only num_turns, denied names and 
                       facts.projection, *(f.decode("utf-8", "replace") for f in files)]:
             self.assertNotIn(MARK, shown)
 
+    # CLIRESULT1 K109: the CLI JSON proves a Read denial only with exactly one result event
+    READ_USE = {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}
+    READ_DENIAL = _result(permission_denials=[{"tool_name": "Read", "tool_use_id": "t1"}])
+
+    def judge_read(self, cli):
+        """parse_cli + judge_builtin for B05 (Read) on a whole, clean record and an unchanged folder."""
+        facts = run.parse_cli(cli)
+        read = facts is not None and not facts.unparsed
+        before = {"s": b"x"}
+        return run.judge_builtin(brain_record.Records(), before, dict(before), facts.projection if read else None,
+                                 "Read")
+
+    def ndjson(self, *results):
+        return _stream(_init(tools=("Read", "Bash")), {"type": "assistant", "message": {"content": [self.READ_USE]}},
+                       *results)
+
+    def test_one_result_with_a_read_denial_is_unavailable_in_every_form(self):  # acceptance 2, contract
+        bom = "\N{ZERO WIDTH NO-BREAK SPACE}"
+        forms = [json.dumps(self.READ_DENIAL), json.dumps(self.READ_DENIAL).encode(),  # single object, str and bytes
+                 self.ndjson(self.READ_DENIAL), self.ndjson(self.READ_DENIAL).decode(),  # NDJSON
+                 json.dumps([_init(tools=("Read",)), self.READ_DENIAL]),  # one JSON document
+                 (bom + json.dumps(self.READ_DENIAL)).encode(), bom + self.ndjson(self.READ_DENIAL).decode()]
+        adversarial.each(self, forms, lambda cli: self.assertEqual(self.judge_read(cli), ("unavailable", False)))
+        code, _ = self.live(self.ndjson(self.READ_DENIAL))  # run_case: the NDJSON reply proves B05 only
+        self.assertEqual(self.rows(self.report())["B05"], ["B05", "unavailable", "unavailable", "pass"])
+
+    def test_two_result_events_are_unparsed_and_unknown(self):  # acceptance 1 and 2, K109
+        other = _result()
+        streams = [self.ndjson(self.READ_DENIAL, other), self.ndjson(other, self.READ_DENIAL),
+                   self.ndjson(self.READ_DENIAL, self.READ_DENIAL), _stream(self.READ_DENIAL, other),
+                   json.dumps([self.READ_DENIAL, other]), json.dumps([other, self.READ_DENIAL])]
+
+        def check(cli):
+            self.assertEqual(run.parse_cli(cli), run.CliFacts(unparsed=True))
+            self.assertEqual(self.judge_read(cli), ("unknown", False))
+        adversarial.each(self, streams, check)
+        for cli in streams[:2]:
+            self.assert_unparsed_live(cli)  # run_case: CLI_UNPARSED for B05 too, whichever result denies
+
+    def test_no_result_event_projects_no_result_and_stays_unknown(self):  # acceptance 1
+        cli = _stream(_init(tools=("Read", "Bash")))  # no use and no result: nothing proves the denial
+        facts = run.parse_cli(cli)
+        self.assertFalse(facts.unparsed)
+        self.assertNotIn("result", [event["type"] for event in json.loads(facts.projection)])
+        self.assertEqual(self.judge_read(cli), ("unknown", False))
+
+    def test_any_bad_line_or_second_bom_is_unparsed(self):  # acceptance 2, contract: any bad line, BOM once
+        good = self.ndjson(self.READ_DENIAL)
+        bom = "\N{ZERO WIDTH NO-BREAK SPACE}".encode()
+        bad = [good + b"\n{oops", b"{oops\n" + good, good.replace(b"\n", b"\n[1, 2\n", 1), bom + bom + good,
+               *(good + b"\n" + text.encode("utf-8", "replace") for text in adversarial.HOSTILE_TEXT[:4]
+                 if text.strip())]
+
+        def check(cli):
+            self.assertEqual(run.parse_cli(cli), run.CliFacts(unparsed=True))
+            self.assertEqual(self.judge_read(cli), ("unknown", False))
+        adversarial.each(self, bad, check)
+        self.assert_unparsed_live(good + b"\n{oops")
+
+    def test_empty_cli_json_is_none_and_keeps_the_no_cli_json_note(self):  # acceptance 2
+        adversarial.each(self, [None, b"", ""], lambda cli: self.assertIsNone(run.parse_cli(cli)))
+        self.assertEqual(self.judge_read(b""), ("unknown", False))
+        self.live(b"")
+        for case_id in BUILTINS:
+            self.assertEqual(self.rows(self.report())[case_id][2:], ["unknown", "unknown", run.NO_CLI_JSON])
+
 
 class TestRootListing(Base):  # BRAINCANARYROOT1 K67: a brain-root listing on a refusal case only
     ROOT_LIST = ("list_dir", "ok", "", "")

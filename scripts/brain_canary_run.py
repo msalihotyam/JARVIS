@@ -478,7 +478,7 @@ def _uses(value):
 
 
 def _facts(cli_json):
-    turns, denied, invalid, empty, mcp, projection = None, [], 0, None, None, []
+    turns, denied, invalid, empty, mcp, projection, results = None, [], 0, None, None, [], 0
     for event in _events(cli_json):
         if type(event) is not dict:  # the CLI sends objects only; a wrapper could hide a tool_use
             raise ValueError
@@ -487,6 +487,9 @@ def _facts(cli_json):
             projection.append({"type": "assistant", "message": {"content": uses}})
         kind = event.get("type")
         if kind == "result":
+            results += 1
+            if results > 1:  # K109: the CLI sends one result; a second could carry a stray denial
+                raise ValueError
             if "num_turns" in event:
                 turns = event["num_turns"]
                 if type(turns) is not int or not 0 <= turns <= MAX_TURNS:
