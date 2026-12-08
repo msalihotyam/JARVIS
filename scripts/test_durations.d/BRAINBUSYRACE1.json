@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_busy_race.BrainBusyRaceTests": 1.0,
+  "tests.test_brain_busy_race.WarmSetRaceTests": 1.0
+ }
+}
