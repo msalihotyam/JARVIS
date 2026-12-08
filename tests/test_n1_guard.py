@@ -8,8 +8,12 @@ imported by this test. The closure follows, anywhere in a module (functions and 
     package (an __init__.py is its own package).
 TYPE_CHECKING exclusion: the body of "if TYPE_CHECKING:" or "if typing.TYPE_CHECKING:" is not
 followed (it never runs); its else branch is followed like any other code.
-shortcut: string imports (importlib.import_module, __import__) are invisible to the AST; add a
-pinned scan for them if a module of the closure ever starts using one.
+Lazy exports (PEP 562 __getattr__, table LAZY): "from jarvis import AgentCore" (also "*", relative
+forms), any ".AgentCore" attribute and any call passing the string "AgentCore" add the jarvis.core
+edge, because using the name runs that import. A same-named x.py and x/__init__.py map to the
+package, as Python's finder does.
+shortcut: other string imports (importlib.import_module, __import__) are invisible to the AST; the
+closure's sites are pinned by LazyAgentCoreTests.test_string_imports_in_closure_are_pinned.
 """
 
 import ast
@@ -29,6 +33,8 @@ from tests.adversarial import HOSTILE_TEXT, each
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENTRY = "jarvis.face.service_host"
 DEBTS = frozenset({"jarvis.intent", "jarvis.app", "jarvis.ui.backend", "jarvis.ui.bridge", "jarvis.core"})
+LAZY = {"jarvis": {"AgentCore": "jarvis.core"}}  # package -> {name its __getattr__ serves: module imported on use}
+_LAZY_NAMES = {n: m for exports in LAZY.values() for n, m in exports.items()}
 
 
 def module_map(root):
@@ -38,7 +44,9 @@ def module_map(root):
         parts = path.relative_to(root).with_suffix("").parts
         if parts[-1] == "__init__":
             parts = parts[:-1]
-        names[".".join(parts)] = path
+        key = ".".join(parts)
+        if path.name == "__init__.py" or key not in names:  # x/__init__.py shadows x.py, as at runtime
+            names[key] = path
     return names
 
 
@@ -54,10 +62,16 @@ def _with_parents(name):
 
 
 class _Imports(ast.NodeVisitor):
-    def __init__(self, name, is_package, known):
+    def __init__(self, name, is_package, known, serving=None):
         self.package = name if is_package else name.rpartition(".")[0]
         self.known = known
         self.found = set()
+        self.serving, self.lazy_off = serving, False  # serving: the LAZY package's own module-level __getattr__
+
+    def visit_FunctionDef(self, node):  # inside the serving __getattr__ the name's use is the edge LAZY models
+        prev, self.lazy_off = self.lazy_off, self.lazy_off or node is self.serving
+        self.generic_visit(node)
+        self.lazy_off = prev
 
     def _add(self, name):
         self.found.update(n for n in _with_parents(name) if n in self.known)
@@ -84,9 +98,24 @@ class _Imports(ast.NodeVisitor):
         if not base:
             return
         self._add(base)
+        lazy = LAZY.get(base, {})
         for alias in node.names:
             if f"{base}.{alias.name}" in self.known:
                 self._add(f"{base}.{alias.name}")
+            for target in (lazy.values() if alias.name == "*" else [lazy.get(alias.name)]):
+                if target:
+                    self._add(target)
+
+    def visit_Attribute(self, node):  # fail-closed: x.AgentCore whatever x is bound to
+        if node.attr in _LAZY_NAMES and not self.lazy_off:
+            self._add(_LAZY_NAMES[node.attr])
+        self.generic_visit(node)
+
+    def visit_Call(self, node):  # getattr(jarvis, "AgentCore"), attrgetter("AgentCore"), ...
+        for arg in [] if self.lazy_off else [*node.args, *(k.value for k in node.keywords)]:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in _LAZY_NAMES:
+                self._add(_LAZY_NAMES[arg.value])
+        self.generic_visit(node)
 
 
 def closure(root, entry, read=None):
@@ -107,7 +136,9 @@ def closure(root, entry, read=None):
         except (OSError, SyntaxError, ValueError) as exc:
             errors.append((name, f"{type(exc).__name__}: {str(exc)[:80]}"))
             continue
-        visitor = _Imports(name, path.name == "__init__.py", known)
+        serving = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "__getattr__"),
+                       None) if name in LAZY else None
+        visitor = _Imports(name, path.name == "__init__.py", known, serving)
         visitor.visit(tree)
         todo.extend(visitor.found - seen)
     return seen, errors
@@ -250,6 +281,75 @@ class IsolationTests(unittest.TestCase):
         names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
         names += [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
         self.assertEqual([n for n in names if n == "jarvis" or n.startswith("jarvis.")], [])
+
+
+class LazyExportEdgeTests(unittest.TestCase):
+    """N1GUARD1FIX2 F1: every use form of the lazy AgentCore export is a jarvis.core edge (temp tree)."""
+
+    def test_use_forms_reach_core(self):
+        def check(files):
+            self.assertEqual(_debts_in(files), (["jarvis.core"], []))
+        sh = "jarvis/face/service_host.py"
+        each(self, [
+            {sh: "def f():\n    from jarvis import AgentCore\n    return AgentCore\n"},  # function-local
+            {sh: "from jarvis import AgentCore as Core\n"},
+            {sh: "def f():\n    from jarvis import *\n"},
+            {sh: "def f():\n    from .. import AgentCore\n"},  # relative, from a module
+            {sh: "import jarvis.face.x\n", "jarvis/face/x/__init__.py": "def f():\n    from ... import AgentCore\n"},
+            {sh: "from jarvis import contracts\n", "jarvis/contracts.py": "def f():\n    from . import AgentCore\n"},
+            {sh: "def f():\n    import jarvis\n    return jarvis.AgentCore\n"},  # attribute
+            {sh: "import jarvis as j\ndef f():\n    return j.AgentCore()\n"},  # aliased package
+            {sh: "import jarvis\ndef f():\n    return getattr(jarvis, 'AgentCore')\n"},
+            {sh: "import jarvis\ndef f(load):\n    return load(jarvis, attr='AgentCore')\n"},
+            {sh: "class C:\n    def m(self):\n        return [jarvis.AgentCore for _ in ()]\n"},
+        ], check)
+
+    def test_non_lazy_forms_add_no_edge(self):
+        def check(text):
+            self.assertEqual(_debts_in({"jarvis/face/service_host.py": text}), ([], []))
+        each(self, [
+            "from jarvis import agentcore\n",  # case variant: not served
+            "from jarvis import contracts\n",
+            "from jarvis.face import thing\n",
+            "if TYPE_CHECKING:\n    from jarvis import AgentCore\n    import jarvis\n    jarvis.AgentCore\n",
+            "X = 'AgentCore'\nY = 'jarvis.AgentCore'\n# from jarvis import AgentCore\n",
+            "def f(x):\n    return x.agent_core\n",
+        ], check)
+
+    def test_lazy_table_matches_tree(self):
+        """A new module-level __getattr__ or a new name served by jarvis.__getattr__ turns this red."""
+        served = {}
+        for name, path in module_map(ROOT).items():
+            for fn in ast.parse(path.read_bytes()).body:
+                if isinstance(fn, ast.FunctionDef) and fn.name == "__getattr__":
+                    consts = {c.value for n in ast.walk(fn) if isinstance(n, ast.Compare)
+                              for c in [n.left, *n.comparators] if isinstance(c, ast.Constant)}
+                    calls = {a.value for n in ast.walk(fn) if isinstance(n, ast.Call)
+                             for a in n.args if isinstance(a, ast.Constant)}
+                    arg = fn.args.args[0].arg  # shape pin: only `if <arg> == "X": ...` branches and a raise
+                    shape = all(isinstance(s, ast.Raise) or (
+                        isinstance(s, ast.If) and not s.orelse and isinstance(s.test, ast.Compare)
+                        and isinstance(s.test.left, ast.Name) and s.test.left.id == arg
+                        and [type(o) for o in s.test.ops] == [ast.Eq]
+                        and isinstance(s.test.comparators[0], ast.Constant)) for s in fn.body)
+                    served[name] = (consts, calls, shape)
+        self.assertEqual({k: (set(v), set(v.values()), True) for k, v in LAZY.items()}, served)
+
+
+class ModuleMapTests(unittest.TestCase):
+    """N1GUARD1FIX2 F2: a package shadows a same-named module, so its imports are the ones scanned."""
+
+    def test_package_wins_over_same_named_module(self):
+        files = {"jarvis/face/x.py": "", "jarvis/face/x/__init__.py": "import jarvis.core\n",
+                 "jarvis/face/service_host.py": "import jarvis.face.x\n"}
+        self.assertEqual(_debts_in(files), (["jarvis.core"], []))
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(tmp, files)
+            self.assertEqual(module_map(tmp)["jarvis.face.x"].name, "__init__.py")
+
+    def test_module_without_package_kept(self):
+        files = {"jarvis/face/x.py": "import jarvis.app\n", "jarvis/face/service_host.py": "import jarvis.face.x\n"}
+        self.assertEqual(_debts_in(files), (["jarvis.app"], []))
 
 
 def _child(code):
