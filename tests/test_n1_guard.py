@@ -15,6 +15,7 @@ pinned scan for them if a module of the closure ever starts using one.
 import ast
 import hashlib
 import io
+import os
 import pathlib
 import socket
 import subprocess
@@ -249,6 +250,57 @@ class IsolationTests(unittest.TestCase):
         names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
         names += [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
         self.assertEqual([n for n in names if n == "jarvis" or n.startswith("jarvis.")], [])
+
+
+def _child(code):
+    """Run code in a fresh interpreter at the repo root; this process never imports jarvis."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    out = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), env=env, capture_output=True,
+                         timeout=300, text=True, encoding="utf-8", errors="replace")
+    return out.returncode, out.stdout.strip(), out.stderr[-400:]
+
+
+_LOADED = 'print(sorted(m for m in ("jarvis.core", "jarvis.intent") if m in sys.modules))'
+
+
+class LazyAgentCoreTests(unittest.TestCase):
+    """N1GUARD1FIX F1: `import jarvis` runs no jarvis.core; the AgentCore re-export still resolves on use."""
+
+    def test_service_host_import_loads_no_core(self):
+        self.assertEqual(_child("import sys, jarvis.face.service_host\n" + _LOADED), (0, "[]", ""))
+
+    def test_package_import_loads_no_core(self):
+        self.assertEqual(_child("import sys, jarvis\n" + _LOADED), (0, "[]", ""))
+
+    def test_from_jarvis_import_agentcore_still_works(self):
+        code = ("import sys\nfrom jarvis import AgentCore\nimport jarvis.core\n"
+                "print(AgentCore is jarvis.core.AgentCore, 'jarvis.core' in sys.modules)")
+        self.assertEqual(_child(code), (0, "True True", ""))
+
+    def test_attribute_and_star_import_resolve_agentcore(self):
+        code = ("import jarvis, jarvis.core\nns = {}\nexec('from jarvis import *', ns)\n"
+                "print(jarvis.AgentCore is jarvis.core.AgentCore, ns['AgentCore'] is jarvis.core.AgentCore)")
+        self.assertEqual(_child(code), (0, "True True", ""))
+
+    def test_string_imports_in_closure_are_pinned(self):
+        """The walker's string-import blind spot: every such site in the closure is pinned here."""
+        seen, errors = closure(ROOT, ENTRY)
+        self.assertEqual(errors, [])
+        paths, sites = module_map(ROOT), []
+        for name in sorted(seen):
+            for node in ast.walk(ast.parse(paths[name].read_bytes())):
+                func = getattr(node, "func", None)
+                called = getattr(func, "attr", None) or getattr(func, "id", None)
+                if isinstance(node, ast.Call) and called in ("import_module", "__import__"):
+                    arg = node.args[0] if node.args else None
+                    sites.append((name, arg.value if isinstance(arg, ast.Constant) else ast.dump(arg)[:60] if arg else ""))
+        self.assertEqual(sites, [("jarvis", "jarvis.core")])
+
+    def test_unknown_attribute_raises_and_loads_no_core(self):
+        code = ("import sys, jarvis\nprint(hasattr(jarvis, 'NoSuchName'), hasattr(jarvis, 'agentcore'))\n"
+                "try:\n    jarvis.NoSuchName\nexcept AttributeError as e:\n    print(type(e).__name__)\n" + _LOADED)
+        self.assertEqual(_child(code), (0, "False False\nAttributeError\n[]", ""))
 
 
 def _git_status():
