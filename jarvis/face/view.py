@@ -9,7 +9,7 @@ Qt: the link turns unreachable, the rows keep their last good content and Send i
 
 import math
 
-from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QThreadPool, QTimer,
+from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QThreadPool, QTimer, QUrl,
                             Signal, Slot)
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
@@ -255,6 +255,7 @@ class FaceView(QObject):
     ringChanged = Signal()
     linkRequested = Signal(str)  # http(s) only; this object opens nothing
     copyRequested = Signal(str)  # a known turn's text; the shell copies it, this object writes nowhere
+    exportChanged = Signal()     # FACEEXPORT1: setConnection decides whether this window may save a file
     pairChanged = Signal()
     pairCodeChanged = Signal()
     paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
@@ -823,6 +824,7 @@ class FaceView(QObject):
         self._update_status()
         self._update_panes()
         self._update_attach()
+        self.exportChanged.emit()
 
     def _commit(self, c):
         if c != self._c:
@@ -997,6 +999,79 @@ class FaceView(QObject):
     @Slot()
     def undoCorrections(self):
         self._step("undo_corrections")
+
+    # FACEEXPORT1: an answer (.md) or one table (.csv) saved through the local window's save dialog.
+    # The same "known shown entry only" rule as copyText; the remote (Nitro) window never writes to disk.
+    _LOOPBACK = (LOCAL_ADDRESS, "::1")
+
+    def setExporter(self, writer):
+        """The shell's disk writer (path, text) -> "kaydedildi" or a reason; anything else keeps export refused."""
+        self._exporter = writer if callable(writer) else None
+
+    def _export_local(self):
+        return self._mode == "local" or (self._mode == "remote" and type(self._address) is str
+                                         and self._address in self._LOOPBACK)
+
+    def _export_available(self):
+        try:
+            return self._export_local() is True
+        except Exception:
+            return False
+
+    exportAvailable = Property(bool, _export_available, notify=exportChanged)
+
+    def export_text(self, entry_id):
+        """The shown answer's markdown text for a .md file, or a Refusal."""
+        out = self.copy_text(entry_id)
+        return self._refuse("empty") if out == "" else out
+
+    def export_table(self, entry_id, block_index):
+        """One shown table block as RFC 4180 csv (header first, UTF-8 BOM), or a Refusal."""
+        try:
+            if type(entry_id) is not str or type(block_index) is not int:
+                return self._refuse("bad_entry")
+            if entry_id == EARLIER_ID:
+                return self._refuse("not_table")
+            cached = self._cache.get(entry_id)
+            if cached is None or not 0 <= block_index < len(cached[1]["blocks"]):
+                return self._refuse("unknown_entry")
+            block = cached[1]["blocks"][block_index]
+            if block.get("t") != "table":
+                return self._refuse("not_table")
+            head, body = block.get("head") or [], list(block.get("rows") or [])
+            if not head and not body:
+                return self._refuse("empty_table")
+            import csv  # noqa: PLC0415 - FACEEXPORT1: local, the module keeps its three import lines
+            import io  # noqa: PLC0415
+            out = io.StringIO()
+            writer = csv.writer(out, lineterminator="\r\n")
+            for line in ([head] if head else []) + body:
+                writer.writerow(["".join(span["s"] for span in cell) for cell in line])
+            return "\ufeff" + out.getvalue()
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str, int, str, result=str)
+    def exportSave(self, entry_id, block_index, url):
+        """The save dialog's accepted file:// URL (-1: the answer as .md); "kaydedildi" or the refusal reason."""
+        try:
+            if not self._export_local():
+                return self._refuse("export_local_only").reason
+            link = QUrl(url) if type(url) is str and url else QUrl()
+            if not link.isValid() or not link.isLocalFile():
+                return self._refuse("export_not_local").reason
+            text = self.export_text(entry_id) if block_index == -1 else self.export_table(entry_id, block_index)
+            if isinstance(text, port.Refusal):
+                return text.reason
+            writer = getattr(self, "_exporter", None)
+            if writer is None:
+                return self._refuse("export_unavailable").reason
+            result = writer(link.toLocalFile(), text)
+            if result != "kaydedildi":
+                return self._refuse(result if type(result) is str and result else "export_write_failed").reason
+            return result
+        except Exception:
+            return self._refuse("internal").reason
 
     def copy_text(self, entry_id):
         """The shown row's plain text, or a Refusal (the id is an opaque key)."""
