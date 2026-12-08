@@ -28,6 +28,7 @@ AUTH_DELAY = 0.25  # every 401 waits the same
 MAX_FAILURES = 5  # per peer address, then LOCK_SECONDS of 401 without a registry check
 LOCK_SECONDS = 300.0
 MAX_PEERS = 256  # failure entries kept; a new peer at the cap drops expired lockouts first, then the oldest entry
+MAX_PEERS_CEILING, MAX_FAILURES_CEILING = 65536, 1000  # AUD3R-S1-FIX3: a larger option turns the cap / lockout off
 BLOB_LIMIT = 8 * 1024 * 1024
 RETRY_FIRST, RETRY_MAX = 1.0, 60.0
 POLL = 0.1
@@ -185,7 +186,8 @@ class Server:
                  monotonic=time.monotonic, sleep=time.sleep, socket_factory=_tcp, log=_quiet, poll=POLL,
                  outbox=None):
         # AUD3R-S1-PSFIX: a bad guard number would turn 401+delay+tally into a 500 or switch the cap/lockout off
-        if type(max_peers) is not int or max_peers < 1 or type(max_failures) is not int or max_failures < 1 \
+        if type(max_peers) is not int or not 1 <= max_peers <= MAX_PEERS_CEILING \
+                or type(max_failures) is not int or not 1 <= max_failures <= MAX_FAILURES_CEILING \
                 or not _finite(lock_seconds) or lock_seconds < 1 or not _finite(auth_delay) or auth_delay < 0:
             raise TypeError("max_peers, max_failures, lock_seconds or auth_delay")  # serve() -> Refusal("options")
         self._service, self._registry, self._sink, self._local = service, registry, blob_sink, local_device

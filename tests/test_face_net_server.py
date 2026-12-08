@@ -279,13 +279,14 @@ class BindTests(unittest.TestCase):
         cases = (("0.0.0.0", 0, {}, "bind"), ("", 0, {}, "disabled"), (net_server.LOOPBACK, 70000, {}, "port"),  # nosec B104 - refused-bind negative case, never bound
                  (net_server.LOOPBACK, 0, {"bogus": 1}, "options"))
         nan, inf, Int = float("nan"), float("inf"), type("Int", (int,), {})  # Int: an int subclass
-        bad = {"max_peers": (None, True, False, nan, inf, -inf, 0, -1, 1.5, 2.0, "4", Int(4)),
-               "max_failures": (None, True, nan, inf, 0, -1, 3.0, "5", Int(5)),
+        bad = {"max_peers": (None, True, False, nan, inf, -inf, 0, -1, 1.5, 2.0, "4", Int(4),
+                             10**400, 2**53 + 1, 65536 + 1),  # AUD3R-S1-FIX3: above the ceiling
+               "max_failures": (None, True, nan, inf, 0, -1, 3.0, "5", Int(5), 1.5, 10**400, 2**53 + 1, 1000 + 1),
                "lock_seconds": (None, True, nan, inf, -inf, 0, 0.0, -1, "300", Int(300), 1e-300, 0.5, 10**400, 1e9),
                "auth_delay": (None, True, nan, inf, -inf, -0.5, -1, "0.5", 10**400, 2**63)}  # AUD3R-S1-PSFIX
         cases += tuple((net_server.LOOPBACK, 0, {name: value}, "options") for name, values in bad.items()
                        for value in values)
-        self.assertEqual(len(cases), 4 + 45)
+        self.assertEqual(len(cases), 4 + 52)
         for bind, number, extra, why in cases:
             got = net_server.serve(port.FakeService((VIEW,)), None, bind, number, (), None,
                                    socket_factory=lambda: opened.append(1), **extra)
@@ -469,6 +470,15 @@ class PeerMapTests(unittest.TestCase):
         self.assertEqual(h.server._peers, {"100.64.0.1": [2, float("-inf")]})
         self.fail_auth(h, "100.64.0.2")
         self.assertEqual((list(h.server._peers), h.server.counts["crashes"]), (["100.64.0.2"], 0))
+
+    def test_the_ceilings_are_accepted_and_the_defaults_unchanged(self):  # AUD3R-S1-FIX3
+        self.assertEqual((net_server.MAX_PEERS, net_server.MAX_FAILURES), (256, 5))
+        self.assertEqual((net_server.MAX_PEERS_CEILING, net_server.MAX_FAILURES_CEILING), (65536, 1000))
+        h = Harness(self, max_peers=65536, max_failures=1000)
+        self.assertEqual((h.server._max_peers, h.server._max_failures), (65536, 1000))
+        for options in ({"max_peers": 65536 + 1}, {"max_failures": 1000 + 1}):
+            with self.assertRaises(TypeError, msg=repr(options)):
+                Harness(self, **options)
 
     def test_a_bad_guard_number_never_builds_a_server(self):
         for options in ({"max_peers": 0}, {"max_peers": None}, {"max_failures": float("nan")},
