@@ -3,19 +3,24 @@ from __future__ import annotations
 
 import builtins
 import io
+import itertools
 import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis.face import devices, net_server, port, status_word, wire
+from jarvis.face import devices, net_server, port, service_config, service_host, status_word, wire
 from jarvis.face import local_service as ls
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
 from jarvis.face.port import Command, Refusal
 from tests.adversarial import each
-from tests.test_face_net_server import Harness, cmd, req
+from tests.test_face_host_feed import NOW, make_root
+from tests.test_face_host_parity import Transcriber, _speaking_tts
+from tests.test_face_net_server import TAIL, FakeConn, Harness, cmd, req
+from tests.test_face_service_host import Brain as HostBrain
 
 BASE = port.present([], {"ring": "thinking"}, None, "yazili", "small", "ok")
 
@@ -269,6 +274,119 @@ class SetupTests(Case):
         self.assertEqual([a[1] for a in answers], [None] * 4 + [Refusal("busy")])
         self.assertEqual(len(inbox.puts), 4)
         self.assertIsNotNone(net_server.LOOPBACK)
+
+
+class GatedHostBrain(HostBrain):
+    """The host's fake brain part, held on a gate so turns pile up behind the asked one."""
+
+    def __init__(self, gate):
+        self.gate, self.asked, self._lock = gate, [], threading.Lock()
+
+    def ask(self, *a, **k):
+        with self._lock:
+            self.asked.append(repr((a, k)))
+        self.gate.wait(30)
+        return super().ask(*a, **k)
+
+
+class HostSetupTests(unittest.TestCase):
+    """CK13 / C12b: acceptance on the service service_host.build builds, remote through the net server's
+    handle_connection and local through port.LOCAL_DEVICE; fakes only for store, listener, brain, dictation, tts."""
+
+    def build(self):
+        servers, ticks, gate = [], itertools.count(1000, 10), threading.Event()
+        brain = GatedHostBrain(gate)
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        store = NS(load=lambda *_a: Refusal("missing"), load_address=lambda *_a: Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": lambda: brain, "clock": lambda: float(next(ticks)),
+                 "wall": lambda: NOW, "dictation": lambda _talk: Transcriber(), "tts": _speaking_tts, "serve": serve}
+        host = service_host.build(make_root(self), service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start(say=lambda _line: None))
+        self.addCleanup(host.stop, 5.0)
+        self.addCleanup(gate.set)  # runs before stop
+        paired = host._registry.pair(host._registry.issue_code(NOW), "nitro", NOW)
+
+        def ask(raw):
+            conn = FakeConn(raw)
+            servers[0].handle_connection(conn, TAIL)
+            head, _, body = conn.sent.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), body
+
+        def remote(value):
+            status, body = ask(req("POST", "/command", wire.encode_command(Command("send_text", text=value)),
+                                   paired.key))
+            return status, wire.decode_command_response(body, send_text=True)[0]
+
+        def remote_waiting():
+            status, body = ask(req("GET", "/view?since=0", key=paired.key))
+            return wire.decode_view(body)[2].waiting if status == 200 else None
+
+        return NS(host=host, brain=brain, gate=gate, remote=remote, remote_waiting=remote_waiting,
+                  local=lambda value: host._service.send(text(value), device=port.LOCAL_DEVICE),
+                  local_waiting=lambda: host._service.view(port.LOCAL_DEVICE).waiting)
+
+    def test_ck13_local_window_overflow_is_busy_on_the_built_host(self):
+        run = self.build()
+        got = [run.local("l0")]
+        self.assertTrue(until(lambda: len(run.brain.asked) == 1))  # worker held inside ask
+        for i in range(1, 4):  # each queued send alone must publish waiting=i (redraw on send, no -1 slip)
+            got.append(run.local(f"l{i}"))
+            self.assertTrue(until(lambda: run.local_waiting() == i and run.remote_waiting() == i), i)
+        got.append(run.local("l4"))
+        self.assertEqual([type(g) for g in got], [Command] * 4 + [Refusal])
+        self.assertEqual(got[4], Refusal("busy"))
+        self.assertTrue(until(lambda: run.local_waiting() == 3 and run.remote_waiting() == 3))
+        run.gate.set()
+        self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.local_waiting() == 0))
+        self.assertEqual(len(set(run.brain.asked)), 4)  # one ask per accepted input
+        self.assertIs(type(run.local("l5")), Command)  # the queue drained: room again
+
+    def test_ck13_remote_device_overflow_is_busy_on_the_wire_of_the_built_host(self):
+        run = self.build()
+        got = [run.remote(f"r{i}") for i in range(5)]
+        self.assertEqual([g[1] for g in got], [None] * 4 + [Refusal("busy")])
+        self.assertTrue(until(lambda: run.remote_waiting() == 3 and run.local_waiting() == 3))
+        run.gate.set()
+        self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.remote_waiting() == 0))
+        self.assertEqual(len(set(run.brain.asked)), 4)
+
+    def test_ck10_nitro_and_predator_send_at_the_same_moment(self):
+        run = self.build()
+        barrier, got, problems, lock = threading.Barrier(2), [], [], threading.Lock()
+
+        def window(send, side):
+            try:
+                barrier.wait(10)
+                for i in range(3):
+                    out = send(f"{side}{i}")
+                    with lock:
+                        got.append(out)
+            except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
+                problems.append(repr(exc))
+
+        threads = [threading.Thread(target=window, args=(lambda v: run.local(v), "p")),
+                   threading.Thread(target=window, args=(lambda v: run.remote(v)[1], "n"))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual([], problems)
+        busy = [g for g in got if g is not None and type(g) is Refusal]
+        self.assertEqual((len(got), busy), (6, [Refusal("busy")] * 2))  # 1 asked + 3 waiting, the rest busy
+        self.assertTrue(until(lambda: run.local_waiting() == 3))
+        run.gate.set()
+        self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.local_waiting() == 0))
+        self.assertEqual(len(set(run.brain.asked)), 4)  # none lost, none asked twice
 
 
 if __name__ == "__main__":

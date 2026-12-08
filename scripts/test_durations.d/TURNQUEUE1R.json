@@ -5,6 +5,7 @@
     "tests.test_turn_queue.DedupeTests": 1.0,
     "tests.test_turn_queue.PortWireTests": 1.0,
     "tests.test_turn_queue.StatusWordTests": 1.0,
-    "tests.test_turn_queue.SetupTests": 1.0
+    "tests.test_turn_queue.SetupTests": 1.0,
+    "tests.test_turn_queue.HostSetupTests": 1.0
   }
 }
