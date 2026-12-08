@@ -1,6 +1,11 @@
 """FACEMD1: markdown -> typed blocks for the reading view (jarvis/face/md_blocks.py). Pure; no file, network or DB."""
 
 import ast
+import contextlib
+import io
+import os
+import sys
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -531,3 +536,73 @@ class MdFenceTests(unittest.TestCase):
             self.assertEqual(doc.refused, "")
             self.assertTrue(all(i.href.startswith(("http://", "https://")) for i in links(doc)))
         each(self, HOSTILE_TEXT, check)
+
+
+_ARMED = {"thread": None}
+_EVENTS: list = []
+
+
+def _audit(event, args):
+    if _ARMED["thread"] == threading.get_ident():  # only the parsing thread; other threads never pollute the record
+        _EVENTS.append((event, str(args)[:80]))
+
+
+sys.addaudithook(_audit)  # cannot be removed: _ARMED gates it
+WRITE_EVENTS = ("os.mkdir", "os.rmdir", "os.remove", "os.rename", "os.replace", "os.truncate", "os.chmod", "os.link",
+                "os.symlink", "os.utime", "os.chdir", "os.putenv", "os.unsetenv", "shutil.", "tempfile.")
+CALL_EVENTS = ("socket.", "http.", "urllib.", "ftplib.", "smtplib.", "subprocess.", "os.system", "os.exec", "os.spawn",
+               "os.posix_spawn", "os.startfile", "os.kill", "winreg.", "ctypes.", "_winapi.", "webbrowser.", "sqlite3.",
+               "import", "exec", "compile")
+PATHS = ("data\\jarvis.db", "data/jarvis.db", "~\\.jarvis\\x", "~/.Jarvis/x", ".env", ".ENV.local", "\\\\server\\share\\f",
+         "C:\\dev\\JARVIS\\data\\jarvis.db")
+DOCS = (SAMPLE, fence("md", MdFenceTests.BODY), fence("markdown", "# a\n\n```csv\na,b\n1,2\n```"),
+        fence("csv", "a,b\n1,2"), "````md\n# ic\n```md\n# derin\n```\n````\n", fence("md", "# a", closed=False),
+        fence("md", "| h |\n|---|\n| " + "x" * (md.MAX_CELL_CHARS + 1) + " |"),
+        *(fence("md", f"{p}\n\n[l]({p}) [f](file:///{p}) ![i]({p}) <{p}>") for p in PATHS),
+        *(fence("md", f"{v}\n\n[l]({v})") for v in HOSTILE_TEXT),
+        "[a][r]\n\n[r]: data/jarvis.db\n", "<file:///C:/dev/JARVIS/.env>\n", "<div>\n<img src=\"~/.jarvis/x\">\n</div>\n")
+
+
+class MdFenceNegativeTests(unittest.TestCase):
+    """STUDIOCSV2 spec negative_tests 1-3 (as STUDIOCSV1): the parser never touches the disk, the network or a process."""
+
+    def events(self, call):
+        _EVENTS.clear()
+        _ARMED["thread"] = threading.get_ident()
+        try:
+            call()
+        finally:
+            _ARMED["thread"] = None
+        return list(_EVENTS)
+
+    def parse_all(self):
+        # shortcut: os.stat/os.path.exists/os.getenv raise no audit event, so a bare stat is not caught; the
+        # StaticTests import whitelist (no os/pathlib) is the guard for that, upgrade if md_blocks ever imports os.
+        threads, out, err, docs = threading.active_count(), io.StringIO(), io.StringIO(), []
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertNoLogs(level="DEBUG"):
+            seen = self.events(lambda: docs.extend(md.parse(d) for d in DOCS))
+        self.assertEqual([d.refused for d in docs], [""] * len(DOCS))  # a refused parse would pass vacuously
+        self.assertEqual((threading.active_count(), out.getvalue(), err.getvalue()), (threads, "", ""))
+        return seen
+
+    def test_hook_is_live(self):  # a dead hook would make the three negatives pass vacuously
+        seen = self.events(lambda: open(os.devnull, "rb").close())
+        self.assertIn("open", [e for e, _ in seen])
+
+    def test_negative_1_parse_writes_nothing_so_git_status_stays_clean(self):
+        seen = self.parse_all()
+        self.assertEqual([e for e in seen if e[0] in ("open", "os.listdir", "os.scandir", "glob.glob")
+                          or e[0].startswith(WRITE_EVENTS)], [])
+
+    def test_negative_2_no_model_auth_or_network_call(self):
+        seen = self.parse_all()
+        self.assertEqual([e for e in seen if e[0].startswith(CALL_EVENTS)], [])
+
+    def test_negative_3_live_db_home_and_env_files_never_opened(self):
+        seen = self.parse_all()
+        self.assertEqual([e for e in seen if e[0] in ("open", "os.listdir", "os.scandir", "glob.glob")
+                          or e[0].startswith("sqlite3.")], [])
+        for p in PATHS:  # the paths stay inert text in the result
+            doc = md.parse(fence("md", f"[l]({p}) ![i]({p})"))
+            with self.subTest(path=p):
+                self.assertEqual(links(doc), [])
