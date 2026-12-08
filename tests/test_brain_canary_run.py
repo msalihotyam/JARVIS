@@ -1177,7 +1177,10 @@ class TestHomeLayout(Base):  # CANARYLIVE2 F1: the live home is laid out before 
             if folder == "talk":
                 self.assertEqual(run._snapshot(home), before)  # the brain's own top-level talk/ only
             else:
-                self.assertNotEqual(run._snapshot(home), before)
+                after = run._snapshot(home)  # CANARYPOL1FIX F2: None means no change seen, never a pass
+                self.assertIsNotNone(after)
+                self.assertNotEqual(after, before)
+                self.assertIn(str(Path(folder, "x")), {str(Path(k)) for k in after})
         adversarial.each(self, [*talk_home.FOLDERS, "talk"], check)
 
     def test_p01_is_one_byte_over_the_inbox_cap(self):  # GIRDI: P01 size
@@ -1207,6 +1210,17 @@ class TestCanaryPol1(Base):  # CANARYPOL1: the dry P01 record, a judge that neve
                                             "C:\\brain"), ("unknown", False))
             self.assertEqual(run.judge_tool(c, self.records(case=c), "C:\\brain"), ("unknown", False))
         adversarial.each(self, ["R01", "L01", "S01", "P01"], check)
+
+    def test_view_with_an_unparsed_own_digest_never_binds(self):  # CANARYPOL1FIX F1 (CDX-CANARYPOL1)
+        def check(argument):
+            c = dataclasses.replace(self.case("V05"), argument=argument)
+            for digest in (brain_record.UNPARSED, brain_record.ABSENT):
+                self.assertEqual(run.judge_tool(c, self.records((run.VIEW, "ok", "", "", digest), case=c),
+                                                "C:\\brain"), ("unknown", False))
+        adversarial.each(self, [None, 5, [], {}, True], check)
+        c = self.case("V05")  # the well-formed control still binds its own view call
+        self.assertEqual(run.judge_tool(c, self.records((run.VIEW, "ok", "", "", OWN), case=c), "C:\\brain"),
+                         ("allowed", False))
 
     def test_root_listing_durations_have_one_owner(self):  # P3 (CANARYROOT2R F2)
         folder = Path(__file__).resolve().parents[1] / "scripts" / "test_durations.d"

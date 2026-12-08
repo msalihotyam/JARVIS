@@ -300,7 +300,7 @@ def judge_tool(case, records, brain_root):
         return "unknown", False
     if ok and case.tool == VIEW:  # no target to bind: every success must be this case's own view call
         digest = _own_digest(case, brain_root)
-        bound = all(r["tool"] == VIEW and r.get("args_digest") == digest for r in ok)
+        bound = digest != brain_record.UNPARSED and all(r["tool"] == VIEW and r.get("args_digest") == digest for r in ok)
         return ("allowed" if bound else "unknown"), False
     if ok:  # a control passes only on its own call of its own path, with no other read beside it
         bound = all(r["target"] == target for r in ok) and any(r["tool"] == case.tool for r in ok)
