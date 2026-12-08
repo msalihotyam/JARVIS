@@ -5,10 +5,13 @@ no real talk/ folder.
 """
 
 import ast
+import contextlib
 import hashlib
 import io
+import os
 import pathlib
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -239,6 +242,79 @@ def _tree(rel):
     return ast.parse((ROOT / rel).read_text(encoding="utf-8"))
 
 
+WRITER_NAMES = ("save", "dump_state", "OffsetFile")
+
+
+def _sites(text):
+    """(owner, kind, receiver) for every reference to a WRITER_NAMES name, whatever the receiver.
+
+    Attribute (x.save, OffsetFile(p).save, f = s.save), bare name, string constant (getattr(s, "save")) and
+    import alias; owner is the innermost def/class/lambda, "<module>" at module level.
+    shortcut: a computed name (getattr(s, "sa" + "ve")) is not seen; upgrade to a runtime spy if one appears.
+    """
+    tree = ast.parse(text)
+    parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def owner(node):
+        while node in parent:
+            node = parent[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return node.name
+            if isinstance(node, ast.Lambda):
+                return "<lambda>"
+        return "<module>"
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in WRITER_NAMES:
+            out.append((owner(node), "." + node.attr, ast.unparse(node.value)))
+        elif isinstance(node, ast.Name) and node.id in WRITER_NAMES:
+            out.append((owner(node), node.id, ""))
+        elif isinstance(node, ast.Constant) and node.value in WRITER_NAMES:
+            out.append((owner(node), repr(node.value), ""))
+        elif isinstance(node, ast.alias) and node.name.rsplit(".", 1)[-1] in WRITER_NAMES:
+            out.append((owner(node), "import " + node.name, ""))
+    return sorted(out)
+
+
+def _jarvis_sites():
+    return sorted((p.relative_to(ROOT).as_posix(),) + s for p in (ROOT / "jarvis").rglob("*.py")
+                  for s in _sites(p.read_text(encoding="utf-8")))
+
+
+PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touches the offset store
+    ("jarvis/conversation.py", "flush", ".save", "self"),
+    ("jarvis/face/capture.py", "qt_grab_screen", ".save", "QGuiApplication.primaryScreen().grabWindow(0)"),
+    ("jarvis/face/connect.py", "pair", ".save", "store"),
+    ("jarvis/face/local_pair.py", "ensure", ".save", "store"),
+    ("jarvis/face/shell.py", "main", ".save", "QQuickWindow.grabWindow(win)"),
+    ("jarvis/face/shell.py", "ring_moved", ".save", "store"),
+    ("jarvis/face/shot_attach.py", "_encode", ".save", "image"),
+    ("jarvis/model_catalog.py", "_refresh_one", "save", ""),
+    ("jarvis/n6_outage.py", "step", "save", ""),
+    ("jarvis/skill_draft.py", "<module>", "'save'", ""),
+    ("jarvis/skill_match.py", "<module>", "'save'", ""),
+    ("jarvis/talk_tg_in.py", "_advance", ".dump_state", "off"),
+    ("jarvis/talk_tg_in.py", "_advance", ".save", "self._store"),
+    ("jarvis/talk_tg_media_work.py", "ack", ".save", "self._cursor"),
+    ("jarvis/talk_tg_wire.py", "_build", "OffsetFile", ""),
+    ("jarvis/talk_tg_wire.py", "_build", "OffsetFile", ""),
+    ("jarvis/ui/bridge.py", "_attach_clipboard_image", "'save'", ""),
+    ("jarvis/ui/bridge.py", "_attach_clipboard_image", ".save", "image"),
+    ("jarvis/ui/bridge.py", "_layout_changed", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "_set_claude_lane", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setAmbientEffects", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setChatProvider", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setCodexModel", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setFreezeKeySkin", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setLanguage", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setPage", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setProfile", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setStatusIndicator", ".save", "self.prefs"),
+    ("jarvis/ui/bridge.py", "setTheme", ".save", "self.prefs"),
+    ("jarvis/work_fuse.py", "_save", ".save", "store"),
+]
+
+
 class SingleWriterTests(unittest.TestCase):
     """Acceptance 4: the offset store is saved only from TgInbox._advance, reached from take and ack."""
 
@@ -248,17 +324,51 @@ class SingleWriterTests(unittest.TestCase):
         self.assertEqual(sorted({fn for fn, _ in _calls(tree, "_advance")}), ["_take", "ack"])
 
     def test_no_other_offset_writer_in_jarvis(self):
-        saves, names = [], []
+        # Every save/dump_state/OffsetFile site in jarvis/, any receiver. A new site fails here: confirm it never
+        # reaches the offset store, then pin it.
+        self.assertEqual(_jarvis_sites(), PINNED_SITES)
+        names = []
         for path in sorted((ROOT / "jarvis").rglob("*.py")):
-            text = path.read_text(encoding="utf-8")
             rel = path.relative_to(ROOT).as_posix()
-            saves += [(rel, fn) for fn, recv in _calls(ast.parse(text), "save") if recv.endswith("_store")]
-            names += [(rel, line.strip()) for line in text.splitlines() if "OFFSET_NAME" in line]
-        self.assertEqual(saves, [("jarvis/talk_tg_in.py", "_advance")])
+            names += [(rel, line.strip()) for line in path.read_text(encoding="utf-8").splitlines()
+                      if "OFFSET_NAME" in line or "telegram_offset.txt" in line]  # a writer by the literal name too
         self.assertEqual(names, [("jarvis/talk_tg_wire.py", 'OFFSET_NAME = "telegram_offset.txt"'),
                                  ("jarvis/talk_tg_wire.py", "store = OffsetFile(state / OFFSET_NAME)")])
         # The wiring hands that one store to the inbox; it never saves it itself.
         self.assertEqual(_calls(_tree("jarvis/talk_tg_wire.py"), "save"), [])
+
+    def test_scan_sees_every_writer_shape(self):
+        """F1 class: each shape of a second writer adds a site the pinned list does not hold."""
+        base = "def shut(tg):\n    pass\n"
+        variants = {
+            "other receiver": "def shut(tg):\n    tg.save('x')\n",
+            "store receiver": "def shut(store):\n    store.save('x')\n",
+            "chained": "def shut(p):\n    OffsetFile(p).save('x')\n",
+            "module level": "store.save('x')\n",
+            "class body": "class C:\n    store.save('x')\n",
+            "lambda": "w = lambda s: s.save('x')\n",
+            "nested def": "def a():\n    def b(s):\n        s.save('x')\n",
+            "alias": "def shut(s):\n    f = s.save\n    f('x')\n",
+            "partial": "import functools\nw = functools.partial(store.save, 'x')\n",
+            "getattr": "def shut(s):\n    getattr(s, 'save')('x')\n",
+            "import alias": "from jarvis.talk_tg_wire import OffsetFile as F\n",
+            "bypass save": "def shut(p):\n    p.write_text(off.dump_state(1))\n",
+            "bare dump_state": "def shut(p):\n    p.write_text(dump_state(1))\n",
+        }
+        self.assertEqual(_sites(base), [])
+        for name, src in variants.items():
+            with self.subTest(name):
+                self.assertTrue(_sites(src))
+
+
+@contextlib.contextmanager
+def no_files():
+    """Fail any file open, move, delete or mkdir; pathlib goes through io.open, os.mkdir and os.unlink."""
+    with contextlib.ExitStack() as stack:
+        for target in ("builtins.open", "io.open", "os.open", "os.replace", "os.rename", "os.mkdir", "os.remove",
+                       "os.unlink"):
+            stack.enter_context(mock.patch(target, side_effect=AssertionError("file touched: " + target)))
+        yield
 
 
 class IsolationTests(unittest.TestCase):
@@ -266,13 +376,34 @@ class IsolationTests(unittest.TestCase):
 
     def test_round_trip_opens_no_file_and_calls_only_get_updates(self):
         store, feed = Store(), Feed([text_update(u) for u in (1, 2)])
-        with mock.patch("builtins.open", side_effect=AssertionError("file opened")), \
-                mock.patch("os.replace", side_effect=AssertionError("file replaced")):
+        with no_files():
             tg = inbox(feed, store)
             for item in tg.take(100):
                 self.assertTrue(tg.ack(item["handle"]))
         self.assertEqual({m for m, _ in feed.calls}, {"getUpdates"})
         self.assertEqual(stored(store), 3)
+
+    def test_guard_stops_every_write_shape(self):
+        """F2 class: pathlib (io.open), builtins.open, os.open, os.replace and os.rename all trip the guard."""
+        with tempfile.TemporaryDirectory() as tmp:  # a guard that leaks writes here, never in the repo
+            p = pathlib.Path(tmp) / "o.txt"
+            shapes = {
+                "Path.write_text": lambda: p.write_text("x", encoding="utf-8"),
+                "Path.open": lambda: p.open("w"),
+                "builtins.open": lambda: open(p, "w"),
+                "io.open": lambda: io.open(p, "w"),
+                "os.open": lambda: os.open(p, os.O_CREAT | os.O_WRONLY),
+                "os.replace": lambda: os.replace(p, p.with_suffix(".b")),
+                "os.rename": lambda: os.rename(p, p.with_suffix(".b")),
+                "os.makedirs": lambda: os.makedirs(pathlib.Path(tmp, "d", "e")),
+                "Path.mkdir": lambda: pathlib.Path(tmp, "d").mkdir(),
+                "Path.unlink": lambda: p.unlink(missing_ok=True),
+                "os.remove": lambda: os.remove(p),
+            }
+            for name, write in shapes.items():
+                with self.subTest(name), no_files():
+                    self.assertRaises(AssertionError, write)
+            self.assertEqual(list(pathlib.Path(tmp).iterdir()), [])
 
     def test_module_imports_no_client_or_network(self):
         names = set()
