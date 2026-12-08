@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_studio_deps.PyprojectTests": 1.0,
+  "tests.test_studio_deps.ProbeTests": 1.0,
+  "tests.test_studio_deps.RequireTests": 1.0,
+  "tests.test_studio_deps.IsolationTests": 1.0
+ }
+}

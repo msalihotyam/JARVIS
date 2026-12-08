@@ -12,6 +12,8 @@ dependencies = []
 [project.optional-dependencies]
 # The desktop interface only (python -m jarvis.ui). The core keeps dependencies = [].
 ui = ["PySide6>=6.11"]
+# Document producers (Word / Excel / PowerPoint); installed by Salih's own step, never a core dependency.
+studio = ["python-docx>=1.1", "openpyxl>=3.1", "python-pptx>=1.0"]
 
 [project.scripts]
 jarvis = "jarvis.cli:main"
