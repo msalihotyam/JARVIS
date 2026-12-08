@@ -30,6 +30,7 @@ from tests.test_face_net_server import TAIL, FakeConn, req
 from tests.test_face_service_host import REMOTE
 
 ROUNDS = 50
+SPEAK_ROUNDS = 20  # FACERACE1FIX: L and R speak_request rounds, released together by a Barrier(2)
 SIDES = ("L", "R", "T")  # L: Predator local window, R: Nitro remote window, T: phone (Telegram)
 QUESTION = re.compile(r"q-([LRT]\d\d)-q")
 RECEIPT = re.compile(r"in:pc:[0-9a-f]+-\d{9}")
@@ -171,7 +172,8 @@ class HostRaceTests(unittest.TestCase):
         self.addCleanup(self.host.stop, 5.0)
         self.assertEqual(2, len(servers))  # servers[0]: Predator loopback, servers[1]: Nitro remote_bind
         self.servers = servers
-        self.key = self.host._registry.pair(self.host._registry.issue_code(NOW), "phone", NOW).key
+        paired = self.host._registry.pair(self.host._registry.issue_code(NOW), "phone", NOW)
+        self.key, self.device = paired.key, paired.device.id
         self.busy = Counter()
 
     def local_send(self, text):
@@ -270,6 +272,75 @@ class HostRaceTests(unittest.TestCase):
         self.assertTrue(any(event == "open" for event, _ in _AUDIT["events"]))  # the hook saw the run's opens
         self.assertEqual([], forbidden(_AUDIT["events"]))  # N2/N3: no protected path, socket or process
         sys.stderr.write(f"FACERACE1 busy retries: {dict(self.busy)}\n")
+
+    def test_race_local_and_remote_speak_request_each_start_sees_one_said_row_of_its_own(self):
+        """A5/F5 (FACERACE1FIX): L and R speak a shown JARVIS row at once; `said` holds exactly the one
+        requested row while start() runs, one start() per accepted request, and is empty again after."""
+        self.start()
+        self.local_send(question("L", 0))
+        self.remote_send(question("R", 0))
+        self.assertTrue(until(lambda: {"L00", "R00"} <= set(self.log_counts()[1]), rounds=6000))
+        inner = self.host._service._inner
+        speaker = inner._speaker  # the one Speaker the host built from the fake tts part
+        self.assertIsInstance(speaker, service_host.talk_tts.Speaker)
+        self.assertIs(inner._said, speaker._read())  # the list the service fills is the one the Speaker reads
+
+        def rows():  # each device's own view, its own shown answer row (the view may lag the log)
+            local, remote = self.host._service.view(port.LOCAL_DEVICE), self.remote_view()
+            return {device: next((r for r in view.rows if r.who == port.WHO["jarvis"] and f"a-{token}-a" in str(r.text)), None)
+                    for device, view, token in ((port.LOCAL_DEVICE, local, "L00"), (self.device, remote, "R00"))}
+        self.assertTrue(until(lambda: None not in rows().values(), rounds=6000))
+        mine = rows()
+        self.assertNotEqual(mine[port.LOCAL_DEVICE].text, mine[self.device].text)  # a crossed row would show
+        seen, seen_lock, real = [], threading.Lock(), speaker.start
+
+        def recording(device, entry_id):  # what start() sees in `said`, then the real start
+            first = [dict(r) for r in speaker._read()]
+            threading.Event().wait(0.005)  # widen the window: without _speak_lock the other side overwrites `said`
+            with seen_lock:
+                seen.append((device, first + [dict(r) for r in speaker._read()]))
+            return real(device, entry_id)
+        speaker.start = recording
+
+        def local_speak():
+            return type(self.host._service.send({"name": "speak_request", "entry_id": mine[port.LOCAL_DEVICE]
+                                                 .entry_id}, device="")) is Command
+
+        def remote_speak():
+            conn = FakeConn(req("POST", "/command", wire.encode_command(
+                Command("speak_request", entry_id=mine[self.device].entry_id)), self.key))
+            self.servers[1].handle_connection(conn, TAIL)
+            head, _, body = conn.sent.partition(b"\r\n\r\n")
+            return head.startswith(b"HTTP/1.1 200") and wire.decode_command_response(body) == (None, None)
+
+        accepted, problems = [], []
+        for _ in range(SPEAK_ROUNDS):
+            gate = threading.Barrier(2)
+
+            def side(act, gate=gate):
+                try:
+                    gate.wait(10)
+                    accepted.append(act())
+                except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
+                    problems.append(repr(exc))
+            workers = [threading.Thread(target=side, args=(local_speak,), daemon=True),
+                       threading.Thread(target=side, args=(remote_speak,), daemon=True)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(30)
+                self.assertFalse(worker.is_alive(), "speak_request deadlocked")
+        self.assertEqual([], problems)
+        self.assertEqual([True] * 2 * SPEAK_ROUNDS, accepted)  # every speak request was accepted
+        self.assertEqual(accepted.count(True), len(seen))  # one start() per accepted request
+        self.assertEqual(Counter({port.LOCAL_DEVICE: SPEAK_ROUNDS, self.device: SPEAK_ROUNDS}),
+                         Counter(device for device, _ in seen))
+        for device, said in seen:  # exactly one row, its own device's row text, before and after the wait
+            self.assertEqual([mine[device].text] * 2, [r.get("text") for r in said], device)
+        self.assertEqual([], inner._said)  # A5/F5: emptied after every start()
+        self.host.stop(5.0)
+        _AUDIT["armed"] = False
+        self.assertEqual([], forbidden(_AUDIT["events"]))  # no protected path, socket or process
 
 
 if __name__ == "__main__":
