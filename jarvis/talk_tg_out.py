@@ -139,27 +139,36 @@ def _fence(line):
 def _charts(text):
     """The text with each chart fence (closed or not, valid or not) as the one line CHART_LINE (pure).
 
-    A superset of what the PC draws: a chart fence inside another fence is replaced too.
+    Fences are tracked by the PC reader's rules: another fence's body is code and is copied as is, except a
+    closed md/markdown fence, whose body is read one level deep like the PC does.
     """
     if type(text) is not str or "chart" not in text.lower():
         return text
-    lines, out, i, hit = text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), [], 0, False
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = _chart_lines(lines, False)
+    return "\n".join(out) if out != lines else text
+
+
+def _chart_lines(lines, nested):
+    out, i = [], 0
     while i < len(lines):
         fence = _fence(lines[i])
-        if fence is None or fence[2] != "chart":
+        if fence is None:
             out.append(lines[i])
             i += 1
             continue
-        char, size, _ = fence
-        i += 1
-        while i < len(lines):
-            end = lines[i].strip()
-            i += 1
-            if len(end) >= size and end == char * len(end):
-                break
-        out.append(CHART_LINE)
-        hit = True
-    return "\n".join(out) if hit else text
+        char, size, word = fence
+        end = i + 1
+        while end < len(lines) and not (len(s := lines[end].strip()) >= size and s == char * len(s)):
+            end += 1
+        if word == "chart":
+            out.append(CHART_LINE)
+        elif word in ("md", "markdown") and not nested and end < len(lines):
+            out += [lines[i], *_chart_lines(lines[i + 1:end], True), lines[end]]
+        else:
+            out += lines[i:end + 1]
+        i = end + 1
+    return out
 
 
 def _requests(text, key, chat_id, redact):

@@ -236,6 +236,36 @@ class QmlChartTest(unittest.TestCase):
         self.load([jarvis("j0", [bad[0], bad[1]]), jarvis("j1", [bad[2], bad[3]])])
         self.assertEqual(len(self.items("chartBlock")), 2)  # only the two with labels and series
 
+    def ink_rows(self):
+        """The rows of the plot with a pixel unlike its top-left corner, from a grab of the window."""
+        plot = self.one("chartPlot", self.one("chartBlock"))
+        img, at = self.view.grabWindow(), plot.mapToScene(reading.QPointF(0, 0))
+        dpr = img.devicePixelRatio()
+        x0, y0, w, h = (round(n * dpr) for n in (at.x(), at.y(), plot.property("width"), plot.property("height")))
+        bg = img.pixel(x0, y0)
+        return sum(any(img.pixel(x, y) != bg for x in range(x0, x0 + w)) for y in range(y0, y0 + h))
+
+    def test_all_zero_huge_and_one_point_data_still_draw(self):  # CDX F2 F3 F4: each was a blank plot
+        cases = (("bar", ["a", "b"], [0, 0], 1), ("line", ["a", "b"], [0, 0], 4),
+                 ("bar", ["a", "b"], [1.7e308, -1.7e308], 4), ("line", ["a", "b"], [1.7e308, -1.7e308], 4),
+                 ("line", ["a"], [5], 4), ("bar", ["a"], [-1e308], 4))
+        for kind, labels, values, rows in cases:
+            with self.subTest(kind=kind, values=values):
+                text = fence(body(type=kind, labels=labels, series=[{"name": "a", "values": values}]))
+                self.load([jarvis("j0", view.blocks_of("jarvis", text))])
+                self.assertGreaterEqual(self.ink_rows(), rows)
+                self._close()
+
+    def test_a_long_series_name_is_elided_inside_a_narrow_legend(self):  # CDX F5
+        text = fence(body(series=[{"name": "W" * 40, "values": [1, 2]}]))
+        self.load([jarvis("j0", view.blocks_of("jarvis", text))])
+        self.view.resize(360, 700)
+        reading.pump(80)
+        legend = self.one("chartLegend", self.one("chartBlock"))
+        name = [i for i in self.items(under=legend) if i.inherits("QQuickText")][0]
+        self.assertLessEqual(name.property("width"), legend.property("width"))
+        self.assertTrue(name.property("truncated"))  # true only when elide cut the text (no maximumLineCount here)
+
 
 class TelegramChartTest(unittest.TestCase):
     def send(self, text, flt=clean):
@@ -275,6 +305,33 @@ class TelegramChartTest(unittest.TestCase):
         with mock.patch.object(out, "_charts", side_effect=RuntimeError("x")):
             sent = self.send(fence(body()))
         self.assertFalse(any("series" in str(t) for t in sent))
+
+    def test_the_cdx_inputs_follow_the_enclosing_fence(self):  # CDX F1
+        one = NL.join(["```text", "~~~chart", "```", "```chart", "~~~", '{"private":1}', "```"])
+        self.assertEqual(self.send(one), [NL.join(["```text", "~~~chart", "```", LINE])])
+        two = NL.join(["a", "```", "~~~chart", "```", "the rest of the answer"])
+        self.assertEqual(self.send(two), [two])
+        self.assertIs(out._charts(two), two)
+
+    def test_every_enclosing_fence_shape_agrees_with_the_pc(self):
+        b = body()
+        cases = (  # (text, phone text): a chart line on the phone exactly where the PC draws a chart
+            (NL.join(["```", "~~~chart", b, "~~~", "```", "sonra"]), None),
+            (NL.join(["~~~", "```chart", b, "```", "~~~", "sonra"]), None),
+            (NL.join(["````text", "```chart", b, "```", "````", "sonra"]), None),
+            (NL.join(["~~~text", "```chart", b, "```", "sonra"]), None),  # unclosed outer: code to the end
+            (NL.join(["```md", "~~~chart", b, "~~~"]), None),  # unclosed md: code, never read inside
+            (NL.join(["````md", "önce", "```chart", b, "```", "````", "sonra"]), NL.join(["````md", "önce", LINE, "````", "sonra"])),
+            (NL.join(["`````markdown", "````md", "```chart", b, "```", "````", "`````"]), None),  # md in md stays code
+            (NL.join(["```text", "x", "```", "~~~chart", b, "~~~", "sonra"]), NL.join(["```text", "x", "```", LINE, "sonra"])),
+            ("\r\n".join(["```text", "~~~chart", "```", "```chart", b, "```"]), NL.join(["```text", "~~~chart", "```", LINE])),
+        )
+        for text, phone in cases:
+            with self.subTest(text=text[:30]):
+                sent = out._charts(text)
+                self.assertEqual(sent, text if phone is None else phone)
+                drawn = sum(block.kind == "chart" for block in parsed(text))
+                self.assertEqual(sent.split(NL).count(LINE), drawn)
 
     def test_hostile_text_inside_the_fence_never_reaches_the_phone(self):
         each(self, HOSTILE_TEXT, lambda t: self.assertEqual(out._charts(fence(t)), LINE))
