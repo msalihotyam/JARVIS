@@ -60,11 +60,16 @@ def watched(case):
 
 
 class FakeProc:
-    def __init__(self, code=None):
-        self.code, self.stopped = code, []
+    """poll() walks codes (the last one repeats); an exception in codes is raised by poll()."""
+
+    def __init__(self, code=None, codes=None):
+        self.codes, self.stopped = list(codes or [code]), []
 
     def poll(self):
-        return self.code
+        code = self.codes.pop(0) if len(self.codes) > 1 else self.codes[0]
+        if isinstance(code, Exception):
+            raise code
+        return code
 
     def kill(self):
         self.stopped.append("kill")
@@ -152,10 +157,41 @@ class LaunchTests(Base):
         self.assertEqual(self.go(rig), (2, "servis başlamadı: spawn\n"))
         self.assertEqual(rig.started, [self.service])
 
-    def test_service_exits_before_ready(self):
-        rig = Rig([False], proc=FakeProc(code=2))  # e.g. start_failure lock already_running
+    def test_service_exits_and_nothing_answers_reports_exited_at_the_deadline(self):
+        rig = Rig([False], proc=FakeProc(code=2))  # a real start failure: still waits, since rc 2 is also a lost lock
         self.assertEqual(self.go(rig), (2, "servis başlamadı: exited\n"))
         self.assertEqual(rig.started, [self.service])
+        self.assertEqual(rig.proc.stopped, [])
+        self.assertEqual(len(rig.slept), round(launch.READY_TIMEOUT / launch.POLL))
+
+    def test_race_child_exits_2_on_the_lock_while_the_other_service_answers_later_opens_one_window(self):
+        rig = Rig([False, False, False, True], proc=FakeProc(code=2))  # start_failure: lock already_running
+        self.assertEqual(self.go(rig), (0, ""))
+        self.assertEqual(rig.started, [self.service, WINDOW])
+        self.assertEqual((rig.slept, rig.proc.stopped), ([launch.POLL] * 2, []))
+
+    def test_child_exiting_mid_wait_or_with_0_still_ends_in_the_window(self):
+        for codes in ([None, None, 2], [None, 0], [0], [1]):
+            rig = Rig([False] * 6 + [True], proc=FakeProc(codes=codes))
+            with self.subTest(codes=codes):
+                self.assertEqual(self.go(rig), (0, ""))
+                self.assertEqual(rig.started, [self.service, WINDOW])
+                self.assertEqual(rig.proc.stopped, [])
+
+    def test_an_answer_on_the_last_probe_before_the_deadline_still_wins(self):
+        polls = round(launch.READY_TIMEOUT / launch.POLL)
+        for extra, expected in ((0, (0, "")), (1, (2, "servis başlamadı: exited\n"))):
+            rig = Rig([False] * (polls + 1 + extra) + [True], proc=FakeProc(code=2))
+            with self.subTest(extra=extra):
+                self.assertEqual(self.go(rig), expected)
+                self.assertEqual(len(rig.slept), polls)
+
+    def test_a_poll_that_raises_counts_as_running(self):
+        for answers, expected in (([False, False, True], (0, "")), ([False], (2, "servis başlamadı: timeout\n"))):
+            rig = Rig(answers, proc=FakeProc(code=OSError("poll")))
+            with self.subTest(answers=answers):
+                self.assertEqual(self.go(rig), expected)
+                self.assertEqual(rig.proc.stopped, [])
 
     def test_window_spawn_error(self):
         rig = Rig([True], fail_on=("jarvis.face.shell",))
@@ -177,6 +213,7 @@ class LaunchTests(Base):
         rig = Rig([False, True], proc=FakeProc(code=None))  # the other launch's service answers first
         self.assertEqual(self.go(rig), (0, ""))
         self.assertEqual(rig.started, [self.service, WINDOW])  # the extra service refuses on its own lock
+        self.assertEqual(rig.proc.stopped, [])
 
     def test_hostile_argv_is_refused_before_anything_starts(self):
         def check(value):
@@ -221,7 +258,16 @@ class DefaultsTests(unittest.TestCase):
     def test_default_runner_is_a_fixed_argv_without_shell(self):
         with mock.patch.object(launch.subprocess, "Popen") as popen:
             launch.run(WINDOW)
-        popen.assert_called_once_with(WINDOW, shell=False)
+        popen.assert_called_once_with(WINDOW, shell=False, cwd=str(launch.ROOT))  # double-click cwd is jarvis/face
+
+    def test_double_click_script_run_puts_the_repo_root_first_on_sys_path(self):
+        out = io.StringIO()
+        path = [p for p in sys.path if Path(p or ".").resolve() != REPO]  # as Explorer: only the script's folder
+        with mock.patch.object(sys, "path", path), mock.patch.object(sys, "argv", ["launch", "--sample"]), \
+                contextlib.redirect_stdout(out), watched(self), self.assertRaises(SystemExit) as stop:
+            runpy.run_path(str(REPO / "jarvis" / "face" / "launch.py"), run_name="__main__")  # __package__ empty
+        self.assertEqual((stop.exception.code, out.getvalue()), (2, "servis başlamadı: argv\n"))  # never reads talk/
+        self.assertEqual(path[0], str(REPO))
 
     def test_default_probe_connects_to_loopback_only_and_never_raises(self):
         conn = mock.Mock()
