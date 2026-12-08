@@ -278,10 +278,18 @@ class BindTests(unittest.TestCase):
         opened = []
         cases = (("0.0.0.0", 0, {}, "bind"), ("", 0, {}, "disabled"), (net_server.LOOPBACK, 70000, {}, "port"),  # nosec B104 - refused-bind negative case, never bound
                  (net_server.LOOPBACK, 0, {"bogus": 1}, "options"))
+        nan, inf, Int = float("nan"), float("inf"), type("Int", (int,), {})  # Int: an int subclass
+        bad = {"max_peers": (None, True, False, nan, inf, -inf, 0, -1, 1.5, 2.0, "4", Int(4)),
+               "max_failures": (None, True, nan, inf, 0, -1, 3.0, "5", Int(5)),
+               "lock_seconds": (None, True, nan, inf, -inf, 0, 0.0, -1, "300", Int(300), 1e-300, 0.5, 10**400, 1e9),
+               "auth_delay": (None, True, nan, inf, -inf, -0.5, -1, "0.5", 10**400, 2**63)}  # AUD3R-S1-PSFIX
+        cases += tuple((net_server.LOOPBACK, 0, {name: value}, "options") for name, values in bad.items()
+                       for value in values)
+        self.assertEqual(len(cases), 4 + 45)
         for bind, number, extra, why in cases:
             got = net_server.serve(port.FakeService((VIEW,)), None, bind, number, (), None,
                                    socket_factory=lambda: opened.append(1), **extra)
-            self.assertEqual(got, port.Refusal(why), bind)
+            self.assertEqual(got, port.Refusal(why), (bind, extra))
         self.assertEqual(opened, [])
 
     def test_an_absent_tailnet_address_retries_the_same_address(self):
@@ -424,7 +432,7 @@ def peer(i):
 class PeerMapTests(unittest.TestCase):
     """AUD3R-S1: the per-peer failure map is bounded; expired lockouts go first, then the oldest entry."""
 
-    def fail(self, h, who, times=1):
+    def fail_auth(self, h, who, times=1):
         for _ in range(times):
             self.assertEqual(h.ask(req("GET", "/view?since=0"), who), (401, b""))
 
@@ -432,41 +440,48 @@ class PeerMapTests(unittest.TestCase):
         self.assertEqual(net_server.MAX_PEERS, 256)
         h = Harness(self)
         for i in range(net_server.MAX_PEERS + 40):
-            self.fail(h, peer(i))
+            self.fail_auth(h, peer(i))
             self.assertLessEqual(len(h.server._peers), net_server.MAX_PEERS)
         self.assertEqual(list(h.server._peers), [peer(i) for i in range(40, net_server.MAX_PEERS + 40)])
 
     def test_expired_lockouts_are_pruned_before_the_oldest_entry(self):
         h = Harness(self, max_peers=4)
-        self.fail(h, "100.64.0.1")
-        self.fail(h, "100.64.0.2")
-        self.fail(h, "100.64.0.3", net_server.MAX_FAILURES)  # locked until LOCK_SECONDS
-        self.fail(h, "100.64.0.4")
+        self.fail_auth(h, "100.64.0.1")
+        self.fail_auth(h, "100.64.0.2")
+        self.fail_auth(h, "100.64.0.3", net_server.MAX_FAILURES)  # locked until LOCK_SECONDS
+        self.fail_auth(h, "100.64.0.4")
         h.mono[0] += net_server.LOCK_SECONDS + 1
-        self.fail(h, "100.64.0.5")
+        self.fail_auth(h, "100.64.0.5")
         self.assertEqual(list(h.server._peers), ["100.64.0.1", "100.64.0.2", "100.64.0.4", "100.64.0.5"])
 
     def test_with_nothing_expired_the_oldest_entry_is_dropped(self):
         h = Harness(self, max_peers=3)
-        self.fail(h, "100.64.0.1", net_server.MAX_FAILURES)  # an unexpired lock is not pruned as expired
-        self.fail(h, "100.64.0.2")
-        self.fail(h, "100.64.0.3")
+        self.fail_auth(h, "100.64.0.1", net_server.MAX_FAILURES)  # an unexpired lock is not pruned as expired
+        self.fail_auth(h, "100.64.0.2")
+        self.fail_auth(h, "100.64.0.3")
         h.mono[0] += net_server.LOCK_SECONDS - 1
-        self.fail(h, "100.64.0.4")
+        self.fail_auth(h, "100.64.0.4")
         self.assertEqual(list(h.server._peers), ["100.64.0.2", "100.64.0.3", "100.64.0.4"])
 
-    def test_a_zero_cap_still_answers_401_and_never_crashes(self):
-        h = Harness(self, max_peers=0)
-        self.fail(h, "100.64.0.1", 2)
-        self.fail(h, "100.64.0.2")
-        self.assertEqual((len(h.server._peers), h.server.counts["crashes"]), (1, 0))
+    def test_a_cap_of_one_keeps_only_the_newest_peer(self):  # AUD3R-S1-PSFIX: a cap below 1 is refused at serve()
+        h = Harness(self, max_peers=1)
+        self.fail_auth(h, "100.64.0.1", 2)
+        self.assertEqual(h.server._peers, {"100.64.0.1": [2, float("-inf")]})
+        self.fail_auth(h, "100.64.0.2")
+        self.assertEqual((list(h.server._peers), h.server.counts["crashes"]), (["100.64.0.2"], 0))
+
+    def test_a_bad_guard_number_never_builds_a_server(self):
+        for options in ({"max_peers": 0}, {"max_peers": None}, {"max_failures": float("nan")},
+                        {"lock_seconds": float("inf")}, {"auth_delay": None}):
+            with self.assertRaises(TypeError, msg=repr(options)):
+                Harness(self, **options)
 
     def test_a_locked_peer_at_the_cap_gets_401_for_the_full_lock(self):
         h = Harness(self)
         _device, key = h.pair()
-        self.fail(h, TAIL, net_server.MAX_FAILURES)
+        self.fail_auth(h, TAIL, net_server.MAX_FAILURES)
         for i in range(1, net_server.MAX_PEERS):
-            self.fail(h, peer(1000 + i))
+            self.fail_auth(h, peer(1000 + i))
         self.assertEqual(len(h.server._peers), net_server.MAX_PEERS)
         h.mono[0] = net_server.LOCK_SECONDS - 0.001
         self.assertEqual(h.ask(req("GET", "/view?since=0", key=key)), (401, b""))
@@ -481,7 +496,7 @@ class PeerMapTests(unittest.TestCase):
         self.assertIn(h.ask(b"\xff\r\n\r\n")[0], (400,))
         self.assertIn(h.ask(req("GET", "/nothing", key=key))[0], (404,))
         self.assertEqual(h.server._peers, {})
-        self.fail(h, TAIL, 2)
+        self.fail_auth(h, TAIL, 2)
         self.assertEqual(h.server._peers, {TAIL: [2, float("-inf")]})
         self.assertEqual(h.ask(req("GET", "/view?since=0", key=key))[0], 200)
         self.assertEqual(h.server._peers, {})
@@ -498,7 +513,7 @@ class PeerMapTests(unittest.TestCase):
         h = Harness(self, max_peers=4)
 
         def check(who):
-            self.fail(h, who)
+            self.fail_auth(h, who)
             self.assertLessEqual(len(h.server._peers), 4)
         each(self, HOSTILE_TEXT, check)
         self.assertEqual(h.server.counts["crashes"], 0)
@@ -506,18 +521,18 @@ class PeerMapTests(unittest.TestCase):
     def test_a_racing_success_never_wipes_a_lock(self):
         h = Harness(self, registry=RacingRegistry)
         _device, key = h.pair()
-        h.registry.racer = lambda: self.fail(h, TAIL, net_server.MAX_FAILURES)
+        h.registry.racer = lambda: self.fail_auth(h, TAIL, net_server.MAX_FAILURES)
         self.assertEqual(h.ask(req("GET", "/view?since=0", key=key))[0], 200)  # checked before the racing lock
         self.assertEqual(h.ask(req("GET", "/view?since=0", key=key)), (401, b""))
 
     def test_remote_failures_racing_the_local_window_and_a_remote_device(self):
         h = Harness(self, local=True, max_peers=8)
         _device, key = h.pair()
-        statuses = {"local": [], "nitro": []}
+        statuses = {"local": [], "nitro": [], "flood": []}
 
-        def flood(n):
+        def flood(n):  # records only: an assert raised on a worker thread never reaches the result
             for i in range(40):
-                self.fail(h, peer(n * 100 + i))
+                statuses["flood"].append(h.ask(req("GET", "/view?since=0"), peer(n * 100 + i)))
 
         def good(name, who, use):
             for _ in range(20):
@@ -530,7 +545,7 @@ class PeerMapTests(unittest.TestCase):
         for thread in threads:
             thread.join(30)
         self.assertFalse(any(thread.is_alive() for thread in threads))
-        self.assertEqual(statuses, {"local": [200] * 20, "nitro": [200] * 20})
+        self.assertEqual(statuses, {"local": [200] * 20, "nitro": [200] * 20, "flood": [(401, b"")] * 160})
         self.assertLessEqual(len(h.server._peers), 8)
         self.assertEqual(h.server.counts["crashes"], 0)
 

@@ -148,6 +148,11 @@ def _quiet(_line):
     pass
 
 
+def _finite(value):
+    """A plain int or float below 1e9 seconds, not NaN (bool and other subclasses refused): 10**400 overflows now+lock and sleep."""
+    return type(value) in (int, float) and abs(value) < 1e9
+
+
 def _head(head):
     """(method, target, headers) from the request head; header names lowercased, duplicates refused."""
     try:
@@ -179,6 +184,10 @@ class Server:
                  blob_limit=BLOB_LIMIT, max_connections=MAX_CONNECTIONS, clock=time.time,
                  monotonic=time.monotonic, sleep=time.sleep, socket_factory=_tcp, log=_quiet, poll=POLL,
                  outbox=None):
+        # AUD3R-S1-PSFIX: a bad guard number would turn 401+delay+tally into a 500 or switch the cap/lockout off
+        if type(max_peers) is not int or max_peers < 1 or type(max_failures) is not int or max_failures < 1 \
+                or not _finite(lock_seconds) or lock_seconds < 1 or not _finite(auth_delay) or auth_delay < 0:
+            raise TypeError("max_peers, max_failures, lock_seconds or auth_delay")  # serve() -> Refusal("options")
         self._service, self._registry, self._sink, self._local = service, registry, blob_sink, local_device
         self._outbox = outbox  # SPEAKBLOB0: None answers every outbox path 404
         self.address, self.port, self._interfaces, self._allowed = bind, port_number, interfaces, allowed
