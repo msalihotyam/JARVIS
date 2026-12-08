@@ -661,7 +661,7 @@ class Worker:
     def _held(self, folder):
         """Yields True while an open handle holds folder and its final path is the real folder under root.
         On Windows the handle is shared without DELETE, so the folder cannot be renamed or swapped for a
-        junction while it is held (n6_root's pattern); elsewhere the final path check still refuses a link."""
+        junction while it is held; elsewhere the final path check still refuses a link."""
         fd = None
         try:
             if os.name == "nt":
