@@ -27,6 +27,7 @@ READ_TIMEOUT = 10.0
 AUTH_DELAY = 0.25  # every 401 waits the same
 MAX_FAILURES = 5  # per peer address, then LOCK_SECONDS of 401 without a registry check
 LOCK_SECONDS = 300.0
+MAX_PEERS = 256  # failure entries kept; a new peer at the cap drops expired lockouts first, then the oldest entry
 BLOB_LIMIT = 8 * 1024 * 1024
 RETRY_FIRST, RETRY_MAX = 1.0, 60.0
 POLL = 0.1
@@ -37,6 +38,7 @@ ROUTES = frozenset({("POST", "/pair"), ("GET", "/view"), ("POST", "/command"), (
 JSON_TYPES = frozenset({"application/json", "application/json; charset=utf-8", "application/json;charset=utf-8"})
 BLOB_TYPE = "application/octet-stream"
 _BEARER = "Bearer "
+_CLEAN = (0, float("-inf"))  # no failures, never locked
 _TCHAR = frozenset("abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~")
 _REASONS = {200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found",
             405: "Method Not Allowed", 409: "Conflict", 414: "URI Too Long", 429: "Too Many Requests",
@@ -173,7 +175,7 @@ class Server:
 
     def __init__(self, service, registry, bind, port_number, interfaces, blob_sink, local_device, *,
                  allowed=(TAILSCALE,), view_wait=wire.VIEW_WAIT_SECONDS, auth_delay=AUTH_DELAY,
-                 max_failures=MAX_FAILURES, lock_seconds=LOCK_SECONDS, read_timeout=READ_TIMEOUT,
+                 max_failures=MAX_FAILURES, lock_seconds=LOCK_SECONDS, max_peers=MAX_PEERS, read_timeout=READ_TIMEOUT,
                  blob_limit=BLOB_LIMIT, max_connections=MAX_CONNECTIONS, clock=time.time,
                  monotonic=time.monotonic, sleep=time.sleep, socket_factory=_tcp, log=_quiet, poll=POLL,
                  outbox=None):
@@ -182,13 +184,13 @@ class Server:
         self.address, self.port, self._interfaces, self._allowed = bind, port_number, interfaces, allowed
         self._view_wait, self._auth_delay, self._read_timeout = view_wait, auth_delay, read_timeout
         self._max_failures, self._lock_seconds, self._blob_limit = max_failures, lock_seconds, blob_limit
-        self._max_connections, self._poll = max_connections, poll
+        self._max_connections, self._poll, self._max_peers = max_connections, poll, max_peers
         self._clock, self._monotonic, self._sleep, self._factory, self._log = clock, monotonic, sleep, socket_factory, log
         self._lock = threading.Lock()
         self._view_lock = threading.Lock()
         self._stop = threading.Event()
         self.listening = threading.Event()
-        self._threads, self._active, self._failures, self._locked_until, self._waiters = [], 0, {}, {}, {}
+        self._threads, self._active, self._peers, self._waiters = [], 0, {}, {}  # peer -> [tally, locked until]
         self._version, self._views = 0, {}  # VIEWDEV1: device -> (version, view); _version is the shared tick
         self._boot = hashlib.sha256(f"{time.time_ns()}-{id(self)}".encode("ascii")).hexdigest()[:16]
         self.counts = {"requests": 0, "crashes": 0, "busy": 0, "unauthorized": 0, "bind_retries": 0}
@@ -438,16 +440,21 @@ class Server:
 
     def _is_locked(self, peer):
         with self._lock:
-            return self._locked_until.get(peer, float("-inf")) > self._monotonic()
+            return self._peers.get(peer, _CLEAN)[1] > self._monotonic()
 
     def _fail(self, peer):
         """Count one failure for peer, lock it out past max_failures, wait the fixed delay, answer 401."""
         with self._lock:
-            # shortcut: failure tallies per peer are unbounded, cap them when peers are not limited to the tailnet
-            tally = self._failures.get(peer, 0) + 1
-            self._failures[peer] = tally
-            if tally >= self._max_failures:
-                self._locked_until[peer], self._failures[peer] = self._monotonic() + self._lock_seconds, 0
+            now = self._monotonic()
+            if peer not in self._peers and len(self._peers) >= self._max_peers:
+                for old in [p for p, (_, until) in self._peers.items() if float("-inf") < until <= now]:
+                    del self._peers[old]  # expired lockouts go first
+                if self._peers and len(self._peers) >= self._max_peers:
+                    del self._peers[next(iter(self._peers))]  # then the oldest entry (first seen)
+            entry = self._peers.setdefault(peer, list(_CLEAN))
+            entry[0] += 1
+            if entry[0] >= self._max_failures:
+                entry[:] = [0, now + self._lock_seconds]
             self.counts["unauthorized"] += 1
         self._sleep(self._auth_delay)
         raise _Bad(wire.STATUS_UNAUTHORIZED)
@@ -467,7 +474,8 @@ class Server:
         if type(found) is not str or (self._local is not None and found == self._local and peer != LOOPBACK):
             self._fail(peer)  # the local window's key is only good from 127.0.0.1
         with self._lock:
-            self._failures.pop(peer, None)
+            if self._peers.get(peer, _CLEAN)[1] <= self._monotonic():
+                self._peers.pop(peer, None)  # a lock a racing request set meanwhile stays
         return found
 
     def _pair(self, conn, deadline, headers, rest, peer):

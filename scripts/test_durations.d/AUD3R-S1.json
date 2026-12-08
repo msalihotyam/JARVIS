@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_net_server.AuthTests": 1.0,
+    "tests.test_face_net_server.BindTests": 1.1,
+    "tests.test_face_net_server.PeerMapTests": 1.0,
+    "tests.test_face_net_server.RequestMatrixTests": 1.0,
+    "tests.test_face_net_server.RouteTests": 3.2,
+    "tests.test_face_net_server.SocketTests": 1.0,
+    "tests.test_face_net_server.StaticTests": 1.0,
+    "tests.test_face_net_server.WaiterTests": 1.0
+  }
+}
