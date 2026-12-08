@@ -104,6 +104,27 @@ class Sources:
             self._sent.discard(job_id)
             self._cancelled.discard(job_id)
 
+    def recovered(self, roots):
+        """UNKVIS2R2: one terminal "unknown_outcome" brain_turn row per {turn: root} that startup
+        recovery read; never through the engine, never stoppable, an id already held is kept.
+        The count added, or Refused."""
+        if type(roots) is not dict:
+            return Refused("bad roots")
+        now = self._now()
+        if now is None:
+            return Refused("clock_error")
+        added = 0
+        with self._lock:
+            for turn, root in list(roots.items())[:jr.DONE_LIMIT]:
+                if not turn_jobs.turn_ok(turn) or type(root) is not str or root in self._jobs:
+                    continue
+                job = jr.make_unknown_outcome(root, "brain_turn", title("Tur " + turn[6:], "brain_turn"), now, now)
+                if type(job) is jr.Job:
+                    self._jobs[root] = job
+                    added += 1
+            self._prune()
+        return added
+
     def end(self, job_id, ok):
         """The job ended on its own: done/failed, or stopped when a stop reached it."""
         now = self._now()

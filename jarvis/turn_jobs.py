@@ -163,7 +163,7 @@ def turn_state(talk_state, turn):
         return UNKNOWN
 
 
-def recover_at_start(log, inbox, talk_state, live, *, window=100):
+def recover_at_start(log, inbox, talk_state, live, *, window=100, roots=None):
     """RECOVERWIRE1R: once at service start, before the core takes a command.
 
     Unanswered turns of the last `window` record turns: a stopped root or unreadable marks or
@@ -171,14 +171,16 @@ def recover_at_start(log, inbox, talk_state, live, *, window=100):
     only while live (a phone turn never: its answer would go to the phone), else a "half"
     note. The note is a system line {"key","who","note","turn","result"}: never a reply line,
     so the phone copy drops it; first-wins keys make a second start write nothing.
-    [(turn, result)] for the notes written, or Refused; never raises."""
+    [(turn, result)] for the notes written, or Refused; never raises.
+    UNKVIS2R2: a dict `roots` also gets {turn: root} for each UNKNOWN turn whose own link
+    line is readable; a turn without a readable link gets no entry (it stays a note)."""
     try:
-        return _recover_at_start(log, inbox, talk_state, live, window)
+        return _recover_at_start(log, inbox, talk_state, live, window, roots)
     except Exception:
         return Refused("io")
 
 
-def _recover_at_start(log, inbox, talk_state, live, window):
+def _recover_at_start(log, inbox, talk_state, live, window, roots=None):
     raw = log.read()
     if type(raw) is not list or len(raw) > tb.LOG_CAP:
         return Refused("bad log")
@@ -218,4 +220,22 @@ def _recover_at_start(log, inbox, talk_state, live, window):
         key = NOTE_KEY + turn[6:]
         log.append(key, {"key": key, "who": "jarvis", "note": "recover", "turn": turn, "result": result})
         out.append((turn, result))
+    if type(roots) is dict:
+        roots.update(unknown_roots(talk_state, out))
     return out
+
+
+def unknown_roots(talk_state, results):
+    """UNKVIS2R2: {turn: root} for each UNKNOWN turn of recover_at_start's results whose own link
+    line is readable; {} when the link file is unreadable or any root is one recovery cannot name."""
+    try:
+        got = FileTurnLinks(talk_state)._read()
+        if isinstance(got, Refused) or type(results) is not list:
+            return {}
+        links, bad = got[:2]
+        if not all(talk_recover._job_ok(root) for root in links.values()):
+            return {}  # recovery fails closed for every turn here, so no row either
+        return {t: links[t] for t, r in (i for i in results if type(i) is tuple and len(i) == 2)
+                if r == UNKNOWN and turn_ok(t) and t not in bad and t in links}
+    except Exception:
+        return {}

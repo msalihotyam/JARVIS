@@ -256,6 +256,10 @@ class Host:
                 done = None
             if type(done) is not list:
                 say("kurtarma: atlandı")
+            elif jobs is not None:  # UNKVIS2R2: UNKNOWN turns with a readable link -> "unknown_outcome" rows
+                roots = job_sources.turn_jobs.unknown_roots(talk / "state", done)
+                if roots:
+                    jobs.recovered(roots)
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             files = file_blobs.FileBlobs()  # ATTINTAKE1R: one store, filled by the sink and taken by the service

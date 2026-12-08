@@ -14,6 +14,7 @@ _STATE_TEXT = {
     "stop_failed": "durdurulamadı",
     "done": "bitti",
     "failed": "başarısız",
+    "unknown_outcome": "Sonuç bilinmiyor",  # UNKVIS2R2: startup recovery could not tell how the turn ended
 }
 _REASON_LIMIT = 80
 

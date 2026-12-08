@@ -47,7 +47,8 @@ class FakeStore:
 class KindAndStateTests(unittest.TestCase):
     def test_enums_are_exact(self):  # A1, A2
         self.assertEqual(jr.KINDS, ("brain_turn", "speech", "dictation", "phone_media", "send_to_phone", "conveyor_slice"))
-        self.assertEqual(jr.STATES, ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed"))
+        self.assertEqual(jr.STATES, ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed",
+                                     "unknown_outcome"))
         for kind in jr.KINDS:
             self.assertIsInstance(made(kind=kind), jr.Job)
 

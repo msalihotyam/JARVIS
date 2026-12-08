@@ -60,7 +60,7 @@ def is_canonical_topics(value) -> bool:
     return pane_values.is_canonical_topics(value) and _floatless(value)
 
 
-_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız"})
+_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor"})
 _JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
 JOB_RUNNING_CAP = 200  # FACEJOBS1: the service shows at most this many running jobs and counts the rest as skipped
 

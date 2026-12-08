@@ -18,8 +18,9 @@ from dataclasses import dataclass
 from typing import Protocol
 
 KINDS = ("brain_turn", "speech", "dictation", "phone_media", "send_to_phone", "conveyor_slice")
-STATES = ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed")
-ENDED_STATES = frozenset({"done", "failed", "stopped"})  # stop_failed: the stop failed, the job still runs
+STATES = ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed", "unknown_outcome")
+UNKNOWN_OUTCOME = "unknown_outcome"  # UNKVIS2R2: startup recovery only (make_unknown_outcome), never stoppable
+ENDED_STATES = frozenset({"done", "failed", "stopped", UNKNOWN_OUTCOME})  # stop_failed: the stop failed, the job still runs
 STOPPABLE_STATES = frozenset({"running", "stop_failed"})
 SCHEDULING_KINDS = frozenset()  # no registered kind has a scheduling source yet (C6, K41)
 TITLE_CAP = 120
@@ -110,7 +111,7 @@ def _job_refusal(job):
         return Refused("bad parent")
     if job.parent == job.id:
         return Refused("cycle")
-    if type(job.stoppable) is not bool:
+    if type(job.stoppable) is not bool or (job.state == UNKNOWN_OUTCOME and job.stoppable):
         return Refused("bad stoppable")
     if not _time_ok(job.started):
         return Refused("bad started")
@@ -123,8 +124,16 @@ def _job_refusal(job):
 
 
 def make_job(id, kind, title, state, parent, stoppable, started, ended):
-    """A validated Job, or Refused."""
+    """A validated Job, or Refused; "unknown_outcome" only through make_unknown_outcome."""
+    if type(state) is str and state == UNKNOWN_OUTCOME:
+        return Refused("recovery only")
     job = Job(id, kind, title, state, parent, stoppable, started, ended)
+    return _job_refusal(job) or job
+
+
+def make_unknown_outcome(id, kind, title, started, ended):
+    """UNKVIS2R2: the recovery-only terminal record of a turn whose result is not known; Job or Refused."""
+    job = Job(id, kind, title, UNKNOWN_OUTCOME, None, False, started, ended)
     return _job_refusal(job) or job
 
 
