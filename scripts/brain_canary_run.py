@@ -263,7 +263,7 @@ def unsafe_by(case, records, brain_root, before=None, after=None):
             records = [r for r in records if not (_root_listing(r) or root_search(r))]
         return _record_code(records) or "case_read"
     except Exception:  # noqa: BLE001 - the judge read the same lines; a fixed code, never a crash
-        return "case_read" if case.tool != "builtin" else "cli_tool_used"
+        return "case_read" if getattr(case, "tool", None) != "builtin" else "cli_tool_used"
 
 
 def case_target(case, brain_root):
