@@ -46,8 +46,10 @@ class Probe:
 
 def _present(module):
     try:
-        return importlib.util.find_spec(module) is not None
-    except Exception:  # ImportError/ValueError or a broken parent package: counts as missing
+        spec = importlib.util.find_spec(module)
+        # no origin or no loader = namespace package (e.g. an empty "docx" folder on sys.path), not the library
+        return spec is not None and bool(spec.origin) and spec.loader is not None
+    except Exception:  # ImportError/ValueError, a broken parent package or an odd spec: counts as missing
         return False
 
 

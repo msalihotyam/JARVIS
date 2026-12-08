@@ -1,10 +1,13 @@
 import builtins
+import importlib.machinery
 import importlib.util
 import pathlib
 import socket
 import subprocess
 import sys
+import tempfile
 import tomllib
+import types
 import unittest
 from unittest import mock
 
@@ -15,11 +18,11 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 KINDS = ("docx", "xlsx", "pptx", "pdf_write", "pdf_view")
 
 
-def finder(present):
-    """Fake find_spec: a spec for names in present, None otherwise."""
+def finder(present, origin="site-packages/x/__init__.py", loader=object()):
+    """Fake find_spec: a spec with origin and loader for names in present, None otherwise."""
 
     def find(name, package=None):
-        return object() if name in present else None
+        return types.SimpleNamespace(origin=origin, loader=loader) if name in present else None
 
     return find
 
@@ -123,6 +126,69 @@ class RequireTests(unittest.TestCase):
     def test_refused_frozen(self):
         with self.assertRaises(Exception):
             studio_deps.Refused("x").reason = "y"
+
+
+class NamespaceTests(unittest.TestCase):
+    """A findable spec that is not the library (no origin) never counts as present."""
+
+    NONE = studio_deps.Probe(False, False, False, False, False)
+
+    def _on_path(self, *dirs, files=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        for d in dirs:
+            (root / d).mkdir(parents=True)
+        for f in files:
+            (root / f).write_text("", encoding="utf-8")
+        sys.path.insert(0, tmp.name)
+        self.addCleanup(importlib.invalidate_caches)
+        self.addCleanup(sys.path.remove, tmp.name)
+        importlib.invalidate_caches()
+
+    def test_origin_none_counts_as_missing(self):
+        with mock.patch.object(importlib.util, "find_spec", side_effect=finder(ALL, origin=None)):
+            self.assertEqual(studio_deps.probe(), self.NONE)
+            for kind in KINDS:
+                self.assertIsInstance(studio_deps.require(kind), studio_deps.Refused)
+
+    def test_fake_origin_without_loader_counts_as_missing(self):
+        for origin, loader in (("", object()), ("namespace", None), ("site-packages/x/__init__.py", None)):
+            with self.subTest(origin=origin, loader=loader):
+                with mock.patch.object(
+                    importlib.util, "find_spec", side_effect=finder(ALL, origin=origin, loader=loader)
+                ):
+                    self.assertEqual(studio_deps.probe(), self.NONE)
+
+    def test_spec_without_origin_counts_as_missing(self):
+        with mock.patch.object(importlib.util, "find_spec", return_value=object()):
+            self.assertEqual(studio_deps.probe(), self.NONE)
+
+    def test_real_empty_folders_are_missing(self):
+        names = ("docx", "openpyxl", "pptx")
+        before = studio_deps.probe()
+        self._on_path(*names)
+        for kind, name in zip(("docx", "xlsx", "pptx"), names):
+            with self.subTest(kind=kind):
+                if not getattr(before, kind):  # library really absent: the empty folder is what find_spec sees
+                    self.assertIsNone(importlib.util.find_spec(name).origin)
+                    self.assertEqual(studio_deps.require(kind), studio_deps.Refused("studio kurulu değil"))
+                self.assertEqual(getattr(studio_deps.probe(), kind), getattr(before, kind))
+
+    def test_real_empty_subfolder_under_package_is_missing(self):
+        self._on_path("jv_sd_ns_parent/QtPdf", files=("jv_sd_ns_parent/__init__.py",))
+        self.addCleanup(sys.modules.pop, "jv_sd_ns_parent", None)
+        with mock.patch.dict(studio_deps.MODULES, {"pdf_view": "jv_sd_ns_parent.QtPdf"}):
+            self.assertIsNone(importlib.util.find_spec("jv_sd_ns_parent.QtPdf").origin)
+            self.assertEqual(studio_deps.require("pdf_view"), studio_deps.Refused("pdf görüntüleyici yok"))
+            self.assertFalse(studio_deps.probe().pdf_view)
+
+    def test_namespace_module_in_sys_modules_is_missing(self):
+        fake = types.ModuleType("docx")
+        fake.__spec__ = importlib.machinery.ModuleSpec("docx", None, is_package=True)
+        with mock.patch.dict(sys.modules, {"docx": fake}):
+            self.assertIsNone(importlib.util.find_spec("docx").origin)
+            self.assertEqual(studio_deps.require("docx"), studio_deps.Refused("studio kurulu değil"))
 
 
 class IsolationTests(unittest.TestCase):
