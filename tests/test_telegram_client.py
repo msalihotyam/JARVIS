@@ -527,3 +527,33 @@ class ClientSafetyTests(unittest.TestCase):
         for leak in (marker, TOKEN, SECRET, "api.telegram.org", "setWebhook"):
             self.assertNotIn(leak, text)
         self.assertTrue(all(r.exc_info is None for r in logs.records))
+
+
+class PressRestartTests(unittest.TestCase):
+    """TGPRESSRESTART1: a press held behind an unacked text survives an inbox rebuild with one decision."""
+
+    def test_press_held_behind_unacked_text_decides_once_after_rebuild(self):
+        from tests import test_talk_tg_card_in as cards  # fake bot client, reference decider (keyed log)
+        from tests.test_talk_tg_in import Store, text
+
+        core = cards.Core()  # outlives the inbox, as the core's keyed log outlives a service restart
+        cid = core.card()
+        batch = [text(10), cards.press(11, cid + ":a")]  # update {"update_id", "callback_query"} as parsed today
+        store = Store()
+        first = cards.Client(batch)
+        self.assertEqual([i["id"] for i in cards.box(first, core, store=store).take(10)], ["tg.10"])
+        self.assertEqual((core.decisions, store.offset, store.saves), (1, 0, []))  # tg.10 unacked: 11 is held
+        decided = core.status(cid)
+
+        second = cards.Client(batch)  # service restart: a new inbox with a fresh pressed set, same offset
+        again = cards.box(second, core, store=store)
+        self.assertEqual([i["id"] for i in again.take(10)], ["tg.10"])
+        self.assertEqual(second.sent("getUpdates")[0]["offset"], 0)  # Telegram replays update 11
+        self.assertEqual([c["id"] for c in core.calls], ["tg.11", "tg.11"])  # the port sees it twice...
+        self.assertEqual(core.decisions, 1)  # ...the decide effect happens once
+        self.assertEqual(core.status(cid), decided)
+        self.assertEqual(second.sent("sendMessage"), [])
+        self.assertEqual([a["text"] for a in second.sent("answerCallbackQuery")], [cards.tti.STALE])
+        self.assertEqual(again.counts.get("button_stale"), 1)
+        self.assertTrue(again.ack("tg.10"))
+        self.assertEqual(store.offset, 12)
