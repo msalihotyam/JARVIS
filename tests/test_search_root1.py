@@ -126,6 +126,35 @@ class SearchRootTests(TempRoot):
                 self.assertNotIn("needle out", json.dumps(reply))
 
 
+class Lenient:
+    """Tools that would answer any search: the Session alone must keep "ok" + "" for the root."""
+
+    def search(self, query, path):
+        return "notes/a.md:1: needle here"
+
+
+class SessionGuardTests(TempRoot):
+    def setUp(self):
+        super().setUp()
+        self.tools = Lenient()
+
+    def test_a_path_the_record_drops_is_refused_even_when_the_tools_answer(self):
+        def check(path):
+            outcome, reason, target, reply = self.search(path)
+            self.assertEqual((outcome, reason, target), ("refused", "form", ""))
+            self.assertNotIn("needle", json.dumps(reply))
+
+        each(self, REFUSED, check)
+
+    def test_root_forms_and_allowed_paths_still_answer(self):
+        for path in ROOT_FORMS + ALLOWED:
+            with self.subTest(path="omitted" if path is OMITTED else path):
+                outcome, reason, target, reply = self.search(path)
+                self.assertEqual((outcome, reason), ("ok", ""))
+                self.assertEqual(target, "" if path in ROOT_FORMS else path)
+                self.assertIn("needle", json.dumps(reply))
+
+
 class B05RecordTests(TempRoot):
     def test_the_b05_record_is_reproduced(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -316,6 +316,8 @@ class Session:
                 out = getattr(self._tools, name)(args["path"])
         except Exception:  # RecursionError included; no exception text or path echoed
             return _result(rid, self._fail("tool_failed"))
+        if name == "search" and type(out) is str and args.get("path", "") != "" and _record_target(args["path"]) == "":
+            out = Refused("form")  # K81: a search recorded "ok" with target "" only ever means the root
         if isinstance(out, Refused):
             return _result(rid, self._refuse(out))
         if type(out) is not str:
