@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 from datetime import datetime, timezone
@@ -27,6 +28,9 @@ MAX_RECEIPTS = 20
 MAX_LANES_CAP = 8  # conveyor.MAX_LANES_CAP
 WINDOW = "pencere:"  # first word of a PAUSE the window wrote; resume removes only these
 USAGE_STOP = 95
+MAX_LEDGER_BYTES = 1 << 20  # the board reads the same tail (conveyor_board.CTL_TAIL_BYTES)
+INTERRUPTED = "interrupted"  # receipt reason: an apply started but its receipt never landed
+_TORN_ID = re.compile(rb'"id":"([0-9a-f]{32})"')
 _BOM = b"\xef\xbb\xbf"
 _BIN = getattr(os, "O_BINARY", 0)
 
@@ -218,23 +222,43 @@ def _read(folder, name):
         return None, "unreadable"
 
 
-def _ledger(path):
-    """Ledger records, [] when absent; None when unreadable (then nothing is applied)."""
+def _scan(path):
+    """(records, torn ids, bad line count, ends with a newline) | None when unreadable or over the cap.
+
+    A line that is not a JSON object with a str id (torn by a crash, bad UTF-8, hostile) is counted;
+    any request id inside it still counts as seen, never as new.
+    """
     try:
-        lines = path.read_bytes().decode("utf-8", "replace").splitlines()
+        fd = os.open(path, os.O_RDONLY | _BIN)
     except FileNotFoundError:
-        return []
+        return [], set(), 0, True
     except OSError:
         return None
-    out = []
-    for line in lines:
+    try:
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(MAX_LEDGER_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > MAX_LEDGER_BYTES:
+        return None  # nothing the conveyor writes gets this big: fail closed
+    out, torn, bad = [], set(), 0
+    for line in data.splitlines():
         try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
+            rec = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            rec = None
         if isinstance(rec, dict) and isinstance(rec.get("id"), str):
             out.append(rec)
-    return out
+        elif line.strip():
+            bad += 1
+            torn.update(m.decode("ascii") for m in _TORN_ID.findall(line))
+    return out, torn, bad, not data or data.endswith(b"\n")
+
+
+def _ledger(path):
+    """Ledger records, [] when absent; None when unreadable (then nothing is applied)."""
+    scan = _scan(path)
+    return None if scan is None else scan[0]
 
 
 def tick(root, now, gates, *, queued=lambda sid: True, stop=None):
@@ -263,12 +287,17 @@ def _tick(root, now, gates, queued, stop=None):
     if not names:
         return []
     ledger = root / "build" / "conveyor" / "ctl_seen.jsonl"
-    seen = _ledger(ledger)
-    if seen is None:
+    scan = _scan(ledger)
+    if scan is None:
         return []
-    done = {r["id"] for r in seen}
+    seen, torn, _bad, clean = scan
+    final = {r["id"] for r in seen if r.get("result") in ("applied", "refused")}
+    acts = {r["id"]: r.get("action") for r in seen}
+    # seen but never receipted: the apply may have run before a crash, so it never runs again
+    pending = list(dict.fromkeys([r["id"] for r in seen if r["id"] not in final] + sorted(torn - final)))
+    done = set(acts) | torn
     todo = sorted(n for n in names if n[1][:-5] not in done)[:MAX_PER_ROUND]
-    if not todo:
+    if not todo and not pending:
         return []
     refused, parsed = [], []
     for mtime, name in todo:
@@ -285,25 +314,44 @@ def _tick(root, now, gates, queued, stop=None):
             refused.append((stem, req.action, "id_mismatch"))
         else:
             parsed.append((req.created, mtime, name, req))
-    out = []
+    out, wrote, lead = [], [], b"" if clean else b"\n"  # a torn tail never glues onto the next record
     ledger.parent.mkdir(parents=True, exist_ok=True)
+
+    def put(rec):  # an OSError propagates: then nothing after it is applied
+        nonlocal lead
+        with open(ledger, "ab") as f:
+            f.write(lead + (json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        lead = b""
+        wrote.append(rec)
+
+    for stem in pending[:MAX_PER_ROUND]:
+        action = acts.get(stem)
+        rec = {"id": stem, "action": action if isinstance(action, str) and action in conv_request.ACTIONS else None,
+               "result": "refused", "reason": INTERRUPTED, "at": _at(now)}
+        put(rec)
+        out.append(rec)
     for stem, action, why in refused + [(r.id, r, None) for *_, r in sorted(parsed, key=lambda t: t[:3])]:
         if why is None:
             req, action = action, action.action
+            put({"id": stem, "action": action, "result": "applying", "reason": None, "at": _at(now)})
             try:
                 why = _apply(req, root, gates, queued, stop)
             except Exception:
                 why = "io"
         rec = {"id": stem, "action": action, "result": "refused" if why else "applied", "reason": why,
                "at": _at(now)}
-        # shortcut: a crash between apply and this append re-applies the request next round (idempotent but prio)
-        with open(ledger, "ab") as f:
-            f.write((json.dumps(rec, separators=(",", ":")) + "\n").encode("utf-8"))
+        put(rec)
         out.append(rec)
-    seen += out
-    if len(seen) > MAX_SEEN:
-        # shortcut: an id trimmed out of the ledger is receipted again if its file is still there (>MAX_SEEN later)
-        _put(ledger, "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in seen[-MAX_SEEN:]).encode("utf-8"))
+    seen += wrote
+    if len(seen) > MAX_SEEN and len(pending) <= MAX_PER_ROUND:  # torn ids left unreceipted would be lost
+        last = {r["id"]: i for i, r in enumerate(seen)}  # one record per id: its newest
+        live = {n[:-5] for _, n in names}
+        idx = sorted(last.values())
+        hot = set([i for i in idx if seen[i]["id"] in live][-conv_request.MAX_PENDING:])
+        keep = sorted(hot | set([i for i in idx if i not in hot][-MAX_SEEN:]))  # overflow live ids share MAX_SEEN
+        _put(ledger, "".join(json.dumps(seen[i], separators=(",", ":")) + "\n" for i in keep).encode("utf-8"))
     return out
 
 

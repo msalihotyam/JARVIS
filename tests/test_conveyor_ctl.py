@@ -235,7 +235,13 @@ class CtlTests(unittest.TestCase):
             self.req("pause")
         with mock.patch.object(ctl, "MAX_SEEN", 3):
             self.assertEqual(len(self.tick()), 5)
-        self.assertEqual(len((self.base / "ctl_seen.jsonl").read_bytes().splitlines()), 3)
+            # CTLIDEMP1: live request files keep their ids; gone files trim to MAX_SEEN
+            self.assertEqual(len((self.base / "ctl_seen.jsonl").read_bytes().splitlines()), 5)
+            for p in self.folder.iterdir():
+                p.unlink()
+            self.req("pause")
+            self.assertEqual(len(self.tick()), 1)
+        self.assertEqual(len((self.base / "ctl_seen.jsonl").read_bytes().splitlines()), 3 + 1)
 
     # CONVCTLAPPLY1-PS: acceptance items 5 and 6, one named test each
 

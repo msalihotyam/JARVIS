@@ -1,0 +1,7 @@
+{"version": 1, "classes": {
+  "tests.test_conveyor_ctl.CtlTests": 2.8,
+  "tests.test_conveyor_ctl.StopSliceTests": 1.2,
+  "tests.test_ctl_idempotent.IdempotentTests": 1.0,
+  "tests.test_ctl_idempotent.LedgerTests": 1.6,
+  "tests.test_ctl_idempotent.BoundaryTests": 1.0
+}}
