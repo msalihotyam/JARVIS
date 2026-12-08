@@ -2,12 +2,14 @@
 
 Fakes and temp dirs only: no network, no Telegram call, never data/jarvis.db or the real talk/ folder.
 """
+import os
 import threading
 import unittest
 from types import SimpleNamespace as NS
 
-from jarvis import telegram_client, talk_tg_media_work as work
-from tests import adversarial
+from jarvis import telegram_client, talk_tg_media_work as work, talk_tg_wire
+from jarvis.face import local_service
+from tests import adversarial, test_talk_tg_wire as tw
 from tests.test_talk_tg_media_work import Base, Client, Cursor, doc
 
 NOTICE = ("talk", "state", "tg_media_notice")
@@ -75,6 +77,7 @@ class StopRaceTest(Base):
         w._q = Proxy(self.q, on_move)
         w.step()
         stopper[0].join(10)
+        self.assertTrue(gate.contended.is_set())  # stop() really reached the gate while the move held it
         self.assertEqual(seen, [False])  # the stop flag could not flip between the check and the move
         self.assertTrue(w._stop.is_set())
         self.assertEqual(self.q.get(1).state, "failed")
@@ -208,14 +211,14 @@ class PagingTest(unittest.TestCase):
 
 
 class NoticeTest(Base):
-    def fail_unsent(self):
-        self.q.put(1, doc(1))
+    def fail_unsent(self, uid=1):
+        self.q.put(uid, doc(uid))
         self.lines = Raising()
         w = self.worker(Client(down=telegram_client.Failed("timeout")))
         self.lines = []
         w.step()
         self.assertEqual(w.counts["line_errors"], 1)
-        self.assertEqual(self.left(*NOTICE), ["1"])
+        self.assertEqual(self.left(*NOTICE), [str(uid)])
 
     def test_an_unsent_line_is_sent_once_by_the_next_start(self):  # P4 (F9)
         self.fail_unsent()
@@ -272,6 +275,108 @@ class NoticeTest(Base):
         self.assertEqual(self.lines, [])
         adversarial.each(self, ["01", "5.txt", "٥", "1" * 20, "+5", "5", "6"],
                          lambda name: self.assertTrue((folder / name).exists()))
+
+    def test_junk_names_do_not_hide_a_mark(self):  # TGMEDIAPOL2RFIX2 F3: only valid names count toward the cap
+        self.fail_unsent()
+        folder = self.root.joinpath(*NOTICE)
+        for i in range(250):  # padded names sort before "1" and are never marks
+            (folder / ("0%03d" % i)).write_bytes(b"")
+        self.worker().step()
+        self.assertEqual(self.lines, [work.FILE_LINE])
+        self.assertEqual(len(self.left(*NOTICE)), 250)
+
+    def test_valid_names_of_the_wrong_type_do_not_hide_a_mark(self):  # F3: a folder or full file is not a mark
+        self.fail_unsent(999)
+        folder = self.root.joinpath(*NOTICE)
+        for i in range(1, 201):  # "1".."200" list before "999"
+            if i % 2:
+                (folder / str(i)).mkdir()
+            else:
+                (folder / str(i)).write_bytes(b"x")
+        self.worker().step()
+        self.assertEqual(self.lines, [work.FILE_LINE])
+        self.assertNotIn("999", self.left(*NOTICE))
+        self.assertEqual(len(self.left(*NOTICE)), 200)
+
+
+class WiredSendTest(Base):
+    """The worker's send as talk_tg_wire builds it: a mark is cleared only when Telegram answered Ok (F1)."""
+
+    def wired(self, answer, halted=False):
+        made, halt, root = [], threading.Event(), self.root / "wired"
+        (root / "talk" / "state").mkdir(parents=True)
+
+        def client(getter, chat):
+            made.append(tw.FakeClient(getter, chat, send=lambda: answer[0]))
+            return made[-1]
+        slot = talk_tg_wire.build(root, tw.cfg(), tw.Reader(), keyed=local_service.KeyedFile, clock=tw.NOW,
+                                  client=client, halt=halt)["tg_inbox"]
+        self.addCleanup(slot.close)
+        if halted:
+            halt.set()
+        return slot._worker._send, made
+
+    def fail(self, send):
+        self.q.put(1, doc(1))
+        w = self.worker(Client(down=telegram_client.Failed("timeout")))
+        w._send = send
+        w.step()
+        return w
+
+    def kept(self, answer):
+        send, made = self.wired([answer])
+        w = self.fail(send)
+        self.assertEqual((w.counts["lines"], w.counts["line_errors"]), (0, 1))
+        self.assertEqual(self.left(*NOTICE), ["1"])
+        self.assertEqual(len(made[0].sends()), 1)
+
+    def test_a_failed_answer_keeps_the_mark(self):
+        self.kept(telegram_client.Failed("timeout"))
+
+    def test_a_refused_answer_keeps_the_mark(self):
+        self.kept(telegram_client.Refused("bad_request"))
+
+    def test_a_stop_time_refusal_keeps_the_mark(self):
+        send, made = self.wired([telegram_client.Ok({})], halted=True)
+        w = self.fail(send)
+        self.assertEqual(w.counts["line_errors"], 1)
+        self.assertEqual(self.left(*NOTICE), ["1"])
+        self.assertEqual(made[0].sends(), [])
+
+    def test_an_ok_answer_clears_the_mark_and_replays_a_kept_one(self):
+        answer = [telegram_client.Refused("bad_request")]
+        send, made = self.wired(answer)
+        self.fail(send)
+        self.assertEqual(self.left(*NOTICE), ["1"])
+        answer[0] = telegram_client.Ok({})
+        w = self.worker()
+        w._send = send
+        w.step()
+        self.assertEqual(w.counts["lines"], 1)
+        self.assertEqual(self.left(*NOTICE), [])
+        self.assertEqual(len(made[0].sends()), 2)
+
+
+@unittest.skipUnless(os.name == "nt", "a junction is a Windows link")
+class SwappedFolderTest(Base):
+    """F2: a mark folder swapped for a junction after the lstat walk is never written or removed through."""
+
+    def test_nothing_is_removed_or_written_through_a_swapped_folder(self):
+        import _winapi
+        outside, folder = self.root / "outside", self.root.joinpath(*NOTICE)
+        outside.mkdir()
+        (outside / "1").write_bytes(b"x")  # _mark would remove and recreate it
+        (outside / "7").write_bytes(b"")  # _replay would remove it: entry 7 is not failed
+        _winapi.CreateJunction(str(outside), str(folder))
+        self.addCleanup(os.rmdir, folder)  # the junction only, before the temp root goes
+        self.q.put(1, doc(1))
+        self.q.put(7, doc(7))
+        w = self.worker(Client(down=telegram_client.Failed("timeout")))
+        w._real = lambda path, make=False: True  # the swap lands after the walk's check
+        w.step()
+        self.assertEqual(self.lines, [work.FILE_LINE])  # unmarked: the line is still sent now
+        self.assertEqual(sorted(os.listdir(outside)), ["1", "7"])
+        self.assertEqual((outside / "1").read_bytes(), b"x")
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ the worker before anything is closed. No public function raises.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import stat
@@ -634,22 +635,56 @@ class Worker:
                 self.counts["line_errors"] += 1
                 return None
             if marked:
-                _remove(mark)
+                with self._held(mark.parent) as held:
+                    if held:  # a folder swapped since the mark is not removed through
+                        _remove(mark)
         return None
 
     def _mark(self, path):
         """Write the empty pending-notice mark at path; True when it is a plain file in the real mark folder."""
         if not self._real(path, make=True):
             return False
-        _remove(path)  # a stale mark of the same entry
+        with self._held(path.parent) as held:
+            if not held:
+                return False  # swapped after the check: nothing is removed or written through it
+            _remove(path)  # a stale mark of the same entry
+            try:
+                fd = os.open(path, _FLAGS)
+            except OSError:
+                return False  # no mark: the line is still sent now, only a crash before it loses it
+            try:
+                return _same(fd, path) and self._inside(fd, path)
+            finally:
+                os.close(fd)
+
+    @contextlib.contextmanager
+    def _held(self, folder):
+        """Yields True while an open handle holds folder and its final path is the real folder under root.
+        On Windows the handle is shared without DELETE, so the folder cannot be renamed or swapped for a
+        junction while it is held (n6_root's pattern); elsewhere the final path check still refuses a link."""
+        fd = None
         try:
-            fd = os.open(path, _FLAGS)
-        except OSError:
-            return False  # no mark: the line is still sent now, only a crash before it loses it
+            if os.name == "nt":
+                import _winapi
+                import msvcrt
+                handle = _winapi.CreateFile(str(folder), 0x1 | 0x80, 0x1 | 0x2, 0, 3, 0x02000000, 0)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+                except OSError:
+                    _winapi.CloseHandle(handle)
+                    raise
+            else:
+                fd = os.open(folder, os.O_RDONLY)
+            want = os.path.join(self._rroot, *folder.relative_to(self._root).parts)
+            final = _final(fd)
+            held = final is not None and os.path.normcase(final) == os.path.normcase(want)
+        except (OSError, ValueError):
+            held = False
         try:
-            return _same(fd, path) and self._inside(fd, path)
+            yield held
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
 
     def _replay(self):
         """Send the line of each failed entry whose mark a crash or a send error left; clear it once sent.
@@ -660,22 +695,27 @@ class Worker:
         folder = self._root.joinpath(*NOTICE_DIR)
         if not self._real(folder / "x"):
             return
-        with _NOTICE:
+        with _NOTICE, self._held(folder) as held:
+            if not held:
+                return  # swapped after the check: nothing is read, sent or removed through it
+            names = []
             try:
                 with os.scandir(folder) as it:
-                    names = [e.name for _, e in zip(range(_NOTICES), it)]
+                    for e in it:  # only valid marks count toward the cap: junk cannot hide a real mark
+                        if not (_UID_RE.fullmatch(e.name) and int(e.name) < 2 ** 63):
+                            continue
+                        try:
+                            st = os.lstat(folder / e.name)
+                        except OSError:
+                            continue
+                        if _is_plain(st) and st.st_size == 0:
+                            names.append(e.name)
+                            if len(names) >= _NOTICES:
+                                break
             except OSError:
                 return
             for name in names:
-                if not _UID_RE.fullmatch(name) or int(name) >= 2 ** 63:
-                    continue
                 path = folder / name
-                try:
-                    st = os.lstat(path)
-                except OSError:
-                    continue
-                if not _is_plain(st) or st.st_size != 0:
-                    continue
                 entry = self._q.get(int(name))
                 state = getattr(entry, "state", None)
                 if state != "failed" or getattr(entry, "reason", None) == "stopped":
