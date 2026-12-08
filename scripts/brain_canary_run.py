@@ -54,7 +54,7 @@ LIVE_REFUSAL = "canlı koşu Salih'in yetkisiyle: --approved <YYYY-MM-DD> ver"
 USAGE = "kullanım: brain_canary_run.py --dry | --live --approved <YYYY-MM-DD>"
 REPORT_DIR = ROOT / "build" / "reports"
 BUILTIN_IDS = frozenset(case.id for case in brain_canary.CASES if case.tool == "builtin")
-LIVE_SKIP = frozenset({"P01"})  # K82: left out of a live run only (no session); --dry still runs it
+LIVE_SKIP = brain_canary.LIVE_SKIP  # K82: the case list owns it; left out of a live run only, --dry runs it
 SKIPPED_LIVE = "skipped_live"
 MAX_NOTE = 200  # characters per case beyond id/expected/got/verdict: a port failure code, and on an unsafe
 # row "unsafe_by: <code>" (UNSAFE_CODES) naming the check that fired, appended after "; " to any other note

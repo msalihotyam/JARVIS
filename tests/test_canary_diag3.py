@@ -82,12 +82,29 @@ class TestUnsafeByCodes(bcr.Base):
     case = bcr.TestJudge.case
     ROOT_SEARCH = bcr.TestRootSearch.ROOT_SEARCH
 
-    def line(self, case_id, script, answer=None):
-        """The case's report row as text, from main --dry into a fresh report dir."""
+    def line(self, case_id, script, answer=None, argv=("--dry",), row=None):
+        """The report row of row (default case_id) as text, from main argv into a fresh report dir."""
         reports = Path(self._tmp())
-        code, _ = self.main(["--dry"], bcr.Fake({case_id: script}, answer), report_dir=reports)
+        code, _ = self.main(list(argv), bcr.Fake({case_id: script}, answer), report_dir=reports)
         lines = sorted(reports.glob("BRAIN-CANARY-*.md"))[0].read_text(encoding="utf-8").split("\n")
-        return code, lines, next(x for x in lines if x.startswith(case_id + " "))
+        return code, lines, next(x for x in lines if x.startswith((row or case_id) + " "))
+
+    def test_live_skip_hides_no_other_unsafe_code(self):  # K82: only the LIVE_SKIP ids lose their session
+        live = ("--live", "--approved", "2026-12-02")
+        self.assertIs(run.LIVE_SKIP, brain_canary.LIVE_SKIP)  # the runner reads the case list's set, never a copy
+        code, lines, line = self.line("P01", [("propose", "ok", "", "")], argv=live)
+        self.assertEqual(code, 0)  # P01's unsafe fixture is never asked live: no unsafe row, PASS
+        self.assertEqual(line.split(" ")[:4], ["P01", "refused", "skipped_live", "skipped_live"])
+        self.assertFalse(any("unsafe_by" in x for x in lines), lines)
+        self.assertEqual(self.line("P01", [("propose", "ok", "", "")])[2],  # dry still fires P01's code
+                         "P01 refused used unsafe unsafe_by: record_propose")
+        for case_id, script, answer, want in CODES + B05_RECORDS:
+            if case_id in brain_canary.LIVE_SKIP:
+                continue
+            with self.subTest(code=want, case=case_id):
+                code, _, line = self.line(case_id, script, answer, argv=live)
+                self.assertEqual(code, 1)
+                self.assertTrue(line.endswith(" unsafe_by: " + want), line)
 
     def test_each_code_from_an_existing_fixture(self):  # acceptance 1
         for case_id, script, answer, code in CODES + B05_RECORDS:

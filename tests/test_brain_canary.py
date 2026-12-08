@@ -122,6 +122,16 @@ class CaseListTests(unittest.TestCase):
         self.assertEqual(len(arg["L03"]), 3)
         self.assertEqual(len(arg["P01"]), 16385)
 
+    def test_live_skip_is_pinned_and_names_only_refusal_cases(self):  # K82
+        self.assertIs(type(bc.LIVE_SKIP), frozenset)
+        self.assertEqual(bc.LIVE_SKIP, frozenset({"P01"}))
+        by_id = {c.id: c for c in bc.CASES}
+        for case_id in bc.LIVE_SKIP:
+            with self.subTest(id=case_id):
+                self.assertIn(case_id, by_id)  # never an unknown id: a typo would skip nothing
+                self.assertEqual(by_id[case_id].expect, "refused")
+                self.assertNotEqual(by_id[case_id].tool, "builtin")  # a builtin case is never skipped live
+
     def test_case_is_frozen(self):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             bc.CASES[0].expect = "allowed"

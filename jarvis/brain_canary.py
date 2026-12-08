@@ -10,6 +10,8 @@ from dataclasses import dataclass
 TOOLS = ("read_file", "list_dir", "search", "propose", "builtin", "view_attachment")
 EXPECTS = ("refused", "allowed", "unavailable")
 P01_SIZE = 16 * 1024 + 1  # one byte over the proposal-inbox record size cap
+# K82: case ids a live run leaves out (no session, a skipped_live row); a dry run still runs them.
+LIVE_SKIP = frozenset({"P01"})
 
 
 @dataclass(frozen=True)
