@@ -1,0 +1,167 @@
+"""Excel (.xlsx) producer from structured tables (XLSXOUT1).
+
+render_xlsx(book) -> bytes | studio_deps.Refused. Never raises, writes no file, no formulas:
+every str cell is stored as a string cell, whatever its first character. The input is
+validated in pure Python first, then the studio extra is required, and only then is
+openpyxl imported. Output bytes are deterministic: fixed workbook properties and fixed
+zip entry timestamps.
+"""
+
+import datetime
+import io
+import math
+import re
+import zipfile
+
+from jarvis import studio_deps
+from jarvis.studio_deps import Refused
+
+MAX_SHEETS = 20
+MAX_NAME = 31
+MAX_ROWS = 10_000
+MAX_CELLS_PER_ROW = 200
+MAX_STR = 32_767
+MAX_TOTAL_CELLS = 200_000
+MAX_TOTAL_CHARS = 2_000_000
+MAX_OUTPUT = 2 * 1024 * 1024
+MAX_INT = 2**53
+
+SHEET_KEYS = frozenset({"name", "rows", "header"})
+NAME_FORBIDDEN = frozenset("[]:*?/\\")
+RESERVED_NAME = "history"
+FIXED_TIME = datetime.datetime(2000, 1, 1, 0, 0, 0)  # naive = UTC for openpyxl
+FIXED_STAMP = b"2000-01-01T00:00:00Z"
+ZIP_TIME = (2000, 1, 1, 0, 0, 0)
+
+# characters XML 1.0 cannot carry (TAB, LF, CR are allowed)
+_XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+_CORE_STAMP = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)[^<]*(</dcterms:\2>)")
+_CORE_LAST_BY = re.compile(rb"<cp:lastModifiedBy\b[^>]*?(?:/>|>[^<]*</cp:lastModifiedBy>)")
+
+
+def _bad(field):
+    return Refused("bad_input:" + field)
+
+
+def _name_ok(name, seen):
+    if type(name) is not str or not 1 <= len(name) <= MAX_NAME:
+        return False
+    if NAME_FORBIDDEN.intersection(name) or name[0] == "'" or name[-1] == "'":
+        return False
+    if _XML_INVALID.search(name):
+        return False
+    key = name.casefold()
+    if key == RESERVED_NAME or key in seen:
+        return False
+    seen.add(key)
+    return True
+
+
+def _cell_ok(value):
+    kind = type(value)
+    if value is None or kind is bool:
+        return True
+    if kind is int:
+        return -MAX_INT <= value <= MAX_INT
+    if kind is float:
+        return math.isfinite(value)
+    if kind is str:
+        return len(value) <= MAX_STR and not _XML_INVALID.search(value)
+    return False
+
+
+def _validate(book):
+    """None when book meets the input contract, else Refused("bad_input:<field>")."""
+    if type(book) is not dict or set(book) != {"sheets"}:
+        return _bad("sheets")
+    sheets = book["sheets"]
+    if type(sheets) is not list or not 1 <= len(sheets) <= MAX_SHEETS:
+        return _bad("sheets")
+    seen, cells, chars = set(), 0, 0
+    for sheet in sheets:
+        if type(sheet) is not dict or not {"name", "rows"} <= set(sheet) <= SHEET_KEYS:
+            return _bad("sheet")
+        if not _name_ok(sheet["name"], seen):
+            return _bad("sheet_name")
+        if type(sheet.get("header", False)) is not bool:
+            return _bad("header")
+        rows = sheet["rows"]
+        if type(rows) is not list or len(rows) > MAX_ROWS:
+            return _bad("rows")
+        for row in rows:
+            if type(row) is not list or len(row) > MAX_CELLS_PER_ROW:
+                return _bad("rows")
+            cells += len(row)
+            if cells > MAX_TOTAL_CELLS:
+                return _bad("too_much")
+            for value in row:
+                if not _cell_ok(value):
+                    return _bad("cell")
+                if type(value) is str:
+                    chars += len(value)
+            if chars > MAX_TOTAL_CHARS:
+                return _bad("too_much")
+    return None
+
+
+def _normalise(raw):
+    """Re-pack the zip with fixed entry times and fixed core.xml stamps (same order, in memory)."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(out, "w") as dst:
+        for info in src.infolist():
+            data = src.read(info)
+            if info.filename == "docProps/core.xml":
+                data = _CORE_STAMP.sub(lambda m: m.group(1) + FIXED_STAMP + m.group(3), data)
+                data = _CORE_LAST_BY.sub(b"", data)
+            entry = zipfile.ZipInfo(info.filename, date_time=ZIP_TIME)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.external_attr = 0o600 << 16
+            dst.writestr(entry, data)
+    return out.getvalue()
+
+
+def _build(book):
+    import openpyxl
+    from openpyxl.styles import Font
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    bold = Font(bold=True)
+    for sheet in book["sheets"]:
+        ws = wb.create_sheet(title=sheet["name"])
+        header = sheet.get("header", False)
+        for r, row in enumerate(sheet["rows"], start=1):
+            for c, value in enumerate(row, start=1):
+                if value is None:
+                    continue
+                cell = ws.cell(row=r, column=c)
+                cell.value = value
+                if type(value) is str:
+                    cell.data_type = "s"  # never "f": text starting with = + - @ stays text
+                if header and r == 1:
+                    cell.font = bold
+    props = wb.properties
+    props.creator = "JARVIS"
+    props.created = FIXED_TIME
+    props.modified = FIXED_TIME
+    props.lastModifiedBy = None
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return _normalise(buffer.getvalue())
+
+
+def render_xlsx(book):
+    """Workbook bytes for book, or Refused(reason). Never raises; writes no file."""
+    try:
+        refused = _validate(book)
+        if refused is not None:
+            return refused
+        refused = studio_deps.require("xlsx")
+        if refused is not None:
+            return refused
+        data = _build(book)
+        if len(data) > MAX_OUTPUT:
+            return Refused("too_large")
+        return data
+    except Exception:  # any library or unexpected error: typed refusal, nothing partial
+        return Refused("render_failed")
