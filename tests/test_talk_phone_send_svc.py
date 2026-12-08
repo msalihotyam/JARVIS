@@ -269,7 +269,8 @@ class PhoneHostTests(unittest.TestCase):
         self.assertIs(local.phone_ready, True)
         self.assertIs(far.phone_ready, True)
         self.assertEqual(self.chip(far, aid).phone, "")
-        self.assertIsNone(self.remote_send(h, key, aid))
+        self.assertEqual(type(host._service.send({"name": "attachment_to_phone", "attachment_id": aid},
+                                                 device=port.LOCAL_DEVICE)), port.Command)  # ATTOWN1: owner sends
         self.assertTrue(self.client.entered.wait(5))
         self.assertEqual(self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone, "sending")
         self.assertEqual(self.chip(self.remote_view(h, key)[0], aid).phone, "sending")
@@ -295,7 +296,7 @@ class PhoneHostTests(unittest.TestCase):
         self.assertIsNotNone(self.chip(self.remote_view(h, key)[0], aid))
         got = host._service.send({"name": "attachment_to_phone", "attachment_id": aid}, device=port.LOCAL_DEVICE)
         self.assertEqual(getattr(got, "reason", None), "not_pc")
-        self.assertEqual(getattr(self.remote_send(h, key, aid), "reason", None), "not_pc")
+        self.assertEqual(getattr(self.remote_send(h, key, aid), "reason", None), "not_owner")  # ATTOWN1
         self.assertEqual(self.client.calls, [])
         self.assertEqual([r for r in self.log.rows if str(r.get("key", "")).startswith(talk_tg_wire.PHONE_KEY)], [])
         self.assertEqual(host._attach.get(aid).phone, "")
@@ -303,8 +304,8 @@ class PhoneHostTests(unittest.TestCase):
     def test_local_window_image_goes_as_photo(self):
         host, _root = self.host()
         aid = self.sent_chip(host, name="shot.png", data=b"\x89PNG\r\n\x1a\n" + bytes(8))
-        h, key = self.remote(host)
-        self.assertIsNone(self.remote_send(h, key, aid))
+        self.assertEqual(type(host._service.send({"name": "attachment_to_phone", "attachment_id": aid},
+                                                 device=port.LOCAL_DEVICE)), port.Command)  # ATTOWN1: owner sends
         self.assertTrue(until(lambda: host._attach.get(aid).phone == "sent"))
         self.assertEqual([c[0] for c in self.client.calls], ["sendPhoto"])
 
@@ -348,9 +349,8 @@ class PhoneHostTests(unittest.TestCase):
             t.join(10)
         self.client.go.set()
         self.assertTrue(until(lambda: host._attach.get(aid).phone == "sent"))
-        refused = [g for g in got.values() if type(g) is port.Refusal]
-        self.assertEqual(len(refused), 1, got)
-        self.assertIn(refused[0].reason, ("already", "already_on_phone"))
+        self.assertEqual(type(got["local"]), port.Command, got)
+        self.assertEqual(getattr(got["remote"], "reason", None), "not_owner", got)  # ATTOWN1: not the binder
         self.assertEqual(len(self.client.calls), 1)
         self.assertEqual(len([r for r in self.log.rows if r.get("kind") == "attempt"]), 1)
 
@@ -358,7 +358,8 @@ class PhoneHostTests(unittest.TestCase):
         host, _root = self.host(client=Client(answer="boom"))
         aid = self.sent_chip(host)
         h, key = self.remote(host)
-        self.assertIsNone(self.remote_send(h, key, aid))
+        self.assertEqual(type(host._service.send({"name": "attachment_to_phone", "attachment_id": aid},
+                                                 device=port.LOCAL_DEVICE)), port.Command)  # ATTOWN1: owner sends
         self.assertTrue(until(lambda: self.chip(host._service.view(port.LOCAL_DEVICE), aid).phone == "failed"))
         self.assertEqual(self.chip(self.remote_view(h, key)[0], aid).phone, "failed")
         host._service._inner._phone_redraw()
@@ -394,9 +395,10 @@ class PhoneHostTests(unittest.TestCase):
         h, key = self.remote(host)
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            first = self.remote_send(h, key, aid)
+            first = host._service.send({"name": "attachment_to_phone", "attachment_id": aid},
+                                       device=port.LOCAL_DEVICE)  # ATTOWN1: owner sends
             self.assertTrue(until(lambda: host._attach.get(aid).phone == "failed"))
-            refusals = [first, self.remote_send(h, key, "att_" + "0" * 16),
+            refusals = [first, self.remote_send(h, key, aid), self.remote_send(h, key, "att_" + "0" * 16),
                         host._service.send({"name": "attachment_to_phone", "attachment_id": aid}),
                         host._service.send({"name": "attachment_to_phone", "attachment_id": "../" + rel})]
         body = self.remote_view(h, key)[1].decode("utf-8")

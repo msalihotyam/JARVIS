@@ -522,7 +522,7 @@ class LocalService:
         if result.name == "conveyor_control":
             return self._conveyor_control(result, device, shown)
         if result.name == "attachment_to_phone":
-            return self._to_phone(result)
+            return self._to_phone(result, LOCAL_DEVICE if device == "" or device is None else device)
         if result.name in ("show_older", "show_newest"):
             return self._page(result, device)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
@@ -831,11 +831,18 @@ class LocalService:
                       for rec in self._attach.for_entry(entry) or ())
         return Row(**{**{s: getattr(row, s) for s in Row.__slots__}, "chips": chips}) if chips else row
 
-    def _to_phone(self, result):
+    def _to_phone(self, result, device):
         """K39: the claim runs here (index checks, decide, "sending", attempt record); the upload on its own
-        thread, never under _vlock; the command answers at once and the view shows "sending", then the result."""
+        thread, never under _vlock; the command answers at once and the view shows "sending", then the result.
+        ATTOWN1: only the device that bound the chip may send it; no index record means refuse (fail closed)."""
         if not self._phone_on():
             return self._refuse(Refusal("kanal kapalı"))
+        try:
+            record = self._attach.get(result.attachment_id)
+        except Exception:
+            record = None
+        if record is None or getattr(record, "device_id", None) != device:
+            return self._refuse(Refusal("not_owner"))
         try:
             got = self._phone(result.attachment_id)
         except Exception:
