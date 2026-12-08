@@ -96,6 +96,8 @@ class Base(unittest.TestCase):
             return made[-1]
         got = talk_tg_wire.build(self.root, config or cfg(), reader or Reader(), keyed=local_service.KeyedFile,
                                  clock=NOW, client=client)
+        if type(got) is dict:  # TGWIREFLAKE1: close before tmp.cleanup (LIFO); a GC finalizer is too late on Windows
+            self.addCleanup(got["tg_inbox"].close)
         return got, made
 
 

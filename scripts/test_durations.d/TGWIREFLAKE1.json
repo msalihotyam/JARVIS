@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_tg_wire_flake.BuildCleanupTest": 1.0,
+  "tests.test_tg_wire_flake.ShutRaceTest": 1.0
+ }
+}
