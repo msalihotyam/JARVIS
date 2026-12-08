@@ -23,6 +23,7 @@ TRIAL = "%USERPROFILE%\\Documents\\jarvis-cuse-trial"
 PARENT = "%USERPROFILE%\\Documents"
 # One path segment below TRIAL: no empty, dot or space ending, ':', '%', '*', or device name.
 SEGMENT_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_. -]*")
+UNDO_RE = re.compile(r"\bu[ ._-]?n[ ._-]?do", re.IGNORECASE)  # same separators as FORBIDDEN
 DEVICE_RE = re.compile(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", re.IGNORECASE)
 # A token is a path when it has a backslash, an env var sign or a drive colon.
 # A backslash, an env var (%NAME%) or a drive letter makes a token a path; a bare "50%" does not.
@@ -163,9 +164,10 @@ def _task(i, task, seen):
         out.append(where + ": low risk must only read a window")
     if risk == "medium" and not is_file:
         out.append(where + ": medium risk must write in the trial folder")
-    undo = [j for j, s in enumerate(steps) if type(s) is str and s.lower().startswith("undo")]
-    # Verify re-reads after the steps before Undo; Undo runs last (risk_classes.high).
-    if risk == "high" and (undo != [len(steps) - 1] or not steps[-1].startswith("Undo: ")):
+    # "undo" anywhere in a step (mid-sentence too) counts as an Undo step.
+    undo = [j for j, s in enumerate(steps) if type(s) is str and UNDO_RE.search(s)]
+    # Verify re-reads after the steps before Undo; Undo runs last, after at least one step (risk_classes.high).
+    if risk == "high" and (len(steps) < 2 or undo != [len(steps) - 1] or not steps[-1].startswith("Undo: ")):
         out.append(where + ": high risk needs one Undo step, the last")
     if risk != "high" and undo:
         out.append(where + ": only a high risk task has an Undo step")
@@ -349,11 +351,6 @@ class TestValidatorRejects(unittest.TestCase):
             ("outside trial", ("tasks", 0, "verify", "target"), "%USERPROFILE%\\x.txt"),
             ("outer spaces", ("tasks", 0, "app"), " Notepad"),
             ("window read at medium", ("tasks", 0, "verify", "kind"), "window_text"),
-            ("high without undo", ("tasks", 0, "risk"), "high"),
-            ("undo not last", ("tasks", 15, "steps"), ["Undo: set it back.", "Set Dark."]),
-            ("two undo steps", ("tasks", 15, "steps"), ["Set Dark.", "Undo: a.", "Undo: b."]),
-            ("undo without colon", ("tasks", 15, "steps"), ["Set Dark.", "Undo set it back."]),
-            ("undo at medium", ("tasks", 1, "steps"), ["Open Notepad.", "Undo: close it."]),
             ("low writes a file", ("tasks", 0, "risk"), "low"),
             ("setting at medium", ("tasks", 0, "verify", "kind"), "setting_value"),
             ("no steps", ("tasks", 0, "steps"), []),
@@ -370,6 +367,43 @@ class TestValidatorRejects(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertTrue(validate(_with(b, path, value)))
         self.assertTrue(validate([]))
+
+    def test_undo_order_rule_high_only(self):
+        # risk_classes.high: every step before Undo, re-read verify, then Undo as the last step.
+        b = self.base
+        self.assertIn("Run every step before Undo, re-read verify, then run the last step, Undo.",
+                      b["risk_classes"]["high"])
+        for task in b["tasks"]:
+            if task["risk"] == "high":
+                with self.subTest(real=task["id"]):
+                    self.assertTrue(task["steps"][-1].startswith("Undo: "))
+                    self.assertFalse(any(UNDO_RE.search(s) for s in task["steps"][:-1]))
+        last = "high risk needs one Undo step, the last"
+        only = "only a high risk task has an Undo step"
+        cases = (
+            ("undo first", 15, ["Undo: set it back.", "Set Dark."], last),
+            ("undo in the middle", 15, ["Set Dark.", "Undo: set it back.", "Note it."], last),
+            ("two undo steps", 15, ["Set Dark.", "Undo: a.", "Undo: b."], last),
+            ("no undo at high", 15, ["Set Dark."], last),
+            ("undo without colon", 15, ["Set Dark.", "Undo set it back."], last),
+            ("lowercase undo", 15, ["Set Dark.", "undo: set it back."], last),
+            ("caps undo", 15, ["Set Dark.", "UNDO: set it back."], last),
+            ("undo only step", 15, ["Undo: set it back."], last),
+            ("undo mid sentence before", 15, ["Then undo it.", "Set Dark.", "Undo: set it back."], last),
+            ("undo mid sentence at medium", 1, ["Open Notepad.", "Then undo: close it."], only),
+            ("hyphen un-do before", 15, ["Set Dark.", "Un-do: a.", "Undo: set it back."], last),
+            ("hyphen un-do at medium", 1, ["Open Notepad.", "Un-do: close it."], only),
+            ("space un do at low", 4, ["Read the title.", "Un do: nothing."], only),
+            ("space u ndo at low", 4, ["Read the title.", "U ndo: nothing."], only),
+            ("dot un.do at low", 4, ["Read the title.", "Un.do: nothing."], only),
+            ("undo at medium", 1, ["Open Notepad.", "Undo: close it."], only),
+            ("undo at low", 4, ["Read the title.", "Undo: nothing."], only),
+        )
+        for name, i, steps, problem in cases:
+            with self.subTest(name=name):
+                self.assertTrue(any(problem in p for p in validate(_with(b, ("tasks", i, "steps"), steps))))
+        with self.subTest(name="high without undo"):
+            self.assertTrue(any(last in p for p in validate(_with(b, ("tasks", 0, "risk"), "high"))))
 
     OUTSIDE = (
         TRIAL + "\\..\\..\\x.txt", TRIAL + "\\..", TRIAL + "\\.", TRIAL + "\\x.",
