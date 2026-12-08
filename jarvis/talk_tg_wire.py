@@ -423,10 +423,15 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
         if type(req) is Request:
             gated.call(req.method, req.body)
 
+    def deliver(line):  # the worker's send: it keeps its pending-notice mark unless Telegram answered Ok
+        req = build_request({"chat_id": chat, "kind": "text", "text": line}, chat)
+        if type(req) is not Request or type(gated.call(req.method, req.body)) is not telegram_client.Ok:
+            raise RuntimeError("phone line not sent")
+
     work = talk_tg_media_work
     # JOBSRC2: jobs is the service's job_sources.Sources; each queued item becomes a stoppable phone_media job
     phone = None if jobs is None else job_sources.PhoneMedia(jobs, lambda uid: worker.cancel(uid))
-    worker = work.Worker(queue, tg, root, send, transcriber,
+    worker = work.Worker(queue, tg, root, deliver, transcriber,
                          is_ok=lambda r: type(r) is telegram_client.Ok,
                          plan=telegram_client.plan_download,
                          is_plan=lambda p: type(p) is telegram_client.DownloadPlan, attach=attach,

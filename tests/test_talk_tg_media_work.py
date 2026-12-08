@@ -354,7 +354,8 @@ class FixTest(Base):
         slot = got["tg_inbox"]
         self.addCleanup(slot.close)
         halt.set()
-        slot._worker._send(work.FILE_LINE)
+        with self.assertRaises(RuntimeError):  # TGMEDIAPOL2RFIX2: a refused line is not sent, so the mark stays
+            slot._worker._send(work.FILE_LINE)
         self.assertEqual(made[0].sends(), [])
         halt.clear()
         slot._worker._send(work.FILE_LINE)
