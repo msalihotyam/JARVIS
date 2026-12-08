@@ -2303,9 +2303,16 @@ class Conveyor:
                 ln.pop("window_stopped", None)
                 ln.update(prev)
 
-            self.save_lanes(ls)
-            if self.lanes_unsaved is not None:  # fail-closed: no stop without a persisted marker
-                undo()
+            def save():  # CONVSTOPPOL1FIX (CDX F4): a raising save is a failed save, never an escape
+                try:
+                    self.save_lanes(ls)
+                except OSError:
+                    self.lanes_unsaved = ls
+                return self.lanes_unsaved is None
+
+            if not save():  # fail-closed: no stop without a persisted marker
+                undo()  # CDX F4: the marker may be on disk (lanes.json written, .bak failed): save the undo
+                save()
                 return "stop_failed"
             try:
                 rc, _ = self.run(["stop", ln["id"]])
@@ -2317,7 +2324,10 @@ class Conveyor:
             rc_late = "not_running" if late and late[1] != INTERIM else None
             if rc != 0 or rc_late is not None:  # CONVSTOPSLICE1FIX: a failed event never unmarks
                 undo()
-                self.save_lanes(ls)
+                save()
+            else:  # CONVSTOPPOL1FIX (CLREV F1 / CDX F1): an interim written during the stop predates it;
+                ln["window_stopped"] = max(ln["window_stopped"], int(self.now()))  # never back on a clock step; a failed save keeps the pre-stop marker on disk
+                save()
             try:
                 self.event("stop_slice", lane=sid, id=ln["id"], rc=rc, worktree=ln.get("worktree"))
             except OSError:

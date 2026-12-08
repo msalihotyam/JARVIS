@@ -6,7 +6,7 @@ import json
 from unittest import mock
 
 from tests import adversarial
-from tests.test_conveyor import HDR, Base
+from tests.test_conveyor import HDR, Base, conveyor
 
 STOPPED = {"id": "g1", "slice": True, "worktree": "wG", "started_ts": 0, "finished": True, "window_stopped": 1}
 
@@ -68,11 +68,11 @@ class TestStopMarkPersist(Base):
         self.lanes0 = self.lanes()
         self.seen = []
 
-    def req(self, k=1):
+    def req(self, k=1, action="stop_slice"):
         folder = self.root / "talk" / "state" / "conveyor_requests"
         folder.mkdir(parents=True, exist_ok=True)
         rid, created = f"{k:032x}", int(self.t) - 10
-        rec = {"v": 1, "id": rid, "action": "stop_slice", "slice": "G", "n": None, "origin": "local",
+        rec = {"v": 1, "id": rid, "action": action, "slice": "G", "n": None, "origin": "local",
                "device": None, "created": created, "expires": created + 600, "expect": "2026-12-06T10:00:00Z"}
         (folder / f"{rid}.json").write_text(json.dumps(rec), encoding="utf-8")
 
@@ -144,3 +144,75 @@ class TestStopMarkPersist(Base):
         self.c.pass_once()
         self.assertTrue(self.lanes()["G"].get("finished"))
         self.assertNotIn("window_stopped", self.lanes()["G"])
+
+    def test_interim_written_during_stop_does_not_wedge(self):
+        """CLREV F1 / CDX F1: an interim report the session writes while the stop runs predates the stop."""
+        self.req()
+
+        def slow(argv):
+            self.report("G", "PASS (interim)", where="wG", mtime=self.t + 2)
+            self.t += 3
+            return 0, ""
+        with mock.patch.object(self.c, "run", side_effect=slow):
+            self.assertIsNone(self.c.ctl_tick()[0]["reason"])
+        self.assertEqual(self.c.find_report("G")[1], conveyor.INTERIM)
+        self.assertEqual(self.c.load_lanes()["G"]["window_stopped"], int(self.t))  # re-stamped after the stop
+        self.assertEqual(self.c.slice_hold({"id": "G", "held": True}, self.lanes(), set(), set(), set()),
+                         "held: window")
+        self.req(2, "release_slice")
+        self.assertIsNone(self.c.ctl_tick()[0]["reason"])
+        self.assertFalse(self.held())  # release pops the key
+        with mock.patch.object(self.c, "route", return_value=("codex", "x")):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names()[-1], "G")  # re-dispatched
+
+    def test_clock_step_back_during_stop_keeps_marker(self):
+        """F2 review: a clock stepped back during the stop never moves the marker before the stop."""
+        self.report("G", "PASS (interim)", where="wG", mtime=self.t - 1)
+        self.req()
+        t0 = int(self.t)
+
+        def back(argv):
+            self.t -= 5
+            return 0, ""
+        with mock.patch.object(self.c, "run", side_effect=back):
+            self.assertIsNone(self.c.ctl_tick()[0]["reason"])
+        self.assertEqual(self.c.load_lanes()["G"]["window_stopped"], t0)
+
+    def test_bak_only_marker_save_failure_undoes_on_disk(self):
+        """CDX F4: lanes.json written but write_atomic False (the .bak failed): the undone lane is saved."""
+        self.req()
+        real = self.c.write_atomic
+        n = []
+
+        def bak_fails(path, text):
+            n.append(path)
+            ok = real(path, text)
+            return False if len(n) == 1 else ok
+        with mock.patch.object(self.c, "write_atomic", side_effect=bak_fails), \
+                mock.patch.object(self.c, "run", side_effect=AssertionError("stop called")) as run:
+            self.assertEqual(self.c.ctl_tick()[0]["reason"], "stop_failed")
+        run.assert_not_called()
+        self.assertEqual(self.c.load_lanes(), self.lanes0)  # disk, not the in-memory lanes
+        self.assertIsNone(self.c.lanes_unsaved)
+
+    def test_raising_marker_save_undoes_and_never_stops(self):
+        """CDX F4: a non-PermissionError OSError from the save is a failed save: undo, retry, no stop."""
+        for k, fails in ((1, 1), (2, 99)):
+            self.req(k)
+            real = self.c.write_atomic
+            n = []
+
+            def boom(path, text, fails=fails):
+                n.append(path)
+                if len(n) <= fails:
+                    raise OSError(28, "disk full")
+                return real(path, text)
+            with mock.patch.object(self.c, "write_atomic", side_effect=boom), \
+                    mock.patch.object(self.c, "run", side_effect=AssertionError("stop called")) as run:
+                self.assertEqual(self.c.ctl_tick()[0]["reason"], "stop_failed")
+            run.assert_not_called()
+            self.assertEqual(self.c.load_lanes(), self.lanes0)
+            self.assertEqual(self.lanes(), self.lanes0)
+            self.assertEqual(self.c.lanes_unsaved, None if fails == 1 else self.lanes0)
+            self.c.lanes_unsaved = None
