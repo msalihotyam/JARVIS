@@ -4,6 +4,7 @@ import ast
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -320,6 +321,92 @@ class IoTests(_Dir):
         self.assertEqual(os.listdir(self.state), [tr.NAME])
 
 
+class BusyTests(_Dir):
+    """REMAINBUSY1: a same-user reader holding remaining.json open while the writer replaces it.
+    The retry sleep is injected (tr.time); the holder thread is synchronised by events, never by wall time."""
+
+    def setUp(self):
+        super().setUp()
+        self.target.write_bytes(OLD)
+        self.opened, self.release, self.closed = threading.Event(), threading.Event(), threading.Event()
+        self.sleeps = []
+
+    def hold(self, timeout):
+        def run():
+            with open(self.target, "rb"):
+                self.opened.set()
+                self.release.wait(timeout)
+            self.closed.set()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)  # runs before the temp dir cleanup: the handle is closed first
+        self.addCleanup(self.release.set)
+        self.assertTrue(self.opened.wait(10))
+
+    def fake_time(self, on_sleep):
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            on_sleep()
+        return mock.patch.object(tr, "time", mock.Mock(sleep=sleep))
+
+    def test_reader_releases_within_budget(self):
+        self.hold(0.3)  # the reader lets go after about 300 ms
+
+        def wait_for_reader():
+            self.release.set()
+            self.assertTrue(self.closed.wait(10))
+
+        with self.fake_time(wait_for_reader):
+            got = self.write(title="Yeni")
+        self.assertIsInstance(got, tr.Written)
+        self.assertGreaterEqual(len(self.sleeps), 1)  # the first replace really met the open reader
+        self.assertEqual(self.sleeps[0], tr._BUSY_WAIT_SECONDS)
+        self.assertEqual(self.doc()["title"], "Yeni")
+        self.assertEqual(os.listdir(self.state), [tr.NAME])
+
+    def test_reader_holds_past_budget(self):
+        self.hold(60)
+        calls = []
+        real = os.replace
+
+        def spy(src, dst):
+            calls.append(1)
+            return real(src, dst)
+
+        with self.fake_time(lambda: None), mock.patch.object(tr.os, "replace", side_effect=spy):
+            got = self.write(title="Yeni")
+        self.assertFalse(self.closed.is_set())  # still held for the whole budget
+        self.assertEqual(got, tr.Refused("io"))
+        self.assertEqual(len(calls), tr._BUSY_RETRIES)
+        self.assertEqual(self.sleeps, [tr._BUSY_WAIT_SECONDS] * (tr._BUSY_RETRIES - 1))
+        self.release.set()
+        self.assertTrue(self.closed.wait(10))
+        self.assertEqual(self.target.read_bytes(), OLD)
+        self.assertEqual(os.listdir(self.state), [tr.NAME])
+
+    def test_budget_constants(self):
+        self.assertEqual((tr._BUSY_RETRIES, tr._BUSY_WAIT_SECONDS), (25, 0.04))
+
+    def test_other_os_errors_are_not_retried(self):
+        for error in (FileNotFoundError, NotADirectoryError, OSError, IsADirectoryError):
+            with self.subTest(error=error.__name__):
+                self.sleeps.clear()
+                with self.fake_time(lambda: None), \
+                        mock.patch.object(tr.os, "replace", side_effect=error("x")) as replace:
+                    self.assertEqual(self.write(), tr.Refused("io"))
+                self.assertEqual((replace.call_count, self.sleeps), (1, []))
+                self.assertEqual(self.target.read_bytes(), OLD)
+                self.assertEqual(os.listdir(self.state), [tr.NAME])
+
+    def test_missing_folder_after_the_check(self):
+        missing = self.base / "gone" / "talk" / "state"
+        with self.fake_time(lambda: None):
+            self.assertEqual(tr._replace(b"{}\n", missing), tr.Refused("io"))
+        self.assertEqual(self.sleeps, [])
+        self.assertFalse(missing.exists())
+
+
 class StaticTests(unittest.TestCase):
     """N6 and the common rules, by AST over the module source."""
 
@@ -335,7 +422,7 @@ class StaticTests(unittest.TestCase):
                 names |= {a.name.split(".")[0] for a in node.names}
             elif isinstance(node, ast.ImportFrom):
                 names.add((node.module or "").split(".")[0])
-        self.assertLessEqual(names, {"json", "math", "os", "re", "secrets", "collections", "dataclasses",
+        self.assertLessEqual(names, {"json", "math", "os", "re", "secrets", "time", "collections", "dataclasses",
                                      "pathlib"})
 
     def test_no_forbidden_names(self):

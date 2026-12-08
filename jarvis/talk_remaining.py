@@ -12,6 +12,7 @@ import math
 import os
 import re
 import secrets
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -136,6 +137,21 @@ def _encode(title, rows, now):
     return Refused("too_large") if len(data) > MAX_BYTES else data
 
 
+_BUSY_RETRIES = 25
+_BUSY_WAIT_SECONDS = 0.04
+
+
+def _retry_busy(action):
+    """A reader holding the target open makes os.replace raise PermissionError on Windows: wait and retry."""
+    for attempt in range(_BUSY_RETRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == _BUSY_RETRIES - 1:
+                raise
+            time.sleep(_BUSY_WAIT_SECONDS)
+
+
 def _replace(data, folder):
     tmp = folder / f"{NAME}.{secrets.token_hex(8)}.tmp"
     created = False
@@ -145,7 +161,7 @@ def _replace(data, folder):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, folder / NAME)
+        _retry_busy(lambda: os.replace(tmp, folder / NAME))
         return Written(len(data))
     except Exception:
         if created:
