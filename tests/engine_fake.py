@@ -13,6 +13,7 @@ import time
 
 MODE, WORK = sys.argv[1], sys.argv[2]
 RID = [None]  # the last request's "rid" (ENGINEREQID1): every dict reply echoes it, except in "legacy" mode
+LOADED_START = 1.5  # slow-stale / wrong-only reply this late, as a cold start on a loaded machine would (ENGINEREQID1FIX)
 
 
 def wav(channels=1, bits=16, tag=1):
@@ -117,9 +118,11 @@ def main():
             if not os.path.exists(slow):
                 open(slow, "w").close()
                 time.sleep(120)
+            time.sleep(LOADED_START)
             send({"ok": True, "text": "LEAK", "rid": req["rid"] - 1})
             send({"ok": True, "text": req.get("path")})
         elif MODE == "wrong-only":  # only a foreign rid, never its own: the request times out
+            time.sleep(LOADED_START)
             send({"ok": True, "text": "x", "rid": req["rid"] + 1000})
             time.sleep(60)
         elif MODE == "stereo":

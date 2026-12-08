@@ -15,6 +15,7 @@ from tests.adversarial import HOSTILE_NUMBERS, each
 from tests.test_engine_proc import FAKE
 
 ROOT = Path(__file__).resolve().parents[1]
+LOADED_TIMEOUT = 10.0  # the process tests' top budget: well past engine_fake.LOADED_START plus a cold start on a loaded machine (ENGINEREQID1FIX)
 
 
 def _load(name, file):
@@ -95,7 +96,7 @@ class ReqIdProcessTests(unittest.TestCase):
         self.assertEqual(engine.stale_replies(), 1)
 
     def test_previous_rid_after_timeout_never_leaks(self):  # the race: a slow reply for request 1 lands in request 2
-        engine = self.make("slow-stale", timeout=1.0)
+        engine = self.make("slow-stale", timeout=LOADED_TIMEOUT)
         self.assertEqual(self.ask(engine, "first"), Refused("timeout"))
         got = self.ask(engine, "second")
         self.assertEqual(got, "second")
@@ -104,7 +105,7 @@ class ReqIdProcessTests(unittest.TestCase):
         self.assertEqual([r["rid"] for r in self.sent()], [1, 2])
 
     def test_only_foreign_rid_times_out(self):
-        engine = self.make("wrong-only", timeout=1.0)
+        engine = self.make("wrong-only", timeout=LOADED_TIMEOUT)
         self.assertEqual(self.ask(engine, "a"), Refused("timeout"))
         self.assertGreaterEqual(engine.stale_replies(), 1)
 
