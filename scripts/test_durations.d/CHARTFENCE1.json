@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_chart_fence.MdChartTest": 1.0, "tests.test_chart_fence.ViewChartTest": 1.0, "tests.test_chart_fence.QmlChartTest": 1.0, "tests.test_chart_fence.TelegramChartTest": 1.0, "tests.test_chart_fence.ChartRaceTest": 1.0}}
+{"version": 1, "classes": {"tests.test_chart_fence.MdChartTest": 1.0, "tests.test_chart_fence.ViewChartTest": 1.0, "tests.test_chart_fence.QmlChartTest": 1.0, "tests.test_chart_fence.TelegramChartTest": 1.0, "tests.test_chart_fence.ChartRaceTest": 1.0, "tests.test_chart_fence.ChartSpecItemsTest": 1.0}}
