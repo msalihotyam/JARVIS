@@ -3,6 +3,7 @@
 Pure: no rendering, no HTML, no network. Never raises; non-str input is refused.
 Streaming: Doc.stable counts the leading blocks that no appended text can change, so a renderer
 may freeze blocks[:stable] while the answer is still arriving. An unclosed fence is code to the end.
+A closed md/markdown fence is shown as its blocks, one level deep (md fences inside it stay code).
 Links: only http(s) targets become links (scheme matched lowercase only); everything else is text.
 Raw HTML is never interpreted: it stays visible text.
 """
@@ -82,7 +83,8 @@ def parse(text: object) -> Doc:
 
 
 class _Parser:
-    def __init__(self) -> None:
+    def __init__(self, nested: bool = False) -> None:
+        self.nested = nested  # inside a rendered md fence: md fences stay code (one level, no recursion)
         self.blocks: list[Block] = []
         self.truncated = False
         self.open = ""  # "" | para | quote | list
@@ -135,7 +137,13 @@ class _Parser:
                     code.append(raw[min(indent, len(raw) - len(raw.lstrip(" "))):])
                 self.trigger = closer
                 text = "\n".join(code)
-                table = _csv_table(text, language, self) if closer < len(lines) else None  # unclosed: stays code
+                closed = closer < len(lines)  # unclosed: stays code
+                inner = _md_inner(text, language, self) if closed else ()
+                for block in inner:
+                    self.emit(block)  # the outer cap and the closer's stability apply to every inner block
+                if inner:
+                    continue
+                table = _csv_table(text, language, self) if closed else None
                 self.emit(table or Block("code", language=language, text=self.cap(text, MAX_BLOCK_CHARS)))
                 continue
             lazy = self.open == "para" or self.open == "list"
@@ -304,6 +312,18 @@ def _table(lines: list[str], p: _Parser) -> Block | None:
         rows=tuple(tuple(p.inl(c, MAX_CELL_CHARS) for c in row[:cols]) for row in body[:MAX_TABLE_ROWS]),
         align=tuple(_ALIGN[c.startswith(":"), c.endswith(":")] for c in delim[:cols]),
     )
+
+
+def _md_inner(text: str, language: str, p: _Parser) -> tuple[Block, ...]:
+    """STUDIOCSV2: a closed md/markdown fence -> its blocks, parsed once; inside it md fences stay code.
+
+    Another language, a nested parser or no inner blocks (empty or blank body) -> () (the code block).
+    """
+    if p.nested or language.lower() not in ("md", "markdown"):
+        return ()
+    doc = _Parser(nested=True).run(text)
+    p.truncated = p.truncated or doc.truncated
+    return doc.blocks
 
 
 def _csv_table(text: str, language: str, p: _Parser) -> Block | None:

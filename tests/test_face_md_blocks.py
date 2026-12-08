@@ -162,9 +162,9 @@ class NegativeTests(unittest.TestCase):
     def test_1_unclosed_nested_and_list_fences(self):
         doc = md.parse("```\nnever closed\n- x\n")
         self.assertEqual([(b.kind, b.text) for b in doc.blocks], [("code", "never closed\n- x")])
-        doc = md.parse("````md\n```\ninner\n```\n````\nafter\n")
+        doc = md.parse("````text\n```\ninner\n```\n````\nafter\n")  # STUDIOCSV2: an md fence now renders
         self.assertEqual([b.kind for b in doc.blocks], ["code", "paragraph"])
-        self.assertEqual((doc.blocks[0].language, doc.blocks[0].text), ("md", "```\ninner\n```"))
+        self.assertEqual((doc.blocks[0].language, doc.blocks[0].text), ("text", "```\ninner\n```"))
         doc = md.parse("- a\n```\ncode\n```\n- b\n")
         self.assertEqual([b.kind for b in doc.blocks], ["list", "code", "list"])
         self.assertEqual(doc.blocks[1].text, "code")
@@ -445,7 +445,7 @@ class CsvTableTests(unittest.TestCase):
         self.assertEqual(links(doc), [])
 
     def test_other_fence_languages_are_unchanged(self):
-        for lang in ("", "python", "json", "csvx", "tsv2", "markdown"):
+        for lang in ("", "python", "json", "csvx", "tsv2"):  # markdown: MdFenceTests (STUDIOCSV2)
             with self.subTest(lang=lang):
                 self.assertEqual(md.parse(fence(lang, "a,b\n1,2")),
                                  md.Doc(blocks=(code(lang, "a,b\n1,2"),), stable=1))
@@ -457,4 +457,77 @@ class CsvTableTests(unittest.TestCase):
             for b in doc.blocks:
                 inl = [i for c in (*b.header, *(c for r in b.rows for c in r)) for i in c]
                 self.assertTrue(all(i.kind == "text" and i.href == "" for i in inl))
+        each(self, HOSTILE_TEXT, check)
+
+
+class MdFenceTests(unittest.TestCase):
+    """STUDIOCSV2: a closed md/markdown fence is its blocks, one level deep; everything else is unchanged."""
+
+    BODY = "# Baslik\n\nmetin **kalin**\n\n- a\n- b\n\n| x | y |\n|---|---|\n| 1 | 2 |"
+
+    def test_closed_md_fence_is_its_blocks(self):
+        want = md.parse(self.BODY + "\n").blocks
+        self.assertEqual([b.kind for b in want], ["heading", "paragraph", "list", "table"])
+        for lang in ("md", "markdown", "MD", "Markdown"):
+            with self.subTest(lang=lang):
+                self.assertEqual(md.parse(fence(lang, self.BODY)), md.Doc(blocks=want, stable=4))
+        # the row CsvTableTests used to hold: ```markdown is no longer a code block
+        self.assertEqual(md.parse(fence("markdown", "a,b\n1,2")), md.Doc(blocks=(md.Block("paragraph", inlines=text(
+            "a,b\n1,2")),), stable=1))
+        doc = md.parse("once\n\n" + fence("md", "# ic") + "sonra\n")
+        self.assertEqual(([b.kind for b in doc.blocks], doc.stable), (["paragraph", "heading", "paragraph"], 2))  # the open last paragraph may still grow
+
+    def test_nested_md_fence_stays_code(self):
+        doc = md.parse("````md\n# ic\n```md\n# derin\n```\n````\n")
+        self.assertEqual(doc, md.Doc(blocks=(md.parse("# ic\n").blocks[0], code("md", "# derin")), stable=2))
+
+    def test_negative_ten_deep_md_fences_render_one_level(self):
+        source = "x"
+        for size in range(4, 14):  # innermost fence 4 backticks, outermost 13: each one strictly inside the next
+            source = f"{'`' * size}md\n{source}\n{'`' * size}"
+        lines = source.split("\n")
+        doc = md.parse(source + "\n")
+        self.assertEqual(doc, md.Doc(blocks=(code("md", "\n".join(lines[2:-2])),), stable=1))
+
+    def test_inner_blocks_count_against_max_blocks(self):
+        doc = md.parse("p\n\n" * (md.MAX_BLOCKS - 2) + fence("md", "a\n\nb\n\nc") + "sonra\n")
+        self.assertTrue(doc.truncated)
+        self.assertEqual(len(doc.blocks), md.MAX_BLOCKS)
+        self.assertEqual([b.inlines for b in doc.blocks[-2:]], [text("a"), text("b")])
+
+    def test_inner_truncation_propagates(self):
+        table = "| h |\n|---|\n| {} |"
+        doc = md.parse(fence("md", table.format("x" * (md.MAX_CELL_CHARS + 1))))
+        self.assertEqual(([b.kind for b in doc.blocks], doc.truncated), (["table"], True))
+        self.assertFalse(md.parse(fence("md", table.format("x" * md.MAX_CELL_CHARS))).truncated)
+
+    def test_unclosed_md_fence_stays_code_and_not_final(self):
+        self.assertEqual(md.parse(fence("md", "# a\n\nb", closed=False)),
+                         md.Doc(blocks=(code("md", "# a\n\nb"),), stable=0))
+        growing = md.parse("```md\n# a\n```")  # closer line may still grow: rendered, not final yet
+        self.assertEqual(([b.kind for b in growing.blocks], growing.stable), (["heading"], 0))
+
+    def test_other_fence_languages_are_unchanged(self):
+        for lang in ("", "mdx", "markdownx", "md5", "text", "python"):
+            with self.subTest(lang=lang):
+                self.assertEqual(md.parse(fence(lang, "# a")), md.Doc(blocks=(code(lang, "# a"),), stable=1))
+        self.assertEqual(md.parse(fence("csv", "a,b\n1,2")).blocks[0].kind, "table")
+
+    def test_empty_md_fence_stays_code(self):
+        for body in ("", "\n\n", "   "):
+            with self.subTest(body=body):
+                self.assertEqual(md.parse(fence("md", body)), md.Doc(blocks=(code("md", body),), stable=1))
+
+    def test_negative_html_and_unsafe_links_stay_text(self):
+        body = "<b>x</b> [a](javascript:alert(1)) <script>y</script>"
+        doc = md.parse(fence("md", body))
+        self.assertEqual(doc.blocks, md.parse(body + "\n").blocks)
+        self.assertEqual(links(doc), [])
+        self.assertIn("<b>x</b>", "".join(i.text for i in doc.blocks[0].inlines))
+
+    def test_negative_hostile_inner_text_never_raises(self):
+        def check(value):
+            doc = md.parse(fence("md", f"{value}\n\n[l]({value})"))
+            self.assertEqual(doc.refused, "")
+            self.assertTrue(all(i.href.startswith(("http://", "https://")) for i in links(doc)))
         each(self, HOSTILE_TEXT, check)
