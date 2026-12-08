@@ -3,6 +3,7 @@
 import ast
 import json
 import pathlib
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -367,6 +368,88 @@ class ChartRaceTest(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(got, [(alone, NL.join([LINE, LINE, LINE]))] * 8)
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SPEC_TEXTS = (fence(body()), fence(body(type="line"), "chart", "~~~"), fence(chart(51)), fence(padded(8193)),
+              fence(chart(2, 5)), fence(body(), close=False), NL.join(["a", fence("{", "text"), "b"]),
+              fence(body()).replace(NL, chr(13) + NL), fence(fence(body()), "md", "````"))
+
+
+def chart_path():
+    """The whole chart path for one answer: md parse, the face view and the phone copy."""
+    return [(parsed(t), view.blocks_of("jarvis", t), out._charts(t)) for t in SPEC_TEXTS]
+
+
+NET = ("socket.__new__", "socket.connect", "socket.sendto", "socket.sendmsg", "socket.bind", "socket.getaddrinfo",
+       "socket.gethostbyname", "urllib.Request", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
+       "os.spawn", "os.startfile", "ctypes.dlopen")
+FILES = ("open", "sqlite3.connect", "os.listdir", "os.scandir")
+_AUDIT = {"thread": None, "seen": []}
+
+
+def _hook(event, args):  # sys audit hooks cannot be removed, so this one records only the armed thread
+    if _AUDIT["thread"] == threading.get_ident() and (event in FILES or event in NET):
+        _AUDIT["seen"].append((event, str(args[0])[:80] if args else ""))
+
+
+sys.addaudithook(_hook)
+
+
+def audited():
+    """Run the warm chart path again and return (result, audit events): aliased or import-time names cannot hide."""
+    chart_path()  # warm every lazy import first
+    _AUDIT["seen"] = []
+    _AUDIT["thread"] = threading.get_ident()
+    try:
+        return chart_path(), list(_AUDIT["seen"])
+    finally:
+        _AUDIT["thread"] = None
+
+
+class ChartSpecItemsTest(unittest.TestCase):
+    """CHARTFENCE1 spec items by number (build/conveyor/prompts/CHARTFENCE1.md acceptance and negative_tests)."""
+
+    def test_acceptance_3_blocks_qml_imports_no_qtcharts_or_webengine(self):
+        qml = (ROOT / "jarvis" / "face" / "qml" / "Blocks.qml").read_text(encoding="utf-8")
+        imports = [ln.split() for ln in qml.splitlines() if ln.split()[:1] == ["import"]]
+        self.assertTrue(imports)
+        self.assertLessEqual({i[1] for i in imports}, {"QtQuick", "QtQuick.Templates", "QtQuick.Shapes"})
+        for path in sorted((ROOT / "jarvis").rglob("*.qml")):  # a Loader cannot pull them in from another file
+            text = path.read_text(encoding="utf-8")
+            for banned in ("QtCharts", "QtWebEngine", "QtWebView", "QtGraphs", "QtDataVisualization"):
+                self.assertNotIn(banned, text, path.name)
+
+    def test_acceptance_5_no_brain_prompt_change(self):
+        brains = sorted((ROOT / "jarvis").glob("brain_*.py"))
+        self.assertTrue(brains)
+        for path in brains:
+            text = path.read_text(encoding="utf-8").lower()
+            for word in ("chart", "grafik", out.CHART_LINE.lower()):
+                self.assertNotIn(word, text, path.name)
+        for path in (p for ext in ("py", "md", "txt", "json") for p in (ROOT / "jarvis").rglob("*." + ext)):
+            text = path.read_text(encoding="utf-8", errors="replace").lower()
+            for word in ("```chart", "~~~chart"):  # no prompt anywhere teaches the brain the fence
+                self.assertNotIn(word, text, path.name)
+
+    def test_negative_2_the_chart_path_makes_no_network_or_model_call(self):
+        got, seen = audited()
+        self.assertEqual(got, chart_path())
+        self.assertEqual([e for e in seen if e[0] in NET], [])
+        # only json.loads and math.isfinite reach outside md_blocks: test_json_and_math_reach_only_loads_and_isfinite
+
+    def test_negative_3_the_chart_path_opens_no_file(self):
+        got, seen = audited()
+        self.assertEqual(got, chart_path())
+        self.assertEqual([e for e in seen if e[0] in FILES], [])
+
+    def test_negative_4_8kib_plus_1_51_labels_5_series_are_code(self):
+        self.assertEqual(len(padded(8193).encode("utf-8")), 8193)
+        for text in (padded(8193), chart(51), chart(2, 5)):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(parsed(fence(text)), (md_blocks.Block("code", language="chart", text=text),))
+                self.assertNotIn("chart", [d.get("t") for d in view.blocks_of("jarvis", fence(text))])
+                self.assertEqual(out._charts(fence(text)), LINE)
 
 
 if __name__ == "__main__":
