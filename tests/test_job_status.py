@@ -97,18 +97,20 @@ class AcceptanceTests(unittest.TestCase):
     def test_secret_straddling_the_cut_caught(self):
         self.assertEqual(_one("x" * 270 + " " + SECRET), SECRET_LINE)
 
-    def test_redaction_sees_at_most_the_window(self):
+    def test_redaction_sees_at_most_the_input_limit(self):
         seen = []
 
         def spy(text):
             seen.append(len(text))
             return talk_redact.redact(text)
-        self.assertEqual(build_card({"next_step": "a" * 100_000}, redact=spy).as_dict()["next_step"],
+        self.assertEqual(build_card({"next_step": "a" * 100_000}, redact=spy).as_dict()["next_step"], SECRET_LINE)
+        self.assertEqual(build_card({"next_step": "\U0001f600" * 1_000_000}, redact=spy).next_step, SECRET_LINE)
+        self.assertEqual(seen, [])  # over the limit: held unread
+        self.assertEqual(build_card({"next_step": "a" * job_status.INPUT_LIMIT}, redact=spy).as_dict()["next_step"],
                          "a" * (FIELD_LIMIT - 1) + ELLIPSIS)
-        self.assertEqual(len(build_card({"next_step": "\U0001f600" * 1_000_000}, redact=spy).next_step),
-                         FIELD_LIMIT)  # raw is capped before cleaning
-        self.assertTrue(seen)
-        self.assertLessEqual(max(seen), job_status.REDACT_WINDOW)
+        self.assertEqual(build_card({"next_step": "a" * (job_status.INPUT_LIMIT + 1)}, redact=spy).next_step,
+                         SECRET_LINE)
+        self.assertEqual(max(seen), job_status.INPUT_LIMIT)
 
     def test_board_not_mapping_refused(self):
         each(self, ("text", ["next_step"], None, 1, object()),
@@ -151,30 +153,35 @@ class NegativeTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(_one(text), SECRET_LINE)
 
-    def test_leading_control_flood_shows_nothing_past_the_window(self):
-        self.assertIsNone(_one("\x00" * 5000 + "password\nhunter2"))
-        # Stripped pad must not pull a secret cut at the redaction window into view.
+    def test_leading_control_flood_judged_on_the_full_text(self):
+        self.assertEqual(_one("\x00" * 5000 + "password\nhunter2"), SECRET_LINE)
+        # Stripped pad must not hide a secret from the decision.
         for pad in (" ", "\x00", "\n", "\u200b"):
             with self.subTest(pad=pad):
-                self.assertIsNone(_one(pad * 4077 + "ghp_" + "Z" * 45))
+                self.assertEqual(_one(pad * 4077 + "ghp_" + "Z" * 45), SECRET_LINE)
 
-    def test_str_subclass_cannot_widen_the_cap(self):
+    def test_str_subclass_cannot_change_what_is_judged(self):
         class Whole(str):
             def __getitem__(self, key):
                 return str.__str__(self)
-        self.assertIsNone(_one(Whole(" " * 6000 + "beyond window")))
-        self.assertEqual(_one(Whole("x" * 5000 + SECRET)), "x" * (FIELD_LIMIT - 1) + ELLIPSIS)
+
+            def __len__(self):
+                return 0
+        self.assertEqual(_one(Whole(" " * 6000 + "beyond window")), "beyond window")
+        self.assertEqual(_one(Whole("x" * 5000 + SECRET)), SECRET_LINE)
+        self.assertEqual(_one(Whole("a" * (job_status.INPUT_LIMIT + 1))), SECRET_LINE)
 
     def test_raw_capped_before_cleaning(self):
         seen = []
         original = job_status._clean
         job_status._clean = lambda text: seen.append(len(text)) or original(text)
         try:
-            self.assertEqual(len(_one("\U0001f600" * 1_000_000)), FIELD_LIMIT)
+            self.assertEqual(_one("\U0001f600" * 1_000_000), SECRET_LINE)
+            self.assertEqual(len(_one("\U0001f600" * job_status.INPUT_LIMIT)), FIELD_LIMIT)
         finally:
             job_status._clean = original
         self.assertTrue(seen)
-        self.assertLessEqual(max(seen), job_status.REDACT_WINDOW)
+        self.assertLessEqual(max(seen), job_status.INPUT_LIMIT)
 
     def test_direct_card_redacted_and_marked(self):
         redact = talk_redact.redact
@@ -508,10 +515,10 @@ class K73CutDecisionTests(unittest.TestCase):
         shown = "x" * 269 + " tokenizer" + ELLIPSIS
         self.assertEqual(job_status._card_text(self.VALUE, talk_redact.redact), shown)
         self.assertEqual(len(shown), FIELD_LIMIT)
-        # the one idempotence exception: the redactor holds the shown text's ELLIPSIS form, so a re-run
-        # (as_dict re-checks the built field) hides it, fail closed
+        # a re-run on the shown text as input holds its ELLIPSIS form (input ELLIPSIS is text); K83: as_dict
+        # does not re-run on build_card's output, so the card shows the cut text
         self.assertEqual(job_status._card_text(shown, talk_redact.redact), SECRET_LINE)
-        self.assertEqual(_one(self.VALUE), SECRET_LINE)
+        self.assertEqual(_one(self.VALUE), shown)
 
     def test_input_ellipsis_is_text(self):
         for value in ("x" * 271 + "password…", "b" + "a " * 135 + "my token…", "x" * 270 + " tokenabc…"):
@@ -523,6 +530,88 @@ class K73CutDecisionTests(unittest.TestCase):
     def test_cut_text_secret_still_held(self):
         self.assertEqual(_one("x" * 270 + " password: hunter2"), SECRET_LINE)
         self.assertEqual(_one("x" * 258 + " AKIA" + "A" * 16 + "BC"), SECRET_LINE)
+
+
+_ZW = "​" * 4096
+
+
+def _telegram_holds(text):
+    result = talk_redact.redact(text)
+    return not isinstance(result, talk_redact.RedactResult) or result.flagged is not False
+
+
+class K83FullTextTests(unittest.TestCase):
+    """K83 (CDX F1): the decision runs on each field's full text; a secret past 4096 chars is held."""
+
+    def _held_like_telegram(self, value):
+        self.assertLessEqual(len(value), job_status.INPUT_LIMIT)
+        self.assertTrue(_telegram_holds(value))
+        for name in job_status.TEXT_FIELDS:
+            self.assertEqual(_one(value, name), SECRET_LINE)
+
+    def test_cdx_f1_aws_key_split_by_zwsp_pad(self):
+        self._held_like_telegram("AKIAABCDEFGHIJKLMNO" + _ZW + "P")
+
+    def test_cdx_f1_aws_key_split_by_nul_pad(self):
+        self._held_like_telegram("AKIAABCDEFGHIJKLMNO" + "\x00" * 4096 + "P")
+
+    def test_cdx_f1_github_token_split_by_zwsp_pad(self):
+        self._held_like_telegram("ghp_abcdefghijklmno" + _ZW + "pqrstuvwxyz0123456789")
+
+    def test_cdx_f1_password_colon_past_the_pad(self):
+        self._held_like_telegram("password hunter2" + _ZW + ": x")
+
+    def test_cdx_f1_token_equals_past_the_pad(self):
+        self._held_like_telegram("token hunter2" + _ZW + "=")
+
+    def test_cdx_f1_password_equals_past_4100_chars(self):
+        self._held_like_telegram("password is hunter2 " + "y" * 4100 + " =")
+
+    def test_parity_card_hides_exactly_when_telegram_holds(self):
+        from tests.test_talk_redact import (CLEAN, COUNTER_CITED, LEAK_PROBES, SHAPES, SPLIT_CLEAN, SPLIT_LEAKS,
+                                            TURKISH_EMOJI_CLEAN, VIEW_C_ONLY)
+        texts = ("AKIAABCDEFGHIJKLMNO" + _ZW + "P", *CLEAN, *TURKISH_EMOJI_CLEAN, *SPLIT_LEAKS, *SPLIT_CLEAN,
+                 *COUNTER_CITED, *VIEW_C_ONLY, *(row[1] for row in LEAK_PROBES), *(row[1] for row in SHAPES))
+        rows = [(text, _telegram_holds(text), _one(text) == SECRET_LINE) for text in texts]
+        self.assertTrue(any(row[1] for row in rows) and not all(row[1] for row in rows))
+        self.assertEqual([row for row in rows if row[1] != row[2]], [])
+
+    def test_link_scan_is_bounded_on_a_full_length_field(self):
+        # F2 probe: _LINK is quadratic on a long unbroken run; marking reads at most LINK_SCAN chars.
+        seen, real = [], job_status._linked
+        job_status._linked = lambda text: seen.append(len(text)) or real(text)
+        try:
+            self.assertEqual(_one("a" * job_status.INPUT_LIMIT), "a" * (FIELD_LIMIT - 1) + ELLIPSIS)
+            self.assertTrue(_one("a" * 3000 + " http://x.io").startswith(NOT_CLICKABLE))  # base marked this too
+        finally:
+            job_status._linked = real
+        self.assertLessEqual(max(seen), job_status.LINK_SCAN)
+
+
+class K83AsDictTests(unittest.TestCase):
+    """K83 (CDX F2, CLREV F1): as_dict shows build_card's decision; the generated ELLIPSIS is never re-checked."""
+
+    VALUE = "x" * 269 + " tokenizer works"
+
+    def test_attribute_and_as_dict_agree(self):
+        card = build_card({name: self.VALUE for name in job_status.TEXT_FIELDS})
+        shown = "x" * 269 + " tokenizer" + ELLIPSIS
+        self.assertEqual(card.next_step, shown)
+        self.assertEqual(card.as_dict(), {name: shown for name in job_status.TEXT_FIELDS})
+
+    def test_replaced_field_is_checked_again(self):
+        import dataclasses
+        card = build_card({"next_step": self.VALUE, "latest_output": "ok"})
+        changed = dataclasses.replace(card, next_step=SECRET)
+        self.assertEqual(changed.as_dict(), {"next_step": SECRET_LINE, "latest_output": "ok"})
+        self.assertEqual(dataclasses.replace(card, latest_output="/etc/x").as_dict()["latest_output"],
+                         NOT_CLICKABLE + "/etc/x")
+
+    def test_direct_card_with_forged_decision_is_checked(self):
+        forged = JobCard(next_step=SECRET, redact=talk_redact.redact, decided=(None, None, "x", None))
+        self.assertEqual(forged.as_dict(), {"next_step": SECRET_LINE})
+        self.assertEqual(JobCard(next_step=SECRET, redact=talk_redact.redact, decided="odd").as_dict(),
+                         {"next_step": SECRET_LINE})
 
 
 class StaticTests(unittest.TestCase):

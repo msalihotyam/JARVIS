@@ -9,6 +9,8 @@ fields; this module never reads the reports folder (ADR K5). The Predator
 service builds the card and the PC windows show it; it never goes to the phone.
 The redactor is injected (the same callable the host hands the Telegram copy);
 a missing, raising or odd redactor shows SECRET_LINE in every non-empty field.
+K83: the redactor decides on each field's full text (no scan window); a field
+over INPUT_LIMIT chars is held unread; cutting comes after the decision.
 """
 
 import re
@@ -21,11 +23,8 @@ FIELD_LIMIT = 280
 ELLIPSIS = "…"
 SECRET_LINE = "[gizli içerik var; PC'de bak]"  # equals the redaction module's fixed line
 NOT_CLICKABLE = "[tıklanamaz] "
-# Redaction sees REDACT_WINDOW raw chars but only the first SHOW_WINDOW can be shown, so a secret
-# straddling the show cut is still whole for redaction. shortcut: a secret over 1024 chars starting
-# just before the show cut may show its head; widen the margin if such secrets appear.
-REDACT_WINDOW = 4096
-SHOW_WINDOW = REDACT_WINDOW - 1024
+INPUT_LIMIT = 64 * 1024  # chars; a longer field is held, never read (fail closed)
+LINK_SCAN = 3 * 1024  # link marking reads this many cleaned chars: _LINK is quadratic on a long unbroken run
 TEXT_FIELDS = ("last_verified_step", "current_blocker", "next_step", "latest_output")
 
 _RECEIPT = re.compile(r"[a-f0-9]{8,64}")
@@ -64,11 +63,16 @@ class JobCard:
     latest_output: Optional[str] = None
     verified_what: Optional[Evidence] = None
     redact: Optional[Callable] = field(default=None, repr=False, compare=False)  # injected, never shown
+    decided: tuple = field(default=(), repr=False, compare=False)  # build_card's TEXT_FIELDS outputs
 
     def as_dict(self):
         """The card with empty fields absent; a directly built card is made card-safe here too."""
         try:
-            texts = _texts({name: getattr(self, name) for name in TEXT_FIELDS}, self.redact)
+            values = {name: getattr(self, name) for name in TEXT_FIELDS}
+            # A field still holding build_card's own output is not decided again: its ELLIPSIS is not text.
+            kept = dict(zip(TEXT_FIELDS, self.decided)) if type(self.decided) is tuple else {}
+            checked = _texts({n: v for n, v in values.items() if kept.get(n, values) is not v}, self.redact)
+            texts = {name: checked.get(name, values[name]) for name in TEXT_FIELDS}
             out = {name: text for name, text in texts.items() if text is not None}
             ev = _verified(self.verified_what)
             if ev is not None:
@@ -127,31 +131,32 @@ def _texts(values, redact):
     try:
         return {name: _card_text(value, redact) for name, value in values.items()}
     except Exception:
-        return {name: SECRET_LINE if isinstance(value, str) and _clean(str.__getitem__(value, slice(0, SHOW_WINDOW)))
-                else None for name, value in values.items()}
+        return {name: SECRET_LINE if isinstance(value, str) and (str.__len__(value) > INPUT_LIMIT or _clean(
+                str.__getitem__(value, slice(None)))) else None for name, value in values.items()}
 
 
 def _card_text(value, redact) -> Optional[str]:
-    """Card-safe form of one text field; None when empty or not text. Idempotent on its own output, except a
-    cut output whose ELLIPSIS form the redactor holds: that is hidden on a re-run (fail closed; an ELLIPSIS
-    in the input cannot be told from the cut's own).
+    """Card-safe form of one text field; None when empty or not text; SECRET_LINE over INPUT_LIMIT chars.
 
-    Every shown char comes from raw; raw keeps the breaks and dropped chars redact
+    The decision runs on the full text: raw keeps the breaks and dropped chars redact
     holds on, the marked view its breaks as hidden chars, the removed view the joins
     any removed char makes, the cleaned text the joins cleaning makes, the final
     text the cut (without the added ELLIPSIS, which is not text). Any hold hides the
-    whole field.
+    whole field. as_dict never re-runs this on build_card's output (an ELLIPSIS in
+    the input is text, so a re-run may hold the cut's ELLIPSIS form).
     """
     if not isinstance(value, str):
         return None
-    raw = str.__getitem__(value, slice(0, REDACT_WINDOW))  # a real str; a subclass cannot widen the cap
-    text = _clean(raw[:SHOW_WINDOW])
+    if str.__len__(value) > INPUT_LIMIT:
+        return SECRET_LINE
+    raw = str.__getitem__(value, slice(None))  # a real str; a subclass cannot change what is judged
+    text = _clean(raw)
     if not text:
         return None
     added = ""
-    if any(_held(view, redact) for view in (raw, raw.translate(_MARK), _canon(raw), _removed(raw), _clean(raw))):
+    if any(_held(view, redact) for view in (raw, raw.translate(_MARK), _canon(raw), _removed(raw), text)):
         return SECRET_LINE
-    if not text.startswith(NOT_CLICKABLE) and (_linked(text + added) or _linked(_cut(text + added))):
+    if not text.startswith(NOT_CLICKABLE) and (_linked(text[:LINK_SCAN]) or _linked(_cut(text))):
         text = NOT_CLICKABLE + text  # the cut can make a link shape
     if len(text + added) > FIELD_LIMIT:
         text, added = text[: FIELD_LIMIT - 1], ELLIPSIS
@@ -181,6 +186,7 @@ def build_card(board, evidence=None, redact=None):
         return Refused("board_not_mapping")
     try:
         texts = _texts({name: board.get(name) for name in TEXT_FIELDS}, redact)
-        return JobCard(**texts, verified_what=_verified(evidence), redact=redact)
+        return JobCard(**texts, verified_what=_verified(evidence), redact=redact,
+                       decided=tuple(texts[name] for name in TEXT_FIELDS))
     except Exception:
         return Refused("build_failed")
