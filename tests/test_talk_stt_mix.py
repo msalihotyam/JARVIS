@@ -6,6 +6,10 @@ dropped and no transcript reaches the other source. The engine is a fake; every 
 Two gaps are pinned, not fixed: neither source tells its user "busy". The PC shows the generic upload note
 (FINDING STTMIX1-1) and the phone gets the generic VOICE_LINE every non-size voice failure sends
 (FINDING STTMIX1-2); only the internal records (Refusal / queue reason) say "busy".
+STTQUEUE1: the race runs against the per-source queue (two waiting per source, round-robin) in five
+queue states, and again with the rollback constant (one shared cap of four). The phone submit passes
+source="phone" straight to the Transcriber; in production voice_decode.DecodingTranscriber sits between
+and does not forward a source yet (STTQUEUE1 report: needs that file).
 """
 
 import builtins
@@ -28,9 +32,17 @@ from jarvis import telegram_wire as wire
 from jarvis.face import dictation, mic, port, talk_flow
 
 ROUNDS = 100
-MODES = ("free", "edge", "full")  # fillers ahead of the race: none, 1 running + 3 waiting, 1 running + 4 waiting
-FILLERS = {"free": 0, "edge": 4, "full": 5}
-JOBS = {"free": 2, "edge": 1, "full": 0}  # race submits that must get an id (the rest must be refused busy)
+# mode: (sources of the fillers waiting behind one running filler, None = no fillers;
+#        which race submits must get an id as (pc, phone); the rest must be refused busy)
+MODES = {
+    "free": (None, (True, True)),
+    "edge": (("pc", "phone"), (True, True)),  # one waiting per source: both still fit
+    "pc_full": (("pc", "pc"), (False, True)),  # the PC lane is full; the phone still queues
+    "phone_full": (("phone", "phone"), (True, False)),
+    "both_full": (("pc", "pc", "phone", "phone"), (False, False)),
+}
+# rollback (_PER_SOURCE = False): the old shared cap of 4; only the number of ids is fixed
+SHARED_MODES = {"free": (None, 2), "edge": (("pc",) * 3, 1), "full": (("pc",) * 4, 0)}
 TAG = re.compile(rb"(?:pc|phone|filler)-\d+(?:-\d+)?")
 WAIT = 10.0  # liveness bound only: no assert depends on how fast anything ran
 PROTECTED = (".jarvis", "jarvis.db")
@@ -93,14 +105,15 @@ class Inner:
 
 
 class PhoneStt:
-    """The worker's view of the one Transcriber: the barrier sits right before the real submit."""
+    """The worker's view of the one Transcriber: the barrier sits right before the real submit, which
+    goes to the phone lane (what the worker sends once voice_decode forwards the source)."""
 
     def __init__(self, real):
         self.real, self.barrier, self.got, self.submitted = real, None, [], threading.Event()
 
     def submit(self, audio):
         self.barrier.wait()
-        got = self.real.submit(audio)
+        got = self.real.submit(audio, source="phone")
         self.got.append(got)
         self.submitted.set()
         return got
@@ -152,21 +165,22 @@ class MixedSourceRaceTests(unittest.TestCase):
             time.sleep(0.001)
         self.fail("job %s never finished" % job)
 
-    def fill(self, i, count):
+    def fill(self, i, waiting):
         self.gate, self.entered = threading.Event(), threading.Event()
-        if not count:
+        if waiting is None:
             return []
         first = self.stt.submit(wav("filler-%d-0" % i))
         self.assertTrue(self.entered.wait(WAIT), "the worker never took the first filler")
-        ids = [first] + [self.stt.submit(wav("filler-%d-%d" % (i, k))) for k in range(1, count)]
+        ids = [first] + [self.stt.submit(wav("filler-%d-%d" % (i, k)), source=src)
+                         for k, src in enumerate(waiting, 1)]
         for job in ids:
             self.assertRegex(job, r"^[0-9a-f]{32}$")  # the queue state the round needs
         return ids
 
-    def run_round(self, i, mode, seen):
+    def run_round(self, i, waiting, expected, seen):
         uid = i + 1
         pc_tag, phone_tag = "pc-%03d" % i, "phone-%03d" % i
-        fillers = self.fill(i, FILLERS[mode])
+        fillers = self.fill(i, waiting)
         drafts, uploads = [], []
 
         def upload(kind, name, body):
@@ -208,7 +222,10 @@ class MixedSourceRaceTests(unittest.TestCase):
         for got in (pc_got, phone_got):
             if type(got) is not str:
                 self.assertEqual(got.reason, "busy")
-        self.assertEqual(sum(type(g) is str for g in (pc_got, phone_got)), JOBS[mode], mode)
+        if type(expected) is tuple:  # per source: each lane answers for itself
+            self.assertEqual((type(pc_got) is str, type(phone_got) is str), expected)
+        else:
+            self.assertEqual(sum(type(g) is str for g in (pc_got, phone_got)), expected)
 
         # PC: its own transcript as the draft, or the refusal shown in the window with the audio kept
         if type(pc_got) is str:
@@ -255,6 +272,14 @@ class MixedSourceRaceTests(unittest.TestCase):
         return pc_got, phone_got
 
     def test_pc_and_phone_race_on_one_transcriber_100_rounds(self):
+        self.race(MODES)
+
+    def test_rollback_shared_cap_race_100_rounds(self):
+        with mock.patch.object(talk_stt, "_PER_SOURCE", False):
+            self.race(SHARED_MODES)
+
+    def race(self, modes):
+        names = list(modes)
         opened = []
         real_open, real_os_open = builtins.open, os.open
 
@@ -281,8 +306,9 @@ class MixedSourceRaceTests(unittest.TestCase):
                 mock.patch.object(socket, "socket", side_effect=no_net), \
                 mock.patch.object(subprocess, "Popen", side_effect=no_net):
             for i in range(ROUNDS):
-                with self.subTest(round=i, mode=MODES[i % 3]):
-                    pc_got, phone_got = self.run_round(i, MODES[i % 3], seen)
+                mode = names[i % len(names)]
+                with self.subTest(round=i, mode=mode):
+                    pc_got, phone_got = self.run_round(i, *modes[mode], seen)
                 counts["pc_done" if type(pc_got) is str else "pc_busy"] += 1
                 counts["phone_done" if type(phone_got) is str else "phone_busy"] += 1
 

@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_job_sources.TurnLinkTest": 1.0,
+  "tests.test_job_sources.WrapperTest": 1.0,
+  "tests.test_stt_queue.CallerTests": 1.0,
+  "tests.test_stt_queue.QueueTests": 1.0
+ }
+}

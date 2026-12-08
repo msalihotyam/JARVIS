@@ -323,8 +323,8 @@ class TranscriberTests(unittest.TestCase):
                     replies = list(pool.map(engine.submit, [wav()] * 8))
                 queued = [reply for reply in replies if type(reply) is str]
                 busy = [reply for reply in replies if type(reply) is not str]
-                self.assertEqual(len(queued), 4)
-                self.assertEqual(busy, [stt.Refusal("busy")] * 4)
+                self.assertEqual(len(queued), 2)  # STTQUEUE1: two waiting per source (was one shared cap of 4)
+                self.assertEqual(busy, [stt.Refusal("busy")] * 6)
             finally:
                 release.set()
             for job in (first, *queued):

@@ -83,7 +83,7 @@ class AudioSink:
             submit = getattr(self.transcriber, "submit", None)
             if not callable(submit):
                 return port.Refusal("no_engine")
-            got = submit(body)
+            got = submit(body, source="pc")  # the per-source queue: a PC upload waits in the PC lane
             if _is_id(got):
                 self.ids.append(got)
                 return got

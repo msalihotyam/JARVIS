@@ -23,7 +23,10 @@ _MAX_FRAMES = 30 * 60 * _RATE
 _MAX_WAV_BYTES = 64 * 1024 * 1024
 _MAX_ENGINE_TEXT = 1024 * 1024
 _MAX_DRAFT = 32_000
+_PER_SOURCE = True  # rollback: False restores the one shared waiting cap _MAX_WAITING and plain FIFO
 _MAX_WAITING = 4
+_MAX_WAITING_PER_SOURCE = 2
+_SOURCES = ("pc", "phone")
 _MAX_ABANDONED = 2
 _MAX_RESULTS = 8
 _RESULT_TTL = 600
@@ -56,6 +59,7 @@ class Result:
 class _Job:
     path: Path
     seconds: float
+    source: str = "pc"
 
 
 @dataclass
@@ -161,6 +165,11 @@ class Transcriber:
     Construction returns a Refusal on invalid configuration or a spool error.
     A spool is exclusive to the instance until close. Drafts live in memory
     only. Close discards drafts and cancels queued and active work.
+
+    Each source ("pc", "phone") has its own waiting cap; a full source is refused
+    "busy" while the other still queues. Order is round-robin: FIFO within a
+    source, and the worker takes the other source next when it has a job waiting,
+    so neither source waits behind more than one job of the other.
     """
 
     def __new__(
@@ -203,6 +212,7 @@ class Transcriber:
         self._limits = limits
         self._condition = threading.Condition()
         self._queue: deque[_Job] = deque()
+        self._last_source: str | None = None
         self._pending: dict[str, bool] = {}
         self._results: dict[str, tuple[float, Result]] = {}
         self._leftovers: set[Path] = set()
@@ -230,7 +240,9 @@ class Transcriber:
         with self._condition:
             return self._counts.copy()
 
-    def submit(self, wav_bytes: bytes) -> str | Refusal:
+    def submit(self, wav_bytes: bytes, source: str = "pc") -> str | Refusal:
+        if type(source) is not str or source not in _SOURCES:
+            return Refusal("bad_source")
         if self._engine is None:
             return Refusal("no_engine")
         with self._condition:
@@ -243,7 +255,11 @@ class Transcriber:
             seconds = _wav_seconds(wav_bytes, self._limits.max_wav_bytes)
             if isinstance(seconds, Refusal):
                 return seconds
-            if len(self._queue) >= _MAX_WAITING:
+            if _PER_SOURCE:
+                full = sum(job.source == source for job in self._queue) >= _MAX_WAITING_PER_SOURCE
+            else:
+                full = len(self._queue) >= _MAX_WAITING
+            if full:
                 return Refusal("busy")
             try:
                 job_id = secrets.token_hex(16)
@@ -258,7 +274,7 @@ class Transcriber:
             except OSError:
                 self._remove_audio(path.with_suffix(".part"))
                 return Refusal("spool_error")
-            self._queue.append(_Job(path, seconds))
+            self._queue.append(_Job(path, seconds, source))
             self._pending[job_id] = True
             self._counts["accepted"] += 1
             self._condition.notify_all()
@@ -346,6 +362,18 @@ class Transcriber:
             guard, self._guard = self._guard, None
             guard.__exit__(None, None, None)
 
+    def _next_job(self) -> _Job:
+        """Round-robin under the condition: the oldest job of the other source, else the oldest job."""
+        if _PER_SOURCE:
+            for job in self._queue:
+                if job.source != self._last_source:
+                    self._queue.remove(job)
+                    self._last_source = job.source
+                    return job
+        job = self._queue.popleft()
+        self._last_source = job.source
+        return job
+
     def _work(self) -> None:
         try:
             while True:
@@ -354,7 +382,7 @@ class Transcriber:
                         self._wait()
                     if self._closed:
                         return
-                    job = self._queue.popleft()
+                    job = self._next_job()
                 self._process(job)
         finally:
             with self._condition:
