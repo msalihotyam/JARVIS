@@ -68,6 +68,9 @@ def _block(b):
         out.update(t="note", spans=_spans(b.inlines), text=b.note)
     elif b.kind == "rule":
         out.update(t="rule")
+    elif b.kind == "chart":  # CHARTFENCE1: already validated by md_blocks
+        out.update(t="chart", type=b.chart, title=b.title, labels=list(b.labels),
+                   series=[{"name": n, "values": list(v)} for n, v in b.series])
     else:
         out.update(spans=_spans(b.inlines))
     return out

@@ -23,6 +23,7 @@ from jarvis.telegram_out import Request, build_request
 
 SENT, FAILED, UNKNOWN, NONE = "sent", "failed", "unknown", "none"
 HELD_LINE = "[gizli içerik var; PC'de bak]"  # equals the filter's FIXED_LINE (tested)
+CHART_LINE = "[grafik: PC'de]"  # CHARTFENCE1: a chart fence, valid or not, never reaches the phone
 VIEW_TEXT = {SENT: "telefon kopyası: gönderildi", FAILED: "telefon kopyası: gönderilemedi",
              UNKNOWN: "telefon kopyası: belirsiz", NONE: ""}
 DEFAULT_BUDGET, DEFAULT_CAP = 100, 20
@@ -124,11 +125,50 @@ def _call(fn):
         return None
 
 
+def _fence(line):
+    """(char, size, first info word lowercased) when the line opens a fence by the PC reader's rules, else None."""
+    body = (line.expandtabs(4) if "\t" in line else line).lstrip(" ")
+    char = body[:1]
+    size = len(body) - len(body.lstrip(char)) if char in ("`", "~") else 0
+    info = body[size:].strip()
+    if size < 3 or char == "`" and "`" in info:
+        return None
+    return char, size, (info.split() or [""])[0].lower()
+
+
+def _charts(text):
+    """The text with each chart fence (closed or not, valid or not) as the one line CHART_LINE (pure).
+
+    A superset of what the PC draws: a chart fence inside another fence is replaced too.
+    """
+    if type(text) is not str or "chart" not in text.lower():
+        return text
+    lines, out, i, hit = text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), [], 0, False
+    while i < len(lines):
+        fence = _fence(lines[i])
+        if fence is None or fence[2] != "chart":
+            out.append(lines[i])
+            i += 1
+            continue
+        char, size, _ = fence
+        i += 1
+        while i < len(lines):
+            end = lines[i].strip()
+            i += 1
+            if len(end) >= size and end == char * len(end):
+                break
+        out.append(CHART_LINE)
+        hit = True
+    return "\n".join(out) if hit else text
+
+
 def _requests(text, key, chat_id, redact):
     """The send requests for one copy (pure), or None when the copy cannot be built.
 
     A flagged or unscannable text becomes HELD_LINE alone: no fragment of it leaves.
+    Chart fences become CHART_LINE first, so the filter scans the final text.
     """
+    text = _call(lambda: _charts(text))
     clean = getattr(_call(lambda: redact(text)), "flagged", None) is False
     entry = {"id": key, "source": "pc", "who": "jarvis", "kind": "text", "needs_you": False,
              "text": text if clean else HELD_LINE, "delivered": {"pc": True}}
