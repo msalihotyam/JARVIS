@@ -1,8 +1,14 @@
 """APILANE3: overflow session cost meter (counts only) and its one ledger row per session."""
+import builtins
+import contextlib
 import importlib.util
+import io
 import json
 import math
+import os
 import re
+import socket
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -267,6 +273,7 @@ class RoomTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.ledger = self.root / lc.ca.LEDGER_NAME
+        self.trap = self.root / "ROOT_TRIP"  # never created: guarded_run points ca.ROOT here
         pin = mock.patch.object(lc.ca, "cut_set", lambda: False)  # never the real cut switch
         pin.start()
         self.addCleanup(pin.stop)
@@ -325,6 +332,72 @@ class RoomTests(unittest.TestCase):
             except lc.ca.ApiRefused:
                 self.assertEqual(self.ledger.read_bytes(), before)
         each(self, bad, check)
+
+    def guarded_run(self):
+        """The overflow + collect path with every real exit replaced by a recorder.
+
+        _exchange and _key swallow exceptions, so tripwires are mocks asserted not called, not raisers."""
+        trips = {n: mock.MagicMock(name=n) for n in ("https_get", "https_post", "read_credential")}
+        paths, headers = [], []
+
+        def rec(fn, n=1):  # n: leading path args (os.replace has two)
+            def inner(*a, **k):
+                paths.extend(Path(p) for p in a[:n] if isinstance(p, (str, os.PathLike)))
+                return fn(*a, **k)
+            return inner
+
+        def fake_get(url, h, body, timeout):
+            headers.append(h)
+            return self.get(url, h, body, timeout)
+        with contextlib.ExitStack() as st:
+            for n, m in trips.items():
+                st.enter_context(mock.patch.object(lc.ca, n, m))
+            for n in ("socket", "create_connection", "getaddrinfo", "gethostbyname"):
+                trips["socket." + n] = st.enter_context(mock.patch.object(socket, n))
+            trips["sqlite3.connect"] = st.enter_context(mock.patch.object(sqlite3, "connect"))
+            st.enter_context(mock.patch.object(lc.ca, "ROOT", self.trap))  # a ROOT fallback lands here
+            for n in ("_append", "read_ledger", "_locked"):
+                st.enter_context(mock.patch.object(lc.ca, n, rec(getattr(lc.ca, n))))
+            for mod, n in ((builtins, "open"), (io, "open"), (os, "open"), (os, "replace")):
+                st.enter_context(mock.patch.object(mod, n, rec(getattr(mod, n), 1 + (n == "replace"))))
+            before = self.pending()
+            st.enter_context(mock.patch.object(lc.ca, "LEDGER_MAX_BYTES", len(before) + self.row_len()))
+            with self.assertRaises(lc.ca.ApiRefused):
+                lc.write(self.ledger, "S", self.COST, clock=Clock())
+            got = lc.ca.collect(self.REF, root=self.root, clock=Clock(2000.0),
+                                reader=lambda: "sk-ant-TESTONLY", get=fake_get)
+        self.assertEqual(got["status"], "settled")  # the guarded path really ran to the end
+        self.assertFalse(self.trap.exists())
+        return trips, paths, headers
+
+    def test_neg_no_network(self):
+        trips, _, headers = self.guarded_run()
+        for n in ("https_get", "https_post", "socket.socket", "socket.create_connection",
+                  "socket.getaddrinfo", "socket.gethostbyname"):
+            trips[n].assert_not_called()
+        self.assertEqual(len(headers), 2)  # status + results went to the fake get only
+
+    def test_neg_no_real_key(self):
+        trips, _, headers = self.guarded_run()
+        trips["read_credential"].assert_not_called()
+        self.assertEqual({h["x-api-key"] for h in headers}, {"sk-ant-TESTONLY"})
+
+    def test_neg_temp_dirs_only_never_the_real_ledger(self):
+        _, paths, _ = self.guarded_run()
+        self.assertTrue(paths)
+        tmp, real = Path(tempfile.gettempdir()).resolve(), Path(lc.ca.ROOT).resolve()  # ROOT unpatched here
+        self.assertIn(self.ledger, paths)  # open/os.open recorders saw the real I/O
+        for p in paths:
+            self.assertTrue(p.resolve().is_relative_to(self.root.resolve()), str(p)[:80])
+            self.assertTrue(p.resolve().is_relative_to(tmp), str(p)[:80])
+            self.assertFalse(p.resolve().is_relative_to(real), str(p)[:80])
+
+    def test_neg_never_data_jarvis_db(self):
+        trips, paths, _ = self.guarded_run()
+        trips["sqlite3.connect"].assert_not_called()
+        data = _PATH.resolve().parents[1] / "data"
+        self.assertFalse([str(p)[:80] for p in paths
+                          if p.name.lower() == "jarvis.db" or p.resolve().is_relative_to(data)])
 
 
 class StaticTests(unittest.TestCase):
