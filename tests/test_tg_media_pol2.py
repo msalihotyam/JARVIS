@@ -134,6 +134,72 @@ class AckTest(unittest.TestCase):
         adversarial.each(self, hostile + list(adversarial.HOSTILE_TEXT), check)
 
 
+class Flaky(Cursor):
+    """save raises once, then refuses once, then works."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def save(self, text):
+        self.calls += 1
+        if self.calls == 1:
+            raise OSError("disk")
+        return False if self.calls == 2 else super().save(text)
+
+
+class RefusedAckTest(unittest.TestCase):
+    """A refused ack must not pin take() to the same lowest items (TGMEDIAPOL2RFIX)."""
+
+    def rounds(self, src, n, limit=3):
+        seen, results = [], []
+        for _ in range(n):
+            for item in src.take(limit):
+                seen.append(item["id"])
+                results.append(src.ack(item["id"]))
+        return seen, results
+
+    def test_newer_items_are_offered_past_a_full_cursor(self):  # V1 V4 V5 V6
+        uids = [1234567890 + i for i in range(1, 31)]
+        q, cursor = FakeQueue([entry(u) for u in uids]), Cursor()
+        src = work.MediaSource(q, cursor)
+        seen, results = self.rounds(src, 12)
+        self.assertEqual(seen, ["tg.%d" % u for u in uids])  # each once, lowest first, none pinned
+        self.assertIn(False, results)
+        self.assertEqual(src.take(3), [])
+        saved = cursor.text
+        self.assertLessEqual(len(saved), 64)
+        again = work.MediaSource(FakeQueue([entry(u) for u in uids]), cursor).take(30)
+        self.assertEqual([i["id"] for i in again], [i for i, ok in zip(seen, results) if not ok])
+        q.entries.insert(0, entry(0))  # the open entry finishes: the next ack folds every refused uid in
+        q.pending = lambda limit: []
+        self.assertEqual([i["id"] for i in src.take(3)], ["tg.0"])
+        self.assertTrue(src.ack("tg.0"))
+        self.assertEqual(cursor.text, str(uids[-1]))
+
+    def test_a_refused_backlog_past_one_page_recovers(self):  # V7 (F2 probe hit)
+        uids = [1234567890 + i for i in range(1, 251)]
+        q, cursor = FakeQueue([entry(u) for u in uids]), Cursor()
+        src = work.MediaSource(q, cursor)
+        seen, _ = self.rounds(src, 1, limit=250)
+        self.assertEqual(len(seen), 250)
+        q.entries.insert(0, entry(0))
+        q.pending = lambda limit: []
+        self.assertEqual([i["id"] for i in src.take(3)], ["tg.0"])
+        self.assertTrue(src.ack("tg.0"))
+        self.assertEqual(cursor.text, str(uids[-1]))
+
+    def test_a_failing_save_does_not_pin_take(self):  # V2 V3
+        uids = [1234567890 + i for i in range(1, 7)]
+        q, cursor = FakeQueue([entry(u) for u in uids]), Flaky()
+        q.pending = lambda limit: []
+        src = work.MediaSource(q, cursor)
+        seen, results = self.rounds(src, 4, limit=2)
+        self.assertEqual(seen, ["tg.%d" % u for u in uids])
+        self.assertEqual(results, [False, False, True, True, True, True])
+        self.assertEqual(cursor.text, str(uids[-1]))  # the refused ones rode along with the next save
+
+
 class PagingTest(unittest.TestCase):
     def test_take_pages_past_skipped_entries_behind_an_open_one(self):  # P3 (F6)
         old = [entry(u, "failed") for u in range(1, 251)]

@@ -702,6 +702,7 @@ class MediaSource:
         self._q, self._cursor, self._lock = queue, cursor, threading.Lock()
         self._is_stopped = stopped if callable(stopped) else None  # Worker.stopped(uid), or nothing is skipped
         self._after, self._acked, self._ids = -1, set(), {}
+        self._refused = set()  # handled but not yet in a saved cursor: take skips them, every save folds them in
         try:
             text = cursor.load()  # another process wrote it: ASCII form and size checked before int()
             if type(text) is str and len(text) <= _CURSOR_MAX and _CURSOR_RE.fullmatch(text):
@@ -734,7 +735,7 @@ class MediaSource:
                     for entry in got:
                         if len(out) >= limit:
                             break
-                        if entry.update_id in self._acked:
+                        if entry.update_id in self._acked or entry.update_id in self._refused:
                             continue
                         if entry.state == "failed" and self._was_stopped(entry.update_id):
                             self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
@@ -763,14 +764,17 @@ class MediaSource:
                 uid = self._ids.get(value) if type(value) is str else None
                 if uid is None:
                     return False
-                after, acked = self._advance(self._after, self._acked | {uid})
+                # the caller handled it: until a saved cursor holds it, take skips it (newer items keep coming)
+                # and a restart offers it again (the keyed log dedupes it)
+                self._refused.add(uid)
+                after, acked = self._advance(self._after, self._acked | self._refused)
                 text = str(after) + "".join(" %d" % n for n in sorted(acked))
                 if len(text) > _CURSOR_MAX:
-                    return False  # no durable record fits: refused, the item stays unacked and is offered again
+                    return False  # no durable record fits: refused, retried by the next ack
                 if self._cursor.save(text) is not True:
                     return False  # nothing committed: the handle stays usable for a retry
                 self._ids.pop(value, None)
-                self._after, self._acked = after, acked
+                self._after, self._acked, self._refused = after, acked, set()
                 return True
         except Exception:  # noqa: BLE001
             return False
@@ -782,13 +786,17 @@ class MediaSource:
                 for e in (got if isinstance(got, list) else ())]
         low = min(busy) if busy else None
         acked = set(acked)
-        got = self._q.finished(after, 200)
-        for entry in got if isinstance(got, list) else ():
-            uid = entry.update_id
-            if uid not in acked or (low is not None and uid > low):
+        for _ in range(_PAGES):  # paged like take: a refused backlog can pass one page
+            got = self._q.finished(after, 200)
+            got = got if isinstance(got, list) else []
+            for entry in got:
+                uid = entry.update_id
+                if uid not in acked or (low is not None and uid > low):
+                    return after, {n for n in acked if n > after}
+                after = uid
+                acked.discard(uid)
+            if len(got) < 200:
                 break
-            after = uid
-            acked.discard(uid)
         return after, {n for n in acked if n > after}
 
     def close(self):
