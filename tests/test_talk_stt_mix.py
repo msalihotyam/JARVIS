@@ -1,8 +1,11 @@
 """STTMIX1: one Transcriber, two sources at the same moment, 100 rounds.
 
 A PC dictation (TalkFlow -> DictationService/AudioSink) and a phone voice note (tg-media Worker) submit
-behind one barrier. Every job ends in its own transcript or in an explicit busy refusal at its own source;
-none is dropped and no transcript reaches the other source. The engine is a fake; every clock is constant.
+behind one barrier. Every job ends in its own transcript or in a busy refusal at its own source; none is
+dropped and no transcript reaches the other source. The engine is a fake; every clock is constant.
+Two gaps are pinned, not fixed: neither source tells its user "busy". The PC shows the generic upload note
+(FINDING STTMIX1-1) and the phone gets the generic VOICE_LINE every non-size voice failure sends
+(FINDING STTMIX1-2); only the internal records (Refusal / queue reason) say "busy".
 """
 
 import builtins
@@ -229,7 +232,7 @@ class MixedSourceRaceTests(unittest.TestCase):
             # FINDING STTMIX1-1: the busy refusal shows the generic upload note, never MESSAGES["busy"]
             self.assertEqual((flow.reason, flow.message), ("upload", talk_flow.MESSAGES["upload"]))
 
-        # phone: its own transcript in the queue and no reply, or failed busy and exactly one reply
+        # phone: its own transcript in the queue and no reply, or failed busy and exactly one generic reply
         entry = self.q.get(uid)
         sent = self.lines[lines_before:]
         if type(phone_got) is str:
@@ -238,6 +241,8 @@ class MixedSourceRaceTests(unittest.TestCase):
             self.assertEqual(self.stt.result(phone_got).status, "unknown")  # the worker forgot it
         else:
             self.assertEqual((entry.state, entry.reason), ("failed", "busy"))
+            # FINDING STTMIX1-2: the phone user gets the generic VOICE_LINE (same as any non-size voice
+            # failure), never an explicit busy reply; the "busy" reason stays in the queue record only
             self.assertEqual(sent, [work.VOICE_LINE])
 
         # fillers finish with their own text; nothing of the round is left in the queue or the view
