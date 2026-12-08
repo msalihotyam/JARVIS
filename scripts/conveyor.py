@@ -2293,6 +2293,20 @@ class Conveyor:
                     conveyor_ctl._rewrite(path, raw, blob)
                 except OSError:
                     return "stop_failed"
+            # CONVSTOPPOL1 F2: the marker is on disk BEFORE the stop, so a restart never tracks, respawns or
+            # cleans a stopped slice; undone below if the stop fails or a final report wins
+            prev = {k: ln[k] for k in ("finished", "window_stopped") if k in ln}
+            ln.update(finished=True, window_stopped=int(self.now()))
+
+            def undo():
+                ln.pop("finished", None)
+                ln.pop("window_stopped", None)
+                ln.update(prev)
+
+            self.save_lanes(ls)
+            if self.lanes_unsaved is not None:  # fail-closed: no stop without a persisted marker
+                undo()
+                return "stop_failed"
             try:
                 rc, _ = self.run(["stop", ln["id"]])
             except Exception as e:
@@ -2301,8 +2315,8 @@ class Conveyor:
             # unmarked so track() finishes it, instead of the report counting as older than the stop
             late = rc == 0 and self.find_report(sid, since, ln.get("worktree"))
             rc_late = "not_running" if late and late[1] != INTERIM else None
-            if rc == 0 and rc_late is None:  # CONVSTOPSLICE1FIX: mark and save first; a failed event never unmarks
-                ln.update(finished=True, window_stopped=int(self.now()))  # never tracked, respawned or cleaned
+            if rc != 0 or rc_late is not None:  # CONVSTOPSLICE1FIX: a failed event never unmarks
+                undo()
                 self.save_lanes(ls)
             try:
                 self.event("stop_slice", lane=sid, id=ln["id"], rc=rc, worktree=ln.get("worktree"))
@@ -5140,6 +5154,13 @@ class Conveyor:
                 self.reject(f, why)
                 continue
             name = hdr["lane"]
+            if (lanes.get(name) or {}).get("window_stopped"):  # CONVSTOPPOL1 F1: as api_launch; claude backlog only
+                held.add(f)  # stays in the inbox; never started, never deleted
+                seen = self.pager_flag("inbox_stopped") or {}
+                if f.name not in seen:  # one event per prompt name, not one per pass
+                    self.pager_flag("inbox_stopped", {**seen, f.name: self.now()})
+                    self.event("inbox_stopped", lane=name, file=f.name)
+                continue
             if name in live:  # N6-08: an N6 manager owns this slice; the backlog goes on
                 held.add(f)
                 self.n6_skip(name)
