@@ -183,6 +183,9 @@ class WarmSetRaceTests(unittest.TestCase):
         self.processes: list[Fake] = []
         self.refused: list[list[str]] = []
         self.spawn_lock = threading.Lock()
+        self.hold_first, self.held = 0, 0
+        self.arrived, self.gate = threading.Semaphore(0), threading.Event()
+        self.addCleanup(self.gate.set)  # never leave a held step hanging
         # Popen fails for anything but the scripted stream-json fake: a real process can never start.
         popen = patch("jarvis.connectors.claude_code.subprocess.Popen", side_effect=self.spawn)
         popen.start()
@@ -206,6 +209,13 @@ class WarmSetRaceTests(unittest.TestCase):
         return process
 
     def respond(self, process: Fake) -> None:
+        # Fake.write calls this while the step owns a live process that is in the set.
+        with self.spawn_lock:
+            hold = self.held < self.hold_first
+            self.held += hold
+        if hold:
+            self.arrived.release()
+            self.gate.wait(HANG_GUARD)
         process.emit({"type": "system", "subtype": "init", "apiKeySource": "none",
                       "tools": [], "mcp_servers": [], "permissionMode": "plan", "model": "claude-test"})
         process.total += 0.01
@@ -220,20 +230,53 @@ class WarmSetRaceTests(unittest.TestCase):
                               data_classification=DataClassification.SENSITIVE),
             context={}), SessionState())
 
-    def test_concurrent_add_and_discard_leave_the_set_empty(self) -> None:
-        discards = (lambda: self.connector.end_warm_run("run-1"), self.connector.close_warm,
-                    claude_code.close_warm_task_processes)
-        targets = [self.step] * (THREADS // 2) + [discards[i % 3] for i in range(THREADS // 2)]
-        self.assertEqual([], _run_threads(targets))
+    def hold_steps(self, count: int) -> tuple[threading.Thread, list]:
+        """Start ``count`` steps and return once each is held mid-turn with its process in the set."""
+        self.hold_first, problems = count, []
+        holder = threading.Thread(target=lambda: problems.extend(_run_threads([self.step] * count)), daemon=True)
+        holder.start()
+        for _ in range(count):
+            self.assertTrue(self.arrived.acquire(timeout=HANG_GUARD))
+        return holder, problems
+
+    def finish(self, holder: threading.Thread, problems: list) -> None:
+        """Release the held steps: each finds its process killed and reaps it a second time."""
+        self.gate.set()
+        holder.join(HANG_GUARD)
+        self.assertFalse(holder.is_alive())
+        self.assertEqual([], problems)
         self.connector.close_warm()
         claude_code.close_warm_task_processes()
         self.assertEqual(set(), claude_code._WARM_TASK_PROCESSES)
         self.assertEqual({}, self.connector._warm_tasks)
-        self.assertGreaterEqual(len(self.processes), 1)
         self.assertEqual([], [p for p in self.processes if p.poll() is None])
 
+    def test_concurrent_add_and_discard_leave_the_set_empty(self) -> None:
+        # run-0 ends with its warm session kept, so end_warm_run/close_warm have a real process to discard.
+        self.connector.warm_run = "run-0"
+        self.step()
+        seeded = self.connector._warm_tasks["run-0"].process
+        self.connector.warm_run = "run-1"
+        holder, problems = self.hold_steps(THREADS // 2)
+        live = set(claude_code._WARM_TASK_PROCESSES)
+        self.assertEqual(THREADS // 2 + 1, len(live))
+        self.assertIn(seeded, live)
+        # Discards through every public entry point race each other and fresh adds (ungated steps).
+        discards = [lambda: self.connector.end_warm_run("run-0"), self.connector.close_warm,
+                    claude_code.close_warm_task_processes, claude_code.close_warm_task_processes]
+        self.assertEqual([], _run_threads(discards * 2 + [self.step] * 4))
+        self.assertEqual(set(), live & claude_code._WARM_TASK_PROCESSES)
+        self.assertEqual([], [p for p in live if p.poll() is None])
+        self.finish(holder, problems)
+        # Wave steps may reuse a session another wave step put back, so only held + seeded are certain.
+        self.assertGreaterEqual(len(self.processes), THREADS // 2 + 1)
+
     def test_discard_of_an_unknown_run_or_twice_is_quiet(self) -> None:
+        holder, problems = self.hold_steps(1)
+        (seeded,) = claude_code._WARM_TASK_PROCESSES
         targets = ([lambda: self.connector.end_warm_run("no-such-run")] * (THREADS // 2)
                    + [claude_code.close_warm_task_processes] * (THREADS // 2))
         self.assertEqual([], _run_threads(targets))
         self.assertEqual(set(), claude_code._WARM_TASK_PROCESSES)
+        self.assertEqual(-9, seeded.poll())
+        self.finish(holder, problems)
