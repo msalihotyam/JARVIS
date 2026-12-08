@@ -4,6 +4,7 @@ Pure: no rendering, no HTML, no network. Never raises; non-str input is refused.
 Streaming: Doc.stable counts the leading blocks that no appended text can change, so a renderer
 may freeze blocks[:stable] while the answer is still arriving. An unclosed fence is code to the end.
 A closed md/markdown fence is shown as its blocks, one level deep (md fences inside it stay code).
+A closed chart fence with a strictly valid JSON body is a chart block; anything else in it stays code.
 Links: only http(s) targets become links (scheme matched lowercase only); everything else is text.
 Raw HTML is never interpreted: it stays visible text.
 """
@@ -11,6 +12,8 @@ Raw HTML is never interpreted: it stays visible text.
 from __future__ import annotations
 
 import csv
+import json
+import math
 import re
 import string
 import unicodedata
@@ -27,6 +30,13 @@ MAX_CELL_CHARS = 1_000
 MAX_HREF_CHARS = 2_048
 MAX_LANG_CHARS = 32
 NOTE_LABELS = ("note", "tip", "important", "warning", "caution")
+MAX_CHART_BYTES = 8_192  # the whole fence body, UTF-8, checked before json.loads
+MAX_CHART_TITLE = 80
+MAX_CHART_LABELS = 50
+MAX_CHART_LABEL = 40
+MAX_CHART_SERIES = 4
+MAX_CHART_NAME = 40
+CHART_TYPES = ("bar", "line")
 
 _PUNCT = frozenset(string.punctuation)
 _LANG_CHARS = frozenset(string.ascii_letters + string.digits + "_+#.-")
@@ -50,7 +60,7 @@ class Item:
 
 @dataclass(frozen=True)
 class Block:
-    kind: str  # heading | paragraph | list | table | code | quote | rule
+    kind: str  # heading | paragraph | list | table | code | quote | rule | chart
     inlines: tuple[Inline, ...] = ()  # heading, paragraph, quote
     level: int = 0  # heading: 1-3
     ordered: bool = False  # list
@@ -62,6 +72,10 @@ class Block:
     language: str = ""  # code
     text: str = ""  # code
     note: str = ""  # quote: callout label from NOTE_LABELS, or ""
+    chart: str = ""  # chart: bar | line
+    title: str = ""  # chart
+    labels: tuple[str, ...] = ()  # chart: one per point
+    series: tuple[tuple[str, tuple[float, ...]], ...] = ()  # chart: (name, values), len(values) == len(labels)
 
 
 @dataclass(frozen=True)
@@ -143,8 +157,8 @@ class _Parser:
                     self.emit(block)  # the outer cap and the closer's stability apply to every inner block
                 if inner:
                     continue
-                table = _csv_table(text, language, self) if closed else None
-                self.emit(table or Block("code", language=language, text=self.cap(text, MAX_BLOCK_CHARS)))
+                drawn = (_csv_table(text, language, self) or _chart(text, language)) if closed else None
+                self.emit(drawn or Block("code", language=language, text=self.cap(text, MAX_BLOCK_CHARS)))
                 continue
             lazy = self.open == "para" or self.open == "list"
             if indent <= 3 and not lazy and _is_rule(body):
@@ -324,6 +338,60 @@ def _md_inner(text: str, language: str, p: _Parser) -> tuple[Block, ...]:
     doc = _Parser(nested=True).run(text)
     p.truncated = p.truncated or doc.truncated
     return doc.blocks
+
+
+def _no_dupes(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _no_constant(name: str) -> None:
+    raise ValueError(name)  # NaN / Infinity / -Infinity
+
+
+def _short_str(x: object, cap: int) -> bool:
+    return type(x) is str and len(x) <= cap
+
+
+def _chart(text: str, language: str) -> Block | None:
+    """CHARTFENCE1: a closed chart fence -> chart Block, all or nothing; any rule broken -> None (code).
+
+    Body: exactly {type, title, labels, series}; type bar|line; title str <= 80; labels <= 50 str <= 40;
+    series 1..4 of exactly {name str <= 40, values}: finite int/float (never bool), one per label.
+    The size cap is on the UTF-8 bytes, before json.loads; duplicate keys and NaN/Infinity are refused.
+    """
+    if language.lower() != "chart":
+        return None
+    try:
+        if len(text.encode("utf-8")) > MAX_CHART_BYTES:
+            return None
+        data = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constant)
+        if type(data) is not dict or set(data) != {"type", "title", "labels", "series"}:
+            return None
+        kind, title, labels, series = data["type"], data["title"], data["labels"], data["series"]
+        if type(kind) is not str or kind not in CHART_TYPES or not _short_str(title, MAX_CHART_TITLE):
+            return None
+        if type(labels) is not list or len(labels) > MAX_CHART_LABELS:
+            return None
+        if not all(_short_str(x, MAX_CHART_LABEL) for x in labels):
+            return None
+        if type(series) is not list or not 1 <= len(series) <= MAX_CHART_SERIES:
+            return None
+        out = []
+        for one in series:
+            if type(one) is not dict or set(one) != {"name", "values"} or not _short_str(one["name"], MAX_CHART_NAME):
+                return None
+            values = one["values"]
+            if type(values) is not list or len(values) != len(labels):
+                return None
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                return None
+            out.append((one["name"], tuple(float(v) for v in values)))
+        return Block("chart", chart=kind, title=title, labels=tuple(labels), series=tuple(out))
+    except Exception:  # RecursionError, OverflowError (a huge int), ValueError: no partial drawing
+        return None
 
 
 def _csv_table(text: str, language: str, p: _Parser) -> Block | None:

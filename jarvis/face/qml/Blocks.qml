@@ -78,7 +78,7 @@ Column {
         case "h": return typeof b.level === "number" && b.level <= 2 ? tk.space_10 : tk.space_20
         case "p": return tk.space_10
         case "table": return tk.space_6
-        case "code": case "note": return tk.space_16
+        case "code": case "note": case "chart": return tk.space_16
         }
         return tk.space_12
     }
@@ -93,6 +93,7 @@ Column {
         case "code": return codeBlock
         case "note": return noteBlock
         case "rule": return ruleBlock
+        case "chart": return arr(b.labels).length > 0 && arr(b.series).length > 0 ? chartBlock : null   // K41: no data, not drawn
         }
         return null
     }
@@ -517,6 +518,139 @@ Column {
                 tone: root.tk.color_text_soft           // canvas #C9E9F8 has no token: FACETOKENS1 EK1
                 strongTone: root.tk.color_text1
                 hitMin: root.hitMin
+            }
+        }
+    }
+    Component {
+        id: chartBlock                                  // CHARTFENCE1: bar or line, drawn on a Canvas; a malformed field draws less, never throws
+        Rectangle {
+            id: chart
+            objectName: "chartBlock"
+            readonly property var block: parent && parent.modelData ? parent.modelData : ({})
+            readonly property var labels: root.arr(block.labels)
+            readonly property var series: root.arr(block.series)
+            readonly property var tones: [root.tk.color_accent, root.tk.color_ok, root.tk.color_needs_you, root.tk.color_link]
+            readonly property real slot: plot.width / Math.max(1, labels.length)
+            property string accessibleName: chartTitle.text
+            Accessible.role: Accessible.Chart
+            Accessible.name: accessibleName
+            color: root.tk.color_surface1
+            border.width: 1
+            border.color: root.tk.color_line1
+            radius: root.tk.radius_button
+            implicitHeight: axis.y + axis.height + root.tk.space_14
+            function values(s) { return root.arr(s !== null && typeof s === "object" ? s.values : null) }
+            function name(s) { return root.str(s !== null && typeof s === "object" ? s.name : null) }
+            Text {
+                id: chartTitle
+                objectName: "chartTitle"
+                x: root.tk.space_16
+                y: root.tk.space_12
+                width: chart.width - root.tk.space_16 * 2
+                text: root.str(chart.block.title)
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                color: root.tk.color_text1
+                font.pixelSize: root.tk.type_cell_size
+                font.weight: Font.Medium
+            }
+            Flow {
+                id: legend
+                objectName: "chartLegend"
+                x: root.tk.space_16
+                y: chartTitle.y + chartTitle.height + root.tk.space_6
+                width: chartTitle.width
+                spacing: root.tk.space_12
+                Repeater {
+                    model: chart.series
+                    delegate: Row {
+                        required property var modelData
+                        required property int index
+                        spacing: root.tk.space_6
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: root.tk.space_8
+                            height: root.tk.space_8
+                            radius: width / 2
+                            color: chart.tones[index % chart.tones.length]
+                        }
+                        Text {
+                            text: chart.name(modelData)
+                            textFormat: Text.PlainText
+                            color: root.tk.color_text2
+                            font.pixelSize: root.tk.type_label_size
+                        }
+                    }
+                }
+            }
+            Canvas {
+                id: plot
+                objectName: "chartPlot"
+                x: root.tk.space_16
+                y: legend.y + legend.height + root.tk.space_12
+                width: chartTitle.width
+                height: root.tk.size_col_part
+                onWidthChanged: requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d"), lo = 0, hi = 0, count = chart.series.length
+                    ctx.reset()
+                    for (var s = 0; s < count; s++) {
+                        var vs = chart.values(chart.series[s])
+                        for (var i = 0; i < vs.length; i++)
+                            if (typeof vs[i] === "number" && isFinite(vs[i])) { lo = Math.min(lo, vs[i]); hi = Math.max(hi, vs[i]) }
+                    }
+                    if (chart.labels.length < 1 || hi === lo)
+                        return
+                    var range = hi - lo, base = height * hi / range, bar = chart.slot / (count + 1)
+                    ctx.fillStyle = root.tk.color_line2
+                    ctx.fillRect(0, base, width, 1)
+                    for (var t = 0; t < count; t++) {
+                        var v = chart.values(chart.series[t]), tone = chart.tones[t % chart.tones.length], open = false
+                        ctx.fillStyle = tone
+                        ctx.strokeStyle = tone
+                        ctx.lineWidth = 2
+                        ctx.beginPath()
+                        for (var k = 0; k < v.length && k < chart.labels.length; k++) {
+                            if (typeof v[k] !== "number" || !isFinite(v[k]))
+                                continue
+                            var y = height * (hi - v[k]) / range
+                            if (chart.block.type === "line") {
+                                if (open)
+                                    ctx.lineTo(chart.slot * k + chart.slot / 2, y)
+                                else
+                                    ctx.moveTo(chart.slot * k + chart.slot / 2, y)
+                                open = true
+                            } else {
+                                ctx.fillRect(chart.slot * k + bar / 2 + bar * t, Math.min(y, base), bar, Math.max(1, Math.abs(y - base)))
+                            }
+                        }
+                        if (chart.block.type === "line")
+                            ctx.stroke()
+                    }
+                }
+            }
+            Item {
+                id: axis
+                objectName: "chartAxis"
+                x: plot.x
+                y: plot.y + plot.height + root.tk.space_6
+                width: plot.width
+                height: childrenRect.height
+                Repeater {
+                    model: chart.labels
+                    delegate: Text {
+                        required property var modelData
+                        required property int index
+                        x: chart.slot * index
+                        width: chart.slot
+                        text: root.str(modelData)
+                        horizontalAlignment: Text.AlignHCenter
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                        color: root.tk.color_text3
+                        font.pixelSize: root.tk.type_label_size
+                    }
+                }
             }
         }
     }
