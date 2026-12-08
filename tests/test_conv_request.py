@@ -412,6 +412,74 @@ class ImportTests(unittest.TestCase):
                 self.assertIn("jarvis", seen)
                 self.assertEqual(hits, {hit} if hit else set())
 
+    def test_f1_namespace_folder_runs_parent_initializer(self):
+        files = {"__init__.py": "", "face/__init__.py": "import jarvis.conv_request", "face/ns/data.txt": "",
+                 "brain_x.py": "from jarvis.face.ns import thing"}  # ns: a folder with no source file
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "jarvis"
+            for rel, source in files.items():
+                (package / rel).parent.mkdir(parents=True, exist_ok=True)
+                (package / rel).write_text(source, encoding="utf-8")
+            seen, hits = reach(package, [package / "brain_x.py"])
+        self.assertIn("jarvis.face", seen)
+        self.assertEqual(hits, {"jarvis.face"})
+
+
+class ReadTests(unittest.TestCase):
+    """F2: a request file is read only when it is a plain regular file; anything else is None."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.path = self.folder / f"{RID}.json"
+
+    def test_plain_request_reads(self):
+        self.path.write_bytes(b'{"v":1}')
+        self.assertEqual(cr._read(self.path), b'{"v":1}')
+        self.path.write_bytes(b"x" * cr.MAX_BYTES)
+        self.assertEqual(cr._read(self.path), b"x" * cr.MAX_BYTES)
+        self.path.write_bytes(b"x" * (cr.MAX_BYTES + 1))
+        self.assertIsNone(cr._read(self.path))
+
+    def test_symlink_refused(self):
+        target = self.folder / "target.bin"
+        target.write_bytes(b'{"v":1}')
+        try:
+            os.symlink(target, self.path)
+        except OSError as error:  # no symlink right: fake the lstat a link would give
+            print(f"test_symlink_refused: os.symlink not permitted ({error}); lstat faked")
+            self.path.write_bytes(b'{"v":1}')
+            link = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_ino=1, st_dev=1, st_file_attributes=0)
+            with mock.patch.object(cr.os, "lstat", return_value=link):
+                self.assertIsNone(cr._read(self.path))
+            return
+        self.assertIsNone(cr._read(self.path))
+        self.assertEqual(target.read_bytes(), b'{"v":1}')
+
+    def test_reparse_point_refused(self):
+        self.path.write_bytes(b'{"v":1}')
+        real = os.lstat(self.path)
+        junction = SimpleNamespace(st_mode=real.st_mode, st_ino=real.st_ino, st_dev=real.st_dev,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with mock.patch.object(cr.os, "lstat", return_value=junction):
+            self.assertIsNone(cr._read(self.path))
+
+    def test_directory_named_like_request_refused(self):
+        self.path.mkdir()
+        self.assertIsNone(cr._read(self.path))
+
+    def test_swapped_after_lstat_refused(self):
+        self.path.write_bytes(b'{"v":1}')
+        other = self.folder / "other.bin"
+        other.write_bytes(b"")
+        with mock.patch.object(cr.os, "lstat", return_value=os.lstat(other)):  # lstat saw another file
+            self.assertIsNone(cr._read(self.path))
+
+    def test_hostile_paths_never_raise(self):
+        each(self, ["", "\x00", self.folder / "missing.json", self.folder / ("a" * 300)],
+             lambda path: self.assertIsNone(cr._read(path)))
+
 
 def reach(package, roots):
     """(every jarvis module the roots execute, initializers included; those naming conv_request)."""
@@ -422,6 +490,8 @@ def reach(package, roots):
         if name in seen or not (name == "jarvis" or name.startswith("jarvis.")):
             continue
         seen.add(name)
+        # parents first: importing a.b runs a/__init__.py even when b has no source file of its own
+        todo.extend(".".join(name.split(".")[:i]) for i in range(1, name.count(".") + 1))
         path = package.parent.joinpath(*name.split("."))
         init = path / "__init__.py"
         file = init if init.is_file() else path.with_suffix(".py")
@@ -432,7 +502,6 @@ def reach(package, roots):
             hits.add(name)
         pkg = name if file == init else name.rpartition(".")[0]
         todo.extend(imported(source, pkg))
-        todo.extend(".".join(name.split(".")[:i]) for i in range(1, name.count(".") + 1))
     return seen, hits
 
 

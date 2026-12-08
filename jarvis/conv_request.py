@@ -145,11 +145,31 @@ def _parse(raw, now, ttl):
                    record["device"], record["created"], record["expires"], record["expect"])
 
 
+def _plain(st) -> bool:
+    """A regular file that is no reparse point (job_registry._not_plain, inverted)."""
+    return stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+_READ_FLAGS = (os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+               | getattr(os, "O_NOFOLLOW", 0))  # O_NOFOLLOW is absent on Windows: the fstat check covers it
+
+
 def _read(path):
+    """The bytes of one request file, or None: a link, junction, directory or swapped file is never read.
+
+    A link present at the lstat is refused before any open (no UNC network I/O).
+    shortcut: a link swapped in after the lstat is opened, then refused by fstat (Windows has no O_NOFOLLOW).
+    """
     try:
-        with open(path, "rb") as handle:
+        before = os.lstat(path)
+        if not _plain(before):
+            return None
+        with os.fdopen(os.open(path, _READ_FLAGS), "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not _plain(st) or (st.st_ino, st.st_dev) != (before.st_ino, before.st_dev):
+                return None  # swapped between the lstat and the open
             raw = handle.read(MAX_BYTES + 1)
-    except OSError:
+    except (OSError, ValueError):
         return None
     return raw if len(raw) <= MAX_BYTES else None
 
