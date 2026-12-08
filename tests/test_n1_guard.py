@@ -1,0 +1,284 @@
+"""N1GUARD1: the service_host import closure never reaches the legacy concurrency debts D1-D4.
+
+Static only: every jarvis/**/*.py file is read as bytes and parsed with ast; no jarvis module is
+imported by this test. The closure follows, anywhere in a module (functions and try blocks too):
+  - "import a.b.c"           -> a, a.b, a.b.c (importing a submodule runs every parent package)
+  - "from x import y"        -> x and its parents, plus x.y when x.y is a module of the tree
+  - relative "from .. import y" / "from .m import y", resolved against the importing module's
+    package (an __init__.py is its own package).
+TYPE_CHECKING exclusion: the body of "if TYPE_CHECKING:" or "if typing.TYPE_CHECKING:" is not
+followed (it never runs); its else branch is followed like any other code.
+shortcut: string imports (importlib.import_module, __import__) are invisible to the AST; add a
+pinned scan for them if a module of the closure ever starts using one.
+"""
+
+import ast
+import hashlib
+import io
+import pathlib
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from tests.adversarial import HOSTILE_TEXT, each
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+ENTRY = "jarvis.face.service_host"
+DEBTS = frozenset({"jarvis.intent", "jarvis.app", "jarvis.ui.backend", "jarvis.ui.bridge", "jarvis.core"})
+
+
+def module_map(root):
+    """{dotted name: path} for every .py file under <root>/jarvis."""
+    names = {}
+    for path in sorted((pathlib.Path(root) / "jarvis").rglob("*.py")):
+        parts = path.relative_to(root).with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        names[".".join(parts)] = path
+    return names
+
+
+def _is_type_checking(test):
+    return ((isinstance(test, ast.Name) and test.id == "TYPE_CHECKING")
+            or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+                and isinstance(test.value, ast.Name) and test.value.id == "typing"))
+
+
+def _with_parents(name):
+    parts = name.split(".")
+    return [".".join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+
+class _Imports(ast.NodeVisitor):
+    def __init__(self, name, is_package, known):
+        self.package = name if is_package else name.rpartition(".")[0]
+        self.known = known
+        self.found = set()
+
+    def _add(self, name):
+        self.found.update(n for n in _with_parents(name) if n in self.known)
+
+    def visit_If(self, node):
+        if not _is_type_checking(node.test):
+            self.visit(node.test)
+            for child in node.body:
+                self.visit(child)
+        for child in node.orelse:
+            self.visit(child)
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            self._add(alias.name)
+
+    def visit_ImportFrom(self, node):
+        if node.level:
+            parts = self.package.split(".") if self.package else []
+            parts = parts[:len(parts) - (node.level - 1)] if node.level > 1 else parts
+            base = ".".join(parts + ([node.module] if node.module else []))
+        else:
+            base = node.module or ""
+        if not base:
+            return
+        self._add(base)
+        for alias in node.names:
+            if f"{base}.{alias.name}" in self.known:
+                self._add(f"{base}.{alias.name}")
+
+
+def closure(root, entry, read=None):
+    """(set of reached tree modules, [(module, error)]); never raises. read(path) -> bytes."""
+    read = read or (lambda p: p.read_bytes())
+    known = module_map(root)
+    if entry not in known:
+        return set(), [(entry, "entry not in tree")]
+    seen, errors, todo = set(), [], [n for n in _with_parents(entry) if n in known]
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        path = known[name]
+        try:
+            tree = ast.parse(read(path), filename=str(path))
+        except (OSError, SyntaxError, ValueError) as exc:
+            errors.append((name, f"{type(exc).__name__}: {str(exc)[:80]}"))
+            continue
+        visitor = _Imports(name, path.name == "__init__.py", known)
+        visitor.visit(tree)
+        todo.extend(visitor.found - seen)
+    return seen, errors
+
+
+def _write(root, files):
+    for rel, text in files.items():
+        path = pathlib.Path(root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+BASE_TREE = {  # a fake jarvis tree: every debt module exists, so only edges decide the result
+    "jarvis/__init__.py": "",
+    "jarvis/intent.py": "", "jarvis/app.py": "", "jarvis/core.py": "",
+    "jarvis/ui/__init__.py": "", "jarvis/ui/backend.py": "", "jarvis/ui/bridge.py": "",
+    "jarvis/ui/other.py": "",
+    "jarvis/face/__init__.py": "",
+}
+
+
+def _debts_in(files, entry=ENTRY):
+    with tempfile.TemporaryDirectory() as tmp:
+        _write(tmp, {**BASE_TREE, **files})
+        seen, errors = closure(tmp, entry)
+    return sorted(seen & DEBTS), errors
+
+
+class ServiceHostClosureTests(unittest.TestCase):
+    """Acceptance 1, 2: the real tree, from jarvis.face.service_host."""
+
+    def test_closure_reaches_no_debt_module(self):
+        seen, errors = closure(ROOT, ENTRY)
+        self.assertEqual(errors, [])  # an unparsable file would hide edges: red, never skipped
+        self.assertIn(ENTRY, seen)
+        self.assertIn("jarvis.face.net_server", seen)  # the walk really ran (not a one-node closure)
+        self.assertGreater(len(seen), 40)
+        self.assertEqual(sorted(seen & DEBTS), [])
+
+    def test_debt_names_exist_in_tree(self):
+        # The guard is only meaningful while every debt name is a real module of the tree.
+        self.assertEqual(sorted(DEBTS - set(module_map(ROOT))), [])
+
+
+class WalkerSelfTests(unittest.TestCase):
+    """Acceptance 3 on a temp tree; acceptance 2 exact names and the jarvis.ui rule."""
+
+    def test_direct_import(self):
+        self.assertEqual(_debts_in({"jarvis/face/service_host.py": "import jarvis.core\n"}),
+                         (["jarvis.core"], []))
+
+    def test_dotted_import_runs_parent_package(self):
+        files = {"jarvis/ui/__init__.py": "from . import bridge\n",
+                 "jarvis/face/service_host.py": "import jarvis.ui.other\n"}
+        self.assertEqual(_debts_in(files), (["jarvis.ui.bridge"], []))
+
+    def test_from_import_of_submodule(self):
+        self.assertEqual(_debts_in({"jarvis/face/service_host.py": "from jarvis import app\n"}),
+                         (["jarvis.app"], []))
+
+    def test_from_module_import_name(self):
+        self.assertEqual(_debts_in({"jarvis/face/service_host.py": "from jarvis.intent import Thing\n"}),
+                         (["jarvis.intent"], []))
+
+    def test_relative_import_in_module(self):
+        self.assertEqual(_debts_in({"jarvis/face/service_host.py": "from .. import core\n"}),
+                         (["jarvis.core"], []))
+
+    def test_relative_import_in_package_init(self):
+        files = {"jarvis/face/__init__.py": "from ..ui import backend\n",
+                 "jarvis/face/service_host.py": ""}
+        self.assertEqual(_debts_in(files), (["jarvis.ui.backend"], []))
+
+    def test_chain_of_three_modules(self):
+        files = {"jarvis/face/service_host.py": "from jarvis.face import a\n",
+                 "jarvis/face/a.py": "from . import b\n",
+                 "jarvis/face/b.py": "def f():\n    import jarvis.face.c\n",
+                 "jarvis/face/c.py": "try:\n    from jarvis.ui.bridge import X\nexcept ImportError:\n    pass\n"}
+        self.assertEqual(_debts_in(files), (["jarvis.ui.bridge"], []))
+
+    def test_type_checking_only_import_ignored(self):
+        files = {"jarvis/face/service_host.py": (
+            "from typing import TYPE_CHECKING\nimport typing\n"
+            "if TYPE_CHECKING:\n    import jarvis.core\n    from jarvis import app\n"
+            "if typing.TYPE_CHECKING:\n    from ..ui import bridge\n")}
+        self.assertEqual(_debts_in(files), ([], []))
+
+    def test_type_checking_else_branch_followed(self):
+        files = {"jarvis/face/service_host.py": "if TYPE_CHECKING:\n    pass\nelse:\n    import jarvis.intent\n"}
+        self.assertEqual(_debts_in(files), (["jarvis.intent"], []))
+
+    def test_other_ui_module_allowed(self):
+        files = {"jarvis/face/service_host.py": "import jarvis.ui.other\nfrom jarvis.ui import other\n"}
+        self.assertEqual(_debts_in(files), ([], []))
+
+    def test_exact_names_only(self):
+        files = {"jarvis/core_extra.py": "", "jarvis/application.py": "", "jarvis/ui/bridge_x.py": "",
+                 "jarvis/face/service_host.py": "import jarvis.core_extra, jarvis.application, jarvis.ui.bridge_x\n"}
+        self.assertEqual(_debts_in(files), ([], []))
+
+    def test_unparsable_module_reported(self):
+        files = {"jarvis/face/service_host.py": "import jarvis.face.bad\n", "jarvis/face/bad.py": "def (:\n"}
+        _, errors = _debts_in(files)
+        self.assertEqual([e[0] for e in errors], ["jarvis.face.bad"])
+
+    def test_missing_entry_reported(self):
+        self.assertEqual(_debts_in({}), ([], [(ENTRY, "entry not in tree")]))
+
+    def test_hostile_text_in_strings_and_comments_makes_no_edge(self):
+        def check(value):
+            text = f"X = {value!r}\nY = 'import jarvis.core'\n# from jarvis import app\n"
+            self.assertEqual(_debts_in({"jarvis/face/service_host.py": text}), ([], []))
+        each(self, HOSTILE_TEXT, check)
+
+
+class IsolationTests(unittest.TestCase):
+    """Acceptance 4; negatives 2 (no network) and 3 (protected paths never opened)."""
+
+    def test_reads_only_tree_sources_without_import_or_network(self):
+        reads, jarvis_root = [], (ROOT / "jarvis").resolve()
+
+        def read(path):
+            reads.append(pathlib.Path(path).resolve())
+            return pathlib.Path(path).read_bytes()
+        before = {m for m in sys.modules if m == "jarvis" or m.startswith("jarvis.")}
+        with mock.patch.object(socket, "socket", side_effect=AssertionError("network")), \
+                mock.patch.object(socket, "create_connection", side_effect=AssertionError("network")):
+            seen, errors = closure(ROOT, ENTRY, read=read)
+        after = {m for m in sys.modules if m == "jarvis" or m.startswith("jarvis.")}
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(after - before), [])  # the walk imported nothing
+        self.assertEqual(len(reads), len(seen))
+        self.assertEqual([p for p in reads if p.suffix != ".py" or jarvis_root not in p.parents], [])
+        lowered = [p.as_posix().lower() for p in reads]
+        self.assertEqual([p for p in lowered if "/data/" in p or "/.jarvis/" in p or "/talk/" in p
+                          or "/.env" in p or p.endswith(".db")], [])
+
+    def test_this_module_imports_no_jarvis_module(self):
+        tree = ast.parse(pathlib.Path(__file__).read_bytes())
+        names = [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+        names += [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+        self.assertEqual([n for n in names if n == "jarvis" or n.startswith("jarvis.")], [])
+
+
+def _git_status():
+    out = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                         capture_output=True, check=True, timeout=60).stdout
+    entries = [e for e in out.decode("utf-8", "replace").split("\0") if e]
+
+    def digest(entry):  # a rewrite of an already dirty or untracked file keeps its status line; its bytes change
+        path = ROOT / entry[3:]
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+    return sorted((e, digest(e)) for e in entries)
+
+
+class GitStatusTests(unittest.TestCase):
+    """Negative 1: running every flow of this module leaves `git status --short` exactly as it was."""
+
+    def test_module_flows_leave_git_status_unchanged(self):
+        before = _git_status()
+        classes = [c for c in globals().values() if isinstance(c, type) and issubclass(c, unittest.TestCase)
+                   and c is not GitStatusTests]
+        self.assertGreaterEqual(len(classes), 3)  # a later class joins by itself; this only guards the scan
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in classes)
+        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        self.assertTrue(result.wasSuccessful(), (result.failures + result.errors)[:1])
+        self.assertGreater(result.testsRun, 0)
+        self.assertEqual(result.skipped, [])  # a skipped flow would prove nothing
+        after = _git_status()
+        self.assertEqual([e for e in after if e not in before], [])  # nothing new: tracked or untracked
+        self.assertEqual([e for e in before if e not in after], [])  # nothing deleted or reverted
+
+
+if __name__ == "__main__":
+    unittest.main()
