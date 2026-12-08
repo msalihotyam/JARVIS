@@ -3,8 +3,8 @@
 Runs in its own venv; only the service starts it. The repo never imports a
 speech engine: the piper adapter imports it lazily, inside this process only.
 Frame: 4-byte big-endian length + strict UTF-8 JSON. Request exactly
-{"op":"tts","text":str}; reply exactly {"ok":true,"wav_b64":str} or
-{"ok":false,"error":str}. stdout carries only frames.
+{"op":"tts","text":str} plus an optional int "rid"; reply exactly {"ok":true,"wav_b64":str} or
+{"ok":false,"error":str}, plus that "rid" echoed unchanged. stdout carries only frames.
 Usage: python tts_worker.py --adapter fake|piper --model-dir PATH [--voice NAME]
 --voice (TTSENGINE1, ^[A-Za-z0-9_.-]{1,64}$) selects <model-dir>/NAME.onnx + NAME.onnx.json; absent: the first model.
 """
@@ -110,13 +110,20 @@ def _no_dupes(pairs):
 
 def parse_request(body):
     """The request text, or None when the frame body breaks the input contract."""
+    got = _parse(body)
+    return None if got is None else got[0]
+
+
+def _parse(body):
+    """(text, rid) - rid the request's int "rid" (ENGINEREQID1) or None - or None on a broken frame body."""
     try:
         obj = json.loads(body.decode("utf-8"), object_pairs_hook=_no_dupes)
     except (ValueError, RecursionError):  # ValueError covers UnicodeDecodeError and JSONDecodeError
         return None
-    if type(obj) is not dict or set(obj) != {"op", "text"} or obj["op"] != "tts" or type(obj["text"]) is not str:
+    if type(obj) is not dict or set(obj) - {"rid"} != {"op", "text"} or obj["op"] != "tts" \
+            or type(obj["text"]) is not str or ("rid" in obj and type(obj["rid"]) is not int):
         return None
-    return obj["text"]
+    return obj["text"], obj.get("rid")
 
 
 def answer(text, speak):
@@ -150,10 +157,13 @@ def serve(inp, out, speak):
         body = inp.read(size)
         if len(body) != size:
             return EXIT_BAD_FRAME
-        text = parse_request(body)
-        if text is None:
+        got = _parse(body)
+        if got is None:
             return EXIT_BAD_FRAME
-        reply = json.dumps(answer(text, speak), ensure_ascii=True, allow_nan=False).encode("ascii")
+        reply = answer(got[0], speak)
+        if got[1] is not None:  # echoed unchanged, so the service pairs this reply with its request
+            reply["rid"] = got[1]
+        reply = json.dumps(reply, ensure_ascii=True, allow_nan=False).encode("ascii")
         out.write(_HEADER.pack(len(reply)) + reply)
         out.flush()
 

@@ -62,6 +62,12 @@ def _no_duplicates(pairs):
 
 def _read_request(stream):
     """Return the request path, None on clean EOF; raise _BadFrame on anything else."""
+    got = _read(stream)
+    return None if got is None else got[0]
+
+
+def _read(stream):
+    """(path, rid) - rid the request's int "rid" (ENGINEREQID1) or None - None on clean EOF; else _BadFrame."""
     header = _read_exact(stream, 4)
     if not header:
         return None
@@ -77,16 +83,18 @@ def _read_request(stream):
         request = json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError) as error:
         raise _BadFrame("not json") from error
-    if not isinstance(request, dict) or set(request) != {"op", "path"}:
+    if not isinstance(request, dict) or set(request) - {"rid"} != {"op", "path"}:
         raise _BadFrame("key set")
-    path = request["path"]
+    path, rid = request["path"], request.get("rid")
     if request["op"] != "stt" or not isinstance(path, str) or len(path) > PATH_CAP or "\0" in path:
         raise _BadFrame("field")
+    if "rid" in request and type(rid) is not int:
+        raise _BadFrame("rid")
     try:
         path.encode("utf-8")
     except UnicodeEncodeError as error:
         raise _BadFrame("surrogate") from error
-    return path
+    return path, rid
 
 
 def _check_path(raw: str, root: str):
@@ -113,29 +121,35 @@ def _check_path(raw: str, root: str):
     return Path(full), None
 
 
-def _frame(payload: dict) -> bytes:
+def _frame(payload: dict, rid=None) -> bytes:
+    if rid is not None:  # echoed unchanged, so the service pairs this reply with its request
+        payload = {**payload, "rid": rid}
     body = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
     if len(body) > FRAME_CAP:
-        return _frame({"ok": False, "error": "reply_too_large"})
+        return _frame({"ok": False, "error": "reply_too_large"}, rid)
     return struct.pack(">I", len(body)) + body
 
 
-def _answer(raw: str, root: str, state: dict) -> bytes:
+def _answer(raw: str, root: str, state: dict, rid=None) -> bytes:
+    return _frame(_reply(raw, root, state), rid)
+
+
+def _reply(raw: str, root: str, state: dict) -> dict:
     path, error = _check_path(raw, root)
     if error is not None:
-        return _frame({"ok": False, "error": error})
+        return {"ok": False, "error": error}
     if state["engine"] is None:
         try:
             state["engine"] = state["loader"](state["model_dir"])
         except Exception:  # an import failure or an offline download refusal is an error reply, never a crash
-            return _frame({"ok": False, "error": "engine_unavailable"})
+            return {"ok": False, "error": "engine_unavailable"}
     try:
         text = state["engine"](path)
     except Exception:
-        return _frame({"ok": False, "error": "engine_failed"})
+        return {"ok": False, "error": "engine_failed"}
     if not isinstance(text, str):
-        return _frame({"ok": False, "error": "bad_engine_output"})
-    return _frame({"ok": True, "text": text})
+        return {"ok": False, "error": "bad_engine_output"}
+    return {"ok": True, "text": text}
 
 
 def _spool_root(value: str):
@@ -166,13 +180,13 @@ def main(argv=None, stdin=None, stdout=None, adapters=None) -> int:
     state = {"loader": adapters[args.adapter], "model_dir": Path(args.model_dir), "engine": None}
     while True:
         try:
-            raw = _read_request(stdin)
+            got = _read(stdin)
         except (_BadFrame, OSError):
             return 3
-        if raw is None:
+        if got is None:
             return 0
         try:
-            stdout.write(_answer(raw, root, state))
+            stdout.write(_answer(got[0], root, state, got[1]))
             stdout.flush()
         except OSError:
             return 4

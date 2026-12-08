@@ -12,6 +12,7 @@ import sys
 import time
 
 MODE, WORK = sys.argv[1], sys.argv[2]
+RID = [None]  # the last request's "rid" (ENGINEREQID1): every dict reply echoes it, except in "legacy" mode
 
 
 def wav(channels=1, bits=16, tag=1):
@@ -22,6 +23,8 @@ def wav(channels=1, bits=16, tag=1):
 
 
 def send(obj=None, raw=None):
+    if obj is not None and "rid" not in obj and RID[0] is not None and MODE != "legacy":
+        obj = {**obj, "rid": RID[0]}
     body = raw if raw is not None else json.dumps(obj).encode("utf-8")
     sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
     sys.stdout.buffer.flush()
@@ -34,7 +37,9 @@ def read():
     body = sys.stdin.buffer.read(struct.unpack(">I", head)[0])
     with open(os.path.join(WORK, "requests"), "ab") as fh:
         fh.write(body + b"\n")
-    return json.loads(body)
+    req = json.loads(body)
+    RID[0] = req.get("rid") if isinstance(req, dict) else None
+    return req
 
 
 def main():
@@ -104,6 +109,19 @@ def main():
             for n in range(50):
                 send({"ok": True, "text": f"stray {n}"})
             time.sleep(120)
+        elif MODE == "stale-first":  # the previous request's rid first, then the real answer
+            send({"ok": True, "text": "stale", "rid": req["rid"] - 1})
+            send({"ok": True, "text": req.get("path")})
+        elif MODE == "slow-stale":  # the first start never answers (timeout); later starts send that old rid first
+            slow = os.path.join(WORK, "slow")
+            if not os.path.exists(slow):
+                open(slow, "w").close()
+                time.sleep(120)
+            send({"ok": True, "text": "LEAK", "rid": req["rid"] - 1})
+            send({"ok": True, "text": req.get("path")})
+        elif MODE == "wrong-only":  # only a foreign rid, never its own: the request times out
+            send({"ok": True, "text": "x", "rid": req["rid"] + 1000})
+            time.sleep(60)
         elif MODE == "stereo":
             send({"ok": True, "wav_b64": base64.b64encode(wav(channels=2)).decode("ascii")})
         else:

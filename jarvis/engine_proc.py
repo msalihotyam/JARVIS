@@ -90,13 +90,32 @@ def _clean_error(text: str) -> str:
     return "".join(ch for ch in text if unicodedata.category(ch) not in _DROPPED)
 
 
-def parse_reply(raw: bytes, kind: str):
-    """One reply frame body -> str (stt), WAV bytes (tts) or Refused. Never raises."""
+def parse_reply(raw: bytes, kind: str, rid=None):
+    """One reply frame body -> str (stt), WAV bytes (tts) or Refused. Never raises.
+
+    With rid, the reply must echo that int "rid": another int is Refused("stale_reply"), a missing or
+    non-int one Refused("bad_frame", "rid"). Without rid, an echoed "rid" may be there and must be an int.
+    """
     try:
         if type(raw) is not bytes or kind not in _REPLY_KEYS:
             return Refused("bad_frame")
         reply = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes, parse_constant=_no_constant)
-        if type(reply) is not dict or type(reply.get("ok")) is not bool:
+        if type(reply) is not dict:
+            return Refused("bad_frame")
+        echoed = reply.pop("rid", None)
+        if (echoed is not None or rid is not None) and type(echoed) is not int:
+            return Refused("bad_frame", "rid")
+        body = _reply_body(reply, kind)
+        if rid is None or echoed == rid or (isinstance(body, Refused) and body.reason == "bad_frame"):
+            return body
+        return Refused("stale_reply")
+    except Exception:  # noqa: BLE001 - any malformed frame (incl. RecursionError) is bad_frame
+        return Refused("bad_frame")
+
+
+def _reply_body(reply, kind):
+    try:
+        if type(reply.get("ok")) is not bool:
             return Refused("bad_frame")
         if reply["ok"] is False:
             error = reply.get("error")
@@ -304,17 +323,20 @@ class Engine:
         self._tail = collections.deque(maxlen=STDERR_LINES)
         self._failures, self._down_until = 0, None
         self._closed = False
+        self._rid, self._stale = 0, 0  # last request id sent; replies dropped for a wrong or missing rid
 
     def request(self, kind: str, payload: dict):
         try:  # serialized before any engine state or pipe is touched
-            if type(payload) is not dict:
+            if type(payload) is not dict or "rid" in payload:  # the request id is ours, never the caller's
                 return Refused("bad_request")
             body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("ascii")
         except Exception:  # noqa: BLE001 - NaN/inf, not serializable, too deep
             return Refused("bad_request")
-        if len(body) > FRAME_CAP:  # the one size check, on the encoded bytes
-            return Refused("bad_input")
         with self._lock:
+            self._rid += 1  # same bytes as json.dumps({**payload, "rid": rid})
+            body = body[:-1] + (b', "rid": %d}' if len(body) > 2 else b'"rid": %d}') % self._rid
+            if len(body) > FRAME_CAP:  # the one size check, on the encoded bytes
+                return Refused("bad_input")
             try:
                 return self._call(kind, body)
             except Exception:  # noqa: BLE001 - e.g. the engine could not be started
@@ -329,6 +351,10 @@ class Engine:
         except Exception:  # noqa: BLE001 - mutated while copying
             return []
 
+    def stale_replies(self) -> int:
+        """Reply frames dropped because their rid was not the waiting request's (or was missing)."""
+        return self._stale
+
     def close(self) -> None:
         """Terminal: later requests refuse "engine_down" and never start a process. Idempotent, never raises."""
         with self._lock:
@@ -339,6 +365,7 @@ class Engine:
                 pass
 
     def _call(self, kind, body):
+        rid = self._rid  # set by request() under the lock; the body carries it
         if self._closed:  # F3: no worker after close()
             return Refused("engine_down")
         if self._down_until is not None:
@@ -357,21 +384,26 @@ class Engine:
         writer = threading.Thread(target=_write, daemon=True,
                                   args=(self._proc.stdin, struct.pack(">I", len(body)) + body, self._replies))
         writer.start()
-        try:
-            got, frame = self._replies.get(timeout=self._timeout)
-        except queue.Empty:
-            return self._fault("timeout")
-        if got != "frame":
-            return self._fault("bad_frame" if got == "bad" else "crashed")
-        writer.join(KILL_SECONDS)
-        # shortcut: blind when the request fits the pipe buffer (an early reply is then accepted); a request id echoed in the reply would fix it
-        if writer.is_alive():  # replied before reading the whole request: the stream is out of step
-            return self._fault("bad_frame")
-        reply = parse_reply(frame, kind)
-        if isinstance(reply, Refused) and reply.reason == "bad_frame":
-            return self._fault("bad_frame")
-        self._failures = 0
-        return reply
+        deadline = time.monotonic() + self._timeout  # real time: an injected clock may never advance
+        while True:
+            try:
+                got, frame = self._replies.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                return self._fault("timeout")
+            if got != "frame":
+                return self._fault("bad_frame" if got == "bad" else "crashed")
+            writer.join(KILL_SECONDS)
+            if writer.is_alive():  # replied before reading the whole request: the stream is out of step
+                return self._fault("bad_frame")
+            reply = parse_reply(frame, kind, rid)
+            if reply == Refused("stale_reply"):  # another request's reply: dropped, this one keeps waiting
+                self._stale += 1
+                continue
+            if isinstance(reply, Refused) and reply.reason == "bad_frame":
+                self._stale += reply.detail == "rid"  # an old worker without rid fails closed, counted
+                return self._fault("bad_frame")
+            self._failures = 0
+            return reply
 
     def _start(self):
         win = sys.platform == "win32"

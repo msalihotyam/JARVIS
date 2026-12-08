@@ -603,9 +603,10 @@ class HardenUnitTests(unittest.TestCase):  # ENGINEPROC1HARD
     def test_size_check_on_encoded_bytes_at_cap(self):
         engine = self.engine()
         with mock.patch.object(engine, "_call", return_value="ok") as call:
-            self.assertEqual(engine.request("stt", {"p": "x" * (ep.FRAME_CAP - 9)}), "ok")
+            # ENGINEREQID1: ', "rid": 1' / ', "rid": 2' add 10 bytes each to the encoded frame
+            self.assertEqual(engine.request("stt", {"p": "x" * (ep.FRAME_CAP - 19)}), "ok")
             self.assertEqual(len(call.call_args[0][1]), ep.FRAME_CAP)
-            self.assertEqual(engine.request("stt", {"p": "x" * (ep.FRAME_CAP - 8)}), Refused("bad_input"))
+            self.assertEqual(engine.request("stt", {"p": "x" * (ep.FRAME_CAP - 18)}), Refused("bad_input"))
             self.assertEqual(engine.request("stt", {"p": "ç" * (ep.FRAME_CAP // 6 + 1)}), Refused("bad_input"))
         self.assertEqual(call.call_count, 1)
 
@@ -830,20 +831,20 @@ class FakeProc:
             self.stdout.write(struct.pack(">I", ep.FRAME_CAP + 1))
         elif mode == "bad_json":  # then a good frame the pump holds for the abandoned queue
             self.send(b'{"ok": true, "text": ')
-            self.send(frame({"ok": True, "text": "held"}))
+            self.send(frame({"ok": True, "text": "held", "rid": req["rid"]}))
         elif mode == "eof":
             self.returncode = 3
             self.stdout.close()
         elif mode == "early":  # replies before reading the whole request: the writer stays blocked
-            self.send(frame({"ok": True, "text": "early"}))
-            self.send(frame({"ok": True, "text": "held"}))
+            self.send(frame({"ok": True, "text": "early", "rid": req["rid"]}))
+            self.send(frame({"ok": True, "text": "held", "rid": req["rid"]}))
             self.stdin.wait_closed()
             raise BrokenPipeError
         elif mode == "late":  # silent now; the reply lands in the pipe as the process is killed
-            raw = frame({"ok": True, "text": "late"})
+            raw = frame({"ok": True, "text": "late", "rid": req["rid"]})
             self.late = struct.pack(">I", len(raw)) + raw
         elif mode == "echo":
-            self.send(frame({"ok": True, "text": req.get("path")}))
+            self.send(frame({"ok": True, "text": req.get("path"), "rid": req["rid"]}))
         # "silent": no reply, the request times out
 
     def poll(self):
