@@ -229,6 +229,7 @@ Window {
         exportDialog.entryId = entryId
         exportDialog.blockIndex = blockIndex
         exportDialog.nameFilters = blockIndex < 0 ? ["Markdown (*.md)"] : ["CSV (*.csv)"]
+        exportDialog.defaultSuffix = blockIndex < 0 ? "md" : "csv"
         exportDialog.open()
     }
     FileDialog {                                    // overwriting is confirmed by the dialog itself
@@ -238,6 +239,7 @@ Window {
         property int blockIndex: -1
         fileMode: FileDialog.SaveFile
         nameFilters: ["Markdown (*.md)"]
+        defaultSuffix: "md"
         onAccepted: win.notice = face.exportSave(entryId, blockIndex, selectedFile.toString())
     }
 }
