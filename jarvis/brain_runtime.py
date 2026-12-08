@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-from jarvis import brain_port, brain_record, brain_session, brain_turn_manifest
+from jarvis import brain_port, brain_record, brain_session, brain_turn_manifest, owned_process
 
 MODEL = "claude-fable-5-2"
 EFFORT = "high"
@@ -173,6 +173,7 @@ def adapter(config, service_root, attachments=None):
             list(command.argv), cwd=str(command.cwd), env=command.env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
         )
+        job = _job_for(proc)  # BRAINJOB1: a hard kill of this process still ends the CLI tree; None: runs as before
         with guard:
             live["proc"], live["cancelled"] = proc, False
         try:
@@ -181,6 +182,7 @@ def adapter(config, service_root, attachments=None):
             with guard:
                 cancelled = live["cancelled"]
                 live["proc"], live["cancelled"] = None, False
+            _close_job(job)  # once per call: ends whatever the CLI left running
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         if out is _TIMED_OUT:
@@ -226,6 +228,43 @@ def _wait(proc, data, timeout):
     except BaseException:
         _end_tree(proc)
         raise
+
+
+def _job_for(proc):
+    """A kill-on-close job holding proc, the way work_checks._spawn_owned builds one; None when there is no job
+    (not Windows, create, limit or assign failed): the call then runs as before and _end_tree still ends it.
+    shortcut: the CLI runs a few ms before it is assigned, so a child it starts at once escapes the job; start it
+    suspended and resume it after the assign when a CLI spawns that fast. Never raises."""
+    handle = getattr(proc, "_handle", None)  # Popen's process handle on Windows
+    if handle is None or not owned_process.ownership_is_available():
+        return None
+    job = None
+    try:
+        from ctypes import byref, sizeof, wintypes
+        k32 = owned_process._kernel32
+        job = k32.CreateJobObjectW(None, None)
+        if job:
+            limits = owned_process._JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            limits.BasicLimitInformation.LimitFlags = owned_process._JOB_KILL_ON_CLOSE
+            if (k32.SetInformationJobObject(wintypes.HANDLE(job), owned_process._JOB_EXTENDED_LIMIT,
+                                            byref(limits), sizeof(limits))
+                    and owned_process._assign_to_job(int(job), int(handle))):
+                return job
+    except Exception:  # noqa: BLE001, S110 - no job: the call still runs  # nosec B110
+        pass
+    _close_job(job)
+    return None
+
+
+def _close_job(job):
+    """Closes a job from _job_for (its processes end with it). A None job is a no-op. Never raises."""
+    if not job:
+        return
+    try:
+        from ctypes import wintypes
+        owned_process._kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:  # noqa: BLE001, S110 - nothing more to end  # nosec B110
+        pass
 
 
 def _taskkill():

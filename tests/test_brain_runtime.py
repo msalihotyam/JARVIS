@@ -5,6 +5,7 @@ BRAINCANCEL1B: one tree test starts a harmless child Python that starts a sleepi
 
 import ast
 import contextlib
+import ctypes
 import inspect
 import json
 import os
@@ -705,6 +706,245 @@ class CancelTest(Base):
             self.assertTrue(gone(grandchild))
 
 
+# BRAINJOB1: a fake CLI that starts a detached grandchild (no pipes held), writes "cli grandchild" pids, then
+# answers and exits; once the CLI is gone, taskkill /T can no longer reach that grandchild, only the job can.
+DETACHING_CLI = """import os, subprocess, sys
+g = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     creationflags=0x00000008 | 0x00000200)
+with open(sys.argv[1] + '.part', 'w') as f:
+    f.write('%d %d' % (os.getpid(), g.pid))
+os.replace(sys.argv[1] + '.part', sys.argv[1])
+sys.stdin.read()
+sys.stdout.write(sys.argv[2] + '\\n')
+"""
+
+
+def alive(pid):
+    """Windows: True while pid is still running (no wait)."""
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0x102  # WAIT_TIMEOUT
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+class _FakeBasic(ctypes.Structure):
+    _fields_ = [("LimitFlags", ctypes.c_uint32)]
+
+
+class _FakeLimits(ctypes.Structure):  # stands in where owned_process has no limit structure (not Windows)
+    _fields_ = [("BasicLimitInformation", _FakeBasic)]
+
+
+class FakeKernel:
+    """kernel32 stand-in: records create / set (with the limit flags) / close; assign is recorded by assign()."""
+
+    def __init__(self, job=77, set_ok=True, assign_ok=True, boom=None):
+        self.job, self.set_ok, self.assign_ok, self.boom, self.log = job, set_ok, assign_ok, boom, []
+
+    def CreateJobObjectW(self, attributes, name):
+        self.log.append(("create", attributes, name))
+        if self.boom is not None:
+            raise self.boom
+        return self.job
+
+    def SetInformationJobObject(self, job, kind, limits, size):
+        self.log.append(("set", job.value, kind, limits._obj.BasicLimitInformation.LimitFlags))
+        return self.set_ok
+
+    def CloseHandle(self, job):
+        self.log.append(("close", job.value))
+        return True
+
+    def assign(self, job, process):
+        self.log.append(("assign", job, process))
+        return self.assign_ok
+
+
+class JobTest(Base):
+    """BRAINJOB1: each call's CLI runs inside a kill-on-close job, closed once when the call ends; no job, no change."""
+
+    PROCESS = 555
+
+    def adapter(self):
+        runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        return runner, argv_for
+
+    def run_once(self, runner, argv_for, kernel, available=True):
+        def popen(argv, **kwargs):
+            proc = self.fake_popen(argv, **kwargs)
+            if proc.args is not None:
+                proc._handle = self.PROCESS
+            return proc
+        limits = getattr(br.owned_process, "_JOBOBJECT_EXTENDED_LIMIT_INFORMATION", _FakeLimits)
+        with mock.patch.object(br.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(br.owned_process, "_kernel32", kernel, create=True), \
+                mock.patch.object(br.owned_process, "_JOBOBJECT_EXTENDED_LIMIT_INFORMATION", limits, create=True), \
+                mock.patch.object(br.owned_process, "_assign_to_job", kernel.assign), \
+                mock.patch.object(br.owned_process, "ownership_is_available", return_value=available):
+            self.argv = argv_for(None, None)
+            return runner(self.argv, stdin=b"soru", timeout=5)
+
+    def joined(self):
+        return [("create", None, None), ("set", 77, 9, 0x2000), ("assign", 77, self.PROCESS)]
+
+    def test_call_runs_inside_a_kill_on_close_job_closed_once(self):  # acceptance 1, 2
+        runner, argv_for = self.adapter()
+        kernel = FakeKernel()
+        self.assertEqual(self.run_once(runner, argv_for, kernel), (0, b"cevap", None, False, result_line()))
+        self.assertEqual(kernel.log, self.joined() + [("close", 77)])
+        self.assertEqual((br.owned_process._JOB_KILL_ON_CLOSE, br.owned_process._JOB_EXTENDED_LIMIT), (0x2000, 9))
+
+    def test_job_is_closed_once_on_every_ending(self):  # acceptance 2: timeout, cancel, exception, failed exit
+        endings = {
+            "timeout": (subprocess.TimeoutExpired(["claude"], 5), TimeoutError, None),
+            "exception": (OSError("pipe"), OSError, None),
+            "exit 1": ((1, result_line()), None, br._FAILED),
+            "cancel": ((0, result_line()), None, br.CANCELLED),
+        }
+        for name, (outcome, raises, result) in endings.items():
+            with self.subTest(ending=name):
+                runner, argv_for = self.adapter()
+                kernel, self.outcome = FakeKernel(), outcome
+                self.during = runner.cancel if name == "cancel" else None
+                if raises is not None:
+                    with self.assertRaises(raises):
+                        self.run_once(runner, argv_for, kernel)
+                else:
+                    self.assertEqual(self.run_once(runner, argv_for, kernel), result)
+                self.assertEqual(kernel.log, self.joined() + [("close", 77)])
+
+    def test_no_process_means_no_job(self):
+        runner, argv_for = self.adapter()
+        kernel, self.launch_error = FakeKernel(), OSError("no such CLI")
+        with self.assertRaises(OSError):
+            self.run_once(runner, argv_for, kernel)
+        self.assertEqual(kernel.log, [])
+
+    def test_job_failure_still_runs_the_call(self):  # acceptance 3
+        cases = {
+            **{f"create returns {bad!r}": (FakeKernel(job=bad), [("create", None, None)]) for bad in (0, None, False)},
+            "create raises": (FakeKernel(boom=OSError("denied")), [("create", None, None)]),
+            "limit fails": (FakeKernel(set_ok=False), [("create", None, None), ("set", 77, 9, 0x2000), ("close", 77)]),
+            "assign fails": (FakeKernel(assign_ok=False), self.joined() + [("close", 77)]),
+            "not Windows": (FakeKernel(), []),
+        }
+        for name, (kernel, log) in cases.items():
+            with self.subTest(case=name):
+                self.kills, self.procs, self.calls = [], [], []
+                runner, argv_for = self.adapter()
+                got = self.run_once(runner, argv_for, kernel, available=name != "not Windows")
+                self.assertEqual(got, (0, b"cevap", None, False, result_line()))
+                self.assertEqual(kernel.log, log)
+                self.assertEqual(self.kills, [])
+
+    def test_job_failure_keeps_the_taskkill_tree_end(self):  # acceptance 3: _end_tree unchanged
+        for kernel in (FakeKernel(job=0), FakeKernel(assign_ok=False), FakeKernel()):
+            with self.subTest(log=kernel.log):
+                self.kills, self.procs = [], []
+                runner, argv_for = self.adapter()
+                self.outcome = subprocess.TimeoutExpired(["claude"], 5)
+                with self.assertRaises(TimeoutError):
+                    self.run_once(runner, argv_for, kernel)
+                self.assertEqual(self.procs[0].killed, 1)
+                self.assertEqual(self.procs[0].reaps, [br.KILL_SECONDS])
+                self.assertEqual(len(self.kills), int(sys.platform == "win32"))
+                if self.kills:
+                    self.assertEqual(self.kills[0][1:], ["/F", "/T", "/PID", str(FakeProc.pid)])
+
+    def test_cli_argv_and_env_are_as_before(self):  # GİRDİ SÖZLEŞMESİ: no new arg, no creationflags
+        seen = []
+        for available in (False, True):  # no job, then a job: the CLI launch is the same
+            runner, argv_for = self.adapter()
+            kernel = FakeKernel()
+            self.run_once(runner, argv_for, kernel, available=available)
+            self.assertEqual(self.procs[-1].args, list(self.argv))
+            seen.append((self.procs[-1].args, self.procs[-1].kwargs, bool(kernel.log)))
+        (argv0, kwargs0, job0), (argv1, kwargs1, job1) = seen
+        self.assertEqual((len(argv0), kwargs0, job0, job1), (len(argv1), kwargs1, False, True))
+        changed = [(a, b) for a, b in zip(argv0, argv1) if a != b]  # only the per-call record file name differs
+        self.assertEqual(len(changed), 1)
+        self.assertTrue(all(".jsonl" in a and ".jsonl" in b for a, b in changed), changed)
+        self.assertEqual(set(kwargs1), {"cwd", "env", "stdin", "stdout", "stderr", "shell"})
+
+    def test_hostile_kernel_answers_never_break_the_call(self):  # outer boundary: whatever kernel32 hands back
+        def check(value):
+            self.kills, self.procs = [], []
+            runner, argv_for = self.adapter()
+            kernel = FakeKernel(job=value)
+            self.assertEqual(self.run_once(runner, argv_for, kernel), (0, b"cevap", None, False, result_line()))
+            self.assertLessEqual(sum(entry[0] == "close" for entry in kernel.log), 1)
+        each(self, (*HOSTILE_TEXT, b"\x00", -1, 2 ** 70, 1.5, object(), [77]), check)
+
+    def test_helpers_never_raise(self):
+        broken = SimpleNamespace(_handle=self.PROCESS)
+        kernel = FakeKernel(boom=RuntimeError("x"))
+        with mock.patch.object(br.owned_process, "_kernel32", kernel, create=True), \
+                mock.patch.object(br.owned_process, "ownership_is_available", return_value=True):
+            self.assertIsNone(br._job_for(broken))
+            self.assertIsNone(br._job_for(SimpleNamespace()))  # no process handle: no job
+            kernel.CloseHandle = mock.Mock(side_effect=OSError("closed"))
+            self.assertIsNone(br._close_job(77))
+            self.assertIsNone(br._close_job(None))
+        kernel.CloseHandle.assert_called_once()
+
+    def test_detached_grandchild_dies_when_the_job_closes(self):  # acceptance 4 (Windows); elsewhere: no job
+        if sys.platform != "win32":  # no skip: off Windows there is no job and nothing is created
+            self.assertIsNone(br._job_for(SimpleNamespace(_handle=1)))
+            return
+        real, real_close, seen = subprocess.Popen, br._close_job, []
+
+        def popen(argv, **kwargs):
+            if str(argv[0]).lower().endswith("taskkill.exe"):
+                self.kills.append(argv)
+                return real(argv, **kwargs)
+            return real([sys.executable, "-I", "-c", DETACHING_CLI, str(pids), result_line().decode()],
+                        cwd=kwargs["cwd"], env=kwargs["env"], stdin=kwargs["stdin"], stdout=kwargs["stdout"],
+                        stderr=kwargs["stderr"])
+
+        def close(job):
+            seen.append((job is not None, alive(grandchild())))  # the CLI is done; the grandchild still runs
+            real_close(job)
+        runner, argv_for = self.adapter()
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(br.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(br, "_close_job", side_effect=close):
+            pids = Path(scratch, "pids")
+            grandchild = lambda: int(pids.read_text(encoding="ascii").split()[1])  # noqa: E731
+            try:
+                self.assertEqual(runner(argv_for(None, None), stdin=b"soru", timeout=60)[:2], (0, b"cevap"))
+                self.assertEqual(seen, [(True, True)])
+                self.assertTrue(gone(grandchild()))
+            finally:
+                if pids.is_file() and alive(grandchild()):
+                    subprocess.run(["taskkill", "/F", "/PID", str(grandchild())], capture_output=True, check=False)
+        self.assertEqual(self.kills, [])  # the job ended it, not the taskkill tree end
+
+
+class GuardTest(unittest.TestCase):
+    """ÖN K91: the brain_runtime.static and brain_fs.users guards are unchanged by BRAINJOB1."""
+
+    def test_static_guard_gains_only_the_owned_process_module(self):
+        before = {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
+                  "jarvis.brain_turn_manifest",
+                  "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"}
+        self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")) - {"jarvis.owned_process"}, before)
+        for name in ("test_only_write_is_the_records_folder", "test_reads_only_the_record_never_the_proposal_box",
+                     "test_no_shell_network_or_private_import", "test_forbidden_names_absent"):
+            result = unittest.TestResult()
+            StaticTest(name).run(result)
+            self.assertTrue(result.wasSuccessful(), (name, result.failures, result.errors))
+
+    def test_users_guard_is_unchanged(self):
+        from tests import test_brain_fs as users_guard
+        self.assertEqual(users_guard.BRAIN_FS_USERS, frozenset({"brain_tools.py", "brain_turn_manifest.py"}))
+        self.assertEqual(users_guard._unallowed_users(SOURCE.parent), [])
+
+
 def short_alias(target):
     """target's real 8.3 ("~") name on a Windows volume that keeps them, else None."""
     if sys.platform != "win32":
@@ -816,9 +1056,10 @@ class StaticTest(unittest.TestCase):
         # and no outside executable; lazy imports inside functions count too (ast.walk sees them).
         # The program set is pinned too: the CLI lookup, the built argv and taskkill from System32 only.
         # K51 a approved exactly one more module: jarvis.brain_turn_manifest (BRAINVIEWSRV1).
+        # BRAINJOB1 reuses jarvis.owned_process for the kill-on-close job (spec acceptance 1).
         self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")),
                          {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
-                          "jarvis.brain_turn_manifest",
+                          "jarvis.brain_turn_manifest", "jarvis.owned_process",
                           "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"})
 
     def test_dependency_scan_catches_every_spelling(self):
