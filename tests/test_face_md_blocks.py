@@ -3,6 +3,7 @@
 import ast
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from jarvis.face import md_blocks as md
@@ -69,7 +70,8 @@ class StaticTests(unittest.TestCase):
                 imported |= {a.name for a in node.names}
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
-        self.assertLessEqual(imported, {"__future__", "re", "string", "unicodedata", "dataclasses", "urllib.parse"})
+        self.assertLessEqual(imported, {"__future__", "csv", "re", "string", "unicodedata", "dataclasses",
+                                        "urllib.parse"})
         called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         self.assertFalse(called & {"open", "eval", "exec", "compile", "__import__"})
 
@@ -371,3 +373,88 @@ class NegativeTests(unittest.TestCase):
                       True, False, -0.0):
             with self.subTest(value=repr(value)):
                 self.assertEqual(md.parse(value), md.Doc(refused="not_text"))
+
+
+def fence(lang, body, closed=True):
+    return f"```{lang}\n{body}\n" + ("```\n" if closed else "")
+
+
+def code(lang, body):
+    return md.Block("code", language=lang, text=body)
+
+
+def cells_of(*values):
+    return tuple(text(v) if v else () for v in values)
+
+
+class CsvTableTests(unittest.TestCase):
+    """STUDIOCSV1: a closed csv/tsv fence is one table of plain-text cells; everything else is unchanged code."""
+
+    def test_csv_and_tsv_fences_are_one_plain_text_table(self):
+        want = md.Block("table", header=cells_of("ad", "adet"), rows=(cells_of("elma", "3"), cells_of("armut", "")),
+                        align=("", ""))
+        for source in (fence("csv", "ad,adet\nelma,3\narmut,"), fence("tsv", "ad\tadet\nelma\t3\narmut\t"),
+                       fence("CSV", 'ad, adet\n"elma",3\n\narmut,')):
+            with self.subTest(source=source):
+                self.assertEqual(md.parse(source), md.Doc(blocks=(want,), stable=1))
+
+    def test_ragged_rows_are_padded_or_cut_to_the_header(self):
+        doc = md.parse(fence("csv", "a,b,c\n1\n1,2,3,4,5"))
+        self.assertEqual(doc.blocks[0].rows, (cells_of("1", "", ""), cells_of("1", "2", "3")))
+        self.assertFalse(doc.truncated)
+
+    def test_caps_set_truncated_like_pipe_tables(self):
+        wide, long_ = ",".join(str(i) for i in range(65)), "x" * 1001
+        cases = {"cols": fence("csv", f"{wide}\n{wide}"), "rows": fence("csv", "h\n" + "\n".join("r" * 501)),
+                 "cell": fence("csv", f"h\n{long_}")}
+        for name, source in cases.items():
+            with self.subTest(cap=name):
+                doc = md.parse(source)
+                self.assertTrue(doc.truncated)
+                table = doc.blocks[0]
+                self.assertEqual(table.kind, "table")
+                self.assertLessEqual(len(table.header), md.MAX_TABLE_COLS)
+                self.assertLessEqual(len(table.rows), md.MAX_TABLE_ROWS)
+                self.assertTrue(all(len(c[0].text) <= md.MAX_CELL_CHARS for r in table.rows for c in r if c))
+        self.assertEqual(len(md.parse(cases["cols"]).blocks[0].header), 64)
+        self.assertEqual(len(md.parse(cases["rows"]).blocks[0].rows), 500)
+        self.assertEqual(md.parse(cases["cell"]).blocks[0].rows, ((text("x" * 1000),),))
+        at_cap = fence("csv", ",".join("h" * 64) + "\n" + "y" * 1000 + "\n" + "\n".join("y" * 499))
+        self.assertFalse(md.parse(at_cap).truncated)
+
+    def test_fallbacks_keep_the_code_block(self):
+        huge = "x" * 131_073  # over csv.field_size_limit(): csv.Error
+        for lang, body in (("csv", "only,one,row"), ("tsv", "h"), ("csv", ""), ("csv", "\n\n"),
+                           ("csv", f"a,b\n{huge},1")):
+            with self.subTest(body=body[:20]):
+                as_text = md.parse(fence("text", body))  # what any non-table fence gives today, caps included
+                want = md.Doc(blocks=tuple(replace(b, language=lang) for b in as_text.blocks), stable=1,
+                              truncated=as_text.truncated)
+                self.assertEqual(md.parse(fence(lang, body)), want)
+                self.assertEqual(want.blocks[0].kind, "code")
+
+    def test_unclosed_fence_stays_code_and_not_final(self):
+        self.assertEqual(md.parse(fence("csv", "a,b\n1,2", closed=False)),
+                         md.Doc(blocks=(code("csv", "a,b\n1,2"),), stable=0))
+        growing = md.parse("```csv\na,b\n1,2\n```")  # closer line may still grow: a table, not final yet
+        self.assertEqual((growing.blocks[0].kind, growing.stable), ("table", 0))
+
+    def test_negative_cells_are_never_interpreted(self):
+        doc = md.parse(fence("csv", 'h,i,j\n"=cmd|\' /C calc\'!A0","<b>x</b>","[a](http://x)"'))
+        self.assertEqual(doc.blocks[0].rows, (cells_of("=cmd|' /C calc'!A0", "<b>x</b>", "[a](http://x)"),))
+        self.assertEqual(links(doc), [])
+
+    def test_other_fence_languages_are_unchanged(self):
+        for lang in ("", "python", "json", "csvx", "tsv2", "markdown"):
+            with self.subTest(lang=lang):
+                self.assertEqual(md.parse(fence(lang, "a,b\n1,2")),
+                                 md.Doc(blocks=(code(lang, "a,b\n1,2"),), stable=1))
+
+    def test_negative_hostile_cells_never_raise_and_stay_text(self):
+        def check(value):
+            doc = md.parse(fence("csv", f"h,i\n{value},{value}"))
+            self.assertEqual(doc.refused, "")
+            for b in doc.blocks:
+                inl = [i for c in (*b.header, *(c for r in b.rows for c in r)) for i in c]
+                self.assertTrue(all(i.kind == "text" and i.href == "" for i in inl))
+        each(self, HOSTILE_TEXT, check)

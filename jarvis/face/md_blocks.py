@@ -9,6 +9,7 @@ Raw HTML is never interpreted: it stays visible text.
 
 from __future__ import annotations
 
+import csv
 import re
 import string
 import unicodedata
@@ -133,7 +134,9 @@ class _Parser:
                         break
                     code.append(raw[min(indent, len(raw) - len(raw.lstrip(" "))):])
                 self.trigger = closer
-                self.emit(Block("code", language=language, text=self.cap("\n".join(code), MAX_BLOCK_CHARS)))
+                text = "\n".join(code)
+                table = _csv_table(text, language, self) if closer < len(lines) else None  # unclosed: stays code
+                self.emit(table or Block("code", language=language, text=self.cap(text, MAX_BLOCK_CHARS)))
                 continue
             lazy = self.open == "para" or self.open == "list"
             if indent <= 3 and not lazy and _is_rule(body):
@@ -301,6 +304,34 @@ def _table(lines: list[str], p: _Parser) -> Block | None:
         rows=tuple(tuple(p.inl(c, MAX_CELL_CHARS) for c in row[:cols]) for row in body[:MAX_TABLE_ROWS]),
         align=tuple(_ALIGN[c.startswith(":"), c.endswith(":")] for c in delim[:cols]),
     )
+
+
+def _csv_table(text: str, language: str, p: _Parser) -> Block | None:
+    """STUDIOCSV1: a closed csv/tsv fence -> table of plain-text cells (never inline markdown, links or HTML).
+
+    The first row is the header; ragged rows are padded or cut to its width; blank lines are skipped.
+    csv.Error, fewer than two rows (single row, empty body, no columns) or another language -> None (code).
+    """
+    delimiter = {"csv": ",", "tsv": "\t"}.get(language.lower())
+    if delimiter is None:
+        return None
+    try:
+        rows = [row for row in csv.reader([line + "\n" for line in text.split("\n")], delimiter=delimiter) if row]
+    except csv.Error:
+        return None
+    if len(rows) < 2:
+        return None
+    header, body = rows[0], rows[1:]
+    cols = min(len(header), MAX_TABLE_COLS)
+    if cols < len(header) or len(body) > MAX_TABLE_ROWS:
+        p.truncated = True
+
+    def cells(row: list[str]) -> tuple[tuple[Inline, ...], ...]:
+        cut = [c.strip() for c in (row + [""] * cols)[:cols]]
+        return tuple((Inline("text", p.cap(c, MAX_CELL_CHARS)),) if c else () for c in cut)
+
+    return Block("table", header=cells(header), rows=tuple(cells(r) for r in body[:MAX_TABLE_ROWS]),
+                 align=("",) * cols)
 
 
 def _href(raw: str) -> str:

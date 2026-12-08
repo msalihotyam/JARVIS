@@ -13,7 +13,8 @@ import unittest
 from collections import namedtuple
 from types import SimpleNamespace as NS
 
-from jarvis.face import net_server, port, service_config, service_host, wire
+from jarvis import brain_port
+from jarvis.face import md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
 from tests.test_face_host_feed import EMPTY_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
@@ -63,6 +64,14 @@ def _upload(run, kind, name, body):
     return wire.decode_blob_response(raw)[1] if status == 200 else None
 
 
+CSV_ANSWER = "```csv\nad,adet\nelma,3\n```"  # STUDIOCSV1: the fake brain answers with one csv fence
+
+
+class CsvBrain(Brain):
+    def ask(self, *_a, **_k):
+        return brain_port.Reply(CSV_ANSWER, False, brain_port.Counters(0, 0.0, 0, 0))
+
+
 def _command(run, side, command):
     if side == "remote":
         return run.ask(req("POST", "/command", wire.encode_command(command), run.key))
@@ -91,6 +100,12 @@ def act_attach(run, side):
     data = f"{side} not\n".encode()
     blob = _upload(run, "file", FILE[side], data) if side == "remote" else run.service.put_file(FILE[side], data)[0]
     _command(run, side, Command("attach_blob", blob_id=blob))
+
+
+def act_csv(run, side):
+    _command(run, side, Command("send_text", text=f"{side} tablo"))
+    want = {"remote": 1, "local": 2}[side]  # remote acts first; each send gets its own answer row; runs before attachments (a send binds draft chips)
+    until(lambda: sum(r.text == CSV_ANSWER for r in run.local_view().rows) >= want)
 
 
 # --- what "present" means in one side's view ---
@@ -127,6 +142,15 @@ def probe_attach(_run, side, view):
     return any(c.name == FILE[side] and c.attachment_id.startswith("att_") for c in view.draft_chips)
 
 
+def probe_csv_table(_run, _side, view):
+    answers = [r.text for r in view.rows if r.text == CSV_ANSWER]
+    blocks = [md_blocks.parse(t[:md_blocks.MAX_INPUT_CHARS]).blocks for t in answers]  # as view.blocks_of reads it
+    want = md_blocks.Block("table", header=((md_blocks.Inline("text", "ad"),), (md_blocks.Inline("text", "adet"),)),
+                           rows=(((md_blocks.Inline("text", "elma"),), (md_blocks.Inline("text", "3"),)),),
+                           align=("", ""))
+    return len(answers) == 2 and blocks == [(want,)] * 2
+
+
 def probe_phone_ready(_run, _side, view):
     return view.phone_ready is True
 
@@ -144,6 +168,8 @@ ROWS = (
         "an uploaded audio's transcript is in the view", None, act_dictation, probe_dictation),
     Row("conv_receipts", "conv_request.Writer(talk/state) behind conveyor_control (FACECONVCTL1)",
         "the device's conveyor_requests carry its request", None, act_conv, probe_conv),
+    Row("csv_table", "parts['brain'] answer row -> md_blocks.parse, as view.blocks_of (STUDIOCSV1)",
+        "a ```csv answer row reads as one table block", None, act_csv, probe_csv_table),
     Row("attachments", "file_blobs.FileBlobs + talk_attach_index.AttachIndex behind attach_blob (ATTINTAKE1S)",
         "an attached file is a draft chip with its attachment id", None, act_attach, probe_attach),
     Row("phone_ready", "PHONESENDSVC1: not on main, nothing sets phone_ready",
@@ -183,7 +209,7 @@ class ParityCase(unittest.TestCase):
 
         store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
                    save=lambda _key: None, save_address=lambda *_a: None)
-        parts = {"store": lambda: store, "brain": Brain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+        parts = {"store": lambda: store, "brain": CsvBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
                  "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve}
         host = service_host.build(make_root(self), service_config.ServiceConfig(port=47123), parts)
         self.assertIsNone(host.start(say=lines.append))
@@ -234,7 +260,7 @@ class HostParityTests(ParityCase):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual({"pane_feed", "speaker", "jobs", "outbox", "dictation", "conv_receipts", "attachments",
-                          "phone_ready"}, set(names))
+                          "csv_table", "phone_ready"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)

@@ -259,6 +259,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in {"threading", "copy", "dataclasses"}
     if file_name == "mic_qt.py" and (module, names) in (MIC_QT_LAZY, MIC_QT_CORE):  # FACEMICQT1 gap-only, lazy
         return True
+    if file_name == "md_blocks.py" and module == "csv":  # STUDIOCSV1 gap-only: stdlib csv reader, plain import
+        return names == {"csv"}
     if module == "urllib.parse" and module in names:  # "import urllib.parse" binds urllib, whose .request may be loaded
         return False
     return module in SHELL_IMPORTS | PURE_IMPORTS \
