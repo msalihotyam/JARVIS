@@ -115,9 +115,11 @@ class Sources:
             return Refused("clock_error")
         added = 0
         with self._lock:
-            for turn, root in list(roots.items())[:jr.DONE_LIMIT]:
-                if not turn_jobs.turn_ok(turn) or type(root) is not str or root in self._jobs:
-                    continue
+            fresh = {}  # root -> turn, first turn wins; filtered before the cap so bad rows never crowd out good ones
+            for turn, root in list(roots.items()):
+                if turn_jobs.turn_ok(turn) and jr._id_ok(root) and root not in self._jobs and root not in fresh:
+                    fresh[root] = turn
+            for root, turn in list(fresh.items())[-jr.DONE_LIMIT:]:  # roots arrive oldest first: keep the newest
                 job = jr.make_unknown_outcome(root, "brain_turn", title("Tur " + turn[6:], "brain_turn"), now, now)
                 if type(job) is jr.Job:
                     self._jobs[root] = job

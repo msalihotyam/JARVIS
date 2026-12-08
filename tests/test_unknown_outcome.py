@@ -12,7 +12,7 @@ from jarvis import job_registry as jr
 from jarvis import job_sources, talk_tg_out, turn_jobs
 from jarvis.face import jobs_view, local_service, net_server, port, service_host, wire
 from tests.adversarial import HOSTILE_TEXT
-from tests.test_face_net_server import TAIL, DeviceFake, Harness, req
+from tests.test_face_net_server import TAIL, Harness, req
 from tests.test_face_service_host import config, fakes
 
 TURN = "in:pc:b1-1"
@@ -130,6 +130,32 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(sorted(got), [0, 1])
         self.assertEqual(len(self.src.jobs()), 1)
 
+    def fresh(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return job_sources.make(Path(tmp.name), clock=lambda: 1000.0)
+
+    def test_cap_keeps_the_newest_after_filtering(self):
+        for count in (jr.DONE_LIMIT, jr.DONE_LIMIT + 5):  # unknown_roots gives turns oldest first
+            src = self.fresh()
+            self.assertEqual(src.recovered({f"in:pc:b1-{n}": f"r{n}" for n in range(count)}), jr.DONE_LIMIT)
+            self.assertEqual(sorted(j.id for j in src.jobs()), sorted(f"r{n}" for n in range(count - jr.DONE_LIMIT, count)))
+
+    def test_bad_and_held_entries_never_crowd_out_a_good_one(self):
+        self.src.recovered({TURN: ROOT})
+        roots = {f"bad{n}": f"x{n}" for n in range(jr.DONE_LIMIT)}  # a bad turn id
+        roots.update({f"in:pc:b2-{n}": ROOT for n in range(jr.DONE_LIMIT)})  # an id already held
+        roots.update({f"in:pc:b4-{n}": value for n, value in enumerate(hostile()) if type(value) is not str})
+        roots["in:pc:b3-1"] = "r9"
+        roots.update({f"in:pc:b5-{n}": f"bad id!{n}" for n in range(jr.DONE_LIMIT)})  # newer str roots that are no job id
+        self.assertEqual(self.src.recovered(roots), 1)
+        self.assertEqual(sorted(j.id for j in self.src.jobs()), [ROOT, "r9"])
+
+    def test_one_root_under_two_turns_is_one_row_first_turn_wins(self):
+        self.assertEqual(self.src.recovered({"in:pc:b1-1": "r7", "in:pc:b1-2": "r7"}), 1)
+        (job,) = self.src.jobs()
+        self.assertIn("b1-1", job.title)
+
 
 class RecoverTests(unittest.TestCase):
     def test_unknown_with_readable_link_gives_the_root(self):
@@ -202,9 +228,10 @@ class ViewTests(unittest.TestCase):
 
 
 class HostTests(unittest.TestCase):
-    """Acceptance 5: crash -> service_host.build/start -> the face row reads "Sonuç bilinmiyor"."""
+    """Acceptance 4 and 5 (CK13) on the real service that service_host.build makes: a crash, build/start,
+    then the remote view through net_server and the local view as port.LOCAL_DEVICE read "Sonuç bilinmiyor"."""
 
-    def start(self, crashed=True):
+    def start(self, crashed=True, cfg=None, **extra):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -212,26 +239,63 @@ class HostTests(unittest.TestCase):
         if crashed:
             crash.link()
             crash.corrupt_stops()
-        parts, _state = fakes([])
-        host = service_host.build(root, config(), parts)
-        host.start()
+        parts, _state = fakes([], service=local_service.LocalService, **extra)  # the real service factory
+        host = service_host.build(root, cfg or config(), parts)
+        self.assertIsNone(host.start())
         self.addCleanup(host.stop, 5)
-        return local_service.LocalService._job_pane(NS(_jobs=host._jobs, _stop_reasons={}))
+        return host
 
-    def test_restart_shows_the_row_locally_and_remotely(self):
-        got = self.start()
-        self.assertEqual([(i["id"], i["state"], i["stoppable"]) for i in got["done"]], [(ROOT, TEXT, False)])
-        view = port.present([], {"ring": "idle"}, None, "yazili", "small", "ok", jobs=got)
-        for local in (False, True):  # the remote phone device and port.LOCAL_DEVICE (the local window)
-            h = Harness(self, local=local, service=DeviceFake((view,)))
+    def views(self, host):
+        """[remote phone view via net_server, local window view via net_server, host._service.view(LOCAL_DEVICE)]"""
+        got = []
+        for local in (False, True):
+            h = Harness(self, local=local, service=host._service)
             key, peer = (h.local[1], net_server.LOOPBACK) if local else (h.pair()[1], TAIL)
             status, body = h.ask(req("GET", "/view?since=0", key=key), peer)
             self.assertEqual(status, 200)
-            self.assertIn(TEXT, repr(wire.decode_view(body)[2]))
+            got.append(repr(wire.decode_view(body)[2]))
+        got.append(repr(host._service.view(port.LOCAL_DEVICE)))
+        return got
+
+    def unknown(self, host):
+        return [(j.id, j.stoppable) for j in host._jobs.jobs() if j.state == jr.UNKNOWN_OUTCOME]
+
+    def test_restart_shows_the_row_locally_and_remotely(self):
+        host = self.start()
+        self.assertEqual(self.unknown(host), [(ROOT, False)])
+        for view in self.views(host):
+            self.assertIn(TEXT, view)
 
     def test_clean_start_draws_nothing(self):
-        got = self.start(crashed=False)
-        self.assertEqual((got["running"], got["done"]), ([], []))
+        host = self.start(crashed=False)
+        self.assertEqual(self.unknown(host), [])
+        for view in self.views(host):
+            self.assertNotIn(TEXT, view)
+
+    def test_recovered_row_sends_nothing_to_the_phone(self):
+        """Acceptance 4: the real phone step runs over the recovered talk log with a fake transport: zero sends."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        calls, steps, ran = [], [], threading.Event()
+        Ok = type("Ok", (), {})
+
+        def step(*a, **k):
+            got = talk_tg_out.step(*a, **k)
+            steps.append(got)
+            if len(steps) >= 2:
+                ran.set()
+            return got
+        tg = dict.fromkeys(service_host.TELEGRAM_KEYS, object())
+        tg.update(client=NS(call=lambda method, _body: calls.append(method) or Ok()), chat_id=1, redact=lambda t: t,
+                  delivery_log=local_service.KeyedFile(Path(tmp.name) / "delivery.jsonl"))
+        host = self.start(cfg=config(telegram_enabled=True), telegram=lambda *_a: tg, phone_step=step,
+                          phone_interval=0.01, wall=lambda: 1000.0)
+        self.assertTrue(ran.wait(5))
+        self.assertEqual(self.unknown(host), [(ROOT, False)])
+        self.assertTrue(all(type(s) is talk_tg_out.StepResult and (s.outcomes, s.notice) == ((), "")
+                            for s in steps[:2]), steps[:2])
+        self.assertEqual(calls, [])
+        self.assertNotIn("send_to_phone", {j.kind for j in host._jobs.jobs()})
 
 
 if __name__ == "__main__":
