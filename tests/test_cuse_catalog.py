@@ -20,6 +20,13 @@ MAX_BYTES = 64 * 1024
 MAX_TEXT = 200
 MAX_ID = 48
 TRIAL = "%USERPROFILE%\\Documents\\jarvis-cuse-trial"
+PARENT = "%USERPROFILE%\\Documents"
+# One path segment below TRIAL: no empty, dot or space ending, ':', '%', '*', or device name.
+SEGMENT_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_. -]*")
+DEVICE_RE = re.compile(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\..*)?", re.IGNORECASE)
+# A token is a path when it has a backslash, an env var sign or a drive colon.
+# A backslash, an env var (%NAME%) or a drive letter makes a token a path; a bare "50%" does not.
+PATHLIKE_RE = re.compile(r"\\|%[^%\s]+%|(?:^|[^A-Za-z])[A-Za-z]:")
 RISKS = ("low", "medium", "high")
 FILE_KINDS = ("file_text", "file_exists", "file_absent")
 KINDS = FILE_KINDS + ("window_text", "setting_value")
@@ -30,8 +37,9 @@ ID_RE = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 # ASCII allowlist: no controls, bidi, look-alikes, markup or link brackets.
 TEXT_RE = re.compile(r"[A-Za-z0-9 .,:;'%\\+*=()_-]+")
 FORBIDDEN = re.compile(
-    r"\b(?:passw|credential|log ?in|sign ?in|token|api ?key|otp|2fa|pay|card|credit"
-    r"|bank|iban|checkout|purchas|buy|wallet|sifre|parola|odeme|kredi|kart|satin)",
+    r"\b(?:pass[ ._-]?w|credential|log[ ._-]?(?:in|on)|sign[ ._-]?(?:in|on|up)|token"
+    r"|api[ ._-]?key|otp|2[ ._-]?fa|pay|card|credit|bank|iban|check[ ._-]?out|purchas|buy"
+    r"|wallet|sifre|parola|odeme|kredi|kart|satin)",
     re.IGNORECASE,
 )
 PROTECTED = re.compile(r"jarvis\.db|\.jarvis|\.env|(?:^|\\)data\\", re.IGNORECASE)
@@ -84,7 +92,19 @@ def load_bytes(raw):
     return doc, []
 
 
-def _text(where, value, out):
+def in_trial(path):
+    """True only for TRIAL itself or a clean path below it (exact case; fail closed)."""
+    if type(path) is not str or path == TRIAL:
+        return path == TRIAL
+    if not path.startswith(TRIAL + "\\"):
+        return False
+    for seg in path[len(TRIAL) + 1:].split("\\"):
+        if not SEGMENT_RE.fullmatch(seg) or seg[-1] in ". " or DEVICE_RE.fullmatch(seg):
+            return False
+    return True
+
+
+def _text(where, value, out, parent_ok=False):
     if type(value) is not str or len(value) > MAX_TEXT or not TEXT_RE.fullmatch(value):
         out.append(where + ": bad text")
         return
@@ -94,6 +114,16 @@ def _text(where, value, out):
         out.append(where + ": credential or payment word")
     if PROTECTED.search(value):
         out.append(where + ": protected path")
+    # shortcut: only explicit path tokens are checked; prose navigation ("go up a folder") is not.
+    tokens = value.split()
+    for k, token in enumerate(tokens):
+        if PATHLIKE_RE.search(token):
+            # Only the sentence-final period is dropped, so "TRIAL\x." mid-text stays refused.
+            path = token.rstrip(",;)")
+            path = path[:-1] if k == len(tokens) - 1 and path.endswith(".") else path
+            if not (in_trial(path) or (parent_ok and path == PARENT)):
+                out.append(where + ": path outside the trial folder")
+                return
 
 
 def _task(i, task, seen):
@@ -112,27 +142,33 @@ def _task(i, task, seen):
     if type(steps) is not list or not 1 <= len(steps) <= 8:
         out.append(where + ".steps: need a list of 1..8")
         steps = []
-    for j, step in enumerate(steps):
-        _text("%s.steps[%d]" % (where, j), step, out)
     if type(risk) is not str or risk not in RISKS:
         out.append(where + ".risk: must be low, medium or high")
     if type(verify) is not dict or set(verify) != VERIFY_KEYS:
         return out + [where + ".verify: needs exactly kind, target, expect"]
     kind, target = verify["kind"], verify["target"]
+    # Only the tasks that make or remove the trial folder itself may open its parent.
+    parent_ok = risk == "medium" and kind in FILE_KINDS and target == TRIAL
+    for j, step in enumerate(steps):
+        _text("%s.steps[%d]" % (where, j), step, out, parent_ok)
     if type(kind) is not str or kind not in KINDS:
         out.append(where + ".verify.kind: unknown")
     _text(where + ".verify.target", target, out)
     _text(where + ".verify.expect", verify["expect"], out)
     # The risk_classes text promises these; enforce them.
     is_file = kind in FILE_KINDS
-    if is_file and not (type(target) is str and target.startswith(TRIAL)):
+    if is_file and not in_trial(target):
         out.append(where + ": file target outside the trial folder")
     if risk == "low" and kind != "window_text":
         out.append(where + ": low risk must only read a window")
     if risk == "medium" and not is_file:
         out.append(where + ": medium risk must write in the trial folder")
-    if risk == "high" and not any(type(s) is str and s.startswith("Undo: ") for s in steps):
-        out.append(where + ": high risk needs an Undo step")
+    undo = [j for j, s in enumerate(steps) if type(s) is str and s.lower().startswith("undo")]
+    # Verify re-reads after the steps before Undo; Undo runs last (risk_classes.high).
+    if risk == "high" and (undo != [len(steps) - 1] or not steps[-1].startswith("Undo: ")):
+        out.append(where + ": high risk needs one Undo step, the last")
+    if risk != "high" and undo:
+        out.append(where + ": only a high risk task has an Undo step")
     if kind == "setting_value" and risk != "high":
         out.append(where + ": a setting change is high risk")
     return out
@@ -246,6 +282,11 @@ class TestValidatorRejects(unittest.TestCase):
             good.replace(b'"version"', b'"versi\xff"'),
             good + b" " * MAX_BYTES,
             good.replace(b'"version": 1', b'"version": 1.0'),
+            good.replace(b'"version": 1', b'"version": NaN'),
+            good.replace(b'"version": 1', b'"version": Infinity'),
+            good.replace(b'"version": 1', b'"version": -Infinity'),
+            good.replace(b'"version": 1', b'"version": 1, "version": 1'),
+            good.replace(b'"app": ', b'"app": "Notepad", "app": ', 1),
             good.decode("utf-8"),
             b"",
         ):
@@ -307,7 +348,12 @@ class TestValidatorRejects(unittest.TestCase):
             ("home dir", ("tasks", 0, "verify", "target"), "%USERPROFILE%\\.jarvis\\x"),
             ("outside trial", ("tasks", 0, "verify", "target"), "%USERPROFILE%\\x.txt"),
             ("outer spaces", ("tasks", 0, "app"), " Notepad"),
+            ("window read at medium", ("tasks", 0, "verify", "kind"), "window_text"),
             ("high without undo", ("tasks", 0, "risk"), "high"),
+            ("undo not last", ("tasks", 15, "steps"), ["Undo: set it back.", "Set Dark."]),
+            ("two undo steps", ("tasks", 15, "steps"), ["Set Dark.", "Undo: a.", "Undo: b."]),
+            ("undo without colon", ("tasks", 15, "steps"), ["Set Dark.", "Undo set it back."]),
+            ("undo at medium", ("tasks", 1, "steps"), ["Open Notepad.", "Undo: close it."]),
             ("low writes a file", ("tasks", 0, "risk"), "low"),
             ("setting at medium", ("tasks", 0, "verify", "kind"), "setting_value"),
             ("no steps", ("tasks", 0, "steps"), []),
@@ -319,10 +365,47 @@ class TestValidatorRejects(unittest.TestCase):
             ("too many tasks", ("tasks",), b["tasks"] + b["tasks"][:5]),
             ("classes not object", ("risk_classes",), []),
         )
+        self.assertEqual(b["tasks"][15]["risk"], "high")
         for name, path, value in cases:
             with self.subTest(name=name):
                 self.assertTrue(validate(_with(b, path, value)))
         self.assertTrue(validate([]))
+
+    OUTSIDE = (
+        TRIAL + "\\..\\..\\x.txt", TRIAL + "\\..", TRIAL + "\\.", TRIAL + "\\x.",
+        TRIAL + "\\x \\y.txt", TRIAL + "\\\\x.txt", TRIAL + "\\", TRIAL + "2",
+        TRIAL + "-other\\x.txt", TRIAL.upper() + "\\x.txt", TRIAL + "\\x.txt:s",
+        TRIAL + "\\*", TRIAL + "\\%TEMP%", TRIAL + "\\NUL", TRIAL + "\\con.txt",
+        TRIAL + "\\.git", "%USERPROFILE%\\x.txt", "%TEMP%\\x.txt", "%APPDATA%",
+        "C:\\x.txt", "C:x.txt", "\\\\server\\share\\x.txt", "\\x.txt", PARENT,
+    )
+
+    def test_file_target_outside_trial_refused(self):
+        self.assertTrue(validate(self.base) == [] and in_trial(TRIAL + "\\a\\b c.txt"))
+        for path in self.OUTSIDE:
+            with self.subTest(path=path):
+                self.assertFalse(in_trial(path))
+                self.assertTrue(validate(_with(self.base, ("tasks", 1, "verify", "target"), path)))
+
+    def test_step_path_outside_trial_refused(self):
+        # tasks 1 (medium, file), 4 (low), 15 (high): every risk class checks step paths.
+        for i in (1, 4, 15):
+            for path in self.OUTSIDE[:-1]:
+                for step in ("Save as %s and close." % path, "Open %s." % path):
+                    with self.subTest(task=i, step=step):
+                        self.assertTrue(validate(_with(self.base, ("tasks", i, "steps", 0), step)))
+            with self.subTest(task=i, parent=True):
+                self.assertTrue(validate(_with(self.base, ("tasks", i, "steps", 0), "Open %s." % PARENT)))
+        # The make/remove folder tasks keep the parent; only there.
+        self.assertEqual(self.base["tasks"][0]["verify"]["target"], TRIAL)
+        self.assertEqual(validate(_with(self.base, ("tasks", 0, "steps", 0), "Open %s." % PARENT)), [])
+
+    def test_credential_word_separators_refused(self):
+        words = ("sign-in", "sign in", "signin", "sign_in", "Sign.In", "log-in", "login", "log-on",
+                 "sign-up", "api-key", "API_KEY", "apikey", "check-out", "pass-word", "2-fa")
+        for word in words:
+            with self.subTest(word=word):
+                self.assertTrue(validate(_with(self.base, ("tasks", 0, "steps", 0), "Open the %s page." % word)))
 
 
 class TestStaticOnly(unittest.TestCase):

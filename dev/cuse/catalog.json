@@ -3,7 +3,7 @@
   "risk_classes": {
     "low": "Reads only; nothing on the machine changes.",
     "medium": "Writes only inside the trial folder %USERPROFILE%\\Documents\\jarvis-cuse-trial; undone by deleting that folder.",
-    "high": "Changes a user setting outside the trial folder; needs an approval and the undo step written in the task."
+    "high": "Changes a user setting outside the trial folder; needs an approval. Run every step before Undo, re-read verify, then run the last step, Undo."
   },
   "tasks": [
     {
