@@ -204,21 +204,22 @@ class SingleFileTests(unittest.TestCase):
     _on_path = NamespaceTests._on_path
 
     def _real_single(self, write):
-        before = studio_deps.probe()
+        # A lone file at sys.path[0] shadows the library whether or not the studio extra is installed,
+        # so refusal is asserted unconditionally; an already imported library is hidden for the test.
         root = self._on_path()
         for _kind, name in STUDIO:
             write(root, name)
         importlib.invalidate_caches()
-        for kind, name in STUDIO:
-            with self.subTest(kind=kind):
-                if not getattr(before, kind):  # library really absent: the lone file is what find_spec sees
+        with mock.patch.dict(sys.modules):
+            for kind, name in STUDIO:
+                sys.modules.pop(name, None)
+                with self.subTest(kind=kind):
                     spec = importlib.util.find_spec(name)
-                    self.assertTrue(spec.origin)
+                    self.assertEqual(pathlib.Path(spec.origin).parent, root)
                     self.assertIsNotNone(spec.loader)
                     self.assertIsNone(spec.submodule_search_locations)
                     self.assertEqual(studio_deps.require(kind), studio_deps.Refused("studio kurulu değil"))
-                self.assertEqual(getattr(studio_deps.probe(), kind), getattr(before, kind))
-                sys.modules.pop(name, None)
+                    self.assertFalse(getattr(studio_deps.probe(), kind))
 
     def test_real_empty_single_files_are_missing(self):
         self._real_single(lambda root, name: (root / f"{name}.py").write_text("", encoding="utf-8"))
