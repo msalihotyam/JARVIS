@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from jarvis import brain_canary, brain_port, brain_record, talk_home
+from jarvis import brain_canary, brain_port, brain_record, brain_runtime, brain_session, talk_home
 from scripts import brain_canary_run as run
 from tests import adversarial
 import tests as _guard_pkg
@@ -1525,6 +1525,77 @@ class TestRootSearchNoLiveNoRepoWalk(Base):  # CANARYROOT2R-PS F1: the K80 negat
                     self.assertEqual([e for e, _ in seen if e.startswith("_thread.start")], [])  # no side thread
         self.assertEqual([m.call_count for m in mocks], [0, 0])
         self.assertEqual(trips, [])  # the live-DB guard never fired, even if the runner swallowed it
+
+
+class TestCliResultParsersUnchanged(unittest.TestCase):  # CLIRESULT1-PS F1: acceptance 3 as a named test
+    """K109 is canary-only: on the inputs the canary now calls unparsed, the runtime and session parsers keep
+    their behaviour (last result line wins), and the canary never calls or replaces them."""
+
+    @staticmethod
+    def line(text, **over):
+        return {"type": "result", "is_error": False, "result": text, "session_id": "s1", **over}
+
+    def parse(self, out):
+        """(brain_runtime._result, brain_session._reply) on the same CLI stdout."""
+        return brain_runtime._result(out.encode("utf-8"), 1 << 20), brain_session._reply(out)
+
+    def both(self, text):
+        return text.encode("utf-8"), brain_session.BrainReply(text, "s1")
+
+    def test_the_last_result_line_still_wins_in_every_k109_form(self):
+        first, last = json.dumps(self.line("FIRST")), json.dumps(self.line("LAST"))
+        init = json.dumps(_init())
+        cases = [("\n".join([init, first, last]), self.both("LAST")),  # two results: the last one, not refused
+                 ("\n".join([last, first]), self.both("FIRST")),  # ordering
+                 ("\n".join([first, first]), self.both("FIRST")),  # the same result twice
+                 ("\r\n".join([init, first, last]), self.both("LAST")),  # CRLF separators
+                 ("\n".join([first, last, "{oops"]), self.both("LAST")),  # a corrupt trailing line is skipped
+                 ("\n".join(["{oops", last]), self.both("LAST")),  # and a corrupt leading one
+                 ("\n".join([last, init, '{"type": "assistant"}']), self.both("LAST")),  # trailing non-result events
+                 ("[" * 100000 + "\n" + last, self.both("LAST")),  # a too-deep line is skipped
+                 (json.dumps(self.line("a b"), ensure_ascii=False), self.both("a b")),  # not splitlines
+                 (last, self.both("LAST"))]  # one object
+
+        def check(case):
+            out, want = case
+            self.assertEqual(self.parse(out), want)
+        adversarial.each(self, cases, check)
+
+    def test_no_usable_result_is_refused_as_before(self):
+        malformed = brain_session.Failure("reply_malformed")
+        error = brain_session.Failure("reply_error")
+        cases = [("", (None, malformed)), (json.dumps(_init()), (None, malformed)),  # no result event
+                 ("\N{ZERO WIDTH NO-BREAK SPACE}" + json.dumps(self.line("X")), (None, malformed)),  # BOM line
+                 ("\n".join([json.dumps(self.line("A")), json.dumps(self.line("B", is_error=True))]),
+                  (None, error)),  # the last result refuses even when an earlier one is good
+                 (json.dumps(self.line(None)), (None, error)),
+                 *((json.dumps(self.line("X", is_error=flag)), (None, error)) for flag in (None, 0, "false")),
+                 (json.dumps({k: v for k, v in self.line("X").items() if k != "is_error"}), (None, error)),
+                 (json.dumps(self.line("\ud800")), (None, brain_session.BrainReply("\ud800", "s1")))]  # lone surrogate
+        sids = [None, 1, "", "-x", "a b", "x" * 65]  # the session also checks the session id
+
+        def check(case):
+            out, want = case
+            self.assertEqual(self.parse(out), want)
+        adversarial.each(self, cases, check)
+        adversarial.each(self, sids, lambda sid: self.assertEqual(
+            self.parse(json.dumps(self.line("X", session_id=sid))),
+            (b"X", brain_session.Failure("reply_session_invalid"))))
+        out = json.dumps(self.line("X")).encode("utf-8")
+        self.assertIsNone(brain_runtime._result(out, len(out) - 1))  # over the limit
+        self.assertEqual(brain_runtime._result(out, len(out)), b"X")
+        self.assertIsNone(brain_runtime._result(b"\xff" + out, 1 << 20))  # not UTF-8
+
+    def test_the_canary_never_calls_or_replaces_the_parsers(self):
+        source = Path(run.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("_result", source)  # no import alias, attribute or getattr string can reach them
+        self.assertNotIn("_reply", source)
+        trip = AssertionError("parser called")
+        with mock.patch.object(brain_runtime, "_result", side_effect=trip), \
+                mock.patch.object(brain_session, "_reply", side_effect=trip):
+            two = _stream(_init(), _result(), _result())
+            self.assertEqual(run.parse_cli(two), run.CliFacts(unparsed=True))
+            self.assertFalse(run.parse_cli(_stream(_init(), _result())).unparsed)
 
 
 if __name__ == "__main__":

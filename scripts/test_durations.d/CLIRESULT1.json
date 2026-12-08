@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_brain_canary_run.TestCliJson": 50.2}}
+{"version": 1, "classes": {"tests.test_brain_canary_run.TestCliJson": 50.2, "tests.test_brain_canary_run.TestCliResultParsersUnchanged": 1.0}}
