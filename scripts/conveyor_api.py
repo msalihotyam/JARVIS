@@ -364,30 +364,6 @@ def credit_left(root, now, rows):
     return _lefts(snap, rows, now)
 
 
-def _back(snap, rows, day0):
-    """APICREDITFIX4: [(name, left, expires)] at day0 for a snapshot taken later today: the snapshot
-    plus the spend booked from day0 to its "at", put back where the earliest-first draw took it last
-    (the first credit still holding a balance, then the earlier ones, each capped at its grant; any
-    rest is dropped). The lowest start-of-day balance the snapshot allows: never above the true one.
-    APICREDITFIX5: only spend proven billed before "at" is put back; a reserve ("sent") whose ts has
-    no priced settle (release > 0) written before "at" - a pending batch, a failed transport, an
-    unpriced answer, a batch settled at or after "at" - may not be in the snapshot yet: left out.
-    APICREDITFIX6: billed only by the settle row's recorded "at" (the clock at its append)."""
-    at, bal = snap["at"], dict(snap["remaining"])
-    sent = {r["ts"] for r in rows if r.get("status") == "sent"}
-    # a settle without "at" (written before APICREDITFIX6) has no proven time: not put back
-    billed = {r["ts"] for r in rows if r.get("release", 0) > 0 and r.get("at", at) < at}
-    back = max(sum(n for ts, n in _nets([r for r in rows if day0 <= r["ts"] < at
-                                         and (r["ts"] not in sent or r["ts"] in billed)])), 0.0)
-    alive = [k for k in _order() if CREDIT_GRANTS[k][1].timestamp() > at]
-    held = [k for k in alive if bal[k] > 0]
-    for k in reversed(alive[:alive.index(held[0]) + 1] if held else alive):
-        add = min(back, max(CREDIT_GRANTS[k][0] - bal[k], 0.0))
-        bal[k] += add
-        back -= add
-    return [(k, bal[k], CREDIT_GRANTS[k][1]) for k in _order()]
-
-
 def _day(now, rows, snap):
     """(day0 ts, spent today, target T, lefts now); refuses after the last expiry."""
     if now >= max(e for _, e in CREDIT_GRANTS.values()).timestamp():
@@ -395,11 +371,9 @@ def _day(now, rows, snap):
     d = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     day0 = d.timestamp()
     target, acc = 0.0, 0.0
-    if snap["at"] > day0:  # APICREDITFIX4: a snapshot taken today already holds today's earlier spend
-        lefts0 = _back(snap, rows, day0)
-    else:
-        lefts0 = _lefts(snap, [r for r in rows if r["ts"] < day0], day0)
-    for k, left, exp in lefts0:
+    # APICREDITFIX7 (K84): a snapshot taken today is taken as it is: nothing is ever put back into it,
+    # so today's spend before "at" lowers the target and still counts in `today` (the stop comes early)
+    for k, left, exp in _lefts(snap, [r for r in rows if r["ts"] < day0], day0):
         if exp <= d:
             continue  # already expired at the start of today
         acc += max(left, 0.0)
@@ -496,6 +470,9 @@ def _locked(path):
 
 def _append(path, row):
     data = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+    # APICREDITFIX7 F5: no writer carries the ledger past the reader's cap (nothing is written)
+    if (os.path.getsize(path) if os.path.lexists(path) else 0) + len(data) > LEDGER_MAX_BYTES:
+        raise ApiRefused(f"ledger at {LEDGER_MAX_BYTES} bytes: row not written")
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, data)  # one write per row
@@ -508,12 +485,17 @@ def _room(path, row, rows):
     batch final rows could carry the ledger past LEDGER_MAX_BYTES: read_ledger would then refuse it
     and the booking could never be settled. APICREDITFIX6: room is also kept for the final row of
     every submitted batch not yet settled (`rows`: the ledger as read under the same lock)."""
-    size = lambda r: len(json.dumps(r, separators=(",", ":"))) + 512  # ascii JSON: chars are bytes
+    def size(r):
+        return len(json.dumps(r, separators=(",", ":"))) + 512  # ascii JSON: chars are bytes
+
     done = {r["batch"] for r in rows if r.get("final") and isinstance(r.get("batch"), str)}
     # the submit settle row carries "server" and is a superset of the final row's fields
     open_ = {r["batch"]: r for r in rows if isinstance(r.get("batch"), str) and r["batch"] not in done
              and isinstance(r.get("server"), str)}
-    need = 3 * size(row) + sum(size(r) for r in open_.values())
+    try:
+        need = 3 * size(row) + sum(size(r) for r in open_.values())
+    except (RecursionError, ValueError):  # APICREDITFIX7 F6: a hand-made deep row refuses, never raises
+        raise ApiRefused("ledger row too deep to size") from None
     if (os.path.getsize(path) if os.path.lexists(path) else 0) + need > LEDGER_MAX_BYTES:
         raise ApiRefused(f"ledger near {LEDGER_MAX_BYTES} bytes: no room to settle a booking")
 
@@ -607,19 +589,18 @@ def call(model, system, messages, max_tokens, purpose, *, root=None, clock=None,
             raise ApiError(f"transport failed: {failed}")  # maybe billed: the reserve stays booked
         resp = _json(data)  # APICREDITFIX6: a deeply nested answer keeps the reserve, not a traceback
         row["status"] = status if isinstance(status, int) else "?"
-        # APICREDITFIX6: every settle row records "at", the clock at its append (see _back)
         if not (isinstance(status, int) and 200 <= status < 300):
-            _append(ledger, {**row, "at": (clock or time.time)(), "usd": 0.0, "release": reserve})  # not billed
+            _append(ledger, {**row, "usd": 0.0, "release": reserve})  # not billed
             err = resp.get("error") if isinstance(resp, dict) else None
             kind = scrub(err.get("type", ""))[:40] if isinstance(err, dict) else ""
             raise ApiError(f"API status {row['status']} {kind}".strip())
         got = _usage(resp)  # APICREDITFIX6: the same token bound as send and batch
         if got is None:  # answered, unpriceable: reserve stays
-            _append(ledger, {**row, "at": (clock or time.time)(), "usd": 0.0, "release": 0.0})
+            _append(ledger, {**row, "usd": 0.0, "release": 0.0})
             raise ApiError("API response without usage/content")
         (n_in, n_out), text = got
         row.update({"in": n_in, "out": n_out})
-        _append(ledger, {**row, "at": (clock or time.time)(),
+        _append(ledger, {**row,
                          "usd": round((n_in * p_in + n_out * p_out) / 1e6, 6), "release": reserve})
     return text
 
@@ -875,12 +856,12 @@ def _booked(purpose, model, url, raw, reserve, settle, *, root, clock, reader, p
         resp = _json(data)
         row["status"] = status if isinstance(status, int) and not isinstance(status, bool) else "?"
         if not _ok(status):
-            _append(ledger, {**row, "at": (clock or time.time)(), "usd": 0.0, "release": reserve})
+            _append(ledger, {**row, "usd": 0.0, "release": reserve})
             err = resp.get("error") if isinstance(resp, dict) else None
             kind = err.get("type") if isinstance(err, dict) and isinstance(err.get("type"), str) else ""
             raise ApiError(f"API status {row['status']} {scrub(kind)[:40]}".strip())
         fields, result = settle(resp, reserve)
-        _append(ledger, {**row, **fields, "at": (clock or time.time)()})
+        _append(ledger, {**row, **fields})
     if isinstance(result, ApiError):
         raise result
     return result
@@ -1039,8 +1020,7 @@ def collect(ref, *, root=None, clock=None, reader=None, get=None):
 
         def final(status, usd, release, results=None):
             # ts of the submit: the spend stays on the day (and month) it was reserved
-            # "at": the clock at this append, not the poll start (APICREDITFIX6)
-            _append(ledger, {"ts": sent["ts"], "at": (clock or time.time)(), "purpose": sent.get("purpose", ""),
+            _append(ledger, {"ts": sent["ts"], "at": now, "purpose": sent.get("purpose", ""),
                              "model": sent.get("model", ""), "in": 0, "out": 0, "batch": ref,
                              "usd": usd, "release": release, "status": "batch " + status, "final": True})
             return {"status": status, **({} if results is None else {"results": results})}

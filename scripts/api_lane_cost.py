@@ -170,9 +170,12 @@ def write(ledger, slice_id, cost, *, clock=time.time):
             rows = []  # unreadable ledger: a second row overcharges, a missing one would undercount
         if any(r.get("status") == PURPOSE and r.get("session") == cost.session for r in rows):
             return False
-        ca._append(ledger, {"ts": clock(), "purpose": PURPOSE, "status": PURPOSE,
+        # APICREDITFIX7 F5: the reader's per-field bound; a larger charge books the bound (it stops all spend)
+        usd = _money(cost.usd)
+        usd = ca.LEDGER_MAX_USD if usd is None else min(usd, ca.LEDGER_MAX_USD)
+        ca._append(ledger, {"ts": clock(), "purpose": PURPOSE, "status": PURPOSE,  # past the byte cap: refused
                             "slice": ca.scrub(str(slice_id))[:SLICE_MAX], "session": cost.session,
-                            "model": cost.model, **cost.tokens, "usd": cost.usd,
+                            "model": cost.model, **cost.tokens, "usd": usd,
                             "measured_usd": cost.measured_usd, "reported_usd": cost.reported_usd,
                             "seconds": cost.seconds, "flags": list(cost.flags)})
     return True
