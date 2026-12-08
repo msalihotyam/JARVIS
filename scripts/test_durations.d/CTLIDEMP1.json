@@ -3,5 +3,6 @@
   "tests.test_conveyor_ctl.StopSliceTests": 1.2,
   "tests.test_ctl_idempotent.IdempotentTests": 1.0,
   "tests.test_ctl_idempotent.LedgerTests": 1.6,
+  "tests.test_ctl_idempotent.TornActionTests": 1.2,
   "tests.test_ctl_idempotent.BoundaryTests": 1.0
 }}

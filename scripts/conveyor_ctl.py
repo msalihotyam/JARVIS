@@ -31,6 +31,7 @@ USAGE_STOP = 95
 MAX_LEDGER_BYTES = 1 << 20  # the board reads the same tail (conveyor_board.CTL_TAIL_BYTES)
 INTERRUPTED = "interrupted"  # receipt reason: an apply started but its receipt never landed
 _TORN_ID = re.compile(rb'"id":"([0-9a-f]{32})"')
+_TORN_ACT = re.compile(rb'"action":"([a-z_]{1,32})"')
 _BOM = b"\xef\xbb\xbf"
 _BIN = getattr(os, "O_BINARY", 0)
 
@@ -223,15 +224,16 @@ def _read(folder, name):
 
 
 def _scan(path):
-    """(records, torn ids, bad line count, ends with a newline) | None when unreadable or over the cap.
+    """(records, {torn id: action | None}, bad line count, ends with a newline) | None when unreadable or over the cap.
 
     A line that is not a JSON object with a str id (torn by a crash, bad UTF-8, hostile) is counted;
-    any request id inside it still counts as seen, never as new.
+    any request id inside it still counts as seen, never as new. Its action word is kept only when the
+    line names exactly one id and one action and no other torn line disagrees (else None).
     """
     try:
         fd = os.open(path, os.O_RDONLY | _BIN)
     except FileNotFoundError:
-        return [], set(), 0, True
+        return [], {}, 0, True
     except OSError:
         return None
     try:
@@ -241,7 +243,7 @@ def _scan(path):
         return None
     if len(data) > MAX_LEDGER_BYTES:
         return None  # nothing the conveyor writes gets this big: fail closed
-    out, torn, bad = [], set(), 0
+    out, torn, bad = [], {}, 0
     for line in data.splitlines():
         try:
             rec = json.loads(line.decode("utf-8"))
@@ -251,7 +253,11 @@ def _scan(path):
             out.append(rec)
         elif line.strip():
             bad += 1
-            torn.update(m.decode("ascii") for m in _TORN_ID.findall(line))
+            ids = {m.decode("ascii") for m in _TORN_ID.findall(line)}
+            words = set(_TORN_ACT.findall(line))
+            act = words.pop().decode("ascii") if len(ids) == 1 and len(words) == 1 else None
+            for i in ids:
+                torn[i] = act if torn.get(i, act) == act else None
     return out, torn, bad, not data or data.endswith(b"\n")
 
 
@@ -294,8 +300,8 @@ def _tick(root, now, gates, queued, stop=None):
     final = {r["id"] for r in seen if r.get("result") in ("applied", "refused")}
     acts = {r["id"]: r.get("action") for r in seen}
     # seen but never receipted: the apply may have run before a crash, so it never runs again
-    pending = list(dict.fromkeys([r["id"] for r in seen if r["id"] not in final] + sorted(torn - final)))
-    done = set(acts) | torn
+    pending = list(dict.fromkeys([r["id"] for r in seen if r["id"] not in final] + sorted(set(torn) - final)))
+    done = set(acts) | set(torn)
     todo = sorted(n for n in names if n[1][:-5] not in done)[:MAX_PER_ROUND]
     if not todo and not pending:
         return []
@@ -327,9 +333,12 @@ def _tick(root, now, gates, queued, stop=None):
         wrote.append(rec)
 
     for stem in pending[:MAX_PER_ROUND]:
-        action = acts.get(stem)
-        rec = {"id": stem, "action": action if isinstance(action, str) and action in conv_request.ACTIONS else None,
-               "result": "refused", "reason": INTERRUPTED, "at": _at(now)}
+        action = next((a for a in (acts.get(stem), torn.get(stem))
+                       if isinstance(a, str) and a in conv_request.ACTIONS), None)
+        if action is None and conv_request._ID.fullmatch(stem):  # torn before its action: the request file
+            raw, _why = _read(folder, stem + ".json")  # names it (id-shaped stem only: no path, no NUL)
+            action = None if raw is None else _peek(raw)
+        rec = {"id": stem, "action": action, "result": "refused", "reason": INTERRUPTED, "at": _at(now)}
         put(rec)
         out.append(rec)
     for stem, action, why in refused + [(r.id, r, None) for *_, r in sorted(parsed, key=lambda t: t[:3])]:

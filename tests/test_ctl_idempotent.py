@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import unittest
@@ -215,7 +216,7 @@ class LedgerTests(Base):
         self.ledger.write_bytes(b'{"id":"' + b"e" * 32 + b'","action":"pause","result":"applied","reason":null,'
                                 b'"at":"x"}\n' + torn)
         recs, ids, bad, clean = ctl._scan(self.ledger)
-        self.assertEqual((len(recs), ids, bad, clean), (1, {rid}, 1, False))
+        self.assertEqual((len(recs), ids, bad, clean), (1, {rid: "pause"}, 1, False))
         out = self.tick()
         self.assertEqual([(r["id"], r["result"], r["reason"]) for r in out], [(rid, "refused", ctl.INTERRUPTED)])
         self.assertFalse(self.pause.exists())
@@ -276,6 +277,103 @@ class LedgerTests(Base):
             for _ in range(3):
                 self.tick()
                 self.assertLessEqual(len(self.lines()), 3 + conv_request.MAX_PENDING)
+
+
+class TornActionTests(Base):
+    """CTLIDEMP1-ESKI F1: an id seen only in a torn ledger line still reaches the window with its action."""
+
+    def fresh(self, action="pause", **kw):
+        self.ledger.unlink(missing_ok=True)
+        self.pause.unlink(missing_ok=True)
+        for p in self.folder.iterdir():
+            p.unlink()
+        return self.req(action, **kw)
+
+    def interrupted(self, rid, action, also=()):
+        out = self.tick()
+        self.assertEqual([(r["id"], r["action"], r["result"], r["reason"]) for r in out],
+                         [(rid, action, "refused", ctl.INTERRUPTED)] + [(o, None, "refused", ctl.INTERRUPTED)
+                                                                        for o in also])
+        self.assertFalse(self.pause.exists())  # never applied
+        self.assertEqual(self.tick(), [])
+
+    def test_torn_applying_line_reaches_the_window(self):
+        rid = self.req("pause")
+        self.ledger.write_bytes(b'{"id":"%s","action":"pause","result":"apply' % rid.encode())
+        self.interrupted(rid, "pause")
+        self.board_says(rid, conv_receipts.Refused(ctl.INTERRUPTED))
+
+    def test_torn_before_action_takes_it_from_the_request_file(self):
+        rid = self.req("pause")
+        self.ledger.write_bytes(b'{"id":"%s","act' % rid.encode())
+        self.interrupted(rid, "pause")
+        self.board_says(rid, conv_receipts.Refused(ctl.INTERRUPTED))
+
+    def test_torn_line_action_survives_a_pruned_file(self):
+        rid = self.req("pause")
+        (self.folder / f"{rid}.json").unlink()
+        self.req("hold_slice", slice="Z")  # a live file keeps the round running
+        self.ledger.write_bytes(b'{"id":"%s","action":"pause","res' % rid.encode())
+        out = self.tick()
+        self.assertEqual((out[0]["id"], out[0]["action"], out[0]["reason"]), (rid, "pause", ctl.INTERRUPTED))
+        self.assertIn(rid, [r["id"] for r in ctl.receipts(self.root)])
+
+    def test_unknown_action_and_file_gone_stays_off_the_window(self):
+        # today's behaviour kept: no enum action anywhere -> ledger receipt with action None, no window receipt
+        rid = self.req("pause")
+        (self.folder / f"{rid}.json").unlink()
+        self.req("hold_slice", slice="Z")
+        self.ledger.write_bytes(b'{"id":"%s","act' % rid.encode())
+        out = self.tick()
+        self.assertEqual((out[0]["id"], out[0]["action"], out[0]["reason"]), (rid, None, ctl.INTERRUPTED))
+        self.assertNotIn(rid, [r["id"] for r in ctl.receipts(self.root)])
+        self.assertFalse(self.pause.exists())
+
+    def test_untrusted_torn_action_falls_back_to_the_file(self):
+        other = b"f" * 32
+        variants = [b'{"id":"%s","action":"evil","res',  # not in the enum
+                    b'{"id":"%s","action":"PAUSE","res',  # case
+                    b'{"id":"%s","action":"pause_x","res',  # enum prefix
+                    b'{"id":"%s","action":"pause","id":"' + other + b'","r',  # two ids: whose action?
+                    b'{"id":"%s","action":"pause","action":"stop_slice","r',  # two actions
+                    b'{"id":"%s","action":"pause","r\n{"id":"%s","action":"resume","r']  # torn lines disagree
+
+        def check(line):
+            rid = self.fresh("prio_up", slice="Z").encode()
+            self.ledger.write_bytes(line % ((rid,) * line.count(b"%s")))
+            self.interrupted(rid.decode(), "prio_up", [other.decode()] if other in line else [])
+        adversarial.each(self, variants, check)
+
+    def test_untrusted_request_file_gives_no_action(self):
+        def check(raw):
+            rid = self.fresh(raw=raw)
+            self.ledger.write_bytes(b'{"id":"%s","act' % rid.encode())
+            self.interrupted(rid, None)
+            self.assertNotIn(rid, [r["id"] for r in ctl.receipts(self.root)])
+        adversarial.each(self, [b'{"action":"evil"}', b'{"action":["pause"]}', b"[1]", b"\xff\xfe",
+                                b'{"action":"pause"' + b" " * conv_request.MAX_BYTES + b"}"], check)
+
+    def test_odd_ledger_id_never_reaches_the_filesystem(self):
+        # F2 review: an "applying" id that is no request id (path, drive, UNC, NUL) is never opened
+        (self.folder.parent / "outside.json").write_bytes(b'{"action":"pause"}')
+
+        def check(odd):
+            self.fresh("hold_slice", slice="Z")  # a live file keeps the round running
+            self.ledger.write_bytes(json.dumps({"id": odd, "action": None, "result": "applying"}).encode() + b"\n")
+            with mock.patch.object(ctl, "_read", wraps=ctl._read) as read:
+                out = self.tick()
+            self.assertIn((odd, None, ctl.INTERRUPTED), [(r["id"], r["action"], r["reason"]) for r in out])
+            self.assertNotIn(odd + ".json", [c.args[1] for c in read.call_args_list])
+            self.assertFalse(self.pause.exists())
+            self.assertEqual(self.tick(), [])
+        adversarial.each(self, ["../outside", "..\\outside", "C:\\Windows\\win", "\\\\evil\\share\\x",
+                                "a\x00b", "A" * 32], check)
+
+    def test_linked_request_file_is_not_read(self):
+        rid = self.req("pause")
+        self.ledger.write_bytes(b'{"id":"%s","act' % rid.encode())
+        with mock.patch.object(conv_request, "_linked", side_effect=lambda st: stat.S_ISREG(st.st_mode)):
+            self.interrupted(rid, None)
 
 
 class BoundaryTests(Base):
