@@ -576,6 +576,8 @@ Column {
                         }
                         Text {
                             text: chart.name(modelData)
+                            width: Math.min(implicitWidth, legend.width - root.tk.space_8 - root.tk.space_6)
+                            elide: Text.ElideRight
                             textFormat: Text.PlainText
                             color: root.tk.color_text2
                             font.pixelSize: root.tk.type_label_size
@@ -599,9 +601,12 @@ Column {
                         for (var i = 0; i < vs.length; i++)
                             if (typeof vs[i] === "number" && isFinite(vs[i])) { lo = Math.min(lo, vs[i]); hi = Math.max(hi, vs[i]) }
                     }
-                    if (chart.labels.length < 1 || hi === lo)
+                    if (chart.labels.length < 1)
                         return
-                    var range = hi - lo, base = height * hi / range, bar = chart.slot / (count + 1)
+                    // scale first: hi - lo overflows near 1e308; all zero puts the baseline in the middle
+                    var scale = Math.max(-lo, hi), mark = root.tk.space_6
+                    if (scale === 0) { lo = -1; hi = 1; scale = 1 }
+                    var top = hi / scale, range = top - lo / scale, base = Math.min(height * top / range, height - 1), bar = chart.slot / (count + 1)
                     ctx.fillStyle = root.tk.color_line2
                     ctx.fillRect(0, base, width, 1)
                     for (var t = 0; t < count; t++) {
@@ -613,13 +618,14 @@ Column {
                         for (var k = 0; k < v.length && k < chart.labels.length; k++) {
                             if (typeof v[k] !== "number" || !isFinite(v[k]))
                                 continue
-                            var y = height * (hi - v[k]) / range
+                            var y = height * (top - v[k] / scale) / range, px = chart.slot * k + chart.slot / 2
                             if (chart.block.type === "line") {
                                 if (open)
-                                    ctx.lineTo(chart.slot * k + chart.slot / 2, y)
+                                    ctx.lineTo(px, y)
                                 else
-                                    ctx.moveTo(chart.slot * k + chart.slot / 2, y)
+                                    ctx.moveTo(px, y)
                                 open = true
+                                ctx.fillRect(px - mark / 2, y - mark / 2, mark, mark)
                             } else {
                                 ctx.fillRect(chart.slot * k + bar / 2 + bar * t, Math.min(y, base), bar, Math.max(1, Math.abs(y - base)))
                             }
