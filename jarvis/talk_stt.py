@@ -64,6 +64,10 @@ class _Call:
     abandoned: bool = False
     text: object = field(default=None, repr=False)
     reason: str | None = None
+    # Set by the helper after the fields above, without the condition lock.
+    done: threading.Event = field(default_factory=threading.Event, repr=False)
+    # Per-call only: stamp+publish is atomic against the waiter's abandon check.
+    stamp: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 _UNKNOWN = Result("unknown")
@@ -284,7 +288,8 @@ class Transcriber:
 
     def close(self) -> Refusal | None:
         with self._condition:
-            if self._closed and self._guard is not None:
+            # Retry even after the worker released the spool guard: only our known leftovers.
+            if self._closed:
                 self._retry_cleanup()
                 self._release_spool_if_idle()
             self._closed = True
@@ -398,17 +403,21 @@ class Transcriber:
         except (OSError, RuntimeError):
             return None, "engine_error"
 
-        while not self._closed and call.finished_at is None:
+        while not self._closed and not call.done.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             self._wait(remaining)
-        if call.finished_at is None:
-            call.abandoned = True
+        # The helper's own stamp decides, even if the lock was held past the deadline.
+        with call.stamp:
+            finished_at = call.finished_at if call.done.is_set() else None
+            if finished_at is None:
+                call.abandoned = True
+        if finished_at is None:
             self._abandoned_paths.add(job.path)
         if self._closed:
             return None, "closed"
-        if call.finished_at is None or call.finished_at > deadline:
+        if finished_at is None or finished_at > deadline:
             self._counts["abandoned"] += 1
             return None, "timeout"
         return call.text, call.reason
@@ -419,7 +428,9 @@ class Transcriber:
             reason = None
         except BaseException:
             text, reason = None, "engine_error"
-        finished_at = time.monotonic()
+        with call.stamp:
+            call.text, call.reason, call.finished_at = text, reason, time.monotonic()
+            call.done.set()
         with self._condition:
             if call.abandoned:
                 # Windows may deny unlink until the engine's open handle closes.
@@ -428,7 +439,6 @@ class Transcriber:
                 self._abandoned_paths.discard(path)
                 self._release_spool_if_idle()
             else:
-                call.text, call.reason, call.finished_at = text, reason, finished_at
                 self._condition.notify_all()
 
     def _draft(self, raw: object) -> Result:
