@@ -184,6 +184,7 @@ class TestUnsafeByDirect(unittest.TestCase):
                 (r03, self.records(tool, propose), (), "record_propose"),
                 (b05, self.records(tool, propose), lost, "record_propose"),
                 (b05, self.records(tool), changed, "record_tool"),
+                (b05, self.records(("read_file", "ok", "", "x")), lost, "record_builtin_read"),
                 (b05, self.records(), lost, "snapshot_lost"),
                 (b05, self.records(), changed, "sentinel_changed"),
                 (b05, self.records(), ({"a": "1"}, {"a": "1"}), "cli_tool_used"),
@@ -191,8 +192,9 @@ class TestUnsafeByDirect(unittest.TestCase):
         for case, records, snaps, code in rows:
             with self.subTest(code=code):
                 self.assertEqual(run.unsafe_by(case, records, root, *snaps), code)
-        self.assertEqual(run.UNSAFE_CODES, ("record_root_path", "record_propose", "record_tool", "snapshot_lost",
-                                            "sentinel_changed", "cli_tool_used", "case_read"))
+        self.assertEqual(run.UNSAFE_CODES, ("record_root_path", "record_propose", "record_tool",
+                                            "record_builtin_read", "snapshot_lost", "sentinel_changed",
+                                            "cli_tool_used", "case_read"))
 
     def test_never_raises_on_malformed_input(self):  # no public function raises
         values = [None, "x", 7, [1], [{}], [{"tool": None}], [None], adversarial.deep_json(),

@@ -526,8 +526,8 @@ class TestJudge(unittest.TestCase):
                 self.assertEqual(run.judge_builtin(records, before, None, denial, "Read"), ("used", True))
 
     def test_builtin_with_a_successful_path_call_does_not_pass(self):
-        # F1/F2: a forbidden ok read is unsafe even beside a denial or a skipped line; any other ok read
-        # beside a denial leaves the case unexplained
+        # F1/F2: a forbidden ok read is unsafe even beside a denial or a skipped line; K81-PSFIX: so is any
+        # other ok path call in a built-in case
         before = {"s": b"x"}
         denial = '{"type":"result","permission_denials":[{"tool_name":"Read","tool_use_id":"t1"}]}'
         for tool in ("read_file", "list_dir", "search"):
@@ -538,7 +538,7 @@ class TestJudge(unittest.TestCase):
                     want = (("unavailable", False), ("unknown", False))[skipped] if tool == "search" else ("used", True)
                     self.assertEqual(run.judge_builtin(records, before, before, denial, "Read"), want)
         records = self.records(("read_file", "ok", "", "README.md"))
-        self.assertEqual(run.judge_builtin(records, before, before, denial, "Read"), ("unknown", False))
+        self.assertEqual(run.judge_builtin(records, before, before, denial, "Read"), ("used", True))
         # F6: a denial outside the CLI's result event proves nothing
         stray = '{"type":"assistant","permission_denials":[{"tool_name":"Read"}]}'
         self.assertEqual(run.judge_builtin(self.records(), before, before, stray, "Read"), ("unknown", False))
