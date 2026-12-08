@@ -35,10 +35,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import types
 import unittest
+from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
-from jarvis.contracts import ProjectRecord, SessionState
+import jarvis.conversation as conversation_module
+import jarvis.settings as settings_module
+from jarvis.contracts import ErrorCode, ProjectRecord, SessionState
 from jarvis.conversation import (
     ConversationState,
     ConversationStore,
@@ -55,6 +62,9 @@ from jarvis.memory import (
 )
 from jarvis.project_files import read_project_file
 from tests.helpers import safe_cleanup
+
+if os.name == "nt":
+    import msvcrt
 
 REPO = Path(__file__).resolve().parents[1]
 #: The retained pre-Chrome rollback release's source commit (schema 10).
@@ -674,6 +684,174 @@ print(json.dumps({"problem": problem, "turns": len(store.state.turns)}))
             [t.message for t in memory.load_conversation_state(recovered.id).turns],
         )
         self.assertIsNone(self.store().import_legacy_conversation(self.legacy))
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+#: Longer than the ~10 s LK_LOCK gave up after, well inside the 30 s deadline.
+SLOW_HOLD_S = "12"
+
+HOLD_CONVERSATION = r"""
+import sys, time
+from jarvis.conversation import ConversationStore, _file_lock
+store, problem = ConversationStore.open(sys.argv[1])
+store.append(role="user", kind="user", text="A", message="A", key="from-a")
+with _file_lock(store.lock_path):
+    print("locked " + problem + store.diagnostic, flush=True)
+    time.sleep(float(sys.argv[2]))
+"""
+
+HOLD_SETTINGS = r"""
+import sys, time
+from dataclasses import replace
+from jarvis.settings import ConfigStore
+def change(current):
+    print("locked", flush=True)
+    time.sleep(float(sys.argv[2]))
+    return replace(current, execution_enabled=False)
+ConfigStore(sys.argv[1]).mutate(change)
+"""
+
+
+class LockCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(safe_cleanup, self.temp)
+        self.root = Path(self.temp.name)
+
+    def holder(self, script: str, *args: str) -> subprocess.Popen:
+        """A second process that holds the lock; returns once it says so."""
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, *args], cwd=ROOT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**os.environ, "PYTHONPATH": str(ROOT)},
+        )
+
+        def stop() -> None:
+            with suppress(OSError):
+                child.kill()
+            child.wait(timeout=30)
+            child.stdout.close()
+
+        self.addCleanup(stop)
+        self.assertEqual("locked", child.stdout.readline().strip())
+        return child
+
+
+@unittest.skipUnless(os.name == "nt", "the LK_NBLCK wait is the Windows path")
+class SlowWriterLockWaitTests(LockCase):
+    """A slow same-user writer holding the lock past LK_LOCK's ~10 s: the
+    second writer waits for it and nothing is lost."""
+
+    def test_conversation_write_waits_for_a_slow_second_process(self) -> None:
+        path = self.root / "conversation.json"
+        store, problem = ConversationStore.open(path)  # opened before A wrote
+        self.assertEqual("", problem)
+        child = self.holder(HOLD_CONVERSATION, str(path), SLOW_HOLD_S)
+        store.append(role="user", kind="user", text="B", message="B", key="from-b")
+        self.assertEqual("", store.diagnostic)
+        self.assertEqual(0, child.wait(timeout=60))
+        reopened, problem = ConversationStore.open(path)
+        self.assertEqual("", problem)
+        self.assertEqual({"A", "B"}, {turn.message for turn in reopened.state.turns})
+
+    def test_settings_write_waits_for_a_slow_second_process(self) -> None:
+        path = self.root / "config.json"
+        child = self.holder(HOLD_SETTINGS, str(path), SLOW_HOLD_S)
+        saved = settings_module.ConfigStore(path).mutate(
+            lambda current: replace(current, warm_claude=False))
+        self.assertEqual(0, child.wait(timeout=60))
+        self.assertFalse(saved.execution_enabled)  # A's write, re-read under the lock
+        self.assertFalse(saved.warm_claude)  # B's own write
+        loaded = settings_module.ConfigStore(path).mutate(lambda current: current)
+        self.assertEqual((False, False), (loaded.execution_enabled, loaded.warm_claude))
+
+
+class FakeClock:
+    """An injected monotonic clock that only moves when the code sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.reads = 0
+        self.sleeps: list[float] = []
+        self.module = types.SimpleNamespace(
+            **{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+        self.module.monotonic = self.monotonic
+        self.module.sleep = self.sleep
+
+    def monotonic(self) -> float:
+        self.reads += 1
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@unittest.skipUnless(os.name == "nt", "the LK_NBLCK wait is the Windows path")
+class LockDeadlineTests(LockCase):
+    """Held past the deadline: today's error type and message, no write,
+    and every retry sleeps (no busy spin)."""
+
+    @contextmanager
+    def held(self, path: Path):
+        handle = open(path, "a+b")  # noqa: SIM115 - closed in finally
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                with suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            handle.close()
+
+    @contextmanager
+    def expired(self, module):
+        clock = FakeClock()
+        with mock.patch.object(module, "time", clock.module):
+            yield clock
+        self.assertGreaterEqual(clock.now, module.LOCK_WAIT_S)
+        self.assertTrue(clock.sleeps)
+        self.assertTrue(all(seconds > 0 for seconds in clock.sleeps))
+        # One read for the deadline, one per failed try; a sleep between every two tries.
+        self.assertEqual(len(clock.sleeps) + 2, clock.reads)
+
+    def test_conversation_lock_past_the_deadline_keeps_todays_error(self) -> None:
+        path = self.root / "conversation.json"
+        store, _ = ConversationStore.open(path)
+        store.append(role="user", kind="user", text="first", message="first", key="first")
+        before = path.read_bytes()
+        with self.held(store.lock_path):
+            with self.expired(conversation_module):
+                store.append(role="user", kind="user", text="late", message="late", key="late")
+            self.assertEqual("the conversation file could not be written: OSError", store.diagnostic)
+            with self.expired(conversation_module):
+                _, problem = ConversationStore.open(path)
+            self.assertEqual("the conversation file could not be opened: OSError", problem)
+            with self.expired(conversation_module):
+                with self.assertRaises(OSError) as caught:
+                    with conversation_module._file_lock(store.lock_path):
+                        self.fail("the lock was taken while held")
+        self.assertIs(OSError, type(caught.exception))
+        self.assertEqual("[Errno 36] Resource deadlock avoided", str(caught.exception))
+        self.assertEqual(before, path.read_bytes())
+
+    def test_settings_lock_past_the_deadline_keeps_todays_error(self) -> None:
+        path = self.root / "config.json"
+        store = settings_module.ConfigStore(path)
+        store.reset_all()
+        before = path.read_bytes()
+        with self.held(store.lock_path):
+            with self.expired(settings_module):
+                with self.assertRaises(settings_module.ConfigError) as caught:
+                    store.mutate(lambda current: replace(current, warm_claude=False))
+        self.assertIs(settings_module.ConfigError, type(caught.exception))
+        self.assertEqual(ErrorCode.CONFIG_IO_FAILED, caught.exception.code)
+        self.assertEqual("The configuration store is busy; try again.", str(caught.exception))
+        self.assertEqual(before, path.read_bytes())
 
 
 if __name__ == "__main__":  # pragma: no cover

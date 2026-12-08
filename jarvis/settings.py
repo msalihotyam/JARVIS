@@ -8,6 +8,7 @@ import math
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -1229,18 +1230,32 @@ class ConfigStore:
             os.close(descriptor)
 
 
+LOCK_WAIT_S = 30  # Windows lock wait deadline (the job_registry pattern)
+_LOCK_POLL_S = 0.02
+
 if os.name == "nt":  # pragma: no cover - platform split
     import msvcrt
 
     def _acquire(handle) -> None:
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        except OSError as exc:
-            raise ConfigError(
-                ErrorCode.CONFIG_IO_FAILED,
-                "The configuration store is busy; try again.",
-            ) from exc
+        # LK_LOCK alone gives up after 10 one-second tries; a slow writer can hold longer.
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except PermissionError as exc:
+                if time.monotonic() >= deadline:
+                    raise ConfigError(
+                        ErrorCode.CONFIG_IO_FAILED,
+                        "The configuration store is busy; try again.",
+                    ) from exc
+            except OSError as exc:
+                raise ConfigError(
+                    ErrorCode.CONFIG_IO_FAILED,
+                    "The configuration store is busy; try again.",
+                ) from exc
+            time.sleep(_LOCK_POLL_S)
 
     def _release(handle) -> None:
         handle.seek(0)

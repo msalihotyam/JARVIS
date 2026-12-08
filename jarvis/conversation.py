@@ -44,6 +44,7 @@ authority, approvals and destinations stay where they always were.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -743,6 +744,10 @@ def _retry_busy(action):
             time.sleep(_BUSY_WAIT_SECONDS)
 
 
+LOCK_WAIT_S = 30  # Windows lock wait deadline (the job_registry pattern)
+_LOCK_POLL_S = 0.02
+
+
 @contextmanager
 def _file_lock(path: Path):
     """A cross-process advisory lock on ``path`` - the same idiom the
@@ -754,8 +759,18 @@ def _file_lock(path: Path):
     try:
         if os.name == "nt":
             import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            # LK_LOCK alone gives up after 10 one-second tries; a slow writer can hold longer.
+            deadline = time.monotonic() + LOCK_WAIT_S
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError as exc:
+                    if time.monotonic() >= deadline:
+                        # The same error LK_LOCK raised: callers report its type name.
+                        raise OSError(errno.EDEADLK, os.strerror(errno.EDEADLK)) from exc
+                time.sleep(_LOCK_POLL_S)
         else:
             import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)

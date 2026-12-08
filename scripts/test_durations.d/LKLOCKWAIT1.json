@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_conversation_store.ConversationStoreTests": 1.0,
+    "tests.test_conversation_store.LegacyImportTests": 1.0,
+    "tests.test_conversation_store.LockCase": 1.0,
+    "tests.test_conversation_store.LockDeadlineTests": 1.0,
+    "tests.test_conversation_store.NumberedSchemaUntouchedTests": 1.0,
+    "tests.test_conversation_store.PreV2BackupTests": 1.0,
+    "tests.test_conversation_store.RollbackReleaseCompatibilityTests": 14.7,
+    "tests.test_conversation_store.SlowWriterLockWaitTests": 25.4,
+    "tests.test_conversation_store.StoreCase": 1.0
+  }
+}
