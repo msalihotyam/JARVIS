@@ -3,13 +3,18 @@
 If the loopback service already answers, only the window starts. Otherwise the service starts as its
 own process (python -m jarvis.face.service_host --root R), the launcher waits until its loopback port
 answers (READY_TIMEOUT, polled every POLL seconds), then starts the window (python -m jarvis.face.shell).
-A start failure or timeout prints one line "servis başlamadı: <reason>" and returns 2; the window is
-never started against a dead service and an existing service is never stopped or killed.
+A started service that exits early may have lost the service's own lock to another launch whose
+service is still booting, and the exit code cannot tell that from a real failure: the launcher keeps
+polling until the deadline and opens the window if loopback answers. Only then does a start failure
+or timeout print one line "servis başlamadı: <reason>" ("exited" when the started service is gone)
+and return 2; the window is never started against a dead service and no service is ever stopped.
 
-The launcher holds no lock, owns no state and writes no file. Quitting the window leaves the service
-running (stop it in its own console). A second launch while the service is up starts only a second
-window; the shell's own window lock decides whether it opens. No autostart, no scheduled task, no
-registry or Startup entry: deleting this file leaves the manual two-command start unchanged.
+The launcher holds no lock, owns no state and writes no file. The service and the window share the
+launcher's console: Ctrl+C there or closing it stops them too, so leave that console open. A second
+launch while the service is up starts only a second window; the shell's own window lock decides
+whether it opens. Double-clicking this file works too (a script run puts the repo root first on
+sys.path; both processes start in the repo root). No autostart, no scheduled task, no registry or
+Startup entry: deleting this file leaves the manual two-command start unchanged.
 """
 from __future__ import annotations
 
@@ -20,7 +25,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import jarvis.face.service_config as service_config
+if not __package__:  # run as a file (double-click): jarvis is importable only from the repo root
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import jarvis.face.service_config as service_config  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]  # the shell has no --root; it always uses this root
 LOOPBACK = "127.0.0.1"
@@ -50,8 +58,9 @@ def probe(port) -> bool:
 
 
 def run(argv):
-    """The default runner: a separate process, fixed argv list, no shell, default console."""
-    return subprocess.Popen(argv, shell=False)  # nosec B603 - fixed argv of our own modules
+    """The default runner: a separate process, fixed argv list, no shell, shared console, cwd = ROOT
+    (a double-click starts in jarvis/face, where -m would not find jarvis)."""
+    return subprocess.Popen(argv, shell=False, cwd=str(ROOT))  # nosec B603 - fixed argv of our own modules
 
 
 def parse_root(argv) -> Path | Refused:
@@ -109,11 +118,9 @@ def launch(argv, runner, clock, check, sleep) -> int:
         if type(proc) is Refused:
             return _fail(proc.reason)
         deadline = clock() + READY_TIMEOUT
-        while not _up(check, port):
-            if _exited(proc):
-                return _fail("exited")
-            if clock() >= deadline:
-                return _fail("timeout")  # the started service keeps running: never killed here
+        while not _up(check, port):  # an early exit may be a lost lock race: wait for the winner too
+            if clock() >= deadline:  # the started service keeps running if alive: never killed here
+                return _fail("exited" if _exited(proc) else "timeout")
             sleep(POLL)
     window = _start(runner, [sys.executable, "-m", "jarvis.face.shell"])
     return _fail("window") if type(window) is Refused else 0
