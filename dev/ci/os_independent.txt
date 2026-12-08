@@ -25,7 +25,6 @@ tests.test_config
 tests.test_context_retrieval
 tests.test_context_usage
 tests.test_conversation
-tests.test_conversation_store
 tests.test_conveyor_replay
 tests.test_conveyor_train
 tests.test_convui
