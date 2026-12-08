@@ -289,10 +289,16 @@ import wave
 import sys
 
 
+def _say(text):  # UTF-8 bytes, not the ANSI code page: the parent decodes UTF-8 and -I ignores PYTHONIOENCODING
+    sys.stderr.flush()
+    sys.stderr.buffer.write(text.encode("utf-8", "backslashreplace"))
+    sys.stderr.buffer.flush()
+
+
 class PiperVoice:
     @classmethod
     def load(cls, model_path, config_path=None):
-        sys.stderr.write(f"PIPER {{__file__}}\\nLOAD {{model_path}}\\nLOAD {{config_path}}\\n")
+        _say(f"PIPER {{__file__}}\\nLOAD {{model_path}}\\nLOAD {{config_path}}\\n")
         return cls()
 
     def synthesize_wav(self, text, wav_file):
@@ -308,16 +314,22 @@ import os
 import sys
 
 
+def _say(text):  # UTF-8 bytes, not the ANSI code page: the parent decodes UTF-8 and -I ignores PYTHONIOENCODING
+    sys.stderr.flush()
+    sys.stderr.buffer.write(text.encode("utf-8", "backslashreplace"))
+    sys.stderr.buffer.flush()
+
+
 def _hook(event, args):
     if event.startswith("socket."):
-        sys.stderr.write("NET " + event + "\\n")
+        _say("NET " + event + "\\n")
         raise RuntimeError("network blocked in test")
     if event in ("open", "os.scandir", "os.listdir", "glob.glob") and args and isinstance(args[0], (str, bytes, os.PathLike)):
-        sys.stderr.write(("LIST " if event != "open" else "OPEN ") + os.fsdecode(args[0]) + "\\n")
+        _say(("LIST " if event != "open" else "OPEN ") + os.fsdecode(args[0]) + "\\n")
 
 
 sys.addaudithook(_hook)
-sys.stderr.write("AUDIT-ON\\n")
+_say("AUDIT-ON\\n")
 '''
 
 EARLIER_TESTS = {  # every test of 08ccf25, before TTSWRAPTEST1
@@ -396,6 +408,21 @@ class EntryPointTests(WrapperCase):
         for path in listed + lines(stderr, "OPEN"):
             where = Path(path).resolve()
             self.assertTrue(where.is_relative_to(temp) or any(where.is_relative_to(root) for root in stdlib), path[:80])
+
+    def test_a_non_ascii_temp_path_decodes_exactly(self):
+        """TTSWRAPTEST2: the child's audit lines are UTF-8 bytes, so a "jarvis_ş" path survives the parent's decode."""
+        root = Path(self._tmp.name) / "jarvis_ş"
+        root.mkdir()
+        self.folder = Path(shutil.move(self.folder, root / "voice"))
+        self.site = Path(shutil.move(self.site, root / "site"))
+        stderr = self.audited_run()
+        self.assertEqual(stderr.decode("utf-8"), stderr.decode("utf-8", "replace"))  # strict decode: no byte was lost
+        model = str(self.folder / "tr_TR-test.onnx")
+        self.assertEqual(lines(stderr, "LOAD"), [model, model + ".json"])
+        self.assertEqual(lines(stderr, "PIPER"), [str(self.site / "piper" / "__init__.py")])
+        self.assertIn(str(self.folder), lines(stderr, "LIST"))
+        self.assertIn(str(self.folder / "run.py"), lines(stderr, "OPEN"))
+        self.assertEqual(lines(stderr, "NET"), [])
 
     def test_the_child_never_touches_the_real_voice_or_venv(self):
         self.assertNotIn("tts_venv", sys.executable)
