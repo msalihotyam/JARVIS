@@ -1,0 +1,276 @@
+"""SVCLAUNCH1: python -m jarvis.face.launch starts the service if needed, waits for loopback, then the window.
+
+Fakes only: the runner, the probe, the clock and the sleep are injected; no real process, socket or
+file write happens; the real talk/ folder and data/jarvis.db are never opened.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import runpy
+import sys
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
+
+from jarvis.face import launch  # noqa: E402
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+WINDOW = [sys.executable, "-m", "jarvis.face.shell"]
+
+_SEEN: list[str] = []
+_RECORD = [False]
+
+
+def _audit(event: str, args: tuple) -> None:
+    if not _RECORD[0]:
+        return
+    if event == "open":
+        path, mode = str(args[0]), str(args[1] or "")
+        if "jarvis.db" in path or any(c in mode for c in "wax+") \
+                or path.startswith(str(REPO / "talk")) or path.startswith(str(REPO / "data")):
+            _SEEN.append(f"open {path!r} {mode!r}")
+    elif event.split(".")[0] in ("socket", "subprocess", "winreg") or event in _WRITES:
+        _SEEN.append(event)
+
+
+_WRITES = {"os.mkdir", "os.remove", "os.rename", "os.replace", "os.rmdir", "os.symlink", "os.link", "os.truncate",
+           "os.chmod", "os.system", "os.startfile", "os.kill", "os.putenv", "os.posix_spawn", "os.spawn"}
+
+
+sys.addaudithook(_audit)
+
+
+@contextlib.contextmanager
+def watched(case):
+    _SEEN.clear()
+    _RECORD[0] = True
+    try:
+        yield
+    finally:
+        _RECORD[0] = False
+    case.assertEqual(_SEEN, [])
+
+
+class FakeProc:
+    def __init__(self, code=None):
+        self.code, self.stopped = code, []
+
+    def poll(self):
+        return self.code
+
+    def kill(self):
+        self.stopped.append("kill")
+
+    def terminate(self):
+        self.stopped.append("terminate")
+
+
+class Rig:
+    """Fake runner, probe, clock and sleep; the clock only moves when sleep is called."""
+
+    def __init__(self, answers, proc=None, fail_on=()):
+        self.answers, self.proc, self.fail_on = list(answers), proc or FakeProc(), fail_on
+        self.started, self.probed, self.slept, self.now = [], [], [], 0.0
+
+    def runner(self, argv):
+        self.started.append(list(argv))
+        if argv[2] in self.fail_on:
+            raise OSError("spawn refused")
+        return self.proc
+
+    def check(self, port):
+        self.probed.append(port)
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        patcher = mock.patch.object(launch, "ROOT", self.root)  # never the repo root, so never the real talk/
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.service = [sys.executable, "-m", "jarvis.face.service_host", "--root", str(self.root)]
+
+    def config(self, raw: bytes) -> None:
+        state = self.root / "talk" / "state"
+        state.mkdir(parents=True)
+        (state / "service.json").write_bytes(raw)
+
+    def go(self, rig, argv=None):
+        out = io.StringIO()
+        files = sorted(self.root.rglob("*"))
+        with contextlib.redirect_stdout(out), watched(self):
+            code = launch.main([] if argv is None else argv, runner=rig.runner, clock=rig.clock,
+                               check=rig.check, sleep=rig.sleep)
+        self.assertEqual(sorted(self.root.rglob("*")), files)  # the launcher writes no file, no lock, no state
+        return code, out.getvalue()
+
+
+class LaunchTests(Base):
+    def test_service_up_starts_only_the_window(self):
+        rig = Rig([True])
+        self.assertEqual(self.go(rig), (0, ""))
+        self.assertEqual(rig.started, [WINDOW])
+        self.assertEqual((rig.probed, rig.slept), ([48117], []))
+
+    def test_service_down_then_ready_starts_service_waits_then_window(self):
+        self.config(b'{"net": {"port": 49001}}')
+        rig = Rig([False, False, False, True])
+        self.assertEqual(self.go(rig, ["--root", str(self.root)]), (0, ""))
+        self.assertEqual(rig.started, [self.service, WINDOW])
+        self.assertEqual(set(rig.probed), {49001})
+        self.assertEqual(rig.slept, [launch.POLL] * 2)  # first probe decides "down", two more fail, the fourth answers
+        self.assertEqual(rig.proc.stopped, [])
+
+    def test_timeout_prints_one_line_exits_2_and_never_starts_the_window_or_kills(self):
+        rig = Rig([False])
+        self.assertEqual(self.go(rig), (2, "servis başlamadı: timeout\n"))
+        self.assertEqual(rig.started, [self.service])
+        self.assertEqual(rig.proc.stopped, [])
+        self.assertTrue(rig.slept and all(s == launch.POLL > 0 for s in rig.slept))  # polls with sleep, no spin
+        self.assertEqual(len(rig.slept), round(launch.READY_TIMEOUT / launch.POLL))
+
+    def test_service_spawn_error(self):
+        rig = Rig([False], fail_on=("jarvis.face.service_host",))
+        self.assertEqual(self.go(rig), (2, "servis başlamadı: spawn\n"))
+        self.assertEqual(rig.started, [self.service])
+
+    def test_service_exits_before_ready(self):
+        rig = Rig([False], proc=FakeProc(code=2))  # e.g. start_failure lock already_running
+        self.assertEqual(self.go(rig), (2, "servis başlamadı: exited\n"))
+        self.assertEqual(rig.started, [self.service])
+
+    def test_window_spawn_error(self):
+        rig = Rig([True], fail_on=("jarvis.face.shell",))
+        self.assertEqual(self.go(rig), (2, "servis başlamadı: window\n"))
+
+    def test_config_refused_starts_nothing(self):
+        self.config(b"{not json")
+        rig = Rig([False])
+        self.assertEqual(self.go(rig), (2, "servis başlamadı: config\n"))
+        self.assertEqual((rig.started, rig.probed), ([], []))
+
+    def test_two_launches_while_up_start_two_windows_and_no_service(self):
+        rig = Rig([True])
+        self.assertEqual(self.go(rig), (0, ""))
+        self.assertEqual(self.go(rig), (0, ""))  # no launcher lock: the shell's own window lock decides
+        self.assertEqual(rig.started, [WINDOW, WINDOW])
+
+    def test_launch_racing_a_service_coming_up_starts_one_more_service_and_waits(self):
+        rig = Rig([False, True], proc=FakeProc(code=None))  # the other launch's service answers first
+        self.assertEqual(self.go(rig), (0, ""))
+        self.assertEqual(rig.started, [self.service, WINDOW])  # the extra service refuses on its own lock
+
+    def test_hostile_argv_is_refused_before_anything_starts(self):
+        def check(value):
+            rig = Rig([True])
+            code, out = self.go(rig, value)
+            self.assertEqual(code, 2)
+            self.assertIn(out, ("servis başlamadı: argv\n", "servis başlamadı: root\n"))
+            self.assertEqual(rig.started, [])
+
+        each(self, [["--root", t] for t in (*HOSTILE_TEXT, *HOSTILE_PATH_PARTS) if type(t) is str]
+             + [["--root"], ["--sample"], ["--root", str(self.root), "x"], "--root", 7, [None], [b"--root"],
+                ["--root", str(REPO)]], check)
+
+    def test_a_root_that_cannot_be_resolved_is_refused(self):
+        for error in (OSError("bad path"), ValueError("bad path"), RuntimeError("loop")):
+            rig = Rig([True])
+            with self.subTest(error=repr(error)), mock.patch.object(launch, "Path", side_effect=error):
+                self.assertEqual(self.go(rig, ["--root", "x"]), (2, "servis başlamadı: argv\n"))
+                self.assertEqual(rig.started, [])
+
+    def test_never_raises_on_a_broken_fake(self):
+        def boom(*_):
+            raise RuntimeError("x")
+
+        for kwargs in ({"check": boom}, {"clock": boom}, {"runner": lambda argv: None}, {"sleep": boom}):
+            rig = Rig([False])
+            args = {"runner": rig.runner, "clock": rig.clock, "check": rig.check, "sleep": rig.sleep, **kwargs}
+            with self.subTest(kwargs=sorted(kwargs)), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(launch.main([], **args), 2)
+
+    def test_narrow_console_still_gets_a_line_and_exit_2(self):
+        rig = Rig([False])
+        with narrow_stdout() as stream, watched(self):
+            code = launch.main([], runner=rig.runner, clock=rig.clock, check=rig.check, sleep=rig.sleep)
+        stream.flush()
+        self.assertEqual(code, 2)
+        self.assertEqual(stream.buffer.getvalue(), b"servis ba?lamad?: timeout\r\n" if os.linesep == "\r\n"
+                         else b"servis ba?lamad?: timeout\n")
+
+
+class DefaultsTests(unittest.TestCase):
+    def test_default_runner_is_a_fixed_argv_without_shell(self):
+        with mock.patch.object(launch.subprocess, "Popen") as popen:
+            launch.run(WINDOW)
+        popen.assert_called_once_with(WINDOW, shell=False)
+
+    def test_default_probe_connects_to_loopback_only_and_never_raises(self):
+        conn = mock.Mock()
+        with mock.patch.object(launch.socket, "create_connection", return_value=conn) as connect:
+            self.assertTrue(launch.probe(48117))
+        connect.assert_called_once_with(("127.0.0.1", 48117), timeout=launch.PROBE_TIMEOUT)
+        conn.close.assert_called_once_with()
+        conn.close.side_effect = OSError
+        with mock.patch.object(launch.socket, "create_connection", return_value=conn):
+            self.assertTrue(launch.probe(48117))
+        for error in (OSError, ConnectionRefusedError, TimeoutError, ValueError):
+            with mock.patch.object(launch.socket, "create_connection", side_effect=error):
+                self.assertFalse(launch.probe(48117))
+
+    def test_module_entry_exits_with_the_code_of_main(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["launch", "--sample"]), contextlib.redirect_stdout(out), watched(self), \
+                warnings.catch_warnings(), self.assertRaises(SystemExit) as stop:
+            warnings.simplefilter("ignore", RuntimeWarning)  # runpy: the module is already imported by this test
+            runpy.run_module("jarvis.face.launch", run_name="__main__")
+        self.assertEqual((stop.exception.code, out.getvalue()), (2, "servis başlamadı: argv\n"))
+
+    def test_no_autostart_kill_or_shell_in_the_source(self):
+        source = (REPO / "jarvis" / "face" / "launch.py").read_text(encoding="utf-8")
+        for word in ("winreg", "schtasks", "Startup\\", "RunOnce", "CurrentVersion", "shell=True", ".kill(",
+                     ".terminate(", "QLockFile", "InstanceLock", " open(", ".open(", "write_", "CREATE_NEW_CONSOLE",
+                     "creationflags", "jarvis.face.port"):
+            self.assertNotIn(word, source)
+
+
+class RollbackTests(Base):
+    def test_both_manual_mains_parse_their_arguments_unchanged(self):
+        rig = Rig([False, True])
+        self.assertEqual(self.go(rig), (0, ""))
+        service_argv, window_argv = rig.started
+        self.assertEqual(window_argv, WINDOW)  # the window gets no extra argument
+        self.config(b"{not json")  # service_host refuses before it starts anything
+        from jarvis.face import service_host, shell
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(service_host.main(service_argv[3:]), 2)  # the launcher's argv, parsed by the real main
+        self.assertEqual(out.getvalue(), "start_failure: config\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(shell.main(["--shots", ""]), 2)
+        self.assertEqual(err.getvalue(), "--shots: refused path\n")
+        for module in (service_host, shell):  # deleting launch.py leaves both manual starts untouched
+            self.assertNotIn("launch", Path(module.__file__).read_text(encoding="utf-8").replace("relaunch", ""))
+
+
+if __name__ == "__main__":
+    unittest.main()
