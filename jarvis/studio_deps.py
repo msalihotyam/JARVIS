@@ -1,6 +1,7 @@
 """Probe for the optional document libraries (pyproject extra "studio") and Qt PDF.
 
-Only importlib.util.find_spec is used: nothing is imported, installed or run.
+Only importlib.util.find_spec is used: the studio libraries are not imported and nothing is
+installed or run; find_spec of a PySide6 submodule does import the PySide6 parent package.
 A producer asks require(kind) and refuses with a typed reason when the library is missing.
 """
 
@@ -15,6 +16,9 @@ MODULES = {
     "pdf_write": "PySide6.QtGui",
     "pdf_view": "PySide6.QtPdf",
 }
+
+# these libraries are packages: a single docx.py / openpyxl.py / pptx.py file is not them
+PACKAGES = frozenset({"docx", "openpyxl", "pptx"})
 
 STUDIO_MISSING = "studio kurulu değil"
 PDF_VIEW_MISSING = "pdf görüntüleyici yok"
@@ -48,7 +52,9 @@ def _present(module):
     try:
         spec = importlib.util.find_spec(module)
         # no origin or no loader = namespace package (e.g. an empty "docx" folder on sys.path), not the library
-        return spec is not None and bool(spec.origin) and spec.loader is not None
+        if spec is None or not spec.origin or spec.loader is None:
+            return False
+        return module not in PACKAGES or bool(spec.submodule_search_locations)
     except Exception:  # ImportError/ValueError, a broken parent package or an odd spec: counts as missing
         return False
 

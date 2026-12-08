@@ -2,6 +2,7 @@ import builtins
 import importlib.machinery
 import importlib.util
 import pathlib
+import py_compile
 import socket
 import subprocess
 import sys
@@ -18,11 +19,13 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 KINDS = ("docx", "xlsx", "pptx", "pdf_write", "pdf_view")
 
 
-def finder(present, origin="site-packages/x/__init__.py", loader=object()):
-    """Fake find_spec: a spec with origin and loader for names in present, None otherwise."""
+def finder(present, origin="site-packages/x/__init__.py", loader=object(), locations=("site-packages/x",)):
+    """Fake find_spec: a package-shaped spec (origin, loader, search locations) for names in present, else None."""
 
     def find(name, package=None):
-        return types.SimpleNamespace(origin=origin, loader=loader) if name in present else None
+        if name not in present:
+            return None
+        return types.SimpleNamespace(origin=origin, loader=loader, submodule_search_locations=locations)
 
     return find
 
@@ -145,6 +148,7 @@ class NamespaceTests(unittest.TestCase):
         self.addCleanup(importlib.invalidate_caches)
         self.addCleanup(sys.path.remove, tmp.name)
         importlib.invalidate_caches()
+        return root
 
     def test_origin_none_counts_as_missing(self):
         with mock.patch.object(importlib.util, "find_spec", side_effect=finder(ALL, origin=None)):
@@ -189,6 +193,86 @@ class NamespaceTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"docx": fake}):
             self.assertIsNone(importlib.util.find_spec("docx").origin)
             self.assertEqual(studio_deps.require("docx"), studio_deps.Refused("studio kurulu değil"))
+
+
+STUDIO = (("docx", "docx"), ("xlsx", "openpyxl"), ("pptx", "pptx"))
+
+
+class SingleFileTests(unittest.TestCase):
+    """docx / openpyxl / pptx count only as a package spec; a lone module file of that name is refused."""
+
+    _on_path = NamespaceTests._on_path
+
+    def _real_single(self, write):
+        before = studio_deps.probe()
+        root = self._on_path()
+        for _kind, name in STUDIO:
+            write(root, name)
+        importlib.invalidate_caches()
+        for kind, name in STUDIO:
+            with self.subTest(kind=kind):
+                if not getattr(before, kind):  # library really absent: the lone file is what find_spec sees
+                    spec = importlib.util.find_spec(name)
+                    self.assertTrue(spec.origin)
+                    self.assertIsNotNone(spec.loader)
+                    self.assertIsNone(spec.submodule_search_locations)
+                    self.assertEqual(studio_deps.require(kind), studio_deps.Refused("studio kurulu değil"))
+                self.assertEqual(getattr(studio_deps.probe(), kind), getattr(before, kind))
+                sys.modules.pop(name, None)
+
+    def test_real_empty_single_files_are_missing(self):
+        self._real_single(lambda root, name: (root / f"{name}.py").write_text("", encoding="utf-8"))
+
+    def test_real_unrelated_single_files_are_missing(self):
+        self._real_single(lambda root, name: (root / f"{name}.py").write_text("Document = 1\n", encoding="utf-8"))
+
+    def test_real_sourceless_pyc_files_are_missing(self):
+        def write(root, name):
+            src = root / f"src_{name}.txt"
+            src.write_text("x = 1\n", encoding="utf-8")
+            py_compile.compile(str(src), cfile=str(root / f"{name}.pyc"), doraise=True)
+
+        self._real_single(write)
+
+    def test_real_package_folder_counts_as_present(self):
+        root = self._on_path("docx", "openpyxl", "pptx", files=("docx/__init__.py", "openpyxl/__init__.py", "pptx/__init__.py"))
+        self.assertTrue(root.is_dir())
+        p = studio_deps.probe()
+        self.assertEqual((p.docx, p.xlsx, p.pptx), (True, True, True))
+        for kind, _name in STUDIO:
+            self.assertIsNone(studio_deps.require(kind))
+
+    def test_module_shaped_specs_are_missing(self):
+        for locations in (None, [], ()):
+            with self.subTest(locations=locations):
+                for origin in ("site-packages/docx.py", "site-packages/docx.cp313-win_amd64.pyd"):
+                    with mock.patch.object(
+                        importlib.util, "find_spec", side_effect=finder(ALL, origin=origin, locations=locations)
+                    ):
+                        self.assertEqual(studio_deps.probe(), studio_deps.Probe(False, False, False, True, True))
+                        for kind, _name in STUDIO:
+                            self.assertEqual(studio_deps.require(kind), studio_deps.Refused("studio kurulu değil"))
+
+    def test_plain_module_in_sys_modules_is_missing(self):
+        for kind, name in STUDIO:
+            with self.subTest(kind=kind):
+                fake = types.ModuleType(name)
+                fake.__spec__ = importlib.machinery.ModuleSpec(name, object(), origin=f"x/{name}.py")
+                with mock.patch.dict(sys.modules, {name: fake}):
+                    self.assertIsNone(importlib.util.find_spec(name).submodule_search_locations)
+                    self.assertEqual(studio_deps.require(kind), studio_deps.Refused("studio kurulu değil"))
+
+    def test_package_in_sys_modules_counts_as_present(self):
+        fake = types.ModuleType("docx")
+        fake.__spec__ = importlib.machinery.ModuleSpec("docx", object(), origin="x/docx/__init__.py", is_package=True)
+        fake.__spec__.submodule_search_locations.append("x/docx")
+        with mock.patch.dict(sys.modules, {"docx": fake}):
+            self.assertIsNone(studio_deps.require("docx"))
+
+    def test_pyside_submodules_need_no_search_locations(self):
+        with mock.patch.object(importlib.util, "find_spec", side_effect=finder(ALL, locations=None)):
+            self.assertIsNone(studio_deps.require("pdf_write"))
+            self.assertIsNone(studio_deps.require("pdf_view"))
 
 
 class IsolationTests(unittest.TestCase):
