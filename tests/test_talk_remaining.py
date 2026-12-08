@@ -351,17 +351,24 @@ class BusyTests(_Dir):
         return mock.patch.object(tr, "time", mock.Mock(sleep=sleep))
 
     def test_reader_releases_within_budget(self):
-        self.hold(0.3)  # the reader lets go after about 300 ms
+        self.hold(60)  # never released by wall time: the fake clock lets go after about 300 ms
+        release_at = 8  # 8 sleeps x 0.04 s = 0.32 s of fake time
+        held, closed = [], []  # recorded, not asserted: the writer turns any exception into Refused("io")
 
         def wait_for_reader():
-            self.release.set()
-            self.assertTrue(self.closed.wait(10))
+            held.append(not self.closed.is_set())
+            if len(self.sleeps) == release_at:
+                self.release.set()
+                closed.append(self.closed.wait(10))
 
         with self.fake_time(wait_for_reader):
             got = self.write(title="Yeni")
         self.assertIsInstance(got, tr.Written)
-        self.assertGreaterEqual(len(self.sleeps), 1)  # the first replace really met the open reader
-        self.assertEqual(self.sleeps[0], tr._BUSY_WAIT_SECONDS)
+        self.assertEqual(closed, [True])
+        self.assertEqual(held[:release_at], [True] * release_at)  # every replace before the release met the open reader
+        # an extra PermissionError after the release (AV or indexer) is allowed while the budget lasts
+        self.assertEqual(self.sleeps[:release_at], [tr._BUSY_WAIT_SECONDS] * release_at)
+        self.assertLess(len(self.sleeps), tr._BUSY_RETRIES)
         self.assertEqual(self.doc()["title"], "Yeni")
         self.assertEqual(os.listdir(self.state), [tr.NAME])
 
