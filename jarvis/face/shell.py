@@ -215,11 +215,15 @@ def export_file(path, text, root=ROOT, home=None):
         if type(text) is not str:
             return "export_bad_text"
         raw = path if type(path) is str else ""
-        drive = 2 if raw[1:2] == ":" and raw[:1].isascii() and raw[:1].isalpha() else 0
+        drive = 2 if (raw[1:2] == ":" and raw[2:3] in ("\\", "/")       # C:answer.md is drive-relative
+                      and raw[:1].isascii() and raw[:1].isalpha()) else 0
         if (not drive or "\x00" in raw or raw.replace("/", "\\").startswith(("\\\\", "\\??\\"))
                 or ":" in raw[drive:]):
             return "export_bad_path"
-        target = Path(raw).resolve()
+        link = Path(raw)
+        if link.is_symlink() or getattr(link, "is_junction", lambda: False)():
+            return "export_bad_path"                    # the last component is a link: never followed
+        target = link.resolve()
         if str(target).replace("/", "\\").startswith("\\\\") or not target.name:
             return "export_bad_path"
         if any(_bad(part) for part in Path(raw).parts[1:] + target.parts[1:]):
@@ -231,20 +235,29 @@ def export_file(path, text, root=ROOT, home=None):
                 return "export_protected"
         if target.is_dir() or not target.parent.is_dir():
             return "export_not_a_file"
-        tmp = target.with_name(target.name + ".export-tmp")
+        made = None                                     # our own tmp, removed on every failure
         try:
-            with open(tmp, "xb") as handle:
-                handle.write(text.encode("utf-8"))
-            tmp.replace(target)
-        except FileExistsError:                         # not ours: never removed
+            for n in range(8):
+                tmp = target.with_name(f"{target.name[:100]}.{time.time_ns():x}{n}.export-tmp")   # stays under 255
+                try:
+                    handle = open(tmp, "xb")
+                except FileExistsError:                 # not ours: never removed, try another name
+                    continue
+                made = tmp
+                with handle:
+                    handle.write(text.encode("utf-8"))
+                tmp.replace(target)
+                made = None
+                return "kaydedildi"
             return "export_busy"
         except OSError:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
             return "export_write_failed"
-        return "kaydedildi"
+        finally:
+            if made is not None:
+                try:
+                    made.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except Exception:
         return "internal"
 

@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
@@ -12,6 +13,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 from PySide6.QtCore import QObject, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import port, shell, view  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each  # noqa: E402
@@ -19,7 +21,7 @@ from tests.test_face_view import Clock, row, vm  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 ANSWER = "Önce.\n\n| ad | not |\n|---|---|\n| a,b | \"x\" |\n| ç | 2 |"
-CSV = '\ufeffad,not\r\n"a,b","""x"""\r\n'
+CSV = '\ufeff"ad","not"\r\n"a,b","""x"""\r\n'
 
 
 def face(answer=ANSWER):
@@ -45,8 +47,22 @@ class ExportViewTests(unittest.TestCase):
     def test_table_is_rfc4180_csv_header_first_with_bom(self):
         out = self.face.export_table("1", table_index(self.face))
         self.assertTrue(out.startswith(CSV), out)
-        self.assertTrue(out.endswith("ç,2\r\n"))
+        self.assertTrue(out.endswith('"ç","2"\r\n'))
         self.assertEqual(3, out.count("\r\n"))
+
+    def test_formula_cells_are_neutralised_numbers_kept(self):
+        # FACEEXPORT1FIX CDX F1: a spreadsheet never runs a cell (or header) as a formula
+        answer = ("x\n\n| =h | b |\n|---|---|\n| =1+1 | @SUM(A1) |\n| +cmd | -2+3 |\n|   =x | ＝1 |\n"
+                  "| -5 | +3,2 |\n| -1.000,50 | -5% |\n| a=b | 7 |\n| x;=1+1 | 8 |")
+        f = face(answer)
+        out = f.export_table("1", table_index(f))
+        lines = out[1:].split("\r\n")
+        self.assertEqual(['"\'=h","b"', '"\'=1+1","\'@SUM(A1)"', '"\'+cmd","\'-2+3"', '"\'=x","\'＝1"',
+                          '"-5","+3,2"', '"-1.000,50","-5%"', '"a=b","7"', '"x;=1+1","8"', ""], lines)
+        for cell, safe in (("\t=1", "'\t=1"), ("\r=1", "'\r=1"), ("  =x", "'  =x"), ("-", "'-"), ("", ""),
+                           ("12", "12"), ("+1", "+1")):
+            with self.subTest(cell=cell):
+                self.assertEqual(safe, view._csv_safe(cell))
 
     def test_refusals_never_raise(self):
         idx = table_index(self.face)
@@ -167,35 +183,96 @@ class ExportFileTests(unittest.TestCase):
             self.assertIsInstance(shell.export_file(str(self.out / "h.md"), value, root=self.root, home=self.home), str)
         each(self, HOSTILE_TEXT + HOSTILE_NUMBERS, check)
 
-    def test_foreign_tmp_is_left_alone(self):
+    def test_leftover_tmp_never_blocks_and_is_left_alone(self):
+        # FACEEXPORT1FIX CDX F3: a fixed tmp name left by a crash no longer blocks every later save
         target = self.out / "b.md"
         tmp = self.out / "b.md.export-tmp"
         tmp.write_text("başkasının", encoding="utf-8")
-        self.assertEqual("export_busy", self.save(target))
+        self.assertEqual("kaydedildi", self.save(target, "yeni"))
+        self.assertEqual("yeni", target.read_text(encoding="utf-8"))
         self.assertEqual("başkasının", tmp.read_text(encoding="utf-8"))
-        self.assertFalse(target.exists())
+        self.assertEqual(["b.md", "b.md.export-tmp"], sorted(p.name for p in self.out.iterdir()))
+
+    def test_tmp_removed_on_any_failure(self):
+        # FACEEXPORT1FIX CDX F3: a non-OSError after the tmp exists still removes it
+        target = self.out / "c.md"
+        for error, reason in ((RuntimeError("x"), "internal"), (PermissionError("x"), "export_write_failed")):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(Path, "replace", side_effect=error):
+                self.assertEqual(reason, self.save(target))
+                self.assertEqual([], list(self.out.iterdir()))
+
+    def test_symlink_last_component_refused(self):
+        # FACEEXPORT1FIX CDX F2: a link at the final component is never followed
+        real = self.out / "real.md"
+        real.write_text("eski", encoding="utf-8")
+        link = self.out / "link.md"
+        try:
+            os.symlink(real, link)
+        except OSError:                                 # no symlink privilege: the check itself is pinned
+            with mock.patch.object(Path, "is_symlink", lambda p: p.name == "link.md"):
+                self.assertEqual("export_bad_path", self.save(link))
+        else:
+            self.assertEqual("export_bad_path", self.save(link))
+        self.assertEqual("eski", real.read_text(encoding="utf-8"))
+
+    def test_drive_relative_refused(self):
+        # FACEEXPORT1FIX CDX F4: C:answer.md resolves against the drive's current folder
+        for path in ("C:answer.md", "c:a.csv", "C:", "C:..\\a.md"):
+            with self.subTest(path=path):
+                self.assertEqual("export_bad_path", self.save(path))
+        self.assertEqual("kaydedildi", self.save(str(self.out / "d.md").replace("\\", "/")))
+
+    def test_long_valid_name_saves(self):
+        # FACEEXPORT1FIX F2 review: the temp name must not push a 240-char name past the 255 limit
+        target = self.out / ("n" * 237 + ".md")
+        self.assertEqual("kaydedildi", self.save(target))
+        self.assertEqual([target.name], [p.name for p in self.out.iterdir()])
+
+
+def walk(item):
+    yield item
+    for child in item.childItems():
+        yield from walk(child)
 
 
 class ExportWindowTests(unittest.TestCase):
-    def test_dialog_created_not_opened_and_hidden_in_remote(self):
-        engine = QQmlApplicationEngine()
-        win, f = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
-                             [(0, 0, 1920, 1040)], 1.0, sample=True)
-        try:
-            dialog = win.findChild(QObject, "exportDialog")
-            self.assertIsNotNone(dialog)
-            self.assertFalse(dialog.property("visible"))
-            f.setConnection("remote", "10.0.0.5")
-            self.assertFalse(f.exportAvailable)
-            _APP.processEvents()
-            for button in win.findChildren(QObject, "exportButton"):
-                self.assertFalse(button.property("visible"))
-            self.assertEqual([], win.findChildren(QObject, "exportTableButton"))
-            self.assertFalse(dialog.property("visible"))
-        finally:
-            win.setProperty("quitting", True)
-            win.close()
-            engine.deleteLater()
+    def setUp(self):
+        self.engine = QQmlApplicationEngine()
+        service = port.FakeService(views=(vm(row(1, text=ANSWER), row(2, "Salih", "merhaba")),))
+        self.win, self.face = shell.build(self.engine, service, lambda: 0.0, shell.MemoryStore(),
+                                          [(0, 0, 1920, 1040)], 1.0, sample=True)
+        self.win.show()
+        QTest.qWaitForWindowExposed(self.win)
+
+    def tearDown(self):
+        self.win.setProperty("quitting", True)
+        self.win.close()
+        self.engine.deleteLater()
+
+    def shown(self, name):
+        QTest.qWait(50)
+        return [i for i in walk(self.win.contentItem()) if i.objectName() == name and i.isVisible()]
+
+    def test_buttons_follow_local_and_remote_on_a_table_row(self):
+        # FACEEXPORT1FIX CLREV F1 / CDX F7: a rendered JARVIS turn with a table, walked through the delegates
+        dialog = self.win.findChild(QObject, "exportDialog")
+        for mode, address, on in (("local", "", True), ("remote", "10.0.0.5", False),
+                                  ("remote", "127.0.0.1", True)):
+            with self.subTest(mode=mode, address=address):
+                self.face.setConnection(mode, address)
+                self.assertEqual(on, self.face.exportAvailable)
+                self.assertEqual(1 if on else 0, len(self.shown("exportButton")))
+                self.assertEqual(1 if on else 0, len(self.shown("exportTableButton")))
+                self.assertGreaterEqual(len(self.shown("copyButton")), 1)
+                self.assertFalse(dialog.property("visible"))
+
+    def test_dialog_suffix_follows_the_filter(self):
+        # FACEEXPORT1FIX CDX F5: a name typed without an extension still gets .md / .csv
+        dialog = self.win.findChild(QObject, "exportDialog")
+        self.assertEqual("md", dialog.property("defaultSuffix"))
+        qml = (Path(shell.__file__).parent / "qml" / "FaceWindow.qml").read_text(encoding="utf-8")
+        self.assertIn('exportDialog.defaultSuffix = blockIndex < 0 ? "md" : "csv"', qml)
 
 
 if __name__ == "__main__":

@@ -142,6 +142,22 @@ SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"},
                                         "net_server", "service_config"}}
 
 
+QML_BANNED = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|" \
+             r"openUrlExternally|QtMultimedia|MediaDevices|AudioInput|Camera|LocalStorage|Qt\.labs|" \
+             r"QtWebSockets|WebSocket|https?://|jarvis\.db|import \"\.\./|bridge\."
+
+
+def _strip_export_dialog(text):
+    """FACEEXPORT1FIX CDX F6: exactly one FileDialog declaration, the SaveFile exportDialog; only it is removed."""
+    blocks = re.findall(r"\bFileDialog\s*\{[^{}]*\}", text)
+    if (len(blocks) != 1 or len(re.findall(r"\bFileDialog\s*\{", text)) != 1
+            or 'objectName: "exportDialog"' not in blocks[0]
+            or not re.search(r"^\s*fileMode:\s*FileDialog\.SaveFile\s*$", blocks[0], re.M)
+            or text.count("fileMode") != 1):              # no second assignment, inside or outside the block
+        return None
+    return text.replace(blocks[0], "", 1)
+
+
 # FACESHELL2 window shell: exactly what shell.py imports, module -> imported names (one FaceView, geometry,
 # the local service; QtQuick only for --shots grabWindow). Every other face file stays on SHELL | PURE.
 SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sys"}, "time": {"time"},
@@ -903,17 +919,26 @@ class StaticTests(unittest.TestCase):
                     self.assertFalse(_import_ok(path.name, module, {module}))
 
     def test_qml_has_no_file_network_microphone_clipboard_or_screen_access(self) -> None:
-        banned = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialog|XMLHttpRequest|" \
-                 r"openUrlExternally|QtMultimedia|MediaDevices|AudioInput|Camera|LocalStorage|Qt\.labs|" \
-                 r"QtWebSockets|WebSocket|https?://|jarvis\.db|import \"\.\./|bridge\."
         for path in (FACE / "qml").glob("*.qml"):
             with self.subTest(file=path.name):
                 text = path.read_text(encoding="utf-8")
                 if path.name == "FaceWindow.qml":       # FACEEXPORT1: the one save dialog, nothing else
-                    self.assertEqual(1, len(re.findall(r"\bFileDialog\s*\{", text)))
-                    self.assertIn('objectName: "exportDialog"', text)
-                    text = re.sub(r"\bFileDialog\b", "", text)
-                self.assertNotRegex(text, banned)
+                    text = _strip_export_dialog(text)
+                    self.assertIsNotNone(text)
+                self.assertNotRegex(text, QML_BANNED)
+
+    def test_export_dialog_strip_is_pinned_to_the_one_save_declaration(self) -> None:
+        # FACEEXPORT1FIX CDX F6: an open dialog, a second dialog or a stray FileDialog use is never stripped
+        text = (FACE / "qml" / "FaceWindow.qml").read_text(encoding="utf-8")
+        block = re.search(r"\bFileDialog\s*\{[^{}]*\}", text).group(0)
+        self.assertIsNone(_strip_export_dialog(text.replace("FileDialog.SaveFile", "FileDialog.OpenFile")))
+        self.assertIsNone(_strip_export_dialog(text.replace('"exportDialog"', '"otherDialog"')))
+        self.assertIsNone(_strip_export_dialog(text + "\n" + block))
+        self.assertIsNone(_strip_export_dialog(text.replace("exportDialog.open()", "exportDialog.fileMode = 0; exportDialog.open()")))
+        self.assertIsNone(_strip_export_dialog(text.replace('defaultSuffix: "md"', 'defaultSuffix: "md"\n        Component.onCompleted: fileMode = FileDialog.OpenFile')))
+        stray = _strip_export_dialog(text.replace("exportDialog.open()", "exportDialog.open(); FileDialog.OpenFile"))
+        self.assertRegex(stray, QML_BANNED)
+        self.assertRegex(_strip_export_dialog(text + "\nFolderDialog {}\n"), QML_BANNED)
 
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():

@@ -194,6 +194,20 @@ class Rows(QAbstractListModel):
                 i = j
 
 
+_FORMULA = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
+
+
+def _csv_safe(cell):
+    """FACEEXPORT1FIX CDX F1: a cell a spreadsheet would run as a formula gets a leading ' (plain signed numbers stay)."""
+    s = cell.strip()
+    if cell[:1] in ("\t", "\r", "\n"):
+        return "'" + cell
+    body = s[1:] if s[:1] in ("+", "-") else s
+    if body and any(c in "0123456789" for c in body) and all(c in "0123456789.,%" for c in body):
+        return cell
+    return "'" + cell if s[:1] in _FORMULA else cell
+
+
 def _command(effect):
     """A composer Effect as a port command dict (attachments go through attachScreenshot and detach, not here)."""
     if effect.name == composer.SEND_TEXT:
@@ -1044,9 +1058,9 @@ class FaceView(QObject):
             import csv  # noqa: PLC0415 - FACEEXPORT1: local, the module keeps its three import lines
             import io  # noqa: PLC0415
             out = io.StringIO()
-            writer = csv.writer(out, lineterminator="\r\n")
+            writer = csv.writer(out, lineterminator="\r\n", quoting=csv.QUOTE_ALL)   # a ";" list separator never splits a cell
             for line in ([head] if head else []) + body:
-                writer.writerow(["".join(span["s"] for span in cell) for cell in line])
+                writer.writerow([_csv_safe("".join(span["s"] for span in cell)) for cell in line])
             return "\ufeff" + out.getvalue()
         except Exception:
             return self._refuse("internal")
