@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_studio_docx.ContractTests": 1.0, "tests.test_studio_docx.HostileInputTests": 1.0, "tests.test_studio_docx.MissingLibraryTests": 1.0, "tests.test_studio_docx.FakeLibraryRenderTests": 1.0, "tests.test_studio_docx.NoFileWriteTests": 1.0, "tests.test_studio_docx.RealLibraryTests": 1.0, "tests.test_studio_docx.SourceTests": 1.0}}
