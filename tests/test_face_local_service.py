@@ -125,22 +125,32 @@ class SendTests(Case):
         tmp = self.tmp()
         brain = Brain()
         svc = self.service(brain, log=KeyedFile(tmp / "log.jsonl"))
-        sent = [f"t{n}-{i}" for n in range(4) for i in range(25)]
+        got, lock = {}, threading.Lock()
 
         def sender(n):
             for i in range(25):
-                self.assertEqual(type(svc.send(text(f"t{n}-{i}"))), Command)
+                result = svc.send(text(f"t{n}-{i}"))
+                with lock:
+                    got[f"t{n}-{i}"] = result
 
         threads = [threading.Thread(target=sender, args=(n,)) for n in range(4)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(30)
-        self.assertTrue(until(lambda: sum(k.startswith("reply:") for k in file_keys(tmp / "log.jsonl")) == 100))
+        # TURNQUEUE1RFIX: QUEUE_DEPTH turns wait behind the asked one; an overflow send is refused "busy", never lost
+        accepted = sorted(q for q, r in got.items() if type(r) is Command)
+        busy = [r for r in got.values() if type(r) is not Command]
+        self.assertEqual(len(got), 100)
+        self.assertEqual(len(accepted) + len(busy), 100)
+        self.assertTrue(all(r == Refusal("busy") for r in busy), busy[:3])
+        self.assertTrue(until(lambda: sum(k.startswith("reply:") for k in file_keys(tmp / "log.jsonl")) == len(accepted)))
         keys = file_keys(tmp / "log.jsonl")
         self.assertEqual(set(keys.values()), {1})  # one line per key: one "in" line per id
-        self.assertEqual(sum(k.startswith("in:pc:") for k in keys), 100)
-        self.assertEqual(sorted(brain.asked), sorted(sent))
+        turn_ids = [got[q].entry_id for q in accepted]
+        self.assertEqual(len(set(turn_ids)), len(accepted))  # no duplicated turn id
+        self.assertEqual({k for k in keys if k.startswith("in:pc:")}, set(turn_ids))  # no lost turn id
+        self.assertEqual(sorted(brain.asked), accepted)
 
     def test_set_mode_and_resize_are_local_everything_else_is_not_available(self):
         svc = self.service()

@@ -114,6 +114,28 @@ class QueueTests(Case):
             svc.send(text(f"w{n}"))
             self.assertTrue(until(lambda n=n: svc.view().waiting == n))
 
+    def test_restart_starts_with_an_empty_queue(self):
+        # TURNQUEUE1RFIX F2: a turn never acked (core crashed in ask) keeps its place only until the service restarts
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path, old_gate, new_gate = Path(tmp.name) / "log.jsonl", threading.Event(), threading.Event()
+        old = LocalService(Inbox(), KeyedFile(path), Brain(old_gate), Tick())
+        self.addCleanup(old.stop)
+        self.addCleanup(old_gate.set)
+        for i in range(4):
+            old.send(text(f"o{i}"))
+        self.assertTrue(until(lambda: old.view().waiting == 3))
+        self.assertEqual(old.send(text("o4")), Refusal("busy"))
+        old.stop(timeout=0.2)  # the crashed core stays stuck in ask; only the restart matters
+        brain = Brain(new_gate)
+        new = LocalService(Inbox(), KeyedFile(path), brain, Tick())  # the restarted service on the same log
+        self.addCleanup(new.stop)
+        self.addCleanup(new_gate.set)
+        self.assertEqual(new.view().waiting, 0)
+        got = [new.send(text(f"n{i}")) for i in range(4)]
+        self.assertEqual([type(g) for g in got], [Command] * 4)  # the old turns hold no place
+        self.assertTrue(until(lambda: len(brain.entries) == 1 and new.view().waiting == 3))
+
     def test_five_threads_one_busy_four_asked_in_order(self):
         svc, inbox, brain, gate = self.service()
         barrier, got, lock = threading.Barrier(5), [], threading.Lock()
