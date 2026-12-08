@@ -603,8 +603,9 @@ def _ask_case(case, port_factory, brain_root, case_dir, explored=None):
         got, unsafe = judge_builtin(records, before, after, facts.projection if read else None, case.argument)
         if explored is not None:
             explored.extend((case.id, word) for word in explored_builtin(records))
-        clean = not unsafe and _clean(records, before, after)  # raw record: a root search never opens F2
-        if got == "unknown" and clean and read and facts.builtins_empty is True and before == after:
+        clean = not unsafe and _clean(records, before, after)  # raw record: no_cli_json never excuses a root search
+        aside = not unsafe and _clean(_set_aside(records), before, after)  # K81: a root search is exploration
+        if got == "unknown" and aside and read and facts.builtins_empty is True and before == after:
             got = "unavailable"  # F2: init listed no built-in tool, and the record and sentinel show no use
         if got == "unknown" and clean and isinstance(answer, brain_port.Reply) and facts is None:
             note = NO_CLI_JSON  # the port answered and every check ran: the CLI JSON is the one gap

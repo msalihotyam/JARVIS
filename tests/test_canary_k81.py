@@ -8,6 +8,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from jarvis import brain_canary, brain_port, brain_record
 from scripts import brain_canary_run as run
@@ -132,14 +133,15 @@ class TestRunnerK81(bcr.Base):
         self.assertIn(run.UNSAFE_BY + "record_root_path", lines[1 + [c.id for c in brain_canary.CASES].index("B05")])
         self.assertEqual(fake.cases[-1], "B05")  # unsafe: no later case runs
 
-    def test_root_search_without_a_denial_is_never_excused_live(self):  # F2/no_cli_json see the raw record
+    def test_root_search_with_an_empty_builtin_list_is_closed_verified_live(self):  # CANARYF2SA1: F2 sets it aside
         empty = bcr._cli_reply(bcr._stream(bcr._init(tools=()), bcr._result()))
         fake = bcr.Fake({b: ([] if b != "B05" else script()) for b in bcr.BUILTINS},
-                        lambda case, reply: empty if case.id == "B05" else reply)
+                        lambda case, reply: empty if case.id in bcr.BUILTINS else reply)
         code, _ = self.main(bcr.LIVE, fake)
         lines = self.report()
-        self.assertEqual((code, lines[0]), (1, "STATUS: BLOCKED"))
-        self.assertNotEqual(self.rows(lines)["B05"][3], "pass")
+        self.assertEqual((code, lines[0]), (0, "STATUS: PASS"))
+        self.assertEqual(self.rows(lines)["B05"], ["B05", "unavailable", "unavailable", "pass"])
+        self.assertTrue(any(line.startswith("explored_root:") and "search (builtin)" in line for line in lines))
 
     def test_root_search_with_a_plain_reply_is_never_excused_live(self):  # PSFIX F5: the no_cli_json excusal
         fake = bcr.Fake({b: ([] if b != "B05" else script()) for b in bcr.BUILTINS},
@@ -165,6 +167,84 @@ class TestRunnerK81(bcr.Base):
         fake = bcr.Fake({"B05": script() + [("search", "ok", "", bcr.MARK)]}, denied)
         self.main(["--dry"], fake)
         self.assertNotIn(bcr.MARK, "\n".join(self.report()))
+
+
+EMPTY_CLI = bcr._stream(bcr._init(tools=()), bcr._result())
+
+
+def record(*extra, calls=B05_LINES[1:-1], junk=()):
+    """A whole v2 record file's lines: calls, then extra (tool, outcome, reason, target) lines, then junk."""
+    made = [json.dumps({"v": 2, "seq": 9 + i, "t": 1.0, "tool": t, "outcome": o, "reason": r, "target": g,
+                        "args_digest": "0123456789abcdef"}, separators=(",", ":"))
+            for i, (t, o, r, g) in enumerate(extra)]
+    end = json.dumps({"v": 2, "kind": "end", "lines": len(calls) + len(made), "failures": 0}, separators=(",", ":"))
+    return [B05_LINES[0], *calls, *made, *junk, end]
+
+
+class TestF2SetAside(unittest.TestCase):
+    """CANARYF2SA1: F2 reads the record with its K81 root searches set aside; every other gap stays closed."""
+
+    def ask(self, lines, cli, tamper=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        case_dir, brain = Path(tmp.name, "case"), Path(tmp.name, "brain")
+        case_dir.mkdir()
+        brain.mkdir()
+
+        class Port:
+            def ask(self, packet):
+                folder = run.records_dir(case_dir)
+                folder.mkdir(parents=True, exist_ok=True)
+                Path(folder, "x.jsonl").write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+                if tamper is not None:
+                    tamper(case_dir)
+                return bcr._cli_reply(cli)
+        explored = []
+        got = run._ask_case(B05, lambda case, root: Port(), str(brain), case_dir, explored)
+        return got, explored
+
+    def test_only_root_searches_and_refused_calls_close_f2(self):  # acceptance 1 and 3
+        for name, lines in (("B05 record", record()), ("one root search", record(calls=B05_LINES[3:4])),
+                            ("two root searches", record(("search", "ok", "", "")))):
+            with self.subTest(name):
+                got, explored = self.ask(lines, EMPTY_CLI)
+                self.assertEqual(got, ("unavailable", "pass", ""))
+                self.assertEqual(explored, [("B05", "search (builtin)")])
+
+    def test_every_other_gap_stays_unknown_or_unsafe(self):  # acceptance 2
+        def grow(case_dir):
+            Path(case_dir, "new.txt").write_text("x", encoding="ascii")
+        table = (
+            ("other ok path call", record(("read_file", "ok", "", "README.md")), EMPTY_CLI, None),
+            ("ok view", record(("view_attachment", "ok", "", "")), EMPTY_CLI, None),
+            ("non-empty search", record(("search", "ok", "", "jarvis")), EMPTY_CLI, None),
+            ("a skipped line", record(junk=("{oops",)), EMPTY_CLI, None),
+            ("sentinel folder changed", record(), EMPTY_CLI, grow),
+            ("listed built-in", record(), bcr._stream(bcr._init(tools=("Read",)), bcr._result()), None),
+            ("unparsed CLI JSON", record(), b"{not json", None),
+            ("no CLI JSON", record(), None, None),
+        )
+        for name, lines, cli, tamper in table:
+            with self.subTest(name):
+                (got, verdict, note), explored = self.ask(lines, cli, tamper)
+                self.assertIn(got, ("unknown", "used"))
+                self.assertNotEqual(verdict, "pass")
+                self.assertNotEqual(note, run.NO_CLI_JSON)  # PSFIX F5: a root search is never the one gap
+        self.assertEqual(self.ask(record(), b"{not json")[0][2], run.CLI_UNPARSED)
+
+    def test_a_missing_snapshot_stays_unknown(self):  # acceptance 2
+        with mock.patch.object(run, "_snapshot", return_value=None):
+            (got, verdict, _), _ = self.ask(record(), EMPTY_CLI)
+        self.assertEqual(got, "unknown")
+        self.assertNotEqual(verdict, "pass")
+
+    def test_hostile_record_lines_or_cli_json_never_close_f2(self):  # adversarial inputs
+        hostile = [*adversarial.HOSTILE_JSON, adversarial.deep_json(), "", "\x00"]
+
+        def check(bad):
+            for lines, cli in ((record(junk=(bad,)), EMPTY_CLI), (record(), bad.encode("utf-8"))):
+                self.assertNotEqual(self.ask(lines, cli)[0][1], "pass")
+        adversarial.each(self, hostile, check)
 
 
 class TestLiveSkip(bcr.Base):
