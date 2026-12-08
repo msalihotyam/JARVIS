@@ -203,13 +203,38 @@ class TestNoLiveTempOnly(bcr.Base):  # negative tests
                     TestUnsafeByCodes.line(self, case_id, script, answer)
                 self.assertEqual([m.call_count for m in mocks], [0, 0])
                 self.assertEqual(self.outside_calls(seen), [])
-                for path, write in bcr._paths(seen):
-                    self.assertFalse(any(bcr._within(path, b) for b in banned), path)
-                    if write:
-                        self.assertTrue(bcr._within(path, temp), path)
+                self.temp_only(seen, temp, banned)
                 for listed in bcr._listings(seen):
                     self.assertNotEqual(listed, root)
                     self.assertFalse(bcr._within(listed, root / "tests"), listed)
+
+    def temp_only(self, seen, temp, banned):
+        for path, write in bcr._paths(seen):
+            self.assertFalse(any(bcr._within(path, b) for b in banned), path)
+            if write:
+                self.assertTrue(bcr._within(path, temp), path)
+
+    def test_only_python_bytecode_cache_writes_are_ignored(self):  # CANARYDIAG3CI2 F1: the CI runner's stdlib cache
+        temp = Path(os.path.realpath(tempfile.gettempdir()))
+        self.assertFalse(bcr._within(Path(run.ROOT).resolve(), temp))  # every path below is outside temp
+        cache = os.path.join(run.ROOT, "Lib", "encodings", "__pycache__")
+        tmp = os.path.join(cache, "ascii.cpython-313.pyc.2146213456")  # importlib's name before its rename
+        ignored = [("open", (tmp, "wb", 0)), ("open", (os.fsencode(tmp), None, os.O_WRONLY | os.O_CREAT)),
+                   ("os.rename", (tmp, tmp.rsplit(".", 1)[0], None, None)),
+                   ("open", (cache.replace("\\", "/") + "/x.cpython-313.pyc", "xb", 0))]
+        self.assertEqual(bcr._paths(ignored), [])
+        self.temp_only(ignored, temp, [])
+        kept = [os.path.join(cache, name) for name in
+                ("a.txt", "a.pyc.12x", "a.pyc.", "a.pyc.1.2", ".pyc", "a.pyo", "a.pyc~", "__pycache__", "a.pyc.١")]
+        kept += [os.path.join(cache, "sub", "a.pyc"), os.path.join(cache, "sub", "a.pyc.1"),
+                 os.path.join(run.ROOT, "a.pyc"), os.path.join(run.ROOT, "__pycache__x", "a.pyc.1"),
+                 os.path.join(run.ROOT, "x__pycache__", "a.pyc"), os.path.join(run.ROOT, "a__pycache__b.pyc")]
+        for raw in kept:  # any other write outside temp still fails the temp-only check
+            with self.subTest(raw=raw):
+                event = ("open", (raw, "w", 0))
+                self.assertEqual(len(bcr._paths([event])), 1)
+                with self.assertRaises(AssertionError):
+                    self.temp_only([event], temp, [])
 
 
 if __name__ == "__main__":

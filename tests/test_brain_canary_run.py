@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -1264,6 +1265,12 @@ def _audited():
     assert threading.active_count() == threads, "the runner left a thread the hook does not watch"
 
 
+def _bytecode(raw):
+    """Python's own cache file: <x>.pyc or importlib's temporary <x>.pyc.<digits>, directly inside __pycache__."""
+    head, name = os.path.split(raw)  # CANARYDIAG3CI2: the CI runner writes stdlib caches via the temporary name
+    return os.path.basename(head) == "__pycache__" and re.fullmatch(r".+\.pyc(\.[0-9]+)?", name) is not None
+
+
 def _paths(seen):
     """(path, is_write) for every file event with a path, absolute and long-named."""
     out = []
@@ -1279,7 +1286,7 @@ def _paths(seen):
             if isinstance(raw, int) or raw is None:
                 continue  # an open file descriptor or the current folder: no new path
             raw = os.fsdecode(os.fspath(raw))
-            if raw.endswith(".pyc") and "__pycache__" in raw:
+            if _bytecode(raw):
                 continue  # a lazy import's byte-code cache, not runner data
             out.append((Path(os.path.abspath(raw)).resolve(), i == 1 if event in _COPIES else write))
     return out
