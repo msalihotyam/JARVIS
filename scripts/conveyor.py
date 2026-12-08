@@ -5166,7 +5166,9 @@ class Conveyor:
             name = hdr["lane"]
             if (lanes.get(name) or {}).get("window_stopped"):  # CONVSTOPPOL1 F1: as api_launch; claude backlog only
                 held.add(f)  # stays in the inbox; never started, never deleted
-                seen = self.pager_flag("inbox_stopped") or {}
+                seen = self.pager_flag("inbox_stopped")
+                if not isinstance(seen, dict):  # CONVSTOPPOL1FIX2: pager.json is hand-edited; a wrong type is {} (rewritten below)
+                    seen = {}
                 if f.name not in seen:  # one event per prompt name, not one per pass
                     self.pager_flag("inbox_stopped", {**seen, f.name: self.now()})
                     self.event("inbox_stopped", lane=name, file=f.name)

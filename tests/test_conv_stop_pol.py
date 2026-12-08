@@ -58,6 +58,46 @@ class TestInboxStopped(Base):
         adversarial.each(self, adversarial.HOSTILE_NUMBERS, check)
 
 
+class TestInboxStoppedPagerHostile(Base):
+    """CONVSTOPPOL1FIX2: a wrong-typed inbox_stopped value in pager.json (hand-edited) never breaks the pass."""
+
+    def test_non_dict_inbox_stopped_is_reset_and_backlog_goes_on(self):
+        # truthy non-dicts raised TypeError; a str/list naming the prompt silently skipped its event
+        values = (1, True, 1.5, -1, "x", "g.md", ["y"], ["g.md"], [["g.md", 1]], 0, "", [], False, None)
+
+        ids = iter("BCDEFHIJKLMNOPQRSTUVWXYZ")  # a fresh backlog id per value (a dispatched one is not re-dispatched)
+
+        def check(value):
+            b = "B" + next(ids)
+            self.backlog({"id": "G", "held": True}, {"id": b})
+            (self.base / "prompts" / f"{b}.md").write_text(HDR.format(b) + "TASK\n", encoding="utf-8")
+            self.c.save_lanes({"G": dict(STOPPED)})
+            self.drop("g.md", HDR.format("G") + "x")
+            p = self.c.load_pager()
+            p["inbox_stopped"] = value
+            self.c.save_pager(p)
+            before = len([e for e in self.events() if e["event"] == "inbox_stopped"])
+            with mock.patch.object(self.c, "pace_gate", return_value=None):
+                self.c.pass_once()  # raised TypeError before the fix
+            self.assertIn(b, self.lanes())  # backlog dispatch and the end-of-pass save still ran
+            self.assertNotIn("G", [c[2] for c in self.fake.bg_calls() if c[:2] == ["--bg", "--name"]])
+            self.assertTrue((self.base / "inbox" / "g.md").exists())
+            flag = json.loads((self.base / "pager.json").read_text(encoding="utf-8"))["inbox_stopped"]
+            self.assertEqual(list(flag), ["g.md"])  # rewritten as a dict
+            after = len([e for e in self.events() if e["event"] == "inbox_stopped"])
+            self.assertEqual(after, before + 1)
+            self.t += 3600
+        adversarial.each(self, values, check)
+
+    def test_dict_flag_still_dedupes(self):
+        self.c.save_lanes({"G": dict(STOPPED)})
+        self.drop("g.md", HDR.format("G") + "x")
+        self.c.pager_flag("inbox_stopped", {"g.md": 1})
+        self.c.pass_once()
+        self.assertEqual([e for e in self.events() if e["event"] == "inbox_stopped"], [])
+        self.assertEqual(self.c.pager_flag("inbox_stopped"), {"g.md": 1})
+
+
 class TestStopMarkPersist(Base):
     """F2: the window_stopped marker is on disk before `claude stop`; undone when the stop fails."""
 
