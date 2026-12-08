@@ -1,6 +1,8 @@
 """CHARTFENCE1: a chart fence in a JARVIS answer is a chart in the face and one fixed line on the phone."""
 
+import ast
 import json
+import pathlib
 import threading
 import unittest
 from unittest import mock
@@ -132,6 +134,30 @@ class MdChartTest(unittest.TestCase):
             loads.assert_not_called()
             self.assertEqual(parsed(fence(padded(8192)))[0].kind, "chart")
             loads.assert_called_once()
+
+    def test_nan_and_infinity_are_refused_inside_json_parse(self):
+        # The later type checks would also drop a None, so pin the parse-time refusal itself.
+        for raw in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    json.loads(f"[{raw}]", parse_constant=md_blocks._no_constant)
+                text = body(**series({"name": "a", "values": [1, 1]})).replace("1, 1", f"{raw}, 1", 1)
+                self.assertIn(raw, text)
+                self.assertEqual(parsed(fence(text))[0].kind, "code")
+
+    def test_json_and_math_reach_only_loads_and_isfinite(self):
+        def reach(src):
+            tree = ast.parse(src)
+            bad = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("json", "math")}
+            bad |= {f"{n.value.id}.{n.attr}" for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+                    and isinstance(n.value, ast.Name) and n.value.id in ("json", "math")} - {"json.loads", "math.isfinite"}
+            return bad | {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in (
+                "open", "eval", "exec", "compile", "__import__", "getattr", "importlib")}
+        self.assertEqual(reach(pathlib.Path(md_blocks.__file__).read_text(encoding="utf-8")), set())
+        for hostile in ("from json import load", "json.load(f)", "getattr(json, 'load')(f)", "x = __import__",
+                        "json.dump(1, f)", "from math import isfinite"):
+            with self.subTest(hostile=hostile):
+                self.assertTrue(reach(hostile))
 
     def test_an_unclosed_or_other_language_fence_stays_code(self):
         for text in (fence(body(), close=False), fence(body(), "json"), fence(body(), "charts"), fence(body(), "")):

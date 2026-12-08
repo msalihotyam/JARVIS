@@ -76,7 +76,7 @@ class StaticTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imported.add(node.module)
         self.assertLessEqual(imported, {"__future__", "csv", "re", "string", "unicodedata", "dataclasses",
-                                        "urllib.parse"})
+                                        "urllib.parse", "json", "math"})
         called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         self.assertFalse(called & {"open", "eval", "exec", "compile", "__import__"})
 
