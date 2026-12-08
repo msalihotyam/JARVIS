@@ -21,6 +21,8 @@ LINE = re.compile(r"face_net route=\S+ device=\S+ status=\d+ bytes=\d+ ms=\d+")
 DEVICE_FIELD = re.compile(r" device=\S+ ")
 DIGIT_ID = "1234567890123456"  # hex-valid device id made of digits only
 SOURCE = Path(net_server.__file__)
+DEBT_MARKER = re.compile(r"(?i)\b(?:short[-_ ]?cuts?|ponytail|todo|fixme|xxx|hack)\b(?:\([^)\n]*\))?\s*[:\-]")
+NO_CAP = re.compile(r"(?i)\b(?:un-?bounded|un-?capped|no (?:cap|limit|upper bound)|without (?:bound|limit)|never evicted)\b")
 PAIRING_RUNS = 200  # NETSRVFLAKY1 acceptance 3: the flake loop, committed
 
 
@@ -590,6 +592,20 @@ class SocketTests(unittest.TestCase):
 
 
 class StaticTests(unittest.TestCase):
+    def test_the_peer_tally_debt_marker_is_gone(self):
+        # AUD3R-S1 acceptance: the "tallies are unbounded" shortcut comment is removed, in any spelling or marker form
+        text = SOURCE.read_text(encoding="utf-8")
+        self.assertIsNone(DEBT_MARKER.search(text), "debt marker left in net_server.py")
+        self.assertIsNone(NO_CAP.search(text), "no-cap wording left in net_server.py")
+        for line in ("# tallies are Unbounded", "# un-capped map", "# no cap yet", "# grows without limit", "# never evicted"):
+            self.assertIsNotNone(NO_CAP.search(line), line)
+        old = ("            # shortcut: failure tallies per peer are unbounded, cap them when peers are not limited to the tailnet\n",
+               "# Shortcut : tallies grow\n", "#SHORTCUT:x\n", "# ponytail: unbounded tally\n", '"""shortcut: in a docstring"""\n',
+               "# shortcut - tallies grow\n", "# short-cut: x\n", "# shortcuts: x\n", "# TODO: cap the tally\n",
+               "# FIXME: never shrinks\n", "# XXX: no cap\n", "# hack: dict grows\n", "# shortcut(tally): grows\n")
+        for line in old:
+            self.assertIsNotNone(DEBT_MARKER.search(line), line)
+
     def test_stdlib_only_and_no_file_or_process_surface(self):
         text = SOURCE.read_text(encoding="utf-8")
         plain, froms = set(), set()
