@@ -183,6 +183,10 @@ HOTKEY_BIND_IMPORTS = {"__future__": {"annotations"}, "logging": {"logging"}, "s
 SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass"},
                        "PySide6.QtCore": {"QBuffer", "QEventLoop", "QIODevice", "Qt", "QTimer"},
                        "PySide6.QtGui": {"QImage"}}
+# SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
+LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
+                  "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
+                  "jarvis.face.service_config": {"jarvis.face.service_config"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -242,6 +246,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return HOTKEY_BIND_IMPORTS.get(module) == names
     if file_name == "shot_attach.py":  # FACESHOTCAP1: the exact import lines, nothing else
         return SHOT_ATTACH_IMPORTS.get(module) == names
+    if file_name == "launch.py":  # SVCLAUNCH1: the exact import lines, nothing else
+        return LAUNCH_IMPORTS.get(module) == names
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
@@ -476,6 +482,8 @@ class StaticTests(unittest.TestCase):
                 if module == "jarvis.face.port" and path.name in port_owners:
                     continue
                 if module == "socket" and path.name == "net_server.py":  # FACENET1 grant on main
+                    continue
+                if module in ("socket", "subprocess") and path.name == "launch.py":  # SVCLAUNCH1 exact grant
                     continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
@@ -864,6 +872,8 @@ class StaticTests(unittest.TestCase):
             if path.name in {"net_server.py", "pair_form.py", "wire.py", "board_view.py", "view.py"}:
                 continue
             for module, names in (("socket", {"socket"}), ("jarvis.face", NET_SERVER_FACE_NAMES)):
+                if module == "socket" and path.name == "launch.py":  # SVCLAUNCH1 exact grant
+                    continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, names))
 
@@ -917,8 +927,22 @@ class StaticTests(unittest.TestCase):
             for module in ("socket", "subprocess", "jarvis.face.port"):
                 if module == "jarvis.face.port" and path.name in port_granted:
                     continue
+                if module in ("socket", "subprocess") and path.name == "launch.py":  # SVCLAUNCH1 exact grant
+                    continue
                 with self.subTest(file=path.name, module=module):
                     self.assertFalse(_import_ok(path.name, module, {module}))
+
+    def test_the_launch_allowance_is_exact_and_for_launch_py_only(self) -> None:  # SVCLAUNCH1
+        self.assertEqual(dict(_imports((FACE / "launch.py").read_text(encoding="utf-8"))), LAUNCH_IMPORTS)
+        for module in ("os", "signal", "threading", "http.client", "urllib.request", "ctypes", "winreg",
+                       "sqlite3", "jarvis.face.port", "jarvis.face.local_service", "jarvis.face.keystore"):
+            for m, n in _imports(f"import {module}\nfrom {module} import x"):
+                with self.subTest(source=module, names=sorted(n)):
+                    self.assertFalse(_import_ok("launch.py", m, n))
+        for name in ("geometry.py", "shell.py", "connect.py", "service_host.py", "view.py"):
+            for module in ("socket", "subprocess"):
+                with self.subTest(file=name, module=module):
+                    self.assertFalse(_import_ok(name, module, {module}))
 
     def test_qml_has_no_file_network_microphone_clipboard_or_screen_access(self) -> None:
         for path in (FACE / "qml").glob("*.qml"):
