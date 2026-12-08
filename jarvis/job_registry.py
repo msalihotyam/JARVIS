@@ -32,7 +32,7 @@ _TIME_CAP = 2**63
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", re.ASCII)
 # Default-ignorable letters/marks that are not category C but still render invisibly.
 _INVISIBLE = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0") | frozenset(
-    chr(c) for c in (*range(0x180B, 0x1810), *range(0xFE00, 0xFE10))
+    chr(c) for c in (*range(0x180B, 0x1810), *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0))
 )
 _REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
 _LOCK_AT = FILE_CAP + LINE_CAP  # Windows byte-range locks are mandatory: keep the lock byte off any legal content
