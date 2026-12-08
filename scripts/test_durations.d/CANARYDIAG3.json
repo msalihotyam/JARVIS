@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_canary_diag3.TestUnsafeByCodes": 40.0, "tests.test_canary_diag3.TestUnsafeByDirect": 1.0, "tests.test_canary_diag3.TestNoLiveTempOnly": 8.0}}
