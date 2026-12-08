@@ -429,6 +429,7 @@ class RestartTests(Case):
         svc1 = self.default(root, Port(), start=10**6)  # long uptime before the reboot
         for n in range(20):  # 40 rows: more than the window holds
             svc1.send(text(f"m{n}"))
+            until(lambda n=n: f"ok:m{n}" in self.texts(svc1))  # TURNQUEUE1RFIX2: one turn at a time, never "busy"
         self.assertTrue(until(lambda: "ok:m19" in self.texts(svc1)))
         self.assertEqual(svc1.stop(), "stopped")
 
@@ -451,6 +452,7 @@ class RestartTests(Case):
         svc1 = self.default(root, Port(), start=10**6)
         for n in range(20):  # a history larger than the window, far above a fresh clock
             svc1.send(text(f"m{n}"))
+            until(lambda n=n: f"ok:m{n}" in self.texts(svc1))  # TURNQUEUE1RFIX2: one turn at a time, never "busy"
         self.assertTrue(until(lambda: "ok:m19" in self.texts(svc1)))
         self.assertEqual(svc1.stop(), "stopped")
 

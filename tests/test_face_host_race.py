@@ -218,6 +218,8 @@ class HostRaceTests(unittest.TestCase):
                 worker.start()
             for worker in workers:
                 worker.join(30)
+            # TURNQUEUE1RFIX2: the next round starts once this round is answered (3 at once, never a QUEUE_DEPTH overflow)
+            until(lambda n=n: {f"{s}{n:02d}" for s in SIDES} <= set(self.log_counts()[1]), rounds=6000)
         self.assertEqual([], problems)
         return receipts
 
