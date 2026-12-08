@@ -1554,6 +1554,8 @@ def validate_slice(s):
         return "bad worker"
     if "class" in s and s["class"] not in ("A", "B", "C"):  # absent = unmarked = never codex
         return "bad class"
+    if "stamp" in s and type(s["stamp"]) is not bool:  # VERIFYSTAMP1: absent = never checked (phase-in)
+        return "bad stamp"
     if s.get("worker") == "jules" and s.get("linux_ok") is not True:
         return "jules needs linux_ok: true (no UI/Windows tests)"
     if "advisor" in s:
@@ -1728,6 +1730,35 @@ def chain_commit(text):
     """CONVCHAIN1: the single COMMIT sha a lane's report text names, or None."""
     tok = chain_commit_token(text)
     return tok if tok and SHA_RE.fullmatch(tok) else None
+
+STAMP_MAX = 1 << 16  # VERIFYSTAMP1: a lane commit message is small; a bigger one is refused unparsed
+STAMP_LINE_RE = re.compile(r"(?i)^(verified-tests|verified-tree):(.*)$")
+STAMP_COUNT_RE = re.compile(r"[1-9][0-9]* OK")  # not \d: no Unicode digits
+
+
+def stamp_problem(msg, tree):
+    """VERIFYSTAMP1 (K103): why a lane commit message's verification stamp is refused, or None. The
+    trailers sit in the message's last paragraph: "Verified-Tests: <command> -> <N> OK" and
+    "Verified-Tree: <git write-tree sha>", which must equal the commit's tree. Never raises."""
+    if not isinstance(msg, str) or len(msg) > STAMP_MAX or "\x00" in msg or "\ufffd" in msg:
+        return "stamp: commit message unreadable or over the size cap"
+    got = {"verified-tests": [], "verified-tree": []}
+    for line in re.split(r"\n[ \t\r]*\n", msg.strip())[-1].splitlines():
+        m = STAMP_LINE_RE.match(line.strip())
+        if m:
+            got[m.group(1).lower()].append(m.group(2).strip())
+    for k, name in (("verified-tests", "Verified-Tests"), ("verified-tree", "Verified-Tree")):
+        if len(got[k]) != 1:
+            return f"stamp: {name} trailer {'missing' if not got[k] else 'duplicated'}"
+    cmd, sep, count = got["verified-tests"][0].rpartition("->")
+    if not sep or not cmd.strip():
+        return "stamp: Verified-Tests command text empty"
+    if not STAMP_COUNT_RE.fullmatch(count.strip()):
+        return "stamp: Verified-Tests N is not a positive int"
+    if got["verified-tree"][0] != tree or not SHA_RE.fullmatch(tree):
+        return "stamp: Verified-Tree != commit tree"
+    return None
+
 
 def chain_labelled(text, label):
     """CONVCHAIN1FIXD: the stripped lines starting label, in any case; a machine line stands alone among them."""
@@ -6627,6 +6658,30 @@ class Conveyor:
                             "manifest": f"build/conveyor/trains/{tid}.json"}
         self.chain_pending.append(dict(src=",".join(m["src"] for m in picked), step="TRAIN", id=tid, sha=om))
 
+    def stamp_check(self, sha):
+        """VERIFYSTAMP1: stamp_problem for commit sha, read once with git (no shell). A git failure raises
+        RuntimeError like chain_verify's: chain_walk defers it to the next pass."""
+        rc, msg = self.cmd([*GIT_PIN, "log", "-1", "--format=%B", sha])
+        rc2, tree = self.cmd([*GIT_PIN, "rev-parse", f"{sha}^{{tree}}"]) if rc == 0 else (rc, "")
+        if rc != 0 or rc2 != 0 or not SHA_RE.fullmatch(tree.strip()):
+            raise RuntimeError(f"stamp git {sha[:7]} rc={rc}/{rc2}")
+        return stamp_problem(msg, tree.strip())
+
+    def train_verified_ci(self, name, url):
+        """VERIFYSTAMP1 (K103 Verified-CI): a green train's CI run url lands in its manifest as "verified_ci";
+        no url, no train or an unreadable manifest leaves it absent. Never raises."""
+        mf = self.base / "trains" / f"{name}.json"
+        try:
+            if not (TRAIN_RE.match(name) and isinstance(url, str) and url) or mf.stat().st_size > 1 << 20:
+                return False
+            m = json.loads(mf.read_bytes())  # bytes: a bad encoding is a ValueError, not a guess
+            if not isinstance(m, dict):
+                return False
+            m["verified_ci"] = url
+            return bool(self.write_atomic(mf, json.dumps(m, indent=2)))
+        except (OSError, ValueError):
+            return False
+
     def chain_verify(self, s, ln, sha):
         """(origin/main, files sha^..sha changes outside build/reports) or (None, why refused);
         RuntimeError when git cannot answer now (chain_walk retries next pass).
@@ -6763,6 +6818,10 @@ class Conveyor:
         main, files = (tk["landed"], list(tk["files"])) if post else self.chain_verify(s, ln, sha)
         if main is None:
             return files
+        if not post and s.get("stamp") is True:  # VERIFYSTAMP1: an opted-in slice's commit carries its stamp
+            why = self.stamp_check(sha)
+            if why:
+                return why
         if not done and not tk and tekinc_scope(s, files):  # TEKINC1: one review by the provider opposite the writer
             rev = tekinc_reviewer(s, ln)
             if rev and self.tekinc_on(ap):
@@ -7555,6 +7614,7 @@ class Conveyor:
         ci.update(state="success" if state == "success" else "failed", url=url, conclusion=state)
         self.event("ci_result", lane=name, sha=ci["sha"], result=state, url=url)
         if state == "success":
+            self.train_verified_ci(name, url)
             return self.ci_done(name, ln, "GREEN", None)
         running = [n for n in self.running(lanes) if INT_RE.match(n)]
         self.ci_done(name, ln, "BLOCKED", line + (f"; running integration lane(s) {', '.join(running)} may "

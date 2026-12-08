@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_verify_stamp.StampParse": 6.0,
+    "tests.test_verify_stamp.StampValidate": 1.0,
+    "tests.test_verify_stamp.StampChain": 4.0,
+    "tests.test_verify_stamp.VerifiedCi": 4.0
+  }
+}
