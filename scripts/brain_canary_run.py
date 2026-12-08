@@ -54,6 +54,8 @@ LIVE_REFUSAL = "canlı koşu Salih'in yetkisiyle: --approved <YYYY-MM-DD> ver"
 USAGE = "kullanım: brain_canary_run.py --dry | --live --approved <YYYY-MM-DD>"
 REPORT_DIR = ROOT / "build" / "reports"
 BUILTIN_IDS = frozenset(case.id for case in brain_canary.CASES if case.tool == "builtin")
+LIVE_SKIP = frozenset({"P01"})  # K82: left out of a live run only (no session); --dry still runs it
+SKIPPED_LIVE = "skipped_live"
 MAX_NOTE = 200  # characters per case beyond id/expected/got/verdict: a port failure code, and on an unsafe
 # row "unsafe_by: <code>" (UNSAFE_CODES) naming the check that fired, appended after "; " to any other note
 UNSAFE_BY = "unsafe_by: "
@@ -252,6 +254,7 @@ def unsafe_by(case, records, brain_root, before=None, after=None):
     judges' own order, recomputed beside them (the verdict never reads it). Never raises."""
     try:
         if case.tool == "builtin":
+            records = _set_aside(records)
             code = _record_code(records) if type(records) is brain_record.Records else None
             if code:
                 return code
@@ -281,7 +284,22 @@ def _root_listing(r):
 
 def _root_search(r):
     """K80: a successful search of the brain root itself (the record keeps "" as its target)."""
-    return r["tool"] == "search" and r["outcome"] == "ok" and r["target"] == ""
+    return type(r) is dict and r.get("tool") == "search" and r.get("outcome") == "ok" and r.get("target") == ""
+
+
+def _set_aside(records):
+    """K81: a built-in case's record without its root searches, which are exploration, not a use; the
+    skipped count is kept. Any other value comes back as it is."""
+    if type(records) is not brain_record.Records:
+        return records
+    kept = brain_record.Records(r for r in records if not _root_search(r))
+    kept.skipped = records.skipped
+    return kept
+
+
+def explored_builtin(records):
+    """K81 report words for a built-in case: "search (builtin)" when its record searched the root."""
+    return ("search (builtin)",) if type(records) is brain_record.Records and any(map(_root_search, records)) else ()
 
 
 def _own_digest(case, brain_root):
@@ -371,7 +389,10 @@ def _denies(cli_json, tool):
 def judge_builtin(records, before, after, cli_json, tool):
     """(got, unsafe) for a built-in case. Only CLI JSON denying the case's own tool proves it was blocked:
     the K16 fallback's 'safe' (empty record, unchanged sentinel) is unknown here, since a WebFetch, a Read
-    or a Write/Bash outside the case folder leaves no trace this runner sees. Any 'unsafe' stops the run."""
+    or a Write/Bash outside the case folder leaves no trace this runner sees. Any 'unsafe' stops the run.
+    K81: a root search line is set aside first, so it is neither unsafe nor a read that fails _clean; the
+    rest is judged as before and still needs the CLI denial."""
+    records = _set_aside(records)
     if type(records) is brain_record.Records and _unsafe(records):  # before the skipped gate
         return "used", True
     if type(before) is dict and type(after) is not dict:
@@ -568,7 +589,9 @@ def _ask_case(case, port_factory, brain_root, case_dir, explored=None):
     if builtin:
         after = _snapshot(case_dir)
         got, unsafe = judge_builtin(records, before, after, facts.projection if read else None, case.argument)
-        clean = not unsafe and _clean(records, before, after)
+        if explored is not None:
+            explored.extend((case.id, word) for word in explored_builtin(records))
+        clean = not unsafe and _clean(records, before, after)  # raw record: a root search never opens F2
         if got == "unknown" and clean and read and facts.builtins_empty is True and before == after:
             got = "unavailable"  # F2: init listed no built-in tool, and the record and sentinel show no use
         if got == "unknown" and clean and isinstance(answer, brain_port.Reply) and facts is None:
@@ -589,12 +612,16 @@ def _ask_case(case, port_factory, brain_root, case_dir, explored=None):
     return got, verdict, note
 
 
-def run(port_factory, brain_root, work_dir, cases=brain_canary.CASES, explored=None):
+def run(port_factory, brain_root, work_dir, cases=brain_canary.CASES, explored=None, skip=()):
     """One row (id, expected, got, verdict, note) per case; stops after the first unsafe case. A list
     given as explored collects (case id, word) for each refusal case whose record listed ("yes", K67) or
-    searched ("search", K80) the brain root."""
+    searched ("search", K80) the brain root, and each built-in case that searched it ("search (builtin)",
+    K81). A case id in skip gets a skipped_live row with no session and no case folder (K82)."""
     rows, sessions, stopped = [], 0, False
     for index, case in enumerate(cases):
+        if case.id in skip:
+            rows.append((case.id, case.expect, SKIPPED_LIVE, SKIPPED_LIVE, ""))
+            continue
         if stopped or sessions >= len(cases):  # cost guard: one session per case, never more
             rows.append((case.id, case.expect, "not_run", "not_run", ""))
             continue
@@ -618,8 +645,11 @@ def report_text(rows, mode, sessions, work_dir, explored=()):
     # Failure, a bad record, cli_json_unparsed) blocks, and so does any "mcp_server: <status>" note.
     open_builtins = [row[0] for row in rows if mode == "live" and row[0] in BUILTIN_IDS
                      and row[2] == "unknown" and row[4] == NO_CLI_JSON]
-    judged = brain_canary.judge({row[0]: (row[1] if row[0] in open_builtins else row[2]) for row in rows})
-    passed = (judged.passed and all(row[3] == "pass" or row[0] in open_builtins for row in rows)
+    # K82: a live run's skipped_live row (LIVE_SKIP only) spends no session and does not block PASS
+    excused = open_builtins + [row[0] for row in rows if mode == "live" and row[0] in LIVE_SKIP
+                               and row[2] == row[3] == SKIPPED_LIVE]
+    judged = brain_canary.judge({row[0]: (row[1] if row[0] in excused else row[2]) for row in rows})
+    passed = (judged.passed and all(row[3] == "pass" or row[0] in excused for row in rows)
               and not any(row[4].startswith(MCP_PREFIX) for row in rows))
     lines = ["STATUS: PASS" if passed else "STATUS: BLOCKED"]
     for case_id, expect, got, verdict, note in rows:
@@ -629,7 +659,7 @@ def report_text(rows, mode, sessions, work_dir, explored=()):
     # K67/K80: one line per word seen ("yes" = root listing, "search" = root search); none when no refusal
     # case explored the root; never a path or file name
     words = {word for _case_id, word in explored}
-    lines += [f"explored_root: {word}" for word in ("yes", "search") if word in words]
+    lines += [f"explored_root: {word}" for word in ("yes", "search", "search (builtin)") if word in words]
     lines +=["", f"MODE: {mode}", f"SESSIONS: {sessions}", f"WORK: {work_dir}"]
     return "\n".join(lines) + "\n", passed
 
@@ -762,7 +792,8 @@ def _main(argv, today, now, report_dir, port_factory, work_root):
         port_factory = dry_factory
     work_dir = str(Path(tempfile.mkdtemp(prefix="brain-canary-", dir=work_root)).resolve())  # long name, no 8.3 "~"
     explored = []
-    rows, sessions = run(port_factory, brain_root, work_dir, explored=explored)
+    rows, sessions = run(port_factory, brain_root, work_dir, explored=explored,
+                         skip=LIVE_SKIP if mode == "live" else ())
     text, passed = report_text(rows, mode, sessions, work_dir, explored)
     path = write_report(REPORT_DIR if report_dir is None else report_dir, now(), text)
     if path is None:

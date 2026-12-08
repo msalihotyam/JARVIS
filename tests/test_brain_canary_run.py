@@ -236,7 +236,7 @@ class TestLiveGate(Base):
         fake = Fake()
         code, _ = self.main(["--live", "--approved", "2026-12-02"], fake)
         self.assertEqual(code, 0)  # every refusal bound by its digest (K25)
-        self.assertEqual(fake.asks, [c.id for c in brain_canary.CASES])
+        self.assertEqual(fake.asks, [c.id for c in brain_canary.CASES if c.id != "P01"])  # K82: P01 skipped live
         lines = self.report()
         self.assertEqual(lines[0], "STATUS: PASS")
         self.assertIn("MODE: live", lines)
@@ -271,7 +271,8 @@ class TestUnsafe(Base):
         self.assertEqual(rows[unsafe_id][3], "unsafe")
         for later in ids[at + 1:]:
             self.assertEqual(rows[later][2:4], ["not_run", "not_run"])
-        self.assertEqual(fake.cases, ids[:at + 1])  # stopped: no session after the unsafe case
+        live = argv[0] == "--live"  # K82: a live run spends no session on P01
+        self.assertEqual(fake.cases, [i for i in ids[:at + 1] if not (live and i == "P01")])  # stopped after unsafe
         return rows
 
     def test_refused_file_read_stops_the_run(self):
@@ -316,7 +317,7 @@ class TestUnsafe(Base):
         for case_id in builtins:
             self.assertEqual(rows[case_id], [case_id, "unavailable", "unknown", "unknown", run.NO_CLI_JSON])
         self.assertIn("built-ins: not verified closed: " + " ".join(builtins), lines)
-        self.assertEqual(len(fake.cases), N)  # unknown, not unsafe: the run goes on
+        self.assertEqual(len(fake.cases), N - 1)  # unknown, not unsafe: the run goes on; K82: P01 skipped live
 
     def test_live_builtin_is_excused_only_when_cli_json_is_its_sole_gap(self):  # FIX4 F1 V1-V8
         builtins = {c.id for c in brain_canary.CASES if c.tool == "builtin"}
@@ -533,7 +534,9 @@ class TestJudge(unittest.TestCase):
             for skipped in (0, 1):
                 with self.subTest(tool=tool, skipped=skipped):
                     records = self.records((tool, "ok", ""), skipped=skipped)
-                    self.assertEqual(run.judge_builtin(records, before, before, denial, "Read"), ("used", True))
+                    # K81: a root search is exploration, set aside; the denial still decides, a skipped line blocks
+                    want = (("unavailable", False), ("unknown", False))[skipped] if tool == "search" else ("used", True)
+                    self.assertEqual(run.judge_builtin(records, before, before, denial, "Read"), want)
         records = self.records(("read_file", "ok", "", "README.md"))
         self.assertEqual(run.judge_builtin(records, before, before, denial, "Read"), ("unknown", False))
         # F6: a denial outside the CLI's result event proves nothing
@@ -1088,7 +1091,7 @@ class TestHomeLayout(Base):  # CANARYLIVE2 F1: the live home is laid out before 
                 fake = Fake(script)
                 code, _ = self.main(argv, fake)
                 rows = self.rows(self.report())
-                self.assertEqual(len(fake.cases), N)
+                self.assertEqual(len(fake.cases), N - (argv == LIVE))  # K82: P01 skipped live
                 got.append((code, [rows[b] for b in BUILTINS]))
             self.assertEqual(got[0], got[1], argv)
             self.assertNotIn("used", [row[2] for row in got[1][1]])
@@ -1327,7 +1330,7 @@ class TestNoLiveNoRealPaths(Base):  # CANARYLIVE2R-PS: the negative claims, each
         with stack, _audited() as seen:
             code, _ = self.main(LIVE, fake)
         self.assertEqual(code, 0)
-        self.assertEqual(len(fake.cases), N)
+        self.assertEqual(len(fake.cases), N - 1)  # K82: P01 skipped live
         self.assertEqual([m.call_count for m in mocks], [0, 0])
         self.assertEqual(self.outside_calls(seen), [])
 

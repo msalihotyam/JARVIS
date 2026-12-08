@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_canary_k81.TestJudgeTable": 1.0,
+    "tests.test_canary_k81.TestRunnerK81": 2.3,
+    "tests.test_canary_k81.TestLiveSkip": 2.0,
+    "tests.test_canary_k81.TestNoLiveTempOnly": 1.7
+  }
+}
