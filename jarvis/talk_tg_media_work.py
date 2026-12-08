@@ -10,9 +10,12 @@ stored photo whose bytes read_header calls an image (within PHOTO_MAX) is also a
 attachment index (K33: never built here) as device "telegram" and bound at once to its own turn's log key
 "in:pc:tg.<update_id>", so only that turn's brain manifest holds it; documents are never indexed. Every failure (over the K31 caps, a download error, no
 engine, a timeout, an empty transcript) is one failure item plus one phone line through the injected
-send. The line follows only a successful move to failed, which is terminal, so a restart never repeats
-it; an entry is tried once per process, so nothing storms. MediaSource is a raw inbox port (take/ack)
-over the finished entries; its acked cursor is persisted, so a restart offers nothing twice. talk_tg_wire's
+send. The line follows only a successful move to failed, which is terminal; the move and the stop check
+share stop()'s lock, so no failed move starts once stop is set. An empty pending-notice mark
+(talk/state/tg_media_notice/<update_id>) is written before the move and removed only after a sent line,
+so a line a crash or a send error lost is sent once by the next start; an entry is tried once per
+process, so nothing storms. MediaSource is a raw inbox port (take/ack) over the finished entries, paging
+past acked ones; an ack is True only once the cursor holds it, so a restart offers nothing twice. talk_tg_wire's
 Background puts the Telegram text inbox first and MediaSource second in the tg_inbox slot; shut stops
 the worker before anything is closed. No public function raises.
 """
@@ -39,6 +42,7 @@ FILE_MAX = 20 * 1024 * 1024
 MAX_TEXT = 4000  # the queue's done-text cap
 MEDIA_DIR = ("data", "tg_media")
 VOICE_DIR = ("talk", "state", "tg_voice")
+NOTICE_DIR = ("talk", "state", "tg_media_notice")  # one empty file per failed entry whose phone line is unsent
 SIZE_LINE = "Çok büyük, PC'den ekle"
 VOICE_LINE = "Sesli not şimdilik çevrilemiyor, yazıyla gönder"
 FILE_LINE = "Dosya alınamadı, PC'den ekle"
@@ -51,6 +55,12 @@ _EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}")
 _SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
 _REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: a symlink or a junction
+_UID_RE = re.compile(r"0|[1-9][0-9]{0,18}")  # a notice mark name: ASCII digits only, no sign or padding
+_CURSOR_RE = re.compile(r"(-1|0|[1-9][0-9]{0,18})( (0|[1-9][0-9]{0,18})){0,31}")
+_CURSOR_MAX = 64  # telegram_offset.MAX_STATE_CHARS: the longest cursor text the offset file keeps
+_PAGES = 50  # finished() pages one take reads past acked entries
+_NOTICES = 200  # marks one start reads
+_NOTICE = threading.Lock()  # a pending line is sent and cleared under this, so two workers never both send it
 
 
 def _is_plain(st):
@@ -123,6 +133,10 @@ def _remove(path):
         os.remove(path)
     except OSError:
         pass  # already gone, or held open elsewhere: left behind
+
+
+def _line(kind, reason):
+    return SIZE_LINE if reason in SIZE_REASONS else VOICE_LINE if kind == "voice" else FILE_LINE
 
 
 def _plan(entry, plan_download):
@@ -240,7 +254,7 @@ class Worker:
         self._media, self._voice = self._root.joinpath(*MEDIA_DIR), self._root.joinpath(*VOICE_DIR)
         self._clock, self._timeout, self._poll = clock, timeout, poll
         self._stop, self._gate, self._one = threading.Event(), threading.Lock(), threading.Lock()
-        self._tried, self._thread = set(), None
+        self._tried, self._thread, self._replayed = set(), None, False
         self.counts = dict.fromkeys(COUNT_KEYS, 0)
         self._jobs = jobs  # end(uid, ok) of the phone_media job records, or None
         self._cl, self._cancels, self._ends = threading.Lock(), {}, []  # per-item stops; never under _one
@@ -327,8 +341,8 @@ class Worker:
             self.counts["errors"] += 1
 
     def stop(self, wait=5.0):
-        self._stop.set()
-        with self._gate:
+        with self._gate:  # _fail checks the flag and moves under this lock: a started failed move ends first
+            self._stop.set()
             thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             ok = type(wait) in (int, float) and 0 <= wait < 3600  # NaN, inf or a non-number: the default
@@ -346,6 +360,12 @@ class Worker:
         for uid in ends:
             self._end(uid, False)
         with self._one:
+            if not self._replayed and not self._stop.is_set():
+                self._replayed = True
+                try:
+                    self._replay()
+                except Exception:  # noqa: BLE001 - a broken mark folder never stops the queue
+                    self.counts["errors"] += 1
             try:
                 entry = self._next()
             except Exception:  # noqa: BLE001
@@ -584,24 +604,91 @@ class Worker:
         path is removed only once the queue accepted failed: a refused move keeps it for the restart.
 
         Once stop is set nothing moves, is removed or is sent: the entry stays unfinished and the next start
-        resumes it."""
-        if self._stopped(entry, path) or self._stop.is_set():
+        resumes it. The stop check and the move share stop()'s lock (_gate; order _one -> _gate -> queue), so
+        stop() returns only after a started move. A pending-notice mark written before the move outlives a
+        crash or a send error; the next start sends that line once (_replay)."""
+        if self._stopped(entry, path):
             return None
         reason = reason if type(reason) is str and _REASON_RE.fullmatch(reason) else "error"
-        if getattr(self._q.move(entry.update_id, "failed", reason=reason), "state", None) != "failed":
-            self.counts["move_refused"] += 1
-            return None
+        mark = self._root.joinpath(*NOTICE_DIR, "%d" % entry.update_id)
+        with self._gate:
+            if self._stop.is_set():
+                return None
+            marked = self._mark(mark)
+            if getattr(self._q.move(entry.update_id, "failed", reason=reason), "state", None) != "failed":
+                if marked:
+                    _remove(mark)
+                self.counts["move_refused"] += 1
+                return None
         if path is not None:
             _remove(path)
         self.counts["failed"] += 1
         self._end(entry.update_id, False)
-        line = SIZE_LINE if reason in SIZE_REASONS else VOICE_LINE if entry.kind == "voice" else FILE_LINE
-        try:
-            self._send(line)
-            self.counts["lines"] += 1
-        except Exception:  # noqa: BLE001
-            self.counts["line_errors"] += 1
+        with _NOTICE:
+            if marked and not _plain(mark):
+                return None  # another worker's start already sent this line and cleared the mark
+            try:
+                self._send(_line(entry.kind, reason))
+                self.counts["lines"] += 1
+            except Exception:  # noqa: BLE001 - the mark stays: the next start sends the line
+                self.counts["line_errors"] += 1
+                return None
+            if marked:
+                _remove(mark)
         return None
+
+    def _mark(self, path):
+        """Write the empty pending-notice mark at path; True when it is a plain file in the real mark folder."""
+        if not self._real(path, make=True):
+            return False
+        _remove(path)  # a stale mark of the same entry
+        try:
+            fd = os.open(path, _FLAGS)
+        except OSError:
+            return False  # no mark: the line is still sent now, only a crash before it loses it
+        try:
+            return _same(fd, path) and self._inside(fd, path)
+        finally:
+            os.close(fd)
+
+    def _replay(self):
+        """Send the line of each failed entry whose mark a crash or a send error left; clear it once sent.
+
+        A mark is trusted only as a plain empty file with an ASCII decimal name in the real mark folder; any
+        other name or file is left alone. A mark of an entry that is not failed (or unknown) is removed
+        unsent; one whose entry the queue cannot read now stays for the next start."""
+        folder = self._root.joinpath(*NOTICE_DIR)
+        if not self._real(folder / "x"):
+            return
+        with _NOTICE:
+            try:
+                with os.scandir(folder) as it:
+                    names = [e.name for _, e in zip(range(_NOTICES), it)]
+            except OSError:
+                return
+            for name in names:
+                if not _UID_RE.fullmatch(name) or int(name) >= 2 ** 63:
+                    continue
+                path = folder / name
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if not _is_plain(st) or st.st_size != 0:
+                    continue
+                entry = self._q.get(int(name))
+                state = getattr(entry, "state", None)
+                if state != "failed" or getattr(entry, "reason", None) == "stopped":
+                    if type(state) is str or getattr(entry, "reason", None) == "unknown":  # not queue_busy/internal
+                        _remove(path)
+                    continue
+                try:
+                    self._send(_line(entry.kind, entry.reason))
+                    self.counts["lines"] += 1
+                except Exception:  # noqa: BLE001 - kept for the next start
+                    self.counts["line_errors"] += 1
+                    continue
+                _remove(path)
 
 
 class MediaSource:
@@ -616,9 +703,11 @@ class MediaSource:
         self._is_stopped = stopped if callable(stopped) else None  # Worker.stopped(uid), or nothing is skipped
         self._after, self._acked, self._ids = -1, set(), {}
         try:
-            nums = [int(t) for t in (cursor.load() or "-1").split()]
-            if nums and nums[0] >= -1 and all(n > nums[0] for n in nums[1:]):
-                self._after, self._acked = nums[0], set(nums[1:])
+            text = cursor.load()  # another process wrote it: ASCII form and size checked before int()
+            if type(text) is str and len(text) <= _CURSOR_MAX and _CURSOR_RE.fullmatch(text):
+                nums = [int(t) for t in text.split(" ")]
+                if all(n < 2 ** 63 for n in nums) and all(n > nums[0] for n in nums[1:]):
+                    self._after, self._acked = nums[0], set(nums[1:])
         except Exception:  # noqa: BLE001 - an unreadable cursor offers from the start; done ids dedupe downstream
             pass
 
@@ -635,24 +724,32 @@ class MediaSource:
                 self._ids = {}
                 if type(limit) is not int or limit < 1:
                     return []
-                got = self._q.finished(self._after, 200)
-                out, skipped = [], False
-                for entry in got if isinstance(got, list) else ():
-                    if len(out) >= limit:
+                out, skipped, after = [], False, self._after
+                # shortcut: one take reads at most _PAGES*200 finished entries past after, raise _PAGES if the
+                # acked backlog behind one open entry can exceed it
+                for _ in range(_PAGES):
+                    got = self._q.finished(after, 200)
+                    if not isinstance(got, list) or not got:
                         break
-                    if entry.update_id in self._acked:
-                        continue
-                    if entry.state == "failed" and self._was_stopped(entry.update_id):
-                        self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
-                        skipped = True
-                        continue
-                    if entry.state == "done":
-                        item = entry.item
-                    else:
-                        fail = VOICE_FAIL if entry.kind == "voice" else FILE_FAIL
-                        item = {"id": "tg.%d" % entry.update_id, "kind": "text", "text": fail}
-                    self._ids[item["id"]] = entry.update_id
-                    out.append(item)
+                    for entry in got:
+                        if len(out) >= limit:
+                            break
+                        if entry.update_id in self._acked:
+                            continue
+                        if entry.state == "failed" and self._was_stopped(entry.update_id):
+                            self._acked.add(entry.update_id)  # a stopped item says nothing anywhere
+                            skipped = True
+                            continue
+                        if entry.state == "done":
+                            item = entry.item
+                        else:
+                            fail = VOICE_FAIL if entry.kind == "voice" else FILE_FAIL
+                            item = {"id": "tg.%d" % entry.update_id, "kind": "text", "text": fail}
+                        self._ids[item["id"]] = entry.update_id
+                        out.append(item)
+                    if len(out) >= limit or len(got) < 200:
+                        break
+                    after = got[-1].update_id
                 if skipped:
                     self._after, self._acked = self._advance(self._after, self._acked)
                 return out
@@ -667,12 +764,10 @@ class MediaSource:
                 if uid is None:
                     return False
                 after, acked = self._advance(self._after, self._acked | {uid})
-                extra = ""
-                for n in sorted(acked):
-                    if len(str(after)) + len(extra) + len(" %d" % n) > 64:
-                        break  # shortcut: acks past 64 chars are kept in memory only; a restart may re-offer them
-                    extra += " %d" % n
-                if self._cursor.save(str(after) + extra) is not True:
+                text = str(after) + "".join(" %d" % n for n in sorted(acked))
+                if len(text) > _CURSOR_MAX:
+                    return False  # no durable record fits: refused, the item stays unacked and is offered again
+                if self._cursor.save(text) is not True:
                     return False  # nothing committed: the handle stays usable for a retry
                 self._ids.pop(value, None)
                 self._after, self._acked = after, acked
