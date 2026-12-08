@@ -153,6 +153,23 @@ class HostWireTest(unittest.TestCase):
                 self.assertIsNone(got)
                 self.assertIn("service", self.events)
 
+    def test_skipped_recovery_says_the_exact_line(self):
+        # RECOVERSAY1: the exact text service_host._make_service says; a good recovery says nothing
+        for patch, want in (({"side_effect": RuntimeError("boom")}, ["kurtarma: atlandı"]),
+                            ({"return_value": jr.Refused("io")}, ["kurtarma: atlandı"]),
+                            ({"return_value": []}, [])):
+            with self.subTest(patch=patch):
+                events, lines = [], []
+                parts, _state = fakes(events)
+                host = service_host.build(self.root, config(), parts)
+                with mock.patch.object(turn_jobs, "recover_at_start", **patch) as called:
+                    got = host.start(say=lines.append)
+                self.addCleanup(host.stop, 5)
+                self.assertIsNone(got)  # the start still completes
+                self.assertEqual(called.call_count, 1)
+                self.assertIn("service", events)
+                self.assertEqual([line for line in lines if line.startswith("kurtarma")], want)
+
     def test_start_path_imports(self):
         for module in (service_host, turn_jobs, talk_recover):
             names = set()
