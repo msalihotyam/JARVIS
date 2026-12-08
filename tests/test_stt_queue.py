@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from jarvis import job_sources, talk_stt
+from jarvis import job_sources, talk_stt, voice_decode
 from jarvis.face import dictation, port
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -83,6 +83,29 @@ class QueueTests(unittest.TestCase):
         self.drain(jobs)
         # no silent drop: every accepted job ran once, every refused one never reached the engine
         self.assertEqual(sorted(self.order), sorted(["run", "pc1", "pc2", "ph1", "ph2"]))
+
+    def test_phone_decoder_and_pc_dictation_race_into_their_own_lanes(self):
+        """STTQUEUE1FIX F1 / C12: the production phone path (voice_decode wrapper) and the window's AudioSink hit
+        one queue at once; each fills only its own lane, so a full pc lane never refuses the phone."""
+        phone = voice_decode.DecodingTranscriber(self.stt, None, None)  # WAV passes through, no decode
+        pc = dictation.AudioSink(self.stt)
+        jobs, start = [self.hold()], threading.Barrier(2)
+
+        def run(send, tags):
+            start.wait(WAIT)
+            jobs.extend(send(wav(t)) for t in tags)
+        threads = [threading.Thread(target=run, args=(lambda b: phone.submit(b, source="phone"), ("ph1", "ph2"))),
+                   threading.Thread(target=run, args=(lambda b: pc("audio", "a.wav", b), ("pc1", "pc2")))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(WAIT)
+        self.assertEqual(len(jobs), 5)
+        self.assertTrue(all(type(j) is str for j in jobs), jobs)
+        self.assertEqual(phone.submit(wav("ph3"), source="phone"), talk_stt.Refusal("busy"))
+        self.assertEqual(phone.submit(wav("pc3")), talk_stt.Refusal("busy"))  # the decoder's default stays pc
+        self.drain(jobs)
+        self.assertEqual(sorted(self.order), sorted(["run", "ph1", "ph2", "pc1", "pc2"]))
 
     def test_round_robin_serves_the_other_source_first(self):
         jobs = [self.hold()]

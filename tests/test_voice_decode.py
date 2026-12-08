@@ -302,6 +302,30 @@ class WrapperTest(Temp):
         return vd.DecodingTranscriber(self.stt, decode_fn or functools.partial(vd.decode, ffmpeg=str(self.ff),
                                                                                runner=Runner()), self.work)
 
+    def test_source_reaches_inner_unchanged_for_wav_and_ogg(self):
+        """STTQUEUE1FIX F1: the phone lane survives the decoder; "pc" keeps the plain call an older inner takes."""
+        t = self.wrap()
+
+        class Pc(str):
+            pass
+        odd = ["phone", "PC", "Phone", " pc", "pc\x00", "", None, 1, Pc("pc")] + [s for s in HOSTILE_TEXT if s != "pc"]
+        for audio in (WAV, OGG):
+            with self.subTest(audio=audio[:4]):
+                self.stt.calls.clear()
+                self.assertEqual([t.submit(audio), t.submit(audio, source="pc")], ["a" * 32] * 2)
+                self.assertEqual(self.stt.calls, [{}, {}])
+                self.stt.calls.clear()
+                for v in odd:
+                    self.assertEqual(t.submit(audio, source=v), "a" * 32)
+                self.assertEqual([c["source"] for c in self.stt.calls], odd)
+                self.assertTrue(all(type(c["source"]) is type(v) for c, v in zip(self.stt.calls, odd)))
+                self.assertEqual(t.submit(audio, cancel=None, source="phone"), "a" * 32)
+                self.assertEqual(self.stt.calls[-1], {"source": "phone"})
+        self.stt.calls.clear()
+        self.assertEqual(t.submit(b"nope", source="phone"), vd.Refused("format"))  # a refusal never reaches inner
+        self.assertEqual(self.stt.calls, [])
+        self.assertEqual(self.left(), [])
+
     def test_wav_passes_through_unchanged(self):
         t = self.wrap(lambda *_a: self.fail("decoded"))
         audio = b"RIFF\x00\x00\x00\x00WAVE" + b"pcm"

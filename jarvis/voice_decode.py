@@ -235,19 +235,23 @@ class DecodingTranscriber:
         except Exception:
             self._work = None  # every OGG is then refused "failed"
 
-    def submit(self, audio, cancel=None):
-        """inner.submit's answer, or Refused(reason) with both temp files gone. Never raises."""
+    def submit(self, audio, cancel=None, source="pc"):
+        """inner.submit's answer, or Refused(reason) with both temp files gone. Never raises.
+        source goes to inner unchanged (inner refuses a bad one); "pc" keeps the plain call an older inner takes."""
         try:
             if type(audio) is not bytes or len(audio) > MAX_INPUT_BYTES:
                 return Refused("format")
             if _is_wav(audio):
-                return self._inner.submit(audio)
+                return self._queue(audio, source)
             if audio[:4] != b"OggS":
                 return Refused("format")
             data = self._decoded(audio, cancel)
-            return data if type(data) is Refused else self._inner.submit(data)
+            return data if type(data) is Refused else self._queue(data, source)
         except Exception:
             return Refused("failed")
+
+    def _queue(self, data, source):
+        return self._inner.submit(data) if type(source) is str and source == "pc" else self._inner.submit(data, source=source)
 
     def _decoded(self, audio, cancel=None):
         if not _work_ok(self._work):

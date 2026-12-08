@@ -555,9 +555,9 @@ class Worker:
                 return self._fail(entry, "size_over_cap", path)
             cancel = self._event(entry.update_id)
             if getattr(self._stt, "cancellable", False) is True:
-                job = self._stt.submit(audio, cancel=cancel)  # the decoder ends its process tree on a stop
+                job = self._stt.submit(audio, cancel=cancel, source="phone")  # the decoder ends its process tree on a stop
             else:
-                job = self._stt.submit(audio)
+                job = self._stt.submit(audio, source="phone")
             if type(job) is not str:
                 return self._fail(entry, _reason(job, "no_engine"), path)
             end = self._clock() + self._timeout

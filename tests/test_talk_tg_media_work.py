@@ -69,9 +69,11 @@ class Stt:
 
     def __init__(self, results=(), submit=None):
         self.results, self.answer, self.audio, self.forgot = list(results), submit, [], []
+        self.calls = []  # (kwargs) per submit
 
-    def submit(self, audio):
+    def submit(self, audio, **kw):
         self.audio.append(audio)
+        self.calls.append(kw)
         return self.answer or "a" * 32
 
     def result(self, job):
@@ -143,6 +145,19 @@ class VoiceTest(Base):
         self.assertFalse(w.step())  # nothing again
         src = work.MediaSource(self.q, Cursor())
         self.assertEqual(src.take(5), [{"id": "tg.1", "kind": "text", "text": "sesli not: merhaba dünya"}])
+
+    def test_voice_note_queues_in_the_phone_lane(self):
+        """STTQUEUE1FIX F1: both submit paths (cancellable decoder, plain transcriber) name the phone source."""
+        class Cancellable(Stt):
+            cancellable = True
+        for i, stt in enumerate((Stt([done("x")]), Cancellable([done("x")]))):
+            with self.subTest(cancellable=i):
+                w = self.worker(Client(AUDIO), stt)
+                self.q.put(i + 1, voice(i + 1))
+                self.assertTrue(w.step())
+                self.assertEqual(self.q.get(i + 1).state, "done")
+                self.assertEqual([c.get("source") for c in stt.calls], ["phone"])
+                self.assertEqual(sorted(stt.calls[0]), ["cancel", "source"] if i else ["source"])
 
     def test_each_failure_is_one_item_one_line_and_the_worker_goes_on(self):
         cases = [  # (transcriber, client, descriptor, reason, line)
@@ -400,7 +415,7 @@ class FixTest(Base):
                 raise RuntimeError("engine")
 
         class SubmitRaises(Stt):
-            def submit(self, audio):
+            def submit(self, audio, **kw):
                 raise RuntimeError("engine")
         for i, stt in enumerate((Raises([PENDING]), SubmitRaises([PENDING]))):
             with self.subTest(i=i):

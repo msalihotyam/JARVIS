@@ -445,9 +445,9 @@ class PhoneMediaJobTest(Base):
         class Stt(tw_stt := __import__("tests.test_talk_tg_media_work", fromlist=["Stt"]).Stt):
             cancellable = True
 
-            def submit(inner, audio, cancel=None):
+            def submit(inner, audio, cancel=None, **kw):
                 inner.cancel = cancel
-                return super().submit(audio)
+                return super().submit(audio, **kw)
 
             def result(inner, job):
                 if not stops:

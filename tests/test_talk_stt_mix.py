@@ -111,9 +111,9 @@ class PhoneStt:
     def __init__(self, real):
         self.real, self.barrier, self.got, self.submitted = real, None, [], threading.Event()
 
-    def submit(self, audio):
+    def submit(self, audio, *, source):  # required: a worker that drops the source fails here
         self.barrier.wait()
-        got = self.real.submit(audio, source="phone")
+        got = self.real.submit(audio, source=source)
         self.got.append(got)
         self.submitted.set()
         return got
