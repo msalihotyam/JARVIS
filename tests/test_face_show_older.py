@@ -645,6 +645,112 @@ class TurnKeyedReadTests(unittest.TestCase):
         self.assertIsNone(self.face._auto(self.face._service.view()))  # a fresh newest page of the same rows spends
         self.assertEqual((None, [], ""), (self.face._await_turn, self.asked(), self.face.answerId))
 
+    def test_f1_limit_newer_rows_before_the_input_is_logged_spend_the_turn(self):
+        """FACECILA4F F1 (K41 decision B, documented limit): a full window of newer rows lands before the input
+        row is logged; the anchor is pushed out, which is the spend proof, so the turn is spent - its reply that
+        shows up later is shown, not read."""
+        self.rig(40, "small")
+        self.ask()
+        self.shared.rows += [_row("new-%04d" % i) for i in range(31)]
+        self.pull()
+        self.assertIsNone(self.face._await_turn)
+        self.assertIn("Anchor eviction is the spend proof", face_view.FaceView._auto.__doc__)
+        self.shared.rows += [_row("in:pc:t-000000001", "Salih"), _reply(1)]
+        self.pull()
+        self.pull()
+        self.assertIn(_R1, ids(self.face._vm))
+        self.assertEqual(([], "", None), (self.asked(), self.face.answerId, self.face._await_turn))
+
+    def test_f2_a_turn_with_no_row_before_it_is_spent_once_its_own_row_left(self):
+        """FACECILA4F F2: a send from an empty history or from an older page keeps no anchor; once a newest page
+        showed the turn's input row, that row leaving a full window is the eviction proof - the reply that fell off
+        is spent, a wider window never reads it."""
+        for start in ("empty history", "older page"):
+            with self.subTest(start=start):
+                self.rig(0 if start == "empty history" else 40, "small")
+                if start == "older page":
+                    self.assertIsNone(self.face.showOlder())
+                    self.shared.page = (0, 30)
+                    self.pull()
+                    self.ask()
+                    self.shared.page = None
+                    self.assertIsNone(self.face.showNewest())
+                else:
+                    self.ask()
+                self.assertIsNone(self.face._await_anchor)
+                self.shared.rows.append(_row("in:pc:t-000000001", "Salih"))
+                self.pull()
+                self.assertEqual("in:pc:t-000000001", self.face._await_turn)
+                self.shared.rows += [_reply(1)] + [_row("new-%04d" % i) for i in range(30)]
+                self.pull()
+                self.shared.win = "large"
+                self.pull()
+                self.pull()
+                self.assertIn(_R1, ids(self.face._vm))
+                self.assertEqual(([], "", None), (self.asked(), self.face.answerId, self.face._await_turn))
+
+    def test_f3_a_newest_snapshot_cached_before_show_older_reads_the_reply_once(self):
+        """FACECILA4F F3 (documented): a newest-page snapshot taken before showOlder and delivered after it still
+        carries the right reply; it is read once, never twice."""
+        self.rig(40, "small")
+        self.ask()
+        self.shared.rows.append(_reply(1))
+        cached = self.shared.vm(None)
+        self.assertIsNone(self.face.showOlder())
+        self.shared.vm = lambda device: cached
+        self.pull()
+        self.pull()
+        self.assertEqual(([_R1], _R1, None), (self.asked(), self.face.answerId, self.face._await_turn))
+        self.assertIn("showOlder", face_view.FaceView._auto.__doc__)
+
+    def test_f4_only_an_exact_int_zero_newer_reads_the_reply(self):
+        """FACECILA4F F4: a snapshot that shows the reply but whose newer is no exact int 0 (True, 1.0, 0.0, ...)
+        reads nothing and keeps the turn; the fresh newest page then reads it."""
+        self.rig(0)
+        self.ask()
+        self.shared.rows.append(_reply(1))
+        self.face._vm = self.face._service.view()  # the service shows the reply, so a read would be accepted
+
+        def check(value):
+            bad = self.face._service.view()
+            object.__setattr__(bad, "newer", value)
+            self.assertIsNone(self.face._auto(bad))
+            self.assertEqual(("in:pc:t-000000001", "", []), (self.face._await_turn, self.face.answerId, self.asked()))
+        each(self, [True, False, 1.0, 0.0, "0", None] + [v for v in HOSTILE_NUMBERS if not (type(v) is int and v == 0)],
+             check)
+        self.pull()
+        self.assertEqual(([_R1], _R1), (self.asked(), self.face.answerId))
+
+    def test_f5_two_rows_with_the_reply_id_are_never_read(self):
+        """FACECILA4F F5: the failed check and port._phone_entry must judge the same row; two rows with the reply id
+        (one failed) are no single answer, so nothing is read and the turn is spent."""
+        self.rig(0)
+        self.ask()
+        r = _reply(1)
+        bad = type(r)(**{**{s: getattr(r, s) for s in type(r).__slots__}, "failed": True})
+        for rows in ((r, bad), (bad, r), (r, r)):
+            with self.subTest(rows=[x.failed for x in rows]):
+                self.face._await_turn = "in:pc:t-000000001"
+                vm = self.face._service.view()
+                object.__setattr__(vm, "rows", rows)
+                self.assertIsNone(self.face._auto(vm))
+                self.assertEqual(([], None), (self.asked(), self.face._await_turn))
+
+    def test_f6_a_reply_id_that_is_no_exact_str_is_never_read(self):
+        """FACECILA4F F6: a port.Row whose entry_id is a str subclass equal to the reply id binds no turn; nothing
+        is read and the turn is kept."""
+        class Odd(str):
+            pass
+        self.rig(0)
+        self.ask()
+        r = _reply(1)
+        odd = type(r)(**{s: getattr(r, s) for s in type(r).__slots__})
+        object.__setattr__(odd, "entry_id", Odd(_R1))
+        vm = self.face._service.view()
+        object.__setattr__(vm, "rows", (odd,))
+        self.assertIsNone(self.face._auto(vm))
+        self.assertEqual(("in:pc:t-000000001", "", []), (self.face._await_turn, self.face.answerId, self.asked()))
+
     def test_f6_older_then_newest_before_a_refresh_sends_both(self):
         """ORCH-FACECILA4DFIX2 F6: showOlder then showNewest before the next refresh: both clicks are sent."""
         self.rig(40)

@@ -1166,23 +1166,33 @@ class FaceView(QObject):
         No other row is read: no older answer, no other device's answer, no row a page reset or a stale
         snapshot shows again. While this device's page is not the newest (newer > 0) nothing is decided;
         the reply is read when the newest page shows it. A failure reply spends the turn, reads nothing.
-        K77: a full newest window that no longer shows the row before the turn nor any row of the turn has
-        evicted the reply (it sits right after its input row); the turn is spent unread, a wider window never
-        reads it. A turn whose rows are shown or not logged yet stays armed."""
+        K77: a full newest window that shows no row of the turn and no longer shows its anchor has evicted the
+        reply (it sits right after its input row); the turn is spent unread, a wider window never reads it.
+        Anchor eviction is the spend proof. The anchor is the newest non-note row before the send; a send from an
+        older page or an empty history has none, so the first newest page that shows the turn's input row sets it
+        to the non-note row before that input, else to the input itself (F2).
+        Limits: a full window of newer rows that arrives before the input is logged also pushes the anchor out
+        and spends the turn - its reply is shown, not read (F1, K41 decision B). A turn with no anchor whose rows
+        no newest page showed stays armed, so a wider window can still read its reply once. A newest-page
+        snapshot cached before showOlder can still read the right reply once (F3). Only an exact int newer 0
+        decides (F4); the reply is one port.Row with the exact str id (F5, F6). A shown turn stays armed."""
         turn, newer = self._await_turn, getattr(vm, "newer", 0)
-        if turn is None or (type(newer) is int and newer > 0):
+        if turn is None or type(newer) is not int or newer != 0:  # F4: True / 1.0 are no newest page
             return None
         rid = "reply:" + turn[6:]
         rows = getattr(vm, "rows", None) or ()
-        hit = [r for r in rows if type(r) is port.Row and r.entry_id == rid]  # A4
+        hit = [r for r in rows if type(r) is port.Row and type(r.entry_id) is str and r.entry_id == rid]  # A4, F6
         if vm is self._auto_stale:
             return None
         if not hit:
             seen, window = self._vm_ids(vm), getattr(vm, "window", None)
             full = port.WINDOW_ROWS.get(window, 0) if type(window) is str else 0
-            mine = (turn, "note:" + turn[6:])
-            if (newer == 0 and type(newer) is int and full and len(seen) >= full and self._await_anchor is not None
-                    and self._await_anchor not in seen and not any(i in mine for i in seen)):
+            if turn in seen or "note:" + turn[6:] in seen:  # a shown turn stays armed
+                if self._await_anchor is None and turn in seen:  # F2: only a turn sent with no row before it
+                    # the row before the turn's input (a stale snapshot still shows it), else the input itself
+                    i = seen.index(turn)
+                    self._await_anchor = next((x for x in reversed(seen[:i]) if not x.startswith("note:")), turn)
+            elif full and len(seen) >= full and self._await_anchor is not None and self._await_anchor not in seen:
                 self._await_turn = None  # K77: the reply fell off the newest page; it is never read
             return None
         prev = self._answer_id
@@ -1190,7 +1200,8 @@ class FaceView(QObject):
         self._set_answer(rid)
         if self._c.mode == "sesli" and self._link == "ok" and self._c.state != composer.LISTENING and self.speechAvailable:
             # A1: a row that is no JARVIS answer (a failure reply) is skipped silently, no refusal the user never caused
-            if hit[0].failed is not False or type(port.validate({"name": "speak_request", "entry_id": rid}, vm)) is not port.Command:
+            # F5: exactly one row, so the failed check and port._phone_entry below judge the same row
+            if len(hit) != 1 or hit[0].failed is not False or type(port.validate({"name": "speak_request", "entry_id": rid}, vm)) is not port.Command:
                 return None
             out = self.speakEntry(rid)
             # F4: a JARVIS row in this snapshot the service no longer shows (a page command was newer): keep the turn
