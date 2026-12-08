@@ -2,6 +2,7 @@
 stop at what is left, a daily target that drains each credit before it expires, a stop at 2x it).
 Fake transports + a fake credential reader, temp roots, an injected clock; no network, no real
 ledger, never data/jarvis.db."""
+import ast
 import contextlib
 import importlib.util
 import inspect
@@ -847,6 +848,26 @@ class StaticTest(unittest.TestCase):
             body = inspect.getsource(f)
             for word in ("read_credential", "reader", "_key(", "post", "https"):
                 self.assertNotIn(word, body, f.__name__)
+
+
+    def test_clrev_f1_no_lambda_bound_to_a_name(self):
+        """CLREV-APICREDITFIX6 F1 (E731): _room's size was a lambda bound to a name; no owned script binds one."""
+        for name in ("conveyor_api.py", "api_lane_cost.py"):
+            self.assertEqual(_bound_lambdas((_SCRIPTS / name).read_text(encoding="utf-8")), [], name)
+
+    def test_neg_clrev_f1_every_binding_form_is_caught(self):
+        bad = {"plain": "f = lambda r: r", "annotated": "f: object = lambda r: r", "chained": "a = b = lambda: 0",
+               "parenthesised": "f = (lambda: 0)", "walrus": "(f := lambda: 0)", "attribute": "o.f = lambda: 0",
+               "nested": "def g():\n    def h():\n        size = lambda r: 1\n", "in class": "class C:\n    f = lambda s: 0\n"}
+        for case, src in bad.items():
+            with self.subTest(case):
+                self.assertEqual(len(_bound_lambdas(src)), 1, case)
+        self.assertEqual(_bound_lambdas("sorted(x, key=lambda k: k)\ndef s(r):\n    return 1\n"), [])
+
+
+def _bound_lambdas(src):
+    return [n.lineno for n in ast.walk(ast.parse(src))
+            if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and isinstance(n.value, ast.Lambda)]
 
 
 if __name__ == "__main__":
