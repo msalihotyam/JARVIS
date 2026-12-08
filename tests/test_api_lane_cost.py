@@ -6,8 +6,9 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from tests.adversarial import HOSTILE_NUMBERS, each
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, deep_json, each
 
 _PATH = Path(__file__).resolve().parents[1] / "scripts" / "api_lane_cost.py"
 _SPEC = importlib.util.spec_from_file_location("api_lane_cost", _PATH)
@@ -254,6 +255,76 @@ class LedgerTests(unittest.TestCase):
             p = Path(d) / "api_ledger.jsonl"
             lc.write(p, "x" * 500, meter().final(None), clock=Clock())
             self.assertEqual(len(ledger_rows(p)[0]["slice"]), lc.SLICE_MAX)
+
+
+class RoomTests(unittest.TestCase):
+    """POLISHC1: write() keeps the broker's room rule; the cap is patched, never a big file."""
+    REF, N = "0123456789abcdef", 300
+    COST = lc.Cost(1.0, {"in": 0, "out": 0, "cache_read": 0, "cache_write": 0}, HAIKU, 1.0, 1.0, None, "o1", ())
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ledger = self.root / lc.ca.LEDGER_NAME
+        pin = mock.patch.object(lc.ca, "cut_set", lambda: False)  # never the real cut switch
+        pin.start()
+        self.addCleanup(pin.stop)
+
+    def pending(self):  # one submitted batch, no final yet
+        self.ledger.write_text(json.dumps({
+            "ts": 1000.0, "usd": 1.0, "purpose": "night", "batch": self.REF, "server": "msgbatch_x",
+            "status": "batch submitted", "n": self.N, "models": {f"c{i}": HAIKU for i in range(self.N)}}) + "\n",
+            encoding="utf-8")
+        return self.ledger.read_bytes()
+
+    def row_len(self):  # bytes the overflow row takes, measured in a scratch ledger
+        p = self.root / "scratch.jsonl"
+        lc.write(p, "S", self.COST, clock=Clock())
+        return p.stat().st_size
+
+    def get(self, url, headers, body, timeout):  # a fake batch endpoint: ended, every request errored
+        if url.endswith("/results"):
+            return 200, "\n".join(json.dumps({"custom_id": f"c{i}", "result": {"type": "errored"}})
+                                  for i in range(self.N)).encode()
+        return 200, json.dumps({"processing_status": "ended"}).encode()
+
+    def test_overflow_row_keeps_the_batch_final_room(self):
+        before = self.pending()
+        cap = len(before) + self.row_len()  # the row alone fits the cap; the final would not fit after it
+        with mock.patch.object(lc.ca, "LEDGER_MAX_BYTES", cap):
+            with self.assertRaisesRegex(lc.ca.ApiRefused, "no room"):
+                lc.write(self.ledger, "S", self.COST, clock=Clock())
+            self.assertEqual(self.ledger.read_bytes(), before)
+            got = lc.ca.collect(self.REF, root=self.root, clock=Clock(2000.0),
+                                reader=lambda: "sk-ant-TESTONLY", get=self.get)
+            self.assertEqual(got["status"], "settled")
+            self.assertLessEqual(self.ledger.stat().st_size, cap)
+        last = lc.ca.read_ledger(self.ledger)[-1]
+        self.assertEqual((last["batch"], last["final"], last["status"]), (self.REF, True, "batch settled"))
+
+    def test_settled_batch_frees_its_room(self):
+        before = self.pending()
+        with open(self.ledger, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": 1000.0, "usd": 0.0, "release": 1.0, "purpose": "night",
+                                "batch": self.REF, "status": "batch settled", "final": True}) + "\n")
+        with mock.patch.object(lc.ca, "LEDGER_MAX_BYTES", len(before) + 4096):
+            self.assertTrue(lc.write(self.ledger, "S", self.COST, clock=Clock()))
+        self.assertEqual(ledger_rows(self.ledger)[-1]["session"], "o1")
+
+    def test_hostile_ledger_rows_refuse_typed(self):
+        # untrusted rows: written (unreadable ledger, as on main) or a typed refusal, never a traceback
+        bad = [*HOSTILE_JSON, deep_json(), '{"ts": 1, "usd": 1e400}', json.dumps(
+            {"ts": 1, "usd": 0.0, "batch": self.REF, "server": "x", "models": json.loads(deep_json(900))})]
+
+        def check(line):
+            self.ledger.write_text(line + "\n", encoding="utf-8")
+            before = self.ledger.read_bytes()
+            try:
+                self.assertTrue(lc.write(self.ledger, "S", self.COST, clock=Clock()))
+            except lc.ca.ApiRefused:
+                self.assertEqual(self.ledger.read_bytes(), before)
+        each(self, bad, check)
 
 
 class StaticTests(unittest.TestCase):

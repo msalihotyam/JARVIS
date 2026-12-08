@@ -160,7 +160,8 @@ class Meter:
 
 
 def write(ledger, slice_id, cost, *, clock=time.time):
-    """Append the session's one overflow row to the broker ledger; False when it is already there."""
+    """Append the session's one overflow row to the broker ledger; False when it is already there.
+    ca.ApiRefused (nothing written) when the row would take the room a pending batch final needs."""
     ledger = Path(ledger)
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with ca._locked(ledger.with_name(ledger.name + ".lock")):
@@ -173,9 +174,12 @@ def write(ledger, slice_id, cost, *, clock=time.time):
         # APICREDITFIX7 F5: the reader's per-field bound; a larger charge books the bound (it stops all spend)
         usd = _money(cost.usd)
         usd = ca.LEDGER_MAX_USD if usd is None else min(usd, ca.LEDGER_MAX_USD)
-        ca._append(ledger, {"ts": clock(), "purpose": PURPOSE, "status": PURPOSE,  # past the byte cap: refused
-                            "slice": ca.scrub(str(slice_id))[:SLICE_MAX], "session": cost.session,
-                            "model": cost.model, **cost.tokens, "usd": usd,
-                            "measured_usd": cost.measured_usd, "reported_usd": cost.reported_usd,
-                            "seconds": cost.seconds, "flags": list(cost.flags)})
+        row = {"ts": clock(), "purpose": PURPOSE, "status": PURPOSE,
+               "slice": ca.scrub(str(slice_id))[:SLICE_MAX], "session": cost.session,
+               "model": cost.model, **cost.tokens, "usd": usd,
+               "measured_usd": cost.measured_usd, "reported_usd": cost.reported_usd,
+               "seconds": cost.seconds, "flags": list(cost.flags)}
+        # POLISHC1: the broker's room rule, so this row never eats a pending batch final's room (refused, unwritten)
+        ca._room(ledger, row, rows)
+        ca._append(ledger, row)  # past the byte cap: refused
     return True

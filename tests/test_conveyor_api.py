@@ -211,7 +211,7 @@ class ApiBrokerTest(unittest.TestCase):
         self.assertEqual((h["model"], h["in"], h["out"], h["usd"]), (HAIKU, 10**6, 10**6, 0.6))
         self.assertEqual((s["model"], s["usd"], len(s["purpose"])), (SONNET, 0.022, 80))
         self.assertEqual(set(h), {"ts", "purpose", "model", "in", "out", "usd", "status", "release"})
-        self.assertEqual((h["ts"], rh["ts"]), (T0, T0))  # APICREDITFIX6: settle records "at"
+        self.assertEqual((h["ts"], rh["ts"]), (T0, T0))  # settle ts is the clock; only a batch final has "at"
         self.assertGreater(rh["usd"], 0)
         self.assertEqual((h["release"], s["release"]), (rh["usd"], rs["usd"]))  # reserve released
 
