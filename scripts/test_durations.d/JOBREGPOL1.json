@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_job_registry_pol.SupplementaryVariationSelectorTests": 1.0}}
+{"version": 1, "classes": {"tests.test_job_registry_pol.SupplementaryVariationSelectorTests": 1.0, "tests.test_job_registry_pol.IsolationTests": 1.0}}
