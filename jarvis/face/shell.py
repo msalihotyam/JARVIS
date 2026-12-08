@@ -107,6 +107,7 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         work_areas, scale = screens()
     face = view.FaceView(service, clock, engine, wall=wall)
     engine.rootContext().setContextProperty("face", face)
+    face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
     engine.load(QML)
     roots = engine.rootObjects()
     if not roots:
@@ -203,6 +204,49 @@ def shots_target(directory, name):
         return None
     target = (base / f"{name}.png").resolve()
     return target if target.parent == base else None
+
+
+def export_file(path, text, root=ROOT, home=None):
+    """FACEEXPORT1: write text to the file the save dialog picked; the dialog already asked about overwriting.
+
+    Returns "kaydedildi" or a refusal reason. UNC, ADS, reserved names, folders and anything under the repo
+    root, data or ~/.jarvis are refused; a tmp file in the same folder is moved over the target."""
+    try:
+        if type(text) is not str:
+            return "export_bad_text"
+        raw = path if type(path) is str else ""
+        drive = 2 if raw[1:2] == ":" and raw[:1].isascii() and raw[:1].isalpha() else 0
+        if (not drive or "\x00" in raw or raw.replace("/", "\\").startswith(("\\\\", "\\??\\"))
+                or ":" in raw[drive:]):
+            return "export_bad_path"
+        target = Path(raw).resolve()
+        if str(target).replace("/", "\\").startswith("\\\\") or not target.name:
+            return "export_bad_path"
+        if any(_bad(part) for part in Path(raw).parts[1:] + target.parts[1:]):
+            return "export_bad_path"
+        home = Path.home() if home is None else Path(home)
+        for guard in (Path(root), Path(root) / "data", home / ".jarvis"):
+            guard = guard.resolve()
+            if target == guard or guard in target.parents:
+                return "export_protected"
+        if target.is_dir() or not target.parent.is_dir():
+            return "export_not_a_file"
+        tmp = target.with_name(target.name + ".export-tmp")
+        try:
+            with open(tmp, "xb") as handle:
+                handle.write(text.encode("utf-8"))
+            tmp.replace(target)
+        except FileExistsError:                         # not ours: never removed
+            return "export_busy"
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return "export_write_failed"
+        return "kaydedildi"
+    except Exception:
+        return "internal"
 
 
 def main(argv=None) -> int:

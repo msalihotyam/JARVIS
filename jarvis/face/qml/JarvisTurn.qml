@@ -16,6 +16,21 @@ Item {
     readonly property var card: pick(face.cards, cardId)
     readonly property var notice: pick(face.notices, entryId)
     implicitHeight: content.height
+    readonly property var tables: {             // FACEEXPORT1: the shown table blocks' indexes, one CSV button each
+        const out = []
+        const list = turn.blocks
+        if (list !== null && typeof list === "object" && typeof list.length === "number")
+            for (let i = 0; i < list.length; i++)
+                if (list[i] !== null && typeof list[i] === "object" && list[i].t === "table")
+                    out.push(i)
+        return out
+    }
+
+    function exportAsk(blockIndex) {            // the save dialog lives in the window; this file opens no file
+        const w = turn.Window.window
+        if (w !== null && w !== undefined && typeof w.openExport === "function")
+            w.openExport(turn.entryId, blockIndex)
+    }
 
     function pick(map, key) {                   // a map that is not an object, or a missing key, reads as none
         return map !== null && typeof map === "object" && typeof key === "string" && key !== ""
@@ -108,6 +123,25 @@ Item {
                 icon: "copy"
                 label: qsTr("Kopyala")
                 onActivated: face.copyText(turn.entryId)
+            }
+            TextButton {
+                objectName: "exportButton"
+                visible: face.exportAvailable === true  // FACEEXPORT1: the local or a loopback window only
+                hitMin: turn.hitMin
+                label: qsTr("Dışa aktar")
+                onActivated: turn.exportAsk(-1)
+            }
+            Repeater {
+                objectName: "exportTables"
+                model: face.exportAvailable === true ? turn.tables : []
+                TextButton {
+                    required property int index
+                    required property int modelData
+                    objectName: "exportTableButton"
+                    hitMin: turn.hitMin
+                    label: qsTr("Tablo %1 CSV").arg(index + 1)
+                    onActivated: turn.exportAsk(modelData)
+                }
             }
             TextButton {
                 objectName: "collapseButton"

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 
 // FACESHELL2: the window shell. Three fixed states (ring, reader, full) whose rects come from
 // Python (geometry.rect); no manual resizing; it hosts components and holds no conversation logic.
@@ -219,5 +220,24 @@ Window {
                 width: win.bar
             }
         }
+    }
+
+    // FACEEXPORT1: a JARVIS turn asks for the one save dialog; it is created at load and opened only here
+    function openExport(entryId, blockIndex) {
+        if (face.exportAvailable !== true)
+            return
+        exportDialog.entryId = entryId
+        exportDialog.blockIndex = blockIndex
+        exportDialog.nameFilters = blockIndex < 0 ? ["Markdown (*.md)"] : ["CSV (*.csv)"]
+        exportDialog.open()
+    }
+    FileDialog {                                    // overwriting is confirmed by the dialog itself
+        id: exportDialog
+        objectName: "exportDialog"
+        property string entryId
+        property int blockIndex: -1
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["Markdown (*.md)"]
+        onAccepted: win.notice = face.exportSave(entryId, blockIndex, selectedFile.toString())
     }
 }

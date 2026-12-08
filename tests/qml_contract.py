@@ -109,4 +109,10 @@ def check_file(path) -> list[Finding]:
             text = source.read()
     except (OSError, ValueError, TypeError) as error:
         return [Finding("READ", 0, str(error))]
-    return check(text)
+    return exempt(str(path).replace("\\", "/").rsplit("/", 1)[-1], check(text))
+
+
+def exempt(name, findings) -> list[Finding]:
+    """FACEEXPORT1: FaceWindow.qml alone may import QtQuick.Dialogs (its one save dialog)."""
+    return [finding for finding in findings
+            if not (name == "FaceWindow.qml" and finding.rule == "ACCESS" and "QtQuick.Dialogs" in finding.detail)]

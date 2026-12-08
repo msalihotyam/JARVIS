@@ -123,7 +123,8 @@ OUTBOX_IMPORTS = {"re", "threading", "time"}
 NET_SERVER_IMPORTS = {"hashlib", "ipaddress", "socket", "threading", "time"}  # FACENET1: what net_server.py uses
 NET_SERVER_FACE_NAMES = {"devices", "port", "wire"}
 # FACEVIEW1 the window's one QML adapter: QtCore plus four pure face siblings, nothing else.
-VIEW_IMPORTS = {"math", "PySide6.QtCore", "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
+VIEW_IMPORTS = {"csv", "io", "math", "PySide6.QtCore",  # FACEEXPORT1: csv + io build the table export
+                "jarvis.face.composer", "jarvis.face.md_blocks", "jarvis.face.port",
                 "jarvis.face.tokens", "jarvis.face.status_word", "jarvis.face.board_view", "jarvis.face.remaining",
                 "jarvis.face.topics_view", "jarvis.face.card_view", "jarvis.face.notice_view",
                 "jarvis.face.pair_form", "jarvis.face.pair_show", "jarvis.face.dict_bind",
@@ -323,7 +324,7 @@ class StaticTests(unittest.TestCase):
 
     def test_view_import_allowance_is_exact_and_scoped(self) -> None:  # FACEVIEW1
         used = dict(_imports((FACE / "view.py").read_text(encoding="utf-8")))
-        self.assertEqual(set(used), {"math", "PySide6.QtCore", "jarvis.face"})
+        self.assertEqual(set(used), {"csv", "io", "math", "PySide6.QtCore", "jarvis.face"})  # FACEEXPORT1
         self.assertEqual(used["jarvis.face"], VIEW_FACE_NAMES)
         for module in ("socket", "subprocess", "os", "PySide6.QtWidgets", "PySide6.QtNetwork", "PySide6.QtGui",
                        "PySide6.QtMultimedia", "jarvis.face.net_server", "jarvis.face.wire"):
@@ -333,7 +334,7 @@ class StaticTests(unittest.TestCase):
         for file in FACE.glob("*.py"):  # the extra modules stay refused for every other face file
             if file.name == "view.py":
                 continue
-            for module in sorted(extra):
+            for module in sorted(extra - ({"csv"} if file.name == "md_blocks.py" else set())):  # STUDIOCSV1 row
                 if module == "PySide6.QtCore" and file.name == "capture.py":
                     names = {"QObject"}  # capture.py holds its own exact QtCore pair
                 else:
@@ -907,7 +908,12 @@ class StaticTests(unittest.TestCase):
                  r"QtWebSockets|WebSocket|https?://|jarvis\.db|import \"\.\./|bridge\."
         for path in (FACE / "qml").glob("*.qml"):
             with self.subTest(file=path.name):
-                self.assertNotRegex(path.read_text(encoding="utf-8"), banned)
+                text = path.read_text(encoding="utf-8")
+                if path.name == "FaceWindow.qml":       # FACEEXPORT1: the one save dialog, nothing else
+                    self.assertEqual(1, len(re.findall(r"\bFileDialog\s*\{", text)))
+                    self.assertIn('objectName: "exportDialog"', text)
+                    text = re.sub(r"\bFileDialog\b", "", text)
+                self.assertNotRegex(text, banned)
 
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():
