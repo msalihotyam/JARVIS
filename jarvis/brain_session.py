@@ -7,7 +7,8 @@ through an injected runner; nothing in the running app imports it, and it
 has no default runner, so it can never spawn a real process by itself.
 A build makes one empty folder, the CLI cwd (``CWD_NAME`` in the temp dir).
 A build reads one file, the versioned persona (``PERSONA_PATH``), and passes
-it with ``--append-system-prompt``; missing, oversized or non-UTF-8 refuses.
+only its path with ``--append-system-prompt-file`` (the text never enters
+argv); missing, oversized or non-UTF-8 refuses.
 
 Every public call returns a value: a result or ``Refused`` / ``Failure``
 with an ASCII code. No exception escapes and no input is echoed.
@@ -160,7 +161,8 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
         "--disable-slash-commands", "--no-chrome", *session,
         "--max-turns", str(turns), "--max-budget-usd", f"{float(budget):.4f}", "--model", model,
         # append form: the CLI keeps its own system prompt, the persona only adds tone and address
-        "--append-system-prompt", persona,
+        # file form (N5PERSONA1ARGV): only the constant absolute path is an argv item, never the text
+        "--append-system-prompt-file", persona,
     ]
     if effort is not None:
         argv += ["--effort", effort]
@@ -255,7 +257,9 @@ def _root(value: Any) -> Path:
 
 
 def _persona() -> str:
-    """The persona text, read once per build: bounded read, exact byte cap, strict UTF-8."""
+    """The persona file's path, after its text is checked once per build: bounded read, exact byte cap, strict UTF-8.
+
+    Only the constant path goes to argv; the CLI reads the file itself, so no persona text is ever an argv item."""
     try:
         with open(PERSONA_PATH, "rb") as handle:
             data = handle.read(MAX_PERSONA_BYTES + 1)
@@ -267,9 +271,9 @@ def _persona() -> str:
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise _Refuse("persona_invalid") from None
-    if not text.strip() or "\x00" in text:  # an empty or NUL-bearing argv value is not a persona
+    if not text.strip(" \t\r\n\v\f﻿​") or "\x00" in text:  # empty, BOM/ZWSP-only or NUL: not a persona
         raise _Refuse("persona_invalid")
-    return text
+    return str(PERSONA_PATH)
 
 
 def _env(environ: Any) -> dict[str, str]:

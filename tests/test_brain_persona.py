@@ -1,4 +1,4 @@
-"""N5PERSONA1: the brain persona is one versioned Turkish file, passed as the appended system prompt."""
+"""N5PERSONA1: the brain persona is one versioned Turkish file; the CLI reads it, argv carries only its path."""
 
 import builtins
 import re
@@ -13,12 +13,21 @@ from jarvis import brain_session as bs
 from tests.adversarial import each
 from tests.test_brain_session_pin import GOLDEN, TMP
 
-FLAG = "--append-system-prompt"
+FLAG = "--append-system-prompt-file"
 PROTECTED = ("jarvis.db", ".jarvis", ".env", "talk")
 
 
 def persona_bytes():
     return bs.PERSONA_PATH.read_bytes()
+
+
+def windows(text, n=3):
+    """Every n-char run of the text: an argv item holding one of these may be carrying persona text."""
+    return {text[i:i + n] for i in range(len(text) - n + 1)}
+
+
+def in_argv(argv, text):
+    return {w for w in windows(text) if any(w in item for item in argv)}
 
 
 # Singular "sen" pronoun forms; the verb suffix -sin/-sın is not checked (it collides with olsun, kalsın).
@@ -77,13 +86,41 @@ class Base(unittest.TestCase):
                                 tool_server_command=str(self.tmp / "python.exe"), **over)
         return bs.build(config, {"SYSTEMROOT": "C:\\Windows"})
 
+    def use(self, data):
+        path = self.tmp / "persona.md"
+        if data is not None:
+            path.write_bytes(data)
+        return mock.patch.object(bs, "PERSONA_PATH", path)
+
 
 class PersonaArgvTest(Base):
     def test_argv_carries_persona_once_in_append_form(self):
         argv = list(self.build().argv)
         self.assertEqual(argv.count(FLAG), 1)
         self.assertNotIn("--system-prompt", argv)
-        self.assertEqual(argv[argv.index(FLAG) + 1], persona_bytes().decode("utf-8"))
+        self.assertNotIn("--append-system-prompt", argv)
+        self.assertNotIn("--system-prompt-file", argv)
+        self.assertEqual(argv[argv.index(FLAG) + 1], str(bs.PERSONA_PATH))
+        self.assertTrue(Path(argv[argv.index(FLAG) + 1]).is_absolute())  # the CLI runs in an empty temp cwd
+
+    def test_argv_does_not_depend_on_the_persona_text(self):
+        # Some persona trigrams also occur in flags, tool names and the TEMP path, so the check is differential:
+        # the same path with neutral text gives the same argv, so no persona window comes from the text.
+        text = persona_bytes().decode("utf-8")
+        with self.use(persona_bytes()):
+            real = list(self.build().argv)
+        with self.use("ı".encode("utf-8") * 100):
+            neutral = list(self.build().argv)
+        self.assertEqual(real, neutral)
+        self.assertEqual(in_argv(real, text) - in_argv(neutral, text), set())
+        self.assertFalse(any("\n" in item for item in real))
+
+    def test_canary_persona_leaves_no_window_in_argv(self):
+        canary = "ĞÜŞ İÖÇ ğüş ıöç ₺§¶ «ĞĞĞ»\nikinci satır: Ç-Ö-Ü\n"  # every window holds a char no flag or path has
+        with self.use(canary.encode("utf-8")):
+            argv = list(self.build().argv)
+        self.assertEqual(in_argv(argv, canary), set())
+        self.assertEqual(argv[argv.index(FLAG) + 1], str(self.tmp / "persona.md"))
 
     def test_rest_of_argv_unchanged(self):
         argv = list(self.build().argv)
@@ -120,12 +157,6 @@ class PersonaArgvTest(Base):
 
 
 class PersonaRefusalTest(Base):
-    def use(self, data):
-        path = self.tmp / "persona.md"
-        if data is not None:
-            path.write_bytes(data)
-        return mock.patch.object(bs, "PERSONA_PATH", path)
-
     def test_bad_file_refuses_with_typed_reason(self):
         cases = [
             (None, "persona_missing"),
@@ -137,6 +168,9 @@ class PersonaRefusalTest(Base):
             (b"", "persona_invalid"),
             (b" \r\n\t", "persona_invalid"),
             (b"siz\x00", "persona_invalid"),
+            (b"\xef\xbb\xbf", "persona_invalid"),  # BOM only
+            (b"\xef\xbb\xbf \r\n", "persona_invalid"),
+            ("​​".encode("utf-8"), "persona_invalid"),  # zero-width space only
         ]
 
         def check(case):
@@ -154,10 +188,24 @@ class PersonaRefusalTest(Base):
         data = b"a" * bs.MAX_PERSONA_BYTES
         with self.use(data):
             argv = self.build().argv
-        self.assertEqual(argv[argv.index(FLAG) + 1], data.decode("ascii"))
+        self.assertEqual(argv[argv.index(FLAG) + 1], str(self.tmp / "persona.md"))
+        self.assertEqual(Path(argv[argv.index(FLAG) + 1]).read_bytes(), data)
 
     def test_resume_also_refuses(self):
-        with self.use(None):
+        cases = [(None, "persona_missing"), (b"a" * (bs.MAX_PERSONA_BYTES + 1), "persona_too_large"),
+                 (b"\xff", "persona_invalid"), (b" \t", "persona_invalid"), (b"a\x00", "persona_invalid"),
+                 (b"\xed\xa0\x80", "persona_invalid"), (b"\xef\xbb\xbf", "persona_invalid")]
+
+        def check(case):
+            data, code = case
+            with self.use(data):
+                self.assertEqual(bs.resume(bs.BrainConfig(command=str(self.tmp / "claude.exe"),
+                                                          root=str(self.tmp / "repo"), model="opus", resumable=True,
+                                                          tool_server_command=str(self.tmp / "python.exe")),
+                                           "sess-1", {}), bs.Refused(code))
+
+        each(self, cases, check)
+        with mock.patch.object(bs, "PERSONA_PATH", self.tmp / "repo"):  # a directory in place of the file
             self.assertEqual(bs.resume(bs.BrainConfig(command=str(self.tmp / "claude.exe"),
                                                       root=str(self.tmp / "repo"), model="opus", resumable=True,
                                                       tool_server_command=str(self.tmp / "python.exe")),
