@@ -1,6 +1,7 @@
 """TALKCORE1: the PC conversation core over fake raw ports (no app, no network)."""
 
 import ast
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,12 +100,12 @@ class World:
             return got
         return call
 
-    def core(self, max_pc=4, budget=40):
+    def core(self, max_pc=4, budget=40, lane=None, lock=None):
         raw = lambda target, *names: SimpleNamespace(**{n: self._port(target, n) for n in names})  # noqa: E731
         view = SimpleNamespace(show=self.shown.append)
         ports = tb.wrap(raw(self.inbox, "take", "ack"), raw(self.log, "append", "get", "read"),
                         raw(self.brain, "ask"), raw(view, "show"), raw(self.clock, "now"))
-        return tc.start(ports, tb.config(max_pc, budget))
+        return tc.start(ports, tb.config(max_pc, budget), lane, lock)
 
     def keys(self, prefix):
         return [x["key"] for x in self.log.lines if x["key"].startswith(prefix)]
@@ -309,11 +310,11 @@ class PendingAnswerTests(unittest.TestCase):
         self.assertEqual((core.pending, w.inbox.items), ({}, []))
 
     def test_in_append_unknown_without_budget_for_its_get_holds_the_key(self):
-        # budget 17, max_pc 4: clock+read+take 3, two good turns 5 each, a refused item 2,
-        # so the in-line append of "t" leaves 1 unit: its get is not afforded
+        # budget 19, max_pc 4: clock+read+take 3, two good turns 6 each (E1TURNCLOCK1: the clock
+        # after the ask), a refused item 2, so the in-line append of "t" leaves 1 unit: its get is not afforded
         w = World(text("g1", "q1"), text("g2", "q2"), {"id": 7, "kind": "text", "text": "x"}, text("t", "q3"))
         w.log.append = once(w.log.append, "in:pc:t", "unknown")
-        core = w.core(max_pc=4, budget=17)
+        core = w.core(max_pc=4, budget=19)
         self.assertEqual(core.step()["held"], ["in:pc:t"])
         self.assertEqual(len(w.inbox.items), 1)
         core.step()
@@ -360,6 +361,74 @@ class BudgetTests(unittest.TestCase):
         core = w.core(max_pc=1, budget=10)
         core.step()
         self.assertEqual(len(w.shown), 1)
+
+
+def timed(*items, took=None, after=None, fail=()):
+    """A World whose clock moves only while the brain thinks (took: seconds per question, else 7);
+    after, when set, becomes the raw clock once an ask returns."""
+    w = World(*items, fail=fail)
+    w.clock.now = lambda: w.clock.t
+    real, took = w.brain.ask, took or {}
+
+    def ask(q, entry=""):
+        w.clock.t += took.get(q, 7)
+        if after is not None:
+            w.clock.now = after
+        return real(q, entry=entry)
+    w.brain.ask = ask
+    return w
+
+
+class ClockAfterAskTests(unittest.TestCase):
+    """E1TURNCLOCK1: the reply / failed line carries a tick read after the ask; the rest keep the step tick."""
+
+    def times(self, w):
+        return {x["key"]: x["time"] for x in w.log.lines}
+
+    def test_reply_and_failed_lines_carry_the_ask_duration(self):
+        for kind, fail in (("reply", ()), ("failed", {"soru"})):
+            with self.subTest(kind):
+                w = timed(text("a1", "soru"), fail=fail)
+                w.core().step()
+                t = self.times(w)
+                self.assertEqual((w.log.get("reply:a1")["kind"], t["reply:a1"] - t["in:pc:a1"]), (kind, 7000))
+
+    def test_bad_clock_after_the_ask_keeps_the_step_tick(self):
+        for label, after in (("backwards", lambda: 1), ("raises", lambda: 1 / 0), ("nan", lambda: float("nan")),
+                             ("bool", lambda: True)):
+            with self.subTest(label):
+                w = timed(text("a1", "soru"), after=after)
+                w.core().step()
+                t = self.times(w)
+                self.assertEqual((w.log.get("reply:a1")["kind"], t["reply:a1"]), ("reply", t["in:pc:a1"]))
+                self.assertEqual(w.inbox.items, [])
+
+    def test_in_and_refused_lines_keep_the_step_tick(self):
+        w = timed({"id": 7, "kind": "text", "text": "x"}, text("a1", "s1"), text("a2", "s2"),
+                  {"id": "r1", "kind": "retry", "text": "a1"})
+        w.core().step()
+        t = self.times(w)
+        step = t["in:pc:a1"]
+        self.assertEqual({k: v for k, v in t.items() if v == step},
+                         {k: step for k in t if k.startswith("in:pc:") or k == "reply:r1"})
+        self.assertEqual(w.log.get("reply:r1")["kind"], "refused")
+        self.assertEqual((t["reply:a1"] - step, t["reply:a2"] - step), (7000, 14000))
+
+    def test_lane_turn_carries_the_fresh_tick_and_turn_order_holds(self):
+        w, handed = timed(text("a1", "uzun"), took={"uzun": 50, "kisa": 2}), []
+        core = w.core(lane=handed.append, lock=threading.Lock())
+        core.step()
+        w.inbox.items.append(text("a2", "kisa"))
+        w.clock.t += 1
+        core.step()
+        self.assertEqual(handed, ["in:pc:a1", "in:pc:a2"])
+        with core.lock:  # a2 finishes first: completion order differs from input order
+            self.assertEqual((core.turn("in:pc:a2"), core.turn("in:pc:a1")), (True, True))
+        t = self.times(w)
+        self.assertEqual((t["in:pc:a2"] - t["in:pc:a1"], t["reply:a2"] - t["in:pc:a2"]), (1000, 2000))
+        self.assertEqual(t["reply:a1"] - t["in:pc:a1"], 53000)  # the wait behind a2 and its own ask
+        self.assertEqual([x["id"] for x in core.model()["turns"]], ["a1", "a2"])
+        self.assertEqual(w.inbox.items, [])
 
 
 def scenario(at=None, mode=None):

@@ -1,8 +1,8 @@
 """PC konuşma çekirdeği: the smallest text conversation loop from the PC window.
 
 One step: clock -> one log read -> held keys -> PC items -> keyed "in:pc:<id>"
-line -> brain asked once (only when "reply:<id>" is absent) -> keyed reply
-line -> ack -> view model. The core sees only the records of jarvis.talk_boundary
+line -> brain asked once (only when "reply:<id>" is absent) -> clock -> keyed
+reply line -> ack -> view model. The core sees only the records of jarvis.talk_boundary
 and does no shape checks of its own. Every port call first spends one unit of
 the step budget; the last unit is kept for the view. A restart is a new Core:
 its first read rebuilds the state.
@@ -171,10 +171,10 @@ class Core:
             question = target.text
         # K44: the entry is this turn's view Row.entry_id ("in:pc:<id>"); it only rides to the brain runtime.
         entry = stored.key  # TGMEDIAINDEX1: a phone turn's photo is bound to this same key
-        # ask + reply append + its get + ack + view: within one Core an answer is never dropped
+        # ask + clock + reply append + its get + ack + view: within one Core an answer is never dropped
         if self.lane is None:
-            got = self._call(self.p.brain.ask, question, need=5, entry=entry)
-        elif self.left < 5:
+            got = self._call(self.p.brain.ask, question, need=6, entry=entry)
+        elif self.left < 6:
             got = NO_BUDGET
         else:
             left = self.left - 1
@@ -186,10 +186,14 @@ class Core:
                 self.left = left  # the worker's steps reset the shared budget meanwhile
         if got is NO_BUDGET:
             return
+        # E1TURNCLOCK1: reply.time - in.time is the ask's duration; the ask's need=6 affords this call.
+        # The boundary clock never runs backwards (else UNKNOWN), so a bad read keeps the step tick.
+        tick = self._call(self.p.clock.now, need=5)
+        when = self.now if tick is UNKNOWN else tick.now
         if got is UNKNOWN or got.refused:
-            line = LogLine(rkey, "failed", FAILED_TEXT, self.now)
+            line = LogLine(rkey, "failed", FAILED_TEXT, when)
         else:
-            line = LogLine(rkey, "reply", got.text, self.now)
+            line = LogLine(rkey, "reply", got.text, when)
         self.pending[rkey] = line  # released by step() once the key holds a line; EXISTS: stored one wins
         self._write(line)
 
