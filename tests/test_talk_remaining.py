@@ -15,7 +15,7 @@ from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT,
 NOW = 1_780_000_000
 OLD = b'{"old":true}\n'
 REMOVED = set(range(0x00, 0x20)) | set(range(0x7F, 0xA0)) | set(range(0x202A, 0x202F)) \
-    | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x200B, 0x200C, 0x200D, 0xFEFF}
+    | set(range(0x2066, 0x206A)) | {0x200E, 0x200F, 0x200B, 0x200C, 0x200D, 0xFEFF, 0x061C}
 
 
 class StrSub(str):
@@ -120,6 +120,7 @@ class CleanTests(_Dir):
     """A3, N5."""
 
     def test_clean_rules(self):
+        self.assertEqual(tr.clean("a؜b"), "ab")  # F6: ARABIC LETTER MARK is a bidi control
         self.assertEqual(tr.clean("  a‮\x00b\r\n\tc   d​﻿ \x85 "), "ab c d")
         self.assertEqual(tr.clean("x⁦y⁩‎z‏"), "xyz")
         self.assertEqual(tr.clean("a\x1b[31mb\x7f"), "a[31mb")
@@ -430,7 +431,7 @@ class StaticTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 names.add((node.module or "").split(".")[0])
         self.assertLessEqual(names, {"json", "math", "os", "re", "secrets", "time", "collections", "dataclasses",
-                                     "pathlib"})
+                                     "pathlib", "msvcrt", "fcntl"})
 
     def test_no_forbidden_names(self):
         for word in ("rmtree", "subprocess", "socket", "urllib", "environ", "getenv", "project_folders",
@@ -447,6 +448,82 @@ class StaticTests(unittest.TestCase):
         for rec in (tr.Written(1), tr.Refused("x")):
             with self.assertRaises(Exception):
                 rec.reason = "y"
+
+
+class LockTests(_Dir):
+    """REMAININGADD1FIX2 F1 (the cross-process lock) and F4 (a link at remaining.json)."""
+
+    def hold(self, folder=None):
+        fd = os.open((folder or self.state) / tr.LOCK_NAME, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+        tr._os_lock(fd)
+
+        def release():
+            tr._os_lock(fd, unlock=True)
+            os.close(fd)
+        return release
+
+    def fresh(self, name):
+        folder = self.base / name / "talk" / "state"
+        folder.mkdir(parents=True)
+        return folder
+
+    def junction(self):
+        make = getattr(__import__("_winapi") if os.name == "nt" else None, "CreateJunction", None)
+        if make is None:
+            self.skipTest("no junctions here")
+        return make
+
+    def test_busy_after_the_bounded_wait_then_free(self):
+        sleeps, calls = [], []
+        release = self.hold()
+        with mock.patch.object(tr, "time", mock.Mock(sleep=sleeps.append)):
+            self.assertEqual(tr.Refused("busy"), tr.with_lock(str(self.state), lambda: calls.append(1)))
+        self.assertEqual(([], [tr._LOCK_WAIT_SECONDS] * (tr._LOCK_TRIES - 1)), (calls, sleeps))
+        release()
+        self.assertEqual("ok", tr.with_lock(str(self.state), lambda: "ok"))
+        self.assertEqual(tr.Refused("path"), tr.with_lock("talk\\state", lambda: calls.append(1)))
+        self.assertEqual([], calls)
+
+    def test_a_raising_action_is_io_and_the_lock_is_released(self):
+        def boom():
+            raise RuntimeError("x")
+        self.assertEqual(tr.Refused("io"), tr.with_lock(str(self.state), boom))
+        sleeps = []
+        with mock.patch.object(tr, "time", mock.Mock(sleep=sleeps.append)):
+            self.assertEqual("ok", tr.with_lock(str(self.state), lambda: "ok"))
+        self.assertEqual([], sleeps)
+
+    def test_the_service_edit_is_busy_while_another_writer_holds_the_lock(self):
+        from jarvis.face import proposals
+        release = self.hold()
+        self.addCleanup(release)
+        with mock.patch.object(tr, "time", mock.Mock(sleep=lambda s: None)):
+            self.assertEqual(proposals.Refused("busy"), proposals.add(str(self.state), "x", NOW))
+        self.assertFalse(self.target.exists())
+
+    def test_a_junction_at_the_lock_path_is_refused(self):
+        make, calls = self.junction(), []
+        state, other = self.fresh("a"), self.base / "other"
+        other.mkdir()
+        make(str(other), str(state / tr.LOCK_NAME))
+        self.assertEqual(tr.Refused("io"), tr.with_lock(str(state), lambda: calls.append(1)))
+        self.assertEqual([], calls)
+
+    def test_f4_a_link_at_remaining_json_is_list_corrupt(self):
+        make = self.junction()
+        state, gone = self.fresh("b"), self.base / "gone"
+        gone.mkdir()
+        make(str(gone), str(state / tr.NAME))
+        gone.rmdir()  # a dangling junction: never read as a missing list
+        self.assertEqual(tr.Refused("list_corrupt"), tr.read_rows(str(state)))
+        state = self.fresh("c")
+        good = self.base / "good.json"
+        good.write_bytes(b'{"v":1,"title":"Kalanlar","updated":1,"rows":[]}')
+        try:
+            os.symlink(good, state / tr.NAME)
+        except OSError:
+            return  # no symlink privilege: the junction case above still ran
+        self.assertEqual(tr.Refused("list_corrupt"), tr.read_rows(str(state)))
 
 
 if __name__ == "__main__":

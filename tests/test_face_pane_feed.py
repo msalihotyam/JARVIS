@@ -48,6 +48,7 @@ class FeedTests(unittest.TestCase):
                     arguments = valid.copy()
                     arguments[index] = bad
                     self.assertEqual(pane_feed.make(*arguments), pane_feed.Refused("argument"))
+        self.assertEqual(pane_feed.make(*valid, proposals_load=3), pane_feed.Refused("argument"))  # F7: not callable
         refusal = pane_feed.make(None, *valid[1:])
         with self.assertRaises(FrozenInstanceError):
             refusal.reason = "other"

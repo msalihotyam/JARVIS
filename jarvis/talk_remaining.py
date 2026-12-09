@@ -26,7 +26,7 @@ ROW_KEYS = frozenset({"part", "work", "status", "tone"})
 LIMITS = {"part": (1, 40), "work": (0, 160), "status": (0, 24)}
 
 _NEWLINES = re.compile("[\r\n\t\u2028\u2029]")
-_DROP = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\u200b-\u200d\ufeff]")
+_DROP = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u202a-\u202e\u2066-\u2069\u200e\u200f\u200b-\u200d\ufeff]")
 _SPACES = re.compile(" {2,}")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _SHORT = re.compile(r"~\d")
@@ -186,6 +186,79 @@ def write(state_dir, title, rows, now):
         return Refused("io")
 
 
+LOCK_NAME = NAME + ".lock"
+_LOCK_TRIES = 125  # x _LOCK_WAIT_SECONDS: a bounded wait of about 5 s, then Refused("busy")
+_LOCK_WAIT_SECONDS = 0.04
+_REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+_REGULAR = 0o100000  # S_IFREG
+_FORMAT = 0o170000  # S_IFMT
+
+
+def _os_lock(fd, unlock=False):
+    """One-byte OS lock on fd (the n6_lease pattern): raises OSError when another handle holds it."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _plain(info):
+    """A regular file that is not a link or reparse point (junction, symlink)."""
+    return info.st_mode & _FORMAT == _REGULAR and not getattr(info, "st_file_attributes", 0) & _REPARSE
+
+
+def with_lock(state_dir, action):
+    """REMAININGADD1FIX2 F1: run action() holding the cross-process lock <state_dir>/remaining.json.lock.
+
+    Every read-modify-write of remaining.json (the face's add/remove and scripts/remaining_set.py) runs
+    here, so no writer overwrites another's row. Not reentrant: action must not call with_lock again.
+    Returns action()'s result; Refused("path") for a bad folder, Refused("busy") after the bounded
+    wait, Refused("io") when the lock file is not a plain file or action raises. Never raises.
+    """
+    try:
+        folder = _directory(state_dir)
+        if folder is None:
+            return Refused("path")
+        path = folder / LOCK_NAME
+        try:
+            if not _plain(os.lstat(path)):
+                return Refused("io")
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except Exception:
+        return Refused("io")
+    try:
+        if os.fstat(fd).st_mode & _FORMAT != _REGULAR:
+            return Refused("io")
+        for attempt in range(_LOCK_TRIES):
+            try:
+                _os_lock(fd)
+                break
+            except OSError:
+                if attempt == _LOCK_TRIES - 1:
+                    return Refused("busy")
+                time.sleep(_LOCK_WAIT_SECONDS)
+        try:
+            return action()
+        except Exception:
+            return Refused("io")
+        finally:
+            try:
+                _os_lock(fd, unlock=True)
+            except OSError:
+                pass
+    except Exception:
+        return Refused("io")
+    finally:
+        os.close(fd)
+
+
 DEFAULT_TITLE = "Kalanlar"
 
 
@@ -213,6 +286,9 @@ def read_rows(state_dir):
         if folder is None or isinstance(folder, Refused):
             return Refused("path")
         try:
+            # F4: a link or junction (even a dangling one) is corrupt, never followed or read as missing
+            if not _plain(os.lstat(Path(folder) / NAME)):
+                return Refused("list_corrupt")
             with open(Path(folder) / NAME, "rb") as handle:
                 if os.fstat(handle.fileno()).st_size > MAX_BYTES:
                     return Refused("list_corrupt")

@@ -22,7 +22,7 @@ from tests.test_face_local_service import until
 from tests.test_face_net_server import req
 
 ROOT = Path(__file__).resolve().parent.parent
-BIDI = set("‪‫‬‭‮⁦⁧⁨⁩‎‏")
+BIDI = {"؜"} | set("‪‫‬‭‮⁦⁧⁨⁩‎‏")
 
 
 def stem(i):
@@ -93,7 +93,10 @@ class ViewTests(Case):
 class EditTests(Case):
     def test_a2_a6_a7_add_writes_once_and_the_pane_shows_it(self):
         run = self.boot()
+        version = lambda: wire.decode_view(run.ask(req("GET", "/view?since=0", key=run.key))[1])[1]  # noqa: E731
+        v0 = version()
         self.assertIs(type(self.local(run, "remaining_add", proposal_id=stem(7))), Command)
+        self.assertGreater(version(), v0)  # F7: the edit bumps the view version, so the pane refreshes
         row = proposals.row_for("iş 7")
         self.assertEqual({"part": "Sonraya", "work": "iş 7", "status": "", "tone": "later"}, row)
         self.assertEqual([*REMAINING["rows"], row], self.rows(run))
@@ -137,7 +140,8 @@ class EditTests(Case):
     def test_a4_a_bad_list_is_refused_and_left_byte_for_byte(self):
         run = self.boot()
         item = proposals.item_id(REMAINING["rows"][0])
-        for name, data in (("junk", b"\xff{"), ("deep", deep_json().encode("ascii")),
+        for name, data in (("junk", b"\xff{"), ("dup", b'{"v":1,"v":1,"title":"Kalanlar","updated":1,"rows":[]}'),
+("deep", deep_json().encode("ascii")),
                            ("key", json.dumps({**REMAINING, "x": 1}).encode()),
                            ("row_key", json.dumps({**REMAINING, "rows": [{**REMAINING["rows"][0], "x": 1}]}).encode()),
                            ("big", None)):
@@ -149,6 +153,25 @@ class EditTests(Case):
                     run.path.write_bytes(data)
                 self.refused(run, "list_corrupt", "remaining_add", proposal_id=stem(7))
                 self.refused(run, "list_corrupt", "remaining_remove", item_id=item)
+
+
+    def test_f5_remove_among_equal_rows_is_ambiguous(self):
+        run = self.boot()
+        a, b = REMAINING["rows"][0], {"part": "P", "work": "b", "status": "", "tone": "normal"}
+        self.assertIsInstance(talk_remaining.write(str(run.path.parent), "Kalanlar", [a, b, a], 1), talk_remaining.Written)
+        self.refused(run, "ambiguous_item", "remaining_remove", item_id=proposals.item_id(a))
+
+    def test_f7_a_writer_refusal_reaches_both_paths(self):
+        run = self.boot()
+        with mock.patch.object(talk_remaining, "write", return_value=talk_remaining.Refused("io")):
+            self.refused(run, "io", "remaining_add", proposal_id=stem(7))
+
+    def test_f7_a_hostile_summary_in_a_valid_record_is_added_clean(self):
+        text = "  çok     boşluk  " + "x" * 300 + "  "
+        run = self.boot(inbox=[(stem(1) + ".json", record("deferred", text))])
+        self.assertIs(type(self.local(run, "remaining_add", proposal_id=stem(1))), Command)
+        work = self.rows(run)[-1]["work"]
+        self.assertEqual(("çok boşluk " + "x" * 148 + "…", 160), (work, len(work)))
 
 
 class RaceTests(Case):
@@ -191,8 +214,9 @@ class NegativeTests(Case):
             self.assertNotIn("remaining_remove", text, path)
 
     def test_n2_an_unpaired_device_gets_401(self):
-        run = self.boot(inbox=[])
-        for cmd in (Command(name="remaining_add", proposal_id=stem(7)), Command(name="remaining_remove", item_id="0" * 16)):
+        run = self.boot()  # F7: real ids, a listed proposal and an existing row
+        real_item = proposals.item_id(REMAINING["rows"][0])
+        for cmd in (Command(name="remaining_add", proposal_id=stem(7)), Command(name="remaining_remove", item_id=real_item)):
             body = wire.encode_command(cmd)
             self.assertEqual(401, run.ask(req("POST", "/command", body))[0])
             self.assertEqual(401, run.ask(req("POST", "/command", body, key="A" * 43))[0])
@@ -230,11 +254,16 @@ class InboxTests(unittest.TestCase):
             self.assertLessEqual(len(proposals.newest(inbox)), 1)
 
     def test_n4_a_hostile_summary_gives_a_clean_short_row(self):
-        for text in (*(t for t in HOSTILE_TEXT if type(t) is str), "a\x00\x1b[31mb‮c⁦d\n", "ş" * 10240):
+        for text in (*(t for t in HOSTILE_TEXT if type(t) is str), "a\x00\x1b[31mb‮c⁦d\n", "ş" * 10240, "a؜b"):
             work = proposals.row_for(text)["work"]
             self.assertLessEqual(len(work), 160)
             self.assertFalse([c for c in work if c in BIDI or unicodedata.category(c) == "Cc"], repr(text[:40]))
         self.assertEqual("x" * 159 + "…", proposals.row_for("x" * 200)["work"])
+
+    def test_f3_newer_other_records_do_not_hide_deferred_ones(self):
+        newer = [(f"rec-20261202T{i:06d}-{i:08x}.json", record("decision", f"karar {i}")) for i in range(100)]
+        inbox = seed(self.folder(), [*newer, *INBOX[:3]])
+        self.assertEqual([stem(3), stem(2), stem(1)], [p["id"] for p in proposals.newest(inbox)])
 
 
 if __name__ == "__main__":

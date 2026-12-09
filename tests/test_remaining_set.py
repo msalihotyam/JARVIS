@@ -66,7 +66,7 @@ class WriteTests(_Dir):
         self.assertEqual(doc["rows"], rows)
         self.assertEqual(len(out.strip().splitlines()), 1)
         self.assertNotIn("Kalanlar dosyas", out)  # no row text on a write
-        self.assertEqual([p.name for p in self.state.iterdir()], ["remaining.json"])  # no tmp left
+        self.assertEqual(sorted(p.name for p in self.state.iterdir()), ["remaining.json", "remaining.json.lock"])  # no tmp left
 
     def test_stdin_dash(self):
         data = json.dumps({"title": "T", "rows": [row(tone="later")]}).encode("utf-8")
@@ -202,6 +202,48 @@ class StaticTests(unittest.TestCase):
         self.assertEqual({n for n in names if n.startswith("jarvis.face.")}, {"jarvis.face.remaining"})
         self.assertNotIn("project_folders", source)
         self.assertNotIn("def heartbeat", source)
+
+
+class LockTests(_Dir):
+    """REMAININGADD1FIX2 F1: the CLI and the face's add/remove share one file lock, so no row is lost."""
+
+    def cli(self, doc):
+        import subprocess
+        return subprocess.run([sys.executable, str(SCRIPT), "--root", str(self.root), "--in", self.put(doc, "cli.json")],
+                              capture_output=True, timeout=60, cwd=str(ROOT))
+
+    def test_two_processes_never_lose_a_row(self):
+        from jarvis import talk_remaining
+        from jarvis.face import proposals
+        theirs, real, seen = {"title": "Kalanlar", "rows": [row(work="cli")]}, talk_remaining.write, []
+
+        def write(*args):
+            if not seen:  # a second process writes while the service is inside its read-modify-write
+                seen.append(self.cli(theirs))
+            return real(*args)
+        with mock.patch.object(talk_remaining, "write", write):
+            self.assertEqual("written", proposals.add(str(self.state), "servis", NOW))
+        done, rows = seen[0], json.loads(self.target.read_bytes())["rows"]
+        self.assertIn(proposals.row_for("servis"), rows)
+        # never a silent overwrite: either the CLI's row is in the file or the CLI said busy and exited 1
+        self.assertEqual((1, True), (done.returncode, b"refused: busy" in done.stdout), done.stdout)
+        self.assertNotIn(row(work="cli"), rows)
+        again = self.cli(theirs)
+        self.assertEqual(0, again.returncode, again.stdout)
+        self.assertEqual([row(work="cli")], json.loads(self.target.read_bytes())["rows"])
+
+    def test_a_held_lock_is_exit_1_and_nothing_written(self):
+        from jarvis import talk_remaining as tr
+        fd = os.open(self.state / tr.LOCK_NAME, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
+        tr._os_lock(fd)
+        try:
+            with mock.patch.object(tr, "time", mock.Mock(sleep=lambda s: None)):
+                code, out = self.run_main("--in", self.put({"title": "T", "rows": [row()]}))
+        finally:
+            tr._os_lock(fd, unlock=True)
+            os.close(fd)
+        self.assertEqual((1, "refused: busy"), (code, out.strip()))
+        self.assertFalse(self.target.exists())
 
 
 if __name__ == "__main__":

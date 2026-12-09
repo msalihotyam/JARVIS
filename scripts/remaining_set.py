@@ -84,7 +84,8 @@ def _set(state, source, stdin, now):
     if type(doc) is str:
         _say(f"refused: {doc}")
         return 1
-    result = talk_remaining.write(state, doc["title"], doc["rows"], now)
+    # F1: the same cross-process lock the face's add/remove hold, so neither overwrites the other's row
+    result = talk_remaining.with_lock(state, lambda: talk_remaining.write(state, doc["title"], doc["rows"], now))
     if isinstance(result, talk_remaining.Refused):
         _say(f"refused: {result.reason}")
         return 1
