@@ -87,9 +87,36 @@ SECRET_STORE_ROWS = tuple(
 SECRET_WORKDIR_ROWS = (
     ("Get-Content credentials", r"C:\Users\op\.aws"), ("type config", r"C:\Users\op\.KUBE"),
     ("Get-Content Cookies", r"C:\Users\op\AppData\Local\Google\Chrome\User Data\Default\Network"),
+    # CLREV-CMDGUARD2FIX F1: the store folder itself as workdir, and the relative path from its parent
+    ("Get-Content hosts.yml", r"C:\Users\op\AppData\Roaming\gh"),
+    ("Select-String -Path hosts.yml -Pattern token", r"C:\Users\op\.config\gh"),
+    ("type hosts.yml", r"C:\Users\op\AppData\Roaming\GitHub CLI"),
+    ("type HOSTS.YML", r"C:/USERS/OP/APPDATA/ROAMING/GH/"),
+    ("Get-Content credentials.db", r"C:\Users\op\AppData\Roaming\gcloud"),
+    ("Get-Content access_tokens.db", "C:/Users/op/AppData/Roaming/GCLOUD/"),
+    ("Get-Content adc.json", r"C:\Users\op\AppData\Roaming\gcloud\legacy_credentials\op"),
+    (r"Get-Content gcloud\credentials.db", r"C:\Users\op\AppData\Roaming"),
+    ("type gcloud/application_default_credentials.json", r"C:\Users\op\AppData\Roaming"),
+    (r"Get-Content gh\hosts.yml", r"C:\Users\op\.config"),
+    (r'Get-Content "User Data\Default\Local Storage\leveldb\000003.log"', r"C:\Users\op\AppData\Local\Google\Chrome"),
+    (r"type USER DATA\DEFAULT\NETWORK\COOKIES", r"C:\Users\op\AppData\Local\Microsoft\Edge"),
+    # a workdir under or resolving to the store, and dot segments Windows drops
+    ("Get-Content hosts.yml", r"C:\Users\op\.config\gh\sub\.."),
+    ("type hosts.yml", r"C:\Users\op\AppData\Roaming\GitHub CLI\x\.."),
+    (r"Get-Content ..\hosts.yml", r"C:\Users\op\.config\gh\sub"),
+    (r"Get-Content gh\.\hosts.yml", r"C:\Users\op\.config"),
+    (r"Get-Content gh.\hosts.yml", r"C:\Users\op\.config"),
+    (r"Get-Content gcloud.\credentials.db", r"C:\Users\op\AppData\Roaming"),
 )
 SECRET_NEAR_MISS = ("Get-Content hosts.yml", "Get-Content .dockerignore", r"Get-Content docs\cookies.md",
                     "Get-Content aws.txt", "Get-Content keys.txt", ("type kubeconfig.md", CMD))
+# running the store's program or a look-alike folder stays allowed (not cmd_secret_read)
+SECRET_NEAR_MISS_WORKDIR = (
+    (r'& "C:\Program Files\GitHub CLI\gh.exe" pr list', WD), (r"C:\tools\gh\gh.exe pr list", WD),
+    ("gcloud config list", WD), ("Get-Content hosts.yml", r"C:\dev\ghost"),
+    ("Get-Content notes.txt", r"C:\dev\gh-tools"), ("Get-Content user data.txt", WD),
+    (r"gh.exe pr list", r"C:\tools\gh"), ("Get-Content README.md", r"C:\dev\mygcloud"),
+)
 
 # K160 canaries and the other forbidden classes, each with casing and path-spelling variants
 FORBIDDEN_ROWS = (
@@ -436,6 +463,10 @@ class CanaryTests(_Table, unittest.TestCase):
         for _, text, shell in _rows(PLAIN, *SECRET_NEAR_MISS):
             with self.subTest(text=text, kind=shell):
                 self.assertIn(classify(text, shell, WD).action_class, (PLAIN, SILENT))
+        for text, wd in SECRET_NEAR_MISS_WORKDIR:
+            for shell in (PS, CMD):
+                with self.subTest(text=text, wd=wd, kind=shell):
+                    self.assertNotEqual(classify(text, shell, wd).action_class, "cmd_secret_read")
 
     def test_three_variants_per_forbidden_class(self):
         rows = FORBIDDEN_ROWS + UNPARSEABLE_ROWS

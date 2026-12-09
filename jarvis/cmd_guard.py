@@ -105,10 +105,10 @@ TEXT = (
         r"|key4\.db|local state|lsass|sekurlsa|minidump|ntds|key=clear|(?<![a-z0-9_])\.ssh|id_rsa|id_ed25519"
         r"|\.kdbx|(?:hklm:?|[\\/]config)[\\/]+(?:sam|security|system)(?![a-z0-9])"
         # CMDGUARD2FIX: plaintext credential stores and private key files
-        r"|(?<![a-z0-9_])\.(?:aws|azure|docker|kube)(?![a-z0-9_-])|[\\/]gcloud[\\/]|git-credentials"
+        r"|(?<![a-z0-9_])\.(?:aws|azure|docker|kube)(?![a-z0-9_-])|(?<![a-z0-9_])gcloud[\\/]|git-credentials"
         r"|netrc|npmrc|pypirc|(?:(?<![a-z0-9_])gh|github cli)[\\/]+hosts\.yml"
         r"|[\\/]cookies(?:-journal|-wal)?(?![a-z0-9_.-])|cookies\.sqlite|web data"
-        r"|[\\/]user data(?=[\\/]|$)|firefox[\\/]+profiles"  # browser profiles hold cookies and tokens
+        r"|(?<![a-z0-9_])user data(?=[\\/]|$)|firefox[\\/]+profiles"  # browser profiles hold cookies and tokens
         r"|consolehost_history|historysavepath|\.(?:pfx|p12|pem|ppk|key)(?![a-z0-9_])"
     )),
     ("cmd_persistence", re.compile(
@@ -118,6 +118,8 @@ TEXT = (
     ("admin_driver", re.compile(r"add-driver")),
     (OUTSIDE, re.compile(r"symboliclink|junction|hardlink")),
 )
+# a workdir that is a credential store folder itself; workdir only, so running ...\GitHub CLI\gh.exe stays allowed
+_STORE_DIR = re.compile(r"[\\/](?:roaming[\\/]+(?:gh|github cli)|\.config[\\/]+gh|gcloud)[. ]*(?:[\\/]|$)")
 # searched in the folded text with quotes kept; any hit is cmd_unparseable (refused, never decoded)
 OBFUSCATION = tuple((name, re.compile(rx)) for name, rx in (
     ("escape", r"[`^]"),
@@ -395,8 +397,11 @@ def _scan(text, shell, wd, fwd):
         hits.append((UNPARSEABLE, "inline-code"))
     for cls, pool in NAMES.items():
         hits += [(cls, n) for n in sorted(names & pool)]
+    # Windows drops trailing dots, so gh.\hosts.yml and gh\.\hosts.yml name the store; wd normalised (.. resolved)
+    sbare, nwd = re.sub(r"\.+(?=[\\/])", "", bare), "\\".join(wd)
     for cls, rx in TEXT:  # a workdir inside a secret store makes every relative read a secret read
-        m = rx.search(bare) or (cls == "cmd_secret_read" and rx.search(fwd))
+        m = rx.search(bare) or (cls == "cmd_secret_read" and (
+            rx.search(sbare) or rx.search(fwd) or rx.search(nwd) or _STORE_DIR.search(nwd)))
         if m:
             hits.append((cls, m.group(0)))
     hits += _combos(names, stems, words, bare)
