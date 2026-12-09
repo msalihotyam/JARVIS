@@ -95,6 +95,21 @@ class ReqIdProcessTests(unittest.TestCase):
         self.assertEqual(self.ask(engine, "a"), Refused("bad_frame"))
         self.assertEqual(engine.stale_replies(), 1)
 
+    def test_rollback_to_old_worker_exit_is_bad_frame(self):  # POLISHC8: it dies on the rid instead of answering
+        engine = self.make("old-worker", timeout=LOADED_TIMEOUT)
+        self.assertEqual(self.ask(engine, "a"), Refused("bad_frame"))
+        self.assertEqual(engine.stale_replies(), 1)
+        self.assertEqual(self.ask(engine, "b"), Refused("engine_down", "bad_frame"))
+        self.assertEqual(engine.stale_replies(), 2)
+        self.assertEqual(ep.EXIT_BAD_FRAME, _load("polishc8_tts_worker", "tts_worker.py").EXIT_BAD_FRAME)
+
+    def test_crash_mid_reply_without_rid_trigger_stays_crashed(self):
+        for mode in ("mid-reply", "always-crash"):
+            with self.subTest(mode):
+                engine = self.make(mode, timeout=LOADED_TIMEOUT)
+                self.assertEqual(self.ask(engine, "a"), Refused("crashed"))
+                self.assertEqual(engine.stale_replies(), 0)
+
     def test_previous_rid_after_timeout_never_leaks(self):  # the race: a slow reply for request 1 lands in request 2
         engine = self.make("slow-stale", timeout=LOADED_TIMEOUT)
         self.assertEqual(self.ask(engine, "first"), Refused("timeout"))

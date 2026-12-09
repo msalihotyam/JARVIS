@@ -833,7 +833,7 @@ class FakeProc:
             self.send(b'{"ok": true, "text": ')
             self.send(frame({"ok": True, "text": "held", "rid": req["rid"]}))
         elif mode == "eof":
-            self.returncode = 3
+            self.returncode = 1
             self.stdout.close()
         elif mode == "early":  # replies before reading the whole request: the writer stays blocked
             self.send(frame({"ok": True, "text": "early", "rid": req["rid"]}))

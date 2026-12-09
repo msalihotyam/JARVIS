@@ -31,6 +31,7 @@ STDERR_LINE_BYTES = 4096
 BACKOFF_SECONDS = 300.0
 TIMEOUTS = {"stt": 120.0, "tts": 20.0}
 KILL_SECONDS = 5.0
+EXIT_BAD_FRAME = 3  # an old worker exits 3 when the request's key set (the added "rid") is not its own (POLISHC8)
 ERROR_CHARS = 200
 _READ_CHUNK = 1024 * 1024
 _PUMP_POLL = 0.2  # how soon a pump holding a frame notices the engine was stopped
@@ -390,8 +391,17 @@ class Engine:
                 got, frame = self._replies.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
                 return self._fault("timeout")
+            if got == "bad":
+                return self._fault("bad_frame")
             if got != "frame":
-                return self._fault("bad_frame" if got == "bad" else "crashed")
+                try:
+                    code = self._proc.wait(timeout=min(KILL_SECONDS, max(0.0, deadline - time.monotonic())))
+                except Exception:  # noqa: BLE001 - no exit code in time: plain crash
+                    code = None
+                if code == EXIT_BAD_FRAME:  # rollback to an old worker: the rid it refused, counted
+                    self._stale += 1
+                    return self._fault("bad_frame")
+                return self._fault("crashed")
             writer.join(KILL_SECONDS)
             if writer.is_alive():  # replied before reading the whole request: the stream is out of step
                 return self._fault("bad_frame")

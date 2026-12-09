@@ -50,7 +50,7 @@ def main():
     if MODE == "crash-once" and not os.path.exists(marker):
         open(marker, "w").close()
         read()
-        sys.exit(3)
+        sys.exit(4)
     for n in range(60 if MODE == "stderr-spam" else 0):
         sys.stderr.write(f"line {n}\n")
     sys.stderr.flush()
@@ -70,6 +70,12 @@ def main():
         req = read()
         if MODE == "always-crash":
             sys.exit(4)
+        elif MODE == "old-worker" and "rid" in req:  # dev/engines before ENGINEREQID1: unknown key set exits 3
+            sys.exit(3)
+        elif MODE == "mid-reply":  # header and half a body, then death with a plain crash code
+            sys.stdout.buffer.write(struct.pack(">I", 64) + b'{"ok": true, ')
+            sys.stdout.buffer.flush()
+            sys.exit(1)
         elif MODE == "garbage":
             sys.stdout.buffer.write(b"\xff\xfe garbage bytes \x00\x01")
             sys.stdout.buffer.flush()
