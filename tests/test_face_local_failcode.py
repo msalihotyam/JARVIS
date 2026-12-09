@@ -119,9 +119,9 @@ class FailCodeAcceptanceTest(FailCodeHost):
         self.assertEqual(self.failed_codes(), {"q-unknown": "internal"})
 
     def test_a2_hostile_codes_become_internal_never_raw_text(self):
-        for text in WANT:
+        for n, text in enumerate(WANT, 1):  # TURNLANE1RB2 (K93 depth 3): each turn ends before the next send
             self.send("local", text)
-        self.wait_failed(len(WANT))
+            self.wait_failed(n)
         got = self.failed_codes()
         adversarial.each(self, sorted(WANT), lambda text: self.assertEqual(got[text], WANT[text]))
         for code in got.values():

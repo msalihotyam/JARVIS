@@ -290,18 +290,19 @@ class GateHostTests(unittest.TestCase):
         word = samples()[2]
         texts = {side: [f"{word} {side}x{n}" for n in range(5)] for side in race.SIDES}
         send = {"L": self.local_send, "R": self.remote_send, "T": self.phone.push}
-        gate = threading.Barrier(3)
 
-        def side(name):
-            for text in texts[name]:
-                gate.wait(10)
-                send[name](text)
+        def side(name, n, gate):
+            gate.wait(10)
+            send[name](texts[name][n])
 
-        threads = [threading.Thread(target=side, args=(n,)) for n in race.SIDES]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
+        for n in range(5):  # TURNLANE1RB2 (K93 depth 3): 3 sides at once; the next round once this one is gated
+            gate = threading.Barrier(3)
+            threads = [threading.Thread(target=side, args=(name, n, gate)) for name in race.SIDES]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            self.assertTrue(until(lambda n=n: len(self.gated()) >= 3 * (n + 1), rounds=6000), n)
         self.assert_refused(sum(texts.values(), []), 15)
         self.assertEqual([], self.runner.calls)
         for name in race.SIDES:  # then a clean round on every side is answered

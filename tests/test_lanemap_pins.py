@@ -1,8 +1,9 @@
 """LANEMAP1-PIN: today's face worker while a turn runs (fakes only, TEMP dirs only).
 
-One worker thread asks the brain; while that ask blocks, the window's commands and views are
-served from other threads. The Telegram raw inbox behind MergedInbox is only read by that same
-worker, so it is not read again until the turn ends: TGINTAKE1 must flip that pin on purpose.
+TURNLANE1: the turn lane thread asks the brain, one turn at a time; while that ask blocks, the
+window's commands and views are served from other threads, and the worker keeps stepping intake,
+so the Telegram raw inbox behind MergedInbox is read during the turn (re-pinned by TURNLANE1RB2;
+before TURNLANE1 the one worker both asked and read, so Telegram waited for the turn to end).
 """
 from __future__ import annotations
 
@@ -88,7 +89,7 @@ class RunningTurnPins(unittest.TestCase):
     def texts(self):
         return [row.text for row in self.svc.view().rows]
 
-    def test_window_commands_answer_while_the_brain_blocks_and_tg_waits_for_the_turn(self):
+    def test_window_commands_answer_while_the_brain_blocks_and_tg_is_read_during_the_turn(self):
         job_id = self.sources.begin("speech", "t", stoppable=True)
         self.assertIsInstance(job_id, str)
         self.assertIsInstance(self.svc.send({"name": "resize", "size": "small"}), Command)  # view shows the job
@@ -108,8 +109,10 @@ class RunningTurnPins(unittest.TestCase):
         self.assertIs(type(got), ViewModel)
         self.assertEqual(got.ring, "thinking")
         self.assertEqual(self.port.questions, ["bir"])  # still the first turn: the brain is blocked
-        # (4) no Telegram take while the turn runs: watch 1.5x the worker's idle wait, so any other reader shows up
-        self.assertFalse(until(lambda: self.tg.count() > takes, rounds=int(ls.IDLE_SECONDS * 150)), self.tg.count())
+        # (4) TURNLANE1: the worker reads Telegram while the turn runs (within 1.5x its idle wait), yet the
+        # brain still holds only the first ask: "iki" waits in the lane, not in the brain
+        self.assertTrue(until(lambda: self.tg.count() > takes, rounds=int(ls.IDLE_SECONDS * 150)), self.tg.count())
+        self.assertEqual(self.port.questions, ["bir"])
 
         self.port.release.set()
         self.assertTrue(until(lambda: self.texts() == ["bir", "yanıt:bir", "iki", "yanıt:iki"]), self.texts())  # (5)
