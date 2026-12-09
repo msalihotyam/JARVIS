@@ -378,15 +378,40 @@ class ToolBytesT(unittest.TestCase):
 
     def test_no_content_command_or_path_is_written(self):
         secret, cmd, path = "SECRET-tool-output-\u00e7", "CMD-unittest-sk-123", "C:/secret/PATH.txt"
+        pending = [U(path + "x" * 100_000, "Read"), U(cmd + " -v", "Bash"), U(secret, "Grep")]  # hostile tool_use ids
+        for i, u in enumerate(pending):
+            u["message"]["id"] = f"p{i}"  # U derives the message id from the tool id; only the tool id is under test
         self.transcript("a.jsonl", [U("b", "Bash", command=cmd), R("b", secret), U("r", "Read", file_path=path),
-                                    R("r", [{"type": "text", "text": secret}]), U("q", "Read"), R("q", secret)])
+                                    R("r", [{"type": "text", "text": secret}]), U("q", "Read"), R("q", secret),
+                                    *pending])
         self.run_main()
         self.assertEqual(self.counts()["tests"], len(secret.encode()))
+        self.assertLess(self.state.stat().st_size, 10_000)
         for f in (self.out, self.state):
             raw = f.read_bytes()
             for s in (secret, cmd, path, "SECRET", "CMD-", "PATH"):
                 for enc in (s.encode(), json.dumps(s).encode(), json.dumps(s, ensure_ascii=False).encode()):
                     self.assertNotIn(enc, raw, (f.name, s))
+
+    def test_only_short_opaque_ids_are_kept(self):
+        def pending(s):
+            ((_, e),) = json.loads(self.state.read_text(encoding="utf-8")).items()
+            return e["ses"][0][1]["tools"]
+
+        def hostile(v):  # not stored: its result counts as "other", a pending use leaves no trace
+            self.transcript("a.jsonl", [U(v, "Read"), R(v, "abc"), U(v, "Grep"), ""])
+            self.fresh()
+            self.assertEqual(self.counts(), zeros(other=3))
+            self.assertEqual(pending(self), {})
+        adversarial.each(self, ["g" * 65, "", "abc\n", "abc\n\n", "\u00e7ab", "\u0661\u0662", "t\u043eolu_1",
+                                "a\x00b", "a b", "a/b", "a.b", "C:/secret/PATH.txt", "x" * 100_000], hostile)
+
+        def kept(v):
+            self.transcript("a.jsonl", [U(v, "Read"), R(v, "abc"), U(v, "Grep"), ""])
+            self.fresh()
+            self.assertEqual(self.counts(), zeros(Read=3))
+            self.assertEqual(pending(self), {v: "Grep"})
+        adversarial.each(self, ["g" * 64, "toolu_01AbC-9_z", "0", "-", "_"], kept)
 
     def test_old_state_and_old_usage_json_load(self):
         self.transcript("a.jsonl", [U("r", "Read"), R("r", "abc"), U("g", "Grep"), ""])
@@ -394,9 +419,11 @@ class ToolBytesT(unittest.TestCase):
         good = json.loads(self.state.read_text(encoding="utf-8"))
         ((_, entry),) = good.items()
         variants = [{k: v for k, v in s.items() if k not in ("tools", "bytes")} for _, s in entry["ses"]]
-        bad = [{"Read": True}, {**zeros(), "Read": -1}, {**zeros(), "Read": 1.0}, {**zeros(), "x": 1}, [], None]
+        bad = [{"Read": True}, {**zeros(), "Read": True}, {**zeros(), "Read": False}, {"tests": 0, **zeros()},
+               {k: 0 for k in ul.BUCKETS[:-1]}, {**zeros(), "Read": -1}, {**zeros(), "Read": 1.0}, {**zeros(), "x": 1}, [], None]
         variants += [{**entry["ses"][0][1], "bytes": b} for b in bad]
-        variants += [{**entry["ses"][0][1], "tools": t} for t in ({"g": "nope"}, [], {"g": None})]
+        variants += [{**entry["ses"][0][1], "tools": t} for t in ({"g": "nope"}, [], {"g": None},
+                                                                         {"C:/secret": "Grep"}, {"g" * 65: "Grep"})]
 
         def run(s):
             self.state.write_text(json.dumps({k: {**v, "ses": [["s1", s]]} for k, v in good.items()}),

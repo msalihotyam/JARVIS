@@ -14,7 +14,7 @@ equals a full parse of the same files.
 
 Per session, tool_result_bytes counts the UTF-8 bytes of each tool_result's content,
 bucketed by the name of its tool_use (BUCKETS); "tests" is a sub-count of "Bash" (a Bash
-whose command runs unittest or test_parallel). Only counts and tool_use ids are kept:
+whose command runs unittest or test_parallel). Only counts and short opaque tool_use ids are kept:
 no transcript content in build/ledger.
 
     python scripts/usage_ledger.py [out]
@@ -52,6 +52,8 @@ BUCKETS = ("Read", "Bash", "Grep", "Glob", "Edit/Write", "Agent", "other", "test
 TOOL_BUCKET = {"Read": "Read", "Bash": "Bash", "Grep": "Grep", "Glob": "Glob",
                "Edit": "Edit/Write", "Write": "Edit/Write", "MultiEdit": "Edit/Write",
                "NotebookEdit": "Edit/Write", "Agent": "Agent", "Task": "Agent"}
+# a tool_use id is kept only when short and opaque (real ones: toolu_...); any other id is never written
+ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # fullmatch only: "$" would accept a trailing "\n"
 
 
 def _size(content):
@@ -147,7 +149,7 @@ def _feed(ses, raw):
             s["first"] = txt.splitlines()[0][:60]
     elif t == "assistant" and isinstance(m, dict):
         for b in _blocks(m, "tool_use"):
-            if isinstance(b.get("id"), str):
+            if isinstance(b.get("id"), str) and ID_RE.fullmatch(b["id"]):  # else its result counts as "other"
                 s["tools"][b["id"]] = _bucket(b)
         if m.get("model") and not m["model"].startswith("<"):
             s["models"].add(m["model"])
@@ -191,6 +193,7 @@ def _load(data):
     for s in ses.values():  # values no parse writes would fail later, in every run: refuse them here
         if not (all(s[k] is None or isinstance(s[k], str) for k in ("lane", "title", "first", "ts0", "ts1"))
                 and isinstance(s["tools"], dict) and all(v in BUCKETS for v in s["tools"].values())
+                and all(ID_RE.fullmatch(t) for t in s["tools"])
                 and isinstance(s["bytes"], dict) and list(s["bytes"]) == list(BUCKETS)
                 and all(type(n) is int and n >= 0 for n in s["bytes"].values())
                 and (s["ts0"] is None) == (s["ts1"] is None)
