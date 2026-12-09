@@ -155,7 +155,9 @@ def _strip_export_dialog(text):
             or not re.search(r"^\s*fileMode:\s*FileDialog\.SaveFile\s*$", blocks[0], re.M)
             or text.count("fileMode") != 1):              # no second assignment, inside or outside the block
         return None
-    return text.replace(blocks[0], "", 1)
+    # FACEEXPORT1FIX3 CDX F6: only the declaration token and the SaveFile line go; the body stays scanned
+    body = re.sub(r"^\s*fileMode:\s*FileDialog\.SaveFile\s*$", "", blocks[0], count=1, flags=re.M)
+    return text.replace(blocks[0], body.replace("FileDialog", "", 1), 1)
 
 
 # FACESHELL2 window shell: exactly what shell.py imports, module -> imported names (one FaceView, geometry,
@@ -939,6 +941,12 @@ class StaticTests(unittest.TestCase):
         stray = _strip_export_dialog(text.replace("exportDialog.open()", "exportDialog.open(); FileDialog.OpenFile"))
         self.assertRegex(stray, QML_BANNED)
         self.assertRegex(_strip_export_dialog(text + "\nFolderDialog {}\n"), QML_BANNED)
+        self.assertNotRegex(_strip_export_dialog(text), QML_BANNED)
+        for call in ('onRejected: Qt.openUrlExternally("x")', "Component.onCompleted: grabToImage(f)"):
+            with self.subTest(call=call):   # FACEEXPORT1FIX3 CDX F6: a banned use inside the dialog body still fails
+                inside = text.replace('defaultSuffix: "md"', 'defaultSuffix: "md"\n        ' + call)
+                self.assertNotEqual(text, inside)
+                self.assertRegex(_strip_export_dialog(inside), QML_BANNED)
 
     def test_shell_py_import_allowance_is_exact_and_only_for_shell_py(self) -> None:
         for module, names in SHELL_PY_IMPORTS.items():

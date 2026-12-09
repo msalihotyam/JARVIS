@@ -114,8 +114,9 @@ Item {
             }
         }
 
-        Row {
+        Flow {  // FACEEXPORT1FIX3 CDX F4: one CSV button per table wraps inside the reading column
             objectName: "answerActions"
+            width: content.width
             spacing: turn.tk.space_4
             TextButton {
                 objectName: "copyButton"

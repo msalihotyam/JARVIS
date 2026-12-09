@@ -221,6 +221,9 @@ def export_file(path, text, root=ROOT, home=None):
                 or ":" in raw[drive:]):
             return "export_bad_path"
         link = Path(raw)
+        # shortcut: the link check, resolve() and replace() are separate steps, so a same-user process that swaps in a
+        # link or junction between them can redirect the save (it can already write those files; no privilege is
+        # crossed); upgrade to a handle-level open (CreateFile without reparse follow) if the window ever matters
         if link.is_symlink() or getattr(link, "is_junction", lambda: False)():
             return "export_bad_path"                    # the last component is a link: never followed
         target = link.resolve()
