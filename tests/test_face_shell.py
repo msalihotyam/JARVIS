@@ -194,6 +194,9 @@ LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subproce
 # SVCWATCH1 watcher: exactly what watch.py imports (state file, console signals, the launcher's runner and parser).
 WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
                  "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "jarvis.face.launch": {"jarvis.face.launch"}}
+# SVCAUTOSTART1 logon registration: exactly what autostart.py imports (the per-user Run value via a lazy winreg).
+AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"},
+                     "pathlib": {"Path"}, "winreg": {"winreg"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -260,6 +263,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return LAUNCH_IMPORTS.get(module) == names
     if file_name == "watch.py":  # SVCWATCH1: the exact import lines, nothing else
         return WATCH_IMPORTS.get(module) == names
+    if file_name == "autostart.py":  # SVCAUTOSTART1: the exact import lines, nothing else
+        return AUTOSTART_IMPORTS.get(module) == names
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused

@@ -1,0 +1,329 @@
+"""SVCAUTOSTART1: per-user logon autostart add/remove/status for the service watcher.
+
+A fake registry object stands in for winreg; the real winreg functions are patched to fail, so the
+real registry is never opened. TEMP dirs only: no process, no network, no database.
+"""
+from __future__ import annotations
+
+import ast
+import contextlib
+import importlib.util
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from jarvis.face import autostart, launch  # noqa: E402
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout  # noqa: E402
+
+PATH = Path(autostart.__file__).resolve()
+SRC = PATH.read_text(encoding="utf-8")
+JARVIS = PATH.parents[1]
+HKCU = 0x80000001
+
+
+class FakeKey:
+    def __init__(self, reg):
+        self.reg = reg
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.reg.calls.append("Close")
+        return False
+
+
+class FakeReg:
+    """In-memory Run key: records every call; `fail` names one call that raises PermissionError."""
+    HKEY_CURRENT_USER = HKCU
+    KEY_QUERY_VALUE = 0x1
+    KEY_SET_VALUE = 0x2
+    REG_SZ = 1
+
+    def __init__(self, values=None, key_exists=True, fail=None):
+        self.values = dict(values or {})
+        self.key_exists = key_exists
+        self.fail = fail
+        self.calls, self.opened, self.written = [], [], []
+
+    def _call(self, name):
+        self.calls.append(name)
+        if self.fail == name:
+            raise PermissionError(13, "Erişim engellendi C:\\gizli\\yol", None, 5)
+
+    def _open(self, name, root, path, reserved, access):
+        self._call(name)
+        self.opened.append((name, root, path, reserved, access))
+        if not self.key_exists:
+            raise FileNotFoundError(2, "yok", None, 2)
+        return FakeKey(self)
+
+    def OpenKey(self, root, path, reserved=0, access=0x20019):
+        return self._open("OpenKey", root, path, reserved, access)
+
+    def CreateKeyEx(self, root, path, reserved=0, access=0x20006):
+        self.key_exists = True
+        return self._open("CreateKeyEx", root, path, reserved, access)
+
+    def QueryValueEx(self, key, name):
+        self._call("QueryValueEx")
+        if name not in self.values:
+            raise FileNotFoundError(2, "yok", None, 2)
+        return self.values[name], self.REG_SZ
+
+    def SetValueEx(self, key, name, reserved, kind, data):
+        self._call("SetValueEx")
+        self.written.append((name, reserved, kind, data))
+        self.values[name] = data
+
+    def DeleteValue(self, key, name):
+        self._call("DeleteValue")
+        if name not in self.values:
+            raise FileNotFoundError(2, "yok", None, 2)
+        del self.values[name]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "python.exe").write_bytes(b"")
+        (self.dir / "pythonw.exe").write_bytes(b"")
+        self.python = str(self.dir / "python.exe")
+        self.root = self.dir / "repo kökü"
+        self.data = f'"{self.dir / "pythonw.exe"}" -m jarvis.face.watch --root "{self.root}"'
+        try:
+            import winreg
+        except ImportError:
+            return
+        for name in ("OpenKey", "OpenKeyEx", "CreateKey", "CreateKeyEx", "SetValueEx", "SetValue",
+                     "QueryValueEx", "QueryValue", "DeleteValue", "DeleteKey", "ConnectRegistry"):
+            patcher = mock.patch.object(winreg, name, side_effect=AssertionError("real registry opened"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def go(self, argv, reg, python=None, root=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = autostart.main(argv, reg=reg, python_exe=python or self.python, root=root or self.root)
+        return code, out.getvalue().splitlines()
+
+
+class TableTests(Base):
+    def test_add_fresh_writes_exactly_the_quoted_watch_line_under_hkcu_run(self):
+        reg = FakeReg({"OneDrive": "x"})
+        self.assertEqual(self.go(["add"], reg), (0, ["kaydedildi"]))
+        self.assertEqual(reg.values, {"OneDrive": "x", "JARVIS": self.data})
+        self.assertEqual(reg.written, [("JARVIS", 0, FakeReg.REG_SZ, self.data)])
+        self.assertEqual([o[1:4] for o in reg.opened], [(HKCU, autostart.RUN_KEY, 0)])
+        self.assertEqual(autostart.RUN_KEY, r"Software\Microsoft\Windows\CurrentVersion\Run")
+        self.assertEqual(autostart.VALUE_NAME, "JARVIS")
+
+    def test_add_same_is_a_no_op(self):
+        reg = FakeReg({"JARVIS": self.data})
+        self.assertEqual(self.go(["add"], reg), (0, ["zaten kayıtlı"]))
+        self.assertNotIn("SetValueEx", reg.calls)
+
+    def test_add_different_prints_the_old_data_on_one_line_then_replaces(self):
+        reg = FakeReg({"JARVIS": "eski\r\nsatır", "OneDrive": "x"})
+        code, lines = self.go(["add"], reg)
+        self.assertEqual((code, lines), (0, ["eski kayıt: eski\\r\\nsatır", "kaydedildi (eski kayıt değiştirildi)"]))
+        self.assertEqual(reg.values, {"JARVIS": self.data, "OneDrive": "x"})
+
+    def test_add_creates_a_missing_run_key(self):
+        reg = FakeReg(key_exists=False)
+        self.assertEqual(self.go(["add"], reg), (0, ["kaydedildi"]))
+        self.assertEqual(reg.opened[0][0], "CreateKeyEx")
+
+    def test_remove_present_deletes_only_the_jarvis_value(self):
+        reg = FakeReg({"JARVIS": self.data, "OneDrive": "x"})
+        self.assertEqual(self.go(["remove"], reg), (0, ["kayıt silindi"]))
+        self.assertEqual(reg.values, {"OneDrive": "x"})
+        self.assertEqual(reg.opened[0][1:], (HKCU, autostart.RUN_KEY, 0, FakeReg.KEY_QUERY_VALUE | FakeReg.KEY_SET_VALUE))
+
+    def test_remove_absent_value_or_key(self):
+        for reg in (FakeReg({"OneDrive": "x"}), FakeReg(key_exists=False)):
+            with self.subTest(key=reg.key_exists):
+                self.assertEqual(self.go(["remove"], reg), (0, ["kayıt yok"]))
+                self.assertNotIn("DeleteValue", reg.calls)
+
+    def test_status_both_and_read_only(self):
+        reg = FakeReg({"JARVIS": self.data})
+        self.assertEqual(self.go(["status"], reg), (0, [f"kayıtlı: {self.data}"]))
+        self.assertEqual(reg.opened[0][1:], (HKCU, autostart.RUN_KEY, 0, FakeReg.KEY_QUERY_VALUE))
+        self.assertEqual(self.go(["status"], FakeReg({"JARVIS": "a\nb"})), (0, ["kayıtlı: a\\nb"]))
+        for reg in (FakeReg(), FakeReg(key_exists=False)):
+            self.assertEqual(self.go(["status"], reg), (0, ["kayıt yok"]))
+            self.assertNotIn("SetValueEx", reg.calls)
+
+    def test_the_default_registry_is_the_lazily_imported_winreg(self):
+        fake = FakeReg()
+        with mock.patch.dict(sys.modules, {"winreg": fake}):
+            self.assertEqual(self.go(["add"], None), (0, ["kaydedildi"]))
+        self.assertEqual(fake.values, {"JARVIS": self.data})
+
+    def test_defaults_use_pythonw_beside_sys_executable_and_the_launch_root(self):
+        self.assertEqual(autostart.ROOT, launch.ROOT)
+        pythonw = Path(sys.executable).with_name("pythonw.exe")
+        expected = (f'"{pythonw}" -m jarvis.face.watch --root "{launch.ROOT}"' if pythonw.is_file()
+                    else autostart.Refused("pythonw_missing"))
+        self.assertEqual(autostart.command(), expected)
+
+
+class RefusalTests(Base):
+    def test_bad_argv_is_usage_and_exit_2(self):
+        for argv in ([], ["add", "add"], ["status", "x"], ["ADD"], ["add "], ["--help"], [None], 5, ["", "remove"]):
+            with self.subTest(argv=argv):
+                reg = FakeReg()
+                self.assertEqual(self.go(argv, reg), (2, [autostart.USAGE]))
+                self.assertEqual(reg.calls, [])
+
+    def test_hostile_words_are_usage(self):
+        def check(value):
+            reg = FakeReg()
+            code, lines = self.go([value], reg)
+            self.assertEqual((code, len(lines), reg.calls), (2, 1, []))
+        each(self, HOSTILE_TEXT, check)
+
+    def test_argv_none_reads_sys_argv(self):
+        with mock.patch.object(sys, "argv", ["autostart", "status"]):
+            self.assertEqual(self.go(None, FakeReg()), (0, ["kayıt yok"]))
+
+    def test_pythonw_missing_is_refused_before_the_registry(self):
+        (self.dir / "pythonw.exe").unlink()
+        reg = FakeReg()
+        self.assertEqual(self.go(["add"], reg), (2, ["reddedildi: pythonw_missing"]))
+        self.assertEqual(reg.calls, [])
+
+    def test_quote_line_break_or_nul_in_either_path_is_refused(self):
+        for bad in ('a"b', "a\nb", "a\rb", "a\0b"):
+            for python, root in ((self.python, self.dir / bad), (str(self.dir / bad / "python.exe"), self.root)):
+                with self.subTest(bad=bad, python=python):
+                    reg = FakeReg()
+                    self.assertEqual(self.go(["add"], reg, python=python, root=root), (2, ["reddedildi: path"]))
+                    self.assertEqual(reg.calls, [])
+
+    def test_a_python_or_root_that_is_not_a_path_is_refused_not_raised(self):
+        for python, root in ((5, self.root), (self.python, 5), (object(), self.root)):
+            with self.subTest(python=python, root=root):
+                reg = FakeReg()
+                self.assertEqual(self.go(["add"], reg, python=python, root=root), (2, ["reddedildi: path"]))
+                self.assertEqual(reg.calls, [])
+
+    def test_hostile_roots_give_a_well_formed_line_or_a_refusal(self):
+        def check(value):
+            data = autostart.command(self.python, self.dir / value)
+            if isinstance(data, autostart.Refused):
+                self.assertIn(data.reason, ("path", "pythonw_missing"))
+                return
+            self.assertEqual(data.count('"'), 4)
+            self.assertFalse(any(c in data for c in "\r\n\0"))
+        each(self, HOSTILE_PATH_PARTS, check)
+        each(self, HOSTILE_TEXT, check)
+
+    def test_off_windows_prints_yalniz_windows(self):
+        with mock.patch.dict(sys.modules, {"winreg": None}):
+            for word in autostart.WORDS:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(autostart.main([word]), 2)
+                self.assertEqual(out.getvalue().splitlines(), ["yalnız Windows"])
+
+    def test_import_works_without_winreg(self):
+        spec = importlib.util.spec_from_file_location("autostart_probe", PATH)
+        probe = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, {"winreg": None, "autostart_probe": probe}):
+            spec.loader.exec_module(probe)
+        self.assertEqual(probe.VALUE_NAME, "JARVIS")
+
+    def test_a_console_that_cannot_encode_the_line_still_gets_it(self):
+        with narrow_stdout() as stream:
+            code = autostart.main(["status"], reg=FakeReg())
+            stream.flush()
+            text = stream.buffer.getvalue().decode("cp1252")
+        self.assertEqual((code, text.strip()), (0, "kay?t yok"))
+
+
+class ErrorTests(Base):
+    def test_a_registry_error_prints_class_and_winerror_only_exit_3(self):
+        cases = {"add": ("CreateKeyEx", "QueryValueEx", "SetValueEx"), "remove": ("OpenKey", "QueryValueEx", "DeleteValue"),
+                 "status": ("OpenKey", "QueryValueEx")}
+        for word, calls in cases.items():
+            for call in calls:
+                with self.subTest(word=word, call=call):
+                    reg = FakeReg({"JARVIS": "eski"}, fail=call)
+                    code, lines = self.go([word], reg)
+                    self.assertEqual((code, lines[-1]), (3, "kayıt hatası: PermissionError 5"))
+                    self.assertNotIn("gizli", "\n".join(lines))
+                    self.assertEqual(len(lines), 2 if call == "SetValueEx" else 1)  # the old data line, then the error
+
+    def test_a_non_oserror_from_the_registry_still_does_not_raise(self):
+        reg = FakeReg()
+        reg.QueryValueEx = mock.Mock(side_effect=TypeError("x"))
+        self.assertEqual(self.go(["status"], reg), (3, ["kayıt hatası: TypeError None"]))
+
+
+class RaceTests(Base):
+    def test_concurrent_writer_after_our_write_is_detected_exit_3(self):
+        reg = FakeReg()
+        real_set = reg.SetValueEx
+
+        def racing_set(key, name, reserved, kind, data):
+            real_set(key, name, reserved, kind, data)
+            reg.values[name] = "başka bir yazar"
+        reg.SetValueEx = racing_set
+        code, lines = self.go(["add"], reg)
+        self.assertEqual((code, lines), (3, ["kayıt doğrulanamadı: değer başka biri tarafından değişti"]))
+
+    def test_concurrent_remove_between_query_and_delete_is_kayit_yok(self):
+        reg = FakeReg({"JARVIS": self.data})
+        real_delete = reg.DeleteValue
+
+        def racing_delete(key, name):
+            reg.values.pop(name, None)  # the other remover won
+            return real_delete(key, name)
+        reg.DeleteValue = racing_delete
+        self.assertEqual(self.go(["remove"], reg), (0, ["kayıt yok"]))
+
+
+class StaticTests(unittest.TestCase):
+    def test_no_process_shell_machine_hive_or_network_in_the_source(self):
+        for word in ("subprocess", "os.system", "schtasks", "HKEY_LOCAL_MACHINE", "ShellExecute", "startfile",
+                     "socket", "urllib", "http", "requests", "powershell", "Startup", "RunOnce", "jarvis.db",
+                     "def heartbeat", "project_folders"):
+            with self.subTest(word=word):
+                self.assertNotIn(word.lower(), SRC.lower())
+
+    def test_imports_are_exactly_the_stdlib_lines(self):
+        used = set()
+        for node in ast.walk(ast.parse(SRC)):
+            if isinstance(node, ast.Import):
+                used |= {a.name for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                used.add(node.module)
+        self.assertEqual(used, {"__future__", "sys", "dataclasses", "pathlib", "winreg"})
+        top = [n for n in ast.parse(SRC).body if isinstance(n, ast.Import) and any(a.name == "winreg" for a in n.names)]
+        self.assertEqual(top, [])
+
+    def test_nothing_else_in_the_app_imports_autostart(self):
+        for path in JARVIS.rglob("*.py"):
+            if path == PATH:
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                names = []
+                if isinstance(node, ast.Import):
+                    names = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    names = [node.module or ""] + [a.name for a in node.names]
+                with self.subTest(file=str(path.relative_to(JARVIS))):
+                    self.assertFalse(any("autostart" in n for n in names))
+
+
+if __name__ == "__main__":
+    unittest.main()
