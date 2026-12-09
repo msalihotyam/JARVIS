@@ -430,7 +430,7 @@ class ShellTests(unittest.TestCase):
 SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml")
 NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView",
          "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
-         "statusWord", "sampleTag", "fullButton", "shrinkButton"}
+         "statusWord", "sampleTag", "fullButton", "shrinkButton", "exportDialog"}
 
 
 class StaticTests(unittest.TestCase):
