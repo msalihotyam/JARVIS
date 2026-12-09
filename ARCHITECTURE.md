@@ -4583,8 +4583,10 @@ notunun yerini alır, §4.29'un kendisi değişmez. Her olgu cümlesinin
 yanında `main` kodundan bir kanıt yorumu vardır; kodda olmayan kabul
 edilmiş kararlar "planlandı (<dilim>)" diye işaretlidir. Süreç tablosunun
 kaynağı N1OPT1 raporudur.
+<!-- kapsam: bölüm notu, kod iddiası yok -->
 
 **Süreçler ve iş parçacıkları (N1OPT1 tablosu):**
+<!-- kapsam: liste başlığı, kod iddiası yok -->
 
 - P1 servis süreci: elle `python -m jarvis.face.service_host` ile başlar.
   <!-- kanıt: jarvis/face/service_host.py:474 -->
