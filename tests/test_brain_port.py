@@ -9,6 +9,7 @@ from unittest import mock
 from jarvis import brain_port, dora_screen
 from jarvis.brain_port import BrainPort, Failure, Reply
 from jarvis.connectors import claude_code
+from tests.adversarial import HOSTILE_TEXT
 from tests.test_brain_tools import BANNED_CALLS, BANNED_MODULES
 
 SOURCE = Path(__file__).resolve().parents[1] / "jarvis" / "brain_port.py"
@@ -51,6 +52,42 @@ def make(*steps, env=None, limit=30.0, context_limit=1000):
     runner = Runner(clock, *steps)
     port = BrainPort(runner, argv_for, TOOLS, env or {}, clock, limit, context_limit)
     return port, runner, clock
+
+
+class CancelTests(unittest.TestCase):
+    """TURNCANCEL2: only the runtime's own CANCELLED marker is a cancelled turn; it is never a counted failure."""
+
+    def test_t1_cancelled_marker_is_the_typed_cancelled_outcome(self):
+        port, runner, _ = make(brain_port.CANCELLED)
+        failure = port.ask("packet")
+        self.assertEqual(failure, Failure("cancelled", "Bu tur iptal edildi.", failure.counters))
+        self.assertEqual((failure.counters.turns, failure.counters.failures), (1, 0))
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_t1_cancelled_resumed_turn_is_not_retried_fresh(self):
+        port, runner, _ = make(ok(), brain_port.CANCELLED, ok(b"next"))
+        port.ask("one")
+        self.assertEqual(port.ask("two").code, "cancelled")
+        self.assertEqual(len(runner.calls), 2)
+        self.assertEqual(port.ask("three").text, "next")
+        self.assertEqual(runner.calls[2][0], ("brain", TOOLS))  # the cancelled turn's session was dropped
+
+    def test_t2_own_failures_stay_unchanged(self):
+        port, _, _ = make(OSError("x"), (3, b"", None, False), ("CANCELLED",))
+        self.assertEqual([port.ask("p").code for _ in range(3)], ["runner_failed", "exit", "runner_failed"])
+        self.assertEqual(port.counters().failures, 3)
+
+    def test_lookalike_markers_are_not_a_cancel(self):
+        # Identity only: a second instance, the text, or a hostile value is never read as a cancel.
+        for step in (brain_port.Cancelled(), "CANCELLED", repr(brain_port.CANCELLED).encode(), *HOSTILE_TEXT[:4]):
+            with self.subTest(step=step):
+                self.assertEqual(make(step)[0].ask("p").code, "runner_failed")
+
+    def test_t4_cancel_does_not_leak_into_the_next_turn(self):
+        port, _, _ = make(brain_port.CANCELLED, ok(b"fresh"))
+        self.assertEqual(port.ask("one").code, "cancelled")
+        reply = port.ask("two")
+        self.assertEqual((reply.text, reply.counters.turns, reply.counters.failures), ("fresh", 2, 0))
 
 
 class AskTests(unittest.TestCase):

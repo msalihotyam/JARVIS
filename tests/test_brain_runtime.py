@@ -673,8 +673,44 @@ class CancelTest(Base):
         self.during = lambda: port._runner.cancel()
         failure = port.ask(PACKET)
         self.assertIs(type(failure), brain_port.Failure, failure)
-        self.assertEqual(failure.code, "runner_failed")  # not "timeout", not "exit"
+        self.assertEqual(failure.code, "cancelled")  # TURNCANCEL2: not "runner_failed", "timeout" or "exit"
         self.assertNotIn("cevap", repr(failure))
+
+    def test_turncancel2_t1_cancel_mid_run_is_cancelled_and_not_counted(self):
+        port = self.port()
+        self.during = lambda: port._runner.cancel()
+        failure = port.ask(PACKET)
+        self.assertEqual((failure.code, failure.text), ("cancelled", "Bu tur iptal edildi."))
+        self.assertEqual((failure.counters.turns, failure.counters.failures), (1, 0))
+        self.assertEqual(len(self.procs), 1)  # no fresh retry after a cancel
+
+    def test_turncancel2_t2_own_failure_without_cancel_is_unchanged(self):
+        port = self.port()
+        self.outcome = OSError("pipe broke")  # the runner itself fails
+        self.assertEqual(port.ask(PACKET).code, "runner_failed")
+        self.outcome = (2, result_line())  # nonzero exit, no cancel
+        failure = port.ask(PACKET)
+        self.assertEqual(failure.code, "exit")
+        self.assertEqual(failure.counters.failures, 2)
+
+    def test_turncancel2_t3_cancel_after_finish_keeps_the_reply(self):
+        port = self.port()
+        seen = []
+        self.after = lambda: seen.append(port._runner.cancel())
+        reply = port.ask(PACKET)
+        self.assertIs(type(reply), brain_port.Reply, reply)
+        self.assertEqual(reply.text, "cevap")
+        self.assertEqual(seen, [False])
+        self.assertFalse(port._runner.cancel())  # nothing running any more
+
+    def test_turncancel2_t4_cancel_never_leaks_to_the_next_turn(self):
+        port = self.port()
+        self.during = lambda: port._runner.cancel()
+        self.assertEqual(port.ask(PACKET).code, "cancelled")
+        self.during = None
+        reply = port.ask(PACKET)
+        self.assertIs(type(reply), brain_port.Reply, reply)
+        self.assertEqual((reply.text, reply.counters.turns, reply.counters.failures), ("cevap", 2, 0))
 
     def test_cancel_after_finish_is_a_no_op(self):
         runner, argv_for = self.adapter()

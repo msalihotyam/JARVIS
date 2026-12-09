@@ -57,7 +57,20 @@ FAILURES = {
     "internal": "The brain port failed internally.",
     "dora": "The packet looked like Dora data; it was not sent to the brain.",
     "security_stop": "The brain reached a reserved file; the turn was stopped.",
+    "cancelled": "Bu tur iptal edildi.",  # TURNCANCEL2: not a failure class, never counted in failures
 }
+
+
+class Cancelled:
+    """The runner's result for a call ended by runner.cancel(): not a reply, not a timeout, not an error."""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "CANCELLED"
+
+
+CANCELLED = Cancelled()  # the one cancel marker; the runtime returns this object, ask() maps it by identity
 
 
 @dataclass(frozen=True)
@@ -143,7 +156,8 @@ class BrainPort:
                 code = _failure_code(bad)
             except Exception:  # noqa: BLE001 - nothing may escape ask()
                 code = "internal"
-            self._failures += 1
+            if code != "cancelled":  # a stopped turn is the operator's choice, not a failure
+                self._failures += 1
             return Failure(code, FAILURES[code], self.counters())
         finally:
             self._lock.release()
@@ -242,6 +256,8 @@ class BrainPort:
             raise _Bad("timeout") from None
         except Exception:  # noqa: BLE001 - a broken runner is a typed failure
             raise _Bad("runner_failed") from None
+        if result is CANCELLED:  # the runtime's own cancel flag, before any exit-code or deadline reading
+            raise _Bad("cancelled")
         # Subtract, never add: deadline + slack overflows an int clock past float range.
         if not self._clock() - deadline <= CLOCK_SLACK_SECONDS:
             raise _Bad("timeout")  # nothing partial is returned

@@ -44,16 +44,9 @@ PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" rec
 KILL_SECONDS = 10  # bound on ending a process tree and reaping it
 
 
-class Cancelled:
-    """The runner's result for a call ended by runner.cancel(): not a reply, not a timeout, not an error."""
-
-    __slots__ = ()
-
-    def __repr__(self):
-        return "CANCELLED"
-
-
-CANCELLED = Cancelled()
+# The cancel marker lives in brain_port (this module imports it): ask() maps it to the typed "cancelled".
+Cancelled = brain_port.Cancelled
+CANCELLED = brain_port.CANCELLED
 
 
 def production_config(settings, root):
