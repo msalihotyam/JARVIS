@@ -102,8 +102,14 @@ TEXT = (
     )),
     ("cmd_secret_read", re.compile(
         r"cmdkey|vaultcmd|[\\/]microsoft[\\/]+(?:credentials|protect|vault)|login data|logins\.json"
-        r"|key4\.db|local state|lsass|sekurlsa|minidump|ntds|key=clear|[\\/]\.ssh|id_rsa|id_ed25519"
+        r"|key4\.db|local state|lsass|sekurlsa|minidump|ntds|key=clear|(?<![a-z0-9_])\.ssh|id_rsa|id_ed25519"
         r"|\.kdbx|(?:hklm:?|[\\/]config)[\\/]+(?:sam|security|system)(?![a-z0-9])"
+        # CMDGUARD2FIX: plaintext credential stores and private key files
+        r"|(?<![a-z0-9_])\.(?:aws|azure|docker|kube)(?![a-z0-9_-])|[\\/]gcloud[\\/]|git-credentials"
+        r"|netrc|npmrc|pypirc|(?:(?<![a-z0-9_])gh|github cli)[\\/]+hosts\.yml"
+        r"|[\\/]cookies(?:-journal|-wal)?(?![a-z0-9_.-])|cookies\.sqlite|web data"
+        r"|[\\/]user data(?=[\\/]|$)|firefox[\\/]+profiles"  # browser profiles hold cookies and tokens
+        r"|consolehost_history|historysavepath|\.(?:pfx|p12|pem|ppk|key)(?![a-z0-9_])"
     )),
     ("cmd_persistence", re.compile(
         r"currentversion[\\/]+run|[\\/]winlogon|image file execution options|appinit_dlls"
@@ -389,8 +395,8 @@ def _scan(text, shell, wd, fwd):
         hits.append((UNPARSEABLE, "inline-code"))
     for cls, pool in NAMES.items():
         hits += [(cls, n) for n in sorted(names & pool)]
-    for cls, rx in TEXT:
-        m = rx.search(bare)
+    for cls, rx in TEXT:  # a workdir inside a secret store makes every relative read a secret read
+        m = rx.search(bare) or (cls == "cmd_secret_read" and rx.search(fwd))
         if m:
             hits.append((cls, m.group(0)))
     hits += _combos(names, stems, words, bare)

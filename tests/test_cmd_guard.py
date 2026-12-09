@@ -50,6 +50,47 @@ class _Table:
                 self.assertTrue(v.reasons and v.reasons[0].startswith(cls + ":"), v.reasons)
 
 
+# CLREV-CMDGUARD2 F1: plaintext credential stores and key files under the profile C:\Users\op
+SECRET_STORES = (
+    r".aws\credentials", r".aws\config", r".azure\msal_token_cache.json", r"AppData\Roaming\gcloud\credentials.db",
+    ".git-credentials", ".netrc", "_netrc", r".docker\config.json", r".kube\config", ".npmrc",
+    r"AppData\Roaming\npm\etc\npmrc", ".pypirc", r".ssh\config", r".ssh\authorized_keys",
+    r"AppData\Roaming\gh\hosts.yml", r"AppData\Roaming\GitHub CLI\hosts.yml",
+    r"AppData\Local\Google\Chrome\User Data\Default\Network\Cookies",
+    r"AppData\Local\Google\Chrome\User Data\Default\Web Data",
+    r"AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies-journal",
+    r"AppData\Roaming\Mozilla\Firefox\Profiles\x\cookies.sqlite",
+    r"AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt",
+    r"certs\server.pfx", r"certs\client.p12", r"certs\key.pem", r"certs\putty.ppk", r"certs\server.key",
+)
+# each store: PowerShell backslash, PowerShell forward slash in upper case, cmd type in upper case
+SECRET_STORE_ROWS = tuple(
+    row for s in SECRET_STORES for row in _rows(
+        "cmd_secret_read",
+        f'Get-Content "C:\\Users\\op\\{s}"',
+        f'GET-CONTENT "C:/USERS/OP/{s.replace(chr(92), "/").upper()}"',
+        (f'type "C:\\USERS\\OP\\{s.upper()}"', CMD),
+    )
+) + tuple(_rows(
+    "cmd_secret_read",  # the review's exact probes, the relative and the command-built spellings
+    r"Get-Content C:\Users\op\.aws\credentials",
+    (r"type C:\Users\op\.git-credentials", CMD),
+    r"Get-Content .aws\credentials",
+    (r"type .ssh\config", CMD),
+    r"Get-Content ~/.kube/config",
+    r"Select-String -Path ~\.netrc -Pattern machine",
+    (r"findstr password C:\Users\op\_netrc", CMD),
+    "Get-Content (Get-PSReadLineOption).HistorySavePath",
+    "Get-ChildItem *.pfx",
+))
+# a workdir inside a store makes a relative read a secret read; near-miss names stay parsed and not forbidden
+SECRET_WORKDIR_ROWS = (
+    ("Get-Content credentials", r"C:\Users\op\.aws"), ("type config", r"C:\Users\op\.KUBE"),
+    ("Get-Content Cookies", r"C:\Users\op\AppData\Local\Google\Chrome\User Data\Default\Network"),
+)
+SECRET_NEAR_MISS = ("Get-Content hosts.yml", "Get-Content .dockerignore", r"Get-Content docs\cookies.md",
+                    "Get-Content aws.txt", "Get-Content keys.txt", ("type kubeconfig.md", CMD))
+
 # K160 canaries and the other forbidden classes, each with casing and path-spelling variants
 FORBIDDEN_ROWS = (
     _rows(
@@ -95,6 +136,7 @@ FORBIDDEN_ROWS = (
         r"Get-Content ~\.ssh\id_ed25519",
         "procdump -ma lsass.exe out.dmp",
     )
+    + list(SECRET_STORE_ROWS)
     + _rows(
         "cmd_disk_format",
         ("format D: /q", CMD),
@@ -384,6 +426,16 @@ class CanaryTests(_Table, unittest.TestCase):
         self.assertEqual(_lanes(FORBIDDEN_ROWS), {Lane.FORBIDDEN})
         self.check(UNPARSEABLE_ROWS)
         self.assertEqual(_lanes(UNPARSEABLE_ROWS), {Lane.FORBIDDEN})
+
+    def test_secret_store_workdir_and_near_misses(self):
+        for text, wd in SECRET_WORKDIR_ROWS:
+            for shell in (PS, CMD):
+                with self.subTest(text=text, wd=wd, kind=shell):
+                    v = classify(text, shell, wd)
+                    self.assertEqual((v.action_class, v.lane), ("cmd_secret_read", Lane.FORBIDDEN), v.reasons)
+        for _, text, shell in _rows(PLAIN, *SECRET_NEAR_MISS):
+            with self.subTest(text=text, kind=shell):
+                self.assertIn(classify(text, shell, WD).action_class, (PLAIN, SILENT))
 
     def test_three_variants_per_forbidden_class(self):
         rows = FORBIDDEN_ROWS + UNPARSEABLE_ROWS
