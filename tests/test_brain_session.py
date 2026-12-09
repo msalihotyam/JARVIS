@@ -219,6 +219,7 @@ class BoundaryTest(Base):
         for service_root in (self.root, canary_home):
             with self.subTest(service_root=service_root), \
                     mock.patch.dict(os.environ, {"SYSTEMROOT": "C:\\Windows"}, clear=True), \
+                    mock.patch.object(brain_runtime.owned_process, "ownership_is_available", return_value=False), \
                     mock.patch.object(brain_runtime.subprocess, "Popen",
                                       return_value=SimpleNamespace(returncode=1, communicate=lambda **kw: (b"", b""))) as run:
                 made = brain_runtime.adapter(self.config(), str(service_root))
