@@ -5,6 +5,8 @@ Temp dirs and fakes only: no model, network, Documents, real home or talk folder
 
 import dataclasses
 import http.client
+import io
+import json
 import os
 import shutil
 import socket
@@ -15,12 +17,13 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from jarvis import brain_out, brain_port, brain_record, job_sources
+from jarvis import brain_out, brain_port, brain_record, brain_serve, job_sources
 from jarvis import brain_runtime as br
 from jarvis import talk_tg_out as out
 from jarvis.face import local_service, service_config, service_host, wire
 from jarvis.face import port as fport
 from tests import test_brain_runtime as tbr
+from tests import test_brain_serve as tbs
 from tests import test_face_service_host as tsh
 from tests import test_talk_tg_out as ttg
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
@@ -78,24 +81,26 @@ class OutRootTest(unittest.TestCase):
         each(self, HOSTILE_PATH_PARTS,  # "x" prefix: always under tmp, never a UNC or drive path
              lambda p: self.assertIn(type(self.got(self.tmp / ("x" + str(p)))), (str, type(None))))
 
-    def test_the_name_check_matches_the_serve_side(self):
-        # BRAINOUTCHIP1RFIX2 F1: a name the serve side refuses but this accepts would stop the brain from starting.
-        from jarvis import brain_tools
-        names = ["data", "DATA", ".git", ".GIT", "data.", "data ", "data. .", "data:x", "a/data\\b", "a\\.git/b",
-                 ".env", ".env.local", ".ENV", "k.pem", "x.key", "j.db", "j.sqlite", "\uff44\uff41\uff54\uff41",
-                 "docs", "out", "a.md", "docs/out", "C:\\Users\\x\\docs\\out", "", "/", "\\", ":", "..", " ",
-                 None, b"data", 3]
-        names += [str(p) for p in HOSTILE_PATH_PARTS]
-        for name in names:
-            with self.subTest(name=repr(name)[:80]):
-                self.assertIs(job_sources._protected_name(name), brain_tools.protected_name(name))
-        self.assertTrue(job_sources._protected_name("data"))
-        self.assertFalse(job_sources._protected_name("docs/out"))
-
-    def test_a_protected_name_in_the_root_is_refused(self):
-        for root in (self.tmp / "docs" / "data" / "out", self.tmp / ".git" / "out", self.tmp / "docs" / ".env"):
+    def test_a_protected_out_root_answers_no_output_root_and_the_turn_still_answers(self):
+        # BRAINOUTCHIP1RFIX3: no name check here; the serve side drops the root, so the brain still starts.
+        for i, root in enumerate((self.tmp / "docs" / "data" / "out", self.tmp / ".git" / "out",
+                                  self.tmp / "docs" / ".env", self.tmp / "k" / "a.key")):
             with self.subTest(root=str(root)):
-                self.assertIsNone(self.got(root))
+                got = self.got(root)
+                self.assertEqual(Path(got), root)
+                rec = str(self.tmp / ("r%d.jsonl" % i))
+                stdout, err = io.BytesIO(), io.StringIO()
+                argv = ["--root", str(self.repo), "--home", str(self.home), "--record", rec, "--out-root", got]
+                code = brain_serve.main(argv, stdin=io.BytesIO(tbs.frame(tbs.INIT, tbs.OutRootTests.WRITE)),
+                                        stdout=stdout, stderr=err)
+                self.assertEqual((code, err.getvalue().count("\n")), (0, 1))
+                replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
+                self.assertEqual([r["id"] for r in replies], [1, 2])
+                self.assertTrue(replies[1]["result"]["isError"])
+                self.assertEqual([(r["outcome"], r["reason"]) for r in brain_record.read(rec)],
+                                 [("refused", "no_output_root")])
+        for made in ("docs", ".git", "k"):
+            self.assertFalse((self.tmp / made).exists())
 
     def test_out_args_only_for_a_nonempty_str(self):
         def boom(_r, _h):

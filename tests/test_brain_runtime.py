@@ -1103,7 +1103,7 @@ class GuardTest(unittest.TestCase):
 
     def test_users_guard_is_unchanged(self):
         from tests import test_brain_fs as users_guard
-        self.assertEqual(users_guard.BRAIN_FS_USERS, frozenset({"brain_tools.py", "brain_turn_manifest.py", "job_sources.py"}))
+        self.assertEqual(users_guard.BRAIN_FS_USERS, frozenset({"brain_tools.py", "brain_turn_manifest.py"}))
         self.assertEqual(users_guard._unallowed_users(SOURCE.parent), [])
 
 

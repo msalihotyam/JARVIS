@@ -259,18 +259,35 @@ class OutRootTests(Case):
     WRITE = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
              "params": {"name": "write_output", "arguments": {"name": "özet.md", "kind": ".md", "text": "SECRET\r\nB"}}}
 
-    def test_forbidden_or_malformed_out_roots_never_serve(self):
+    def test_forbidden_or_malformed_out_roots_are_dropped_and_writes_answer_no_output_root(self):
+        # BRAINOUTCHIP1RFIX3: a refused --out-root no longer stops the server; the ask goes on without it
         repo = Path(brain_serve.__file__).resolve().parents[1]
-        for out in (str(repo), str(repo / "data"), str(repo / "jarvis" / "out"), str(Path.home() / ".jarvis"),
-                    str(Path.home() / ".jarvis" / "out"), str(self.root), str(self.root / "out"), str(self.home),
-                    str(self.home / "o"), str(self.tmp), "out", "", "\\\\host\\share\\o", str(self.tmp / ".." / "o"),
-                    # BRAINOUT1FIX F3: the repo's protected names (CLAUDE.md "Korunan yollar") anywhere in it
-                    str(self.tmp / "data" / "out"), str(self.tmp / "DATA."), str(self.tmp / ".env"),
-                    str(self.tmp / ".env.local" / "o"), str(self.tmp / "k" / "a.key"), str(self.tmp / "a.pem"),
-                    str(self.tmp / "a.db"), str(self.tmp / ".git" / "o")):
+        before = (repo / "jarvis" / "out").exists()
+        recs = self.tmp / "recs"
+        recs.mkdir()
+        for i, out in enumerate((
+                str(repo), str(repo / "data"), str(repo / "jarvis" / "out"), str(Path.home() / ".jarvis"),
+                str(Path.home() / ".jarvis" / "out"), str(self.root), str(self.root / "out"), str(self.home),
+                str(self.home / "o"), str(self.tmp), "out", "", "\\\\host\\share\\o", str(self.tmp / ".." / "o"),
+                # BRAINOUT1FIX F3: the repo's protected names (CLAUDE.md "Korunan yollar") anywhere in it
+                str(self.tmp / "data" / "out"), str(self.tmp / "DATA."), str(self.tmp / ".env"),
+                str(self.tmp / ".env.local" / "o"), str(self.tmp / "k" / "a.key"), str(self.tmp / "a.pem"),
+                str(self.tmp / "a.db"), str(self.tmp / ".git" / "o"))):
             with self.subTest(out=out):
-                self.refused(self.args() + ["--out-root", out])
-        self.assertFalse((self.root / "out").exists())
+                record = str(recs / ("r%d.jsonl" % i))
+                code, stdout, err = self.run_main(self.args(record=record) + ["--out-root", out],
+                                                  frame(INIT, self.WRITE))
+                self.assertEqual((code, err.count("\n")), (0, 1))
+                self.assertTrue(err.startswith("brain_serve: --out-root dropped"))
+                replies = [json.loads(line) for line in stdout.splitlines()]
+                self.assertEqual([r["id"] for r in replies], [1, 2])  # the turn still answers
+                self.assertTrue(replies[1]["result"]["isError"])
+                self.assertEqual([(r["outcome"], r["reason"]) for r in brain_record.read(record)],
+                                 [("refused", "no_output_root")])
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["brain", "recs", "svc"])  # nothing made
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["note.md"])
+        self.assertFalse((self.home / "o").exists())
+        self.assertEqual((repo / "jarvis" / "out").exists(), before)
 
     def test_repeated_or_unpaired_out_root_is_usage(self):
         out = str(self.tmp / "out")

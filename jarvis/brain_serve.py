@@ -12,8 +12,8 @@ viewer reads that turn manifest, without them every view is no_attachment.
 absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home,
 nor under a protected name (the brain's refused list: data, .git, .env*, key/cert/db files)
 (checked before anything starts; the folder is made on the first write). Without it every
-write_output answers no_output_root: brain_runtime does not pass it until BRAINOUTCHIP1.
-Any refusal is exit 2 with one stderr line and no server. stdout carries only
+write_output answers no_output_root. A refused --out-root is dropped with one stderr line and the
+server still runs without it (BRAINOUTCHIP1RFIX3). Any other refusal is exit 2 with one stderr line and no server. stdout carries only
 the server's bytes; diagnostics never include file contents. The only env reads are
 the user home (~\\.jarvis, and brain_out's default root constant).
 """
@@ -66,18 +66,20 @@ def _main(argv, stdin, stdout, err, serve) -> int:
             return _say(err, "brain_serve: --att-root must be an existing absolute folder")
         view = (str(turn), str(att))
     viewer = _TextOnly(brain_view.Viewer(*view))
-    writer = None  # without --out-root every write_output answers no_output_root
+    writer, dropped = None, False  # without --out-root every write_output answers no_output_root
     if "--out-root" in flags:
         out = _lexical(flags["--out-root"])
         repo = Path(__file__).resolve().parents[1]
         forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
-        if out is None or brain_out.root_refusal(str(out), forbidden, brain_tools.protected_name) is not None:
-            return _say(err, "brain_serve: --out-root must be an absolute folder outside the repo,"
-                             " data, ~\\.jarvis, --root and --home")
-        writer = brain_out.OutputFolder(str(out))
+        # BRAINOUTCHIP1RFIX3: a refused root is dropped, not fatal - the ask goes on, write_output answers no_output_root
+        dropped = out is None or brain_out.root_refusal(str(out), forbidden, brain_tools.protected_name) is not None
+        writer = None if dropped else brain_out.OutputFolder(str(out))
     store = talk_box_store.open_box(str(home), turn=viewer.turn)  # PROPOSEDEDUPE1: dedupe per turn id
     if type(store) is talk_box_store.Refused:
         return _say(err, "brain_serve: home refused: " + store.reason)
+    if dropped:  # said only once the server will run, so a fatal refusal stays one stderr line
+        _say(err, "brain_serve: --out-root dropped: it must be an absolute folder outside the repo,"
+                  " data, ~\\.jarvis, --root, --home and the protected names")
     run = brain_tools.serve if serve is None else serve
     hook = brain_record.Writer(str(record))  # failures counted, never raised
     try:

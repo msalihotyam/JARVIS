@@ -237,30 +237,18 @@ def speech_stopper(speaker, sources):
 
 
 
-def _protected_name(path) -> bool:
-    """BRAINOUTCHIP1RFIX2: the serve side's --out-root name check, built on the same one protected-name list
-    (pinned equal to it in tests/test_brain_out_chip.py). Windows trailing dots/spaces and ":stream" are cut
-    first; any doubt is True. No file is opened."""
-    try:
-        import re
-
-        from jarvis import brain_fs  # the repo's one protected-name list
-        segs = [seg.split(":")[0].rstrip(". ") for seg in re.split(r"[\\/]", path)]
-        return brain_fs._refused_name([brain_fs._fold(seg) for seg in segs if seg])
-    except Exception:
-        return True
-
-
 def out_root(root, home):
-    """BRAINOUTCHIP1: brain_out.DEFAULT_ROOT when the serve side would accept it for this --root/--home, else None.
+    """BRAINOUTCHIP1: brain_out.DEFAULT_ROOT when it is creatable and outside the guarded trees, else None.
 
-    Same forbidden list and protected names as brain_serve; "creatable" is a stat-only walk up to the nearest
-    existing ancestor, which must be a folder. Nothing is made, listed or read here. Never raises."""
+    Same forbidden list as brain_serve; "creatable" is a stat-only walk up to the nearest existing ancestor,
+    which must be a folder. The protected-name check is the serve side's alone (BRAINOUTCHIP1RFIX3): a root
+    it refuses is dropped there and write_output answers no_output_root. Nothing is made, listed or read
+    here. Never raises."""
     try:
         out = os.fspath(brain_out.DEFAULT_ROOT)
         repo = Path(__file__).resolve().parents[1]
         forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
-        if type(out) is not str or not out or brain_out.root_refusal(out, forbidden, _protected_name) is not None:
+        if type(out) is not str or not out or brain_out.root_refusal(out, forbidden) is not None:
             return None
         probe = os.path.abspath(out)
         while not os.path.lexists(probe):
