@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import re
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,43 @@ class RealStateListTests(unittest.TestCase):
                         "test_dfwin.WindowPowerV2Tests.test_the_power_up_ignites_the_core_then_unfolds_the_content",
                         "test_ui.RailSwitchTests.test_switching_cards_closes_a_then_opens_b"):
             self.assertIn(test_id, listed)
+
+
+class StateDocsRefreshTests(unittest.TestCase):
+    """STATEDOCS2-PS: the refreshed bootstrap docs stay in today's shape (read-only, real files)."""
+
+    def setUp(self):
+        self.state = tp.STATE.read_text(encoding="utf-8")
+        self.runbook = (tp.ROOT / "JARVIS_RUNBOOK.md").read_text(encoding="utf-8")
+
+    def test_the_state_file_names_the_main_sha_it_was_last_refreshed_at(self):
+        # the sha may wrap onto the next line; the value itself changes with every refresh, so only the form is pinned
+        head = "\n".join(self.state.splitlines()[:6])
+        self.assertRegex(head, r"last refreshed at main\s+[0-9a-f]{40}\b")
+
+    def test_the_state_file_names_no_retired_integration_ids_or_o_ids(self):
+        for stale in (r"INT(?:49|5\d)", r"INTCONV2", r"ea29fc7", r"\bO\d+\b"):
+            with self.subTest(stale=stale):
+                self.assertNotRegex(self.state, stale)
+
+    def test_the_load_sensitive_item_ends_at_a_next_bullet_and_no_id_comes_from_outside_it(self):
+        state = self.state.replace("\r\n", "\n")
+        start = state.index("\n- Load-sensitive list") + 1
+        end = state.find("\n- ", start)
+        self.assertGreater(end, start, "the item must be followed by a '- ' bullet that ends it")
+        self.assertNotIn("\n#", state[start:end], "a heading inside the item would end it early")
+        item, listed = re.sub(r"\s+", " ", state[start:end]), tp.load_sensitive()
+        self.assertGreaterEqual(len(listed), 4)
+        for test_id in listed:
+            self.assertIn(test_id, item)
+
+    def test_the_runbook_dashboard_section_says_retired_and_keeps_no_update_rule(self):
+        section = self.runbook.split("\n## Dashboard\n", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("do not update or stage `dev/dashboard/*`", section)
+        for rule in ("UPDATE.md", "status.json"):
+            with self.subTest(rule=rule):
+                self.assertNotIn(rule, section)
+        self.assertNotIn("dev/dashboard/UPDATE.md", self.runbook)
 
 
 if __name__ == "__main__":
