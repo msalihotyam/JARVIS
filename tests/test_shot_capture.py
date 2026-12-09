@@ -7,11 +7,14 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # before any Qt import
 
 import re
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from PySide6.QtGui import QColor, QGuiApplication, QImage
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPixmap
 
 from jarvis import shot_capture as sc
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
@@ -131,8 +134,63 @@ class RefusalTests(Base):
                 self.assert_refused(self.shoot(Window(after=after)), reason)
 
     def test_n3_hwnd_must_be_a_positive_int(self):
-        bad = tuple(HOSTILE_NUMBERS) + (0, -1, 2**64, 1.0, b"1", [1])
+        bad = tuple(HOSTILE_NUMBERS) + (0, -1, 2**31, 2**32, 2**64, True, False, 1.0, b"1", [1])
         each(self, bad, lambda value: self.assert_refused(self.shoot(hwnd=value), "bad_hwnd"))
+
+    def fake_qt(self, screen=..., app=True, raises=None):
+        """A fake PySide6.QtGui for the lazy import in _qt_grab_window; records every grabWindow call."""
+        calls = []
+
+        def grab_window(hwnd):
+            calls.append(hwnd)
+            if raises is not None:
+                raise raises
+            return image()
+        fake_screen = types.SimpleNamespace(grabWindow=grab_window) if screen is ... else screen
+        gui = types.ModuleType("PySide6.QtGui")
+        gui.QImage, gui.QPixmap = QImage, QPixmap  # the encoder keeps the real image types
+        gui.QGuiApplication = types.SimpleNamespace(instance=lambda: object() if app else None,
+                                                    primaryScreen=lambda: fake_screen)
+        patcher = mock.patch.dict(sys.modules, {"PySide6.QtGui": gui})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_n8_the_default_grabber_never_grabs_anything_but_one_valid_handle(self):
+        self.assertFalse(hasattr(sc, "qt_grab_window"))  # private: no public full-screen path
+        calls = self.fake_qt()
+        bad = (0, None, True, False, -1, "x", "4242", 4242.0, 2**31, 2**32, 2**32 + 5, 2**63, 2**64, b"1", [4242])
+        for value in bad:
+            with self.subTest(hwnd=repr(value)[:20]):
+                self.assertIsNone(sc._qt_grab_window(value))
+                kwargs = Window().kwargs() | {"grab": None}
+                result = sc.capture(value, str(self.job), lambda: 1.0, **kwargs)
+                self.assert_refused(result, "bad_hwnd")
+        self.assertEqual(calls, [])
+        self.assertIsNotNone(sc._qt_grab_window(HWND))
+        self.assertIsNotNone(sc._qt_grab_window(2**31 - 1))
+        self.assertEqual(calls, [HWND, 2**31 - 1])
+        shot = sc.capture(HWND, str(self.job), lambda: 1.0, **(Window().kwargs() | {"grab": None}))
+        self.assertIsInstance(shot, sc.Shot)  # grab=None uses the default grabber with the target handle
+        self.assertEqual(calls[-1], HWND)
+
+    def test_n8_the_default_grabber_returns_none_instead_of_raising(self):
+        for case in (dict(raises=OverflowError()), dict(raises=RecursionError()), dict(screen=None), dict(app=False)):
+            with self.subTest(case=sorted(case)):
+                self.fake_qt(**case)
+                self.assertIsNone(sc._qt_grab_window(HWND))
+                self.assert_refused(sc.capture(HWND, str(self.job), lambda: 1.0, **(Window().kwargs() | {"grab": None})),
+                                    "empty_image")
+        with mock.patch.dict(sys.modules, {"PySide6.QtGui": None}):  # Qt missing: the import raises
+            self.assertIsNone(sc._qt_grab_window(HWND))
+
+    def test_n9_a_falsy_non_callable_grab_is_refused_not_replaced(self):
+        calls = self.fake_qt()
+        for value in (0, False, "", [], b""):
+            with self.subTest(grab=repr(value)):
+                kwargs = Window().kwargs() | {"grab": value}
+                self.assert_refused(sc.capture(HWND, str(self.job), lambda: 1.0, **kwargs), "bad_collaborator")
+        self.assertEqual(calls, [])
 
     def test_n4_job_dir_relative_missing_dotdot_or_odd_is_refused(self):
         (self.root / "other").mkdir()

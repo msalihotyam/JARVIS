@@ -16,7 +16,7 @@ from pathlib import Path
 KEEP_SECONDS = 7 * 24 * 3600
 SHOTS_DIR = "shots"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-_MAX_HWND = 2**64  # HWND is pointer-sized
+_MAX_HWND = 2**31  # shiboken passes a WId as a 4-byte signed long; HWND values fit in it
 _MAX_AT = 1e12  # seconds; keeps the stamp in the file name to at most 15 digits
 _NAME = re.compile(r"shot-([0-9]{1,15})-[0-9a-f]{32}\.png")
 _QUERIES = ("is_window", "is_minimized", "is_visible", "is_foreground", "is_covered")
@@ -42,7 +42,7 @@ def capture(hwnd, job_dir, clock, *, is_window, is_minimized, is_visible, is_for
             is_covered, grab=None) -> Shot | Refused:
     """Each is_*(hwnd) returns a bool; grab(hwnd) returns a QImage or QPixmap of that window."""
     try:
-        return _capture(hwnd, job_dir, clock, grab or qt_grab_window, {
+        return _capture(hwnd, job_dir, clock, grab if grab is not None else _qt_grab_window, {
             "is_window": is_window, "is_minimized": is_minimized, "is_visible": is_visible,
             "is_foreground": is_foreground, "is_covered": is_covered})
     except Exception:  # RecursionError included; nothing escapes
@@ -57,16 +57,25 @@ def prune(job_dir, clock) -> int | Refused:
         return _INTERNAL_ERROR
 
 
-def qt_grab_window(hwnd):
-    """The real grabber: the target window's handle only; None without a Qt application."""
-    from PySide6.QtGui import QGuiApplication
+def _is_hwnd(hwnd) -> bool:
+    return type(hwnd) is int and 0 < hwnd < _MAX_HWND
 
-    screen = QGuiApplication.primaryScreen() if QGuiApplication.instance() else None
-    return None if screen is None else screen.grabWindow(hwnd)
+
+def _qt_grab_window(hwnd):
+    """The real grabber: one target window's handle only, never 0 (the whole screen); else None."""
+    if not _is_hwnd(hwnd):
+        return None
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        screen = QGuiApplication.primaryScreen() if QGuiApplication.instance() else None
+        return None if screen is None else screen.grabWindow(hwnd)
+    except Exception:
+        return None
 
 
 def _capture(hwnd, job_dir, clock, grab, queries) -> Shot | Refused:
-    if type(hwnd) is not int or not 0 < hwnd < _MAX_HWND:
+    if not _is_hwnd(hwnd):
         return Refused("bad_hwnd")
     if not all(callable(f) for f in (clock, grab, *queries.values())):
         return Refused("bad_collaborator")
