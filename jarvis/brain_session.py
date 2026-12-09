@@ -6,6 +6,8 @@ This module only builds the argv / env / tool-server config and runs it
 through an injected runner; nothing in the running app imports it, and it
 has no default runner, so it can never spawn a real process by itself.
 A build makes one empty folder, the CLI cwd (``CWD_NAME`` in the temp dir).
+A build reads one file, the versioned persona (``PERSONA_PATH``), and passes
+it with ``--append-system-prompt``; missing, oversized or non-UTF-8 refuses.
 
 Every public call returns a value: a result or ``Refused`` / ``Failure``
 with an ASCII code. No exception escapes and no input is echoed.
@@ -35,6 +37,8 @@ MAX_PACKET_BYTES = 1024 * 1024
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _PROTECTED_PARTS = frozenset(("data", ".jarvis"))
 CWD_NAME = "jarvis-brain-cwd"  # the CLI cwd, under the user temp dir
+PERSONA_PATH = Path(__file__).with_name("brain_persona.md")  # N5PERSONA1: Salih's decided persona, versioned
+MAX_PERSONA_BYTES = 2048
 
 
 class BrainConfig(NamedTuple):
@@ -138,6 +142,7 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
     budget = config.max_budget_usd
     if type(budget) not in (int, float) or not math.isfinite(budget) or not 0.01 <= budget <= 100:
         raise _Refuse("max_budget_invalid")
+    persona = _persona()
     env = _env(environ)
     mcp_config = json.dumps(
         {"mcpServers": {TOOL_SERVER_NAME: {"command": server, "args": list(config.tool_server_args)}}},
@@ -154,6 +159,8 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
         "--permission-mode", "dontAsk", "--allowedTools", ",".join(ALLOWED_TOOLS),
         "--disable-slash-commands", "--no-chrome", *session,
         "--max-turns", str(turns), "--max-budget-usd", f"{float(budget):.4f}", "--model", model,
+        # append form: the CLI keeps its own system prompt, the persona only adds tone and address
+        "--append-system-prompt", persona,
     ]
     if effort is not None:
         argv += ["--effort", effort]
@@ -245,6 +252,24 @@ def _root(value: Any) -> Path:
     if any(part.casefold() in _PROTECTED_PARTS for part in root.parts):
         raise _Refuse("root_protected")
     return root
+
+
+def _persona() -> str:
+    """The persona text, read once per build: bounded read, exact byte cap, strict UTF-8."""
+    try:
+        with open(PERSONA_PATH, "rb") as handle:
+            data = handle.read(MAX_PERSONA_BYTES + 1)
+    except OSError:
+        raise _Refuse("persona_missing") from None
+    if len(data) > MAX_PERSONA_BYTES:
+        raise _Refuse("persona_too_large")
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise _Refuse("persona_invalid") from None
+    if not text.strip() or "\x00" in text:  # an empty or NUL-bearing argv value is not a persona
+        raise _Refuse("persona_invalid")
+    return text
 
 
 def _env(environ: Any) -> dict[str, str]:

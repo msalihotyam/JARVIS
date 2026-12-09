@@ -142,7 +142,8 @@ class BoundaryTest(Base):
             "--mcp-config", command.mcp_config, "--permission-mode", "dontAsk",
             "--allowedTools", ",".join(f"mcp__jarvis_brain__{n}" for n in bs.TOOL_NAMES),
             "--disable-slash-commands", "--no-chrome", "--resume", "sess-1",
-            "--max-turns", "8", "--max-budget-usd", "1.0000", "--model", "opus", "--effort", "high",
+            "--max-turns", "8", "--max-budget-usd", "1.0000", "--model", "opus",
+            "--append-system-prompt", bs.PERSONA_PATH.read_bytes().decode("utf-8"), "--effort", "high",
         ])
 
     def test_child_env_forces_no_claude_mds_and_drops_mode_switches(self):
