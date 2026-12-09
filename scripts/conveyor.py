@@ -634,8 +634,12 @@ CHAIN_MODELS = {(step, t): v for t in ("T0", "T1", "T2") for step, v in (
 NEW_MAIN_RE = re.compile(r"(?m)^[ \t]*NEW MAIN SHA\b(.*)$")
 CANDIDATE_RE = re.compile(r"(?m)^[ \t]*CANDIDATE SHA\b(.*)$")
 CI_RUN_RE = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/(\d+)")
-# a name that goes on with "/" (ci/a/b) or more name characters is not taken at all
-CI_BRANCH_RE = re.compile(r"(?<![\w.-])ci/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?![/\w-]|\.[\w-])")
+# a name that goes on with "/" (ci/a/b) or more name characters is not taken at all; CIBRANCHRE1: a ci/ after "/"
+# or "\" is a path segment (dev/ci/x.txt), not a branch, except after a ref prefix (refs/heads/, origin/,
+# refs/remotes/origin/) that itself starts a token, so dev/origin/ci/x.txt is still a path
+CI_BRANCH_RE = re.compile(r"(?:(?<![\w./\\-])|(?<=(?<![\w./\\-])refs/heads/)|(?<=(?<![\w./\\-])origin/)"
+                          r"|(?<=(?<![\w./\\-])refs/remotes/origin/))"
+                          r"ci/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?![/\w-]|\.[\w-])")
 TEST_ID_RE = re.compile(r"\btests\.(?:\w+\.)+test\w*")
 AUTOFIX_TEMPLATE = """\
 @jarvis lane={AFX} model=opus effort=high base=main
