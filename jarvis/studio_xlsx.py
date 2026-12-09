@@ -2,28 +2,37 @@
 
 render_xlsx(book) -> bytes | studio_deps.Refused. Never raises, no formulas: every str cell
 is stored as a string cell, whatever its first character. The input is validated in pure
-Python first, then the studio extra is required, and only then is openpyxl imported. Output
-bytes are deterministic: fixed workbook properties and fixed zip entry timestamps.
+Python first and copied into a snapshot of exact-type values; only that snapshot is rendered,
+so a caller changing book afterwards cannot change the output. Then the studio extra is
+required, and only then is openpyxl imported. Output bytes are deterministic: fixed workbook
+properties, fixed zip entry timestamps and a fixed zip host system.
 
 Our code writes no file. openpyxl 3.1 writes each worksheet through its own temp file in
-tempfile.gettempdir(); that is the library's internal step and it removes the file again,
-so the temp dir gains no leftover file.
+tempfile.gettempdir() and removes it again on success; when a render fails, render_xlsx
+removes every temp file the library registered during that render (one render at a time).
 
 What reads back (accepted limits):
 - float: written as "%.16g", so it reads back equal to float("%.16g" % x) (16 significant
   digits; 0.1 + 0.2 reads back 0.3); an integral float such as 1.0 may read back as int 1.
-  Finite floats beyond MAX_FLOAT are refused (bad_input:cell): "%.16g" would round them to a
-  text that reads back as inf. Ints beyond +-2**53 are refused (bad_input:cell).
+  Finite floats beyond MAX_FLOAT are refused (bad_input:cell): one plain bound, because near
+  the top of the range "%.16g" can round to a text that reads back as inf.
+  Ints beyond +-2**53 are refused (bad_input:cell).
 - "" reads back as None (Excel has no empty string cell).
 - "\\r\\n" and a lone "\\r" are stored as "\\n".
-- Text shaped like an OOXML escape "_xHHHH_" gets its "_" escaped as "_x005F_", so it reads
-  back as written. Text that grows past MAX_STR by that escape is refused (bad_input:cell).
+- Text shaped like an OOXML escape "_xHHHH_" gets its "_" escaped as "_x005F_". The read-back
+  target is Excel, which decodes the escape and shows the text as written. openpyxl 3.1 does
+  not decode inline strings, so it reads such a cell back in the stored form ("_x0041_" ->
+  "_x005F_x0041_"). Text that grows past MAX_STR by that escape is refused (bad_input:cell).
 """
 
+import contextlib
 import datetime
+import gc
 import io
 import math
+import os
 import re
+import threading
 import zipfile
 
 from jarvis import studio_deps
@@ -52,6 +61,7 @@ _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 _ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
 _CORE_STAMP = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)[^<]*(</dcterms:\2>)")
 _CORE_LAST_BY = re.compile(rb"<cp:lastModifiedBy\b[^>]*?(?:/>|>[^<]*</cp:lastModifiedBy>)")
+_LOCK = threading.Lock()  # one render at a time, so the temp-file register diff is ours
 
 
 def _bad(field):
@@ -93,26 +103,49 @@ def _cell_ok(value):
     return False
 
 
+def _str_keys(mapping):
+    return all(type(key) is str for key in mapping)
+
+
 def _validate(book):
-    """None when book meets the input contract, else Refused("bad_input:<field>")."""
-    if type(book) is not dict or set(book) != {"sheets"}:
+    """Refused("bad_input:<field>"), else a snapshot [(name, header, rows)] built from copies:
+    rows are tuples of exact-type immutable values, so later changes to book cannot reach it."""
+    if type(book) is not dict:
+        return _bad("sheets")
+    book = dict(book)
+    if not _str_keys(book) or set(book) != {"sheets"}:
         return _bad("sheets")
     sheets = book["sheets"]
-    if type(sheets) is not list or not 1 <= len(sheets) <= MAX_SHEETS:
+    if type(sheets) is not list:
         return _bad("sheets")
-    seen, cells, chars = set(), 0, 0
+    sheets = list(sheets)  # copy first, then check: the limits hold for what is rendered
+    if not 1 <= len(sheets) <= MAX_SHEETS:
+        return _bad("sheets")
+    snapshot, seen, cells, chars = [], set(), 0, 0
     for sheet in sheets:
-        if type(sheet) is not dict or not {"name", "rows"} <= set(sheet) <= SHEET_KEYS:
+        if type(sheet) is not dict:
             return _bad("sheet")
-        if not _name_ok(sheet["name"], seen):
+        sheet = dict(sheet)
+        if not _str_keys(sheet) or not {"name", "rows"} <= set(sheet) <= SHEET_KEYS:
+            return _bad("sheet")
+        name = sheet["name"]
+        if not _name_ok(name, seen):
             return _bad("sheet_name")
-        if type(sheet.get("header", False)) is not bool:
+        header = sheet.get("header", False)
+        if type(header) is not bool:
             return _bad("header")
         rows = sheet["rows"]
-        if type(rows) is not list or len(rows) > MAX_ROWS:
+        if type(rows) is not list:
             return _bad("rows")
+        rows = list(rows)
+        if len(rows) > MAX_ROWS:
+            return _bad("rows")
+        copied = []
         for row in rows:
-            if type(row) is not list or len(row) > MAX_CELLS_PER_ROW:
+            if type(row) is not list:
+                return _bad("rows")
+            row = tuple(row)
+            if len(row) > MAX_CELLS_PER_ROW:
                 return _bad("rows")
             cells += len(row)
             if cells > MAX_TOTAL_CELLS:
@@ -124,7 +157,9 @@ def _validate(book):
                     chars += len(value)
             if chars > MAX_TOTAL_CHARS:
                 return _bad("too_much")
-    return None
+            copied.append(row)
+        snapshot.append((name, header, tuple(copied)))
+    return snapshot
 
 
 def _normalise(raw):
@@ -139,21 +174,21 @@ def _normalise(raw):
             entry = zipfile.ZipInfo(info.filename, date_time=ZIP_TIME)
             entry.compress_type = zipfile.ZIP_DEFLATED
             entry.external_attr = 0o600 << 16
+            entry.create_system = 3  # unix, as external_attr says; not the host OS
             dst.writestr(entry, data)
     return out.getvalue()
 
 
-def _build(book):
+def _build(snapshot):
     import openpyxl
     from openpyxl.styles import Font
 
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     bold = Font(bold=True)
-    for sheet in book["sheets"]:
-        ws = wb.create_sheet(title=sheet["name"])
-        header = sheet.get("header", False)
-        for r, row in enumerate(sheet["rows"], start=1):
+    for name, header, rows in snapshot:
+        ws = wb.create_sheet(title=name)
+        for r, row in enumerate(rows, start=1):
             for c, value in enumerate(row, start=1):
                 first = header and r == 1
                 if value is None and not first:
@@ -176,16 +211,44 @@ def _build(book):
     return _normalise(buffer.getvalue())
 
 
+def _temp_register():
+    """openpyxl's list of worksheet temp files (removed there only on success), else []."""
+    try:
+        from openpyxl.worksheet import _writer
+    except ImportError:
+        return []
+    register = getattr(_writer, "ALL_TEMP_FILES", None)
+    return register if type(register) is list else []
+
+
+def _remove_new_temp_files(register, known):
+    for path in [p for p in register if p not in known]:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        if not os.path.exists(path):  # a file still held open stays listed for openpyxl's atexit
+            register.remove(path)
+
+
 def render_xlsx(book):
     """Workbook bytes for book, or Refused(reason). Never raises; writes no file."""
     try:
-        refused = _validate(book)
-        if refused is not None:
-            return refused
+        snapshot = _validate(book)
+        if isinstance(snapshot, Refused):
+            return snapshot
         refused = studio_deps.require("xlsx")
         if refused is not None:
             return refused
-        data = _build(book)
+        with _LOCK:
+            register = _temp_register()
+            known = set(register)
+            try:
+                data = _build(snapshot)
+            except Exception:
+                data = None
+            if data is None:
+                gc.collect()  # the failed writer holds its temp file open in a reference cycle
+                _remove_new_temp_files(register, known)
+                return Refused("render_failed")
         if len(data) > MAX_OUTPUT:
             return Refused("too_large")
         return data

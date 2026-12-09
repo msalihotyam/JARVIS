@@ -9,6 +9,7 @@ same input (no skip decorator, no vacuous pass).
 import ast
 import builtins
 import contextlib
+import datetime
 import importlib
 import importlib.util
 import io
@@ -22,7 +23,7 @@ import unittest
 import zipfile
 from unittest import mock
 
-from jarvis import studio_deps, studio_xlsx
+from jarvis import studio_xlsx
 from jarvis.studio_deps import STUDIO_MISSING, Refused
 from jarvis.studio_xlsx import render_xlsx
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
@@ -37,6 +38,8 @@ INVALID_CHARS = (
     + ["\ud800", "\udbff", "\udc00", "\udfff", "￾", "￿"]
 )
 BIG = 9.99999999999999e307  # largest accepted magnitude: "%.16g" never rounds it to inf
+STORED = {"_x0041_": "_x005F_x0041_", "a_x000D_b": "a_x005F_x000D_b",
+          "__x0041__": "__x005F_x0041__", "_x00ff_": "_x005F_x00ff_"}  # openpyxl 3.1 read-back
 FORMULA_LIKE = ("=1+1", '=HYPERLINK("http://x")', "+cmd", "-2+3", "@SUM(A1)", "\t=1", "\r=1")
 
 
@@ -124,12 +127,31 @@ class Font:
         self.bold = bold
 
 
-def fake_library(workbook=FakeWorkbook):
+def fake_library(workbook=FakeWorkbook, register=None):
     fake = types.ModuleType("openpyxl")
     fake.Workbook = workbook
     styles = types.ModuleType("openpyxl.styles")
     styles.Font = Font
-    return mock.patch.dict(sys.modules, {"openpyxl": fake, "openpyxl.styles": styles})
+    modules = {"openpyxl": fake, "openpyxl.styles": styles}
+    if register is not None:  # like openpyxl.worksheet._writer.ALL_TEMP_FILES
+        writer = types.ModuleType("openpyxl.worksheet._writer")
+        writer.ALL_TEMP_FILES = register
+        package = types.ModuleType("openpyxl.worksheet")
+        package._writer = writer
+        modules.update({"openpyxl.worksheet": package, "openpyxl.worksheet._writer": writer})
+    return mock.patch.dict(sys.modules, modules)
+
+
+def openpyxl_importable():  # the tests' own probe, independent of the producer's studio_deps
+    try:
+        import openpyxl  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class Key(str):  # a str subclass key: equal and hash-equal to the plain key
+    pass
 
 
 class ContractTests(unittest.TestCase):
@@ -146,6 +168,13 @@ class ContractTests(unittest.TestCase):
 
     def test_sheet_shape_and_unknown_keys(self):
         for sheet in (None, [], {"name": "a"}, {"rows": []}, {"name": "a", "rows": [], "color": 1}):
+            with self.subTest(sheet=sheet):
+                self.check({"sheets": [sheet]}, "sheet")
+
+    def test_str_subclass_keys_are_refused(self):
+        self.check({Key("sheets"): book()["sheets"]}, "sheets")
+        for sheet in ({Key("name"): "a", "rows": []}, {"name": "a", Key("rows"): []},
+                      {"name": "a", "rows": [], Key("header"): True}):
             with self.subTest(sheet=sheet):
                 self.check({"sheets": [sheet]}, "sheet")
 
@@ -315,7 +344,8 @@ class FakeLibraryTests(unittest.TestCase):
             first, second = render_xlsx(book()), render_xlsx(book())
         self.assertEqual(first, second)
         with zipfile.ZipFile(io.BytesIO(first)) as z:
-            self.assertEqual({i.date_time for i in z.infolist()}, {studio_xlsx.ZIP_TIME})
+            self.assertEqual({(i.date_time, i.create_system) for i in z.infolist()},
+                             {((2000, 1, 1, 0, 0, 0), 3)})
             core = z.read("docProps/core.xml")
         self.assertNotIn(b"lastModifiedBy", core)
         self.assertEqual(core.count(studio_xlsx.FIXED_STAMP), 2)
@@ -330,6 +360,52 @@ class FakeLibraryTests(unittest.TestCase):
         for workbook in (boom, Broken):
             with self.subTest(workbook=workbook), library({"openpyxl"}), fake_library(workbook):
                 self.assertEqual(render_xlsx(book()), Refused("render_failed"))
+
+    def test_render_uses_the_validated_snapshot(self):
+        value = book(rows=[["a", 1], ["b", 2]], header=True)
+        sheet = value["sheets"][0]
+
+        class Mutating(FakeWorkbook):  # the caller's book changes after validation
+            def __init__(self):
+                super().__init__()
+                sheet["rows"][0][0] = "=EVIL()"
+                sheet["rows"][1][1] = Key("=EVIL()")
+                sheet["rows"].append(["c", 3])
+                sheet["name"], sheet["header"] = "Other", False
+                value["sheets"].append({"name": "Extra", "rows": [["x"]]})
+        with library({"openpyxl"}), fake_library(Mutating):
+            self.assertIsInstance(render_xlsx(value), bytes)
+        sheets = FakeWorkbook.last.sheets
+        self.assertEqual([s.title for s in sheets], ["Data"])
+        cells = {k: (c.value, c.data_type, bool(c.font and c.font.bold)) for k, c in sheets[0].cells.items()}
+        self.assertEqual(cells, {(1, 1): ("a", "s", True), (1, 2): (1, "s", True),
+                                 (2, 1): ("b", "s", False), (2, 2): (2, "s", False)})
+
+    def test_failed_render_removes_its_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            older = os.path.join(tmp, "older")
+            pathlib.Path(older).write_bytes(b"x")  # an earlier render's file: not ours to remove
+            register = [older]
+
+            class Failing(FakeWorkbook):
+                def save(self, buffer):  # like openpyxl 3.1: a registered temp file, then an error
+                    fd, path = tempfile.mkstemp(prefix="openpyxl.", dir=tmp)
+                    os.close(fd)
+                    register.append(path)
+
+                    def writing(owner):  # owner -> generator -> frame -> owner: freed only by gc
+                        with pathlib.Path(path).open("wb") as handle:
+                            yield handle
+                    owner = types.SimpleNamespace()
+                    owner.writer = writing(owner)
+                    next(owner.writer)  # the temp file is now held open
+                    raise OSError("disk full")
+            with library({"openpyxl"}), fake_library(Failing, register):
+                self.assertEqual(render_xlsx(book()), Refused("render_failed"))
+            self.assertEqual((register, sorted(os.listdir(tmp))), ([older], ["older"]))
+            with library({"openpyxl"}), fake_library(register=register):  # success leaves it alone
+                self.assertIsInstance(render_xlsx(book()), bytes)
+            self.assertEqual(register, [older])
 
     def test_output_over_the_cap_is_too_large(self):
         with library({"openpyxl"}), fake_library(), mock.patch.object(studio_xlsx, "MAX_OUTPUT", 10):
@@ -374,11 +450,12 @@ class RoundTripTests(unittest.TestCase):
     def test_values_types_and_no_formula_parts(self):
         rows = [["h1", None, "h3"], list(FORMULA_LIKE),
                 [1, -(2**53), 2**53, 1.0, 1e16, -0.5, True, False, 0.1 + 0.2, BIG, -BIG, 5e-324],
-                ["\rabc", "a\rb", "\tx", "a\r\nb", "", "x" * 32_767, "_x0041_", "a_x000D_b"],
+                ["\rabc", "a\rb", "\tx", "a\r\nb", "", "x" * 32_767, "_x0041_", "a_x000D_b",
+                 "__x0041__", "_x00ff_", "_X0041_", "_x004_"],
                 ["a", None, None, "b", None, None]]
         value = {"sheets": [{"name": "Data", "rows": rows, "header": True}, {"name": "İkinci", "rows": []}]}
         data = render_xlsx(value)
-        if studio_deps.require("xlsx") is not None:
+        if not openpyxl_importable():
             self.assertEqual(data, MISSING)
         else:
             self.assertEqual(data, render_xlsx(value))
@@ -392,6 +469,8 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(wb.properties.creator, "JARVIS")
         self.assertIsNone(wb.properties.lastModifiedBy)
         self.assertEqual(len(wb.defined_names), 0)
+        fixed = datetime.datetime(2000, 1, 1, 0, 0, 0)
+        self.assertEqual((wb.properties.created, wb.properties.modified), (fixed, fixed))
         ws = wb["Data"]
         for r, row in enumerate(rows, start=1):
             for c, value in enumerate(row, start=1):
@@ -404,13 +483,16 @@ class RoundTripTests(unittest.TestCase):
                     if type(value) is float:  # written as "%.16g"; 1.0 may read back as int 1
                         self.assertEqual(cell.value, float("%.16g" % value))
                     elif type(value) is str:
-                        self.assertEqual((cell.value, cell.data_type),
-                                         (value.replace("\r\n", "\n").replace("\r", "\n"), "s"))
+                        # Excel decodes "_x005F_"; openpyxl 3.1 reads inline strings as stored
+                        stored = STORED.get(value, value.replace("\r\n", "\n").replace("\r", "\n"))
+                        self.assertEqual((cell.value, cell.data_type), (stored, "s"))
                     else:
                         self.assertEqual((type(cell.value), cell.value), (type(value), value))
                     self.assertIsNone(cell.hyperlink)
         self.assertEqual(ws.data_validations.dataValidation, [])
         with zipfile.ZipFile(io.BytesIO(data)) as z:
+            self.assertEqual({(i.date_time, i.create_system) for i in z.infolist()},
+                             {((2000, 1, 1, 0, 0, 0), 3)})
             names = z.namelist()
             self.assertNotIn("xl/calcChain.xml", names)
             self.assertFalse([n for n in names if "vbaProject" in n or "externalLink" in n])
@@ -424,7 +506,7 @@ class RoundTripTests(unittest.TestCase):
 
     def test_library_temp_files_are_gone_after_render(self):
         value = book(rows=[["x" * 50, 1, 2.5]] * 200)
-        present = studio_deps.require("xlsx") is None
+        present = openpyxl_importable()
         if present:
             render_xlsx(value)  # warm-up: openpyxl binds its temp-file helper at import time
         created = []
@@ -457,6 +539,7 @@ class RoundTripTests(unittest.TestCase):
             self.assertEqual((data, created), (MISSING, []))
         else:
             self.assertIsInstance(data, bytes)
+            self.assertNotEqual(created, [])  # the patch saw the library's temp files
             self.assertEqual([p for p in created if os.path.exists(p)], [])
 
 
