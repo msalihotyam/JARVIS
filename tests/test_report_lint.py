@@ -187,6 +187,59 @@ class TestInputContract(Base):
         adversarial.each(self, adversarial.HOSTILE_TEXT, check)
 
 
+class TestMissingReport(Base):
+    """Acceptance "report missing -> exit 2": every way the report can be absent exits 2; unreadable is 1, never 2 or 0."""
+
+    MISSING = (2, ["report missing: build/reports/SRC.md"])
+
+    def test_report_missing_exits_2(self):
+        self.assertEqual(self.lint("SRC"), self.MISSING)
+        out = io.StringIO()
+        with mock.patch.object(rl, "ROOT", self.root), redirect_stdout(out):
+            self.assertEqual(rl.main(["SRC"]), 2)
+        self.assertEqual(out.getvalue(), "report missing: build/reports/SRC.md\n")
+
+    def test_reports_dir_missing_exits_2(self):
+        (self.root / "build" / "reports").rmdir()
+        self.assertEqual(self.lint("SRC"), self.MISSING)
+        self.assertEqual(rl.lint("SRC", root=self.root / "no-such-root"), self.MISSING)
+
+    def test_report_vanishing_between_stat_and_open_exits_2(self):
+        self.put("SRC", GOOD)
+        with mock.patch("builtins.open", side_effect=FileNotFoundError("gone")):
+            self.assertEqual(self.lint("SRC"), self.MISSING)
+
+    def test_prompt_alone_is_not_a_report(self):
+        (self.root / "build" / "conveyor" / "prompts" / "SRC.md").write_text(PROMPT, encoding="utf-8")
+        self.assertEqual(self.lint("SRC"), self.MISSING)
+
+    def test_other_case_id_is_refused_not_looked_up(self):
+        self.put("SRC", GOOD)
+        for lane in ("src", "Src"):
+            with self.subTest(lane=lane):
+                code, why = self.lint(lane)
+                self.assertEqual(code, 2)
+                self.assertTrue(why[0].startswith("bad lane id"), why)
+
+    def test_overlong_id_exits_2_not_unreadable(self):
+        # F2 probe: a 300-char name made Windows answer EINVAL -> exit 1; no such report can exist
+        self.assertEqual(self.lint("A" * 100), (2, ["report missing: build/reports/" + "A" * 100 + ".md"]))
+        for lane in ("A" * 101, "A" * 300):
+            with self.subTest(n=len(lane)):
+                code, why = self.lint(lane)
+                self.assertEqual(code, 2)
+                self.assertTrue(why[0].startswith("bad lane id"), why)
+
+    def test_unreadable_report_exits_1_not_2(self):
+        self.put("SRC", GOOD)
+        for target, exc in (("stat", PermissionError), ("open", PermissionError), ("open", ValueError)):
+            with self.subTest(target=target, exc=exc.__name__):
+                p = (mock.patch.object(rl.os, "stat", side_effect=exc("denied")) if target == "stat"
+                     else mock.patch("builtins.open", side_effect=exc("denied")))
+                with p:
+                    self.assertEqual(self.lint("SRC"), (1, [f"report unreadable: {exc.__name__}"]))
+
+
 class TestHygiene(Base):
     """Lane-test hygiene: no network, every open stays under the given root, protected paths never touched."""
 

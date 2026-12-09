@@ -16,7 +16,7 @@ import conveyor  # noqa: E402
 
 ROOT = conveyor.ROOT
 CAP = 256 * 1024  # bytes; a report another process wrote is an outer boundary
-ID_RE = re.compile(r"[A-Z0-9][A-Z0-9_-]+")
+ID_RE = re.compile(r"[A-Z0-9][A-Z0-9_-]{1,99}")  # bounded: a longer name is no file the OS can hold (EINVAL, not missing)
 COMMIT_WHY = 'report needs exactly one "COMMIT: <40 hex>" line'  # chain_step's literal reason
 
 
@@ -40,7 +40,7 @@ def read_capped(path):
             data = f.read(CAP + 1)
     except FileNotFoundError:
         return None
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return Refused(f"unreadable: {type(e).__name__}")
     if len(data) > CAP:
         return Refused(f"over {CAP} bytes")
