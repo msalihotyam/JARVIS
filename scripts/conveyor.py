@@ -7244,7 +7244,13 @@ class Conveyor:
             model, route = "opus", "escalated after BLOCKED"
         else:
             model, route = s["model"], "source model"
-        vals = {"ID": nid, "MODEL": model, "EFFORT": s["effort"], "TIER": s["tier"], "SHA": sha, "SRC": src,
+        # CONVEFFORT1: the last FIX before the series parks runs one effort level higher (max stays
+        # max); an effort outside EFFORTS is kept so validate_slice refuses it below
+        effort = s["effort"]
+        if n == AUTOFIX_MAX and effort in EFFORTS:
+            effort = EFFORTS[min(EFFORTS.index(effort) + 1, len(EFFORTS) - 1)]
+            route = f"{route}; effort+1 on the 2nd FIX"
+        vals = {"ID": nid, "MODEL": model, "EFFORT": effort, "TIER": s["tier"], "SHA": sha, "SRC": src,
                 "STACK": " -> ".join(x[:7] for x in stack), "RB": rb[:7], "BRANCH": nid.lower(),
                 "REVIEW": f"build/reports/{name}.md", "SRCREP": f"build/reports/{src}.md",
                 "DATA": "\n".join(data), "RUN": run.group(0).rstrip(),
@@ -7252,7 +7258,7 @@ class Conveyor:
                 "CHAIN": "CHAIN: CLREV+CDX\n" if "CDX" in (s.get("chain") or ()) else "",
                 "OWNED": ", ".join(f if f != rep and (root / f).exists() else f"{f} (new)" for f in files)}
         ptxt = re.sub(r"\{([A-Z]+)\}", lambda g: vals[g.group(1)], AUTOFIX_TPL)
-        new = {"id": nid, "title": f"{nid} {ftext}"[:120], "model": model, "effort": s["effort"], "route": route,
+        new = {"id": nid, "title": f"{nid} {ftext}"[:120], "model": model, "effort": effort, "route": route,
                "tier": s["tier"], "files": files, "depends_on": [], "approved": True, "prompt": prompt,
                "chain": s.get("chain"), "stack": stack, "review_base": rb, "series": series, "auto_fix": n}
         why = check_header(ptxt)[1]
@@ -7274,7 +7280,7 @@ class Conveyor:
                 and self.write_atomic(f, json.dumps(blob, indent=2, ensure_ascii=False) + "\n")):
             return skip("write failed", key)
         done[key] = {"src": src, "id": nid, "series": series, "auto_fix": n, "at": self.now()}
-        self.event("autofix_queued", src=src, id=nid, stack=stack, model=model, route=route, auto_fix=n)
+        self.event("autofix_queued", src=src, id=nid, stack=stack, model=model, effort=effort, route=route, auto_fix=n)
         a = self.base / "ack" / ack_name(name)
         a.parent.mkdir(parents=True, exist_ok=True)
         a.write_text("", encoding="utf-8")
