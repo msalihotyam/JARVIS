@@ -683,6 +683,8 @@ class WriteOutputTests(unittest.TestCase):
         self.assertEqual({p["type"] for p in tool["inputSchema"]["properties"].values()}, {"string"})
         self.assertIn("output folder", tool["description"])
         self.assertIn("never overwrites", tool["description"])
+        for word in (".docx", ".xlsx", "strict JSON"):  # STUDIOWIRE1
+            self.assertIn(word, tool["description"])
 
     def test_no_writer_is_no_output_root(self):
         reply, seen, session = self.hooked(None)

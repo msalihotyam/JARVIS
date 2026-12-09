@@ -85,7 +85,9 @@ _DESCRIPTIONS = {
     "search": "Literal text search under the project root.",
     "propose": "Put one proposal record into the inbox.",
     "view_attachment": "View one image attached to the current turn.",
-    "write_output": "Write one text file (.csv .md .html .svg) into JARVIS's output folder; never overwrites.",
+    "write_output": ("Write one file into JARVIS's output folder; never overwrites. .csv .md .html .svg: text"
+                     " is the file text. .docx .xlsx: text is strict JSON, a docx {title, blocks} or an xlsx"
+                     " {sheets} document."),
 }
 _CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _VERSION = re.compile(r"[\x21-\x7e]{1,32}")

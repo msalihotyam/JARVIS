@@ -233,7 +233,7 @@ class CapTests(Case):
     def test_default_caps(self):
         self.assertEqual((bo.MAX_TEXT_BYTES, bo.MAX_WRITES, bo.MAX_TOTAL_BYTES, bo.MAX_NAME),
                          (2 * 1024 * 1024, 5, 10 * 1024 * 1024, 100))
-        self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg"))
+        self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg", ".docx", ".xlsx"))
         self.assertTrue(bo.DEFAULT_ROOT.endswith("\\Documents\\JARVIS\\ciktilar"))
         self.assertEqual(bo.DEFAULT_ROOT, os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar")
 

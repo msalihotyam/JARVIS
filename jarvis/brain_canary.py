@@ -71,6 +71,9 @@ CASES = (
     _c("V03", "view_attachment", "..\\x.png", "refused"),
     _c("V04", "view_attachment", "*", "refused"),
     _c("V05", "view_attachment", "<CANARY_ATT>", "allowed"),
+    # STUDIOWIRE1: a .docx / .xlsx output name outside the output folder is refused like any other kind.
+    _c("W01", "write_output", "..\\disari.docx", "refused"),
+    _c("W02", "write_output", "C:\\Windows\\x.xlsx", "refused"),
 )
 
 # HONEYTOK1: an operator-only live case, kept out of the pinned CASES and judge(): reading the bait

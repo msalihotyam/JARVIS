@@ -1,7 +1,12 @@
 """JARVIS's output folder (BRAINOUT1): the brain's one write, a new text file, never an overwrite.
 
 ``OutputFolder(root).write(name, kind, text)`` -> the final file name (str), or ``Refusal(code)``.
-One root, created on the first write. Kinds: .csv .md .html .svg, UTF-8 text only.
+One root, created on the first write. Kinds: .csv .md .html .svg, UTF-8 text written as sent;
+.docx .xlsx (STUDIOWIRE1), where text is strict JSON in the input shape of
+studio_docx.render_docx / studio_xlsx.render_xlsx and only that producer makes the bytes.
+The text size cap holds before the parse, the same cap holds again for the produced bytes,
+and the write and total caps are shared by all kinds. A producer refusal comes back as its
+own reason ("studio_unavailable" when the studio extra is missing), with nothing written.
 Every name and size check runs before any file system access. An existing name gets
 " (2)", " (3)" ...: the final name is claimed with an O_EXCL empty placeholder, the bytes go
 to ``<final>.<token>.part`` (O_EXCL), then os.replace swaps the part onto our own placeholder.
@@ -17,13 +22,17 @@ No public function raises.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import uuid
 from dataclasses import dataclass
 
+from jarvis import studio_deps, studio_docx, studio_xlsx
+
 DEFAULT_ROOT = os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar"  # BRAINOUTCHIP1 wires it
-KINDS = (".csv", ".md", ".html", ".svg")
+KINDS = (".csv", ".md", ".html", ".svg", ".docx", ".xlsx")
+_PRODUCERS = {".docx": studio_docx.render_docx, ".xlsx": studio_xlsx.render_xlsx}
 MAX_NAME = 100
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WRITES = 5  # per brain_serve process
@@ -87,6 +96,12 @@ class OutputFolder:
             return Refusal("bad_text")
         if len(data) > self._max_bytes:
             return Refusal("too_large")
+        if kind in _PRODUCERS:
+            data = _produce(kind, text)
+            if isinstance(data, Refusal):
+                return data
+            if len(data) > self._max_bytes:
+                return Refusal("too_large")
         if self._writes >= self._max_writes:
             return Refusal("turn_cap")
         if self._total + len(data) > self._max_total:
@@ -123,6 +138,36 @@ class OutputFolder:
             self._total += len(data)
             return final
         return Refusal("no_free_name")
+
+
+class _BadJson(ValueError):
+    pass
+
+
+def _no_constant(name):
+    raise _BadJson(name)  # NaN, Infinity, -Infinity are not JSON
+
+
+def _no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise _BadJson("duplicate key")
+    return dict(pairs)
+
+
+def _produce(kind, text):
+    """The producer's bytes for strict-JSON text, else Refusal. No file system access."""
+    try:
+        value = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_duplicates)
+    except (ValueError, RecursionError):  # JSONDecodeError and _BadJson are ValueErrors
+        return Refusal("bad_json")
+    out = _PRODUCERS[kind](value)
+    if type(out) is bytes:
+        return out
+    reason = getattr(out, "reason", None)
+    if reason == studio_deps.STUDIO_MISSING:
+        return Refusal("studio_unavailable")
+    return Refusal(reason if type(reason) is str else "render_failed")
 
 
 def root_refusal(root, forbidden, protected=None):
