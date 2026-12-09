@@ -172,7 +172,7 @@ class BadStateTests(StoreCase):  # acceptance 4: fail closed to normal storing, 
         self.assertFalse(self.state.is_symlink())
         self.assertEqual(store.failed["state_unreadable"], 1 if linked == "symlink" else 0)
 
-    def test_failed_state_write_is_counted_and_leaves_no_part(self):
+    def test_failed_state_write_is_counted_and_leaves_no_part(self):  # acceptance 4, PROPOSEDEDUPE1BFIX F1 item
         with mock.patch.object(tbs.os, "replace", side_effect=PermissionError(13, "ro")):
             self.stores_normally("state_write_failed")
         self.assertEqual(self.files(), ["rec-new.json", "rec-old.json"])
