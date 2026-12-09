@@ -3,11 +3,12 @@
     python scripts/brain_usage_report.py <path to talk/state/brain_usage.jsonl>
 
 Reads only the named file. Refuses a link or any non-regular file, a file over MAX_BYTES (checked before
-reading), bytes that are not ASCII, and any line that is not exactly the seven keys with int counts and a bool ok.
-A count of -1 (not reported by the CLI) is left out of that column's statistics.
+reading), bytes that are not ASCII, and any line that is not exactly KEYS (or the older seven keys, whose
+timings read as -1) with int counts and a bool ok. A -1 (not reported) is left out of that column's statistics.
 
-Per UTC day: asks, median and p90 (nearest rank) of in, cache_r share, median out and the median per-ask
-quota weight. Formula, in input-token equivalents, with the public API price ratios as the estimate:
+Per UTC day: asks, median and p90 (nearest rank) of in, cache_r share, median out, the median per-ask
+quota weight; then (BRAINWARM1) a "<day> split" line with median and p90 of each cold-start timing in ms,
+when that day has any. Formula, in input-token equivalents, with the public API price ratios as the estimate:
     weight = in + 1.25 * cache_w + 0.1 * cache_r + 5 * out
     cache_r share = sum(cache_r) / sum(in + cache_w + cache_r)
 """
@@ -23,7 +24,9 @@ MAX_BYTES = 4_000_000  # twice the writer's 2 MB cap
 MAX_COUNT = 2**63 - 1  # the writer writes -1 for anything larger
 MAX_T = 253_402_300_799  # 9999-12-31T23:59:59Z, the last second datetime can name
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok")
+TIMING_KEYS = ("spawn_ms", "init_ms", "tool_ms", "first_out_ms", "total_ms")  # BRAINWARM1
+OLD_KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok")  # BRAINUSAGE1 lines: timings read as -1
+KEYS = (*OLD_KEYS[:-1], *TIMING_KEYS, "ok")
 FORMULA = "weight = in + 1.25*cache_w + 0.1*cache_r + 5*out (input-token equivalents)"
 
 
@@ -56,6 +59,8 @@ def load(path):
             row = json.loads(raw)
         except (ValueError, RecursionError):
             return None, f"line {number}: not JSON"
+        if isinstance(row, dict) and tuple(row) == OLD_KEYS:
+            row = {k: row.get(k, -1) for k in KEYS}
         if not isinstance(row, dict) or tuple(row) != KEYS:
             return None, f"line {number}: keys are not exactly {', '.join(KEYS)}"
         if any(type(row[k]) is not int or not -1 <= row[k] <= MAX_COUNT for k in KEYS[:-1]) or type(row["ok"]) is not bool:
@@ -95,6 +100,11 @@ def summarize(rows):
                    f" in_p90={_num(_p90(ins) if ins else None)} cache_r_share={_num(share)}"
                    f" out_median={_num(statistics.median(outs) if outs else None)}"
                    f" weight_median={_num(round(statistics.median(weights), 1) if weights else None)}")
+        timed = {k: [r[k] for r in group if r[k] >= 0] for k in TIMING_KEYS}
+        if any(timed.values()):  # BRAINWARM1: the cold-start split, only for a day that has a timing at all
+            out.append(f"{day} split" + "".join(
+                f" {k}_median={_num(statistics.median(v) if v else None)} {k}_p90={_num(_p90(v) if v else None)}"
+                for k, v in timed.items()))
     return out
 
 

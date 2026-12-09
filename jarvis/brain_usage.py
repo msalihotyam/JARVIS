@@ -1,7 +1,9 @@
 """BRAINUSAGE1: one int-only usage line per brain ask, appended to <service root>/talk/state/brain_usage.jsonl.
 
-A line is exactly {"t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok"}: epoch seconds, the four token
-counts of the CLI result event, the packet length in characters and whether the ask gave a reply. No text, id,
+A line is exactly {"t", "in", "out", "cache_w", "cache_r", "packet_chars", "spawn_ms", "init_ms", "tool_ms",
+"first_out_ms", "total_ms", "ok"}: epoch seconds, the four token counts of the CLI result event, the packet length
+in characters, the cold-start split in ms from just before the CLI start (BRAINWARM1: start returned, init event,
+tool server connected, first assistant event, end) and whether the ask gave a reply. No text, id,
 path, model output or tool name is ever written (K27: the CLI JSON itself never reaches disk). A count that is
 missing or not a non-negative int is -1, never guessed.
 
@@ -21,7 +23,9 @@ from pathlib import Path
 PATH = ("talk", "state", "brain_usage.jsonl")
 CAP_BYTES = 2_000_000
 KEEP_BYTES = CAP_BYTES // 2
-KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok")
+TIMING_KEYS = ("spawn_ms", "init_ms", "tool_ms", "first_out_ms", "total_ms")
+KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", *TIMING_KEYS, "ok")
+NO_TIMINGS = (-1,) * len(TIMING_KEYS)
 MAX_COUNT = 2**63 - 1
 # shortcut: serializes writers in this process only; a second process may lose a line, add a file lock if that matters.
 _LOCK = threading.Lock()
@@ -40,12 +44,14 @@ def _regular_or_absent(path):
     return stat.S_ISREG(mode) and not stat.S_ISLNK(mode)
 
 
-def line(counts, packet_chars, ok, now):
+def line(counts, packet_chars, ok, now, timings=NO_TIMINGS):
     """The JSON line (bytes, newline-terminated) for one ask; every value is an int or a bool."""
     if not isinstance(counts, tuple) or len(counts) != 4:
         counts = (-1, -1, -1, -1)
+    if not isinstance(timings, tuple) or len(timings) != len(TIMING_KEYS):
+        timings = NO_TIMINGS
     t = int(now) if type(now) in (int, float) and 0 <= now <= MAX_COUNT else -1  # NaN and inf fail the range
-    values = (t, *(_count(c) for c in counts), _count(packet_chars), ok is True)
+    values = (t, *(_count(c) for c in counts), _count(packet_chars), *(_count(v) for v in timings), ok is True)
     return (json.dumps(dict(zip(KEYS, values)), separators=(",", ":")) + "\n").encode("ascii")
 
 
@@ -65,10 +71,10 @@ def _trim(path):
     os.replace(part, path)
 
 
-def save(service_root, counts, packet_chars, ok, clock=None):
+def save(service_root, counts, packet_chars, ok, clock=None, timings=NO_TIMINGS):
     """Append one usage line. Returns True when written, False on any failure; never raises."""
     try:
-        data = line(counts, packet_chars, ok, (clock or time.time)())
+        data = line(counts, packet_chars, ok, (clock or time.time)(), timings)
         folder = Path(str(service_root), *PATH[:-1])
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / PATH[-1]

@@ -171,11 +171,15 @@ def adapter(config, service_root, attachments=None):
         # exit. Read stdout with a cap and send stderr to DEVNULL when a chatty CLI makes memory matter.
         # POLISHC5: started suspended so no child the CLI starts can run before the job holds it.
         suspended = owned_process.ownership_is_available()
+        t0 = _clock()  # BRAINWARM1: every timing is ms from here
         proc = subprocess.Popen(  # nosec B603 - list argv from brain_session.build, no shell
             list(command.argv), cwd=str(command.cwd), env=command.env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
             creationflags=owned_process._CREATE_SUSPENDED if suspended else 0,
         )
+        spawned, arrivals = _clock(), []
+        if sys.platform == "win32" and getattr(proc, "stdout", None) is not None:
+            proc.stdout = _Tap(proc.stdout, arrivals)  # only Windows' communicate reads through stdout.read()
         job = _job_for(proc)  # BRAINJOB1: a hard kill of this process still ends the CLI tree; None: runs as before
         if suspended and not _resume(proc):  # resumed exactly once, job or not; never left suspended
             proc.kill()
@@ -194,12 +198,15 @@ def adapter(config, service_root, attachments=None):
                 cancelled = live["cancelled"]
                 live["proc"], live["cancelled"] = None, False
             _close_job(job)  # once per call: ends whatever the CLI left running
+        ended = _clock()
         done = not cancelled and type(out) is bytes
         text = _result(out, command.max_output_bytes) if done and type(proc.returncode) is int \
             and proc.returncode == 0 else None
         # BRAINUSAGE1: one int-only line per run that reached the CLI; never raises. K27: no CLI JSON on disk.
         brain_usage.save(service_root, _usage(out, command.max_output_bytes) if done else (-1, -1, -1, -1),
-                         len(stdin.decode("utf-8")), text is not None)
+                         len(stdin.decode("utf-8")), text is not None,
+                         timings=_timings(out if done else None, arrivals, t0, spawned, ended,
+                                          command.max_output_bytes))
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         if out is _TIMED_OUT:
@@ -413,6 +420,69 @@ def _usage(out, limit):
     if not isinstance(usage, dict):
         usage = {}
     return tuple(v if type(v) is int and v >= 0 else -1 for v in (usage.get(k) for k in USAGE_KEYS))
+
+
+_clock = time.monotonic  # BRAINWARM1's timing clock; tests patch in a scripted one
+TIMED_LINES = 1024  # arrival times kept per call; a later line has none (its event then counts as not seen)
+
+
+class _Tap:
+    """BRAINWARM1: proc.stdout as Windows' communicate reads it (one read() to EOF in its reader thread, then
+    close()). Reads line by line and notes each line's arrival on _clock; hands back the same bytes."""
+
+    def __init__(self, stream, arrivals):
+        self._stream, self._arrivals = stream, arrivals
+
+    def read(self, *_):
+        chunks = []
+        while True:
+            chunk = self._stream.readline()
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            if len(self._arrivals) < TIMED_LINES:
+                self._arrivals.append(_clock())
+
+    def __getattr__(self, name):  # close, fileno, closed: the pipe itself
+        return getattr(self._stream, name)
+
+
+def _ms(start, at):
+    """Whole ms from start to at, or -1 when either is not a finite number or at is before start."""
+    try:
+        value = round((at - start) * 1000)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+    return value if type(value) is int and value >= 0 else -1
+
+
+def _timings(out, arrivals, t0, spawned, ended, limit):
+    """BRAINWARM1: (spawn_ms, init_ms, tool_ms, first_out_ms, total_ms), ms from t0 (just before Popen).
+    init: the first system/init event's line. tool: the same moment, only when that event lists the tool server
+    as "connected" (the CLI reports its tool servers there; nothing later says so). first_out: the first
+    assistant event's line. An event not seen, or a line with no arrival time, is -1, never guessed."""
+    found = {}
+    if type(out) is bytes and len(out) <= limit:
+        for raw, at in zip(out.split(b"\n"), arrivals):  # the tap's lines: readline splits on b"\n" too
+            try:
+                event = json.loads(raw)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if "init" not in found and event.get("type") == "system" and event.get("subtype") == "init":
+                found["init"] = _ms(t0, at)
+                servers = event.get("mcp_servers")
+                if isinstance(servers, list) and any(
+                        isinstance(s, dict) and s.get("name") == brain_session.TOOL_SERVER_NAME
+                        and s.get("status") == "connected" for s in servers):
+                    found["tool"] = found["init"]
+            if "first_out" not in found and event.get("type") == "assistant":
+                found["first_out"] = _ms(t0, at)
+            if "init" in found and "first_out" in found:
+                break
+    return (_ms(t0, spawned), found.get("init", -1), found.get("tool", -1), found.get("first_out", -1),
+            _ms(t0, ended))
 
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,

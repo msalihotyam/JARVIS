@@ -5,6 +5,7 @@ TEMP folder; the clock is injected.
 """
 import contextlib
 import io
+import itertools
 import json
 import os
 import re
@@ -23,7 +24,10 @@ from tests import test_brain_runtime as rt
 
 NOW = 1_700_000_000.75  # 2023-11-14T22:13:20Z
 LINES = re.compile(rb'(\{"t":-?\d+,"in":-?\d+,"out":-?\d+,"cache_w":-?\d+,"cache_r":-?\d+,'
-                   rb'"packet_chars":-?\d+,"ok":(?:true|false)\}\n)+')
+                   rb'"packet_chars":-?\d+,"spawn_ms":-?\d+,"init_ms":-?\d+,"tool_ms":-?\d+,'
+                   rb'"first_out_ms":-?\d+,"total_ms":-?\d+,"ok":(?:true|false)\}\n)+')
+# BRAINWARM1: the fake proc has no stdout, so no event is timed; the scripted clock gives start and end only.
+TIMED = {"spawn_ms": 500, "init_ms": -1, "tool_ms": -1, "first_out_ms": -1, "total_ms": 1000}
 USAGE = {"input_tokens": 12, "output_tokens": 34, "cache_creation_input_tokens": 56, "cache_read_input_tokens": 78}
 NONE = {"in": -1, "out": -1, "cache_w": -1, "cache_r": -1}
 
@@ -46,6 +50,10 @@ class AskLineTest(rt.Base):
         clock = fixed_clock()
         clock.start()
         self.addCleanup(clock.stop)
+        ticks = itertools.count(0, 0.5)  # each ask reads the clock 3 times: start, Popen returned, end
+        timing = mock.patch("jarvis.brain_runtime._clock", lambda: next(ticks))
+        timing.start()
+        self.addCleanup(timing.stop)
         self.usage = self.home / "talk" / "state" / "brain_usage.jsonl"
 
     def ask(self, outcome=None):
@@ -60,13 +68,14 @@ class AskLineTest(rt.Base):
         reply = self.ask((0, b'{"type":"system"}\n' + rt.result_line(usage=USAGE) + b"\n"))
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, "in": 12, "out": 34, "cache_w": 56,
-                                                   "cache_r": 78, "packet_chars": self.packet_chars(), "ok": True}])
+                                                   "cache_r": 78, "packet_chars": self.packet_chars(), **TIMED,
+                                                   "ok": True}])
 
     def test_usage_absent_gives_minus_one_and_same_reply(self):
         reply = self.ask()
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, **NONE,
-                                                   "packet_chars": self.packet_chars(), "ok": True}])
+                                                   "packet_chars": self.packet_chars(), **TIMED, "ok": True}])
 
     def test_hostile_usage_values_give_minus_one(self):
         def check(value):
