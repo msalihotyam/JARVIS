@@ -980,7 +980,8 @@ class TurnKeyedHostTests(HostCase):
             for key, kind in ((f"in:pc:k69h-{k}", "text"), (f"reply:k69h-{k}", "reply")):
                 self.assertEqual("ok", raw.append(key, {"key": key, "kind": kind, "text": f"h{k}", "time": k}))
         svc._wake.set()
-        self.assertTrue(until(lambda: len(svc._model.get("turns", [])) >= n))
+        # TURNLANE1FIX2: boot()'s seed already holds n turns (t0..); wait for the worker's log model by id
+        self.assertTrue(until(lambda: [t.get("id") for t in svc._model.get("turns", [])[-1:]] == [f"k69h-{n - 1}"]))
         for size in ("small", "large"):
             with self.subTest(size=size):
                 self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
