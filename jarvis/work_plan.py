@@ -189,17 +189,165 @@ class Plan:
         return GrantEnvelope(self.plan_hash, self)
 
 
+# CUSEENV1: computer-use limits. Ids are bounded lowercase ascii, first and last char alnum.
+_CUSE_ID = re.compile(r"[a-z0-9](?:[a-z0-9_.:-]{0,126}[a-z0-9])?")
+_CUSE_SET_MAX = 64
+_CUSE_FIELDS = ("cuse_classes", "net_targets", "action_cap")
+_ENVELOPE_MAX = 1 << 20
+
+
+def _cuse_ids(value):
+    """Return a frozenset of bounded ascii ids, or None for anything else."""
+    if type(value) not in (frozenset, set, list, tuple) or len(value) > _CUSE_SET_MAX:
+        return None
+    items = list(value)
+    if not all(type(item) is str and _CUSE_ID.fullmatch(item) for item in items):
+        return None
+    result = frozenset(items)
+    return result if len(result) == len(items) else None
+
+
 @dataclass(frozen=True)
 class GrantEnvelope:
+    """Declared scope of one plan plus its computer-use limits (CUSEENV1).
+
+    The defaults are the narrowest profile: no computer-use class, no network
+    target, action cap 0. Only derive_envelope (the service) sets wider limits;
+    narrow() can only shrink them and there is no widen counterpart.
+    """
     plan_hash: str
     plan: Plan
+    cuse_classes: frozenset = frozenset()
+    net_targets: frozenset = frozenset()
+    action_cap: int = 0
 
     def __post_init__(self):
         if type(self.plan) is not Plan or self.plan_hash != self.plan.plan_hash:
             raise PlanSchemaError("envelope hash does not match plan")
+        for name in ("cuse_classes", "net_targets"):
+            value = getattr(self, name)
+            if type(value) is not frozenset or _cuse_ids(value) != value:
+                raise PlanSchemaError(f"{name}: expected frozenset of bounded ascii ids")
+        _integer(self.action_cap)
 
     def to_dict(self):
-        return {"plan_hash": self.plan_hash, "plan": self.plan.to_dict()}
+        result = {"plan_hash": self.plan_hash, "plan": self.plan.to_dict()}
+        # A narrowest field is left out, so a default envelope serialises exactly as before.
+        for name in ("cuse_classes", "net_targets"):
+            if getattr(self, name):
+                result[name] = sorted(getattr(self, name))
+        if self.action_cap:
+            result["action_cap"] = self.action_cap
+        return result
+
+
+def _limits(classes, targets, cap):
+    classes, targets = _cuse_ids(classes), _cuse_ids(targets)
+    if classes is None or targets is None or type(cap) is not int or cap < 0:
+        return None
+    return classes, targets, cap
+
+
+def _build(plan, limits):
+    try:
+        return GrantEnvelope(plan.plan_hash, plan, *limits)
+    except (TypeError, ValueError):
+        return Refusal("input", "envelope fields invalid")
+
+
+def _dora_parts(text):
+    return tuple(part for part in re.split(r"[^a-z0-9]+", text.casefold()) if part)
+
+
+def _screened(plan, limits, dora_scope):
+    """Refuse when any id holds a Dora scope entry as a whole run of [a-z0-9] parts."""
+    if type(dora_scope) not in (frozenset, set, list, tuple):
+        return Refusal("input", "dora scope must be a set of named entries")
+    entries = [_dora_parts(item) if type(item) is str else () for item in dora_scope]
+    if not all(entries):
+        return Refusal("input", "dora scope must be a set of named entries")
+    for item in limits[0] | limits[1]:
+        parts = _dora_parts(item)
+        for entry in entries:
+            if any(parts[i:i + len(entry)] == entry for i in range(len(parts))):
+                return Refusal("dora", "a Dora-scoped app, folder or target cannot enter an envelope")
+    return _build(plan, limits)
+
+
+def derive_envelope(plan, *, cuse_classes=(), net_targets=(), action_cap=0, dora_scope):
+    """SERVICE side: derive a plan's envelope with computer-use limits; never raises.
+
+    Returns GrantEnvelope or Refusal. dora_scope has no default on purpose: the
+    list is Salih decision 2, and an empty default would let a caller skip it.
+    """
+    if type(plan) is not Plan:
+        return Refusal("input", "expected a Plan")
+    limits = _limits(cuse_classes, net_targets, action_cap)
+    if limits is None:
+        return Refusal("input", "limits must be bounded ascii ids and a nonnegative int cap")
+    return _screened(plan, limits, dora_scope)
+
+
+def narrow(envelope, request):
+    """Return a new envelope that is a subset on every field, or Refusal; never raises.
+
+    request is a dict of any of cuse_classes, net_targets, action_cap; a missing
+    key keeps the current value, anything wider is refused.
+    """
+    if type(envelope) is not GrantEnvelope:
+        return Refusal("input", "expected a GrantEnvelope")
+    if type(request) is not dict or not set(request) <= set(_CUSE_FIELDS):
+        return Refusal("input", "request must be a dict of computer-use fields")
+    limits = _limits(*(request.get(name, getattr(envelope, name)) for name in _CUSE_FIELDS))
+    if limits is None:
+        return Refusal("input", "limits must be bounded ascii ids and a nonnegative int cap")
+    if not (limits[0] <= envelope.cuse_classes and limits[1] <= envelope.net_targets
+            and limits[2] <= envelope.action_cap):
+        return Refusal("widen", "a request can only narrow the envelope")
+    return _build(envelope.plan, limits)
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, item in pairs:
+        if key in result:
+            raise PlanSchemaError("duplicate field")
+        result[key] = item
+    return result
+
+
+def _no_constant(name):
+    raise PlanSchemaError("non-finite number")
+
+
+def load_envelope(raw, *, dora_scope):
+    """Load a stored envelope (UTF-8 bytes, JSON text or to_dict data); never raises.
+
+    Another process writes it, so it is validated at byte level and screened
+    like a derivation. An envelope stored before CUSEENV1 has no computer-use
+    keys and loads as the narrowest profile.
+    """
+    data = raw
+    try:
+        if type(raw) in (bytes, str):
+            if len(raw) > _ENVELOPE_MAX:
+                return Refusal("load", "envelope too large")
+            text = raw.decode("utf-8") if type(raw) is bytes else raw
+            data = json.loads(text, object_pairs_hook=_unique_object,
+                              parse_constant=_no_constant)
+        if type(data) is not dict or not (
+                {"plan_hash", "plan"} <= set(data) <= {"plan_hash", "plan", *_CUSE_FIELDS}):
+            return Refusal("load", "envelope keys missing or unknown")
+        plan = Plan.from_dict(data["plan"])
+    except (TypeError, ValueError, RecursionError):
+        return Refusal("load", "envelope is not valid serialised data")
+    if data["plan_hash"] != plan.plan_hash:
+        return Refusal("load", "envelope hash does not match plan")
+    limits = _limits(data.get("cuse_classes", ()), data.get("net_targets", ()),
+                     data.get("action_cap", 0))
+    if limits is None:
+        return Refusal("load", "limits must be bounded ascii ids and a nonnegative int cap")
+    return _screened(plan, limits, dora_scope)
 
 
 def classify(brief_facts, plan):

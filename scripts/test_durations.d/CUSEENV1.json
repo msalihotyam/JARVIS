@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_cuse_envelope.EnvelopeDefaultsTests": 1.0, "tests.test_cuse_envelope.NarrowTests": 1.0, "tests.test_cuse_envelope.InputContractTests": 1.0, "tests.test_cuse_envelope.DoraScopeTests": 1.0, "tests.test_cuse_envelope.LoadTests": 1.0, "tests.test_cuse_envelope.GuardTests": 1.0}}
