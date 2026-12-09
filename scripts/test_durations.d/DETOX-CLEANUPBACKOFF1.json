@@ -1,6 +1,6 @@
 {
- "version": 1,
- "classes": {
-  "tests.test_conveyor.TestCleanupBackoff": 67.7
- }
+  "version": 1,
+  "classes": {
+    "tests.test_conveyor.TestCleanupBackoff": 148.6
+  }
 }

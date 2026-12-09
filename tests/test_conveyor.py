@@ -5224,6 +5224,7 @@ class TestCleanupBackoff(Base):
 
     fake_ledger, finished, cli = TestCleanup.fake_ledger, TestCleanup.finished, TestCleanup.cli
     g, run_git, run_cleanup = TestPreserved.g, TestPreserved.run_git, TestPreserved.run_cleanup
+    lane_commit, origin_main = TestPreserved.lane_commit, TestPreserved.origin_main
     cli_refusal = staticmethod(TestPreserved.cli_refusal)
     A, B = "a" * 40, "b" * 40  # on no branch: rm_discard never proves them, --discard-unpushed never passed
 
@@ -5355,6 +5356,71 @@ class TestCleanupBackoff(Base):
         self.c.retry_cleanup("A", ln, "worktree", "w")  # the worktree caller: no key, unchanged
         self.assertNotIn("key", ln["cleanup"])
         self.assertEqual(ln["cleanup"]["retry_ts"], self.t + conveyor.CLEANUP_RETRY_S)
+
+    def test_discard_unpushed_still_only_on_rm_discard_proof(self):
+        """A3: the backoff leaves --discard-unpushed as it was: never while the sha is unproven,
+        exactly once with the CLI's token when the refusal names the lane's landed sha."""
+        sha = self.lane_commit()
+        self.g("cherry-pick", "-x", sha)  # the lane landed on origin/main: rm_discard can prove sha
+        self.origin_main()
+        self.refuse(self.A)  # a sha rm_discard cannot prove
+
+        accept = []
+
+        def run(args, **kw):  # claude rm accepts the discard token once `accept` is set
+            if "--discard-unpushed" in args and accept:
+                self.fake.rm_rc = 0
+            return self.fake(args, **kw)
+        self.c.run = run
+        sid = self.run_cleanup()
+        for _ in range(3):  # unproven: backs off the day, no discard
+            self.t += 3600
+            self.c.pass_once()
+        self.assertEqual(self.cli("rm"), [["rm", sid]])
+        self.refuse(sha)
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.c.pass_once()
+        disc = ["rm", sid, "--discard-unpushed", f"{sha}@abc1234"]
+        self.assertEqual(self.cli("rm"), [["rm", sid], ["rm", sid], disc])
+        for _ in range(23):  # the CLI rejects the discard too: the day backoff still holds (at most 2 a day)
+            self.t += 3600
+            self.c.pass_once()
+        self.assertLessEqual(self.cli("rm").count(disc), 2)
+        self.assertTrue(self.wt.exists())
+        accept.append(1)
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.c.pass_once()
+        self.assertEqual(self.cli("rm")[-1], disc)
+        self.assertEqual(self.lanes()["A"]["cleanup"]["result"], "removed")
+        self.assertFalse(self.wt.exists())
+
+    def test_backoff_never_touches_lane_or_root_checkout(self):
+        """N1: a week of refusals changes no tracked file: git status --short of the lane worktree
+        stays empty and the root shows only the conveyor's own untracked state dirs."""
+        head = self.g("rev-parse", "HEAD", cwd=self.wt)
+        self.refuse(self.A)
+        self.run_cleanup()
+        before = [self.g("rev-parse", "HEAD"), self.g("symbolic-ref", "HEAD"), self.g("branch", "--list"),
+                  self.g("status", "--short", "--untracked-files=no"), len(self.cli("stop"))]
+        start = self.t
+        while self.t < start + 7 * conveyor.CLEANUP_RETRY_S:
+            self.t += 3600
+            self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 8)
+        self.assertTrue(self.wt.exists())
+        self.assertEqual(self.g("status", "--short", cwd=self.wt), "")
+        self.assertEqual(self.g("rev-parse", "HEAD", cwd=self.wt), head)
+        # root HEAD, branch, lane branches, tracked files (build/ and .claude/ included) and stop calls unchanged
+        self.assertEqual([self.g("rev-parse", "HEAD"), self.g("symbolic-ref", "HEAD"), self.g("branch", "--list"),
+                          self.g("status", "--short", "--untracked-files=no"), len(self.cli("stop"))], before)
+        self.assertEqual(before[3], "")
+        root = [ln for ln in self.g("status", "--short", "--untracked-files=normal").splitlines()
+                if ln.split()[-1].split("/")[0] not in ("build", ".claude")]
+        self.assertEqual(root, [])
+        # N2/N3: no network or credential call, no live DB under the temp root
+        self.assertEqual((self.api_net, self.api_cred), ([], []))
+        self.assertFalse((self.root / "data" / "jarvis.db").exists())
+        self.no_discard()
 
 
 class TestEarlyStop(Base):
