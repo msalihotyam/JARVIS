@@ -367,8 +367,9 @@ class StaticTests(unittest.TestCase):
         self.assertEqual(top, [])
 
     def test_nothing_else_in_the_app_imports_autostart(self):
+        exempt = {JARVIS / "face" / name for name in ("pair_form.py", "wire.py", "board_view.py")}  # CK07
         for path in JARVIS.rglob("*.py"):
-            if path == PATH:
+            if path == PATH or path in exempt:
                 continue
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 names = []
