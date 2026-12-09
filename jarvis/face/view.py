@@ -22,6 +22,8 @@ ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
 EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay unique
 TIMEOUT_SECONDS = 5.0
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
+WATCH_TICK_MS = 250  # FACEREFRESH1: one cached view read per tick; a pull only when it changed (<= 1 s to show)
+_UNSEEN = object()  # the watch marker no read equals: the next tick pulls
 PANE_TABS = ("kalanlar", "konveyor")
 CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
 DRAFT_CAP = 4  # K36: a draft holds at most this many attachments; attachAvailable is False from here on
@@ -104,6 +106,16 @@ def chip_dict(c):
         return v if type(v) is str and v in allowed else ""
     return {"name": name, "size": size, "kind": kind, "attachmentId": att if port.is_attachment_id(att) else "",
             "origin": one_of(origin, port.CHIP_ORIGINS), "phone": one_of(phone, port.PHONE_STATES)}
+
+
+def _marker(vm):
+    """What the watch tick compares: a ViewModel by value (local builds a new one per call), else type and reason."""
+    if type(vm) is port.ViewModel:
+        return vm
+    try:
+        return type(vm), getattr(vm, "reason", None), getattr(vm, "args", None)
+    except Exception:
+        return (type(vm),)
 
 
 def row_dict(row):
@@ -349,6 +361,11 @@ class FaceView(QObject):
         self._dict_timer = QTimer(self)  # 100 ms, re-pulls the view while dictation records, uploads or transcribes
         self._dict_timer.setInterval(100)
         self._dict_timer.timeout.connect(self.refresh)
+        self._seen = _UNSEEN  # FACEREFRESH1: the marker of the view _pull last read
+        self._watch_timer = QTimer(self)  # the long poll / local worker change the view off the Qt thread; this shows it
+        self._watch_timer.setInterval(WATCH_TICK_MS)
+        self._watch_timer.timeout.connect(self._watch)
+        self._watch_timer.start()
         self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
@@ -396,16 +413,32 @@ class FaceView(QObject):
         self._dict_tick()
         return out
 
+    def _read(self):
+        """One service view read; a raise comes back as the exception."""
+        try:  # ATTINTAKE1R: the local window pulls its own device's view (its draft chips); old fakes take none
+            local = type(self._mode) is str and self._mode == "local" and self._view_takes_device
+            return self._service.view(port.LOCAL_DEVICE) if local else self._service.view()
+        except Exception as exc:
+            return exc
+
+    def _watch(self):
+        """FACEREFRESH1: pull once when the service view differs from the last pulled read; sample/unpaired never."""
+        if not (type(self._mode) is str and self._mode in ("remote", "local")):
+            return
+        try:
+            changed = _marker(self._read()) != self._seen
+        except Exception:
+            changed = True
+        if changed:
+            self._pull()  # not refresh(): dictation keeps its own 100 ms cadence
+
     def _pull(self):
         """Pull one ViewModel; a raise, a late answer or a wrong type marks the link unreachable, rows kept."""
         t0 = self._clock()
-        try:  # ATTINTAKE1R: the local window pulls its own device's view (its draft chips); old fakes take none
-            local = type(self._mode) is str and self._mode == "local" and self._view_takes_device
-            vm = self._service.view(port.LOCAL_DEVICE) if local else self._service.view()
-        except Exception as exc:
-            vm = exc
+        vm = self._read()
         t1 = self._clock()
         late = t0 is None or t1 is None or t1 - t0 > TIMEOUT_SECONDS
+        self._seen = _UNSEEN if late else _marker(vm)  # a late read is retried on the next watch tick
         flipped = False
         try:
             if late or type(vm) is not port.ViewModel or type(vm.rows) not in (tuple, list):
@@ -862,6 +895,7 @@ class FaceView(QObject):
     def setConnection(self, mode, address):
         """The shell's connect Choice (mode, address); status_word reads any non-str as ""."""
         self._mode, self._address = mode, address
+        self._seen = _UNSEEN  # the next watch tick pulls under the new mode
         self._speak_job, self._await_turn, self._await_anchor = None, None, None  # new link: no turn of the old link is awaited
         self._older_sent, self._auto_stale = False, None
         self._set_answer("")

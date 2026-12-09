@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_refresh.RemoteWatchTests": 1.0, "tests.test_face_refresh.SpeechWatchTests": 1.0, "tests.test_face_refresh.LocalWatchTests": 1.0, "tests.test_face_refresh.QuietTests": 1.0}}
