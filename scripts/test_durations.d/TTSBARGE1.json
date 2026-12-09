@@ -1,0 +1,5 @@
+{"version": 1, "classes": {
+  "tests.test_tts_barge.SpeakerStopAllTests": 1.0,
+  "tests.test_tts_barge.ServiceBargeTests": 3.0,
+  "tests.test_tts_barge.SurfaceTests": 1.0
+}}

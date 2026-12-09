@@ -225,6 +225,16 @@ class Speaker:
         self._flush()
         return Stopped(job.job_id)
 
+    def stop_all(self):
+        """TTSBARGE1: new input stops every device's active job and its pending chunks; unlike close, later starts work."""
+        with self._lock:
+            for device in list(self._active):
+                job = self._jobs.get(self._active.pop(device, ""))
+                if job is not None and job.status != "expired":
+                    self._end(job, "stopped")
+        self._flush()
+        return Stopped(None)
+
     def close(self, wait=2.0):
         """Stop every job; later starts refuse "closed". A bad wait refuses and closes nothing.
         F4: one wait budget covers every join; a job thread not ended by its own synthesis (running,

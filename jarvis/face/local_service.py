@@ -601,6 +601,20 @@ class LocalService:
                     self._set_speech(device, job, "stopped", old.get("ready", 0), None)
         return command
 
+    def _barge(self):
+        """TTSBARGE1: an accepted new input stops reading aloud on every device; queued chunks are dropped."""
+        if self._speaker is None:
+            return
+        with self._speak_lock:  # the pump checks _speech under this lock before each put: no old chunk after this
+            try:
+                self._speaker.stop_all()
+            except Exception:  # noqa: BLE001, S110 - the input is still taken
+                pass
+            for device in list(self._speech):
+                job = self._speech.pop(device, None)
+                old = self._private.get(device, {}).get("speech") or {}
+                self._set_speech(device, job, "stopped", old.get("ready", 0), None)
+
     def _conveyor_control(self, command, device, shown):
         """FACECONVCTL1: one conveyor request for this device through the request
         writer; the conveyor answers with a receipt on the board. A refused click
@@ -800,6 +814,8 @@ class LocalService:
                 self._inbox.put(item)
             except Exception:
                 item = None
+            if item is not None:  # TTSBARGE1: stop only on an accepted text; the core takes it under this lock order
+                self._barge()
             if item is not None and self._attach is not None and is_device(device):
                 # ATTINTAKE1R: the turn is made as before; then this device's draft chips belong to it
                 self._attach.bind(device, "in:pc:" + item["id"])
@@ -1076,11 +1092,27 @@ class _Taking:
 
     def __init__(self, service):
         self._s = service
+        self._phone = set()  # TTSBARGE1: phone ids that already stopped reading aloud (an unacked item comes back)
 
     def take(self, limit):
         got = self._s._inbox.take(limit)
         self._s._took = len(got) if type(got) is list else 0
+        if type(got) is list and self._new_phone(got):
+            self._s._barge()  # a phone turn taken: before the core queues it
         return [self._gate(item) for item in got] if type(got) is list else got
+
+    def _new_phone(self, items):
+        """True when a phone item ("tg.<digits>"; PC ids are escaped by the merged inbox) is seen first."""
+        new = False
+        for item in items:
+            ident = item.get("id") if type(item) is dict else None
+            if type(ident) is str and ident[:3] == "tg." and ident[3:].isascii() and ident[3:].isdigit() \
+                    and ident not in self._phone:
+                if len(self._phone) >= 256:
+                    self._phone.clear()  # shortcut: an old id may barge once more after 256 phone turns
+                self._phone.add(ident)
+                new = True
+        return new
 
     def _gate(self, item):
         """N5DORAGATE1FIX: a text the Dora screen refuses becomes the note under the same id, before the
