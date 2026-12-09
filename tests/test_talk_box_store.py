@@ -1,6 +1,8 @@
 """BRAINTOOLSRV1B: the talk box store writes records into the talk home inbox, never over anything."""
 
 import dataclasses
+import hashlib
+import json
 import os
 import re
 import tempfile
@@ -8,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from jarvis import brain_tools, talk_box_store as tbs, talk_home
-from tests.adversarial import HOSTILE_TEXT, each
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 NAME = re.compile(r"rec-\d{8}T\d{6}-[0-9a-f]{8}")
 
@@ -119,6 +121,63 @@ class LayoutRefusalTests(unittest.TestCase):
         self.assertEqual(tbs.open_box("relative\\svc"), tbs.Refused("ROOT_INVALID"))
         (self.tmp / "file").write_bytes(b"")
         self.assertIs(type(tbs.open_box(str(self.tmp / "file"))), tbs.Refused)
+
+
+class DedupeStateTests(unittest.TestCase):
+    """POLISHC6 F1: a duplicate key (any depth) or a non-int version makes the state unreadable, like malformed JSON."""
+
+    TURN = "in:pc:7"
+    ROW = '{"turn": "in:pc:7", "sha256": "%s", "name": "rec-old"}' % hashlib.sha256(b"x").hexdigest()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = talk_home.ensure(str(Path(tmp.name) / "svc"))
+        self.inbox = Path(self.home.inbox)
+        self.state = self.inbox / tbs.STATE
+        (self.inbox / "rec-old.json").write_bytes(b"old")
+
+    def doc(self, version="1", entries=None):
+        return ('{"version": %s, "entries": [%s]}' % (version, self.ROW if entries is None else entries)).encode()
+
+    def refused_like_malformed(self, data):
+        self.state.write_bytes(data)
+        self.assertIsNone(tbs._load(str(self.state)))
+        store = tbs.store_for(self.home, name=names("rec-new"), turn=lambda: self.TURN)
+        self.assertEqual(store(b"x"), "rec-new")  # no dedupe answer from the refused state
+        self.assertEqual(store.failed["state_unreadable"], 1)
+        self.assertEqual((self.inbox / "rec-old.json").read_bytes(), b"old")
+        self.assertEqual((self.inbox / "rec-new.json").read_bytes(), b"x")
+        self.assertEqual([r["name"] for r in json.loads(self.state.read_bytes())["entries"]], ["rec-new"])
+        (self.inbox / "rec-new.json").unlink()
+
+    def test_good_state_still_dedupes(self):
+        self.state.write_bytes(self.doc())
+        self.assertEqual([r["name"] for r in tbs._load(str(self.state))], ["rec-old"])
+        store = tbs.store_for(self.home, name=lambda: self.fail("stored"), turn=lambda: self.TURN)
+        self.assertEqual(store(b"x"), "rec-old")
+        self.assertEqual(store.failed, {})
+
+    def test_duplicate_keys_are_refused_at_every_level(self):
+        row, sha = self.ROW, hashlib.sha256(b"x").hexdigest()
+        cases = [
+            b"{not json",  # the malformed baseline these must match
+            ('{"version": 1, "entries": [], "entries": [%s]}' % row).encode(),  # last-wins would load the row
+            ('{"version": 2, "version": 1, "entries": [%s]}' % row).encode(),
+            ('{"version": 1, "version": 1, "entries": [%s]}' % row).encode(),
+            self.doc(entries='{"turn": "in:pc:7", "sha256": "%s", "name": "rec-evil", "name": "rec-old"}' % sha),
+            self.doc(entries='{"turn": "x", "turn": "in:pc:7", "sha256": "%s", "name": "rec-old"}' % sha),
+            self.doc(entries='%s, {"turn": "in:pc:7", "sha256": "%s", "sha256": "%s", "name": "rec-old"}'
+                     % (row, sha, sha)),
+        ]
+        cases += [self.doc(entries='{"turn": "in:pc:7", "sha256": "%s", "name": "rec-old", %s: 1, %s: 2}'
+                           % (sha, json.dumps(k), json.dumps(k))) for k in HOSTILE_TEXT[:8]]
+        each(self, cases, self.refused_like_malformed)
+
+    def test_version_must_be_the_int_one(self):
+        bad = ["true", "1.0", '"1"', "1e0", "1.00", "false", "null", "[1]", "{}", "0", "2", "-1"]
+        bad += [json.dumps(v) for v in HOSTILE_NUMBERS if not (type(v) is int and v == 1)]
+        each(self, [self.doc(version=v) for v in bad], self.refused_like_malformed)
 
 
 if __name__ == "__main__":

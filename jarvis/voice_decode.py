@@ -235,7 +235,7 @@ class DecodingTranscriber:
         except Exception:
             self._work = None  # every OGG is then refused "failed"
 
-    def submit(self, audio, cancel=None, source="pc"):
+    def submit(self, audio, *, cancel=None, source="pc"):
         """inner.submit's answer, or Refused(reason) with both temp files gone. Never raises.
         source goes to inner unchanged (inner refuses a bad one); "pc" keeps the plain call an older inner takes."""
         try:
