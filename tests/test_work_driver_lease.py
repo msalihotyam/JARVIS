@@ -23,10 +23,12 @@ from unittest import mock
 
 from jarvis import memory, n6_lease, work_ports
 from jarvis.memory import SQLiteMemoryStore
+from jarvis.work_driver import RunState, WorkRun, drive
 from jarvis.work_ledger import StepState, WorkLedgerError, WorkStep, step_key
 from jarvis.work_ports import build_ports
 from jarvis.write_stage import StageError, StageManager
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+from tests.test_work_driver import FakePorts, FakeWorker, result
 
 RUN = "run1"
 T0 = datetime(2026, 10, 1, tzinfo=timezone.utc)
@@ -47,15 +49,18 @@ class DriverLeaseBase(unittest.TestCase):
         self.now += timedelta(seconds=1)
         return self.now
 
-    def build(self, boot, *, lease_dir="default", run_id=RUN, lease_target=("a.txt", "b/")):
+    def build(self, boot, *, lease_dir="default", run_id=RUN, lease_target=("a.txt", "b/"),
+              **ports):
+        caller = dict(worker=None, route=None, task=None, budget_exhausted=None,
+                      lease=timedelta(minutes=5),
+                      needs_input=None, verify_cwd=None, link_rescan=None)
         return build_ports(
             store=SQLiteMemoryStore(self.db), manager=StageManager(self.home / "stages"),
             target=self.home / "project", lease_target=lease_target, run_id=run_id, boot_id=boot,
-            clock=self.clock, lease=timedelta(minutes=5), targets={"a.txt": "file"},
+            clock=self.clock, targets={"a.txt": "file"},
             jarvis_repo=False, checks=[("python", "-m", "unittest")], base_result=None,
             locked_fixture_hash="a" * 64, fixture_hash=None, review=None, plan_hash="p" * 64,
-            worker=None, route=None, task=None, budget_exhausted=None, needs_input=None,
-            verify_cwd=None, link_rescan=None,
+            **{**caller, **ports},
             lease_dir=self.lease_dir if lease_dir == "default" else lease_dir)
 
     def rows(self):
@@ -233,7 +238,21 @@ class AllOrNothingTests(DriverLeaseBase):
     def test_release_gives_back_targets_then_the_driver_lease(self):
         ports = self.build("boot-a")
         ports.lease_claim(self.step)
-        ports.lease_release(self.step)
+        order = []  # F7: the order itself, not only the end state
+        real_target, real_driver = SQLiteMemoryStore.release_work_lease, n6_lease.release
+
+        def target(store, name, *args, **kwargs):
+            order.append(name)
+            return real_target(store, name, *args, **kwargs)
+
+        def driver(*args, **kwargs):
+            order.append("driver")
+            return real_driver(*args, **kwargs)
+
+        with mock.patch.object(SQLiteMemoryStore, "release_work_lease", target), \
+                mock.patch.object(n6_lease, "release", driver):
+            ports.lease_release(self.step)
+        self.assertEqual(order, ["a.txt", "b/", "driver"])
         self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
                          frozenset())
         for name in ("a.txt", "b/"):
@@ -258,6 +277,151 @@ class CorruptFileTests(DriverLeaseBase):
         with self.assertRaises(n6_lease.Fenced):
             self.build("boot-a").lease_claim(self.step)
         self.assertTrue(self.lease_file().is_dir())
+
+
+class SlowWorker(FakeWorker):
+    """Each call blocks 250 fake seconds: the step outlives one 300 s driver TTL (F1)."""
+
+    def __init__(self, case):
+        super().__init__([], [result()])
+        self.case = case
+
+    def start(self, task):
+        self.case.now += timedelta(seconds=250)
+        return super().start(task)
+
+    def collect(self, run_id):
+        self.case.now += timedelta(seconds=250)
+        return super().collect(run_id)
+
+
+class DriverRenewTests(DriverLeaseBase):
+    def test_a_lone_driver_keeps_its_lease_across_a_long_step(self):
+        fake, slow = FakePorts({}), SlowWorker(self)
+        ports = self.build("boot-a", lease=timedelta(minutes=15),
+                           worker=lambda name: slow, route=fake.route, task=fake.task,
+                           budget_exhausted=lambda: False, verify_cwd=lambda *a: None,
+                           link_rescan=lambda *a: [], needs_input=fake.needs_input)
+        # Only the lease ports and the worker stay real; git, store and stage ports are fakes.
+        for name in (*FakePorts.DEFAULTS, "append_event", "notify", "boot_scan", "boot_record",
+                     "boot_resume", "root_cause", "gate_findings"):
+            if name not in ("budget_exhausted", "verify_cwd", "link_rescan"):
+                setattr(ports, name, getattr(fake, name))
+        with mock.patch.object(work_ports, "_DRIVER_TTL_S", 300.0):
+            _, (step,) = drive(WorkRun(RUN, RunState.BUILDING, T0, T0), [self.step], ports)
+        self.assertIs(step.state, StepState.ACCEPTED)
+        self.assertEqual(len(slow.tasks), 1)
+        # released at the end: another owner can take the run at once
+        self.assertIsNotNone(n6_lease.acquire(self.lease_file(), "boot-b", RUN, 60.0,
+                                              self.clock().timestamp()))
+
+
+class ScopeFenceTests(DriverLeaseBase):
+    def test_a_stale_scope_check_never_touches_the_judged_ref(self):
+        first = self.build("boot-a")
+        first.lease_claim(self.step)
+        self.now += TTL + timedelta(seconds=1)
+        self.build("boot-b").lease_claim(self.step)
+        with mock.patch.object(work_ports, "_identity", return_value=(RUN, "one")), \
+                mock.patch.object(work_ports, "_git") as git:
+            with self.assertRaises(n6_lease.Fenced):
+                first.scope_check(mock.Mock())
+        git.assert_not_called()
+
+    def test_a_live_scope_check_writes_the_ref_under_the_fence(self):
+        ports = self.build("boot-a")
+        ports.lease_claim(self.step)
+        with mock.patch.object(work_ports, "_identity", return_value=(RUN, "one")), \
+                mock.patch.object(work_ports, "_git") as git, \
+                mock.patch.object(n6_lease, "fenced", wraps=n6_lease.fenced) as fenced:
+            with contextlib.suppress(Exception):  # the stub stage stops it after the delete
+                ports.scope_check(mock.Mock())
+        git.assert_called_once()
+        self.assertEqual(fenced.call_count, 1)
+
+
+class ClaimGapTests(DriverLeaseBase):
+    def test_a_claimant_stalled_past_the_ttl_rolls_back(self):
+        first = self.build("boot-a")
+        real, stalled = SQLiteMemoryStore.claim_work_lease, []
+
+        def stall(store, name, *args, **kwargs):
+            got = real(store, name, *args, **kwargs)
+            if not stalled:  # the claimant sleeps past the TTL; a successor takes the run
+                stalled.append(name)
+                self.now += TTL + timedelta(seconds=1)
+                self.assertIsNotNone(n6_lease.acquire(
+                    self.lease_file(), "boot-b", RUN, work_ports._DRIVER_TTL_S,
+                    self.clock().timestamp()))
+            return got
+
+        with mock.patch.object(SQLiteMemoryStore, "claim_work_lease", stall):
+            with self.assertRaises(n6_lease.Fenced):
+                first.lease_claim(self.step)
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset({RUN}))
+
+
+class ReleaseRefusalTests(DriverLeaseBase):
+    def test_a_refused_release_keeps_the_token_and_says_so(self):
+        ports = self.build("boot-a")
+        ports.lease_claim(self.step)
+        with mock.patch.object(n6_lease, "release", return_value=False) as release, \
+                mock.patch.object(work_ports.time, "sleep"):
+            with self.assertRaises(n6_lease.Fenced):
+                ports.lease_release(self.step)
+        self.assertEqual(release.call_count, work_ports._LOCK_TRIES)
+        # the token is kept, not silently dropped: the run still shows live
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset({RUN}))
+
+
+class LeaseDirErrorTests(DriverLeaseBase):
+    def test_a_lease_dir_that_is_a_file_is_a_typed_refusal(self):
+        self.lease_dir.write_bytes(b"")
+        before = self.rows() if self.db.exists() else []
+        with self.assertRaises(n6_lease.Fenced):
+            self.build("boot-a").lease_claim(self.step)
+        self.assertEqual(self.rows() if self.db.exists() else [], before)
+        self.assertTrue(self.lease_dir.is_file())
+
+    def test_a_lock_error_in_the_fence_is_typed_but_a_write_error_is_not(self):
+        ports = self.build("boot-a")
+        held = ports.lease_claim(self.step)
+        with mock.patch.object(n6_lease, "fenced", side_effect=PermissionError("lock")):
+            with self.assertRaises(n6_lease.Fenced):
+                ports.lease_fenced(held, lambda: None)
+
+        def broken():
+            raise OSError("disk")
+        with self.assertRaises(OSError) as caught:
+            ports.lease_fenced(held, broken)
+        self.assertNotIsInstance(caught.exception, n6_lease.Fenced)
+
+
+class ContentionTests(DriverLeaseBase):
+    def test_momentary_lock_contention_is_retried(self):
+        ports = self.build("boot-a")
+        held = ports.lease_claim(self.step)
+        real, calls, wrote = n6_lease.fenced, [], []
+
+        def flaky(*args):
+            calls.append(1)
+            return False if len(calls) == 1 else real(*args)
+
+        with mock.patch.object(n6_lease, "fenced", flaky), \
+                mock.patch.object(work_ports.time, "sleep"):
+            self.assertTrue(ports.lease_fenced(held, lambda: wrote.append(1)))
+        self.assertEqual((len(calls), wrote), (2, [1]))
+
+    def test_a_stale_epoch_is_not_retried(self):
+        first = self.build("boot-a")
+        held = first.lease_claim(self.step)
+        self.now += TTL + timedelta(seconds=1)
+        self.build("boot-b").lease_claim(self.step)
+        with mock.patch.object(n6_lease, "fenced", wraps=n6_lease.fenced) as fenced:
+            self.assertFalse(first.lease_fenced(held, lambda: None))
+        self.assertEqual(fenced.call_count, 1)
 
 
 if __name__ == "__main__":

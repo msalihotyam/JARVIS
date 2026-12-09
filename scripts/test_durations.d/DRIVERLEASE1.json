@@ -4,5 +4,11 @@
   "tests.test_work_driver_lease.RunIdTests": 2.0,
   "tests.test_work_driver_lease.RaceTests": 1.0,
   "tests.test_work_driver_lease.AllOrNothingTests": 1.0,
-  "tests.test_work_driver_lease.CorruptFileTests": 1.0
+  "tests.test_work_driver_lease.CorruptFileTests": 1.0,
+  "tests.test_work_driver_lease.DriverRenewTests": 1.0,
+  "tests.test_work_driver_lease.ScopeFenceTests": 1.0,
+  "tests.test_work_driver_lease.ClaimGapTests": 1.0,
+  "tests.test_work_driver_lease.ReleaseRefusalTests": 1.0,
+  "tests.test_work_driver_lease.LeaseDirErrorTests": 1.0,
+  "tests.test_work_driver_lease.ContentionTests": 1.0
 }}
