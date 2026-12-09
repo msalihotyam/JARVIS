@@ -291,6 +291,45 @@ gelecekteki parasal harcamayı yetkilendirmez. Ayrıntılı sözleşme
   yeşil ve origin'de olunca sürüm lane'i açılır, 2-3 gün beceriler açık
   dogfood (Salih 2026-10-17).
 
+## Yeni yüz, servis ve beyin (N1)
+
+Ayrıntı ve süreç listesi: `ARCHITECTURE.md` §4.30. Burada yalnız `main`'in
+bugün yaptığı özet ve planlanan işler durur.
+
+- Tek servis süreci (`jarvis.face.service_host`) konuşma çekirdeğini
+  (LocalService, tek işçi iş parçacığı), loopback sunucusunu (127.0.0.1)
+  ve `net.remote_bind` verilmişse Tailscale uzak sunucusunu tutar.
+  <!-- kanıt: jarvis/face/service_host.py:1-7, jarvis/face/local_service.py:364 -->
+- Pencere (`jarvis.face.shell`) önce eşlenmiş sunucuya bağlanır; yoksa
+  beyinsiz yerel yedek açar, o da olmazsa eşlenmemiş kalır.
+  <!-- kanıt: jarvis/face/shell.py:3, jarvis/face/shell.py:237-243, jarvis/face/connect.py:120-126 -->
+  Yerel kipin kaldırılması planlandı (LOCALOFF1); başlatıcı planlandı (N1
+  C; dilim kimliği atanmadı). Karar: Fable N1 C+A.
+- Uzak pencere yalnız izinli komut listesini gönderebilir, gerisi
+  `local_only` ile reddedilir.
+  <!-- kanıt: jarvis/face/net_server.py:35-37, jarvis/face/net_server.py:610-611 -->
+  Telegram'ın gizleyeceği satırların uzak `/view`'da maskelenmesi planlandı
+  (REMOTEMASK1; K108).
+- Beyin aynı anda tek tur alır, ikincisi `busy` ile reddedilir.
+  <!-- kanıt: jarvis/brain_port.py:125-126 -->
+  Görünür tur kuyruğu planlandı (TURNQUEUE1; K93).
+- Beyin cevabı 16 000 bayt ham çıktı ve 4 000 karakterle sınırlıdır.
+  <!-- kanıt: jarvis/brain_port.py:30-31 -->
+  `write_output` aracı ve dosya başına 2 MiB sınırı planlandı (BRAINOUT1;
+  K107).
+- Sonucu bilinmeyen turlar başlangıç kurtarmasında `unknown_outcome` iş
+  satırı olur ve pencerede "Sonuç bilinmiyor" görünür (K95).
+  <!-- kanıt: jarvis/face/service_host.py:259-262, jarvis/face/jobs_view.py:17 -->
+- Gerçek beyin yalnız servis ayarında `brain_live` JSON `true` ise kurulur;
+  operatör ayarında 9 Aralık'tan beri açık (K14, Salih).
+  <!-- kanıt: jarvis/face/service_config.py:9, jarvis/face/service_host.py:64-67 -->
+- Her beyin paketi önce Dora ekranından geçer; isabet veya hata turu
+  reddeder (N5DORAGATE1, `main` b876832).
+  <!-- kanıt: jarvis/brain_port.py:10-12, jarvis/face/local_service.py:252-253 -->
+- Legacy Qt yolu (`jarvis.app`, `jarvis.ui`): legacy, yalnız Nitro,
+  kullanılmıyor (K116: ölü kod yolu).
+  <!-- kanıt: jarvis/app.py:1, jarvis/ui/__init__.py:1 -->
+
 ## Proje hafızasını güncelleme kuralı
 
 - Yeni ve kalıcı teknik kararlar `ARCHITECTURE.md` içine eklenir.

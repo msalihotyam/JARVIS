@@ -4575,3 +4575,116 @@ teslim); (2) `talk_turn`'ün `ask_brain`'ini dolduracak beyin
 kaynağı "Project front" projesindeki
 `FRONT_20261125-0620_telegram-ADR.md` ADR'sidir: K1–K9 kararları
 ÖNERİLDİ (PROPOSED) durumunda, iki yetki sorusu açık.
+
+### 4.30 Yeni yüz, servis ve beyin (N1)
+
+Bu bölüm `main`'in bugün yaptığını yazar; §4.29'daki "henüz bağlı değil"
+notunun yerini alır, §4.29'un kendisi değişmez. Her olgu cümlesinin
+yanında `main` kodundan bir kanıt yorumu vardır; kodda olmayan kabul
+edilmiş kararlar "planlandı (<dilim>)" diye işaretlidir. Süreç tablosunun
+kaynağı N1OPT1 raporudur.
+
+**Süreçler ve iş parçacıkları (N1OPT1 tablosu):**
+
+- P1 servis süreci: elle `python -m jarvis.face.service_host` ile başlar.
+  <!-- kanıt: jarvis/face/service_host.py:474 -->
+  Başlangıç sırası: tek-örnek kilidi → cihaz kaydı → yerel eşleme →
+  LocalService → loopback sunucusu (127.0.0.1) → `net.remote_bind`
+  verilmişse uzak sunucu; bir adım düşerse başlayanlar ters sırayla durur.
+  <!-- kanıt: jarvis/face/service_host.py:1-7, jarvis/face/service_host.py:188-204 -->
+  Telegram yalnız `telegram_live` açık ve sohbet geçerliyse kurulur; aksi
+  halde nedeni tek satırla söylenir.
+  <!-- kanıt: jarvis/face/service_host.py:8-9 -->
+- P2 konuşma çekirdeği: LocalService'in tek işçi iş parçacığı
+  `face-local-service`; Telegram açıksa PC kutusu ile Telegram kutusu tek
+  bir `MergedInbox` olarak bu çekirdeğe verilir.
+  <!-- kanıt: jarvis/face/local_service.py:364, jarvis/talk_tg_in.py:380-381, jarvis/face/service_host.py:240-241 -->
+- P3 Predator penceresi (uzak, loopback): `python -m jarvis.face.shell`;
+  `connect.choose` önce eşlenmiş sunucuyu (`net_client.RemoteService`) dener.
+  <!-- kanıt: jarvis/face/shell.py:3, jarvis/face/shell.py:245-247, jarvis/face/connect.py:92-94 -->
+- P4 Predator penceresi (yerel yedek): sunucu yoksa pencere süreç-içi
+  `LocalService.default(ROOT, _NoBrain())` açar: beyin yok, kurtarma yok,
+  yerel dikte yok, Telegram yok.
+  <!-- kanıt: jarvis/face/shell.py:35, jarvis/face/shell.py:237-243, jarvis/face/shell.py:283-284, jarvis/face/connect.py:123-126 -->
+  Yerel kipin kaldırılması planlandı (LOCALOFF1; Fable N1 C).
+- P5 Nitro penceresi (uzak, Tailscale): uzak sunucu yalnız 127.0.0.1 veya
+  arayüz listesinde görünen bir Tailscale adresine (100.64.0.0/10) bağlanır,
+  asla 0.0.0.0'a değil.
+  <!-- kanıt: jarvis/face/net_server.py:6, jarvis/face/net_server.py:22, jarvis/face/net_server.py:99-118 -->
+  Her istek Bearer anahtarı ve cihaz kaydı denetiminden geçer; uzak pencere
+  yalnız `REMOTE_COMMANDS` içindeki komutları gönderebilir, gerisi
+  `local_only` ile reddedilir.
+  <!-- kanıt: jarvis/face/net_server.py:35-37, jarvis/face/net_server.py:480, jarvis/face/net_server.py:610-611 -->
+- P6 Telegram iş parçacıkları P1'in içindedir (telefon kopyası döngüsü
+  `face-phone-copy`).
+  <!-- kanıt: jarvis/face/service_host.py:205-208 -->
+- P7 beyin turu: `brain_port` aynı anda tek çağrıya izin verir, ikincisi
+  `busy` ile reddedilir; CLI `brain_runtime` içinde `Popen` ile ve
+  kill-on-close bir Windows job nesnesinde koşar.
+  <!-- kanıt: jarvis/brain_port.py:47, jarvis/brain_port.py:126, jarvis/brain_runtime.py:172, jarvis/brain_runtime.py:234-240 -->
+- P8 sıcak görev (warm task) süreçleri claude_code bağdaştırıcısındadır;
+  boşta kalan süreç toplanır, çıkışta kalanların hepsi kapatılır.
+  <!-- kanıt: jarvis/connectors/claude_code.py:204, jarvis/connectors/claude_code.py:209, jarvis/connectors/claude_code.py:241-249 -->
+- P9 STT/TTS motor işçileri kill-on-close job nesnesinde koşar.
+  <!-- kanıt: jarvis/engine_proc.py:39, jarvis/engine_proc.py:410 -->
+- P10 konveyör pano satırları servis içinde salt-okunur iş kaynağıdır
+  (durdurulamaz).
+  <!-- kanıt: jarvis/face/service_host.py:233-236 -->
+- P11 legacy Qt yolu (`jarvis.app`, `jarvis.ui`): legacy, yalnız Nitro,
+  kullanılmıyor. Kod depoda durur ama `jarvis/face` altında hiçbir dosya
+  `jarvis.app` veya `jarvis.ui` import etmez (K116: ölü kod yolu).
+  <!-- kanıt: jarvis/app.py:1, jarvis/ui/__init__.py:1, jarvis/face/shell.py:3; git grep "jarvis\.(app|ui)" -- jarvis/face: eşleşme yok -->
+
+**Karar: Fable N1 C+A.** Servis tek sahip olur (C) ve tek servis içinde
+rahatlama yapılır (A). Bugün `main`'de: servis süreci, loopback/uzak
+sunucu ve tek çekirdek iş parçacığı var (yukarıdaki P1–P5).
+<!-- kanıt: jarvis/face/service_host.py:188-204, jarvis/face/local_service.py:364 -->
+Planlananlar: yerel kipin kapanması planlandı (LOCALOFF1); başlatıcı
+(launcher) planlandı (N1 C; dilim kimliği atanmadı).
+
+**K93 tur kuyruğu derinliği:** bugün ikinci eşzamanlı beyin turu `busy`
+ile reddedilir.
+<!-- kanıt: jarvis/brain_port.py:126 -->
+İkinci yazılı turun görünür biçimde kuyruğa girmesi, taşmanın tipli
+`busy` olması ve girdi başına tek beyin turu planlandı (TURNQUEUE1).
+
+**K95 `unknown_outcome`:** iş kaydında bir durumdur; yalnız başlangıç
+kurtarması üretir, durdurulamaz.
+<!-- kanıt: jarvis/job_registry.py:21-22, jarvis/job_registry.py:134 -->
+Servis başlarken `recover_at_start` bir kez koşar; sonucu bilinmeyen
+turlar, bağlantısı okunabiliyorsa `unknown_outcome` satırı olur; kurtarma düşerse
+"kurtarma: atlandı" denir, başlangıç durmaz.
+<!-- kanıt: jarvis/face/service_host.py:250-262 -->
+Pencere bu durumu "Sonuç bilinmiyor" diye gösterir.
+<!-- kanıt: jarvis/face/jobs_view.py:17 -->
+
+**K107 çıktı sınırları:** bugün beyin cevabı ham çıktıda 16 000 bayt,
+metinde 4 000 karakterle sınırlıdır.
+<!-- kanıt: jarvis/brain_port.py:30-31, jarvis/brain_port.py:244-250 -->
+JARVIS'in kendi çıktı klasörüne yazan tek `write_output` aracı ve dosya
+başına 2 MiB sınırı planlandı (BRAINOUT1); belge üreticileri planlandı
+(DOCXOUT1, XLSXOUT1, PPTXOUT1).
+
+**K108 uzak maske kuralı:** bugün uzak pencere yalnız izinli komutlarla
+sınırlıdır; `/view` cevabında maskeleme yoktur.
+<!-- kanıt: jarvis/face/net_server.py:35-37, jarvis/face/net_server.py:610-611 -->
+Telegram kopyasının gizleyeceği her satırın uzak `/view` cevabında
+"[gizli içerik var; PC'de bak]" ile maskelenmesi (fazla maskeleme serbest,
+eksik asla; yerel pencere değişmez) planlandı (REMOTEMASK1).
+
+**brain_live:** gerçek beyin yalnız servis ayarında `brain_live` JSON
+`true` ise kurulur; başka her değer kapalı okunur, varsayılan kapalıdır.
+<!-- kanıt: jarvis/face/service_config.py:6-9, jarvis/face/service_config.py:55, jarvis/face/service_host.py:64-66, jarvis/face/service_host.py:243-245 -->
+Karar: operatör ayarında 9 Aralık'tan beri açık (K14, Salih); ayar dosyası
+depoda değildir, kod yalnız anahtarı okur.
+<!-- kanıt: jarvis/face/service_config.py:181-182 -->
+
+**Dora kapısı (N5DORAGATE1, `main` b876832):** her beyin paketi koşucudan
+önce DORAGATE1 ekranından geçer; bir eşleşme, ekran hatası veya okunamayan
+yasak listesi tipli `dora` hatasıdır (fail closed).
+<!-- kanıt: jarvis/brain_port.py:10-12, jarvis/brain_port.py:39-42, jarvis/dora_screen.py:1 -->
+Yüz, günlüğe yazmadan önce metni ekrandan geçirir; reddedilen metin
+saklanmaz ve tur tek bir sistem satırıyla biter (N5DORAGATE1FIX).
+<!-- kanıt: jarvis/brain_port.py:139-142, jarvis/face/local_service.py:221-222, jarvis/face/local_service.py:252-253 -->
+Telefon bildirimleri de gönderilmeden önce aynı ekrandan geçer.
+<!-- kanıt: jarvis/n6_notify.py:260-264 -->
