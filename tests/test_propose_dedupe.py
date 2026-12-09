@@ -174,7 +174,7 @@ class BadStateTests(StoreCase):  # acceptance 4: fail closed to normal storing, 
 
     def test_failed_state_write_is_counted_and_leaves_no_part(self):
         with mock.patch.object(tbs.os, "replace", side_effect=PermissionError(13, "ro")):
-            store = self.stores_normally("state_write_failed")
+            self.stores_normally("state_write_failed")
         self.assertEqual(self.files(), ["rec-new.json", "rec-old.json"])
 
     def test_unreadable_state_is_counted(self):
