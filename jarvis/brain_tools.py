@@ -111,6 +111,7 @@ class Tools:
     store: Callable  # (record bytes) -> record name str
     viewer: object = None  # turn() -> str | refusal; view(attachment_id, turn) -> (mime, base64) | refusal
     writer: object = None  # write(name, kind, text) -> final file name str | refusal (.code)
+    honey: object = None  # HONEYTOK1: hit(value) -> True when the value carries the bait token
 
 
 def tool_list():
@@ -348,6 +349,8 @@ class Session:
             return _result(rid, self._refuse(out))
         if type(out) is not str:
             return _result(rid, self._fail("bad_result"))
+        if _bait(self._tools.honey, out):  # HONEYTOK1: the bait never reaches the brain
+            return _result(rid, self._refuse(Refused("security_stop")))
         return _result(rid, _tool_text(out, args.get("offset", 0)))
 
     def _propose(self, record):
@@ -391,9 +394,13 @@ class Session:
         if type(out) is not tuple or len(out) != 2 or not all(type(v) is str for v in out):
             reason = getattr(out, "reason", None)
             return self._refuse(Refused(reason)) if type(reason) is str else self._fail("bad_result")
+        if _bait(self._tools.honey, out[0], out[1]):
+            return self._refuse(Refused("security_stop"))
         return {"content": [{"type": "image", "data": out[1], "mimeType": out[0]}], "isError": False}
 
     def _write(self, args):
+        if _bait(self._tools.honey, *args.values()):  # HONEYTOK1: a name, kind or text with the bait writes nothing
+            return self._refuse(Refused("security_stop"))
         writer = self._tools.writer
         if writer is None:
             return self._refuse(Refused("no_output_root"))  # production until BRAINOUTCHIP1
@@ -437,7 +444,17 @@ def serve(reader, writer, tools, hook=None):
             return session
 
 
-def real_tools(root, store, viewer=None, writer=None):
+def _bait(honey, *values):
+    """HONEYTOK1: True when a value carries the bait token; a failing matcher is a hit (fail closed)."""
+    if honey is None:
+        return False
+    try:
+        return any(honey.hit(v) is not False for v in values)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def real_tools(root, store, viewer=None, writer=None, honey=None):
     """The one real wiring: BRAINFS1 path policy + TALKINBOX1 validator, imported lazily; viewer and writer are injected."""
     from jarvis import brain_fs, talk_inbox
 
@@ -467,4 +484,4 @@ def real_tools(root, store, viewer=None, writer=None):
             return True
         return Refused(getattr(verdict, "reason", "refused"))
 
-    return Tools(read_file, list_dir, search, validate, store, viewer, writer)
+    return Tools(read_file, list_dir, search, validate, store, viewer, writer, honey)

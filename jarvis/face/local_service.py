@@ -242,6 +242,11 @@ class _BrainFailed(Exception):
 DORA_NOTE = "Dora verisi gibi görünüyor, beyne gönderilmedi"
 
 
+# HONEYTOK1: a bait stop reaches the phone as STOP_WORD only and the window as one fixed system row.
+STOP_WORD = "güvenlik durdurması"
+STOP_ROW = "Güvenlik durdurması: beyin ayrılmış bir dosyaya uzandı"
+
+
 class _PortBrain:
     """Raw brain over a jarvis.brain_port.BrainPort: ask(text) -> the reply text."""
 
@@ -268,11 +273,13 @@ class _PortBrain:
                 got = self._port.ask(text, entry=entry)
             except TypeError:  # BrainPort.ask never raises: only a one-argument port (_NoBrain) lands here
                 got = self._port.ask(text)
-        if type(got) is Reply:
+        if type(got) is Reply and got.text.strip() != STOP_WORD:  # a brain cannot fake the stop
             self._keep(entry, got.outputs)
             return got.text
         if type(got) is Failure and got.code == "dora":
             return DORA_NOTE  # N5DORAGATE1: the turn ends on this one line, never the refused text
+        if type(got) is Failure and got.code == "security_stop":
+            return STOP_WORD
         raise _BrainFailed(getattr(got, "code", None))  # FAILCODE1: Failure.code or a Refused's code
 
     def _keep(self, entry, names):
@@ -353,9 +360,10 @@ def _entries(model, notes=None, codes=None):
         if notes and turn["state"] == "pending" and "in:pc:" + ident in notes:
             rows.append({"id": "note:" + ident, "kind": "text", "who": "system", "text": notes["in:pc:" + ident]})
         if turn["state"] not in ("pending", "refused") and kind != "refused":
-            who = "jarvis" if turn["state"] == "reply" and turn["reply"] != DORA_NOTE else "system"
-            rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"],
-                         "failed": turn["state"] == "failed"})
+            stop = turn["state"] == "reply" and turn["reply"] == STOP_WORD  # HONEYTOK1: never a jarvis row
+            who = "jarvis" if turn["state"] == "reply" and turn["reply"] != DORA_NOTE and not stop else "system"
+            rows.append({"id": "reply:" + ident, "kind": "text", "who": who,
+                         "text": STOP_ROW if stop else turn["reply"], "failed": turn["state"] == "failed"})
             if turn["state"] == "failed":
                 rows[-1]["fail_code"] = (codes or {}).get("in:pc:" + ident, "internal")
     return rows

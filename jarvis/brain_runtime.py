@@ -21,7 +21,8 @@ import time
 import uuid
 from pathlib import Path
 
-from jarvis import brain_port, brain_record, brain_session, brain_turn_manifest, brain_usage, owned_process
+from jarvis import (brain_honey, brain_port, brain_record, brain_session, brain_turn_manifest, brain_usage,
+                    owned_process)
 
 MODEL = "claude-fable-5-2"
 EFFORT = "high"
@@ -214,6 +215,8 @@ def adapter(config, service_root, attachments=None, out_root=None):
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
         if text is None:
             return _FAILED
+        if _stopped(record):  # HONEYTOK1: a tool call hit the bait, the reply is the stop mark (no outputs kept)
+            return (0, brain_honey.STOP_MARK.encode("ascii"), None, _needs_you(record, runner.counts), out)
         needs_you, names = _facts(record, runner.counts)
         return (0, text, None, needs_you, out, names) if names else (0, text, None, needs_you, out)
 
@@ -506,12 +509,25 @@ def _timings(out, arrivals, t0, spawned, ended, limit):
             _ms(t0, ended))
 
 
+def _stopped(record):
+    """HONEYTOK1: True when the turn's tool record holds a security_stop row; never raises."""
+    try:
+        got = brain_record.read(record)
+        return isinstance(got, list) and any(type(r) is dict and r.get("reason") == "security_stop" for r in got)
+    except Exception:  # noqa: BLE001 - no proof of a stop; the port still checks the reply itself
+        return False
+
+
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
-               context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None):
+               context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None, bait=brain_honey.prepare):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
     made = adapter(config, service_root, attachments, out_root)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made
+    honey = bait(str(config.root))  # HONEYTOK1: a fresh token per start; no bait, no brain (K130)
+    if type(honey) is not brain_honey.Honey:
+        return brain_session.Refused("bait_unavailable")
     limit = config.timeout_seconds if limit_seconds is None else limit_seconds
-    return brain_port.BrainPort(runner, argv_for, config.tool_server_command, env, clock, limit, context_limit)
+    return brain_port.BrainPort(runner, argv_for, config.tool_server_command, env, clock, limit, context_limit,
+                                stop=honey.trips)

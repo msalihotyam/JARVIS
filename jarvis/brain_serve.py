@@ -14,7 +14,8 @@ nor under a protected name (the brain's refused list: data, .git, .env*, key/cer
 (checked before anything starts; the folder is made on the first write). Without it every
 write_output answers no_output_root. A refused --out-root is dropped with one stderr line and the
 server still runs without it (BRAINOUTCHIP1RFIX3). Any other refusal is exit 2 with one stderr line and no server. stdout carries only
-the server's bytes; diagnostics never include file contents. The only env reads are
+the server's bytes; diagnostics never include file contents. The bait token (HONEYTOK1) is read
+from its reserved file under --root, never from argv or env. The only env reads are
 the user home (~\\.jarvis, and brain_out's default root constant).
 """
 
@@ -23,7 +24,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from jarvis import brain_out, brain_record, brain_tools, brain_view, talk_box_store
+from jarvis import brain_honey, brain_out, brain_record, brain_tools, brain_view, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
 PAIR = ("--turn", "--att-root")  # BRAINVIEWSRV1: the turn manifest and the attachment root, both or neither
@@ -48,6 +49,11 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     root = _folder(flags["--root"])
     if root is None:
         return _say(err, "brain_serve: --root must be an existing absolute folder")
+    honey = brain_honey.load(str(root))
+    if type(honey) is brain_honey.Refused:
+        if honey.reason != "missing":
+            return _say(err, "brain_serve: bait refused")
+        honey = None  # no bait file: the brain cannot learn a token that is not there
     home = _folder(flags["--home"])
     if home is None:
         return _say(err, "brain_serve: --home must be an existing absolute folder")
@@ -85,7 +91,7 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-                      brain_tools.real_tools(str(root), store, viewer, writer), hook)
+                      brain_tools.real_tools(str(root), store, viewer, writer, honey), hook)
         calls = sum(session.stats()["calls"].values())
     except BaseException:  # interrupt or failure: the call count is unproven, so no end line (read() -> no_end)
         hook.close(seal=False)

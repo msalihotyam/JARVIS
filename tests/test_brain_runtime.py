@@ -1091,7 +1091,7 @@ class GuardTest(unittest.TestCase):
     """ÖN K91: the brain_runtime.static and brain_fs.users guards are unchanged by BRAINJOB1."""
 
     def test_static_guard_gains_only_the_owned_process_module(self):
-        before = {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
+        before = {"jarvis.brain_honey", "jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
                   "jarvis.brain_turn_manifest", "jarvis.brain_usage",
                   "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"}
         self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")) - {"jarvis.owned_process"}, before)
@@ -1220,7 +1220,7 @@ class StaticTest(unittest.TestCase):
         # K51 a approved exactly one more module: jarvis.brain_turn_manifest (BRAINVIEWSRV1).
         # BRAINJOB1 reuses jarvis.owned_process for the kill-on-close job (spec acceptance 1).
         self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")),
-                         {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
+                         {"jarvis.brain_honey", "jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
                           "jarvis.brain_turn_manifest", "jarvis.brain_usage", "jarvis.owned_process",
                           "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"})
 

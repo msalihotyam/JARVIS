@@ -56,6 +56,7 @@ FAILURES = {
     "empty": "The brain output was empty.",
     "internal": "The brain port failed internally.",
     "dora": "The packet looked like Dora data; it was not sent to the brain.",
+    "security_stop": "The brain reached a reserved file; the turn was stopped.",
 }
 
 
@@ -101,8 +102,15 @@ def _failure_code(bad):
     return code if type(code) is str and code in FAILURES else "internal"
 
 
+def _tripped(stop, text, cli):
+    try:
+        return stop(text, cli) is not False
+    except Exception:  # noqa: BLE001 - a broken stop hook stops the turn: fail closed
+        return True
+
+
 class BrainPort:
-    def __init__(self, runner, argv_for, tool_server, env, clock, limit_seconds, context_limit):
+    def __init__(self, runner, argv_for, tool_server, env, clock, limit_seconds, context_limit, *, stop=None):
         self._runner = runner
         # (session_id | None, tool_server[, entry]) -> argv; the entry id is passed only when set, never in argv
         self._argv_for = argv_for
@@ -111,6 +119,8 @@ class BrainPort:
         self._clock = clock
         self._limit = limit_seconds
         self._context_limit = context_limit
+        # HONEYTOK1: stop(text, cli) -> not False stops the turn as security_stop; it never sees argv or env
+        self._stop = stop
         self._lock = threading.Lock()
         self._session = None
         self._used = 0  # characters sent and received in the current session
@@ -254,6 +264,8 @@ class BrainPort:
             raise _Bad("oversized")
         if not text.strip():
             raise _Bad("empty")
+        if self._stop is not None and _tripped(self._stop, text, cli):
+            raise _Bad("security_stop")
         # Output is text only: tool-call or control structures in it are never acted on.
         return text, needs_you is True, session_id, cli, names
 

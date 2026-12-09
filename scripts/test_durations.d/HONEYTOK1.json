@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_honey.HoneyFileTests": 1.0,
+    "tests.test_brain_honey.HitTests": 1.0,
+    "tests.test_brain_honey.RaceTests": 1.0,
+    "tests.test_brain_honey.PortTests": 1.0,
+    "tests.test_brain_honey.RuntimeTests": 1.0,
+    "tests.test_brain_honey.ToolsTests": 1.0,
+    "tests.test_brain_honey.ServiceTests": 2.3,
+    "tests.test_brain_honey.CanaryTests": 1.0
+  }
+}
