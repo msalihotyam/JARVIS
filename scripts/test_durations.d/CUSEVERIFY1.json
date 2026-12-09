@@ -9,6 +9,7 @@
     "tests.test_cuse_verify.InputContractTest": 1.0,
     "tests.test_cuse_verify.HostileInputTest": 1.0,
     "tests.test_cuse_verify.StaticTest": 1.0,
-    "tests.test_cuse_verify.RealWindowsProbesTest": 1.0
+    "tests.test_cuse_verify.RealWindowsProbesTest": 1.0,
+    "tests.test_cuse_verify.SwapRaceTest": 1.0
   }
 }

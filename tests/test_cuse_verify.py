@@ -19,13 +19,16 @@ from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS,
 
 NT = os.name == "nt"
 ABS = "C:\\cuse\\f.txt" if NT else "/cuse/f.txt"
+INSIDE = "C:\\dora\\secret.txt" if NT else "/dora/secret.txt"
 DIR = os.path.dirname(ABS)
 SEP = "\\" if NT else "/"
 REG = stat.S_IFREG | 0o644
 BAD_EXP = cv.Result(cv.UNKNOWN, "bad_expectation", cv.Refused("bad_expectation"))
 DORA = cv.Result(cv.UNKNOWN, "dora_scope", cv.Refused("dora_scope"))
+PROBE_ERROR = cv.Result(cv.UNKNOWN, "probe_error")
 EXTRA = {"file_size": {"size": 4}, "file_digest": {"sha256": "0" * 64}}
 FILE_KINDS = ("file_exists", "file_absent", "file_size", "file_digest")
+SECRET = b"dora\r\nsecret\x1a\n"  # CR LF and Ctrl-Z: a match proves the handle reads binary
 
 
 def spy(name):
@@ -33,16 +36,15 @@ def spy(name):
     return mock.Mock(name=name, side_effect=AssertionError(name))
 
 
-def fstat(size, mode=REG):
-    return os.stat_result((mode, 0, 0, 0, 0, 0, size, 0, 0, 0))
+def fstat(size, mode=REG, links=1):
+    return os.stat_result((mode, 0, 0, links, 0, 0, size, 0, 0, 0))
 
 
 def fakes(**over):
     base = dict(
         dora_scope=lambda p: False,
         resolve=lambda p: p,
-        stat=spy("stat"),
-        open_bytes=spy("open_bytes"),
+        open_file=spy("open_file"),
         processes=spy("processes"),
         windows=spy("windows"),
     )
@@ -62,17 +64,31 @@ def file_exp(kind, path=ABS, **fields):
     return {"kind": kind, "path": path, **EXTRA.get(kind, {}), **fields}
 
 
-class Reader:
-    """A fake binary reader: read(n) answers from a callable."""
+def raise_or(value):
+    if isinstance(value, BaseException):
+        raise value
+    return value
 
-    def __init__(self, answer):
-        self.answer, self.given = answer, 0
+
+class Handle:
+    """A fake opened handle: final_path() and stat() answer or raise, read(n) answers from a callable."""
+
+    def __init__(self, st=None, answer=lambda n: b"", final=ABS):
+        self.st = fstat(4) if st is None else st
+        self.answer, self.final, self.given, self.closed = answer, final, 0, False
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self.closed = True
         return False
+
+    def final_path(self):
+        return raise_or(self.final)
+
+    def stat(self):
+        return raise_or(self.st)
 
     def read(self, n):
         chunk = self.answer(n)
@@ -80,6 +96,12 @@ class Reader:
         return chunk
 
 
+def opens(**kw):
+    handle = Handle(**kw)
+    return lambda p: handle
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows file handles")
 class FileKindsTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -121,8 +143,13 @@ class FileKindsTest(unittest.TestCase):
         self.check(file_exp("file_digest", self.missing), cv.NOT_VERIFIED, "missing")
         self.check(file_exp("file_digest", str(self.root)), cv.NOT_VERIFIED, "not_a_file")
 
+    def test_missing_folder_is_missing(self):
+        deep = str(self.root / "gone" / "deeper" / "f.bin")
+        self.check(file_exp("file_absent", deep), cv.VERIFIED, "missing")
+        self.check(file_exp("file_digest", deep), cv.NOT_VERIFIED, "missing")
+
     def test_not_a_directory_is_missing(self):
-        probes = fakes(stat=mock.Mock(side_effect=NotADirectoryError))
+        probes = fakes(open_file=mock.Mock(side_effect=NotADirectoryError))
         self.assertEqual(cv.verify(file_exp("file_absent"), probes), cv.Result(cv.VERIFIED, "missing"))
         self.assertEqual(cv.verify(file_exp("file_exists"), probes), cv.Result(cv.NOT_VERIFIED, "missing"))
 
@@ -166,42 +193,42 @@ class ScanKindsTest(unittest.TestCase):
         self.assertEqual(result, cv.Result(cv.NOT_VERIFIED, "missing"))
 
 
-PROBE_ERROR = cv.Result(cv.UNKNOWN, "probe_error")
-
-
 class ProbeErrorTest(unittest.TestCase):
-    def test_stat_errors_are_unknown(self):
-        bad_stats = (
+    def test_handle_errors_are_unknown(self):
+        bad_opens = (
             mock.Mock(side_effect=PermissionError),
             lambda p: object(),
-            lambda p: fstat(-1),
-            lambda p: fstat(True),
-            lambda p: types.SimpleNamespace(st_mode=None, st_size=4),
+            opens(st=PermissionError()),
+            opens(st=object()),
+            opens(st=fstat(-1)),
+            opens(st=fstat(True)),
+            opens(st=fstat(4, links=None)),
+            opens(st=types.SimpleNamespace(st_mode=None, st_size=4, st_nlink=1)),
         )
-        for bad in bad_stats:
+        for bad in bad_opens:
             for kind in FILE_KINDS:
                 with self.subTest(bad=bad, kind=kind):
-                    self.assertEqual(cv.verify(file_exp(kind), fakes(stat=bad)), PROBE_ERROR)
+                    self.assertEqual(cv.verify(file_exp(kind), fakes(open_file=bad)), PROBE_ERROR)
 
-    def test_resolve_errors_are_unknown_and_never_stat(self):
+    def test_resolve_errors_are_unknown_and_never_open(self):
         for bad in (mock.Mock(side_effect=OSError), lambda p: "\\\\host\\share\\f.txt", lambda p: None):
             probes = fakes(resolve=bad)
             with self.subTest(bad=bad):
                 self.assertEqual(cv.verify(file_exp("file_absent"), probes), PROBE_ERROR)
-                probes.stat.assert_not_called()
+                probes.open_file.assert_not_called()
 
     def test_reader_errors_are_unknown(self):
         exp = file_exp("file_digest", sha256=sha(b"data"))
         once = iter((bytearray(b"data"), b""))
-        readers = (
+        answers = (
             mock.Mock(side_effect=PermissionError),
-            lambda p: Reader(lambda n: "data"),
-            lambda p: Reader(lambda n: b"x" * (n + 1)),
-            lambda p: Reader(lambda n: next(once)),
+            lambda n: "data",
+            lambda n: b"x" * (n + 1),
+            lambda n: next(once),
         )
-        for opener in readers:
-            with self.subTest(opener=opener):
-                probes = fakes(stat=lambda p: fstat(4), open_bytes=opener)
+        for answer in answers:
+            with self.subTest(answer=answer):
+                probes = fakes(open_file=opens(st=fstat(4), answer=answer))
                 self.assertEqual(cv.verify(exp, probes), PROBE_ERROR)
 
     def test_scan_errors_are_unknown(self):
@@ -214,16 +241,19 @@ class ProbeErrorTest(unittest.TestCase):
                 self.assertEqual(cv.verify(window, fakes(windows=bad)), PROBE_ERROR)
 
     def test_unavailable_and_bad_probes(self):
+        unavailable = cv.Result(cv.UNKNOWN, "unavailable")
         exp = {"kind": "process_running", "image": "a.exe"}
-        self.assertEqual(cv.verify(exp, fakes(processes=cv._unavailable)), cv.Result(cv.UNKNOWN, "unavailable"))
+        self.assertEqual(cv.verify(exp, fakes(processes=cv._unavailable)), unavailable)
+        self.assertEqual(cv.verify(file_exp("file_exists"), fakes(open_file=cv._unavailable)), unavailable)
         refused = cv.Result(cv.UNKNOWN, "bad_probes", cv.Refused("bad_probes"))
         self.assertEqual(cv.verify(exp, None), refused)
         self.assertEqual(cv.verify(exp, types.SimpleNamespace(**dataclasses.asdict(fakes()))), refused)
 
-    def test_directory_is_never_opened(self):
-        probes = fakes(stat=lambda p: fstat(4, stat.S_IFDIR | 0o755))
+    def test_directory_is_never_read(self):
+        read = spy("read")
+        probes = fakes(open_file=opens(st=fstat(4, stat.S_IFDIR | 0o755), answer=read))
         self.assertEqual(cv.verify(file_exp("file_digest"), probes), cv.Result(cv.NOT_VERIFIED, "not_a_file"))
-        probes.open_bytes.assert_not_called()
+        read.assert_not_called()
 
 
 class DoraScopeTest(unittest.TestCase):
@@ -233,17 +263,14 @@ class DoraScopeTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
                 probes.resolve.assert_not_called()
-                probes.stat.assert_not_called()
-                probes.open_bytes.assert_not_called()
+                probes.open_file.assert_not_called()
 
-    def test_resolved_path_in_scope_is_never_stat_or_opened(self):
-        inside = "C:\\dora\\secret.txt" if NT else "/dora/secret.txt"
+    def test_resolved_path_in_scope_is_never_opened(self):
         for kind in FILE_KINDS:
-            probes = fakes(dora_scope=lambda p: p == inside, resolve=lambda p: inside)
+            probes = fakes(dora_scope=lambda p: p == INSIDE, resolve=lambda p: INSIDE)
             with self.subTest(kind=kind):
                 self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
-                probes.stat.assert_not_called()
-                probes.open_bytes.assert_not_called()
+                probes.open_file.assert_not_called()
 
     def test_any_doubt_is_refused(self):
         for answer in (mock.Mock(side_effect=RuntimeError), lambda p: 0, lambda p: None, lambda p: "no", lambda p: 1):
@@ -253,39 +280,98 @@ class DoraScopeTest(unittest.TestCase):
                 probes.resolve.assert_not_called()
 
     def test_real_probes_never_open_a_dora_path(self):
-        opened, stated, resolved = spy("open"), spy("os.stat"), spy("realpath")
-        with mock.patch("builtins.open", opened), mock.patch("os.stat", stated), \
+        opened, created, resolved = spy("open"), spy("CreateFileW"), spy("realpath")
+        with mock.patch("builtins.open", opened), mock.patch.object(cv, "_CreateFileW", created, create=True), \
                 mock.patch("os.path.realpath", resolved):
             probes = cv.real_probes(lambda p: True)
             results = [cv.verify(file_exp(kind), probes) for kind in FILE_KINDS]
         self.assertEqual(results, [DORA] * len(FILE_KINDS))
         opened.assert_not_called()
-        stated.assert_not_called()
+        created.assert_not_called()
         resolved.assert_not_called()
+
+    def test_opened_handle_in_scope_is_never_answered(self):
+        # the path passed every check, then a swap made the opened object a Dora one
+        for kind in FILE_KINDS:
+            read = spy("read")
+            handle = Handle(st=AssertionError("stat"), answer=read, final=INSIDE)
+            probes = fakes(dora_scope=lambda p: p == INSIDE, open_file=lambda p, h=handle: h)
+            with self.subTest(kind=kind):
+                self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
+                read.assert_not_called()
+                self.assertTrue(handle.closed)
+
+    def test_dora_landing_spot_is_dora_whatever_its_shape(self):
+        # a short name expands to a long Dora path only while the file exists: if a
+        # malformed Dora landing spot said probe_error, the reason would tell existence
+        shapes = (INSIDE + "­", INSIDE + "\x00", INSIDE + " ", INSIDE + "x" * cv.MAX_PATH_CHARS)
+
+        def in_dora(p):
+            return isinstance(p, str) and p.startswith(INSIDE)
+
+        for kind in FILE_KINDS:
+            for shape in shapes:
+                with self.subTest(kind=kind, shape=shape[-3:], spot="resolved"):
+                    probes = fakes(dora_scope=in_dora, resolve=lambda p, s=shape: s)
+                    self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
+                    probes.open_file.assert_not_called()
+                with self.subTest(kind=kind, shape=shape[-3:], spot="opened"):
+                    read = spy("read")
+                    handle = Handle(st=AssertionError("stat"), answer=read, final=shape)
+                    probes = fakes(dora_scope=in_dora, open_file=lambda p, h=handle: h)
+                    self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
+                    read.assert_not_called()
+                    self.assertTrue(handle.closed)
+
+    def test_handle_final_path_doubt_is_unknown(self):
+        finals = (
+            OSError("final"), None, "\\\\host\\share\\f.txt", "UNC\\host\\share\\f.txt", ABS + "\x00",
+            DIR + SEP + "g.txt",
+        )
+        for final in finals:
+            for kind in FILE_KINDS:
+                read = spy("read")
+                probes = fakes(open_file=opens(answer=read, final=final))
+                with self.subTest(final=final, kind=kind):
+                    self.assertEqual(cv.verify(file_exp(kind), probes), PROBE_ERROR)
+                    read.assert_not_called()
+        doubt = fakes(dora_scope=lambda p: 1 / 0 if p != ABS else False, open_file=opens(final=DIR + SEP + "g.txt"))
+        self.assertEqual(cv.verify(file_exp("file_absent"), doubt), DORA)
+
+    def test_hard_linked_bytes_are_not_measured(self):
+        read = spy("read")
+        probes = fakes(open_file=opens(st=fstat(4, links=2), answer=read))
+        linked = cv.Result(cv.UNKNOWN, "linked")
+        self.assertEqual(cv.verify(file_exp("file_size"), probes), linked)
+        self.assertEqual(cv.verify(file_exp("file_digest"), probes), linked)
+        self.assertEqual(cv.verify(file_exp("file_exists"), probes), cv.Result(cv.VERIFIED, "present"))
+        self.assertEqual(cv.verify(file_exp("file_absent"), probes), cv.Result(cv.NOT_VERIFIED, "present"))
+        read.assert_not_called()
 
 
 class BoundsTest(unittest.TestCase):
-    def test_over_cap_file_is_never_opened(self):
+    @unittest.skipUnless(sys.platform == "win32", "Windows file handles")
+    def test_over_cap_file_is_never_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve() / "big.bin"
             path.touch()
             os.truncate(path, cv.MAX_DIGEST_BYTES + 1)  # sparse: no real bytes written
-            probes = dataclasses.replace(cv.real_probes(lambda p: False), open_bytes=spy("open_bytes"))
-            result = cv.verify(file_exp("file_digest", str(path)), probes)
+            with mock.patch("os.read", wraps=os.read) as read:
+                result = cv.verify(file_exp("file_digest", str(path)), cv.real_probes(lambda p: False))
         self.assertEqual(result, cv.Result(cv.UNKNOWN, "too_big"))
-        probes.open_bytes.assert_not_called()
+        read.assert_not_called()
 
     def test_growing_file_reads_at_most_cap_plus_one(self):
-        reader = Reader(lambda n: b"x" * n)
-        probes = fakes(stat=lambda p: fstat(10), open_bytes=lambda p: reader)
+        handle = Handle(st=fstat(10), answer=lambda n: b"x" * n)
+        probes = fakes(open_file=lambda p: handle)
         with mock.patch.object(cv, "MAX_DIGEST_BYTES", 100):
             result = cv.verify(file_exp("file_digest"), probes)
         self.assertEqual(result, cv.Result(cv.UNKNOWN, "too_big"))
-        self.assertLessEqual(reader.given, 101)
+        self.assertLessEqual(handle.given, 101)
 
     def test_file_exactly_at_cap_is_digested(self):
         data = b"0123456789"
-        probes = fakes(stat=lambda p: fstat(10), open_bytes=lambda p: io.BytesIO(data))
+        probes = fakes(open_file=opens(st=fstat(10), answer=io.BytesIO(data).read))
         with mock.patch.object(cv, "MAX_DIGEST_BYTES", 10), mock.patch.object(cv, "_CHUNK", 3):
             result = cv.verify(file_exp("file_digest", sha256=sha(data)), probes)
         self.assertEqual(result, cv.Result(cv.VERIFIED, "match"))
@@ -362,13 +448,13 @@ class InputContractTest(unittest.TestCase):
         def check(exp):
             probes = all_spies()
             self.assertEqual(cv.verify(exp, probes), BAD_EXP)
-            for name in ("dora_scope", "resolve", "stat", "open_bytes", "processes", "windows"):
+            for name in ("dora_scope", "resolve", "open_file", "processes", "windows"):
                 getattr(probes, name).assert_not_called()
 
         each(self, bad_inputs(), check)
 
     def test_edges_that_are_accepted(self):
-        probes = fakes(stat=lambda p: fstat(4))
+        probes = fakes(open_file=opens())
         exps = (
             file_exp("file_size", size=0),
             {"kind": "file_size", "path": ABS, "min": 4, "max": 4},
@@ -392,6 +478,24 @@ class HostileInputTest(unittest.TestCase):
         self.assertNotEqual(result.triple, cv.VERIFIED)
         return result
 
+    @unittest.skipUnless(NT, "Windows drops trailing dots and spaces")
+    def test_trailing_dot_or_space_aliases_are_refused(self):
+        # "C:\dora \x" opens C:\dora\x when it exists but resolves to a \\?\ path when it
+        # does not, so the answer would tell whether a Dora file exists
+        aliases = (
+            "C:\\dora \\secret.txt",
+            "C:\\dora. .\\secret.txt",
+            "C:\\dora.\\secret.txt",
+            "C:\\dora\\secret.txt.",
+            "C:\\dora\\secret.txt ",
+        )
+        for path in aliases:
+            probes = fakes(dora_scope=spy("dora_scope"), resolve=spy("resolve"))
+            with self.subTest(path=path):
+                self.assertEqual(cv.verify({"kind": "file_exists", "path": path}, probes), BAD_EXP)
+                probes.dora_scope.assert_not_called()
+                probes.resolve.assert_not_called()
+
     def test_hostile_path_parts(self):
         seen = []
 
@@ -401,11 +505,11 @@ class HostileInputTest(unittest.TestCase):
 
         values = list(HOSTILE_PATH_PARTS) + [DIR + SEP + part for part in HOSTILE_PATH_PARTS]
         for kind in FILE_KINDS:
-            each(self, values, lambda p, kind=kind: self.safe(file_exp(kind, p), fakes(stat=denied)))
+            each(self, values, lambda p, kind=kind: self.safe(file_exp(kind, p), fakes(open_file=denied)))
         self.assertEqual([p for p in seen if p.startswith(("\\\\", "//"))], [])
 
     def test_hostile_text_in_every_field(self):
-        probes = fakes(stat=lambda p: fstat(4), processes=lambda n: [], windows=lambda n: [])
+        probes = fakes(open_file=opens(), processes=lambda n: [], windows=lambda n: [])
 
         def check(text):
             self.safe({"kind": "window_title", "title": text}, probes)
@@ -429,14 +533,14 @@ class HostileInputTest(unittest.TestCase):
         def check(n):
             valid = type(n) is int and 0 <= n <= cv.MAX_INT
             for field in ("size", "min", "max"):
-                result = cv.verify({"kind": "file_size", "path": ABS, field: n}, fakes(stat=lambda p: fstat(4)))
+                result = cv.verify({"kind": "file_size", "path": ABS, field: n}, fakes(open_file=opens()))
                 if not valid:
                     self.assertEqual(result, BAD_EXP)
 
         each(self, HOSTILE_NUMBERS, check)
 
     def test_hostile_json(self):
-        probes = fakes(stat=lambda p: fstat(4), windows=lambda n: [])
+        probes = fakes(open_file=opens(), windows=lambda n: [])
 
         def check(raw):
             try:
@@ -456,7 +560,7 @@ class StaticTest(unittest.TestCase):
     nodes = list(ast.walk(ast.parse(SOURCE)))
 
     def test_imports_are_stdlib_only(self):
-        allowed = {"ctypes", "hashlib", "os", "stat", "sys", "unicodedata", "dataclasses", "typing"}
+        allowed = {"ctypes", "hashlib", "msvcrt", "os", "stat", "sys", "unicodedata", "dataclasses", "typing"}
         for node in self.nodes:
             if isinstance(node, ast.Import):
                 names = {alias.name.split(".")[0] for alias in node.names}
@@ -467,17 +571,27 @@ class StaticTest(unittest.TestCase):
                 continue
             self.assertLessEqual(names, allowed)
 
-    def test_single_read_only_open_and_no_writes(self):
+    def test_read_only_handles_and_no_writes(self):
         calls = [n for n in self.nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-        opens = [n for n in calls if n.func.id == "open"]
-        self.assertEqual(len(opens), 1)
-        self.assertEqual([ast.literal_eval(a) for a in opens[0].args[1:]], ["rb"])
-        self.assertEqual(opens[0].keywords, [])
+        self.assertEqual([n for n in calls if n.func.id == "open"], [])
+        creates = [n for n in calls if n.func.id == "_CreateFileW"]
+        self.assertEqual(len(creates), 1)
+        consts = {
+            target.id: node.value.value
+            for node in self.nodes
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        args = creates[0].args
+        self.assertEqual(consts[args[1].id], 0x80000000)  # GENERIC_READ and nothing else
+        self.assertEqual(consts[args[2].id] & 0x4, 0)  # no FILE_SHARE_DELETE: what is held cannot move
+        self.assertEqual(consts[args[4].id], 3)  # OPEN_EXISTING: never creates
         attrs = [n for n in self.nodes if isinstance(n, ast.Attribute)]
         os_attrs = {n.attr for n in attrs if isinstance(n.value, ast.Name) and n.value.id == "os"}
-        self.assertLessEqual(os_attrs, {"name", "path", "stat"})
+        self.assertLessEqual(os_attrs, {"name", "path", "fstat", "read", "close", "O_RDONLY"})
         path_attrs = {n.attr for n in attrs if isinstance(n.value, ast.Attribute) and n.value.attr == "path"}
-        self.assertLessEqual(path_attrs, {"realpath"})
+        self.assertLessEqual(path_attrs, {"realpath", "dirname", "normcase"})
         self.assertFalse([n.attr for n in attrs if "write" in n.attr.lower()])
 
     def test_forbidden_words(self):
@@ -485,6 +599,104 @@ class StaticTest(unittest.TestCase):
         for word in ("ff" + "mpeg", "sub" + "process", "def " + "heartbeat", "project" + "_folders", "connec" + "tors"):
             self.assertNotIn(word, SOURCE)
         self.assertNotIn("jarvis", {n.module.split(".")[0] for n in self.nodes if isinstance(n, ast.ImportFrom)})
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows junctions")
+class SwapRaceTest(unittest.TestCase):
+    """Real files and junctions; the swap happens inside the resolve probe, after the path checks
+    and before the open, so no timing is involved."""
+
+    def setUp(self):
+        import _winapi
+
+        self.junction = _winapi.CreateJunction
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.dora = self.root / "dora"
+        self.dora.mkdir()
+        (self.dora / "f.bin").write_bytes(SECRET)
+
+    def in_dora(self, path):
+        path, dora = os.path.normcase(path), os.path.normcase(str(self.dora))
+        return path == dora or path.startswith(dora + os.sep)
+
+    def link(self, into, at):
+        self.junction(str(into), str(at))
+        self.addCleanup(os.rmdir, str(at))  # removes the junction, never its target
+
+    def link_gone(self, work, at):
+        missing = self.dora / ("gone-" + work.name)
+        missing.mkdir()  # a junction needs an existing target when it is made
+        self.link(missing, at)
+        missing.rmdir()
+
+    def swap_parent(self, work):
+        work.rename(work.with_name(work.name + ".old"))
+        self.link(self.dora, work)
+
+    def swap_parent_to_gone(self, work):
+        work.rename(work.with_name(work.name + ".old"))
+        self.link_gone(work, work)
+
+    def swap_leaf_to_gone(self, work):
+        (work / "f.bin").unlink()
+        self.link_gone(work, work / "f.bin")
+
+    def race(self, kind, swap=None):
+        work = self.root / f"work-{swap.__name__ if swap else 'none'}-{kind}"
+        work.mkdir()
+        (work / "f.bin").write_bytes(SECRET)
+        real = cv.real_probes(self.in_dora)
+
+        def resolve(path):
+            target = real.resolve(path)
+            if swap:
+                swap(work)
+            return target
+
+        fields = {"file_size": {"size": len(SECRET)}, "file_digest": {"sha256": sha(SECRET)}}.get(kind, {})
+        exp = {"kind": kind, "path": str(work / "f.bin"), **fields}
+        with mock.patch("os.read", wraps=os.read) as read:
+            result = cv.verify(exp, dataclasses.replace(real, resolve=resolve))
+        return result, read.call_count
+
+    def assert_refused(self, swap):
+        for kind in FILE_KINDS:
+            with self.subTest(kind=kind):
+                result, reads = self.race(kind, swap)
+                self.assertIn(result, (PROBE_ERROR, DORA))
+                self.assertEqual(reads, 0)
+
+    def test_without_a_swap_the_same_check_is_answered(self):
+        expected = {
+            "file_exists": cv.Result(cv.VERIFIED, "present"),
+            "file_absent": cv.Result(cv.NOT_VERIFIED, "present"),
+            "file_size": cv.Result(cv.VERIFIED, "match"),
+            "file_digest": cv.Result(cv.VERIFIED, "match"),
+        }
+        for kind, want in expected.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(self.race(kind)[0], want)
+
+    def test_parent_folder_swapped_for_a_junction_into_dora(self):
+        self.assert_refused(self.swap_parent)
+
+    def test_parent_folder_swapped_for_a_junction_to_a_missing_dora_folder(self):
+        self.assert_refused(self.swap_parent_to_gone)
+
+    def test_file_swapped_for_a_junction_to_a_missing_dora_folder(self):
+        self.assert_refused(self.swap_leaf_to_gone)
+
+    def test_hard_link_to_a_dora_file_is_not_measured(self):
+        linked = self.root / "linked.bin"
+        os.link(self.dora / "f.bin", linked)
+        probes = cv.real_probes(self.in_dora)
+        with mock.patch("os.read", wraps=os.read) as read:
+            size = cv.verify({"kind": "file_size", "path": str(linked), "size": len(SECRET)}, probes)
+            digest = cv.verify({"kind": "file_digest", "path": str(linked), "sha256": sha(SECRET)}, probes)
+        self.assertEqual((size, digest), (cv.Result(cv.UNKNOWN, "linked"),) * 2)
+        read.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows probes")

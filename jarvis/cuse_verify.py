@@ -4,7 +4,9 @@ After a computer-use action JARVIS re-reads the world itself and answers with
 the AC5 triple: verified / not_verified / unknown. What the model says it did
 is never an input. Read-only and pure: every probe is injected, nothing is
 written, no process is started, no network. A probe error is "unknown", never
-"verified"; a path inside a Dora scope is never resolved, stat-ed or opened.
+"verified". A path inside a Dora scope is never resolved or read: every answer
+comes from one opened handle whose own final path is checked first, so a link
+or junction swapped in after the path checks is refused, never followed.
 """
 
 import ctypes
@@ -62,8 +64,9 @@ class Probes:
 
     dora_scope: Callable[[str], bool]  # True when the path is inside a Dora scope
     resolve: Callable[[str], str]  # final path after links, junctions and short names
-    stat: Callable[[str], Any]  # stat result with st_mode and st_size
-    open_bytes: Callable[[str], Any]  # binary reader with read(n), used as a context manager
+    # read-only handle used as a context manager: final_path(), stat() (st_mode, st_size,
+    # st_nlink) and read(n) all come from the one opened object, never from the path again
+    open_file: Callable[[str], Any]
     processes: Callable[[int], Any]  # at most limit process image names
     windows: Callable[[int], Any]  # one title per top-level window scanned, "" when hidden
 
@@ -96,6 +99,9 @@ def _path_ok(path):
         if ":" in rest:
             return False
         parts = rest.replace("/", "\\").split("\\")
+        # Windows drops trailing dots and spaces, so "dora. " is one more name for "dora"
+        if any(part.endswith((".", " ")) for part in parts):
+            return False
     else:
         if not path.startswith("/"):
             return False
@@ -176,14 +182,6 @@ def _outside_dora(probes, path):
         return False
 
 
-def _stat(probes, path):
-    st = probes.stat(path)
-    mode, size = st.st_mode, st.st_size
-    if not (_int_ok(mode) and _int_ok(size)):
-        raise ValueError("stat probe gave no usable mode or size")
-    return mode, size
-
-
 def _verify_file(kind, fields, probes):
     path = fields["path"]
     if not _outside_dora(probes, path):
@@ -192,26 +190,52 @@ def _verify_file(kind, fields, probes):
         target = probes.resolve(path)
     except Exception:
         return Result(UNKNOWN, "probe_error")
-    # links, junctions and short names may land elsewhere: check the landing spot too
+    # links, junctions and short names may land elsewhere: check the landing spot too,
+    # Dora first, so a Dora answer never depends on whether the file is there
+    if isinstance(target, str) and not _outside_dora(probes, target):
+        return _refused("dora_scope")
     if not _path_ok(target):
         return Result(UNKNOWN, "probe_error")
-    if not _outside_dora(probes, target):
-        return _refused("dora_scope")
     try:
-        mode, size = _stat(probes, target)
+        handle = probes.open_file(target)
     except (FileNotFoundError, NotADirectoryError):
         return Result(VERIFIED if kind == "file_absent" else NOT_VERIFIED, "missing")
+    except _Unavailable:
+        return Result(UNKNOWN, "unavailable")
     except Exception:
         return Result(UNKNOWN, "probe_error")
+    try:
+        with handle:
+            return _answer(kind, fields, probes, target, handle)
+    except Exception:
+        return Result(UNKNOWN, "probe_error")
+
+
+def _answer(kind, fields, probes, target, handle):
+    """Everything comes from the one opened handle, and only after its final path passes."""
+    # the path may have been swapped for a link or junction since the checks above
+    final = handle.final_path()
+    if isinstance(final, str) and not _outside_dora(probes, final):
+        return _refused("dora_scope")
+    if not _path_ok(final):
+        return Result(UNKNOWN, "probe_error")
+    if os.path.normcase(final) != os.path.normcase(target):
+        return Result(UNKNOWN, "probe_error")
+    st = handle.stat()
+    mode, size, links = st.st_mode, st.st_size, st.st_nlink
+    if not (_int_ok(mode) and _int_ok(size) and _int_ok(links)):
+        raise ValueError("stat gave no usable mode, size or link count")
     if kind == "file_absent":
         return Result(NOT_VERIFIED, "present")
     if not stat.S_ISREG(mode):
         return Result(NOT_VERIFIED, "not_a_file")
     if kind == "file_exists":
         return Result(VERIFIED, "present")
+    if links != 1:  # these bytes may have another name inside a Dora scope
+        return Result(UNKNOWN, "linked")
     if kind == "file_size":
         return _size_result(fields, size)
-    return _digest_result(fields, probes, target, size)
+    return _digest_result(fields, handle, size)
 
 
 def _match(ok):
@@ -224,25 +248,21 @@ def _size_result(fields, size):
     return _match(fields.get("min", 0) <= size <= fields.get("max", MAX_INT))
 
 
-def _digest_result(fields, probes, target, size):
+def _digest_result(fields, handle, size):
     cap = MAX_DIGEST_BYTES
     if size > cap:
         return Result(UNKNOWN, "too_big")
     digest = hashlib.sha256()
     total = 0
-    try:
-        with probes.open_bytes(target) as handle:
-            while total <= cap:  # the file may grow after stat: read at most cap + 1
-                want = min(_CHUNK, cap + 1 - total)
-                chunk = handle.read(want)
-                if not isinstance(chunk, bytes) or len(chunk) > want:
-                    raise ValueError("reader gave no bounded bytes")
-                if not chunk:
-                    break
-                total += len(chunk)
-                digest.update(chunk)
-    except Exception:
-        return Result(UNKNOWN, "probe_error")
+    while total <= cap:  # the file may grow after fstat: read at most cap + 1
+        want = min(_CHUNK, cap + 1 - total)
+        chunk = handle.read(want)
+        if not isinstance(chunk, bytes) or len(chunk) > want:
+            raise ValueError("reader gave no bounded bytes")
+        if not chunk:
+            break
+        total += len(chunk)
+        digest.update(chunk)
     if total > cap:
         return Result(UNKNOWN, "too_big")
     return _match(digest.hexdigest() == fields["sha256"])
@@ -293,10 +313,6 @@ def _verify_scan(kind, fields, probes):
     return Result(VERIFIED, "present") if found else Result(NOT_VERIFIED, "missing")
 
 
-def _open_rb(path):
-    return open(path, "rb")
-
-
 def _unavailable(limit):
     raise _Unavailable("this probe needs Windows")
 
@@ -307,14 +323,14 @@ def real_probes(dora_scope):
     return Probes(
         dora_scope=dora_scope,
         resolve=os.path.realpath,
-        stat=os.stat,
-        open_bytes=_open_rb,
+        open_file=_win_open_file if win else _unavailable,
         processes=_win_processes if win else _unavailable,
         windows=_win_windows if win else _unavailable,
     )
 
 
 if sys.platform == "win32":
+    import msvcrt
     from ctypes import wintypes as _wt
 
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -350,6 +366,94 @@ if sys.platform == "win32":
     _First = _sig(_kernel32.Process32FirstW, [_wt.HANDLE, _ENTRY_P], _wt.BOOL)
     _Next = _sig(_kernel32.Process32NextW, [_wt.HANDLE, _ENTRY_P], _wt.BOOL)
     _CloseHandle = _sig(_kernel32.CloseHandle, [_wt.HANDLE], _wt.BOOL)
+
+    _GENERIC_READ = 0x80000000  # the only access right ever asked for
+    _SHARE = 0x3  # others may read and write, never delete or rename what is held
+    _OPEN_EXISTING = 3
+    _BACKUP = 0x02000000  # FILE_FLAG_BACKUP_SEMANTICS: folders open too
+    _NO_FOLLOW = 0x00200000  # FILE_FLAG_OPEN_REPARSE_POINT: a link at the end is opened, not followed
+    _CreateFileW = _sig(
+        _kernel32.CreateFileW,
+        [_wt.LPCWSTR, _wt.DWORD, _wt.DWORD, ctypes.c_void_p, _wt.DWORD, _wt.DWORD, _wt.HANDLE],
+        _wt.HANDLE,
+    )
+    _GetFinalPath = _sig(_kernel32.GetFinalPathNameByHandleW, [_wt.HANDLE, _wt.LPWSTR, _wt.DWORD, _wt.DWORD], _wt.DWORD)
+
+    class _Opened:
+        """One read-only handle wrapped as an fd: fstat, reads and the final path all come from it."""
+
+        def __init__(self, path, flags, holds=None):
+            handle = _CreateFileW(path, _GENERIC_READ, _SHARE, None, _OPEN_EXISTING, flags, None)
+            if handle is None or handle == _INVALID_HANDLE:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                self.fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            except BaseException:
+                _CloseHandle(handle)
+                raise
+            self.holds = holds  # the folder handle that pins the path, closed with this one
+
+        def final_path(self):
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = _GetFinalPath(msvcrt.get_osfhandle(self.fd), buffer, len(buffer), 0)
+            if not length or length >= len(buffer):
+                raise ctypes.WinError(ctypes.get_last_error())
+            path = buffer.value
+            # "\\?\C:\..." becomes "C:\..."; "\\?\UNC\..." keeps a form the path check refuses
+            return path[4:] if path.startswith("\\\\?\\") else path
+
+        def stat(self):
+            return os.fstat(self.fd)
+
+        def read(self, n):
+            return os.read(self.fd, n)
+
+        def close(self):
+            fd, holds, self.fd, self.holds = self.fd, self.holds, -1, None
+            try:
+                if fd >= 0:
+                    os.close(fd)
+            finally:
+                if holds is not None:
+                    holds.close()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    def _win_open_file(target):
+        """Open target read-only without following a link at its end, while holding the nearest
+        existing folder above it after checking that folder's final path is the one target names.
+        A held folder and its parents can be neither renamed nor swapped for a junction, so what
+        opens, or a gap found, is really at target."""
+        child = target
+        while True:
+            folder = os.path.dirname(child)
+            if folder == child:
+                raise OSError("no existing folder above the path")
+            try:
+                held = _Opened(folder, _BACKUP)
+                break
+            except (FileNotFoundError, NotADirectoryError):
+                child = folder
+        try:
+            if os.path.normcase(held.final_path()) != os.path.normcase(folder):
+                raise OSError("the folder is not where the path says")
+            leaf = _Opened(child, _BACKUP | _NO_FOLLOW, held)  # a gap here is a real absence
+        except BaseException:
+            held.close()
+            raise
+        try:
+            if child != target:
+                raise OSError("a missing folder appeared")
+            if leaf.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError("the path ends in a link or a cloud placeholder")
+        except BaseException:
+            leaf.close()
+            raise
+        return leaf
 
     def _win_processes(limit):
         """Image names from one Toolhelp snapshot, at most limit of them."""
