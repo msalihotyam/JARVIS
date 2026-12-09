@@ -20,6 +20,7 @@ from PySide6.QtQuick import QQuickWindow
 from jarvis.face import geometry, view
 import jarvis.face.connect as connect                # module level: the import guards walk the whole file
 import jarvis.face.net_client as net_client
+import jarvis.face.shot_attach as shot_attach       # SHOTWIRE1: the screenshot attach on a paired window
 
 QML = Path(__file__).resolve().parent / "qml" / "FaceWindow.qml"
 ROOT = Path(__file__).resolve().parents[2]          # same default root as service_host --root
@@ -100,12 +101,28 @@ def rects(work_areas, scale, saved):
     return out
 
 
+class _Stamp:
+    """SHOTWIRE1: a wall-clock moment with strftime for the screenshot name (time only, no new import)."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    def strftime(self, fmt):
+        return time.strftime(fmt, time.localtime(self.seconds))
+
+
 def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start="reader", wall=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
     live = work_areas is None or scale is None
     if live:
         work_areas, scale = screens()
-    face = view.FaceView(service, clock, engine, wall=wall)
+    shooter = None
+    if callable(getattr(service, "upload", None)) and callable(getattr(service, "send", None)):
+        # SHOTWIRE1: only an uploading service (the paired remote one) gets a shooter; win is bound late, below
+        stamp = wall or time.time
+        shooter = shot_attach.ShotAttach(lambda: shot_attach.screen_of(win)(), lambda: win.hide(), lambda: win.show(),
+                                         None, service, lambda: _Stamp(stamp()))
+    face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall)
     engine.rootContext().setContextProperty("face", face)
     face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
     engine.load(QML)

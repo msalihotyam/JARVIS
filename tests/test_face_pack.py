@@ -85,7 +85,7 @@ class PlanTests(unittest.TestCase):
             "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt", "status_word",
             "board_view", "remaining", "topics_view", "card_view",
             "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
-            "draft_split", "speak_player", "speak_out_qt", "conv_receipts"))
+            "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach"))  # SHOTWIRE1: the shell imports it
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:
