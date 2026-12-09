@@ -27,6 +27,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import types
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
@@ -51,9 +52,39 @@ _Repo = str | os.PathLike[str]
 
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
-# DRIVERLEASE1: life of the per-run driver lease; the driver never renews, the next claim does.
-_DRIVER_TTL_S = 300.0
+# DRIVERLEASE1: life of the per-run driver lease. DRIVERLEASE1-PSFIX F1: longer than the longest
+# single blocking call (a check's 900 s timeout), and renewed around every non-write port call.
+_DRIVER_TTL_S = 1800.0
+# DRIVERLEASE1-PSFIX F4/F6: the lease lock is non-blocking, so momentary contention is retried.
+_LOCK_TRIES = 5
+_LOCK_WAIT_S = 0.05
 _BRANCH = re.compile(rf"jarvis/({_ID})/({_ID})")
+
+
+def _renewing(port: Any, keep: Callable[[], None]) -> Any:
+    """Wrap a port so the driver lease is renewed before and after each call."""
+    if port is None:
+        return None
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        keep()
+        try:
+            return port(*args, **kwargs)
+        finally:
+            keep()
+    return call
+
+
+class _Kept:
+    """A worker whose every method call renews the driver lease (F1: long start and collect)."""
+
+    def __init__(self, inner: Any, keep: Callable[[], None]) -> None:
+        self._inner, self._keep = inner, keep
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        return _renewing(attr, self._keep) if callable(attr) else attr
+
 # Casefolded. These pass _ID but name git refs, update-ref's stdin verbs or Windows devices.
 _RESERVED = frozenset({
     "head", "fetch_head", "orig_head", "merge_head", "refs", "main", "update", "start", "delete",
@@ -274,22 +305,44 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
 
     held: list[n6_lease.Lease] = []  # the driver lease this builder holds, at most one
 
+    def _lease_call(fn: Callable[..., _T], *args: object) -> _T:
+        # F5: an unusable lease_dir or lock file is a typed refusal, never a raw OSError.
+        try:
+            return fn(driver, *args)
+        except OSError as exc:
+            raise n6_lease.Fenced(f"driver lease for {run_id} unusable: {exc}") from exc
+
     def driver_claim() -> n6_lease.Lease | None:
         if driver is None:
             return None
         now = clock().timestamp()
         # A lease still held (a fenced step skipped its release) is renewed, never re-acquired.
-        got = (n6_lease.renew(driver, held[0], _DRIVER_TTL_S, now) if held
-               else n6_lease.acquire(driver, boot_id, run_id, _DRIVER_TTL_S, now))
+        got = (_lease_call(n6_lease.renew, held[0], _DRIVER_TTL_S, now) if held
+               else _lease_call(n6_lease.acquire, boot_id, run_id, _DRIVER_TTL_S, now))
         held.clear()
         if got is None:  # live elsewhere, stale, locked or unreadable: fail closed
             raise n6_lease.Fenced(f"driver lease for {run_id} is not ours")
         held.append(got)
         return got
 
+    def keep() -> None:
+        # F1: renew around every non-write port call; a lost lease is left to the next fenced write.
+        if held:
+            with contextlib.suppress(n6_lease.Fenced):
+                got = _lease_call(n6_lease.renew, held[0], _DRIVER_TTL_S, clock().timestamp())
+                if got is not None:
+                    held[0] = got
+
     def driver_release() -> None:
-        if held:  # a stale release (lease lost to expiry) has nothing left to give back
-            n6_lease.release(driver, held.pop(), clock().timestamp())
+        # F4: the token is dropped only once released, or once lost to expiry (nothing to give back).
+        for _ in range(_LOCK_TRIES if held else 0):
+            if (_lease_call(n6_lease.release, held[0], clock().timestamp())
+                    or not _lease_call(n6_lease.check, held[0], clock().timestamp())):
+                held.clear()
+                return
+            time.sleep(_LOCK_WAIT_S)
+        if held:
+            raise n6_lease.Fenced(f"driver lease release for {run_id} refused")
 
     def lease_claim(step: WorkStep):
         # All or nothing: the driver lease first, then every target; a refusal gives back all taken.
@@ -298,6 +351,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         try:
             for name in leased:
                 claims.append(store.claim_work_lease(name, run_id, boot_id, now=clock(), lease=lease))
+            # F3: a claimant that stalled past the TTL here may have lost the run to a successor.
+            if driven is not None and not lease_check(driven):
+                raise n6_lease.Fenced(f"driver lease for {run_id} lost during the target claims")
         except BaseException:
             for name in leased[:len(claims)]:
                 with contextlib.suppress(Exception):
@@ -324,10 +380,28 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
             raise failure
 
     def lease_fenced(held_lease: n6_lease.Lease, write: Callable[[], object]) -> bool:
-        return n6_lease.fenced(driver, held_lease, clock().timestamp(), write)
+        started: list[bool] = []
+
+        def run() -> object:
+            started.append(True)
+            return write()
+
+        for _ in range(_LOCK_TRIES):
+            try:
+                if n6_lease.fenced(driver, held_lease, clock().timestamp(), run):
+                    return True
+            except OSError as exc:
+                if started:  # the write's own error is not the lease's
+                    raise
+                raise n6_lease.Fenced(f"driver lease for {run_id} unusable: {exc}") from exc
+            # F6: False is a stale epoch or momentary lock contention; only the latter is retried.
+            if not lease_check(held_lease):
+                return False
+            time.sleep(_LOCK_WAIT_S)
+        return False
 
     def lease_check(held_lease: n6_lease.Lease) -> bool:
-        return n6_lease.check(driver, held_lease, clock().timestamp())
+        return _lease_call(n6_lease.check, held_lease, clock().timestamp())
 
     def stage_create(step: WorkStep):
         # A resumed step reattaches to its recorded stage; a slice never gets two.
@@ -373,17 +447,26 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         except StageError as exc:
             raise StageError("no judged commit pinned for this stage") from exc
 
+    def pin_write(repo: _Repo, line: str) -> None:
+        def write() -> None:
+            _git(repo, "update-ref", "--no-deref", "--stdin", input=line.encode())
+        if driver is None:
+            write()
+        # F2: apply trusts the pin, so a stale driver must never move it under a successor.
+        elif not held or not lease_fenced(held[0], write):
+            raise n6_lease.Fenced(f"judged ref write for {run_id} is fenced")
+
     def scope_check(stage: Stage) -> list[write_scope.Refusal]:
         repo, ref = _pin(stage)
         # This attempt's pin is earned below; a refused import leaves none.
-        _git(repo, "update-ref", "--no-deref", "--stdin", input=f"delete {ref}\n".encode())
+        pin_write(repo, f"delete {ref}\n")
         manager._validate(stage)  # pyright: ignore[reportPrivateUsage]
         claim = manager._claim(stage)  # pyright: ignore[reportPrivateUsage]
         try:
             stage_git.import_commit(stage.path, repo, claim, stage.base)  # pyright: ignore[reportUnknownMemberType]
         except (stage_git.StageGitError, ValueError) as exc:
             raise StageError(str(exc)) from exc
-        _git(repo, "update-ref", "--no-deref", "--stdin", input=f"update {ref} {claim}\n".encode())
+        pin_write(repo, f"update {ref} {claim}\n")
         return write_scope.check(_changes(repo, stage.base, claim), targets,  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
                                  jarvis_repo=jarvis_repo, binary_targets=binary_targets)
 
@@ -536,13 +619,20 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         _transact(target, f"update {ref} {old} {new}",
                   f"delete {records}/old {old}", f"delete {records}/new {new}")
 
+    unfenced: dict[str, Any] = dict(
+        worker=worker, task=task, budget_exhausted=budget_exhausted, verify_cwd=verify_cwd,
+        needs_input=needs_input, link_rescan=link_rescan, scope_check=scope_check,
+        run_checks=run_checks, regress=regress, review=review_port, tree_hash=tree_hash)
+    if driver is not None:
+        # F1: the non-write ports (and every call on the worker they hand out) renew the lease
+        # before and after; the fenced writes and the lease ports are never wrapped (one lock).
+        unfenced = {name: _renewing(port, keep) for name, port in unfenced.items()}
+        if worker is not None:
+            unfenced["worker"] = _renewing(lambda *a, **k: _Kept(worker(*a, **k), keep), keep)
     return types.SimpleNamespace(
         clock=clock, append_event=append_event, notify=notify, lease_claim=lease_claim,
-        lease_release=lease_release, stage_create=stage_create, route=route, worker=worker,
-        task=task, budget_exhausted=budget_exhausted, verify_cwd=verify_cwd,
-        needs_input=needs_input, link_rescan=link_rescan, scope_check=scope_check,
-        run_checks=run_checks, regress=regress, review=review_port, evidence=evidence,
-        tree_hash=tree_hash, apply=apply, apply_intent=apply_intent, applied=applied, undo=undo,
+        lease_release=lease_release, stage_create=stage_create, route=route, evidence=evidence,
+        apply=apply, apply_intent=apply_intent, applied=applied, undo=undo, **unfenced,
         # Only a driver lease exposes the fence ports: without them the driver runs as before.
         **({} if driver is None else {"lease_fenced": lease_fenced, "lease_check": lease_check}))
 
