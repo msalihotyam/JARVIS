@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+  "tests.test_face_dictavail.EngineFlagTests": 1.0,
+  "tests.test_face_dictavail.HostFlagTests": 1.0,
+  "tests.test_face_dictavail.WindowFlagTests": 2.0,
+  "tests.test_face_dictavail.WireFlagTests": 1.0
+}}

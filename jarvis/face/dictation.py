@@ -60,12 +60,13 @@ def default_transcriber(talk, home=None):
 
 
 def _has_engine(transcriber):
-    """DICTAVAIL1: False when there is no queue to submit to, or a Transcriber built without an engine (it
-    refuses every upload "no_engine"); a stand-in without an _engine attribute counts as having one."""
+    """DICTAVAIL1: False only for a Transcriber built without an engine (it refuses every upload "no_engine").
+    No transcriber (the queue could not start) or any other queue keeps today's view: the press fails late."""
     try:
-        return callable(getattr(transcriber, "submit", None)) and getattr(transcriber, "_engine", True) is not None
+        queue = getattr(transcriber, "_inner", transcriber)  # the host serves job_sources.Dictations over it (JOBSRC1FIX)
+        return not (type(queue) is talk_stt.Transcriber and queue._engine is None)
     except Exception:
-        return False
+        return True  # unknown: today's view
 
 
 def _is_id(got):
