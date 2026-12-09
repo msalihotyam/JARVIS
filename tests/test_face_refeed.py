@@ -1,13 +1,21 @@
 """N5REFEED1: the brain packet carries the recent turns of the one keyed log (fake ports and TEMP roots only)."""
+import itertools
+import threading
 import unittest
+from types import SimpleNamespace as NS
 from unittest import mock
 
 import tests.test_face_local_service as base
+from jarvis import job_sources
 from jarvis.brain_session import MAX_PACKET_BYTES
 from jarvis.face import local_service as ls
+from jarvis.face import net_server, port, service_config, service_host, wire
 from jarvis.talk_boundary import LogLine
 from jarvis.talk_packet import DELIMITER
 from tests.adversarial import HOSTILE_TEXT
+from tests.test_face_host_feed import NOW
+from tests.test_face_host_parity import Transcriber, _speaking_tts
+from tests.test_face_net_server import TAIL, FakeConn, req
 
 WORD = base.dora_screen.load_deny()[2][0][0]
 NEW = "[new utterance]\n" + DELIMITER + "\n"
@@ -184,6 +192,80 @@ class RefeedServiceTests(base.Case):
         self.ask(svc, "two", 2)
         self.assertEqual(len(port.asked), 2)
         self.assertFalse(any(DELIMITER in str(a) for a in port.asked))
+
+
+class RefeedHostTests(base.Case):
+    """CK13: the same acceptance through the real service_host.build, the phone over the net_server
+    Harness (FakeConn + handle_connection) and the window as port.LOCAL_DEVICE; fake brain port only."""
+
+    def host(self, calls, fail=""):
+        servers, ticks = [], itertools.count(1000, 10)
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": lambda: fake_port(calls, fail),
+                 "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+                 "dictation": lambda _talk: Transcriber(), "tts": _speaking_tts, "serve": serve}
+        host = service_host.build(self.tmp(), service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start(say=lambda _l: None))
+        self.addCleanup(host.stop, 5.0)
+        key = host._registry.pair(host._registry.issue_code(NOW), "phone", NOW).key
+        return host, servers[0], key
+
+    def ask_all(self, sides, questions, calls, fail=""):
+        host, server, key = self.host(calls, fail)
+        svc = host._service._inner
+        self.assertIs(type(svc._brain._port), job_sources.BrainTurns)  # the real host's one wrapper hop is in the path
+        for n, (side, question) in enumerate(zip(sides, questions), 1):
+            if side == "remote":
+                conn = FakeConn(req("POST", "/command", wire.encode_command(port.Command("send_text", text=question)),
+                                    key))
+                server.handle_connection(conn, TAIL)
+                self.assertTrue(conn.sent.startswith(b"HTTP/1.1 200"), conn.sent[:40])
+            else:
+                host._service.send(base.text(question), device=port.LOCAL_DEVICE)
+            self.assertTrue(base.until(lambda: len(replies(svc)) >= n), question)
+
+    def assert_turns_in_order(self, calls):
+        self.assertEqual(calls[0], "one")
+        marks = ("user:\n%s\none\n" % DELIMITER, "jarvis:\n%s\nans1\n" % DELIMITER,
+                 "user:\n%s\ntwo\n" % DELIMITER, "jarvis:\n%s\nans2\n" % DELIMITER, NEW + "three\n" + DELIMITER)
+        self.assertEqual([calls[2].count(m) for m in marks], [1] * 5)  # no turn duplicated
+        at = [calls[2].index(m) for m in marks]
+        self.assertEqual(at, sorted(at))
+        self.assertEqual(calls[2].count("three"), 1)
+
+    def test_ck13_remote_phone_third_packet_carries_turns_one_and_two_in_order(self):
+        calls = []
+        self.ask_all(("remote",) * 3, ("one", "two", "three"), calls)
+        self.assert_turns_in_order(calls)
+
+    def test_ck13_local_window_third_packet_carries_turns_one_and_two_in_order(self):
+        calls = []
+        self.ask_all(("local",) * 3, ("one", "two", "three"), calls)
+        self.assert_turns_in_order(calls)
+
+    def test_ck13_phone_and_window_share_the_one_log(self):
+        calls = []
+        self.ask_all(("remote", "local", "remote"), ("one", "two", "three"), calls)
+        self.assert_turns_in_order(calls)
+
+    def test_negative_a_failed_host_turn_never_rides_along(self):
+        calls = []
+        self.ask_all(("local", "remote", "local"), ("one", "fail-me", "three"), calls, fail="fail-me")
+        self.assertTrue(any("fail-me" in c for c in calls[1:-1]))  # the failed ask did reach the port
+        self.assertIn("user:\n%s\none\n" % DELIMITER, calls[-1])
+        self.assertIn(NEW + "three\n" + DELIMITER, calls[-1])
+        self.assertNotIn("fail-me", calls[-1])
 
 
 if __name__ == "__main__":
