@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_report_lint.TestAccepted": 1.0, "tests.test_report_lint.TestConveyorParity": 1.0, "tests.test_report_lint.TestReviewForms": 1.0, "tests.test_report_lint.TestInputContract": 1.0, "tests.test_report_lint.TestHygiene": 1.0}}
