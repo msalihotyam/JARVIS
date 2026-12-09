@@ -11,9 +11,11 @@ followed (it never runs); its else branch is followed like any other code.
 Lazy exports (PEP 562 __getattr__, table LAZY): "from jarvis import AgentCore" (also "*", relative
 forms), any ".AgentCore" attribute and any call passing the string "AgentCore" add the jarvis.core
 edge, because using the name runs that import. A same-named x.py and x/__init__.py map to the
-package, as Python's finder does.
-shortcut: other string imports (importlib.import_module, __import__) are invisible to the AST; the
-closure's sites are pinned by LazyAgentCoreTests.test_string_imports_in_closure_are_pinned.
+package, as Python's finder does. The serving __getattr__ holds a static function-local import of
+each LAZY target (so ast.walk based guards, e.g. the N6 guard in tests/test_conv_request.py, see the
+package -> target edge); this walker does not follow that one import, because LAZY models it.
+shortcut: string imports (importlib.import_module, __import__) are invisible to the AST; the
+closure's sites are pinned (none today) by LazyAgentCoreTests.test_string_imports_in_closure_are_pinned.
 """
 
 import ast
@@ -84,9 +86,13 @@ class _Imports(ast.NodeVisitor):
         for child in node.orelse:
             self.visit(child)
 
+    def _served(self, name):  # the serving __getattr__'s own import of a LAZY target: LAZY already models it
+        return self.lazy_off and name in LAZY.get(self.package, {}).values()
+
     def visit_Import(self, node):
         for alias in node.names:
-            self._add(alias.name)
+            if not self._served(alias.name):
+                self._add(alias.name)
 
     def visit_ImportFrom(self, node):
         if node.level:
@@ -95,7 +101,7 @@ class _Imports(ast.NodeVisitor):
             base = ".".join(parts + ([node.module] if node.module else []))
         else:
             base = node.module or ""
-        if not base:
+        if not base or self._served(base):
             return
         self._add(base)
         lazy = LAZY.get(base, {})
@@ -324,16 +330,71 @@ class LazyExportEdgeTests(unittest.TestCase):
                 if isinstance(fn, ast.FunctionDef) and fn.name == "__getattr__":
                     consts = {c.value for n in ast.walk(fn) if isinstance(n, ast.Compare)
                               for c in [n.left, *n.comparators] if isinstance(c, ast.Constant)}
-                    calls = {a.value for n in ast.walk(fn) if isinstance(n, ast.Call)
-                             for a in n.args if isinstance(a, ast.Constant)}
-                    arg = fn.args.args[0].arg  # shape pin: only `if <arg> == "X": ...` branches and a raise
-                    shape = all(isinstance(s, ast.Raise) or (
-                        isinstance(s, ast.If) and not s.orelse and isinstance(s.test, ast.Compare)
-                        and isinstance(s.test.left, ast.Name) and s.test.left.id == arg
-                        and [type(o) for o in s.test.ops] == [ast.Eq]
-                        and isinstance(s.test.comparators[0], ast.Constant)) for s in fn.body)
-                    served[name] = (consts, calls, shape)
-        self.assertEqual({k: (set(v), set(v.values()), True) for k, v in LAZY.items()}, served)
+                    imports = {(n.module, a.name) for n in ast.walk(fn) if isinstance(n, ast.ImportFrom)
+                               for a in n.names} | {(a.name, None) for n in ast.walk(fn)
+                                                    if isinstance(n, ast.Import) for a in n.names}
+                    arg = fn.args.args[0].arg  # shape pin: only `if <arg> == "X": from M import X; return X` and a raise
+                    shape = all(isinstance(s, ast.Raise) or _served_branch(s, arg) for s in fn.body)
+                    served[name] = (consts, imports, shape)
+        self.assertEqual({k: (set(v), {(m, n) for n, m in v.items()}, True) for k, v in LAZY.items()}, served)
+
+    def test_shape_pin_rejects_other_branch_bodies(self):
+        def branch(body):
+            return ast.parse(f"def __getattr__(name):\n    if name == 'AgentCore':\n{body}").body[0].body[0]
+        self.assertTrue(_served_branch(branch("        from jarvis.core import AgentCore\n        return AgentCore\n"), "name"))
+        each(self, [
+            "        import jarvis.core\n        return jarvis.core.AgentCore\n",
+            "        from jarvis.core import AgentCore as A\n        return A\n",
+            "        from .core import AgentCore\n        return AgentCore\n",
+            "        from jarvis.core import AgentCore, X\n        return AgentCore\n",
+            "        from jarvis.core import AgentCore\n        import jarvis.app\n        return AgentCore\n",
+            "        from jarvis.core import AgentCore\n        return X\n",
+            "        import importlib\n        return importlib.import_module('jarvis.core').AgentCore\n",
+        ], lambda body: self.assertFalse(_served_branch(branch(body), "name")))
+
+
+def _served_branch(s, arg):
+    """`if <arg> == "X":` (no else) whose body is exactly `from <module> import X` then `return X`."""
+    if not (isinstance(s, ast.If) and not s.orelse and isinstance(s.test, ast.Compare)
+            and isinstance(s.test.left, ast.Name) and s.test.left.id == arg
+            and [type(o) for o in s.test.ops] == [ast.Eq] and isinstance(s.test.comparators[0], ast.Constant)
+            and len(s.body) == 2 and isinstance(s.body[0], ast.ImportFrom) and isinstance(s.body[1], ast.Return)):
+        return False
+    want, imp, ret = s.test.comparators[0].value, s.body[0], s.body[1].value
+    return (imp.level == 0 and [(a.name, a.asname) for a in imp.names] == [(want, None)]
+            and isinstance(ret, ast.Name) and ret.id == want)
+
+
+class StaticLazyEdgeTests(unittest.TestCase):
+    """N1GUARD1FIXCI F1: CI red (N6 guard, tests/test_conv_request.py:389) - ast.walk based import guards
+    must still see jarvis -> each LAZY target, so the serving import is static (and function-local)."""
+
+    def test_package_init_holds_static_import_of_each_lazy_target(self):
+        for pkg, exports in LAZY.items():
+            tree = ast.parse(module_map(ROOT)[pkg].read_bytes())
+            walked = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+            top = {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
+            self.assertLessEqual(set(exports.values()), walked)  # visible to ast.walk walkers
+            self.assertEqual(set(exports.values()) & top, set())  # never at module level (no eager run)
+
+    def test_serving_import_not_followed_by_n1_walker(self):
+        init = "def __getattr__(name):\n    if name == 'AgentCore':\n        from jarvis.core import AgentCore\n        return AgentCore\n    raise AttributeError(name)\n"
+        self.assertEqual(_debts_in({"jarvis/__init__.py": init, "jarvis/face/service_host.py": "import jarvis\n"}), ([], []))
+
+    def test_other_imports_still_followed(self):
+        def check(init):
+            self.assertEqual(_debts_in({"jarvis/__init__.py": init, "jarvis/face/service_host.py": "import jarvis\n"}),
+                             (["jarvis.core"], []))
+        each(self, [
+            "def f():\n    from jarvis.core import AgentCore\n",  # a non-serving function
+            "from jarvis.core import AgentCore\n",  # module level
+            "def __getattr__(name):\n    from . import core\n",  # relative form is not the exempt import
+            "def __getattr__(name):\n    return 1\ndef __getattr__(name):\n    import jarvis.core\n",  # only the first def is exempt (fail-closed)
+        ], check)
+        self.assertEqual(_debts_in({"jarvis/__init__.py": "def __getattr__(name):\n    import jarvis.core, jarvis.app\n",
+                                    "jarvis/face/service_host.py": "import jarvis\n"}), (["jarvis.app"], []))
+        self.assertEqual(_debts_in({"jarvis/face/__init__.py": "def __getattr__(name):\n    from jarvis.core import X\n",
+                                    "jarvis/face/service_host.py": ""}), (["jarvis.core"], []))  # not a LAZY package
 
 
 class ModuleMapTests(unittest.TestCase):
@@ -395,7 +456,7 @@ class LazyAgentCoreTests(unittest.TestCase):
                 if isinstance(node, ast.Call) and called in ("import_module", "__import__"):
                     arg = node.args[0] if node.args else None
                     sites.append((name, arg.value if isinstance(arg, ast.Constant) else ast.dump(arg)[:60] if arg else ""))
-        self.assertEqual(sites, [("jarvis", "jarvis.core")])
+        self.assertEqual(sites, [])  # N1GUARD1FIXCI: the lazy export is a static import now
 
     def test_unknown_attribute_raises_and_loads_no_core(self):
         code = ("import sys, jarvis\nprint(hasattr(jarvis, 'NoSuchName'), hasattr(jarvis, 'agentcore'))\n"
