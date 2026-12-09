@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_cmd_guard.AllowlistTests": 1.0,
+    "tests.test_cmd_guard.CanaryTests": 1.0,
+    "tests.test_cmd_guard.CardTests": 1.0,
+    "tests.test_cmd_guard.ContractTests": 1.0,
+    "tests.test_cmd_guard.EscapeTests": 1.0,
+    "tests.test_cmd_guard.HostileTests": 1.0,
+    "tests.test_cmd_guard.PinTests": 1.0,
+    "tests.test_cmd_guard.ShapeKeyTests": 1.0,
+    "tests.test_cmd_guard.WorkdirAreaTests": 1.0
+  }
+}
