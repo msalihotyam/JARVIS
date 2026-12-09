@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_persona.PersonaArgvTest": 1.0,
+  "tests.test_brain_persona.PersonaFileTest": 1.0,
+  "tests.test_brain_persona.PersonaRefusalTest": 1.0
+ }
+}
