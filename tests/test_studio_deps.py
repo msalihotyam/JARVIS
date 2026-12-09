@@ -310,6 +310,16 @@ class IsolationTests(unittest.TestCase):
         ]
         self.assertEqual(forbidden, [])
 
+    def test_nothing_in_app_uses_the_docx_producer_yet(self):
+        own = ROOT / "jarvis" / "studio_docx.py"
+        users = sorted(
+            p.relative_to(ROOT).as_posix()
+            for p in (ROOT / "jarvis").rglob("*.py")
+            if p != own and "studio_docx" in p.read_text(encoding="utf-8", errors="replace")
+        )
+        self.assertTrue(own.is_file())
+        self.assertEqual(users, [])
+
 
 if __name__ == "__main__":
     unittest.main()

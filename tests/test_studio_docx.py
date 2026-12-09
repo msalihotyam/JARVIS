@@ -8,6 +8,7 @@ import io
 import json
 import os
 import pathlib
+import random
 import sys
 import tempfile
 import types
@@ -24,6 +25,18 @@ MISSING = Refused(STUDIO_MISSING)
 
 
 class StrSub(str):
+    pass
+
+
+class DictSub(dict):
+    pass
+
+
+class ListSub(list):
+    pass
+
+
+class IntSub(int):
     pass
 
 
@@ -85,6 +98,26 @@ class ContractTests(unittest.TestCase):
         self.check(doc(title="a\nb"), bad("title"))
         self.check(doc(title="a\rb"), bad("title"))
         self.check(doc(title=StrSub("x")), bad("title"))
+        self.check(doc(title="x\n"), bad("title"))
+        self.check(doc(title="\r x"), bad("title"))
+
+    def test_raw_title_bounded_before_strip(self):
+        self.check(doc(title=" " * 400 + "x" * 200 + " " * 400), MISSING)
+        self.check(doc(title=" " * 1000 + "x"), bad("title"))
+        self.check(doc(title="x" + " " * 1000), bad("title"))
+        self.check(doc(title=" " * 500 + "x" + " " * 500), bad("title"))
+        self.check(doc(title=" " * 10**6 + "x"), bad("title"))
+        self.check(doc(title=" " * 10 + "\x0b" + " " * 10 + "x"), bad("title"))
+        self.assertEqual(studio_docx.MAX_TITLE_RAW, 1000)
+
+    def test_exact_types_only_no_subclasses(self):
+        self.check(DictSub(doc()), bad("doc"))
+        self.check(doc(DictSub(para())), bad("blocks"))
+        self.check({"title": "x", "blocks": ListSub([para()])}, bad("blocks"))
+        self.check(doc(table(ListSub([["x"]]))), bad("rows"))
+        self.check(doc(table([ListSub(["x"])])), bad("rows"))
+        self.check(doc(head("x", IntSub(1))), bad("level"))
+        self.check(doc(DictSub(), table([["x"]])), bad("blocks"))
 
     def test_blocks_list_of_zero_to_500(self):
         self.check(doc(*[para()] * 500), MISSING)
@@ -139,6 +172,18 @@ class ContractTests(unittest.TestCase):
         full = table([[""] * 50] * 1000)
         self.check(doc(full), MISSING)
         self.check(doc(full, table([[""]])), bad("too_much"))
+
+    def test_cells_charged_as_rows_times_widest_row(self):
+        ragged = table([[""] * 50] + [[""]] * 999)  # 1049 supplied, 50000 rendered
+        wide_last = table([[""]] * 999 + [[""] * 50])
+        self.check(doc(ragged), MISSING)
+        self.check(doc(wide_last), MISSING)
+        self.check(doc(ragged, table([[""]])), bad("too_much"))
+        self.check(doc(table([[""]]), wide_last), bad("too_much"))
+        self.check(doc(ragged, ragged), bad("too_much"))
+        self.check(doc(*[ragged] * 47), bad("too_much"))  # the review case: 49303 supplied, 2350000 rendered
+        self.check(doc(*[table([[""] * 50, [""]])] * 500), MISSING)  # 500 x 100 = 50000
+        self.check(doc(table([[""] * 2] + [[""]] * 999), table([[""] * 50] * 961)), bad("too_much"))  # 49051 supplied, 50050 rendered
 
 
 HOSTILE_VALUES = tuple(v for v in HOSTILE_NUMBERS if v != "1") + (
@@ -341,6 +386,51 @@ class FakeLibraryRenderTests(unittest.TestCase):
         size = len(self.render(SAMPLE))
         with mock.patch.object(studio_docx, "MAX_BYTES", size):
             self.assertIsInstance(self.render(SAMPLE), bytes)
+
+    def test_real_2_mib_cap_with_the_constant_intact(self):
+        self.assertEqual(studio_docx.MAX_BYTES, 2 * 1024 * 1024)
+
+        def blob(size):
+            class Big(_Document):
+                def save(self, stream):
+                    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as z:
+                        z.writestr("blob.bin", random.Random(0).randbytes(size))  # incompressible
+            return Big
+
+        for size, over in ((2 * 1024 * 1024, True), (2 * 1024 * 1024 - 4096, False)):
+            with present(), fake_library(blob(size)):
+                result = render(SAMPLE)
+            if over:
+                self.assertEqual(result, Refused("too_large"))
+            else:
+                self.assertIsInstance(result, bytes)
+                self.assertLessEqual(len(result), studio_docx.MAX_BYTES)
+
+    def test_require_probes_exactly_docx(self):
+        with mock.patch.object(studio_deps, "require", return_value=None) as require, fake_library():
+            self.assertIsInstance(render(SAMPLE), bytes)
+        require.assert_called_once_with("docx")
+
+    def test_caller_lists_snapshotted_before_render(self):
+        def source():
+            return doc(table([["a", "b"], ["c"]]), para("p"))
+
+        clean = self.render(source())
+        value = source()
+        rows = value["blocks"][0]["rows"]
+
+        def mutate(kind):
+            value["blocks"].append(para("late"))
+            value["blocks"][1]["text"] = "changed"
+            rows[0][0] = "Z"
+            rows[0].extend(["y"] * 60)
+            rows[1].clear()
+            rows.append(["late"] * 50)
+            rows.clear()
+            return None
+
+        with mock.patch.object(studio_deps, "require", side_effect=mutate), fake_library():
+            self.assertEqual(render(value), clean)
 
     def test_library_error_refused_render_failed(self):
         class Broken(_Document):

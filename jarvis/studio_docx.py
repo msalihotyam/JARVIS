@@ -16,6 +16,8 @@ from jarvis.studio_deps import Refused
 
 MAX_BYTES = 2 * 1024 * 1024  # K107 per-file cap
 MAX_TITLE = 200
+# DECISION TAKEN: the raw title (before strip) is bounded so padding cannot make the scan unbounded
+MAX_TITLE_RAW = 1000
 MAX_BLOCKS = 500
 MAX_HEADING = 500
 MAX_PARAGRAPH = 20000
@@ -23,7 +25,8 @@ MAX_ROWS = 1000
 MAX_CELLS_PER_ROW = 50
 MAX_CELL = 4000
 MAX_TOTAL_CHARS = 500000
-# DECISION TAKEN: empty cells cost no characters, so the cell count gets its own cap (one full table)
+# DECISION TAKEN: empty cells cost no characters, so the cell count gets its own cap (one full table);
+# a table renders rows x widest row cells (short rows are padded), so that product is what is charged
 MAX_TOTAL_CELLS = MAX_ROWS * MAX_CELLS_PER_ROW
 
 AUTHOR = "JARVIS"
@@ -62,14 +65,25 @@ class _Budget:
         return value
 
 
+def _list(value, field, low, high):
+    """A snapshot of an exact list of low..high items: a second thread cannot change what was checked."""
+    if type(value) is not list:
+        raise _Bad(field)  # not an exact list
+    value = value[:]
+    if not low <= len(value) <= high:
+        raise _Bad(field)  # too few or too many items
+    return value
+
+
 def _title(doc, budget):
     if "title" not in doc:
         raise _Bad("title")
-    title = doc["title"]
-    # control characters are checked before strip(), which would eat \x0b \x0c \x1c-\x1f at the ends
-    if type(title) is not str or "\n" in title or "\r" in title or _XML_INVALID.search(title):
+    # the raw value is bounded, charged and scanned before strip(), which would eat \x0b \x0c \x1c-\x1f at the ends
+    raw = budget.text(doc["title"], "title", 1, MAX_TITLE_RAW)
+    title = raw.strip()
+    if "\n" in raw or "\r" in raw or not 1 <= len(title) <= MAX_TITLE:
         raise _Bad("title")
-    return budget.text(title.strip(), "title", 1, MAX_TITLE)
+    return title
 
 
 def _block(block, budget):
@@ -92,15 +106,11 @@ def _block(block, budget):
     header = block.get("header", False)
     if type(header) is not bool:
         raise _Bad("header")
-    rows = block.get("rows")
-    if type(rows) is not list or not 1 <= len(rows) <= MAX_ROWS:
-        raise _Bad("rows")
+    rows = [_list(row, "rows", 1, MAX_CELLS_PER_ROW) for row in _list(block.get("rows"), "rows", 1, MAX_ROWS)]
+    budget.cells += len(rows) * max(len(row) for row in rows)
+    if budget.cells > MAX_TOTAL_CELLS:
+        raise _Bad("too_much")
     for row in rows:
-        if type(row) is not list or not 1 <= len(row) <= MAX_CELLS_PER_ROW:
-            raise _Bad("rows")
-        budget.cells += len(row)
-        if budget.cells > MAX_TOTAL_CELLS:
-            raise _Bad("too_much")
         for cell in row:
             budget.text(cell, "cell", 0, MAX_CELL)
     return ("table", rows, header)
@@ -112,9 +122,7 @@ def _validate(doc):
         raise _Bad("doc")
     budget = _Budget()
     title = _title(doc, budget)
-    blocks = doc.get("blocks")
-    if type(blocks) is not list or len(blocks) > MAX_BLOCKS:
-        raise _Bad("blocks")
+    blocks = _list(doc.get("blocks"), "blocks", 0, MAX_BLOCKS)
     return title, [_block(block, budget) for block in blocks]
 
 
