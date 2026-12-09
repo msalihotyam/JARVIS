@@ -941,7 +941,13 @@ class FaceView(QObject):
             if service is None or type(service) is str:
                 note = service or SERVICE_FAIL
             else:  # the same window, now on the started service over loopback
-                self._service = service
+                old, self._service = self._service, service
+                close = getattr(old, "close", None) if old is not service else None
+                if callable(close):  # a replaced RemoteService's long poll would run for the window's life
+                    try:
+                        close()
+                    except Exception:
+                        pass
                 self.setConnection("remote", LOCAL_ADDRESS)
                 self.refresh()
         self._service_note = note

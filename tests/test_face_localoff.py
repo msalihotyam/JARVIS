@@ -17,7 +17,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtCore import QCoreApplication, QThreadPool  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import connect, launch, local_service, shell, view  # noqa: E402
+from jarvis.face import connect, launch, local_service, net_client, shell, view  # noqa: E402
 from tests import qml_contract  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
@@ -201,6 +201,48 @@ class StartTests(unittest.TestCase):
         self.assertFalse(face.property("serviceOff"))
         self.assertFalse(face.property("serviceStarting"))
         self.assertEqual(face.property("serviceNote"), "")
+
+    def test_a_switch_closes_the_replaced_loopback_remote_service_once(self):
+        old = mock.create_autospec(net_client.RemoteService, instance=True)
+        old.view.return_value = connect.face_port.Refusal("unreachable")
+        ok = shell.sample_service()
+        face = view.FaceView(old, Clock())
+        face.setConnection("remote", LOOPBACK)
+        face._off_shown = True  # the loopback link stayed down past SERVICE_PROBE_MS
+        face.setServiceStarter(lambda: "", lambda: ok)
+        face.startService()
+        _settle()
+        self.assertIs(face._service, ok)
+        old.close.assert_called_once_with()
+
+    def test_a_raising_close_or_the_same_service_back_still_switches(self):
+        old = mock.Mock()
+        old.view.return_value = connect.face_port.Refusal("unreachable")
+        old.close.side_effect = RuntimeError("close")
+        face = self.off_view(lambda: "", lambda: old)
+        face._service = old
+        face.startService()
+        _settle()
+        old.close.assert_not_called()  # the switch handed back the live service: never closed
+        ok = shell.sample_service()
+        face.setConnection("service_off", LOOPBACK)
+        face.setServiceStarter(lambda: "", lambda: ok)
+        face.startService()
+        _settle()
+        old.close.assert_called_once_with()
+        self.assertIs(face._service, ok)
+        self.assertEqual(face.property("serviceNote"), "")
+        self.assertEqual(face._mode, "remote")  # a raising close never stops the switch half way
+        self.assertFalse(face.property("serviceOff"))
+
+    def test_a_refused_switch_keeps_the_old_service_open(self):
+        old = mock.Mock()
+        face = self.off_view(lambda: "", lambda: "servis başlamadı: config")
+        face._service = old
+        face.startService()
+        _settle()
+        self.assertIs(face._service, old)
+        old.close.assert_not_called()
 
     def test_a_failed_start_shows_the_reason_and_keeps_the_button(self):
         switch = mock.Mock()
