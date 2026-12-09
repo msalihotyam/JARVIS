@@ -122,6 +122,17 @@ class PlanTests(unittest.TestCase):
             plan.goal = "changed"
         with self.assertRaises(FrozenInstanceError):
             plan.budgets.model_calls = 100
+        # the computer-use limits too: a job process cannot widen its envelope in place
+        for field, value in (("plan_hash", "0" * 64), ("plan", None),
+                             ("cuse_classes", frozenset({"click"})),
+                             ("net_targets", frozenset({"example.org"})), ("action_cap", 9)):
+            with self.subTest(field=field), self.assertRaises(FrozenInstanceError):
+                setattr(envelope, field, value)
+        limits = (envelope.cuse_classes, envelope.net_targets, envelope.action_cap)
+        self.assertEqual((frozenset(), frozenset(), 0), limits)
+        # a mutable set would equal frozenset() yet widen in place
+        self.assertEqual((frozenset, frozenset, int), tuple(map(type, limits)))
+        self.assertEqual((initial, plan), (envelope.plan_hash, envelope.plan))
         with self.assertRaises(PlanSchemaError):
             GrantEnvelope("0" * 64, plan)
 
