@@ -1,4 +1,5 @@
-"""SVCWATCH1: the service watcher - python -m jarvis.face.watch [--root R].
+"""SVCWATCH1: the service watcher - python -m jarvis.face.watch [--root R]
+(or python <repo>/jarvis/face/watch.py [--root R]: the logon Run value has no working directory).
 
 Runs the service (python -m jarvis.face.service_host --root R) as its child with launch.run: fixed argv,
 no shell, cwd = the repo root, the same console. --root is parsed and refused exactly as launch does.
@@ -28,8 +29,12 @@ import signal
 import sys
 import time
 import uuid
+from pathlib import Path
 
-import jarvis.face.launch as launch
+if not __package__:  # run as a file (the logon Run value): jarvis is importable only from the repo root
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import jarvis.face.launch as launch  # noqa: E402
 
 MAX_RESTARTS = 3
 WINDOW_S = 600.0

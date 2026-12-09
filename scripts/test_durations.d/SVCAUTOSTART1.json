@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_autostart.TableTests": 1.0, "tests.test_face_autostart.RefusalTests": 1.0, "tests.test_face_autostart.ErrorTests": 1.0, "tests.test_face_autostart.RaceTests": 1.0, "tests.test_face_autostart.StaticTests": 1.0}}
+{"version": 1, "classes": {"tests.test_face_autostart.TableTests": 1.0, "tests.test_face_autostart.RefusalTests": 1.0, "tests.test_face_autostart.LogonTests": 2.0, "tests.test_face_autostart.ErrorTests": 1.0, "tests.test_face_autostart.RaceTests": 1.0, "tests.test_face_autostart.StaticTests": 1.0}}

@@ -294,7 +294,8 @@ class StateFileTests(Base):
 
 class StaticTests(unittest.TestCase):
     EXPECTED = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
-                "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "jarvis.face.launch": {"jarvis.face.launch"}}
+                "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "pathlib": {"Path"},
+                "jarvis.face.launch": {"jarvis.face.launch"}}
 
     @staticmethod
     def imports(source):

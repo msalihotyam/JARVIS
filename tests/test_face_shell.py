@@ -193,7 +193,8 @@ LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subproce
                   "jarvis.face.service_config": {"jarvis.face.service_config"}}
 # SVCWATCH1 watcher: exactly what watch.py imports (state file, console signals, the launcher's runner and parser).
 WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
-                 "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "jarvis.face.launch": {"jarvis.face.launch"}}
+                 "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "pathlib": {"Path"},
+                 "jarvis.face.launch": {"jarvis.face.launch"}}
 # SVCAUTOSTART1 logon registration: exactly what autostart.py imports (the per-user Run value via a lazy winreg).
 AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"},
                      "pathlib": {"Path"}, "winreg": {"winreg"}}

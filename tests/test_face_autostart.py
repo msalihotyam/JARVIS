@@ -1,7 +1,8 @@
 """SVCAUTOSTART1: per-user logon autostart add/remove/status for the service watcher.
 
 A fake registry object stands in for winreg; the real winreg functions are patched to fail, so the
-real registry is never opened. TEMP dirs only: no process, no network, no database.
+real registry is never opened. TEMP dirs only: no network, no database; the one child process
+(LogonTests) runs the registered watcher file against a TEMP root it refuses, so nothing starts.
 """
 from __future__ import annotations
 
@@ -9,6 +10,9 @@ import ast
 import contextlib
 import importlib.util
 import io
+import os
+import re
+import subprocess  # nosec B404 - LogonTests runs this repo's watch.py with a fixed argv, no shell
 import sys
 import tempfile
 import unittest
@@ -97,7 +101,7 @@ class Base(unittest.TestCase):
         (self.dir / "pythonw.exe").write_bytes(b"")
         self.python = str(self.dir / "python.exe")
         self.root = self.dir / "repo kökü"
-        self.data = f'"{self.dir / "pythonw.exe"}" -m jarvis.face.watch --root "{self.root}"'
+        self.data = f'"{self.dir / "pythonw.exe"}" "{autostart.WATCH}" --root "{self.root}"'
         try:
             import winreg
         except ImportError:
@@ -170,8 +174,9 @@ class TableTests(Base):
 
     def test_defaults_use_pythonw_beside_sys_executable_and_the_launch_root(self):
         self.assertEqual(autostart.ROOT, launch.ROOT)
+        self.assertEqual(autostart.WATCH, launch.ROOT / "jarvis" / "face" / "watch.py")
         pythonw = Path(sys.executable).with_name("pythonw.exe")
-        expected = (f'"{pythonw}" -m jarvis.face.watch --root "{launch.ROOT}"' if pythonw.is_file()
+        expected = (f'"{pythonw}" "{autostart.WATCH}" --root "{launch.ROOT}"' if pythonw.is_file()
                     else autostart.Refused("pythonw_missing"))
         self.assertEqual(autostart.command(), expected)
 
@@ -209,6 +214,13 @@ class RefusalTests(Base):
                     self.assertEqual(self.go(["add"], reg, python=python, root=root), (2, ["reddedildi: path"]))
                     self.assertEqual(reg.calls, [])
 
+    def test_quote_line_break_or_nul_in_the_watch_path_is_refused(self):
+        for bad in ('a"b', "a\nb", "a\rb", "a\0b"):
+            with self.subTest(bad=bad), mock.patch.object(autostart, "WATCH", self.dir / bad / "watch.py"):
+                reg = FakeReg()
+                self.assertEqual(self.go(["add"], reg), (2, ["reddedildi: path"]))
+                self.assertEqual(reg.calls, [])
+
     def test_a_python_or_root_that_is_not_a_path_is_refused_not_raised(self):
         for python, root in ((5, self.root), (self.python, 5), (object(), self.root)):
             with self.subTest(python=python, root=root):
@@ -222,10 +234,28 @@ class RefusalTests(Base):
             if isinstance(data, autostart.Refused):
                 self.assertIn(data.reason, ("path", "pythonw_missing"))
                 return
-            self.assertEqual(data.count('"'), 4)
+            self.assertEqual(data.count('"'), 6)
             self.assertFalse(any(c in data for c in "\r\n\0"))
         each(self, HOSTILE_PATH_PARTS, check)
         each(self, HOSTILE_TEXT, check)
+
+    def test_a_drive_or_share_root_survives_windows_command_line_parsing(self):
+        import ctypes  # Windows parses the Run value with CommandLineToArgvW rules
+
+        parse = ctypes.windll.shell32.CommandLineToArgvW
+        parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        parse.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
+        for root in ("C:\\", "\\\\srv\\share\\", self.dir / "kökü x"):
+            with self.subTest(root=root):
+                data = autostart.command(self.python, root)
+                n = ctypes.c_int()
+                argv = parse(data, ctypes.byref(n))
+                try:
+                    got = [argv[i] for i in range(n.value)]
+                finally:
+                    ctypes.windll.kernel32.LocalFree(argv)
+                want = [str(Path(self.python).with_name("pythonw.exe")), str(autostart.WATCH), "--root"]
+                self.assertEqual(got, want + [str(Path(root))])
 
     def test_off_windows_prints_yalniz_windows(self):
         with mock.patch.dict(sys.modules, {"winreg": None}):
@@ -248,6 +278,31 @@ class RefusalTests(Base):
             stream.flush()
             text = stream.buffer.getvalue().decode("cp1252")
         self.assertEqual((code, text.strip()), (0, "kay?t yok"))
+
+
+class LogonTests(Base):
+    """F1: the registered data starts the watcher with no working directory of its own."""
+
+    def test_the_registered_form_runs_the_watcher_from_any_cwd_without_jarvis_on_the_path(self):
+        self.root.mkdir()
+        data = autostart.command(self.python, self.root)
+        m = re.fullmatch(r'"([^"]+)" "([^"]+)" --root "([^"]+)"', data)
+        self.assertIsNotNone(m, data)
+        self.assertEqual(m.groups(), (str(self.dir / "pythonw.exe"), str(launch.ROOT / "jarvis" / "face" / "watch.py"),
+                                      str(self.root)))
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
+        env["PYTHONUTF8"] = "1"
+        for decoy in (False, True):  # a cwd holding its own "jarvis" package must not be the one imported
+            with self.subTest(decoy=decoy), tempfile.TemporaryDirectory() as cwd:
+                if decoy:
+                    (Path(cwd) / "jarvis").mkdir()
+                    (Path(cwd) / "jarvis" / "__init__.py").write_text("raise SystemExit(9)\n", encoding="utf-8")
+                # python.exe in place of pythonw.exe (the stub) so the refusal line can be read
+                done = subprocess.run([sys.executable, m.group(2), "--root", m.group(3)], cwd=cwd, env=env,  # nosec B603
+                                      capture_output=True, text=True, encoding="utf-8", timeout=60)
+                self.assertNotIn("ModuleNotFoundError", done.stderr)
+                self.assertEqual((done.returncode, done.stdout), (2, "izleyici başlamadı: root\n"), done.stderr)
+        self.assertEqual(list(self.root.iterdir()), [])  # a refused root: nothing started, nothing written
 
 
 class ErrorTests(Base):

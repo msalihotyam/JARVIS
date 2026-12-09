@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]  # the same rule as launch.ROOT
+WATCH = Path(__file__).resolve().with_name("watch.py")  # run as a file: a Run value has no working directory
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "JARVIS"
 WORDS = ("add", "remove", "status")
@@ -39,17 +40,19 @@ def _one_line(data) -> str:
 
 
 def command(python_exe=None, root=None) -> str | Refused:
-    """The Run value data: both paths quoted; a path with a quote, a line break or a NUL is refused."""
+    """The Run value data: "<pythonw>" "<watch.py>" --root "<root>", every path quoted; a path with a
+    quote, a line break or a NUL is refused. Not -m: a logon start has no cwd to find jarvis in."""
     try:
         pythonw = Path(python_exe or sys.executable).with_name("pythonw.exe")
         root = Path(root or ROOT)
-        if any(c in str(p) for p in (pythonw, root) for c in '"\r\n\0'):
+        if any(c in str(p) for p in (pythonw, WATCH, root) for c in '"\r\n\0'):
             return Refused("path")
         if not pythonw.is_file():
             return Refused("pythonw_missing")
     except (OSError, TypeError, ValueError):
         return Refused("path")
-    return f'"{pythonw}" -m jarvis.face.watch --root "{root}"'
+    tail = "\\" if str(root).endswith("\\") else ""  # C:\ or \\srv\share\: "C:\" would escape the closing quote
+    return f'"{pythonw}" "{WATCH}" --root "{root}{tail}"'
 
 
 def _get(reg, key):
