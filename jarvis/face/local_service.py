@@ -247,6 +247,7 @@ class _PortBrain:
 
     def __init__(self, port):
         self._port = port
+        self._outputs, self._olock = {}, threading.Lock()  # BRAINOUTCHIP1: reply key -> written file names
 
     def screen(self, text):
         """N5DORAGATE1FIX: False when the BrainPort's Dora screen refuses text; a brain without one passes."""
@@ -268,10 +269,23 @@ class _PortBrain:
             except TypeError:  # BrainPort.ask never raises: only a one-argument port (_NoBrain) lands here
                 got = self._port.ask(text)
         if type(got) is Reply:
+            self._keep(entry, got.outputs)
             return got.text
         if type(got) is Failure and got.code == "dora":
             return DORA_NOTE  # N5DORAGATE1: the turn ends on this one line, never the refused text
         raise _BrainFailed(getattr(got, "code", None))  # FAILCODE1: Failure.code or a Refused's code
+
+    def _keep(self, entry, names):
+        if names and type(names) is tuple and type(entry) is str and entry.startswith("in:pc:"):
+            with self._olock:
+                self._outputs["reply:" + entry[6:]] = names
+                while len(self._outputs) > 256:
+                    del self._outputs[next(iter(self._outputs))]
+
+    def outputs_for(self, key):
+        """BRAINOUTCHIP1: the file names a reply's turn wrote (names only, never read back); () when none."""
+        with self._olock:
+            return self._outputs.get(key, ()) if type(key) is str else ()
 
 
 class _Clock:
@@ -459,14 +473,21 @@ class LocalService:
     def _with_turn_chips(self, vm):
         """ATTINTAKE1R: each PC turn row carries the attachments bound to it (ids; origin "phone" for a Telegram
         record, else "pc"); never a path."""
-        if self._attach is None:
+        names = getattr(self._brain, "outputs_for", None)  # BRAINOUTCHIP1: a reply row chips its written files
+        if self._attach is None and not callable(names):
             return vm
         rows, changed = [], False
         for row in vm.rows:
-            bound = self._attach.for_entry(row.entry_id) if str(row.entry_id).startswith("in:pc:") else ()
+            entry = str(row.entry_id)
+            bound = self._attach.for_entry(row.entry_id) if self._attach is not None and entry.startswith("in:pc:") else ()
             if bound:
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
                                       "chips": tuple(_chip(r) for r in bound)}), True
+            files = names(entry) if callable(names) and entry.startswith("reply:") else ()
+            if files:
+                row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
+                                      "chips": tuple(row.chips) + tuple(Chip(name=n, size=None, kind="file")
+                                                                        for n in files)}), True
             rows.append(row)
         if not changed:
             return vm

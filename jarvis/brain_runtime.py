@@ -116,7 +116,7 @@ def _long_name(text):
         return text
 
 
-def adapter(config, service_root, attachments=None):
+def adapter(config, service_root, attachments=None, out_root=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
     sides share. attachments: the injected source with for_entry(entry_id), or None (no images)."""
     refused = _refusal(config, service_root)
@@ -139,7 +139,7 @@ def adapter(config, service_root, attachments=None):
         images = brain_turn_manifest.prepare(service_root, entry, attachments)  # never raises
         view = ("--turn", turns[0], "--att-root", turns[1]) if images else ()
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
-                "--record", str(record), *view)
+                "--record", str(record), *view, *_out_args(out_root, config.root, service_root))
         command = brain_session.build(config._replace(tool_server_args=args))
         if type(command) is not brain_session.BrainCommand:
             brain_turn_manifest.clear(service_root, quiet=not images)
@@ -212,7 +212,10 @@ def adapter(config, service_root, attachments=None):
         if out is _TIMED_OUT:
             raise TimeoutError("brain call ran past its time limit")
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
-        return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts), out)
+        if text is None:
+            return _FAILED
+        needs_you, names = _facts(record, runner.counts)
+        return (0, text, None, needs_you, out, names) if names else (0, text, None, needs_you, out)
 
     live = {"proc": None, "cancelled": False}  # the running call's process; BrainPort runs one call at a time
     guard = threading.Lock()
@@ -367,13 +370,31 @@ def _end_tree(proc):
         pass
 
 
-def _needs_you(record, counts):
-    """True when this call's record holds an "ok" propose line. Reads only the record; it is kept, not deleted."""
-    records = brain_record.read(record)  # never raises
+def _facts(record, counts):
+    """(needs_you, written names) from this call's record: the "ok" write_output names in order (BRAINOUTCHIP1;
+    brain_port keeps the valid ones). Reads only the record; it is kept, and the written files are never opened."""
+    records = brain_record.read(record)  # never raises; size-capped and strict
     if type(records) is not brain_record.Records:
         counts["record_unread"] += 1
-        return False
-    return any(r["tool"] == PROPOSE and r["outcome"] == "ok" for r in records)
+        return False, ()
+    names = tuple(r["target"] for r in records if r["tool"] == "write_output" and r["outcome"] == "ok")
+    return any(r["tool"] == PROPOSE and r["outcome"] == "ok" for r in records), names
+
+
+def _out_args(out_root, root, home):
+    """BRAINOUTCHIP1: ("--out-root", folder) when the injected out_root(root, home) accepts one, else ()."""
+    if out_root is None:
+        return ()
+    try:
+        got = out_root(root, home)
+    except Exception:  # noqa: BLE001 - a broken getter only drops the flag
+        return ()
+    return ("--out-root", got) if type(got) is str and got else ()
+
+
+def _needs_you(record, counts):
+    """True when this call's record holds an "ok" propose line (kept for its callers)."""
+    return _facts(record, counts)[0]
 
 
 def _last_result(out, limit):
@@ -486,9 +507,9 @@ def _timings(out, arrivals, t0, spawned, ended, limit):
 
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
-               context_limit=CONTEXT_LIMIT_CHARS, attachments=None):
+               context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
-    made = adapter(config, service_root, attachments)
+    made = adapter(config, service_root, attachments, out_root)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made

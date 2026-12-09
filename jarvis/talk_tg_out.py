@@ -12,7 +12,9 @@ delivery_log is a raw keyed log (append(key, line) -> "ok" | "exists" |
 telegram client's Ok | Refused | Failed; clock.now() returns seconds.
 redact is the TALKREDACT2 content filter, injected (repo guards keep its module
 name and the client's out of this file, as in "Telefona gönder"); a missing one
-is refused, never defaulted open.
+is refused, never defaulted open. names(reply key) -> file names is optional
+(BRAINOUTCHIP1): a valid answer adds one last "Dosya: ..." line to a reply's copy, names
+only, never a path or the files' content.
 """
 
 from dataclasses import dataclass
@@ -83,9 +85,9 @@ def _replies(reply_lines):
 class _Run:
     """One step's port access: every delivery-log and client call costs one unit."""
 
-    def __init__(self, delivery_log, client, chat_id, budget, now, redact):
+    def __init__(self, delivery_log, client, chat_id, budget, now, redact, names=None):
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
-        self.redact = redact
+        self.redact, self.names = redact, names
 
     def _spend(self, need):
         if self.left < need:
@@ -190,7 +192,19 @@ def _requests(text, key, chat_id, redact):
 
 
 def _copy(line, run):
-    return _requests(_FIXED.get(line.kind, line.text), line.key, run.chat_id, run.redact)
+    text = _FIXED.get(line.kind, line.text)
+    if line.kind == "reply" and type(text) is str and callable(run.names):  # BRAINOUTCHIP1: name the written files
+        got = _call(lambda: run.names(line.key))
+        if _names_ok(got):
+            text += "\nDosya: " + ", ".join(got)
+    return _requests(text, line.key, run.chat_id, run.redact)
+
+
+def _names_ok(names):
+    """File names only: 1-5 short printable names without a path, drive or folder part."""
+    return (type(names) is tuple and 0 < len(names) <= 5
+            and all(type(n) is str and 0 < len(n) <= 100 and n.isprintable() and not set(n) & set("/\\:")
+                    and n.strip(". ") == n for n in names))
 
 
 def _attempt(run, suffix, requests):
@@ -233,7 +247,7 @@ def _guarded(fn, *args):
         return Refusal("internal_error")
 
 
-def _open(reply_lines, delivery_log, client, clock, settings, redact):
+def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None):
     """(replies, run, keys, cap) or Refusal. Settings first: disabled touches no port."""
     got = _settings(settings)
     if type(got) is Refusal:
@@ -247,20 +261,20 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact):
     tick = tb.Clock(clock).now()
     if type(tick) is not tb.Tick:
         return Refusal("clock_unknown")
-    run = _Run(delivery_log, client, chat_id, budget, tick.now, redact)
+    run = _Run(delivery_log, client, chat_id, budget, tick.now, redact, names)
     try:
         return replies, run, run.read(), cap
     except _Stop:
         return Refusal("log_unknown")
 
 
-def step(reply_lines, delivery_log, client, clock, settings, *, redact=None):
+def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None):
     """Send the phone copy of each reply without a delivery record, oldest first, within budget."""
-    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact)
+    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names)
 
 
-def _step(reply_lines, delivery_log, client, clock, settings, redact):
-    got = _open(reply_lines, delivery_log, client, clock, settings, redact)
+def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None):
+    got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
@@ -296,13 +310,13 @@ def _step(reply_lines, delivery_log, client, clock, settings, redact):
     return StepResult(tuple(outcomes), skipped, notice, len(order) - done)
 
 
-def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None):
+def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None):
     """The only way to try a reply again: a numbered new attempt, same order as step()."""
-    return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact)
+    return _guarded(_resend, key, reply_lines, delivery_log, client, clock, settings, redact, names)
 
 
-def _resend(key, reply_lines, delivery_log, client, clock, settings, redact):
-    got = _open(reply_lines, delivery_log, client, clock, settings, redact)
+def _resend(key, reply_lines, delivery_log, client, clock, settings, redact, names=None):
+    got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, _ = got

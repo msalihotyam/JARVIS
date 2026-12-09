@@ -16,12 +16,14 @@ Public functions never raise; a refusal is this module's Refused(reason).
 """
 
 import dataclasses
+import os
 import secrets
 import threading
 import time
 import unicodedata
+from pathlib import Path
 
-from jarvis import brain_port
+from jarvis import brain_out, brain_port, brain_tools
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
 from jarvis import turn_jobs
@@ -232,6 +234,29 @@ def speech_stopper(speaker, sources):
         got = speaker.speak_stop(sources.handle(job.id))
         return js.CONFIRMED if getattr(got, "ok", False) is True else Refused(getattr(got, "reason", "refused"))
     return stop
+
+
+
+def out_root(root, home):
+    """BRAINOUTCHIP1: brain_out.DEFAULT_ROOT when the serve side would accept it for this --root/--home, else None.
+
+    Same forbidden list and protected names as brain_serve; "creatable" is a stat-only walk up to the nearest
+    existing ancestor, which must be a folder. Nothing is made, listed or read here. Never raises."""
+    try:
+        out = os.fspath(brain_out.DEFAULT_ROOT)
+        repo = Path(__file__).resolve().parents[1]
+        forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
+        if type(out) is not str or not out or brain_out.root_refusal(out, forbidden, brain_tools.protected_name) is not None:
+            return None
+        probe = os.path.abspath(out)
+        while not os.path.lexists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                return None
+            probe = parent
+        return out if os.path.isdir(probe) else None
+    except Exception:  # noqa: BLE001 - a refused root only drops --out-root
+        return None
 
 
 class BrainTurns:

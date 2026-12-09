@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_out_chip.BrainPortOutputsTest": 1.0,
+    "tests.test_brain_out_chip.OutRootTest": 1.0,
+    "tests.test_brain_out_chip.PhoneTest": 1.0,
+    "tests.test_brain_out_chip.PortBrainTest": 1.0,
+    "tests.test_brain_out_chip.RuntimeOutputsTest": 1.0,
+    "tests.test_brain_out_chip.ServiceHostChipTest": 1.2,
+    "tests.test_brain_out_chip.StaticTest": 1.0
+  }
+}

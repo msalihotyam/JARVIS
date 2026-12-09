@@ -1,0 +1,353 @@
+"""BRAINOUTCHIP1: the output root reaches the tool server; written names chip the reply row and end the phone copy.
+
+Temp dirs and fakes only: no model, network, Documents, real home or talk folder; nothing reads a written file back.
+"""
+
+import dataclasses
+import http.client
+import os
+import shutil
+import socket
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+from jarvis import brain_out, brain_port, brain_record, job_sources
+from jarvis import brain_runtime as br
+from jarvis import talk_tg_out as out
+from jarvis.face import local_service, service_config, service_host, wire
+from jarvis.face import port as fport
+from tests import test_brain_runtime as tbr
+from tests import test_face_service_host as tsh
+from tests import test_talk_tg_out as ttg
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
+
+ROOT = Path(__file__).resolve().parents[1]
+TWO = ("a.md", "b.csv")
+BAD_NAMES = ("../x.md", "a/b.md", "a\\b.md", "C:x.md", "C:\\x.md", "a\x01.md", "x" * 120 + ".md", "a.exe", "", 5, None)
+
+
+def _root(value):
+    return type(brain_out.DEFAULT_ROOT)(str(value))
+
+
+class OutRootTest(unittest.TestCase):
+    """The production getter: brain_out.DEFAULT_ROOT unless a guard refuses it; it never makes, lists or opens it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo, self.home = self.tmp / "repo", self.tmp / "service"
+        self.repo.mkdir()
+        self.home.mkdir()
+        env = mock.patch.dict(os.environ, {"USERPROFILE": str(self.tmp / "user")})  # never the real home
+        env.start()
+        self.addCleanup(env.stop)
+
+    def got(self, root):
+        with mock.patch.object(brain_out, "DEFAULT_ROOT", _root(root)):
+            return job_sources.out_root(str(self.repo), str(self.home))
+
+    def test_a_new_folder_outside_the_guarded_trees_is_accepted_and_not_made(self):
+        want = self.tmp / "docs" / "out"
+        got = self.got(want)
+        self.assertIs(type(got), str)
+        self.assertEqual(Path(got), want)
+        self.assertFalse((self.tmp / "docs").exists())
+
+    def test_a_guarded_or_uncreatable_root_is_refused(self):
+        (self.tmp / "f").write_text("x")
+        for root in (self.repo, self.repo / "out", self.repo / "data" / "out", self.home, self.home / "out",
+                     self.tmp / "user" / ".jarvis" / "out", self.tmp / "f" / "out"):
+            with self.subTest(root=str(root)):
+                self.assertIsNone(self.got(root))
+
+    def test_it_never_opens_lists_or_makes_anything(self):
+        def no(*_a, **_k):
+            raise AssertionError("touched")
+        with mock.patch("builtins.open", no), mock.patch.object(os, "listdir", no), \
+                mock.patch.object(os, "scandir", no), mock.patch.object(os, "makedirs", no), \
+                mock.patch.object(os, "mkdir", no):
+            got = self.got(self.tmp / "docs" / "out")
+        self.assertIsNotNone(got)
+
+    def test_hostile_roots_never_raise(self):
+        each(self, HOSTILE_PATH_PARTS,  # "x" prefix: always under tmp, never a UNC or drive path
+             lambda p: self.assertIn(type(self.got(self.tmp / ("x" + str(p)))), (str, type(None))))
+
+    def test_out_args_only_for_a_nonempty_str(self):
+        def boom(_r, _h):
+            raise OSError("x")
+        self.assertEqual(br._out_args(None, "r", "h"), ())
+        self.assertEqual(br._out_args(boom, "r", "h"), ())
+        for bad in (None, "", b"x", Path("x"), 3):
+            self.assertEqual(br._out_args(lambda _r, _h, v=bad: v, "r", "h"), ())
+        self.assertEqual(br._out_args(lambda _r, _h: "X", "r", "h"), ("--out-root", "X"))
+
+
+class RuntimeOutputsTest(tbr.Base):
+    """The runtime reads this turn's landed write_output names from its own record; the text never changes."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["USERPROFILE"] = str(self.tmp / "user")  # inside Base's pinned environ: never the real home
+        self.write = None
+
+    def fake_run(self, argv, **kwargs):
+        if self.write is not None:
+            self.write(Path(self.server_args(argv)[8]))
+        return super().fake_run(argv, **kwargs)
+
+    def port_with(self, out_root):
+        port = br.build_port(self.config(), str(self.home), out_root=out_root)
+        patcher = mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return port
+
+    def ask(self, write, port=None):
+        self.write = write
+        reply = (port or self.port()).ask(tbr.PACKET)
+        self.assertIs(type(reply), brain_port.Reply, reply)
+        self.assertEqual(reply.text, "cevap")
+        return reply.outputs
+
+    @staticmethod
+    def wrote(*calls, tail=b""):
+        def write(path):
+            w = brain_record.Writer(str(path), clock=lambda: 1.5)
+            w.start()
+            for tool, outcome, target in calls:
+                w(tool, outcome, "", target)
+            w.close()
+            if tail:
+                with open(path, "ab") as f:
+                    f.write(tail)
+        return write
+
+    def test_two_landed_names_come_back_in_order(self):
+        self.assertEqual(self.ask(self.wrote(("write_output", "ok", "a.md"), ("write_output", "ok", "b.csv"))), TWO)
+
+    def test_only_valid_landed_names_survive_at_most_five(self):
+        calls = [("write_output", "refused", "r.md"), ("write_output", "ok", "../x.md"),
+                 ("write_output", "ok", "C:x.md"), ("write_output", "ok", "a.exe")]
+        calls += [("write_output", "ok", f"n{i}.md") for i in range(7)]
+        self.assertEqual(self.ask(self.wrote(*calls)), tuple(f"n{i}.md" for i in range(5)))
+
+    def test_a_bad_or_missing_record_gives_no_names_and_the_turn_is_fine(self):
+        deep = deep_json(100)
+        deep = deep if type(deep) is bytes else str(deep).encode()
+        one = ("write_output", "ok", "a.md")
+        for name, write in (("missing", lambda path: None), ("malformed", self.wrote(one, tail=b"{not json\n")),
+                            ("deep", self.wrote(one, tail=deep + b"\n")),
+                            ("oversize", self.wrote(one, tail=b" " * brain_record.MAX_FILE_BYTES))):
+            with self.subTest(name):
+                self.assertEqual(self.ask(write), ())
+
+    def test_argv_carries_the_out_root_only_when_accepted(self):
+        want = self.tmp / "docs" / "out"
+        for root, expect in ((want, True), (self.repo / "out", False), (self.home / "out", False)):
+            with self.subTest(str(root)), mock.patch.object(brain_out, "DEFAULT_ROOT", _root(root)):
+                self.ask(None, self.port_with(job_sources.out_root))
+                args = self.server_args(self.calls[-1][0])
+                self.assertEqual("--out-root" in args, expect)
+                if expect:
+                    self.assertEqual(args[-2], "--out-root")
+                    self.assertEqual(Path(args[-1]), want)
+        self.ask(None)
+        self.assertNotIn("--out-root", self.server_args(self.calls[-1][0]))
+        self.assertFalse((self.tmp / "docs").exists())
+
+
+class BrainPortOutputsTest(unittest.TestCase):
+    def test_valid_names_in_order_at_most_five(self):
+        self.assertEqual(brain_port._outputs(TWO), TWO)
+        self.assertEqual(brain_port._outputs(("a.md", "../b.md", "c.csv")), ("a.md", "c.csv"))
+        self.assertEqual(brain_port._outputs(tuple(f"n{i}.md" for i in range(7))), tuple(f"n{i}.md" for i in range(5)))
+        for bad in ("a.md", None, 3, {"a.md": 1}):
+            self.assertEqual(brain_port._outputs(bad), ())
+
+    def test_a_path_drive_control_or_long_name_is_dropped(self):
+        each(self, BAD_NAMES, lambda n: self.assertEqual(brain_port._outputs((n,)), ()))
+
+    def test_hostile_names_never_raise_and_never_keep_a_path(self):
+        def check(t):
+            got = brain_port._outputs((t,))
+            self.assertIn(got, ((), (t,)))
+            for n in got:
+                self.assertFalse(set(n) & set("/\\:"))
+        each(self, HOSTILE_TEXT, check)
+        each(self, HOSTILE_PATH_PARTS, lambda p: check(str(p) + ".md"))
+
+
+class Port:
+    def __init__(self, outputs):
+        self.outputs, self.entries = outputs, []
+
+    def ask(self, text, entry=""):
+        self.entries.append(entry)
+        return brain_port.Reply("pong", False, None, outputs=self.outputs)
+
+
+class PortBrainTest(unittest.TestCase):
+    def test_a_pc_turn_keeps_its_names_under_the_reply_key(self):
+        pb = local_service._PortBrain(Port(TWO))
+        self.assertEqual(pb.ask("x", entry="in:pc:7"), "pong")
+        self.assertEqual(pb.outputs_for("reply:7"), TWO)
+        for key in ("reply:8", "in:pc:7", None, 7):
+            self.assertEqual(pb.outputs_for(key), ())
+
+    def test_no_names_or_no_pc_entry_keeps_nothing(self):
+        for outputs, entry in (((), "in:pc:1"), (TWO, ""), (TWO, "in:tg:1"), (list(TWO), "in:pc:1")):
+            pb = local_service._PortBrain(Port(outputs))
+            self.assertEqual(pb.ask("x", entry=entry), "pong")
+            self.assertEqual(pb._outputs, {})
+
+    def test_outputs_race_many_threads(self):
+        pb = local_service._PortBrain(Port(("a.md",)))
+        errors, start = [], threading.Barrier(16)
+
+        def run(i):
+            try:
+                start.wait()
+                for j in range(40):
+                    self.assertEqual(pb.ask("x", entry=f"in:pc:{i}-{j}"), "pong")
+                    self.assertIn(pb.outputs_for(f"reply:{i}-{j}"), (("a.md",), ()))
+            except Exception as exc:  # noqa: BLE001 - collected and asserted below
+                errors.append(exc)
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(pb._outputs), 256)
+
+
+class OutBrain(tsh.Brain):
+    OUT = TWO
+
+    def ask(self, text, entry=""):
+        got = super().ask(text)
+        return dataclasses.replace(got, outputs=self.OUT) if type(got) is brain_port.Reply else got
+
+
+class NoOutBrain(OutBrain):
+    OUT = ()
+
+
+class ServiceHostChipTest(unittest.TestCase):
+    """K69 path: service_host.build with a fake brain whose turn wrote files; chips in the local and remote views."""
+
+    def round_trip(self, brain):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        keys, ticks = [], [1000.0]
+
+        def clock():
+            ticks[0] += 0.01
+            return ticks[0]
+        store = NS(load=lambda *_a: fport.Refusal("missing"), load_address=lambda *_a: fport.Refusal("missing"),
+                   save=lambda key: keys.append(key), save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": brain, "clock": clock, "wall": lambda: 1_700_000_000,
+                 "server_options": {"auth_delay": 0}, "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
+        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(port=free), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+
+        def call(method, path, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", free, timeout=5)
+            try:
+                head = {"Authorization": "Bearer " + keys[0]}
+                if body is not None:
+                    head["Content-Type"] = "application/json"
+                conn.request(method, path, body=body, headers=head)
+                reply = conn.getresponse()
+                return reply.status, reply.read()
+            finally:
+                conn.close()
+        status, _ = call("POST", "/command", wire.encode_command(fport.Command(name="send_text", text="hi")))
+        self.assertEqual(status, 200)
+        rows = []
+        for _ in range(200):
+            rows = [r for r in wire.decode_view(call("GET", "/view?since=0")[1])[2].rows if r.text == "pong"]
+            if rows:
+                break
+            threading.Event().wait(0.05)
+        self.assertEqual(len(rows), 1)
+        local = [r for r in host._service.view().rows if r.text == "pong"]
+        self.assertEqual(len(local), 1)
+        return host, rows[0], local[0]
+
+    def test_written_files_chip_the_reply_row_in_the_local_and_remote_views(self):
+        host, remote, local = self.round_trip(OutBrain)
+        for row in (remote, local):
+            self.assertEqual([(c.name, c.kind, c.size) for c in row.chips], [("a.md", "file", None),
+                                                                             ("b.csv", "file", None)])
+        self.assertEqual(host._names(local.entry_id), TWO)
+
+    def test_without_outputs_the_view_is_unchanged(self):
+        host, remote, local = self.round_trip(NoOutBrain)
+        self.assertEqual((tuple(remote.chips), tuple(local.chips)), ((), ()))
+        self.assertEqual(host._names(local.entry_id), ())
+
+
+class PhoneTest(unittest.TestCase):
+    """The phone copy's last line names the written files (names only); without names the copy is unchanged."""
+
+    def send(self, **kw):
+        log, client, _ = ttg.ports()
+        out.step([ttg.reply(1)], log, client, ttg.Clock(), ttg.S, redact=ttg.clean, **kw)
+        return client.calls, log.lines
+
+    def test_the_last_line_names_the_files_only(self):
+        calls, _ = self.send(names=lambda key: TWO if key == "reply:r1" else ())
+        self.assertEqual(calls[0][1]["text"], "cevap\nDosya: a.md, b.csv")
+
+    def test_without_valid_names_the_copy_is_byte_identical(self):
+        base = self.send()
+
+        def boom(_key):
+            raise OSError("x")
+        for names in (None, boom, lambda key: (), lambda key: None, lambda key: list(TWO), lambda key: "a.md",
+                      lambda key: tuple(f"n{i}.md" for i in range(6)), lambda key: ("..",), lambda key: (" a.md",),
+                      *[lambda key, n=n: (n,) for n in BAD_NAMES[:7]]):
+            with self.subTest(names=names):
+                self.assertEqual(self.send(names=names), base)
+
+    def test_hostile_names_never_add_a_path_or_break_the_copy(self):
+        def check(t):
+            calls, _ = self.send(names=lambda key: (t,))
+            text = calls[0][1]["text"]
+            self.assertTrue(text == "cevap" or text.startswith("cevap\nDosya: ") and text.count("\n") == 1, text)
+            if text != "cevap":
+                self.assertFalse(set(str(t)) & set("/\\:"))
+        each(self, HOSTILE_TEXT, check)
+
+
+class StaticTest(unittest.TestCase):
+    def test_the_service_never_names_the_output_root(self):
+        for mod in (local_service, service_host):
+            src = Path(mod.__file__).read_text(encoding="utf-8")
+            self.assertNotIn("DEFAULT_ROOT", src)
+            self.assertNotIn("brain_out", src)
+
+    def test_the_canary_never_passes_an_out_root(self):
+        src = (ROOT / "jarvis" / "brain_canary.py").read_text(encoding="utf-8")
+        self.assertNotIn("out_root", src)
+        self.assertNotIn("--out-root", src)
+
+    def test_this_file_avoids_retired_names(self):
+        src = Path(__file__).read_text(encoding="utf-8")
+        self.assertNotIn("brain_" + "fs", src)
+        self.assertNotIn("talk_" + "card", src)
+
+
+if __name__ == "__main__":
+    unittest.main()

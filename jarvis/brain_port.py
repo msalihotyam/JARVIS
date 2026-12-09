@@ -25,7 +25,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 
-from jarvis import dora_screen, talk_rotate
+from jarvis import brain_out, dora_screen, talk_rotate
 
 MAX_OUTPUT_BYTES = 16_000
 MAX_REPLY_CHARS = 4000
@@ -74,6 +74,8 @@ class Reply:
     counters: Counters
     # The CLI's raw stdout for a caller that reads a few fields in memory; never shown, compared or hashed.
     cli_json: bytes | None = field(default=None, repr=False, compare=False, hash=False)
+    # BRAINOUTCHIP1: the file names this turn's write_output landed (names only); never shown, compared or hashed.
+    outputs: tuple = field(default=(), repr=False, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -190,11 +192,11 @@ class BrainPort:
         finally:
             self._turns += 1
             self._seconds += max(0.0, self._clock() - start)
-        text, needs_you, session_id, cli = result
+        text, needs_you, session_id, cli, outputs = result
         if type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
             self._session, self._used = session_id, used + len(packet) + len(text)
-        return Reply(text, needs_you, self.counters(), cli)
+        return Reply(text, needs_you, self.counters(), cli, outputs)
 
     def _screen(self, packet):
         """Raises _Bad("dora") unless the screen passes the whole packet; outside any except, so no chain."""
@@ -233,10 +235,11 @@ class BrainPort:
         # Subtract, never add: deadline + slack overflows an int clock past float range.
         if not self._clock() - deadline <= CLOCK_SLACK_SECONDS:
             raise _Bad("timeout")  # nothing partial is returned
-        if type(result) is not tuple or len(result) not in (4, 5):
+        if type(result) is not tuple or len(result) not in (4, 5, 6) or (len(result) == 6 and type(result[5]) is not tuple):
             raise _Bad("runner_failed")
         code, out, session_id, needs_you = result[:4]
-        cli = result[4] if len(result) == 5 else None
+        cli = result[4] if len(result) >= 5 else None
+        names = _outputs(result[5]) if len(result) == 6 else ()
         if type(code) is not int or type(out) is not bytes or (cli is not None and type(cli) is not bytes):
             raise _Bad("runner_failed")
         if code != 0:
@@ -252,4 +255,21 @@ class BrainPort:
         if not text.strip():
             raise _Bad("empty")
         # Output is text only: tool-call or control structures in it are never acted on.
-        return text, needs_you is True, session_id, cli
+        return text, needs_you is True, session_id, cli, names
+
+
+def _outputs(names):
+    """BRAINOUTCHIP1: the valid written names, in order, at most brain_out.MAX_WRITES; never raises."""
+    try:
+        if type(names) not in (tuple, list):
+            return ()
+        out = []
+        for name in names:
+            kind = next((k for k in brain_out.KINDS if type(name) is str and name.lower().endswith(k)), None)
+            if kind is not None and brain_out.name_refusal(name, kind) is None:
+                out.append(name)
+                if len(out) == brain_out.MAX_WRITES:
+                    break
+        return tuple(out)
+    except Exception:  # noqa: BLE001 - a bad name list only drops the chips
+        return ()

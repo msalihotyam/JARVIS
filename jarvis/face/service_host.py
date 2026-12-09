@@ -70,7 +70,7 @@ def make_brain(root, settings, attachments=None):
         code = getattr(config, "code", None)
         if code is not None:
             return _NoBrain(), "unavailable" if code == "unavailable" else "config"
-        port = brain_runtime.build_port(config, root, attachments=attachments)
+        port = brain_runtime.build_port(config, root, attachments=attachments, out_root=job_sources.out_root)
         if getattr(port, "code", None) is not None or not callable(getattr(port, "ask", None)):
             return _NoBrain(), "config"
         return port, "on"
@@ -266,7 +266,8 @@ class Host:
             feed = local_service.default_feed(root, p["clock"])  # HOSTFEED1: no focus, topic_switch stays False
             if feed is None:
                 say("pano: unavailable")
-            inner = self._service = p["service"](inbox, log, local_service._PortBrain(brain),
+            self._port_brain = local_service._PortBrain(brain)  # BRAINOUTCHIP1: the phone copy asks it for names
+            inner = self._service = p["service"](inbox, log, self._port_brain,
                                                  local_service._Clock(p["clock"], after),
                                                  view=self._wake, lock=self._lock, boot=self._boot, jobs=jobs,
                                                  speaker=self._speaker, said=said,
@@ -375,7 +376,8 @@ class Host:
             try:
                 got = p["phone_step"](self._log.read(), log, client, _Now(p["wall"]),
                                       {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
-                                      redact=tg["redact"])
+                                      redact=tg["redact"],  # the real step gets the file names; a test double keeps its call
+                                      **({"names": self._names} if p["phone_step"] is talk_tg_out.step else {}))
                 self._counts["phone_steps"] += 1
                 if getattr(got, "ok", None) is not True:
                     self._counts["phone_refusals"] += 1
@@ -383,6 +385,11 @@ class Host:
             except Exception:
                 self._counts["phone_errors"] += 1
                 delay = backoff(delay)
+
+    def _names(self, key):
+        """BRAINOUTCHIP1: reply key -> the file names its turn wrote, for the phone copy's last line; () when none."""
+        got = getattr(getattr(self, "_port_brain", None), "outputs_for", None)
+        return got(key) if callable(got) else ()
 
     def _quiet_stop(self, piece, timeout):
         try:
