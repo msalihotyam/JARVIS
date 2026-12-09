@@ -211,7 +211,8 @@ def _copy(line, run):
         return plain
     # "a.md" reads as a bare link to the outbound guard (Telegram links ".md"); "a[.]md" does not
     tail = "\nDosya: " + ", ".join(n.replace(".", "[.]") for n in got)
-    if not _clean(text + tail, run.redact):
+    # the "[.]" defang can hide a dotted secret (api.key=..., a JWT) from the filter: scan the raw names too
+    if not _clean(text + tail, run.redact) or not _clean(text + "\nDosya: " + ", ".join(got), run.redact):
         return plain
     named = _requests(text + tail, line.key, run.chat_id, run.redact)
     # the names ride whole on the last message and never change how many messages the reply takes
@@ -222,9 +223,10 @@ def _copy(line, run):
 
 
 def _names_ok(names):
-    """File names only: 1-5 short printable names without a path, drive or folder part."""
+    """File names only: 1-5 short names of letters, digits and " ._-()", so no path, drive or folder part
+    and no look-alike slash or colon."""
     return (type(names) is tuple and 0 < len(names) <= 5
-            and all(type(n) is str and 0 < len(n) <= 100 and n.isprintable() and not set(n) & set("/\\:")
+            and all(type(n) is str and 0 < len(n) <= 100 and all(c.isalnum() or c in " ._-()" for c in n)
                     and n.strip(". ") == n for n in names))
 
 

@@ -335,6 +335,34 @@ class PhoneTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]["text"], "cevap\nDosya: a[.]md, b[.]csv")
 
+    def test_with_the_real_filter_the_copy_is_the_reply_plus_one_names_line(self):
+        plain, _ = self.send(redact=ttg.redact)
+        calls, _ = self.send(redact=ttg.redact, names=lambda key: TWO)
+        self.assertEqual([c[1]["text"] for c in plain], ["cevap"])
+        self.assertEqual([c[1]["text"] for c in calls], ["cevap\nDosya: a[.]md, b[.]csv"])
+
+    def test_a_withheld_reply_sends_none_of_its_text_or_the_names_with_the_real_filter(self):
+        probes = [(label, text) for label, text, _ in ttg.LEAK_PROBES] + list(ttg.SHAPES)
+        for label, text in probes:
+            with self.subTest(label=label):
+                base = self.send(redact=ttg.redact, text=text)
+                self.assertEqual(self.send(redact=ttg.redact, text=text, names=lambda key: TWO), base)
+                self.assertEqual([c[1]["text"] for c in base[0]], [out.HELD_LINE])
+
+    def test_a_names_line_the_real_filter_flags_leaves_the_plain_reply(self):
+        # the dotted ones are flagged only before the "[.]" defang (F2 review hits)
+        for name in ("ghp_abcdefghijklmnop1234.txt", "api.key=Sup3rS3cretValue9", "private.key=Sup3rS3cret9",
+                     "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmnop"):
+            with self.subTest(name=name):
+                calls, _ = self.send(redact=ttg.redact, names=lambda key: (name,))
+                self.assertEqual([c[1]["text"] for c in calls], ["cevap"])
+
+    def test_look_alike_slash_or_colon_names_leave_the_plain_reply(self):
+        for name in ("∕etc∕passwd", "C꞉⁄Users⁄x", "a／b.md", "a∶b.md"):
+            with self.subTest(name=name):
+                calls, _ = self.send(names=lambda key: (name,))
+                self.assertEqual([c[1]["text"] for c in calls], ["cevap"])
+
     def test_a_held_reply_sends_only_the_fixed_line_with_or_without_names(self):
         def held(text):
             return type("R", (), {"flagged": "cevap" in text})()
