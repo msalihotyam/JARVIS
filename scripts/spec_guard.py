@@ -24,6 +24,9 @@ import threading
 from pathlib import Path
 from typing import NamedTuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guard_tests  # noqa: E402 - SPECGUARD3: the one guard-test table and its scan
+
 MAX_PROMPT = 1024 * 1024
 MAX_GUARD = 4 * 1024 * 1024
 MAX_LS = 64 * 1024 * 1024
@@ -601,6 +604,28 @@ def _emit(lines: list[str]) -> bool:
         return True
     except (OSError, ValueError, LookupError, AttributeError, UnicodeError):
         return False
+
+
+def discover(spec_text, owned, changes=None):
+    """SPECGUARD3 preflight: (text, None) with every guard test the change reaches added to the
+    Run: line, or (None, reason). changes: {path: (before, after)} of the stack under the slice.
+    It may only add tests or refuse, never drop one."""
+    if not isinstance(spec_text, str) or not isinstance(owned, (list, tuple)) \
+            or not all(isinstance(p, str) for p in owned):
+        return None, "guard: spec text and owned files must be text"
+    own = {p.replace("\\", "/") for p in owned}
+    hits, pinned, why = guard_tests.scan({} if changes is None else changes, own)
+    if why:
+        return None, why
+    for mod in pinned:
+        if guard_tests.test_path(mod) not in own:
+            return None, guard_tests.refusal(mod)
+    if not hits:
+        return spec_text, None
+    text = guard_tests.rewrite_run(spec_text, hits)
+    if text is None:
+        return None, f"guard {hits[0]}: no Run: line to add it to"
+    return text, None
 
 
 def main(argv: list[str] | None = None) -> int:
