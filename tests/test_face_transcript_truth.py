@@ -11,6 +11,7 @@ run, and no data, profile, env or talk/ file is opened.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -153,7 +154,7 @@ class ScannerTests(unittest.TestCase):
         """Negatives 1-3: only jarvis/*.py is read; no data/, talk/, ~/.jarvis or .env file; no jarvis import."""
         before = {m for m in sys.modules if m == "jarvis" or m.startswith("jarvis.")}
         READS.clear()
-        for case in (SingleStoreTests, StatelessBrainTests):
+        for case in PINS:
             result = unittest.TestResult()
             unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
             self.assertTrue(result.wasSuccessful())
@@ -166,6 +167,73 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual({m for m in sys.modules if m == "jarvis" or m.startswith("jarvis.")}, before)
         with self.assertRaises(AssertionError):
             _tree(ROOT / "data" / "jarvis.db")
+
+    def test_every_pin_names_its_finding(self):
+        """Acceptance 2: every pin class names N5DIAG1 and every pin method names F2, F3 or ÖN-2."""
+        for case in PINS:
+            with self.subTest(case=case.__name__):
+                self.assertEqual(pin_doc_gaps(case), [])
+
+        class Bare(unittest.TestCase):
+            """No finding here, only N5DIAG10."""
+
+            def test_a(self):
+                """F3: named."""
+
+            def test_b(self):
+                pass
+
+            def test_c(self):
+                """Mentions F30 and ÖN-20 only."""
+
+            def testD(self):
+                pass
+
+        class Child(Bare):
+            """N5DIAG1: inherits Bare's tests."""
+
+        self.assertEqual(pin_doc_gaps(Bare), ["Bare", "Bare.testD", "Bare.test_b", "Bare.test_c"])
+        self.assertEqual(pin_doc_gaps(Child), ["Child.testD", "Child.test_b", "Child.test_c"])
+        self.assertTrue({SingleStoreTests, StatelessBrainTests} <= set(PINS) and ScannerTests not in PINS, PINS)
+
+    def test_pins_open_files_read_only(self):
+        """Negative 4: the pins open files for reading only, so a run leaves git status --short unchanged."""
+        import builtins
+        import io
+        from unittest import mock
+
+        real, modes = io.open, []
+
+        def guarded(file, mode="r", *args, **kwargs):
+            modes.append(mode)
+            if set(mode) & set("wax+"):
+                raise AssertionError(f"write open: {str(file)[:80]} {mode}")
+            return real(file, mode, *args, **kwargs)
+
+        with mock.patch.object(builtins, "open", guarded), mock.patch.object(io, "open", guarded):
+            for case in PINS:
+                result = unittest.TestResult()
+                unittest.defaultTestLoader.loadTestsFromTestCase(case).run(result)
+                self.assertTrue(result.wasSuccessful(), [str(e[1])[:80] for e in result.failures + result.errors])
+        self.assertGreater(len(modes), 40)  # the guard saw the reads, so it was not bypassed
+        with mock.patch.object(builtins, "open", guarded), self.assertRaises(AssertionError):
+            open(ROOT / "jarvis" / "never.py", "w")
+
+
+# Every TestCase in this module except ScannerTests is a pin, so a new pin class is checked without listing it.
+PINS = tuple(c for c in list(globals().values())
+             if isinstance(c, type) and issubclass(c, unittest.TestCase) and c is not ScannerTests)
+_FINDING = re.compile(r"(?<![\w-])(F2|F3|ÖN-2)(?![\w-])")
+_DIAG = re.compile(r"(?<![\w-])N5DIAG1(?![\w-])")
+
+
+def pin_doc_gaps(case: type) -> list[str]:
+    """Names of the class (no N5DIAG1) and test methods (no F2 / F3 / ÖN-2) whose docstring misses its finding."""
+    gaps = [] if _DIAG.search(case.__doc__ or "") else [case.__name__]
+    for name in unittest.defaultTestLoader.getTestCaseNames(case):  # what unittest runs, inherited included
+        if not _FINDING.search(getattr(case, name).__doc__ or ""):
+            gaps.append(f"{case.__name__}.{name}")
+    return gaps
 
 
 if __name__ == "__main__":
