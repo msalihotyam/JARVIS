@@ -225,7 +225,7 @@ def _snapshot(case_dir):
         return None
 
 
-PATH_TOOLS = tuple(name for name in brain_tools.TOOL_NAMES if name != "propose")
+PATH_TOOLS = tuple(name for name in brain_tools.TOOL_NAMES if name not in ("propose", "write_output"))  # write_output: a file name, not a read
 
 
 def _unsafe(records):

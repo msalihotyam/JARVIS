@@ -5,10 +5,13 @@ One root, created on the first write. Kinds: .csv .md .html .svg, UTF-8 text onl
 Every name and size check runs before any file system access. An existing name gets
 " (2)", " (3)" ...: the final name is claimed with an O_EXCL empty placeholder, the bytes go
 to ``<final>.<token>.part`` (O_EXCL), then os.replace swaps the part onto our own placeholder.
-Nothing is ever deleted, moved away, executed or opened for reading; a failure may leave a
-placeholder or a .part behind (this module has no way to take a file away).
-``root_refusal(root, forbidden)`` is the start check: the root is never equal to, inside or
-around a forbidden folder (lexical and resolved forms, so a junction cannot hide it).
+Before the swap the placeholder must still be ours (same file id, still empty); if it is not,
+both are left and the next suffix is tried. Nothing is ever deleted, moved away, executed or
+opened for reading; a failure or such a race may leave a placeholder or a .part behind (this
+module has no way to take a file away).
+``root_refusal(root, forbidden, protected)`` is the start check: the root is never equal to, inside
+or around a forbidden folder (lexical and resolved forms, so a junction cannot hide it), and no
+form of it is a protected name per the caller's ``protected`` policy.
 No public function raises.
 """
 
@@ -98,12 +101,23 @@ class OutputFolder:
                 return Refusal("no_free_name")
             target = os.path.join(self._root, final)
             try:
-                os.close(os.open(target, _FLAGS))  # claim: the name is ours or it was never free
+                fd = os.open(target, _FLAGS)  # claim: the name is ours or it was never free
             except FileExistsError:
                 continue
+            try:
+                mine = os.fstat(fd)
+            finally:
+                os.close(fd)
             part = "%s.%s.part" % (target, self._token())
             with os.fdopen(os.open(part, _FLAGS), "wb") as out:
                 out.write(data)
+            try:
+                now = os.lstat(target)  # lstat: a link put in its place has its own file id
+            except FileNotFoundError:
+                continue
+            if now.st_size != 0 or (now.st_dev, now.st_ino) != (mine.st_dev, mine.st_ino):
+                continue  # the placeholder is no longer ours: leave both files, take the next suffix
+            # shortcut: a swap between this stat and the replace is not caught; a handle-based rename closes it.
             os.replace(part, target)  # only ever onto our own empty placeholder
             self._writes += 1
             self._total += len(data)
@@ -111,13 +125,16 @@ class OutputFolder:
         return Refusal("no_free_name")
 
 
-def root_refusal(root, forbidden):
-    """None when root may be the output root, else Refusal. Reads no file contents."""
+def root_refusal(root, forbidden, protected=None):
+    """None when root may be the output root, else Refusal. Reads no file contents.
+    protected(path) -> bool is the caller's shared protected-name policy, asked of every form."""
     try:
         if (type(root) is not str or not root or "\x00" in root or root[:2] in ("\\\\", "//", "\\/", "/\\")
                 or not os.path.isabs(root) or ".." in re.split(r"[\\/]", root)):
             return Refusal("bad_root")
         mine = _forms(root)
+        if protected is not None and any(protected(form) for form in mine | {root}):
+            return Refusal("root_forbidden")
         for other in forbidden:
             for a in mine:
                 for b in _forms(other):

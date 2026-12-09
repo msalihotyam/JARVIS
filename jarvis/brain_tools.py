@@ -56,6 +56,18 @@ def _record_target(path):
         return ""
     return path
 
+
+def protected_name(path) -> bool:
+    """BRAINOUT1FIX F3: True when any segment of path is a name the BRAINFS1 refused list holds
+    (data, .git, .env*, key/cert/db files ...), folded as that policy folds; any doubt is True.
+    Windows drops trailing dots/spaces and ":stream", so those are cut first. No file is opened."""
+    try:
+        from jarvis import brain_fs  # the repo's one protected-name list
+        segs = [seg.split(":")[0].rstrip(". ") for seg in re.split(r"[\\/]", path)]
+        return brain_fs._refused_name([brain_fs._fold(seg) for seg in segs if seg])
+    except Exception:
+        return True
+
 # per tool: argument -> (type, required)
 _ARGS = {
     "read_file": {"path": (str, True), "offset": (int, False)},

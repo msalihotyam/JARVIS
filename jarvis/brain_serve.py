@@ -9,7 +9,8 @@ in a new file (an existing --record is refused); a record that cannot be written
 ``--turn <manifest> --att-root <dir>`` (BRAINVIEWSRV1) come together or not at all; with them the
 viewer reads that turn manifest, without them every view is no_attachment.
 ``--out-root <dir>`` (BRAINOUT1, optional, once) is write_output's folder; it must be
-absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home
+absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home,
+nor under a protected name (the brain's refused list: data, .git, .env*, key/cert/db files)
 (checked before anything starts; the folder is made on the first write). Without it every
 write_output answers no_output_root: brain_runtime does not pass it until BRAINOUTCHIP1.
 Any refusal is exit 2 with one stderr line and no server. stdout carries only
@@ -70,7 +71,7 @@ def _main(argv, stdin, stdout, err, serve) -> int:
         out = _lexical(flags["--out-root"])
         repo = Path(__file__).resolve().parents[1]
         forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
-        if out is None or brain_out.root_refusal(str(out), forbidden) is not None:
+        if out is None or brain_out.root_refusal(str(out), forbidden, brain_tools.protected_name) is not None:
             return _say(err, "brain_serve: --out-root must be an absolute folder outside the repo,"
                              " data, ~\\.jarvis, --root and --home")
         writer = brain_out.OutputFolder(str(out))

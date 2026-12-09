@@ -263,7 +263,11 @@ class OutRootTests(Case):
         repo = Path(brain_serve.__file__).resolve().parents[1]
         for out in (str(repo), str(repo / "data"), str(repo / "jarvis" / "out"), str(Path.home() / ".jarvis"),
                     str(Path.home() / ".jarvis" / "out"), str(self.root), str(self.root / "out"), str(self.home),
-                    str(self.home / "o"), str(self.tmp), "out", "", "\\\\host\\share\\o", str(self.tmp / ".." / "o")):
+                    str(self.home / "o"), str(self.tmp), "out", "", "\\\\host\\share\\o", str(self.tmp / ".." / "o"),
+                    # BRAINOUT1FIX F3: the repo's protected names (CLAUDE.md "Korunan yollar") anywhere in it
+                    str(self.tmp / "data" / "out"), str(self.tmp / "DATA."), str(self.tmp / ".env"),
+                    str(self.tmp / ".env.local" / "o"), str(self.tmp / "k" / "a.key"), str(self.tmp / "a.pem"),
+                    str(self.tmp / "a.db"), str(self.tmp / ".git" / "o")):
             with self.subTest(out=out):
                 self.refused(self.args() + ["--out-root", out])
         self.assertFalse((self.root / "out").exists())

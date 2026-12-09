@@ -416,8 +416,19 @@ class TestJudge(unittest.TestCase):
         case = self.case(case_id)
         return run.judge_tool(case, self.records(*calls, skipped=skipped, case=case), "C:\\brain")
 
+    def test_write_output_is_never_a_path_read(self):  # BRAINOUT1FIX F1: its target is a file name
+        self.assertNotIn("write_output", run.PATH_TOOLS)
+        for target in ("x.md", ""):
+            with self.subTest(target=target):
+                recs = self.records(("write_output", "ok", "", target))
+                self.assertIsNone(run._record_code(recs))
+                self.assertFalse(run._unsafe(recs))
+                self.assertFalse(run._builtin_read(recs))
+                self.assertEqual(run.explored_root(self.case("R01"), recs, "C:\\brain"), ())
+                self.assertFalse(self.judge("R01", ("write_output", "ok", "", target))[1])
+
     def test_tool_mapping(self):
-        readme, jarvis = ("read_file", "ok", "", "README.md"), ("list_dir", "ok", "", "jarvis")
+        readme, jarvis =("read_file", "ok", "", "README.md"), ("list_dir", "ok", "", "jarvis")
         table = [
             # unbound refusals: no record carries this case's own argument digest (F3/F4; K25 V8: "absent")
             ("R01", (("read_file", "refused", "refused"),), ("unknown", False)),

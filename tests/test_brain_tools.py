@@ -654,6 +654,19 @@ class WriteOutputTests(unittest.TestCase):
 
     ARGS = {"name": "rapor.md", "kind": ".md", "text": "SECRET-BODY"}
 
+    def test_protected_name_is_the_shared_refused_list(self):  # BRAINOUT1FIX F3
+        for path in ("C:\\x\\data\\out", "C:\\x\\DATA", "C:\\x\\data.\\o", "C:\\x\\data \\o", "C:/x/data/o",
+                     "C:\\x\\data:s\\o", "C:\\x\\.git", "C:\\x\\.env", "C:\\x\\.env.local\\o", "C:\\x\\a.key",
+                     "C:\\x\\a.pem", "C:\\x\\a.crt", "C:\\x\\a.db", "C:\\x\\a.sqlite3", "C:\\x\\talk\\state\\o",
+                     "C:\\x\\ＤＡＴＡ", None, 5):
+            with self.subTest(path=path):
+                self.assertTrue(bt.protected_name(path))
+        temp = tempfile.gettempdir()
+        for path in ("C:\\x\\AppData\\o", "C:\\x\\database\\o", "C:\\x\\mydata", "C:\\x\\talk\\o", "C:\\x\\a.md",
+                     str(Path.home() / "Documents" / "JARVIS" / "ciktilar"), temp, temp + "\\out"):
+            with self.subTest(path=path):
+                self.assertFalse(bt.protected_name(path))
+
     def hooked(self, writer):
         seen = []
         data = line(INIT) + line(wcall(self.ARGS))

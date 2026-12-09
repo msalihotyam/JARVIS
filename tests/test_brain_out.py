@@ -169,6 +169,50 @@ class NeverOverwriteTests(Case):
         self.assertEqual((self.root / "r.md.tok.part").read_bytes(), b"RACER")
         self.assertEqual((self.root / "r.md").read_bytes(), b"")  # our claim stays: nothing is ever deleted
 
+    def swapped(self, swap):
+        calls = []
+
+        def token():  # the first write's placeholder is changed while its bytes go to the .part
+            if not calls:
+                swap(self.root / "r.md")
+            calls.append(1)
+            return "tok%d" % len(calls)
+        return self.folder(token=token)
+
+    def test_race_a_placeholder_no_longer_ours_is_never_replaced(self):  # BRAINOUT1FIX F2 (CLREV F2)
+        def foreign(content):
+            def swap(path):
+                (self.tmp / "f").write_bytes(content)
+                os.replace(self.tmp / "f", path)  # another file id, same name
+            return swap
+
+        def filled(path):
+            path.write_bytes(b"FOREIGN")  # same file id, no longer empty
+
+        for name, swap, left in (("foreign_full", foreign(b"FOREIGN"), b"FOREIGN"),
+                                 ("foreign_empty", foreign(b""), b""), ("filled", filled, b"FOREIGN")):
+            with self.subTest(name):
+                self.setUp()
+                self.assertEqual(self.swapped(swap).write("r.md", ".md", "mine"), "r (2).md")
+                self.assertEqual((self.root / "r.md").read_bytes(), left)
+                self.assertEqual((self.root / "r (2).md").read_bytes(), b"mine")
+                self.assertEqual(self.files(), ["r (2).md", "r.md", "r.md.tok1.part"])  # the documented leftover
+
+    def test_race_a_placeholder_taken_away_is_skipped(self):  # BRAINOUT1FIX F2
+        self.assertEqual(self.swapped(lambda path: path.unlink()).write("r.md", ".md", "mine"), "r (2).md")
+        self.assertEqual(self.files(), ["r (2).md", "r.md.tok1.part"])
+
+    def test_race_a_link_to_our_placeholder_is_never_replaced(self):  # BRAINOUT1FIX F2 (review: stat follows links)
+        def link(path):
+            os.replace(path, self.root / "victim.md")  # our placeholder moves away, a link takes its name
+            try:
+                os.symlink(self.root / "victim.md", path)
+            except OSError:
+                self.skipTest("symlinks need privilege here")
+        self.assertEqual(self.swapped(link).write("r.md", ".md", "mine"), "r (2).md")
+        self.assertTrue(os.path.islink(self.root / "r.md"))
+        self.assertEqual((self.root / "victim.md").read_bytes(), b"")
+
     def test_a_suffix_past_the_name_limit_is_no_free_name(self):
         self.root.mkdir()
         name = "x" * 96 + ".md"
@@ -245,6 +289,18 @@ class RootTests(Case):
 
     def test_a_bad_forbidden_entry_fails_closed(self):
         self.assertEqual(bo.root_refusal(str(self.root), [None]), bo.Refusal("bad_root"))
+
+    def test_a_protected_name_in_the_root_is_forbidden(self):  # BRAINOUT1FIX F3: the caller's shared list
+        seen = []
+
+        def protected(path):
+            seen.append(path)
+            return "secret" in path.lower()
+        self.assertEqual(bo.root_refusal(str(self.tmp / "SECRET" / "o"), self.forbidden, protected),
+                         bo.Refusal("root_forbidden"))
+        self.assertIsNone(bo.root_refusal(str(self.root), self.forbidden, protected))
+        self.assertIn(str(self.root), seen)
+        self.assertEqual(bo.root_refusal(str(self.root), self.forbidden, lambda p: 1 / 0), bo.Refusal("bad_root"))
 
 
 class StaticTests(unittest.TestCase):
