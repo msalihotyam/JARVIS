@@ -261,7 +261,8 @@ class WiringTest(unittest.TestCase):
         self.assertEqual(src.count("talk_attach_index.AttachIndex("), 1)
         self.assertIn("make_brain(root, self._config, self._attach)", src)
         self.assertIn("attach=self._attach)", src)
-        self.assertIn("build_port(config, root, attachments=attachments)", src)
+        self.assertEqual(src.count("build_port("), 1)  # one brain port: the pinned call is the only one
+        self.assertIn("\n        port = brain_runtime.build_port(config, root, attachments=attachments, out_root=job_sources.out_root)\n", src)
         wire_src = Path(talk_tg_wire.__file__).read_text(encoding="utf-8")
         self.assertIsNone(inspect.signature(talk_tg_wire.build).parameters["attach"].default)
         self.assertEqual(wire_src.count("attach=attach,"), 1)  # Worker(...)
