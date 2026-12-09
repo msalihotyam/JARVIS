@@ -68,7 +68,8 @@ LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "secrets", "threading", "ti
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
-                         "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry", "jarvis.conv_request"}
+                         "jarvis.face.outbox", "jarvis.face.jobs_view", "jarvis.job_registry", "jarvis.conv_request",
+        "jarvis.face.proposals"}
 
 
 def _imports(source: str):
@@ -212,6 +213,9 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module in {"math", "re"} or (module == "collections.abc" and names == {"Mapping"})
     if file_name == "port.py" and module == "jarvis.face":  # FACEPORTGAP3 gap-only: the pane cleaners only
         return names == {"pane_values"}
+    if file_name == "proposals.py":  # REMAININGADD1: the deferred proposal reader and row editor
+        return (module in {"dataclasses", "hashlib", "json", "os", "stat", "threading", "time"} and names == {module}) or (
+            module == "jarvis" and names == {"talk_inbox", "talk_remaining"})
     if file_name == "pane_feed.py":
         return (module in {"os", "dataclasses"} and names == {module}) or (
             module == "jarvis.face" and names == {"cached_source", "pane_values", "remaining"})
@@ -536,8 +540,8 @@ class StaticTests(unittest.TestCase):
         # LOCAL_SERVICE_IMPORTS, FILE_BLOBS_IMPORTS, OUTBOX_IMPORTS).
         own = {"tempfile": {"mic.py", "devices.py", "keystore.py"},
                "threading": {"mic.py", "devices.py", "local_service.py", "cached_source.py", "net_client.py", "service_host.py",
-                             "file_blobs.py", "outbox.py"},
-               "stat": {"mic.py", "board.py"}}
+                             "file_blobs.py", "outbox.py", "proposals.py"},
+               "stat": {"mic.py", "board.py", "proposals.py"}}
         for path in FACE.glob("*.py"):
             if path.name == "net_server.py":  # net_server.py holds its own exact allowance
                 continue

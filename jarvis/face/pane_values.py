@@ -271,3 +271,37 @@ def is_canonical_remaining(value) -> bool:
 def is_canonical_topics(value) -> bool:
     """Check whether topic normalization preserves a plain dict."""
     return _is_canonical(value, topics)
+
+
+_PROPOSAL_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}")
+_MAX_SUMMARY = 16384
+
+
+def proposals(value) -> list:
+    """REMAININGADD1: keep up to five valid {id, summary} proposals in order, the first per id."""
+    try:
+        if type(value) not in (list, tuple):
+            return []
+        kept, seen = [], set()
+        for item in value:
+            fields = _fields(item, {"id", "summary"})
+            if fields is None:
+                continue
+            pid, summary = fields["id"], fields["summary"]
+            if not (type(pid) is str and _PROPOSAL_ID.fullmatch(pid) and _text(summary, _MAX_SUMMARY, 1)) or pid in seen:
+                continue
+            seen.add(pid)
+            kept.append({"id": pid, "summary": summary})
+            if len(kept) == 5:
+                break
+        return kept
+    except Exception:
+        return []
+
+
+def is_canonical_proposals(value) -> bool:
+    """Check whether a proposals list is already in its plain canonical form."""
+    try:
+        return type(value) is list and _same_plain_shape(proposals(value), value)
+    except Exception:
+        return False

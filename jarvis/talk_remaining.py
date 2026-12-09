@@ -4,7 +4,7 @@ write(state_dir, title, rows, now) -> Written(bytes) | Refused(reason); it never
 The target is <state_dir>/remaining.json, written atomically through a
 remaining.json.<hex>.tmp file in the same directory. Text fields are cleaned
 first, then checked; a value over a limit is refused, never cut. The module
-reads no file and deletes nothing but its own temp file.
+reads only its own file (read_rows) and deletes nothing but its own temp file.
 """
 
 import json
@@ -184,3 +184,55 @@ def write(state_dir, title, rows, now):
         return _replace(data, folder)
     except Exception:
         return Refused("io")
+
+
+DEFAULT_TITLE = "Kalanlar"
+
+
+def _pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(key)
+        out[key] = value
+    return out
+
+
+def _no_constant(name):
+    raise ValueError(name)
+
+
+def read_rows(state_dir):
+    """REMAININGADD1: (title, rows) of the current file, strictly; (DEFAULT_TITLE, []) when missing.
+
+    The size cap is checked before parsing; a corrupt, oversized or unknown-key file is
+    Refused("list_corrupt") and is never rewritten. Never raises.
+    """
+    try:
+        folder = _directory(state_dir)
+        if folder is None or isinstance(folder, Refused):
+            return Refused("path")
+        try:
+            with open(Path(folder) / NAME, "rb") as handle:
+                if os.fstat(handle.fileno()).st_size > MAX_BYTES:
+                    return Refused("list_corrupt")
+                data = handle.read(MAX_BYTES + 1)
+        except FileNotFoundError:
+            return DEFAULT_TITLE, []
+        except OSError:
+            return Refused("list_corrupt")
+        if len(data) > MAX_BYTES:
+            return Refused("list_corrupt")
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_no_constant)
+        if type(doc) is not dict or set(doc) != {"v", "title", "updated", "rows"} or type(doc["v"]) is not int or doc["v"] != 1:
+            return Refused("list_corrupt")
+        title, updated, rows = doc["title"], doc["updated"], doc["rows"]
+        if _text(title, "title", 1, 60) != title:
+            return Refused("list_corrupt")
+        if not (type(updated) in (int, float) and math.isfinite(updated) and 0 <= updated <= MAX_NOW):
+            return Refused("list_corrupt")
+        if type(rows) is not list or len(rows) > MAX_ROWS or any(type(r) is not dict or _row(r) != r for r in rows):
+            return Refused("list_corrupt")
+        return title, list(rows)
+    except Exception:
+        return Refused("list_corrupt")

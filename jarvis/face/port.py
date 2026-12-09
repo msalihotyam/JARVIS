@@ -158,6 +158,8 @@ COMMANDS = {
     "conveyor_control": ("action", "slice", "n"),  # FACECONVCTL1: view class, local and remote
     "show_older": (),  # FACECILA4C: view class, local and remote; pages the requesting device only
     "show_newest": (),
+    "remaining_add": ("proposal_id",),  # REMAININGADD1: view class, local and remote
+    "remaining_remove": ("item_id",),
 }
 _TOPIC_CHARS = _ID_CHARS | {":"}
 MAX_TOPIC_ID_CHARS = 64
@@ -240,6 +242,7 @@ class ViewModel(_Record):
         "conveyor_requests",
         "folded",
         "newer",
+        "proposals",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -251,6 +254,7 @@ class ViewModel(_Record):
         "conveyor_requests": (),  # FACECONVCTL1: private, this device's last twenty conveyor requests
         "folded": 0,  # FACECILA4C: rows above this device's paged window; 0 = newest (only a device view sets it)
         "newer": 0,  # FACECILA4D K72: rows below this device's paged window; > 0 = paged, 0 = newest
+        "proposals": (),  # REMAININGADD1: the newest deferred inbox records, () = none
     }
 
     def __init__(self, *args, **kwargs):
@@ -265,9 +269,9 @@ class ViewModel(_Record):
 
 class Command(_Record):
     __slots__ = ("name", "text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id", "topic_id",
-                 "attachment_id", "job_id", "action", "slice", "n")
+                 "attachment_id", "job_id", "action", "slice", "n", "proposal_id", "item_id")
     _defaults = {**dict.fromkeys(("text", "path", "mode", "card_id", "choice", "size", "entry_id", "blob_id")),
-                 "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None}
+                 "topic_id": "", "attachment_id": "", "job_id": "", "action": "", "slice": "", "n": None, "proposal_id": "", "item_id": ""}
 
 
 def clean(value, limit=MAX_TEXT_CHARS, newlines=True):
@@ -409,7 +413,7 @@ def _pane(name, value, normalize, canonical):
 
 def present(entries, status, focus, mode, window, link="unknown", transcripts=(),
             board=None, remaining=None, topics=None, topic_switch=False, recap=False, jobs=None,
-            speech_available=False):
+            speech_available=False, proposals=None):
     """View model of the window's last N entries, or a Refusal. Never raises."""
     try:
         if not (type(entries) is list or type(entries) is tuple):  # identity: `in` uses a metaclass __eq__
@@ -443,7 +447,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
             jobs = None
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
-            open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs,
+            open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)),
         )
     except Exception:
         return Refusal("view model could not be built")
@@ -513,6 +517,10 @@ def _command(command, view, origin):
         return Refusal("unknown_entry")
     if name in ("detach", "attachment_to_phone") and not is_attachment_id(args["attachment_id"]):
         return Refusal("attachment id must be att_ and 16 lowercase hex chars")
+    if name == "remaining_add" and not 0 < len(args["proposal_id"]) <= 64:  # REMAININGADD1: an inbox file stem
+        return Refusal("unknown_proposal")
+    if name == "remaining_remove" and not (len(args["item_id"]) == 16 and set(args["item_id"]) <= set("0123456789abcdef")):
+        return Refusal("unknown_item")
     if name == "card_tap":
         if args["choice"] not in CHOICES:
             return Refusal("unknown card choice")
@@ -629,3 +637,8 @@ def is_canonical_conveyor_requests(value):
         return True
     except Exception:
         return False
+
+
+def is_canonical_proposals(value) -> bool:
+    """REMAININGADD1: a ViewModel.proposals tuple in canonical form."""
+    return type(value) is tuple and pane_values.is_canonical_proposals(list(value))

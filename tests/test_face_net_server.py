@@ -517,7 +517,7 @@ class PeerMapTests(unittest.TestCase):
         self.assertEqual(net_server.REMOTE_COMMANDS, frozenset({
             "send_text", "stop_job", "set_mode", "talk_start", "talk_stop", "talk_cancel", "transcript_clear",
             "attach_blob", "detach", "attachment_to_phone", "speak_request", "speak_stop", "conveyor_control",
-            "show_older", "show_newest"}))
+            "show_older", "show_newest", "remaining_add", "remaining_remove"}))
 
     def test_hostile_peer_strings_stay_bounded(self):
         h = Harness(self, max_peers=4)

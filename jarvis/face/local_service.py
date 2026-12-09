@@ -23,6 +23,7 @@ import jarvis.face.board_src as board_src
 import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
+import jarvis.face.proposals as face_proposals
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
@@ -77,7 +78,8 @@ def default_feed(root, clock, focus=None):
     try:
         pano, talk = Path(root) / "build" / "pano", Path(root) / "talk"
         feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
-                              talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock)
+                              talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock,
+                                     proposals_load=lambda: face_proposals.newest(talk / "inbox"), inbox_dir=talk / "inbox")
         return feed if type(feed) is pane_feed.Feed else None
     except Exception:  # a bad root or a raising source factory: no feed, the service still starts
         return None
@@ -559,6 +561,8 @@ class LocalService:
             return self._to_phone(result, LOCAL_DEVICE if device == "" or device is None else device)
         if result.name in ("show_older", "show_newest"):
             return self._page(result, device)
+        if result.name in ("remaining_add", "remaining_remove"):
+            return self._remaining_edit(result)
         return self._refuse(Refusal("not_available"))  # recap too: no summary producer on main
 
     def _speak_request(self, command, device, shown):
@@ -924,6 +928,37 @@ class LocalService:
         self._count("refusals")
         return refusal
 
+    def _remaining_edit(self, command):
+        """REMAININGADD1: a view-class edit of remaining.json; the pane refreshes at once.
+
+        Single writer: proposals._WRITE_LOCK (taken before _vlock, never inside it).
+        """
+        feed = self._feed
+        if getattr(feed, "state_dir", None) is None or getattr(feed, "inbox_dir", None) is None:
+            return self._refuse(Refusal("not_available"))
+        now = self._wall() if callable(self._wall) else None
+        if command.name == "remaining_add":
+            with self._vlock:
+                listed = any(p.get("id") == command.proposal_id for p in ((self._pane or {}).get("proposals") or ()))
+            got = face_proposals.summary_of(feed.inbox_dir, command.proposal_id)
+            if not isinstance(got, face_proposals.Refused):
+                got = face_proposals.add(feed.state_dir, got, now) if listed else face_proposals.Refused("unknown_proposal")
+        else:
+            got = face_proposals.remove(feed.state_dir, command.item_id, now)
+        if isinstance(got, face_proposals.Refused):
+            return self._refuse(Refusal(got.reason))
+        try:
+            feed.reload_remaining()
+            snap = feed.snapshot()
+            if type(snap) is dict and set(snap) - {"proposals"} == PANE_KEYS:
+                with self._vlock:
+                    self._pane = snap
+                    vm = self._rebuild()
+                self._draw(vm)
+        except Exception:
+            pass  # the next feed poll redraws the pane
+        return command
+
     def _count(self, name, exc=None):
         with self._count_lock:  # senders and the worker both count
             self._counts[name] += 1
@@ -979,7 +1014,7 @@ class LocalService:
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
         return present(entries, {"ring": ring}, None, self._mode, self._window, link=link,
-                       board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"),
+                       board=pane.get("board"), remaining=pane.get("remaining"), topics=pane.get("topics"), proposals=pane.get("proposals"),
                        topic_switch=self._focus is not None, recap=False, jobs=self._job_pane(),
                        speech_available=self._speaker is not None)  # FACESPEAKBIND1A: shared, not private
 
@@ -1043,7 +1078,7 @@ class LocalService:
             self._fed_at = now
             self._feed_count("polls")
             snap = self._feed.snapshot()
-            if type(snap) is not dict or set(snap) != PANE_KEYS:
+            if type(snap) is not dict or set(snap) - {"proposals"} != PANE_KEYS:
                 raise ValueError("pane snapshot")
             if snap == self._pane:
                 return

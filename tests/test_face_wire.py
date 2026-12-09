@@ -220,7 +220,8 @@ class CommandTests(WireCase):
     def test_every_command_round_trips(self) -> None:
         values = {"text": "merhaba", "path": "C:\\x\\y.txt", "mode": "yazili", "card_id": "card-1", "choice": "reject",
                   "size": "large", "entry_id": 3, "blob_id": "0" * 32, "topic_id": "t1",
-                  "attachment_id": "att_" + "0" * 16, "job_id": "j1", "action": "set_lanes", "slice": "", "n": 3}
+                  "attachment_id": "att_" + "0" * 16, "job_id": "j1", "action": "set_lanes", "slice": "", "n": 3,
+                  "proposal_id": "rec-1", "item_id": "0" * 16}
         for name, fields in port.COMMANDS.items():
             command = port.Command(name, **{f: values[f] for f in fields})
             out = wire.encode_command(command)

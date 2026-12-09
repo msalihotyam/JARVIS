@@ -16,13 +16,28 @@ class Feed:
     _board: cached_source.Cached
     _topics: cached_source.Cached
     _remaining: cached_source.Cached
+    _proposals: object = None  # REMAININGADD1: a Cached of {"items": [...]}, or None
+    inbox_dir: object = None
+    state_dir: object = None
 
     def snapshot(self) -> dict:
-        return {
+        out = {
             "board": pane_values.board(self._board.get()),
             "remaining": pane_values.remaining(self._remaining.get().get("doc")),
             "topics": pane_values.topics(self._topics.get()),
         }
+        if self._proposals is not None:
+            items = pane_values.proposals(self._proposals.get().get("items"))
+            if items:
+                out["proposals"] = items  # REMAININGADD1: present only when non-empty
+        return out
+
+    def reload_remaining(self):
+        """REMAININGADD1: the next snapshot rereads remaining.json (after a view edit)."""
+        try:
+            self._remaining._last_attempt = None
+        except Exception:
+            pass
 
     def counters(self) -> dict:
         counts = {}
@@ -38,7 +53,7 @@ def _load_mapping(load):
     return dict(value) if hasattr(value, "keys") else value
 
 
-def make(board_load, topics_load, state_dir, clock) -> Feed | Refused:
+def make(board_load, topics_load, state_dir, clock, proposals_load=None, inbox_dir=None) -> Feed | Refused:
     """Build the feeder without reading its sources."""
     try:
         if not (callable(board_load) and callable(topics_load) and callable(clock)
@@ -55,8 +70,15 @@ def make(board_load, topics_load, state_dir, clock) -> Feed | Refused:
         topics_cache = cached_source.make(lambda: _load_mapping(topics_load), clock, 5,
                                           {"group": "", "topics": []}, max_age=300)
         remaining_cache = cached_source.make(load_remaining, clock, 10, {"doc": None})
-        if all(isinstance(cache, cached_source.Cached) for cache in (board_cache, topics_cache, remaining_cache)):
-            return Feed(board_cache, topics_cache, remaining_cache)
+        caches = [board_cache, topics_cache, remaining_cache]
+        proposals_cache = None
+        if proposals_load is not None:  # REMAININGADD1: the deferred inbox proposals
+            if not callable(proposals_load):
+                return Refused("argument")
+            proposals_cache = cached_source.make(lambda: {"items": proposals_load()}, clock, 5, {"items": []})
+            caches.append(proposals_cache)
+        if all(isinstance(cache, cached_source.Cached) for cache in caches):
+            return Feed(board_cache, topics_cache, remaining_cache, proposals_cache, inbox_dir, state_dir)
     except Exception:
         pass
     return Refused("argument")
