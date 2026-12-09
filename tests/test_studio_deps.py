@@ -296,13 +296,19 @@ class IsolationTests(unittest.TestCase):
         for word in ("subprocess", "pip", "socket", "urllib", "import_module", "__import__", "open(", "jarvis.db"):
             self.assertNotIn(word, src)
 
-    def test_nothing_in_app_imports_it_yet(self):
-        users = [
-            str(p.relative_to(ROOT))
+    def test_only_the_producers_use_it(self):
+        users = sorted(
+            p.relative_to(ROOT).as_posix()
             for p in (ROOT / "jarvis").rglob("*.py")
-            if p.name != "studio_deps.py" and "studio_deps" in p.read_text(encoding="utf-8", errors="replace")
+            if p != ROOT / "jarvis" / "studio_deps.py" and "studio_deps" in p.read_text(encoding="utf-8", errors="replace")
+        )
+        producers = {"jarvis/studio_docx.py", "jarvis/studio_xlsx.py", "jarvis/studio_pptx.py", "jarvis/studio_pdf.py"}
+        self.assertLessEqual(set(users), producers, users)
+        forbidden = [
+            u for u in users
+            if u.endswith("/service_host.py") or "/face_shell/" in u or "/face/" in u or u.split("/")[-1].startswith("talk_")
         ]
-        self.assertEqual(users, [])
+        self.assertEqual(forbidden, [])
 
 
 if __name__ == "__main__":
