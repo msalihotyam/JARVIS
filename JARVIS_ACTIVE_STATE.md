@@ -1,31 +1,35 @@
 # JARVIS Active State
 
-Snapshot of NOW (runbook "Active state file"); STATEDOCS 2026-10-18.
+Snapshot of NOW (runbook "Active state file"); last refreshed at main
+53d80bf87b75ab5b7e456b7328d5c0a367c67af0 (STATEDOCS2, 2026-12-09).
 
 ## PROJECT STATE
 
-Active: V2.1 close and V2.2 close in parallel; V2.4 Step 0 started (V24S0
-PASS a400ca9: ~20 slices, est. 18-26, plan `build/reports/V24S0-plan.md`).
-V2.0 closed 2026-10-13. V2.1+V2.2 ship as one release: the release lane opens
-once INT56 is green and on origin, then 2-3 days dogfood with skills on
-(Salih 2026-10-17). Roadmap: `JARVIS_V2PLUS_ROADMAP_AND_DECISIONS.md`.
+Main = origin/main = 53d80bf (INT-TRAIN420). The last 20 commits on main
+(`git log -20 --oneline`) are conveyor lanes and their review fixes:
+POLISHC5/FIX (brain CLI starts suspended, is assigned to the job, then
+resumed), N1GUARD1/FIX/FIX2/FIXCI (service_host import closure guard),
+CIBRANCHRE1, SVCLAUNCH1/FIX/FIXCI2 (face launcher), DICTHIDE1/FIX (the
+conversation stays visible in every dictation state), N5DORAGATE1-PS,
+N3PIN1/FIX (service_host reaches no computer-use executor),
+FACEEXPORT1/FIX/FIX2/FIX3 (export answer and table from the local window).
+Roadmap: `JARVIS_V2PLUS_ROADMAP_AND_DECISIONS.md`; whether it is current:
+emin değilim (not read for this refresh).
 
-INT chain: INT49G 5793ebd (CI green, Ran 908 OK) → INT55 93ef714 (FLOWFIX)
-→ INT53 cd7aa82 (13 picks) → INT54: CDXINT54C BLOCKED A1 → SKSIMASK PASS
-acdcd58 → SKSIMASK4B → SKDRAFTFIT/2/3 → CDXINT54I PASS → INT54R2 353cbe2
-(Ran 5184 OK) = origin/main. Local main ea29fc7 = INTCONV2 (conveyor +
-TESTINFRA): INTCONV2R BLOCKED on 5 UI tests red also on base (O27
-known-red, root cause lane UIRED5); INTCONV2P CI_PENDING on `ci/intconv2`.
-Queued: INT57 (docs + watchdog + FLOWUSAGE 121861e), INT58 (DFHOVER 119da76,
-DFRESUME, DFPAUSE 20ae99a, DFPAUSEFIX/2, CDXDFPAUSEC), INT59.
+Delivery path: the conveyor (`scripts/conveyor.py`, runtime `build/conveyor/`,
+RUNBOOK "Konveyor"). Lanes work in their own worktrees and commit only to
+their branch; integration lanes (INT<n> / INT-TRAIN<n>) cherry-pick finished
+lanes onto a candidate, push only `ci/*` and GitHub CI runs the full suite
+(LANE_RULES I1-I7). `main` is pushed only by the conveyor's two-key gate
+(key 1 = orchestrator approval file `build/approvals/push-<sha>`, key 2 =
+the deterministic checks; RUNBOOK "Auto-push of main (two keys)"). Lane
+events reach Salih through the pager (ntfy; RUNBOOK "Attention and pager").
 
 ## Open items
 
-- V2.1 hardening wave: V21HARD1 PASS d07bc10 accepted; V21HARD2 PASS
-  6cf3879 (items 5-7 → V21HARD2B) and V21HARD3 PASS 70a3580 (→ V21HARD3W,
-  writer-side key block) both go into INT59; FGT (F-gt) not done.
-- V2.2 INT54 landed (origin 353cbe2); left: joint release + dogfood.
-- MEMEVAL3 PASS 4037591 (OR-merge ADOPT), not integrated; no embeddings call.
+- Live status is not kept in this file: read the "JARVIS Pano" artifact
+  (link below). `build/orch/ROUND_TODO.md` is the orchestrator's own round
+  list, not a bootstrap source for interactive sessions.
 
 ## Decisions / external / backlog
 
@@ -70,8 +74,11 @@ DFRESUME, DFPAUSE 20ae99a, DFPAUSEFIX/2, CDXDFPAUSEC), INT59.
   `scripts/test_parallel.py` reruns every listed `module.Class.test` id itself; rule D
   for whole-module entries is applied by hand.
 - Push: `main` only via the conveyor two-key gate; `ci/*` standing-authorized
-  (RUNBOOK "Push"). Pace up to 8 lanes (Salih 2026-10-18 12:20); O23 quota
-  stop at 90%; O28 no local full suite in INT prompts. Board: "JARVIS Pano"
+  (RUNBOOK "Push"). Pace lives in `build/conveyor/pace.json` (re-read every
+  pass; RUNBOOK "Konveyor"); at this refresh: `mode` full_burn, `max_lanes` 8,
+  `lanes_present`/`lanes_away` 8, `reset_alert_pct` 90, `full_burn_limit_pct`
+  95, `codex_max` 4, `jules_max` 0. No local full suite in integration lanes
+  (LANE_RULES I1; GitHub CI runs it). Board: "JARVIS Pano"
   (https://claude.ai/artifact/LboCEVPnvVb9QapsNbD8GZ).
 - Rollback/safety: `1.0.0-df463a5` active, `1.0.0-3d6400b` rollback; backups
   `%USERPROFILE%\JARVIS-backups`; `SCHEMA_VERSION` stays 10; dashboard WIP in
@@ -79,6 +86,7 @@ DFRESUME, DFPAUSE 20ae99a, DFPAUSEFIX/2, CDXDFPAUSEC), INT59.
 
 ## Next action (in order)
 
-INTCONV2P CI → push ea29fc7; INT57; INT58; V21HARD2B + V21HARD3W → INT59;
-FGT; CDXINT56 → INT56 (with GMAILMOVE) → release lane; V2.4 after Step 0.
-DFCOREA (`build/conveyor/hold/`) postponed: near quota renewal, else last.
+The order is set by the orchestrator and the conveyor, not by this file: read
+the "JARVIS Pano" artifact and the pager's attention list before starting.
+Which lanes are queued or running at this refresh: emin değilim (not read
+from git or repo files for this refresh).

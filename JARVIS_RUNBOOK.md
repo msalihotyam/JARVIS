@@ -2,8 +2,8 @@
 
 Canonical operating rules for driving JARVIS development with Claude Code
 workers. This file is procedure, not architecture — see `ARCHITECTURE.md` and
-`PROJECT_CONTEXT.md` for that, and `dev/dashboard/UPDATE.md` for the dashboard
-contract.
+`PROJECT_CONTEXT.md` for that. The old dashboard is retired (see
+"Dashboard").
 
 **Precedence:** the newest explicit decision from Salih overrides any older
 text in this runbook. When that happens, this file must be updated to reflect
@@ -1180,17 +1180,10 @@ that release, is a separate explicit decision.
 
 **Retired (Salih 2026-10-06):** the old dashboard is unused; its WIP is
 parked in git stash "Salih dashboard WIP (2026-09-12), parked 2026-10-06".
-Do not update or stage `dev/dashboard/*`. The rules below describe the
-retired tool and stay only for reference.
-
-Update `dev/dashboard/status.json` only after the accepted work is canonical
-on main. See `dev/dashboard/UPDATE.md` for the full contract (percentages are
-computed by the renderer, never written by hand). Also:
-
-- Keep dashboard summaries short and human-facing.
-- Do not change roadmap weights or progress rules unless explicitly told to.
-- After a canonical milestone update, commit the resulting tracked
-  `status.json` change in a small dev-tooling commit so main is clean again.
+Dashboard retired: do not update or stage `dev/dashboard/*`, and no step
+in this runbook updates it. Live status is the "JARVIS Pano" artifact
+(`JARVIS_ACTIVE_STATE.md` links it); delivery is the conveyor (see
+"Konveyor").
 
 ## Worktree lifecycle — HARD RULE
 
