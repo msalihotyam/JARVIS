@@ -169,11 +169,22 @@ def adapter(config, service_root, attachments=None):
                           ensure_ascii=False) + "\n"
         # shortcut: communicate buffers stdout and stderr unbounded; max_output_bytes is checked only after
         # exit. Read stdout with a cap and send stderr to DEVNULL when a chatty CLI makes memory matter.
+        # POLISHC5: started suspended so no child the CLI starts can run before the job holds it.
+        suspended = owned_process.ownership_is_available()
         proc = subprocess.Popen(  # nosec B603 - list argv from brain_session.build, no shell
             list(command.argv), cwd=str(command.cwd), env=command.env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+            creationflags=owned_process._CREATE_SUSPENDED if suspended else 0,
         )
         job = _job_for(proc)  # BRAINJOB1: a hard kill of this process still ends the CLI tree; None: runs as before
+        if suspended and not _resume(proc):  # resumed exactly once, job or not; never left suspended
+            proc.kill()
+            _close_job(job)
+            try:
+                proc.communicate(timeout=KILL_SECONDS)
+            except Exception:  # noqa: BLE001, S110 - the call fails closed below either way  # nosec B110
+                pass
+            raise RuntimeError("brain CLI could not be resumed")  # BrainPort maps this to runner_failed
         with guard:
             live["proc"], live["cancelled"] = proc, False
         try:
@@ -233,8 +244,7 @@ def _wait(proc, data, timeout):
 def _job_for(proc):
     """A kill-on-close job holding proc, the way work_checks._spawn_owned builds one; None when there is no job
     (not Windows, create, limit or assign failed): the call then runs as before and _end_tree still ends it.
-    shortcut: the CLI runs a few ms before it is assigned, so a child it starts at once escapes the job; start it
-    suspended and resume it after the assign when a CLI spawns that fast. Never raises."""
+    proc starts suspended, so it is in the job before it runs any code (POLISHC5). Never raises."""
     handle = getattr(proc, "_handle", None)  # Popen's process handle on Windows
     if handle is None or not owned_process.ownership_is_available():
         return None
@@ -254,6 +264,52 @@ def _job_for(proc):
         pass
     _close_job(job)
     return None
+
+
+def _resume(proc):
+    """Resumes proc, started suspended, through its one thread; False when that fails. Never raises.
+    Popen keeps no thread handle, so the thread is found by a kernel32 thread snapshot of proc.pid."""
+    snap = thread = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):  # THREADENTRY32
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ThreadID", wintypes.DWORD),
+                        ("th32OwnerProcessID", wintypes.DWORD), ("tpBasePri", wintypes.LONG),
+                        ("tpDeltaPri", wintypes.LONG), ("dwFlags", wintypes.DWORD)]
+
+        k32 = owned_process._kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Thread32First.argtypes = k32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
+        k32.Thread32First.restype = k32.Thread32Next.restype = wintypes.BOOL
+        k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.OpenThread.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+        if snap in (None, ctypes.c_void_p(-1).value):
+            snap = None
+            return False
+        entry, tids = Entry(), []
+        entry.dwSize = ctypes.sizeof(Entry)
+        more = k32.Thread32First(wintypes.HANDLE(snap), ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == proc.pid:
+                tids.append(entry.th32ThreadID)
+            more = k32.Thread32Next(wintypes.HANDLE(snap), ctypes.byref(entry))
+        if len(tids) != 1:  # a process started suspended has its main thread only
+            return False
+        thread = k32.OpenThread(0x2, False, tids[0])  # THREAD_SUSPEND_RESUME
+        return bool(thread) and k32.ResumeThread(wintypes.HANDLE(thread)) != owned_process._RESUME_FAILED
+    except Exception:  # noqa: BLE001 - not resumed: the caller kills it
+        return False
+    finally:
+        for handle in (thread, snap):
+            try:
+                if handle:
+                    owned_process._kernel32.CloseHandle(wintypes.HANDLE(handle))
+            except Exception:  # noqa: BLE001, S110 - a handle left open ends with this process  # nosec B110
+                pass
 
 
 def _close_job(job):

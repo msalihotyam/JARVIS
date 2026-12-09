@@ -36,6 +36,9 @@ def result_line(text="cevap", **over):
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+REAL_RESUME = br._resume
+
+
 class FakeProc:
     """Popen stand-in: the first communicate is the old fake run; taskkill (args None) just ends."""
     pid = 4242
@@ -95,6 +98,17 @@ class Base(unittest.TestCase):
         self.calls = []
         self.outcome = (0, result_line())
         self.kills, self.procs, self.during, self.after, self.launch_error = [], [], None, None, None
+        # POLISHC5: a FakeProc has no thread to resume; a real process still goes through the real _resume.
+        self.resumes, self.resume_ok = [], True
+        resume = mock.patch.object(br, "_resume", side_effect=self.fake_resume)
+        resume.start()
+        self.addCleanup(resume.stop)
+
+    def fake_resume(self, proc):
+        if not isinstance(proc, FakeProc):
+            return REAL_RESUME(proc)
+        self.resumes.append(proc)
+        return self.resume_ok
 
     def config(self, **over):
         with mock.patch.object(br.shutil, "which", return_value=self.cli):
@@ -680,7 +694,8 @@ class CancelTest(Base):
             if str(argv[0]).lower().endswith("taskkill.exe"):
                 return real(argv, **kwargs)
             return real([sys.executable, "-I", "-c", CHILD, str(pids)], cwd=kwargs["cwd"], env=kwargs["env"],
-                        stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"])
+                        stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                        creationflags=kwargs.get("creationflags", 0))  # POLISHC5: started suspended as live
         runner, argv_for = self.adapter()
         argv = argv_for(None, None)
         with tempfile.TemporaryDirectory() as scratch, mock.patch.object(br.subprocess, "Popen", side_effect=popen):
@@ -857,7 +872,7 @@ class JobTest(Base):
                 if self.kills:
                     self.assertEqual(self.kills[0][1:], ["/F", "/T", "/PID", str(FakeProc.pid)])
 
-    def test_cli_argv_and_env_are_as_before(self):  # GİRDİ SÖZLEŞMESİ: no new arg, no creationflags
+    def test_cli_argv_and_env_are_as_before(self):  # GİRDİ SÖZLEŞMESİ: no new arg; POLISHC5 adds creationflags only
         seen = []
         for available in (False, True):  # no job, then a job: the CLI launch is the same
             runner, argv_for = self.adapter()
@@ -866,11 +881,13 @@ class JobTest(Base):
             self.assertEqual(self.procs[-1].args, list(self.argv))
             seen.append((self.procs[-1].args, self.procs[-1].kwargs, bool(kernel.log)))
         (argv0, kwargs0, job0), (argv1, kwargs1, job1) = seen
-        self.assertEqual((len(argv0), kwargs0, job0, job1), (len(argv1), kwargs1, False, True))
+        self.assertEqual((len(argv0), kwargs0, job0, job1),
+                         (len(argv1), {**kwargs1, "creationflags": 0}, False, True))
         changed = [(a, b) for a, b in zip(argv0, argv1) if a != b]  # only the per-call record file name differs
         self.assertEqual(len(changed), 1)
         self.assertTrue(all(".jsonl" in a and ".jsonl" in b for a, b in changed), changed)
-        self.assertEqual(set(kwargs1), {"cwd", "env", "stdin", "stdout", "stderr", "shell"})
+        self.assertEqual(set(kwargs1), {"cwd", "env", "stdin", "stdout", "stderr", "shell", "creationflags"})
+        self.assertEqual(kwargs1["creationflags"], br.owned_process._CREATE_SUSPENDED)  # 0x4, nothing else
 
     def test_hostile_kernel_answers_never_break_the_call(self):  # outer boundary: whatever kernel32 hands back
         def check(value):
@@ -905,7 +922,7 @@ class JobTest(Base):
                 return real(argv, **kwargs)
             return real([sys.executable, "-I", "-c", DETACHING_CLI, str(pids), result_line().decode()],
                         cwd=kwargs["cwd"], env=kwargs["env"], stdin=kwargs["stdin"], stdout=kwargs["stdout"],
-                        stderr=kwargs["stderr"])
+                        stderr=kwargs["stderr"], creationflags=kwargs.get("creationflags", 0))
 
         def close(job):
             seen.append((job is not None, alive(grandchild())))  # the CLI is done; the grandchild still runs
@@ -919,10 +936,101 @@ class JobTest(Base):
                 self.assertEqual(runner(argv_for(None, None), stdin=b"soru", timeout=60)[:2], (0, b"cevap"))
                 self.assertEqual(seen, [(True, True)])
                 self.assertTrue(gone(grandchild()))
-            finally:
+            finally:  # POLISHC5 F2: the cleanup runs after the test, once Popen is no longer patched
                 if pids.is_file() and alive(grandchild()):
-                    subprocess.run(["taskkill", "/F", "/PID", str(grandchild())], capture_output=True, check=False)
+                    self.addCleanup(end_pid, grandchild())
         self.assertEqual(self.kills, [])  # the job ended it, not the taskkill tree end
+
+    def test_grandchild_started_at_once_dies_on_a_hard_kill(self):  # POLISHC5 acceptance 1 (Windows)
+        if sys.platform != "win32":  # no skip: off Windows there is no job and nothing is created
+            self.assertIsNone(br._job_for(SimpleNamespace(_handle=1)))
+            return
+        real, real_job_for, jobs, closes, out = subprocess.Popen, br._job_for, [], [], []
+
+        def popen(argv, **kwargs):  # CHILD starts its grandchild as its first statement, then sleeps
+            return real([sys.executable, "-I", "-c", CHILD, str(pids)], cwd=kwargs["cwd"], env=kwargs["env"],
+                        stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                        creationflags=kwargs.get("creationflags", 0))
+
+        def job_for(proc):
+            jobs.append(real_job_for(proc))
+            return jobs[-1]
+        runner, argv_for = self.adapter()
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.object(br.subprocess, "Popen", side_effect=popen), \
+                mock.patch.object(br, "_job_for", side_effect=job_for), \
+                mock.patch.object(br, "_close_job", side_effect=closes.append):  # a hard kill: the runner never closes
+            pids = Path(scratch, "pids")
+            worker = threading.Thread(target=lambda: out.append(runner(argv_for(None, None), b"soru", 60)))
+            worker.start()
+            try:
+                for _ in range(600):  # bounded poll: 30 s
+                    if pids.is_file() or not worker.is_alive():
+                        break
+                    threading.Event().wait(0.05)
+                self.assertTrue(pids.is_file(), out)
+                cli, grandchild = map(int, pids.read_text(encoding="ascii").split())
+                self.assertTrue(alive(grandchild))
+                self.assertEqual(len(jobs), 1)
+                self.assertTrue(jobs[0])
+                REAL_CLOSE_JOB(jobs[0])  # the service dies: the OS closes its job handle
+                self.assertTrue(gone(cli))
+                self.assertTrue(gone(grandchild))
+                worker.join(30)
+                self.assertFalse(worker.is_alive())
+            finally:
+                if pids.is_file():
+                    for pid in map(int, pids.read_text(encoding="ascii").split()):
+                        if alive(pid):
+                            self.addCleanup(end_pid, pid)
+        self.assertEqual(closes, jobs)  # the runner's own close was the patched no-op, once
+        self.assertEqual(self.kills, [])
+
+    def test_assign_failure_still_resumes_once(self):  # POLISHC5 acceptance 2
+        runner, argv_for = self.adapter()
+        self.assertEqual(self.run_once(runner, argv_for, FakeKernel(assign_ok=False)),
+                         (0, b"cevap", None, False, result_line()))
+        self.assertEqual(self.resumes, self.procs)
+        self.assertEqual(len(self.resumes), 1)
+        self.kills, self.procs, self.resumes = [], [], []
+        self.outcome = subprocess.TimeoutExpired(["claude"], 5)
+        with self.assertRaises(TimeoutError):
+            self.run_once(runner, argv_for, FakeKernel(assign_ok=False))
+        self.assertEqual((len(self.resumes), self.procs[0].killed), (1, 1))  # ended through _end_tree as today
+        self.assertEqual(len(self.kills), int(sys.platform == "win32"))
+
+    def test_resume_failure_kills_and_fails_closed(self):  # POLISHC5 acceptance 3
+        runner, argv_for = self.adapter()
+        kernel, self.resume_ok = FakeKernel(), False
+        with self.assertRaises(RuntimeError):
+            self.run_once(runner, argv_for, kernel)
+        proc = self.procs[0]
+        self.assertEqual((self.resumes, proc.killed, proc.reaps), ([proc], 1, []))
+        self.assertEqual([kwargs["input"] for _argv, kwargs in self.calls], [None])  # the packet never went in
+        self.assertEqual(self.calls[0][1]["timeout"], br.KILL_SECONDS)  # one bounded reap
+        self.assertEqual(kernel.log, self.joined() + [("close", 77)])  # the job closed once
+        self.assertFalse(runner.cancel())  # never registered as the live call
+        self.resumes, self.procs = [], []
+        with mock.patch.object(br.owned_process, "ownership_is_available", return_value=True):
+            failure = self.port().ask(PACKET)
+        self.assertIs(type(failure), brain_port.Failure, failure)
+        self.assertEqual(failure.code, "runner_failed")
+        self.assertEqual(self.procs[0].killed, 1)
+
+    def test_resume_never_raises(self):
+        def check(pid):
+            self.assertIs(REAL_RESUME(SimpleNamespace(pid=pid)), False)  # no such single suspended thread
+        each(self, (*HOSTILE_TEXT, None, -1, 0, 2 ** 70, 1.5, object()), check)
+        self.assertIs(REAL_RESUME(SimpleNamespace()), False)
+        with mock.patch.object(br.owned_process, "_kernel32", FakeKernel(), create=True):
+            self.assertIs(REAL_RESUME(SimpleNamespace(pid=1)), False)
+
+
+REAL_CLOSE_JOB = br._close_job
+
+
+def end_pid(pid):
+    """Test cleanup: ends a process a failed test left behind (Popen is no longer patched here)."""
+    subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
 
 
 class GuardTest(unittest.TestCase):
