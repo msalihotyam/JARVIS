@@ -960,7 +960,9 @@ class FaceView(QObject):
             return self._step("talk_toggle", source)
         try:
             if self._dict.available(self._dict_service):
-                speaking, before = self._speaking, self._dict.composer_state()
+                # TTSBARGE1FIX2 F2: an active player job (also between chunks), not only an audible chunk
+                speaking = getattr(self._player, "state", None) in (speak_player.BUFFERING, speak_player.PLAYING)
+                before = self._dict.composer_state()
                 self._dict.toggle(source)
                 if speaking and before is None and self._dict.composer_state() == "listening":
                     self.stopSpeaking()  # TTSBARGE1FIX F1: a press that started dictation stops reading aloud

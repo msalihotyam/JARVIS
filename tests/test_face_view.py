@@ -15,7 +15,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"  # forced: an inherited xcb on a hea
 from PySide6.QtCore import Property, QObject, QPersistentModelIndex, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import pair_form, port, status_word, tokens, view  # noqa: E402
+from jarvis.face import pair_form, port, speak_player, status_word, tokens, view  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 APP = QGuiApplication.instance() or QGuiApplication([])
@@ -1454,6 +1454,28 @@ class TalkBargeTest(unittest.TestCase):  # TTSBARGE1FIX F1: a Konuş press that 
         face.talkToggle("button")
         self.assertEqual(face.composer["state"], "listening")
         self.assertEqual(self.stops(), [])  # stopSpeaking's own gate: no speak_stop when the flag is off
+
+    def test_start_press_while_buffering_sends_one_speak_stop(self):  # TTSBARGE1FIX2 F2
+        for mode in ("local", "remote"):
+            with self.subTest(mode=mode):
+                face, _ = self.window(mode)
+                face._play("chunk_done", face._player.job_id, 0)  # chunk 0 played, chunk 1 not ready yet
+                self.assertEqual(face._player.state, speak_player.BUFFERING)
+                self.assertFalse(face.speaking)
+                face.talkToggle("button")
+                self.assertEqual(face.composer["state"], "listening")
+                self.assertEqual(self.stops(), [{"name": "speak_stop"}])
+                self.assertEqual(face._player.state, speak_player.STOPPED)
+
+    def test_negative_start_press_while_idle_or_stopped_sends_no_speak_stop(self):  # TTSBARGE1FIX2 F2
+        for state in (speak_player.IDLE, speak_player.STOPPED):
+            with self.subTest(state=state):
+                face, _ = self.window()
+                face._player.state = state  # nothing queued to play
+                face._speaking = True  # even a stale speaking flag: the gate reads the player
+                face.talkToggle("button")
+                self.assertEqual(face.composer["state"], "listening")
+                self.assertEqual(self.stops(), [])
 
 
 if __name__ == "__main__":

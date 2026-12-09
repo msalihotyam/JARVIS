@@ -1,7 +1,8 @@
 {"version": 1, "classes": {
   "tests.test_tts_barge.SpeakerStopAllTests": 1.0,
   "tests.test_tts_barge.ServiceBargeTests": 3.0,
-  "tests.test_tts_barge.HostBargeTests": 2.0,
+  "tests.test_tts_barge.HostBargeTests": 3.0,
+  "tests.test_tts_barge.PhoneBargeTests": 1.0,
   "tests.test_tts_barge.SurfaceTests": 1.0,
   "tests.test_face_view.TalkBargeTest": 1.0
 }}

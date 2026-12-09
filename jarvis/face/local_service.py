@@ -614,6 +614,10 @@ class LocalService:
                 job = self._speech.pop(device, None)
                 old = self._private.get(device, {}).get("speech") or {}
                 self._set_speech(device, job, "stopped", old.get("ready", 0), None)
+            for device, layer in list(self._private.items()):  # TTSBARGE1FIX2 F1: "done" = window still playing
+                old = layer.get("speech") if type(layer) is dict else None
+                if type(old) is dict and old.get("state") in ("running", "done"):
+                    self._set_speech(device, old.get("job"), "stopped", old.get("ready", 0), None)
 
     def _conveyor_control(self, command, device, shown):
         """FACECONVCTL1: one conveyor request for this device through the request
@@ -1092,7 +1096,7 @@ class _Taking:
 
     def __init__(self, service):
         self._s = service
-        self._phone = set()  # TTSBARGE1: phone ids that already stopped reading aloud (an unacked item comes back)
+        self._phone = {}  # TTSBARGE1: phone ids that already stopped reading aloud (an unacked item comes back)
 
     def take(self, limit):
         got = self._s._inbox.take(limit)
@@ -1102,15 +1106,19 @@ class _Taking:
         return [self._gate(item) for item in got] if type(got) is list else got
 
     def _new_phone(self, items):
-        """True when a phone item ("tg.<digits>"; PC ids are escaped by the merged inbox) is seen first."""
+        """True when a phone text item ("tg.<digits>"; PC ids are escaped by the merged inbox) is seen first.
+        TTSBARGE1FIX2 F3: only a non-empty text turn counts here, not the upstream builder's promise."""
         new = False
         for item in items:
-            ident = item.get("id") if type(item) is dict else None
+            if type(item) is not dict or item.get("kind") != "text" or type(item.get("text")) is not str \
+                    or not item["text"].strip():
+                continue
+            ident = item.get("id")
             if type(ident) is str and ident[:3] == "tg." and ident[3:].isascii() and ident[3:].isdigit() \
                     and ident not in self._phone:
-                if len(self._phone) >= 256:
-                    self._phone.clear()  # shortcut: an old id may barge once more after 256 phone turns
-                self._phone.add(ident)
+                if len(self._phone) >= 256:  # F4: forget the oldest id only (insertion order), never the recent ones
+                    del self._phone[next(iter(self._phone))]
+                self._phone[ident] = None
                 new = True
         return new
 

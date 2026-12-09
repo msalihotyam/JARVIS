@@ -258,6 +258,87 @@ class HostBargeTests(unittest.TestCase):
     def test_remote_reading_stopped_by_phone_message(self):  # acceptance 1: phone
         self.barge("R", self.phone.push, "T01")
 
+    def barge_done(self, reader, act, token):
+        """TTSBARGE1FIX2 F1: every chunk is synthesized (speech "done", the window still plays its buffered
+        chunks) when the new input lands: the reader's window must still be told "stopped"."""
+        race = self.race
+        self.gate.set()  # the engine never blocks: the pump finishes the whole job
+        (self.local_send if reader == "L" else self.remote_send)(race.question(reader, 0))
+        mine = f"a-{reader}00-a"
+
+        def row():
+            return next((r for r in self.view(reader).rows
+                         if r.who == port.WHO["jarvis"] and mine in str(r.text)), None)
+        self.assertTrue(ls.until(lambda: row() is not None, rounds=6000))
+        self.assertTrue(self.speak(reader, row().entry_id))
+        self.assertTrue(ls.until(lambda: self.view(reader).speech.get("state") == "done", rounds=6000),
+                        self.view(reader).speech)
+        done = dict(self.view(reader).speech)
+        self.assertEqual(5, done["ready"])
+        act(race.question(token[0], int(token[1:])))
+        self.assertTrue(ls.until(lambda: token in self.log_counts()[1], rounds=6000))  # taken: the barge ran
+        self.assertEqual({**done, "state": "stopped"}, self.view(reader).speech)  # same job and ready count
+
+    def test_done_local_reading_stopped_by_remote_typed_text(self):  # F1: another device
+        self.barge_done("L", self.remote_send, "R01")
+
+    def test_done_local_reading_stopped_by_phone_message(self):  # F1: phone
+        self.barge_done("L", self.phone.push, "T01")
+
+    def test_done_remote_reading_stopped_by_local_typed_text(self):  # F1: another device
+        self.barge_done("R", self.local_send, "L01")
+
+    def test_done_remote_reading_stopped_by_phone_message(self):  # F1: phone
+        self.barge_done("R", self.phone.push, "T01")
+
+
+class PhoneBargeTests(unittest.TestCase):
+    """TTSBARGE1FIX2 F3 + F4: _Taking barges only for a first-seen phone text item; a stub service, no thread."""
+
+    def taking(self):
+        from types import SimpleNamespace
+
+        from jarvis.face.local_service import _Taking
+        self.batches, self.barges = [], []
+        svc = SimpleNamespace(_inbox=SimpleNamespace(take=lambda limit: self.batches.pop(0)), _took=0,
+                              _brain=None, _barge=lambda: self.barges.append(1))
+        return _Taking(svc)
+
+    def take(self, taking, *items):
+        self.batches.append(list(items))
+        return taking.take(10)
+
+    def test_text_item_barges_once(self):
+        taking = self.taking()
+        item = {"id": "tg.7", "kind": "text", "text": "telefondan"}
+        self.assertEqual([item], self.take(taking, item))
+        self.take(taking, item)  # re-delivered: no second barge
+        self.assertEqual(1, len(self.barges))
+
+    def test_negative_item_without_a_text_does_not_barge(self):  # F3
+        taking = self.taking()
+        bad = [{"id": "tg.1"}, {"id": "tg.2", "kind": "card", "text": "x"}, {"id": "tg.3", "kind": "text"},
+               {"id": "tg.4", "kind": "text", "text": ""}, {"id": "tg.5", "kind": "text", "text": " \n"},
+               {"id": "tg.6", "kind": "text", "text": 7}, {"id": "tg.8", "kind": "text", "text": None},
+               {"id": "tg.9", "kind": "TEXT", "text": "x"}, {"id": "tg.10", "kind": "text", "text": b"x"}]
+        for item in bad:
+            with self.subTest(item=item):
+                self.assertEqual([item], self.take(taking, item))  # handed on unchanged: the core decides
+        self.assertEqual([], self.barges)
+        self.take(taking, {"id": "tg.1", "kind": "text", "text": "şimdi metin"})  # the id itself is not burnt
+        self.assertEqual(1, len(self.barges))
+
+    def test_recent_ids_stay_known_past_the_bound(self):  # F4
+        taking = self.taking()
+        for n in range(1, 300):
+            self.take(taking, {"id": f"tg.{n}", "kind": "text", "text": "t"})
+        self.assertEqual(299, len(self.barges))
+        for n in range(300 - 256, 300):  # the newest 256 ids re-delivered: none barges again
+            self.take(taking, {"id": f"tg.{n}", "kind": "text", "text": "t"})
+        self.assertEqual(299, len(self.barges))
+        self.take(taking, {"id": "tg.1", "kind": "text", "text": "t"})  # bounded: the oldest id was forgotten
+        self.assertEqual(300, len(self.barges))
+
 
 class SurfaceTests(unittest.TestCase):
     def test_no_new_command(self):  # negative 3: barge is not a command
