@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_risk_table.TableShapeTests": 1.0,
+    "tests.test_risk_table.ResolveRuleTests": 1.0,
+    "tests.test_risk_table.MalformedInputTests": 1.0,
+    "tests.test_risk_table.PurityTests": 1.0
+  }
+}
