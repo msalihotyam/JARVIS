@@ -295,6 +295,7 @@ gelecekteki parasal harcamayı yetkilendirmez. Ayrıntılı sözleşme
 
 Ayrıntı ve süreç listesi: `ARCHITECTURE.md` §4.30. Burada yalnız `main`'in
 bugün yaptığı özet ve planlanan işler durur.
+<!-- kapsam: yönlendirme notu, kod iddiası yok -->
 
 - Tek servis süreci (`jarvis.face.service_host`) konuşma çekirdeğini
   (LocalService, tek işçi iş parçacığı), loopback sunucusunu (127.0.0.1)
@@ -303,8 +304,8 @@ bugün yaptığı özet ve planlanan işler durur.
 - Pencere (`jarvis.face.shell`) önce eşlenmiş sunucuya bağlanır; yoksa
   beyinsiz yerel yedek açar, o da olmazsa eşlenmemiş kalır.
   <!-- kanıt: jarvis/face/shell.py:3, jarvis/face/shell.py:237-243, jarvis/face/connect.py:120-126 -->
-  Yerel kipin kaldırılması planlandı (LOCALOFF1); başlatıcı planlandı (N1
-  C; dilim kimliği atanmadı). Karar: Fable N1 C+A.
+  Yerel kipin kaldırılması planlandı (LOCALOFF1; Fable N1 C+A); başlatıcı
+  planlandı (N1 C; dilim kimliği atanmadı).
 - Uzak pencere yalnız izinli komut listesini gönderebilir, gerisi
   `local_only` ile reddedilir.
   <!-- kanıt: jarvis/face/net_server.py:35-37, jarvis/face/net_server.py:610-611 -->
