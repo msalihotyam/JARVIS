@@ -5,7 +5,8 @@ the built-in term "dora" or an extra term, folded like dora_screen's letters ske
 (case, Turkish ı/İ/ş..., accents, lookalikes, separators). Any doubt is True: a non-str
 or over-long field, a malformed term list, the Refused marker, an internal error.
 ``load_terms(path)`` reads Salih's extra-term list (a drive-absolute local path; UTF-8,
-one term per line, any line terminator, <= 64 KiB)
+one term per line split at LF, CR, CRLF, NEL, U+2028 or U+2029, a leading BOM
+dropped, <= 64 KiB; any other C0 control byte, VT, FF and 0x1c-0x1e too, refuses it)
 and returns the terms or Refused. Extra terms only add; "dora" is never removed.
 Nothing here raises, logs, prints or touches the network.
 """
@@ -54,7 +55,7 @@ def _terms(extra_terms) -> list[str] | None:
     if type(extra_terms) not in (tuple, list):
         return None
     out = [BUILTIN]
-    for t in extra_terms:
+    for t in tuple(extra_terms):  # one snapshot: another thread's edit cannot skip a term
         if type(t) is not str or len(t) > MAX_FIELD:
             return None
         f = _fold(t)
@@ -71,14 +72,16 @@ def is_dora(title: object, process_name: object, path: object,
         terms = _terms(extra_terms)
         if terms is None:
             return True
+        # 'rn' reads as 'm' ('rnurat'): each m of the term (its rn written as m) matches
+        # m or rn in the field, which is never contracted, so neither a plain hit
+        # ('kadir' in 'kadirnet') nor an rn at a term boundary ('rnimarnot') is lost
+        pats = [re.compile("(?:m|rn)".join(map(re.escape, t.replace("rn", "m").split("m"))))
+                for t in terms]
         for field in (title, process_name, path):
             if type(field) is not str or len(field) > MAX_FIELD:
                 return True
             folded = _fold(field)
-            # 'rn' reads as 'm' ('rnurat'); a second view, since folding it in place would
-            # lose plain hits ('kadir' in 'kadirnet')
-            rn = folded.replace("rn", "m")
-            if any(t in folded or t.replace("rn", "m") in rn for t in terms):
+            if any(p.search(folded) for p in pats):
                 return True
         return False
     except Exception:  # fail closed
@@ -111,7 +114,7 @@ def load_terms(path: object) -> tuple[str, ...] | Refused:
             return Refused("oversize")
         if any(b in _BAD_BYTES for b in data):
             return Refused("bytes")
-        lines = data.decode("utf-8").splitlines()  # CR, NEL, U+2028/9 too, never glued
+        lines = data.decode("utf-8-sig").splitlines()  # CR, NEL, U+2028/9 too, never glued
         terms = tuple(t for t in (ln.strip() for ln in lines) if t)
         if _terms(terms) is None:
             return Refused("term")

@@ -89,6 +89,32 @@ class TestFolding(unittest.TestCase):
             with self.subTest(term=term, field=field):
                 self.assertIs(is_dora(field, "a.exe", r"C:\a.exe", (term,)), False)
 
+    def test_rn_for_m_at_any_position_of_the_term(self):
+        hits = (("mimar", "rnimarnot"), ("mimar", "rnimar"), ("mimar", "rnirnar"),
+                ("mimar", "mirnarnot"), ("mimar", "xrnimarn"), ("mimar", "RNIMARNOT"),
+                ("mimar", "rn-i-m-a-rn-ot"), ("mimar", "rnimarnın"), ("murat", "rrnurat"),
+                ("kamal", "karnalnot"), ("kornet", "komet"), ("komet", "kornet"),
+                ("kornet", "kornetnot"), ("rnimar", "mimarnot"), ("mm", "rnrn"),
+                ("kadir", "kadirnet"))
+        for term, field in hits:
+            with self.subTest(term=term, field=field):
+                self.assertIs(is_dora(field, "a.exe", r"C:\a.exe", (term,)), True)
+        for term, field in (("mimar", "nimarnot"), ("mimar", "rimarnot"), ("mimar", "rnmar"),
+                            ("kornet", "konet"), ("mimar", "rn imr")):
+            with self.subTest(term=term, field=field):
+                self.assertIs(is_dora(field, "a.exe", r"C:\a.exe", (term,)), False)
+
+    def test_terms_are_snapshotted_before_folding(self):
+        terms, real, calls = ["aaa", "kartal"], dw._fold, []
+
+        def fold(text):  # another thread deletes the first term mid-loop
+            if not calls:
+                del terms[0]
+            calls.append(text)
+            return real(text)
+        with mock.patch.object(dw, "_fold", side_effect=fold):
+            self.assertIs(is_dora("Kartal", "a.exe", r"C:\a.exe", terms), True)
+
 
 class TestExtraTerms(unittest.TestCase):
     def test_extra_terms_only_add(self):
@@ -255,6 +281,9 @@ class TestLoadTerms(unittest.TestCase):
         mixed = load_terms(self._file("a1\rb1\nc1\r\nd1\u2028e1".encode("utf-8")))
         self.assertEqual(mixed, ("a1", "b1", "c1", "d1", "e1"))
         bom = load_terms(self._file("\ufeffkartal\r\natlas".encode("utf-8")))
+        self.assertEqual(bom, ("kartal", "atlas"))
+        self.assertEqual(load_terms(self._file("\ufeff\nkartal\n".encode("utf-8"))), ("kartal",))
+        self.assertEqual(load_terms(self._file("\ufeff".encode("utf-8"))), ())
         self.assertIs(is_dora("Kartal", "a.exe", r"C:\a.exe", bom), True)
         self.assertIs(is_dora("Atlas", "a.exe", r"C:\a.exe", bom), True)
 
