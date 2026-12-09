@@ -271,7 +271,8 @@ def _persona() -> str:
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         raise _Refuse("persona_invalid") from None
-    if not text.strip(" \t\r\n\v\f﻿​") or "\x00" in text:  # empty, BOM/ZWSP-only or NUL: not a persona
+    # empty, only Unicode whitespace / BOM / ZWSP in any order, or NUL: not a persona
+    if all(c.isspace() or c in "﻿​" for c in text) or "\x00" in text:
         raise _Refuse("persona_invalid")
     return str(PERSONA_PATH)
 

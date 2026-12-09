@@ -116,11 +116,16 @@ class PersonaArgvTest(Base):
         self.assertFalse(any("\n" in item for item in real))
 
     def test_canary_persona_leaves_no_window_in_argv(self):
-        canary = "ĞÜŞ İÖÇ ğüş ıöç ₺§¶ «ĞĞĞ»\nikinci satır: Ç-Ö-Ü\n"  # every window holds a char no flag or path has
-        with self.use(canary.encode("utf-8")):
+        canary = "ĞÜŞ İÖÇ ğüş ıöç ₺§¶ «ĞĞĞ»\nıkıncı şatır:Ç-Ö-Ü\n"
+        # every window holds a non-ASCII char, so ASCII flags and user/temp paths (Vincent, Jenkins) cannot match it
+        self.assertEqual({w for w in windows(canary) if w.isascii()}, set())
+        path = self.tmp / "Vincent Jenkins satir sat_kin_inc" / "persona.md"
+        path.parent.mkdir()
+        path.write_bytes(canary.encode("utf-8"))
+        with mock.patch.object(bs, "PERSONA_PATH", path):
             argv = list(self.build().argv)
         self.assertEqual(in_argv(argv, canary), set())
-        self.assertEqual(argv[argv.index(FLAG) + 1], str(self.tmp / "persona.md"))
+        self.assertEqual(argv[argv.index(FLAG) + 1], str(path))
 
     def test_rest_of_argv_unchanged(self):
         argv = list(self.build().argv)
@@ -171,6 +176,14 @@ class PersonaRefusalTest(Base):
             (b"\xef\xbb\xbf", "persona_invalid"),  # BOM only
             (b"\xef\xbb\xbf \r\n", "persona_invalid"),
             ("​​".encode("utf-8"), "persona_invalid"),  # zero-width space only
+            (" ".encode("utf-8"), "persona_invalid"),  # NBSP only
+            ("　".encode("utf-8"), "persona_invalid"),  # ideographic space only
+            (" \r\n".encode("utf-8"), "persona_invalid"),  # em space
+            ("\u0085".encode("utf-8"), "persona_invalid"),  # NEL
+            (b"\x1c\x1d\x1e\x1f", "persona_invalid"),  # ASCII separators count as whitespace in str.strip()
+            ("  ".encode("utf-8"), "persona_invalid"),  # line/paragraph separators
+            ("﻿ ​　﻿".encode("utf-8"), "persona_invalid"),  # interleaved BOM/ZWSP/space
+            (" ﻿ ​ ".encode("utf-8"), "persona_invalid"),
         ]
 
         def check(case):
@@ -194,7 +207,8 @@ class PersonaRefusalTest(Base):
     def test_resume_also_refuses(self):
         cases = [(None, "persona_missing"), (b"a" * (bs.MAX_PERSONA_BYTES + 1), "persona_too_large"),
                  (b"\xff", "persona_invalid"), (b" \t", "persona_invalid"), (b"a\x00", "persona_invalid"),
-                 (b"\xed\xa0\x80", "persona_invalid"), (b"\xef\xbb\xbf", "persona_invalid")]
+                 (b"\xed\xa0\x80", "persona_invalid"), (b"\xef\xbb\xbf", "persona_invalid"),
+                 (" 　".encode("utf-8"), "persona_invalid")]
 
         def check(case):
             data, code = case
