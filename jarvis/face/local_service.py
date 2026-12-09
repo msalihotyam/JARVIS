@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import secrets
 import threading
 import time
@@ -92,6 +93,7 @@ def _speech_error(reason):
 
 
 QUEUE_DEPTH = 3  # TURNQUEUE1R: typed turns that may wait behind the one being asked
+TURN_LANE = True  # TURNLANE1: brain asks run on a lane thread; False is the single-worker path (rollback)
 
 
 class Inbox:
@@ -370,6 +372,7 @@ class LocalService:
         self._send_lock, self._vlock, self._count_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._wake, self._stop = threading.Event(), threading.Event()
         self._busy, self._took = False, 0
+        self._running = None  # TURNLANE1: (in key, "typed" | "phone" | "recovered") of the turn being asked
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
         self._ends = {}  # FACECILA4C: device -> absolute entry end index of its paged window; absent = newest
@@ -386,7 +389,13 @@ class LocalService:
         cfg = config(max_pc, budget)
         if cfg.refused:
             raise ValueError("bad max_pc / budget")
-        self._core = start(wrap(_Taking(self), log, _Thinking(self), _Sink(self), clock), cfg)
+        self._turns, self._lane = queue.Queue(), None
+        self._core = start(wrap(_Taking(self), log, _Thinking(self), _Sink(self), clock), cfg,
+                           self._turns.put if TURN_LANE else None, threading.Lock() if TURN_LANE else None)
+        self._writer = self._core  # TURNLANE1: the one log writer; its lock serialises worker and lane
+        if TURN_LANE:
+            self._lane = threading.Thread(target=self._run_lane, name="face-turn-lane", daemon=True)
+            self._lane.start()
         self._thread = threading.Thread(target=self._run, name="face-local-service", daemon=True)
         self._thread.start()
 
@@ -826,14 +835,15 @@ class LocalService:
         with self._send_lock:  # stop() sets its flag under this lock: never between the check and the put
             if self._stop.is_set():
                 return self._refuse(Refusal("stopped"))
-            if len(self._queued) > QUEUE_DEPTH:  # TURNQUEUE1R: one asked + QUEUE_DEPTH waiting; no id consumed
+            if self._waiting() >= QUEUE_DEPTH:  # TURNQUEUE1R: QUEUE_DEPTH typed waiters; no id consumed
                 return self._refuse(Refusal("busy"))
             self._n += 1
             item = {"id": f"{self._boot}-{self._n:09d}", "kind": "text", "text": command.text}
+            self._queued.add(item["id"])  # TURNLANE1 F2: before the put, so an ack the put races with frees it
             try:
                 self._inbox.put(item)
-                self._queued.add(item["id"])
             except Exception:
+                self._queued.discard(item["id"])
                 item = None
             if item is not None:  # TTSBARGE1: stop only on an accepted text; the core takes it under this lock order
                 self._barge()
@@ -997,8 +1007,32 @@ class LocalService:
         with self._vlock:
             self._rebuild()  # the link is "unknown" from now on
         self._wake.set()
+        self._turns.put(None)
         self._thread.join(timeout)
-        return "still_running" if self._thread.is_alive() else "stopped"
+        if self._lane is not None:
+            self._lane.join(timeout)
+        alive = self._thread.is_alive() or (self._lane is not None and self._lane.is_alive())
+        return "still_running" if alive else "stopped"
+
+    def _run_lane(self):
+        """TURNLANE1: one turn at a time, in hand-over order; the core lock is the one log writer."""
+        while not self._stop.is_set():
+            key = self._turns.get()
+            if key is None or self._stop.is_set():
+                break
+            try:
+                with self._writer.lock:
+                    self._writer.turn(key)
+            except Exception as exc:
+                self._count("errors", exc)
+            self._wake.set()  # the worker publishes the answer and takes the next item now
+
+    def _waiting(self):
+        """TURNLANE1 F1: typed turns waiting; the one being asked counts only when it is typed and still queued."""
+        running = self._running
+        if running is not None and running[1] != "typed":
+            return len(self._queued)
+        return max(0, len(self._queued) - 1)
 
     def _run(self):
         try:
@@ -1016,6 +1050,9 @@ class LocalService:
                     break
                 self._wake.wait(BACKOFF_SECONDS if failed else POLL_SECONDS if self._took else IDLE_SECONDS)
         finally:
+            if self._lane is not None:  # TURNLANE1: the instance lock is held until the asked turn is done
+                self._turns.put(None)
+                self._lane.join()
             if self._lock is not None:
                 self._lock.release()
 
@@ -1031,7 +1068,7 @@ class LocalService:
 
     def _present(self, entries):
         ring = "thinking" if self._busy else "idle"
-        waiting = min(QUEUE_DEPTH, max(0, len(self._queued) - 1)) if self._busy else 0  # TURNQUEUE1R: minus the one asked
+        waiting = min(QUEUE_DEPTH, self._waiting()) if self._busy else 0
         link = "unknown" if self._stop.is_set() else "ok"
         pane = self._pane or {}
         return present(entries, {"ring": ring}, None, self._mode, self._window, link=link,
@@ -1206,9 +1243,14 @@ class _Thinking:
 
     def ask(self, text, entry=""):
         s = self._s
-        s._busy = True
+        ident = entry[6:] if type(entry) is str and entry.startswith("in:pc:") else None
+        source = "typed" if ident in s._queued else "phone" if ident is not None and ident.startswith("tg.") \
+            else "recovered"
+        s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
         try:
-            s._publish(s._core.model())
+            with s._writer.lock:  # the lane asks with the lock released: snapshot the model under it
+                model = s._core.model()
+            s._publish(model)
             got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
         except Exception as exc:
             s._count("brain_failures", exc)
@@ -1216,7 +1258,7 @@ class _Thinking:
                 s._fail_codes[entry] = exc.code if type(exc) is _BrainFailed else "internal"
             raise
         finally:
-            s._busy = False
+            s._running, s._busy = None, False
         if not (type(got) is str and len(got) <= REPLY_CAP and "\x00" not in got and got.strip()):
             s._count("brain_failures")  # the same answers talk_boundary.Brain refuses
         return got

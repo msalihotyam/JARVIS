@@ -15,16 +15,37 @@ from jarvis.talk_boundary import (
 NO_BUDGET = Refused("budget")
 
 
-def start(ports, config):
+class _Inline:
+    """The lock of the single-worker path: nothing runs beside the step."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def start(ports, config, lane=None, lock=None):
     """A Core, or the Refused config value as it came."""
-    return config if config.refused else Core(ports, config)
+    return config if config.refused else Core(ports, config, lane, lock)
 
 
 class Core:
-    def __init__(self, ports, config):
+    """TURNLANE1: with lane=None one step takes, logs and asks inline (the rollback path).
+
+    With a lane callable, step() only takes and logs and hands each unanswered in key to
+    lane(key) once; the lane thread calls turn(key) under self.lock, the one writer lock: it is
+    released only around brain.ask, so every log write and every state change stays serial.
+    """
+
+    def __init__(self, ports, config, lane=None, lock=None):
         self.p, self.cfg = ports, config
         self.lines, self.held, self.left, self.now = {}, set(), 0, 0
         self.pending = {}  # reply key -> answer line not yet in the log (in-process only)
+        self.lane, self.handed = lane, {}  # in key -> (stored, end, handle) handed to the lane, not yet done
+        if lane is not None and lock is None:
+            raise ValueError("a lane needs its lock")
+        self.lock = _Inline() if lane is None else lock  # a threading.Lock from the caller with a lane
 
     def _call(self, fn, *args, need=2, **kw):
         """need: units this call and what must follow it in the step require."""
@@ -58,6 +79,25 @@ class Core:
 
     def step(self):
         """One bounded pass; returns the view model it published."""
+        with self.lock:
+            return self._step()
+
+    def turn(self, key):
+        """TURNLANE1: the lane's half of _item for one handed key; the caller holds self.lock."""
+        got = self.handed.get(key)
+        if got is None:
+            return
+        stored, end, handle = got
+        self.left = self.cfg.budget
+        try:
+            if end not in self.lines:
+                self._answer(stored, end)
+            if end in self.lines:
+                self._call(self.p.inbox.ack, handle)
+        finally:
+            del self.handed[key]  # not answered: a later step hands it again (pending / held rules, no re-ask)
+
+    def _step(self):
         self.left = self.cfg.budget
         tick = self._call(self.p.clock.now)
         read = UNKNOWN if tick is UNKNOWN or tick is NO_BUDGET else self._call(self.p.log.read)
@@ -92,6 +132,11 @@ class Core:
                 return
         stored = self.lines[key]
         end = key if stored.kind == "refused" else "reply:" + item.item_id
+        if end not in self.lines and self.lane is not None:
+            if key not in self.handed:  # K114: one turn per input; the lane answers and acks it
+                self.handed[key] = (stored, end, item.handle)
+                self.lane(key)
+            return
         if end not in self.lines:
             self._answer(stored, end)
         if end in self.lines:
@@ -114,7 +159,18 @@ class Core:
         # K44: the entry is this turn's view Row.entry_id ("in:pc:<id>"); it only rides to the brain runtime.
         entry = stored.key  # TGMEDIAINDEX1: a phone turn's photo is bound to this same key
         # ask + reply append + its get + ack + view: within one Core an answer is never dropped
-        got = self._call(self.p.brain.ask, question, need=5, entry=entry)
+        if self.lane is None:
+            got = self._call(self.p.brain.ask, question, need=5, entry=entry)
+        elif self.left < 5:
+            got = NO_BUDGET
+        else:
+            left = self.left - 1
+            self.lock.release()  # TURNLANE1: the worker keeps stepping while the brain thinks
+            try:
+                got = self.p.brain.ask(question, entry=entry)
+            finally:
+                self.lock.acquire()
+                self.left = left  # the worker's steps reset the shared budget meanwhile
         if got is NO_BUDGET:
             return
         if got is UNKNOWN or got.refused:

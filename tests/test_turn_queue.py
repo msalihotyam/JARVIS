@@ -331,7 +331,12 @@ class HostSetupTests(unittest.TestCase):
             status, body = ask(req("GET", "/view?since=0", key=paired.key))
             return wire.decode_view(body)[2].waiting if status == 200 else None
 
+        def remote_version():
+            status, body = ask(req("GET", "/view?since=0", key=paired.key))
+            return wire.decode_view(body)[1] if status == 200 else None
+
         return NS(host=host, brain=brain, gate=gate, remote=remote, remote_waiting=remote_waiting,
+                  remote_version=remote_version,
                   local=lambda value: host._service.send(text(value), device=port.LOCAL_DEVICE),
                   local_waiting=lambda: host._service.view(port.LOCAL_DEVICE).waiting)
 
@@ -387,6 +392,200 @@ class HostSetupTests(unittest.TestCase):
         run.gate.set()
         self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.local_waiting() == 0))
         self.assertEqual(len(set(run.brain.asked)), 4)  # none lost, none asked twice
+
+
+class Threaded(Brain):
+    """Brain that also records the thread each ask runs on."""
+
+    def __init__(self, gate):
+        super().__init__(gate)
+        self.threads = []
+
+    def ask(self, question, entry=""):
+        self.threads.append(threading.current_thread().name)
+        return super().ask(question, entry)
+
+
+class Overlap(KeyedFile):
+    """KeyedFile that counts appends running at the same moment (K33: one writer)."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.inflight, self.most, self._count = 0, 0, threading.Lock()
+
+    def append(self, *a, **k):
+        with self._count:
+            self.inflight += 1
+            self.most = max(self.most, self.inflight)
+        threading.Event().wait(0.005)  # widen the window a second writer would hit
+        try:
+            return super().append(*a, **k)
+        finally:
+            with self._count:
+                self.inflight -= 1
+
+
+class TurnLaneTests(Case):
+    """TURNLANE1: the brain ask runs on one lane thread; the worker keeps taking and logging meanwhile."""
+
+    def lane_service(self, inbox=None, log=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        gate = threading.Event()
+        brain, inbox = Threaded(gate), inbox if inbox is not None else Recorded()
+        path = Path(tmp.name) / "log.jsonl"
+        log = (log or KeyedFile)(path)
+        svc = LocalService(inbox, log, brain, Tick())
+        self.addCleanup(svc.stop)
+        self.addCleanup(gate.set)  # runs before stop
+        return svc, inbox, brain, gate, log, path
+
+    def test_lane_switch_is_on_and_the_ask_runs_on_the_lane(self):
+        self.assertIs(ls.TURN_LANE, True)
+        svc, _inbox, brain, gate, _log, _path = self.lane_service()
+        self.assertTrue(svc._lane.is_alive())
+        svc.send(text("a"))
+        gate.set()
+        self.assertTrue(until(lambda: brain.threads == ["face-turn-lane"]))
+
+    def test_rollback_false_is_the_single_worker_path(self):
+        with mock.patch.object(ls, "TURN_LANE", False):
+            svc, _inbox, brain, gate, _log, path = self.lane_service()
+        self.assertIsNone(svc._lane)
+        self.assertIsNone(svc._writer.lane)
+        svc.send(text("a"))
+        svc.send(text("b"))
+        gate.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 2 and "ok:b" in path.read_text("utf-8")))
+        self.assertNotIn("face-turn-lane", brain.threads)
+        self.assertEqual(len(set(brain.entries)), 2)
+
+    def test_worker_logs_a_new_turn_while_the_brain_blocks(self):
+        svc, inbox, brain, gate, _log, _path = self.lane_service()
+        svc.send(text("first"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1))
+        self.assertIs(type(svc.send(text("second"))), Command)
+        second = "in:pc:" + inbox.puts[-1]["id"]
+        self.assertTrue(until(lambda: second in svc._writer.lines))  # logged while the first is still asked
+        self.assertEqual(len(brain.entries), 1)
+        gate.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 2 and "reply:" + second[6:] in svc._writer.lines))
+        self.assertEqual(brain.entries, ["in:pc:" + p["id"] for p in inbox.puts])  # one ask per input, in order
+
+    def test_phone_or_recovered_turn_in_ask_leaves_three_typed_places(self):
+        for ident in ("tg.7", "0a1b-7"):
+            with self.subTest(ident):
+                svc, inbox, brain, _gate, _log, _path = self.lane_service()
+                inbox.put({"id": ident, "kind": "text", "text": "not typed"})
+                self.assertTrue(until(lambda: brain.entries == ["in:pc:" + ident]))
+                self.assertEqual(svc._running, ("in:pc:" + ident, "phone" if ident.startswith("tg.") else "recovered"))
+                for n in (1, 2, 3):
+                    self.assertIs(type(svc.send(text(f"w{n}"))), Command)
+                    self.assertTrue(until(lambda n=n: svc.view().waiting == n), n)
+                self.assertEqual(svc.send(text("w4")), Refusal("busy"))
+                self.assertEqual(len(svc._queued), 3)
+
+    def test_an_ack_racing_the_put_frees_the_queue_place(self):
+        class Racing(Inbox):
+            def put(self, item):
+                got = super().put(item)
+                self.svc._queued.discard(item["id"])  # what _Taking.ack does when the turn is done at once
+                return got
+
+        inbox = Racing()
+        svc, *_ = self.lane_service(inbox=inbox)
+        inbox.svc = svc
+        self.assertIs(type(svc.send(text("a"))), Command)
+        self.assertEqual(svc._queued, set())
+
+    def test_a_failed_put_takes_no_queue_place(self):
+        class Broken(Inbox):
+            def put(self, item):
+                raise OSError("disk")
+
+        svc, *_ = self.lane_service(inbox=Broken())
+        svc.send(text("a"))
+        self.assertEqual(svc._queued, set())
+
+    def test_worker_and_lane_finishing_together_never_write_at_once(self):
+        svc, _inbox, brain, gate, log, path = self.lane_service(log=Overlap)
+        svc.send(text("t0"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1))
+        svc.send(text("t1"))
+        late = threading.Thread(target=lambda: [svc.send(text(f"t{i}")) for i in (2, 3)])
+        late.start()
+        gate.set()  # the lane writes reply t0 while the worker logs t2 / t3
+        late.join(10)
+        self.assertTrue(until(lambda: all(f"ok:t{i}" in path.read_text("utf-8") for i in range(4))))
+        self.assertEqual(log.most, 1)
+        body = path.read_text("utf-8")
+        self.assertEqual([body.count(f"ok:t{i}") for i in range(4)], [1] * 4)  # no reply lost or doubled
+        self.assertEqual(len(brain.entries), 4)
+        self.assertEqual(len(set(brain.entries)), 4)
+
+    def test_a_lane_needs_its_lock(self):
+        from jarvis import talk_core
+        with self.assertRaises(ValueError):
+            talk_core.Core(None, NS(budget=1), lane=lambda _k: None)
+
+
+class HostLaneTests(unittest.TestCase):
+    """TURNLANE1 F1 / K69 on service_host.build: a phone turn in ask; typed sends and the feed keep moving."""
+
+    build = HostSetupTests.build
+
+    def phone(self, run, ident):
+        run.host._service._inner._inbox.put({"id": ident, "kind": "text", "text": "telefon"})
+
+    def test_phone_turn_in_ask_fourth_typed_is_busy(self):
+        run = self.build()
+        self.phone(run, "tg.9")
+        self.assertTrue(until(lambda: len(run.brain.asked) == 1))
+        for i in (1, 2, 3):
+            self.assertIs(type(run.local(f"p{i}")), Command)
+            self.assertTrue(until(lambda i=i: run.local_waiting() == i and run.remote_waiting() == i), i)
+        self.assertEqual(run.local("p4"), Refusal("busy"))
+        self.assertEqual(run.local_waiting(), 3)
+        run.gate.set()
+        self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.local_waiting() == 0))
+
+    def test_k69_worker_stays_live_while_the_brain_blocks(self):
+        import time
+        run = self.build()
+        core = run.host._service._inner._writer
+        self.phone(run, "tg.9")
+        self.assertTrue(until(lambda: len(run.brain.asked) == 1))
+        before = run.remote_version()
+        started = time.monotonic()
+        self.assertIs(type(run.local("k1")), Command)
+        self.assertLess(time.monotonic() - started, 1.0)  # typed send returns within 1 s
+        self.phone(run, "tg.10")
+
+        def typed():
+            return [k for k in core.lines if k.startswith("in:pc:") and not k.startswith("in:pc:tg.")]
+
+        self.assertTrue(until(lambda: len(typed()) == 1 and "in:pc:tg.10" in core.lines))  # taken and logged
+        self.assertTrue(until(lambda: run.remote_version() > before and run.remote_waiting() == 1))  # feed moves
+        self.assertEqual(len(run.brain.asked), 1)
+        run.gate.set()
+        ids = ["tg.9", typed()[0][6:], "tg.10"]
+        self.assertTrue(until(lambda: all("reply:" + i in core.lines for i in ids)))
+        self.assertEqual(len(run.brain.asked), 3)  # exactly one ask per turn
+        self.assertEqual([next(n for n, a in enumerate(run.brain.asked) if i in a) for i in ids], [0, 1, 2])
+
+
+class OldDecoderTests(unittest.TestCase):
+    """TURNLANE1 F3: waiting is omitted at 0, so an old strict decoder keeps reading an idle new host."""
+
+    def test_old_strict_decoder_reads_an_idle_new_host(self):
+        old = set(port.ViewModel.__slots__) - {"waiting"}
+        data = json.loads(wire.encode_view("b1", 1, BASE))["view"]
+        self.assertLessEqual(set(data), old)  # the old check: slots - optional <= data <= slots
+
+    def test_new_decoder_reads_an_old_host(self):
+        data = json.loads(wire.encode_view("b1", 1, BASE))
+        data["view"].pop("waiting", None)
+        self.assertEqual(wire.decode_view(json.dumps(data).encode())[2].waiting, 0)
 
 
 if __name__ == "__main__":
