@@ -125,39 +125,55 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str]) -> Snapsh
                     unreadable)
 
 
-def _blocked_child(snap: Snapshot, lane: str) -> str | None:
+def chain_index(snap: Snapshot) -> dict[str, list[str]]:
+    """src lane -> its chained child ids in event order, built in one pass over the events
+    (DETOX-N6SHADOWDIAG1: a scan per lane was O(lanes x events) and ran past the 120 s kill)."""
+    index: dict[str, list[str]] = {}
     for event in snap.events:
-        if event.get("event") == "chain" and event.get("src") == lane:
-            child = snap.lanes.get(str(event.get("id")))
-            if child and child.get("finished") is True and child.get("status") in BLOCK:
-                return f"{event.get('id')} {child.get('status')}"
+        src = event.get("src")
+        if event.get("event") == "chain" and isinstance(src, str):
+            index.setdefault(src, []).append(str(event.get("id")))
+    return index
+
+
+def _children(snap: Snapshot, lane: str, chains: dict[str, list[str]] | None) -> list[str]:
+    return chain_index(snap).get(lane, []) if chains is None else chains.get(lane, [])
+
+
+def _blocked_child(snap: Snapshot, lane: str,
+                   chains: dict[str, list[str]] | None = None) -> str | None:
+    for cid in _children(snap, lane, chains):
+        child = snap.lanes.get(cid)
+        if child and child.get("finished") is True and child.get("status") in BLOCK:
+            return f"{cid} {child.get('status')}"
     return None
 
 
-def _pending_child(snap: Snapshot, lane: str) -> str | None:
+def _pending_child(snap: Snapshot, lane: str,
+                   chains: dict[str, list[str]] | None = None) -> str | None:
     """A chain child absent from lanes.json or unfinished: the final verdict does not exist yet."""
-    for event in snap.events:
-        if event.get("event") == "chain" and event.get("src") == lane:
-            child = snap.lanes.get(str(event.get("id")))
-            if not child or child.get("finished") is not True:
-                return str(event.get("id"))
+    for cid in _children(snap, lane, chains):
+        child = snap.lanes.get(cid)
+        if not child or child.get("finished") is not True:
+            return cid
     return None
 
 
-def conveyor_verdict(snap: Snapshot, lane: str) -> tuple[str, str]:
+def conveyor_verdict(snap: Snapshot, lane: str, *,
+                     chains: dict[str, list[str]] | None = None) -> tuple[str, str]:
     """(pass | block | excluded, reason): the conveyor's final, chain-aware verdict."""
     state = snap.lanes[lane]
     status = state.get("status")
     if state.get("finished") is not True:
         return "excluded", "lane has not finished"
-    pending = _pending_child(snap, lane)
+    pending = _pending_child(snap, lane, chains)
     if pending:
         return "excluded", f"chained check {pending} pending"
     if status in EXCLUDED or (status != "PASS" and status not in BLOCK):
         return "excluded", f"status {status} is not judged in the shadow stage"
     if status in BLOCK:
         return "block", f"lane finished {status}"
-    child = _blocked_child(snap, lane)
+    child = _blocked_child(snap, lane, chains)
     return ("block", f"chained check {child}") if child else ("pass", "lane finished PASS")
 
 
@@ -170,7 +186,8 @@ def _report_only(entry: object) -> bool:
 
 
 def n6_verdict(snap: Snapshot, lane: str,
-               head: Callable[[str], str | None]) -> tuple[str, str]:
+               head: Callable[[str], str | None], *,
+               chains: dict[str, list[str]] | None = None) -> tuple[str, str]:
     """(pass | block | unknown, reason): N6's own decision; PASS needs report, state and the
     git head to agree. The sha evidence is only ``head`` (never the ledger, whose chain/ci sha
     is copied from the report): missing or different is unknown, never pass."""
@@ -193,20 +210,20 @@ def n6_verdict(snap: Snapshot, lane: str,
         code = [f for f in cast(list[object], files) if not _report_only(f)]
         if code:
             return "block", f"COMMIT: none but the slice grants {code[0]}"
-        child = _blocked_child(snap, lane)
+        child = _blocked_child(snap, lane, chains)
         if child:
             return "block", f"chained check {child}"
-        pending = _pending_child(snap, lane)
+        pending = _pending_child(snap, lane, chains)
         if pending:  # EXAMSAFE1: no PASS before every chained check has finished
             return "unknown", f"chained check {pending} pending"
         return "pass", "no-commit report, lane state and report-only grant agree"
     commits = [line[len("COMMIT:"):].strip() for line in raw]
     if len(commits) != 1 or not _SHA.fullmatch(commits[0]):
         return "block", "report needs exactly one 40-hex COMMIT"
-    child = _blocked_child(snap, lane)
+    child = _blocked_child(snap, lane, chains)
     if child:
         return "block", f"chained check {child}"
-    pending = _pending_child(snap, lane)
+    pending = _pending_child(snap, lane, chains)
     if pending:  # EXAMSAFE1: no PASS before every chained check has finished
         return "unknown", f"chained check {pending} pending"
     evidence = head(lane)
@@ -223,14 +240,17 @@ def _no_head(_lane: str) -> str | None:
 
 def compare(root: str | os.PathLike[str], *, clock: Callable[[], datetime],
             read: Callable[[Path], str],
-            head: Callable[[str], str | None] = _no_head) -> dict[str, Any]:
-    """One record per lane in lanes.json, plus totals and the agreement rate over judged lanes."""
-    snap = load(root, read=read)
+            head: Callable[[str], str | None] = _no_head,
+            snap: Snapshot | None = None) -> dict[str, Any]:
+    """One record per lane in lanes.json, plus totals and the agreement rate over judged lanes;
+    a given ``snap`` is judged as is (the caller loaded it once), else it is loaded here."""
+    snap = load(root, read=read) if snap is None else snap
+    chains = chain_index(snap)
     ts = clock().isoformat()
     records: list[dict[str, Any]] = []
     for lane in sorted(snap.lanes):
-        conveyor, conveyor_reason = conveyor_verdict(snap, lane)
-        n6, n6_reason = n6_verdict(snap, lane, head)
+        conveyor, conveyor_reason = conveyor_verdict(snap, lane, chains=chains)
+        n6, n6_reason = n6_verdict(snap, lane, head, chains=chains)
         if conveyor == "excluded":
             verdict = "excluded"
         elif n6 == "unknown":

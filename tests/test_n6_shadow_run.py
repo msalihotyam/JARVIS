@@ -23,6 +23,7 @@ _spec.loader.exec_module(run)
 from jarvis.n6_ci_watch import ShadowRecord  # noqa: E402
 from jarvis.n6_kpi import KpiRow, record, rows  # noqa: E402
 from jarvis import n6_presence as presence  # noqa: E402
+from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 SHA = "a" * 40
 T0 = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
@@ -681,6 +682,101 @@ class Phase4FeedTest(unittest.TestCase):
         (self.root / "build/n6/SHADOW_ON").unlink()
         self.assertEqual(self.feed([self.event("e1")]), 0)
         self.assertFalse((self.root / "build/n6/phase4.jsonl").exists())
+
+
+class RunnerFailureTest(unittest.TestCase):
+    """DETOX-N6SHADOWDIAG1: the conveyor spawns main() with stderr=DEVNULL, so an escaped
+    exception was a bare "exit 1"; main now keeps a capped tail in build/n6/runner_errors.log."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.lanes = {"A": {"finished": True, "status": "PASS"},
+                      "B": {"finished": True, "status": "BLOCKED"}}
+        for rel, text in (("build/conveyor/lanes.json", json.dumps(self.lanes)),
+                          ("build/conveyor/events.jsonl", ""),
+                          ("build/reports/A.md", f"STATUS: PASS\nCOMMIT: {SHA}\n"),
+                          ("build/reports/B.md", "STATUS: BLOCKED\n"),
+                          ("build/n6/SHADOW_ON", "")):
+            path = self.root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        (self.root / ".git" / "refs" / "heads").mkdir(parents=True)
+        self.log = self.root / "build" / "n6" / run.RUNNER_ERRORS
+        self.lane_reads = 0
+        self.tear = False
+
+    def read(self, real):
+        def read(n6, path):
+            text = real(n6, path)
+            if Path(path).name == "lanes.json":
+                self.lane_reads += 1
+                if self.tear and self.lane_reads == 1:  # the conveyor's os.replace lands mid-load
+                    (self.root / "build/conveyor/lanes.json").write_text(
+                        json.dumps({**self.lanes, "C": {}}), encoding="utf-8")
+            return text
+        return read
+
+    def main(self) -> tuple[int, str]:
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):  # type: ignore[override]
+                return T0 if tz is not None else T0.replace(tzinfo=None)
+        err = io.StringIO()
+        with mock.patch.object(run, "datetime", Frozen), contextlib.redirect_stderr(err), \
+                mock.patch.object(run.N6, "read", self.read(run.N6.read)):
+            rc = run.main(["--root", str(self.root), "--origin", "live"])
+        return rc, err.getvalue()
+
+    def test_a_torn_snapshot_is_logged_and_the_pass_exits_0(self) -> None:
+        self.tear = True
+        rc, err = self.main()
+        self.assertEqual(rc, 0)
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        stamp, _, tail = lines[0].partition(" ")
+        self.assertEqual(stamp, T0.isoformat())  # CK12: the stamp is main's injected clock
+        self.assertLessEqual(len(tail), run.TAIL)
+        self.assertIn("TornSnapshot: lanes.json changed while the snapshot was read", tail)
+        self.assertIn(tail, err)
+        self.assertFalse((self.root / "build/n6/kpi.db").exists())  # nothing judged off a torn read
+
+    def test_any_other_failure_is_logged_and_exits_1(self) -> None:
+        for part in (".git/refs/heads", ".git/refs", ".git"):
+            (self.root / part).rmdir()
+        rc, err = self.main()
+        self.assertEqual(rc, 1)
+        tail = self.log.read_text(encoding="utf-8").splitlines()[0].partition(" ")[2]
+        self.assertTrue(tail.endswith("is not a git directory"), tail)
+        self.assertIn("n6_shadow failed: ", err)
+
+    def test_a_clean_pass_writes_no_log_and_loads_the_snapshot_once(self) -> None:
+        rc, err = self.main()
+        self.assertEqual((rc, err), (0, ""))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.lane_reads, 2)  # one load: read + torn-check re-read (was 4)
+
+    def test_the_tail_is_the_last_300_chars_on_one_line(self) -> None:
+        def check(value: object) -> None:
+            text = f"Traceback\n  line\n{value!s}\n" + "x" * 1000
+            with contextlib.redirect_stderr(io.StringIO()):
+                tail = run._failed(self.root, T0, text)
+            self.assertEqual(tail, "x" * run.TAIL)
+        each(self, HOSTILE_TEXT, check)
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), len(HOSTILE_TEXT))
+
+    def test_the_runner_refuses_the_live_db_and_secrets_without_opening_them(self) -> None:
+        n6 = run.N6(run.SimpleNamespace(clock=lambda: T0), store=None,
+                    notes=self.root / "build/n6/notes.jsonl", clock=lambda: T0)
+        opened = mock.Mock(side_effect=AssertionError("opened"))
+
+        def check(path: Path) -> None:
+            with mock.patch("builtins.open", opened), mock.patch.object(Path, "open", opened), \
+                    self.assertRaises(PermissionError):
+                n6.read(path)
+        each(self, (ROOT / "data" / "jarvis.db", ROOT / ".env", Path.home() / ".jarvis" / "x"), check)
+        opened.assert_not_called()
 
 
 if __name__ == "__main__":

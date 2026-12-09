@@ -599,5 +599,68 @@ class N6ShadowSuperviseTests(unittest.TestCase):
         self.assertEqual(before, after)
 
 
+def _old_blocked(snap: n6_shadow.Snapshot, lane: str) -> str | None:
+    """The pre-DETOX-N6SHADOWDIAG1 per-lane scan, kept as the oracle for chain_index."""
+    for event in snap.events:
+        if event.get("event") == "chain" and event.get("src") == lane:
+            child = snap.lanes.get(str(event.get("id")))
+            if child and child.get("finished") is True and child.get("status") in n6_shadow.BLOCK:
+                return f"{event.get('id')} {child.get('status')}"
+    return None
+
+
+def _old_pending(snap: n6_shadow.Snapshot, lane: str) -> str | None:
+    for event in snap.events:
+        if event.get("event") == "chain" and event.get("src") == lane:
+            child = snap.lanes.get(str(event.get("id")))
+            if not child or child.get("finished") is not True:
+                return str(event.get("id"))
+    return None
+
+
+class ChainIndexTests(unittest.TestCase):
+    """DETOX-N6SHADOWDIAG1: one chain index per pass gives the per-lane scan's answers."""
+
+    def assert_same(self, snap: n6_shadow.Snapshot) -> None:
+        chains = n6_shadow.chain_index(snap)
+        for lane in snap.lanes:
+            for given in (chains, None):
+                self.assertEqual(n6_shadow._blocked_child(snap, lane, given), _old_blocked(snap, lane))
+                self.assertEqual(n6_shadow._pending_child(snap, lane, given), _old_pending(snap, lane))
+
+    def test_hostile_src_and_id_give_the_old_scan_answers(self) -> None:
+        def check(value: object) -> None:
+            lanes: dict[str, dict[str, object]] = {
+                "L": {"finished": True, "status": "PASS"},
+                "C": {"finished": True, "status": "BLOCKED"},
+                str(value): {"finished": True, "status": "STUCK"}}
+            events = ({"event": "chain", "src": value, "id": "C"},
+                      {"event": "chain", "src": "L", "id": value},
+                      {"event": "chain", "src": "L", "id": "C"},
+                      {"event": "chain", "src": str(value), "id": "missing"},
+                      {"event": "ci", "src": "L", "id": "C"},
+                      {"src": "L", "id": value})
+            self.assert_same(n6_shadow.Snapshot(lanes, events, {}))
+        each(self, HOSTILE_TEXT + HOSTILE_NUMBERS + (None, ["L"], {"L": 1}), check)
+
+    def test_first_child_in_event_order_wins(self) -> None:
+        lanes: dict[str, dict[str, object]] = {
+            "L": {"finished": True, "status": "PASS"}, "P": {"finished": False},
+            "X": {"finished": True, "status": "BLOCKED"}, "Y": {"finished": True, "status": "STUCK"}}
+        events = tuple({"event": "chain", "src": "L", "id": i} for i in ("Y", "P", "gone", "X"))
+        snap = n6_shadow.Snapshot(lanes, events, {})
+        self.assert_same(snap)
+        self.assertEqual(n6_shadow.chain_index(snap), {"L": ["Y", "P", "gone", "X"]})
+        self.assertEqual(n6_shadow._blocked_child(snap, "L"), "Y STUCK")
+        self.assertEqual(n6_shadow._pending_child(snap, "L", n6_shadow.chain_index(snap)), "P")
+
+    def test_compare_judges_a_given_snapshot_without_reading(self) -> None:
+        snap = n6_shadow.Snapshot({"L": {"finished": True, "status": "BLOCKED"}}, (), {"L": None})
+        read = mock.Mock(side_effect=AssertionError("read"))
+        result = n6_shadow.compare("unused", clock=clock, read=read, snap=snap)
+        self.assertEqual([r["verdict"] for r in result["records"]], ["agree"])
+        read.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

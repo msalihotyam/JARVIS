@@ -29,6 +29,7 @@ import math
 import re
 import sys
 import time
+import traceback
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_kpi import SOURCES, KpiError, KpiRow, record, rows as read_rows  # noqa: E402
 from jarvis.n6_root import N6  # noqa: E402
-from jarvis.n6_shadow import BLOCK, Snapshot, compare, conveyor_verdict, load  # noqa: E402
+from jarvis.n6_shadow import BLOCK, Snapshot, TornSnapshot, compare, conveyor_verdict, load  # noqa: E402
 from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
@@ -82,13 +83,14 @@ def _git_dir(root: Path) -> Path:
     return git_dir
 
 
-def branch_tip(n6: N6, root: Path, lane: str) -> str | None:
+def branch_tip(n6: N6, root: Path, lane: str, *, packed: str | None = None) -> str | None:
     """The sha of ``refs/heads/worktree-<lane>``, read from the ref files through ``n6.read``.
 
     No git process: stage_git refuses the live repo (it has a multi-pack-index) and walks all
     of .git per call. None only when neither a loose nor a packed ref exists (branch deleted)
     or the lane name cannot be a plain ref file; any other oddity raises (``judge`` makes a
-    bad ref that lane's unknown; a missing .git or a reftable store fails the run).
+    bad ref that lane's unknown; a missing .git or a reftable store fails the run). ``packed``
+    is the packed-refs text the caller already read once per pass; None reads it here.
     """
     if not _LANE.fullmatch(lane) or lane.endswith(".lock"):
         return None  # no such branch can be read as one plain file under refs/heads
@@ -107,7 +109,7 @@ def branch_tip(n6: N6, root: Path, lane: str) -> str | None:
             if not _TIP.fullmatch(sha):
                 raise RuntimeError(f"N6 head: {name} does not hold a sha: {sha[:80]!r}")
             return sha
-    for line in _read(n6, git_dir / "packed-refs").splitlines():
+    for line in (_read(n6, git_dir / "packed-refs") if packed is None else packed).splitlines():
         if line.startswith(("#", "^")) or not line.strip():
             continue
         sha, _, ref = line.strip().partition(" ")
@@ -133,9 +135,13 @@ def judge(root: Path, *, clock: Callable[[], datetime],
     n6 = N6(SimpleNamespace(clock=clock), store=cast(Any, None), notes=notes_path.resolve(),
             clock=clock)
 
+    packed: list[str] = []  # packed-refs read once per pass, not once per lane
+
     def git_head(lane: str) -> str | None:
         try:
-            return branch_tip(n6, root, lane)
+            if not packed:
+                packed.append(_read(n6, _git_dir(root) / "packed-refs"))
+            return branch_tip(n6, root, lane, packed=packed[0])
         except PermissionError as error:
             n6.note(f"{lane} refused: {error}")
             return None
@@ -146,9 +152,9 @@ def judge(root: Path, *, clock: Callable[[], datetime],
     if head is None:
         _git_dir(root)  # global git trouble fails the run once, not as a per-lane unknown
     started = timer()
-    result = compare(root, clock=clock, read=n6.read, head=head or git_head)
+    snap = load(root, read=n6.read)  # once: a second load doubled the torn-read window
+    result = compare(root, clock=clock, read=n6.read, head=head or git_head, snap=snap)
     took = (timer() - started) / max(len(result["records"]), 1)
-    snap = load(root, read=n6.read)
     for number in snap.padded:
         print(f"n6_shadow: events.jsonl line {number}: dropped NUL fill from a crashed append",
               file=sys.stderr)
@@ -496,6 +502,23 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
     return len(rows_out)
 
 
+RUNNER_ERRORS = "runner_errors.log"
+TAIL = 300
+
+
+def _failed(root: Path, now: datetime, text: str) -> str:
+    """One line with the last TAIL chars of the failure, to stderr and build/n6/runner_errors.log
+    (the runner's own log; the conveyor discards its stderr). A log write failure is ignored."""
+    tail = " ".join(text.split())[-TAIL:]
+    print(f"n6_shadow failed: {tail}", file=sys.stderr)
+    try:
+        with (root / "build" / "n6" / RUNNER_ERRORS).open("a", encoding="utf-8") as log:
+            log.write(f"{now.isoformat()} {tail}\n")
+    except OSError:
+        pass
+    return tail
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="N6 shadow runner (Phase 1)")
     parser.add_argument("--live", type=int, metavar="N", help="print the last N judged slices")
@@ -510,7 +533,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.origin is None:
         args.origin = "live"
         print("origin=live (default)", file=sys.stderr)  # a manual run is visible; conveyor path stays live
-    judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin))
+    try:
+        judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin))
+    except Exception as error:  # the conveyor spawns this with stderr=DEVNULL: keep the cause
+        _failed(root, datetime.now(timezone.utc), traceback.format_exc())
+        if not isinstance(error, TornSnapshot):  # a torn snapshot is retried on the next pass
+            return 1
     feed(root, _jsonl(root / "build" / "n6" / PHASE4_INBOX), clock=lambda: datetime.now(timezone.utc),
          origin=cast(str, args.origin))
     daily(root, clock=lambda: datetime.now().astimezone())  # local day; never fails the pass
