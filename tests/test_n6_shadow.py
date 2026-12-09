@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import shutil
 import tempfile
 import unittest
@@ -660,6 +661,39 @@ class ChainIndexTests(unittest.TestCase):
         result = n6_shadow.compare("unused", clock=clock, read=read, snap=snap)
         self.assertEqual([r["verdict"] for r in result["records"]], ["agree"])
         read.assert_not_called()
+
+
+class ChainIndexOracleTests(unittest.TestCase):
+    """N6SHADOWFIX3: verdicts with a prebuilt index equal the per-call rebuild on a busy snapshot."""
+
+    def test_many_lanes_and_events_give_the_same_verdicts_with_and_without_chains(self) -> None:
+        rng = random.Random(6)
+        ids = [f"L{i}" for i in range(40)]
+        lanes: dict[str, dict[str, object]] = {}
+        reports: dict[str, str | None] = {}
+        heads: dict[str, str] = {}
+        for i, lane in enumerate(ids):
+            status = rng.choice(["PASS", "PASS", "BLOCKED", "STUCK", "MERGED"])
+            lanes[lane] = {"finished": rng.random() > 0.15, "status": status}
+            sha = f"{i:040x}"
+            reports[lane] = rng.choice([f"STATUS: PASS\nCOMMIT: {sha}\n", f"STATUS: {status}\n", None])
+            heads[lane] = rng.choice([sha, "f" * 40])
+        events: list[dict[str, object]] = []
+        for _ in range(400):
+            src, child = rng.choice(ids), rng.choice(ids + ["gone-1", "gone-2"])
+            events.append(rng.choice([{"event": "chain", "src": src, "id": child},
+                                      {"event": "ci", "src": src, "id": child},
+                                      {"event": "reader", "lane": src}]))
+        snap = n6_shadow.Snapshot(lanes, tuple(events), reports)
+        chains = n6_shadow.chain_index(snap)
+        seen = set()
+        for lane in ids:
+            truth = n6_shadow.conveyor_verdict(snap, lane)
+            mine = n6_shadow.n6_verdict(snap, lane, heads.get)
+            self.assertEqual(n6_shadow.conveyor_verdict(snap, lane, chains=chains), truth, lane)
+            self.assertEqual(n6_shadow.n6_verdict(snap, lane, heads.get, chains=chains), mine, lane)
+            seen |= {truth[0], mine[0]}
+        self.assertEqual(seen, {"pass", "block", "excluded", "unknown"})
 
 
 if __name__ == "__main__":

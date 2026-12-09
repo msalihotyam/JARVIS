@@ -28,6 +28,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_shadow import Snapshot, _no_head, _report_only, n6_verdict  # noqa: E402
+from jarvis.n6_shadow import chain_index  # noqa: E402
 
 CLASSES = ("n6_wrong", "orchestrator_or_conveyor_wrong", "n6_stricter_format",
            "both_reasonable", "not_measurable")
@@ -157,7 +158,8 @@ def _finished(state: dict[str, Any] | None) -> float | None:
 
 
 def _rule(lane: str, note: dict[str, Any], snap: Snapshot, finished: float | None,
-          healed: int | None) -> tuple[str, str, str, str | None]:
+          healed: int | None, *,
+          chains: dict[str, list[str]] | None = None) -> tuple[str, str, str, str | None]:
     """(class, rule, reason, N6's verdict today): the first rule that holds wins."""
     state = snap.lanes.get(lane) if _LANE.fullmatch(lane) else None
     report = snap.reports.get(lane)
@@ -176,7 +178,7 @@ def _rule(lane: str, note: dict[str, Any], snap: Snapshot, finished: float | Non
         heal = f" after a heal (events.jsonl line {healed})" if healed else ""
         return ("orchestrator_or_conveyor_wrong", "report_not_pass",
                 f"lane state PASS{heal} but the report says {status}", None)
-    today, why = n6_verdict(snap, lane, _no_head)
+    today, why = n6_verdict(snap, lane, _no_head, chains=chains)
     if today != "block":
         return "n6_wrong", "rule_accepts", f"N6 today says {today}: {why}", today
     if not note["n6"]["reason"].startswith(_FORMAT):
@@ -199,11 +201,12 @@ def _rule(lane: str, note: dict[str, Any], snap: Snapshot, finished: float | Non
 
 
 def classify(lane: str, note: dict[str, Any], snap: Snapshot, heals: dict[str, int],
-             kpi: dict[str, dict[str, bool]], shadow: float | None) -> dict[str, Any]:
+             kpi: dict[str, dict[str, bool]], shadow: float | None, *,
+             chains: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """One record: class, rule, era, handover behaviour and evidence pointers."""
     state = snap.lanes.get(lane) if _LANE.fullmatch(lane) else None
     finished, healed = _finished(state), heals.get(lane)
-    cls, rule, reason, today = _rule(lane, note, snap, finished, healed)
+    cls, rule, reason, today = _rule(lane, note, snap, finished, healed, chains=chains)
     if healed is not None:
         behaviour = "R12"
     elif "chained check" in note["conveyor"]["reason"] + note["n6"]["reason"]:
@@ -250,14 +253,15 @@ def build(root: Path, day: date, since: date | None = None,
         if _LANE.fullmatch(lane) and path.is_file():
             reports[lane] = path.read_text(encoding="utf-8", errors="replace")
     snap = Snapshot(lanes, tuple(events), reports)
+    chains = chain_index(snap)  # once per snapshot, shared by every record
     kpi = read_kpi(n6 / "kpi.db")
     shadow = first.timestamp() if first else None
-    records = [classify(lane, newest[lane], snap, heals, kpi, shadow) for lane in split]
+    records = [classify(lane, newest[lane], snap, heals, kpi, shadow, chains=chains) for lane in split]
 
     def tally(era: str, key: str, names: Any) -> dict[str, int]:
         return {n: sum(r["era"] == era and r[key] == n for r in records) for n in names}
 
-    mine = [classify(lane, note, snap, heals, kpi, shadow) for lane, note in live_in
+    mine = [classify(lane, note, snap, heals, kpi, shadow, chains=chains) for lane, note in live_in
             if note["verdict"] != "agree"]
     fp = sum(r["rule"] == "false_pass" for r in mine)
     wrong = sum(r["class"] == "n6_wrong" and r["rule"] != "false_pass" for r in mine)

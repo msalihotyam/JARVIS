@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from jarvis import n6_shadow
+
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("n6_replay", ROOT / "scripts" / "n6_replay.py")
 assert _spec and _spec.loader
@@ -99,6 +101,18 @@ def _tree(root: Path) -> dict[str, tuple[str, int]]:
 def _main(*argv: str) -> None:
     with contextlib.redirect_stdout(io.StringIO()):
         rp.main(list(argv))
+
+
+def count_index_builds(*modules: object) -> tuple[list[object], contextlib.ExitStack]:
+    """N6SHADOWFIX3: every chain_index build, patched where it is defined and where it is imported."""
+    real, built, stack = n6_shadow.chain_index, [], contextlib.ExitStack()
+
+    def counting(snap: object) -> dict[str, list[str]]:
+        built.append(snap)  # the snapshot is kept alive, so its id stays unique for the count
+        return real(snap)
+    for module in (n6_shadow, *modules):
+        stack.enter_context(mock.patch.object(module, "chain_index", counting))
+    return built, stack
 
 
 class ReplayTest(unittest.TestCase):
@@ -269,6 +283,15 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual((out / "report.md").read_text(encoding="utf-8"), rp.report(result))
         self.assertEqual(sorted(p.name for p in out.iterdir()),
                          ["decisions.jsonl", "report.md", "summary.json"])
+
+    def test_replay_builds_the_chain_index_once_per_snapshot(self) -> None:
+        plain = rp.replay(self.root, head=HEADS.get)
+        built, patched = count_index_builds(rp)
+        with patched:
+            counted = rp.replay(self.root, head=HEADS.get)
+        self.assertEqual(counted, plain)
+        self.assertEqual(len(built), len(counted["records"]))
+        self.assertEqual(len({id(s) for s in built}), len(built))
 
 
 SECTION_A = ("key1_green_chain", "key1_green_protected", "chain_refused_finding", "blocked",
@@ -607,6 +630,18 @@ class ExamScenarioTest(unittest.TestCase):
                 good_only = Path(tmp, "x.json")
                 good_only.write_text(json.dumps(good), encoding="utf-8")
                 self.assertEqual(len(rp.load_exam(Path(tmp))), 1)
+
+    def test_n6_decide_builds_the_chain_index_once_per_snapshot(self) -> None:
+        ledger = [s for s in self.scenarios if isinstance(s.get("snapshot"), dict)
+                  and "tightening" not in s["snapshot"] and "fill" not in s["snapshot"]]
+        self.assertTrue(ledger)
+        for scenario in ledger:
+            with self.subTest(scenario=scenario.get("id")):
+                plain = rp.n6_decide(scenario)
+                built, patched = count_index_builds(rp)
+                with patched:
+                    self.assertEqual(rp.n6_decide(scenario), plain)
+                self.assertEqual(len(built), 1)
 
 
 class ReasonCodeTableTest(unittest.TestCase):

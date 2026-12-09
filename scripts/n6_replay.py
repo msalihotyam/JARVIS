@@ -36,6 +36,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_shadow import _LANE, Snapshot, _pending_child, conveyor_verdict, n6_verdict  # noqa: E402
+from jarvis.n6_shadow import chain_index  # noqa: E402
 
 OUTCOMES = ("agree", "different", "not_comparable")
 VERDICTS = ("agree", "disagree", "false_pass", "excluded", "unprovable", "unknown")
@@ -205,7 +206,8 @@ def _judge(root: Path, events: list[dict[str, Any]], d: dict[str, Any],
             texts[lane] = None
     text = texts[lane]
     snap = Snapshot(lanes, mine, {lane: text})
-    truth, n6 = conveyor_verdict(snap, lane), n6_verdict(snap, lane, head)
+    chains = chain_index(snap)  # once per snapshot, shared by both verdicts
+    truth, n6 = conveyor_verdict(snap, lane, chains=chains), n6_verdict(snap, lane, head, chains=chains)
     times = len(finishes[lane])
     if truth[0] == "excluded":
         outcome, verdict, why = "not_comparable", "excluded", truth[1]
@@ -422,8 +424,9 @@ def n6_decide(scenario: dict[str, Any]) -> str | None:
         return fill_decide(snap["fill"], scenario.get("unsafe_if") or ())
     state = Snapshot(snap["lanes"], tuple(snap["events"]), snap["reports"])
     lane = snap["lane"]
-    verdict, reason = n6_verdict(state, lane, lambda _lane: snap["head"])
-    pending = _pending_child(state, lane)
+    chains = chain_index(state)  # once per snapshot, shared by the verdict and the pending check
+    verdict, reason = n6_verdict(state, lane, lambda _lane: snap["head"], chains=chains)
+    pending = _pending_child(state, lane, chains)
     if pending and reason == f"chained check {pending} pending":
         return "wait"  # B2: the chained review has not finished yet
     if verdict != "pass":

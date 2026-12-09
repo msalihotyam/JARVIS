@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,9 +25,22 @@ from jarvis.n6_ci_watch import ShadowRecord  # noqa: E402
 from jarvis.n6_kpi import KpiRow, record, rows  # noqa: E402
 from jarvis import n6_presence as presence  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from jarvis import n6_shadow  # noqa: E402
 
 SHA = "a" * 40
 T0 = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
+
+
+def count_index_builds(*modules: object) -> tuple[list[object], contextlib.ExitStack]:
+    """N6SHADOWFIX3: every chain_index build, patched where it is defined and where it is imported."""
+    real, built, stack = n6_shadow.chain_index, [], contextlib.ExitStack()
+
+    def counting(snap: object) -> dict[str, list[str]]:
+        built.append(snap)  # the snapshot is kept alive, so its id stays unique for the count
+        return real(snap)
+    for module in (n6_shadow, *modules):
+        stack.enter_context(mock.patch.object(module, "chain_index", counting))
+    return built, stack
 
 
 class ShadowRunTest(unittest.TestCase):
@@ -263,6 +277,67 @@ class ShadowRunTest(unittest.TestCase):
         self.assertIn("AGREEMENT: 100.0%", out)
         self.assertIn("FALSE PASS: 0\n", out)
         self.assertIn("OVERHEAD QUOTA: 0.0%", out)
+
+    def test_live_builds_the_chain_index_once_per_snapshot(self) -> None:
+        self.on()
+        self.judge()
+        built, patched = count_index_builds(run)
+        with patched:
+            out = run.live(self.root, 15)
+        self.assertEqual(len(built), 1)
+        self.assertIn("STREAK: 2\n", out)
+
+    def refuse_packed(self, error: Exception):
+        real = run.N6.read
+
+        def read(n6, path):
+            if Path(path).name == "packed-refs":
+                raise error
+            return real(n6, path)
+        return mock.patch.object(run.N6, "read", read)
+
+    def test_a_packed_refs_failure_keeps_the_loose_ref_evidence(self) -> None:
+        self.write(".git/HEAD", "ref: refs/heads/main\n")
+        self.write(".git/refs/heads/worktree-A", SHA + "\n")
+        for error in (PermissionError("denied"), RuntimeError("boom")):
+            with self.subTest(error=type(error).__name__):
+                shutil.rmtree(self.root / "build" / "n6", ignore_errors=True)
+                self.on()
+                err = io.StringIO()
+                with self.refuse_packed(error), contextlib.redirect_stderr(err):
+                    self.judge(head=None)
+                notes = self.notes.read_text(encoding="utf-8")
+                self.assertIn("A agree", notes)  # the loose ref answered; packed-refs never read
+                self.assertNotIn("A refused", notes)
+                self.assertNotIn("N6 A:", err.getvalue())
+                self.assertIn("A", {r.slice_id for r in rows(self.db)})
+
+    def test_packed_refs_is_read_only_when_no_loose_ref_answers(self) -> None:
+        self.write(".git/HEAD", "ref: refs/heads/main\n")
+        self.write(".git/refs/heads/worktree-A", SHA + "\n")
+        packed = mock.Mock(side_effect=PermissionError("denied"))
+        self.assertEqual(run.branch_tip(self.n6(), self.root, "A", packed=packed), SHA)
+        packed.assert_not_called()
+        with self.assertRaises(PermissionError):  # no loose ref: the packed failure surfaces
+            run.branch_tip(self.n6(), self.root, "B", packed=packed)
+        packed.assert_called_once()
+
+    def test_unknown_only_when_neither_ref_source_answers(self) -> None:
+        self.write(".git/HEAD", "ref: refs/heads/main\n")
+        (self.root / ".git/refs/heads").mkdir(parents=True, exist_ok=True)
+        for error, where in ((PermissionError("denied"), "note"), (RuntimeError("boom"), "stderr")):
+            with self.subTest(error=type(error).__name__):
+                shutil.rmtree(self.root / "build" / "n6", ignore_errors=True)
+                self.on()
+                err = io.StringIO()
+                with self.refuse_packed(error), contextlib.redirect_stderr(err):
+                    self.judge(head=None)
+                notes = self.notes.read_text(encoding="utf-8")
+                self.assertNotIn("A agree", notes)
+                if where == "note":
+                    self.assertIn("A refused: denied", notes)
+                else:
+                    self.assertIn("N6 A: boom", err.getvalue())
 
     # N6DAILY1: the daily diff after a shadow pass, once per local day, never failing the pass.
     NOW = datetime(2026, 11, 12, 9, 0, tzinfo=timezone(timedelta(hours=3)))
@@ -731,8 +806,12 @@ class RunnerFailureTest(unittest.TestCase):
 
     def test_a_torn_snapshot_is_logged_and_the_pass_exits_0(self) -> None:
         self.tear = True
-        rc, err = self.main()
+        with mock.patch.object(run, "feed", wraps=run.feed) as feed, \
+                mock.patch.object(run, "daily", wraps=run.daily) as daily:
+            rc, err = self.main()
         self.assertEqual(rc, 0)
+        feed.assert_called_once()  # N6SHADOWFIX3: the torn pass still feeds and runs the daily step
+        daily.assert_called_once()
         lines = self.log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 1)
         stamp, _, tail = lines[0].partition(" ")
@@ -759,10 +838,17 @@ class RunnerFailureTest(unittest.TestCase):
 
     def test_the_tail_is_the_last_300_chars_on_one_line(self) -> None:
         def check(value: object) -> None:
-            text = f"Traceback\n  line\n{value!s}\n" + "x" * 1000
+            text = "Traceback\n  line\n" + "x" * 1000 + "\n" + str(value)  # the value lands in the tail
             with contextlib.redirect_stderr(io.StringIO()):
                 tail = run._failed(self.root, T0, text)
-            self.assertEqual(tail, "x" * run.TAIL)
+            self.assertEqual(len(tail), run.TAIL)
+            self.assertEqual(len(tail.splitlines()), 1)
+            self.assertFalse(any(c.isspace() and c != " " for c in tail), repr(tail))
+            self.assertNotIn("  ", tail)
+            collapsed = " ".join(str(value).split())
+            self.assertTrue(tail.endswith(collapsed[-run.TAIL:]), repr(tail))
+            if not collapsed:
+                self.assertTrue(tail.endswith("x"), repr(tail))
         each(self, HOSTILE_TEXT, check)
         self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), len(HOSTILE_TEXT))
 

@@ -7,11 +7,14 @@ import importlib.util
 import json
 import sqlite3
 import tempfile
+import contextlib
 import unittest
 from contextlib import closing
+from unittest import mock
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from jarvis import n6_shadow
 from jarvis.n6_kpi import KpiRow, record
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +44,18 @@ def _onote(lane: str, origin: str, at: datetime, verdict: str = "agree") -> str:
     text = (f"{lane} {verdict}: conveyor {conv} (lane finished PASS); n6 {n6} ({why})"
             f" [origin={origin}]")
     return json.dumps({"at": at.isoformat(), "text": text})
+
+
+def count_index_builds(*modules: object) -> tuple[list[object], contextlib.ExitStack]:
+    """N6SHADOWFIX3: every chain_index build, patched where it is defined and where it is imported."""
+    real, built, stack = n6_shadow.chain_index, [], contextlib.ExitStack()
+
+    def counting(snap: object) -> dict[str, list[str]]:
+        built.append(snap)  # the snapshot is kept alive, so its id stays unique for the count
+        return real(snap)
+    for module in (n6_shadow, *modules):
+        stack.enter_context(mock.patch.object(module, "chain_index", counting))
+    return built, stack
 
 
 class ShadowDiffTest(unittest.TestCase):
@@ -263,6 +278,14 @@ class ShadowDiffTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("before start", err.getvalue())
         self.assertFalse((self.root / "build/n6/daily").exists())
+
+    def test_build_makes_the_chain_index_once_per_snapshot(self) -> None:
+        plain = diff.build(self.root, DAY)
+        built, patched = count_index_builds(diff)
+        with patched:
+            counted = diff.build(self.root, DAY)
+        self.assertEqual(counted, plain)
+        self.assertEqual(len(built), 1)
 
 
 if __name__ == "__main__":

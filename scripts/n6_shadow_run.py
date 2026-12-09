@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_kpi import SOURCES, KpiError, KpiRow, record, rows as read_rows  # noqa: E402
 from jarvis.n6_root import N6  # noqa: E402
 from jarvis.n6_shadow import BLOCK, Snapshot, TornSnapshot, compare, conveyor_verdict, load  # noqa: E402
+from jarvis.n6_shadow import chain_index  # noqa: E402
 from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
@@ -83,14 +84,16 @@ def _git_dir(root: Path) -> Path:
     return git_dir
 
 
-def branch_tip(n6: N6, root: Path, lane: str, *, packed: str | None = None) -> str | None:
+def branch_tip(n6: N6, root: Path, lane: str, *,
+               packed: Callable[[], str] | None = None) -> str | None:
     """The sha of ``refs/heads/worktree-<lane>``, read from the ref files through ``n6.read``.
 
     No git process: stage_git refuses the live repo (it has a multi-pack-index) and walks all
     of .git per call. None only when neither a loose nor a packed ref exists (branch deleted)
     or the lane name cannot be a plain ref file; any other oddity raises (``judge`` makes a
     bad ref that lane's unknown; a missing .git or a reftable store fails the run). ``packed``
-    is the packed-refs text the caller already read once per pass; None reads it here.
+    returns the packed-refs text the caller caches per pass; it is called only when no loose
+    ref answers, so a packed-refs failure never hides a loose ref. None reads it here.
     """
     if not _LANE.fullmatch(lane) or lane.endswith(".lock"):
         return None  # no such branch can be read as one plain file under refs/heads
@@ -109,7 +112,7 @@ def branch_tip(n6: N6, root: Path, lane: str, *, packed: str | None = None) -> s
             if not _TIP.fullmatch(sha):
                 raise RuntimeError(f"N6 head: {name} does not hold a sha: {sha[:80]!r}")
             return sha
-    for line in (_read(n6, git_dir / "packed-refs") if packed is None else packed).splitlines():
+    for line in (_read(n6, git_dir / "packed-refs") if packed is None else packed()).splitlines():
         if line.startswith(("#", "^")) or not line.strip():
             continue
         sha, _, ref = line.strip().partition(" ")
@@ -135,13 +138,16 @@ def judge(root: Path, *, clock: Callable[[], datetime],
     n6 = N6(SimpleNamespace(clock=clock), store=cast(Any, None), notes=notes_path.resolve(),
             clock=clock)
 
-    packed: list[str] = []  # packed-refs read once per pass, not once per lane
+    packed: list[str] = []  # packed-refs read at most once per pass, and only if a lane needs it
+
+    def read_packed() -> str:
+        if not packed:
+            packed.append(_read(n6, _git_dir(root) / "packed-refs"))
+        return packed[0]
 
     def git_head(lane: str) -> str | None:
         try:
-            if not packed:
-                packed.append(_read(n6, _git_dir(root) / "packed-refs"))
-            return branch_tip(n6, root, lane, packed=packed[0])
+            return branch_tip(n6, root, lane, packed=read_packed)
         except PermissionError as error:
             n6.note(f"{lane} refused: {error}")
             return None
@@ -239,7 +245,8 @@ def live(root: Path, window: int) -> str:
     for row in read_rows(db) if db.is_file() else ():
         pairs.setdefault(row.slice_id, {})[row.source] = row
     order = sorted(snap.lanes, key=lambda lane: _finished_ts(snap.lanes[lane]), reverse=True)
-    run, broke = streak([(lane, conveyor_verdict(snap, lane)[0] == "excluded",
+    chains = chain_index(snap)  # once per snapshot, not once per lane
+    run, broke = streak([(lane, conveyor_verdict(snap, lane, chains=chains)[0] == "excluded",
                           len(pairs.get(lane, {})) == 2) for lane in order], window)
     got = [pairs[lane] for lane in run]
     agree = [lane for lane, p in zip(run, got) if p["n6"].passed == p["conveyor"].passed]
@@ -512,7 +519,9 @@ def _failed(root: Path, now: datetime, text: str) -> str:
     tail = " ".join(text.split())[-TAIL:]
     print(f"n6_shadow failed: {tail}", file=sys.stderr)
     try:
-        with (root / "build" / "n6" / RUNNER_ERRORS).open("a", encoding="utf-8") as log:
+        # backslashreplace as on stderr: a lone surrogate in the text must not lose the line
+        with (root / "build" / "n6" / RUNNER_ERRORS).open("a", encoding="utf-8",
+                                                        errors="backslashreplace") as log:
             log.write(f"{now.isoformat()} {tail}\n")
     except OSError:
         pass
