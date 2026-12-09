@@ -191,13 +191,34 @@ def _requests(text, key, chat_id, redact):
     return out if all(type(request) is Request for request in out) else None
 
 
+def _clean(text, redact):
+    return _call(lambda: redact(text).flagged) is False
+
+
+def _held(requests):
+    return requests[0].body.get("text") == HELD_LINE
+
+
 def _copy(line, run):
+    """BRAINOUTCHIP1: a clean reply gains one last line naming the written files; a held reply, a flagged
+    names line or one the outbound guard refuses leaves the reply's own copy unchanged."""
     text = _FIXED.get(line.kind, line.text)
-    if line.kind == "reply" and type(text) is str and callable(run.names):  # BRAINOUTCHIP1: name the written files
-        got = _call(lambda: run.names(line.key))
-        if _names_ok(got):
-            text += "\nDosya: " + ", ".join(got)
-    return _requests(text, line.key, run.chat_id, run.redact)
+    plain = _requests(text, line.key, run.chat_id, run.redact)
+    if line.kind != "reply" or type(text) is not str or not callable(run.names) or not plain or _held(plain):
+        return plain
+    got = _call(lambda: run.names(line.key))
+    if not _names_ok(got):
+        return plain
+    # "a.md" reads as a bare link to the outbound guard (Telegram links ".md"); "a[.]md" does not
+    tail = "\nDosya: " + ", ".join(n.replace(".", "[.]") for n in got)
+    if not _clean(text + tail, run.redact):
+        return plain
+    named = _requests(text + tail, line.key, run.chat_id, run.redact)
+    # the names ride whole on the last message and never change how many messages the reply takes
+    if (not named or _held(named) or len(named) != len(plain)
+            or not str(named[-1].body.get("text")).endswith(tail)):
+        return plain
+    return named
 
 
 def _names_ok(names):

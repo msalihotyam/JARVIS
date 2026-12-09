@@ -301,14 +301,70 @@ class ServiceHostChipTest(unittest.TestCase):
 class PhoneTest(unittest.TestCase):
     """The phone copy's last line names the written files (names only); without names the copy is unchanged."""
 
-    def send(self, **kw):
+    def send(self, redact=ttg.clean, text="cevap", **kw):
         log, client, _ = ttg.ports()
-        out.step([ttg.reply(1)], log, client, ttg.Clock(), ttg.S, redact=ttg.clean, **kw)
+        out.step([ttg.reply(1, text)], log, client, ttg.Clock(), ttg.S, redact=redact, **kw)
         return client.calls, log.lines
 
     def test_the_last_line_names_the_files_only(self):
         calls, _ = self.send(names=lambda key: TWO if key == "reply:r1" else ())
-        self.assertEqual(calls[0][1]["text"], "cevap\nDosya: a.md, b.csv")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["text"], "cevap\nDosya: a[.]md, b[.]csv")
+
+    def test_a_held_reply_sends_only_the_fixed_line_with_or_without_names(self):
+        def held(text):
+            return type("R", (), {"flagged": "cevap" in text})()
+        base = self.send(redact=held)
+        self.assertEqual([c[1]["text"] for c in base[0]], [out.HELD_LINE])
+        self.assertEqual(self.send(redact=held, names=lambda key: TWO), base)
+
+    def test_a_flagged_or_refused_names_line_never_silences_the_reply(self):
+        base = self.send()
+
+        def names_flagged(text):
+            return type("R", (), {"flagged": "Dosya" in text})()
+        calls, _ = self.send(redact=names_flagged, names=lambda key: TWO)
+        self.assertEqual([c[1]["text"] for c in calls], ["cevap"])
+        for name in ("evil．com", "t。me", "a․md"):  # guard-refused even defanged
+            with self.subTest(name=name):
+                self.assertEqual(self.send(names=lambda key, n=name: (n,)), base)
+
+    def test_a_long_reply_keeps_the_names_on_its_last_message(self):
+        calls, _ = self.send(text="x " * 4000, names=lambda key: TWO)
+        self.assertGreater(len(calls), 1)
+        self.assertTrue(calls[-1][1]["text"].endswith("\nDosya: a[.]md, b[.]csv"))
+        self.assertNotIn("Dosya", "".join(c[1]["text"] for c in calls[:-1]))
+
+    def test_a_held_verdict_is_final_even_if_a_later_scan_says_clean(self):
+        def first_only(flag_on):
+            seen = []
+
+            def redact(text):
+                seen.append(text)
+                return type("R", (), {"flagged": len(seen) in flag_on})()
+            return redact
+        calls, _ = self.send(redact=first_only({1}), names=lambda key: TWO)
+        self.assertEqual([c[1]["text"] for c in calls], [out.HELD_LINE])
+        calls, _ = self.send(redact=first_only({3}), names=lambda key: TWO)
+        self.assertEqual([c[1]["text"] for c in calls], ["cevap"])
+
+    def test_a_raising_flag_on_the_names_line_still_sends_the_reply(self):
+        def redact(text):
+            class R:
+                @property
+                def flagged(self):
+                    if "Dosya" in text:
+                        raise ValueError("x")
+                    return False
+            return R()
+        calls, _ = self.send(redact=redact, names=lambda key: TWO)
+        self.assertEqual([c[1]["text"] for c in calls], ["cevap"])
+
+    def test_names_never_split_or_add_a_message(self):
+        for n in (3980, 3995):
+            with self.subTest(n=n):
+                base = self.send(text="x" * n)
+                self.assertEqual(self.send(text="x" * n, names=lambda key: TWO), base)
 
     def test_without_valid_names_the_copy_is_byte_identical(self):
         base = self.send()
