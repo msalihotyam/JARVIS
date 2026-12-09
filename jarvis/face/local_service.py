@@ -484,7 +484,7 @@ class LocalService:
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
                                       "chips": tuple(_chip(r) for r in bound)}), True
             files = names(entry) if callable(names) and entry.startswith("reply:") else ()
-            if files:
+            if files:  # brain-output chip: origin "" = no attachment behind it (port.CHIP_ORIGINS; BRAINOUTCHIP1R-PSFIX)
                 row, changed = Row(**{**{s: getattr(row, s) for s in Row.__slots__},
                                       "chips": tuple(row.chips) + tuple(Chip(name=n, size=None, kind="file")
                                                                         for n in files)}), True

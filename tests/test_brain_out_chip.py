@@ -4,12 +4,10 @@ Temp dirs and fakes only: no model, network, Documents, real home or talk folder
 """
 
 import dataclasses
-import http.client
 import io
 import json
 import os
 import shutil
-import socket
 import tempfile
 import threading
 import unittest
@@ -26,6 +24,7 @@ from tests import test_brain_runtime as tbr
 from tests import test_brain_serve as tbs
 from tests import test_face_service_host as tsh
 from tests import test_talk_tg_out as ttg
+from tests.test_face_net_server import Harness, req
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -263,57 +262,73 @@ class NoOutBrain(OutBrain):
     OUT = ()
 
 
+class _Drawn:
+    """Wraps the host's view push: each drawn view notifies a Condition, so the test waits on events, not time."""
+
+    def __init__(self, inner, cond):
+        self.inner, self.cond = inner, cond
+
+    def show(self, model):
+        self.inner.show(model)
+        with self.cond:
+            self.cond.notify_all()
+
+
 class ServiceHostChipTest(unittest.TestCase):
-    """K69 path: service_host.build with a fake brain whose turn wrote files; chips in the local and remote views."""
+    """K69 / C12b: service_host.build with a fake brain whose turn wrote files; the reply row's chips in the
+    local window (port.LOCAL_DEVICE) and a paired remote (net_server Harness, FakeConn, no socket).
+
+    DECISION (BRAINOUTCHIP1R-PSFIX): a brain-output chip keeps origin "" - port.CHIP_ORIGINS defines "" as
+    "no attachment behind the chip", which is what a written output name is; no attachment id, no phone state."""
 
     def round_trip(self, brain):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            free = probe.getsockname()[1]
-        keys, ticks = [], [1000.0]
+        ticks, cond = [1000.0], threading.Condition()
 
         def clock():
             ticks[0] += 0.01
             return ticks[0]
+
+        def service(*a, view, **k):
+            return local_service.LocalService(*a, view=_Drawn(view, cond), **k)
+
+        def serve(*_a, **_k):
+            listening = threading.Event()
+            listening.set()
+            return NS(listening=listening, stop=lambda *_a: "stopped")
         store = NS(load=lambda *_a: fport.Refusal("missing"), load_address=lambda *_a: fport.Refusal("missing"),
-                   save=lambda key: keys.append(key), save_address=lambda *_a: None)
+                   save=lambda *_a: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": brain, "clock": clock, "wall": lambda: 1_700_000_000,
-                 "server_options": {"auth_delay": 0}, "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
-        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(port=free), parts)
+                 "service": service, "serve": serve, "server_options": {},
+                 "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
+        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
         self.assertIsNone(host.start())
         self.addCleanup(host.stop, 5.0)
+        svc = host._service
+        self.assertIs(type(svc.send({"name": "send_text", "text": "hi"}, device=fport.LOCAL_DEVICE)), fport.Command)
 
-        def call(method, path, body=None):
-            conn = http.client.HTTPConnection("127.0.0.1", free, timeout=5)
-            try:
-                head = {"Authorization": "Bearer " + keys[0]}
-                if body is not None:
-                    head["Content-Type"] = "application/json"
-                conn.request(method, path, body=body, headers=head)
-                reply = conn.getresponse()
-                return reply.status, reply.read()
-            finally:
-                conn.close()
-        status, _ = call("POST", "/command", wire.encode_command(fport.Command(name="send_text", text="hi")))
+        def pong(view):
+            return [r for r in view.rows if r.text == "pong"]
+        with cond:  # event-driven: every draw notifies; the timeout is only a hang guard, never asserted on
+            self.assertTrue(cond.wait_for(lambda: pong(svc.view(fport.LOCAL_DEVICE)), 60))
+        local = pong(svc.view(fport.LOCAL_DEVICE))
+        h = Harness(self, service=svc)
+        _dev, key = h.pair("remote")
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
         self.assertEqual(status, 200)
-        rows = []
-        for _ in range(200):
-            rows = [r for r in wire.decode_view(call("GET", "/view?since=0")[1])[2].rows if r.text == "pong"]
-            if rows:
-                break
-            threading.Event().wait(0.05)
-        self.assertEqual(len(rows), 1)
-        local = [r for r in host._service.view().rows if r.text == "pong"]
-        self.assertEqual(len(local), 1)
-        return host, rows[0], local[0]
+        remote = pong(wire.decode_view(body)[2])
+        self.assertEqual((len(local), len(remote)), (1, 1))
+        return host, remote[0], local[0]
 
     def test_written_files_chip_the_reply_row_in_the_local_and_remote_views(self):
         host, remote, local = self.round_trip(OutBrain)
-        for row in (remote, local):
-            self.assertEqual([(c.name, c.kind, c.size) for c in row.chips], [("a.md", "file", None),
-                                                                             ("b.csv", "file", None)])
+        want = [("a.md", "file", None, "", "", ""), ("b.csv", "file", None, "", "", "")]
+        for name, row in (("remote", remote), ("local", local)):
+            with self.subTest(view=name):
+                self.assertEqual([(c.name, c.kind, c.size, c.origin, c.attachment_id, c.phone) for c in row.chips],
+                                 want)
+                self.assertTrue(all(c.origin in fport.CHIP_ORIGINS for c in row.chips))
         self.assertEqual(host._names(local.entry_id), TWO)
 
     def test_without_outputs_the_view_is_unchanged(self):
