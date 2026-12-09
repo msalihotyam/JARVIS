@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,8 +45,9 @@ class Refused:
 
 
 def clean(text):
-    """Newlines/tabs -> space, controls/bidi/zero-width removed, spaces collapsed, ends stripped."""
-    return _SPACES.sub(" ", _DROP.sub("", _NEWLINES.sub(" ", text))).strip()
+    """Newlines/tabs -> space, controls/bidi/zero-width and every format (Cf) char removed, spaces collapsed, ends stripped."""
+    text = "".join(c for c in _DROP.sub("", _NEWLINES.sub(" ", text)) if unicodedata.category(c) != "Cf")
+    return _SPACES.sub(" ", text).strip()
 
 
 def _text(value, field, low, high):
@@ -234,7 +236,11 @@ def with_lock(state_dir, action):
     except Exception:
         return Refused("io")
     try:
-        if os.fstat(fd).st_mode & _FORMAT != _REGULAR:
+        info = os.fstat(fd)
+        if info.st_mode & _FORMAT != _REGULAR:
+            return Refused("io")
+        after = os.lstat(path)  # FIX3 I7: a link planted between the lstat above and os.open
+        if not _plain(after) or not os.path.samestat(info, after):
             return Refused("io")
         for attempt in range(_LOCK_TRIES):
             try:

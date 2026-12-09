@@ -125,6 +125,16 @@ class CleanTests(_Dir):
         self.assertEqual(tr.clean("x⁦y⁩‎z‏"), "xyz")
         self.assertEqual(tr.clean("a\x1b[31mb\x7f"), "a[31mb")
 
+    def test_i9_every_format_character_is_dropped(self):
+        """REMAININGADD1FIX3 F2 I9: the whole Cf category (word joiner, soft hyphen, tags) goes, not only a list."""
+        for c in "⁠⁡⁪⁯᠎­\U000e0041￹؀":
+            self.assertEqual(tr.clean(f"a {c} b{c}"), "a b", hex(ord(c)))
+        self.assertEqual(tr.clean("a️b͏cㅤd"), "a️b͏cㅤd")  # not Cf: kept by design
+        self.assertIsInstance(self.write("a⁠b", [row(work="x­y")]), tr.Written)
+        self.assertEqual(("ab", "xy"), (self.doc()["title"], self.doc()["rows"][0]["work"]))
+        self.target.write_bytes('{"v":1,"title":"a⁠b","updated":1,"rows":[]}'.encode())
+        self.assertEqual(tr.Refused("list_corrupt"), tr.read_rows(str(self.state)))
+
     def test_every_text_field_is_cleaned_in_the_file(self):
         dirty = " a‮b\x00c\nd\te‍ "
         self.write(dirty, [row(part=dirty, work=dirty, status=dirty, tone="‮normal\x00\n")])
@@ -431,7 +441,7 @@ class StaticTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 names.add((node.module or "").split(".")[0])
         self.assertLessEqual(names, {"json", "math", "os", "re", "secrets", "time", "collections", "dataclasses",
-                                     "pathlib", "msvcrt", "fcntl"})
+                                     "pathlib", "msvcrt", "fcntl", "unicodedata"})
 
     def test_no_forbidden_names(self):
         for word in ("rmtree", "subprocess", "socket", "urllib", "environ", "getenv", "project_folders",
@@ -508,6 +518,39 @@ class LockTests(_Dir):
         make(str(other), str(state / tr.LOCK_NAME))
         self.assertEqual(tr.Refused("io"), tr.with_lock(str(state), lambda: calls.append(1)))
         self.assertEqual([], calls)
+
+    def test_a_file_symlink_at_the_lock_path_is_refused_and_never_followed(self):
+        """REMAININGADD1FIX3 F1: Windows has no O_NOFOLLOW, so only the pre-open lstat stops os.open following a link."""
+        calls, state = [], self.fresh("d")
+        link_stat = os.stat_result((0o120777,) + (0,) * 9)  # S_IFLNK: runs without symlink privilege
+        with mock.patch("os.lstat", return_value=link_stat):
+            self.assertEqual(tr.Refused("io"), tr.with_lock(str(state), lambda: calls.append(1)))
+        self.assertEqual(([], []), (calls, os.listdir(state)))
+        outside = self.base / "outside.bin"
+        try:
+            os.symlink(outside, state / tr.LOCK_NAME)  # dangling: following it would create outside.bin
+        except OSError:
+            self.skipTest("no symlink privilege")
+        self.assertEqual(tr.Refused("io"), tr.with_lock(str(state), lambda: calls.append(1)))
+        self.assertEqual([], calls)
+        self.assertFalse(outside.exists())
+
+    def test_i7_a_link_planted_between_lstat_and_open_is_refused(self):
+        """REMAININGADD1FIX3 F2 I7: the lock path is re-checked after os.open; the action never runs under it."""
+        calls, real, seen = [], os.lstat, []
+        link_stat = os.stat_result((0o120777,) + (0,) * 9)
+
+        def lstat(path, *args, **kwargs):
+            if not str(path).endswith(tr.LOCK_NAME):
+                return real(path, *args, **kwargs)
+            seen.append(path)
+            if len(seen) == 1:
+                raise FileNotFoundError(path)  # nothing there yet: the link lands after this check
+            return link_stat
+        with mock.patch("os.lstat", side_effect=lstat):
+            self.assertEqual(tr.Refused("io"), tr.with_lock(str(self.state), lambda: calls.append(1)))
+        self.assertEqual(([], 2), (calls, len(seen)))
+        self.assertEqual("ok", tr.with_lock(str(self.state), lambda: "ok"))  # a real plain lock file passes
 
     def test_f4_a_link_at_remaining_json_is_list_corrupt(self):
         make = self.junction()
