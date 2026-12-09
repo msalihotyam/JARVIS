@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_studio_pptx.ContractTests": 1.0,
+    "tests.test_studio_pptx.FakeLibraryRenderTests": 1.0,
+    "tests.test_studio_pptx.HostileInputTests": 1.0,
+    "tests.test_studio_pptx.MissingLibraryTests": 1.0,
+    "tests.test_studio_pptx.NoFileWriteTests": 1.0,
+    "tests.test_studio_pptx.RealLibraryTests": 1.0,
+    "tests.test_studio_pptx.SourceTests": 1.0
+  }
+}

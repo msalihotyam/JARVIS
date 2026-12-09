@@ -1,0 +1,207 @@
+"""PowerPoint (.pptx) producer from structured content: a title slide, then bullet and table slides.
+
+render_pptx(deck) returns the presentation bytes or studio_deps.Refused(reason); it never raises.
+The input is validated first in pure python, then the studio extra is required, and only then
+python-pptx is imported. Everything is built in memory: no file, temp file, subprocess or network.
+Text goes in as plain runs, so no links, media, macros, notes or embedded objects can be made.
+"""
+
+import datetime
+import io
+import re
+import zipfile
+
+from jarvis import studio_deps
+from jarvis.studio_deps import Refused
+
+MAX_BYTES = 2 * 1024 * 1024  # K107 per-file cap
+MAX_TITLE = 200
+MAX_SUBTITLE = 300
+MAX_SLIDES = 100
+MAX_BULLETS = 12
+MAX_BULLET = 500
+MAX_LEVEL = 2
+MAX_ROWS = 50
+MAX_CELLS_PER_ROW = 12
+MAX_CELL = 500
+MAX_TOTAL_CHARS = 200000
+# DECISION TAKEN: no separate cell cap; the shape already bounds it at 100 x 50 x 12 = 60000 cells
+
+AUTHOR = "JARVIS"
+FIXED_TIME = datetime.datetime(2000, 1, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+
+# layouts of the python-pptx default template
+TITLE_LAYOUT = 0  # Title Slide: title + subtitle
+BULLETS_LAYOUT = 1  # Title and Content
+TABLE_LAYOUT = 5  # Title Only
+EMU_PER_INCH = 914400
+
+# characters XML 1.0 cannot carry (tab, LF and CR stay allowed)
+_XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
+
+_KEYS = {
+    "bullets": ({"type", "title", "bullets"}, set()),
+    "table": ({"type", "title", "rows"}, {"header"}),
+}
+
+
+class _Bad(Exception):
+    def __init__(self, field):
+        super().__init__(field)
+        self.field = field
+
+
+class _Budget:
+    def __init__(self):
+        self.chars = 0
+
+    def text(self, value, field, low, high):
+        if type(value) is not str or not low <= len(value) <= high:
+            raise _Bad(field)
+        self.chars += len(value)
+        if self.chars > MAX_TOTAL_CHARS:
+            raise _Bad("too_much")
+        if _XML_INVALID.search(value):
+            raise _Bad(field)
+        return value
+
+
+def _title(deck, budget):
+    if "title" not in deck:
+        raise _Bad("title")
+    title = deck["title"]
+    # control characters are checked before strip(), which would eat \x0b \x0c \x1c-\x1f at the ends
+    if type(title) is not str or "\n" in title or "\r" in title or _XML_INVALID.search(title):
+        raise _Bad("title")
+    return budget.text(title.strip(), "title", 1, MAX_TITLE)
+
+
+def _bullet(bullet, budget):
+    if type(bullet) is not dict or set(bullet) != {"text", "level"}:
+        raise _Bad("bullet")
+    text = budget.text(bullet["text"], "text", 1, MAX_BULLET)
+    level = bullet["level"]
+    if type(level) is not int or not 0 <= level <= MAX_LEVEL:
+        raise _Bad("level")
+    return (text, level)
+
+
+def _slide(slide, budget):
+    if type(slide) is not dict:
+        raise _Bad("slide")
+    kind = slide.get("type")
+    if type(kind) is not str or kind not in _KEYS:
+        raise _Bad("slide_type")
+    required, optional = _KEYS[kind]
+    if not set(slide) <= required | optional:
+        raise _Bad("slide")
+    title = budget.text(slide.get("title"), "slide_title", 1, MAX_TITLE)
+    if kind == "bullets":
+        bullets = slide.get("bullets")
+        if type(bullets) is not list or len(bullets) > MAX_BULLETS:
+            raise _Bad("bullets")
+        return ("bullets", title, [_bullet(bullet, budget) for bullet in bullets])
+    header = slide.get("header", False)
+    if type(header) is not bool:
+        raise _Bad("header")
+    rows = slide.get("rows")
+    if type(rows) is not list or not 1 <= len(rows) <= MAX_ROWS:
+        raise _Bad("rows")
+    for row in rows:
+        if type(row) is not list or not 1 <= len(row) <= MAX_CELLS_PER_ROW:
+            raise _Bad("rows")
+        for cell in row:
+            budget.text(cell, "cell", 0, MAX_CELL)
+    return ("table", title, rows, header)
+
+
+def _validate(deck):
+    """(title, subtitle, [parsed slide]) or raises _Bad(field). Pure python, no library."""
+    if type(deck) is not dict or not set(deck) <= {"title", "subtitle", "slides"}:
+        raise _Bad("deck")
+    budget = _Budget()
+    title = _title(deck, budget)
+    subtitle = budget.text(deck.get("subtitle", ""), "subtitle", 0, MAX_SUBTITLE)
+    slides = deck.get("slides")
+    if type(slides) is not list or len(slides) > MAX_SLIDES:
+        raise _Bad("slides")
+    return title, subtitle, [_slide(slide, budget) for slide in slides]
+
+
+def _table(prs, slide, rows, header):
+    width = max(len(row) for row in rows)
+    margin = EMU_PER_INCH // 2
+    frame = slide.shapes.add_table(
+        len(rows), width, margin, 3 * margin, prs.slide_width - 2 * margin, len(rows) * EMU_PER_INCH * 2 // 5
+    )
+    table = frame.table
+    table.first_row = header  # python-pptx turns the header style on by default
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row + [""] * (width - len(row))):
+            table.cell(r, c).text = text
+
+
+def _build(title, subtitle, slides):
+    import pptx  # lazy: the studio extra is optional and only needed past validation
+
+    prs = pptx.Presentation()
+    props = prs.core_properties
+    props.title = title
+    props.author = AUTHOR
+    props.last_modified_by = AUTHOR
+    props.created = FIXED_TIME
+    props.modified = FIXED_TIME
+    first = prs.slides.add_slide(prs.slide_layouts[TITLE_LAYOUT])
+    first.shapes.title.text = title
+    first.placeholders[1].text = subtitle
+    for parsed in slides:
+        if parsed[0] == "bullets":
+            _, slide_title, bullets = parsed
+            slide = prs.slides.add_slide(prs.slide_layouts[BULLETS_LAYOUT])
+            slide.shapes.title.text = slide_title
+            frame = slide.placeholders[1].text_frame
+            frame.text = ""
+            for index, (text, level) in enumerate(bullets):
+                paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
+                paragraph.text = text
+                paragraph.level = level
+        else:
+            _, slide_title, rows, header = parsed
+            slide = prs.slides.add_slide(prs.slide_layouts[TABLE_LAYOUT])
+            slide.shapes.title.text = slide_title
+            _table(prs, slide, rows, header)
+    stream = io.BytesIO()
+    prs.save(stream)
+    return stream.getvalue()
+
+
+def _repack(raw):
+    """Same parts in the same order, with a fixed entry time so equal input gives equal bytes."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as src, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            entry = zipfile.ZipInfo(info.filename, date_time=ZIP_TIME)
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            dst.writestr(entry, src.read(info.filename))
+    return out.getvalue()
+
+
+def render_pptx(deck):
+    """.pptx bytes, or Refused("bad_input:<field>" | STUDIO_MISSING | "too_large" | "render_failed")."""
+    try:
+        title, subtitle, slides = _validate(deck)
+    except _Bad as bad:
+        return Refused("bad_input:" + bad.field)
+    except Exception:  # validation is pure python; anything else is still a refusal, never a raise
+        return Refused("render_failed")
+    missing = studio_deps.require("pptx")
+    if missing is not None:
+        return missing
+    try:
+        data = _repack(_build(title, subtitle, slides))
+    except Exception:  # any library error (lxml, zip, memory) is a typed refusal
+        return Refused("render_failed")
+    if len(data) > MAX_BYTES:
+        return Refused("too_large")
+    return data

@@ -1,0 +1,549 @@
+"""PPTXOUT1: PowerPoint producer from structured content, bytes only (jarvis/studio_pptx.py)."""
+
+import ast
+import builtins
+import datetime
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+import zipfile
+from unittest import mock
+
+from jarvis import studio_deps, studio_pptx
+from jarvis.studio_deps import STUDIO_MISSING, Refused
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
+
+render = studio_pptx.render_pptx
+MISSING = Refused(STUDIO_MISSING)
+
+
+class StrSub(str):
+    pass
+
+
+def bad(field):
+    return Refused("bad_input:" + field)
+
+
+def deck(*slides, title="Sunum", **extra):
+    return {"title": title, "slides": list(slides), **extra}
+
+
+def bul(text="b", level=0):
+    return {"text": text, "level": level}
+
+
+def bullets(items=(), title="s"):
+    return {"type": "bullets", "title": title, "bullets": list(items)}
+
+
+def table(rows, title="s", **extra):
+    return {"type": "table", "title": title, "rows": rows, **extra}
+
+
+SAMPLE = deck(
+    bullets([bul("Bir", 0), bul("İki", 1), bul("Üç", 2)], title="Gündem"),
+    table([["Ad", "Not"], ["Ali"], ["Ayşe", "90"]], title="Notlar", header=True),
+    table([["x"]], title="Tek"),
+    bullets([], title="Boş"),
+    subtitle="Alt başlık",
+)
+
+
+def lib_missing():
+    """find_spec reports every module missing: the real require() refuses."""
+    return mock.patch.object(importlib.util, "find_spec", return_value=None)
+
+
+def chars(total):
+    """Table rows whose cells hold exactly `total` characters (500 per cell, 12 cells per row)."""
+    cells = ["x" * 500] * (total // 500) + (["x" * (total % 500)] if total % 500 else [])
+    return [cells[i:i + 12] for i in range(0, len(cells), 12)]
+
+
+class ContractTests(unittest.TestCase):
+    """Every GİRDİ SÖZLEŞMESİ line, judged with the library reported missing."""
+
+    def check(self, value, expected):
+        with lib_missing():
+            self.assertEqual(render(value), expected)
+
+    def test_deck_is_dict_with_title_optional_subtitle_and_slides(self):
+        self.check(deck(), MISSING)
+        self.check(deck(subtitle="alt"), MISSING)
+        self.check([("title", "x"), ("slides", [])], bad("deck"))
+        self.check(deck(notes="gizli"), bad("deck"))
+        self.check({"slides": []}, bad("title"))
+        self.check({"title": "x"}, bad("slides"))
+
+    def test_title_1_to_200_no_newline(self):
+        self.check(deck(title="x" * 200), MISSING)
+        self.check(deck(title="  " + "x" * 200 + "  "), MISSING)
+        self.check(deck(title="x" * 201), bad("title"))
+        self.check(deck(title=""), bad("title"))
+        self.check(deck(title="   "), bad("title"))
+        self.check(deck(title="a\nb"), bad("title"))
+        self.check(deck(title="a\rb"), bad("title"))
+        self.check(deck(title=StrSub("x")), bad("title"))
+
+    def test_subtitle_0_to_300(self):
+        self.check(deck(subtitle=""), MISSING)
+        self.check(deck(subtitle="x" * 300), MISSING)
+        self.check(deck(subtitle="x" * 301), bad("subtitle"))
+        self.check(deck(subtitle=None), bad("subtitle"))
+        self.check(deck(subtitle=StrSub("x")), bad("subtitle"))
+
+    def test_slides_list_of_0_to_100(self):
+        self.check(deck(*[bullets()] * 100), MISSING)
+        self.check(deck(*[bullets()] * 101), bad("slides"))
+        self.check({"title": "x", "slides": (bullets(),)}, bad("slides"))
+        self.check(deck("not a slide"), bad("slide"))
+
+    def test_slide_type_bullets_or_table(self):
+        self.check(deck({"title": "s", "bullets": []}), bad("slide_type"))
+        self.check(deck({"type": "image", "title": "s"}), bad("slide_type"))
+        self.check(deck({"type": StrSub("bullets"), "title": "s", "bullets": []}), bad("slide_type"))
+
+    def test_slide_title_1_to_200(self):
+        self.check(deck(bullets(title="x" * 200), table([["x"]], title="x" * 200)), MISSING)
+        self.check(deck(bullets(title="")), bad("slide_title"))
+        self.check(deck(bullets(title="x" * 201)), bad("slide_title"))
+        self.check(deck(table([["x"]], title="")), bad("slide_title"))
+        self.check(deck({"type": "bullets", "bullets": []}), bad("slide_title"))
+
+    def test_bullets_list_0_to_12_of_text_and_level(self):
+        self.check(deck(bullets([bul()] * 12)), MISSING)
+        self.check(deck(bullets([bul()] * 13)), bad("bullets"))
+        self.check(deck({"type": "bullets", "title": "s"}), bad("bullets"))
+        self.check(deck({"type": "bullets", "title": "s", "bullets": (bul(),)}), bad("bullets"))
+        self.check(deck(bullets(["metin"])), bad("bullet"))
+        self.check(deck(bullets([{"text": "x"}])), bad("bullet"))
+        self.check(deck(bullets([dict(bul(), href="x")])), bad("bullet"))
+
+    def test_bullet_text_1_to_500(self):
+        self.check(deck(bullets([bul("x" * 500)])), MISSING)
+        self.check(deck(bullets([bul("")])), bad("text"))
+        self.check(deck(bullets([bul("x" * 501)])), bad("text"))
+
+    def test_bullet_level_int_0_to_2(self):
+        self.check(deck(bullets([bul("x", 0), bul("x", 1), bul("x", 2)])), MISSING)
+        for level in (-1, 3, True, False, 1.0, "1", None):
+            self.check(deck(bullets([bul("x", level)])), bad("level"))
+
+    def test_table_rows_cells_and_header(self):
+        self.check(deck(table([[""] * 12] * 50, header=False)), MISSING)
+        self.check(deck(table([["x" * 500]], header=True)), MISSING)
+        self.check(deck(table([])), bad("rows"))
+        self.check(deck(table([["x"]] * 51)), bad("rows"))
+        self.check(deck(table([[]])), bad("rows"))
+        self.check(deck(table([["x"] * 13])), bad("rows"))
+        self.check(deck(table([("x",)])), bad("rows"))
+        self.check(deck(table("x")), bad("rows"))
+        self.check(deck({"type": "table", "title": "s"}), bad("rows"))
+        self.check(deck(table([["x" * 501]])), bad("cell"))
+        self.check(deck(table([[1]])), bad("cell"))
+        self.check(deck(table([["x"]], header=1)), bad("header"))
+
+    def test_unknown_keys_refused(self):
+        self.check(deck(dict(bullets(), notes="gizli")), bad("slide"))
+        self.check(deck(dict(bullets(), rows=[["x"]])), bad("slide"))
+        self.check(deck(table([["x"]], merge=True)), bad("slide"))
+        self.check(deck(table([["x"]]), extra=1), bad("deck"))
+
+    def test_total_characters_at_most_200000(self):
+        # deck title "T" + slide title "s" + cells = 200000 exactly
+        self.check(deck(table(chars(199998)), title="T"), MISSING)
+        self.check(deck(table(chars(199999)), title="T"), bad("too_much"))
+        self.check(deck(*[table(chars(6000))] * 34, title="T"), bad("too_much"))
+
+
+HOSTILE_VALUES = tuple(v for v in HOSTILE_NUMBERS if v != "1") + (
+    StrSub("x"),  # str subclass
+    b"x",  # bytes
+    [["x"]],  # nested lists
+    {"x": 1},  # dict where a list, str or int is expected
+    "x" * 10**6,  # 10**6-char string
+)
+NON_LIST = tuple(v for v in HOSTILE_VALUES if type(v) is not list)
+
+# XML 1.0 cannot carry these; tab, LF and CR stay allowed
+CONTROL = (
+    [chr(c) for c in range(0x00, 0x09)]
+    + ["\x0b", "\x0c"]
+    + [chr(c) for c in range(0x0E, 0x20)]
+    + ["\ud800", "\udbff", "\udc00", "\udfff", "￾", "￿"]
+)
+
+
+class HostileInputTests(unittest.TestCase):
+    """tests.adversarial corpus in every field: a bad_input refusal, never an exception."""
+
+    def refused(self, value, field=None):
+        with lib_missing():
+            out = render(value)
+        self.assertIsInstance(out, Refused)
+        if field is None:
+            self.assertTrue(out.reason.startswith("bad_input:"), out)
+        else:
+            self.assertEqual(out, bad(field))
+
+    def test_hostile_values_in_every_field(self):
+        each(self, HOSTILE_VALUES, lambda v: self.refused(v, "deck"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(title=v), "title"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(subtitle=v), "subtitle"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused({"title": "x", "slides": v}))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(v)))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck({"type": v, "title": "s"}), "slide_type"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(bullets(title=v)), "slide_title"))
+        each(self, NON_LIST, lambda v: self.refused(deck({"type": "bullets", "title": "s", "bullets": v}), "bullets"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(bullets([v])), "bullet"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(bullets([bul(v)])), "text"))
+        each(self, HOSTILE_VALUES + ("1",), lambda v: self.refused(deck(bullets([bul("x", v)])), "level"))
+        each(self, NON_LIST, lambda v: self.refused(deck(table(v)), "rows"))
+        each(self, NON_LIST, lambda v: self.refused(deck(table([v])), "rows"))
+        each(self, HOSTILE_VALUES, lambda v: self.refused(deck(table([[v]])), "cell"))
+        each(self, HOSTILE_VALUES[2:] + ("1",), lambda v: self.refused(deck(table([["x"]], header=v)), "header"))
+
+    def test_hostile_text_never_raises(self):
+        def check(text):
+            with lib_missing():
+                self.assertIn(render(deck(bullets([bul(text)]))), (MISSING, bad("text")))
+                self.assertIn(render(deck(table([[text]]))), (MISSING, bad("cell")))
+                self.assertIn(render(deck(subtitle=text)), (MISSING, bad("subtitle")))
+
+        each(self, HOSTILE_TEXT, check)
+
+    def test_deep_nesting_refused(self):
+        nested = ["x"]
+        for _ in range(10000):
+            nested = [nested]
+        self.refused(deck(table([nested])), "cell")
+        self.refused(deck(bullets([nested])), "bullet")
+
+    def test_xml_invalid_control_characters_refused(self):
+        def check(ch):
+            self.refused(deck(title="T" + ch), "title")
+            self.refused(deck(title=ch + "T"), "title")
+            self.refused(deck(subtitle="a" + ch), "subtitle")
+            self.refused(deck(bullets(title="a" + ch)), "slide_title")
+            self.refused(deck(table([["x"]], title="a" + ch)), "slide_title")
+            self.refused(deck(bullets([bul("a" + ch)])), "text")
+            self.refused(deck(table([["a" + ch]])), "cell")
+
+        each(self, CONTROL, check)
+
+    def test_tab_newline_carriage_return_allowed_in_text(self):
+        with lib_missing():
+            self.assertEqual(render(deck(bullets([bul("a\tb\nc\rd")]), table([["a\nb"]]))), MISSING)
+
+
+class MissingLibraryTests(unittest.TestCase):
+    """Negative 1: validation first, then require(); the library is imported only past both."""
+
+    def test_valid_input_refused_studio_missing(self):
+        for value in (SAMPLE, deck(), deck(bullets())):
+            with lib_missing(), mock.patch.dict(sys.modules, {"pptx": None}):
+                self.assertEqual(render(value), MISSING)
+
+    def test_invalid_input_refused_before_the_probe(self):
+        with lib_missing() as find_spec:
+            self.assertEqual(render(deck(bullets([bul("x", 9)]))), bad("level"))
+            find_spec.assert_not_called()
+            render(SAMPLE)
+            find_spec.assert_called()
+
+    def test_module_imports_without_the_library(self):
+        tree = ast.parse(pathlib.Path(studio_pptx.__file__).read_text(encoding="utf-8"))
+        top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+        names = {a.name for n in top for a in n.names} | {n.module for n in top if isinstance(n, ast.ImportFrom)}
+        self.assertNotIn("pptx", {name.split(".")[0] for name in names})
+
+
+class _Para:
+    def __init__(self, text=""):
+        self.text, self.level = text, 0
+
+
+class _Frame:
+    def __init__(self):
+        self.paragraphs = [_Para()]
+
+    @property
+    def text(self):
+        return "\n".join(p.text for p in self.paragraphs)
+
+    @text.setter
+    def text(self, value):
+        self.paragraphs = [_Para(value)]
+
+    def add_paragraph(self):
+        self.paragraphs.append(_Para())
+        return self.paragraphs[-1]
+
+
+class _Placeholder:
+    def __init__(self):
+        self.text_frame = _Frame()
+
+    @property
+    def text(self):
+        return self.text_frame.text
+
+    @text.setter
+    def text(self, value):
+        self.text_frame.text = value
+
+
+class _Table:
+    def __init__(self, rows, cols, geometry):
+        self.first_row, self.geometry = True, geometry
+        self.cells = [[types.SimpleNamespace(text=None) for _ in range(cols)] for _ in range(rows)]
+
+    def cell(self, r, c):
+        return self.cells[r][c]
+
+    def dump(self):
+        return {"first_row": self.first_row, "cells": [[c.text for c in r] for r in self.cells]}
+
+
+class _Shapes:
+    def __init__(self):
+        self.title, self.tables = types.SimpleNamespace(text=None), []
+
+    def add_table(self, rows, cols, left, top, width, height):
+        self.tables.append(_Table(rows, cols, [left, top, width, height]))
+        return types.SimpleNamespace(table=self.tables[-1])
+
+
+class _Slide:
+    def __init__(self, layout):
+        self.layout, self.shapes, self.placeholders = layout, _Shapes(), {1: _Placeholder()}
+
+    def dump(self):
+        body = [[p.text, p.level] for p in self.placeholders[1].text_frame.paragraphs]
+        tables = [t.dump() for t in self.shapes.tables]
+        return {"layout": self.layout, "title": self.shapes.title.text, "body": body, "tables": tables}
+
+
+class _Presentation:
+    """Stand-in for python-pptx: records the calls and saves them as a zip."""
+
+    slide_width = 9144000
+
+    def __init__(self):
+        self.core_properties = types.SimpleNamespace()
+        self.slide_layouts = list(range(11))
+        self.slides = types.SimpleNamespace(items=[], add_slide=self.add_slide)
+
+    def add_slide(self, layout):
+        self.slides.items.append(_Slide(layout))
+        return self.slides.items[-1]
+
+    def save(self, stream):
+        body = [s.dump() for s in self.slides.items]
+        props = {k: str(v) for k, v in vars(self.core_properties).items()}
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", "<Types/>")
+            z.writestr("body.json", json.dumps(body))
+            z.writestr("props.json", json.dumps(props, sort_keys=True))
+
+
+def fake_library(presentation=_Presentation):
+    fake = types.ModuleType("pptx")
+    fake.Presentation = presentation
+    return mock.patch.dict(sys.modules, {"pptx": fake})
+
+
+def present():
+    return mock.patch.object(studio_deps, "require", return_value=None)
+
+
+def unpack(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return z.infolist(), json.loads(z.read("body.json")), json.loads(z.read("props.json"))
+
+
+def slide(layout, title, body=(("", 0),), tables=()):
+    return {"layout": layout, "title": title, "body": [list(b) for b in body], "tables": list(tables)}
+
+
+class FakeLibraryRenderTests(unittest.TestCase):
+    """Rendering, determinism and caps against a stand-in library (the studio extra is optional)."""
+
+    def render(self, value):
+        with present(), fake_library():
+            return render(value)
+
+    def test_rendering_maps_every_slide(self):
+        _, body, props = unpack(self.render(SAMPLE))
+        self.assertEqual(body, [
+            slide(0, "Sunum", [("Alt başlık", 0)]),
+            slide(1, "Gündem", [("Bir", 0), ("İki", 1), ("Üç", 2)]),
+            slide(5, "Notlar", tables=[
+                {"first_row": True, "cells": [["Ad", "Not"], ["Ali", ""], ["Ayşe", "90"]]}]),
+            slide(5, "Tek", tables=[{"first_row": False, "cells": [["x"]]}]),
+            slide(1, "Boş"),
+        ])
+        self.assertEqual(props, {
+            "title": "Sunum", "author": "JARVIS", "last_modified_by": "JARVIS",
+            "created": "2000-01-01 00:00:00+00:00", "modified": "2000-01-01 00:00:00+00:00"})
+
+    def test_title_slide_without_subtitle_and_stripped_title(self):
+        _, body, props = unpack(self.render(deck(title="  Başlık ")))
+        self.assertEqual(body, [slide(0, "Başlık")])
+        self.assertEqual(props["title"], "Başlık")
+
+    def test_table_fits_the_slide_width(self):
+        with present(), fake_library():
+            prs = []
+            with mock.patch.object(sys.modules["pptx"], "Presentation", lambda: prs.append(_Presentation()) or prs[0]):
+                self.assertIsInstance(render(deck(table([["a", "b"], ["c", "d"]]))), bytes)
+        frame = prs[0].slides.items[1].shapes.tables[0]
+        self.assertEqual(frame.geometry, [457200, 1371600, 9144000 - 914400, 2 * 914400 * 2 // 5])
+
+    def test_two_renders_byte_identical_across_clock(self):
+        with mock.patch("time.time", return_value=1_000_000_000.0):
+            first = self.render(SAMPLE)
+        with mock.patch("time.time", return_value=1_900_000_000.0):
+            second = self.render(SAMPLE)
+        self.assertEqual(first, second)
+        infos, _, _ = unpack(first)
+        self.assertEqual([i.filename for i in infos], ["[Content_Types].xml", "body.json", "props.json"])
+        self.assertEqual({i.date_time for i in infos}, {(1980, 1, 1, 0, 0, 0)})
+
+    def test_output_over_cap_refused_too_large(self):
+        with mock.patch.object(studio_pptx, "MAX_BYTES", 10):
+            self.assertEqual(self.render(SAMPLE), Refused("too_large"))
+        size = len(self.render(SAMPLE))
+        with mock.patch.object(studio_pptx, "MAX_BYTES", size):
+            self.assertIsInstance(self.render(SAMPLE), bytes)
+        self.assertEqual(studio_pptx.MAX_BYTES, 2 * 1024 * 1024)
+
+    def test_library_error_refused_render_failed(self):
+        class Broken(_Presentation):
+            def add_slide(self, layout):
+                raise ValueError("lxml says no")
+
+        with present(), fake_library(Broken):
+            self.assertEqual(render(SAMPLE), Refused("render_failed"))
+        with present(), mock.patch.dict(sys.modules, {"pptx": None}):
+            self.assertEqual(render(SAMPLE), Refused("render_failed"))
+
+    def test_unexpected_validation_error_refused_not_raised(self):
+        with mock.patch.object(studio_pptx, "_validate", side_effect=RecursionError):
+            self.assertEqual(render(SAMPLE), Refused("render_failed"))
+
+
+def no_file_writes():
+    """open() in a write mode, tempfile and os.replace/os.rename all fail while active."""
+    real_open = builtins.open
+
+    def guarded(file, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in "wax+"):
+            raise AssertionError("file write attempted: %r" % (file,))
+        return real_open(file, mode, *args, **kwargs)
+
+    boom = mock.Mock(side_effect=AssertionError("file write attempted"))
+    patches = [mock.patch.object(builtins, "open", guarded), mock.patch.object(io, "open", guarded)]
+    patches += [mock.patch.object(os, name, boom) for name in ("replace", "rename")]
+    patches += [mock.patch.object(tempfile, name, boom) for name in (
+        "mkstemp", "mkdtemp", "NamedTemporaryFile", "TemporaryFile", "SpooledTemporaryFile")]
+    return patches
+
+
+class NoFileWriteTests(unittest.TestCase):
+    """Negative 5: render creates no file; it would get render_failed if it tried."""
+
+    def run_guarded(self, *outer):
+        patches = list(outer) + no_file_writes()
+        for p in patches:
+            p.start()
+        try:
+            return render(SAMPLE)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    def test_fake_library_render_writes_nothing(self):
+        self.assertIsInstance(self.run_guarded(present(), fake_library()), bytes)
+
+    def test_installed_or_missing_library_render_writes_nothing(self):
+        out = self.run_guarded()
+        self.assertTrue(out == MISSING or isinstance(out, bytes), out)
+
+    def test_temp_dir_stays_empty(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"TMP": tmp, "TEMP": tmp}):
+            with mock.patch.object(tempfile, "tempdir", tmp), present(), fake_library():
+                self.assertIsInstance(render(SAMPLE), bytes)
+            self.assertEqual(os.listdir(tmp), [])
+
+
+class RealLibraryTests(unittest.TestCase):
+    """Negative 4: with the studio extra installed this is a real python-pptx round trip;
+    without it (CI, a machine without the extra) the same call must give the studio refusal.
+    In-body branch instead of skipUnless: the runner allows only listed skips."""
+
+    def test_round_trip_or_studio_refusal(self):
+        out = render(SAMPLE)
+        if studio_deps.require("pptx") is not None:
+            self.assertEqual(out, MISSING)
+            return
+        import pptx
+
+        self.assertIsInstance(out, bytes)
+        self.assertEqual(render(SAMPLE), out)
+        prs = pptx.Presentation(io.BytesIO(out))
+        props = prs.core_properties
+        self.assertEqual((props.title, props.author), ("Sunum", "JARVIS"))
+        stamp = datetime.datetime(2000, 1, 1)
+        self.assertEqual(props.created.replace(tzinfo=None), stamp)
+        self.assertEqual(props.modified.replace(tzinfo=None), stamp)
+        slides = list(prs.slides)
+        self.assertEqual([s.shapes.title.text for s in slides], ["Sunum", "Gündem", "Notlar", "Tek", "Boş"])
+        self.assertEqual(slides[0].placeholders[1].text_frame.text, "Alt başlık")
+        paras = [(p.text, p.level) for p in slides[1].placeholders[1].text_frame.paragraphs]
+        self.assertEqual(paras, [("Bir", 0), ("İki", 1), ("Üç", 2)])
+        first, second = (next(sh for sh in s.shapes if sh.has_table).table for s in slides[2:4])
+        self.assertEqual([[first.cell(r, c).text for c in range(2)] for r in range(3)],
+                         [["Ad", "Not"], ["Ali", ""], ["Ayşe", "90"]])
+        self.assertEqual((first.first_row, second.first_row, second.cell(0, 0).text), (True, False, "x"))
+        self.assertFalse(any(s.has_notes_slide for s in slides))
+        with zipfile.ZipFile(io.BytesIO(out)) as z:
+            for name in z.namelist():
+                self.assertNotRegex(name.lower(), "vbaproject|oleobject|embeddings|/media/|notesslide")
+                if name.endswith(".rels"):
+                    self.assertNotIn(b'TargetMode="External"', z.read(name))
+
+
+class SourceTests(unittest.TestCase):
+    """Negative 6: no subprocess/socket/urllib/requests/http import and no open( call;
+    acceptance 6: nothing in the running app imports the producer yet."""
+
+    def test_module_source_has_no_io_escape_hatch(self):
+        source = pathlib.Path(studio_pptx.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("open(", source)
+        banned = {"subprocess", "socket", "urllib", "requests", "http"}
+        for node in ast.walk(ast.parse(source)):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            for name in names:
+                self.assertNotIn(name.split(".")[0], banned)
+
+    def test_no_app_module_imports_the_producer(self):
+        package = pathlib.Path(studio_pptx.__file__).parent
+        users = [p.name for p in package.rglob("*.py")
+                 if p.name != "studio_pptx.py" and "studio_pptx" in p.read_text(encoding="utf-8")]
+        self.assertEqual(users, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
