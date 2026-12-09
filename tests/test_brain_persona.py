@@ -21,6 +21,15 @@ def persona_bytes():
     return bs.PERSONA_PATH.read_bytes()
 
 
+# Singular "sen" pronoun forms; the verb suffix -sin/-sın is not checked (it collides with olsun, kalsın).
+SEN_FORMS = re.compile(r"(?<![^\W_])(?:sen(?:in(?:le|ki\w*|dir)?|i|de(?:ki\w*)?|den|ce|le|siz|sin)?"
+                       r"|sana(?:dir)?)(?![^\W_])")  # matched after ı/I/İ -> i
+
+
+def singular_you(text):
+    return SEN_FORMS.findall(text.translate(str.maketrans("İIı", "iii")).lower())
+
+
 class PersonaFileTest(unittest.TestCase):
     def test_size_and_strict_utf8(self):
         data = persona_bytes()
@@ -28,13 +37,28 @@ class PersonaFileTest(unittest.TestCase):
         self.assertEqual(bs.MAX_PERSONA_BYTES, 2048)
         data.decode("utf-8", errors="strict")
 
-    def test_decided_persona_rules(self):
+    def test_addresses_salih_with_siz(self):
         text = persona_bytes().decode("utf-8")
-        self.assertIn("siz", text)
-        self.assertIsNone(re.search(r"(?<!\w)sen(?!\w)", text, re.IGNORECASE))
-        self.assertIn("emin değilim", text)
-        self.assertIn("Türkçe", text)
         self.assertIn("Salih", text)
+        self.assertRegex(text, r"(?<!\w)'siz'(?!\w)")
+
+    def test_never_uses_singular_sen(self):
+        self.assertEqual(singular_you(persona_bytes().decode("utf-8")), [])
+
+    def test_singular_sen_check_catches_every_form(self):
+        each(self, ("sen", "Sen", "SEN", "sana", "Sana", "seni", "senin", "SENİN", "SENIN", "seninle", "sende",
+                    "senden", "sence", "senle", "seninki", "seninkiler", "sendeki", "sensin", "sensiz", "senindir",
+                    "sanadır", "_sen_", "sen_", "\"sen\"", "(sana)", "sen."),
+             lambda word: self.assertNotEqual(singular_you("Merhaba " + word + " bugün"), [], word))
+        each(self, ("siz", "sizin", "Sizinle", "olsun", "kalsın", "sensör", "sendika", "esen", "kesen", "hasena", "senil",
+                    "sene", "Sena", "sanki"),
+             lambda word: self.assertEqual(singular_you(word), [], word))
+
+    def test_says_emin_degilim_when_unsure(self):
+        self.assertIn('"emin değilim"', persona_bytes().decode("utf-8"))
+
+    def test_turkish_default(self):
+        self.assertIn("varsayılan dil Türkçe", persona_bytes().decode("utf-8"))
 
     def test_no_tool_authority_or_permission_words(self):
         text = persona_bytes().decode("utf-8").casefold()

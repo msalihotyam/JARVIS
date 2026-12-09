@@ -378,6 +378,26 @@ class ArgvTest(Base):
         self.assertEqual(self.calls, [])
         self.assertEqual((self.procs, self.kills), ([], []))
 
+    def test_persona_reaches_the_production_argv(self):
+        _runner, argv_for, _env = br.adapter(self.config(), str(self.home))
+        argv = argv_for(None, None)
+        self.assertEqual(argv.count("--append-system-prompt"), 1)
+        self.assertEqual(argv[argv.index("--append-system-prompt") + 1],
+                         bs.PERSONA_PATH.read_bytes().decode("utf-8"))
+
+    def test_missing_persona_refuses_and_runs_nothing(self):
+        config = self.config()
+        with mock.patch.object(bs, "PERSONA_PATH", self.tmp / "absent.md"):
+            runner, argv_for, env = br.adapter(config, str(self.home))
+            with self.assertRaises(ValueError) as caught:
+                argv_for(None, None)
+        self.assertIn("persona_missing", str(caught.exception))
+        self.assertEqual(env, {})
+        with mock.patch.object(br.subprocess, "Popen", side_effect=self.fake_popen), self.assertRaises(RuntimeError):
+            runner(("claude",), stdin=b"x", timeout=1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual((self.procs, self.kills), ([], []))
+
     def test_argv_mismatch_runs_nothing(self):
         runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         argv = argv_for(None, None)
