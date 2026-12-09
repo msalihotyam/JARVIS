@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_face_dicthide.NoEngineMappingTests": 1.0, "tests.test_face_dicthide.DictationKeepsRowsTests": 6.7}}
+{"version": 1, "classes": {"tests.test_face_dicthide.NoEngineMappingTests": 1.0, "tests.test_face_dicthide.DictationKeepsRowsTests": 30.0, "tests.test_face_dicthide.ConnectionTraceTests": 6.0}}

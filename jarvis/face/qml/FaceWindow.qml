@@ -104,6 +104,9 @@ Window {
         if (quitting)
             return
         close.accepted = false
+        var n = face.notices                               // DICTHIDE1FIX F5: a close clears a failure with no retry like Vazgeç;
+        if (n && typeof n === "object" && n["dict"] && n["dict"].actionId === "cancel:dict")   // held audio keeps its retry
+            face.noticeAction("cancel:dict")
         if (shellState !== "ring")
             go("ring")
     }

@@ -14,7 +14,8 @@ from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from jarvis.face import dict_bind, mic, port, shell, talk_flow  # noqa: E402
+from jarvis import job_sources  # noqa: E402
+from jarvis.face import connect, dict_bind, dictation, keystore, mic, port, shell, talk_flow  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
@@ -167,8 +168,8 @@ class NoEngineMappingTests(unittest.TestCase):
         self.assertIsNone(b.notice())
 
 
-class DictationKeepsRowsTests(unittest.TestCase):
-    """Acceptance 1, 2 and 4: real FaceWindow/ReadingView/Composer QML, real view.py, a fake service and mic."""
+class WindowCase(unittest.TestCase):
+    """Real FaceWindow/ReadingView/Composer QML, real view.py; the window checks shared by the classes below."""
 
     def setUp(self) -> None:
         self.warnings: list[str] = []
@@ -224,11 +225,12 @@ class DictationKeepsRowsTests(unittest.TestCase):
             "count": lst.property("count"), "listH": lst.height(), "contentY": lst.property("contentY"),
             "originY": lst.property("originY"), "contentH": lst.property("contentHeight"),
             "footer": rect(win.findChild(QObject, "footer")),
-            "notice": (notice.property("active"), rect(notice)),
+            "notice": (notice.property("active"), rect(notice), notice.isVisible()),
+            "body": rect(win.findChild(QObject, "composerBody")),
             "rows": [(r.property("entryId"), rect(r), r.isVisible()) for r in walk(lst) if r.objectName() == "readingRow"],
         }
 
-    def problems(self, win, face, label: str) -> tuple:
+    def problems(self, win, face, label: str, ids=IDS) -> tuple:
         QTest.qWait(40)                              # the view's deferred follow runs
         d = self.dump(win, face)
         out = []
@@ -237,44 +239,75 @@ class DictationKeepsRowsTests(unittest.TestCase):
             out.append("reading area not drawn")
         if ry + rh > d["footer"][1]:
             out.append("reading area runs under the footer")
-        if d["count"] != len(IDS):
+        if d["count"] != len(ids):
             out.append("count %r" % d["count"])
         drawn = sorted((r for r in d["rows"] if r[2]), key=lambda r: r[1][1])
-        if [r[0] for r in drawn] != IDS:
+        if ids is IDS and [r[0] for r in drawn] != IDS:
             out.append("drawn rows %r" % [r[0] for r in drawn])
-        for eid, (_x, y, _w, h), _v in drawn:
+        if ids is not IDS and (not drawn or drawn[-1][0] != ids[-1]):
+            out.append("latest row not drawn %r" % [r[0] for r in drawn][-3:])
+        # a long list keeps off-screen rows created (cacheBuffer): there only the latest row must sit fully inside
+        for eid, (_x, y, _w, h), _v in (drawn if ids is IDS else [r for r in drawn if r[0] == ids[-1]]):
             if h <= 0 or y < ry or y + h > ry + rh:
                 out.append("row %s outside the reading area" % eid)
-        active, (_nx, ny, _nw, nh) = d["notice"]
+        active, (_nx, ny, _nw, nh), shown = d["notice"]
         fy, fh = d["footer"][1], d["footer"][3]
         if active and not (fy <= ny and ny + nh <= fy + fh):
             out.append("banner outside the footer")
+        if d["flow"][0] == "failed" and not (active and shown and nh > 0 and ny + nh <= d["body"][1]):
+            out.append("failure banner not shown above the composer controls")      # F3
+        if d["flow"][0] != "failed" and active:
+            out.append("banner without a failure")
+        if ids is not IDS:
+            out.extend(self.scrolls(win))           # F4: the long conversation scrolls in this state
         return (label, out, d)
 
-    def walk(self, answer, start: str):
+    @staticmethod
+    def scrolls(win) -> list:
+        reading, lst = win.findChild(QObject, "readingView"), win.findChild(QObject, "readingList")
+        out = [] if win.findChild(QObject, "readingScroll").isVisible() else ["no scroll bar"]
+        before = lst.property("contentY")
+        QMetaObject.invokeMethod(reading, "scrollBy", Q_ARG("QVariant", -300))
+        QTest.qWait(20)
+        moved = before - lst.property("contentY")
+        QMetaObject.invokeMethod(reading, "scrollBy", Q_ARG("QVariant", 300))   # back to the latest row
+        QTest.qWait(20)
+        if abs(moved - 300) > 3:
+            out.append("scrolled %r, not 300" % moved)
+        return out
+
+    def walk(self, answer, start: str, state: str, rows=ROWS):
         """idle -> listening -> uploading (seen from inside the call) -> the answer; each state checked."""
-        win, face, svc = self.open(answer, start)
-        seen = [self.problems(win, face, "idle")]
+        win, face, svc = self.open(answer, start, rows)
+        ids = IDS if rows is ROWS else [r.entry_id for r in rows]
+        seen = [self.problems(win, face, "idle", ids)]
         face.talkToggle("button")
-        seen.append(self.problems(win, face, "listening"))
+        seen.append(self.problems(win, face, "listening", ids))
 
         def during():                                # no assert here: the flow reads a raise as ServiceUnavailable
             face._dict_tick()
-            seen.append(self.problems(win, face, "uploading"))
+            seen.append(self.problems(win, face, "uploading", ids))
         svc.during = during
         face.talkToggle("button")
-        seen.append(self.problems(win, face, "answered"))
+        seen.append(self.problems(win, face, "answered", ids))
+        self.assertEqual((["idle", "listening", "uploading", "answered"], ["idle", "recording", "uploading", state]),
+                         ([s[0] for s in seen], [s[2]["flow"][0] for s in seen]))         # F2: every snapshot taken
         return win, face, seen
 
+
+class DictationKeepsRowsTests(WindowCase):
+    """Acceptance 1, 2 and 4: a fake service and mic behind the real window."""
+
+    CASES = (("transcribing", BLOB, "transcribing"), ("failed, audio held", port.Refusal("busy"), "failed"),
+             ("failed, audio dropped", port.Refusal("malformed"), "failed"),
+             ("no_engine", port.Refusal("no_engine"), "failed"),
+             ("service unavailable", ConnectionError("down"), "failed"))
+
     def test_rows_stay_drawn_in_every_dictation_state(self) -> None:                    # acceptance 1, 2
-        cases = (("transcribing", BLOB, "transcribing"), ("failed, audio held", port.Refusal("busy"), "failed"),
-                 ("failed, audio dropped", port.Refusal("malformed"), "failed"),
-                 ("no_engine", port.Refusal("no_engine"), "failed"),
-                 ("service unavailable", ConnectionError("down"), "failed"))
         for start in ("reader", "full"):
-            for label, answer, state in cases:
+            for label, answer, state in self.CASES:
                 with self.subTest(start=start, case=label):
-                    win, face, seen = self.walk(answer, start)
+                    win, face, seen = self.walk(answer, start, state)
                     self.assertEqual(state, face._dict._flow.state)
                     face.talkCancel()
                     seen.append(self.problems(win, face, "cancelled"))
@@ -283,7 +316,7 @@ class DictationKeepsRowsTests(unittest.TestCase):
     def test_no_engine_banner_has_no_retry_and_vazgec_clears_it(self) -> None:          # acceptance 3
         for start in ("reader", "full"):
             with self.subTest(start=start):
-                win, face, seen = self.walk(port.Refusal("no_engine"), start)
+                win, face, seen = self.walk(port.Refusal("no_engine"), start, "failed")
                 self.assertEqual(("failed", "no_engine", False), self.dump(win, face)["flow"])
                 note = win.findChild(QObject, "dictNotice")
                 self.assertTrue(note.property("active"))
@@ -297,23 +330,160 @@ class DictationKeepsRowsTests(unittest.TestCase):
                 self.assertFalse(note.property("active"))
                 self.assertEqual([], [s[:2] for s in seen if s[1]], seen)
 
-    def test_a_long_conversation_stays_scrollable_while_failed(self) -> None:         # acceptance 2
+    def test_a_long_conversation_stays_scrollable_in_every_state(self) -> None:       # acceptance 2, F4
         rows = tuple(port.Row("r%d" % i, "text", "Salih" if i % 2 else "JARVIS", "", "Satır %d" % i, "09:%02d" % i)
                      for i in range(30))
-        win, face, _svc = self.open(port.Refusal("busy"), "reader", rows)
+        for start in ("reader", "full"):
+            for label, answer, state in self.CASES:
+                with self.subTest(start=start, case=label):
+                    _win, _face, seen = self.walk(answer, start, state, rows)
+                    self.assertEqual([], [s[:2] for s in seen if s[1]], seen)
+
+    def test_window_close_clears_the_no_engine_failure(self) -> None:                  # acceptance 3, F5
+        for start in ("reader", "full"):
+            with self.subTest(start=start):
+                win, face, seen = self.walk(port.Refusal("no_engine"), start, "failed")
+                self.assertTrue(win.findChild(QObject, "dictNotice").property("active"))
+                win.close()                          # quitting stays False: the user's close, not the teardown
+                for _ in range(250):
+                    if not win.property("animating"):
+                        break
+                    QTest.qWait(20)
+                QTest.qWait(40)
+                self.assertEqual(("idle", False, "ring", 0),
+                                 (face._dict._flow.state, win.findChild(QObject, "dictNotice").property("active"),
+                                  win.property("shellState"), face.notice_action_calls))
+                win.close()                          # a second close with no failure sends nothing
+                QTest.qWait(20)
+                self.assertEqual((0, "idle"), (face.notice_action_calls, face._dict._flow.state))
+                self.assertEqual([], [s[:2] for s in seen if s[1]], seen)
+
+    def test_window_close_keeps_a_held_recording_and_its_retry(self) -> None:          # F5 negative (review D1)
+        win, face, seen = self.walk(port.Refusal("busy"), "reader", "failed")
+        win.close()
+        for _ in range(250):
+            if not win.property("animating"):
+                break
+            QTest.qWait(20)
+        QTest.qWait(40)
+        labels = [t.property("text") for t in win.findChildren(QObject, "noticeActionLabel")]
+        self.assertEqual(("failed", True, True, 0, "ring"),
+                         (face._dict._flow.state, face._dict._flow.has_audio,
+                          win.findChild(QObject, "dictNotice").property("active"), face.notice_action_calls,
+                          win.property("shellState")))
+        self.assertIn("Tekrar dene", labels)
+        self.assertEqual([], [s[:2] for s in seen if s[1]], seen)
+
+
+KEY = "k" * keystore.KEY_MIN
+HOST = ("100.100.1.10", keystore.PORT_MIN)
+
+
+class FakeStore:                                     # a paired keystore with no Credential Manager behind it
+    def load(self):
+        return keystore.DeviceKey(KEY)
+
+    def load_address(self):
+        return HOST
+
+
+class Inner(port.FakeService):
+    """The host's conversation service: four rows; `broken` makes view() raise, as a failing inner would."""
+
+    def __init__(self):
+        super().__init__([port.ViewModel(ROWS, "idle", "Proje · Konu", "yazili", "reader")])
+        self.broken = False
+
+    def view(self, *args):
+        if self.broken:
+            raise OSError("inner down")
+        return super().view(*args)
+
+
+class FakeWire(port.FakeService):
+    """net_client.RemoteService + net_server in one: view() and upload() reach the host's DictationService."""
+
+    def __init__(self, host):
+        super().__init__([])
+        self.host, self.pulls, self.during = host, 0, None
+
+    def view(self, device=None):
+        self.pulls += 1
+        return self.host.view()
+
+    def upload(self, kind, name, data):
+        if self.during is not None:
+            self.during()
+        return self.host.sink(kind, name, data)
+
+
+class NoEngine:
+    def submit(self, body):
+        return port.Refusal("no_engine")
+
+
+class ConnectionTraceTests(WindowCase):
+    """F1: the fully empty conversation traced through connect.choose and the host DictationService wrapper."""
+
+    def trace(self, transcriber, start, break_inner=False):
+        inner = Inner()
+        wire = FakeWire(dictation.DictationService(inner, transcriber))
+        choice = connect.choose(FakeStore(), lambda ip, port_, secret: wire, lambda: None)
+        self.assertEqual(("remote", HOST[0]), (choice.mode, choice.address))
+        engine = QQmlApplicationEngine()
+        engine.warnings.connect(lambda errors: self.warnings.extend(e.toString() for e in errors))
+        win, face = shell.build(engine, choice.service, lambda: 0.0, shell.MemoryStore(), [(0, 0, 1920, 1080)], 1.0,
+                                sample=choice.mode == "sample", start=start)
+        win.setProperty("reducedMotion", True)
+
+        def close():
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            QTest.qWait(10)
+        self.addCleanup(close)
+        face.setConnection(choice.mode, choice.address)
+        gate = choice.mode in ("local", "remote") and callable(getattr(choice.service, "upload", None))
+        self.assertTrue(gate)                        # shell.main's dictation gate
+        face.setDictation(FakeMic, gate)
+        win.show()
+        self.assertTrue(QTest.qWaitForWindowExposed(win))
+        QTest.qWait(50)
+        seen, views = [], []
+
+        def snap(label):
+            face.refresh()                           # the window's own poll: the view crosses the wire
+            views.append(wire.pulls)
+            seen.append(self.problems(win, face, label))
+        snap("idle")
         face.talkToggle("button")
+        snap("listening")
+
+        def during():
+            inner.broken = break_inner
+            snap("uploading")
+        wire.during = during
         face.talkToggle("button")
-        QTest.qWait(60)
-        d = self.dump(win, face)
-        self.assertEqual(("failed", 30), (d["flow"][0], d["count"]), d)
-        last = [r for r in d["rows"] if r[0] == "r29" and r[2]]
-        rx, ry, rw, rh = d["reading"]
-        self.assertTrue(last and ry <= last[0][1][1] and last[0][1][1] + last[0][1][3] <= ry + rh, d)
-        self.assertTrue(win.findChild(QObject, "readingScroll").isVisible(), d)
-        reading = win.findChild(QObject, "readingView")
-        QMetaObject.invokeMethod(reading, "scrollBy", Q_ARG("QVariant", -300))
-        QTest.qWait(20)
-        self.assertAlmostEqual(d["contentY"] - 300, win.findChild(QObject, "readingList").property("contentY"), 3)
+        snap("answered")
+        return seen, views, face
+
+    def test_no_engine_over_the_connection_keeps_every_row(self) -> None:
+        for name, transcriber in (("no transcriber", None),
+                                  ("queue refuses", job_sources.Dictations(NoEngine(), None, 8))):
+            for start in ("reader", "full"):
+                with self.subTest(case=name, start=start):
+                    seen, views, face = self.trace(transcriber, start)
+                    self.assertEqual(("failed", "no_engine"), (face._dict._flow.state, face._dict._flow.reason))
+                    self.assertEqual(sorted(set(views)), views)       # every snapshot pulled a fresh view
+                    self.assertEqual(["idle", "listening", "uploading", "answered"], [s[0] for s in seen])
+                    self.assertEqual([], [s[:2] for s in seen if s[1]], seen)
+
+    def test_a_failing_inner_view_empties_the_window(self) -> None:
+        # pins current behaviour, the one hop that empties it: dictation.py:168-169 answers zero rows when
+        # inner.view raises and view.py takes a valid zero-row view; no_engine never reaches it (open, pre-slice)
+        seen, _views, face = self.trace(None, "reader", break_inner=True)
+        self.assertEqual([4, 4, 0, 0], [s[2]["count"] for s in seen])
+        self.assertEqual(("failed", "no_engine"), (face._dict._flow.state, face._dict._flow.reason))
 
 
 if __name__ == "__main__":
