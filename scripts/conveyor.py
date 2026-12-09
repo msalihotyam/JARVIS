@@ -3235,16 +3235,18 @@ class Conveyor:
 
     def guard_changes(self, parent, commit):
         """SPECGUARD3: ({path: (before, after)} of the jarvis/ and scripts/ .py files, [every
-        changed path]) of parent..commit, read with git; a refusal string when unreadable."""
-        rc, out = self.cmd(["git", "diff", "--name-status", "--no-renames", parent, commit])
+        changed path]) of parent..commit, read with git; a refusal string when unreadable.
+        SPECGUARD3FIX: -z so git never quotes a path (non-ASCII, tab, quote); paths are verbatim."""
+        rc, out = self.cmd(["git", "diff", "--name-status", "-z", "--no-renames", parent, commit])
         if rc != 0:
             return f"guard scan: git diff {parent[:12]}..{commit[:12]} unreadable"
+        toks = out.split("\0")
+        if toks[-1] == "":
+            toks.pop()  # -z ends every record with NUL
+        if len(toks) % 2 or not all(toks) or any(not re.fullmatch(r"[A-Z][0-9]*", s) for s in toks[::2]):
+            return f"guard scan: git diff {parent[:12]}..{commit[:12]} malformed"
         changes, paths = {}, []
-        for row in out.splitlines():
-            st, _, path = row.partition("\t")
-            path = path.strip()
-            if not path:
-                continue
+        for st, path in zip(toks[::2], toks[1::2]):
             paths.append(path)
             if not path.endswith(".py") or not path.startswith(("jarvis/", "scripts/")):
                 continue
@@ -3266,7 +3268,8 @@ class Conveyor:
         for d in deps if isinstance(deps, list) else []:
             try:
                 rp = self.find_report(d)
-                pair = self.guard_pair(Path(rp).read_text(encoding="utf-8")) if rp else None
+                text = self.guard_report(rp[0])[0] if rp else None  # find_report -> (path, status)
+                pair = self.guard_pair(text) if text else None
             except (OSError, ValueError, TypeError):
                 pair = None
             got = self.guard_changes(*pair) if pair else ({}, [])
@@ -3287,19 +3290,34 @@ class Conveyor:
         own = files + [p for p in got[1] if p.startswith("tests/")] if isinstance(files, list) else files
         return spec_guard.discover(text, own, got[0])
 
+    GUARD_REPORT_MAX = 1 << 20  # SPECGUARD3FIX: a lane report is a few KiB; past this it is refused
+
+    def guard_report(self, path):
+        """SPECGUARD3FIX: (text, None) of a lane report another process wrote, read ONCE as bytes
+        with a size cap and decoded like report_status (utf-8-sig, errors=replace) so a non-UTF-8
+        byte can never skip the scan; (None, reason) when it is unreadable, gone or oversized."""
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(self.GUARD_REPORT_MAX + 1)
+        except (OSError, ValueError, TypeError) as e:
+            return None, f"guard end: report unreadable ({type(e).__name__})"
+        if len(raw) > self.GUARD_REPORT_MAX:
+            return None, f"guard end: report over {self.GUARD_REPORT_MAX} bytes"
+        return raw.decode("utf-8-sig", "replace"), None
+
     def guard_end(self, name, ln, report, status):
         """SPECGUARD3 lane end: a passing report whose COMMIT/PARENT diff reaches a guard test that
-        is not in its RUNS line is BLOCKED with the reason, never a silent pass."""
-        if status not in GOOD:
-            return status
-        try:
-            pair = self.guard_pair(Path(report).read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            return status  # no readable report: the existing report checks own that
-        if pair is None:
-            return status
-        got = self.guard_changes(*pair)
-        why = got if isinstance(got, str) else guard_tests.lane_end(Path(report).read_text(encoding="utf-8"), got[0])
+        is not in its RUNS line is BLOCKED with the reason, never a silent pass. SPECGUARD3FIX: the
+        report is read once (guard_report); an unreadable, vanished or oversized one is BLOCKED."""
+        if status not in GOOD or not report:
+            return status  # no report at all: the existing report checks own that
+        text, why = self.guard_report(report)
+        if why is None:
+            pair = self.guard_pair(text)
+            if pair is None:
+                return status
+            got = self.guard_changes(*pair)
+            why = got if isinstance(got, str) else guard_tests.lane_end(text, got[0])
         if not why:
             return status
         ln["guard_end"] = why
