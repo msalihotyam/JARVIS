@@ -9,6 +9,7 @@
   "tests.test_work_driver_lease.ScopeFenceTests": 1.0,
   "tests.test_work_driver_lease.ClaimGapTests": 1.0,
   "tests.test_work_driver_lease.ReleaseRefusalTests": 1.0,
+  "tests.test_work_driver_lease.BootIdTests": 1.0,
   "tests.test_work_driver_lease.LeaseDirErrorTests": 1.0,
   "tests.test_work_driver_lease.ContentionTests": 1.0,
   "tests.test_work_driver_lease.RunChecksRenewTests": 1.0,

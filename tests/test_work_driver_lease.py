@@ -339,6 +339,26 @@ class ScopeFenceTests(DriverLeaseBase):
         git.assert_called_once()
         self.assertEqual(fenced.call_count, 1)
 
+    def test_a_takeover_during_the_import_fences_the_judged_ref_update(self):
+        # PSFIX F2: the second pin write (update-ref of the judged ref) must keep its own fence.
+        ports = self.build("boot-a")
+        ports.lease_claim(self.step)
+
+        def take_over(*_args):
+            self.now += TTL + timedelta(seconds=1)
+            self.build("boot-b").lease_claim(self.step)
+
+        with mock.patch.object(work_ports, "_identity", return_value=(RUN, "one")), \
+                mock.patch.object(work_ports, "_git") as git, \
+                mock.patch.object(StageManager, "_validate"), \
+                mock.patch.object(StageManager, "_claim", return_value="c" * 40), \
+                mock.patch.object(work_ports.stage_git, "import_commit", side_effect=take_over) as imp, \
+                self.assertRaises(n6_lease.Fenced):
+            ports.scope_check(mock.Mock())
+        imp.assert_called_once()
+        lines = [call.kwargs.get("input") for call in git.call_args_list]
+        self.assertEqual(lines, [f"delete refs/jarvis/judged/{RUN}/one\n".encode()])
+
 
 class ClaimGapTests(DriverLeaseBase):
     def test_a_claimant_stalled_past_the_ttl_rolls_back(self):
@@ -374,6 +394,40 @@ class ReleaseRefusalTests(DriverLeaseBase):
         # the token is kept, not silently dropped: the run still shows live
         self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
                          frozenset({RUN}))
+        # PSFIX F3: the same builder still holds the token: its next claim renews it (no fresh
+        # acquire; the targets went back above) and its release then gives the run back
+        with mock.patch.object(n6_lease, "acquire", wraps=n6_lease.acquire) as acquire:
+            ports.lease_claim(self.step)
+        acquire.assert_not_called()
+        ports.lease_release(self.step)
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset())
+
+
+class Boot(str):
+    pass
+
+
+class BootIdTests(DriverLeaseBase):
+    # PSFIX F1: a bad owner persisted in the lease file would refuse every later claim of the run.
+    def test_a_bad_boot_id_is_refused_before_any_lease(self):
+        bad = [None, 7, 0, True, b"boot-a", "", Boot("boot-a"), ["boot-a"]]
+        for lease_dir in ("default", None):
+            for value in bad:
+                with self.subTest(lease_dir=lease_dir, boot=repr(value)):
+                    with self.assertRaises(StageError):
+                        self.build(value, lease_dir=lease_dir)
+                    self.assertFalse(self.lease_dir.exists())
+                    self.assertEqual(self.rows(), [])
+
+    def test_a_good_boot_id_still_claims_and_releases(self):
+        ports = self.build("boot-a")
+        ports.lease_claim(self.step)
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset({RUN}))
+        ports.lease_release(self.step)
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset())
 
 
 class LeaseDirErrorTests(DriverLeaseBase):

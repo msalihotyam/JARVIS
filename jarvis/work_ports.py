@@ -252,7 +252,7 @@ def _transact(repo: _Repo, *lines: str) -> None:
 
 def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 lease_target: str | Sequence[str],
-                run_id: object, boot_id: str, clock: Callable[[], datetime], lease: timedelta,
+                run_id: object, boot_id: object, clock: Callable[[], datetime], lease: timedelta,
                 targets: dict[str, str], jarvis_repo: bool, checks: Sequence[Sequence[str]],
                 base_result: TestResult, locked_fixture_hash: str,
                 fixture_hash: Callable[[Path], str], review: Callable[[Stage, str], GateDecision],
@@ -276,6 +276,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     if (not isinstance(run_id, str) or not re.fullmatch(_ID, run_id)
             or run_id.casefold() in _RESERVED):
         raise StageError("invalid run or slice identifier")
+    # PSFIX: a non-str owner persisted in the lease file would refuse every later claim of the run.
+    if type(boot_id) is not str or not boot_id:
+        raise StageError("boot_id must be a non-empty string")
     if lease_dir is not None and not isinstance(lease_dir, PurePath):
         raise StageError("lease_dir must be a path")
     # _ID admits no '.', so the run's lease file cannot leave lease_dir.
