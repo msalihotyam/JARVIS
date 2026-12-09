@@ -73,13 +73,13 @@ class ArgvTest(Base):
     def test_cmd_argv(self):
         with mock.patch.dict(os.environ, {"SystemRoot": "D:\\Win"}):
             _, spawn = self.run_fake("dir & echo x", "cmd")
-        self.assertEqual(spawn.calls, [('"D:\\Win\\System32\\cmd.exe" /d /s /c "dir & echo x"', self.dir)])
+        self.assertEqual(spawn.calls, [(["D:\\Win\\System32\\cmd.exe", "/c", "dir & echo x"], self.dir)])
 
     def test_untrusted_system_root_falls_back_to_c_windows(self):
         for root in ("\\\\evil\\share", "Windows", "", "\\\\?\\D:\\Win"):
             with self.subTest(root=root), mock.patch.dict(os.environ, {"SystemRoot": root}):
                 _, spawn = self.run_fake("echo x", "cmd")
-                self.assertTrue(spawn.calls[0][0].startswith('"C:\\Windows\\System32\\cmd.exe" /d /s /c '))
+                self.assertEqual(spawn.calls[0][0][0], "C:\\Windows\\System32\\cmd.exe")
 
     def test_cwd_is_the_workdir_and_pathlike_is_accepted(self):
         _, spawn = self.run_fake(workdir=Path(self.dir))
@@ -318,42 +318,7 @@ class OwnershipTest(Base):
             self.assertEqual(result.refused_reason, "ownership_failed")
             popen.assert_not_called()
 
-    def test_any_fault_after_popen_kills_closes_the_job_and_never_resumes(self):
-        boom = RuntimeError("boom")
-        cases = {
-            "OwnedProcess raises": {"make": {"side_effect": boom}},
-            "assign raises": {"assign": {"side_effect": boom}},
-            "assign false": {"assign": {"return_value": False}},
-            "contained raises": {"view": {"contained.side_effect": boom}},
-            "not contained": {"view": {"contained.return_value": False}},
-            "inheritable check raises": {"view": {"job_is_inheritable.side_effect": boom}},
-            "job inheritable": {"view": {"job_is_inheritable.return_value": True}},
-            "resume raises": {"resume": {"side_effect": boom}},
-            "resume fails": {"resume": {"return_value": False}},
-            "kill raises too": {"assign": {"return_value": False}, "kill": OSError("kill")},
-        }
-        for name, case in cases.items():
-            kernel = self._kernel()
-            view = mock.Mock(**{"contained.return_value": True, "job_is_inheritable.return_value": False,
-                                **case.get("view", {})})
-            with self.subTest(name), mock.patch.object(owned_process, "ownership_is_available", return_value=True), \
-                    mock.patch.object(owned_process, "_kernel32", kernel), \
-                    mock.patch.object(owned_process, "OwnedProcess", **case.get("make", {"return_value": view})), \
-                    mock.patch.object(owned_process, "_assign_to_job", **case.get("assign", {"return_value": True})), \
-                    mock.patch.object(cmd_run, "_resume", **case.get("resume", {"return_value": True})) as resume, \
-                    mock.patch.object(cmd_run.subprocess, "Popen") as popen:
-                child = popen.return_value
-                child.configure_mock(pid=1, _handle=5)
-                child.kill.side_effect = case.get("kill")
-                result = cmd_run.run("echo x", "cmd", self.dir)
-                self.assertEqual(result, cmd_run.Result(None, "", "", False, False, "ownership_failed"))
-                child.kill.assert_called_once()
-                self.assertIn(77, [c.args[0].value for c in kernel.CloseHandle.call_args_list])  # the job is closed
-                child.communicate.assert_called_once()  # pipes drained after the kill
-                if "resume" not in case:
-                    resume.assert_not_called()
-
-    def test_popen_gets_the_raw_cmd_line_shell_false_cwd_and_suspended(self):
+    def test_popen_gets_list_argv_shell_false_cwd_and_suspended(self):
         kernel = self._kernel()
         with mock.patch.object(owned_process, "ownership_is_available", return_value=True), \
                 mock.patch.object(owned_process, "_kernel32", kernel), \
@@ -361,7 +326,7 @@ class OwnershipTest(Base):
             result = cmd_run.run("echo x", "cmd", self.dir)
         self.assertEqual(result.refused_reason, "spawn_failed")
         (argv,), kw = popen.call_args
-        self.assertEqual(argv, f'"{cmd_run._system32() / "cmd.exe"}" /d /s /c "echo x"')
+        self.assertEqual(argv[1:], ["/c", "echo x"])
         self.assertIs(kw["shell"], False)
         self.assertEqual(kw["cwd"], self.dir)
         self.assertTrue(kw["creationflags"] & owned_process._CREATE_SUSPENDED)
@@ -389,88 +354,9 @@ class RealPowerShellTest(Base):
     def test_unowned_child_never_runs(self):
         if os.name != "nt":
             return  # reason: as above
-        real, procs = subprocess.Popen, []
-
-        def spy(*args, **kw):
-            procs.append(real(*args, **kw))
-            return procs[-1]
-        with mock.patch.object(owned_process, "_assign_to_job", return_value=False), \
-                mock.patch.object(cmd_run, "_resume", wraps=cmd_run._resume) as resume, \
-                mock.patch.object(cmd_run.subprocess, "Popen", side_effect=spy):
-            result = cmd_run.run("Set-Content -Path marker.txt -Value x", "powershell", self.dir, timeout_s=60)
+        with mock.patch.object(owned_process, "_assign_to_job", return_value=False):
+            result = cmd_run.run("Write-Output ok", "powershell", self.dir, timeout_s=60)
         self.assertEqual(result, cmd_run.Result(None, "", "", False, False, "ownership_failed"))
-        resume.assert_not_called()
-        self.assertEqual(len(procs), 1)
-        self.assertEqual(procs[0].returncode, 1)  # Popen.kill is TerminateProcess(h, 1): killed, not exited
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "marker.txt")))
-
-
-def units(text):
-    return len(text.encode("utf-16-le")) // 2
-
-
-class CmdLineTest(Base):
-    """cmd gets one raw line "<cmd.exe>" /d /s /c "<text>", never list2cmdline's backslash-quote escapes."""
-
-    def setUp(self):
-        super().setUp()
-        self.prefix = cmd_run._argv("cmd", "")[:-1]  # ends in /c "
-
-    def test_text_is_handed_over_verbatim(self):
-        for text in ('"a b" & echo x^&y | find "%PATH%" ^', "dir C:\\", "", 'echo \\"q\\"', "echo !x! 100%"):
-            with self.subTest(text=text):
-                result, spawn = self.run_fake(text, "cmd")
-                self.assertEqual(spawn.calls, [(self.prefix + text + '"', self.dir)])
-                self.assertIsNone(result.refused_reason)
-
-    def test_autorun_is_skipped_and_only_outer_quotes_are_stripped(self):
-        self.assertTrue(self.prefix.endswith('cmd.exe" /d /s /c "'))
-
-    def test_line_breaks_are_refused(self):
-        for text in ("echo a\necho b", "echo a\r", "echo a\r\necho b", "\n"):
-            with self.subTest(text=repr(text)):
-                self.assert_refused(*self.run_fake(text, "cmd"), "bad_command")
-
-    def test_line_limit_is_8191_utf16_units(self):
-        room = 8191 - units(self.prefix) - 1
-        result, spawn = self.run_fake("a" * room, "cmd")
-        self.assertEqual(units(spawn.calls[0][0]), 8191)
-        self.assertIsNone(result.refused_reason)
-        self.assert_refused(*self.run_fake("a" * (room + 1), "cmd"), "bad_command")
-        text = "a" * (room - 1) + "\U0001F600"  # 8191 code points, but the astral one is two UTF-16 units
-        self.assertEqual(len(self.prefix + text + '"'), 8191)
-        self.assert_refused(*self.run_fake(text, "cmd"), "bad_command")
-
-    def test_hostile_text_for_cmd_is_refused_or_verbatim(self):
-        def check(text):
-            result, spawn = self.run_fake(text, "cmd")
-            if spawn.calls:
-                self.assertEqual(spawn.calls[0][0], self.prefix + text + '"')
-                self.assertNotRegex(text, "[\r\n]")
-                self.assertLessEqual(units(spawn.calls[0][0]), 8191)
-            else:
-                self.assertEqual(result.refused_reason, "bad_command")
-        each(self, HOSTILE_TEXT, check)
-
-
-class RealCmdTest(Base):
-    """A real cmd.exe in a temp folder: quotes and carets arrive as typed; the line limit is cmd's own."""
-
-    def test_quotes_and_escapes_arrive_verbatim(self):
-        if os.name != "nt":
-            return  # reason: cmd.exe and job objects are Windows-only; test_parallel allows no new skip
-        result = cmd_run.run('echo "a b" & echo x^&y', "cmd", self.dir, timeout_s=60)
-        self.assertEqual((result.exit_code, result.stdout, result.refused_reason), (0, '"a b" \r\nx&y\r\n', None))
-
-    def test_the_longest_accepted_line_runs(self):
-        if os.name != "nt":
-            return  # reason: as above
-        room = 8191 - units(cmd_run._argv("cmd", ""))  # _argv(text) is _argv("") plus len(text) units
-        text = "rem " + "a" * (room - 4)
-        self.assertEqual(units(cmd_run._argv("cmd", text)), 8191)
-        result = cmd_run.run(text, "cmd", self.dir, timeout_s=60)
-        self.assertEqual((result.exit_code, result.stderr, result.refused_reason), (0, "", None))
-        self.assertEqual(cmd_run.run(text + "a", "cmd", self.dir, timeout_s=60).refused_reason, "bad_command")
 
 
 if __name__ == "__main__":

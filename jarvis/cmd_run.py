@@ -4,20 +4,15 @@ Runs ONE already-classified command and returns a typed ``Result``; ``run``
 never raises. The caller passes only commands CMDGUARD1 cleared: this module
 does not decide forbidden/card, it only keeps the run inside its limits:
 
-  - ``shell=False``, the exe an absolute System32 path: PowerShell gets the list
-    argv ``[powershell, -NoProfile, -NonInteractive, -Command, text]`` (its
-    parser undoes the list quoting); cmd gets ONE raw line
-    ``"<cmd.exe>" /d /s /c "<text>"`` so the text reaches cmd verbatim (/s strips
-    only the outer quotes, /d skips the AutoRun registry command); cmd text with
-    CR or LF, or a cmd line over 8191 UTF-16 units, is refused ``bad_command``;
+  - argv only, ``shell=False``: ``[powershell, -NoProfile, -NonInteractive,
+    -Command, text]`` or ``[cmd, /c, text]``, argv[0] an absolute System32 path;
   - the cwd is ``workdir``, an existing absolute local folder (never UNC or a
     device path, which is refused before the file system is asked);
   - the timeout is clamped to 1..600 s and each output stream to 1 MiB, with
     ``truncated`` set when a stream was cut;
   - the child starts suspended inside a kill-on-close job (``owned_process``)
-    and is resumed only once the job holds it; any failure or error before the
-    resume kills it unresumed; the tree is killed when the run ends, on a
-    timeout and on any error;
+    and is resumed only once the job holds it; the tree is killed when the
+    run ends, on a timeout and on any error;
   - never elevates: a command naming runas (``runas``, ``-Verb RunAs``) is not
     started, ``refused_reason="needs_admin"`` (the caller still holds the text
     to show Salih); an access-denied / elevation-required exit gets the same
@@ -26,11 +21,10 @@ does not decide forbidden/card, it only keeps the run inside its limits:
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import os
 import re
-import subprocess  # nosec B404 - shell=False, absolute System32 exe, inside a kill-on-close job
+import subprocess  # nosec B404 - list argv, shell=False, inside a kill-on-close job
 import threading
 import time
 from collections.abc import Callable
@@ -50,8 +44,6 @@ _GRACE_S = 30.0
 _CHUNK = 1 << 16
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _SHELLS = ("powershell", "cmd")
-#: cmd.exe refuses a longer command line ("The command line is too long."), counted in UTF-16 units.
-_CMD_MAX_LINE = 8191
 #: ERROR_ACCESS_DENIED and ERROR_ELEVATION_REQUIRED as a process exit code.
 _ADMIN_EXITS = (5, 740)
 #: PowerShell backtick and cmd caret escapes vanish before the shell reads the word.
@@ -91,17 +83,11 @@ def _system32() -> PureWindowsPath:
     return root / "System32"
 
 
-def _argv(shell_kind: str, text: str) -> list[str] | str:
+def _argv(shell_kind: str, text: str) -> list[str]:
     if shell_kind == "powershell":
         exe = _system32() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         return [str(exe), "-NoProfile", "-NonInteractive", "-Command", text]
-    if "\r" in text or "\n" in text:
-        raise _Refused("bad_command")  # cmd runs only the first line and drops CR: not verbatim
-    # Raw line, not a list: cmd does not undo list2cmdline's backslash-quote escapes.
-    line = f'"{_system32() / "cmd.exe"}" /d /s /c "{text}"'
-    if len(line.encode("utf-16-le")) // 2 > _CMD_MAX_LINE:
-        raise _Refused("bad_command")  # over cmd's 8191-unit command line
-    return line
+    return [str(_system32() / "cmd.exe"), "/c", text]
 
 
 def _input_refusal(command_text: Any, shell_kind: Any, workdir: Any) -> str | None:
@@ -164,16 +150,7 @@ class _OwnedChild:
             self.job = 0
 
 
-def _resume(handle: int) -> bool:
-    from ctypes import wintypes
-
-    ntdll = ctypes.WinDLL("ntdll")
-    ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
-    ntdll.NtResumeProcess.restype = wintypes.LONG
-    return ntdll.NtResumeProcess(wintypes.HANDLE(handle)) == 0
-
-
-def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
+def _spawn_owned(argv: list[str], cwd: str) -> _OwnedChild:
     """Start ``argv`` suspended, put it in a kill-on-close job, verify, resume.
 
     ``owned_process.launch_owned`` cannot set cwd or pipes, so its ordering is
@@ -194,7 +171,7 @@ def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
         k32.CloseHandle(wintypes.HANDLE(job))
         raise _Refused("ownership_failed")
     try:
-        popen = subprocess.Popen(  # nosec B603 - absolute System32 exe (list, or cmd's raw line), no shell
+        popen = subprocess.Popen(  # nosec B603 - list argv, absolute System32 argv[0], no shell
             argv, shell=False, cwd=cwd, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=owned_process._CREATE_SUSPENDED | _NO_WINDOW,
@@ -202,23 +179,19 @@ def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
     except Exception as exc:
         k32.CloseHandle(wintypes.HANDLE(job))
         raise _Refused("spawn_failed") from exc
-    try:
-        handle = int(popen._handle)  # type: ignore[attr-defined]
-        # Containment view only; never .close()d, Popen owns the process handle.
-        owned = owned_process.OwnedProcess(pid=popen.pid, job=int(job), process=handle)
-        ok = (owned_process._assign_to_job(int(job), handle) and owned.contained()
-              and not owned.job_is_inheritable() and _resume(handle))
-    except Exception:  # noqa: BLE001 - any fault before the resume leaves an unverified child
-        ok = False
-    if not ok:
-        # Each step on its own: a failing kill must not keep the job open or the pipes unread.
-        with contextlib.suppress(Exception):
-            popen.kill()
-        with contextlib.suppress(Exception):
-            k32.CloseHandle(wintypes.HANDLE(job))
-        with contextlib.suppress(Exception):
-            popen.communicate(timeout=_GRACE_S)
-        raise _Refused("ownership_failed")  # unverified child: killed, never resumed
+    handle = int(popen._handle)  # type: ignore[attr-defined]
+    # Containment view only; never .close()d, Popen owns the process handle.
+    owned = owned_process.OwnedProcess(pid=popen.pid, job=int(job), process=handle)
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+    ntdll.NtResumeProcess.restype = wintypes.LONG
+    if not (owned_process._assign_to_job(int(job), handle) and owned.contained()
+            and not owned.job_is_inheritable()
+            and ntdll.NtResumeProcess(wintypes.HANDLE(handle)) == 0):
+        popen.kill()
+        k32.CloseHandle(wintypes.HANDLE(job))
+        popen.communicate()
+        raise _Refused("ownership_failed")
     return _OwnedChild(popen, int(job))
 
 
@@ -235,9 +208,8 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
     timeout, cap = limits
     if _RUNAS.search(command_text.translate(_ESCAPES)):
         return _refused("needs_admin")
-    argv = _argv(shell_kind, command_text)  # may refuse bad_command; nothing is spawned then
     deadline = clock() + timeout + _GRACE_S
-    child = spawn(argv, workdir)
+    child = spawn(_argv(shell_kind, command_text), workdir)
     out, err, over = bytearray(), bytearray(), [False]
     readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
                for stream, sink in ((child.stdout, out), (child.stderr, err))]
@@ -269,8 +241,7 @@ def run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any = 120, 
     The caller passes only commands CMDGUARD1 cleared; CMDRUN1 does not decide forbidden/card.
     ``command_text``: a str of at most 8 KiB (UTF-8) with no NUL; ``shell_kind``: "powershell" or
     "cmd"; ``workdir``: an existing absolute local folder. Anything else is refused and never spawned.
-    ``spawn(argv, cwd)`` and ``clock`` are injected by tests only; ``argv`` is a list for PowerShell
-    and one raw command line str for cmd.
+    ``spawn(argv, cwd)`` and ``clock`` are injected by tests only.
     """
     try:
         return _run(command_text, shell_kind, workdir, timeout_s, max_timeout_s, out_cap, spawn, clock)
