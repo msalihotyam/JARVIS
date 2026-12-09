@@ -28,11 +28,10 @@ import re
 import uuid
 from dataclasses import dataclass
 
-from jarvis import studio_deps, studio_docx, studio_xlsx
-
 DEFAULT_ROOT = os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar"  # BRAINOUTCHIP1 wires it
 KINDS = (".csv", ".md", ".html", ".svg", ".docx", ".xlsx")
-_PRODUCERS = {".docx": studio_docx.render_docx, ".xlsx": studio_xlsx.render_xlsx}
+_STUDIO_KINDS = (".docx", ".xlsx")  # bytes come from a studio producer, imported only on that write
+_PRODUCERS = {}  # test seam: kind -> render function used in place of the studio producer
 MAX_NAME = 100
 MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_WRITES = 5  # per brain_serve process
@@ -96,7 +95,7 @@ class OutputFolder:
             return Refusal("bad_text")
         if len(data) > self._max_bytes:
             return Refusal("too_large")
-        if kind in _PRODUCERS:
+        if kind in _STUDIO_KINDS:
             data = _produce(kind, text)
             if isinstance(data, Refusal):
                 return data
@@ -161,11 +160,13 @@ def _produce(kind, text):
         value = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError):  # JSONDecodeError and _BadJson are ValueErrors
         return Refusal("bad_json")
-    out = _PRODUCERS[kind](value)
+    from jarvis import studio_docx, studio_xlsx  # lazy: only the .docx/.xlsx write path loads them
+    render = _PRODUCERS.get(kind) or {".docx": studio_docx.render_docx, ".xlsx": studio_xlsx.render_xlsx}[kind]
+    out = render(value)
     if type(out) is bytes:
         return out
     reason = getattr(out, "reason", None)
-    if reason == studio_deps.STUDIO_MISSING:
+    if reason == studio_docx.studio_deps.STUDIO_MISSING:
         return Refusal("studio_unavailable")
     return Refusal(reason if type(reason) is str else "render_failed")
 

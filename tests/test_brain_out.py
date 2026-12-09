@@ -2,6 +2,8 @@
 
 import ast
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -319,13 +321,27 @@ class StaticTests(unittest.TestCase):
                 seen.add((node.module or "").split(".")[0])
         self.assertEqual(seen & banned, set())
 
-    def test_only_stdlib_and_no_sibling_module_named(self):
+    def test_only_stdlib_and_the_two_producers_imported_lazily(self):
         tree = ast.parse(SOURCE)
-        mods = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-        mods |= {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-        self.assertEqual(mods, {"__future__", "os", "re", "uuid", "dataclasses"})
+        top = {a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names}
+        top |= {n.module for n in tree.body if isinstance(n, ast.ImportFrom)}
+        self.assertEqual(top, {"__future__", "json", "os", "re", "uuid", "dataclasses"})
+        nested = [(f.name, getattr(n, "module", None), sorted(a.name for a in n.names))
+                  for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  for n in ast.walk(f) if isinstance(n, (ast.Import, ast.ImportFrom))]
+        self.assertEqual(nested, [("_produce", "jarvis", ["studio_docx", "studio_xlsx"])])
         for word in ("brain" + "_fs", "brain" + "_tools", "talk" + "_card", "environ", "getenv"):
             self.assertNotIn(word, SOURCE)
+
+    def test_module_import_pulls_no_studio_or_third_party_module(self):
+        probe = ("import sys, jarvis\nbefore = set(sys.modules)\nimport jarvis.brain_out\n"
+                 "print('\\n'.join(sorted(set(sys.modules) - before)))")
+        out = subprocess.run([sys.executable, "-c", probe], cwd=REPO, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr[-300:])
+        new = set(out.stdout.split())
+        self.assertIn("jarvis.brain_out", new)
+        extra = sorted(m for m in new - {"jarvis.brain_out"} if m.split(".")[0] not in sys.stdlib_module_names)
+        self.assertEqual(extra, [])
 
     def test_public_functions_never_raise(self):
         self.assertEqual(bo.name_refusal(object(), object()), bo.Refusal("bad_kind"))

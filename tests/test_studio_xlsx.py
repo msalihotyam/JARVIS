@@ -465,10 +465,10 @@ class StaticTests(unittest.TestCase):
                 self.assertNotEqual(name, "open")
         self.assertNotIn("open(", source)
 
-    def test_nothing_in_the_app_imports_the_producer(self):
+    def test_only_brain_out_imports_the_producer(self):
         users = [p.relative_to(ROOT).as_posix() for p in (ROOT / "jarvis").rglob("*.py")
                  if p.name != "studio_xlsx.py" and "studio_xlsx" in p.read_text(encoding="utf-8")]
-        self.assertEqual(users, [])
+        self.assertEqual(users, ["jarvis/brain_out.py"])
 
 
 class RoundTripTests(unittest.TestCase):

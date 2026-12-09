@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_out.StaticTests": 1.0,
+  "tests.test_studio_deps.IsolationTests": 1.0,
+  "tests.test_studio_wire.RealProducerTests": 1.0,
+  "tests.test_studio_wire.RefusalTests": 1.0,
+  "tests.test_studio_wire.SharedPathTests": 1.0,
+  "tests.test_studio_xlsx.StaticTests": 1.0
+ }
+}
