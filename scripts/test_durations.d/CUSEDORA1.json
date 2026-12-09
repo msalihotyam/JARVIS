@@ -1,0 +1,7 @@
+{"version": 1, "classes": {
+  "tests.test_dora_window.TestBuiltin": 1.0,
+  "tests.test_dora_window.TestFolding": 1.0,
+  "tests.test_dora_window.TestExtraTerms": 1.0,
+  "tests.test_dora_window.TestFailClosed": 1.0,
+  "tests.test_dora_window.TestLoadTerms": 1.0
+}}
