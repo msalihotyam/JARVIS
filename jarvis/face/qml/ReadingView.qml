@@ -93,6 +93,8 @@ Item {
                 view.unseen = false
         }
         onContentHeightChanged: if (view.following && !view.settling) Qt.callLater(view.followEnd)
+        // DICTHIDE1: a notice above the composer shrinks this view; contentY stays, so re-follow or the newest rows hide
+        onHeightChanged: if (view.following && !view.settling) Qt.callLater(view.followEnd)
 
         T.ScrollBar.vertical: T.ScrollBar {
             objectName: "readingScroll"

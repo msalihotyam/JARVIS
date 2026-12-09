@@ -176,6 +176,8 @@ class TalkFlow:
         elif type(got) is port.Refusal:
             if got.reason in AUDIO_REFUSALS:
                 self._set("failed", "audio")
+            elif type(got.reason) is str and got.reason == "no_engine":  # DICTHIDE1: no engine, so a retry cannot help
+                self._set("failed", "no_engine")
             else:
                 self._set("failed", "upload", True)
         elif type(got) is not str or not got:
