@@ -1,0 +1,289 @@
+"""CARDSTORE1: the insert-only approval card store (restart rebuild, single use, fail closed)."""
+
+import itertools
+import json
+import os
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from jarvis import talk_card
+from jarvis import talk_card_store as cs
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
+
+TEXT, ACTION, CITED = "Send the report", "send_mail", ["t1"]
+
+
+def rng(start=1):
+    n = itertools.count(start)
+    return lambda k: next(n).to_bytes(k, "big")
+
+
+def tap(card_id, choice="approve", time=1010.0, seq=1, view="pc"):
+    return talk_card.Tap(card_id, choice, view, seq, time)
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.path = os.path.join(tmp.name, "cards.jsonl")
+
+    def open(self, path=None):
+        store = cs.open_store(path or self.path)
+        self.assertIsInstance(store, cs.CardStore)
+        return store
+
+    def make(self, store, start=1, now=1000.0, ttl=60.0):
+        out = store.create(TEXT, ACTION, CITED, now, ttl, rng(start))
+        self.assertEqual(out.verdict, talk_card.CREATED)
+        return out.card
+
+    def data(self):
+        with open(self.path, "rb") as fh:
+            return fh.read()
+
+    def write(self, data):
+        with open(self.path, "wb") as fh:
+            fh.write(data)
+
+    def assert_refused(self, reasons, path=None):
+        got = cs.open_store(path or self.path)
+        self.assertIsInstance(got, cs.Refused)
+        self.assertIn(got.reason, (reasons,) if isinstance(reasons, str) else reasons)
+
+
+class StoreTest(_Base):
+    def test_restart_rebuilds_the_card(self):
+        card = self.make(self.open())
+        again = self.open()  # a new store on the same file: the service restarted
+        self.assertEqual(again.cards, {card.card_id: card})
+        self.assertEqual(card.status, talk_card.PENDING)
+
+    def test_resolve_once_then_refused_even_after_restart(self):
+        store = self.open()
+        card = self.make(store)
+        first = store.resolve(tap(card.card_id))
+        self.assertTrue(first.approved)
+        self.assertTrue(talk_card.verify(first.card, TEXT, ACTION, CITED))
+        second = store.resolve(tap(card.card_id, seq=2))
+        self.assertEqual((second.verdict, second.reason), (talk_card.REFUSED, "already resolved"))
+        again = self.open()
+        self.assertEqual(again.cards[card.card_id].status, talk_card.APPROVED)
+        third = again.resolve(tap(card.card_id, choice="reject", seq=3))
+        self.assertEqual((third.verdict, third.reason), (talk_card.REFUSED, "already resolved"))
+        self.assertEqual(len(self.data().splitlines()), 2)
+
+    def test_expired_card_is_refused_and_stays_expired(self):
+        store = self.open()
+        card = self.make(store)
+        out = store.resolve(tap(card.card_id, time=card.expires_at))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "card expired"))
+        self.assertFalse(out.approved)
+        again = self.open()
+        self.assertEqual(again.cards[card.card_id].status, talk_card.EXPIRED)
+        late = again.resolve(tap(card.card_id, time=1001.0, seq=2))
+        self.assertEqual((late.verdict, late.reason), (talk_card.REFUSED, "already resolved"))
+
+    def test_file_bytes_only_grow(self):
+        store = self.open()
+        a, b = self.make(store), self.make(store, start=9)
+        steps = [
+            (lambda: store.resolve(tap(a.card_id)), True),
+            (lambda: store.resolve(tap(a.card_id, seq=2)), False),
+            (lambda: store.resolve(tap(b.card_id, choice="reject", seq=3)), True),
+            (lambda: store.create("", ACTION, CITED, 1000.0, 60.0, rng(20)), False),
+            (lambda: store.resolve(tap("card-" + "0" * 32, seq=4)), False),
+        ]
+        prev = self.data()
+        for step, grows in steps:
+            step()
+            now = self.data()
+            self.assertTrue(now.startswith(prev))  # an existing record is never rewritten
+            self.assertEqual(len(now) > len(prev), grows)
+            prev = now
+        self.assertEqual(len(prev.splitlines()), 4)
+
+    def test_open_never_writes(self):
+        self.assertEqual(self.open().cards, {})
+        self.assertFalse(os.path.exists(self.path))
+        refused = self.open().create("", ACTION, CITED, 1000.0, 60.0, rng())
+        self.assertEqual(refused.verdict, talk_card.REFUSED)
+        self.assertFalse(os.path.exists(self.path))
+        self.make(self.open())
+        before = self.data()
+        self.open(), self.open()
+        self.assertEqual(self.data(), before)
+
+    def test_full_store_refuses_new_records_and_keeps_the_file(self):
+        store = self.open()
+        card = self.make(store)
+        before = self.data()
+        with mock.patch.object(cs, "MAX_BYTES", len(before) + 10):
+            out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng(9))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "store_full"))
+        self.assertEqual(self.data(), before)
+        self.assertEqual(store.cards, {card.card_id: card})
+
+    def test_write_failure_is_a_refusal(self):
+        store = self.open(os.path.join(self.dir, "missing", "cards.jsonl"))
+        out = store.create(TEXT, ACTION, CITED, 1000.0, 60.0, rng())
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "write_failed"))
+        self.assertEqual(store.cards, {})
+
+    def test_hostile_input_never_raises_nor_corrupts_the_file(self):
+        store = self.open()
+        card = self.make(store)
+        ids = rng(100)
+
+        def text(value):
+            before = self.data()
+            out = store.create(value, ACTION, CITED, 1000.0, 60.0, ids)
+            if out.verdict == talk_card.REFUSED:
+                self.assertEqual(self.data(), before)
+            else:  # visible text is a card like any other and reads back exactly
+                self.assertEqual(self.open().cards[out.card.card_id], out.card)
+
+        def unchanged(out):
+            before = self.data()
+            self.assertEqual(out().verdict, talk_card.REFUSED)
+            self.assertEqual(self.data(), before)
+
+        each(self, HOSTILE_TEXT, text)
+        each(self, HOSTILE_NUMBERS, lambda v: unchanged(lambda: store.create(TEXT, ACTION, CITED, 1000.0, v, ids)))
+        each(self, HOSTILE_NUMBERS, lambda v: unchanged(lambda: store.resolve(tap(card.card_id, time=v))))
+        each(self, HOSTILE_NUMBERS, lambda v: unchanged(lambda: store.resolve(tap(card.card_id, seq=v))))
+        each(self, [None, {"card_id": card.card_id}, card], lambda v: unchanged(lambda: store.resolve(v)))
+        each(self, [None, 5, b"x", "", "a\x00b"], lambda v: self.assertEqual(cs.open_store(v), cs.Refused("bad_path")))
+        self.assertEqual(self.open().cards[card.card_id].status, talk_card.PENDING)
+
+
+class TamperTest(_Base):
+    def test_corrupt_file_gives_no_cards_and_a_reason(self):
+        store = self.open()
+        card = self.make(store)
+        good = self.data()
+        bad = [b"garbage\n", b"{}\n", b"[]\n", good[:-1], b"\xff\n", good.replace(b"\n", b"\r\n"), b"\n",
+               good + b"\n", b"\t" + good, good + b"\x00\n", b'{"x":NaN}\n', b'{"x":-Infinity}\n',
+               good[:-2] + b',"event":"created"}\n', deep_json().encode("ascii") + b"\n"]
+        bad += [v.encode("utf-8", "surrogatepass") + b"\n" for v in HOSTILE_JSON]
+        bad += [good + v for v in bad]
+
+        def check(value):
+            self.write(value)
+            self.assert_refused(("corrupt_file", "corrupt_log"))
+            out = store.resolve(tap(card.card_id))  # an open store fails closed too, memory cleared
+            self.assertEqual(out.verdict, talk_card.REFUSED)
+            self.assertIn(out.reason, ("corrupt_file", "corrupt_log"))
+            self.assertEqual(store.cards, {})
+            self.assertEqual(self.data(), value)
+
+        each(self, bad, check)
+        for value in (b'{"x":NaN}\n', b'{"x":-Infinity}\n', good[:-2] + b',"event":"created"}\n'):
+            self.write(value)
+            self.assert_refused("corrupt_file")  # refused while parsing, before any record is looked at
+
+    def test_replayed_or_forged_records_never_approve(self):
+        store = self.open()
+        card = self.make(store)
+        created = self.data()
+        store.resolve(tap(card.card_id))
+        approved = self.data()
+        tap_line = approved[len(created):]
+        record = json.loads(tap_line)
+
+        def line(**changes):
+            return json.dumps(dict(record, **changes), separators=(",", ":")).encode("ascii") + b"\n"
+
+        forged = [
+            approved + tap_line,  # the same approval replayed
+            approved + line(sequence=2),  # a second approval
+            created + line(time=card.expires_at),  # approved at expiry
+            created + line(time=card.expires_at + 3600),  # approved after expiry
+            created + line(time=card.created_at - 1),  # approved before creation
+            created + line(choice="reject"),  # status edited against the choice
+            approved.replace(b'"status":"APPROVED"', b'"status":"REJECTED"'),
+            created + line(card_id="card-" + "0" * 32),  # a tap on no card
+            created + line(extra=1),  # an extra field
+            created + created,  # the same card created twice
+            tap_line + created,  # tap before its card
+        ]
+        each(self, forged, lambda v: (self.write(v), self.assert_refused("corrupt_log")))
+
+    def test_oversize_file_is_refused_unread(self):
+        self.write(b"")
+        os.truncate(self.path, cs.MAX_BYTES + 1)  # sparse: nothing past the cap is written
+        self.assert_refused("too_large")
+
+    def test_hard_link_and_folder_are_never_read(self):
+        store = self.open()
+        card = self.make(store)
+        before = self.data()
+        other = os.path.join(self.dir, "other.jsonl")
+        os.link(self.path, other)
+        self.assert_refused("not_plain_file")
+        self.assert_refused("not_plain_file", other)
+        out = store.resolve(tap(card.card_id))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "not_plain_file"))
+        self.assertEqual(store._file.save(b"x\n", len(before)), cs.Refused("not_plain_file"))
+        self.assertEqual(self.data(), before)
+        os.unlink(other)
+        self.assertEqual(self.open().cards, {card.card_id: card})
+        folder = os.path.join(self.dir, "folder")
+        os.mkdir(folder)
+        self.assert_refused("not_plain_file", folder)
+
+    def test_symlink_is_never_read(self):
+        self.make(self.open())
+        link = os.path.join(self.dir, "link.jsonl")
+        try:
+            os.symlink(self.path, link)
+        except OSError:
+            self.skipTest("symlinks are not allowed here")
+        self.assert_refused("not_plain_file", link)
+
+
+class RaceTest(_Base):
+    def test_a_stale_second_store_cannot_approve_again(self):
+        a = self.open()
+        card = self.make(a)
+        b = self.open()
+        self.assertTrue(a.resolve(tap(card.card_id)).approved)
+        self.assertEqual(b.cards[card.card_id].status, talk_card.PENDING)  # b is stale
+        out = b.resolve(tap(card.card_id, seq=2))
+        self.assertEqual((out.verdict, out.reason), (talk_card.REFUSED, "already resolved"))
+        self.assertEqual(b.cards[card.card_id].status, talk_card.APPROVED)
+        one, two = self.make(a, start=10), self.make(b, start=20)
+        self.assertEqual(set(self.open().cards), {card.card_id, one.card_id, two.card_id})
+
+    def test_stores_racing_on_one_card_approve_once(self):
+        card = self.make(self.open())
+        stores = [self.open() for _ in range(4)]
+        barrier = threading.Barrier(len(stores))
+        results = []
+
+        def run(i):
+            barrier.wait(timeout=30)
+            results.append(stores[i].resolve(tap(card.card_id, seq=i)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(len(stores))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        self.assertEqual(len(results), len(stores))
+        self.assertEqual(sum(o.approved for o in results), 1)
+        self.assertEqual(sorted(o.reason for o in results if not o.approved), ["already resolved"] * 3)
+        self.assertEqual(len(self.data().splitlines()), 2)
+
+    def test_append_refuses_when_the_file_moved_on(self):
+        self.make(self.open())
+        before = self.data()
+        self.assertEqual(cs._CardFile(self.path).save(b"x\n", 0), cs.Refused("file_changed"))
+        self.assertEqual(self.data(), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

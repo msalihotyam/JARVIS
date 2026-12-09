@@ -300,7 +300,8 @@ class SafetyTests(unittest.TestCase):
         own = ROOT / "jarvis" / "talk_card.py"
         hits = [p for d in ("jarvis", "scripts") for p in (ROOT / d).rglob("*.py")
                 if p != own and "talk_card" in p.read_text(encoding="utf-8", errors="replace")]
-        self.assertEqual(hits, [])
+        # CARDSTORE1: the card store is the one sanctioned importer (D5 lifted for it only)
+        self.assertEqual(hits, [ROOT / "jarvis" / "talk_card_store.py"])
 
 
 if __name__ == "__main__":

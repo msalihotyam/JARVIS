@@ -1,0 +1,213 @@
+"""Approval card store (CARDSTORE1, N3 D2): the insert-only card file the service writes.
+
+One ASCII JSON object per line, each a talk_card log record ("created" or "tap":
+card id, digest, expiry, single-use status). Lines are only ever appended; an
+existing record is never rewritten. open_store() reads the file back (a plain
+file only: no symlink, junction, hard link or folder; at most MAX_BYTES; whole
+printable-ASCII lines, no duplicate key, no NaN) and rebuilds the cards with
+talk_card.rebuild(); anything else fails closed: a Refused and no cards.
+
+Every change goes through one funnel (CardStore._apply): reread and rebuild the
+file, apply the card operation to that fresh state, check the file is still the
+size just read, append, fsync, and only then swap the cards in memory. So a
+second tap on one card is refused even from a stale store on the same file, and
+a replayed or forged record makes the whole file unreadable instead of
+approving twice. Only this module writes the file, from the service process;
+nothing here sends anything, and card text, clock and random bytes all come
+from the caller.
+"""
+
+import json
+import os
+import re
+import stat
+import threading
+from dataclasses import dataclass
+
+from jarvis import talk_card
+
+MAX_BYTES = 1024 * 1024
+_LINES = re.compile(rb"(?:[\x20-\x7e]+\n)*")
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
+# shortcut: one lock per process; the service is the only writer process, a second one is out of design
+_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+def open_store(path):
+    """A CardStore with the cards rebuilt from path (absent file: none yet), or a Refused; never raises."""
+    try:
+        try:
+            path = os.fspath(path)
+        except TypeError:
+            return Refused("bad_path")
+        if type(path) is not str or not path or "\x00" in path:
+            return Refused("bad_path")
+        card_file = _CardFile(path)
+        with _LOCK:
+            got = _rebuilt(card_file)
+        if isinstance(got, Refused):
+            return got
+        return CardStore(card_file, got[0])
+    except Exception:  # noqa: BLE001 - fail closed
+        return Refused("internal_error")
+
+
+class CardStore:
+    """Cards of one card file; create() and resolve() answer a talk_card.Outcome and never raise."""
+
+    def __init__(self, card_file, cards):
+        self._file = card_file
+        self._cards = cards
+
+    @property
+    def cards(self):
+        """The cards as of this store's last read (empty after a failed read)."""
+        return dict(self._cards)
+
+    def create(self, text, action_class, cited, now, ttl, random_bytes):
+        return self._apply(lambda cards: talk_card.create(
+            text, action_class, cited, now, ttl, random_bytes, cards=cards))
+
+    def resolve(self, tap):
+        return self._apply(lambda cards: talk_card.resolve(cards, tap))
+
+    def _apply(self, op):
+        """The one write path: reread, rebuild, op, same size, append, fsync, then swap."""
+        try:
+            with _LOCK:
+                got = _rebuilt(self._file)
+                if isinstance(got, Refused):
+                    self._cards = {}
+                    return _refused(got.reason)
+                cards, size = got
+                out = op(cards)
+                if out.record is None:
+                    self._cards = cards
+                    return out
+                data = json.dumps(out.record, ensure_ascii=True, separators=(",", ":"),
+                                  allow_nan=False).encode("ascii") + b"\n"
+                # shortcut: no rotation, new records are refused at MAX_BYTES; rotate when cards outgrow it
+                if size + len(data) > MAX_BYTES:
+                    return _refused("store_full")
+                failed = self._file.save(data, size)
+                if failed is not None:
+                    self._cards = cards
+                    return _refused(failed.reason)
+                self._cards = out.cards
+                return out
+        except Exception:  # noqa: BLE001 - fail closed, memory unchanged
+            return _refused("internal_error")
+
+
+class _CardFile:
+    """The card file's only reader and writer (plain file, size cap, append only)."""
+
+    def __init__(self, path):
+        self._path = path
+
+    def load(self):
+        """(records, size) from the file ([], 0 when absent), or a Refused."""
+        try:
+            seen = os.lstat(self._path)
+        except FileNotFoundError:
+            return [], 0
+        except (OSError, ValueError):
+            return Refused("unreadable")
+        if not _plain(seen):
+            return Refused("not_plain_file")  # symlink, junction, hard link or folder: never read
+        if seen.st_size > MAX_BYTES:
+            return Refused("too_large")
+        try:
+            with open(os.open(self._path, os.O_RDONLY | _FLAGS), "rb") as fh:
+                if not _same(seen, os.fstat(fh.fileno())):
+                    return Refused("not_plain_file")
+                raw = fh.read(MAX_BYTES + 1)
+        except OSError:
+            return Refused("unreadable")
+        if len(raw) > MAX_BYTES:
+            return Refused("too_large")
+        records = _records(raw)
+        return Refused("corrupt_file") if records is None else (records, len(raw))
+
+    def save(self, data, expected_size):
+        """Append data if the file is still expected_size bytes long: None, or a Refused."""
+        try:
+            seen = os.lstat(self._path)
+        except FileNotFoundError:
+            seen = None
+        except (OSError, ValueError):
+            return Refused("write_failed")
+        if seen is not None and not _plain(seen):
+            return Refused("not_plain_file")
+        flags = os.O_WRONLY | os.O_APPEND | _FLAGS
+        if seen is None:
+            flags |= os.O_CREAT | os.O_EXCL  # never follows a link planted since the lstat
+        try:
+            fd = os.open(self._path, flags, 0o600)
+        except FileExistsError:
+            return Refused("file_changed")
+        except OSError:
+            return Refused("write_failed")
+        try:
+            with open(fd, "ab") as fh:
+                now = os.fstat(fh.fileno())
+                if (seen is not None and not _same(seen, now)) or now.st_size != expected_size:
+                    return Refused("file_changed")
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            return Refused("write_failed")
+        return None
+
+
+def _refused(reason):
+    return talk_card.Outcome(talk_card.REFUSED, reason)
+
+
+def _plain(st):
+    return (stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE
+            and st.st_nlink == 1)
+
+
+def _same(seen, now):
+    return _plain(now) and (seen.st_dev, seen.st_ino) == (now.st_dev, now.st_ino)
+
+
+def _unique(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
+    return out
+
+
+def _no_constant(name):
+    raise ValueError("not a JSON number: " + name)
+
+
+def _records(raw):
+    """The records of whole printable-ASCII lines, or None (partial line, control byte, bad JSON)."""
+    if _LINES.fullmatch(raw) is None:
+        return None
+    try:
+        return [json.loads(line, object_pairs_hook=_unique, parse_constant=_no_constant)
+                for line in raw.decode("ascii").split("\n")[:-1]]
+    except (ValueError, RecursionError):
+        return None
+
+
+def _rebuilt(card_file):
+    """(cards, size) rebuilt from the file, or a Refused."""
+    got = card_file.load()
+    if isinstance(got, Refused):
+        return got
+    out = talk_card.rebuild(got[0])
+    if out.verdict != talk_card.REBUILT:
+        return Refused("corrupt_log")
+    return out.cards, got[1]

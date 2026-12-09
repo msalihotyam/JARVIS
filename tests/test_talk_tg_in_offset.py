@@ -296,6 +296,7 @@ PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touc
     ("jarvis/studio_docx.py", "_build", ".save", "document"),
     ("jarvis/studio_pptx.py", "_build", ".save", "prs"),
     ("jarvis/studio_xlsx.py", "_build", ".save", "wb"),
+    ("jarvis/talk_card_store.py", "_apply", ".save", "self._file"),  # CARDSTORE1: the card file append
     ("jarvis/talk_tg_in.py", "_advance", ".dump_state", "off"),
     ("jarvis/talk_tg_in.py", "_advance", ".save", "self._store"),
     ("jarvis/talk_tg_media_work.py", "ack", ".save", "self._cursor"),
