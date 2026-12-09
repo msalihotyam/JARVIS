@@ -262,7 +262,7 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 link_rescan: Callable[[Stage], Iterable[str]],
                 run_check: Callable[..., CheckResult] = _run_check,
                 binary_targets: Iterable[str] = (),
-                lease_dir: Path | None = None) -> types.SimpleNamespace:
+                lease_dir: object = None) -> types.SimpleNamespace:
     """Return the ports object jarvis.work_driver.drive expects.
 
     lease_target is the literal relative name the lease is held under, or a
@@ -403,7 +403,8 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
 
         for _ in range(_LOCK_TRIES):
             try:
-                if n6_lease.fenced(driver, held_lease, clock().timestamp(), run):
+                # lease_fenced is only exposed when driver is not None (see the return below).
+                if n6_lease.fenced(cast(Path, driver), held_lease, clock().timestamp(), run):
                     return True
             except OSError as exc:
                 if started:  # the write's own error is not the lease's
@@ -645,7 +646,10 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         # before and after; the fenced writes and the lease ports are never wrapped (one lock).
         unfenced = {name: _renewing(port, keep) for name, port in unfenced.items()}
         if worker is not None:
-            unfenced["worker"] = _renewing(lambda *a, **k: _Kept(worker(*a, **k), keep), keep)
+            def kept_worker(*a: object, **k: object) -> object:
+                return _Kept(worker(*a, **k), keep)
+
+            unfenced["worker"] = _renewing(kept_worker, keep)
     return types.SimpleNamespace(
         clock=clock, append_event=append_event, notify=notify, lease_claim=lease_claim,
         lease_release=lease_release, stage_create=stage_create, route=route, evidence=evidence,
