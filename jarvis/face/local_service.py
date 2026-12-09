@@ -251,6 +251,26 @@ STOP_WORD = "güvenlik durdurması"
 STOP_ROW = "Güvenlik durdurması: beyin ayrılmış bir dosyaya uzandı"
 
 
+class Refeed:
+    """N5REFEED1FIX2: the hop beneath job_sources.BrainTurns over the brain port. It sends the refeed
+    packet _PortBrain hands it for this thread's ask, so the job above records the raw question."""
+
+    def __init__(self, port):
+        self._port = port
+        self._slot = threading.local()
+
+    def __getattr__(self, name):  # _runner (stop), counters (busy) and the rest stay the port's
+        return getattr(self.__dict__.get("_port"), name)  # never self._port: a half-built hop must not recurse
+
+    def hand(self, entry, packet):
+        self._slot.packet = (entry, packet) if entry and type(packet) is str else None
+
+    def ask(self, text, entry=""):
+        held, self._slot.packet = getattr(self._slot, "packet", None), None  # one use: never a later ask's
+        send = held[1] if held is not None and entry and held[0] == entry else text
+        return self._port.ask(send, entry=entry) if entry else self._port.ask(send)
+
+
 class _PortBrain:
     """Raw brain over a jarvis.brain_port.BrainPort: ask(text) -> the reply text."""
 
@@ -258,35 +278,53 @@ class _PortBrain:
         self._port = port
         self._outputs, self._olock = {}, threading.Lock()  # BRAINOUTCHIP1: reply key -> written file names
 
+    def _hops(self):
+        """The port, the one wrapper hop beneath it and, beneath a Refeed hop, its port."""
+        second = getattr(self._port, "_port", None)
+        return self._port, second, (second.__dict__.get("_port") if type(second) is Refeed else None)
+
     def screen(self, text):
         """N5DORAGATE1FIX: False when the BrainPort's Dora screen refuses text; a brain without one passes."""
         try:
-            port = self._port if type(self._port) is BrainPort else getattr(self._port, "_port", None)
+            port = next((p for p in self._hops() if type(p) is BrainPort), None)
             return port.screen(text) is True if type(port) is BrainPort else True
         except Exception:  # noqa: BLE001 - fail closed
             return False
 
+    def _feed(self):
+        """N5REFEED1FIX2: the Refeed hop over a BrainPort (itself or beneath the one wrapper hop), else None."""
+        for hop in self._hops()[:2]:
+            if type(hop) is Refeed and type(hop.__dict__.get("_port")) is BrainPort:
+                return hop
+        return None
+
     def refeeds(self):
-        """N5REFEED1: True when a BrainPort answers (itself or the one wrapper hop screen reaches)."""
+        """N5REFEED1: True when a BrainPort takes the packet with no job wrapper above it recording it."""
         try:
-            for port in (self._port, getattr(self._port, "_port", None)):
-                if type(port) is BrainPort:
-                    return True
-            return False
+            return type(self._port) is BrainPort or self._feed() is not None
         except Exception:  # noqa: BLE001 - fail closed: the question alone, as before
             return False
 
-    def ask(self, text, entry=""):
+    def ask(self, text, entry="", packet=None):
         # A gated turn (or its retry) ends on the note; a refused retry target never reaches a job wrapper's record.
-        if text == DORA_NOTE or not self.screen(text):
+        if text == DORA_NOTE or not self.screen(text) or (packet is not None and not self.screen(packet)):
             return DORA_NOTE
-        if not entry:
-            got = self._port.ask(text)
-        else:
-            try:
-                got = self._port.ask(text, entry=entry)
-            except TypeError:  # BrainPort.ask never raises: only a one-argument port (_NoBrain) lands here
+        feed = self._feed() if packet is not None else None
+        if packet is not None and type(self._port) is BrainPort:
+            text = packet  # no wrapper above the port: nothing records the question
+        elif feed is not None:
+            feed.hand(entry, packet)  # N5REFEED1FIX2: BrainTurns records text, the port beneath gets the packet
+        try:
+            if not entry:
                 got = self._port.ask(text)
+            else:
+                try:
+                    got = self._port.ask(text, entry=entry)
+                except TypeError:  # BrainPort.ask never raises: only a one-argument port (_NoBrain) lands here
+                    got = self._port.ask(text)
+        finally:
+            if feed is not None:
+                feed.hand(entry, None)  # a busy or refused ask never leaves the packet for a later one
         if type(got) is Reply and got.text.strip() != STOP_WORD:  # a brain cannot fake the stop
             self._keep(entry, got.outputs)
             return got.text
@@ -1336,12 +1374,16 @@ class _Thinking:
             else "recovered"
         s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
         try:
+            wants = bool(entry) and type(s._brain) is _PortBrain and s._brain.refeeds()  # N5REFEED1: past turns ride along
             with s._writer.lock:  # the lane asks with the lock released: snapshot the model and the log under it
-                model, lines = s._core.model(), dict(s._core.lines)
+                model = s._core.model()
+                lines = dict(s._core.lines) if wants else None
             s._publish(model)
-            if entry and type(s._brain) is _PortBrain and s._brain.refeeds():  # N5REFEED1: past turns ride along
-                text = _refeed(lines, entry, text, s._brain.screen)
-            got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
+            packet = _refeed(lines, entry, text, s._brain.screen) if wants else None
+            if packet is not None and packet != text:  # N5REFEED1FIX2: the job above the port keeps text
+                got = s._brain.ask(text, entry=entry, packet=packet)
+            else:
+                got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
         except Exception as exc:
             s._count("brain_failures", exc)
             if entry:  # FAILCODE1: kept service-side only; any other exception is "internal"

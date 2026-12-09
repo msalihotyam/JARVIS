@@ -194,6 +194,81 @@ class RefeedServiceTests(base.Case):
         self.assertFalse(any(DELIMITER in str(a) for a in port.asked))
 
 
+class RefeedHopTests(unittest.TestCase):
+    """N5REFEED1FIX2: the Refeed hop beneath job_sources.BrainTurns; one use, its own entry, its own thread."""
+
+    def chain(self, calls):
+        bp = fake_port(calls)
+        return bp, ls._PortBrain(job_sources.BrainTurns(ls.Refeed(bp), NS(register=lambda *_a: None)))
+
+    def test_a_handed_packet_reaches_the_port_once_and_for_its_entry_only(self):
+        sent = []
+        feed = ls.Refeed(NS(ask=lambda text, entry="": sent.append(text)))
+        feed.hand("e1", "PACKET")
+        feed.ask("q2", entry="e2")  # another entry: the raw question, and the slot is spent
+        feed.ask("q1", entry="e1")
+        feed.hand("e1", "PACKET")
+        feed.ask("q1", entry="e1")
+        feed.ask("q1", entry="e1")  # one use
+        feed.hand("e1", "PACKET")
+        feed.ask("bare")  # no entry: never the packet
+        feed.hand("", "PACKET")
+        feed.hand("e1", b"PACKET")  # only text is ever handed on
+        feed.ask("q1", entry="e1")
+        self.assertEqual(sent, ["q2", "q1", "PACKET", "q1", "bare", "q1"])
+
+    def test_negative_another_threads_ask_never_gets_the_packet(self):
+        sent = []
+        feed = ls.Refeed(NS(ask=lambda text, entry="": sent.append(text)))
+        feed.hand("e1", "PACKET")
+        other = threading.Thread(target=feed.ask, args=("other",), kwargs={"entry": "e1"})
+        other.start()
+        other.join(5)
+        feed.ask("mine", entry="e1")
+        self.assertEqual(sent, ["other", "PACKET"])
+
+    def test_stop_and_busy_still_reach_the_port_through_the_hop(self):
+        runner = NS(cancel=lambda: True)
+        feed = ls.Refeed(NS(_runner=runner, counters=lambda: "counted"))
+        self.assertIs(feed._runner, runner)
+        self.assertEqual(feed.counters(), "counted")
+        self.assertTrue(job_sources.BrainTurns(feed, NS(register=lambda *_a: None))._stoppable)
+        with self.assertRaises(AttributeError):
+            ls.Refeed.__new__(ls.Refeed).missing  # a half-built hop never recurses
+
+    def test_negative_a_raised_or_refused_ask_leaves_no_packet_behind(self):
+        calls = []
+        bp = fake_port(calls)
+        feed = ls.Refeed(bp)
+
+        def boom(text, entry=""):
+            raise RuntimeError("boom")
+
+        for ask in (boom, lambda text, entry="": job_sources.Refused("busy")):
+            with self.assertRaises(Exception):
+                ls._PortBrain(NS(_port=feed, ask=ask)).ask("q", entry="e1", packet="PACKET q")
+            feed.ask("q", entry="e1")
+            self.assertEqual(calls[-1], "q")
+        self.assertNotIn("PACKET q", calls)
+
+    def test_negative_a_job_wrapper_with_no_refeed_beneath_gets_the_question_alone(self):
+        bp = fake_port([])
+        self.assertFalse(ls._PortBrain(NS(_port=bp, ask=bp.ask)).refeeds())  # fail closed: nothing hands it
+        self.assertFalse(ls._PortBrain(NS(_port=ls.Refeed(NS()), ask=bp.ask)).refeeds())
+        for brain in (bp, ls.Refeed(bp), NS(_port=ls.Refeed(bp), ask=bp.ask)):
+            self.assertTrue(ls._PortBrain(brain).refeeds())
+
+    def test_the_dora_screen_reaches_the_port_through_both_hops_and_screens_the_packet(self):
+        calls = []
+        bp, brain = self.chain(calls)
+        with mock.patch.object(bp, "screen", side_effect=lambda t: "PACKET" not in t) as screen:
+            self.assertTrue(brain.screen("q"))
+            self.assertEqual(brain.ask("q", entry="e1", packet="PACKET q"), ls.DORA_NOTE)
+        self.assertEqual([c.args[0] for c in screen.call_args_list], ["q", "q", "PACKET q"])
+        self.assertEqual(calls, [])
+        self.assertTrue(brain.refeeds())
+
+
 class RefeedHostTests(base.Case):
     """CK13: the same acceptance through the real service_host.build, the phone over the net_server
     Harness (FakeConn + handle_connection) and the window as port.LOCAL_DEVICE; fake brain port only."""
@@ -234,8 +309,14 @@ class RefeedHostTests(base.Case):
             else:
                 host._service.send(base.text(question), device=port.LOCAL_DEVICE)
             self.assertTrue(base.until(lambda: len(replies(svc)) >= n), question)
+        return svc
 
-    def assert_turns_in_order(self, calls):
+    def assert_titles(self, svc, questions):  # N5REFEED1FIX2: each brain_turn job keeps its raw question
+        jobs = svc._brain._port._sources.jobs()
+        self.assertEqual([j.title for j in jobs if j.kind == "brain_turn"], list(questions))
+
+    def assert_turns_in_order(self, calls, svc):
+        self.assert_titles(svc, ("one", "two", "three"))
         self.assertEqual(calls[0], "one")
         marks = ("user:\n%s\none\n" % DELIMITER, "jarvis:\n%s\nans1\n" % DELIMITER,
                  "user:\n%s\ntwo\n" % DELIMITER, "jarvis:\n%s\nans2\n" % DELIMITER, NEW + "three\n" + DELIMITER)
@@ -246,22 +327,23 @@ class RefeedHostTests(base.Case):
 
     def test_ck13_remote_phone_third_packet_carries_turns_one_and_two_in_order(self):
         calls = []
-        self.ask_all(("remote",) * 3, ("one", "two", "three"), calls)
-        self.assert_turns_in_order(calls)
+        svc = self.ask_all(("remote",) * 3, ("one", "two", "three"), calls)
+        self.assert_turns_in_order(calls, svc)
 
     def test_ck13_local_window_third_packet_carries_turns_one_and_two_in_order(self):
         calls = []
-        self.ask_all(("local",) * 3, ("one", "two", "three"), calls)
-        self.assert_turns_in_order(calls)
+        svc = self.ask_all(("local",) * 3, ("one", "two", "three"), calls)
+        self.assert_turns_in_order(calls, svc)
 
     def test_ck13_phone_and_window_share_the_one_log(self):
         calls = []
-        self.ask_all(("remote", "local", "remote"), ("one", "two", "three"), calls)
-        self.assert_turns_in_order(calls)
+        svc = self.ask_all(("remote", "local", "remote"), ("one", "two", "three"), calls)
+        self.assert_turns_in_order(calls, svc)
 
     def test_negative_a_failed_host_turn_never_rides_along(self):
         calls = []
-        self.ask_all(("local", "remote", "local"), ("one", "fail-me", "three"), calls, fail="fail-me")
+        svc = self.ask_all(("local", "remote", "local"), ("one", "fail-me", "three"), calls, fail="fail-me")
+        self.assert_titles(svc, ("one", "fail-me", "three"))
         self.assertTrue(any("fail-me" in c for c in calls[1:-1]))  # the failed ask did reach the port
         self.assertIn("user:\n%s\none\n" % DELIMITER, calls[-1])
         self.assertIn(NEW + "three\n" + DELIMITER, calls[-1])

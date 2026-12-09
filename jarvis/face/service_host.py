@@ -246,7 +246,7 @@ class Host:
             else:
                 brain = p["brain"]()
             if brain is not None and jobs is not None:  # JOBSRC1: a refused engine leaves the brain unwrapped
-                brain = job_sources.BrainTurns(brain, jobs)
+                brain = job_sources.BrainTurns(local_service.Refeed(brain), jobs)  # N5REFEED1FIX2: job keeps the question
             # RECOVERWIRE1R: once, before the core takes a command; a failure skips recovery, never the start
             live = brain is not None and getattr(self._config, "brain_live", None) is True
             try:
