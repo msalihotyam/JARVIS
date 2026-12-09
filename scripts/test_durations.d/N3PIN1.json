@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_service_host_reach.RealTreeTests": 7.0,
+    "tests.test_service_host_reach.SyntheticFailureTests": 35.2,
+    "tests.test_service_host_reach.IsolationTests": 5.1,
+    "tests.test_service_host_reach.GitStatusTests": 20.7
+  }
+}
