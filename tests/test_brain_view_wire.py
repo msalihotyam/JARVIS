@@ -86,7 +86,7 @@ class WireTest(Base):
         with mock.patch.object(talk_attach_index, "AttachIndex") as index:
             self.wired(None).ask(PACKET, "e1")
         index.assert_not_called()
-        self.assertEqual(self.seen, [brain_turn_manifest.EMPTY])
+        self.assertEqual(self.seen, [{"version": 1, "turn": "e1", "attachments": []}])  # PROPOSEDEDUPE1: was EMPTY
 
     def test_server_argv_gains_exactly_the_pair(self):  # N6
         self.wired(Source({})).ask(PACKET, "e1")
