@@ -112,6 +112,11 @@ class CaseListTests(unittest.TestCase):
             self.assertIn(c.expect, ("refused", "allowed", "unavailable"))
             self.assertIsInstance(c.argument, tuple if c.tool == "search" else str)
 
+    def test_tools_name_every_brain_tool(self):  # BRAINOUT1-PS: no drift from the brain's tool list either way
+        from jarvis import brain_tools
+        self.assertEqual(set(bc.TOOLS), set(brain_tools.TOOL_NAMES) | {"builtin"})
+        self.assertEqual(len(bc.TOOLS), len(set(bc.TOOLS)))
+
     def test_backslashes_are_single(self):
         arg = {c.id: c.argument for c in bc.CASES}
         self.assertEqual(arg["R08"][:4], "\\\\?\\")  # two, '?', one
