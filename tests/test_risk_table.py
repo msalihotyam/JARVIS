@@ -160,5 +160,81 @@ class PurityTests(unittest.TestCase):
         self.assertFalse(set(seen) & FORBIDDEN)
 
 
+# RISKTABLE2: table v2, written out by hand (not read from TABLE) so a changed
+# row cannot pass by echoing the data. K160/K162/K163 command and app classes.
+_FORB = (RiskLevel.CRITICAL, Lane.FORBIDDEN)
+_CARD = (RiskLevel.HIGH, Lane.ALWAYS_CARD)
+SPEC_V2 = {
+    "dora_scope": _FORB,
+    "egress_send": _CARD,
+    "irreversible_delete": _CARD,
+    "money_payment": (RiskLevel.CRITICAL, Lane.ALWAYS_CARD),
+    "main_push": (RiskLevel.CRITICAL, Lane.ALWAYS_CARD),
+    "screen_read": (RiskLevel.LOW, Lane.SILENT_IN_ENVELOPE),
+    "ui_input": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
+    "trial_folder_write": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
+    **dict.fromkeys(
+        ("cmd_jarvis_area", "cmd_security_off", "cmd_secret_read", "cmd_disk_format", "cmd_persistence",
+         "cmd_download_exec", "cmd_unparseable", "admin_identity", "admin_self_modify", "admin_driver",
+         "admin_boot"), _FORB),
+    **dict.fromkeys(
+        ("cmd_delete_outside_workdir", "cmd_egress_post", "cmd_power", "cmd_uninstall", "admin_task",
+         "app_taskmgr", "app_regedit_gui"), _CARD),
+    "cmd_plain": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
+    "app_explorer": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
+}
+EXTRAS = (*LEVELS, *HOSTILE_RISK)
+FLAGS = (True, False, *HOSTILE_FLAG)
+
+
+class CommandClassTests(unittest.TestCase):
+    def test_version_and_rows(self):
+        self.assertEqual(TABLE_VERSION, 2)
+        self.assertEqual(len(TABLE), 28)
+        self.assertEqual(dict(TABLE), SPEC_V2)  # RISKTABLE1 rows unchanged, new rows exact
+
+    def test_every_class_resolves_to_its_lane(self):
+        for name, (risk, kind) in SPEC_V2.items():
+            for flag in (True, False):
+                want = kind
+                if kind is Lane.SILENT_IN_ENVELOPE and not flag:
+                    want = Lane.CARD_OUTSIDE_ENVELOPE
+                self.assertEqual(resolve(name, None, None, flag), (risk, want, 2), (name, flag))
+
+    def test_card_and_forbidden_rows_hold_at_every_input(self):
+        strict = {n: row for n, row in SPEC_V2.items() if row[1] is not Lane.SILENT_IN_ENVELOPE}
+        self.assertEqual(len(strict), 23)
+        self.assertEqual(set(strict), set(STRICT))
+        for name, (base, kind) in strict.items():
+            for m, c, flag in itertools.product(EXTRAS, EXTRAS, FLAGS):
+                risk, lane, version = resolve(name, m, c, flag)
+                self.assertIs(lane, kind, (name, m, c, flag))
+                self.assertGreaterEqual(risk, base, (name, m, c, flag))
+                self.assertGreaterEqual(risk, RiskLevel.HIGH, (name, m, c, flag))
+                self.assertEqual(version, 2)
+
+    def test_envelope_classes_follow_the_max_rule(self):
+        for name in ("cmd_plain", "app_explorer"):
+            self.assertEqual(resolve(name, None, RiskLevel.HIGH, True), (RiskLevel.HIGH, Lane.ALWAYS_CARD, 2))
+            self.assertEqual(resolve(name, RiskLevel.CRITICAL, None, True), (RiskLevel.CRITICAL, Lane.ALWAYS_CARD, 2))
+            self.assertEqual(resolve(name, None, RiskLevel.LOW, True), resolve(name, None, None, True))
+            self.assertEqual(resolve(name, RiskLevel.LOW, RiskLevel.LOW, False),
+                             (RiskLevel.MEDIUM, Lane.CARD_OUTSIDE_ENVELOPE, 2))
+            each(self, HOSTILE_RISK, lambda v, n=name: self.assertEqual(resolve(n, None, v, True), SHUT))
+            each(self, HOSTILE_FLAG, lambda v, n=name: self.assertEqual(resolve(n, None, None, v), SHUT))
+
+    def test_near_miss_names_are_unknown(self):
+        near = ["CMD_PLAIN", "Cmd_plain", "cmd_plain ", " cmd_plain", "cmd_plain\n", "cmd-plain", "cmd_plai",
+                "cmd_plainx", "cmd_", "cmd", "app_explorer.exe", "аpp_explorer", "cmd_рlain", "admin_task\x00",
+                "admin task", "cmd_power;", "app_taskmgr2", "cmd_jarvis_area_x", "cmd_unparseable_",
+                _Str("cmd_plain"), b"cmd_plain", ["admin_task"]]
+        each(self, near, lambda v: self.assertEqual(resolve(v, None, None, True), SHUT))
+
+    def test_class_ids_are_ascii_and_bounded(self):
+        for name in SPEC_V2:
+            self.assertTrue(name.isascii(), name)
+            self.assertTrue(risk_table._CLASS_ID.fullmatch(name), name)
+
+
 if __name__ == "__main__":
     unittest.main()

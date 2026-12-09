@@ -3,6 +3,8 @@
 Pure: no I/O, no clock, no state. Imports only the standard library and
 jarvis.contracts (never a connector or jarvis.core), so the N3PIN1 import pin
 stays green. Nothing calls it yet; the computer-use job gate (CUSEJOB1) will.
+RISKTABLE2 (table v2) adds the command and app classes; CMDGUARD1 parses a
+command into one of them, this module only holds the data.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from types import MappingProxyType
 
 from jarvis.contracts import RiskLevel
 
-TABLE_VERSION = 1
+TABLE_VERSION = 2
 
 
 class Lane(str, Enum):
@@ -36,6 +38,31 @@ TABLE = MappingProxyType(
         "screen_read": (RiskLevel.LOW, Lane.SILENT_IN_ENVELOPE),
         "ui_input": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
         "trial_folder_write": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
+        # RISKTABLE2 (K160/K162/K163): command and app classes. CMDGUARD1 maps a
+        # command to one class; anything it cannot parse is cmd_unparseable.
+        # forbidden, even approved:
+        "cmd_jarvis_area": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # ~\.jarvis, data\, repo, build\conveyor, talk\state, .env*
+        "cmd_security_off": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # Defender, firewall, UAC, BitLocker, Tailscale, WU policy, ExecutionPolicy
+        "cmd_secret_read": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # Credential Manager, browser passwords, SAM/LSASS, cmdkey /list
+        "cmd_disk_format": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # format, diskpart, Clear-Disk
+        "cmd_persistence": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # Run key, Task Scheduler, service install
+        "cmd_download_exec": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # download-and-run in one line (iwr|iex)
+        "cmd_unparseable": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # obfuscated, base64, -EncodedCommand
+        "admin_identity": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # user/group/password change
+        "admin_self_modify": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # the admin helper's own task or files
+        "admin_driver": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # driver/kernel install
+        "admin_boot": (RiskLevel.CRITICAL, Lane.FORBIDDEN),  # Secure Boot / BCD
+        # always a card, never promoted:
+        "cmd_delete_outside_workdir": (RiskLevel.HIGH, Lane.ALWAYS_CARD),  # del/rd/move/ren, > onto a file, robocopy /MIR|/PURGE
+        "cmd_egress_post": (RiskLevel.HIGH, Lane.ALWAYS_CARD),  # e-mail, form/POST/PUT, upload, share
+        "cmd_power": (RiskLevel.HIGH, Lane.ALWAYS_CARD),  # shutdown/restart/logoff
+        "cmd_uninstall": (RiskLevel.HIGH, Lane.ALWAYS_CARD),
+        "admin_task": (RiskLevel.HIGH, Lane.ALWAYS_CARD),  # every admin-helper job
+        "app_taskmgr": (RiskLevel.HIGH, Lane.ALWAYS_CARD),
+        "app_regedit_gui": (RiskLevel.HIGH, Lane.ALWAYS_CARD),
+        # silent inside the envelope (card outside it):
+        "cmd_plain": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),  # any other parsed command
+        "app_explorer": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
     }
 )
 
