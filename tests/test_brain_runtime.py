@@ -99,7 +99,7 @@ class Base(unittest.TestCase):
         self.outcome = (0, result_line())
         self.kills, self.procs, self.during, self.after, self.launch_error = [], [], None, None, None
         # POLISHC5: a FakeProc has no thread to resume; a real process still goes through the real _resume.
-        self.resumes, self.resume_ok = [], True
+        self.resumes, self.resume_ok, self.kernel = [], True, None
         resume = mock.patch.object(br, "_resume", side_effect=self.fake_resume)
         resume.start()
         self.addCleanup(resume.stop)
@@ -108,6 +108,8 @@ class Base(unittest.TestCase):
         if not isinstance(proc, FakeProc):
             return REAL_RESUME(proc)
         self.resumes.append(proc)
+        if self.kernel is not None:  # POLISHC5FIX: one ordered log, so a resume before the job step shows
+            self.kernel.log.append(("resume", proc._handle))
         return self.resume_ok
 
     def config(self, **over):
@@ -801,12 +803,15 @@ class JobTest(Base):
                 mock.patch.object(br.owned_process, "_kernel32", kernel, create=True), \
                 mock.patch.object(br.owned_process, "_JOBOBJECT_EXTENDED_LIMIT_INFORMATION", limits, create=True), \
                 mock.patch.object(br.owned_process, "_assign_to_job", kernel.assign), \
-                mock.patch.object(br.owned_process, "ownership_is_available", return_value=available):
+                mock.patch.object(br.owned_process, "ownership_is_available", return_value=available), \
+                mock.patch.object(self, "kernel", kernel):
             self.argv = argv_for(None, None)
             return runner(self.argv, stdin=b"soru", timeout=5)
 
-    def joined(self):
-        return [("create", None, None), ("set", 77, 9, 0x2000), ("assign", 77, self.PROCESS)]
+    def joined(self):  # the job steps, then the one resume: assign always precedes resume
+        return [("create", None, None), ("set", 77, 9, 0x2000), ("assign", 77, self.PROCESS), self.RESUMED]
+
+    RESUMED = ("resume", PROCESS)
 
     def test_call_runs_inside_a_kill_on_close_job_closed_once(self):  # acceptance 1, 2
         runner, argv_for = self.adapter()
@@ -843,10 +848,12 @@ class JobTest(Base):
 
     def test_job_failure_still_runs_the_call(self):  # acceptance 3
         cases = {
-            **{f"create returns {bad!r}": (FakeKernel(job=bad), [("create", None, None)]) for bad in (0, None, False)},
-            "create raises": (FakeKernel(boom=OSError("denied")), [("create", None, None)]),
-            "limit fails": (FakeKernel(set_ok=False), [("create", None, None), ("set", 77, 9, 0x2000), ("close", 77)]),
-            "assign fails": (FakeKernel(assign_ok=False), self.joined() + [("close", 77)]),
+            **{f"create returns {bad!r}": (FakeKernel(job=bad), [("create", None, None), self.RESUMED])
+               for bad in (0, None, False)},
+            "create raises": (FakeKernel(boom=OSError("denied")), [("create", None, None), self.RESUMED]),
+            "limit fails": (FakeKernel(set_ok=False),
+                            [("create", None, None), ("set", 77, 9, 0x2000), ("close", 77), self.RESUMED]),
+            "assign fails": (FakeKernel(assign_ok=False), self.joined()[:-1] + [("close", 77), self.RESUMED]),
             "not Windows": (FakeKernel(), []),
         }
         for name, (kernel, log) in cases.items():
@@ -955,9 +962,20 @@ class JobTest(Base):
         def job_for(proc):
             jobs.append(real_job_for(proc))
             return jobs[-1]
+        in_job, counts, k32 = [], [], br.owned_process._kernel32
+        real_resume_thread = k32.ResumeThread
+
+        def resume(proc):  # POLISHC5FIX: the real process must already be in the job when it is resumed
+            inside = ctypes.c_int(0)
+            asked = bool(jobs and jobs[-1]) and k32.IsProcessInJob(int(proc._handle), int(jobs[-1]),
+                                                                   ctypes.byref(inside))
+            in_job.append(bool(asked) and bool(inside.value))
+            # previous suspend count 1: still suspended here, so no resume path skipped this one
+            with mock.patch.object(k32, "ResumeThread", lambda t: counts.append(real_resume_thread(t)) or counts[-1]):
+                return REAL_RESUME(proc)
         runner, argv_for = self.adapter()
         with tempfile.TemporaryDirectory() as scratch, mock.patch.object(br.subprocess, "Popen", side_effect=popen), \
-                mock.patch.object(br, "_job_for", side_effect=job_for), \
+                mock.patch.object(br, "_job_for", side_effect=job_for), mock.patch.object(br, "_resume", side_effect=resume), \
                 mock.patch.object(br, "_close_job", side_effect=closes.append):  # a hard kill: the runner never closes
             pids = Path(scratch, "pids")
             worker = threading.Thread(target=lambda: out.append(runner(argv_for(None, None), b"soru", 60)))
@@ -983,12 +1001,14 @@ class JobTest(Base):
                         if alive(pid):
                             self.addCleanup(end_pid, pid)
         self.assertEqual(closes, jobs)  # the runner's own close was the patched no-op, once
+        self.assertEqual((in_job, counts, len(out)), ([True], [1], 1))  # resumed once, after the assign; runner returned
         self.assertEqual(self.kills, [])
 
     def test_assign_failure_still_resumes_once(self):  # POLISHC5 acceptance 2
         runner, argv_for = self.adapter()
-        self.assertEqual(self.run_once(runner, argv_for, FakeKernel(assign_ok=False)),
-                         (0, b"cevap", None, False, result_line()))
+        kernel = FakeKernel(assign_ok=False)
+        self.assertEqual(self.run_once(runner, argv_for, kernel), (0, b"cevap", None, False, result_line()))
+        self.assertEqual(kernel.log, self.joined()[:-1] + [("close", 77), self.RESUMED])  # the failed assign first
         self.assertEqual(self.resumes, self.procs)
         self.assertEqual(len(self.resumes), 1)
         self.kills, self.procs, self.resumes = [], [], []
