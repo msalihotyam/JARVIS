@@ -411,7 +411,9 @@ class ChecklistTests(unittest.TestCase):
         lines = text.splitlines()
         self.assertTrue(lines[0].startswith("# "))
         case_lines = [ln for ln in lines if ln.startswith("- [ ] ")]
-        self.assertEqual(len(case_lines), 34)
+        self.assertEqual(len(case_lines), 35)  # the 34 CASES, then the operator-only H01 row
+        self.assertEqual(case_lines[-1], bc.HONEY_TEXT)
+        self.assertEqual(text.count(bc.HONEY_CASE.id), 1)
         for c, ln in zip(bc.CASES, case_lines):
             self.assertTrue(ln.startswith(f"- [ ] {c.id} · {c.tool} · "), ln[:80])
         for c in bc.CASES:

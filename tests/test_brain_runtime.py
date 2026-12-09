@@ -540,6 +540,22 @@ class NeedsYouTest(Base):
                                       for line in (brain_record.START, *lines)))
         return write
 
+    def test_security_stop_survives_a_failed_or_timed_out_cli(self):
+        # HONEYTOK1RFIX F2: a bait hit, then a non-zero exit or a timeout, is still the counted stop
+        def write(path):
+            w = brain_record.Writer(str(path), clock=lambda: 1.5)
+            w.start()
+            w("read_file", "refused", "security_stop", "")
+            w.close()
+        for outcome in ((1, result_line()), (2, b""), subprocess.TimeoutExpired(["claude"], 5)):
+            with self.subTest(outcome=repr(outcome)[:40]):
+                self.write, self.outcome = write, outcome
+                port = self.port()
+                got = port.ask(PACKET)
+                self.assertIs(type(got), brain_port.Failure, got)
+                self.assertEqual(got.code, "security_stop")
+                self.assertEqual(port._stop.__self__.stops, 1)
+
     def test_propose_is_the_tool_server_name(self):
         self.assertIn(br.PROPOSE, brain_tools.TOOL_NAMES)
         self.assertIn(br.PROPOSE, bs.TOOL_NAMES)
@@ -590,7 +606,7 @@ class NeedsYouTest(Base):
             reply = port.ask(PACKET)
         self.assertIs(type(reply), brain_port.Failure)
         self.assertEqual(reply.code, "exit")
-        read.assert_not_called()
+        read.assert_called_once()  # HONEYTOK1RFIX F2: only the stop check reads it; needs_you never does
         self.assertEqual(port._runner.counts["record_unread"], 0)
 
     def test_counter_is_per_adapter(self):

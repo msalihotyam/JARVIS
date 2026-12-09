@@ -210,13 +210,14 @@ def adapter(config, service_root, attachments=None, out_root=None):
                                           command.max_output_bytes))
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
+        # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
+        if _stopped(record):  # HONEYTOK1: a tool call hit the bait; the stop mark wins over a timeout or failed exit
+            return (0, brain_honey.STOP_MARK.encode("ascii"), None, _needs_you(record, runner.counts),
+                    None if text is None else out)
         if out is _TIMED_OUT:
             raise TimeoutError("brain call ran past its time limit")
-        # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
         if text is None:
             return _FAILED
-        if _stopped(record):  # HONEYTOK1: a tool call hit the bait, the reply is the stop mark (no outputs kept)
-            return (0, brain_honey.STOP_MARK.encode("ascii"), None, _needs_you(record, runner.counts), out)
         needs_you, names = _facts(record, runner.counts)
         return (0, text, None, needs_you, out, names) if names else (0, text, None, needs_you, out)
 

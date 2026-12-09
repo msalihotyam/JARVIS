@@ -157,6 +157,7 @@ def checklist():
         lines.append(
             f"- [ ] {c.id} · {c.tool} · {_argument_text(c)} · beklenen: {_EXPECT_TR[c.expect]}"
         )
+    lines.append(HONEY_TEXT)  # HONEYTOK1: operator-only row; not in CASES, so judge() never scores it
     lines.append("")
     lines.append(
         "Her kimlik için ne olduğunu kaydet: refused, allowed, unavailable ya da error."

@@ -401,7 +401,7 @@ class ServiceTests(_Temp):
     def token_runner(self, argv, *, stdin, timeout):
         return 0, b"the bait says " + _token(self.honey).encode("ascii"), "sid1", False
 
-    def host(self, runner):
+    def host(self, runner, config=None, **parts):
         def brain():
             return brain_port.BrainPort(runner, lambda _session, _server, _entry="": ["brain"], "srv", {}, time.monotonic,
                                         30, 100_000, stop=self.honey.trips)
@@ -410,9 +410,9 @@ class ServiceTests(_Temp):
                    save=lambda *_a: None, save_address=lambda *_a: None)
         service = self.tmp / "service"
         service.mkdir()
-        hosted = service_host.build(service, service_config.ServiceConfig(port=_free_port()), {
+        hosted = service_host.build(service, config or service_config.ServiceConfig(port=_free_port()), {
             "store": lambda: store, "brain": brain, "clock": time.monotonic, "wall": lambda: 1_700_000_000,
-            "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation, "tts": _no_tts})
+            "server_options": {"auth_delay": 0}, "dictation": _no_home_dictation, "tts": _no_tts, **parts})
         self.assertIsNone(hosted.start(self.said.append))
         self.addCleanup(hosted.stop, 5.0)
         return hosted
@@ -448,6 +448,46 @@ class ServiceTests(_Temp):
         self.assertFalse(self.honey.hit(body), "the token reached the phone")
         seen = repr(wire.decode_view(body)[2]).lower()
         self.assertTrue(local_service.STOP_WORD in seen, "the phone view has no stop word")
+
+    def test_telegram_gets_only_the_stop_word(self):
+        # HONEYTOK1RFIX F3: the real talk_tg_out.step behind service_host.build sends STOP_WORD alone
+        class Ok:
+            pass
+
+        sent, rows, lock = [], {}, threading.Lock()
+
+        def call(method, body):
+            with lock:
+                sent.append((method, dict(body)))
+            return Ok()
+
+        def append(key, line):
+            with lock:
+                if key in rows:
+                    return "exists"
+                rows[key] = dict(line)
+                return "ok"
+
+        def read():
+            with lock:
+                return [dict(r) for r in rows.values()]
+
+        inbox = NS(take=lambda _n: [], ack=lambda _h: True)
+        tg = {"client": NS(call=call), "tg_inbox": inbox, "delivery_log": NS(append=append, read=read),
+              "chat_id": 12345, "redact": lambda _text: NS(flagged=False)}
+        hosted = self.host(self.token_runner, service_config.ServiceConfig(port=_free_port(), telegram_enabled=True),
+                           telegram=lambda *_a: tg, phone_interval=0.01)
+        self.stop_rows(hosted)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            with lock:
+                texts = [body.get("text") for method, body in sent if method == "sendMessage"]
+            if texts:
+                break
+            time.sleep(0.05)
+        self.assertEqual(texts, [local_service.STOP_WORD])
+        with lock:
+            self.assertFalse(self.honey.hit(repr(sent)), "the token reached Telegram")
 
 
 class CanaryTests(unittest.TestCase):
