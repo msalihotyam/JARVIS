@@ -14,7 +14,7 @@ from collections import namedtuple
 from types import SimpleNamespace as NS
 
 from jarvis import brain_port
-from jarvis.face import md_blocks, net_server, port, service_config, service_host, wire
+from jarvis.face import keystore, md_blocks, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
 from tests.test_face_host_feed import EMPTY_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
@@ -315,6 +315,95 @@ class HostParityTests(ParityCase):
             worker.join(30)
         self.assertEqual([], problems)
         self.assertEqual([[]] * 20, seen)
+
+
+class EchoBrain(Brain):
+    def ask(self, text, *_a, **_k):
+        return brain_port.Reply("cevap " + str(text), False, brain_port.Counters(0, 0.0, 0, 0))
+
+
+class LocalWindowPinTests(unittest.TestCase):
+    """FACEEMPTY1-PIN: the local window keeps its device id and its rows across a host restart."""
+
+    def boot(self, root, saved, ticks, wrap=keystore.DeviceKey):
+        """The real host over root; the store fake keeps the paired key in saved, load answers wrap(key)."""
+        servers, seen = [], {}
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            seen["device"] = local_device
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        store = NS(load=lambda *_a: wrap(saved["key"]) if "key" in saved else port.Refusal("missing"),
+                   load_address=lambda *_a: saved.get("addr", port.Refusal("missing")),
+                   save=lambda key: saved.__setitem__("key", key),
+                   save_address=lambda ip, p: saved.__setitem__("addr", (ip, p)))
+        parts = {"store": lambda: store, "brain": EchoBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
+                 "dictation": lambda _talk: None, "tts": _speaking_tts, "serve": serve}
+        host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start(say=lambda _l: None))
+        self.addCleanup(host.stop, 5.0)
+
+        def ask(raw, peer=net_server.LOOPBACK):
+            conn = FakeConn(raw)
+            servers[0].handle_connection(conn, peer)
+            head, _, body = conn.sent.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), body
+
+        def rows(key, peer=net_server.LOOPBACK):
+            status, body = ask(req("GET", "/view?since=0", key=key), peer)
+            return status, ([(r.who, r.text) for r in wire.decode_view(body)[2].rows] if status == 200 else None)
+
+        return NS(host=host, device=seen["device"], ask=ask, rows=rows)
+
+    def two_sends(self, run, key):
+        for text in ("naber", "aaa"):
+            status, _ = run.ask(req("POST", "/command", wire.encode_command(Command("send_text", text=text)), key))
+            self.assertEqual(200, status)
+        self.assertTrue(until(lambda: len(run.host._service.view(None).rows) >= 4))
+        status, first = run.rows(key)
+        self.assertEqual(200, status)
+        self.assertEqual(["naber", "cevap naber", "aaa", "cevap aaa"], [text for _, text in first])
+        return first
+
+    def test_a_restart_keeps_the_local_device_id_and_the_four_rows(self):
+        root, saved, ticks = make_root(self), {}, itertools.count(1000, 10)
+        run = self.boot(root, saved, ticks)
+        key = saved["key"]
+        first = self.two_sends(run, key)
+        run.host.stop(5.0)
+        again = self.boot(root, saved, ticks)
+        self.assertEqual(run.device, again.device)
+        self.assertEqual(key, saved["key"])  # no re-pair: the stored key is still the one saved
+        self.assertTrue(until(lambda: len(again.host._service.view(None).rows) >= 4))
+        self.assertEqual((200, first), again.rows(key))
+
+    def test_negative_a_store_that_loads_no_device_key_re_pairs_and_the_old_key_is_refused(self):
+        root, saved, ticks = make_root(self), {}, itertools.count(1000, 10)
+        run = self.boot(root, saved, ticks)
+        old = saved["key"]
+        self.two_sends(run, old)
+        run.host.stop(5.0)
+        again = self.boot(root, saved, ticks, wrap=str)  # a bare str, not keystore.DeviceKey
+        self.assertNotEqual(run.device, again.device)
+        self.assertNotEqual(old, saved["key"])
+        self.assertEqual((401, None), again.rows(old))
+        self.assertEqual(200, again.rows(saved["key"])[0])
+
+    def test_negative_a_non_loopback_peer_with_the_local_key_is_not_served(self):
+        saved = {}
+        run = self.boot(make_root(self), saved, itertools.count(1000, 10))
+        key = saved["key"]
+        self.assertEqual(200, run.rows(key)[0])  # the same key is good from 127.0.0.1
+        self.assertEqual((401, None), run.rows(key, TAIL))
+        status, _ = run.ask(req("POST", "/command", wire.encode_command(Command("send_text", text="uzak")), key), TAIL)
+        self.assertEqual(401, status)
+        self.assertEqual(0, len(run.host._service.view(None).rows))  # nothing was sent as the local window
 
 
 if __name__ == "__main__":
