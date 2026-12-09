@@ -114,6 +114,18 @@ class HostFeedTests(HostCase):
                 self.assertEqual(EMPTY_TOPICS, view.topics)
                 self.assertIs(view.topic_switch, False)
 
+    def test_a1_remote_and_local_views_carry_the_remaining_row_ids(self):
+        # REMAININGADD1QR2FIX F2: the real host feed attaches proposals.item_id per row; both setups receive it
+        run = self.start(make_root(self))
+        self.assertTrue(until(lambda: run.svc.feed_counters()["changes"] >= 1))
+        expected = tuple(ls.face_proposals.item_id(row) for row in REMAINING["rows"])
+        self.assertEqual(1, len(expected))
+        for name, view in (("remote", run.remote_view()), ("local", run.svc.view(port.LOCAL_DEVICE))):
+            with self.subTest(view=name):
+                self.assertEqual(expected, view.remaining_ids)
+                self.assertNotIn("ids", view.remaining)  # split off by present, never shown as pane data
+                self.assertEqual(REMAINING["rows"], view.remaining["rows"])
+
     def test_negative_the_host_built_service_polls_its_feed_on_the_host_clock(self):
         run = self.start(make_root(self))
         self.assertTrue(until(lambda: run.svc.feed_counters()["polls"] > 0))
@@ -202,7 +214,8 @@ class DefaultFeedTests(Case):
         self.assertTrue(until(lambda: svc.feed_counters()["changes"] >= 1))
         pano = root / "build" / "pano"
         before = pane_feed.make(ls.board_src.loader(pano / ls.BOARD_NAME, ls._no_time, pano_dir=pano),
-                                ls.talk_topics_src.loader(ls._NoFocus()), root / "talk" / "state", lambda: 0.0)
+                                ls.talk_topics_src.loader(ls._NoFocus()), root / "talk" / "state", lambda: 0.0,
+                                item_id=ls.face_proposals.item_id)  # REMAININGADD1QR2FIX F1: rows carry their ids
         self.assertEqual(before.snapshot(), svc._feed.snapshot())  # the pre-HOSTFEED1 construction, inlined
         self.assertEqual((["A1"], ["S1"]), lane_ids(svc.view().board))
 

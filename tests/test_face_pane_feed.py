@@ -6,7 +6,7 @@ from pathlib import Path
 from types import MappingProxyType
 from unittest import mock
 
-from jarvis.face import pane_feed, pane_values, remaining
+from jarvis.face import pane_feed, pane_values, proposals, remaining
 from tests.adversarial import HOSTILE_PATH_PARTS, each
 
 
@@ -54,6 +54,44 @@ class FeedTests(unittest.TestCase):
             refusal.reason = "other"
         self.assertIsInstance(self.feed(), pane_feed.Feed)
         self.assertIsInstance(self.feed(state=str(self.state)), pane_feed.Feed)
+
+    def test_item_id_attaches_one_id_per_row_and_guards_fall_back_to_no_ids(self):
+        # REMAININGADD1QR2FIX F2: the host half of option A
+        rows = [{"part": "Yuz", "work": "kapi", "status": "", "tone": "normal"},
+                {"part": "Beyin", "work": "tel", "status": "acik", "tone": "needs_you"}]
+        doc = {**DOC, "rows": rows}
+        self.file.write_text(json.dumps(doc), encoding="utf-8")
+        ids = [proposals.item_id(row) for row in rows]
+        feed = pane_feed.make(dict, dict, self.state, lambda: self.now, item_id=proposals.item_id)
+        got = feed.snapshot()["remaining"]
+        self.assertEqual({**doc, "ids": ids}, got)
+        self.assertEqual(ids, list(pane_values.remaining_ids(got["ids"])))
+        got["ids"].append("x")  # snapshots never share the ids list
+        self.assertEqual(ids, feed.snapshot()["remaining"]["ids"])
+        self.assertEqual(doc, self.feed().snapshot()["remaining"])  # no item_id: no ids (old construction)
+
+        def raising(_row):
+            raise ValueError("private")
+        bad_ids = {"raising": raising, "upper": lambda row: proposals.item_id(row).upper(),
+                   "short": lambda row: proposals.item_id(row)[:15], "not str": lambda _row: 7,
+                   "one bad": lambda row: proposals.item_id(row) if row["part"] == "Yuz" else "x" * 16}
+        for name, fn in bad_ids.items():
+            with self.subTest(item_id=name):
+                feed = pane_feed.make(dict, dict, self.state, lambda: self.now, item_id=fn)
+                self.assertEqual(doc, feed.snapshot()["remaining"])  # rows still shown, no ids, never raises
+        self.file.write_text(json.dumps(DOC), encoding="utf-8")  # no rows: nothing to attach
+        self.assertEqual(DOC, pane_feed.make(dict, dict, self.state, lambda: 1, item_id=proposals.item_id)
+                         .snapshot()["remaining"])
+        self.file.unlink()  # no document: remaining stays None
+        self.assertIsNone(pane_feed.make(dict, dict, self.state, lambda: 2, item_id=proposals.item_id)
+                          .snapshot()["remaining"])
+
+    def test_non_callable_item_id_is_refused(self):
+        for bad in (3, "id", b"id", [], {}):
+            with self.subTest(bad=repr(bad)):
+                self.assertEqual(pane_feed.Refused("argument"),
+                                 pane_feed.make(dict, dict, self.state, lambda: 0, item_id=bad))
+        self.assertIsInstance(pane_feed.make(dict, dict, self.state, lambda: 0, item_id=None), pane_feed.Feed)
 
     def test_normalizes_mappings_and_snapshots_are_stable_and_independent(self):
         board = MappingProxyType({"lanes_running": 2, "updated": 123, "label": "relative time"})

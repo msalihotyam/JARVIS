@@ -579,6 +579,27 @@ class PaneWireTests(WireCase):
                 self.assertReason("view", wire.decode_view,
                                   json.dumps({**data, "view": {**data["view"], name: value}}).encode())
 
+    def test_remaining_ids_round_trip_and_bad_ids_are_refused(self) -> None:
+        # REMAININGADD1QR2FIX F2: the remote half of option A
+        ids = ["0123456789abcdef"]
+        view = pane_view(remaining={**PANES["remaining"], "ids": ids})
+        self.assertEqual(tuple(ids), view.remaining_ids)
+        out = wire.encode_view("b", 1, view)
+        data = json.loads(out)
+        self.assertEqual(ids, data["view"]["remaining_ids"])
+        self.assertNotIn("ids", data["view"]["remaining"])
+        self.assertEqual(("b", 1, view), wire.decode_view(out))
+        self.assertEqual(out, wire.encode_view("b", 1, wire.decode_view(out)[2]))
+        self.assertNotIn("remaining_ids", json.loads(wire.encode_view("b", 1, pane_view(**PANES)))["view"])  # old bytes
+        for value in ([], ["0123456789ABCDEF"], ["0" * 15], ["0" * 17], [7], "0123456789abcdef", None, ids * 21):
+            with self.subTest(value=repr(value)[:60]):
+                self.assertReason("view", wire.decode_view,
+                                  json.dumps({**data, "view": {**data["view"], "remaining_ids": value}}).encode())
+        fields = dict(zip(port.ViewModel.__slots__, view._key()))
+        for value in (["0123456789abcdef"], ("0123456789ABCDEF",), ("x",)):
+            with self.subTest(encode=repr(value)):
+                self.assertReason("view", wire.encode_view, "b", 1, port.ViewModel(**{**fields, "remaining_ids": value}))
+
     def test_pre_slice_views_decode_to_the_defaults(self) -> None:
         out = wire.encode_view("b", 1, VIEW)
         self.assertFalse({"board", "remaining", "topics"} & set(json.loads(out)["view"]))

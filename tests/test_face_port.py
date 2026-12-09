@@ -595,6 +595,27 @@ class PanePresentTests(unittest.TestCase):
         self.assertEqual(hash(port.ViewModel(**{**fields, **PANE_DEFAULTS})), hash(old))
         self.assertIsNot(view([]).board, view([]).board)  # no shared mutable default
 
+    def test_remaining_ids_are_split_off_and_dropped_on_any_mismatch(self) -> None:
+        # REMAININGADD1QR2FIX F2: present() moves the feed's "ids" into ViewModel.remaining_ids
+        ids = ["0123456789abcdef"]
+
+        def got(doc):
+            return port.present([entry()], STATUS, "Proje", "yazili", "small", "ok", remaining=doc)
+        ok = got({**REMAINING, "ids": ids})
+        self.assertEqual((REMAINING, ("0123456789abcdef",)), (ok.remaining, ok.remaining_ids))
+        self.assertTrue(port.is_canonical_remaining_ids(ok.remaining_ids))
+        self.assertEqual((REMAINING, ()), (got(REMAINING).remaining, got(REMAINING).remaining_ids))  # old service
+        mismatched = {"two ids, one row": ids * 2, "no ids": [], "upper": ["0123456789ABCDEF"], "short": ["0" * 15],
+                      "not a list": "0123456789abcdef", "number": [7], "none": None}
+        for name, value in mismatched.items():
+            with self.subTest(ids=name):
+                bad = got({**REMAINING, "ids": value})
+                self.assertEqual((REMAINING, ()), (bad.remaining, bad.remaining_ids))  # rows kept, no ids
+        broken = got({**REMAINING, "v": 2, "ids": ids})  # a refused document never keeps its ids
+        self.assertEqual((None, ()), (broken.remaining, broken.remaining_ids))
+        self.assertFalse(port.is_canonical_remaining_ids(["0123456789abcdef"]))  # list, not tuple
+        self.assertTrue(port.is_canonical_remaining_ids(()))
+
     def test_canonical_panes_pass_unchanged_and_count_nothing(self) -> None:
         before = dict(port.DROPPED)
         got = port.present([entry()], STATUS, "Proje", "yazili", "small", "ok",
