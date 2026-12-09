@@ -2,17 +2,18 @@
 
 Drift guard only. A static walk from jarvis/face/service_host.py over its
 transitive jarvis.* imports (jarvis/__init__.py included; PEP 562 lazy exports
-modelled as N1GUARD1 does). Source is read with open() and parsed with ast;
-no jarvis module is imported or executed by this file.
+modelled as N1GUARD1 does). A string constant that names a jarvis module is an
+edge too: brain_runtime starts jarvis.brain_serve through runpy by its
+SERVE_MODULE string, so that child process is walked as part of the closure.
+Source is read with open() and parsed with ast; no jarvis module is imported
+or executed by this file.
 """
 
 import ast
 import functools
-import hashlib
 import io
 import pathlib
 import socket
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -134,6 +135,13 @@ class _Imports(ast.NodeVisitor):
                     self._add(_LAZY_NAMES[arg.value])
         self.generic_visit(node)
 
+    def visit_Constant(self, node):
+        # runpy / import_module / "-m" targets: a whole-string module name is an edge.
+        # Inside the serving __getattr__ only the declared LAZY targets are exempt.
+        if isinstance(node.value, str) and node.value in self.known:
+            if not (self.lazy_off and node.value in LAZY.get(self.name, {}).values()):
+                self._add(node.value)
+
 
 def closure(root, entry, read=_read):
     """(seen module names, errors) of the static jarvis.* import closure of entry."""
@@ -218,6 +226,36 @@ _SYNTH = {
 }
 _SERVICE_HOST = ROOT / "jarvis" / "face" / "service_host.py"
 _NET_SERVER = ROOT / "jarvis" / "face" / "net_server.py"
+_BRAIN_RUNTIME = ROOT / "jarvis" / "brain_runtime.py"
+_BRAIN_SERVE = ROOT / "jarvis" / "brain_serve.py"
+# N1GUARD1's lazy jarvis/__init__.py shape: AgentCore is served by a string import.
+_LAZY_INIT = (
+    b"def __getattr__(name):\n"
+    b"    if name == 'AgentCore':\n"
+    b"        import importlib\n"
+    b"        return importlib.import_module('jarvis.core').AgentCore\n"
+    b"    raise AttributeError(name)\n"
+)
+_LAZY_SYNTH = dict(
+    _SYNTH,
+    **{
+        "jarvis/__init__.py": _LAZY_INIT,
+        "jarvis/core.py": b"import jarvis.connectors.desktop_uia\n\n\nclass AgentCore:\n    pass\n",
+    },
+)
+
+
+def _serve_module(tree):
+    """The string a module-level SERVE_MODULE = "..." assigns, else None."""
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and [getattr(t, "id", None) for t in node.targets] == ["SERVE_MODULE"]
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    return None
 
 
 class RealTreeTests(unittest.TestCase):
@@ -226,7 +264,7 @@ class RealTreeTests(unittest.TestCase):
     def test_closure_reaches_no_computer_use_executor(self):
         seen, errors = closure(ROOT, ENTRY)
         self.assertEqual(errors, [])
-        for anchor in (ENTRY, "jarvis", "jarvis.face", "jarvis.face.net_server"):
+        for anchor in (ENTRY, "jarvis", "jarvis.face", "jarvis.face.net_server", "jarvis.brain_serve"):
             self.assertIn(anchor, seen)
         self.assertGreater(len(seen), 40)
         self.assertEqual(seen & FORBIDDEN, set())
@@ -239,6 +277,14 @@ class RealTreeTests(unittest.TestCase):
 
     def test_check_is_clean_on_the_real_tree(self):
         self.assertEqual(check(ROOT), [])
+
+    def test_brain_serve_child_is_walked_through_serve_module(self):
+        # CDX-N3PIN1 F1: the runpy child of brain_runtime is part of the closure, tied by AST.
+        seen, _ = closure(ROOT, ENTRY)
+        self.assertIn("jarvis.brain_runtime", seen)
+        serve = _serve_module(ast.parse(_read(_BRAIN_RUNTIME)))
+        self.assertEqual(serve, "jarvis.brain_serve")
+        self.assertIn(serve, seen)
 
 
 class SyntheticFailureTests(unittest.TestCase):
@@ -298,6 +344,29 @@ class SyntheticFailureTests(unittest.TestCase):
 
         each(self, calls, fails)
 
+    def test_edge_behind_the_brain_serve_child_fails(self):
+        problems = check(ROOT, _appending(_BRAIN_SERVE, b"\nimport jarvis.connectors.desktop_uia\n"))
+        self.assertIn("reached jarvis.connectors.desktop_uia", problems)
+
+    def test_synthetic_child_process_launch_forms_fail(self):
+        # Each form names jarvis.child by string only; the child imports the executor.
+        launches = (
+            b"SERVE_MODULE = 'jarvis.child'\n",
+            b"import runpy\nrunpy.run_module('jarvis.child', run_name='__main__')\n",
+            b"import importlib\nimportlib.import_module('jarvis.child')\n",
+            b"__import__('jarvis.child')\n",
+            b"import sys\nARGV = [sys.executable, '-m', 'jarvis.child']\n",
+        )
+
+        def fails(launch):
+            with tempfile.TemporaryDirectory() as tmp:
+                _tree(tmp, dict(_SYNTH, **{"jarvis/child.py": b"import jarvis.connectors.desktop_uia\n"}))
+                self.assertEqual(check(tmp), [])
+                (pathlib.Path(tmp) / "jarvis" / "helper.py").write_bytes(launch)
+                self.assertEqual(check(tmp), ["reached jarvis.connectors.desktop_uia"])
+
+        each(self, launches, fails)
+
     def test_synthetic_service_host_calling_agentcore_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             _tree(tmp, dict(_SYNTH, **{"jarvis/face/service_host.py": b"core = AgentCore(None)\n"}))
@@ -312,6 +381,7 @@ class IsolationTests(unittest.TestCase):
 
         def spy(path, *args, **kwargs):
             opened.append(pathlib.Path(path))
+            self.assertEqual(args[0] if args else kwargs.get("mode", "r"), "rb", path)
             return real_open(path, *args, **kwargs)
 
         refuse = mock.Mock(side_effect=AssertionError("forbidden call"))
@@ -371,35 +441,77 @@ class IsolationTests(unittest.TestCase):
                 self.assertFalse(name == "jarvis" or name.startswith("jarvis."), name)
 
 
-def _git_state():
-    # Fixed argv, local read-only status query.
-    out = subprocess.run(  # nosec B603,B607
-        ["git", "-C", str(ROOT), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        capture_output=True,
-        check=True,
-        timeout=120,
-    ).stdout
-    digests = {}
-    for entry in out.split(b"\0"):
-        rel = entry[3:].decode("utf-8", "surrogateescape")
-        path = ROOT / rel
-        if rel and path.is_file():
-            digests[rel] = hashlib.sha256(_read(path)).hexdigest()
-    return out, digests
+class LazyExportTests(unittest.TestCase):
+    # CLREV-N3PIN1 F1: a PEP 562 jarvis/__init__.py serves AgentCore from jarvis.core.
 
-
-class GitStatusTests(unittest.TestCase):
-    # Negative 3: running every other test in this module leaves git status unchanged.
-
-    def test_other_tests_leave_the_working_tree_unchanged(self):
-        before = _git_state()
-        suite = unittest.TestSuite(
-            unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-            for cls in (RealTreeTests, SyntheticFailureTests, IsolationTests)
+    def test_lazy_agentcore_pulls_jarvis_core_into_the_closure(self):
+        forms = (
+            b"from jarvis import AgentCore\n",
+            b"from jarvis import AgentCore as C\n",
+            b"from jarvis import *\n",
+            b"import jarvis\njarvis.AgentCore\n",
+            b"import jarvis\ngetattr(jarvis, 'AgentCore')\n",
+            b"import jarvis as j\nj.AgentCore\n",
         )
-        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
-        self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
-        self.assertEqual(_git_state(), before)
+
+        def reaches_core(source):
+            with tempfile.TemporaryDirectory() as tmp:
+                _tree(tmp, dict(_LAZY_SYNTH, **{"jarvis/face/service_host.py": source}))
+                seen, errors = closure(tmp, ENTRY)
+                self.assertEqual(errors, [])
+                self.assertIn("jarvis.core", seen)
+                self.assertIn("reached jarvis.connectors.desktop_uia", check(tmp))
+
+        each(self, forms, reaches_core)
+
+    def test_lazy_init_alone_does_not_pull_jarvis_core(self):
+        # The string import inside the serving __getattr__ is not an edge by itself.
+        with tempfile.TemporaryDirectory() as tmp:
+            _tree(tmp, dict(_LAZY_SYNTH, **{"jarvis/face/service_host.py": b"import jarvis\njarvis.helper\n"}))
+            seen, errors = closure(tmp, ENTRY)
+            self.assertEqual(errors, [])
+            self.assertNotIn("jarvis.core", seen)
+            self.assertEqual(check(tmp), [])
+
+    def test_undeclared_export_in_serving_getattr_is_an_edge(self):
+        # Only the declared LAZY targets are exempt; a new string export there is still walked.
+        init = _LAZY_INIT.replace(
+            b"def __getattr__(name):\n",
+            b"def __getattr__(name):\n    if name == 'Desk':\n"
+            b"        import importlib\n"
+            b"        return importlib.import_module('jarvis.connectors.desktop_uia')\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            _tree(tmp, dict(_LAZY_SYNTH, **{"jarvis/__init__.py": init,
+                                            "jarvis/face/service_host.py": b"import jarvis\njarvis.helper\n"}))
+            self.assertEqual(check(tmp), ["reached jarvis.connectors.desktop_uia"])
+
+
+class WriteFootprintTests(unittest.TestCase):
+    # Negative 3 (narrowed, CDX-N3PIN1 F2): the other tests write only inside a private temp dir.
+
+    def test_other_tests_write_only_inside_a_private_temp_dir(self):
+        with tempfile.TemporaryDirectory() as private:
+            made = []
+            real_mkdtemp = tempfile.mkdtemp
+
+            def record(*args, **kwargs):
+                made.append(real_mkdtemp(*args, **kwargs))
+                return made[-1]
+
+            suite = unittest.TestSuite(
+                unittest.defaultTestLoader.loadTestsFromTestCase(cls)
+                for cls in (RealTreeTests, SyntheticFailureTests, IsolationTests, LazyExportTests)
+            )
+            with mock.patch.object(tempfile, "tempdir", private), mock.patch.object(
+                tempfile, "mkdtemp", record
+            ):
+                result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+            self.assertTrue(result.wasSuccessful(), result.failures + result.errors)
+            self.assertTrue(made)
+            for path in made:
+                self.assertTrue(pathlib.Path(path).resolve().is_relative_to(pathlib.Path(private).resolve()), path)
+            self.assertEqual(list(pathlib.Path(private).iterdir()), [])
 
 
 if __name__ == "__main__":
