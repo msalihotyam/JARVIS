@@ -48,6 +48,8 @@ import prescreen  # noqa: E402 - PRESCREEN2: the Haiku pre-review before CLREV
 import conveyor_api  # noqa: E402 - CUTSWITCH1: cut_set() is the one cut switch, read in hold()
 import api_lane_policy  # noqa: E402 - APILANE2: the overflow lane decide()
 import api_lane_cost  # noqa: E402 - APILANE2: the overflow lane Meter and ledger row
+import guard_tests  # noqa: E402 - SPECGUARD3: the guard-test table, lane-end scan
+import spec_guard  # noqa: E402 - SPECGUARD3: discover, the guard-test preflight
 import checklist  # noqa: E402 - KONTROLLISTE1R: the change-triggered checklist block at dispatch
 
 ROOT =Path(__file__).resolve().parents[1]  # repo root (scripts/ -> repo)
@@ -2967,6 +2969,7 @@ class Conveyor:
 
     def finish(self, name, ln, report, status, **why):
         quiet = ln.get("finished") and "started_ts" not in ln  # a v0 lane already freed: no page
+        status = self.guard_end(name, ln, report, status)  # SPECGUARD3: lane end
         ln["finished"] = True
         ln["status"] = status
         ln["report"] = str(self.collect(name, report))
@@ -3211,8 +3214,97 @@ class Conveyor:
         """
         src = s.get("source_files")
         files = src if isinstance(src, list) and src else s.get("files", [])
-        return checklist.inject(self.root, text, files,
-                                lambda why: self.event("checklist_refused", lane=name, reason=why))
+        out = checklist.inject(self.root, text, files,
+                               lambda why: self.event("checklist_refused", lane=name, reason=why))
+        if not isinstance(out, str):
+            return out
+        new, _ = self.guard_discover(s, out)  # a refusal is held by backlog_lint; lane end backstops
+        if new is not None and new != out:
+            run = re.search(r"(?m)^Run:[^\r\n]*", new)
+            self.event("guard_run", lane=name, run=run.group(0)[:400] if run else "")
+            return new
+        return out
+
+    @staticmethod
+    def guard_pair(text):
+        """SPECGUARD3: (parent, commit) when a report names both as 40-hex, else None."""
+        c = CHAIN_COMMIT_RE.search(text) if isinstance(text, str) else None
+        p = re.search(r"(?m)^[ \t]*PARENT:[ \t]*([0-9a-f]{40})\b", text) if c else None
+        sha = (c.group(1).split() or [""])[0] if c else ""
+        return (p.group(1), sha) if p and re.fullmatch(r"[0-9a-f]{40}", sha) else None
+
+    def guard_changes(self, parent, commit):
+        """SPECGUARD3: ({path: (before, after)} of the jarvis/ and scripts/ .py files, [every
+        changed path]) of parent..commit, read with git; a refusal string when unreadable."""
+        rc, out = self.cmd(["git", "diff", "--name-status", "--no-renames", parent, commit])
+        if rc != 0:
+            return f"guard scan: git diff {parent[:12]}..{commit[:12]} unreadable"
+        changes, paths = {}, []
+        for row in out.splitlines():
+            st, _, path = row.partition("\t")
+            path = path.strip()
+            if not path:
+                continue
+            paths.append(path)
+            if not path.endswith(".py") or not path.startswith(("jarvis/", "scripts/")):
+                continue
+            pair = []
+            for rev, absent in ((parent, "A"), (commit, "D")):
+                rc, src = (0, None) if st.startswith(absent) else self.cmd(["git", "show", f"{rev}:{path}"])
+                if rc != 0:
+                    return f"guard scan: {path} unreadable at {rev[:12]}"
+                pair.append(src)
+            changes[path] = tuple(pair)
+        return changes, paths
+
+    def stack_changes(self, s):
+        """SPECGUARD3: the merged diff of the depends_on lanes whose reports name a 40-hex COMMIT
+        and PARENT, as (changes, changed paths), or a refusal. A dep without them adds nothing
+        (lane end is the backstop)."""
+        changes, paths = {}, []
+        deps = s.get("depends_on")
+        for d in deps if isinstance(deps, list) else []:
+            try:
+                rp = self.find_report(d)
+                pair = self.guard_pair(Path(rp).read_text(encoding="utf-8")) if rp else None
+            except (OSError, ValueError, TypeError):
+                pair = None
+            got = self.guard_changes(*pair) if pair else ({}, [])
+            if isinstance(got, str):
+                return got
+            for p, (a, b) in got[0].items():
+                changes[p] = (changes[p][0], b) if p in changes else (a, b)
+            paths += got[1]
+        return changes, paths
+
+    def guard_discover(self, s, text):
+        """SPECGUARD3: spec_guard.discover over the owned files and the stack diff; a test file the
+        stack already changed counts as granted. (text, None) or (None, reason)."""
+        got = self.stack_changes(s)
+        if isinstance(got, str):
+            return None, got
+        files = s.get("files", [])
+        own = files + [p for p in got[1] if p.startswith("tests/")] if isinstance(files, list) else files
+        return spec_guard.discover(text, own, got[0])
+
+    def guard_end(self, name, ln, report, status):
+        """SPECGUARD3 lane end: a passing report whose COMMIT/PARENT diff reaches a guard test that
+        is not in its RUNS line is BLOCKED with the reason, never a silent pass."""
+        if status not in GOOD:
+            return status
+        try:
+            pair = self.guard_pair(Path(report).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return status  # no readable report: the existing report checks own that
+        if pair is None:
+            return status
+        got = self.guard_changes(*pair)
+        why = got if isinstance(got, str) else guard_tests.lane_end(Path(report).read_text(encoding="utf-8"), got[0])
+        if not why:
+            return status
+        ln["guard_end"] = why
+        self.event("guard_end", lane=name, reason=why)
+        return "BLOCKED"
 
     def api_launch(self, lanes, slices, view, busy):
         """APILANE2: at most one overflow (api) lane, only with build/conveyor/api_lane.json
@@ -5686,7 +5778,12 @@ class Conveyor:
                     known.add(d)
             except (OSError, ValueError):
                 pass  # stays unknown: held, never a crashed pass
-        return lint_slice(s, text, lambda p: (self.root / p).exists(), known, owned=False)  # LINTOWN1: grandfathered
+        return (lint_slice(s, text, lambda p: (self.root / p).exists(), known, owned=False)  # LINTOWN1: grandfathered
+                or self.guard_lint(s, text))
+
+    def guard_lint(self, s, text):
+        """SPECGUARD3 preflight: the discover refusal, or None (text None: lint_slice owns it)."""
+        return None if text is None else self.guard_discover(s, text)[1]
 
     def slice_done(self, sid, lanes, for_int=False):
         """A dependency is done at a good STATUS; for an integration lane also at CI_PENDING
