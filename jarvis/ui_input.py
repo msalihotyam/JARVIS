@@ -49,6 +49,11 @@ def _int(value) -> bool:
     return type(value) is int
 
 
+def _time(value) -> bool:
+    """A clock read the pacing math can use: int or finite float within 2**53 (NaN fails the compare)."""
+    return type(value) in (int, float) and -2**53 <= value <= 2**53
+
+
 class Input:
     def __init__(self, sender: Callable[[tuple[Event, ...]], int], last_input_ms: Callable[[], int],
                  clock: Callable[[], float], sleep: Callable[[float], None],
@@ -110,15 +115,16 @@ class Input:
             return Refused("key")
         return self._act(((KEYBOARD, vk, 0, 0), (KEYBOARD, vk, 0, KEYUP)))
 
-    def _wait(self) -> Refused | None:
-        """Sleep out the action gap and any recent user input; re-read after every sleep."""
+    def _wait(self) -> Refused | float:
+        """Sleep out the action gap and any recent user input; re-read after every sleep. Returns the last clock read."""
         while True:
             try:
                 now = self._clock()
                 idle_ms = self._idle_ms()
             except Exception:
                 return Refused("idle")
-            if not _int(idle_ms) or idle_ms < 0 or type(now) not in (int, float):
+            # the real reader wraps at 2**32 ms; anything outside these bounds would overflow the float math below
+            if not _int(idle_ms) or not 0 <= idle_ms <= 2**32 or not _time(now):
                 return Refused("idle")
             idle = idle_ms / 1000
             wait = 0.0 if self._sent_at is None else self._sent_at + MIN_GAP_S - now
@@ -126,25 +132,29 @@ class Input:
             if not own:
                 wait = max(wait, YIELD_S - idle)
             if wait <= 0:
-                return None
+                return now
             try:
                 self._sleep(wait)
             except Exception:
                 return Refused("sleep")
 
     def _act(self, events: tuple[Event, ...]) -> Refused | None:
-        refused = self._wait()
-        if refused is not None:
-            return refused
+        now = self._wait()
+        if isinstance(now, Refused):
+            return now
         self._count += 1  # a failed send may still have landed in part, so it counts
         try:
             sent = self._sender(events)
         except Exception:
             sent = None
         try:
-            self._sent_at = self._clock()
+            after = self._clock()
         except Exception:
+            after = None
+        if not _time(after):
+            self._sent_at = now  # the send happened: keep the gap from the last good read
             return Refused("idle")
+        self._sent_at = after
         if not _int(sent) or sent != len(events):
             return Refused("sender")
         return None

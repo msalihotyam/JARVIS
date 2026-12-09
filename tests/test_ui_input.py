@@ -11,6 +11,23 @@ from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class IntLike(int):
+    pass
+
+
+class FloatLike(float):
+    pass
+
+
+# every HOSTILE_NUMBERS value plus the 2**53 edges, subclasses and a bool; -0.0 is a usable time
+HOSTILE_CLOCK = HOSTILE_NUMBERS + (2**53, -2**53, 2**53 + 1, -2**53 - 1, 1e300, -10**400, IntLike(5),
+                                   FloatLike(5.0), b"1")
+
+
+def usable_time(value):
+    return type(value) in (int, float) and abs(value) <= 2**53  # NaN fails the compare
+
+
 class Rig:
     """Fake clock (integer ms), sleep, sender, idle reader and screen; the real ctypes functions are never used."""
 
@@ -248,8 +265,44 @@ class TestRefusals(unittest.TestCase):
         def check(reader):
             rig = Rig()
             self.assert_refused(rig, rig.make(last_input_ms=reader).key("enter"), "idle")
-        values = [v for v in HOSTILE_NUMBERS if type(v) is not int] + [-1, 1.5]
+        values = list(HOSTILE_NUMBERS) + [-1, 1.5, 2**32 + 1, -10**400, IntLike(5)]
         each(self, [boom] + [lambda v=v: v for v in values], check)
+
+    def test_idle_reader_bound_passes_at_2_32(self):
+        rig = Rig()
+        self.assertIsNone(rig.make(last_input_ms=lambda: 2**32).key("enter"))
+        self.assertEqual(len(rig.sent), 1)
+
+    def test_hostile_clock_reads_refuse_without_sending(self):
+        def check(value):
+            rig = Rig()
+            result = rig.make(clock=lambda: value).key("enter")
+            if usable_time(value):
+                self.assertIsNone(result)
+            else:
+                self.assert_refused(rig, result, "idle")
+        each(self, HOSTILE_CLOCK, check)
+
+    def test_hostile_clock_after_the_send_keeps_the_gap(self):
+        def check(value):
+            rig = Rig()
+            calls = []
+
+            def clock():  # read 1 is the wait, read 2 the post-send one; later reads are the rig's own
+                calls.append(1)
+                return value if len(calls) == 2 else rig.clock()
+            actor = rig.make(clock=clock)
+            first = actor.key("enter")
+            if usable_time(value):
+                self.assertIsNone(first)
+                return
+            self.assertEqual(first, Refused("idle"))
+            self.assertEqual(len(rig.sent), 1)  # it did go out and counts
+            self.assertIsNone(actor.key("enter"))
+            gap = rig.sent_at[1] - rig.sent_at[0]
+            self.assertGreaterEqual(gap, 300)  # gap kept from the pre-send read
+            self.assertLess(gap, 1000)  # and our own send is still known as ours, not a 5 s user yield
+        each(self, HOSTILE_CLOCK, check)
 
     def test_broken_clock_and_sleep(self):
         def boom(*_):
