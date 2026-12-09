@@ -370,7 +370,8 @@ COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elaps
 FACE_NAMES = {"draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor",   # FACEVIEWDICT1FIX: dict notice + caret
-              "speechAvailable", "speaking", "stopSpeaking"}  # FACESPEAKBIND1B: selector gate + Sustur
+              "speechAvailable", "speaking", "stopSpeaking",  # FACESPEAKBIND1B: selector gate + Sustur
+              "talkReady", "talkHint"}  # DICTAVAIL1: dictation readiness + reason hint
 
 
 def _view(name: str, keep_strings: bool = False) -> str:
