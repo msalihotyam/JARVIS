@@ -1,0 +1,251 @@
+"""Bounded command runner for the job process (CMDRUN1; pure, not wired yet).
+
+Runs ONE already-classified command and returns a typed ``Result``; ``run``
+never raises. The caller passes only commands CMDGUARD1 cleared: this module
+does not decide forbidden/card, it only keeps the run inside its limits:
+
+  - argv only, ``shell=False``: ``[powershell, -NoProfile, -NonInteractive,
+    -Command, text]`` or ``[cmd, /c, text]``, argv[0] an absolute System32 path;
+  - the cwd is ``workdir``, an existing absolute local folder (never UNC or a
+    device path, which is refused before the file system is asked);
+  - the timeout is clamped to 1..600 s and each output stream to 1 MiB, with
+    ``truncated`` set when a stream was cut;
+  - the child starts suspended inside a kill-on-close job (``owned_process``)
+    and is resumed only once the job holds it; the tree is killed when the
+    run ends, on a timeout and on any error;
+  - never elevates: a command naming runas (``runas``, ``-Verb RunAs``) is not
+    started, ``refused_reason="needs_admin"`` (the caller still holds the text
+    to show Salih); an access-denied / elevation-required exit gets the same
+    reason with its output kept.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import subprocess  # nosec B404 - list argv, shell=False, inside a kill-on-close job
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import PureWindowsPath
+from typing import Any
+
+from jarvis import owned_process
+
+__all__ = ["MAX_COMMAND_BYTES", "MAX_OUT_CAP", "MAX_TIMEOUT_S", "Result", "run"]
+
+MAX_COMMAND_BYTES = 8 * 1024
+MAX_OUT_CAP = 1 << 20
+MAX_TIMEOUT_S = 600
+#: After the timeout, how long the pipes may take to reach EOF once the tree is killed.
+_GRACE_S = 30.0
+_CHUNK = 1 << 16
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_SHELLS = ("powershell", "cmd")
+#: ERROR_ACCESS_DENIED and ERROR_ELEVATION_REQUIRED as a process exit code.
+_ADMIN_EXITS = (5, 740)
+#: PowerShell backtick and cmd caret escapes vanish before the shell reads the word.
+_ESCAPES = str.maketrans("", "", "`^")
+_RUNAS = re.compile(r"\brunas\b", re.IGNORECASE)
+# shortcut: English/Turkish wording plus the .NET name only; another locale still has exit 5/740, extend when seen.
+_DENIED = re.compile(r"UnauthorizedAccessException|requires elevation|Access is denied|Erişim engellendi",
+                     re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class Result:
+    #: ``None`` when nothing ran to an exit (refused, or killed on timeout).
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    truncated: bool
+    timed_out: bool
+    #: ``None`` when the command ran; otherwise a stable code (``needs_admin``, ``bad_command``, ...).
+    refused_reason: str | None
+
+
+class _Refused(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _refused(code: str) -> Result:
+    return Result(None, "", "", False, False, code)
+
+
+def _system32() -> PureWindowsPath:
+    root = PureWindowsPath(os.environ.get("SystemRoot") or "")
+    if not root.is_absolute() or root.drive.startswith("\\"):
+        root = PureWindowsPath(r"C:\Windows")
+    return root / "System32"
+
+
+def _argv(shell_kind: str, text: str) -> list[str]:
+    if shell_kind == "powershell":
+        exe = _system32() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        return [str(exe), "-NoProfile", "-NonInteractive", "-Command", text]
+    return [str(_system32() / "cmd.exe"), "/c", text]
+
+
+def _input_refusal(command_text: Any, shell_kind: Any, workdir: Any) -> str | None:
+    if type(command_text) is not str or "\x00" in command_text:
+        return "bad_command"
+    try:
+        if len(command_text.encode("utf-8")) > MAX_COMMAND_BYTES:
+            return "bad_command"
+    except UnicodeEncodeError:  # a lone surrogate has no byte length to bound
+        return "bad_command"
+    if type(shell_kind) is not str or shell_kind not in _SHELLS:
+        return "bad_shell"
+    if type(workdir) is not str or "\x00" in workdir:
+        return "bad_workdir"
+    pure = PureWindowsPath(workdir)
+    # UNC and \\?\ / \\.\ are refused before isdir, which would otherwise reach the network.
+    if pure.drive.startswith("\\") or not pure.is_absolute() or not os.path.isdir(workdir):
+        return "bad_workdir"
+    return None
+
+
+def _number(value: Any) -> bool:
+    return type(value) in (int, float) and value == value  # bool and NaN are not numbers here
+
+
+def _limits(timeout_s: Any, max_timeout_s: Any, out_cap: Any) -> tuple[float, int] | None:
+    if not (_number(timeout_s) and _number(max_timeout_s) and type(out_cap) is int):
+        return None
+    ceiling = min(max(max_timeout_s, 1), MAX_TIMEOUT_S)
+    return min(max(timeout_s, 1), ceiling), min(max(out_cap, 0), MAX_OUT_CAP)
+
+
+def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
+    # Keep reading past the cap so the child never blocks on a full pipe.
+    try:
+        while chunk := stream.read(_CHUNK):
+            room = cap - len(sink)
+            if len(chunk) > room:
+                over[0] = True
+            sink += chunk[:max(room, 0)]
+    except Exception:  # noqa: BLE001 - a broken pipe ends the read; the output is then incomplete
+        over[0] = True
+
+
+class _OwnedChild:
+    """A Popen inside a kill-on-close job; ``kill_tree`` ends the job, grandchildren included."""
+
+    def __init__(self, popen: subprocess.Popen, job: int) -> None:
+        self.popen, self.job = popen, job
+        self.stdout, self.stderr = popen.stdout, popen.stderr
+
+    def wait(self, timeout: float) -> int:
+        return self.popen.wait(timeout=timeout)
+
+    def kill_tree(self) -> None:
+        if self.job:
+            k32 = owned_process._kernel32
+            k32.TerminateJobObject(ctypes.c_void_p(self.job), 1)
+            k32.CloseHandle(ctypes.c_void_p(self.job))
+            self.job = 0
+
+
+def _spawn_owned(argv: list[str], cwd: str) -> _OwnedChild:
+    """Start ``argv`` suspended, put it in a kill-on-close job, verify, resume.
+
+    ``owned_process.launch_owned`` cannot set cwd or pipes, so its ordering is
+    mirrored with its own primitives, as ``work_checks`` and ``brain_runtime`` do.
+    """
+    if not owned_process.ownership_is_available():
+        raise _Refused("ownership_unavailable")
+    from ctypes import wintypes
+
+    k32 = owned_process._kernel32
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        raise _Refused("ownership_failed")
+    limits = owned_process._JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    limits.BasicLimitInformation.LimitFlags = owned_process._JOB_KILL_ON_CLOSE
+    if not k32.SetInformationJobObject(wintypes.HANDLE(job), owned_process._JOB_EXTENDED_LIMIT,
+                                       ctypes.byref(limits), ctypes.sizeof(limits)):
+        k32.CloseHandle(wintypes.HANDLE(job))
+        raise _Refused("ownership_failed")
+    try:
+        popen = subprocess.Popen(  # nosec B603 - list argv, absolute System32 argv[0], no shell
+            argv, shell=False, cwd=cwd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=owned_process._CREATE_SUSPENDED | _NO_WINDOW,
+        )
+    except Exception as exc:
+        k32.CloseHandle(wintypes.HANDLE(job))
+        raise _Refused("spawn_failed") from exc
+    handle = int(popen._handle)  # type: ignore[attr-defined]
+    # Containment view only; never .close()d, Popen owns the process handle.
+    owned = owned_process.OwnedProcess(pid=popen.pid, job=int(job), process=handle)
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+    ntdll.NtResumeProcess.restype = wintypes.LONG
+    if not (owned_process._assign_to_job(int(job), handle) and owned.contained()
+            and not owned.job_is_inheritable()
+            and ntdll.NtResumeProcess(wintypes.HANDLE(handle)) == 0):
+        popen.kill()
+        k32.CloseHandle(wintypes.HANDLE(job))
+        popen.communicate()
+        raise _Refused("ownership_failed")
+    return _OwnedChild(popen, int(job))
+
+
+def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_timeout_s: Any,
+         out_cap: Any, spawn: Callable[..., Any], clock: Callable[[], float]) -> Result:
+    if isinstance(workdir, os.PathLike):
+        workdir = os.fspath(workdir)
+    refusal = _input_refusal(command_text, shell_kind, workdir)
+    if refusal is not None:
+        return _refused(refusal)
+    limits = _limits(timeout_s, max_timeout_s, out_cap)
+    if limits is None:
+        return _refused("bad_limit")
+    timeout, cap = limits
+    if _RUNAS.search(command_text.translate(_ESCAPES)):
+        return _refused("needs_admin")
+    deadline = clock() + timeout + _GRACE_S
+    child = spawn(_argv(shell_kind, command_text), workdir)
+    out, err, over = bytearray(), bytearray(), [False]
+    readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
+               for stream, sink in ((child.stdout, out), (child.stderr, err))]
+    exit_code, timed_out = None, False
+    try:
+        for reader in readers:
+            reader.start()
+        exit_code = child.wait(timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        child.kill_tree()  # always: a grandchild still holding a pipe goes with the tree
+    for reader in readers:
+        if reader.ident is not None:
+            reader.join(max(0.0, deadline - clock()))
+        if reader.is_alive():
+            over[0] = True
+    # shortcut: UTF-8 with replacement; OEM-codepage non-ASCII output shows U+FFFD, set the encoding when wired.
+    stdout, stderr = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    denied = not timed_out and exit_code != 0 and (exit_code in _ADMIN_EXITS or bool(_DENIED.search(stderr)))
+    return Result(exit_code, stdout, stderr, over[0], timed_out, "needs_admin" if denied else None)
+
+
+def run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any = 120, max_timeout_s: Any = MAX_TIMEOUT_S,
+        out_cap: Any = MAX_OUT_CAP, *, spawn: Callable[..., Any] = _spawn_owned,
+        clock: Callable[[], float] = time.monotonic) -> Result:
+    """Run one command; every failure is a ``Result`` with ``refused_reason``, never an exception.
+
+    The caller passes only commands CMDGUARD1 cleared; CMDRUN1 does not decide forbidden/card.
+    ``command_text``: a str of at most 8 KiB (UTF-8) with no NUL; ``shell_kind``: "powershell" or
+    "cmd"; ``workdir``: an existing absolute local folder. Anything else is refused and never spawned.
+    ``spawn(argv, cwd)`` and ``clock`` are injected by tests only.
+    """
+    try:
+        return _run(command_text, shell_kind, workdir, timeout_s, max_timeout_s, out_cap, spawn, clock)
+    except _Refused as exc:
+        return _refused(exc.code)
+    except Exception:  # noqa: BLE001 - never raises: any fault is a typed refusal
+        return _refused("failed")

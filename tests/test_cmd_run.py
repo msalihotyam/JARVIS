@@ -1,0 +1,363 @@
+"""CMDRUN1: bounded command runner (jarvis/cmd_run.py) - fakes only, plus one real PowerShell run."""
+
+import io
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import cmd_run, owned_process
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+
+PS_TAIL = ["-NoProfile", "-NonInteractive", "-Command"]
+
+
+class FakeChild:
+    def __init__(self, out=b"", err=b"", code=0, wait_error=None, kill_error=None, stdout=None):
+        self.stdout = stdout if stdout is not None else io.BytesIO(out)
+        self.stderr = io.BytesIO(err)
+        self.code, self.wait_error, self.kill_error = code, wait_error, kill_error
+        self.waits, self.kills = [], 0
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        if self.wait_error is not None:
+            raise self.wait_error
+        return self.code
+
+    def kill_tree(self):
+        self.kills += 1
+        if self.kill_error is not None:
+            raise self.kill_error
+
+
+class FakeSpawn:
+    def __init__(self, child=None, error=None):
+        self.child, self.error, self.calls = child or FakeChild(), error, []
+
+    def __call__(self, argv, cwd):
+        self.calls.append((argv, cwd))
+        if self.error is not None:
+            raise self.error
+        return self.child
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def run_fake(self, text="Write-Output ok", kind="powershell", workdir=..., child=None, **kw):
+        spawn = FakeSpawn(child)
+        result = cmd_run.run(text, kind, self.dir if workdir is ... else workdir, spawn=spawn,
+                             clock=kw.pop("clock", lambda: 0.0), **kw)
+        return result, spawn
+
+    def assert_refused(self, result, spawn, code):
+        self.assertEqual(result, cmd_run.Result(None, "", "", False, False, code))
+        self.assertEqual(spawn.calls, [])
+
+
+class ArgvTest(Base):
+    def test_powershell_argv_is_a_list_with_the_text_last(self):
+        with mock.patch.dict(os.environ, {"SystemRoot": "D:\\Win"}):
+            result, spawn = self.run_fake("Get-ChildItem | Select -First 1")
+        exe = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        self.assertEqual(spawn.calls, [([exe, *PS_TAIL, "Get-ChildItem | Select -First 1"], self.dir)])
+        self.assertIsNone(result.refused_reason)
+
+    def test_cmd_argv(self):
+        with mock.patch.dict(os.environ, {"SystemRoot": "D:\\Win"}):
+            _, spawn = self.run_fake("dir & echo x", "cmd")
+        self.assertEqual(spawn.calls, [(["D:\\Win\\System32\\cmd.exe", "/c", "dir & echo x"], self.dir)])
+
+    def test_untrusted_system_root_falls_back_to_c_windows(self):
+        for root in ("\\\\evil\\share", "Windows", "", "\\\\?\\D:\\Win"):
+            with self.subTest(root=root), mock.patch.dict(os.environ, {"SystemRoot": root}):
+                _, spawn = self.run_fake("echo x", "cmd")
+                self.assertEqual(spawn.calls[0][0][0], "C:\\Windows\\System32\\cmd.exe")
+
+    def test_cwd_is_the_workdir_and_pathlike_is_accepted(self):
+        _, spawn = self.run_fake(workdir=Path(self.dir))
+        self.assertEqual(spawn.calls[0][1], self.dir)
+        self.assertIs(type(spawn.calls[0][1]), str)
+
+
+class InputContractTest(Base):
+    def test_command_text_type_and_nul(self):
+        class S(str):
+            pass
+        for text in (None, b"echo", 1, ["echo"], S("echo"), "a\x00b", ""):
+            with self.subTest(text=repr(text)):
+                if text == "":
+                    self.assertIsNone(self.run_fake(text)[0].refused_reason)
+                    continue
+                self.assert_refused(*self.run_fake(text), "bad_command")
+
+    def test_command_text_bound_is_8_kib_of_utf8(self):
+        self.assertIsNone(self.run_fake("a" * 8192)[0].refused_reason)
+        self.assertIsNone(self.run_fake("\u00e7" * 4096)[0].refused_reason)  # 8192 bytes
+        self.assert_refused(*self.run_fake("a" * 8193), "bad_command")
+        self.assert_refused(*self.run_fake("\u00e7" * 4097), "bad_command")
+
+    def test_hostile_text_is_refused_or_passed_verbatim(self):
+        refused = {"a\x00b", "a\ud800b", "a\udfffb", "A" * 100_000}
+
+        def check(text):
+            result, spawn = self.run_fake(text)
+            if text in refused:
+                self.assert_refused(result, spawn, "bad_command")
+            else:
+                self.assertEqual(spawn.calls[0][0][-1], text)
+        each(self, HOSTILE_TEXT, check)
+
+    def test_shell_kind_is_one_of_two(self):
+        for shell in ("PowerShell", "pwsh", "bash", "cmd.exe", "", None, b"cmd", 1):
+            with self.subTest(kind=repr(shell)):
+                self.assert_refused(*self.run_fake(kind=shell), "bad_shell")
+
+    def test_workdir_must_be_an_existing_absolute_folder(self):
+        afile = os.path.join(self.dir, "f.txt")
+        Path(afile).write_text("x", encoding="utf-8")
+        for workdir in (".", "rel\\dir", afile, os.path.join(self.dir, "missing"), self.dir + "\x00",
+                        None, b"C:\\", 1, Path("rel")):
+            with self.subTest(workdir=repr(workdir)):
+                self.assert_refused(*self.run_fake(workdir=workdir), "bad_workdir")
+
+    def test_hostile_paths_refused_and_unc_never_reaches_the_file_system(self):
+        seen = []
+
+        def isdir(path):
+            seen.append(path)
+            return False
+
+        def check(part):
+            self.assert_refused(*self.run_fake(workdir=part), "bad_workdir")
+        with mock.patch.object(cmd_run.os.path, "isdir", isdir):
+            each(self, HOSTILE_PATH_PARTS, check)
+        self.assertEqual(seen, ["C:\\x"])  # only the drive-absolute value; UNC / \\?\ / \\.\ / // never
+
+
+class LimitTest(Base):
+    def test_timeout_clamped_to_1_600(self):
+        for given, ceiling, expect in ((0, 600, 1), (-5, 600, 1), (0.5, 600, 1), (120, 600, 120), (10_000, 600, 600),
+                                       (120, 30, 30), (120, 10_000, 120), (900, 10_000, 600), (5, 0, 1)):
+            with self.subTest(given=given, ceiling=ceiling):
+                child = FakeChild()
+                self.run_fake(child=child, timeout_s=given, max_timeout_s=ceiling)
+                self.assertEqual(child.waits, [expect])
+
+    def test_default_timeout_is_120(self):
+        child = FakeChild()
+        self.run_fake(child=child)
+        self.assertEqual(child.waits, [120])
+
+    def test_hostile_numbers_as_timeout(self):
+        clamps = {-0.0: 1, float("inf"): 600, float("-inf"): 1, 10**400: 600}
+
+        def check(value):
+            for name in ("timeout_s", "max_timeout_s"):
+                child = FakeChild()
+                result, spawn = self.run_fake(child=child, **{name: value})
+                key = value if type(value) in (int, float) and value == value else None
+                if key in clamps:
+                    self.assertEqual(child.waits, [clamps[key] if name == "timeout_s" else min(120, clamps[key])])
+                else:
+                    self.assert_refused(result, spawn, "bad_limit")
+        each(self, HOSTILE_NUMBERS, check)
+
+    def test_hostile_numbers_as_out_cap(self):
+        def check(value):
+            result, spawn = self.run_fake(child=FakeChild(out=b"x" * 10), out_cap=value)
+            if type(value) is int:
+                self.assertEqual(result.stdout, "x" * 10)
+            else:
+                self.assert_refused(result, spawn, "bad_limit")
+        each(self, HOSTILE_NUMBERS, check)
+
+
+class OutputCapTest(Base):
+    def test_stdout_capped_and_flagged(self):
+        result, _ = self.run_fake(child=FakeChild(out=b"a" * 11, err=b"e"), out_cap=10)
+        self.assertEqual((result.stdout, result.stderr, result.truncated), ("a" * 10, "e", True))
+
+    def test_stderr_capped_and_flagged(self):
+        result, _ = self.run_fake(child=FakeChild(out=b"o", err=b"b" * 11), out_cap=10)
+        self.assertEqual((result.stdout, result.stderr, result.truncated), ("o", "b" * 10, True))
+
+    def test_at_the_cap_is_not_truncated(self):
+        result, _ = self.run_fake(child=FakeChild(out=b"a" * 10, err=b"b" * 10), out_cap=10)
+        self.assertEqual((len(result.stdout), len(result.stderr), result.truncated), (10, 10, False))
+
+    def test_default_and_max_cap_is_1_mib_per_stream(self):
+        big = b"z" * (cmd_run.MAX_OUT_CAP + 70_000)
+        for cap in (cmd_run.MAX_OUT_CAP, cmd_run.MAX_OUT_CAP * 10):
+            with self.subTest(cap=cap):
+                result, _ = self.run_fake(child=FakeChild(out=big, err=big), out_cap=cap)
+                self.assertEqual((len(result.stdout), len(result.stderr)), (1 << 20, 1 << 20))
+                self.assertTrue(result.truncated)
+        result, _ = self.run_fake(child=FakeChild(out=big))
+        self.assertEqual(len(result.stdout), 1 << 20)
+
+
+class TimeoutAndKillTest(Base):
+    def test_timeout_kills_the_tree(self):
+        child = FakeChild(err=b"Access is denied", wait_error=subprocess.TimeoutExpired("x", 7))
+        result, _ = self.run_fake(child=child, timeout_s=7)
+        self.assertEqual(child.waits, [7])
+        self.assertEqual(child.kills, 1)
+        self.assertEqual((result.exit_code, result.timed_out, result.refused_reason), (None, True, None))
+
+    def test_normal_exit_still_kills_the_tree(self):
+        child = FakeChild(out=b"ok\n", code=0)
+        result, _ = self.run_fake(child=child)
+        self.assertEqual(child.kills, 1)
+        self.assertEqual(result, cmd_run.Result(0, "ok\n", "", False, False, None))
+
+    def test_a_held_pipe_cannot_outlive_the_clock_deadline(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Held:
+            def read(self, _n):
+                release.wait(5)
+                return b""
+        ticks = iter([0.0, 10_000.0, 10_000.0])
+        child = FakeChild(stdout=Held())
+        result, _ = self.run_fake(child=child, clock=lambda: next(ticks))
+        self.assertEqual(child.kills, 1)
+        self.assertTrue(result.truncated)
+
+
+class NeedsAdminTest(Base):
+    def test_runas_is_never_spawned(self):
+        for text in ("runas /user:Administrator cmd", "Start-Process powershell -Verb RunAs",
+                     "start-process notepad -verb runas", "Start-Process x -Verb 'RunAs'", "Start-Process x -Verb:RunAs",
+                     "Ru`nAs /user:x y", "ru^nas /user:x y", "echo a && RUNAS /trustlevel:0x20000 x"):
+            for shell in ("powershell", "cmd"):
+                with self.subTest(text=text, kind=shell):
+                    self.assert_refused(*self.run_fake(text, shell), "needs_admin")
+
+    def test_lookalike_words_run(self):
+        for text in ("Write-Output runaway", "echo rerunas", "echo runasx", "Start-Process notepad -Verb Open"):
+            with self.subTest(text=text):
+                result, spawn = self.run_fake(text)
+                self.assertIsNone(result.refused_reason)
+                self.assertEqual(len(spawn.calls), 1)
+
+    def test_denied_exit_is_needs_admin_with_output_kept(self):
+        for code, err in ((740, b""), (5, b""), (1, b"Access is denied.\r\n"), (1, b"Erisim".replace(b"s", b"s") + b""),
+                          (1, b"System.UnauthorizedAccessException: x"), (1, b"The requested operation requires elevation.")):
+            if err == b"Erisim":
+                err = "Eri\u015fim engellendi.".encode("utf-8")
+            with self.subTest(code=code, err=err):
+                result, _ = self.run_fake(child=FakeChild(out=b"partial", err=err, code=code))
+                self.assertEqual((result.exit_code, result.stdout, result.refused_reason), (code, "partial", "needs_admin"))
+                self.assertEqual(result.stderr, err.decode("utf-8"))
+
+    def test_other_failures_and_clean_exits_are_not_needs_admin(self):
+        for code, err in ((1, b"nope"), (2, b""), (0, b"Access is denied")):
+            with self.subTest(code=code, err=err):
+                result, _ = self.run_fake(child=FakeChild(err=err, code=code))
+                self.assertEqual((result.exit_code, result.refused_reason), (code, None))
+
+
+class NeverRaisesTest(Base):
+    def test_spawn_error_is_a_typed_refusal(self):
+        result = cmd_run.run("echo x", "cmd", self.dir, spawn=FakeSpawn(error=RuntimeError("boom")), clock=lambda: 0.0)
+        self.assertEqual(result, cmd_run.Result(None, "", "", False, False, "failed"))
+
+    def test_wait_error_still_kills_the_tree(self):
+        child = FakeChild(wait_error=RuntimeError("boom"))
+        result, _ = self.run_fake(child=child)
+        self.assertEqual((child.kills, result.refused_reason), (1, "failed"))
+
+    def test_kill_error_and_clock_error_are_typed(self):
+        self.assertEqual(self.run_fake(child=FakeChild(kill_error=OSError("x")))[0].refused_reason, "failed")
+
+        def bad_clock():
+            raise ValueError("clock")
+        self.assertEqual(self.run_fake(clock=bad_clock)[0].refused_reason, "failed")
+
+    def test_hostile_pathlike_is_typed(self):
+        class Bad(os.PathLike):
+            def __fspath__(self):
+                raise OSError("x")
+        self.assert_refused(*self.run_fake(workdir=Bad()), "failed")
+
+
+class OwnershipTest(Base):
+    """The default spawn always asks owned_process for a kill-on-close job before anything runs."""
+
+    def test_default_spawn_is_the_owned_one(self):
+        self.assertIs(cmd_run.run.__kwdefaults__["spawn"], cmd_run._spawn_owned)
+
+    def test_no_ownership_means_no_process(self):
+        with mock.patch.object(owned_process, "ownership_is_available", return_value=False), \
+                mock.patch.object(cmd_run.subprocess, "Popen") as popen:
+            result = cmd_run.run("echo x", "cmd", self.dir)
+        self.assertEqual(result.refused_reason, "ownership_unavailable")
+        popen.assert_not_called()
+
+    def _kernel(self, job=77, set_ok=1):
+        k = mock.Mock()
+        k.CreateJobObjectW.return_value = job
+        k.SetInformationJobObject.return_value = set_ok
+        return k
+
+    def test_job_failures_mean_no_process(self):
+        for kernel in (self._kernel(job=0), self._kernel(set_ok=0)):
+            with self.subTest(kernel=kernel), mock.patch.object(owned_process, "ownership_is_available", return_value=True), \
+                    mock.patch.object(owned_process, "_kernel32", kernel), \
+                    mock.patch.object(cmd_run.subprocess, "Popen") as popen:
+                result = cmd_run.run("echo x", "cmd", self.dir)
+            self.assertEqual(result.refused_reason, "ownership_failed")
+            popen.assert_not_called()
+
+    def test_popen_gets_list_argv_shell_false_cwd_and_suspended(self):
+        kernel = self._kernel()
+        with mock.patch.object(owned_process, "ownership_is_available", return_value=True), \
+                mock.patch.object(owned_process, "_kernel32", kernel), \
+                mock.patch.object(cmd_run.subprocess, "Popen", side_effect=OSError("x")) as popen:
+            result = cmd_run.run("echo x", "cmd", self.dir)
+        self.assertEqual(result.refused_reason, "spawn_failed")
+        (argv,), kw = popen.call_args
+        self.assertEqual(argv[1:], ["/c", "echo x"])
+        self.assertIs(kw["shell"], False)
+        self.assertEqual(kw["cwd"], self.dir)
+        self.assertTrue(kw["creationflags"] & owned_process._CREATE_SUSPENDED)
+        kernel.CloseHandle.assert_called_once()  # the job is released when nothing was started
+
+
+class RealPowerShellTest(Base):
+    """The one real process allowed: PowerShell "Write-Output ok" in a temp folder."""
+
+    def test_write_output_ok_inside_a_job(self):
+        if os.name != "nt":
+            return  # reason: job objects and PowerShell are Windows-only; test_parallel allows no new skip
+        real = owned_process._assign_to_job
+        with mock.patch.object(owned_process, "_assign_to_job", side_effect=real) as assign, \
+                mock.patch.object(cmd_run.subprocess, "Popen", wraps=subprocess.Popen) as popen:
+            result = cmd_run.run("Write-Output ok", "powershell", self.dir, timeout_s=60)
+        self.assertEqual((result.exit_code, result.stdout.strip(), result.refused_reason), (0, "ok", None))
+        self.assertFalse(result.truncated or result.timed_out)
+        assign.assert_called_once()
+        (argv,), kw = popen.call_args
+        self.assertEqual(argv[1:], [*PS_TAIL, "Write-Output ok"])
+        self.assertTrue(os.path.isabs(argv[0]))
+        self.assertEqual((kw["shell"], kw["cwd"]), (False, self.dir))
+
+    def test_unowned_child_never_runs(self):
+        if os.name != "nt":
+            return  # reason: as above
+        with mock.patch.object(owned_process, "_assign_to_job", return_value=False):
+            result = cmd_run.run("Write-Output ok", "powershell", self.dir, timeout_s=60)
+        self.assertEqual(result, cmd_run.Result(None, "", "", False, False, "ownership_failed"))
+
+
+if __name__ == "__main__":
+    unittest.main()
