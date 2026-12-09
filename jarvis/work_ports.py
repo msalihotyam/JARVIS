@@ -31,7 +31,7 @@ import types
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
-from jarvis import stage_git, write_scope
+from jarvis import n6_lease, stage_git, write_scope
 from jarvis.notify import NotificationCore
 from jarvis.work_checks import CheckResult, PrecheckResult, run_check as _run_check
 from jarvis.work_evidence import EvidenceReceipt
@@ -51,6 +51,8 @@ _Repo = str | os.PathLike[str]
 
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ID = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+# DRIVERLEASE1: life of the per-run driver lease; the driver never renews, the next claim does.
+_DRIVER_TTL_S = 300.0
 _BRANCH = re.compile(rf"jarvis/({_ID})/({_ID})")
 # Casefolded. These pass _ID but name git refs, update-ref's stdin verbs or Windows devices.
 _RESERVED = frozenset({
@@ -228,11 +230,14 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 needs_input: Callable[..., object], verify_cwd: Callable[[Stage], object],
                 link_rescan: Callable[[Stage], Iterable[str]],
                 run_check: Callable[..., CheckResult] = _run_check,
-                binary_targets: Iterable[str] = ()) -> types.SimpleNamespace:
+                binary_targets: Iterable[str] = (),
+                lease_dir: Path | None = None) -> types.SimpleNamespace:
     """Return the ports object jarvis.work_driver.drive expects.
 
     lease_target is the literal relative name the lease is held under, or a
     sequence of them, all claimed per step or none.
+    lease_dir (DRIVERLEASE1) adds a fenced cross-process driver lease per run at
+    <lease_dir>/<run_id>.json, taken before the targets; None keeps the old ports.
     review(stage, diff) returns a work_review.GateDecision; fixture_hash(dir)
     hashes the fixtures of a git-free export of the judged commit.
     """
@@ -240,6 +245,10 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     if (not isinstance(run_id, str) or not re.fullmatch(_ID, run_id)
             or run_id.casefold() in _RESERVED):
         raise StageError("invalid run or slice identifier")
+    if lease_dir is not None and not isinstance(lease_dir, PurePath):
+        raise StageError("lease_dir must be a path")
+    # _ID admits no '.', so the run's lease file cannot leave lease_dir.
+    driver = None if lease_dir is None else Path(lease_dir) / f"{run_id}.json"
     target = Path(target)
     notifier = NotificationCore(write=store.append_work_event, events=store.work_events)
 
@@ -263,8 +272,28 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
     if not leased:
         raise StageError("no lease target")
 
+    held: list[n6_lease.Lease] = []  # the driver lease this builder holds, at most one
+
+    def driver_claim() -> n6_lease.Lease | None:
+        if driver is None:
+            return None
+        now = clock().timestamp()
+        # A lease still held (a fenced step skipped its release) is renewed, never re-acquired.
+        got = (n6_lease.renew(driver, held[0], _DRIVER_TTL_S, now) if held
+               else n6_lease.acquire(driver, boot_id, run_id, _DRIVER_TTL_S, now))
+        held.clear()
+        if got is None:  # live elsewhere, stale, locked or unreadable: fail closed
+            raise n6_lease.Fenced(f"driver lease for {run_id} is not ours")
+        held.append(got)
+        return got
+
+    def driver_release() -> None:
+        if held:  # a stale release (lease lost to expiry) has nothing left to give back
+            n6_lease.release(driver, held.pop(), clock().timestamp())
+
     def lease_claim(step: WorkStep):
-        # All or nothing: a refused target releases the ones already taken, then re-raises.
+        # All or nothing: the driver lease first, then every target; a refusal gives back all taken.
+        driven = driver_claim()
         claims: list[dict[str, Any]] = []
         try:
             for name in leased:
@@ -273,7 +302,11 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
             for name in leased[:len(claims)]:
                 with contextlib.suppress(Exception):
                     store.release_work_lease(name, run_id, boot_id, now=clock())
+            with contextlib.suppress(Exception):
+                driver_release()
             raise
+        if driven is not None:
+            return driven
         return claims[0] if len(claims) == 1 else tuple(claims)
 
     def lease_release(step: WorkStep):
@@ -283,8 +316,18 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
                 store.release_work_lease(name, run_id, boot_id, now=clock())
             except Exception as error:  # every target is tried before the first failure surfaces
                 failure = failure or error
+        try:
+            driver_release()
+        except Exception as error:
+            failure = failure or error
         if failure is not None:
             raise failure
+
+    def lease_fenced(held_lease: n6_lease.Lease, write: Callable[[], object]) -> bool:
+        return n6_lease.fenced(driver, held_lease, clock().timestamp(), write)
+
+    def lease_check(held_lease: n6_lease.Lease) -> bool:
+        return n6_lease.check(driver, held_lease, clock().timestamp())
 
     def stage_create(step: WorkStep):
         # A resumed step reattaches to its recorded stage; a slice never gets two.
@@ -499,7 +542,9 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         task=task, budget_exhausted=budget_exhausted, verify_cwd=verify_cwd,
         needs_input=needs_input, link_rescan=link_rescan, scope_check=scope_check,
         run_checks=run_checks, regress=regress, review=review_port, evidence=evidence,
-        tree_hash=tree_hash, apply=apply, apply_intent=apply_intent, applied=applied, undo=undo)
+        tree_hash=tree_hash, apply=apply, apply_intent=apply_intent, applied=applied, undo=undo,
+        # Only a driver lease exposes the fence ports: without them the driver runs as before.
+        **({} if driver is None else {"lease_fenced": lease_fenced, "lease_check": lease_check}))
 
 
 def precheck(slice_id: str, spec_text: str, changed_files: Sequence[object], *,
