@@ -329,8 +329,11 @@ def decode_view(body):
     return data["boot"], data["version"], _view(data["view"])
 
 
+VIEW_WAITS_HEADER = "X-Face-Waits"  # TURNLANE1FIX F7: a window that reads "waiting" sends it as "1"
+
+
 @_public
-def encode_view(boot, version, view):
+def encode_view(boot, version, view, waits=True):
     """Canonical view envelope; WireError("too_large") past MAX_VIEW_BYTES (server answers 500)."""
     _check(type(view) is port.ViewModel and type(view.rows) is tuple and type(view.open_cards) is frozenset, "view")
     _check(all(type(r) is port.Row and type(r.chips) is tuple and type(r.failed) is bool for r in view.rows), "view")
@@ -360,8 +363,12 @@ def encode_view(boot, version, view):
         data["proposals"] = [dict(p) for p in view.proposals]  # REMAININGADD1: omitted when empty
     data["rows"] = [_row_data(r) for r in view.rows]
     data["open_cards"] = sorted(view.open_cards)
+    if not waits:
+        data.pop("waiting", None)  # TURNLANE1FIX F7: only a window that sends VIEW_WAITS_HEADER reads the field
     out = _dumps({"wire": WIRE, "boot": boot, "version": version, "view": data})
-    _check(decode_view(out) == (boot, version, view), "view")  # the server never sends what a window refuses
+    back = decode_view(out)  # the server never sends what a window refuses
+    _check(back[:2] == (boot, version) and all(
+        getattr(back[2], n) == getattr(view, n) for n in port.ViewModel.__slots__ if waits or n != "waiting"), "view")
     return out
 
 

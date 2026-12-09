@@ -33,6 +33,11 @@ def until(pred, rounds=2000):
     return False
 
 
+def waits(raw):
+    """TURNLANE1FIX F7: a request from a window that reads the waiting field."""
+    return raw.replace(b"\r\n", b"\r\n" + wire.VIEW_WAITS_HEADER.encode() + b": 1\r\n", 1)
+
+
 def text(value):
     return {"name": "send_text", "text": value}
 
@@ -328,15 +333,20 @@ class HostSetupTests(unittest.TestCase):
             return status, wire.decode_command_response(body, send_text=True)[0]
 
         def remote_waiting():
-            status, body = ask(req("GET", "/view?since=0", key=paired.key))
+            status, body = ask(waits(req("GET", "/view?since=0", key=paired.key)))
             return wire.decode_view(body)[2].waiting if status == 200 else None
+
+        def remote_data(header):
+            raw = req("GET", "/view?since=0", key=paired.key)
+            status, body = ask(waits(raw) if header else raw)
+            return json.loads(body)["view"] if status == 200 else None
 
         def remote_version():
             status, body = ask(req("GET", "/view?since=0", key=paired.key))
             return wire.decode_view(body)[1] if status == 200 else None
 
         return NS(host=host, brain=brain, gate=gate, remote=remote, remote_waiting=remote_waiting,
-                  remote_version=remote_version,
+                  remote_version=remote_version, remote_data=remote_data,
                   local=lambda value: host._service.send(text(value), device=port.LOCAL_DEVICE),
                   local_waiting=lambda: host._service.view(port.LOCAL_DEVICE).waiting)
 
@@ -555,7 +565,7 @@ class HostLaneTests(unittest.TestCase):
         core = run.host._service._inner._writer
         self.phone(run, "tg.9")
         self.assertTrue(until(lambda: len(run.brain.asked) == 1))
-        before = run.remote_version()
+        before, rows = run.remote_version(), len(run.remote_data(True)["rows"])
         started = time.monotonic()
         self.assertIs(type(run.local("k1")), Command)
         self.assertLess(time.monotonic() - started, 1.0)  # typed send returns within 1 s
@@ -566,12 +576,105 @@ class HostLaneTests(unittest.TestCase):
 
         self.assertTrue(until(lambda: len(typed()) == 1 and "in:pc:tg.10" in core.lines))  # taken and logged
         self.assertTrue(until(lambda: run.remote_version() > before and run.remote_waiting() == 1))  # feed moves
+        self.assertGreater(len(run.remote_data(True)["rows"]), rows)  # TURNLANE1FIX F6: a board field, gate closed
         self.assertEqual(len(run.brain.asked), 1)
         run.gate.set()
         ids = ["tg.9", typed()[0][6:], "tg.10"]
         self.assertTrue(until(lambda: all("reply:" + i in core.lines for i in ids)))
         self.assertEqual(len(run.brain.asked), 3)  # exactly one ask per turn
         self.assertEqual([next(n for n, a in enumerate(run.brain.asked) if i in a) for i in ids], [0, 1, 2])
+
+
+    def test_f7_waiting_reaches_only_a_window_that_asks_for_it(self):
+        run = self.build()
+        self.phone(run, "tg.9")
+        self.assertTrue(until(lambda: len(run.brain.asked) == 1))
+        self.assertIs(type(run.local("w1")), Command)
+        self.assertTrue(until(lambda: run.remote_waiting() == 1))
+        data = run.remote_data(False)
+        self.assertNotIn("waiting", data)
+        self.assertLessEqual(set(data), set(port.ViewModel.__slots__) - {"waiting"})  # the pre-update strict check
+        self.assertEqual(run.remote_data(True)["waiting"], 1)
+
+
+class Rec(threading.Event):
+    """Records the worker's wait timeouts and the threads that set the wake."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits, self.setters = [], []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        return super().wait(timeout)
+
+    def set(self):
+        self.setters.append(threading.current_thread().name)
+        super().set()
+
+
+class TurnLaneFixTests(Case):
+    """TURNLANE1FIX: lane wake, paced polling, intake past handed items, lane-head count, one stop deadline."""
+
+    def test_f1_unanswered_turn_does_not_wake_the_worker(self):
+        svc, _inbox, _brain, _gate = self.service()
+        calls = []
+        svc._writer._answer = lambda *a: calls.append(a)  # the turn ends without its reply line
+        wake = svc._wake = Rec()
+        svc.send(text("a"))
+        self.assertTrue(until(lambda: len(calls) >= 2))
+        self.assertNotIn("face-turn-lane", wake.setters)
+
+    def test_f2_only_handed_items_keep_the_idle_pace(self):
+        svc, _inbox, brain, _gate = self.service()
+        wake = svc._wake = Rec()
+        svc.send(text("a"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1))
+        start = len(wake.waits)
+        self.assertTrue(until(lambda: len(wake.waits) >= start + 3, rounds=600))
+        self.assertEqual(wake.waits[start + 1:start + 3], [ls.IDLE_SECONDS] * 2)
+
+    def test_f3_a_later_item_is_logged_past_the_handed_share(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        gate, inbox = threading.Event(), Recorded()
+        brain = Brain(gate)
+        svc = LocalService(inbox, KeyedFile(Path(tmp.name) / "log.jsonl"), brain, Tick(), max_pc=1)
+        self.addCleanup(svc.stop)
+        self.addCleanup(gate.set)
+        svc.send(text("a"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1))
+        svc.send(text("b"))
+        later = "in:pc:" + inbox.puts[-1]["id"]
+        self.assertTrue(until(lambda: later in svc._writer.lines, rounds=300))
+        self.assertEqual(len(brain.entries), 1)
+
+    def test_f4_lane_held_phone_turn_counts_every_typed_send(self):
+        svc, inbox, _brain, _gate = self.service()
+        held, release, real = threading.Event(), threading.Event(), svc._writer.turn
+
+        def turn(key):
+            held.set()
+            release.wait(30)
+            return real(key)
+
+        svc._writer.turn = turn
+        self.addCleanup(release.set)  # runs first
+        inbox.put({"id": "tg.1", "kind": "text", "text": "telefon"})
+        self.assertTrue(held.wait(30))
+        got = [svc.send(text(f"t{i}")) for i in range(4)]
+        self.assertEqual([type(g) for g in got[:3]], [Command] * 3)
+        self.assertEqual(got[3], Refusal("busy"))
+
+    def test_f5_stop_spends_one_deadline(self):
+        svc, _inbox, _brain, gate = self.service()
+        gate.set()
+        ticks, got, lane = [10.0, 11.5], [], svc._lane
+        svc._monotonic = lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]
+        svc._lane = NS(join=lambda t=None: got.append(t) or lane.join(5), is_alive=lane.is_alive)
+        self.assertEqual(svc.stop(2.0), "stopped")
+        self.assertIn(0.5, got)
+        self.assertNotIn(2.0, got)
 
 
 class OldDecoderTests(unittest.TestCase):

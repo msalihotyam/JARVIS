@@ -43,6 +43,7 @@ class Core:
         self.lines, self.held, self.left, self.now = {}, set(), 0, 0
         self.pending = {}  # reply key -> answer line not yet in the log (in-process only)
         self.lane, self.handed = lane, {}  # in key -> (stored, end, handle) handed to the lane, not yet done
+        self.fresh = 0  # TURNLANE1FIX F2: items the last take saw that were not already handed
         if lane is not None and lock is None:
             raise ValueError("a lane needs its lock")
         self.lock = _Inline() if lane is None else lock  # a threading.Lock from the caller with a lane
@@ -83,17 +84,21 @@ class Core:
             return self._step()
 
     def turn(self, key):
-        """TURNLANE1: the lane's half of _item for one handed key; the caller holds self.lock."""
+        """TURNLANE1: the lane's half of _item for one handed key; the caller holds self.lock.
+
+        True when the turn ends with its reply line (TURNLANE1FIX F1).
+        """
         got = self.handed.get(key)
         if got is None:
-            return
-        stored, end, handle = got
+            return False
+        stored, end, _handle = got
         self.left = self.cfg.budget
         try:
             if end not in self.lines:
                 self._answer(stored, end)
             if end in self.lines:
-                self._call(self.p.inbox.ack, handle)
+                self._call(self.p.inbox.ack, self.handed[key][2])  # the newest take's handle (F3)
+            return end in self.lines
         finally:
             del self.handed[key]  # not answered: a later step hands it again (pending / held rules, no re-ask)
 
@@ -110,10 +115,18 @@ class Core:
                     self.held.discard(key)
                 elif self._lookup(key) is ABSENT:
                     self.held.discard(key)
-            items = self._call(self.p.inbox.take, self.cfg.max_pc)
+            self.fresh = 0
+            # TURNLANE1FIX F3: handed items stay in the inbox until acked; room past them for max_pc new ones
+            room = self.cfg.max_pc + sum(1 for _ in self.handed)  # a count of own keys, not a record shape check
+            items = self._call(self.p.inbox.take, room)
             if items is not UNKNOWN and items is not NO_BUDGET:
                 for item in items:
-                    self._item(item)
+                    key = "in:pc:" + item.item_id
+                    if key in self.handed:
+                        self.handed[key] = (*self.handed[key][:2], item.handle)  # a take renews the handles
+                    elif self.fresh < self.cfg.max_pc:
+                        self.fresh += 1
+                        self._item(item)
         self.pending = {k: v for k, v in self.pending.items() if k not in self.lines}
         model = self.model()
         self._call(self.p.view.publish, model, need=1)

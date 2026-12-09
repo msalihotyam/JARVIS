@@ -278,7 +278,7 @@ class RemoteService:
     def _fetch(self, key):
         with self._lock:
             query = "since=%d" % self._version + ("&boot=" + self._boot if self._boot is not None else "")
-        status, data = self._call("GET", "/view", None, {}, wire.MAX_VIEW_BYTES, VIEW_TIMEOUT, key, query)
+        status, data = self._call("GET", "/view", None, {wire.VIEW_WAITS_HEADER: "1"}, wire.MAX_VIEW_BYTES, VIEW_TIMEOUT, key, query)
         if status == wire.STATUS_NO_CHANGE:
             return False
         if status == wire.STATUS_UNAUTHORIZED:

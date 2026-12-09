@@ -390,6 +390,7 @@ class LocalService:
         if cfg.refused:
             raise ValueError("bad max_pc / budget")
         self._turns, self._lane = queue.Queue(), None
+        self._monotonic = time.monotonic  # TURNLANE1FIX F5: stop()'s one deadline; tests inject it
         self._core = start(wrap(_Taking(self), log, _Thinking(self), _Sink(self), clock), cfg,
                            self._turns.put if TURN_LANE else None, threading.Lock() if TURN_LANE else None)
         self._writer = self._core  # TURNLANE1: the one log writer; its lock serialises worker and lane
@@ -1008,9 +1009,10 @@ class LocalService:
             self._rebuild()  # the link is "unknown" from now on
         self._wake.set()
         self._turns.put(None)
+        end = None if timeout is None else self._monotonic() + timeout  # TURNLANE1FIX F5: one deadline for both
         self._thread.join(timeout)
         if self._lane is not None:
-            self._lane.join(timeout)
+            self._lane.join(None if end is None else max(0.0, end - self._monotonic()))
         alive = self._thread.is_alive() or (self._lane is not None and self._lane.is_alive())
         return "still_running" if alive else "stopped"
 
@@ -1020,18 +1022,24 @@ class LocalService:
             key = self._turns.get()
             if key is None or self._stop.is_set():
                 break
+            done = False
             try:
                 with self._writer.lock:
-                    self._writer.turn(key)
+                    done = self._writer.turn(key)
             except Exception as exc:
                 self._count("errors", exc)
-            self._wake.set()  # the worker publishes the answer and takes the next item now
+            if done:  # TURNLANE1FIX F1: an unanswered turn keeps the worker's paced wait
+                self._wake.set()  # the worker publishes the answer and takes the next item now
 
     def _waiting(self):
         """TURNLANE1 F1: typed turns waiting; the one being asked counts only when it is typed and still queued."""
         running = self._running
         if running is not None and running[1] != "typed":
             return len(self._queued)
+        if running is None:  # TURNLANE1FIX F4: the lane queue's head, held before its ask starts
+            head = next(iter(list(self._writer.handed)), None)
+            if head is not None and head[6:] not in self._queued:
+                return len(self._queued)
         return max(0, len(self._queued) - 1)
 
     def _run(self):
@@ -1048,7 +1056,7 @@ class LocalService:
                     failed = True
                 if self._stop.is_set():
                     break
-                self._wake.wait(BACKOFF_SECONDS if failed else POLL_SECONDS if self._took else IDLE_SECONDS)
+                self._wake.wait(BACKOFF_SECONDS if failed else POLL_SECONDS if self._writer.fresh else IDLE_SECONDS)
         finally:
             if self._lane is not None:  # TURNLANE1: the instance lock is held until the asked turn is done
                 self._turns.put(None)
@@ -1185,7 +1193,7 @@ def _job_source(jobs):
 
 
 class _Taking:
-    """Raw inbox for the boundary: remembers how many items the last take saw."""
+    """Raw inbox for the boundary."""
 
     def __init__(self, service):
         self._s = service
