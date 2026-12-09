@@ -282,6 +282,7 @@ def _jarvis_sites():
 
 
 PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touches the offset store
+    ("jarvis/brain_runtime.py", "_run", ".save", "brain_usage"),
     ("jarvis/conversation.py", "flush", ".save", "self"),
     ("jarvis/face/capture.py", "qt_grab_screen", ".save", "QGuiApplication.primaryScreen().grabWindow(0)"),
     ("jarvis/face/connect.py", "pair", ".save", "store"),

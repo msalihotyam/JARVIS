@@ -21,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-from jarvis import brain_port, brain_record, brain_session, brain_turn_manifest, owned_process
+from jarvis import brain_port, brain_record, brain_session, brain_turn_manifest, brain_usage, owned_process
 
 MODEL = "claude-fable-5-2"
 EFFORT = "high"
@@ -194,13 +194,16 @@ def adapter(config, service_root, attachments=None):
                 cancelled = live["cancelled"]
                 live["proc"], live["cancelled"] = None, False
             _close_job(job)  # once per call: ends whatever the CLI left running
+        done = not cancelled and type(out) is bytes
+        text = _result(out, command.max_output_bytes) if done and type(proc.returncode) is int \
+            and proc.returncode == 0 else None
+        # BRAINUSAGE1: one int-only line per run that reached the CLI; never raises. K27: no CLI JSON on disk.
+        brain_usage.save(service_root, _usage(out, command.max_output_bytes) if done else (-1, -1, -1, -1),
+                         len(stdin.decode("utf-8")), text is not None)
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         if out is _TIMED_OUT:
             raise TimeoutError("brain call ran past its time limit")
-        if type(proc.returncode) is not int or proc.returncode != 0 or type(out) is not bytes:
-            return _FAILED
-        text = _result(out, command.max_output_bytes)
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
         return _FAILED if text is None else (0, text, None, _needs_you(record, runner.counts), out)
 
@@ -366,9 +369,9 @@ def _needs_you(record, counts):
     return any(r["tool"] == PROPOSE and r["outcome"] == "ok" for r in records)
 
 
-def _result(out, limit):
-    """The result text as UTF-8 bytes, or None. Mirrors the session's reply parser (brain_session.py:286-300)."""
-    if len(out) > limit:
+def _last_result(out, limit):
+    """The last {"type": "result"} event of the stdout as a dict, or None."""
+    if type(out) is not bytes or len(out) > limit:
         return None
     try:
         text = out.decode("utf-8")
@@ -379,16 +382,37 @@ def _result(out, limit):
             payload = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(payload, dict) or payload.get("type") != "result":
-            continue
-        result = payload.get("result")
-        if payload.get("is_error") is not False or type(result) is not str:
-            return None
-        try:
-            return result.encode("utf-8")
-        except UnicodeEncodeError:  # a lone surrogate from a \ud800 escape
-            return None
+        if isinstance(payload, dict) and payload.get("type") == "result":
+            return payload
     return None
+
+
+def _result(out, limit):
+    """The result text as UTF-8 bytes, or None. Mirrors the session's reply parser (brain_session.py:286-300)."""
+    payload = _last_result(out, limit)
+    if payload is None:
+        return None
+    result = payload.get("result")
+    if payload.get("is_error") is not False or type(result) is not str:
+        return None
+    try:
+        return result.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate from a \ud800 escape
+        return None
+
+
+#: BRAINUSAGE1: the result event's usage keys, in brain_usage's (in, out, cache_w, cache_r) order.
+#: Same names as the existing parsers: app.py:3820-3822, intent.py:913, connectors/claude_code.py:1935.
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _usage(out, limit):
+    """The four token counts as ints; a missing, non-int, bool or negative one is -1, never guessed."""
+    payload = _last_result(out, limit)
+    usage = payload.get("usage") if payload is not None else None
+    if not isinstance(usage, dict):
+        usage = {}
+    return tuple(v if type(v) is int and v >= 0 else -1 for v in (usage.get(k) for k in USAGE_KEYS))
 
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,

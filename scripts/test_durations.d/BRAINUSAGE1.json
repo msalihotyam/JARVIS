@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_usage.AskLineTest": 1.1,
+  "tests.test_brain_usage.ReportTest": 1.0,
+  "tests.test_brain_usage.WriterTest": 1.0
+ }
+}

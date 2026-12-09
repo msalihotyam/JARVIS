@@ -1,0 +1,293 @@
+"""BRAINUSAGE1: the per-ask usage line (jarvis/brain_usage.py) and its report (scripts/brain_usage_report.py).
+
+No real CLI, model or network: asks go through the fake Popen of tests.test_brain_runtime. Every file lives in a
+TEMP folder; the clock is injected.
+"""
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from jarvis import brain_usage as bu
+from scripts import brain_usage_report as report
+from tests import adversarial
+from tests import test_brain_runtime as rt
+
+NOW = 1_700_000_000.75  # 2023-11-14T22:13:20Z
+LINES = re.compile(rb'(\{"t":-?\d+,"in":-?\d+,"out":-?\d+,"cache_w":-?\d+,"cache_r":-?\d+,'
+                   rb'"packet_chars":-?\d+,"ok":(?:true|false)\}\n)+')
+USAGE = {"input_tokens": 12, "output_tokens": 34, "cache_creation_input_tokens": 56, "cache_read_input_tokens": 78}
+NONE = {"in": -1, "out": -1, "cache_w": -1, "cache_r": -1}
+
+
+def fixed_clock():
+    return mock.patch.object(bu, "time", SimpleNamespace(time=lambda: NOW))
+
+
+def read_lines(path):
+    data = Path(path).read_bytes()
+    assert LINES.fullmatch(data), data[:200]
+    return [json.loads(raw) for raw in data.splitlines()]
+
+
+class AskLineTest(rt.Base):
+    """The line written by a real build_port ask against the fake CLI."""
+
+    def setUp(self):
+        super().setUp()
+        clock = fixed_clock()
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.usage = self.home / "talk" / "state" / "brain_usage.jsonl"
+
+    def ask(self, outcome=None):
+        if outcome is not None:
+            self.outcome = outcome
+        return self.port().ask(rt.PACKET)
+
+    def packet_chars(self):
+        return len(json.loads(self.calls[-1][1]["input"])["message"]["content"])
+
+    def test_usage_ints_written_exactly(self):
+        reply = self.ask((0, b'{"type":"system"}\n' + rt.result_line(usage=USAGE) + b"\n"))
+        self.assertEqual(reply.text, "cevap")
+        self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, "in": 12, "out": 34, "cache_w": 56,
+                                                   "cache_r": 78, "packet_chars": self.packet_chars(), "ok": True}])
+
+    def test_usage_absent_gives_minus_one_and_same_reply(self):
+        reply = self.ask()
+        self.assertEqual(reply.text, "cevap")
+        self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, **NONE,
+                                                   "packet_chars": self.packet_chars(), "ok": True}])
+
+    def test_hostile_usage_values_give_minus_one(self):
+        def check(value):
+            reply = self.ask((0, rt.result_line(usage={k: value for k in USAGE})))
+            self.assertEqual(reply.text, "cevap")
+            self.assertEqual({k: read_lines(self.usage)[-1][k] for k in NONE}, NONE)
+        adversarial.each(self, adversarial.HOSTILE_NUMBERS + (-5, 2**63), check)
+        self.ask((0, rt.result_line(usage="12")))
+        self.assertEqual({k: read_lines(self.usage)[-1][k] for k in NONE}, NONE)
+
+    def test_write_oserror_still_returns_the_reply(self):
+        with mock.patch("jarvis.brain_usage.open", side_effect=OSError("disk full"), create=True):
+            reply = self.ask((0, rt.result_line(usage=USAGE)))
+        self.assertEqual(reply.text, "cevap")
+        self.assertFalse(self.usage.exists())
+
+    def test_canary_line_holds_no_text(self):
+        def check(text):
+            self.ask((0, rt.result_line("REPLY-SENTINEL " + text, usage=USAGE, model="MODEL-SENTINEL")))
+            data = self.usage.read_bytes()
+            self.assertTrue(LINES.fullmatch(data))
+            for sentinel in (b"PACKET-SENTINEL", b"REPLY-SENTINEL", b"MODEL-SENTINEL", b"sess-1", b"tok-SENTINEL",
+                             rt.STDERR, str(self.home).encode("utf-8"), b"\\u"):
+                self.assertNotIn(sentinel, data)
+        # Lone surrogates cannot reach a real CLI stdout (bytes); every other hostile text is used.
+        adversarial.each(self, [t for t in adversarial.HOSTILE_TEXT
+                                if not any(0xD800 <= ord(c) <= 0xDFFF for c in t)], check)
+
+    def test_failed_exit_writes_ok_false(self):
+        self.ask((2, rt.result_line(usage=USAGE)))
+        row = read_lines(self.usage)[-1]
+        self.assertEqual((row["in"], row["out"], row["ok"]), (12, 34, False))
+
+    def test_timeout_and_cancel_write_minus_one_ok_false(self):
+        self.ask(subprocess.TimeoutExpired(["claude"], 5))
+        port = self.port()
+        self.during = lambda: port._runner.cancel()
+        self.outcome = (0, rt.result_line(usage=USAGE))
+        port.ask(rt.PACKET)
+        rows = read_lines(self.usage)
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual(({k: row[k] for k in NONE}, row["ok"]), (NONE, False))
+
+    def test_argv_and_stdin_same_with_or_without_the_line(self):
+        with mock.patch.object(bu, "save", return_value=False):
+            self.ask((0, rt.result_line(usage=USAGE)))
+        self.ask()
+        (argv_a, kw_a), (argv_b, kw_b) = self.calls
+        record = re.compile(r"[0-9a-f]{32}\.jsonl")  # each ask gets a fresh record name
+        self.assertEqual((record.sub("R", str(argv_a)), kw_a["input"]), (record.sub("R", str(argv_b)), kw_b["input"]))
+        self.assertEqual(len(read_lines(self.usage)), 1)
+
+
+class WriterTest(unittest.TestCase):
+    """bu.save on its own, in a TEMP service root."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.path = self.root.joinpath(*bu.PATH)
+
+    def write(self, counts=(1, 2, 3, 4), chars=9, ok=True):
+        return bu.save(self.root, counts, chars, ok, clock=lambda: NOW)
+
+    def test_hostile_inputs_never_raise_and_stay_ints(self):
+        def check(value):
+            self.assertTrue(bu.save(self.root, (value,) * 4, value, value, clock=lambda: value))
+            row = read_lines(self.path)[-1]
+            self.assertIn(row["t"], (-1, 0))  # -0.0 is a zero clock, everything else is refused
+            self.assertEqual({k: row[k] for k in (*NONE, "packet_chars", "ok")},
+                             {**NONE, "packet_chars": -1, "ok": value is True})
+        adversarial.each(self, adversarial.HOSTILE_NUMBERS, check)
+        self.assertTrue(bu.save(self.root, "not a tuple", 3, True, clock=lambda: NOW))
+        self.assertEqual({k: read_lines(self.path)[-1][k] for k in NONE}, NONE)
+
+    def test_below_cap_appends_without_trim(self):
+        self.write()
+        self.write()
+        self.assertEqual(len(read_lines(self.path)), 2)
+
+    def test_cap_keeps_newest_half_and_drops_torn_line(self):
+        self.write()
+        body = b"".join(bu.line((i, 0, 0, 0), 1, True, NOW) for i in range(1000))
+        os.truncate(self.path, bu.CAP_BYTES - len(body))  # sparse-style zero fill up to the cap
+        with open(self.path, "ab") as f:
+            f.write(body)
+        self.assertGreaterEqual(self.path.stat().st_size, bu.CAP_BYTES)
+        self.assertTrue(self.write(counts=(7, 7, 7, 7)))
+        data = self.path.read_bytes()
+        self.assertLessEqual(len(data), bu.KEEP_BYTES + 200)
+        rows = read_lines(self.path)
+        self.assertEqual([r["in"] for r in rows], list(range(1, 1000)) + [7])  # line 0 shared the torn zero run
+        self.assertFalse(self.path.with_name(self.path.name + ".part").exists())
+
+    def test_cap_tail_without_newline_starts_empty(self):
+        self.write()
+        os.truncate(self.path, bu.CAP_BYTES + 10)
+        self.assertTrue(self.write(counts=(5, 5, 5, 5)))
+        self.assertEqual([r["in"] for r in read_lines(self.path)], [5])
+
+    def test_non_regular_usage_or_part_is_refused(self):
+        self.path.mkdir(parents=True)
+        self.assertFalse(self.write())
+        self.path.rmdir()
+        self.write()
+        os.truncate(self.path, bu.CAP_BYTES)
+        self.path.with_name(self.path.name + ".part").mkdir()
+        self.assertFalse(self.write())
+        self.assertEqual(self.path.stat().st_size, bu.CAP_BYTES)  # untouched
+
+    def test_link_usage_file_is_refused(self):
+        target = self.root / "elsewhere.jsonl"
+        target.write_bytes(b"")
+        self.path.parent.mkdir(parents=True)
+        try:
+            os.symlink(target, self.path)
+        except OSError as e:
+            self.skipTest(f"symlink not permitted here: {type(e).__name__}")
+        self.assertFalse(self.write())
+        self.assertEqual(target.read_bytes(), b"")
+        self.path.unlink()  # now a capped real file with a linked .part: the trim must not write through the link
+        self.path.write_bytes(b"x\n" * (bu.CAP_BYTES // 2))
+        os.symlink(target, self.path.with_name(self.path.name + ".part"))
+        self.assertFalse(self.write())
+        self.assertEqual(target.read_bytes(), b"")
+
+    def test_concurrent_appends_across_a_trim_keep_every_line(self):
+        """GERÇEK KURULUMLAR race: 8 threads write while the first write trims a capped file."""
+        self.write()
+        os.truncate(self.path, bu.CAP_BYTES)
+        start = threading.Barrier(8)
+
+        def worker(n):
+            start.wait()
+            for i in range(25):
+                bu.save(self.root, (n, i, 0, 0), 1, True, clock=lambda: NOW)
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        rows = read_lines(self.path)
+        self.assertEqual(sorted((r["in"], r["out"]) for r in rows), [(n, i) for n in range(8) for i in range(25)])
+
+
+class ReportTest(unittest.TestCase):
+    """scripts/brain_usage_report.py on TEMP files."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name).resolve() / "brain_usage.jsonl"
+
+    def put(self, rows):
+        self.path.write_bytes(b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n" for r in rows))
+
+    def run_main(self):
+        err = io.StringIO()
+        with adversarial.narrow_stdout() as out, contextlib.redirect_stderr(err):
+            code = report.main([str(self.path)])
+            out.flush()
+            text = out.buffer.getvalue().decode("cp1252")
+        return code, text, err.getvalue()
+
+    def row(self, t=1_700_000_000, i=0, o=0, w=0, r=0, ok=True):
+        return {"t": t, "in": i, "out": o, "cache_w": w, "cache_r": r, "packet_chars": 5, "ok": ok}
+
+    def test_medians_p90_share_and_weight(self):
+        self.put([self.row(i=100, o=10), self.row(i=200, o=20), self.row(i=300, o=30, ok=False),
+                  self.row(i=400, o=40), self.row(i=1000, o=50, r=1000), self.row(t=-1, i=-1, o=-1, w=-1, r=-1)])
+        code, text, err = self.run_main()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(text.splitlines(), [
+            "2023-11-14 asks=5 ok=4 in_median=300 in_p90=1000 cache_r_share=0.333 out_median=30 weight_median=450",
+            "unknown asks=1 ok=1 in_median=- in_p90=- cache_r_share=- out_median=- weight_median=-",
+            report.FORMULA])
+
+    def assert_refused(self, why):
+        code, text, err = self.run_main()
+        self.assertEqual((code, text), (1, ""))
+        self.assertIn(why, err)
+
+    def test_non_int_fields_are_refused(self):
+        def check(value):
+            self.put([self.row(), {**self.row(), "in": value}])
+            self.assert_refused("line 2")
+        adversarial.each(self, adversarial.HOSTILE_NUMBERS + (-2, 1.0), check)
+        self.put([{**self.row(), "ok": 1}])
+        self.assert_refused("line 1")
+        self.put([{**self.row(), "text": "x"}])
+        self.assert_refused("keys")
+
+    def test_oversized_non_ascii_missing_and_folder_are_refused(self):
+        self.put([self.row()])
+        os.truncate(self.path, report.MAX_BYTES + 1)
+        self.assert_refused("file is")  # refused by the stat, before any read
+        real = os.lstat(self.path)  # a stat that lies (the file grew after it): the bounded read still refuses
+        with mock.patch.object(report, "os", SimpleNamespace(lstat=lambda p: SimpleNamespace(st_mode=real.st_mode, st_size=10))):
+            self.assert_refused("grew")
+        self.path.write_bytes('{"t":"ç"}\n'.encode("utf-8"))
+        self.assert_refused("ASCII")
+        self.path.unlink()
+        self.assert_refused("cannot stat")
+        self.path.mkdir()
+        self.assert_refused("not a regular file")
+
+    def test_link_is_refused(self):
+        target = self.path.with_name("target.jsonl")
+        target.write_bytes(json.dumps(self.row()).encode() + b"\n")
+        try:
+            os.symlink(target, self.path)
+        except OSError as e:
+            self.skipTest(f"symlink not permitted here: {type(e).__name__}")
+        self.assert_refused("link")
+
+    def test_wrong_argument_count(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(report.main([]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,113 @@
+"""BRAINUSAGE1 F2: per-day summary of a brain usage file (jarvis/brain_usage.py writes it).
+
+    python scripts/brain_usage_report.py <path to talk/state/brain_usage.jsonl>
+
+Reads only the named file. Refuses a link or any non-regular file, a file over MAX_BYTES (checked before
+reading), bytes that are not ASCII, and any line that is not exactly the seven keys with int counts and a bool ok.
+A count of -1 (not reported by the CLI) is left out of that column's statistics.
+
+Per UTC day: asks, median and p90 (nearest rank) of in, cache_r share, median out and the median per-ask
+quota weight. Formula, in input-token equivalents, with the public API price ratios as the estimate:
+    weight = in + 1.25 * cache_w + 0.1 * cache_r + 5 * out
+    cache_r share = sum(cache_r) / sum(in + cache_w + cache_r)
+"""
+import datetime
+import json
+import math
+import os
+import stat
+import statistics
+import sys
+
+MAX_BYTES = 4_000_000  # twice the writer's 2 MB cap
+MAX_COUNT = 2**63 - 1  # the writer writes -1 for anything larger
+KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok")
+FORMULA = "weight = in + 1.25*cache_w + 0.1*cache_r + 5*out (input-token equivalents)"
+
+
+def load(path):
+    """(rows, None) or (None, reason). Never raises."""
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        return None, f"cannot stat: {type(e).__name__}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "not a regular file (link or other)"
+    if st.st_size > MAX_BYTES:
+        return None, f"file is {st.st_size} bytes, over {MAX_BYTES}"
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_BYTES + 1)
+    except OSError as e:
+        return None, f"cannot read: {type(e).__name__}"
+    if len(data) > MAX_BYTES:
+        return None, f"file grew over {MAX_BYTES} bytes"
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None, "not ASCII"
+    rows = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        if raw == "":
+            continue
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None, f"line {number}: not JSON"
+        if not isinstance(row, dict) or tuple(row) != KEYS:
+            return None, f"line {number}: keys are not exactly {', '.join(KEYS)}"
+        if any(type(row[k]) is not int or not -1 <= row[k] <= MAX_COUNT for k in KEYS[:-1]) or type(row["ok"]) is not bool:
+            return None, f"line {number}: a count is not an int in -1..2**63-1 or ok is not a bool"
+        rows.append(row)
+    return rows, None
+
+
+def _p90(values):
+    return sorted(values)[math.ceil(0.9 * len(values)) - 1]
+
+
+def _num(value):
+    return "-" if value is None else (f"{value:g}" if isinstance(value, float) else str(value))
+
+
+def summarize(rows):
+    """One text line per UTC day, oldest first."""
+    days = {}
+    for row in rows:
+        day = "unknown" if row["t"] < 0 else \
+            datetime.datetime.fromtimestamp(row["t"], datetime.timezone.utc).date().isoformat()
+        days.setdefault(day, []).append(row)
+    out = []
+    for day in sorted(days):
+        group = days[day]
+        ins = [r["in"] for r in group if r["in"] >= 0]
+        outs = [r["out"] for r in group if r["out"] >= 0]
+        full = [r for r in group if min(r["in"], r["out"], r["cache_w"], r["cache_r"]) >= 0]
+        prompt = sum(r["in"] + r["cache_w"] + r["cache_r"] for r in full)
+        share = round(sum(r["cache_r"] for r in full) / prompt, 3) if prompt else None
+        weights = [r["in"] + 1.25 * r["cache_w"] + 0.1 * r["cache_r"] + 5 * r["out"] for r in full]
+        out.append(f"{day} asks={len(group)} ok={sum(r['ok'] for r in group)}"
+                   f" in_median={_num(statistics.median(ins) if ins else None)}"
+                   f" in_p90={_num(_p90(ins) if ins else None)} cache_r_share={_num(share)}"
+                   f" out_median={_num(statistics.median(outs) if outs else None)}"
+                   f" weight_median={_num(round(statistics.median(weights), 1) if weights else None)}")
+    return out
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1:
+        print("usage: brain_usage_report.py <brain_usage.jsonl>", file=sys.stderr)
+        return 2
+    rows, reason = load(argv[0])
+    if rows is None:
+        print(f"refused: {reason}", file=sys.stderr)
+        return 1
+    for text in summarize(rows):
+        print(text)
+    print(FORMULA)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

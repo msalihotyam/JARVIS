@@ -1092,7 +1092,7 @@ class GuardTest(unittest.TestCase):
 
     def test_static_guard_gains_only_the_owned_process_module(self):
         before = {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
-                  "jarvis.brain_turn_manifest",
+                  "jarvis.brain_turn_manifest", "jarvis.brain_usage",
                   "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"}
         self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")) - {"jarvis.owned_process"}, before)
         for name in ("test_only_write_is_the_records_folder", "test_reads_only_the_record_never_the_proposal_box",
@@ -1221,7 +1221,7 @@ class StaticTest(unittest.TestCase):
         # BRAINJOB1 reuses jarvis.owned_process for the kill-on-close job (spec acceptance 1).
         self.assertEqual(_dependencies(SOURCE.read_text(encoding="utf-8")),
                          {"jarvis.brain_port", "jarvis.brain_record", "jarvis.brain_session", "jarvis.brain_serve",
-                          "jarvis.brain_turn_manifest", "jarvis.owned_process",
+                          "jarvis.brain_turn_manifest", "jarvis.brain_usage", "jarvis.owned_process",
                           "exe:taskkill.exe", "dll:kernel32", "which:CLI", "run:list(command.argv)", "run:taskkill"})
 
     def test_dependency_scan_catches_every_spelling(self):
