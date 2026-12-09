@@ -6,10 +6,14 @@ processes. Fake clock only; every path lives under tempfile.mkdtemp.
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -82,6 +86,49 @@ class IsolationTests(DriverLeaseBase):
         source = Path(work_ports.__file__).read_text(encoding="utf-8").upper()
         for banned in ("CREATE TABLE", "ALTER ", "SUBPROCESS", "TIME.TIME", "DATETIME.NOW"):
             self.assertNotIn(banned, source)
+
+    # DRIVERLEASE1-PS F2: every part of "no subprocess, network, model call or wall clock" is named here.
+    def test_the_lease_cycle_makes_no_subprocess_network_model_or_wall_clock_call(self):
+        refuse = mock.Mock(side_effect=AssertionError("outside call"))
+        patches = [(subprocess, "Popen"), (socket, "socket"), (socket, "create_connection"),
+                   (socket, "getaddrinfo"), (time, "time"), (time, "time_ns"), (os, "system")]
+        with contextlib.ExitStack() as stack:
+            for owner, name in patches:
+                stack.enter_context(mock.patch.object(owner, name, refuse))
+            first, second = self.build("boot-a"), self.build("boot-b")
+            held = first.lease_claim(self.step)
+            with self.assertRaises(n6_lease.Fenced):
+                second.lease_claim(self.step)
+            self.assertTrue(first.lease_check(held))
+            self.assertTrue(first.lease_fenced(held, lambda: None))
+            first.lease_release(self.step)
+        refuse.assert_not_called()  # a suppressed refusal still counts
+
+    def test_the_lease_modules_import_no_network_or_model_client(self):
+        banned = ("socket", "ssl", "urllib", "http", "requests", "httpx", "anthropic", "openai",
+                  "jarvis.providers", "jarvis.workers", "jarvis.codex", "jarvis.antigravity")
+        for module in (work_ports, n6_lease):
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+                     for alias in node.names}
+            names |= {".".join(filter(None, ("jarvis" if node.level else "", node.module, alias.name)))
+                      for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+                      for alias in node.names}
+            for name in names:
+                self.assertFalse(any(name == b or name.startswith(b + ".") for b in banned),
+                                 (module.__name__, name))
+            # dynamic imports and clock/shell calls the static import list cannot see
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                if name in ("import_module", "__import__"):
+                    first = node.args[0] if node.args else None
+                    self.assertIn(getattr(first, "value", None), {"scripts.slice_precheck"},
+                                  (module.__name__, ast.dump(node)))
+                self.assertNotIn(name, {"now", "utcnow", "today", "time_ns", "perf_counter",
+                                        "system", "startfile", "popen"}, module.__name__)
 
 
 class RollbackTests(DriverLeaseBase):

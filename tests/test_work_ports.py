@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from jarvis import n6_boot, stage_git, work_driver, work_ports
+from jarvis import n6_boot, n6_lease, stage_git, work_driver, work_ports
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.work_checks import CheckResult
 from jarvis.work_ledger import EventKind, RunState, StepState, WorkLedgerError, WorkRun, WorkStep, step_key
@@ -471,6 +471,18 @@ class WiringTests(Base):
     def test_no_lease_target_is_refused(self):
         with self.assertRaises(StageError):
             self.build(lease_target=())
+
+    # DRIVERLEASE1: core.drive_project_step passes no lease_dir; the default ports stay as before.
+    def test_default_build_takes_no_driver_lease(self):
+        self.assertIsNone(inspect.signature(build_ports).parameters["lease_dir"].default)
+        self.assertFalse(hasattr(self.ports, "lease_fenced"))
+        self.assertFalse(hasattr(self.ports, "lease_check"))
+        before = sorted(p.name for p in self.home.iterdir())
+        claim = self.ports.lease_claim(self.step)
+        self.assertNotIsInstance(claim, n6_lease.Lease)
+        self.assertEqual((claim["run_id"], claim["boot_id"]), (RUN, "boot-1"))  # the work_lease row
+        self.ports.lease_release(self.step)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), before)  # no lease file
 
     def test_apply_intent_reports_key_and_receipt(self):
         self.assertIsNone(self.ports.apply_intent(self.step))
