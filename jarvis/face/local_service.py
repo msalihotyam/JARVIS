@@ -24,7 +24,7 @@ import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
-from jarvis.brain_port import Failure, Reply
+from jarvis.brain_port import BrainPort, Failure, Reply
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
                               SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
                               device_view, is_device, present, validate)
@@ -228,7 +228,18 @@ class _PortBrain:
     def __init__(self, port):
         self._port = port
 
+    def screen(self, text):
+        """N5DORAGATE1FIX: False when the BrainPort's Dora screen refuses text; a brain without one passes."""
+        try:
+            port = self._port if type(self._port) is BrainPort else getattr(self._port, "_port", None)
+            return port.screen(text) is True if type(port) is BrainPort else True
+        except Exception:  # noqa: BLE001 - fail closed
+            return False
+
     def ask(self, text, entry=""):
+        # A gated turn (or its retry) ends on the note; a refused retry target never reaches a job wrapper's record.
+        if text == DORA_NOTE or not self.screen(text):
+            return DORA_NOTE
         if not entry:
             got = self._port.ask(text)
         else:
@@ -296,6 +307,9 @@ def _entries(model, notes=None):
     rows = []
     for turn in model.get("turns", ()):
         ident, kind = turn["id"], turn["kind"]
+        if kind != "refused" and turn["text"] == DORA_NOTE:  # N5DORAGATE1FIX: a gated turn is one system row
+            rows.append({"id": "in:pc:" + ident, "kind": "text", "who": "system", "text": DORA_NOTE})
+            continue
         who = "system" if kind == "refused" else "salih"
         rows.append({"id": "in:pc:" + ident, "kind": "text", "who": who, "text": turn["text"]})
         if notes and turn["state"] == "pending" and "in:pc:" + ident in notes:
@@ -1052,7 +1066,19 @@ class _Taking:
     def take(self, limit):
         got = self._s._inbox.take(limit)
         self._s._took = len(got) if type(got) is list else 0
-        return got
+        return [self._gate(item) for item in got] if type(got) is list else got
+
+    def _gate(self, item):
+        """N5DORAGATE1FIX: a text the Dora screen refuses becomes the note under the same id, before the
+        core writes its log line, so the refused text reaches no log, file, phone or brain."""
+        if type(item) is not dict or item.get("kind") != "text" or type(item.get("text")) is not str:
+            return item  # a retry's text is a turn id (its target was gated when taken); a bad shape is the boundary's
+        screen = getattr(self._s._brain, "screen", None)
+        try:
+            ok = screen is None or screen(item.get("text")) is True
+        except Exception:  # noqa: BLE001 - fail closed
+            ok = False
+        return item if ok else {**item, "text": DORA_NOTE}
 
     def ack(self, item_id):
         return self._s._inbox.ack(item_id)

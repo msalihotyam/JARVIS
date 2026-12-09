@@ -7,6 +7,7 @@ secret shapes of tests.test_dora_screen, so no listed word is spelled in this fi
 """
 from __future__ import annotations
 
+import json
 import threading
 import unittest
 from unittest import mock
@@ -21,6 +22,7 @@ from tests.test_face_local_service import until
 LABELS = ("doubt:type", "doubt:list", "secret", "deny", "doubt:screen")
 CLEAN = "selam"
 ANSWER = "cevap tamam"
+NOTE = local_service.DORA_NOTE
 
 
 def samples():
@@ -109,6 +111,30 @@ class GateUnitTests(unittest.TestCase):
                 self.assertEqual("doubt:screen", port.dora_reason)
                 self.assertEqual([], runner.calls)
 
+    def test_class_variants_follow_the_screen(self):
+        deny = dora_screen.load_deny()
+        word = deny[2][0][0]
+        variants = [f"soru {word}", word.upper(), f"{word}lar", f"x-{word}-y", f"x_{word}_y",
+                    f"{CLEAN}\n{word}", f"{CLEAN}\n[ek: {word}.png]"]
+        for text in variants:
+            with self.subTest(text=len(text)):
+                runner = Runner()
+                port = make(runner)
+                ok = dora_screen.screen(text, deny)[0] is True
+                self.assertEqual(ok, port.screen(text))
+                self.assertEqual(ok, type(port.ask(text)) is brain_port.Reply)
+                self.assertEqual(1 if ok else 0, len(runner.calls))
+        self.assertFalse(make(Runner()).screen(variants[0]))
+
+    def test_screen_is_true_only_for_clean_text(self):
+        port = make(Runner())
+        self.assertEqual([True, False, False, False, False],
+                         [port.screen(t) for t in (CLEAN, samples()[0], b"selam", None, "\ud800")])
+        with mock.patch.object(brain_port, "DORA_GATE", False):
+            self.assertTrue(port.screen(samples()[0]))
+        with mock.patch.object(dora_screen, "load_deny", side_effect=OSError("gone")):
+            self.assertFalse(make(Runner()).screen(CLEAN))
+
 
 class FaceMappingTests(unittest.TestCase):
     def test_dora_failure_ends_on_the_note_other_failures_still_fail(self):
@@ -120,13 +146,66 @@ class FaceMappingTests(unittest.TestCase):
             busy.ask(text)
         self.assertNotIn(text, repr(caught.exception) + str(caught.exception))
 
-    def test_note_renders_as_one_system_row(self):
-        model = {"turns": [{"id": "a", "kind": "text", "text": "q", "state": "reply", "reply": local_service.DORA_NOTE},
-                           {"id": "b", "kind": "text", "text": "q", "state": "reply", "reply": ANSWER}]}
+    def test_gated_input_renders_as_one_system_row(self):
+        note = local_service.DORA_NOTE
+        model = {"turns": [{"id": "a", "kind": "text", "text": note, "state": "reply", "reply": note},
+                           {"id": "b", "kind": "text", "text": "q", "state": "reply", "reply": ANSWER},
+                           {"id": "c", "kind": "text", "text": note, "state": "pending", "reply": None}]}
         rows = local_service._entries(model)
-        self.assertEqual(["in:pc:a", "reply:a", "in:pc:b", "reply:b"], [r["id"] for r in rows])
-        self.assertEqual(("system", False), (rows[1]["who"], rows[1]["failed"]))
-        self.assertEqual(("jarvis", False), (rows[3]["who"], rows[3]["failed"]))
+        self.assertEqual(["in:pc:a", "in:pc:b", "reply:b", "in:pc:c"], [r["id"] for r in rows])
+        self.assertEqual(("system", note), (rows[0]["who"], rows[0]["text"]))
+        self.assertEqual(("jarvis", False), (rows[2]["who"], rows[2]["failed"]))
+        self.assertEqual(("system", note), (rows[3]["who"], rows[3]["text"]))
+
+    def test_note_question_never_reaches_the_port_and_screen_fails_closed(self):
+        text, note = samples()[0], local_service.DORA_NOTE
+        runner = Runner()
+        port = make(runner)
+        for brain in (local_service._PortBrain(port), local_service._PortBrain(Wrapper(port))):
+            with self.subTest(type(brain._port).__name__):
+                self.assertEqual(note, brain.ask(note, entry="in:pc:x"))  # a gated turn's retry too
+                # a retry of a raw pre-fix line: refused before the wrapper, so its job record never holds it
+                self.assertEqual(note, brain.ask(text, entry="in:pc:y"))
+                self.assertEqual([], getattr(brain._port, "seen", []))
+                self.assertEqual((False, True), (brain.screen(text), brain.screen(CLEAN)))
+                with mock.patch.object(dora_screen, "screen", side_effect=RuntimeError(CLEAN)):
+                    self.assertFalse(make(Runner()).screen(CLEAN))
+        self.assertEqual([], runner.calls)
+        self.assertTrue(local_service._PortBrain(NSPort(None)).screen(text))  # a brain with no screen passes
+        broken = local_service._PortBrain(port)
+        with mock.patch.object(port, "screen", side_effect=RuntimeError(CLEAN)):
+            self.assertFalse(broken.screen(CLEAN))
+
+    def test_take_swaps_dora_text_for_the_note_and_keeps_the_id(self):
+        text = samples()[0]
+        items = [{"id": "1", "kind": "text", "text": text}, {"id": "2", "kind": "text", "text": CLEAN},
+                 {"id": "3", "kind": "retry", "text": "1"}, {"id": "4", "kind": "text", "text": 7}]
+
+        class Inbox:
+            def take(self, _limit):
+                return [dict(i) for i in items]
+
+        for brain, want in ((local_service._PortBrain(make(Runner())), local_service.DORA_NOTE),
+                            (NSPort(None), text)):
+            service = type("S", (), {"_inbox": Inbox(), "_brain": brain, "_took": 0})()
+            got = local_service._Taking(service).take(10)
+            self.assertEqual([{**items[0], "text": want}] + items[1:], got)
+            self.assertEqual(4, service._took)
+        service = type("S", (), {"_inbox": Inbox(), "_took": 0,
+                                 "_brain": type("B", (), {"screen": lambda _s, _t: 1 / 0})()})()
+        self.assertEqual(local_service.DORA_NOTE, local_service._Taking(service).take(10)[1]["text"])  # fail closed
+
+
+class Wrapper:
+    """The job wrapper's shape: the BrainPort sits on ._port."""
+
+    def __init__(self, port):
+        self._port = port
+        self.seen = []  # what a job record would hold
+
+    def ask(self, text, entry=""):
+        self.seen.append(text)
+        return self._port.ask(text, entry=entry)
 
 
 class NSPort:
@@ -157,29 +236,48 @@ class GateHostTests(unittest.TestCase):
         keys = [r["key"][6:] for r in rows if r["key"].startswith("in:pc:") and r["text"] == text]
         return next((r for r in rows for k in keys if r["key"] == "reply:" + k), None)
 
-    def assert_refused(self, text):
-        self.assertTrue(until(lambda: self.reply_to(text) is not None))
-        got = self.reply_to(text)
-        self.assertEqual(("reply", local_service.DORA_NOTE), (got["kind"], got["text"]))
-        holders = [r["key"] for r in self.rows() if text in r["text"]]
-        self.assertEqual(1, len(holders))  # only the user's own input line
-        self.assertTrue(holders[0].startswith("in:pc:"))
-        self.assertFalse([b for b in self.phone.sent if text in b])
+    def gated(self):
+        """Replies of the gated turns: their in line holds only the note (the refused text is gone)."""
+        rows = self.rows()
+        keys = [r["key"][6:] for r in rows if r["key"].startswith("in:pc:") and r["text"] == NOTE]
+        return [r for r in rows for k in keys if r["key"] == "reply:" + k]
+
+    def assert_refused(self, texts, count):
+        """count gated turns ended on the note; no log row, file under the root or phone send holds a text."""
+        self.assertTrue(until(lambda: len(self.gated()) >= count))
+        self.assertEqual([("reply", NOTE)] * count, [(r["kind"], r["text"]) for r in self.gated()])
+        files = [p for p in self.root.rglob("*") if p.is_file()]
+        self.assertTrue(files)
+        for text in texts:
+            self.assertEqual([], [r["key"] for r in self.rows() if text in r["text"]])
+            self.assertFalse([b for b in self.phone.sent if text in b])
+            forms = {text.encode("utf-8"), json.dumps(text)[1:-1].encode("ascii"),
+                     json.dumps(text, ensure_ascii=False)[1:-1].encode("utf-8")}
+            for path in files:
+                data = path.read_bytes()
+                self.assertFalse([f for f in forms if f in data], path.name)
 
     def test_typed_turn_with_dora_text_never_reaches_the_runner(self):
         text = samples()[0]
         self.local_send(text)
-        self.assert_refused(text)
+        self.assert_refused([text], 1)
         self.assertEqual([], self.runner.calls)
         self.assertEqual([], race.forbidden(race._AUDIT["events"]))
 
     def test_phone_turn_gets_only_the_note(self):
-        for text in (samples()[1], SK):
+        for n, text in enumerate((samples()[1], SK), 1):
             self.phone.push(text)
-            self.assert_refused(text)
-            self.assertTrue(until(lambda: any(local_service.DORA_NOTE in b for b in self.phone.sent)))
+            self.assert_refused([text], n)
+            self.assertTrue(until(lambda n=n: sum(NOTE in b for b in self.phone.sent) == n))
+        self.assertEqual(2, len(self.phone.sent))  # the two notes and nothing else
         self.assertEqual([], self.runner.calls)
         self.assertEqual([], race.forbidden(race._AUDIT["events"]))
+
+    def test_clean_question_with_a_matching_attachment_label_is_refused(self):
+        text = f"{CLEAN}\n[ek: {dora_screen.load_deny()[2][0][0]}.png]"
+        self.local_send(text)
+        self.assert_refused([text], 1)
+        self.assertEqual([], self.runner.calls)
 
     def test_clean_text_is_answered_as_before(self):
         self.local_send(CLEAN)
@@ -204,8 +302,7 @@ class GateHostTests(unittest.TestCase):
             t.start()
         for t in threads:
             t.join(30)
-        for text in sum(texts.values(), []):
-            self.assert_refused(text)
+        self.assert_refused(sum(texts.values(), []), 15)
         self.assertEqual([], self.runner.calls)
         for name in race.SIDES:  # then a clean round on every side is answered
             send[name](f"{CLEAN} {name}")

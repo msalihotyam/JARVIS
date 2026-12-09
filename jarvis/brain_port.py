@@ -136,6 +136,22 @@ class BrainPort:
         finally:
             self._lock.release()
 
+    def screen(self, text):
+        """N5DORAGATE1FIX: True only when the Dora screen passes text (always while DORA_GATE is off); never raises.
+
+        The face calls this before its log write, so a refused text is never stored; no lock: the lazy
+        deny load is one idempotent assignment."""
+        if not DORA_GATE:
+            return True
+        try:
+            if type(text) is not str:
+                return False
+            text.encode("utf-8")
+            self._screen(text)
+            return True
+        except Exception:  # noqa: BLE001 - _Bad("dora"), an unencodable text or any failure: fail closed
+            return False
+
     def _ask(self, packet, entry):
         if type(packet) is not str or not packet.strip():
             raise _Bad("bad_packet")
