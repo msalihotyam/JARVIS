@@ -39,6 +39,39 @@ for _ in range(5):
 pool.release()
 print(json.dumps({"got": got, "seen": max(seen)}))
 """
+WAITING = "waiting for a free test worker token"
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """A pool reader sees the old file or the new one, never a truncated one (temp + os.replace).
+
+    TRAINFLAKE1-PMEMFIX: not tp._cas from this thread; on POSIX its lockf lock is per process, so it does not
+    keep out a waiter thread of the same process, which could read the file mid-rewrite ("" = all free)."""
+    tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:  # Windows: a pool reader has the file open; retry until it closes it
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+class Out(io.StringIO):
+    """Captured stdout that signals once the pool has printed its waiting line."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def write(self, s):
+        n = super().write(s)
+        if WAITING in self.getvalue():
+            self.waiting.set()
+        return n
 
 
 class WorkerCountsTest(unittest.TestCase):
@@ -89,7 +122,7 @@ class PoolTest(unittest.TestCase):
 
     def test_takes_what_is_free_and_gives_it_back(self):
         other = self.other_run()
-        (self.dir / "pool.json").write_text(json.dumps({str(other.pid): 3}), encoding="utf-8")
+        write_atomic(self.dir / "pool.json", json.dumps({str(other.pid): 3}))
         pool = self.pool(4)
         self.assertEqual(pool.acquire(10), 1)
         self.assertEqual(self.held(), {str(other.pid): 3, str(os.getpid()): 1})
@@ -98,17 +131,15 @@ class PoolTest(unittest.TestCase):
 
     def test_waits_in_the_foreground_until_a_token_is_free(self):
         other = self.other_run()
-        (self.dir / "pool.json").write_text(json.dumps({str(other.pid): 2}), encoding="utf-8")
-        pool, out, got = self.pool(2), io.StringIO(), []
+        write_atomic(self.dir / "pool.json", json.dumps({str(other.pid): 2}))
+        pool, out, got = self.pool(2), Out(), []
         with contextlib.redirect_stdout(out):
             waiter = threading.Thread(target=lambda: got.append(pool.acquire(2)))
             waiter.start()
-            deadline = time.monotonic() + 10  # TRAINFLAKE1-PMEM: wait for the waiting line, not a fixed sleep
-            while "waiting for a free test worker token" not in out.getvalue() and time.monotonic() < deadline:
-                time.sleep(0.01)
+            # TRAINFLAKE1-PMEM: wait for the waiting line, not a fixed sleep
+            self.assertTrue(out.waiting.wait(10), out.getvalue())
             self.assertEqual(got, [])  # none free: still waiting
-            # under the pool's own lock, so the waiter never reads a half-written pool.json
-            tp._cas(self.dir / "pool.json", lambda text: (None, json.dumps({str(other.pid): 1})))
+            write_atomic(self.dir / "pool.json", json.dumps({str(other.pid): 1}))  # never half-written
             waiter.join(10)
         self.assertEqual(got, [1])
         self.assertIn("waiting for a free test worker token (machine budget 2, all held)", out.getvalue())
@@ -116,13 +147,13 @@ class PoolTest(unittest.TestCase):
 
     def test_a_killed_runs_tokens_come_back(self):
         other = self.other_run()
-        (self.dir / "pool.json").write_text(json.dumps({str(other.pid): 3, "garbage": 1}), encoding="utf-8")
-        pool = self.pool(3)
+        write_atomic(self.dir / "pool.json", json.dumps({str(other.pid): 3, "garbage": 1}))
+        pool, out = self.pool(3), Out()
         got = []
         waiter = threading.Thread(target=lambda: got.append(pool.acquire(3)))
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(out):
             waiter.start()
-            time.sleep(0.2)
+            self.assertTrue(out.waiting.wait(10), out.getvalue())  # TRAINFLAKE1-PMEMFIX: not a fixed sleep
             self.assertEqual(got, [])
             other.kill()
             other.wait()
@@ -163,9 +194,9 @@ class PoolTest(unittest.TestCase):
         for raw, want in (({"test_pool_tokens": 3}, 3), ({"test_pool_tokens": 0}, tp.POOL_TOKENS),
                           ({"test_pool_tokens": True}, tp.POOL_TOKENS), ({"test_pool_tokens": "4"}, tp.POOL_TOKENS),
                           ({"max_lanes": 6}, tp.POOL_TOKENS), ([], tp.POOL_TOKENS)):
-            pace.write_text(json.dumps(raw), encoding="utf-8")
+            write_atomic(pace, json.dumps(raw))
             self.assertEqual(tp.pool_budget(locks), want, raw)
-        pace.write_text("{not json", encoding="utf-8")
+        write_atomic(pace, "{not json")
         self.assertEqual(tp.pool_budget(locks), tp.POOL_TOKENS)
 
     def test_no_pool_under_ci(self):
