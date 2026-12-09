@@ -35,6 +35,7 @@ from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
 from jarvis.talk_core import start
 from jarvis.talk_focus import Action, Decision, Intent, Proposal
+from jarvis.talk_packet import Packet, build_packet
 
 if os.name == "nt":
     import msvcrt
@@ -53,6 +54,9 @@ _NEVER_FED = object()  # not None: a clock that returns None must not reopen the
 PANE_KEYS = frozenset({"board", "remaining", "topics"})
 BOARD_NAME = "conveyor_board.json"  # under <root>/build/pano
 PAGE_ROWS = 100  # FACECILA4C: one show_older step
+REFEED_BUDGET_CHARS = 150_000  # N5REFEED1: the whole brain packet's character budget, counted after its cleaning
+REFEED_MAX_TURNS = 100_000  # large on purpose: the budget alone decides how many past turns ride along
+REFEED_FOCUS = "pc"  # the keyed log rows carry no topic, so the whole log (PC and phone turns) is one focus
 
 
 class _NoFocus:
@@ -262,6 +266,16 @@ class _PortBrain:
         except Exception:  # noqa: BLE001 - fail closed
             return False
 
+    def refeeds(self):
+        """N5REFEED1: True when a BrainPort answers (itself or the one wrapper hop screen reaches)."""
+        try:
+            for port in (self._port, getattr(self._port, "_port", None)):
+                if type(port) is BrainPort:
+                    return True
+            return False
+        except Exception:  # noqa: BLE001 - fail closed: the question alone, as before
+            return False
+
     def ask(self, text, entry=""):
         # A gated turn (or its retry) ends on the note; a refused retry target never reaches a job wrapper's record.
         if text == DORA_NOTE or not self.screen(text):
@@ -293,6 +307,43 @@ class _PortBrain:
         """BRAINOUTCHIP1: the file names a reply's turn wrote (names only, never read back); () when none."""
         with self._olock:
             return self._outputs.get(key, ()) if type(key) is str else ()
+
+
+def _refeed_turns(lines, entry, screen):
+    """Answered earlier turns, oldest first, as packet turns; each text passes the Dora screen on its own."""
+    turns = []
+    for line in sorted(lines.values(), key=lambda x: (x.time, x.key)):
+        if not line.key.startswith("in:pc:") or line.key == entry:
+            continue  # reply lines, notes and this turn's own question
+        ask = lines.get("in:pc:" + line.text) if line.kind == "retry" else line
+        reply = lines.get("reply:" + line.key[6:])
+        if ask is None or ask.kind != "text" or reply is None or reply.kind != "reply" or reply.text == DORA_NOTE:
+            continue  # refused, failed, gated or unanswered: never fed
+        for role, said in (("user", ask.text), ("jarvis", reply.text)):
+            if type(said) is str and said.strip() and said != DORA_NOTE and screen(said) is True:
+                turns.append({"focus": REFEED_FOCUS, "role": role, "text": said})  # a Dora hit drops this text only
+    return turns
+
+
+def _refeed(lines, entry, text, screen):
+    """N5REFEED1: the brain question as a talk packet carrying the earlier turns of the one keyed log.
+
+    Input is the log rows the core already holds (no new read). A retry asks its target as today (F4);
+    a text the screen refuses ends on the note in _PortBrain.ask. With no earlier turn passing, the
+    question goes alone as before. A packet refusal ends the turn failed: the raw text is never sent
+    in its place (F3). _PortBrain.ask screens the whole packet once more.
+    """
+    stored = lines.get(entry)
+    if stored is None or stored.kind != "text" or text == DORA_NOTE or screen(text) is not True:
+        return text
+    turns = _refeed_turns(lines, entry, screen)
+    if not turns:
+        return text
+    got = build_packet({"focus": REFEED_FOCUS, "utterance": text, "budget": REFEED_BUDGET_CHARS,
+                        "max_turns": REFEED_MAX_TURNS, "turns": turns})
+    if type(got) is not Packet:
+        raise _BrainFailed("bad_packet")
+    return got.text
 
 
 class _Clock:
@@ -1285,9 +1336,11 @@ class _Thinking:
             else "recovered"
         s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
         try:
-            with s._writer.lock:  # the lane asks with the lock released: snapshot the model under it
-                model = s._core.model()
+            with s._writer.lock:  # the lane asks with the lock released: snapshot the model and the log under it
+                model, lines = s._core.model(), dict(s._core.lines)
             s._publish(model)
+            if entry and type(s._brain) is _PortBrain and s._brain.refeeds():  # N5REFEED1: past turns ride along
+                text = _refeed(lines, entry, text, s._brain.screen)
             got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
         except Exception as exc:
             s._count("brain_failures", exc)

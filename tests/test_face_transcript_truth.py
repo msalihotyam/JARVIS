@@ -89,7 +89,8 @@ class SingleStoreTests(unittest.TestCase):
 
     def test_no_production_module_imports_the_unwired_talk_modules(self):
         """F3: talk_log ("single writer") and talk_packet / talk_turn stay unwired; wiring one makes a second
-        transcript store, so the wiring slice must change this pin and record the decision."""
+        transcript store, so the wiring slice must change this pin and record the decision.
+        talk_packet leaves this pin on purpose for local_service.py only (N5REFEED1, Salih 9 Dec 13:21)."""
         files = _production_files()
         names = {p.name for p in files}
         for must in ("service_host.py", "local_service.py", "brain_runtime.py", "job_sources.py", "turn_jobs.py",
@@ -99,7 +100,10 @@ class SingleStoreTests(unittest.TestCase):
         for path in files:
             package = ".".join(path.relative_to(ROOT).with_suffix("").parts[:-1])
             with self.subTest(path=path.name):
-                self.assertEqual(unwired_imports(_tree(path), package), [])
+                hits = unwired_imports(_tree(path), package)
+                if str(path).replace("\\", "/").endswith("face/local_service.py"):  # N5REFEED1: talk_packet only; talk_log / talk_turn stay unwired
+                    hits = [h for h in hits if "talk_packet" not in str(h)]
+                self.assertEqual(hits, [])
 
 
 class StatelessBrainTests(unittest.TestCase):
