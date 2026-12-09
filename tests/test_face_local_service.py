@@ -12,7 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jarvis.brain_port import Counters, Failure, Reply
+from jarvis import dora_screen
+from jarvis.brain_port import BrainPort, Counters, Failure, Reply
 from jarvis.face import pane_feed, pane_values, wire
 from jarvis.face import local_service as ls
 from jarvis.face.local_service import Inbox, KeyedFile, LocalService
@@ -868,6 +869,30 @@ class PagedPhoneViewTests(Case):
                 for row in both:
                     self.assertEqual(chips[row.entry_id], row.chips)
                     self.assertEqual(("sent",), tuple(c.phone for c in row.chips))
+
+
+class DoraGateTests(Case):  # N5DORAGATE1: _Taking._gate, _PortBrain and _entries on the service this file owns
+    def test_dora_text_becomes_one_system_note_and_reaches_no_log_or_runner(self):
+        word = dora_screen.load_deny()[2][0][0]
+        calls = []
+
+        def runner(argv, stdin, timeout):
+            calls.append(stdin)
+            return (0, b"ok", "s-1", False)
+
+        port = BrainPort(runner, lambda *_: ("brain",), object(), {}, Tick().now, 30.0, 1000)  # (session, tools[, entry])
+        root = self.tmp()
+        svc = self.service(ls._PortBrain(port), log=KeyedFile(root / "log.jsonl"))
+        svc.send(text(f"soru {word} hakkinda"))
+        self.assertTrue(until(lambda: ls.DORA_NOTE in self.texts(svc)))
+        rows = svc.view().rows
+        self.assertEqual([r.text for r in rows], [ls.DORA_NOTE])
+        self.assertEqual(calls, [])
+        stored = b"".join(p.read_bytes() for p in root.rglob("*") if p.is_file())
+        self.assertNotIn(word.encode(), stored)
+        svc.send(text("clean question"))  # a clean turn still reaches the runner
+        self.assertTrue(until(lambda: "ok" in self.texts(svc)))
+        self.assertEqual(calls, [b"clean question"])
 
 
 if __name__ == "__main__":

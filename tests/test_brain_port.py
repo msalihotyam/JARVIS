@@ -4,8 +4,9 @@ import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
-from jarvis import brain_port
+from jarvis import brain_port, dora_screen
 from jarvis.brain_port import BrainPort, Failure, Reply
 from jarvis.connectors import claude_code
 from tests.test_brain_tools import BANNED_CALLS, BANNED_MODULES
@@ -417,6 +418,28 @@ class TestCliJson(unittest.TestCase):  # BRAINCLIJSON1 K27: the 5th runner item 
                        (0, b"text", None, False, None, None), (0, b"text", None)):
             with self.subTest(result=result):
                 self.assertEqual(self.ask(result).code, "runner_failed")
+
+
+class DoraGateTests(unittest.TestCase):  # N5DORAGATE1: the port contract this file owns
+    def test_dora_packet_is_a_typed_failure_and_never_reaches_the_runner(self):
+        word = dora_screen.load_deny()[2][0][0]
+        port, runner, _ = make(ok())
+        got = port.ask(f"soru {word} hakkinda")
+        self.assertIsInstance(got, Failure)
+        self.assertEqual((got.code, got.counters.failures), ("dora", 1))
+        self.assertEqual(runner.calls, [])
+        self.assertNotIn(word, port.dora_reason)
+        self.assertFalse(port.screen(f"soru {word} hakkinda"))
+        self.assertEqual(port.ask("hello").text, "hello")  # a clean packet still goes through
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_gate_off_sends_the_packet_as_before(self):
+        word = dora_screen.load_deny()[2][0][0]
+        port, runner, _ = make(ok())
+        with mock.patch.object(brain_port, "DORA_GATE", False):
+            self.assertTrue(port.screen(f"soru {word} hakkinda"))
+            self.assertIsInstance(port.ask(f"soru {word} hakkinda"), Reply)
+        self.assertEqual(runner.calls[0][1], f"soru {word} hakkinda".encode())
 
 
 if __name__ == "__main__":
