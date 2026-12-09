@@ -1,0 +1,217 @@
+"""DRIVERLEASE1: a fenced cross-process driver lease per work run (n6_lease file keyed by run_id).
+
+Two builders with different boot ids over one temp DB and one temp lease dir stand for two
+processes. Fake clock only; every path lives under tempfile.mkdtemp.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from jarvis import memory, n6_lease, work_ports
+from jarvis.memory import SQLiteMemoryStore
+from jarvis.work_ledger import StepState, WorkLedgerError, WorkStep, step_key
+from jarvis.work_ports import build_ports
+from jarvis.write_stage import StageError, StageManager
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+
+RUN = "run1"
+T0 = datetime(2026, 10, 1, tzinfo=timezone.utc)
+TTL = timedelta(seconds=work_ports._DRIVER_TTL_S)
+
+
+class DriverLeaseBase(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.db = self.home / "work.db"
+        self.lease_dir = self.home / "leases"
+        self.now = T0
+        self.store = SQLiteMemoryStore(self.db)
+        self.step = WorkStep(RUN, step_key(RUN, 1, "one"), 1, "one", StepState.PENDING, T0)
+
+    def clock(self):
+        self.now += timedelta(seconds=1)
+        return self.now
+
+    def build(self, boot, *, lease_dir="default", run_id=RUN, lease_target=("a.txt", "b/")):
+        return build_ports(
+            store=SQLiteMemoryStore(self.db), manager=StageManager(self.home / "stages"),
+            target=self.home / "project", lease_target=lease_target, run_id=run_id, boot_id=boot,
+            clock=self.clock, lease=timedelta(minutes=5), targets={"a.txt": "file"},
+            jarvis_repo=False, checks=[("python", "-m", "unittest")], base_result=None,
+            locked_fixture_hash="a" * 64, fixture_hash=None, review=None, plan_hash="p" * 64,
+            worker=None, route=None, task=None, budget_exhausted=None, needs_input=None,
+            verify_cwd=None, link_rescan=None,
+            lease_dir=self.lease_dir if lease_dir == "default" else lease_dir)
+
+    def rows(self):
+        connection = sqlite3.connect(self.db)
+        try:
+            return connection.execute("SELECT * FROM work_lease ORDER BY lease_id").fetchall()
+        finally:
+            connection.close()
+
+    def lease_file(self):
+        return self.lease_dir / f"{RUN}.json"
+
+
+class IsolationTests(DriverLeaseBase):
+    def test_db_and_lease_dir_are_temp_only(self):
+        temp = Path(tempfile.gettempdir()).resolve()
+        for path in (self.db, self.lease_dir):
+            self.assertTrue(path.resolve().is_relative_to(temp), path)
+            self.assertNotIn("jarvis.db", path.parts)
+            self.assertFalse(any(p.casefold() in {"data", ".jarvis", "n6"} for p in path.parts))
+        self.build("boot-a").lease_claim(self.step)
+        # the run's lease file and n6_lease's own lock beside it, nothing else
+        self.assertTrue(self.lease_file().is_file())
+        self.assertTrue(all(name.startswith(f"{RUN}.json") for name in os.listdir(self.lease_dir)))
+
+    def test_schema_stays_ten_without_a_new_table_or_alter(self):
+        self.assertEqual(memory.SCHEMA_VERSION, 10)
+        source = Path(work_ports.__file__).read_text(encoding="utf-8").upper()
+        for banned in ("CREATE TABLE", "ALTER ", "SUBPROCESS", "TIME.TIME", "DATETIME.NOW"):
+            self.assertNotIn(banned, source)
+
+
+class RollbackTests(DriverLeaseBase):
+    def test_none_keeps_todays_ports_and_writes_no_lease_file(self):
+        ports = self.build("boot-a", lease_dir=None)
+        self.assertFalse(hasattr(ports, "lease_fenced"))
+        self.assertFalse(hasattr(ports, "lease_check"))
+        claims = ports.lease_claim(self.step)
+        self.assertIsInstance(claims, tuple)
+        self.assertEqual(len(claims), 2)
+        ports.lease_release(self.step)
+        self.assertFalse(self.lease_dir.exists())
+
+    def test_work_lease_alone_lets_both_boots_claim(self):
+        # WORKRACEPIN1 flipped: without the driver lease a second boot reaps the first one's rows.
+        first = self.build("boot-a", lease_dir=None)
+        second = self.build("boot-b", lease_dir=None)
+        self.assertTrue(first.lease_claim(self.step))
+        self.assertTrue(second.lease_claim(self.step))
+
+    def test_a_lease_dir_that_is_not_a_path_is_refused(self):
+        with self.assertRaises(StageError):
+            self.build("boot-a", lease_dir=str(self.lease_dir))
+
+
+class RunIdTests(DriverLeaseBase):
+    def test_hostile_run_ids_are_refused_before_any_file(self):
+        hostile = [v for v in HOSTILE_PATH_PARTS + HOSTILE_TEXT
+                   if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", v)]
+        hostile += ["", "..", "a..b", "../x", "x/y", "x\\y", "a" * 129, None, 7]
+
+        def check(value):
+            with self.assertRaises(StageError):
+                self.build("boot-a", run_id=value)
+            self.assertFalse(self.lease_dir.exists())
+
+        each(self, hostile, check)
+
+
+class RaceTests(DriverLeaseBase):
+    def test_two_processes_one_wins_and_the_loser_claims_no_target(self):
+        first, second = self.build("boot-a"), self.build("boot-b")
+        with mock.patch.object(time, "time", side_effect=AssertionError("wall clock")):
+            held = first.lease_claim(self.step)
+            self.assertIsInstance(held, n6_lease.Lease)
+            self.assertEqual((held.owner, held.slice_id, held.epoch), ("boot-a", RUN, 1))
+            before = self.rows()
+            with self.assertRaises(n6_lease.Fenced):
+                second.lease_claim(self.step)
+            self.assertEqual(self.rows(), before)  # no target row for boot-b
+            self.assertTrue(first.lease_check(held))
+
+    def test_release_hands_over_at_the_next_epoch_and_fences_the_old_write(self):
+        first, second = self.build("boot-a"), self.build("boot-b")
+        old = first.lease_claim(self.step)
+        first.lease_release(self.step)
+        new = second.lease_claim(self.step)
+        self.assertEqual((new.owner, new.epoch), ("boot-b", old.epoch + 1))
+        writes = []
+        self.assertFalse(first.lease_fenced(old, lambda: writes.append("stale")))
+        self.assertFalse(first.lease_check(old))
+        self.assertEqual(writes, [])
+        self.assertTrue(second.lease_fenced(new, lambda: writes.append("live")))
+        self.assertEqual(writes, ["live"])
+
+    def test_expiry_hands_over_and_the_next_step_of_the_old_owner_is_fenced(self):
+        first, second = self.build("boot-a"), self.build("boot-b")
+        old = first.lease_claim(self.step)
+        self.now += TTL + timedelta(seconds=1)
+        new = second.lease_claim(self.step)  # a new boot reaps the stale target rows too
+        self.assertEqual((new.owner, new.epoch), ("boot-b", old.epoch + 1))
+        writes = []
+        self.assertFalse(first.lease_fenced(old, lambda: writes.append("stale")))
+        self.assertEqual(writes, [])
+        before = self.rows()
+        with self.assertRaises(n6_lease.Fenced):  # renew of the lost lease is refused
+            first.lease_claim(self.step)
+        self.assertEqual(self.rows(), before)
+
+    def test_the_next_claim_renews_a_still_held_lease(self):
+        ports = self.build("boot-a")
+        held = ports.lease_claim(self.step)
+        for name in ("a.txt", "b/"):  # the targets alone are given back, the driver lease stays
+            self.store.release_work_lease(name, RUN, "boot-a", now=self.clock())
+        renewed = ports.lease_claim(self.step)
+        self.assertEqual(renewed.epoch, held.epoch)
+        self.assertGreater(renewed.expires, held.expires)
+
+
+class AllOrNothingTests(DriverLeaseBase):
+    def test_a_refused_target_releases_the_driver_lease(self):
+        self.store.claim_work_lease("b/", "other-run", "boot-a", now=self.clock(),
+                                    lease=timedelta(minutes=5))
+        ports = self.build("boot-a")
+        with self.assertRaises(WorkLedgerError):
+            ports.lease_claim(self.step)
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset())
+        self.assertTrue(self.store.claim_work_lease("a.txt", "other-run", "boot-a",
+                                                    now=self.clock(), lease=timedelta(minutes=5)))
+
+    def test_release_gives_back_targets_then_the_driver_lease(self):
+        ports = self.build("boot-a")
+        ports.lease_claim(self.step)
+        ports.lease_release(self.step)
+        self.assertEqual(n6_lease.live_slices(self.lease_file(), self.clock().timestamp()),
+                         frozenset())
+        for name in ("a.txt", "b/"):
+            self.assertTrue(self.store.claim_work_lease(name, "other-run", "boot-a",
+                                                        now=self.clock(), lease=timedelta(minutes=5)))
+
+
+class CorruptFileTests(DriverLeaseBase):
+    def test_a_corrupt_lease_file_fences_and_is_never_taken_over(self):
+        for garbage in (b"{not json", b"", b'{"owner": 1}', b"\xff\xfe"):
+            with self.subTest(garbage=garbage):
+                self.lease_dir.mkdir(exist_ok=True)
+                self.lease_file().write_bytes(garbage)
+                before = self.rows() if self.db.exists() else []
+                with self.assertRaises(n6_lease.Fenced):
+                    self.build("boot-a").lease_claim(self.step)
+                self.assertEqual(self.lease_file().read_bytes(), garbage)
+                self.assertEqual(self.rows(), before)
+
+    def test_an_unreadable_lease_file_fences(self):
+        self.lease_file().mkdir(parents=True)  # a directory where the file should be: unreadable
+        with self.assertRaises(n6_lease.Fenced):
+            self.build("boot-a").lease_claim(self.step)
+        self.assertTrue(self.lease_file().is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main()
