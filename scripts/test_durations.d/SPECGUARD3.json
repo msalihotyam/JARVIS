@@ -1,0 +1,8 @@
+{"version": 1, "classes": {
+  "tests.test_guard_tests.ReplayTests": 1.0,
+  "tests.test_guard_tests.LaneEndTests": 1.0,
+  "tests.test_guard_tests.FailClosedTests": 1.0,
+  "tests.test_guard_tests.TableTests": 1.0,
+  "tests.test_conveyor_guard_preflight.PreflightTests": 1.0,
+  "tests.test_conveyor_guard_preflight.LaneEndTests": 1.0
+}}
