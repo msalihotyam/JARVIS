@@ -24,7 +24,7 @@ import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
-from jarvis.brain_port import BrainPort, Failure, Reply
+from jarvis.brain_port import BrainPort, FAILURES, Failure, Reply
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
                               SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
                               device_view, is_device, present, validate)
@@ -215,7 +215,14 @@ class InstanceLock:
 
 
 class _BrainFailed(Exception):
-    """The brain port answered a Failure: the boundary turns this into a failed reply."""
+    """The brain port answered a Failure: the boundary turns this into a failed reply.
+
+    FAILCODE1: code is a brain_port.FAILURES key; anything else (unknown, non-str) is "internal".
+    """
+
+    def __init__(self, code="internal"):
+        super().__init__()
+        self.code = code if type(code) is str and code in FAILURES else "internal"
 
 
 # N5DORAGATE1: the one system line of a turn the Dora gate kept from the brain (window and phone copy)
@@ -251,7 +258,7 @@ class _PortBrain:
             return got.text
         if type(got) is Failure and got.code == "dora":
             return DORA_NOTE  # N5DORAGATE1: the turn ends on this one line, never the refused text
-        raise _BrainFailed()
+        raise _BrainFailed(getattr(got, "code", None))  # FAILCODE1: Failure.code or a Refused's code
 
 
 class _Clock:
@@ -302,8 +309,12 @@ def _current_topic(pane):
         return None
 
 
-def _entries(model, notes=None):
-    """The core's turns as port.present entries: ids and roles only, the text as data."""
+def _entries(model, notes=None, codes=None):
+    """The core's turns as port.present entries: ids and roles only, the text as data.
+
+    FAILCODE1: a failed reply row also carries "fail_code" (codes: entry -> code, "internal" when absent);
+    port.present reads named keys only, so the code never reaches a Row or the wire.
+    """
     rows = []
     for turn in model.get("turns", ()):
         ident, kind = turn["id"], turn["kind"]
@@ -318,6 +329,8 @@ def _entries(model, notes=None):
             who = "jarvis" if turn["state"] == "reply" and turn["reply"] != DORA_NOTE else "system"
             rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"],
                          "failed": turn["state"] == "failed"})
+            if turn["state"] == "failed":
+                rows[-1]["fail_code"] = (codes or {}).get("in:pc:" + ident, "internal")
     return rows
 
 
@@ -352,6 +365,7 @@ class LocalService:
         self._phone, self._phone_ready, self._attach = phone, phone_ready, attachments  # PHONESENDSVC1: host-wired
         self._mode, self._window, self._model = "yazili", "small", {"turns": []}
         self._notes = _notes(log)  # RECOVERWIRE1R: written before the service exists, so read once
+        self._fail_codes = {}  # FAILCODE1: entry ("in:pc:<id>") -> brain failure code, memory only
         self._counts = {"steps": 0, "errors": 0, "refusals": 0, "brain_failures": 0, "last_error": None}
         self._view = present([], {"ring": "idle"}, None, self._mode, self._window, link="ok",
                              topic_switch=self._focus is not None, jobs=self._job_pane(),
@@ -935,7 +949,7 @@ class LocalService:
 
         This in-window service is the service: its link is "ok" while it runs, "unknown" once stopped.
         """
-        vm = self._phone_view(self._present(_entries(self._model, self._notes)))
+        vm = self._phone_view(self._present(_entries(self._model, self._notes, self._fail_codes)))
         if type(vm) is ViewModel:
             self._view = vm
         return vm
@@ -962,7 +976,7 @@ class LocalService:
             if command.name == "show_newest":
                 self._ends.pop(device, None)
                 return command
-            entries = _entries(self._model, self._notes)
+            entries = _entries(self._model, self._notes, self._fail_codes)
             n = len(entries)
             held = self._ends.get(device)
             cur = _anchor_end(held, entries) if held is not None else None
@@ -981,7 +995,7 @@ class LocalService:
         held = self._ends.get(device)  # F3: read once
         if held is None:
             return self._view, 0, 0
-        entries = _entries(self._model, self._notes)
+        entries = _entries(self._model, self._notes, self._fail_codes)
         end = _anchor_end(held, entries)
         if end is None:
             return self._view, 0, 0
@@ -1098,6 +1112,8 @@ class _Thinking:
             got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
         except Exception as exc:
             s._count("brain_failures", exc)
+            if entry:  # FAILCODE1: kept service-side only; any other exception is "internal"
+                s._fail_codes[entry] = exc.code if type(exc) is _BrainFailed else "internal"
             raise
         finally:
             s._busy = False
