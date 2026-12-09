@@ -78,6 +78,25 @@ class OutRootTest(unittest.TestCase):
         each(self, HOSTILE_PATH_PARTS,  # "x" prefix: always under tmp, never a UNC or drive path
              lambda p: self.assertIn(type(self.got(self.tmp / ("x" + str(p)))), (str, type(None))))
 
+    def test_the_name_check_matches_the_serve_side(self):
+        # BRAINOUTCHIP1RFIX2 F1: a name the serve side refuses but this accepts would stop the brain from starting.
+        from jarvis import brain_tools
+        names = ["data", "DATA", ".git", ".GIT", "data.", "data ", "data. .", "data:x", "a/data\\b", "a\\.git/b",
+                 ".env", ".env.local", ".ENV", "k.pem", "x.key", "j.db", "j.sqlite", "\uff44\uff41\uff54\uff41",
+                 "docs", "out", "a.md", "docs/out", "C:\\Users\\x\\docs\\out", "", "/", "\\", ":", "..", " ",
+                 None, b"data", 3]
+        names += [str(p) for p in HOSTILE_PATH_PARTS]
+        for name in names:
+            with self.subTest(name=repr(name)[:80]):
+                self.assertIs(job_sources._protected_name(name), brain_tools.protected_name(name))
+        self.assertTrue(job_sources._protected_name("data"))
+        self.assertFalse(job_sources._protected_name("docs/out"))
+
+    def test_a_protected_name_in_the_root_is_refused(self):
+        for root in (self.tmp / "docs" / "data" / "out", self.tmp / ".git" / "out", self.tmp / "docs" / ".env"):
+            with self.subTest(root=str(root)):
+                self.assertIsNone(self.got(root))
+
     def test_out_args_only_for_a_nonempty_str(self):
         def boom(_r, _h):
             raise OSError("x")

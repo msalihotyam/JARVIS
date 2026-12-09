@@ -23,7 +23,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from jarvis import brain_out, brain_port, brain_tools
+from jarvis import brain_out, brain_port
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
 from jarvis import turn_jobs
@@ -237,6 +237,20 @@ def speech_stopper(speaker, sources):
 
 
 
+def _protected_name(path) -> bool:
+    """BRAINOUTCHIP1RFIX2: the serve side's --out-root name check, built on the same one protected-name list
+    (pinned equal to it in tests/test_brain_out_chip.py). Windows trailing dots/spaces and ":stream" are cut
+    first; any doubt is True. No file is opened."""
+    try:
+        import re
+
+        from jarvis import brain_fs  # the repo's one protected-name list
+        segs = [seg.split(":")[0].rstrip(". ") for seg in re.split(r"[\\/]", path)]
+        return brain_fs._refused_name([brain_fs._fold(seg) for seg in segs if seg])
+    except Exception:
+        return True
+
+
 def out_root(root, home):
     """BRAINOUTCHIP1: brain_out.DEFAULT_ROOT when the serve side would accept it for this --root/--home, else None.
 
@@ -246,7 +260,7 @@ def out_root(root, home):
         out = os.fspath(brain_out.DEFAULT_ROOT)
         repo = Path(__file__).resolve().parents[1]
         forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
-        if type(out) is not str or not out or brain_out.root_refusal(out, forbidden, brain_tools.protected_name) is not None:
+        if type(out) is not str or not out or brain_out.root_refusal(out, forbidden, _protected_name) is not None:
             return None
         probe = os.path.abspath(out)
         while not os.path.lexists(probe):
