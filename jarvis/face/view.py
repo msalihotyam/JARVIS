@@ -21,6 +21,7 @@ ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readM
 ROW_CAP = 500  # rows beyond this fold into one "earlier" row at the top
 EARLIER_ID = "\x00earlier"  # a real row with this id is dropped: keys stay unique
 TIMEOUT_SECONDS = 5.0
+NO_ENGINE_HINT = "Dikte motoru kurulu değil"  # DICTAVAIL1: the dimmed Konuş control's tooltip / accessible hint
 PANE_TICK_MS = 30_000  # age labels only; the timer never calls the service
 PANE_TABS = ("kalanlar", "konveyor")
 CARD_CAP = 50  # face.cards keeps the newest cards by the view model's order
@@ -348,6 +349,7 @@ class FaceView(QObject):
         self._shooter, self._shot_busy = shooter, False  # an object with take() and busy; None: no screenshots
         self._shoot.connect(self._take, Qt.ConnectionType.QueuedConnection)
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
+        self._dict_ok = True  # DICTAVAIL1: the last good ViewModel's dictation_available; only identity False is off
         self._attach_ok = False  # attachAvailable; _update_attach owns it
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
@@ -431,6 +433,12 @@ class FaceView(QObject):
             if ready != self._phone_ready:
                 self._phone_ready = ready
                 self.phoneReadyChanged.emit()
+            dict_ok = getattr(vm, "dictation_available", True) is not False  # DICTAVAIL1: absent (old service) = on
+            if dict_ok != self._dict_ok:
+                self._dict_ok = dict_ok
+                if not dict_ok and self._dict is not None:
+                    self._dict.cancel()  # the engine went away mid-listen: drop the take, nothing is uploaded
+                self.dictChanged.emit()
             folded = getattr(vm, "folded", 0)  # FACECILA4C
             folded = folded if type(folded) is int and 0 <= folded <= 2**31 - 1 else 0  # F5: a Qt int holds it
             if folded != self._folded:
@@ -956,6 +964,10 @@ class FaceView(QObject):
 
     @Slot(str)
     def talkToggle(self, source):
+        if not self._dict_ok:  # DICTAVAIL1: no engine; a press that bypasses the dimmed control is a no-op
+            if self._dict is not None:
+                self._dict.ignored += 1
+            return None
         if self._dict is None:
             return self._step("talk_toggle", source)
         try:
@@ -1218,6 +1230,9 @@ class FaceView(QObject):
     status = Property("QVariantMap", lambda self: dict(self._status), notify=statusChanged)  # {word, tone}
     talkAvailable = Property(bool, lambda self: self._dict is not None and self._dict.available(self._dict_service),
                              notify=dictChanged)
+    # DICTAVAIL1: False only while the service says it has no STT engine; Konuş then stays shown, dimmed and inert
+    talkReady = Property(bool, lambda self: self._dict_ok, notify=dictChanged)
+    talkHint = Property(str, lambda self: "" if self._dict_ok else NO_ENGINE_HINT, notify=dictChanged)
     def _fetch(self, job, index):
         """QtOutput's source: one chunk through A's fetch path, bytes or a Refusal (QtOutput checks the bytes)."""
         fetch = getattr(self._service, "fetch_speech", None)

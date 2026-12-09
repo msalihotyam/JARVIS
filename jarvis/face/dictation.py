@@ -59,6 +59,15 @@ def default_transcriber(talk, home=None):
         return None
 
 
+def _has_engine(transcriber):
+    """DICTAVAIL1: False when there is no queue to submit to, or a Transcriber built without an engine (it
+    refuses every upload "no_engine"); a stand-in without an _engine attribute counts as having one."""
+    try:
+        return callable(getattr(transcriber, "submit", None)) and getattr(transcriber, "_engine", True) is not None
+    except Exception:
+        return False
+
+
 def _is_id(got):
     return type(got) is str and len(got) == 32 and set(got) <= set("0123456789abcdef")
 
@@ -166,9 +175,11 @@ class DictationService:
         if type(got) is port.Refusal:
             return got
         if type(got) is not port.ViewModel:
-            return port.present([], {"ring": "idle"}, None, "yazili", "ring", transcripts=transcripts)
+            got = port.present([], {"ring": "idle"}, None, "yazili", "ring")
+        # DICTAVAIL1: only the flag changes, and only while there is no engine (the wire writes it only then)
+        dictation = {} if _has_engine(self.sink.transcriber) else {"dictation_available": False}
         return port.ViewModel(**{**{s: getattr(got, s) for s in port.ViewModel.__slots__},
-                                 "transcripts": transcripts})
+                                 "transcripts": transcripts, **dictation})
 
     def forget(self, device):
         """VIEWDEV1: pass an unpaired device to the inner service; False when it keeps no layers."""

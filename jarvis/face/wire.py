@@ -253,8 +253,9 @@ _PANES = (
     ("topics", port.is_canonical_topics),
     ("jobs", port.is_canonical_jobs),  # FACEJOBS1: None (no job source) is the default, never written
 )
-_FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
-# FACESPEAKBIND1A): written only when True
+_FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available", "dictation_available")  # view flags
+# (FACETOPICCMD1B, FACEPORTGAP4B, FACESPEAKBIND1A, DICTAVAIL1): written only when not the default, so
+# dictation_available only while False; a non-bool flag refuses the whole view (0 == False would hide it)
 _OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 

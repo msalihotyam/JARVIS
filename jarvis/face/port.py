@@ -243,6 +243,7 @@ class ViewModel(_Record):
         "folded",
         "newer",
         "proposals",
+        "dictation_available",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -255,6 +256,7 @@ class ViewModel(_Record):
         "folded": 0,  # FACECILA4C: rows above this device's paged window; 0 = newest (only a device view sets it)
         "newer": 0,  # FACECILA4D K72: rows below this device's paged window; > 0 = paged, 0 = newest
         "proposals": (),  # REMAININGADD1: the newest deferred inbox records, () = none
+        "dictation_available": True,  # DICTAVAIL1: False only when the service has no STT engine; shared
     }
 
     def __init__(self, *args, **kwargs):
