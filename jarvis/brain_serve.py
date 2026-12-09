@@ -57,12 +57,12 @@ def _main(argv, stdin, stdout, err, serve) -> int:
         if att is None:
             return _say(err, "brain_serve: --att-root must be an existing absolute folder")
         view = (str(turn), str(att))
-    store = talk_box_store.open_box(str(home))
+    viewer = _TextOnly(brain_view.Viewer(*view))
+    store = talk_box_store.open_box(str(home), turn=viewer.turn)  # PROPOSEDEDUPE1: dedupe per turn id
     if type(store) is talk_box_store.Refused:
         return _say(err, "brain_serve: home refused: " + store.reason)
     run = brain_tools.serve if serve is None else serve
     hook = brain_record.Writer(str(record))  # failures counted, never raised
-    viewer = brain_view.Viewer(*view)
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
@@ -73,6 +73,23 @@ def _main(argv, stdin, stdout, err, serve) -> int:
         raise
     hook.close(seal=calls == hook.calls)  # a counted call that missed the hook never leaves a sealed record
     return 0
+
+
+class _TextOnly:
+    """PROPOSEDEDUPE1: every turn now has a manifest; one with no images still answers no_attachment."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.turn = inner.turn
+
+    def view(self, attachment_id, turn):
+        try:
+            manifest = self._inner._read_manifest()
+        except Exception:
+            manifest = None
+        if manifest is not None and manifest[0] == turn and not manifest[1]:
+            return brain_view.Refused("no_attachment")
+        return self._inner.view(attachment_id, turn)
 
 
 def _parse(argv):

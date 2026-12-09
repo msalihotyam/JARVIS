@@ -78,9 +78,10 @@ def _attachments(entry, source):
 
 
 def _doc(entry, source):
-    if source is None or type(entry) is not str or not entry:
+    if type(entry) is not str or not entry:
         return EMPTY
-    doc = {"version": 1, "turn": entry, "attachments": _attachments(entry, source)}
+    # PROPOSEDEDUPE1 (K121 option A): every turn with an entry names it, images or not; the propose dedupe keys on it
+    doc = {"version": 1, "turn": entry, "attachments": [] if source is None else _attachments(entry, source)}
     return doc if _valid(doc) else EMPTY
 
 
