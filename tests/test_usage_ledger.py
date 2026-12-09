@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
+from tests import adversarial
+
 _SPEC = importlib.util.spec_from_file_location(
     "usage_ledger", Path(__file__).resolve().parents[1] / "scripts" / "usage_ledger.py")
 ul = importlib.util.module_from_spec(_SPEC)
@@ -304,6 +306,141 @@ class PrefixT(unittest.TestCase):
             for d in dirs:
                 self.assertTrue(d.lower().startswith(pre), d)
         self.assertFalse("c--dev-jarvis--claude-worktrees-x".startswith(old))
+
+
+def U(tid, name, sid="s1", **inp):
+    """An assistant line with one tool_use."""
+    return {"type": "assistant", "sessionId": sid, "timestamp": "2026-10-08T21:31:00Z",
+            "message": {"id": f"m-{tid}", "model": "m1", "usage": {"output_tokens": 1},
+                        "content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}}
+
+
+def R(tid, content, sid="s1"):
+    """A user line with one tool_result."""
+    return {"type": "user", "sessionId": sid, "timestamp": "2026-10-08T21:32:00Z",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": content}]}}
+
+
+def zeros(**kw):
+    return {**dict.fromkeys(ul.BUCKETS, 0), **kw}
+
+
+class ToolBytesT(unittest.TestCase):
+    setUp, tearDown, transcript, run_main, check = T.setUp, T.tearDown, T.transcript, T.run_main, T.check
+
+    def fresh(self):
+        """A run from no usage.json: merge keeps a known session with more tokens."""
+        self.out.unlink(missing_ok=True)
+        self.state.unlink(missing_ok=True)
+        return self.run_main()
+
+    def counts(self, sid="s1"):
+        return {s["session_id"]: s for s in json.loads(self.out.read_text(encoding="utf-8"))["sessions"]}[
+            sid]["tool_result_bytes"]
+
+    def test_buckets_and_tests_is_a_sub_count_of_bash(self):
+        self.transcript("a.jsonl", [
+            U("r", "Read", file_path="C:/x"), R("r", "abc"),
+            U("b", "Bash", command="dir"), R("b", "h\u00e9"),  # é is 2 UTF-8 bytes
+            U("g", "Grep"), R("g", [{"type": "text", "text": "xy"}, {"type": "image", "text": "zz"},
+                                    {"type": "text", "text": "z"}, "w", {"type": "text", "text": 5}]),
+            U("t", "Bash", command="python -m unittest tests.x"), R("t", "12345"),
+            U("p", "Bash", command="python scripts/test_parallel.py"), R("p", "1"),
+            U("o", "Glob"), R("o", "12"), U("e", "Edit"), R("e", "1"), U("w", "Write"), R("w", "1"),
+            U("me", "MultiEdit"), R("me", "1"), U("n", "NotebookEdit"), R("n", "1"),
+            U("ag", "Agent"), R("ag", "12"), U("tk", "Task"), R("tk", "1"),
+            U("mc", "mcp__x__y"), R("mc", "1234"), ""])
+        self.run_main()
+        self.assertEqual(self.counts(), {"Read": 3, "Bash": 3 + 5 + 1, "Grep": 3, "Glob": 2, "Edit/Write": 4,
+                                         "Agent": 3, "other": 4, "tests": 5 + 1})
+
+    def test_no_tool_results_is_zeros_and_unknown_id_is_other(self):
+        self.transcript("a.jsonl", [A("m1", 5), ""])
+        self.run_main()
+        self.assertEqual(self.counts(), zeros())
+        self.transcript("a.jsonl", [A("m1", 5), R("nope", "abc"), U("r", "Read"), R("r", "1"), R("r", "22"), ""])
+        self.run_main()
+        self.assertEqual(self.counts(), zeros(Read=1, other=3 + 2))  # an id answers once
+
+    def test_incremental_equals_full_across_the_resume_point(self):
+        p = self.transcript("a.jsonl", [U("t", "Bash", command="py -m unittest"), U("r", "Read"),
+                                        json.dumps(R("r", "123"))[:-5]])  # unfinished last line
+        self.run_main()
+        self.assertEqual(self.counts(), zeros())
+        p.write_bytes(p.read_bytes()[:-len(json.dumps(R("r", "123"))[:-5])] + lines(R("r", "123"))
+                      + lines(R("t", "4444")) + json.dumps(R("x", "55")).encode())  # tail: no newline
+        self.assertLess(self.check(), 4)  # resumed, not reparsed
+        self.assertEqual(self.counts(), zeros(Read=3, Bash=4, tests=4, other=2))
+        with p.open("ab") as fh:
+            fh.write(b"\n" + lines(U("g", "Grep"), R("g", "1")))
+        self.check()
+        self.assertEqual(self.counts(), zeros(Read=3, Bash=4, tests=4, other=2, Grep=1))
+
+    def test_no_content_command_or_path_is_written(self):
+        secret, cmd, path = "SECRET-tool-output-\u00e7", "CMD-unittest-sk-123", "C:/secret/PATH.txt"
+        self.transcript("a.jsonl", [U("b", "Bash", command=cmd), R("b", secret), U("r", "Read", file_path=path),
+                                    R("r", [{"type": "text", "text": secret}]), U("q", "Read"), R("q", secret)])
+        self.run_main()
+        self.assertEqual(self.counts()["tests"], len(secret.encode()))
+        for f in (self.out, self.state):
+            raw = f.read_bytes()
+            for s in (secret, cmd, path, "SECRET", "CMD-", "PATH"):
+                for enc in (s.encode(), json.dumps(s).encode(), json.dumps(s, ensure_ascii=False).encode()):
+                    self.assertNotIn(enc, raw, (f.name, s))
+
+    def test_old_state_and_old_usage_json_load(self):
+        self.transcript("a.jsonl", [U("r", "Read"), R("r", "abc"), U("g", "Grep"), ""])
+        self.run_main()
+        good = json.loads(self.state.read_text(encoding="utf-8"))
+        ((_, entry),) = good.items()
+        variants = [{k: v for k, v in s.items() if k not in ("tools", "bytes")} for _, s in entry["ses"]]
+        bad = [{"Read": True}, {**zeros(), "Read": -1}, {**zeros(), "Read": 1.0}, {**zeros(), "x": 1}, [], None]
+        variants += [{**entry["ses"][0][1], "bytes": b} for b in bad]
+        variants += [{**entry["ses"][0][1], "tools": t} for t in ({"g": "nope"}, [], {"g": None})]
+
+        def run(s):
+            self.state.write_text(json.dumps({k: {**v, "ses": [["s1", s]]} for k, v in good.items()}),
+                                  encoding="utf-8")
+            self.check()
+            self.assertEqual(self.counts(), zeros(Read=3))
+            self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), good)
+        adversarial.each(self, variants, run)
+        # an older usage.json: its sessions have no tool_result_bytes; missing = zeros
+        self.out.write_text(json.dumps({"sessions": [{"session_id": "old", "lane": "x", "start": "2026-10-01T00:00:00Z",
+                                                      "end": "2026-10-01T00:00:00Z", "total_tokens": 0,
+                                                      **dict.fromkeys(ul.FIELDS, 0)}]}), encoding="utf-8")
+        self.run_main()
+        self.assertEqual(self.counts("old"), zeros())
+        self.assertEqual(self.counts(), zeros(Read=3))
+
+    def test_hostile_content_ids_names_and_inputs(self):
+        def content(v):
+            self.transcript("a.jsonl", [U("b", "Bash", command=v), R("b", v), R("b", [{"type": "text", "text": v}])])
+            self.fresh()
+            n = len(v.encode("utf-8", "surrogatepass"))
+            self.assertEqual(self.counts(), zeros(Bash=n, other=n))
+        adversarial.each(self, adversarial.HOSTILE_TEXT, content)
+
+        def non_text(v):
+            self.transcript("a.jsonl", [U(v, v, command=v), R(v, v), U("b", "Bash"),
+                                        {**U("c", "Bash"), "message": {"content": v}}, R("b", {"text": "abc"}),
+                                        {"type": "user", "sessionId": "s1", "message": {"content": v}}])
+            self.fresh()
+            self.assertEqual(self.counts(), zeros())
+        adversarial.each(self, adversarial.HOSTILE_NUMBERS[:-2] + ([1], {"x": 1}, None), non_text)
+
+        def raw_json(v):
+            self.transcript("a.jsonl", [U("b", "Bash"), '{"type": "user", "sessionId": "s1", "timestamp": "2026-10-08T'
+                            '21:32:00Z", "message": {"content": [{"type": "tool_result", "tool_use_id": "b", '
+                            f'"content": {v}}}]}}}}', R("b", "1")])
+            self.fresh()
+            self.assertEqual(sum(self.counts().values()), 1)
+        adversarial.each(self, [v for v in adversarial.HOSTILE_JSON if not v.startswith("{")] + ["[1, [\"a\"]]"],
+                         raw_json)
+        self.transcript("a.jsonl", [U("b", "Bash"), {**U("x", "Bash"), "message": {"content": [{"type": "tool_use",
+                                    "id": "b", "name": "Read", "input": "python -m unittest"}]}}, R("b", "12")])
+        self.fresh()
+        self.assertEqual(self.counts(), zeros(Read=2))  # a later use of the same id wins
 
 
 if __name__ == "__main__":

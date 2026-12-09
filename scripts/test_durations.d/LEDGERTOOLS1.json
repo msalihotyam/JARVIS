@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_usage_ledger.PrefixT": 1.0,
+  "tests.test_usage_ledger.T": 1.0,
+  "tests.test_usage_ledger.ToolBytesT": 1.0
+ }
+}

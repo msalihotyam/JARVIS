@@ -12,6 +12,11 @@ parse result so far, so a run reads only the new bytes of a grown transcript; a
 shrunk or replaced one is parsed whole, a vanished one is skipped. The output
 equals a full parse of the same files.
 
+Per session, tool_result_bytes counts the UTF-8 bytes of each tool_result's content,
+bucketed by the name of its tool_use (BUCKETS); "tests" is a sub-count of "Bash" (a Bash
+whose command runs unittest or test_parallel). Only counts and tool_use ids are kept:
+no transcript content in build/ledger.
+
     python scripts/usage_ledger.py [out]
 """
 import json
@@ -43,6 +48,35 @@ LANE_RE = re.compile(r"@jarvis\s+lane=([A-Za-z0-9_-]+)")
 IST = timezone(timedelta(hours=3))  # Europe/Istanbul: fixed UTC+3 since 2016, no tzdata needed
 MARK = 64  # bytes before the saved offset that must be unchanged to resume there
 CHECKPOINT_S = 30  # state is saved this often mid-run, so a killed run keeps its progress
+BUCKETS = ("Read", "Bash", "Grep", "Glob", "Edit/Write", "Agent", "other", "tests")
+TOOL_BUCKET = {"Read": "Read", "Bash": "Bash", "Grep": "Grep", "Glob": "Glob",
+               "Edit": "Edit/Write", "Write": "Edit/Write", "MultiEdit": "Edit/Write",
+               "NotebookEdit": "Edit/Write", "Agent": "Agent", "Task": "Agent"}
+
+
+def _size(content):
+    """UTF-8 bytes of a tool_result's content: a str, or the text blocks of a list; else 0."""
+    if isinstance(content, str):
+        return len(content.encode("utf-8", "surrogatepass"))  # a lone surrogate from a JSON escape never raises
+    if isinstance(content, list):
+        return sum(_size(b["text"]) for b in content
+                   if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return 0
+
+
+def _bucket(use):
+    """The BUCKETS key a tool_use's result counts under ("tests" = a test-running Bash)."""
+    name, inp = use.get("name"), use.get("input")
+    b = TOOL_BUCKET.get(name, "other") if isinstance(name, str) else "other"
+    cmd = inp.get("command") if isinstance(inp, dict) else None
+    if b == "Bash" and isinstance(cmd, str) and ("unittest" in cmd or "test_parallel" in cmd):
+        return "tests"
+    return b
+
+
+def _blocks(m, kind):
+    c = m.get("content")
+    return [b for b in (c if isinstance(c, list) else ()) if isinstance(b, dict) and b.get("type") == kind]
 
 
 def _text(content):
@@ -60,7 +94,9 @@ def _ts(s):
 
 def _new():
     return {"msgs": {}, "models": set(), "lane": None, "title": None, "first": None,
-            "ts0": None, "ts1": None}
+            "ts0": None, "ts1": None,
+            # tools: tool_use id -> bucket, until its tool_result is seen
+            "tools": {}, "bytes": dict.fromkeys(BUCKETS, 0)}
 
 
 def _span(s, t0, t1):
@@ -95,6 +131,12 @@ def _feed(ses, raw):
         c = d["customTitle"]
         s["title"] = c[:60] if isinstance(c, str) else c
     elif t == "user" and isinstance(m, dict):
+        for b in _blocks(m, "tool_result"):
+            tid = b.get("tool_use_id")
+            k = s["tools"].pop(tid, "other") if isinstance(tid, str) else "other"
+            n = _size(b.get("content"))
+            for key in ("Bash", "tests") if k == "tests" else (k,):
+                s["bytes"][key] += n
         txt = _text(m.get("content")).strip()
         if not txt or txt.startswith("<"):
             return
@@ -104,6 +146,9 @@ def _feed(ses, raw):
         if s["first"] is None:
             s["first"] = txt.splitlines()[0][:60]
     elif t == "assistant" and isinstance(m, dict):
+        for b in _blocks(m, "tool_use"):
+            if isinstance(b.get("id"), str):
+                s["tools"][b["id"]] = _bucket(b)
         if m.get("model") and not m["model"].startswith("<"):
             s["models"].add(m["model"])
         u = m.get("usage")
@@ -127,6 +172,8 @@ def _combine(parts):
             if s["first"] is None:
                 s["first"] = p["first"]
             _span(s, p["ts0"], p["ts1"])
+            for k, n in p["bytes"].items():
+                s["bytes"][k] += n
     return ses
 
 
@@ -139,10 +186,13 @@ def _dump(ses):
 def _load(data):
     ses = {sid: {"msgs": {r[0]: dict(zip(FIELDS, r[1:], strict=True)) for r in s["msgs"]},
                  "models": set(s["models"]),
-                 **{k: s[k] for k in ("lane", "title", "first", "ts0", "ts1")}}
-           for sid, s in data}
+                 **{k: s[k] for k in ("lane", "title", "first", "ts0", "ts1", "tools", "bytes")}}
+           for sid, s in data}  # an older state without tools/bytes: KeyError, the file is parsed whole
     for s in ses.values():  # values no parse writes would fail later, in every run: refuse them here
         if not (all(s[k] is None or isinstance(s[k], str) for k in ("lane", "title", "first", "ts0", "ts1"))
+                and isinstance(s["tools"], dict) and all(v in BUCKETS for v in s["tools"].values())
+                and isinstance(s["bytes"], dict) and list(s["bytes"]) == list(BUCKETS)
+                and all(type(n) is int and n >= 0 for n in s["bytes"].values())
                 and (s["ts0"] is None) == (s["ts1"] is None)
                 and all(isinstance(m, str) for m in s["models"])
                 and all(isinstance(n, (int, float)) for r in s["msgs"].values() for n in r.values())):
@@ -175,7 +225,8 @@ def _scan(path, prev):
         mark = fh.read(min(MARK, off + cut)).hex()
     for line in data[:cut].splitlines():  # \n, \r, \r\n: the same lines as text-mode reading
         _feed(ses, line)
-    tail = {}
+    # the unfinished line sees the pending tool_use ids; it is not saved, so it is re-read whole
+    tail = {sid: {**_new(), "tools": dict(s["tools"])} for sid, s in ses.items()}
     for line in data[cut:].splitlines():
         _feed(tail, line)
     entry = {"ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
@@ -193,7 +244,8 @@ def sessions_of(ses):
         title = s["lane"] or s["title"] or s["first"] or sid[:8]
         sessions.append({"session_id": sid, "lane": title[:60],
                          "start": s["ts0"], "end": s["ts1"],
-                         "models": sorted(s["models"]), "messages": len(s["msgs"]), **tot})
+                         "models": sorted(s["models"]), "messages": len(s["msgs"]), **tot,
+                         "tool_result_bytes": dict(s["bytes"])})
     return sessions
 
 
@@ -214,7 +266,8 @@ def build(sessions, now=lambda: datetime.now(IST)):
 def merge(known, fresh):
     """Known sessions by id, updated from fresh transcripts; a known session is never
     dropped, and a smaller fresh count (a partly gone transcript) never replaces it."""
-    out = {s["session_id"]: s for s in known}
+    # a session from an older usage.json has no tool_result_bytes: missing = zeros
+    out = {s["session_id"]: {"tool_result_bytes": dict.fromkeys(BUCKETS, 0), **s} for s in known}
     for s in fresh:
         old = out.get(s["session_id"])
         if old is None or s["total_tokens"] >= old.get("total_tokens", 0):
