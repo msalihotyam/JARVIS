@@ -1,10 +1,23 @@
 """Excel (.xlsx) producer from structured tables (XLSXOUT1).
 
-render_xlsx(book) -> bytes | studio_deps.Refused. Never raises, writes no file, no formulas:
-every str cell is stored as a string cell, whatever its first character. The input is
-validated in pure Python first, then the studio extra is required, and only then is
-openpyxl imported. Output bytes are deterministic: fixed workbook properties and fixed
-zip entry timestamps.
+render_xlsx(book) -> bytes | studio_deps.Refused. Never raises, no formulas: every str cell
+is stored as a string cell, whatever its first character. The input is validated in pure
+Python first, then the studio extra is required, and only then is openpyxl imported. Output
+bytes are deterministic: fixed workbook properties and fixed zip entry timestamps.
+
+Our code writes no file. openpyxl 3.1 writes each worksheet through its own temp file in
+tempfile.gettempdir(); that is the library's internal step and it removes the file again,
+so the temp dir gains no leftover file.
+
+What reads back (accepted limits):
+- float: written as "%.16g", so it reads back equal to float("%.16g" % x) (16 significant
+  digits; 0.1 + 0.2 reads back 0.3); an integral float such as 1.0 may read back as int 1.
+  Finite floats beyond MAX_FLOAT are refused (bad_input:cell): "%.16g" would round them to a
+  text that reads back as inf. Ints beyond +-2**53 are refused (bad_input:cell).
+- "" reads back as None (Excel has no empty string cell).
+- "\\r\\n" and a lone "\\r" are stored as "\\n".
+- Text shaped like an OOXML escape "_xHHHH_" gets its "_" escaped as "_x005F_", so it reads
+  back as written. Text that grows past MAX_STR by that escape is refused (bad_input:cell).
 """
 
 import datetime
@@ -25,6 +38,7 @@ MAX_TOTAL_CELLS = 200_000
 MAX_TOTAL_CHARS = 2_000_000
 MAX_OUTPUT = 2 * 1024 * 1024
 MAX_INT = 2**53
+MAX_FLOAT = 9.99999999999999e307  # "%.16g" of anything larger may round up to inf
 
 SHEET_KEYS = frozenset({"name", "rows", "header"})
 NAME_FORBIDDEN = frozenset("[]:*?/\\")
@@ -35,6 +49,7 @@ ZIP_TIME = (2000, 1, 1, 0, 0, 0)
 
 # characters XML 1.0 cannot carry (TAB, LF, CR are allowed)
 _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+_ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
 _CORE_STAMP = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)[^<]*(</dcterms:\2>)")
 _CORE_LAST_BY = re.compile(rb"<cp:lastModifiedBy\b[^>]*?(?:/>|>[^<]*</cp:lastModifiedBy>)")
 
@@ -43,12 +58,19 @@ def _bad(field):
     return Refused("bad_input:" + field)
 
 
+def _text(value):
+    """The text as stored: CR/CRLF -> LF, then "_xHHHH_" protected by escaping its "_"."""
+    return _ESCAPE.sub("_x005F_", value.replace("\r\n", "\n").replace("\r", "\n"))
+
+
 def _name_ok(name, seen):
     if type(name) is not str or not 1 <= len(name) <= MAX_NAME:
         return False
     if NAME_FORBIDDEN.intersection(name) or name[0] == "'" or name[-1] == "'":
         return False
     if _XML_INVALID.search(name):
+        return False
+    if len(name.encode("utf-16-le")) // 2 > MAX_NAME:  # Excel counts UTF-16 units
         return False
     key = name.casefold()
     if key == RESERVED_NAME or key in seen:
@@ -64,9 +86,10 @@ def _cell_ok(value):
     if kind is int:
         return -MAX_INT <= value <= MAX_INT
     if kind is float:
-        return math.isfinite(value)
+        return math.isfinite(value) and abs(value) <= MAX_FLOAT
     if kind is str:
-        return len(value) <= MAX_STR and not _XML_INVALID.search(value)
+        return (len(value) <= MAX_STR and not _XML_INVALID.search(value)
+                and len(_text(value)) <= MAX_STR)
     return False
 
 
@@ -132,13 +155,16 @@ def _build(book):
         header = sheet.get("header", False)
         for r, row in enumerate(sheet["rows"], start=1):
             for c, value in enumerate(row, start=1):
-                if value is None:
+                first = header and r == 1
+                if value is None and not first:
                     continue
                 cell = ws.cell(row=r, column=c)
-                cell.value = value
                 if type(value) is str:
+                    cell.value = _text(value)
                     cell.data_type = "s"  # never "f": text starting with = + - @ stays text
-                if header and r == 1:
+                elif value is not None:
+                    cell.value = value
+                if first:
                     cell.font = bold
     props = wb.properties
     props.creator = "JARVIS"

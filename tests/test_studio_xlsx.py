@@ -1,15 +1,19 @@
 """XLSXOUT1: Excel producer from structured tables, no formulas.
 
 Runs without the studio extra: the refusal path and validation use a patched find_spec, the
-code after the lazy import uses a fake openpyxl module. The real round trip returns early
-(no skip) when openpyxl is not installed.
+code after the lazy import uses a fake openpyxl module. The real round-trip tests take an
+in-body branch when openpyxl is not installed and assert the exact studio-missing refusal for the
+same input (no skip decorator, no vacuous pass).
 """
 
 import ast
 import builtins
+import contextlib
 import importlib
 import importlib.util
 import io
+import math
+import os
 import pathlib
 import sys
 import tempfile
@@ -32,6 +36,7 @@ INVALID_CHARS = (
     + [chr(c) for c in range(0x0E, 0x20)]
     + ["\ud800", "\udbff", "\udc00", "\udfff", "￾", "￿"]
 )
+BIG = 9.99999999999999e307  # largest accepted magnitude: "%.16g" never rounds it to inf
 FORMULA_LIKE = ("=1+1", '=HYPERLINK("http://x")', "+cmd", "-2+3", "@SUM(A1)", "\t=1", "\r=1")
 
 
@@ -164,11 +169,15 @@ class ContractTests(unittest.TestCase):
     def test_cell_types_and_ranges(self):
         for value in (2**53 + 1, -(2**53) - 1, 10**400, float("nan"), float("inf"), float("-inf"),
                       b"x", bytearray(b"x"), ["nested"], {"a": 1}, (1,), 1j, "x" * 32_768,
-                      type("S", (str,), {})("x"), type("I", (int,), {})(1), object()):
+                      type("S", (str,), {})("x"), type("I", (int,), {})(1), object(),
+                      1e308, -1e308, sys.float_info.max, -sys.float_info.max,
+                      math.nextafter(BIG, math.inf), math.nextafter(-BIG, -math.inf),
+                      "_x0041_" * 4681, "a" * 32_760 + "_x0041_"):  # escaped text over 32767
             with self.subTest(value=repr(value)[:60]):
                 self.check(book(rows=[[value]]), "cell")
         with library(set()):
-            for value in (2**53, -(2**53), 0, -0.0, 1e308, True, False, None, "", "x" * 32_767):
+            for value in (2**53, -(2**53), 0, -0.0, BIG, -BIG, 5e-324, True, False, None, "",
+                          "x" * 32_767, "_x0041_" * 2520, "\r\n" * 16_383):
                 with self.subTest(value=repr(value)[:60]):
                     self.assertEqual(render_xlsx(book(rows=[[value]])), MISSING)
 
@@ -186,13 +195,14 @@ class ContractTests(unittest.TestCase):
 
 class SheetNameTests(unittest.TestCase):
     def test_excel_rules(self):
-        bad = ["", "a" * 32, "'a", "a'", "'", "History", "history", "HISTORY", None, 1, b"a"]
+        bad = ["", "a" * 32, "'a", "a'", "'", "History", "history", "HISTORY", None, 1, b"a",
+               "\U0001d538" * 16, "a" * 30 + "\U0001d538"]  # over 31 UTF-16 units
         bad += ["a%sb" % ch for ch in "[]:*?/\\"]
         with library(set()):
             for name in bad:
                 with self.subTest(name=name):
                     self.assertEqual(render_xlsx(book(name=name)), Refused("bad_input:sheet_name"))
-            for name in ("a" * 31, "a'b", "Histories", "Veri 1"):
+            for name in ("a" * 31, "a'b", "Histories", "Veri 1", "\U0001d538" * 15 + "a"):
                 with self.subTest(name=name):
                     self.assertEqual(render_xlsx(book(name=name)), MISSING)
 
@@ -269,7 +279,8 @@ class FakeLibraryTests(unittest.TestCase):
         ws = FakeWorkbook.last.sheets[0]
         self.assertEqual([s.title for s in FakeWorkbook.last.sheets], ["Data"])
         for c, text in enumerate(FORMULA_LIKE, start=1):
-            self.assertEqual((ws.cells[(1, c)].value, ws.cells[(1, c)].data_type), (text, "s"))
+            stored = text.replace("\r", "\n")  # CR is normalised to LF
+            self.assertEqual((ws.cells[(1, c)].value, ws.cells[(1, c)].data_type), (stored, "s"))
             self.assertTrue(ws.cells[(1, c)].font.bold)
         self.assertNotIn((2, 5), ws.cells)
         self.assertIsNone(ws.cells[(2, 1)].font)
@@ -277,6 +288,27 @@ class FakeLibraryTests(unittest.TestCase):
         self.assertEqual((props.creator, props.lastModifiedBy), ("JARVIS", None))
         self.assertEqual(props.created, studio_xlsx.FIXED_TIME)
         self.assertEqual(props.modified, studio_xlsx.FIXED_TIME)
+
+    def test_none_header_cell_is_bold(self):
+        with library({"openpyxl"}), fake_library():
+            self.assertIsInstance(render_xlsx(book(rows=[["h", None, "i"], [None, "x"]], header=True)), bytes)
+        ws = FakeWorkbook.last.sheets[0]
+        self.assertEqual((ws.cells[(1, 2)].value, ws.cells[(1, 2)].font.bold), (None, True))
+        self.assertNotIn((2, 1), ws.cells)
+        self.assertIsNone(ws.cells[(2, 2)].font)
+
+    def test_text_is_normalised_and_escaped(self):
+        cases = {"a\r\nb": "a\nb", "a\rb": "a\nb", "\r\n\r": "\n\n", "\n": "\n",
+                 "_x0041_": "_x005F_x0041_", "a_x000D_b": "a_x005F_x000D_b", "_x00ff_": "_x005F_x00ff_",
+                 "_x0041_x0042_": "_x005F_x0041_x005F_x0042_", "_x005F_": "_x005F_x005F_",
+                 "_x\r\n0041_": "_x\n0041_", "_x004_": "_x004_", "_X0041_": "_X0041_",
+                 "x0041_": "x0041_", "_x00G1_": "_x00G1_", "__x0041__": "__x005F_x0041__"}
+        with library({"openpyxl"}), fake_library():
+            for text, stored in cases.items():
+                with self.subTest(text=text):
+                    self.assertIsInstance(render_xlsx(book(rows=[[text]])), bytes)
+                    cell = FakeWorkbook.last.sheets[0].cells[(1, 1)]
+                    self.assertEqual((cell.value, cell.data_type), (stored, "s"))
 
     def test_same_input_gives_identical_bytes(self):
         with library({"openpyxl"}), fake_library():
@@ -336,19 +368,25 @@ class StaticTests(unittest.TestCase):
 
 
 class RoundTripTests(unittest.TestCase):
-    """Real openpyxl. Returns early (no skip, not on ALLOWED_SKIPS) when the extra is absent."""
+    """Real openpyxl. Without the extra each test asserts the exact studio-missing refusal for
+    the same input (no skip, not on ALLOWED_SKIPS)."""
 
     def test_values_types_and_no_formula_parts(self):
+        rows = [["h1", None, "h3"], list(FORMULA_LIKE),
+                [1, -(2**53), 2**53, 1.0, 1e16, -0.5, True, False, 0.1 + 0.2, BIG, -BIG, 5e-324],
+                ["\rabc", "a\rb", "\tx", "a\r\nb", "", "x" * 32_767, "_x0041_", "a_x000D_b"],
+                ["a", None, None, "b", None, None]]
+        value = {"sheets": [{"name": "Data", "rows": rows, "header": True}, {"name": "İkinci", "rows": []}]}
+        data = render_xlsx(value)
         if studio_deps.require("xlsx") is not None:
-            return
+            self.assertEqual(data, MISSING)
+        else:
+            self.assertEqual(data, render_xlsx(value))
+            self.check_round_trip(data, rows)
+
+    def check_round_trip(self, data, rows):
         import openpyxl
-        rows = [["h1", "h2", "h3"], list(FORMULA_LIKE), [1, -(2**53), 2**53, 1.0, 1e16, -0.5, True, False],
-                ["\rabc", "a\rb", "\tx", "a\r\nb", "", "x" * 32_767], ["a", None, None, "b", None, None]]
-        data = render_xlsx({"sheets": [{"name": "Data", "rows": rows, "header": True},
-                                       {"name": "İkinci", "rows": []}]})
         self.assertIsInstance(data, bytes)
-        self.assertEqual(data, render_xlsx({"sheets": [{"name": "Data", "rows": rows, "header": True},
-                                                       {"name": "İkinci", "rows": []}]}))
         wb = openpyxl.load_workbook(io.BytesIO(data))
         self.assertEqual(wb.sheetnames, ["Data", "İkinci"])
         self.assertEqual(wb.properties.creator, "JARVIS")
@@ -359,14 +397,18 @@ class RoundTripTests(unittest.TestCase):
             for c, value in enumerate(row, start=1):
                 cell = ws.cell(row=r, column=c)
                 with self.subTest(r=r, c=c):
-                    if value is None or value == "":
+                    self.assertEqual(bool(cell.font.bold), r == 1)  # a None header cell too
+                    if value is None or value == "":  # Excel has no empty string cell: "" reads back None
                         self.assertIsNone(cell.value)
                         continue
-                    self.assertEqual((type(cell.value), cell.value), (type(value), value))
-                    if type(value) is str:
-                        self.assertEqual(cell.data_type, "s")
+                    if type(value) is float:  # written as "%.16g"; 1.0 may read back as int 1
+                        self.assertEqual(cell.value, float("%.16g" % value))
+                    elif type(value) is str:
+                        self.assertEqual((cell.value, cell.data_type),
+                                         (value.replace("\r\n", "\n").replace("\r", "\n"), "s"))
+                    else:
+                        self.assertEqual((type(cell.value), cell.value), (type(value), value))
                     self.assertIsNone(cell.hyperlink)
-                    self.assertEqual(bool(cell.font.bold), r == 1)
         self.assertEqual(ws.data_validations.dataValidation, [])
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             names = z.namelist()
@@ -379,6 +421,43 @@ class RoundTripTests(unittest.TestCase):
                 if name.startswith("xl/worksheets/"):
                     self.assertNotIn(b"<f>", body)
                     self.assertNotIn(b"<f ", body)
+
+    def test_library_temp_files_are_gone_after_render(self):
+        value = book(rows=[["x" * 50, 1, 2.5]] * 200)
+        present = studio_deps.require("xlsx") is None
+        if present:
+            render_xlsx(value)  # warm-up: openpyxl binds its temp-file helper at import time
+        created = []
+        real_ntf, real_mkstemp = tempfile.NamedTemporaryFile, tempfile.mkstemp
+
+        def ntf(*args, **kwargs):
+            handle = real_ntf(*args, **kwargs)
+            created.append(handle.name)
+            return handle
+
+        def mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tempfile, "tempdir", tmp))
+            modules = [tempfile] + [m for n, m in list(sys.modules.items())
+                                    if m is not None and (n == "openpyxl" or n.startswith("openpyxl."))]
+            for module in modules:
+                if getattr(module, "NamedTemporaryFile", None) is real_ntf:
+                    stack.enter_context(mock.patch.object(module, "NamedTemporaryFile", ntf))
+                if getattr(module, "mkstemp", None) is real_mkstemp:
+                    stack.enter_context(mock.patch.object(module, "mkstemp", mkstemp))
+            before = sorted(os.listdir(tempfile.gettempdir()))
+            data = render_xlsx(value)
+            after = sorted(os.listdir(tempfile.gettempdir()))
+            self.assertEqual(tempfile.gettempdir(), tmp)
+        self.assertEqual((before, after), ([], []))
+        if not present:
+            self.assertEqual((data, created), (MISSING, []))
+        else:
+            self.assertIsInstance(data, bytes)
+            self.assertEqual([p for p in created if os.path.exists(p)], [])
 
 
 if __name__ == "__main__":
