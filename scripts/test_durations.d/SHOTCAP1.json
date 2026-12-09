@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_shot_capture.AcceptanceTests": 1.0, "tests.test_shot_capture.RefusalTests": 1.0, "tests.test_shot_capture.NeverRaisesTests": 1.0, "tests.test_shot_capture.StaticTests": 1.0}}
