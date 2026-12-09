@@ -137,7 +137,7 @@ class ServeTests(Case):
         replies = self.replies(out)
         self.assertEqual([r["id"] for r in replies], [1, 2])
         self.assertEqual(replies[1]["result"]["tools"], brain_tools.tool_list())
-        self.assertEqual(len(replies[1]["result"]["tools"]), 5)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 6)
 
     def test_propose_lands_one_file_in_the_inbox(self):
         record = json.dumps({"kind": "question", "question": "why?"})
@@ -251,6 +251,52 @@ class SourceTests(unittest.TestCase):
                 fn = node.func
                 self.assertNotIn(fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", ""), {"open", "write_text",
                                  "write_bytes", "mkdir", "unlink", "remove", "rename", "replace"})
+
+
+class OutRootTests(Case):
+    """BRAINOUT1: --out-root is optional, once, and never the repo, data, ~\\.jarvis, --root or --home."""
+
+    WRITE = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "write_output", "arguments": {"name": "özet.md", "kind": ".md", "text": "SECRET\r\nB"}}}
+
+    def test_forbidden_or_malformed_out_roots_never_serve(self):
+        repo = Path(brain_serve.__file__).resolve().parents[1]
+        for out in (str(repo), str(repo / "data"), str(repo / "jarvis" / "out"), str(Path.home() / ".jarvis"),
+                    str(Path.home() / ".jarvis" / "out"), str(self.root), str(self.root / "out"), str(self.home),
+                    str(self.home / "o"), str(self.tmp), "out", "", "\\\\host\\share\\o", str(self.tmp / ".." / "o")):
+            with self.subTest(out=out):
+                self.refused(self.args() + ["--out-root", out])
+        self.assertFalse((self.root / "out").exists())
+
+    def test_repeated_or_unpaired_out_root_is_usage(self):
+        out = str(self.tmp / "out")
+        for argv in (self.args() + ["--out-root", out, "--out-root", out],
+                     self.args() + ["--out-root", out, "--turn", str(self.tmp / "t.json")],
+                     self.args()[:4] + ["--out-root", out]):
+            with self.subTest(argv=argv[-4:]):
+                self.refused(argv)
+
+    def test_write_lands_in_the_out_root_and_the_record_keeps_only_the_name(self):
+        att = self.tmp / "att"
+        att.mkdir()
+        out = self.tmp / "out"  # made on the first write, not at start
+        argv = ["--out-root", str(out)] + self.args() + ["--turn", str(self.tmp / "t.json"), "--att-root", str(att)]
+        code, stdout, err = self.run_main(argv, frame(INIT, self.WRITE))
+        self.assertEqual((code, err), (0, ""))
+        reply = json.loads(stdout.splitlines()[1])
+        self.assertEqual(reply["result"]["content"][0]["text"], "written: özet.md")
+        self.assertEqual((out / "özet.md").read_bytes(), "SECRET\r\nB".encode("utf-8"))
+        records = brain_record.read(self.record)
+        self.assertEqual([(r["tool"], r["outcome"], r["target"]) for r in records], [("write_output", "ok", "özet.md")])
+        self.assertNotIn("SECRET", Path(self.record).read_text(encoding="utf-8"))
+
+    def test_without_out_root_every_write_is_no_output_root(self):
+        code, stdout, err = self.run_main(self.args(), frame(INIT, self.WRITE))
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(json.loads(stdout.splitlines()[1])["result"]["isError"])
+        records = brain_record.read(self.record)
+        self.assertEqual([(r["outcome"], r["reason"]) for r in records], [("refused", "no_output_root")])
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["brain", "rec.jsonl", "svc"])
 
 
 if __name__ == "__main__":

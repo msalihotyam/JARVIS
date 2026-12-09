@@ -8,8 +8,13 @@ a start line, one JSON line per tool call and an end line with the counts,
 in a new file (an existing --record is refused); a record that cannot be written is counted and never stops the server.
 ``--turn <manifest> --att-root <dir>`` (BRAINVIEWSRV1) come together or not at all; with them the
 viewer reads that turn manifest, without them every view is no_attachment.
+``--out-root <dir>`` (BRAINOUT1, optional, once) is write_output's folder; it must be
+absolute and never equal to, inside or around the repo, data, ~\\.jarvis, --root or --home
+(checked before anything starts; the folder is made on the first write). Without it every
+write_output answers no_output_root: brain_runtime does not pass it until BRAINOUTCHIP1.
 Any refusal is exit 2 with one stderr line and no server. stdout carries only
-the server's bytes; diagnostics never include file contents. No env reads.
+the server's bytes; diagnostics never include file contents. The only env reads are
+the user home (~\\.jarvis, and brain_out's default root constant).
 """
 
 from __future__ import annotations
@@ -17,11 +22,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from jarvis import brain_record, brain_tools, brain_view, talk_box_store
+from jarvis import brain_out, brain_record, brain_tools, brain_view, talk_box_store
 
 FLAGS = ("--root", "--home", "--record")
 PAIR = ("--turn", "--att-root")  # BRAINVIEWSRV1: the turn manifest and the attachment root, both or neither
-USAGE = "brain_serve: usage: --root <brain root> --home <service root> --record <file> [--turn <file> --att-root <dir>]"
+OUT = ("--out-root",)  # BRAINOUT1: optional
+USAGE = ("brain_serve: usage: --root <brain root> --home <service root> --record <file>"
+         " [--out-root <dir>] [--turn <file> --att-root <dir>]")
 
 
 def main(argv=None, *, stdin=None, stdout=None, stderr=None, serve=None) -> int:
@@ -58,6 +65,15 @@ def _main(argv, stdin, stdout, err, serve) -> int:
             return _say(err, "brain_serve: --att-root must be an existing absolute folder")
         view = (str(turn), str(att))
     viewer = _TextOnly(brain_view.Viewer(*view))
+    writer = None  # without --out-root every write_output answers no_output_root
+    if "--out-root" in flags:
+        out = _lexical(flags["--out-root"])
+        repo = Path(__file__).resolve().parents[1]
+        forbidden = [str(repo), str(repo / "data"), str(Path.home() / ".jarvis"), str(root), str(home)]
+        if out is None or brain_out.root_refusal(str(out), forbidden) is not None:
+            return _say(err, "brain_serve: --out-root must be an absolute folder outside the repo,"
+                             " data, ~\\.jarvis, --root and --home")
+        writer = brain_out.OutputFolder(str(out))
     store = talk_box_store.open_box(str(home), turn=viewer.turn)  # PROPOSEDEDUPE1: dedupe per turn id
     if type(store) is talk_box_store.Refused:
         return _say(err, "brain_serve: home refused: " + store.reason)
@@ -66,7 +82,7 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-                      brain_tools.real_tools(str(root), store, viewer), hook)
+                      brain_tools.real_tools(str(root), store, viewer, writer), hook)
         calls = sum(session.stats()["calls"].values())
     except BaseException:  # interrupt or failure: the call count is unproven, so no end line (read() -> no_end)
         hook.close(seal=False)
@@ -93,14 +109,15 @@ class _TextOnly:
 
 
 def _parse(argv):
-    if type(argv) not in (list, tuple) or len(argv) not in (2 * len(FLAGS), 2 * len(FLAGS + PAIR)):
+    if type(argv) not in (list, tuple) or len(argv) not in range(2 * len(FLAGS), 2 * len(FLAGS + PAIR + OUT) + 1, 2):
         return None
     flags = {}
     for flag, value in zip(argv[0::2], argv[1::2]):
-        if flag not in FLAGS + PAIR or flag in flags or type(value) is not str:
+        if flag not in FLAGS + PAIR + OUT or flag in flags or type(value) is not str:
             return None  # unknown, extra or repeated
         flags[flag] = value
-    return flags if set(flags) in (set(FLAGS), set(FLAGS + PAIR)) else None  # the pair comes together or not at all
+    # the pair comes together or not at all; --out-root may join either
+    return flags if set(flags) - set(OUT) in (set(FLAGS), set(FLAGS + PAIR)) else None
 
 
 def _lexical(text):

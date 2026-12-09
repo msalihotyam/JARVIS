@@ -1,10 +1,12 @@
 """BRAINMCP1: the brain's only tools, a tiny stdio JSON-RPC 2.0 server (MCP style).
 
-Exactly five tools: read_file, list_dir, search, propose, view_attachment. The
+Exactly six tools: read_file, list_dir, search, propose, view_attachment,
+write_output. The
 three read tools go through injected path functions (the BRAINFS1 path policy),
 propose goes through the injected inbox validator (TALKINBOX1) and only an
 accepted record reaches the injected store; view_attachment goes through the
-injected viewer (BRAINVIEW1B), at most MAX_VIEWS calls per manifest turn. The
+injected viewer (BRAINVIEW1B), at most MAX_VIEWS calls per manifest turn;
+write_output goes through the injected writer (BRAINOUT1), no writer = no_output_root. The
 server opens no file, runs no process and makes no network call. Nothing in the
 running app imports this module.
 
@@ -12,7 +14,9 @@ Injected contract (see Tools): a path function returns the text to show, or a
 Refused(code); a validator returns True to accept, or a Refused(code); store
 returns the record name; a viewer's turn() returns the turn id and its
 view(attachment_id, turn) returns (mime, base64 text), else a refusal whose
-reason becomes the code. Anything else is a fixed-text tool error.
+reason becomes the code; a writer's write(name, kind, text) returns the final
+file name, else a refusal whose code becomes the code. Anything else is a
+fixed-text tool error.
 """
 
 import json
@@ -35,7 +39,9 @@ MAX_PATH_CHARS = 1024
 MAX_QUERY_CHARS = 512
 MAX_ID_CHARS = 128
 
-TOOL_NAMES = ("read_file", "list_dir", "search", "propose", "view_attachment")
+TOOL_NAMES = ("read_file", "list_dir", "search", "propose", "view_attachment", "write_output")
+MAX_OUT_NAME = 100  # write_output name, and the most a written name may be in the record
+MAX_OUT_TEXT = 2 * 1024 * 1024  # characters; the writer caps the UTF-8 bytes (MAX_LINE_BYTES bounds a message first)
 
 
 def _record_target(path):
@@ -57,14 +63,17 @@ _ARGS = {
     "search": {"query": (str, True), "path": (str, False), "offset": (int, False)},
     "propose": {"record": (str, True)},
     "view_attachment": {"attachment_id": (str, True)},
+    "write_output": {"name": (str, True), "kind": (str, True), "text": (str, True)},
 }
-_LIMITS = {"path": MAX_PATH_CHARS, "query": MAX_QUERY_CHARS, "attachment_id": MAX_ID_CHARS}
+_LIMITS = {"path": MAX_PATH_CHARS, "query": MAX_QUERY_CHARS, "attachment_id": MAX_ID_CHARS,
+           "name": MAX_OUT_NAME, "kind": 8, "text": MAX_OUT_TEXT}
 _DESCRIPTIONS = {
     "read_file": "Read a text file under the project root.",
     "list_dir": "List a folder under the project root.",
     "search": "Literal text search under the project root.",
     "propose": "Put one proposal record into the inbox.",
     "view_attachment": "View one image attached to the current turn.",
+    "write_output": "Write one text file (.csv .md .html .svg) into JARVIS's output folder; never overwrites.",
 }
 _CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _VERSION = re.compile(r"[\x21-\x7e]{1,32}")
@@ -89,6 +98,7 @@ class Tools:
     validate: Callable  # (record bytes) -> True | Refused
     store: Callable  # (record bytes) -> record name str
     viewer: object = None  # turn() -> str | refusal; view(attachment_id, turn) -> (mime, base64) | refusal
+    writer: object = None  # write(name, kind, text) -> final file name str | refusal (.code)
 
 
 def tool_list():
@@ -190,6 +200,7 @@ class Session:
         self._tools = tools
         self._hook = hook  # BRAINRECORD1/K25: hook(tool, outcome, reason, target, arguments) after each counted call
         self._code = ""
+        self._target = ""
         self._initialized = False
         self._seen = set()
         self._proposals = 0
@@ -260,6 +271,7 @@ class Session:
         """_call, then the call's outcome to the hook; the reply never depends on the hook."""
         before = (sum(self._calls.values()), self._refusals, self._errors)
         self._code = ""
+        self._target = ""  # write_output: the final file name, never the text
         reply = self._call(rid, params)
         if self._hook is None or sum(self._calls.values()) == before[0]:
             return reply  # no hook, or an unknown tool (not a call)
@@ -269,7 +281,7 @@ class Session:
         has_path = "path" in _ARGS[params["name"]]  # a counted call's name is a tool name
         path = args.get("path") if has_path and type(args) is dict else None
         try:
-            self._hook(params["name"], outcome, self._code, _record_target(path), args)
+            self._hook(params["name"], outcome, self._code, self._target or _record_target(path), args)
         except Exception:  # a failing record never changes the answer
             pass
         return reply
@@ -309,6 +321,8 @@ class Session:
             return _result(rid, self._propose(args["record"]))
         if name == "view_attachment":
             return _result(rid, self._view(args["attachment_id"]))
+        if name == "write_output":
+            return _result(rid, self._write(args))
         try:
             if name == "search":
                 out = self._tools.search(args["query"], args.get("path", ""))
@@ -367,6 +381,20 @@ class Session:
             return self._refuse(Refused(reason)) if type(reason) is str else self._fail("bad_result")
         return {"content": [{"type": "image", "data": out[1], "mimeType": out[0]}], "isError": False}
 
+    def _write(self, args):
+        writer = self._tools.writer
+        if writer is None:
+            return self._refuse(Refused("no_output_root"))  # production until BRAINOUTCHIP1
+        try:
+            out = writer.write(args["name"], args["kind"], args["text"])
+        except Exception:
+            return self._fail("tool_failed")
+        if type(out) is str and 0 < len(out) <= MAX_OUT_NAME:
+            self._target = out
+            return {"content": [{"type": "text", "text": "written: " + out}], "isError": False}
+        code = getattr(out, "code", None)
+        return self._refuse(Refused(code)) if type(code) is str else self._fail("bad_result")
+
     def _refuse(self, refusal):
         self._refusals += 1
         code = refusal.code
@@ -397,8 +425,8 @@ def serve(reader, writer, tools, hook=None):
             return session
 
 
-def real_tools(root, store, viewer=None):
-    """The one real wiring: BRAINFS1 path policy + TALKINBOX1 validator, imported lazily; the viewer is injected."""
+def real_tools(root, store, viewer=None, writer=None):
+    """The one real wiring: BRAINFS1 path policy + TALKINBOX1 validator, imported lazily; viewer and writer are injected."""
     from jarvis import brain_fs, talk_inbox
 
     files = brain_fs.BrainFiles(root)
@@ -427,4 +455,4 @@ def real_tools(root, store, viewer=None):
             return True
         return Refused(getattr(verdict, "reason", "refused"))
 
-    return Tools(read_file, list_dir, search, validate, store, viewer)
+    return Tools(read_file, list_dir, search, validate, store, viewer, writer)

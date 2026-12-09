@@ -1,4 +1,4 @@
-"""BRAINMCP1: the brain's stdio tool server - exactly five tools, fail closed."""
+"""BRAINMCP1: the brain's stdio tool server - exactly six tools, fail closed."""
 
 import ast
 import dataclasses
@@ -59,6 +59,10 @@ def run(messages, fake=None, init=True, **override):
     return (replies[1:] if init else replies), session, fake
 
 
+def wcall(arguments):  # write_output's own "name" argument collides with call()'s
+    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "write_output", "arguments": arguments}}
+
+
 def call(name, rid=1, **arguments):
     return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
 
@@ -94,12 +98,12 @@ class ProtocolTests(unittest.TestCase):
     def test_tools_list_exactly_five_fixed(self):
         replies, _, _ = run([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         tools = replies[0]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment"])
+        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment", "write_output"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertIs(t["inputSchema"]["additionalProperties"], False)
         bt.tool_list().append({"name": "exec"})  # a caller mutating its copy changes nothing
-        self.assertEqual(len(bt.tool_list()), 5)
+        self.assertEqual(len(bt.tool_list()), 6)
 
     def test_before_initialize_refused(self):
         replies, _, fake = run([call("read_file", path="a"), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}],
@@ -164,7 +168,7 @@ class ProtocolTests(unittest.TestCase):
         replies, session, _ = run([call("read_file", 1, path="a"), call("search", 2, query="q"),
                                    call("list_dir", 3, path=5)], fake)
         self.assertEqual(session.stats(), {"calls": {"read_file": 1, "list_dir": 1, "search": 1, "propose": 0,
-                                                     "view_attachment": 0},
+                                                     "view_attachment": 0, "write_output": 0},
                                            "refusals": 2, "errors": 1})
 
 
@@ -630,6 +634,79 @@ class RecordHookTests(unittest.TestCase):
                                       call("read_file", 3, path="r")]),
                          [("list_dir", "ok", "", "d", D(path="d")), ("search", "ok", "", "s", D(query="q", path="s")),
                           ("read_file", "ok", "", "r", D(path="r"))])
+
+
+class Writer:
+    """BRAINOUT1: a fake output folder that answers a fixed result."""
+
+    def __init__(self, result):
+        self.result, self.calls = result, []
+
+    def write(self, name, kind, text):
+        self.calls.append((name, kind, text))
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+class WriteOutputTests(unittest.TestCase):
+    """BRAINOUT1: write_output is last, goes only to the injected writer, records the final name only."""
+
+    ARGS = {"name": "rapor.md", "kind": ".md", "text": "SECRET-BODY"}
+
+    def hooked(self, writer):
+        seen = []
+        data = line(INIT) + line(wcall(self.ARGS))
+        out = io.BytesIO()
+        tools = dataclasses.replace(Fake().tools(), writer=writer)
+        session = bt.serve(io.BytesIO(data), out, tools, lambda *a: seen.append(a[:4] + (D(**a[4]),)))
+        return json.loads(out.getvalue().split(b"\n")[1]), seen, session
+
+    def test_last_in_the_list_with_its_schema_and_description(self):
+        self.assertEqual(bt.TOOL_NAMES[-1], "write_output")
+        tool = bt.tool_list()[-1]
+        self.assertEqual(tool["name"], "write_output")
+        self.assertEqual(set(tool["inputSchema"]["properties"]), {"name", "kind", "text"})
+        self.assertEqual({p["type"] for p in tool["inputSchema"]["properties"].values()}, {"string"})
+        self.assertIn("output folder", tool["description"])
+        self.assertIn("never overwrites", tool["description"])
+
+    def test_no_writer_is_no_output_root(self):
+        reply, seen, session = self.hooked(None)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(seen, [("write_output", "refused", "no_output_root", "", D(**self.ARGS))])
+        self.assertEqual(session.stats()["calls"]["write_output"], 1)
+
+    def test_ok_records_the_final_name_never_the_text(self):
+        writer = Writer("rapor (2).md")
+        reply, seen, _ = self.hooked(writer)
+        self.assertEqual((reply["result"]["isError"], text_of(reply)), (False, ["written: rapor (2).md"]))
+        self.assertEqual(writer.calls, [("rapor.md", ".md", "SECRET-BODY")])
+        self.assertEqual(seen, [("write_output", "ok", "", "rapor (2).md", D(**self.ARGS))])
+        self.assertNotIn("SECRET-BODY", repr(seen))
+
+    def test_refusal_error_and_bad_results(self):
+        class Refusal(NamedTuple):
+            code: str
+        cases = ((Refusal("turn_cap"), ("refused", "turn_cap")), (bt.Refused("too_large"), ("refused", "too_large")),
+                 (RuntimeError("SECRET-BODY"), ("error", "tool_failed")), (None, ("error", "bad_result")),
+                 ("", ("error", "bad_result")), ("x" * 101, ("error", "bad_result")), (Refusal(5), ("error", "bad_result")))
+        for result, (outcome, code) in cases:
+            with self.subTest(result=repr(result)[:40]):
+                reply, seen, _ = self.hooked(Writer(result))
+                self.assertTrue(reply["result"]["isError"])
+                self.assertEqual(seen, [("write_output", outcome, code, "", D(**self.ARGS))])
+                self.assertNotIn("SECRET-BODY", json.dumps(reply))
+
+    def test_bad_arguments_never_reach_the_writer(self):
+        writer = Writer("x.md")
+        for arguments in ({"name": "x.md", "kind": ".md"}, {"name": 5, "kind": ".md", "text": "t"},
+                          {"name": "x.md", "kind": ".md", "text": "t", "path": "p"},
+                          {"name": "x" * 101, "kind": ".md", "text": "t"}):
+            with self.subTest(arguments=arguments):
+                replies, _, _ = run([wcall(arguments)], writer=writer)
+                self.assertTrue(replies[0]["result"]["isError"])
+        self.assertEqual(writer.calls, [])
 
 
 if __name__ == "__main__":
