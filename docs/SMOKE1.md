@@ -104,10 +104,11 @@ yazılı.
 - Yap: Dora verisine benzeyen bir deneme metni yaz, Gönder'e bas.
 - Beklenen: Sohbette tek bir sistem satırı: "Dora verisi gibi görünüyor, beyne
   gönderilmedi". Yazdığın metin sohbette kalmaz.
+  Ön koşul: servis ayarında beyin açık (`brain_live`); ÖN kurar.
 - Olmazsa: Metin sohbette göründüyse ya da cevap geldiyse ekran görüntüsünü
   hemen ESKİ/ÖN'e gönder (metni kopyalayıp başka yere yapıştırma).
 
-<!-- kanıt: jarvis/face/local_service.py:222 DORA_NOTE, :241-253 gate, :310-311 system row, :1072-1081 _gate -->
+<!-- kanıt: jarvis/face/service_host.py:66 make_brain (brain_live); jarvis/face/local_service.py:235 screen (BrainPort only), :222 DORA_NOTE, :241-253 gate, :310-311 system row, :1072-1081 _gate -->
 
 ## 9. Kalanlar
 
