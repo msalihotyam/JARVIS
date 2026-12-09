@@ -312,14 +312,29 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         except OSError as exc:
             raise n6_lease.Fenced(f"driver lease for {run_id} unusable: {exc}") from exc
 
+    def _renew() -> n6_lease.Lease | None:
+        # PSFIX2 F2: None is a stale epoch or momentary lock contention; only the latter is retried.
+        for _ in range(_LOCK_TRIES):
+            got = _lease_call(n6_lease.renew, held[0], _DRIVER_TTL_S, clock().timestamp())
+            if got is not None or not lease_check(held[0]):
+                return got
+            time.sleep(_LOCK_WAIT_S)
+        return None
+
     def driver_claim() -> n6_lease.Lease | None:
         if driver is None:
             return None
-        now = clock().timestamp()
         # A lease still held (a fenced step skipped its release) is renewed, never re-acquired.
-        got = (_lease_call(n6_lease.renew, held[0], _DRIVER_TTL_S, now) if held
-               else _lease_call(n6_lease.acquire, boot_id, run_id, _DRIVER_TTL_S, now))
-        held.clear()
+        if held:
+            got = _renew()
+            if got is None:
+                # The token is dropped only once lost; a still-current one stays for the next claim.
+                if not lease_check(held[0]):
+                    held.clear()
+                raise n6_lease.Fenced(f"driver lease for {run_id} could not be renewed")
+            held[0] = got
+            return got
+        got = _lease_call(n6_lease.acquire, boot_id, run_id, _DRIVER_TTL_S, clock().timestamp())
         if got is None:  # live elsewhere, stale, locked or unreadable: fail closed
             raise n6_lease.Fenced(f"driver lease for {run_id} is not ours")
         held.append(got)
@@ -329,7 +344,7 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
         # F1: renew around every non-write port call; a lost lease is left to the next fenced write.
         if held:
             with contextlib.suppress(n6_lease.Fenced):
-                got = _lease_call(n6_lease.renew, held[0], _DRIVER_TTL_S, clock().timestamp())
+                got = _renew()
                 if got is not None:
                     held[0] = got
 
@@ -491,8 +506,10 @@ def build_ports(*, store: MemoryStore, manager: StageManager, target: _Repo,
 
     def run_checks(stage: Stage):
         stage_holder[0] = stage
+        # PSFIX2 F1: renew around each check, so a batch of checks may outlast one driver TTL.
+        each = _renewing(run_check, keep)
         return _with_export(stage, lambda tree: tuple(
-            run_check(list(argv), stage=tree, jarvis_repo=jarvis_repo) for argv in checks))
+            each(list(argv), stage=tree, jarvis_repo=jarvis_repo) for argv in checks))
 
     def regress(results: Iterable[CheckResult | RegressionVerdict]):
         checked = [r for r in results if not isinstance(r, RegressionVerdict)]

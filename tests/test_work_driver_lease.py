@@ -28,7 +28,7 @@ from jarvis.work_ledger import StepState, WorkLedgerError, WorkStep, step_key
 from jarvis.work_ports import build_ports
 from jarvis.write_stage import StageError, StageManager
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
-from tests.test_work_driver import FakePorts, FakeWorker, result
+from tests.test_work_driver import CHECK, FakePorts, FakeWorker, result
 
 RUN = "run1"
 T0 = datetime(2026, 10, 1, tzinfo=timezone.utc)
@@ -50,7 +50,7 @@ class DriverLeaseBase(unittest.TestCase):
         return self.now
 
     def build(self, boot, *, lease_dir="default", run_id=RUN, lease_target=("a.txt", "b/"),
-              **ports):
+              checks=(("python", "-m", "unittest"),), **ports):
         caller = dict(worker=None, route=None, task=None, budget_exhausted=None,
                       lease=timedelta(minutes=5),
                       needs_input=None, verify_cwd=None, link_rescan=None)
@@ -58,7 +58,7 @@ class DriverLeaseBase(unittest.TestCase):
             store=SQLiteMemoryStore(self.db), manager=StageManager(self.home / "stages"),
             target=self.home / "project", lease_target=lease_target, run_id=run_id, boot_id=boot,
             clock=self.clock, targets={"a.txt": "file"},
-            jarvis_repo=False, checks=[("python", "-m", "unittest")], base_result=None,
+            jarvis_repo=False, checks=[list(argv) for argv in checks], base_result=None,
             locked_fixture_hash="a" * 64, fixture_hash=None, review=None, plan_hash="p" * 64,
             **{**caller, **ports},
             lease_dir=self.lease_dir if lease_dir == "default" else lease_dir)
@@ -422,6 +422,116 @@ class ContentionTests(DriverLeaseBase):
         with mock.patch.object(n6_lease, "fenced", wraps=n6_lease.fenced) as fenced:
             self.assertFalse(first.lease_fenced(held, lambda: None))
         self.assertEqual(fenced.call_count, 1)
+
+
+def _real_run_checks():
+    """Keep run_checks real past its git export: the judged pin and the export are stubbed."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(work_ports, "_identity", return_value=(RUN, "one")))
+    stack.enter_context(mock.patch.object(work_ports, "_git", return_value=b"c" * 40))
+    stack.enter_context(mock.patch.object(work_ports.stage_git, "export_commit"))
+    return stack
+
+
+class RunChecksRenewTests(DriverLeaseBase):
+    """PSFIX2 F1: the driver lease is renewed per check, so a batch may outlast one TTL."""
+
+    def slow_check(self, argv, stage, jarvis_repo):
+        self.now += timedelta(seconds=250)
+        return CHECK
+
+    def test_a_check_batch_past_the_ttl_keeps_the_lease_through_drive(self):
+        # A quick worker: the 15 min target leases (D1b) must outlast the 750 s of checks.
+        fake, quick = FakePorts({}), FakeWorker([], [result()])
+        ports = self.build("boot-a", lease=timedelta(minutes=15), checks=[("python", "-V")] * 3,
+                           run_check=self.slow_check,
+                           worker=lambda name: quick, route=fake.route, task=fake.task,
+                           budget_exhausted=lambda: False, verify_cwd=lambda *a: None,
+                           link_rescan=lambda *a: [], needs_input=fake.needs_input)
+        # run_checks, the lease ports and the worker stay real; the rest are fakes.
+        for name in (*FakePorts.DEFAULTS, "append_event", "notify", "boot_scan", "boot_record",
+                     "boot_resume", "root_cause", "gate_findings"):
+            if name not in ("budget_exhausted", "verify_cwd", "link_rescan", "run_checks"):
+                setattr(ports, name, getattr(fake, name))
+        with mock.patch.object(work_ports, "_DRIVER_TTL_S", 300.0), _real_run_checks():
+            _, (step,) = drive(WorkRun(RUN, RunState.BUILDING, T0, T0), [self.step], ports)
+        self.assertIs(step.state, StepState.ACCEPTED)
+        self.assertIn(("evidence",), fake.log)
+
+    def test_each_check_is_renewed_before_and_after(self):
+        ports = self.build("boot-a", checks=[("python", "-V")] * 3, run_check=self.slow_check)
+        held = ports.lease_claim(self.step)
+        with mock.patch.object(work_ports, "_DRIVER_TTL_S", 300.0), _real_run_checks(), \
+                mock.patch.object(n6_lease, "renew", wraps=n6_lease.renew) as renew:
+            self.assertEqual(len(ports.run_checks(mock.Mock())), 3)
+        self.assertEqual(renew.call_count, 2 + 2 * 3)  # around the port, then around each check
+        self.assertTrue(ports.lease_check(held))
+
+    def test_no_driver_lease_runs_the_checks_without_renewal(self):
+        ports = self.build("boot-a", lease_dir=None, checks=[("python", "-V")] * 2,
+                           run_check=self.slow_check)
+        with _real_run_checks(), mock.patch.object(n6_lease, "renew") as renew:
+            self.assertEqual(len(ports.run_checks(mock.Mock())), 2)
+        renew.assert_not_called()
+
+
+class RenewContentionTests(DriverLeaseBase):
+    """PSFIX2 F2: a contended renew is retried; a still-current token is never dropped."""
+
+    def flaky(self, fails):
+        real, calls = n6_lease.renew, []
+
+        def renew(*args):
+            calls.append(1)
+            return None if len(calls) <= fails else real(*args)
+        return mock.patch.object(n6_lease, "renew", renew), calls
+
+    def reclaimable(self):
+        # A claimed builder whose target leases are given back: only its driver lease stays.
+        ports = self.build("boot-a")
+        ports.lease_claim(self.step)
+        for name in ("a.txt", "b/"):
+            self.store.release_work_lease(name, RUN, "boot-a", now=self.clock())
+        return ports
+
+    def test_a_contended_renew_in_a_claim_is_retried(self):
+        ports = self.reclaimable()
+        patch, calls = self.flaky(1)
+        with patch, mock.patch.object(work_ports.time, "sleep") as sleep:
+            again = ports.lease_claim(self.step)
+        self.assertEqual((len(calls), sleep.call_count), (2, 1))
+        self.assertTrue(ports.lease_check(again))
+
+    def test_a_still_current_token_survives_a_refused_renew(self):
+        ports = self.reclaimable()
+        patch, calls = self.flaky(99)
+        with patch, mock.patch.object(work_ports.time, "sleep"):
+            with self.assertRaises(n6_lease.Fenced):
+                ports.lease_claim(self.step)
+        self.assertEqual(len(calls), work_ports._LOCK_TRIES)
+        # kept: the next claim renews the same lease instead of being fenced out by it
+        self.assertTrue(ports.lease_check(ports.lease_claim(self.step)))
+
+    def test_keep_retries_a_contended_renew(self):
+        ports = self.build("boot-a", run_check=lambda *a, **k: CHECK)
+        ports.lease_claim(self.step)
+        patch, calls = self.flaky(1)
+        with _real_run_checks(), patch, mock.patch.object(work_ports.time, "sleep") as sleep:
+            ports.run_checks(mock.Mock())
+        self.assertEqual((len(calls), sleep.call_count), (2 + 2 + 1, 1))
+
+    def test_a_stale_epoch_is_not_retried_and_drops_the_token(self):
+        first = self.build("boot-a")
+        first.lease_claim(self.step)
+        self.now += TTL + timedelta(seconds=1)
+        self.build("boot-b").lease_claim(self.step)
+        with mock.patch.object(n6_lease, "renew", wraps=n6_lease.renew) as renew, \
+                mock.patch.object(work_ports.time, "sleep") as sleep:
+            with self.assertRaises(n6_lease.Fenced):
+                first.lease_claim(self.step)
+            with self.assertRaises(n6_lease.Fenced):
+                first.lease_claim(self.step)  # dropped: this one tries acquire, not renew
+        self.assertEqual((renew.call_count, sleep.call_count), (1, 0))
 
 
 if __name__ == "__main__":
