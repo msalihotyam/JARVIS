@@ -235,6 +235,34 @@ class SheetNameTests(unittest.TestCase):
                 with self.subTest(name=name):
                     self.assertEqual(render_xlsx(book(name=name)), MISSING)
 
+    def test_ooxml_escape_shape_refused(self):
+        # XLSXOUT1FIX3 F1: Excel decodes "_xHHHH_" in a name, so it is refused, never escaped
+        bad = ["_x0041_", "_X0041_", "a_x00E9_b", "a_x00e9_b", "_X00Ff_", "_x005F_", "a__x0041__b",
+               "_x0041_x0042_", "Data_x0041_", "_x0041_Data"]
+        with library(set()):
+            for name in bad:
+                with self.subTest(name=name):
+                    self.assertEqual(render_xlsx(book(name=name)), Refused("bad_input:sheet_name"))
+
+    def test_near_escape_shapes_accepted(self):
+        # regex _[xX][0-9A-Fa-f]{4}_ : exactly four ASCII hex digits between "_x" and "_"
+        good = ["_x004_", "_x00411_", "_x00G1_", "_x0041", "x0041_", "_ x0041_",
+                "_x００４１_", "＿x0041＿"]
+        with library(set()):
+            for name in good:
+                with self.subTest(name=name):
+                    self.assertEqual(render_xlsx(book(name=name)), MISSING)
+
+    def test_legal_names_round_trip(self):
+        names = ["Veri 1", "_x004_", "_x00411_"]
+        value = {"sheets": [{"name": n, "rows": [["a"]]} for n in names]}
+        data = render_xlsx(value)
+        if not openpyxl_importable():
+            self.assertEqual(data, MISSING)
+        else:
+            import openpyxl
+            self.assertEqual(openpyxl.load_workbook(io.BytesIO(data)).sheetnames, names)
+
     def test_duplicates_case_insensitive(self):
         sheets = [{"name": "Data", "rows": []}, {"name": "dATA", "rows": []}]
         with library(set()):

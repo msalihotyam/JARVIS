@@ -23,6 +23,8 @@ What reads back (accepted limits):
   target is Excel, which decodes the escape and shows the text as written. openpyxl 3.1 does
   not decode inline strings, so it reads such a cell back in the stored form ("_x0041_" ->
   "_x005F_x0041_"). Text that grows past MAX_STR by that escape is refused (bad_input:cell).
+- A sheet name is never escaped: one containing "_xHHHH_" (x and hex in any case) is refused
+  (bad_input:sheet_name).
 """
 
 import contextlib
@@ -59,6 +61,7 @@ ZIP_TIME = (2000, 1, 1, 0, 0, 0)
 # characters XML 1.0 cannot carry (TAB, LF, CR are allowed)
 _XML_INVALID = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
 _ESCAPE = re.compile(r"_(?=x[0-9A-Fa-f]{4}_)")
+_NAME_ESCAPE = re.compile(r"_[xX][0-9A-Fa-f]{4}_")  # Excel would decode it: refused, not escaped
 _CORE_STAMP = re.compile(rb"(<dcterms:(created|modified)\b[^>]*>)[^<]*(</dcterms:\2>)")
 _CORE_LAST_BY = re.compile(rb"<cp:lastModifiedBy\b[^>]*?(?:/>|>[^<]*</cp:lastModifiedBy>)")
 _LOCK = threading.Lock()  # one render at a time, so the temp-file register diff is ours
@@ -78,7 +81,7 @@ def _name_ok(name, seen):
         return False
     if NAME_FORBIDDEN.intersection(name) or name[0] == "'" or name[-1] == "'":
         return False
-    if _XML_INVALID.search(name):
+    if _XML_INVALID.search(name) or _NAME_ESCAPE.search(name):
         return False
     if len(name.encode("utf-16-le")) // 2 > MAX_NAME:  # Excel counts UTF-16 units
         return False
