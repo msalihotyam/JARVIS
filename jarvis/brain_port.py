@@ -7,6 +7,9 @@ and opens no file or socket: the runner is the only thing that starts a
 process, the injected argv builder (the brain session) is the only thing
 that knows the command line, and proposals reach disk only through the tool
 server's propose tool. The packet travels as stdin bytes, never in argv.
+N5DORAGATE1: before the runner every packet passes the Dora screen
+(jarvis.dora_screen, which reads its deny list once per port); a hit, a
+screen error or an unreadable list is the typed Failure "dora".
 
 Runner contract: runner(argv, stdin=bytes, timeout=seconds) returns the
 exact tuple (exit_code: int, stdout: bytes, session_id: str | None,
@@ -22,7 +25,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 
-from jarvis import talk_rotate
+from jarvis import dora_screen, talk_rotate
 
 MAX_OUTPUT_BYTES = 16_000
 MAX_REPLY_CHARS = 4000
@@ -33,6 +36,12 @@ SESSION_ID = r"[A-Za-z0-9][A-Za-z0-9-]{0,63}"
 # Same names as the Claude Code connector's billing guard; presence alone refuses.
 METERED_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
                "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX")
+# N5DORAGATE1 rollback switch, read at ask time: False is the pre-gate path exactly.
+DORA_GATE = True
+# dora_reason when the deny list could not be loaded: every ask is refused (fail closed).
+DORA_UNAVAILABLE = "dora_gate_unavailable"
+_UNLOADED = object()
+_LABELS = ("doubt:type", "doubt:list", "secret", "deny", "doubt:screen")  # dora_screen's fixed labels
 
 FAILURES = {
     "busy": "Another brain call is running.",
@@ -46,6 +55,7 @@ FAILURES = {
     "unreadable": "The brain output was not readable text.",
     "empty": "The brain output was empty.",
     "internal": "The brain port failed internally.",
+    "dora": "The packet looked like Dora data; it was not sent to the brain.",
 }
 
 
@@ -104,6 +114,8 @@ class BrainPort:
         self._used = 0  # characters sent and received in the current session
         self._turns = self._rotations = self._failures = 0
         self._seconds = 0.0
+        self._deny = _UNLOADED  # loaded on the first gated ask, under the ask lock
+        self.dora_reason = ""  # last refusal's fixed screen label, never the text
 
     def counters(self) -> Counters:
         return Counters(self._turns, self._seconds, self._rotations, self._failures)
@@ -131,6 +143,8 @@ class BrainPort:
             stdin = packet.encode("utf-8")
         except UnicodeEncodeError:
             raise _Bad("bad_packet") from None
+        if DORA_GATE:
+            self._screen(packet)
         # A non-str key (bytes, subclass) cannot be checked by name: refuse it as metered.
         if any(type(key) is not str or key.upper() in METERED_ENV for key in self._env):
             raise _Bad("metered_env")
@@ -165,6 +179,24 @@ class BrainPort:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
             self._session, self._used = session_id, used + len(packet) + len(text)
         return Reply(text, needs_you, self.counters(), cli)
+
+    def _screen(self, packet):
+        """Raises _Bad("dora") unless the screen passes the whole packet; outside any except, so no chain."""
+        if self._deny is _UNLOADED:
+            try:
+                self._deny = dora_screen.load_deny()
+            except Exception:  # noqa: BLE001 - fail closed
+                self._deny = None
+        if self._deny is None:
+            self.dora_reason = DORA_UNAVAILABLE
+            raise _Bad("dora")
+        try:
+            ok, label = dora_screen.screen(packet, self._deny)
+        except Exception:  # noqa: BLE001 - fail closed
+            ok, label = False, "doubt:screen"
+        if ok is not True:
+            self.dora_reason = label if type(label) is str and label in _LABELS else "doubt:screen"
+            raise _Bad("dora")
 
     def _once(self, stdin, session, deadline, limit, entry):
         if entry:

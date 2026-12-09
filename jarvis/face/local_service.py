@@ -24,7 +24,7 @@ import jarvis.face.jobs_view as jobs_view
 import jarvis.face.outbox as face_outbox
 import jarvis.face.pane_feed as pane_feed
 import jarvis.talk_topics_src as talk_topics_src
-from jarvis.brain_port import Reply
+from jarvis.brain_port import Failure, Reply
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
                               SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
                               device_view, is_device, present, validate)
@@ -218,6 +218,10 @@ class _BrainFailed(Exception):
     """The brain port answered a Failure: the boundary turns this into a failed reply."""
 
 
+# N5DORAGATE1: the one system line of a turn the Dora gate kept from the brain (window and phone copy)
+DORA_NOTE = "Dora verisi gibi görünüyor, beyne gönderilmedi"
+
+
 class _PortBrain:
     """Raw brain over a jarvis.brain_port.BrainPort: ask(text) -> the reply text."""
 
@@ -234,6 +238,8 @@ class _PortBrain:
                 got = self._port.ask(text)
         if type(got) is Reply:
             return got.text
+        if type(got) is Failure and got.code == "dora":
+            return DORA_NOTE  # N5DORAGATE1: the turn ends on this one line, never the refused text
         raise _BrainFailed()
 
 
@@ -295,7 +301,7 @@ def _entries(model, notes=None):
         if notes and turn["state"] == "pending" and "in:pc:" + ident in notes:
             rows.append({"id": "note:" + ident, "kind": "text", "who": "system", "text": notes["in:pc:" + ident]})
         if turn["state"] not in ("pending", "refused") and kind != "refused":
-            who = "jarvis" if turn["state"] == "reply" else "system"
+            who = "jarvis" if turn["state"] == "reply" and turn["reply"] != DORA_NOTE else "system"
             rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"],
                          "failed": turn["state"] == "failed"})
     return rows
