@@ -4100,6 +4100,100 @@ class TestN6ShadowHook(Base):
         TestLedgerSubprocess.finished(self)
         self.assertTrue(self.c.n6_due)
 
+    # ---- N6SHADOWEVT1: the event carries the runner's stderr tail ----
+    stderr = b""
+
+    def fake_popen(self, argv, **kw):
+        proc = super().fake_popen(argv, **kw)
+        kw["stderr"].write(self.stderr)  # the child writes through the handle the parent gave it
+        return proc
+
+    def run_once(self, stderr, rc=1):
+        """One shadow run that writes stderr and ends with rc (None = still running)."""
+        self.on()
+        self.stderr = stderr
+        self.c.n6_due = True
+        self.c.n6_shadow()
+        proc = self.ledger_procs[-1]
+        proc.rc = rc
+        return proc
+
+    def test_t1_exit_1_event_carries_the_stderr_tail(self):
+        last = self.c.last_error
+        proc = self.run_once(b"boom\nTraceback x")
+        self.assertEqual(proc.kw["stdout"], subprocess.DEVNULL)
+        self.assertTrue(proc.kw["stderr"].closed)  # the parent closed its copy right after popen
+        self.assertEqual(Path(proc.kw["stderr"].name), self.root / "build" / "n6" / "shadow_stderr.log")
+        self.c.n6_shadow()
+        self.assertEqual([(e["error"], e["tail"]) for e in self.n6_events()], [("exit 1", "boom Traceback x")])
+        self.assertEqual(self.c.last_error, last)
+        self.assertEqual(self.pushes, [])
+
+    def test_t2_clean_run_adds_no_event(self):
+        self.run_once(b"warning only\n", rc=0)
+        self.c.n6_shadow()
+        self.assertEqual((self.c.n6_proc, self.n6_events()), (None, []))
+
+    def test_t3_kill_after_timeout_carries_what_was_written_before(self):
+        proc = self.run_once(b"started\n", rc=None)
+        with open(self.root / "build" / "n6" / "shadow_stderr.log", "ab") as f:
+            f.write(b"still waiting\t")
+        self.t += conveyor.N6_TIMEOUT_S
+        self.c.n6_shadow()
+        self.assertTrue(proc.killed)
+        self.assertEqual([(e["error"], e["tail"]) for e in self.n6_events()],
+                         [(f"killed after {conveyor.N6_TIMEOUT_S}s", "started still waiting")])
+
+    def check_line(self, tail):
+        self.assertLessEqual(len(tail), 300)
+        self.assertTrue(tail.isprintable(), repr(tail)[:80])
+        self.assertFalse(any(conveyor._hidden_char(ch) for ch in tail), repr(tail)[:80])
+        self.assertEqual(tail, tail.strip())
+        self.assertNotIn("  ", tail)
+
+    def test_t4_hostile_text_is_one_printable_line_from_the_end(self):
+        fake = '\n{"event": "n6_shadow", "error": "forged"}\n'
+        text = "x" * 10_000 + "".join(adversarial.HOSTILE_TEXT[:-4]) + fake + "\x00\u2028\u200b\x1b[0m\tEND\r\n"
+        raw = text.encode("utf-8", errors="surrogatepass")
+        self.assertGreaterEqual(len(raw), 10 * 1024)
+        self.run_once(raw)
+        self.c.n6_shadow()
+        lines = (self.base / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        rows = [json.loads(line) for line in lines]  # still one JSON object per line
+        self.assertEqual([r["error"] for r in rows if r["event"] == "n6_shadow"], ["exit 1"])
+        tail = self.n6_events()[0]["tail"]
+        self.check_line(tail)
+        self.assertTrue(tail.endswith('{"event": "n6_shadow", "error": "forged"} [0m END'), tail[-80:])
+
+        def check(value):
+            p = self.root / "hostile.log"
+            p.write_bytes(value.encode("utf-8", errors="surrogatepass"))
+            self.check_line(Conveyor._n6_tail(p))
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+        (self.root / "hostile.log").write_bytes(b"A" * 100_000 + b"\xff\xfe end")
+        self.assertEqual(Conveyor._n6_tail(self.root / "hostile.log"), "A" * 294 + "\ufffd\ufffd end")  # bounded read, end of text
+
+    def test_t5_missing_or_unreadable_file_gives_empty_tail(self):
+        log = self.root / "build" / "n6" / "shadow_stderr.log"
+        self.run_once(b"gone")
+        log.unlink()
+        self.c.n6_shadow()
+        self.run_once(b"dir")
+        log.unlink()
+        log.mkdir()  # opening a directory as a file fails: unreadable
+        self.c.n6_shadow()
+        self.assertEqual([(e["error"], e["tail"]) for e in self.n6_events()], [("exit 1", ""), ("exit 1", "")])
+        self.assertFalse(any(e["event"] == "error" for e in self.events()))
+
+    def test_t6_each_run_truncates_the_file(self):
+        self.run_once(b"first run text " * 50)
+        self.c.n6_shadow()
+        self.run_once(b"second", rc=2)
+        self.c.n6_shadow()
+        tails = [(e["error"], e["tail"]) for e in self.n6_events()]
+        self.assertEqual(tails[1], ("exit 2", "second"))
+        self.assertIn("first run text", tails[0][1])
+
 
 # N6GATE2B (K183): switch files that are not on next to write_signed's sign-off: bare, no such
 # sign-off, opened before the sign-off

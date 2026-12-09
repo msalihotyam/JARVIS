@@ -197,6 +197,7 @@ PASS_S = 60
 USAGE_S = 1800  # usage ledger cadence (scripts/usage_ledger.py, else the build/conveyor copy)
 LEDGER_TIMEOUT_S = 300  # a ledger subprocess still running after this is killed
 N6_TIMEOUT_S = 120
+N6_STDERR = Path("build", "n6", "shadow_stderr.log")  # N6SHADOWEVT1: the shadow runner's stderr, truncated per run
 NIGHT_HOUR = 20  # NIGHTRUN2: the night lessons runner starts from this UTC hour (23:00 TR)
 NIGHT_KILL_S = 7 * 3600  # a night runner still alive after this is killed (it polls up to 6 h)
 NIGHT_RETRY_S = 3600  # after a nonzero exit or a kill, the next start waits this long
@@ -6228,19 +6229,36 @@ class Conveyor:
                     proc.kill()
                 self.n6_proc = None
                 if rc != 0:
-                    self.event("n6_shadow", error=f"killed after {N6_TIMEOUT_S}s" if rc is None else f"exit {rc}")
+                    self.event("n6_shadow", error=f"killed after {N6_TIMEOUT_S}s" if rc is None else f"exit {rc}",
+                               tail=self._n6_tail(self.root / N6_STDERR))
                 return
             if not self.n6_due:
                 return
             self.n6_due = False
             if not (self.root / "build" / "n6" / "SHADOW_ON").is_file():
                 return
-            proc = self.popen([sys.executable, str(self.root / "scripts" / "n6_shadow_run.py")], cwd=self.root,
-                              env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            # N6SHADOWEVT1: stderr to a file truncated per run (no pipe, no deadlock); the child keeps its own handle
+            with open(self.root / N6_STDERR, "wb") as err:
+                proc = self.popen([sys.executable, str(self.root / "scripts" / "n6_shadow_run.py")], cwd=self.root,
+                                  env=child_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=err, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.n6_proc = (proc, self.now())
         except Exception as e:
             self.event("n6_shadow", error=repr(e))
+
+    @staticmethod
+    def _n6_tail(path):
+        """N6SHADOWEVT1: the runner's last stderr text as one printable line of at most 300 chars,
+        from a bounded read of the file's last 4096 bytes (the child's text is untrusted); "" when
+        the file is missing or unreadable. Never raises."""
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(0, f.seek(0, os.SEEK_END) - 4096))
+                text = f.read(4096).decode("utf-8", errors="replace")
+        except OSError:
+            return ""
+        text = "".join(" " if not ch.isprintable() or _hidden_char(ch) else ch for ch in text)
+        return " ".join(text.split())[-300:].strip()
 
     def n6_limited(self):
         """N6-LIMIT1: one n6_limited_run tick subprocess while build/n6/LIMITED_ON exists,
