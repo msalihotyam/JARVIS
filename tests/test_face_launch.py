@@ -111,7 +111,7 @@ class Base(unittest.TestCase):
         patcher = mock.patch.object(launch, "ROOT", self.root)  # never the repo root, so never the real talk/
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.service = [sys.executable, "-m", "jarvis.face.service_host", "--root", str(self.root)]
+        self.service = [sys.executable, "-m", "jarvis.face.watch", "--root", str(self.root)]
 
     def config(self, raw: bytes) -> None:
         state = self.root / "talk" / "state"
@@ -153,7 +153,7 @@ class LaunchTests(Base):
         self.assertEqual(len(rig.slept), round(launch.READY_TIMEOUT / launch.POLL))
 
     def test_service_spawn_error(self):
-        rig = Rig([False], fail_on=("jarvis.face.service_host",))
+        rig = Rig([False], fail_on=("jarvis.face.watch",))
         self.assertEqual(self.go(rig), (2, "servis başlamadı: spawn\n"))
         self.assertEqual(rig.started, [self.service])
 
@@ -316,6 +316,16 @@ class RollbackTests(Base):
         self.assertEqual(err.getvalue(), "--shots: refused path\n")
         for module in (service_host, shell):  # deleting launch.py leaves both manual starts untouched
             self.assertNotIn("launch", Path(module.__file__).read_text(encoding="utf-8").replace("relaunch", ""))
+
+    def test_supervise_true_starts_the_watcher_false_starts_service_host_directly(self):  # SVCWATCH1 rollback
+        direct = [sys.executable, "-m", "jarvis.face.service_host", "--root", str(self.root)]
+        for supervise, service in ((True, self.service), (False, direct)):
+            with self.subTest(supervise=supervise), mock.patch.object(launch, "SUPERVISE", supervise):
+                rig = Rig([False, True])
+                self.assertEqual(self.go(rig, ["--root", str(self.root)]), (0, ""))
+                self.assertEqual(rig.started, [service, WINDOW])
+                self.assertEqual(rig.proc.stopped, [])
+        self.assertIs(launch.SUPERVISE, True)
 
 
 if __name__ == "__main__":
