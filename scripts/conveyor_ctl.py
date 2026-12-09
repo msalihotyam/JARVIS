@@ -197,6 +197,8 @@ def _apply(req, root, gates, queued, stop=None):
 
 def _peek(raw):
     """The action word of a refused file, only when it is in the enum (else None: off the board)."""
+    if len(raw) > conv_request.MAX_BYTES:
+        return None  # oversize is refused whole: its first bytes are never parsed
     try:
         action = json.loads(raw.decode("utf-8")).get("action")
         return action if action in conv_request.ACTIONS else None
@@ -290,8 +292,6 @@ def _tick(root, now, gates, queued, stop=None):
                  if conv_request._NAME.fullmatch(e.name)]
     except OSError:
         return []  # no folder: nothing to do
-    if not names:
-        return []
     ledger = root / "build" / "conveyor" / "ctl_seen.jsonl"
     scan = _scan(ledger)
     if scan is None:

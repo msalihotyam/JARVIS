@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_ctl_idempotent.TornActionTests": 1.0
+ }
+}

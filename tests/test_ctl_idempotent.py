@@ -312,11 +312,75 @@ class TornActionTests(Base):
     def test_torn_line_action_survives_a_pruned_file(self):
         rid = self.req("pause")
         (self.folder / f"{rid}.json").unlink()
-        self.req("hold_slice", slice="Z")  # a live file keeps the round running
+        self.req("hold_slice", slice="Z")  # a live file in the same round
         self.ledger.write_bytes(b'{"id":"%s","action":"pause","res' % rid.encode())
         out = self.tick()
         self.assertEqual((out[0]["id"], out[0]["action"], out[0]["reason"]), (rid, "pause", ctl.INTERRUPTED))
         self.assertIn(rid, [r["id"] for r in ctl.receipts(self.root)])
+        self.assertFalse(self.pause.exists())  # POLISHC7 F3: never applied
+        self.assertEqual(self.tick(), [])  # and no second receipt
+        self.assertEqual(self.ledger.read_bytes().count(rid.encode()), 2)  # the torn line + one receipt
+
+    def test_torn_line_is_receipted_with_an_empty_folder(self):
+        # POLISHC7 F1: recovery runs with no request file at all: one receipt next tick, none after
+        rid = "a" * 32
+
+        def check(line):
+            self.fresh()
+            for p in self.folder.iterdir():
+                p.unlink()
+            self.ledger.write_bytes(line)
+            out = self.tick()
+            self.assertEqual([(r["id"], r["result"], r["reason"]) for r in out], [(rid, "refused", ctl.INTERRUPTED)])
+            self.assertFalse(self.pause.exists())
+            self.assertEqual(self.tick(), [])
+            self.assertEqual(self.ledger.read_bytes().count(rid.encode()), 2)  # the old line + one receipt
+        adversarial.each(self, [b'{"id":"%s","action":"pause","res' % rid.encode(), b'{"id":"%s","act' % rid.encode(),
+                                json.dumps({"id": rid, "action": "pause", "result": "applying"}).encode() + b"\n"],
+                         check)
+
+    def test_empty_folder_recovery_keeps_the_round_cap(self):
+        ids = [f"{i:032x}" for i in range(1, ctl.MAX_PER_ROUND + 4)]
+        self.ledger.write_bytes(b"".join(json.dumps({"id": i, "action": "pause", "result": "applying"}).encode()
+                                         + b"\n" for i in ids))
+        self.assertEqual(len(self.tick()), ctl.MAX_PER_ROUND)
+        self.assertEqual(len(self.tick()), 3)
+        self.assertEqual(self.tick(), [])
+        self.assertFalse(self.pause.exists())
+
+    def padded(self, size, **over):
+        """A request file of exactly `size` bytes whose first MAX_BYTES + 1 bytes are a valid request."""
+        rid = self.fresh()
+        p = self.folder / f"{rid}.json"
+        rec = dict(json.loads(p.read_bytes()), **over)
+        body = json.dumps(rec).encode("utf-8")
+        body += b" " * (min(size, conv_request.MAX_BYTES + 1) - len(body))
+        p.write_bytes(body + b"x" * (size - len(body)))  # tail past the read cap: never valid JSON
+        return rid
+
+    def test_oversize_file_is_refused_whole(self):
+        # POLISHC7 F2: the first 513 bytes parse, the file does not: no action is taken from them
+        def check(size):
+            rid = self.padded(size)
+            out = self.tick()
+            self.assertEqual([(r["id"], r["action"], r["reason"]) for r in out], [(rid, None, "too_large")])
+            self.assertFalse(self.pause.exists())
+            self.assertNotIn(rid, [r["id"] for r in ctl.receipts(self.root)])
+            self.assertEqual(self.tick(), [])
+        adversarial.each(self, [conv_request.MAX_BYTES + 1, conv_request.MAX_BYTES + 2, 4096], check)
+
+    def test_oversize_file_gives_a_torn_id_no_action(self):
+        rid = self.padded(conv_request.MAX_BYTES + 40)
+        self.ledger.write_bytes(b'{"id":"%s","act' % rid.encode())
+        self.interrupted(rid, None)
+        self.assertNotIn(rid, [r["id"] for r in ctl.receipts(self.root)])
+
+    def test_refused_file_at_the_cap_keeps_its_action(self):
+        rid = self.padded(conv_request.MAX_BYTES, expires=NOW - 1)  # exactly MAX_BYTES: not oversize
+        out = self.tick()
+        self.assertEqual([(r["id"], r["action"], r["result"]) for r in out], [(rid, "pause", "refused")])
+        self.assertNotEqual(out[0]["reason"], "too_large")
+        self.assertFalse(self.pause.exists())
 
     def test_unknown_action_and_file_gone_stays_off_the_window(self):
         # today's behaviour kept: no enum action anywhere -> ledger receipt with action None, no window receipt
@@ -328,6 +392,7 @@ class TornActionTests(Base):
         self.assertEqual((out[0]["id"], out[0]["action"], out[0]["reason"]), (rid, None, ctl.INTERRUPTED))
         self.assertNotIn(rid, [r["id"] for r in ctl.receipts(self.root)])
         self.assertFalse(self.pause.exists())
+        self.assertEqual(self.tick(), [])  # POLISHC7 F3: no second receipt
 
     def test_untrusted_torn_action_falls_back_to_the_file(self):
         other = b"f" * 32
