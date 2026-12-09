@@ -12,5 +12,6 @@
   "tests.test_work_driver_lease.LeaseDirErrorTests": 1.0,
   "tests.test_work_driver_lease.ContentionTests": 1.0,
   "tests.test_work_driver_lease.RunChecksRenewTests": 1.0,
-  "tests.test_work_driver_lease.RenewContentionTests": 1.0
+  "tests.test_work_driver_lease.RenewContentionTests": 1.0,
+  "tests.test_work_driver_lease.TypeGateFixTests": 1.0
 }}

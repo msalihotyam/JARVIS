@@ -534,5 +534,114 @@ class RenewContentionTests(DriverLeaseBase):
         self.assertEqual((renew.call_count, sleep.call_count), (1, 0))
 
 
+# DRIVERLEASE1-PSFIX2-PS: the PSFIX3 findings are CI type-gate errors (basedpyright is not installed
+# locally), so each one is pinned on the source of build_ports with the stdlib ast module.
+def _build_ports_node(source):
+    tree = ast.parse(source)
+    return next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_ports")
+
+
+def refused_params_not_object(source):
+    """F1: params build_ports refuses with `not isinstance(p, ...)` but annotates narrower than object."""
+    fn = _build_ports_node(source)
+    guards = [n.operand for n in ast.walk(fn) if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not)]
+    guards += [n.test for n in ast.walk(fn) if isinstance(n, ast.Assert)]
+    refused = {c.args[0].id for g in guards for c in ast.walk(g)
+               if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "isinstance"
+               and c.args and isinstance(c.args[0], ast.Name)}
+    params = {a.arg: a.annotation for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs}
+    return sorted(p for p in refused & params.keys()
+                  if not (isinstance(params[p], ast.Name) and params[p].id == "object"))
+
+
+def bare_optional_lease_args(source):
+    """F2: lines where an n6_lease function gets the Optional `driver` without a cast."""
+    tree = ast.parse(source)
+    imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
+                and (n.module or "").endswith("n6_lease") for a in n.names}
+
+    def lease_call(f):
+        return ((isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "n6_lease")
+                or (isinstance(f, ast.Name) and f.id in imported))
+
+    def uncast_driver(arg):
+        return not (isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == "cast") \
+            and any(isinstance(x, ast.Name) and x.id == "driver" for x in ast.walk(arg))
+    return sorted(n.lineno for n in ast.walk(_build_ports_node(source))
+                  if isinstance(n, ast.Call) and lease_call(n.func)
+                  and any(uncast_driver(a) for a in [*n.args, *(k.value for k in n.keywords)]))
+
+
+def untyped_lambdas(source):
+    """F3: a lambda or def with untyped *args/**kwargs, or any lambda handed to _renewing."""
+    tree = ast.parse(source)
+    wrapped = {id(a) for n in ast.walk(tree) if isinstance(n, ast.Call)
+               and isinstance(n.func, ast.Name) and n.func.id == "_renewing"
+               for a in [*n.args, *(k.value for k in n.keywords)]}
+    def star(s):
+        return s is not None and s.annotation is None
+    return sorted(n.lineno for n in ast.walk(tree)
+                  if isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef))
+                  and (star(n.args.vararg) or star(n.args.kwarg)
+                       or (isinstance(n, ast.Lambda) and id(n) in wrapped)))
+
+
+class TypeGateFixTests(DriverLeaseBase):
+    def setUp(self):
+        super().setUp()
+        self.source = Path(work_ports.__file__).read_text(encoding="utf-8")
+
+    def test_f1_every_runtime_refused_param_is_annotated_object(self):
+        self.assertEqual(refused_params_not_object(self.source), [])
+        # the refusal the object annotation keeps reachable still holds at runtime
+        for bad in (str(self.lease_dir), os.fsencode(self.lease_dir), 0, False):
+            with self.subTest(bad=type(bad).__name__), self.assertRaises(StageError):
+                self.build("boot-a", lease_dir=bad)
+
+    def test_f2_no_n6_lease_call_gets_the_optional_driver_bare(self):
+        self.assertEqual(bare_optional_lease_args(self.source), [])
+        # the cast is safe: without a lease dir the fence port is never exposed
+        ports = self.build("boot-a", lease_dir=None)
+        self.assertFalse(hasattr(ports, "lease_fenced"))
+        self.assertTrue(hasattr(self.build("boot-b"), "lease_fenced"))
+
+    def test_f3_no_untyped_lambda_wraps_a_port(self):
+        self.assertEqual(untyped_lambdas(self.source), [])
+
+    def test_the_checks_catch_each_pre_fix_shape(self):
+        old = ("def build_ports(*, run_id: object, lease_dir: Path | None = None):\n"
+               "    if not isinstance(lease_dir, PurePath): pass\n"
+               "    def f(): return n6_lease.fenced(driver, 1, now=driver)\n"
+               "    w = _renewing(lambda *a, **k: _Kept(worker(*a, **k), keep), keep)\n"
+               "    v = _renewing(lambda: 1, keep)\n")
+        self.assertEqual(refused_params_not_object(old), ["lease_dir"])
+        self.assertEqual(bare_optional_lease_args(old), [3])
+        self.assertEqual(untyped_lambdas(old), [4, 5])
+        for kind in ("lease_dir: Any = None", "lease_dir: PurePath | None = None", "lease_dir=None"):
+            with self.subTest(kind=kind):
+                variant = old.replace("lease_dir: Path | None = None", kind)
+                self.assertEqual(refused_params_not_object(variant), ["lease_dir"])
+
+    def test_the_checks_catch_the_probe_variants(self):
+        f1 = ("def build_ports(*, lease_dir: Path | None = None):\n"
+              "    if not (isinstance(lease_dir, PurePath) or lease_dir is None): pass\n")
+        self.assertEqual(refused_params_not_object(f1), ["lease_dir"])
+        self.assertEqual(refused_params_not_object(f1.replace("*, ", "").replace("):\n", ", /):\n", 1)),
+                         ["lease_dir"])
+        self.assertEqual(refused_params_not_object(
+            "def build_ports(*, lease_dir: Path | None = None):\n    assert isinstance(lease_dir, PurePath)\n"),
+            ["lease_dir"])
+        f2 = ("from jarvis.n6_lease import fenced\n"
+              "def build_ports(*, run_id: object):\n"
+              "    fenced(driver, 1)\n"
+              "    n6_lease.fenced(driver if driver else d, 1)\n"
+              "    n6_lease.fenced(cast(Path, driver), 1)\n")
+        self.assertEqual(bare_optional_lease_args(f2), [3, 4])
+        f3 = ("def w(*a, **k): pass\n"
+              "def ok(*a: object, **k: object) -> object: pass\n"
+              "v = _renewing(fn=lambda: 1, keep=k)\n")
+        self.assertEqual(untyped_lambdas(f3), [1, 3])
+
+
 if __name__ == "__main__":
     unittest.main()
