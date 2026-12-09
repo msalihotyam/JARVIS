@@ -10,7 +10,7 @@ Nothing here raises.
 import jarvis.face.keystore as keystore
 import jarvis.face.port as face_port  # alias: pair() keeps the spec's parameter name "port"
 
-MODES = ("remote", "local", "unpaired", "sample")
+MODES = ("remote", "local", "unpaired", "sample", "service_off")
 
 
 class Choice:
@@ -123,4 +123,17 @@ def choose(store, remote_factory, local_factory, sample=False, sample_source=Non
     service = _try(local_factory)
     if service is None or _refused(service):
         return unpaired(_reason(service, "unavailable"))  # a local "busy" keeps its reason for the shell
+    if type(service) is ServiceOffService:  # LOCALOFF1: no key and no running service
+        return Choice(service, "service_off", "127.0.0.1")
     return Choice(service, "local", "")
+
+
+class ServiceOffService:
+    """LOCALOFF1: the window's service while no key exists and no service runs. Every call reads
+    exactly like a loopback service that does not answer, so the link stays unreachable."""
+
+    def view(self, *_):
+        return face_port.Refusal("unreachable")
+
+    def send(self, *_):
+        return face_port.Refusal("unreachable")

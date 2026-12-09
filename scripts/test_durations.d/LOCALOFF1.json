@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_localoff.ShellFactoryTests": 1.0,
+    "tests.test_face_localoff.ConnectTests": 1.0,
+    "tests.test_face_localoff.ViewTests": 1.0,
+    "tests.test_face_localoff.StartTests": 1.0,
+    "tests.test_face_localoff.LaunchStartTests": 1.0,
+    "tests.test_face_localoff.ImportTests": 1.0,
+    "tests.test_face_localoff.QmlTests": 1.0
+  }
+}

@@ -28,6 +28,8 @@ DRAFT_CAP = 4  # K36: a draft holds at most this many attachments; attachAvailab
 PAIR_TIMEOUT_MS = 30_000
 CODE_TICK_MS = 1_000
 LOCAL_ADDRESS = "127.0.0.1"  # net_client._LOOPBACK, compared as the exact string (not 127.0.0.0/8)
+SERVICE_PROBE_MS = 5_000  # LOCALOFF1: a loopback link down this long reads as "service off"
+SERVICE_FAIL = "servis başlamadı"  # LOCALOFF1: the starter gave no text of its own
 # connect.UnpairedService.pair's Refusal reasons -> pair_form outcomes; any other reason or answer is "error"
 PAIR_OUTCOMES = {"unpaired": "unpaired", "failed": "unreachable", "unavailable": "unreachable",
                  "unreachable": "unreachable", "wire_version": "wire_version"}
@@ -292,6 +294,8 @@ class FaceView(QObject):
     pairCodeChanged = Signal()
     paired = Signal()  # once, when a pairing answer "ok" moves face.pair to done
     _pairDone = Signal(str)  # worker -> Qt thread (queued): the mapped outcome, never the code
+    serviceChanged = Signal()  # LOCALOFF1: the service-off screen, its note or its starting flag changed
+    _serviceDone = Signal(str)  # worker -> Qt thread (queued): "" once the service answers, else the failure text
     draftChipsChanged = Signal()
     attachAvailableChanged = Signal()
     phoneReadyChanged = Signal()
@@ -357,6 +361,13 @@ class FaceView(QObject):
         self._player = speak_player.Player(speak_out_qt.QtOutput(
             self._fetch, lambda job, index: self._play("chunk_done", job, index),
             lambda job, index, refused: self._play("stop"), factory=factory, post=post))  # no retry
+        self._down_since, self._off_shown = None, False  # LOCALOFF1: the service-off screen
+        self._starter, self._switch = None, None
+        self._service_starting, self._service_note = False, ""
+        self._serviceDone.connect(self._service_answer, Qt.ConnectionType.QueuedConnection)
+        self._probe_timer = QTimer(self)  # re-probes a down loopback link
+        self._probe_timer.setInterval(SERVICE_PROBE_MS)
+        self._probe_timer.timeout.connect(self._probe_tick)
         self.refresh()
 
     # --- service -> view ---------------------------------------------------------------------------------
@@ -462,6 +473,7 @@ class FaceView(QObject):
         self._update_status()
         self._update_panes()
         self._update_attach()
+        self._probe_arm()  # LOCALOFF1: a down loopback link starts the probe clock
 
     def _update_attach(self):
         """attachAvailable: a shooter, a local or remote service on link "ok" (port refuses any other link), a good
@@ -858,6 +870,95 @@ class FaceView(QObject):
         self._update_panes()
         self._update_attach()
         self.exportChanged.emit()
+        self._probe_arm()
+
+    def _loopback_down(self):
+        """LOCALOFF1: a remote link to this machine's own service that does not answer."""
+        return (type(self._mode) is str and type(self._address) is str and self._mode == "remote"
+                and self._address == LOCAL_ADDRESS and self._link == "unreachable")
+
+    def _service_off(self):
+        if type(self._mode) is str and self._mode == "service_off":
+            return True
+        now = self._clock()
+        return (self._loopback_down() and self._down_since is not None and now is not None
+                and now - self._down_since >= SERVICE_PROBE_MS / 1000)
+
+    def _probe_arm(self):
+        """Re-probe a down loopback link every SERVICE_PROBE_MS; one full interval down reads as service off."""
+        timer = getattr(self, "_probe_timer", None)
+        if timer is None:  # __init__ before the probe timer exists
+            return
+        if self._loopback_down():
+            if self._down_since is None:
+                self._down_since = self._clock()
+            if not timer.isActive():
+                timer.start()
+        else:
+            timer.stop()
+            self._down_since = None
+        off = self._service_off()
+        if off != self._off_shown:
+            self._off_shown = off
+            self.serviceChanged.emit()
+
+    def _probe_tick(self):
+        self.refresh()
+        self._probe_arm()
+
+    def setServiceStarter(self, start, switch):
+        """The shell's Başlat pair: start() -> "" or the failure text (worker thread);
+        switch() -> the loopback service or a failure text (Qt thread)."""
+        self._starter, self._switch = start, switch
+
+    @Slot()
+    def startService(self):
+        start = self._starter
+        if self._service_starting or start is None or not self._off_shown:
+            return  # a second press while starting is ignored
+        self._service_starting, self._service_note = True, ""
+        self.serviceChanged.emit()
+        QThreadPool.globalInstance().start(lambda: self._service_worker(start))
+
+    def _service_worker(self, start):
+        try:
+            note = start()
+            note = note if type(note) is str else SERVICE_FAIL
+        except Exception:
+            note = SERVICE_FAIL
+        try:
+            self._serviceDone.emit(note)
+        except Exception:  # the view is already gone
+            pass
+
+    def _service_answer(self, note):
+        self._service_starting = False
+        if not note:
+            try:
+                service = self._switch() if self._switch is not None else None
+            except Exception:
+                service = None
+            if service is None or type(service) is str:
+                note = service or SERVICE_FAIL
+            else:  # the same window, now on the started service over loopback
+                self._service = service
+                self.setConnection("remote", LOCAL_ADDRESS)
+                self.refresh()
+        self._service_note = note
+        self._probe_arm()
+        self.serviceChanged.emit()
+
+    @Property(bool, notify=serviceChanged)
+    def serviceOff(self):
+        return self._off_shown
+
+    @Property(str, notify=serviceChanged)
+    def serviceNote(self):
+        return self._service_note
+
+    @Property(bool, notify=serviceChanged)
+    def serviceStarting(self):
+        return self._service_starting
 
     def _commit(self, c):
         if c != self._c:

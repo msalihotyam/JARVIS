@@ -173,7 +173,8 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.mic": {"jarvis.face.mic"}, "jarvis.face.mic_qt": {"jarvis.face.mic_qt"},
                     "jarvis.face.hotkey_bind": {"jarvis.face.hotkey_bind"},
                     "PySide6.QtMultimedia": {"PySide6.QtMultimedia"},
-                    "jarvis.face.shot_attach": {"jarvis.face.shot_attach"}}  # SHOTWIRE1: the paired window's shooter
+                    "jarvis.face.shot_attach": {"jarvis.face.shot_attach"},  # SHOTWIRE1: the paired window's shooter
+                    "jarvis.face.launch": {"jarvis.face.launch"}}
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 # FACEHOTKEYBIND1 talk key binding: exactly what hotkey_bind.py imports (the native filter, two hotkey siblings, a log).

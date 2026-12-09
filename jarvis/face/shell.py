@@ -30,6 +30,7 @@ RESERVED = ({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
 SAMPLE_LOCK = ROOT / "talk" / "state" / "face-sample.lock"   # one sample window per root, like the service lock
 LINK_NOTICE = "Bağlantı kopyalandı"
 COPY_NOTICE = "Kopyalandı"
+SERVICE_OFF_SCREEN = True  # LOCALOFF1 rollback: False = the in-process _NoBrain local fallback exactly as before
 BUSY = "JARVIS zaten açık."
 
 
@@ -315,7 +316,13 @@ def main(argv=None) -> int:
         try:
             # lazy + ImportError: the client-only face pack (dev/face_pack) ships without local_service
             from jarvis.face import local_service
-            return local_service.LocalService.default(ROOT, _NoBrain())
+            if not SERVICE_OFF_SCREEN:
+                return local_service.LocalService.default(ROOT, _NoBrain())
+            lock = local_service.InstanceLock.take(ROOT / "talk" / "state", "face-probe")  # LOCALOFF1: probe only
+            if type(lock) is not local_service.InstanceLock:
+                return lock  # held: a running service or another window owns talk/state
+            lock.release()  # free: no service runs, and the window builds none itself
+            return connect.ServiceOffService()
         except (ImportError, Exception):                # no local service or any build failure -> not local
             return None
 
@@ -338,6 +345,27 @@ def main(argv=None) -> int:
     win.setProperty("connectAddress", choice.address)
     if _face is not None:                               # build always returns a face; a stubbed build may not
         _face.setConnection(choice.mode, choice.address)
+    try:
+        import jarvis.face.launch as launch  # LOCALOFF1: lazy; the client-only face pack may ship without it
+    except ImportError:
+        launch = None
+    if _face is not None and launch is not None:
+        def start_service():  # worker thread: the SVCLAUNCH1 service start, "" once loopback answers
+            port = launch.start(ROOT, launch.run, time.monotonic, launch.probe, time.sleep)
+            return launch.FAIL.format(port.reason) if type(port) is launch.Refused else ""
+
+        def switch_service():  # Qt thread: re-choose; the started service paired this machine on loopback
+            try:
+                again = connect.choose(connect.keystore.default(), net_client.RemoteService, (lambda: None), sample="--sample" in argv, sample_source=sample_service, pair_factory=net_client.RemoteService)
+                if again.mode != "remote" or again.address != view.LOCAL_ADDRESS:
+                    return launch.FAIL.format("config")
+                win.setProperty("connectMode", again.mode)
+                win.setProperty("connectAddress", again.address)
+                return again.service
+            except Exception:
+                return launch.FAIL.format("config")
+
+        _face.setServiceStarter(start_service, switch_service)
     binding, hotkey_bind = None, None
     try:                                                # a pack without the Qt mic or the key binder keeps the button off
         import jarvis.face.mic as mic

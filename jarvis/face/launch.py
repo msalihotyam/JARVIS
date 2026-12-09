@@ -102,26 +102,41 @@ def _up(check, port) -> bool:
         return False
 
 
+def start(root, runner, clock, check, sleep):
+    """LOCALOFF1: the service half of launch: probe first, start the fixed argv if down, wait for ready.
+
+    Returns the loopback port once the service answers, else Refused(reason). Never raises and
+    never kills a service, neither one it found running nor one it started."""
+    try:
+        try:
+            config = service_config.load(str(root / "talk" / "state" / "service.json"))
+        except Exception:
+            config = None
+        port = getattr(config, "port", None)
+        if type(config) is not service_config.ServiceConfig or type(port) is not int:
+            return Refused("config")
+        if _up(check, port):  # probe first: a running service is used, never started twice
+            return port
+        proc = _start(runner, [sys.executable, "-m", "jarvis.face.service_host", "--root", str(root)])
+        if type(proc) is Refused:
+            return proc
+        deadline = clock() + READY_TIMEOUT
+        while not _up(check, port):  # an early exit may be a lost lock race: wait for the winner too
+            if clock() >= deadline:  # the started service keeps running if alive: never killed here
+                return Refused("exited" if _exited(proc) else "timeout")
+            sleep(POLL)
+        return port
+    except Exception:  # a raising clock or sleep: the same "spawn" main's own guard gave launch()
+        return Refused("spawn")
+
+
 def launch(argv, runner, clock, check, sleep) -> int:
     root = parse_root(argv)
     if type(root) is Refused:
         return _fail(root.reason)
-    try:
-        config = service_config.load(str(root / "talk" / "state" / "service.json"))
-    except Exception:
-        config = None
-    port = getattr(config, "port", None)
-    if type(config) is not service_config.ServiceConfig or type(port) is not int:
-        return _fail("config")
-    if not _up(check, port):
-        proc = _start(runner, [sys.executable, "-m", "jarvis.face.service_host", "--root", str(root)])
-        if type(proc) is Refused:
-            return _fail(proc.reason)
-        deadline = clock() + READY_TIMEOUT
-        while not _up(check, port):  # an early exit may be a lost lock race: wait for the winner too
-            if clock() >= deadline:  # the started service keeps running if alive: never killed here
-                return _fail("exited" if _exited(proc) else "timeout")
-            sleep(POLL)
+    port = start(root, runner, clock, check, sleep)
+    if type(port) is Refused:
+        return _fail(port.reason)
     window = _start(runner, [sys.executable, "-m", "jarvis.face.shell"])
     return _fail("window") if type(window) is Refused else 0
 

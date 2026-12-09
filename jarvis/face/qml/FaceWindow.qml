@@ -191,12 +191,18 @@ Window {
         }
         ReadingView {
             id: reading
+            visible: face.serviceOff !== true
             anchors.top: header.bottom
             anchors.bottom: footer.top
             anchors.horizontalCenter: middle.horizontalCenter
             width: Math.min(middle.width - 2, win.t.size_reader_width - 2)
             axisWidth: win.bar
             topGap: win.shellState === "full" ? win.t.space_20 : win.t.space_16
+        }
+
+        ServiceOff {
+            visible: face.serviceOff === true  // LOCALOFF1: in place of the reader while no service answers
+            anchors.fill: reading
         }
         Text {
             objectName: "copyNotice"
@@ -210,6 +216,7 @@ Window {
         }
         Item {
             id: footer
+            enabled: face.serviceOff !== true  // LOCALOFF1: no composing while no service answers
             objectName: "footer"
             anchors.left: middle.left
             anchors.right: middle.right

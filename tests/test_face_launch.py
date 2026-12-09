@@ -314,8 +314,16 @@ class RollbackTests(Base):
         with contextlib.redirect_stderr(err):
             self.assertEqual(shell.main(["--shots", ""]), 2)
         self.assertEqual(err.getvalue(), "--shots: refused path\n")
-        for module in (service_host, shell):  # deleting launch.py leaves both manual starts untouched
-            self.assertNotIn("launch", Path(module.__file__).read_text(encoding="utf-8").replace("relaunch", ""))
+        # deleting launch.py leaves both manual starts untouched: service_host never names it, shell imports it only
+        # directly inside a try/except ImportError (LOCALOFF1, orchestrator decision a)
+        self.assertNotIn("launch", Path(service_host.__file__).read_text(encoding="utf-8").replace("relaunch", ""))
+        import ast
+        tree = ast.parse(Path(shell.__file__).read_text(encoding="utf-8"))
+        guarded = {id(n) for t in ast.walk(tree) if isinstance(t, ast.Try)
+                   and [getattr(h.type, "id", None) for h in t.handlers] == ["ImportError"] for n in t.body}
+        launches = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                    and "launch" in ast.unparse(n).replace("relaunch", "")]
+        self.assertEqual([id(n) in guarded for n in launches], [True])
 
 
 if __name__ == "__main__":

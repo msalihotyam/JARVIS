@@ -427,10 +427,11 @@ class ShellTests(unittest.TestCase):
                 self.assertEqual(allowed, self.visible_controls())
 
 
-SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml")
+SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml", "ServiceOff.qml")
 NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView",
          "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
-         "statusWord", "sampleTag", "fullButton", "shrinkButton", "exportDialog"}
+         "statusWord", "sampleTag", "fullButton", "shrinkButton", "exportDialog",
+         "serviceOff", "serviceOffText", "serviceStart"}
 
 
 class StaticTests(unittest.TestCase):
@@ -555,6 +556,7 @@ class BusyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.lock_path = Path(tmp.name) / "face-sample.lock"
         for patcher in (mock.patch.object(shell, "SAMPLE_LOCK", self.lock_path),   # never ROOT/talk/state
+                        mock.patch.object(shell, "SERVICE_OFF_SCREEN", False),  # LOCALOFF1 grant: the in-process fallback
                         mock.patch.object(shell.connect.keystore, "default", return_value=self.store())):
             patcher.start()
             self.addCleanup(patcher.stop)
