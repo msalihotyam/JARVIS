@@ -832,8 +832,9 @@ class FakeProc:
         elif mode == "bad_json":  # then a good frame the pump holds for the abandoned queue
             self.send(b'{"ok": true, "text": ')
             self.send(frame({"ok": True, "text": "held", "rid": req["rid"]}))
-        elif mode == "eof":
-            self.returncode = 1
+        elif mode.startswith("eof"):  # "eof" exits 1, "eof:N" exits N, "eof:none" leaves no exit code
+            code = mode.partition(":")[2] or "1"
+            self.returncode = None if code == "none" else int(code)
             self.stdout.close()
         elif mode == "early":  # replies before reading the whole request: the writer stays blocked
             self.send(frame({"ok": True, "text": "early", "rid": req["rid"]}))
@@ -907,6 +908,38 @@ class FailedRequestResetTests(unittest.TestCase):  # ENGINEPOL1R K68b
                 self.assertIs(engine._proc, procs[1])
                 self.assertEqual((procs[0].seen, procs[1].seen), (["a", "b"], ["c"]))
                 self.assertEqual(engine._failures, 0)
+
+    def test_eof_then_exit_3_is_bad_frame_and_counts_one_stale_rid(self):  # POLISHC8 A1 at the unit level
+        engine, procs = self.engine(["echo", "eof:3"])
+        self.assertEqual(engine.request("stt", {"path": "a"}), "a")
+        procs[0].wait = mock.Mock(wraps=procs[0].wait)
+        self.refuse(engine, Refused("bad_frame"))
+        timeout = procs[0].wait.call_args_list[0].kwargs["timeout"]
+        self.assertTrue(0 < timeout <= 0.05, timeout)  # a real wait for the exit, never a poll; capped by KILL_SECONDS
+        self.assertEqual((procs[0].returncode, engine.stale_replies()), (3, 1))
+        self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+        self.assertEqual(([p.pid for p in procs], procs[1].seen), ([4_000_001, 4_000_002], ["c"]))
+        self.assertEqual((engine.stale_replies(), engine._failures), (1, 0))
+
+    def test_eof_with_any_other_exit_code_stays_crashed_and_counts_nothing(self):  # POLISHC8 A2
+        for code in ("0", "1", "2", "4", "13", "255", "-3", "-9", "3221225477", "none"):
+            with self.subTest(code=code):
+                engine, procs = self.engine(["eof:" + code])
+                self.refuse(engine, Refused("crashed"))
+                self.assertEqual(engine.stale_replies(), 0)
+                self.assertEqual(engine.request("stt", {"path": "c"}), "c")
+                self.assertEqual((len(procs), engine.stale_replies()), (2, 0))
+
+    def test_eof_when_the_exit_code_never_comes_is_crashed(self):  # POLISHC8 A2: a hung or failing wait
+        for error in (ep.subprocess.TimeoutExpired("engine", 0.05), OSError("gone"), ValueError("x")):
+            with self.subTest(error=type(error).__name__):
+                engine, procs = self.engine(["echo", "eof:none"])
+                self.assertEqual(engine.request("stt", {"path": "a"}), "a")
+                procs[0].wait = mock.Mock(side_effect=error)
+                self.refuse(engine, Refused("crashed"))
+                self.assertLessEqual(procs[0].wait.call_args_list[0].kwargs["timeout"], 0.05)  # patched KILL_SECONDS
+                self.assertEqual(engine.stale_replies(), 0)
+                self.assertEqual(engine.request("stt", {"path": "c"}), "c")
 
     def test_late_reply_after_timeout_never_reaches_the_next_request(self):
         engine, procs = self.engine(["late"])
