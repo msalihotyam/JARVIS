@@ -27,7 +27,8 @@ GOLDEN = [
                       "mcp__jarvis_brain__propose,mcp__jarvis_brain__view_attachment,mcp__jarvis_brain__write_output",
     "--disable-slash-commands", "--no-chrome", "--no-session-persistence",
     "--max-turns", "8", "--max-budget-usd", "1.0000", "--model", "opus",
-    "--append-system-prompt", Path(bs.__file__).with_name("brain_persona.md").read_bytes().decode("utf-8"),
+    # persona row (N5PERSONA1ARGV): the CLI reads the versioned file itself; only its constant path is in argv
+    "--append-system-prompt-file", str(Path(bs.__file__).with_name("brain_persona.md")),
 ]
 
 

@@ -397,9 +397,23 @@ class ArgvTest(Base):
     def test_persona_reaches_the_production_argv(self):
         _runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         argv = argv_for(None, None)
-        self.assertEqual(argv.count("--append-system-prompt"), 1)
-        self.assertEqual(argv[argv.index("--append-system-prompt") + 1],
-                         bs.PERSONA_PATH.read_bytes().decode("utf-8"))
+        self.assertEqual(argv.count("--append-system-prompt-file"), 1)
+        self.assertNotIn("--append-system-prompt", argv)
+        self.assertEqual(argv[argv.index("--append-system-prompt-file") + 1], str(bs.PERSONA_PATH))
+
+    def test_fake_cli_reads_the_persona_from_its_path(self):
+        real, read = self.fake_run, []
+
+        def cli(argv, **kwargs):  # does what the real CLI does with the flag: opens the value from its own cwd
+            read.append((Path(kwargs["cwd"]) / argv[argv.index("--append-system-prompt-file") + 1]).read_bytes())
+            return real(argv, **kwargs)
+        self.fake_run = cli
+        reply = self.port().ask(PACKET)
+        self.assertIs(type(reply), brain_port.Reply, reply)
+        self.assertEqual(read, [bs.PERSONA_PATH.read_bytes()])
+        (argv, _kwargs), = self.calls
+        self.assertTrue(Path(argv[argv.index("--append-system-prompt-file") + 1]).is_absolute())
+        self.assertNotIn(bs.PERSONA_PATH.read_bytes().decode("utf-8"), argv)
 
     def test_missing_persona_refuses_and_runs_nothing(self):
         config = self.config()
