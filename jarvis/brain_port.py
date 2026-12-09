@@ -266,10 +266,20 @@ def _outputs(names):
         out = []
         for name in names:
             kind = next((k for k in brain_out.KINDS if type(name) is str and name.lower().endswith(k)), None)
-            if kind is not None and brain_out.name_refusal(name, kind) is None:
+            if kind is not None and len(name) <= brain_out.MAX_NAME and brain_out.name_refusal(_asked(name, kind), kind) is None:
                 out.append(name)
                 if len(out) == brain_out.MAX_WRITES:
                     break
         return tuple(out)
     except Exception:  # noqa: BLE001 - a bad name list only drops the chips
         return ()
+
+
+_SUFFIX = r"(.+) \(([1-9][0-9]?)\)"  # brain_out.write's collision suffix " (n)", no leading zero
+
+
+def _asked(name, kind):
+    """The name the write asked for: one " (n)" before the kind (n 2..MAX_SUFFIX) is stripped; else name as is."""
+    stem, tail = name[:-len(kind)], name[-len(kind):]  # tail keeps its case: "x (2).MD" stays a kind mismatch
+    m = re.fullmatch(_SUFFIX, stem, re.ASCII)
+    return m.group(1) + tail if m and 2 <= int(m.group(2)) <= brain_out.MAX_SUFFIX else name

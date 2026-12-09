@@ -160,6 +160,11 @@ class RuntimeOutputsTest(tbr.Base):
         calls += [("write_output", "ok", f"n{i}.md") for i in range(7)]
         self.assertEqual(self.ask(self.wrote(*calls)), tuple(f"n{i}.md" for i in range(5)))
 
+    def test_a_collision_suffixed_landed_name_comes_back(self):
+        calls = (("write_output", "ok", "rapor.md"), ("write_output", "ok", "rapor (2).md"),
+                 ("write_output", "ok", "rapor (1).md"), ("write_output", "ok", "rapor (2) (3).md"))
+        self.assertEqual(self.ask(self.wrote(*calls)), ("rapor.md", "rapor (2).md"))
+
     def test_a_bad_or_missing_record_gives_no_names_and_the_turn_is_fine(self):
         deep = deep_json(100)
         deep = deep if type(deep) is bytes else str(deep).encode()
@@ -195,6 +200,25 @@ class BrainPortOutputsTest(unittest.TestCase):
 
     def test_a_path_drive_control_or_long_name_is_dropped(self):
         each(self, BAD_NAMES, lambda n: self.assertEqual(brain_port._outputs((n,)), ()))
+
+    def test_a_collision_suffixed_name_is_kept_whole(self):
+        # BRAINOUTCHIP1R-PSFIX3 (CDX F1): brain_out.write lands "rapor (2).md" when "rapor.md" is taken
+        ok = ("rapor (2).md", "a (10).csv", "b (99).html", "ç ş (2).svg", "x  (2).md", "y" * 93 + " (2).md")
+        each(self, ok, lambda n: self.assertEqual(brain_port._outputs(("rapor.md", n)), ("rapor.md", n)))
+
+    def test_a_suffix_write_never_makes_is_dropped(self):
+        bad = ("rapor (1).md", "rapor (100).md", "rapor (0).md", "rapor (02).md", "rapor (x).md", "rapor (2) (3).md",
+               "rapor (٢).md", "rapor(2).md", "rapor (2)b.md", "rapor (2.md", "rapor 2).md", "rapor (2).MD",
+               " (2).md", "(2).md", "CON (2).md", "../a (2).md", "a\\b (2).md", "C:a (2).md", "a\x01 (2).md",
+               "rapor (2) .md", "rapor (2)\n.md", "y" * 94 + " (2).md", "rapor (2).exe", "rapor (-2).md")
+        each(self, bad, lambda n: self.assertEqual(brain_port._outputs((n,)), ()))
+
+    def test_names_the_real_folder_lands_twice_both_survive(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = brain_out.OutputFolder(root)
+            names = tuple(folder.write("rapor.md", ".md", "x") for _ in range(3))
+            self.assertEqual(names, ("rapor.md", "rapor (2).md", "rapor (3).md"))
+            self.assertEqual(brain_port._outputs(names), names)
 
     def test_hostile_names_never_raise_and_never_keep_a_path(self):
         def check(t):
@@ -260,6 +284,13 @@ class OutBrain(tsh.Brain):
 
 class NoOutBrain(OutBrain):
     OUT = ()
+
+
+SUFFIXED = ("rapor.md", "rapor (2).md")
+
+
+class SuffixBrain(OutBrain):
+    OUT = brain_port._outputs(SUFFIXED)  # the names the real port lets through (BRAINOUTCHIP1R-PSFIX3)
 
 
 class _Drawn:
@@ -336,6 +367,13 @@ class ServiceHostChipTest(unittest.TestCase):
         self.assertEqual((tuple(remote.chips), tuple(local.chips)), ((), ()))
         self.assertEqual(host._names(local.entry_id), ())
 
+    def test_a_collision_suffixed_file_chips_the_reply_row_in_both_views(self):
+        host, remote, local = self.round_trip(SuffixBrain)
+        for name, row in (("remote", remote), ("local", local)):
+            with self.subTest(view=name):
+                self.assertEqual([c.name for c in row.chips], list(SUFFIXED))
+        self.assertEqual(host._names(local.entry_id), SUFFIXED)
+
 
 class PhoneTest(unittest.TestCase):
     """The phone copy's last line names the written files (names only); without names the copy is unchanged."""
@@ -349,6 +387,10 @@ class PhoneTest(unittest.TestCase):
         calls, _ = self.send(names=lambda key: TWO if key == "reply:r1" else ())
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0][1]["text"], "cevap\nDosya: a[.]md, b[.]csv")
+
+    def test_a_collision_suffixed_name_reaches_the_names_line(self):
+        calls, _ = self.send(redact=ttg.redact, names=lambda key: brain_port._outputs(SUFFIXED))
+        self.assertEqual([c[1]["text"] for c in calls], ["cevap\nDosya: rapor[.]md, rapor (2)[.]md"])
 
     def test_with_the_real_filter_the_copy_is_the_reply_plus_one_names_line(self):
         plain, _ = self.send(redact=ttg.redact)
