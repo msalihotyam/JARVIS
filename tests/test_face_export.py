@@ -58,11 +58,29 @@ class ExportViewTests(unittest.TestCase):
         out = f.export_table("1", table_index(f))
         lines = out[1:].split("\r\n")
         self.assertEqual(['"\'=h","b"', '"\'=1+1","\'@SUM(A1)"', '"\'+cmd","\'-2+3"', '"\'=x","\'＝1"',
-                          '"-5","+3,2"', '"-1.000,50","-5%"', '"a=b","7"', '"x;=1+1","8"', ""], lines)
-        for cell, safe in (("\t=1", "'\t=1"), ("\r=1", "'\r=1"), ("  =x", "'  =x"), ("-", "'-"), ("", ""),
-                           ("12", "12"), ("+1", "+1")):
+                          '"-5","+3,2"', '"-1.000,50","-5%"', '"a=b","7"', '"x;\'=1+1","8"', ""], lines)
+        for cell, safe in (("\t=1", "\t'=1"), ("\r=1", "\r'=1"), ("  =x", "'  =x"), ("-", "'-"), ("", ""),
+                           ("12", "12"), ("+1", "+1"), ("1;-2", "1;'-2"), ("-1,5", "-1,5"), ('y; "=1', 'y;\' "=1')):
             with self.subTest(cell=cell):
                 self.assertEqual(safe, view._csv_safe(cell))
+
+    def test_semicolon_reader_never_gets_a_live_formula_in_any_column(self):
+        # FACEEXPORT1FIX3 CDX F1: Excel with a ";" list separator splits "," CSV cells, also from the second column on
+        import csv
+        import io
+        payloads = ("y;=1+1;z", "y; =1", 'y;"=1', "y;'=1", "a,=1", "a\t=1", "y;＝1", "y;@x", "y;\n-1+1", "y;-2+3")
+        answer = "x\n\n| a | b |\n|---|---|\n" + "".join(f"| k | {p.replace(chr(10), ' ')} |\n" for p in payloads)
+        f = face(answer)
+        out = f.export_table("1", table_index(f))
+        cells = [view._csv_safe(p) for p in payloads]
+        for delimiter in (";", ",", "\t"):
+            pair = '"' + '","'.join(view._csv_safe(c) for c in ("x;-1,1+SUM(1)&", ";z")) + '"'   # probe H1: two cells
+            for text in (out[1:], "\r\n".join('"k","' + c.replace('"', '""') + '"' for c in cells), pair):
+                for field in (fl for line in csv.reader(io.StringIO(text), delimiter=delimiter) for fl in line):
+                    with self.subTest(delimiter=delimiter, field=field):
+                        self.assertNotIn(field.lstrip(" \t\r\n\"")[:1], view._FORMULA)
+        self.assertIn('"k","y;\'=1+1;z"', out)
+        self.assertIn('"k","y;\'-2+3"', out)
 
     def test_refusals_never_raise(self):
         idx = table_index(self.face)
@@ -126,6 +144,9 @@ class ExportViewTests(unittest.TestCase):
         good = QUrl.fromLocalFile("C:/t/a.csv").toString()
         self.assertEqual("not_table", self.face.exportSave("1", 0, good))
         self.assertEqual("unknown_entry", self.face.exportSave("9", 1, good))
+        for block in (-1.0, float(table_index(self.face)), True, None, "-1"):   # CDX F3: only an exact int
+            with self.subTest(block=block):
+                self.assertEqual("bad_entry", self.face.exportSave("1", block, good))
         self.assertEqual([], self.writes)
 
     def test_writer_reason_and_missing_writer(self):
@@ -266,6 +287,27 @@ class ExportWindowTests(unittest.TestCase):
                 self.assertEqual(1 if on else 0, len(self.shown("exportTableButton")))
                 self.assertGreaterEqual(len(self.shown("copyButton")), 1)
                 self.assertFalse(dialog.property("visible"))
+
+    def test_buttons_and_dialog_handlers_reach_the_writer(self):
+        # FACEEXPORT1FIX3 CDX F5: each button's onActivated and the dialog's onAccepted run, with a fake writer
+        from PySide6.QtCore import QMetaObject
+        writes = []
+        self.face.setExporter(lambda path, text: writes.append((path, text)) or "kaydedildi")
+        self.face.setConnection("local", "")
+        dialog = self.win.findChild(QObject, "exportDialog")
+        target = QUrl.fromLocalFile(os.path.join(tempfile.gettempdir(), "faceexport1fix3.csv"))
+        for name, block, start in (("exportTableButton", table_index(self.face), CSV), ("exportButton", -1, ANSWER)):
+            with self.subTest(name=name):
+                QMetaObject.invokeMethod(self.shown(name)[0], "activated")
+                self.assertEqual(("1", block), (dialog.property("entryId"), dialog.property("blockIndex")))
+                dialog.setProperty("selectedFile", target)
+                QMetaObject.invokeMethod(dialog, "accepted")
+                QMetaObject.invokeMethod(dialog, "close")
+                path, text = writes.pop()
+                self.assertEqual(os.path.normcase(target.toLocalFile()), os.path.normcase(path))
+                self.assertTrue(text.startswith(start), text)
+                self.assertEqual("kaydedildi", self.win.property("notice"))
+        self.assertEqual([], writes)
 
     def test_dialog_suffix_follows_the_filter(self):
         # FACEEXPORT1FIX CDX F5: a name typed without an extension still gets .md / .csv

@@ -197,15 +197,33 @@ class Rows(QAbstractListModel):
 _FORMULA = ("=", "+", "-", "@", "＝", "＋", "－", "＠")
 
 
+_SPLIT = (",", ";", "\t", "\r", "\n")   # a reader may split a quoted cell at any of these (Excel with a ";" list separator)
+
+
+def _lead(text):
+    """The text past leading spaces and quotes."""
+    while text[:1].isspace() or text[:1] in ('"', "'"):
+        text = text[1:]
+    return text
+
+
+def _csv_piece(piece):
+    """One piece of a cell: past spaces and quotes, a formula start gets a leading '."""
+    return "'" + piece if _lead(piece)[:1] in _FORMULA else piece
+
+
 def _csv_safe(cell):
-    """FACEEXPORT1FIX CDX F1: a cell a spreadsheet would run as a formula gets a leading ' (plain signed numbers stay)."""
-    s = cell.strip()
-    if cell[:1] in ("\t", "\r", "\n"):
-        return "'" + cell
-    body = s[1:] if s[:1] in ("+", "-") else s
+    """FACEEXPORT1FIX3 CDX F1: every piece of a cell, the first and each after a separator in _SPLIT, is made safe."""
+    s = _lead(cell)
+    body = (s[1:] if s[:1] in ("+", "-") else s).rstrip()
     if body and any(c in "0123456789" for c in body) and all(c in "0123456789.,%" for c in body):
-        return cell
-    return "'" + cell if s[:1] in _FORMULA else cell
+        return cell   # a whole-cell signed number stays; a number piece does not ("x;-1,1+SUM(1)&" on a "," decimal)
+    pieces, start = [], 0
+    for i, c in enumerate(cell):
+        if c in _SPLIT:
+            pieces.append(_csv_piece(cell[start:i]) + c)
+            start = i + 1
+    return "".join(pieces) + _csv_piece(cell[start:])
 
 
 def _command(effect):
@@ -1058,7 +1076,7 @@ class FaceView(QObject):
             import csv  # noqa: PLC0415 - FACEEXPORT1: local, the module keeps its three import lines
             import io  # noqa: PLC0415
             out = io.StringIO()
-            writer = csv.writer(out, lineterminator="\r\n", quoting=csv.QUOTE_ALL)   # a ";" list separator never splits a cell
+            writer = csv.writer(out, lineterminator="\r\n", quoting=csv.QUOTE_ALL)   # a ";" reader still splits; _csv_safe guards each piece
             for line in ([head] if head else []) + body:
                 writer.writerow([_csv_safe("".join(span["s"] for span in cell)) for cell in line])
             return "\ufeff" + out.getvalue()
@@ -1074,6 +1092,8 @@ class FaceView(QObject):
             link = QUrl(url) if type(url) is str and url else QUrl()
             if not link.isValid() or not link.isLocalFile():
                 return self._refuse("export_not_local").reason
+            if type(block_index) is not int:   # CDX F3: -1.0 or True from Python must not pass as an index
+                return self._refuse("bad_entry").reason
             text = self.export_text(entry_id) if block_index == -1 else self.export_table(entry_id, block_index)
             if isinstance(text, port.Refusal):
                 return text.reason
