@@ -1,0 +1,531 @@
+"""CUSEVERIFY1: the post-action verifier re-reads files and processes itself (AC6)."""
+
+import ast
+import dataclasses
+import hashlib
+import io
+import json
+import os
+import stat
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import cuse_verify as cv
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
+
+NT = os.name == "nt"
+ABS = "C:\\cuse\\f.txt" if NT else "/cuse/f.txt"
+DIR = os.path.dirname(ABS)
+SEP = "\\" if NT else "/"
+REG = stat.S_IFREG | 0o644
+BAD_EXP = cv.Result(cv.UNKNOWN, "bad_expectation", cv.Refused("bad_expectation"))
+DORA = cv.Result(cv.UNKNOWN, "dora_scope", cv.Refused("dora_scope"))
+EXTRA = {"file_size": {"size": 4}, "file_digest": {"sha256": "0" * 64}}
+FILE_KINDS = ("file_exists", "file_absent", "file_size", "file_digest")
+
+
+def spy(name):
+    # verify() swallows exceptions, so every spy is also checked with assert_not_called
+    return mock.Mock(name=name, side_effect=AssertionError(name))
+
+
+def fstat(size, mode=REG):
+    return os.stat_result((mode, 0, 0, 0, 0, 0, size, 0, 0, 0))
+
+
+def fakes(**over):
+    base = dict(
+        dora_scope=lambda p: False,
+        resolve=lambda p: p,
+        stat=spy("stat"),
+        open_bytes=spy("open_bytes"),
+        processes=spy("processes"),
+        windows=spy("windows"),
+    )
+    base.update(over)
+    return cv.Probes(**base)
+
+
+def all_spies():
+    return fakes(dora_scope=spy("dora_scope"), resolve=spy("resolve"))
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_exp(kind, path=ABS, **fields):
+    return {"kind": kind, "path": path, **EXTRA.get(kind, {}), **fields}
+
+
+class Reader:
+    """A fake binary reader: read(n) answers from a callable."""
+
+    def __init__(self, answer):
+        self.answer, self.given = answer, 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n):
+        chunk = self.answer(n)
+        self.given += len(chunk)
+        return chunk
+
+
+class FileKindsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.file = self.root / "f.bin"
+        self.file.write_bytes(b"data")
+        self.missing = str(self.root / "missing.bin")
+        self.probes = cv.real_probes(lambda p: False)
+
+    def check(self, exp, triple, reason):
+        self.assertEqual(cv.verify(exp, self.probes), cv.Result(triple, reason))
+
+    def test_exists(self):
+        self.check(file_exp("file_exists", str(self.file)), cv.VERIFIED, "present")
+        self.check(file_exp("file_exists", self.missing), cv.NOT_VERIFIED, "missing")
+        self.check(file_exp("file_exists", str(self.root)), cv.NOT_VERIFIED, "not_a_file")
+
+    def test_absent(self):
+        self.check(file_exp("file_absent", self.missing), cv.VERIFIED, "missing")
+        self.check(file_exp("file_absent", str(self.file)), cv.NOT_VERIFIED, "present")
+
+    def test_size(self):
+        path = str(self.file)
+        self.check(file_exp("file_size", path, size=4), cv.VERIFIED, "match")
+        self.check(file_exp("file_size", path, size=5), cv.NOT_VERIFIED, "mismatch")
+        self.check({"kind": "file_size", "path": path, "min": 4}, cv.VERIFIED, "match")
+        self.check({"kind": "file_size", "path": path, "min": 5}, cv.NOT_VERIFIED, "mismatch")
+        self.check({"kind": "file_size", "path": path, "max": 4}, cv.VERIFIED, "match")
+        self.check({"kind": "file_size", "path": path, "max": 3}, cv.NOT_VERIFIED, "mismatch")
+        self.check({"kind": "file_size", "path": path, "min": 1, "max": 9}, cv.VERIFIED, "match")
+        self.check({"kind": "file_size", "path": path, "min": 5, "max": 9}, cv.NOT_VERIFIED, "mismatch")
+        self.check(file_exp("file_size", self.missing), cv.NOT_VERIFIED, "missing")
+
+    def test_digest(self):
+        path = str(self.file)
+        self.check(file_exp("file_digest", path, sha256=sha(b"data")), cv.VERIFIED, "match")
+        self.check(file_exp("file_digest", path, sha256=sha(b"date")), cv.NOT_VERIFIED, "mismatch")
+        self.check(file_exp("file_digest", self.missing), cv.NOT_VERIFIED, "missing")
+        self.check(file_exp("file_digest", str(self.root)), cv.NOT_VERIFIED, "not_a_file")
+
+    def test_not_a_directory_is_missing(self):
+        probes = fakes(stat=mock.Mock(side_effect=NotADirectoryError))
+        self.assertEqual(cv.verify(file_exp("file_absent"), probes), cv.Result(cv.VERIFIED, "missing"))
+        self.assertEqual(cv.verify(file_exp("file_exists"), probes), cv.Result(cv.NOT_VERIFIED, "missing"))
+
+
+class ScanKindsTest(unittest.TestCase):
+    def run_scan(self, exp, items, probe="processes"):
+        return cv.verify(exp, fakes(**{probe: lambda limit: list(items)}))
+
+    def test_process_running(self):
+        exp = {"kind": "process_running", "image": "Notepad.exe"}
+        hit = self.run_scan(exp, ["System", "C:\\Windows\\NOTEPAD.EXE"])
+        self.assertEqual(hit, cv.Result(cv.VERIFIED, "present"))
+        miss = self.run_scan(exp, ["notepad.exe.bak", "xnotepad.exe"])
+        self.assertEqual(miss, cv.Result(cv.NOT_VERIFIED, "missing"))
+
+    def test_process_absent(self):
+        exp = {"kind": "process_absent", "image": "notepad.exe"}
+        self.assertEqual(self.run_scan(exp, ["a.exe"]), cv.Result(cv.VERIFIED, "missing"))
+        self.assertEqual(self.run_scan(exp, ["notepad.exe"]), cv.Result(cv.NOT_VERIFIED, "present"))
+
+    def test_window_exact(self):
+        exp = {"kind": "window_title", "title": "Report - Notepad"}
+        hit = self.run_scan(exp, ["", "Report - Notepad"], "windows")
+        self.assertEqual(hit, cv.Result(cv.VERIFIED, "present"))
+        for other in ("Report - Notepad (2)", "report - notepad", "Report"):
+            miss = self.run_scan(exp, [other], "windows")
+            self.assertEqual(miss, cv.Result(cv.NOT_VERIFIED, "missing"))
+
+    def test_window_prefix(self):
+        exp = {"kind": "window_title", "title": "Report", "match": "prefix"}
+        hit = self.run_scan(exp, ["Report - Notepad"], "windows")
+        self.assertEqual(hit, cv.Result(cv.VERIFIED, "present"))
+        miss = self.run_scan(exp, ["My Report"], "windows")
+        self.assertEqual(miss, cv.Result(cv.NOT_VERIFIED, "missing"))
+        exact = {"kind": "window_title", "title": "Report", "match": "exact"}
+        self.assertEqual(self.run_scan(exact, ["Report - Notepad"], "windows").triple, cv.NOT_VERIFIED)
+
+    def test_look_alike_image_never_matches(self):
+        exp = {"kind": "process_running", "image": "kill.exe"}
+        result = self.run_scan(exp, ["\u212aill.exe", "k\u0131ll.exe", "KILL.EXE\u200b"])
+        self.assertEqual(result, cv.Result(cv.NOT_VERIFIED, "missing"))
+
+
+PROBE_ERROR = cv.Result(cv.UNKNOWN, "probe_error")
+
+
+class ProbeErrorTest(unittest.TestCase):
+    def test_stat_errors_are_unknown(self):
+        bad_stats = (
+            mock.Mock(side_effect=PermissionError),
+            lambda p: object(),
+            lambda p: fstat(-1),
+            lambda p: fstat(True),
+            lambda p: types.SimpleNamespace(st_mode=None, st_size=4),
+        )
+        for bad in bad_stats:
+            for kind in FILE_KINDS:
+                with self.subTest(bad=bad, kind=kind):
+                    self.assertEqual(cv.verify(file_exp(kind), fakes(stat=bad)), PROBE_ERROR)
+
+    def test_resolve_errors_are_unknown_and_never_stat(self):
+        for bad in (mock.Mock(side_effect=OSError), lambda p: "\\\\host\\share\\f.txt", lambda p: None):
+            probes = fakes(resolve=bad)
+            with self.subTest(bad=bad):
+                self.assertEqual(cv.verify(file_exp("file_absent"), probes), PROBE_ERROR)
+                probes.stat.assert_not_called()
+
+    def test_reader_errors_are_unknown(self):
+        exp = file_exp("file_digest", sha256=sha(b"data"))
+        once = iter((bytearray(b"data"), b""))
+        readers = (
+            mock.Mock(side_effect=PermissionError),
+            lambda p: Reader(lambda n: "data"),
+            lambda p: Reader(lambda n: b"x" * (n + 1)),
+            lambda p: Reader(lambda n: next(once)),
+        )
+        for opener in readers:
+            with self.subTest(opener=opener):
+                probes = fakes(stat=lambda p: fstat(4), open_bytes=opener)
+                self.assertEqual(cv.verify(exp, probes), PROBE_ERROR)
+
+    def test_scan_errors_are_unknown(self):
+        running = {"kind": "process_running", "image": "a.exe"}
+        window = {"kind": "window_title", "title": "a"}
+        bad_probes = (mock.Mock(side_effect=OSError), lambda limit: [1], lambda limit: None)
+        for bad in bad_probes:
+            with self.subTest(bad=bad):
+                self.assertEqual(cv.verify(running, fakes(processes=bad)), PROBE_ERROR)
+                self.assertEqual(cv.verify(window, fakes(windows=bad)), PROBE_ERROR)
+
+    def test_unavailable_and_bad_probes(self):
+        exp = {"kind": "process_running", "image": "a.exe"}
+        self.assertEqual(cv.verify(exp, fakes(processes=cv._unavailable)), cv.Result(cv.UNKNOWN, "unavailable"))
+        refused = cv.Result(cv.UNKNOWN, "bad_probes", cv.Refused("bad_probes"))
+        self.assertEqual(cv.verify(exp, None), refused)
+        self.assertEqual(cv.verify(exp, types.SimpleNamespace(**dataclasses.asdict(fakes()))), refused)
+
+    def test_directory_is_never_opened(self):
+        probes = fakes(stat=lambda p: fstat(4, stat.S_IFDIR | 0o755))
+        self.assertEqual(cv.verify(file_exp("file_digest"), probes), cv.Result(cv.NOT_VERIFIED, "not_a_file"))
+        probes.open_bytes.assert_not_called()
+
+
+class DoraScopeTest(unittest.TestCase):
+    def test_literal_path_in_scope_touches_nothing(self):
+        for kind in FILE_KINDS:
+            probes = fakes(dora_scope=lambda p: True, resolve=spy("resolve"))
+            with self.subTest(kind=kind):
+                self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
+                probes.resolve.assert_not_called()
+                probes.stat.assert_not_called()
+                probes.open_bytes.assert_not_called()
+
+    def test_resolved_path_in_scope_is_never_stat_or_opened(self):
+        inside = "C:\\dora\\secret.txt" if NT else "/dora/secret.txt"
+        for kind in FILE_KINDS:
+            probes = fakes(dora_scope=lambda p: p == inside, resolve=lambda p: inside)
+            with self.subTest(kind=kind):
+                self.assertEqual(cv.verify(file_exp(kind), probes), DORA)
+                probes.stat.assert_not_called()
+                probes.open_bytes.assert_not_called()
+
+    def test_any_doubt_is_refused(self):
+        for answer in (mock.Mock(side_effect=RuntimeError), lambda p: 0, lambda p: None, lambda p: "no", lambda p: 1):
+            probes = fakes(dora_scope=answer, resolve=spy("resolve"))
+            with self.subTest(answer=answer):
+                self.assertEqual(cv.verify(file_exp("file_digest"), probes), DORA)
+                probes.resolve.assert_not_called()
+
+    def test_real_probes_never_open_a_dora_path(self):
+        opened, stated, resolved = spy("open"), spy("os.stat"), spy("realpath")
+        with mock.patch("builtins.open", opened), mock.patch("os.stat", stated), \
+                mock.patch("os.path.realpath", resolved):
+            probes = cv.real_probes(lambda p: True)
+            results = [cv.verify(file_exp(kind), probes) for kind in FILE_KINDS]
+        self.assertEqual(results, [DORA] * len(FILE_KINDS))
+        opened.assert_not_called()
+        stated.assert_not_called()
+        resolved.assert_not_called()
+
+
+class BoundsTest(unittest.TestCase):
+    def test_over_cap_file_is_never_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "big.bin"
+            path.touch()
+            os.truncate(path, cv.MAX_DIGEST_BYTES + 1)  # sparse: no real bytes written
+            probes = dataclasses.replace(cv.real_probes(lambda p: False), open_bytes=spy("open_bytes"))
+            result = cv.verify(file_exp("file_digest", str(path)), probes)
+        self.assertEqual(result, cv.Result(cv.UNKNOWN, "too_big"))
+        probes.open_bytes.assert_not_called()
+
+    def test_growing_file_reads_at_most_cap_plus_one(self):
+        reader = Reader(lambda n: b"x" * n)
+        probes = fakes(stat=lambda p: fstat(10), open_bytes=lambda p: reader)
+        with mock.patch.object(cv, "MAX_DIGEST_BYTES", 100):
+            result = cv.verify(file_exp("file_digest"), probes)
+        self.assertEqual(result, cv.Result(cv.UNKNOWN, "too_big"))
+        self.assertLessEqual(reader.given, 101)
+
+    def test_file_exactly_at_cap_is_digested(self):
+        data = b"0123456789"
+        probes = fakes(stat=lambda p: fstat(10), open_bytes=lambda p: io.BytesIO(data))
+        with mock.patch.object(cv, "MAX_DIGEST_BYTES", 10), mock.patch.object(cv, "_CHUNK", 3):
+            result = cv.verify(file_exp("file_digest", sha256=sha(data)), probes)
+        self.assertEqual(result, cv.Result(cv.VERIFIED, "match"))
+
+    def endless(self, record):
+        def probe(limit):
+            record["limit"] = limit
+            n = 0
+            while True:
+                record["pulled"] = n = n + 1
+                yield f"p{n}.exe"
+
+        return probe
+
+    def test_scan_stops_at_the_limit(self):
+        exps = (
+            ({"kind": "process_running", "image": "none.exe"}, "processes"),
+            ({"kind": "process_absent", "image": "none.exe"}, "processes"),
+            ({"kind": "window_title", "title": "none"}, "windows"),
+        )
+        with mock.patch.object(cv, "MAX_SCANNED", 3):
+            for exp, probe in exps:
+                record = {}
+                with self.subTest(kind=exp["kind"]):
+                    result = cv.verify(exp, fakes(**{probe: self.endless(record)}))
+                    self.assertEqual(result, cv.Result(cv.UNKNOWN, "scan_limit"))
+                    self.assertEqual(record["limit"], 3)
+                    self.assertLessEqual(record["pulled"], 3)
+
+    def test_scan_edges(self):
+        with mock.patch.object(cv, "MAX_SCANNED", 3):
+            hit = cv.verify({"kind": "process_running", "image": "p3.exe"}, fakes(processes=self.endless({})))
+            self.assertEqual(hit, cv.Result(cv.VERIFIED, "present"))
+            late = cv.verify({"kind": "process_running", "image": "p4.exe"}, fakes(processes=self.endless({})))
+            self.assertEqual(late, cv.Result(cv.UNKNOWN, "scan_limit"))
+            absent = {"kind": "process_absent", "image": "x.exe"}
+            full = cv.verify(absent, fakes(processes=lambda limit: ["a", "b", "c"]))
+            self.assertEqual(full, cv.Result(cv.UNKNOWN, "scan_limit"))
+            short = cv.verify(absent, fakes(processes=lambda limit: ["a", "b"]))
+            self.assertEqual(short, cv.Result(cv.VERIFIED, "missing"))
+
+
+def bad_inputs():
+    path_cases = [
+        "f.txt", "", None, 5, DIR + SEP + ".." + SEP + "f.txt", DIR + SEP + "." + SEP + "f.txt",
+        DIR + SEP + ".", DIR + SEP + "a" * 1100, ABS + "\x00", ABS + "\u202e", ABS + "\u200b",
+    ]
+    if NT:
+        path_cases += [
+            "C:f.txt", "\\\\host\\share\\f.txt", "//host/share/f.txt", "\\\\?\\C:\\f.txt",
+            "\\\\.\\C:\\f.txt", "C:\\f.txt:stream", "\u00e9:\\f.txt", "\\f.txt",
+        ]
+    cases = [file_exp("file_exists", p) for p in path_cases]
+    cases += [None, [], "file_exists", {}, {"path": ABS}, {"kind": ["file_exists"], "path": ABS}]
+    cases += [{"kind": "file_gone", "path": ABS}, {"kind": "file_exists"}, {"kind": "file_exists", "path": ABS, "x": 1}]
+    cases += [{"kind": "file_exists", "path": ABS, "p\u00e4th": 1}, {"kind": "file_exists", "path": ABS, 1: 1}]
+    cases += [file_exp("file_size", size=v) for v in (True, -1, 1.0, 2**63, "4")]
+    cases += [
+        {"kind": "file_size", "path": ABS, "min": 5, "max": 4},
+        {"kind": "file_size", "path": ABS, "size": 4, "min": 1},
+        {"kind": "file_size", "path": ABS},
+    ]
+    cases += [file_exp("file_digest", sha256=v) for v in ("A" * 64, "0" * 63, "g" * 64, ["0"] * 64, None)]
+    images = ("a\\b.exe", "a/b.exe", "c:a.exe", "", "a" * 261, "\u00e4.exe", ".", "..", "a\x07.exe", "a?.exe", 5)
+    cases += [{"kind": k, "image": v} for v in images for k in ("process_running", "process_absent")]
+    titles = ("", "a\x00b", "a\u200bb", "a" * 513, 5, None)
+    cases += [{"kind": "window_title", "title": v} for v in titles]
+    cases += [{"kind": "window_title", "title": "a", "match": v} for v in ("suffix", "Exact", None)]
+    return cases
+
+
+class InputContractTest(unittest.TestCase):
+    def test_bad_expectations_are_refused_before_any_probe(self):
+        def check(exp):
+            probes = all_spies()
+            self.assertEqual(cv.verify(exp, probes), BAD_EXP)
+            for name in ("dora_scope", "resolve", "stat", "open_bytes", "processes", "windows"):
+                getattr(probes, name).assert_not_called()
+
+        each(self, bad_inputs(), check)
+
+    def test_edges_that_are_accepted(self):
+        probes = fakes(stat=lambda p: fstat(4))
+        exps = (
+            file_exp("file_size", size=0),
+            {"kind": "file_size", "path": ABS, "min": 4, "max": 4},
+            {"kind": "file_size", "path": ABS, "max": cv.MAX_INT},
+            file_exp("file_exists", DIR + SEP + "a" * (cv.MAX_PATH_CHARS - len(DIR) - 1)),
+        )
+        for exp in exps:
+            with self.subTest(exp=str(exp)[:60]):
+                self.assertNotEqual(cv.verify(exp, probes).reason, "bad_expectation")
+        window = cv.verify({"kind": "window_title", "title": "a" * 512}, fakes(windows=lambda n: ["a" * 512]))
+        self.assertEqual(window, cv.Result(cv.VERIFIED, "present"))
+        image = cv.verify({"kind": "process_running", "image": "a" * 260}, fakes(processes=lambda n: ["a" * 260]))
+        self.assertEqual(image, cv.Result(cv.VERIFIED, "present"))
+
+
+class HostileInputTest(unittest.TestCase):
+    def safe(self, exp, probes):
+        result = cv.verify(exp, probes)
+        self.assertIsInstance(result, cv.Result)
+        self.assertIn(result.triple, cv.TRIPLES)
+        self.assertNotEqual(result.triple, cv.VERIFIED)
+        return result
+
+    def test_hostile_path_parts(self):
+        seen = []
+
+        def denied(path):
+            seen.append(path)
+            raise PermissionError(path)
+
+        values = list(HOSTILE_PATH_PARTS) + [DIR + SEP + part for part in HOSTILE_PATH_PARTS]
+        for kind in FILE_KINDS:
+            each(self, values, lambda p, kind=kind: self.safe(file_exp(kind, p), fakes(stat=denied)))
+        self.assertEqual([p for p in seen if p.startswith(("\\\\", "//"))], [])
+
+    def test_hostile_text_in_every_field(self):
+        probes = fakes(stat=lambda p: fstat(4), processes=lambda n: [], windows=lambda n: [])
+
+        def check(text):
+            self.safe({"kind": "window_title", "title": text}, probes)
+            self.safe({"kind": "process_running", "image": text}, probes)
+            self.safe({"kind": text, "path": ABS}, probes)
+            self.safe(file_exp("file_digest", sha256=text), probes)
+            self.safe(file_exp("file_exists", text), probes)
+            self.safe({"kind": "file_exists", "path": ABS, text: 1}, probes)
+
+        each(self, HOSTILE_TEXT, check)
+
+    def test_hostile_window_titles_never_match_exactly(self):
+        target = "Report - Notepad"
+        zero_width, right_to_left = chr(0x200B), chr(0x202E)
+        look_alikes = [target + zero_width, right_to_left + target, target + "\x00", target + " ", target.upper()]
+        probes = fakes(windows=lambda n: list(HOSTILE_TEXT) + look_alikes)
+        result = cv.verify({"kind": "window_title", "title": target}, probes)
+        self.assertEqual(result, cv.Result(cv.NOT_VERIFIED, "missing"))
+
+    def test_hostile_numbers(self):
+        def check(n):
+            valid = type(n) is int and 0 <= n <= cv.MAX_INT
+            for field in ("size", "min", "max"):
+                result = cv.verify({"kind": "file_size", "path": ABS, field: n}, fakes(stat=lambda p: fstat(4)))
+                if not valid:
+                    self.assertEqual(result, BAD_EXP)
+
+        each(self, HOSTILE_NUMBERS, check)
+
+    def test_hostile_json(self):
+        probes = fakes(stat=lambda p: fstat(4), windows=lambda n: [])
+
+        def check(raw):
+            try:
+                value = json.loads(raw)
+            except (TypeError, ValueError, RecursionError):
+                value = raw
+            for exp in (value, file_exp("file_size", size=value), {"kind": "window_title", "title": value}):
+                self.safe(exp, probes)
+
+        each(self, HOSTILE_JSON, check)
+
+
+SOURCE = Path(cv.__file__).read_text(encoding="utf-8")
+
+
+class StaticTest(unittest.TestCase):
+    nodes = list(ast.walk(ast.parse(SOURCE)))
+
+    def test_imports_are_stdlib_only(self):
+        allowed = {"ctypes", "hashlib", "os", "stat", "sys", "unicodedata", "dataclasses", "typing"}
+        for node in self.nodes:
+            if isinstance(node, ast.Import):
+                names = {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                names = {node.module.split(".")[0]}
+            else:
+                continue
+            self.assertLessEqual(names, allowed)
+
+    def test_single_read_only_open_and_no_writes(self):
+        calls = [n for n in self.nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+        opens = [n for n in calls if n.func.id == "open"]
+        self.assertEqual(len(opens), 1)
+        self.assertEqual([ast.literal_eval(a) for a in opens[0].args[1:]], ["rb"])
+        self.assertEqual(opens[0].keywords, [])
+        attrs = [n for n in self.nodes if isinstance(n, ast.Attribute)]
+        os_attrs = {n.attr for n in attrs if isinstance(n.value, ast.Name) and n.value.id == "os"}
+        self.assertLessEqual(os_attrs, {"name", "path", "stat"})
+        path_attrs = {n.attr for n in attrs if isinstance(n.value, ast.Attribute) and n.value.attr == "path"}
+        self.assertLessEqual(path_attrs, {"realpath"})
+        self.assertFalse([n.attr for n in attrs if "write" in n.attr.lower()])
+
+    def test_forbidden_words(self):
+        # spelled in pieces so this test file holds none of them either
+        for word in ("ff" + "mpeg", "sub" + "process", "def " + "heartbeat", "project" + "_folders", "connec" + "tors"):
+            self.assertNotIn(word, SOURCE)
+        self.assertNotIn("jarvis", {n.module.split(".")[0] for n in self.nodes if isinstance(n, ast.ImportFrom)})
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows probes")
+class RealWindowsProbesTest(unittest.TestCase):
+    """Read-only: lists processes and window titles, never touches them."""
+
+    probes = cv.real_probes(lambda p: False)
+
+    def test_own_process_is_running(self):
+        exp = {"kind": "process_running", "image": os.path.basename(sys.executable)}
+        self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.VERIFIED, "present"))
+
+    def test_unknown_image_is_absent(self):
+        exp = {"kind": "process_absent", "image": "cuse-verify-no-such-image-0.exe"}
+        self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.VERIFIED, "missing"))
+
+    def test_unknown_window_is_missing(self):
+        exp = {"kind": "window_title", "title": "cuse-verify no such window 0"}
+        self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.NOT_VERIFIED, "missing"))
+
+    def test_real_probes_are_bounded(self):
+        for probe in (cv._win_processes, cv._win_windows):
+            items = list(probe(3))
+            self.assertLessEqual(len(items), 3)
+            self.assertTrue(all(isinstance(item, str) for item in items))
+        exp = {"kind": "process_running", "image": "cuse-verify-no-such-image-0.exe"}
+        with mock.patch.object(cv, "MAX_SCANNED", 1):
+            self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.UNKNOWN, "scan_limit"))
+
+    def test_broken_snapshot_walk_is_not_absence(self):
+        import ctypes
+
+        def broken_next(handle, entry):
+            ctypes.set_last_error(5)  # ERROR_ACCESS_DENIED, not ERROR_NO_MORE_FILES
+            return 0
+
+        exp = {"kind": "process_absent", "image": "cuse-verify-no-such-image-0.exe"}
+        with mock.patch.object(cv, "_Next", broken_next):
+            self.assertRaises(OSError, cv._win_processes, cv.MAX_SCANNED)
+            self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.UNKNOWN, "probe_error"))
+
+
+if __name__ == "__main__":
+    unittest.main()

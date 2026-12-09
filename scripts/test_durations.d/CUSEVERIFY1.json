@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_cuse_verify.FileKindsTest": 1.0,
+    "tests.test_cuse_verify.ScanKindsTest": 1.0,
+    "tests.test_cuse_verify.ProbeErrorTest": 1.0,
+    "tests.test_cuse_verify.DoraScopeTest": 1.0,
+    "tests.test_cuse_verify.BoundsTest": 1.0,
+    "tests.test_cuse_verify.InputContractTest": 1.0,
+    "tests.test_cuse_verify.HostileInputTest": 1.0,
+    "tests.test_cuse_verify.StaticTest": 1.0,
+    "tests.test_cuse_verify.RealWindowsProbesTest": 1.0
+  }
+}
