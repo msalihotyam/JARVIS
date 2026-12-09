@@ -31,6 +31,7 @@ _FATAL = (KeyboardInterrupt, SystemExit)
 _CHAT_LIMIT = 2**53
 _MAX_DIGITS = 9  # an attempt number suffix "#<n>" has at most this many digits
 _FIXED = {"refused": tb.REFUSED_TEXT, "failed": tb.FAILED_TEXT}
+_WORD_CAP = 40  # FAILSHOW1: a failed reply's word from words(key) is used only up to this length
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,7 @@ class _Run:
 
     def __init__(self, delivery_log, client, chat_id, budget, now, redact):
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
-        self.redact = redact
+        self.redact, self.words = redact, None
 
     def _spend(self, need):
         if self.left < need:
@@ -190,7 +191,11 @@ def _requests(text, key, chat_id, redact):
 
 
 def _copy(line, run):
-    return _requests(_FIXED.get(line.kind, line.text), line.key, run.chat_id, run.redact)
+    text = _FIXED.get(line.kind, line.text)
+    if line.kind == "failed" and callable(run.words):  # FAILSHOW1: the window's short word for the kept code
+        word = _call(lambda: run.words(line.key))
+        text = word if type(word) is str and 0 < len(word) <= _WORD_CAP else text
+    return _requests(text, line.key, run.chat_id, run.redact)
 
 
 def _attempt(run, suffix, requests):
@@ -254,16 +259,18 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact):
         return Refusal("log_unknown")
 
 
-def step(reply_lines, delivery_log, client, clock, settings, *, redact=None):
-    """Send the phone copy of each reply without a delivery record, oldest first, within budget."""
-    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact)
+def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, words=None):
+    """Send the phone copy of each reply without a delivery record, oldest first, within budget.
+    words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT."""
+    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, words)
 
 
-def _step(reply_lines, delivery_log, client, clock, settings, redact):
+def _step(reply_lines, delivery_log, client, clock, settings, redact, words=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
+    run.words = words
     order = sorted((line.time, k) for k, line in replies.items()
                    if "attempt:" + k not in keys and "skipped:" + k not in keys)
     # A notice covers the replies read up to its anchor (log position, not time: a late write can

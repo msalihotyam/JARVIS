@@ -274,6 +274,7 @@ class Host:
                                                  files=files, feed=feed, feed_clock=p["clock"],
                                                  **{"attachments": self._attach, **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
+            self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
         except BaseException:
             close = getattr(stt, "close", None)  # a failed service leaves no queue
             if callable(close):
@@ -375,7 +376,7 @@ class Host:
             try:
                 got = p["phone_step"](self._log.read(), log, client, _Now(p["wall"]),
                                       {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
-                                      redact=tg["redact"])
+                                      redact=tg["redact"], words=getattr(self, "_words", None))
                 self._counts["phone_steps"] += 1
                 if getattr(got, "ok", None) is not True:
                     self._counts["phone_refusals"] += 1

@@ -111,7 +111,7 @@ class FailCodeAcceptanceTest(FailCodeHost):
         row = next(r for r in self.stored() if r.get("failed"))
         self.assertIs(row["failed"], True)  # A2: failed stays exactly as today
         self.assertEqual(row["fail_code"], "timeout")
-        self.assertEqual(row["text"], FAILED_TEXT)
+        self.assertEqual(row["text"], "zaman aşımı")
 
     def test_a4_unknown_code_is_internal(self):
         self.send("local", "q-unknown")
@@ -138,7 +138,7 @@ class FailCodeAcceptanceTest(FailCodeHost):
         for row in local.rows:
             self.assertFalse(hasattr(row, "fail_code"))
             if row.failed:
-                self.assertEqual(row.text, FAILED_TEXT)  # window text unchanged
+                self.assertEqual((row.text, row.text == FAILED_TEXT), ("zaman aşımı", False))  # FAILSHOW1: the word
         encoded = wire.encode_view("boot", 1, local)
         self.assertNotIn(b"fail_code", encoded)
         self.assertNotIn(b"timeout", encoded)
@@ -147,7 +147,7 @@ class FailCodeAcceptanceTest(FailCodeHost):
         self.assertNotIn(b"fail_code", body)  # phone/wire unchanged
         self.assertNotIn(b"timeout", body)
         remote = wire.decode_view(body)[2]
-        self.assertEqual([r.text for r in remote.rows if r.failed], [FAILED_TEXT, FAILED_TEXT])
+        self.assertEqual([r.text for r in remote.rows if r.failed], ["zaman aşımı", "zaman aşımı"])
 
     def test_ck10_remote_and_local_sends_together_each_keep_their_code(self):
         sends = [threading.Thread(target=self.send, args=(side, text))

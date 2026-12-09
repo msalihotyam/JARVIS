@@ -230,6 +230,16 @@ class _BrainFailed(Exception):
 # N5DORAGATE1: the one system line of a turn the Dora gate kept from the brain (window and phone copy)
 DORA_NOTE = "Dora verisi gibi görünüyor, beyne gönderilmedi"
 
+# FAILSHOW1: a failed turn's row (window and phone copy) is one short word for its kept FAILCODE1 code
+FAIL_WORDS = {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası", "exit": "beyin hatası",
+              "runner_failed": "beyin hatası", "dora": "Dora kapısı"}
+UNKNOWN_FAIL_WORD = "bilinmeyen hata"
+
+
+def fail_word(code):
+    """The fixed word for a failure code; any other value (unmapped, non-str, absent) -> UNKNOWN_FAIL_WORD."""
+    return FAIL_WORDS[code] if type(code) is str and code in FAIL_WORDS else UNKNOWN_FAIL_WORD
+
 
 class _PortBrain:
     """Raw brain over a jarvis.brain_port.BrainPort: ask(text) -> the reply text."""
@@ -332,7 +342,9 @@ def _entries(model, notes=None, codes=None):
             rows.append({"id": "reply:" + ident, "kind": "text", "who": who, "text": turn["reply"],
                          "failed": turn["state"] == "failed"})
             if turn["state"] == "failed":
-                rows[-1]["fail_code"] = (codes or {}).get("in:pc:" + ident, "internal")
+                code = (codes or {}).get("in:pc:" + ident)
+                rows[-1]["fail_code"] = "internal" if code is None else code
+                rows[-1]["text"] = fail_word(code)  # FAILSHOW1: absent (e.g. after a restart) -> unknown word
     return rows
 
 
@@ -414,6 +426,12 @@ class LocalService:
         except BaseException:
             lock.release()
             raise
+
+    def fail_word_for(self, key):
+        """FAILSHOW1: the phone copy's word for a failed reply key "reply:<id>"; never raises."""
+        if type(key) is not str or not key.startswith("reply:"):
+            return UNKNOWN_FAIL_WORD
+        return fail_word(self._fail_codes.get("in:pc:" + key[6:]))
 
     def view(self, device=None):
         """The latest ViewModel. VIEWDEV1: None is the common view (private fields empty) and never blocks;
