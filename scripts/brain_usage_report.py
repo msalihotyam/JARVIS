@@ -21,6 +21,8 @@ import sys
 
 MAX_BYTES = 4_000_000  # twice the writer's 2 MB cap
 MAX_COUNT = 2**63 - 1  # the writer writes -1 for anything larger
+MAX_T = 253_402_300_799  # 9999-12-31T23:59:59Z, the last second datetime can name
+EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok")
 FORMULA = "weight = in + 1.25*cache_w + 0.1*cache_r + 5*out (input-token equivalents)"
 
@@ -58,6 +60,8 @@ def load(path):
             return None, f"line {number}: keys are not exactly {', '.join(KEYS)}"
         if any(type(row[k]) is not int or not -1 <= row[k] <= MAX_COUNT for k in KEYS[:-1]) or type(row["ok"]) is not bool:
             return None, f"line {number}: a count is not an int in -1..2**63-1 or ok is not a bool"
+        if row["t"] > MAX_T:
+            return None, f"line {number}: t is after 9999-12-31"
         rows.append(row)
     return rows, None
 
@@ -74,8 +78,8 @@ def summarize(rows):
     """One text line per UTC day, oldest first."""
     days = {}
     for row in rows:
-        day = "unknown" if row["t"] < 0 else \
-            datetime.datetime.fromtimestamp(row["t"], datetime.timezone.utc).date().isoformat()
+        # epoch + timedelta, not fromtimestamp: that one fails past the platform's gmtime limit (Windows ~year 3000)
+        day = "unknown" if row["t"] < 0 else (EPOCH + datetime.timedelta(seconds=row["t"])).date().isoformat()
         days.setdefault(day, []).append(row)
     out = []
     for day in sorted(days):

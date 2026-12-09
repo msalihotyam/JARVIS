@@ -261,6 +261,16 @@ class ReportTest(unittest.TestCase):
         self.put([{**self.row(), "text": "x"}])
         self.assert_refused("keys")
 
+    def test_far_future_t_is_refused_with_its_line(self):
+        # CLREV-BRAINUSAGE1R F1: fromtimestamp raised OSError/OverflowError past the platform limit (Windows ~year 3000)
+        self.put([self.row(t=report.MAX_T), self.row(t=32_535_215_999 + 1)])  # last second of 9999; first of 3001
+        code, text, err = self.run_main()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([x.split()[0] for x in text.splitlines()[:-1]], ["3001-01-01", "9999-12-31"])
+        for t in (report.MAX_T + 1, 2**63 - 1):
+            self.put([self.row(), self.row(t=t)])
+            self.assert_refused("line 2: t is after 9999-12-31")
+
     def test_oversized_non_ascii_missing_and_folder_are_refused(self):
         self.put([self.row()])
         os.truncate(self.path, report.MAX_BYTES + 1)
