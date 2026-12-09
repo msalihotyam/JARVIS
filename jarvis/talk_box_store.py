@@ -128,15 +128,23 @@ def _load(state):
     if len(raw) > MAX_STATE_BYTES:
         return None
     try:
-        doc = json.loads(raw.decode("utf-8"))
+        doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    if type(doc) is not dict or set(doc) != {"version", "entries"} or doc["version"] != 1:
+    if type(doc) is not dict or set(doc) != {"version", "entries"} or type(doc["version"]) is not int or doc["version"] != 1:
         return None
     rows = doc["entries"]
     if type(rows) is not list or len(rows) > MAX_ENTRIES or not all(_row(r) for r in rows):
         return None
     return rows
+
+
+def _unique(pairs):
+    """A JSON object with no repeated key (any depth); a repeat raises ValueError, so the state is unreadable."""
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("duplicate key")
+    return doc
 
 
 def _row(row):

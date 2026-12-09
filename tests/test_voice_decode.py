@@ -326,6 +326,25 @@ class WrapperTest(Temp):
         self.assertEqual(self.stt.calls, [])
         self.assertEqual(self.left(), [])
 
+    def test_positional_source_is_a_loud_caller_error(self):
+        """POLISHC6 F2: submit(audio, "phone") once bound "phone" to cancel and ran in the pc lane; now a TypeError."""
+        import threading
+        t = self.wrap()
+        for audio in (WAV, OGG):
+            with self.subTest(audio=audio[:4]):
+                self.stt.calls.clear()
+                for v in ["phone", "pc", None] + list(HOSTILE_TEXT):
+                    with self.assertRaises(TypeError):
+                        t.submit(audio, v)
+                    with self.assertRaises(TypeError):
+                        t.submit(audio, None, v)
+                self.assertEqual(self.stt.calls, [])
+                self.assertEqual(self.left(), [])
+                self.assertEqual(t.submit(audio, source="phone"), "a" * 32)
+                self.assertEqual(t.submit(audio, cancel=threading.Event(), source="phone"), "a" * 32)
+                self.assertEqual(self.stt.calls, [{"source": "phone"}] * 2)
+                self.assertEqual(self.left(), [])
+
     def test_wav_passes_through_unchanged(self):
         t = self.wrap(lambda *_a: self.fail("decoded"))
         audio = b"RIFF\x00\x00\x00\x00WAVE" + b"pcm"
