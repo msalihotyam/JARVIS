@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_transcript_truth.ScannerTests": 1.0,
+  "tests.test_face_transcript_truth.SingleStoreTests": 1.0,
+  "tests.test_face_transcript_truth.StatelessBrainTests": 1.0
+ }
+}
