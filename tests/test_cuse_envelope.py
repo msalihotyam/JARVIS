@@ -286,6 +286,66 @@ class LoadTests(Case):
                 self.assertEqual("envelope is not valid serialised data",
                                  self.refused(result, "load").detail)
 
+    def test_huge_plan_int_refused_not_raised(self):
+        # from_dict accepts an int over 4300 digits; hashing the dict plan must not raise.
+        def plan_with(path, value):
+            data = json.loads(json.dumps(example()))
+            cur = data
+            for key in path[:-1]:
+                cur = cur[key]
+            cur[path[-1]] = value
+            return data
+        for path in (("expires_at",), ("child_count",), ("budgets", "model_calls"),
+                     ("checks", 0, "timeout_seconds")):
+            for value in (10 ** 5000, -(10 ** 5000)):
+                with self.subTest(path=path, positive=value > 0):
+                    raw = {"plan_hash": "0" * 64, "plan": plan_with(path, value)}
+                    result = load_envelope(raw, dora_scope=DORA)
+                    self.assertEqual("envelope is not valid serialised data",
+                                     self.refused(result, "load").detail)
+        # The recheck, now inside the try, still names a plain mismatch.
+        good = self.envelope(wide()).to_dict()
+        result = load_envelope({**good, "plan_hash": "0" * 64}, dora_scope=DORA)
+        self.assertEqual("envelope hash does not match plan",
+                         self.refused(result, "load").detail)
+
+        # A stored hash that is not exactly str never reaches the comparison.
+        class Liar(str):
+            def __ne__(self, other):
+                return False
+            __eq__ = __ne__
+            __hash__ = str.__hash__
+
+        class Boom:
+            def __ne__(self, other):
+                raise RuntimeError("compared")
+            __eq__ = __ne__
+            __hash__ = object.__hash__
+
+        for stored in (Liar("0" * 64), Liar(good["plan_hash"]), Boom(),
+                       good["plan_hash"].encode(), 10 ** 5000):
+            with self.subTest(stored=type(stored).__name__):
+                result = load_envelope({**good, "plan_hash": stored}, dora_scope=DORA)
+                self.assertEqual("envelope hash does not match plan",
+                                 self.refused(result, "load").detail)
+        # A huge stored cap is never turned into text on load: load agrees with derive.
+        p = plan()
+        big = self.envelope(derive_envelope(p, action_cap=10 ** 5000, dora_scope=DORA))
+        loaded = load_envelope({"plan_hash": p.plan_hash, "plan": p.to_dict(),
+                                "action_cap": 10 ** 5000}, dora_scope=DORA)
+        self.assertTrue(big == loaded)
+
+    def test_size_cap_is_one_mib(self):
+        # Valid JSON padded with whitespace: only the cap can refuse it.
+        good = json.dumps(self.envelope(wide()).to_dict())
+        at_cap = good + " " * ((1 << 20) - len(good))
+        for at, over in ((at_cap, at_cap + " "),
+                         (at_cap.encode("utf-8"), at_cap.encode("utf-8") + b" ")):
+            with self.subTest(type=type(at).__name__):
+                self.assertEqual(wide(), load_envelope(at, dora_scope=DORA))
+                self.assertEqual("envelope too large",
+                                 self.refused(load_envelope(over, dora_scope=DORA), "load").detail)
+
 
 class GuardTests(unittest.TestCase):
     def test_work_plan_imports_stdlib_only(self):

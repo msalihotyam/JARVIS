@@ -339,10 +339,12 @@ def load_envelope(raw, *, dora_scope):
                 {"plan_hash", "plan"} <= set(data) <= {"plan_hash", "plan", *_CUSE_FIELDS}):
             return Refusal("load", "envelope keys missing or unknown")
         plan = Plan.from_dict(data["plan"])
+        # Inside the try: hashing a dict plan can hit the int-to-str digit limit (ValueError).
+        # type-is first: a non-str stored hash could lie in, or raise from, its __ne__.
+        if type(data["plan_hash"]) is not str or data["plan_hash"] != plan.plan_hash:
+            return Refusal("load", "envelope hash does not match plan")
     except (TypeError, ValueError, RecursionError):
         return Refusal("load", "envelope is not valid serialised data")
-    if data["plan_hash"] != plan.plan_hash:
-        return Refusal("load", "envelope hash does not match plan")
     limits = _limits(data.get("cuse_classes", ()), data.get("net_targets", ()),
                      data.get("action_cap", 0))
     if limits is None:
