@@ -224,6 +224,37 @@ Read-only git inspection from a remote/linked session sets
 `GIT_OPTIONAL_LOCKS=0`, so it never writes the index or leaves
 `.git/index.lock`.
 
+### Interactive sessions (moved from CLAUDE.md, DETOX-CLAUDEMD2)
+
+Conveyor lanes skip this subsection; they follow
+`build/conveyor/notes/lanes/<class>.md`.
+
+Worktree lifecycle:
+
+- A code lane works in its own native worktree (`EnterWorktree
+  name=<slice-id>`); first check `git log -1` = the prompt's base SHA, stop on
+  mismatch.
+- Inside a worktree, do not run git against the canonical checkout.
+- On finish: commit, report, `ExitWorktree` KEEP. A worktree is not removed
+  before it is integrated.
+- The report goes to `build/reports/<slice-id>.md` of the checkout you work in
+  (the worktree's own while inside one; the conveyor finds both; `build/` is
+  gitignored).
+
+Code access:
+
+- For JARVIS code-structure questions, use Serena symbolic access first
+  (symbols, references, callers/callees, related-file discovery).
+- Read the real source before any security-sensitive or behaviour-critical
+  claim.
+- Serena memory is not a source of truth.
+- Avoid broad full-file reads and repeated Grep/Glob sweeps when symbolic
+  access can answer.
+- Fall back to local Read/Grep/Glob when Serena is insufficient or
+  unavailable.
+- Conveyor lanes have no Serena: use `jarvis-scout` / Explore.
+- The source code is always the final authority.
+
 ## Active state file
 
 `JARVIS_ACTIVE_STATE.md` is a short, overwrite-style snapshot of NOW:
@@ -1022,8 +1053,9 @@ as `CLAUDE.md`.
 
 Rules live in `build/conveyor/notes/LANE_RULES.md` (R1-R10); this is the map.
 
-- **Bootstrap** (R7): lanes read `build/conveyor/notes/LANE_BRIEF.md` + their
-  prompt, not the whole runbook/state/roadmap (CLAUDE.md "Başlarken").
+- **Bootstrap** (R7): lanes read `build/conveyor/notes/lanes/<class>.md`
+  (rendered from LANE_RULES.md) + their prompt, not the whole
+  runbook/state/roadmap (CLAUDE.md "Başlarken").
 - **Review subagent** (R8) only for core / contracts / store / authority /
   security code or T2. **Effort** (R9): Opus medium for small slices, high by
   default, xhigh only with a written reason in the prompt.
