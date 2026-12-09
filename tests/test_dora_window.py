@@ -6,6 +6,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from jarvis import dora_window as dw
@@ -57,6 +58,36 @@ class TestFolding(unittest.TestCase):
         for term in ("ŞIRKET", "şırket", "Şİrket"):
             with self.subTest(term=term):
                 self.assertIs(is_dora("sirket notu", "a.exe", r"C:\a.exe", [term]), True)
+
+    def test_term_and_field_fold_alike_whatever_surrounds_them(self):
+        rows = (  # (term, title): digit / hex runs fold the same glued or separated
+            ("10050123", "musteri10050123.xlsx"), ("10050123", "musteri 10050123"),
+            ("TR10050123", "TR 10050123"), ("TR10050123", "iban TR10050123 x"),
+            ("a7eb1f0c", "build a7eb1f0cz"), ("a7eb1f0c", "build a7eb1f0c"),
+            ("5551234", "tel:05551234567"),
+        )
+        for term, title in rows:
+            with self.subTest(term=term, title=title):
+                self.assertIs(is_dora(title, "a.exe", r"C:\a.exe", (term,)), True)
+        self.assertIs(is_dora("musteri 10050124", "a.exe", r"C:\a.exe", ("10050123",)), False)
+
+    def test_hex_run_cannot_hide_the_builtin(self):
+        for title in ("aaaaad0 ra", "abcdef0d0ra", "c0ffee d0ra", "x-deadbeefd0ra"):
+            with self.subTest(title=title):
+                self.assertIs(is_dora(title, "a.exe", r"C:\a.exe"), True)
+
+    def test_blank_letters_and_lookalikes(self):
+        for title in ("do\u3164ra", "do\uffa0ra", "do\u115fra", "do\u1160ra", "dor\u0251"):
+            with self.subTest(title=repr(title)):
+                self.assertIs(is_dora(title, "a.exe", r"C:\a.exe"), True)
+        for term, field in (("salih", "SaIih"), ("SaIih", "salih"), ("salih", "sa1ih"),
+                            ("murat", "rnurat"), ("rnurat", "Murat"), ("kadir", "kadirnet"),
+                            ("kadir", "x kadir")):
+            with self.subTest(term=term, field=field):
+                self.assertIs(is_dora(field, "a.exe", r"C:\a.exe", (term,)), True)
+        for term, field in (("murat", "nurat"), ("kadir", "kadin"), ("salih", "satih")):
+            with self.subTest(term=term, field=field):
+                self.assertIs(is_dora(field, "a.exe", r"C:\a.exe", (term,)), False)
 
 
 class TestExtraTerms(unittest.TestCase):
@@ -165,9 +196,67 @@ class TestLoadTerms(unittest.TestCase):
         self.assertEqual(load_terms(self.dir / "nope.txt"), Refused("unreadable"))
         self.assertEqual(load_terms(self.dir), Refused("not_file"))
         for bad in ("", "x" * (MAX_FIELD + 1), r"\\server\share\t.txt", "//server/share/t.txt",
-                    r"\\?\C:\t.txt", None, b"t.txt", 5):
+                    r"\\?\C:\t.txt", r"\??\C:\t.txt", r"\??\UNC\host\share\t.txt",
+                    "/??/C:/t.txt", r"\/host\share\t.txt", "/\\host/share/t.txt",
+                    r"\\.\C:\t.txt", r"\t.txt", "t.txt", "C:t.txt", r"C:\\host\share\t.txt",
+                    "C:/\\host/t.txt", "1:\\t.txt", "ÇA:\\t.txt", None, b"t.txt", 5):
             with self.subTest(bad=bad):
                 self.assertEqual(load_terms(bad), Refused("path"))
+        p = self._file(b"kartal\n")  # the probe: an NT prefix to a real local file
+        for bad in ("\\??\\" + str(p), "\\\\?\\" + str(p), "\\\\.\\" + str(p)):
+            with self.subTest(bad=bad[:8]):
+                self.assertEqual(load_terms(bad), Refused("path"))
+        self.assertEqual(load_terms(str(p).replace("\\", "/")), ("kartal",))
+
+    def test_link_is_not_read(self):
+        p = self._file(b"kartal\n")
+        link = SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
+        with mock.patch.object(dw.os, "lstat", return_value=link), \
+                mock.patch("builtins.open", side_effect=AssertionError("opened")):
+            self.assertEqual(load_terms(p), Refused("not_file"))
+
+    def test_network_drive_refused_before_any_lookup(self):
+        p = self._file(b"kartal\n")
+        for kind in (0, 1, 2, 4, 5, 6):  # unknown, no root, removable, remote, cd, ram disk
+            with self.subTest(kind=kind), mock.patch.object(dw, "_drive_type", return_value=kind), \
+                    mock.patch.object(dw.os, "lstat", side_effect=AssertionError("lstat")):
+                self.assertEqual(load_terms(p), Refused("path"))
+        with mock.patch.object(dw, "_drive_type", side_effect=OSError):
+            self.assertEqual(load_terms(p), Refused("unreadable"))
+
+    def test_link_or_placeholder_on_the_path_stops_the_walk(self):
+        (self.dir / "a" / "b").mkdir(parents=True)
+        p = self.dir / "a" / "b" / "terms.txt"
+        p.write_bytes(b"kartal\n")
+        for hit, attr in ((self.dir / "a", 0x400), (self.dir / "a", 0x1000), (p, 0x400),
+                          (p, 0x40000), (p, 0x400000), (self.dir, 0x400 | 0x20)):
+            seen, real = [], os.lstat
+
+            def fake(q, hit=hit, attr=attr, seen=seen, real=real):
+                seen.append(Path(q))
+                st = real(q)
+                return SimpleNamespace(st_mode=st.st_mode,
+                                       st_file_attributes=attr if Path(q) == hit else 0)
+            with self.subTest(hit=hit.name, attr=hex(attr)), \
+                    mock.patch.object(dw.os, "lstat", side_effect=fake), \
+                    mock.patch("builtins.open", side_effect=AssertionError("opened")):
+                self.assertEqual(load_terms(p), Refused("not_file"))
+                self.assertEqual(seen[-1], hit)  # nothing below the hit was looked up
+                self.assertEqual(seen[0], Path(p.anchor))
+        self.assertEqual(load_terms(p), ("kartal",))
+
+    def test_every_line_terminator_splits_terms(self):
+        for sep in ("\n", "\r\n", "\r", "\x85", "\u2028", "\u2029"):
+            data = ("kartal" + sep + "atlas" + sep).encode("utf-8")
+            with self.subTest(sep=repr(sep)):
+                terms = load_terms(self._file(data))
+                self.assertEqual(terms, ("kartal", "atlas"))
+                self.assertIs(is_dora("Kartal", "a.exe", r"C:\a.exe", terms), True)
+        mixed = load_terms(self._file("a1\rb1\nc1\r\nd1\u2028e1".encode("utf-8")))
+        self.assertEqual(mixed, ("a1", "b1", "c1", "d1", "e1"))
+        bom = load_terms(self._file("\ufeffkartal\r\natlas".encode("utf-8")))
+        self.assertIs(is_dora("Kartal", "a.exe", r"C:\a.exe", bom), True)
+        self.assertIs(is_dora("Atlas", "a.exe", r"C:\a.exe", bom), True)
 
     def test_handle_that_is_not_a_regular_file_refused(self):
         p = self._file(b"kartal\n")

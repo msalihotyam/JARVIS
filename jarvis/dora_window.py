@@ -4,20 +4,29 @@
 the built-in term "dora" or an extra term, folded like dora_screen's letters skeleton
 (case, Turkish ı/İ/ş..., accents, lookalikes, separators). Any doubt is True: a non-str
 or over-long field, a malformed term list, the Refused marker, an internal error.
-``load_terms(path)`` reads Salih's extra-term list (UTF-8, one term per line, <= 64 KiB)
+``load_terms(path)`` reads Salih's extra-term list (a drive-absolute local path; UTF-8,
+one term per line, any line terminator, <= 64 KiB)
 and returns the terms or Refused. Extra terms only add; "dora" is never removed.
 Nothing here raises, logs, prints or touches the network.
 """
 from __future__ import annotations
 
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis.dora_screen import _norm, _skeleton
+from jarvis.dora_screen import _LEET, _norm, _skeleton
 
 BUILTIN = "dora"
+_DRIVE_ABS = re.compile(r"[A-Za-z]:[\\/](?![\\/])")
+# reparse point (link), offline, recall-on-open, recall-on-data-access (cloud placeholder)
+_REMOTE_ATTRS = 0x400 | 0x1000 | 0x40000 | 0x400000
+# Hangul fillers are letters to isalnum but print blank ('doㅤra'); one-char maps
+# only, so a term found in a field is still found after folding both
+_BLANK = dict.fromkeys((0x115F, 0x1160, 0x3164, 0xFFA0))
+_FOLD = {**_LEET, 0x0251: "a", ord("l"): "i"}  # ɑ, and l / capital I
 MAX_FIELD = 1024  # chars, per field and per term
 MAX_LIST_BYTES = 64 * 1024
 # bytes a text list never needs; NUL and other C0 controls mean "not this file"
@@ -29,8 +38,15 @@ class Refused:
     reason: str
 
 
+def _drive_type(letter: str) -> int:
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(letter + ":\\")
+
+
 def _fold(text: str) -> str:
-    return _skeleton(_norm(text)[0])[0]
+    # leet again: _skeleton's hex-run exemption depends on context, so a term and the
+    # field holding it could fold the same digits differently ('10050123' vs 'x10050123')
+    return _skeleton(_norm(text)[0].translate(_BLANK))[0].translate(_FOLD)
 
 
 def _terms(extra_terms) -> list[str] | None:
@@ -59,7 +75,10 @@ def is_dora(title: object, process_name: object, path: object,
             if type(field) is not str or len(field) > MAX_FIELD:
                 return True
             folded = _fold(field)
-            if any(t in folded for t in terms):
+            # 'rn' reads as 'm' ('rnurat'); a second view, since folding it in place would
+            # lose plain hits ('kadir' in 'kadirnet')
+            rn = folded.replace("rn", "m")
+            if any(t in folded or t.replace("rn", "m") in rn for t in terms):
                 return True
         return False
     except Exception:  # fail closed
@@ -72,10 +91,18 @@ def load_terms(path: object) -> tuple[str, ...] | Refused:
         if type(path) is not str and not isinstance(path, Path):
             return Refused("path")
         text = str(path)
-        if not text or len(text) > MAX_FIELD or text[:2].replace("/", "\\") == "\\\\":
-            return Refused("path")  # UNC / device prefixes could reach the network
-        if not stat.S_ISREG(os.stat(text).st_mode):
-            return Refused("not_file")  # a device (CON, NUL) or folder is never read
+        # only a drive-absolute path: \\host, \??\UNC\, \\?\, root- or drive-relative
+        # forms could reach the network or resolve somewhere unexpected
+        if len(text) > MAX_FIELD or not _DRIVE_ABS.match(text) or _drive_type(text[0]) != 3:
+            return Refused("path")  # 3 = DRIVE_FIXED; a mapped/subst network drive is not
+        # root first: lstat follows links in parent folders, so each folder is checked before
+        # anything below it is touched (a link or cloud placeholder could reach the network)
+        for part in reversed((Path(text), *Path(text).parents)):
+            st = os.lstat(part)
+            if st.st_file_attributes & _REMOTE_ATTRS:
+                return Refused("not_file")  # stop: nothing below a link is looked up
+        if not stat.S_ISREG(st.st_mode):
+            return Refused("not_file")  # a device (CON, NUL), folder or link is never read
         with open(text, "rb") as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return Refused("not_file")
@@ -84,7 +111,7 @@ def load_terms(path: object) -> tuple[str, ...] | Refused:
             return Refused("oversize")
         if any(b in _BAD_BYTES for b in data):
             return Refused("bytes")
-        lines = data.decode("utf-8").split("\n")
+        lines = data.decode("utf-8").splitlines()  # CR, NEL, U+2028/9 too, never glued
         terms = tuple(t for t in (ln.strip() for ln in lines) if t)
         if _terms(terms) is None:
             return Refused("term")
