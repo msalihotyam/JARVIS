@@ -84,7 +84,7 @@ def default_feed(root, clock, focus=None):
         pano, talk = Path(root) / "build" / "pano", Path(root) / "talk"
         feed = pane_feed.make(board_src.loader(pano / BOARD_NAME, _no_time, pano_dir=pano),
                               talk_topics_src.loader(_NoFocus() if focus is None else focus), talk / "state", clock,
-                                     proposals_load=lambda: face_proposals.newest(talk / "inbox"), inbox_dir=talk / "inbox")
+                                     proposals_load=lambda: face_proposals.newest(talk / "inbox"), inbox_dir=talk / "inbox", item_id=face_proposals.item_id)
         return feed if type(feed) is pane_feed.Feed else None
     except Exception:  # a bad root or a raising source factory: no feed, the service still starts
         return None

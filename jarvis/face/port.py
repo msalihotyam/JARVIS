@@ -244,6 +244,7 @@ class ViewModel(_Record):
         "newer",
         "proposals",
         "waiting",
+        "remaining_ids",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -257,6 +258,7 @@ class ViewModel(_Record):
         "newer": 0,  # FACECILA4D K72: rows below this device's paged window; > 0 = paged, 0 = newest
         "proposals": (),  # REMAININGADD1: the newest deferred inbox records, () = none
         "waiting": 0,  # TURNQUEUE1R: typed turns queued behind the one being asked, 0..WAITING_MAX; shared
+        "remaining_ids": (),  # REMAININGADD1Q: item ids parallel to remaining["rows"], () = none (old service)
     }
 
     def __init__(self, *args, **kwargs):
@@ -437,6 +439,12 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
         count = WINDOW_ROWS[window]
         rows = tuple(_safe_row(e) for e in entries[-count:]) if count else ()
         open_cards = frozenset(r.card_id for r in rows if r.buttons)
+        row_ids = ()
+        if type(remaining) is dict and "ids" in remaining:  # REMAININGADD1Q: the feed rides the row ids inside the document
+            row_ids = pane_values.remaining_ids(remaining["ids"])
+            remaining = {key: value for key, value in remaining.items() if key != "ids"}
+            doc = pane_values.remaining(remaining)
+            row_ids = row_ids if doc is not None and len(doc["rows"]) == len(row_ids) else ()
         given = {"board": board, "remaining": remaining, "topics": topics}
         panes = [_pane(name, given[name], normalize, canonical) for name, normalize, canonical in _PANES]
         flags = {"topic_switch": topic_switch, "recap": recap, "speech_available": speech_available}
@@ -451,7 +459,7 @@ def present(entries, status, focus, mode, window, link="unknown", transcripts=()
             jobs = None
         return ViewModel(
             rows, status["ring"], clean(focus, MAX_LABEL_CHARS, newlines=False), mode, window,
-            open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)),
+            open_cards, link, _transcripts(transcripts), *panes, **flags, jobs=jobs, proposals=tuple(pane_values.proposals(proposals)), remaining_ids=row_ids,
             waiting=waiting,
         )
     except Exception:
@@ -655,3 +663,8 @@ def is_canonical_conveyor_requests(value):
 def is_canonical_proposals(value) -> bool:
     """REMAININGADD1: a ViewModel.proposals tuple in canonical form."""
     return type(value) is tuple and pane_values.is_canonical_proposals(list(value))
+
+
+def is_canonical_remaining_ids(value) -> bool:
+    """REMAININGADD1Q: a ViewModel.remaining_ids tuple in canonical form, () or one to twenty item ids."""
+    return type(value) is tuple and (value == () or pane_values.remaining_ids(value) == value)

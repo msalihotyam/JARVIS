@@ -3,6 +3,7 @@
 read(state_dir, now, tz=180) -> Remaining(view, problem); it never raises.
 load_doc(state_dir) returns the raw, validated document and its problem string.
 to_view(doc, now, tz=180) builds the view with the caller's clock and opens no file.
+REMAININGADD1Q: to_view(..., ids=...) adds each row's host item id as "itemId"; proposals_view(items) is the strip.
 view is always {"title", "updatedLabel", "rows": [{"part", "work", "status", "tone"}]} (at most 20 rows);
 problem is "" or one of "path", "missing", "too_large", "malformed" (then view is empty).
 <state_dir>/remaining.json is opened read-only, once per call; nothing is written, created or locked.
@@ -161,28 +162,49 @@ def _label(updated, now, tz):
     return timefmt.ago(updated, now, tz)
 
 
-def _view(doc, now, tz):
+def _view(doc, now, tz, ids=()):
     rows = []
-    for row in doc["rows"]:
+    for index, row in enumerate(doc["rows"]):
         part = _text(row["part"], LIMITS["part"])
         if not part:
             continue
         rows.append({"part": part, "work": _text(row["work"], LIMITS["work"]),
                      "status": _text(row["status"], LIMITS["status"]), "tone": row["tone"]})
+        if ids:
+            rows[-1]["itemId"] = ids[index]  # REMAININGADD1Q: the host's id, so Çıkar names this row
         if len(rows) == MAX_ROWS:
             break
     return {"title": _text(doc["title"], TITLE_CHARS), "updatedLabel": _label(doc["updated"], now, tz),
             "rows": rows}
 
 
-def to_view(doc, now, tz=180) -> dict:
+def to_view(doc, now, tz=180, ids=()) -> dict:
     """Build a display mapping from a valid file-format document. Never raises."""
     try:
         if _valid(doc):
-            return _view(doc, now, tz)
+            ids = tuple(ids) if type(ids) in (list, tuple) else ()
+            ok = 0 < len(ids) == len(doc["rows"]) and all(type(i) is str and i for i in ids)
+            return _view(doc, now, tz, ids if ok else ())
     except Exception:
         pass
     return empty()
+
+
+SUMMARY_CHARS = 400  # REMAININGADD1Q: one strip line's summary
+
+
+def proposals_view(items) -> list:
+    """REMAININGADD1Q: the Öneriler strip, [{"id", "summary"}] only (never reason, class or turns), at most 5."""
+    try:
+        out = []
+        for item in items if type(items) in (list, tuple) else ():
+            if type(item) is dict and type(item.get("id")) is str and item["id"] and type(item.get("summary")) is str:
+                out.append({"id": item["id"], "summary": _text(item["summary"], SUMMARY_CHARS)})
+                if len(out) == 5:
+                    break
+        return out
+    except Exception:
+        return []
 
 
 def read(state_dir, now, tz=180) -> Remaining:

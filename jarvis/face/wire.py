@@ -255,7 +255,7 @@ _PANES = (
 )
 _FLAGS = ("topic_switch", "recap", "phone_ready", "speech_available")  # view flags (FACETOPICCMD1B, FACEPORTGAP4B,
 # FACESPEAKBIND1A): written only when True
-_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
+_OPTIONAL = frozenset({"transcripts", "draft_chips", "speech", "conveyor_requests", "folded", "newer", "proposals", "waiting", "remaining_ids", *(name for name, _ in _PANES), *_FLAGS})  # absent means the default
 
 
 FOLDED_MAX = 2**31 - 1
@@ -299,6 +299,8 @@ def _view(data):
     _check("proposals" not in data or (type(data["proposals"]) is list and data["proposals"] != []
                                        and port.is_canonical_proposals(tuple(data["proposals"]))), "view")  # REMAININGADD1
     _check(port.is_waiting(data.get("waiting", 0)), "view")  # TURNQUEUE1R: absent (an old server) means 0
+    _check("remaining_ids" not in data or (type(data["remaining_ids"]) is list and data["remaining_ids"] != []
+                                           and port.is_canonical_remaining_ids(tuple(data["remaining_ids"]))), "view")  # REMAININGADD1Q
     panes = _panes(data)
     transcripts = _transcripts(data["transcripts"]) if "transcripts" in data else ()
     drafts = data.get("draft_chips", [None])  # present means non-empty: an empty list is never written
@@ -317,7 +319,8 @@ def _view(data):
     _check(set(cards) == {r.card_id for r in rows if r.buttons}, "open_cards")
     return port.ViewModel(**{**data, "rows": rows, "open_cards": frozenset(cards), "transcripts": transcripts,
                              "draft_chips": drafts, "conveyor_requests": tuple(data.get("conveyor_requests", ())),
-                                  "proposals": tuple(data.get("proposals", ())), **panes})
+                                  "proposals": tuple(data.get("proposals", ())),
+                             "remaining_ids": tuple(data.get("remaining_ids", ())), **panes})
 
 
 @_public
@@ -345,6 +348,7 @@ def encode_view(boot, version, view, waits=True):
     _check(port.is_canonical_speech(view.speech), "view")  # SPEAKPORT1: None or the speech shape
     _check(port.is_canonical_conveyor_requests(view.conveyor_requests), "view")  # FACECONVCTL1
     _check(port.is_canonical_proposals(view.proposals), "view")  # REMAININGADD1
+    _check(port.is_canonical_remaining_ids(view.remaining_ids), "view")  # REMAININGADD1Q
     _check(_folded(view.folded), "view")  # FACECILA4C: 0 is omitted below, so the newest view's bytes stay as before
     _check(_folded(view.newer), "view")  # FACECILA4D K72: likewise
     _check(port.is_waiting(view.waiting), "view")  # TURNQUEUE1R: 0 is omitted below, likewise
@@ -361,6 +365,8 @@ def encode_view(boot, version, view, waits=True):
         data["conveyor_requests"] = [dict(r) for r in view.conveyor_requests]
     if view.proposals:
         data["proposals"] = [dict(p) for p in view.proposals]  # REMAININGADD1: omitted when empty
+    if view.remaining_ids:
+        data["remaining_ids"] = list(view.remaining_ids)  # REMAININGADD1Q: omitted when empty (old service)
     data["rows"] = [_row_data(r) for r in view.rows]
     data["open_cards"] = sorted(view.open_cards)
     if not waits:

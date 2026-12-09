@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_remaining_add_qml.StripTests": 4.0,
+    "tests.test_face_remaining_add_qml.ClickTests": 1.3,
+    "tests.test_face_remaining_add_qml.NoticeTests": 1.0,
+    "tests.test_face_remaining_add_qml.OldServiceTests": 1.0,
+    "tests.test_face_remaining_add_qml.ContractTests": 1.0
+  }
+}

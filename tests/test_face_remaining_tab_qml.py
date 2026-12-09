@@ -130,14 +130,17 @@ class StaticContractTests(unittest.TestCase):
         contexts = set(re.findall(r"\b([a-z]\w*)\.(?:tokens|remaining)\b", code_only(self.text)))
         self.assertEqual(contexts, {"face"})
 
-    def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C): only the one jobStop MouseArea
+    def test_nothing_clickable_or_hoverable(self):  # CHANGED ASSERT (FACEJOBS1C, REMAININGADD1Q): the three buttons
         text = no_comments(self.text)
-        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 1)
-        area = text[text.index("MouseArea {"):]
-        self.assertEqual(re.findall(r'objectName:\s*"(\w+)"', area)[:1], ["jobStop"])
-        self.assertEqual(re.findall(r"\bonClicked:\s*(.+)", text), ["face.stopJob(jobRow.modelData.id)"])
+        self.assertEqual(len(re.findall(r"\bMouseArea\s*\{", text)), 3)  # CHANGED ASSERT (REMAININGADD1Q): was 1
+        areas = [re.findall(r'objectName:\s*"(\w+)"', part)[:1] for part in text.split("MouseArea {")[1:]]
+        self.assertEqual(areas, [["proposalAdd"], ["remainingRemove"], ["jobStop"]])  # CHANGED ASSERT (REMAININGADD1Q)
+        self.assertEqual(re.findall(r"\bonClicked:\s*(.+)", text), [  # CHANGED ASSERT (REMAININGADD1Q)
+            "face.addRemaining(proposal.modelData.id)", "face.removeRemaining(row.modelData.itemId)",
+            "face.stopJob(jobRow.modelData.id)"])
         self.assertEqual(set(re.findall(r"\bface\.stopJob\(([^)]*)\)", text)), {"jobRow.modelData.id"})
-        self.assertEqual(set(re.findall(r"\bface\.(\w+)\s*\(", text)), {"stopJob"})       # no other face call
+        self.assertEqual(set(re.findall(r"\bface\.(\w+)\s*\(", text)),  # CHANGED ASSERT (REMAININGADD1Q): no other call
+                         {"stopJob", "addRemaining", "removeRemaining"})
         self.assertIsNone(re.search(r"TapHandler|\bButton\s*\{|HoverHandler|hoverEnabled|containsMouse|DragHandler|"
                                     r"\bon(?:Pressed|Released|DoubleClicked|Wheel|PositionChanged)\b", text))
 

@@ -19,11 +19,12 @@ class Feed:
     _proposals: object = None  # REMAININGADD1: a Cached of {"items": [...]}, or None
     inbox_dir: object = None
     state_dir: object = None
+    item_id: object = None  # REMAININGADD1Q: proposals.item_id, so each remaining row carries its id
 
     def snapshot(self) -> dict:
         out = {
             "board": pane_values.board(self._board.get()),
-            "remaining": pane_values.remaining(self._remaining.get().get("doc")),
+            "remaining": self._with_ids(pane_values.remaining(self._remaining.get().get("doc"))),
             "topics": pane_values.topics(self._topics.get()),
         }
         if self._proposals is not None:
@@ -31,6 +32,16 @@ class Feed:
             if items:
                 out["proposals"] = items  # REMAININGADD1: present only when non-empty
         return out
+
+    def _with_ids(self, doc):
+        """REMAININGADD1Q: add the row item ids (port.present splits them off); left out on any doubt."""
+        if doc is None or not doc["rows"] or self.item_id is None:
+            return doc
+        try:
+            ids = [self.item_id(row) for row in doc["rows"]]
+        except Exception:
+            return doc
+        return {**doc, "ids": ids} if len(pane_values.remaining_ids(ids)) == len(ids) else doc
 
     def reload_remaining(self):
         """REMAININGADD1: the next snapshot rereads remaining.json (after a view edit)."""
@@ -53,11 +64,12 @@ def _load_mapping(load):
     return dict(value) if hasattr(value, "keys") else value
 
 
-def make(board_load, topics_load, state_dir, clock, proposals_load=None, inbox_dir=None) -> Feed | Refused:
+def make(board_load, topics_load, state_dir, clock, proposals_load=None, inbox_dir=None,
+         item_id=None) -> Feed | Refused:
     """Build the feeder without reading its sources."""
     try:
         if not (callable(board_load) and callable(topics_load) and callable(clock)
-                and isinstance(state_dir, (str, os.PathLike))):
+                and isinstance(state_dir, (str, os.PathLike)) and (item_id is None or callable(item_id))):
             return Refused("argument")
 
         def load_remaining():
@@ -78,7 +90,7 @@ def make(board_load, topics_load, state_dir, clock, proposals_load=None, inbox_d
             proposals_cache = cached_source.make(lambda: {"items": proposals_load()}, clock, 5, {"items": []})
             caches.append(proposals_cache)
         if all(isinstance(cache, cached_source.Cached) for cache in caches):
-            return Feed(board_cache, topics_cache, remaining_cache, proposals_cache, inbox_dir, state_dir)
+            return Feed(board_cache, topics_cache, remaining_cache, proposals_cache, inbox_dir, state_dir, item_id)
     except Exception:
         pass
     return Refused("argument")

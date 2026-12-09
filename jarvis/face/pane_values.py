@@ -305,3 +305,16 @@ def is_canonical_proposals(value) -> bool:
         return type(value) is list and _same_plain_shape(proposals(value), value)
     except Exception:
         return False
+
+
+_ITEM_ID = re.compile(r"[0-9a-f]{16}")
+
+
+def remaining_ids(value) -> tuple:
+    """REMAININGADD1Q: one to twenty row item ids (16 lowercase hex each), or () when any is off."""
+    try:
+        if type(value) not in (list, tuple) or not 1 <= len(value) <= 20:
+            return ()
+        return tuple(value) if all(type(item) is str and _ITEM_ID.fullmatch(item) for item in value) else ()
+    except Exception:
+        return ()

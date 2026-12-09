@@ -293,6 +293,8 @@ class FaceView(QObject):
     conveyorChanged = Signal()  # FACECONVCTL1: the Konveyor control strip
     _conveyor = board_view.controls(None, 0)  # replaced, never mutated
     remainingChanged = Signal()
+    proposalsChanged = Signal()  # REMAININGADD1Q: the Öneriler strip
+    remainingNoticeChanged = Signal()  # REMAININGADD1Q: the last Kalanlar edit notice
     topicsChanged = Signal()
     cardsChanged = Signal()
     noticesChanged = Signal()
@@ -338,6 +340,7 @@ class FaceView(QObject):
         self._status = {}
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
+        self._proposals, self._remaining_notice = [], ""  # REMAININGADD1Q: [] draws no strip, "" no notice
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
         self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
         self._cards, self._inflight, self.card_basis_calls = {}, set(), 0  # cardBasis: K7, counted only
@@ -529,9 +532,11 @@ class FaceView(QObject):
             wall = self._clock(self._wall) if self._wall else None
             for attr, signal, value in (
                     ("_board", self.boardChanged, board_view.to_face(getattr(vm, "board", None), now)),
-                    ("_remaining", self.remainingChanged, remaining.to_view(getattr(vm, "remaining", None), now)),
+                    ("_remaining", self.remainingChanged, remaining.to_view(getattr(vm, "remaining", None), now,
+                                      ids=getattr(vm, "remaining_ids", None))),
                     ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now)),
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
+                    ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
                     ("_conveyor", self.conveyorChanged,
                      board_view.controls(getattr(vm, "board", None), now if wall is None else wall,
                                          getattr(vm, "conveyor_requests", ())))):
@@ -651,6 +656,48 @@ class FaceView(QObject):
             return self._submit(("job", job_id), {"name": "stop_job", "job_id": job_id}, "job_busy")
         except Exception:
             return self._refuse("internal")
+
+    _REMAINING_NOTICES = {  # REMAININGADD1Q: a Kalanlar edit refusal in Turkish; the raw code is never shown
+        "list_full": "Kalanlar listesi dolu",
+        "unknown_proposal": "Bu öneri artık yok",
+        "not_deferred": "Bu öneri ertelenmiş değil",
+        "list_corrupt": "Kalanlar dosyası okunamadı",
+        "unknown_item": "Bu satır artık yok",
+        "ambiguous_item": "Bu satır listede birden çok kez var",
+        "remaining_busy": "Önceki işlem sürüyor",
+    }
+
+    @Slot(str)
+    def addRemaining(self, proposal_id):
+        """REMAININGADD1Q: Kalanlara ekle on an Öneriler line: port remaining_add, one edit in flight, not optimistic."""
+        try:
+            if type(proposal_id) is not str:
+                return self._remaining_result(self._refuse("unknown_proposal"))
+            return self._remaining_result(self._submit(
+                ("remaining",), {"name": "remaining_add", "proposal_id": proposal_id}, "remaining_busy"))
+        except Exception:
+            return self._refuse("internal")
+
+    @Slot(str)
+    def removeRemaining(self, item_id):
+        """REMAININGADD1Q: Çıkar on a Kalanlar row: port remaining_remove with the host's item id, not optimistic."""
+        try:
+            if type(item_id) is not str:
+                return self._remaining_result(self._refuse("unknown_item"))
+            return self._remaining_result(self._submit(
+                ("remaining",), {"name": "remaining_remove", "item_id": item_id}, "remaining_busy"))
+        except Exception:
+            return self._refuse("internal")
+
+    def _remaining_result(self, result):
+        """The notice under the strip: a Turkish line per refusal; a link failure keeps the unavailable notice."""
+        reason = getattr(result, "reason", None)
+        notice = "" if result is None or reason in ("service", "link_unreachable") else (
+            self._REMAINING_NOTICES.get(reason, "İşlem yapılamadı"))
+        if notice != self._remaining_notice:
+            self._remaining_notice = notice
+            self.remainingNoticeChanged.emit()
+        return result
 
     @Slot()
     def recap(self):
@@ -1547,6 +1594,9 @@ class FaceView(QObject):
     conveyor = Property("QVariantMap", lambda self: dict(self._conveyor), notify=conveyorChanged)  # FACECONVCTL1
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
     jobs = Property("QVariantMap", lambda self: dict(self._jobs), notify=jobsChanged)  # FACEJOBS1
+    proposals = Property("QVariantList", lambda self: [dict(p) for p in self._proposals],
+                         notify=proposalsChanged)  # REMAININGADD1Q
+    remainingNotice = Property(str, lambda self: self._remaining_notice, notify=remainingNoticeChanged)  # REMAININGADD1Q
     topics = Property("QVariantMap", lambda self: {k: [dict(i) for i in v] if k == "items" else v for k, v in self._topics.items()},
                       notify=topicsChanged)  # items copied too: they are topicOpen's allow-list (flat dicts from to_face)
     cards = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._cards.items()}, notify=cardsChanged)

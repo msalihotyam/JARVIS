@@ -2,7 +2,9 @@ import QtQuick
 
 // FACEKALAN1B: canvas frame 4, the Kalanlar tab. A read-only three-column list drawn from face.remaining.
 // FACEJOBS1: below it the Sürüyor and Bitti job sections from face.jobs (no Zamanlanmış); an empty one is not drawn.
-// The one clickable thing is Durdur (jobStop): face.stopJob(id), only on a running or stop-failed stoppable job.
+// Clickable: Durdur (jobStop): face.stopJob(id), only on a running or stop-failed stoppable job.
+// REMAININGADD1Q: Kalanlara ekle (proposalAdd) on an Öneriler line: face.addRemaining(id); Çıkar (remainingRemove)
+// only on a Kalanlar row the host gave an item id: face.removeRemaining(itemId). Neither is optimistic.
 // Colours, type and spacing come from face.tokens.
 Item {
     id: tab
@@ -21,6 +23,9 @@ Item {
     readonly property real jobWidth: Math.max(0, body.width - tk.size_col_status - stopWidth)
     readonly property int longRun: 64           // a run of this many non-spaces breaks anywhere: word wrap of a huge run stalls
     readonly property var longRunRe: new RegExp("\\S{" + longRun + "}")
+    readonly property var proposals: tab.props(face.proposals)     // REMAININGADD1Q: the Öneriler strip
+    readonly property string notice: tab.text(face.remainingNotice)
+    readonly property real addWidth: stopWidth * 2
 
     function read(value) {
         return value !== null && typeof value === "object" ? value : ({})
@@ -38,7 +43,8 @@ Item {
                 continue
             var tone = text(row.tone)
             out.push({ part: text(row.part), work: text(row.work), status: text(row.status),
-                       tone: tone === "needs_you" || tone === "later" ? tone : "normal" })
+                       tone: tone === "needs_you" || tone === "later" ? tone : "normal",
+                       itemId: text(row.itemId) })
         }
         return out
     }
@@ -53,6 +59,18 @@ Item {
             var now = text(job.state)
             out.push({ id: text(job.id), title: text(job.title), state: now, stoppable: job.stoppable === true,
                        reason: now === "durdurulamadı" ? text(job.reason) : "" })
+        }
+        return out
+    }
+    function props(list) {                      // REMAININGADD1Q: face.proposals cleaned like rows; an entry needs an id
+        var out = []
+        if (list === null || typeof list !== "object" || typeof list.length !== "number")
+            return out
+        for (var i = 0; i < Math.min(list.length, maxRows); i++) {
+            var item = list[i]
+            if (item === null || typeof item !== "object" || typeof item.length === "number" || text(item.id) === "")
+                continue
+            out.push({ id: text(item.id), summary: text(item.summary) })
         }
         return out
     }
@@ -96,6 +114,117 @@ Item {
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: tab.tk.color_text3
+                font.pixelSize: tab.tk.type_meta_size
+                lineHeight: tab.tk.type_meta_line
+                lineHeightMode: Text.FixedHeight
+            }
+            Repeater {                          // REMAININGADD1Q: the Öneriler strip; no proposal draws nothing
+                model: tab.proposals.length > 0 ? 1 : 0
+                delegate: Column {
+                    id: strip
+                    objectName: "proposalStrip"
+                    width: body.width
+                    topPadding: tab.tk.space_12
+
+                    Text {
+                        objectName: "proposalTitle"
+                        width: strip.width
+                        topPadding: tab.tk.space_8
+                        bottomPadding: tab.tk.space_8
+                        text: qsTr("Öneriler")
+                        textFormat: Text.PlainText
+                        horizontalAlignment: Text.AlignLeft
+                        elide: Text.ElideRight
+                        color: tab.tk.color_text3
+                        font.pixelSize: tab.tk.type_label_size
+                        font.weight: tab.tk.type_label_weight
+                        font.letterSpacing: tab.tk.type_label_size * tab.tk.type_label_spacing_em
+                        lineHeight: tab.tk.type_label_line
+                        lineHeightMode: Text.FixedHeight
+                    }
+                    Repeater {
+                        model: tab.proposals
+                        delegate: Item {
+                            id: proposal
+                            required property var modelData
+                            objectName: "proposalRow"
+                            width: strip.width
+                            height: 1 + Math.max(proposalText.height, tab.tk.size_control_min)
+
+                            Rectangle {
+                                objectName: "proposalRule"
+                                width: proposal.width
+                                height: 1
+                                color: tab.tk.color_line1
+                            }
+                            Text {
+                                id: proposalText
+                                objectName: "proposalText"
+                                y: 1
+                                width: Math.max(0, proposal.width - tab.addWidth)
+                                topPadding: tab.tk.space_8 + 1
+                                bottomPadding: tab.tk.space_8 + 1
+                                rightPadding: tab.tk.space_12
+                                text: qsTr("Sonraya: ") + proposal.modelData.summary
+                                textFormat: Text.PlainText
+                                wrapMode: tab.longRunRe.test(text) ? Text.WrapAnywhere : Text.Wrap
+                                color: tab.tk.color_text_soft
+                                font.pixelSize: tab.tk.type_table_size
+                                font.weight: tab.tk.type_table_weight
+                                lineHeight: tab.tk.type_table_line
+                                lineHeightMode: Text.FixedHeight
+                            }
+                            MouseArea {
+                                id: addButton
+                                objectName: "proposalAdd"
+                                x: Math.max(0, proposal.width - tab.addWidth)
+                                y: 1 + Math.max(0, (proposal.height - 1 - height) / 2)
+                                width: tab.addWidth
+                                height: tab.tk.size_control_min
+                                activeFocusOnTab: true
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Kalanlara ekle") + " " + proposal.modelData.summary
+                                Accessible.onPressAction: face.addRemaining(proposal.modelData.id)
+                                Keys.onSpacePressed: face.addRemaining(proposal.modelData.id)
+                                Keys.onReturnPressed: face.addRemaining(proposal.modelData.id)
+                                onClicked: face.addRemaining(proposal.modelData.id)
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: tab.tk.radius_button
+                                    color: "transparent"
+                                    border.width: 1
+                                    border.color: addButton.activeFocus ? tab.tk.color_accent : tab.tk.color_line2
+                                }
+                                Text {
+                                    objectName: "proposalAddText"
+                                    width: addButton.width
+                                    height: addButton.height
+                                    text: qsTr("Kalanlara ekle")
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    color: tab.tk.color_text1
+                                    font.pixelSize: tab.tk.type_control_size
+                                    font.weight: Font.Medium
+                                    lineHeight: tab.tk.type_control_line
+                                    lineHeightMode: Text.FixedHeight
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Text {
+                objectName: "remainingNotice"
+                visible: tab.notice !== ""
+                width: body.width
+                topPadding: tab.tk.space_8
+                text: tab.notice
+                textFormat: Text.PlainText
+                wrapMode: tab.longRunRe.test(text) ? Text.WrapAnywhere : Text.Wrap
+                color: tab.tk.color_error
                 font.pixelSize: tab.tk.type_meta_size
                 lineHeight: tab.tk.type_meta_line
                 lineHeightMode: Text.FixedHeight
@@ -159,7 +288,8 @@ Item {
                         Accessible.role: Accessible.ListItem
                         Accessible.name: accessibleName
                         width: table.width
-                        height: 1 + Math.max(part.height, work.height, status.height)
+                        height: 1 + Math.max(part.height, work.height, status.height,
+                                            removeButton.visible ? tab.tk.size_control_min : 0)
 
                         Rectangle {
                             objectName: "remainingRule"
@@ -192,7 +322,7 @@ Item {
                             Accessible.ignored: true
                             x: tab.tk.size_col_part
                             y: 1
-                            width: tab.workWidth
+                            width: Math.max(0, tab.workWidth - (removeButton.visible ? tab.stopWidth : 0))
                             topPadding: tab.tk.space_8 + 1
                             bottomPadding: tab.tk.space_8 + 1
                             rightPadding: tab.tk.space_12
@@ -225,6 +355,44 @@ Item {
                             font.weight: tab.tk.type_table_weight
                             lineHeight: tab.tk.type_table_line
                             lineHeightMode: Text.FixedHeight
+                        }
+                        MouseArea {             // REMAININGADD1Q: Çıkar, only on a row the host gave an item id
+                            id: removeButton
+                            objectName: "remainingRemove"
+                            visible: row.modelData.itemId !== ""
+                            x: tab.tk.size_col_part + Math.max(0, tab.workWidth - tab.stopWidth)
+                            y: 1 + Math.max(0, (row.height - 1 - height) / 2)
+                            width: tab.stopWidth
+                            height: tab.tk.size_control_min
+                            activeFocusOnTab: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: qsTr("Çıkar") + " " + row.modelData.part
+                            Accessible.onPressAction: face.removeRemaining(row.modelData.itemId)
+                            Keys.onSpacePressed: face.removeRemaining(row.modelData.itemId)
+                            Keys.onReturnPressed: face.removeRemaining(row.modelData.itemId)
+                            onClicked: face.removeRemaining(row.modelData.itemId)
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: tab.tk.radius_button
+                                color: "transparent"
+                                border.width: 1
+                                border.color: removeButton.activeFocus ? tab.tk.color_accent : tab.tk.color_line2
+                            }
+                            Text {
+                                objectName: "remainingRemoveText"
+                                width: removeButton.width
+                                height: removeButton.height
+                                text: qsTr("Çıkar")
+                                textFormat: Text.PlainText
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                color: tab.tk.color_text1
+                                font.pixelSize: tab.tk.type_control_size
+                                font.weight: Font.Medium
+                                lineHeight: tab.tk.type_control_line
+                                lineHeightMode: Text.FixedHeight
+                            }
                         }
                     }
                 }
