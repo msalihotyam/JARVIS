@@ -1386,5 +1386,75 @@ class FaceViewDeviceCallTest(unittest.TestCase):
         self.assertEqual([r["entryId"] for r in face.rows.rows], ["1"])  # rows kept
 
 
+class TalkBargeTest(unittest.TestCase):  # TTSBARGE1FIX F1: a Konuş press that starts dictation stops reading aloud
+    def window(self, mode="remote", available=True):
+        from tests import test_face_speak_bind as sb, test_face_view_dict as vd  # module aliases: no TestCase rerun
+
+        class Talking(sb.Device):
+            upload = vd.FakeService.upload
+
+        self.shared = sb.Shared([sb.row("e1", "Salih"), sb.row("e2")], available=available)
+        svc = Talking(self.shared)
+        svc.uploads = []
+        face, factory, posted = sb.window(svc)
+        self.mics = []
+        face.setDictation(lambda: self.mics.append(vd.FakeMic()) or self.mics[-1], True)
+        face._mode = mode  # the same slot runs on Predator (local) and Nitro (remote)
+        self.shared.speech["nitro"] = sb.speech(ready=1)
+        face.refresh()
+        sb.drain(posted)
+        return face, factory
+
+    def stops(self):
+        return [d for _, d in self.shared.sent if d.get("name") == "speak_stop"]
+
+    def test_start_press_while_speaking_sends_one_speak_stop(self):
+        for mode in ("local", "remote"):
+            with self.subTest(mode=mode):
+                face, factory = self.window(mode)
+                self.assertTrue(face.speaking)
+                face.talkToggle("button")
+                self.assertEqual(face.composer["state"], "listening")
+                self.assertEqual(self.stops(), [{"name": "speak_stop"}])
+                self.assertGreaterEqual(factory.sinks[-1].stops, 1)
+                self.assertFalse(face.speaking)
+
+    def test_negative_start_press_while_silent_sends_no_speak_stop(self):
+        face, _ = self.window()
+        self.shared.speech["nitro"] = None
+        face._play("stop")
+        self.assertFalse(face.speaking)
+        face.talkToggle("button")
+        self.assertEqual(face.composer["state"], "listening")
+        self.assertEqual(self.stops(), [])
+
+    def test_negative_stop_press_sends_no_speak_stop(self):
+        face, _ = self.window()
+        face.talkToggle("button")
+        self.assertEqual(len(self.stops()), 1)
+        face._speaking = True  # even a window that thinks it speaks: a stop press stops no reading
+        face.talkToggle("button")
+        self.assertEqual(face.composer["state"], "transcribing")
+        self.assertEqual(len(self.stops()), 1)
+
+    def test_negative_ignored_presses_send_no_speak_stop(self):
+        face, _ = self.window()
+        for source in ("nope", None, 7):
+            face.talkToggle(source)  # an unknown source starts nothing
+        self.assertTrue(face.speaking)
+        self.assertEqual(self.stops(), [])
+        face._dict._flow = None  # dictation unavailable: the press is ignored
+        face.talkToggle("button")
+        self.assertTrue(face.speaking)
+        self.assertEqual(self.stops(), [])
+
+    def test_negative_speech_unavailable_sends_no_command(self):
+        face, _ = self.window(available=False)
+        face._speaking = True
+        face.talkToggle("button")
+        self.assertEqual(face.composer["state"], "listening")
+        self.assertEqual(self.stops(), [])  # stopSpeaking's own gate: no speak_stop when the flag is off
+
+
 if __name__ == "__main__":
     unittest.main()

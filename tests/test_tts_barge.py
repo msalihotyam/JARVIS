@@ -6,6 +6,7 @@ with the FakeSpeaker stand-in; temp dirs and fakes only, no audio device, engine
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import unittest
 from unittest import mock
@@ -158,6 +159,104 @@ class ServiceBargeTests(ls.Case):
         svc = self.service()
         self.assertIs(type(svc.send(ls.text("hi"))), port.Command)
         ls.until(lambda: len(svc.view().rows) >= 2)
+
+
+class HostBargeTests(unittest.TestCase):
+    """TTSBARGE1FIX F2 (CK13): acceptance 1 through service_host.build, the FACERACE1 harness (real host, fake
+    Telegram, in-process net_server) with the gated in-memory Engine as the tts part. Local reads via
+    port.LOCAL_DEVICE, remote via the paired device on the remote_bind server."""
+
+    REST = {"İki.", "Üç.", "Dört.", "Beş."}
+
+    def setUp(self):
+        from tests import test_face_host_race as race  # module alias: its TestCases are not collected here
+
+        class Reading(race.CountingBrain):  # every answer is five sentences: five chunks to read
+            def ask(inner, packet, entry=""):
+                reply = race.CountingBrain.ask(inner, packet, entry)
+                return dataclasses.replace(reply, text=f"Bir {reply.text}. İki. Üç. Dört. Beş.")
+
+        self.race, self.gate = race, threading.Event()
+        self.engine = Engine(gate=self.gate)
+        self.addCleanup(self.gate.set)  # a failed assert never leaves the engine thread parked
+        with mock.patch.object(race, "CountingBrain", Reading), \
+                mock.patch.object(race, "_speaking_tts", lambda: (self.engine, "")):
+            race.HostRaceTests.start(self)
+
+    def local_send(self, text):
+        return self.race.HostRaceTests.local_send(self, text)
+
+    def remote_send(self, text):
+        return self.race.HostRaceTests.remote_send(self, text)
+
+    def log_counts(self):
+        return self.race.HostRaceTests.log_counts(self)
+
+    def remote_view(self):
+        return self.race.HostRaceTests.remote_view(self)
+
+    def view(self, side):
+        return self.host._service.view(port.LOCAL_DEVICE) if side == "L" else self.remote_view()
+
+    def speak(self, side, entry_id):
+        if side == "L":
+            return type(self.host._service.send({"name": "speak_request", "entry_id": entry_id}, device="")) is port.Command
+        conn = self.race.FakeConn(self.race.req("POST", "/command", self.race.wire.encode_command(
+            port.Command("speak_request", entry_id=entry_id)), self.key))
+        self.servers[1].handle_connection(conn, self.race.TAIL)
+        return conn.sent.startswith(b"HTTP/1.1 200")
+
+    def log_lines(self):
+        got = self.host._log.read()
+        return len(got) if type(got) is list else -1
+
+    def barge(self, reader, act, token):
+        """reader asks and has its answer read aloud (chunk 0 held in the engine); act sends the new input."""
+        race = self.race
+        (self.local_send if reader == "L" else self.remote_send)(race.question(reader, 0))
+        mine = f"a-{reader}00-a"
+
+        def row():
+            return next((r for r in self.view(reader).rows
+                         if r.who == port.WHO["jarvis"] and mine in str(r.text)), None)
+        self.assertTrue(ls.until(lambda: row() is not None, rounds=6000))
+        self.assertTrue(self.speak(reader, row().entry_id))
+        self.assertTrue(self.engine.entered.wait(10))  # chunk 0 is in the engine now
+        self.assertEqual([f"Bir cevap {mine}."], self.engine.calls)
+        before = self.log_lines()
+        act(race.question(token[0], int(token[1:])))
+        self.assertTrue(ls.until(lambda: self.view(reader).speech.get("state") == "stopped", rounds=6000),
+                        self.view(reader).speech)
+        self.gate.set()
+        speaker = self.host._service._inner._speaker
+        for job in list(speaker._jobs.values()):
+            if job.thread is not None:
+                job.thread.join(5)
+        self.assertEqual({"stopped"}, {job.status for job in speaker._jobs.values()})
+        self.assertFalse(self.REST & set(self.engine.calls), self.engine.calls)  # never synthesized
+        self.assertEqual(1, len(self.engine.calls))
+        self.assertEqual("stopped", self.view(reader).speech.get("state"))
+        self.assertTrue(ls.until(lambda: token in self.log_counts()[1], rounds=6000))
+        self.assertEqual(before + 2, self.log_lines())  # the input and its answer only: no info row
+        self.assertEqual({token: 1}, {t: n for t, n in self.log_counts()[0].items() if t == token})
+
+    def test_local_reading_stopped_by_local_typed_text(self):  # acceptance 1: same device
+        self.barge("L", self.local_send, "L01")
+
+    def test_local_reading_stopped_by_remote_typed_text(self):  # acceptance 1: another device
+        self.barge("L", self.remote_send, "R01")
+
+    def test_local_reading_stopped_by_phone_message(self):  # acceptance 1: phone
+        self.barge("L", self.phone.push, "T01")
+
+    def test_remote_reading_stopped_by_remote_typed_text(self):  # acceptance 1: same device
+        self.barge("R", self.remote_send, "R01")
+
+    def test_remote_reading_stopped_by_local_typed_text(self):  # acceptance 1: another device
+        self.barge("R", self.local_send, "L01")
+
+    def test_remote_reading_stopped_by_phone_message(self):  # acceptance 1: phone
+        self.barge("R", self.phone.push, "T01")
 
 
 class SurfaceTests(unittest.TestCase):

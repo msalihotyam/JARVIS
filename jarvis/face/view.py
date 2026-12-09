@@ -960,7 +960,10 @@ class FaceView(QObject):
             return self._step("talk_toggle", source)
         try:
             if self._dict.available(self._dict_service):
+                speaking, before = self._speaking, self._dict.composer_state()
                 self._dict.toggle(source)
+                if speaking and before is None and self._dict.composer_state() == "listening":
+                    self.stopSpeaking()  # TTSBARGE1FIX F1: a press that started dictation stops reading aloud
             else:
                 self._dict.ignored += 1
         except Exception:  # nosec B110 - a press never raises into QML
