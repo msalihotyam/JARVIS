@@ -103,9 +103,12 @@ class PoolTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             waiter = threading.Thread(target=lambda: got.append(pool.acquire(2)))
             waiter.start()
-            time.sleep(0.3)
+            deadline = time.monotonic() + 10  # TRAINFLAKE1-PMEM: wait for the waiting line, not a fixed sleep
+            while "waiting for a free test worker token" not in out.getvalue() and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(got, [])  # none free: still waiting
-            (self.dir / "pool.json").write_text(json.dumps({str(other.pid): 1}), encoding="utf-8")
+            # under the pool's own lock, so the waiter never reads a half-written pool.json
+            tp._cas(self.dir / "pool.json", lambda text: (None, json.dumps({str(other.pid): 1})))
             waiter.join(10)
         self.assertEqual(got, [1])
         self.assertIn("waiting for a free test worker token (machine budget 2, all held)", out.getvalue())
