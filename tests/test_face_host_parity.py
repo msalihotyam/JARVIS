@@ -20,6 +20,7 @@ from tests.test_face_host_feed import EMPTY_TOPICS, NOW, lane_ids, make_root
 from tests.test_face_local_service import until
 from tests.test_face_net_server import TAIL, FakeConn, req
 from tests.test_face_service_host import Brain
+from tests.test_remaining_add import INBOX, SHOWN, seed
 
 SIDES = ("remote", "local")
 JOB = "0123456789abcdef0123456789abcdef"
@@ -115,6 +116,10 @@ def probe_pane_feed(_run, _side, view):
             and [row["part"] for row in view.remaining["rows"]] == ["Beyin"] and view.topics == EMPTY_TOPICS)
 
 
+def probe_proposals(_run, _side, view):
+    return view.proposals == SHOWN  # newest 5 deferred, [{id, summary}]; decisions, questions, .part and junk skipped
+
+
 def probe_speaker(_run, _side, view):
     return view.speech_available is True
 
@@ -158,6 +163,8 @@ def probe_phone_ready(_run, _side, view):
 ROWS = (
     Row("pane_feed", "local_service.default_feed(root, clock), polled by the host (HOSTFEED1)",
         "board lanes/queue, kalanlar rows and the Konular pane in the view", None, None, probe_pane_feed),
+    Row("proposals", "local_service.default_feed: proposals.newest(talk/inbox) in the pane feed (REMAININGADD1)",
+        "proposals: newest 5 deferred inbox records [{id, summary}]", None, None, probe_proposals),
     Row("speaker", "parts['tts'] -> talk_tts.Speaker (SPEAKPORT1S)", "speech_available is True", None, None,
         probe_speaker),
     Row("jobs", "job_sources.make(talk/state) -> Sources feeding view.jobs", "view.jobs is the JOBVIEW1 pane",
@@ -194,7 +201,7 @@ def parity(run, views=None):
 
 
 class ParityCase(unittest.TestCase):
-    def start(self, tts=_speaking_tts):
+    def start(self, tts=_speaking_tts, inbox=INBOX):
         """The real host over a temp root; fakes for the store, listener, brain, dictation engine and tts only."""
         servers, lines, ticks = [], [], itertools.count(1000, 10)
 
@@ -211,7 +218,9 @@ class ParityCase(unittest.TestCase):
                    save=lambda _key: None, save_address=lambda *_a: None)
         parts = {"store": lambda: store, "brain": CsvBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
                  "dictation": lambda _talk: Transcriber(), "tts": tts, "serve": serve}
-        host = service_host.build(make_root(self), service_config.ServiceConfig(port=47123), parts)
+        root = make_root(self)
+        seed(root / "talk" / "inbox", inbox)  # deferred proposals: read by the host's own pane feed
+        host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
         self.assertIsNone(host.start(say=lines.append))
         self.addCleanup(host.stop, 5.0)
         paired = host._registry.pair(host._registry.issue_code(NOW), "phone", NOW)
@@ -259,8 +268,8 @@ class HostParityTests(ParityCase):
     def test_a2_the_table_is_one_list_with_a_reach_and_a_present_rule_per_row(self):
         names = [row.name for row in ROWS]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual({"pane_feed", "speaker", "jobs", "outbox", "dictation", "conv_receipts", "attachments",
-                          "csv_table", "phone_ready"}, set(names))
+        self.assertEqual({"pane_feed", "proposals", "speaker", "jobs", "outbox", "dictation", "conv_receipts",
+                          "attachments", "csv_table", "phone_ready"}, set(names))
         for row in ROWS:
             with self.subTest(row=row.name):
                 self.assertTrue(row.reached and row.present)
@@ -275,6 +284,11 @@ class HostParityTests(ParityCase):
                          failures)
         with self.assertRaisesRegex(AssertionError, "speaker"):
             self.assertEqual([], failures)
+
+    def test_negative_no_deferred_record_turns_the_proposals_row_red_by_name(self):
+        run = self.start(inbox=INBOX[7:])  # decisions, a question, a .part and junk only: the view carries none
+        self.assertEqual(["proposals remote: want present, saw absent", "proposals local: want present, saw absent"],
+                         parity(run))
 
     def test_negative_a_probe_that_raises_is_a_named_failure_not_a_pass(self):
         run = self.start()
