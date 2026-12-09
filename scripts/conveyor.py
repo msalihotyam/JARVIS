@@ -8356,9 +8356,12 @@ class Conveyor:
                 if steps[-1]["cmd"] == "rm":
                     # refused although the branch is integrated (`claude rm --discard-unpushed`
                     # would also drop uncommitted changes: passed only on rm_discard's proof): retried
-                    # the next day
+                    # the next day; DETOX-CLEANUPBACKOFF1: at once when its unpushed shas changed
+                    r = self.rm_refusal(out)
+                    key = hashlib.sha256((" ".join(sorted(r[2])) if r else steps[-1]["output"][-150:])
+                                         .encode("utf-8", "replace")).hexdigest()  # bounded in lanes.json
                     self.retry_cleanup(name, ln, "rm", f"claude rm refused: {steps[-1]['output'][-150:]}",
-                                       self.rm_in_main(out))  # the full text, not the 300-char tail
+                                       self.rm_in_main(out), key=key, prev=c)  # the full text, not the tail
                     if self.rm_registry(out):
                         ln["cleanup"]["registry"] = True
 
@@ -8545,11 +8548,20 @@ class Conveyor:
             return None
         return r[1], pairs
 
-    def retry_cleanup(self, name, ln, step, reason, in_main=False):
+    def retry_cleanup(self, name, ln, step, reason, in_main=False, key=None, prev=None):
         """An event and an attention item (cleanup:<lane>, none when in_main: the refused commits
-        are already on local main); the step is retried after CLEANUP_RETRY_S."""
-        ln["cleanup"].update(step=step, reason=reason, ts=self.now(), retry_ts=self.now() + CLEANUP_RETRY_S,
-                             in_main=in_main)
+        are already on local main); the step is retried after CLEANUP_RETRY_S. DETOX-CLEANUPBACKOFF1:
+        a refusal whose key (the lane's sorted unpushed shas) differs from the previous attempt's is
+        retried on the next pass instead, once: a key that keeps changing falls back to the day."""
+        prev = prev if isinstance(prev, dict) else {}
+        changed = (key is not None and isinstance(prev.get("key"), str) and prev["key"] != key
+                   and not prev.get("rekeyed"))
+        ln["cleanup"].update(step=step, reason=reason, ts=self.now(),
+                             retry_ts=self.now() + (0 if changed else CLEANUP_RETRY_S), in_main=in_main)
+        if key is not None:
+            ln["cleanup"]["key"] = key
+        if changed:
+            ln["cleanup"]["rekeyed"] = True
         self.event("cleanup_refused", lane=name, step=step, reason=reason)
 
     def worktree_step(self, name, ln):

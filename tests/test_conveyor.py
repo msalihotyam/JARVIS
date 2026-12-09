@@ -5218,6 +5218,145 @@ class TestPreserved(Base):
             self.assertEqual((p / n).resolve().parent, p.resolve())
 
 
+class TestCleanupBackoff(Base):
+    """DETOX-CLEANUPBACKOFF1: an unchanged claude rm refusal is retried once a day (one error, one
+    cleanup_refused); a refusal whose unpushed shas changed is retried on the next pass, once."""
+
+    fake_ledger, finished, cli = TestCleanup.fake_ledger, TestCleanup.finished, TestCleanup.cli
+    g, run_git, run_cleanup = TestPreserved.g, TestPreserved.run_git, TestPreserved.run_cleanup
+    cli_refusal = staticmethod(TestPreserved.cli_refusal)
+    A, B = "a" * 40, "b" * 40  # on no branch: rm_discard never proves them, --discard-unpushed never passed
+
+    def setUp(self):
+        super().setUp()
+        self.ledger_runs, self.ledger_error, self.ledger_skip = 0, None, set()
+        self.ledger = self.root / "build" / "ledger" / "usage.json"
+        self.git_fail, self.git_fail_on = None, ["git"]
+        self.wire()
+        self.g("init", "-q", "-b", "main")
+        (self.root / "f.txt").write_text("base\n")
+        self.g("add", "f.txt")
+        self.g("commit", "-q", "-m", "base")
+        self.wt = self.root / ".claude" / "worktrees" / "A"
+        self.g("worktree", "add", "-q", "-b", "lane-a", str(self.wt))
+
+    def wire(self):
+        self.c.usage_ledger = self.fake_ledger
+        self.c.stop_finished = lambda *a: None
+        self.c.cmd = self.run_git
+
+    def refuse(self, sha):
+        self.fake.rm_rc = 1
+        self.fake.rm_out = self.cli_refusal(f"{sha}@abc1234")
+
+    def count(self, event):
+        return len([e for e in self.events() if e["event"] == event
+                    and (event != "error" or e.get("message", "").startswith("cleanup A"))])
+
+    def no_discard(self):
+        self.assertEqual([c for c in self.cli("rm") if "--discard-unpushed" in c], [])
+
+    def test_unchanged_refusal_replayed_for_7_days_is_one_error_a_day(self):
+        self.refuse(self.A)
+        self.run_cleanup()
+        start = self.t
+        self.assertRegex(self.lanes()["A"]["cleanup"]["key"], r"\A[0-9a-f]{64}\Z")  # bounded in lanes.json
+        while self.t < start + 7 * conveyor.CLEANUP_RETRY_S - 3600:  # RECEIPTKEY1FIX5: hourly passes, 7 days
+            self.t += 3600
+            self.c.pass_once()
+            if self.t < start + conveyor.CLEANUP_RETRY_S:
+                self.assertEqual(len(self.cli("rm")), 1)  # the first refusal backs off the day
+        self.assertEqual(len(self.cli("rm")), 7)
+        self.assertEqual(self.count("error"), 7)
+        self.assertEqual(self.count("cleanup_refused"), 7)
+        self.no_discard()
+
+    def test_changed_refusal_is_retried_at_once_then_backs_off(self):
+        self.refuse(self.A)
+        self.run_cleanup()
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.refuse(self.B)  # a new unpushed sha since the last attempt
+        self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 2)
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 3)  # at once, not the next day
+        for _ in range(3):  # B again: unchanged, back to the day
+            self.t += 60
+            self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 3)
+        self.assertGreaterEqual(self.lanes()["A"]["cleanup"]["retry_ts"], self.t + conveyor.CLEANUP_RETRY_S - 300)
+        self.fake.rm_rc = 0
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.c.pass_once()
+        self.assertEqual(self.lanes()["A"]["cleanup"]["result"], "removed")
+        self.no_discard()
+
+    def test_alternating_refusal_is_at_most_two_a_day(self):
+        self.refuse(self.A)
+        self.run_cleanup()
+        start = self.t
+        while self.t < start + 3 * conveyor.CLEANUP_RETRY_S - 3600:
+            self.refuse(self.B if len(self.cli("rm")) % 2 else self.A)  # every attempt names other shas
+            self.t += 3600
+            self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 5)  # 1 + 2 a day, never every pass
+        self.no_discard()
+
+    def test_key_and_backoff_survive_a_restart(self):
+        """GERÇEK KURULUMLAR: the service restarts between cycles; lanes.json carries the key."""
+        self.refuse(self.A)
+        self.run_cleanup()
+        key = self.lanes()["A"]["cleanup"]["key"]
+        self.c.release_lock()
+        self.c = Conveyor(self.root, self.fake, now=lambda: self.t,
+                          send=lambda text, **kw: self.pushes.append(text) or "sent",
+                          post=self.fake_post, key=lambda: self.key,
+                          cmd=self.git, disk=self.fake_disk, projects=self.root / "projects",
+                          mem=lambda: self.memory, idle=lambda: self.idle, procs=self.procs,
+                          net=lambda: self.net, popen=self.fake_popen)
+        self.assertTrue(self.c.acquire_lock())
+        self.wire()
+        self.t += 3600
+        self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 1)  # the restart does not reset the day
+        self.t = self.lanes()["A"]["cleanup"]["retry_ts"]
+        self.refuse(self.B)
+        self.c.pass_once()
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual(len(self.cli("rm")), 3)  # the reloaded key still tells B from A
+        self.assertNotEqual(self.lanes()["A"]["cleanup"]["key"], key)
+        self.no_discard()
+
+    def test_hostile_refusal_text_keeps_a_bounded_key(self):
+        """GİRDİ SÖZLEŞMESİ: untrusted CLI text only reaches lanes.json as a 64-hex digest."""
+        self.refuse(self.A)
+        self.run_cleanup()
+
+        def check(text):
+            n = len(self.cli("rm"))
+            self.fake.rm_out = (str(text) * 100).replace("{", "{{").replace("}", "}}")
+            self.t = self.lanes()["A"]["cleanup"]["retry_ts"] + 60
+            self.c.pass_once()
+            self.assertEqual(len(self.cli("rm")), n + 1)
+            self.assertRegex(self.lanes()["A"]["cleanup"]["key"], r"\A[0-9a-f]{64}\Z")
+        # lone surrogates: event() (not this lane's) cannot write them; decoded CLI stdout never has them
+        adversarial.each(self, [v for v in adversarial.HOSTILE_TEXT
+                                if str(v).encode("utf-8", "surrogatepass") == str(v).encode("utf-8", "replace")],
+                         check)
+        self.no_discard()
+
+    def test_malformed_previous_key_backs_off_the_day(self):
+        ln = {"cleanup": {}}
+        self.c.retry_cleanup("A", ln, "rm", "r", key="k", prev={"key": 7})  # a hand-edited lanes.json
+        self.assertEqual(ln["cleanup"]["retry_ts"], self.t + conveyor.CLEANUP_RETRY_S)
+        ln = {"cleanup": {}}
+        self.c.retry_cleanup("A", ln, "worktree", "w")  # the worktree caller: no key, unchanged
+        self.assertNotIn("key", ln["cleanup"])
+        self.assertEqual(ln["cleanup"]["retry_ts"], self.t + conveyor.CLEANUP_RETRY_S)
+
+
 class TestEarlyStop(Base):
     """A finished lane's live session is `claude stop`ped at once (memory); rm stays at CLEANUP_S."""
 
