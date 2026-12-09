@@ -9552,6 +9552,42 @@ class TestTempWatch(Base):
         self.assertEqual(self.big(), [str(p)])
         self.assertEqual([e["errors"] for e in self.kinds("temp_watch_error")], [1])
 
+    def test_locked_or_vanished_entries_are_skipped_and_counted_in_one_event(self):
+        names = adversarial.HOSTILE_PATH_PARTS
+        failing = []
+        for i, name in enumerate(names):
+            e = self.entry(name)
+            e.stat.side_effect = (PermissionError(13, "Access is denied") if i % 2
+                                  else FileNotFoundError(2, "The system cannot find the file"))
+            failing.append(e)
+        self.walk_with(*failing, self.entry("big.bin", stat.S_IFREG, 100))
+        errs = self.kinds("temp_watch_error")
+        self.assertEqual([e["errors"] for e in errs], [len(names)])
+        self.assertIn("FileNotFoundError(2", errs[0]["error"])
+        self.assertEqual(self.big(), [os.path.join(str(self.temp), "big.bin")])
+        self.assertEqual(len(self.kinds("temp_watch_cycle")), 1)
+
+    def test_one_tick_with_corrupt_state_and_failing_dirs_is_one_event(self):
+        for name in ("locked", "vanished"):
+            (self.temp / name).mkdir()
+        p = self.file(os.path.join("open", "big.bin"))
+        (self.c.base / "temp_walk.json").write_text("{bad", encoding="utf-8")
+        real = os.scandir
+
+        def fake(path="."):
+            if path == str(self.temp / "locked"):
+                raise PermissionError(13, "Access is denied")
+            if path == str(self.temp / "vanished"):
+                raise FileNotFoundError(2, "The system cannot find the path")
+            return real(path)
+
+        with mock.patch.object(conveyor.os, "scandir", fake):
+            self.c.temp_watch_tick()
+        self.assertEqual(self.big(), [str(p)])
+        errs = self.kinds("temp_watch_error")
+        self.assertEqual([e["errors"] for e in errs], [3])
+        self.assertEqual(errs[0]["error"], "state unreadable, cycle restarted")
+
     def test_a_failing_walk_is_one_event_and_the_pass_continues(self):
         self.c.temp_walk = mock.Mock(side_effect=PermissionError("denied"))
         self.c.page("later in the pass")

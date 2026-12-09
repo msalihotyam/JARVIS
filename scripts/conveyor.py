@@ -4737,7 +4737,7 @@ class Conveyor:
             except Exception:
                 pass
 
-    def temp_walk_state(self, state_file, root):
+    def temp_walk_state(self, state_file, root, errors):
         """The persisted cycle, or a new one; a corrupt or foreign state restarts with one event."""
         new = {"stack": [[root, 0, 0]], "entries": 0, "start": self.now()}
         if not state_file.exists():
@@ -4754,7 +4754,7 @@ class Conveyor:
             ok = False
         if ok:
             return s
-        self.event("temp_watch_error", error="state unreadable, cycle restarted")
+        errors.append("state unreadable, cycle restarted")  # rides the tick's one aggregated event
         return new
 
     def temp_walk(self):
@@ -4770,10 +4770,11 @@ class Conveyor:
             self.event("temp_watch_error", error="root is a link or junction")
             return
         state_file = self.base / "temp_walk.json"
-        state = self.temp_walk_state(state_file, root)
+        errors = []
+        state = self.temp_walk_state(state_file, root, errors)
         stack = state["stack"]
         under = root.rstrip("\\/") + os.sep
-        start, seen, stop, reasons, errors, paged = self.now(), 0, None, set(), [], 0
+        start, seen, stop, reasons, paged = self.now(), 0, None, set(), 0
         while stack and not stop:
             path, depth, skip = stack.pop()
             try:
