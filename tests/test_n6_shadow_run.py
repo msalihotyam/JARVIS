@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -24,7 +25,7 @@ _spec.loader.exec_module(run)
 from jarvis.n6_ci_watch import ShadowRecord  # noqa: E402
 from jarvis.n6_kpi import KpiRow, record, rows  # noqa: E402
 from jarvis import n6_presence as presence  # noqa: E402
-from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each  # noqa: E402
 from jarvis import n6_shadow  # noqa: E402
 
 SHA = "a" * 40
@@ -900,6 +901,103 @@ class RunnerFailureTest(unittest.TestCase):
                 n6.read(path)
         each(self, (ROOT / "data" / "jarvis.db", ROOT / ".env", Path.home() / ".jarvis" / "x"), check)
         opened.assert_not_called()
+
+
+class PassRecordTest(unittest.TestCase):
+    """N6TORN1R: one JSON line per pass in build/n6/passes.jsonl, capped and rotated once."""
+
+    setUp = RunnerFailureTest.setUp
+    read = RunnerFailureTest.read
+    main = RunnerFailureTest.main
+
+    def records(self, name: str = run.PASSES) -> list[dict[str, object]]:
+        return [json.loads(line) for line in
+                (self.root / "build/n6" / name).read_text(encoding="utf-8").splitlines()]
+
+    def record(self, judged: bool, torn_retries: int) -> dict[str, object]:
+        return {"at": T0.isoformat(), "origin": "live", "judged": judged, "torn_retries": torn_retries}
+
+    def test_t1_torn_once_then_complete_records_judged_with_one_retry(self) -> None:
+        self.tears = 1
+        self.assertEqual(self.main(), (0, ""))
+        self.assertEqual(self.records(), [self.record(True, 1)])
+
+    def test_t2_torn_four_times_records_not_judged_with_three_retries(self) -> None:
+        self.tears = 4
+        rc, _ = self.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.slept, [0.2, 0.5, 1.0])
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(self.records(), [self.record(False, 3)])
+
+    def test_a_clean_pass_records_judged_with_no_retry(self) -> None:
+        self.assertEqual(self.main(), (0, ""))
+        line = (self.root / "build/n6" / run.PASSES).read_bytes()
+        self.assertLessEqual(len(line), run.PASS_LINE_MAX)
+        self.assertEqual(self.records(), [self.record(True, 0)])  # exactly the four keys
+
+    def test_a_non_torn_error_records_not_judged(self) -> None:
+        with mock.patch.object(run, "load", side_effect=ValueError("bad snapshot")):
+            rc, _ = self.main()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.records(), [self.record(False, 0)])
+
+    def test_switch_off_records_nothing(self) -> None:
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.assertEqual(self.main(), (0, ""))
+        self.assertFalse((self.root / "build/n6" / run.PASSES).exists())
+
+    def test_over_the_cap_rotates_once_keeping_one_old_file(self) -> None:
+        passes = self.root / "build/n6" / run.PASSES
+        old = self.root / "build/n6/passes.1.jsonl"
+        passes.write_bytes(b"")
+        os.truncate(passes, run.PASSES_CAP)  # exactly the cap: no rotation
+        self.assertEqual(self.main(), (0, ""))
+        self.assertFalse(old.exists())
+        self.assertEqual(json.loads(passes.read_bytes()[run.PASSES_CAP:]), self.record(True, 0))  # appended
+        for _ in range(2):  # over the cap: rotated, and a second rotation replaces the old file
+            os.truncate(passes, run.PASSES_CAP + 1)
+            self.assertEqual(self.main(), (0, ""))
+            self.assertEqual(old.stat().st_size, run.PASSES_CAP + 1)
+            self.assertEqual(self.records(), [self.record(True, 0)])
+            self.assertEqual(sorted(p.name for p in passes.parent.glob("passes*.jsonl")),
+                             ["passes.1.jsonl", "passes.jsonl"])
+
+    def test_a_line_over_512_bytes_is_refused_and_nothing_is_written(self) -> None:
+        def check(text: str) -> None:
+            origin = "x" * run.PASS_LINE_MAX + text
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                run._record_pass(self.root, at=T0, origin=origin, judged=True, torn_retries=0)
+            self.assertIn(f"pass record refused: N6 pass record over {run.PASS_LINE_MAX} bytes", err.getvalue())
+            self.assertFalse((self.root / "build/n6" / run.PASSES).exists())
+        each(self, HOSTILE_TEXT, check)
+
+    def test_a_rotation_target_outside_build_n6_is_refused(self) -> None:
+        passes = self.root / "build/n6" / run.PASSES
+
+        def check(part: str) -> None:
+            passes.write_bytes(b"")
+            os.truncate(passes, run.PASSES_CAP + 1)
+            before = sorted(p.name for p in (self.root / "build").iterdir())
+            with mock.patch.object(run, "PASSES_OLD", f"../{part}/passes.1.jsonl"):
+                rc, err = self.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("n6_shadow: pass record refused: ", err)
+            self.assertEqual(passes.stat().st_size, run.PASSES_CAP + 1)  # neither rotated nor appended
+            self.assertEqual(sorted(p.name for p in (self.root / "build").iterdir()), before)
+        each(self, HOSTILE_PATH_PARTS, check)
+
+    def test_a_record_path_outside_build_n6_is_refused(self) -> None:
+        def check(part: str) -> None:
+            before = sorted(p.name for p in (self.root / "build").iterdir())
+            with mock.patch.object(run, "PASSES", f"../{part}/passes.jsonl"):
+                rc, err = self.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("n6_shadow: pass record refused: ", err)
+            self.assertEqual(sorted(p.name for p in (self.root / "build").iterdir()), before)
+            self.assertFalse((self.root / "build/n6" / "passes.jsonl").exists())
+        each(self, HOSTILE_PATH_PARTS, check)
 
 
 if __name__ == "__main__":

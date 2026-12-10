@@ -26,6 +26,7 @@ import argparse
 import importlib.util
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -39,7 +40,7 @@ from typing import Any, cast
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_kpi import SOURCES, KpiError, KpiRow, record, rows as read_rows  # noqa: E402
-from jarvis.n6_root import N6  # noqa: E402
+from jarvis.n6_root import N6, _check_opened, _guard, _open_dir  # noqa: E402  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_shadow import BLOCK, Snapshot, TornSnapshot, compare, conveyor_verdict, load  # noqa: E402
 from jarvis.n6_shadow import chain_index  # noqa: E402
 from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
@@ -124,6 +125,41 @@ def branch_tip(n6: N6, root: Path, lane: str, *,
 
 
 RETRY_BACKOFF = (0.2, 0.5, 1.0)  # N6TORN1: pauses before re-reading a torn snapshot (1.7 s max)
+PASSES = "passes.jsonl"  # N6TORN1R: one line per pass under build/n6
+PASSES_OLD = "passes.1.jsonl"
+PASSES_CAP = 1 << 20  # over this many bytes the file is rotated once to PASSES_OLD
+PASS_LINE_MAX = 512
+
+
+def _record_pass(root: Path, *, at: datetime, origin: str, judged: bool, torn_retries: int) -> None:
+    """Append {at, origin, judged, torn_retries} to build/n6/passes.jsonl through the N6 path
+    guard (N6.note's pin + opened-handle checks); a refusal is one stderr line, never a raise."""
+    try:
+        n6_dir = _guard(root / "build" / "n6")
+        target = _guard(n6_dir / PASSES)
+        if target.parent != n6_dir:
+            raise PermissionError(f"N6 pass record outside build/n6: {target}")
+        line = json.dumps({"at": at.isoformat(), "origin": origin, "judged": judged,
+                           "torn_retries": torn_retries}) + "\n"
+        if len(line.encode("utf-8")) > PASS_LINE_MAX:
+            raise ValueError(f"N6 pass record over {PASS_LINE_MAX} bytes")
+        anchor = next(p for p in target.parents if p.exists())
+        pin = _open_dir(anchor)
+        try:
+            _check_opened(pin, anchor, directory=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_file() and target.stat().st_size > PASSES_CAP:
+                old = _guard(n6_dir / PASSES_OLD)  # resolve() follows a planted symlink out
+                if old.parent != n6_dir:
+                    raise PermissionError(f"N6 pass record outside build/n6: {old}")
+                target.replace(old)  # keeps one old file: the previous passes.1.jsonl is dropped
+            with target.open("a", encoding="utf-8") as sink:
+                _check_opened(sink.fileno(), target)
+                sink.write(line)
+        finally:
+            os.close(pin)
+    except (OSError, ValueError) as error:  # PermissionError is an OSError
+        print(f"n6_shadow: pass record refused: {error}", file=sys.stderr)
 
 
 def judge(root: Path, *, clock: Callable[[], datetime],
@@ -142,7 +178,19 @@ def judge(root: Path, *, clock: Callable[[], datetime],
         return 0  # off: nothing is read or written
     n6 = N6(SimpleNamespace(clock=clock), store=cast(Any, None), notes=notes_path.resolve(),
             clock=clock)
+    tally = {"judged": False, "torn_retries": 0}  # N6TORN1R: this pass's record, written in finally
+    try:
+        return _judge_pass(root, n6, db, notes_path, tally, clock=clock, timer=timer, head=head,
+                           origin=origin, sleep=sleep)
+    finally:
+        _record_pass(root, at=clock(), origin=origin, judged=bool(tally["judged"]),
+                     torn_retries=int(tally["torn_retries"]))
 
+
+def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str, Any], *,
+                clock: Callable[[], datetime], timer: Callable[[], float],
+                head: Callable[[str], str | None] | None, origin: str,
+                sleep: Callable[[float], None] | None) -> int:
     packed: list[str] = []  # packed-refs read at most once per pass, and only if a lane needs it
 
     def read_packed() -> str:
@@ -162,7 +210,8 @@ def judge(root: Path, *, clock: Callable[[], datetime],
 
     if head is None:
         _git_dir(root)  # global git trouble fails the run once, not as a per-lane unknown
-    for pause in (*RETRY_BACKOFF, None):
+    for retry, pause in enumerate((*RETRY_BACKOFF, None)):
+        tally["torn_retries"] = retry
         started = timer()
         try:
             snap = load(root, read=n6.read)  # once per try: a second load doubled the torn window
@@ -172,6 +221,7 @@ def judge(root: Path, *, clock: Callable[[], datetime],
                 raise
             (sleep or time.sleep)(pause)
     result = compare(root, clock=clock, read=n6.read, head=head or git_head, snap=snap)
+    tally["judged"] = True
     took = (timer() - started) / max(len(result["records"]), 1)
     for number in snap.padded:
         print(f"n6_shadow: events.jsonl line {number}: dropped NUL fill from a crashed append",
