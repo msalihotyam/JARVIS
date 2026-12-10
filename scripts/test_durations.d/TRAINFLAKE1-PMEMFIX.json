@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_test_parallel_memory.PoolTest": 1.0}}
+{"version": 1, "classes": {"tests.test_test_parallel_memory.PoolTest": 1.0, "tests.test_test_parallel_memory.WorkerCountsTest": 1.0}}
