@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_canary_offline.DoraFilterTests": 1.0,
+  "tests.test_canary_offline.WriteOutputLimitTests": 1.0
+ }
+}
