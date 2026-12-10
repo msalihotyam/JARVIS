@@ -346,8 +346,8 @@ class LocalWindowPinTests(unittest.TestCase):
         parts = {"store": lambda: store, "brain": EchoBrain, "clock": lambda: float(next(ticks)), "wall": lambda: NOW,
                  "dictation": lambda _talk: None, "tts": _speaking_tts, "serve": serve}
         host = service_host.build(root, service_config.ServiceConfig(port=47123), parts)
+        self.addCleanup(host.stop, 5.0)  # registered before start: a failed start still stops its workers
         self.assertIsNone(host.start(say=lambda _l: None))
-        self.addCleanup(host.stop, 5.0)
 
         def ask(raw, peer=net_server.LOOPBACK):
             conn = FakeConn(raw)
@@ -376,7 +376,7 @@ class LocalWindowPinTests(unittest.TestCase):
         run = self.boot(root, saved, ticks)
         key = saved["key"]
         first = self.two_sends(run, key)
-        run.host.stop(5.0)
+        self.assertEqual("stopped", run.host.stop(5.0))  # never rebuild over a still-running host
         again = self.boot(root, saved, ticks)
         self.assertEqual(run.device, again.device)
         self.assertEqual(key, saved["key"])  # no re-pair: the stored key is still the one saved
@@ -388,7 +388,7 @@ class LocalWindowPinTests(unittest.TestCase):
         run = self.boot(root, saved, ticks)
         old = saved["key"]
         self.two_sends(run, old)
-        run.host.stop(5.0)
+        self.assertEqual("stopped", run.host.stop(5.0))
         again = self.boot(root, saved, ticks, wrap=str)  # a bare str, not keystore.DeviceKey
         self.assertNotEqual(run.device, again.device)
         self.assertNotEqual(old, saved["key"])
@@ -399,6 +399,8 @@ class LocalWindowPinTests(unittest.TestCase):
         saved = {}
         run = self.boot(make_root(self), saved, itertools.count(1000, 10))
         key = saved["key"]
+        paired = run.host._registry.pair(run.host._registry.issue_code(NOW), "phone", NOW)
+        self.assertEqual((200, []), run.rows(paired.key, TAIL))  # control: TAIL itself is served for a paired remote key
         self.assertEqual(200, run.rows(key)[0])  # the same key is good from 127.0.0.1
         self.assertEqual((401, None), run.rows(key, TAIL))
         status, _ = run.ask(req("POST", "/command", wire.encode_command(Command("send_text", text="uzak")), key), TAIL)
