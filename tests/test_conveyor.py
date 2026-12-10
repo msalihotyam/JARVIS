@@ -11391,11 +11391,123 @@ class TestLaneSplit(Base):
             self.assertEqual(self.sent("A", text), text)
 
     def test_fix_lanes_keep_the_full_file(self):
-        for name in ("A-AFX", "INT5-2-AFX", "INT5-S", "N6-01FIX", "CLREV-N6-01FIX"):
+        """DETOXRULES1: only an INT*/DRY* name that is also fix-flavoured keeps the full file now."""
+        for name in ("INT5-2-AFX", "INT5-S", "DRY2FIX"):
             with self.subTest(name=name):
                 self.assertIsNone(conveyor.lane_type(name))
                 text = self.prompt(name)
                 self.assertEqual(self.sent(name, text), text)
+        for name, kind in (("A-AFX", "fix"), ("N6-01FIX", "fix"), ("CLREV-N6-01FIX", "review")):
+            with self.subTest(name=name):
+                self.assertEqual(conveyor.lane_type(name), kind)
+                self.assertEqual(self.sent(name, self.prompt(name)), self.prompt(name, self.LINE.replace(
+                    "notes/LANE_RULES.md", f"notes/lanes/{kind}.md")))
+
+    # DETOXRULES1: a source with fix/report tags (SRC/IDS above stay the code/review/int baseline)
+    KSRC = ("# R\nHard rules: never push.\n"
+            "C1 All.\n"
+            "C2 Code. [only: code]\n"
+            "C3 Fix only. [only: fix]\n"
+            "C4 Code fix. [only: code fix]\n"
+            "C5 Report only. [only: report]\n"
+            "C6 Review. [only: review]\n"
+            "C7 Int. [only: int]\n")
+    KIDS = {"code": ["#", "C1", "C2", "C4"], "fix": ["#", "C1", "C2", "C3", "C4"],
+            "report": ["#", "C1", "C2", "C5"], "review": ["#", "C1", "C6"], "int": ["#", "C1", "C7"]}
+
+    def test_lane_type_table_review_first_then_fix(self):
+        for name, rules, kind in (("CLREV-X", None, "review"), ("CDX-XFIX", None, "review"),
+                                  ("CLREV-XFIX2", None, "review"), ("XFIX", None, "fix"),
+                                  ("XFIX2", None, "fix"), ("X-AFX", None, "fix"), ("X-S", None, "fix"),
+                                  ("INT-TRAIN1", None, "int"), ("DRY1", None, "int"), ("DETOX2", None, "code"),
+                                  ("DETOX2", "report", "report"), ("N6-05", None, "code"),
+                                  ("CLREV-X", "report", "review"), ("XFIX", "report", "fix"),
+                                  ("INT9", "report", "int"), ("INT5-S", "report", None)):
+            with self.subTest(name=name, rules=rules):
+                self.assertEqual(conveyor.lane_type(name, rules), kind)
+
+    def test_report_opt_in_is_exact_anything_else_is_code(self):
+        for rules in (None, "", "Report", "report ", "code", "fix", "review", ["report"], {"report": 1}, 1, True):
+            with self.subTest(rules=rules):
+                self.assertEqual(conveyor.lane_type("DETOX2", rules), "code")
+        # backlog ids: ASCII, <= 80 chars; a longer or non-ASCII name still gets a kind, never raises
+        for name in ("A" * 80, "A" * 81 + "FIX", "ÇİĞ-ŞÜ", "CLREV-" + "x" * 200, ""):
+            with self.subTest(name=name[:12]):
+                self.assertIn(conveyor.lane_type(name, "report"), ("code", "report", "review", "fix", "int"))
+
+    def test_fix_and_report_tags_reach_their_kinds(self):
+        for kind, ids in self.KIDS.items():
+            with self.subTest(kind=kind):
+                out = conveyor.trim_rules(self.KSRC, kind)
+                self.assertEqual(self.ids(out), ids)
+                self.assertNotIn("[only", out)
+        for line, kinds in (("C3 Fix only.", {"fix"}), ("C4 Code fix.", {"code", "fix"}), ("C1 All.", set(self.KIDS)),
+                            ("C5 Report only.", {"report"})):
+            with self.subTest(line=line):
+                self.assertEqual({k for k in self.KIDS if line in conveyor.trim_rules(self.KSRC, k)}, kinds)
+        for bad in ("C9 x [only: bogus]\n", "C9 x [only: fix bogus]\n", "C9 x [only: Report]\n"):
+            with self.subTest(bad=bad):
+                for kind in self.KIDS:
+                    self.assertIsNone(conveyor.trim_rules(self.KSRC + bad, kind))
+        plain = re.sub(r" \[only: [a-z ]+\]", "", self.KSRC)
+        self.assertEqual(conveyor.trim_rules(plain, "fix"), plain)  # untagged = every kind
+        self.assertEqual(conveyor.trim_rules(plain, "report"), plain)
+
+    def test_old_tags_keep_their_kinds_byte_for_byte(self):
+        """code/review/int read an existing file exactly as before DETOXRULES1."""
+        self.assertEqual(conveyor.trim_rules(self.SRC, "review"),
+                         "# LANE RULES v2\nRead ONLY this file.\n\n## CORE\nC1 Base.\n   more C1\n"
+                         "C7 Report.\nC8b Output.\n    continued\n\n")
+        self.assertEqual(conveyor.trim_rules(self.SRC, "int"),
+                         "# LANE RULES v2\nRead ONLY this file.\n\n## CORE\nC4 Do not stop.\nC7 Report.\n"
+                         "C8b Output.\n    continued\n\n## INT (INT*, DRY* lanes)\nI1 Int one.\n\n"
+                         "I4b one ci/ branch.\n")
+        self.assertEqual(self.ids(conveyor.trim_rules(self.SRC, "code")), self.IDS["code"])
+
+    def test_every_kind_gets_the_preamble_and_its_own_copy(self):
+        self.src(self.KSRC)
+        for name, rules, kind in (("N6-05", None, "code"), ("CLREV-A", None, "review"), ("INT9", None, "int"),
+                                  ("N6-05FIX", None, "fix"), ("DETOX2", "report", "report")):
+            with self.subTest(kind=kind):
+                self.assertTrue(self.c.start(name, "opus", "high", self.prompt(name), rules=rules))
+                self.assertEqual(self.fake.bg_calls()[-1][-1], self.prompt(name, self.LINE.replace(
+                    "notes/LANE_RULES.md", f"notes/lanes/{kind}.md")))
+                self.assertTrue(self.copy(kind).startswith("# R\nHard rules: never push.\n"))
+                self.assertEqual(self.ids(self.copy(kind)), self.KIDS[kind])
+
+    def test_fix_and_report_fail_open(self):
+        for bad in ("C9 x [only: fix bogus]\n", "C9 x [only: report] [only: fix]\n"):
+            for name, rules in (("N6-05FIX", None), ("DETOX2", "report")):
+                with self.subTest(bad=bad, name=name):
+                    self.src(self.KSRC + bad)
+                    text = self.prompt(name)
+                    self.assertTrue(self.c.start(name, "opus", "high", text, rules=rules))
+                    self.assertEqual(self.fake.bg_calls()[-1][-1], text)
+        self.assertFalse((self.base / "notes" / "lanes").exists())
+
+    def test_source_over_64_kib_or_not_utf8_keeps_the_full_file(self):
+        path = self.base / "notes" / "LANE_RULES.md"
+        head = self.KSRC.encode("utf-8")
+        text = self.prompt("A")
+        for size, kept in ((conveyor.RULES_MAX_BYTES, False), (conveyor.RULES_MAX_BYTES + 1, True)):
+            with self.subTest(size=size):
+                path.write_bytes(head + b"x" * (size - len(head) - 1) + b"\n")
+                self.assertEqual(path.stat().st_size, size)
+                out = self.sent("A", text)
+                self.assertEqual(out == text, kept)
+        path.write_bytes(head + b"C9 bad \xff\xfe\n")
+        self.assertEqual(self.sent("A", text), text)
+
+    def test_backlog_rules_field_reaches_the_dispatched_prompt(self):
+        """DETOXRULES1 P3: the opt-in travels backlog -> dispatch -> start -> lane_rules."""
+        (self.base / "prompts").mkdir(exist_ok=True)
+        (self.base / "prompts" / "RPT1.md").write_text(f"TASK RPT1\n{self.LINE}\nbody\n", encoding="utf-8")
+        self.backlog({"id": "RPT1", "rules": "report"})
+        self.c.pass_once()
+        (call,) = self.fake.bg_calls()
+        self.assertTrue(call[-1].startswith("@jarvis lane=RPT1 "))
+        self.assertIn("LANE RULES: build/conveyor/notes/lanes/report.md", call[-1])
+        self.assertEqual(self.ids(self.copy("report")), self.IDS["code"])  # SRC has no fix/report tag
 
     def test_each_type_gets_exactly_its_rules(self):
         for name, kind in (("N6-05", "code"), ("CLREV-N6-04", "review"), ("CDX7", "review"),

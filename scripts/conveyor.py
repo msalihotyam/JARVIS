@@ -337,19 +337,34 @@ RULES_PATH = "build/conveyor/notes/LANE_RULES.md"
 RULES_LINE_RE = re.compile(r"(?<!\S)LANE RULES:")
 RULES_PATH_RE = re.compile(rf"[ \t]+(?:read[ \t]+)?({re.escape(RULES_PATH)})(?![\w/\\̀-ͯ-]|\.\w)")
 RULE_START_RE = re.compile(r"(?:#{1,6} |[CIF]\d+[A-Za-z]?\b|KNOWN-RED\b)")
-RULE_TAG_RE = re.compile(r"[ \t]*\[only: ((?:code|review|int)(?: (?:code|review|int))*)\](?=\r?$)")
+RULE_TAG_RE = re.compile(
+    r"[ \t]*\[only: ((?:code|review|int|fix|report)(?: (?:code|review|int|fix|report))*)\](?=\r?$)")
+RULES_MAX_BYTES = 64 * 1024  # DETOXRULES1 input contract: a bigger LANE_RULES.md -> the full file
 
 
-def lane_type(name):
-    """LANESPLIT: review (CLREV*, CDX*, chain steps CLREV-/CDX-), int (INT*, DRY*) or code (the
-    rest). A fix-flavoured name (*FIX*, -AFX, -S autofix candidates) -> None = the full file."""
-    if re.search(r"(?i)fix|-afx$|-s$", name):
-        return None
+def lane_type(name, rules=None):
+    """LANESPLIT: review (CLREV*, CDX*, chain steps CLREV-/CDX-) first, even on a fix-flavoured
+    name; then a fix-flavoured name (*FIX*, -AFX, -S autofix candidates) -> fix, or None (= the
+    full file) when it is also an INT*/DRY* name; int (INT*, DRY*); report only by the backlog
+    opt-in `rules: "report"` (DETOXRULES1: no reliable name signal); code (the rest)."""
     if re.match(r"(?i)clrev|cdx", name):
         return "review"
-    if INT_RE.match(name) or re.match(r"(?i)dry(?![a-z])", name):
+    is_int = bool(INT_RE.match(name) or re.match(r"(?i)dry(?![a-z])", name))
+    if re.search(r"(?i)fix|-afx$|-s$", name):
+        return None if is_int else "fix"
+    if is_int:
         return "int"
-    return "code"
+    return "report" if rules == "report" else "code"
+
+
+def rule_kept(kind, tags):
+    """DETOXRULES1: code/review/int keep a block tagged with their own word (as before); fix also
+    keeps code blocks; report also keeps code blocks unless they are tagged fix too."""
+    if kind in tags:
+        return True
+    if kind == "fix":
+        return "code" in tags
+    return kind == "report" and "code" in tags and "fix" not in tags
 
 
 def trim_rules(src, kind):
@@ -359,7 +374,7 @@ def trim_rules(src, kind):
     for line in src.splitlines(keepends=True):
         tag = RULE_TAG_RE.search(line)
         if RULE_START_RE.match(line):
-            keep = tag is None or kind in tag.group(1).split()
+            keep = tag is None or rule_kept(kind, tag.group(1).split())
             if tag:
                 line = line[:tag.start()] + line[tag.end():]
         elif tag:
@@ -4305,8 +4320,9 @@ class Conveyor:
         self.event("dispatch_not_owner", lane=name)
         return True
 
-    def start(self, name, model, effort, text, advisor=None, subagent_model=None):
-        """`claude --bg` one lane; returns its short id or None."""
+    def start(self, name, model, effort, text, advisor=None, subagent_model=None, rules=None):
+        """`claude --bg` one lane; returns its short id or None. `rules`: the backlog slice's
+        LANESPLIT opt-in (DETOXRULES1, "report"), handed to lane_rules."""
         if self.not_owner(name):
             return None
         if self.cc_hold():  # every dispatch path ends here; not an error, the lane is not failed
@@ -4316,7 +4332,7 @@ class Conveyor:
             self.error(f"dispatch {name}: {why}")
             self.event("dispatch_refused", lane=name, reason=why)
             return None
-        text = self.lane_rules(name, text)
+        text = self.lane_rules(name, text, rules)
         try:
             rc, out = self.run(["--bg", "--name", name, "--model", model, "--effort", effort,
                                 *trial_args(advisor), "--settings", SETTINGS, "--strict-mcp-config", text],
@@ -4330,18 +4346,24 @@ class Conveyor:
             return None
         return m.group(1)
 
-    def lane_rules(self, name, text):
+    def lane_rules(self, name, text, rules=None):
         """LANESPLIT: the prompt with the path after its first "LANE RULES:" label (line start or
         mid-line) pointing at notes/lanes/<type>.md (LANE_RULES.md trimmed to the lane's type,
         rewritten only when it differs); every other byte kept. No label, a first label not naming
-        RULES_PATH, no source, a malformed tag or a failed write -> `text` unchanged (the full file)."""
+        RULES_PATH, no source, a source over RULES_MAX_BYTES or not UTF-8, a malformed tag or a
+        failed write -> `text` unchanged (the full file)."""
         try:
-            kind, m = lane_type(name), RULES_LINE_RE.search(text)
+            kind, m = lane_type(name, rules), RULES_LINE_RE.search(text)
             p = m and RULES_PATH_RE.match(text, m.end())
             if kind is None or not p:
                 return text
             notes = self.base / "notes"
-            trimmed = trim_rules((notes / "LANE_RULES.md").read_text(encoding="utf-8"), kind)
+            raw = (notes / "LANE_RULES.md").read_bytes()
+            if len(raw) > RULES_MAX_BYTES:
+                return text
+            # as read_text did: universal newlines (write_atomic writes text mode)
+            src = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            trimmed = trim_rules(src, kind)
             if trimmed is None:
                 return text
             dst = notes / "lanes" / f"{kind}.md"
@@ -5566,7 +5588,7 @@ class Conveyor:
                 text, base = self.slice_text(s, lanes)  # BASEAUTO1: the base slice_hold accepted
                 old = self.slice_text(s)[1]
                 text = self.checklist_text(sid, s, text)
-                lane_id = self.start(sid, s["model"], s["effort"], text, **trial)
+                lane_id = self.start(sid, s["model"], s["effort"], text, **trial, rules=s.get("rules"))
             except Exception as exc:  # a raising start never leaves the slice started
                 self.n6_answer(epoch, sid, "refused", f"start_error: {type(exc).__name__}")
                 return False
@@ -5898,7 +5920,7 @@ class Conveyor:
                     sid = self.start_jules(name, base, text, s.get("files", []))
                 else:
                     sid = self.start_codex(name, base, text) if codex else \
-                        self.start(name, s["model"], s["effort"], text, **trial)
+                        self.start(name, s["model"], s["effort"], text, **trial, rules=s.get("rules"))
                 if not sid:
                     slices = [x for x in slices if x is not s]  # retry next pass
                     continue
