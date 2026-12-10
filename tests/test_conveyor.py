@@ -11509,6 +11509,31 @@ class TestLaneSplit(Base):
         self.assertIn("LANE RULES: build/conveyor/notes/lanes/report.md", call[-1])
         self.assertEqual(self.ids(self.copy("report")), self.IDS["code"])  # SRC has no fix/report tag
 
+    def test_redispatch_keeps_the_backlog_rules_opt_in(self):
+        """DETOXRULES1FIX (CDX F1): the opt-in is in the lane record, so a redispatch (idle respawn /
+        early death) of a rules=report lane is sent lanes/report.md again, never lanes/code.md."""
+        (self.base / "prompts").mkdir(exist_ok=True)
+        for sid in ("RPT1", "RPT2", "RPT3"):
+            (self.base / "prompts" / f"{sid}.md").write_text(f"TASK {sid}\n{self.LINE}\nbody\n", encoding="utf-8")
+        self.backlog({"id": "RPT1", "rules": "report"}, {"id": "RPT2"}, {"id": "RPT3", "rules": "Report"})
+        self.c.pass_once()
+        lanes = self.lanes()
+        self.assertEqual({n: lanes[n].get("rules", "-") for n in ("RPT1", "RPT2", "RPT3")},
+                         {"RPT1": "report", "RPT2": "-", "RPT3": "Report"})  # stored in lanes.json
+        for sid, kind in (("RPT1", "report"), ("RPT2", "code"), ("RPT3", "code")):
+            with self.subTest(sid=sid):
+                ln = self.lanes()[sid]
+                self.c.redispatch(sid, ln)
+                out = self.fake.bg_calls()[-1][-1]
+                self.assertTrue(out.startswith(f"@jarvis lane={sid} "))
+                self.assertIn(conveyor.CONTINUE.strip()[:40], out)
+                self.assertIn(f"LANE RULES: build/conveyor/notes/lanes/{kind}.md", out)
+                self.assertEqual(ln["redispatches"], 1)
+        lanes = self.lanes()
+        lanes["RPT1"] = {**lanes["RPT1"], "finished": True, "status": "PASS"}
+        self.c.record(lanes, "RPT1", "new", "opus", "high", "main", self.base / "prompts" / "RPT1.md")
+        self.assertNotIn("rules", lanes["RPT1"])  # a same-name relaunch without the opt-in is code again
+
     def test_each_type_gets_exactly_its_rules(self):
         for name, kind in (("N6-05", "code"), ("CLREV-N6-04", "review"), ("CDX7", "review"),
                            ("INT9", "int"), ("int-x", "int"), ("DRY3", "int"), ("DRYRUN", "code")):

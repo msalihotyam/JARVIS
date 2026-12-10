@@ -4236,7 +4236,8 @@ class Conveyor:
             rc, out = type(e).__name__, ""
         self.event("stop", lane=name, id=ln["id"], rc=rc, output=out[-300:])
         sid = self.start(name, ln["model"], ln["effort"], header + CONTINUE + rest,
-                         advisor=ln.get("advisor"), subagent_model=ln.get("subagent_model"))
+                         advisor=ln.get("advisor"), subagent_model=ln.get("subagent_model"),
+                         rules=ln.get("rules"))  # DETOXRULES1FIX: a report lane stays report
         if sid:
             self.event("redispatch", lane=name, old_id=ln["id"], id=sid)
             ln.setdefault("prev_ids", []).append(ln["id"])
@@ -4525,7 +4526,7 @@ class Conveyor:
             self.event("finish", lane=name, id=ln["id"], state=st, status="MISSING")
 
     def record(self, lanes, name, sid, model, effort, base, prompt, files=None, slice_=False,
-               worker=None, **trial):
+               worker=None, rules=None, **trial):
         old = lanes.get(name)  # a same-name earlier lane: its sessions stay known for cleanup
         prev = [*old.get("prev_ids", []), old["id"]] if old and "cleanup" not in old and "preserved" not in old else []
         # CONVSTOPSLICE1FIX2 (CLREV F1): a window-stopped session and its worktree are kept, never in prev_ids
@@ -4551,6 +4552,8 @@ class Conveyor:
             lanes[name]["main_at_start"] = self.main_head()
         if worker:
             lanes[name]["worker"] = worker
+        if rules is not None:  # DETOXRULES1FIX: the backlog opt-in survives redispatch and a restart
+            lanes[name]["rules"] = rules
         lanes[name].update(trial)  # advisor, subagent_model: nudge and re-dispatch launch with them too
         self.save_lanes(lanes)  # a started session is never lost to a later crash
 
@@ -5600,7 +5603,7 @@ class Conveyor:
             dest = self.started_path(sid)
             dest.write_text(text, encoding="utf-8")
         self.record(lanes, sid, lane_id, s["model"], s["effort"], base, dest,
-                    files=s.get("files", []), slice_=True, **trial)
+                    files=s.get("files", []), slice_=True, rules=s.get("rules"), **trial)
         busy.add(sid)
         if old not in ("main", base):  # BASEAUTO1
             self.event("base_refreshed", slice=sid, old=old, new=base)
@@ -5927,7 +5930,7 @@ class Conveyor:
                 dest = self.started_path(name)
                 dest.write_text(text, encoding="utf-8")
             self.record(lanes, name, sid, s["model"], s["effort"], base, dest,
-                        files=s.get("files", []), slice_=True,
+                        files=s.get("files", []), slice_=True, rules=s.get("rules"),
                         worker=worker if worker in ("codex", "jules") else None, **trial)
             if worker in ("codex", "jules"):  # H4: pid / session + base survive a conveyor restart
                 lanes[name][worker] = getattr(getattr(self, worker), "info", {}).get(sid)
