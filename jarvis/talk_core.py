@@ -25,9 +25,9 @@ class _Inline:
         return False
 
 
-def start(ports, config, lane=None, lock=None):
+def start(ports, config, lane=None, lock=None, cap=None):
     """A Core, or the Refused config value as it came."""
-    return config if config.refused else Core(ports, config, lane, lock)
+    return config if config.refused else Core(ports, config, lane, lock, cap)
 
 
 class Core:
@@ -38,8 +38,9 @@ class Core:
     released only around brain.ask, so every log write and every state change stays serial.
     """
 
-    def __init__(self, ports, config, lane=None, lock=None):
+    def __init__(self, ports, config, lane=None, lock=None, cap=None):
         self.p, self.cfg = ports, config
+        self.cap = cap  # POLISHB-TURNLANE1RB2 F3: most keys handed at once; past it items wait in the inbox
         self.lines, self.held, self.left, self.now = {}, set(), 0, 0
         self.pending = {}  # reply key -> answer line not yet in the log (in-process only)
         self.lane, self.handed = lane, {}  # in key -> (stored, end, handle) handed to the lane, not yet done
@@ -146,7 +147,8 @@ class Core:
         stored = self.lines[key]
         end = key if stored.kind == "refused" else "reply:" + item.item_id
         if end not in self.lines and self.lane is not None:
-            if key not in self.handed:  # K114: one turn per input; the lane answers and acks it
+            full = self.cap is not None and sum(1 for _ in self.handed) >= self.cap  # logged, unacked: a later take hands it
+            if key not in self.handed and not full:  # K114: one turn per input; the lane answers and acks it
                 self.handed[key] = (stored, end, item.handle)
                 self.lane(key)
             return

@@ -483,6 +483,7 @@ class LocalService:
         self._send_lock, self._vlock, self._count_lock = threading.Lock(), threading.Lock(), threading.Lock()
         self._wake, self._stop = threading.Event(), threading.Event()
         self._busy, self._took = False, 0
+        self._head = None  # POLISHB-TURNLANE1RB2 F1: first id of the worker's newest take, until acked
         self._running = None  # TURNLANE1: (in key, "typed" | "phone" | "recovered") of the turn being asked
         self._queued = set()  # TURNQUEUE1R: typed ids sent and not yet acked
         self._private = {}  # VIEWDEV1: device -> {private field: value}; v1 opens the places, nothing fills them
@@ -503,7 +504,8 @@ class LocalService:
         self._turns, self._lane = queue.Queue(), None
         self._monotonic = time.monotonic  # TURNLANE1FIX F5: stop()'s one deadline; tests inject it
         self._core = start(wrap(_Taking(self), log, _Thinking(self), _Sink(self), clock), cfg,
-                           self._turns.put if TURN_LANE else None, threading.Lock() if TURN_LANE else None)
+                           self._turns.put if TURN_LANE else None, threading.Lock() if TURN_LANE else None,
+                           QUEUE_DEPTH + 1)  # POLISHB-TURNLANE1RB2 F3: one asked + QUEUE_DEPTH handed at most
         self._writer = self._core  # TURNLANE1: the one log writer; its lock serialises worker and lane
         if TURN_LANE:
             self._lane = threading.Thread(target=self._run_lane, name="face-turn-lane", daemon=True)
@@ -1143,6 +1145,8 @@ class LocalService:
             done = False
             try:
                 with self._writer.lock:
+                    if self._stop.is_set():  # POLISHB-TURNLANE1RB2 F2: stop() came while this lane waited
+                        break
                     done = self._writer.turn(key)
             except Exception as exc:
                 self._count("errors", exc)
@@ -1156,7 +1160,10 @@ class LocalService:
             return len(self._queued)
         if running is None:  # TURNLANE1FIX F4: the lane queue's head, held before its ask starts
             head = next(iter(list(self._writer.handed)), None)
-            if head is not None and head[6:] not in self._queued:
+            # POLISHB-TURNLANE1RB2 F1: nothing handed yet: the newest take's head (a take here would
+            # reset the merged inbox's ack routes, so the send path never peeks the inbox itself)
+            head = head[6:] if head is not None else self._head
+            if type(head) is str and head not in self._queued:
                 return len(self._queued)
         return max(0, len(self._queued) - 1)
 
@@ -1322,6 +1329,8 @@ class _Taking:
         self._s._took = len(got) if type(got) is list else 0
         if type(got) is list and self._new_phone(got):
             self._s._barge()  # a phone turn taken: before the core queues it
+        first = got[0] if type(got) is list and got and type(got[0]) is dict else {}
+        self._s._head = first.get("id")  # POLISHB-TURNLANE1RB2 F1: read by _waiting before it is handed
         return [self._gate(item) for item in got] if type(got) is list else got
 
     def _new_phone(self, items):
@@ -1358,6 +1367,8 @@ class _Taking:
             self._s._queued.discard(item_id)  # TURNQUEUE1R: an answered turn frees its queue place
         except TypeError:  # an unhashable id from a hostile source
             pass
+        if item_id == self._s._head:  # POLISHB-TURNLANE1RB2 F1: the next take names the new head
+            self._s._head = None
         return self._s._inbox.ack(item_id)
 
 
@@ -1378,7 +1389,7 @@ class _Thinking:
             with s._writer.lock:  # the lane asks with the lock released: snapshot the model and the log under it
                 model = s._core.model()
                 lines = dict(s._core.lines) if wants else None
-            s._publish(model)
+                s._publish(model)  # POLISHB-TURNLANE1RB2 F4: under the lock, so no newer view is replaced
             packet = _refeed(lines, entry, text, s._brain.screen) if wants else None
             if packet is not None and packet != text:  # N5REFEED1FIX2: the job above the port keeps text
                 got = s._brain.ask(text, entry=entry, packet=packet)

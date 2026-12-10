@@ -560,15 +560,14 @@ class HostLaneTests(unittest.TestCase):
         self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.local_waiting() == 0))
 
     def test_k69_worker_stays_live_while_the_brain_blocks(self):
-        import time
         run = self.build()
         core = run.host._service._inner._writer
         self.phone(run, "tg.9")
         self.assertTrue(until(lambda: len(run.brain.asked) == 1))
         before, rows = run.remote_version(), len(run.remote_data(True)["rows"])
-        started = time.monotonic()
         self.assertIs(type(run.local("k1")), Command)
-        self.assertLess(time.monotonic() - started, 1.0)  # typed send returns within 1 s
+        self.assertFalse(run.gate.is_set())  # POLISHB-TURNLANE1RB2 F5: the send returned with the ask
+        self.assertIn("in:pc:tg.9", core.handed)  # still in flight, no wall-clock bound
         self.phone(run, "tg.10")
 
         def typed():
@@ -675,6 +674,113 @@ class TurnLaneFixTests(Case):
         self.assertEqual(svc.stop(2.0), "stopped")
         self.assertIn(0.5, got)
         self.assertNotIn(2.0, got)
+
+
+class LaneLock:
+    """The writer lock with its owner recorded; armed, the lane's next acquire waits on go first."""
+
+    def __init__(self, real):
+        self.real, self.owner, self.armed = real, None, False
+        self.at, self.go = threading.Event(), threading.Event()
+
+    def acquire(self, *a, **k):
+        if self.armed and threading.current_thread().name == "face-turn-lane":
+            self.armed = False
+            self.at.set()
+            self.go.wait(30)
+        got = self.real.acquire(*a, **k)
+        if got:
+            self.owner = threading.get_ident()
+        return got
+
+    def release(self):
+        self.owner = None
+        self.real.release()
+
+    def locked(self):
+        return self.real.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+class LaneBoundTests(Case):
+    """POLISHB-TURNLANE1RB2: lane races and bounds (CDX-TURNLANE1RB2 F1-F4); events only, no sleeps."""
+
+    lane_service = TurnLaneTests.lane_service
+
+    def test_f1_phone_head_taken_not_handed_makes_fourth_typed_busy(self):
+        at, go = threading.Event(), threading.Event()
+
+        class Slow(KeyedFile):
+            def append(self, key, line):
+                if key == "in:pc:tg.9":  # the phone head is taken; its in line is not written yet
+                    at.set()
+                    go.wait(30)
+                return super().append(key, line)
+
+        svc, inbox, brain, gate, _log, _path = self.lane_service(log=Slow)
+        self.addCleanup(go.set)  # runs first
+        inbox.put({"id": "tg.9", "kind": "text", "text": "telefon"})
+        svc._wake.set()
+        self.assertTrue(at.wait(30))
+        self.assertEqual((svc._running, dict(svc._writer.handed)), (None, {}))
+        got = [svc.send(text(f"t{i}")) for i in range(4)]
+        self.assertEqual([type(g) for g in got[:3]], [Command] * 3)
+        self.assertEqual(got[3], Refusal("busy"))
+        go.set()
+        gate.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 4))
+        self.assertEqual(brain.entries[0], "in:pc:tg.9")
+
+    def test_f2_stop_after_lock_starts_no_ask(self):
+        svc, _inbox, brain, _gate, _log, _path = self.lane_service()
+        lock = svc._writer.lock = LaneLock(svc._writer.lock)
+        self.addCleanup(lock.go.set)
+        lock.armed = True
+        svc.send(text("a"))
+        self.assertTrue(lock.at.wait(30))  # the lane holds the key and waits for the writer lock
+        svc._stop.set()
+        lock.go.set()
+        self.assertTrue(until(lambda: not svc._lane.is_alive() or brain.entries))
+        self.assertEqual(brain.entries, [])
+        self.assertFalse(svc._lane.is_alive())
+
+    def test_f3_handed_is_capped_while_ask_blocks(self):
+        svc, inbox, brain, gate, _log, _path = self.lane_service()
+        for n in range(1, 26):  # more than cap + two takes of max_pc
+            inbox.put({"id": f"tg.{n}", "kind": "text", "text": "telefon"})
+        svc._wake.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 1))
+        for _ in range(3):
+            svc._writer.step()
+        self.assertLessEqual(len(svc._writer.handed), ls.QUEUE_DEPTH + 1)
+        self.assertLessEqual(svc._turns.qsize(), ls.QUEUE_DEPTH + 1)
+        self.assertEqual(len(brain.entries), 1)
+        gate.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 25))
+        self.assertEqual(sorted(brain.entries), sorted(f"in:pc:tg.{n}" for n in range(1, 26)))  # each once
+
+    def test_f4_ask_publishes_under_the_writer_lock(self):
+        svc, _inbox, brain, gate, _log, _path = self.lane_service()
+        lock = svc._writer.lock = LaneLock(svc._writer.lock)
+        held, real = [], svc._publish
+
+        def publish(model):
+            if threading.current_thread().name == "face-turn-lane":
+                held.append(lock.owner == threading.get_ident())
+            return real(model)
+
+        svc._publish = publish
+        gate.set()
+        svc.send(text("a"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1 and held))
+        self.assertTrue(all(held), held)
 
 
 class OldDecoderTests(unittest.TestCase):
