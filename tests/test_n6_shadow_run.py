@@ -780,16 +780,18 @@ class RunnerFailureTest(unittest.TestCase):
         (self.root / ".git" / "refs" / "heads").mkdir(parents=True)
         self.log = self.root / "build" / "n6" / run.RUNNER_ERRORS
         self.lane_reads = 0
-        self.tear = False
+        self.tears = 0  # N6TORN1: how many loads in a row see lanes.json replaced mid-load
+        self.slept: list[float] = []
 
     def read(self, real):
         def read(n6, path):
             text = real(n6, path)
             if Path(path).name == "lanes.json":
                 self.lane_reads += 1
-                if self.tear and self.lane_reads == 1:  # the conveyor's os.replace lands mid-load
+                if self.tears and self.lane_reads % 2 == 1:  # the conveyor's os.replace lands mid-load
+                    self.tears -= 1
                     (self.root / "build/conveyor/lanes.json").write_text(
-                        json.dumps({**self.lanes, "C": {}}), encoding="utf-8")
+                        json.dumps({**self.lanes, f"C{self.lane_reads}": {}}), encoding="utf-8")
             return text
         return read
 
@@ -799,17 +801,25 @@ class RunnerFailureTest(unittest.TestCase):
             def now(cls, tz=None):  # type: ignore[override]
                 return T0 if tz is not None else T0.replace(tzinfo=None)
         err = io.StringIO()
+        real_sleep = mock.Mock(side_effect=AssertionError("real sleep"))  # CK12: never the real clock
         with mock.patch.object(run, "datetime", Frozen), contextlib.redirect_stderr(err), \
-                mock.patch.object(run.N6, "read", self.read(run.N6.read)):
-            rc = run.main(["--root", str(self.root), "--origin", "live"])
+                mock.patch.object(run.N6, "read", self.read(run.N6.read)), \
+                mock.patch.object(run.time, "sleep", real_sleep):
+            rc = run.main(["--root", str(self.root), "--origin", "live"], sleep=self.slept.append)
+        real_sleep.assert_not_called()
         return rc, err.getvalue()
 
     def test_a_torn_snapshot_is_logged_and_the_pass_exits_0(self) -> None:
-        self.tear = True
+        self.tears = 4  # N6TORN1 T2/T3: the first read and all three re-reads are torn
         with mock.patch.object(run, "feed", wraps=run.feed) as feed, \
-                mock.patch.object(run, "daily", wraps=run.daily) as daily:
+                mock.patch.object(run, "daily", wraps=run.daily) as daily, \
+                mock.patch.object(run, "compare", wraps=run.compare) as compare:
             rc, err = self.main()
         self.assertEqual(rc, 0)
+        compare.assert_not_called()  # not judged
+        self.assertEqual(self.slept, [0.2, 0.5, 1.0])  # exactly the injected backoff
+        self.assertLessEqual(sum(self.slept), 2.0)  # LIMITS: <= 2 s added per pass
+        self.assertEqual(self.lane_reads, 8)  # four loads, two reads each
         feed.assert_called_once()  # N6SHADOWFIX3: the torn pass still feeds and runs the daily step
         daily.assert_called_once()
         lines = self.log.read_text(encoding="utf-8").splitlines()
@@ -835,6 +845,33 @@ class RunnerFailureTest(unittest.TestCase):
         self.assertEqual((rc, err), (0, ""))
         self.assertFalse(self.log.exists())
         self.assertEqual(self.lane_reads, 2)  # one load: read + torn-check re-read (was 4)
+
+    def test_n6torn1_torn_once_then_complete_is_judged_in_the_same_pass(self) -> None:
+        self.tears = 1
+        with mock.patch.object(run, "compare", wraps=run.compare) as compare:
+            rc, err = self.main()
+        self.assertEqual((rc, err), (0, ""))
+        compare.assert_called_once()  # judged off the second, complete snapshot
+        self.assertEqual(self.slept, [0.2])  # one retry
+        self.assertEqual(self.lane_reads, 4)
+        self.assertFalse(self.log.exists())  # a recovered tear is not a failure line
+
+    def test_n6torn1_torn_twice_then_complete_uses_the_next_backoff_step(self) -> None:
+        self.tears = 2
+        rc, err = self.main()
+        self.assertEqual((rc, err, self.slept, self.lane_reads), (0, "", [0.2, 0.5], 6))
+
+    def test_n6torn1_a_non_torn_error_is_not_retried_and_exits_1(self) -> None:
+        # a plain ValueError (TornSnapshot's base class) is a real failure, not a tear
+        with mock.patch.object(run, "load", side_effect=ValueError("bad snapshot")) as load:
+            rc, err = self.main()
+        self.assertEqual(rc, 1)
+        load.assert_called_once()
+        self.assertEqual(self.slept, [])
+        lines = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("ValueError: bad snapshot"), lines[0][-80:])
+        self.assertIn("n6_shadow failed: ", err)
 
     def test_the_tail_is_the_last_300_chars_on_one_line(self) -> None:
         def check(value: object) -> None:

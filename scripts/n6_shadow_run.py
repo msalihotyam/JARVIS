@@ -123,13 +123,18 @@ def branch_tip(n6: N6, root: Path, lane: str, *,
     return None
 
 
+RETRY_BACKOFF = (0.2, 0.5, 1.0)  # N6TORN1: pauses before re-reading a torn snapshot (1.7 s max)
+
+
 def judge(root: Path, *, clock: Callable[[], datetime],
           timer: Callable[[], float] = time.perf_counter,
-          head: Callable[[str], str | None] | None = None, origin: str = "live") -> int:
+          head: Callable[[str], str | None] | None = None, origin: str = "live",
+          sleep: Callable[[float], None] | None = None) -> int:
     """Judge every finished lane that has no rows yet; returns the number of rows written.
 
     ``origin`` (live | sweep | replay) is stamped on each note and KPI row for Gate B counting;
-    the conveyor spawns this with no arguments, so a plain run is "live"."""
+    the conveyor spawns this with no arguments, so a plain run is "live". A torn snapshot is
+    re-read after each RETRY_BACKOFF pause (``sleep``, default time.sleep); still torn -> raised."""
     if origin not in ("live", "sweep", "replay"):
         raise ValueError(f"origin must be live, sweep or replay, got {origin!r}")
     switch, db, notes_path = _paths(root)
@@ -157,8 +162,15 @@ def judge(root: Path, *, clock: Callable[[], datetime],
 
     if head is None:
         _git_dir(root)  # global git trouble fails the run once, not as a per-lane unknown
-    started = timer()
-    snap = load(root, read=n6.read)  # once: a second load doubled the torn-read window
+    for pause in (*RETRY_BACKOFF, None):
+        started = timer()
+        try:
+            snap = load(root, read=n6.read)  # once per try: a second load doubled the torn window
+            break
+        except TornSnapshot:
+            if pause is None:
+                raise
+            (sleep or time.sleep)(pause)
     result = compare(root, clock=clock, read=n6.read, head=head or git_head, snap=snap)
     took = (timer() - started) / max(len(result["records"]), 1)
     for number in snap.padded:
@@ -528,7 +540,7 @@ def _failed(root: Path, now: datetime, text: str) -> str:
     return tail
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None = None) -> int:
     parser = argparse.ArgumentParser(description="N6 shadow runner (Phase 1)")
     parser.add_argument("--live", type=int, metavar="N", help="print the last N judged slices")
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -543,7 +555,8 @@ def main(argv: list[str] | None = None) -> int:
         args.origin = "live"
         print("origin=live (default)", file=sys.stderr)  # a manual run is visible; conveyor path stays live
     try:
-        judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin))
+        judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),
+              sleep=sleep)
     except Exception as error:  # the conveyor spawns this with stderr=DEVNULL: keep the cause
         _failed(root, datetime.now(timezone.utc), traceback.format_exc())
         if not isinstance(error, TornSnapshot):  # a torn snapshot is retried on the next pass
