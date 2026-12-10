@@ -126,7 +126,7 @@ class EngineFlagTests(Audited):
     def test_commands_are_unchanged(self) -> None:                                   # negative 5
         self.assertEqual(sorted(port.COMMANDS), [
             "attach_blob", "attach_file", "attach_screenshot", "attachment_to_phone", "card_tap", "conveyor_control",
-            "detach", "pair_code", "recap", "resize", "send_text", "send_to_phone", "set_mode", "show_newest",
+            "detach", "pair_code", "recap", "remaining_add", "remaining_remove", "resize", "send_text", "send_to_phone", "set_mode", "show_newest",
             "show_older", "speak_request", "speak_stop", "stop_job", "talk_cancel", "talk_start", "talk_stop",
             "topic_open", "transcript_clear"])
 

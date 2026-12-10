@@ -41,7 +41,7 @@ ANSWERS = {  # question -> what the fake brain port answers
 WORD = {"q-busy": "meşgul", "q-timeout": "zaman aşımı", "q-exit": "beyin hatası", "q-runner": "beyin hatası",
         "q-internal": "beyin hatası", "q-unknown": "beyin hatası", "q-raise": "beyin hatası"}
 COMMAND_NAMES = ['attach_blob', 'attach_file', 'attach_screenshot', 'attachment_to_phone', 'card_tap',
-                 'conveyor_control', 'detach', 'pair_code', 'recap', 'resize', 'send_text', 'send_to_phone',
+                 'conveyor_control', 'detach', 'pair_code', 'recap', 'remaining_add', 'remaining_remove', 'resize', 'send_text', 'send_to_phone',
                  'set_mode', 'show_newest', 'show_older', 'speak_request', 'speak_stop', 'stop_job', 'talk_cancel',
                  'talk_start', 'talk_stop', 'topic_open', 'transcript_clear']
 ROW_SLOTS = ("entry_id", "kind", "who", "label", "text", "time", "chips", "card_id", "buttons", "failed")
