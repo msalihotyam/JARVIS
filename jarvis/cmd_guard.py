@@ -407,8 +407,10 @@ def _scan(text, shell, wd, fwd):
             hits.append((cls, m.group(0)))
     hits += _combos(names, stems, words, bare)
     # a quoted operand with a space is one path: keep it whole for the path checks too
-    q = r"\"[^\"]*\"|'[^']*'" if shell == "powershell" else r"\"[^\"]*\""
-    whole = [w[1:-1] for w in re.findall(q, folded) if re.search(r"[\\/]", w) and _SPLIT.search(w[1:-1])]
+    q = r"\"[^\"]*\"|'(?:[^']|'')*'" if shell == "powershell" else r"\"[^\"]*\""
+    # a PowerShell '' inside single quotes is one apostrophe: decode it before the containment check
+    whole = [w[1:-1].replace("''", "'") if w[0] == "'" else w[1:-1] for w in re.findall(q, folded)
+             if re.search(r"[\\/]", w) and _SPLIT.search(w[1:-1])]
     hits += _paths(words + whole, names, stems, bare, shell, wd)
     return hits
 
@@ -459,7 +461,7 @@ def _paths(words, names, stems, bare, shell, wd):
     fed = [w for w in _SPLIT.split(bare.partition("|")[2]) if w]
     if (write and "(" in bare) or {_name(w) for w in fed} & WRITERS or {w.split(":", 1)[0] for w in fed} & WRITE_FLAGS:
         hits.append((OUTSIDE, "dynamic"))
-    for w in words:
+    for i, w in enumerate(words):
         if w.startswith("-"):
             if ":" not in w:
                 continue
@@ -470,9 +472,9 @@ def _paths(words, names, stems, bare, shell, wd):
         if p is None:
             hits.append((UNPARSEABLE, "path"))
             continue
-        # the secret rules on the path Windows opens (.. resolved); a store folder as parent only, so
-        # running gcloud or gh by name stays allowed
-        m = _SECRET.search("\\".join(p)) or _STORE_DIR.search("\\".join(p[:-1]))
+        # the secret rules on the path Windows opens (.. resolved); a store folder in any segment of an
+        # operand, the last one too, so "copy gcloud loot" is caught; only the command name is exempt
+        m = _SECRET.search("\\".join(p)) or _STORE_DIR.search("\\".join(p if i else p[:-1]))
         if m:
             hits.append(("cmd_secret_read", m.group(0)))
         if _in_area(p):
@@ -592,8 +594,9 @@ def _spath(w, wd, kind):
     p = _parts(v, wd)
     if p is None or not _DRIVE.match(p[0] + "\\") or any(_DEVICE.fullmatch(s) for s in p[1:]):
         return None
-    if kind in ("write", "run") and (
-            p[:len(wd)] != wd or len(p) <= len(wd) or any(s.startswith(".git") for s in p)):
+    if p[:len(wd)] != wd or len(p) <= len(wd):  # strictly inside wd, for every kind (K172)
+        return None
+    if kind in ("write", "run") and any(s.startswith(".git") for s in p):
         return None
     if kind == "write" and (_RUNNABLE.search(p[-1]) or p[-1].split(".")[0] in _TOOLS):
         return None
@@ -611,6 +614,14 @@ def _args(spec, args, shell, wd):
     """True when every word fits spec: known flags once each, positionals in their roles."""
     kind, flags, pos = spec
     mark = "-" if shell == "powershell" else "/"
+    # PowerShell binds named flags first; the loose words fill the positional slots left unbound, so
+    # with -Pattern named the first loose word of Select-String is its path (CDX F1)
+    slots = list(pos)
+    for w, *_ in args:
+        role = flags.get(w) if w.startswith(mark) else None
+        if role not in (None, _S) and role in slots and ... not in slots:
+            slots.remove(role)
+    pos = tuple(slots)
     seen, paths, k, i = set(), [], 0, 0
     while i < len(args):
         w, i = args[i][0], i + 1
@@ -633,11 +644,13 @@ def _args(spec, args, shell, wd):
             if p is None:
                 return False
             paths.append(p)
+        elif role == _V and re.search(r"[\\/:~]", w) and _spath(w, wd, "read") is None:
+            return False  # a value that might be a path counts as one: strictly inside wd or a card
         elif role is None or (type(role) is tuple and w not in role) or (role == _G and any(c in w for c in "\\/:")):
             return False
     if kind == "list" and seen & {"-recurse", "/s"} and any(_area_parent(_cut(p)) for p in paths):
         return False  # a recursive listing never walks a folder that holds the JARVIS area
-    return kind != "write" or (len(paths) == 2 if pos == (_P, _P) else len(paths) >= 1)
+    return kind != "write" or (len(paths) == 2 if spec[2] == (_P, _P) else len(paths) >= 1)
 
 
 def _git(vals, git_root, wd):
@@ -694,7 +707,10 @@ def _allow(text, shell, wd, apps=None, git_root=None, record=None):
 
 def shape_key(text, shell_kind, workdir) -> str | None:
     """Allowlist-candidate shape of ONE parsed command off the forbidden classes: shell, name, sorted
-    flags, other-word count and target class (none, in_workdir or other); else None. Never raises."""
+    flags, other-word count and the sorted workdir-relative folders of its targets ("in:sub,."), so a
+    promotion silences only those folders. None when any target (a flag:value operand or a path-like
+    command name too) is not strictly inside the workdir, for a card-only or forbidden class, or on
+    any error. Never raises."""
     try:
         if _classify(text, shell_kind, workdir).action_class not in (PLAIN, SILENT):
             return None
@@ -703,9 +719,23 @@ def shape_key(text, shell_kind, workdir) -> str | None:
             return None
         wd = _workdir(workdir)
         mark = "-" if shell_kind == "powershell" else "/"
-        flags = sorted(w for w, q in words[1:] if not q and w.startswith(mark))
-        rest = [w for w, q in words[1:] if q or not w.startswith(mark)]
-        target = "none" if not rest else "in_workdir" if all(_spath(w, wd, "write") for w in rest) else "other"
-        return "|".join((shell_kind, words[0][0], ",".join(flags), str(len(rest)), target))
+        flags, dirs, n = [], set(), 0
+        for j, (w, q) in enumerate(words):
+            if j and not q and w.startswith(mark):
+                w, _, v = w.partition(":")
+                flags.append(w)
+                if not v:
+                    continue
+                w = v
+            elif j == 0 and not re.search(r"[\\/:~]", w):
+                continue  # a bare command name, not a path
+            else:
+                n += j > 0
+            p = _spath(w, wd, "list")
+            if p is None:
+                return None  # a target outside, at or unparseable against the workdir gets no key (K172)
+            dirs.add("\\".join(p[len(wd):-1]) or ".")
+        target = "in:" + ",".join(sorted(dirs)) if dirs else "none"
+        return "|".join((shell_kind, words[0][0], ",".join(sorted(flags)), str(n), target))
     except Exception:
         return None

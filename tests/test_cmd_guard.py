@@ -530,8 +530,9 @@ class AllowlistTests(unittest.TestCase):
                     if i < len(pos):
                         self.assertEqual((v.action_class, v.lane), (SILENT, Lane.SILENT_IN_ENVELOPE), v.reasons)
                         self.assertTrue(v.reasons[0].startswith(SILENT + ":"), v.reasons)
-                    else:
-                        self.assertFalse(_silent(v), v)
+                    else:  # CDX-CMDGUARD2FIX3 F6: the exact class and lane of every negative twin
+                        want = ALLOW_NEG_CLASS.get(text, PLAIN)
+                        self.assertEqual((v.action_class, v.lane), (want, _lane(want)), v.reasons)
 
 
 class WorkdirAreaTests(_Table, unittest.TestCase):
@@ -635,7 +636,7 @@ class HostileTests(unittest.TestCase):
 class ShapeKeyTests(unittest.TestCase):
     def test_parsed_commands_get_a_key_and_the_rest_none(self):
         self.assertTrue(shape_key("Get-ChildItem", PS, WD).startswith("powershell|"))
-        self.assertTrue(shape_key("Remove-Item old.txt", PS, WD).endswith("|1|in_workdir"))
+        self.assertTrue(shape_key("Remove-Item old.txt", PS, WD).endswith("|1|in:."))
         self.assertEqual(shape_key("Get-Content a.txt", PS, WD), shape_key("Get-Content b.txt", PS, WD))
         self.assertNotEqual(shape_key("Get-Content a.txt", PS, WD), shape_key(r"Get-Content C:\x\a.txt", PS, WD))
         for _, text, shell in FORBIDDEN_ROWS + UNPARSEABLE_ROWS:
@@ -650,6 +651,116 @@ class ShapeKeyTests(unittest.TestCase):
         each(self, values, lambda x: self.assertIn(type(shape_key(x, PS, WD)), kinds))
         each(self, values, lambda x: self.assertIn(type(shape_key("dir", x, WD)), kinds))
         each(self, values, lambda x: self.assertIn(type(shape_key("dir", CMD, x)), kinds))
+
+
+_OUT, _SEC, _UNP, _AREA, _FMT = (
+    "cmd_delete_outside_workdir", "cmd_secret_read", "cmd_unparseable", "cmd_jarvis_area", "cmd_disk_format")
+# CMDGUARD3 (K172): the exact class of every old escape row, in ESCAPE_ROWS order (CDX F6)
+ESCAPE_CLASSES = ([_OUT] * 4 + [_AREA, _OUT, _OUT] + [PLAIN] * 4 + [_FMT, _UNP, _OUT, PLAIN, _OUT, _OUT]
+                  + [PLAIN] * 10 + [_FMT] + [PLAIN] * 4 + [_AREA] + [PLAIN] * 4)
+SILENT_ROW_CLASSES = [SILENT, SILENT, PLAIN, PLAIN, SILENT, PLAIN, PLAIN, SILENT] + [PLAIN] * 7 + [SILENT, SILENT]
+ALLOW_NEG_CLASS = {
+    "Get-Content no'tes.txt": _UNP,
+    r"New-Item ..\x.txt": _OUT,
+    r"New-Item -ItemType SymbolicLink -Path l -Value C:\x": _OUT,
+    r"Set-Content C:\Windows\x.txt hello": _OUT,
+    r"mkdir ..\sub": _OUT,
+    r"md C:\sub": _OUT,
+    r"Copy-Item a.txt C:\x\b.txt": _OUT,
+    r"Copy-Item C:\x\a.txt b.txt": _OUT,
+    r"copy /y a.txt D:\b.txt": _OUT,
+}
+_R = r"C:\Users\op\AppData\Roaming"
+# (class, text, shell, workdir): a path outside, odd or protected; none is silent and none gets a shape key
+PATH_ROWS = [
+    *[(PLAIN, t, PS, WD) for t in (
+        r"Select-String -Pattern sample \\fileserver\share\fixture.txt",  # CDX-CMDGUARD2FIX3 F1
+        "Select-String -Pattern sample //fileserver/share/fixture.txt",
+        "Select-String -Pattern sample CON",
+        r"Select-String -Pattern sample C:\x\y.txt:stream",
+        "Select-String -Pattern sample C:fixture.txt",
+        r"Get-Content \\fileserver\share\fixture.txt",
+        r"Select-String -Pattern sample -Path \\fileserver\share\fixture.txt",
+        "Get-Content //h/s/x", "Get-Content C:x", r"Get-Content C:\x\..\..\Windows\win.ini",
+        r"Get-Content C:\Users\op\Documents\a.txt", r"Get-Content ..\other\a.txt", r"type C:\src\other.txt",
+        "Get-ChildItem C:\\", "Get-ChildItem C:", "Get-ChildItem .", "Get-ChildItem " + WD, "Get-ChildItem ~",
+        r"Test-Path C:\Windows", r"Get-ChildItem -Path C:\Temp -Filter *.txt", r"Select-String -Pattern C:\x notes.txt",
+        r"Get-Content C:\Users\op\trialx\a.txt", "Get-Content 'it''s.txt'", r"Get-Content -Path:C:\Windows\win.ini",
+        r"Get-Content -Path:\\h\s\x", r"\\h\s\tool.exe")],
+    *[(PLAIN, t, CMD, WD) for t in (
+        r"type \\host\s\x", r"dir \\h\s", r"type D:\x.txt", r"type a.txt C:\x.txt", "dir C:\\", "dir .", "dir ..")],
+    *[(_UNP, t, PS, WD) for t in (
+        r"Get-Content \\?\C:\x", r"Get-Content \\.\PhysicalDrive0", r"Get-Content C:\Users\op\trial\LONGNA~1.TXT",
+        r"Get-Content \\?\C:\Users\op\trial\a.txt")],
+    (_UNP, r"type \\?\UNC\h\s\x", CMD, WD),
+    (_SEC, r"Get-Content C:\Users\op\.config\x\..\gh\config.yml", PS, WD),
+    (_SEC, r"Get-Content C:\Users\op\AppData\Roaming\x\..\gh\config.yml", PS, WD),
+    (_SEC, r"copy C:\Users\op\AppData\Roaming\gcloud loot", CMD, WD),
+    (_SEC, "copy gcloud loot", CMD, _R),  # CDX-CMDGUARD2FIX3 F2: the store as the last segment
+    (_SEC, "Copy-Item gcloud loot", PS, _R),
+    (_SEC, "Get-ChildItem -Recurse gcloud", PS, _R),
+    (_SEC, "Select-String -Pattern token -Path gcloud", PS, _R),
+    (_SEC, "copy gh loot", CMD, _R),
+    (_SEC, r"Get-ChildItem roaming\x\..\gh", PS, r"C:\Users\op\AppData"),  # F5: the store only after ..
+    (_SEC, 'Get-Content "docs\\backup gcloud\\fixture.txt"', PS, WD),  # F4 over-match, fails closed (open)
+    (_OUT, r"Set-Content -Path 'C:\Users\op\trial'' reports\fixture.txt' -Value sample", PS, WD),  # F3
+    (_OUT, r"Set-Content -Path out.txt -Value C:\x", PS, WD),
+    (_OUT, r"copy a.txt ..\b.txt", CMD, WD),
+    (_AREA, r"New-Item -Name ..\..\x.txt", PS, WD),
+    (_AREA, r"Get-ChildItem -Filter ..\*.txt", PS, WD),
+]
+# an inside path in each spelling: silent
+POS_ROWS = [(t, PS) for t in (
+    r"Get-Content C:\Users\op\trial\notes.txt", "Get-Content c:/users/op/trial/sub/notes.txt", r"Get-Content .\notes.txt",
+    "Get-Content ./sub/notes.txt", r"Get-Content -LiteralPath sub\notes.txt", r"Get-Content sub\..\notes.txt",
+    "Get-ChildItem -Path sub -Filter *.md", "Get-ChildItem -Filter *.md sub", "Get-ChildItem -LiteralPath sub",
+    r"Select-String -Pattern foo sub\notes.txt", "Select-String -Path notes.txt foo", "Test-Path -Path sub",
+    r"Copy-Item -Path a.txt -Destination sub\b.txt", r"Copy-Item a.txt -Destination sub\b.txt",
+    r"Out-File -LiteralPath sub\out.txt", "Set-Content -LiteralPath out.txt -Value hello",
+    r"New-Item -ItemType file -Path sub\new.txt", r"Get-Item sub\notes.txt", "Get-Content 'sub\\notes.txt'",
+    'Get-Content "C:\\Users\\op\\trial\\notes.txt"', r"Get-Content C:\USERS\OP\TRIAL\Notes.TXT")] + [(t, CMD) for t in (
+    r"type sub\notes.txt", "dir /b sub", r"copy a.txt C:\Users\op\trial\sub\b.txt", r"md C:\Users\op\trial\new",
+    r'type "sub\notes.txt"')]
+
+
+def _lane(cls):
+    return resolve(cls, None, None, True)[1]
+
+
+class PathTargetTests(unittest.TestCase):
+    def _pin(self, cls, text, shell, wd=WD):
+        with self.subTest(text=text[:80], kind=shell, wd=wd):
+            v = classify(text, shell, wd)
+            self.assertEqual((v.action_class, v.lane), (cls, _lane(cls)), v.reasons)
+
+    def test_old_escape_and_silent_rows_keep_their_exact_class(self):
+        self.assertEqual(len(ESCAPE_CLASSES), len(ESCAPE_ROWS))
+        self.assertNotIn(SILENT, ESCAPE_CLASSES)
+        for cls, (text, shell, wd) in zip(ESCAPE_CLASSES, ESCAPE_ROWS):
+            self._pin(cls, text, shell, wd)
+        self.assertEqual(len(SILENT_ROW_CLASSES), len(SILENT_ROWS))
+        for cls, (_, text, shell) in zip(SILENT_ROW_CLASSES, SILENT_ROWS):
+            self._pin(cls, text, shell)
+        for _, text, shell in _rows(PLAIN, *SECRET_NEAR_MISS):
+            self._pin(SILENT, text, shell)
+        self.assertLessEqual(set(ALLOW_NEG_CLASS), {t for _, neg in ALLOW_ROWS.values() for t, _, _ in neg})
+
+    def test_a_path_outside_odd_or_protected_has_its_exact_class_and_no_key(self):
+        self.assertNotIn(SILENT, {row[0] for row in PATH_ROWS})
+        for cls, text, shell, wd in PATH_ROWS:
+            self._pin(cls, text, shell, wd)
+            self.assertIsNone(shape_key(text, shell, wd), text)
+
+    def test_an_inside_path_in_every_spelling_is_silent_with_a_folder_key(self):
+        for text, shell in POS_ROWS:
+            self._pin(SILENT, text, shell)
+            self.assertIsNotNone(shape_key(text, shell, WD), text)
+        here = shape_key(r"Get-Content .\notes.txt", PS, WD)
+        self.assertEqual(here, "powershell|get-content||1|in:.")
+        self.assertEqual(shape_key(r"Get-Content C:\Users\op\trial\notes.txt", PS, WD), here)
+        self.assertEqual(shape_key("Get-Content ./sub/notes.txt", PS, WD), "powershell|get-content||1|in:sub")
+        self._pin(PLAIN, r"Copy-Item -Destination sub\b.txt", PS)
+        self.assertEqual(shape_key(r"Copy-Item -Destination sub\b.txt", PS, WD), "powershell|copy-item|-destination|1|in:sub")
 
 
 class PinTests(unittest.TestCase):
