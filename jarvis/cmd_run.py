@@ -4,11 +4,14 @@ Runs ONE already-classified command and returns a typed ``Result``; ``run``
 never raises. The caller passes only commands CMDGUARD1 cleared: this module
 does not decide forbidden/card, it only keeps the run inside its limits:
 
-  - ``shell=False``, the exe an absolute System32 path: PowerShell gets the list
+  - ``shell=False``, the exe an absolute path under the system folder the OS
+    reports (GetSystemDirectoryW; the environment is not trusted, a missing exe
+    is refused ``no_system_exe``): PowerShell gets the list
     argv ``[powershell, -NoProfile, -NonInteractive, -Command, text]`` (its
     parser undoes the list quoting); cmd gets ONE raw line
-    ``"<cmd.exe>" /d /s /c "<text>"`` so the text reaches cmd verbatim (/s strips
-    only the outer quotes, /d skips the AutoRun registry command); cmd text with
+    ``"<cmd.exe>" /d /v:off /s /c "<text>"`` so the text reaches cmd verbatim (/s
+    strips only the outer quotes, /d skips the AutoRun registry command, /v:off
+    keeps !VAR! literal); cmd text with
     CR or LF, or a cmd line over 8191 UTF-16 units, is refused ``bad_command``;
   - the cwd is ``workdir``, an existing absolute local folder (never UNC or a
     device path, which is refused before the file system is asked);
@@ -52,6 +55,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _SHELLS = ("powershell", "cmd")
 #: cmd.exe refuses a longer command line ("The command line is too long."), counted in UTF-16 units.
 _CMD_MAX_LINE = 8191
+_MAX_PATH = 260
 #: ERROR_ACCESS_DENIED and ERROR_ELEVATION_REQUIRED as a process exit code.
 _ADMIN_EXITS = (5, 740)
 #: PowerShell backtick and cmd caret escapes vanish before the shell reads the word.
@@ -84,21 +88,32 @@ def _refused(code: str) -> Result:
     return Result(None, "", "", False, False, code)
 
 
-def _system32() -> PureWindowsPath:
-    root = PureWindowsPath(os.environ.get("SystemRoot") or "")
-    if not root.is_absolute() or root.drive.startswith("\\"):
-        root = PureWindowsPath(r"C:\Windows")
-    return root / "System32"
+def _os_system_dir() -> tuple[int, str]:
+    buf = ctypes.create_unicode_buffer(_MAX_PATH)
+    return ctypes.WinDLL("kernel32").GetSystemDirectoryW(buf, _MAX_PATH), buf.value
+
+
+def _system_exe(*parts: str) -> PureWindowsPath:
+    """An exe under the folder the OS reports; the SystemRoot environment variable is not trusted."""
+    size, folder = _os_system_dir()
+    root = PureWindowsPath(folder)
+    if not 0 < size < _MAX_PATH or not root.is_absolute() or root.drive.startswith("\\"):
+        raise _Refused("no_system_dir")
+    exe = root.joinpath(*parts)
+    if not os.path.isfile(exe):
+        raise _Refused("no_system_exe")
+    return exe
 
 
 def _argv(shell_kind: str, text: str) -> list[str] | str:
     if shell_kind == "powershell":
-        exe = _system32() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        exe = _system_exe("WindowsPowerShell", "v1.0", "powershell.exe")
         return [str(exe), "-NoProfile", "-NonInteractive", "-Command", text]
     if "\r" in text or "\n" in text:
         raise _Refused("bad_command")  # cmd runs only the first line and drops CR: not verbatim
     # Raw line, not a list: cmd does not undo list2cmdline's backslash-quote escapes.
-    line = f'"{_system32() / "cmd.exe"}" /d /s /c "{text}"'
+    # /v:off: a DelayedExpansion registry default must not expand !VAR! in the text.
+    line = f'"{_system_exe("cmd.exe")}" /d /v:off /s /c "{text}"'
     if len(line.encode("utf-16-le")) // 2 > _CMD_MAX_LINE:
         raise _Refused("bad_command")  # over cmd's 8191-unit command line
     return line
@@ -210,16 +225,25 @@ def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
               and not owned.job_is_inheritable() and _resume(handle))
     except Exception:  # noqa: BLE001 - any fault before the resume leaves an unverified child
         ok = False
+    except BaseException:  # KeyboardInterrupt and kin: kill the unverified child, then re-raise
+        _discard(popen, k32, job)
+        raise
     if not ok:
-        # Each step on its own: a failing kill must not keep the job open or the pipes unread.
-        with contextlib.suppress(Exception):
-            popen.kill()
-        with contextlib.suppress(Exception):
-            k32.CloseHandle(wintypes.HANDLE(job))
-        with contextlib.suppress(Exception):
-            popen.communicate(timeout=_GRACE_S)
+        _discard(popen, k32, job)
         raise _Refused("ownership_failed")  # unverified child: killed, never resumed
     return _OwnedChild(popen, int(job))
+
+
+def _discard(popen: subprocess.Popen, k32: Any, job: int) -> None:
+    from ctypes import wintypes
+
+    # Each step on its own: a failing kill must not keep the job open or the pipes unread.
+    with contextlib.suppress(Exception):
+        popen.kill()
+    with contextlib.suppress(Exception):
+        k32.CloseHandle(wintypes.HANDLE(job))
+    with contextlib.suppress(Exception):
+        popen.communicate(timeout=_GRACE_S)
 
 
 def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_timeout_s: Any,

@@ -62,29 +62,81 @@ class Base(unittest.TestCase):
         self.assertEqual(spawn.calls, [])
 
 
+def plant_exes(folder):
+    """A fake system folder holding empty cmd.exe and powershell.exe files."""
+    for parts in (("cmd.exe",), ("WindowsPowerShell", "v1.0", "powershell.exe")):
+        exe = folder.joinpath(*parts)
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"")
+
+
 class ArgvTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.sys = Path(self.dir) / "Sys32"  # the OS answer is faked: argv is exact on any machine
+        plant_exes(self.sys)
+        patcher = mock.patch.object(cmd_run, "_os_system_dir", return_value=(len(str(self.sys)), str(self.sys)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_powershell_argv_is_a_list_with_the_text_last(self):
-        with mock.patch.dict(os.environ, {"SystemRoot": "D:\\Win"}):
-            result, spawn = self.run_fake("Get-ChildItem | Select -First 1")
-        exe = "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        result, spawn = self.run_fake("Get-ChildItem | Select -First 1")
+        exe = str(self.sys / "WindowsPowerShell" / "v1.0" / "powershell.exe")
         self.assertEqual(spawn.calls, [([exe, *PS_TAIL, "Get-ChildItem | Select -First 1"], self.dir)])
         self.assertIsNone(result.refused_reason)
 
     def test_cmd_argv(self):
-        with mock.patch.dict(os.environ, {"SystemRoot": "D:\\Win"}):
-            _, spawn = self.run_fake("dir & echo x", "cmd")
-        self.assertEqual(spawn.calls, [('"D:\\Win\\System32\\cmd.exe" /d /s /c "dir & echo x"', self.dir)])
+        _, spawn = self.run_fake("dir & echo x", "cmd")
+        self.assertEqual(spawn.calls, [(f'"{self.sys / "cmd.exe"}" /d /v:off /s /c "dir & echo x"', self.dir)])
 
-    def test_untrusted_system_root_falls_back_to_c_windows(self):
-        for root in ("\\\\evil\\share", "Windows", "", "\\\\?\\D:\\Win"):
-            with self.subTest(root=root), mock.patch.dict(os.environ, {"SystemRoot": root}):
-                _, spawn = self.run_fake("echo x", "cmd")
-                self.assertTrue(spawn.calls[0][0].startswith('"C:\\Windows\\System32\\cmd.exe" /d /s /c '))
+    def test_cmd_switches_are_d_then_v_off_before_s_c(self):
+        _, spawn = self.run_fake("echo !x!", "cmd")
+        exe, switches = spawn.calls[0][0].split('" ', 1)
+        self.assertEqual(switches, '/d /v:off /s /c "echo !x!"')
 
     def test_cwd_is_the_workdir_and_pathlike_is_accepted(self):
         _, spawn = self.run_fake(workdir=Path(self.dir))
         self.assertEqual(spawn.calls[0][1], self.dir)
         self.assertIs(type(spawn.calls[0][1]), str)
+
+
+class SystemDirTest(Base):
+    """The shell exe comes from the folder the OS reports, never from the SystemRoot environment variable."""
+
+    def test_a_planted_system_root_is_never_launched(self):
+        if os.name != "nt":
+            return  # GetSystemDirectoryW exists only on Windows; the module refuses elsewhere
+        import ctypes
+        buf = ctypes.create_unicode_buffer(260)
+        ctypes.WinDLL("kernel32").GetSystemDirectoryW(buf, 260)
+        real = buf.value.lower()
+        planted = Path(self.dir) / "Root"
+        plant_exes(planted / "System32")
+        for root in (str(planted), "\\\\evil\\share", "Windows", "", "\\\\?\\D:\\Win"):
+            for kind in ("cmd", "powershell"):
+                with self.subTest(root=root, kind=kind), mock.patch.dict(os.environ, {"SystemRoot": root}):
+                    _, spawn = self.run_fake("echo x", kind)
+                    argv = spawn.calls[0][0]
+                    exe = (argv[1:].split('"', 1)[0] if kind == "cmd" else argv[0]).lower()
+                    self.assertTrue(exe.startswith(real + "\\"), exe)
+                    self.assertNotIn(str(planted).lower(), str(argv).lower())
+
+    def test_a_bad_os_answer_or_missing_exe_is_a_typed_refusal(self):
+        cases = [((0, self.dir), "no_system_dir"), ((260, self.dir), "no_system_dir"),
+                 ((300, self.dir), "no_system_dir"), ((5, "Win32"), "no_system_dir"),
+                 ((20, "\\\\?\\" + self.dir), "no_system_dir"), ((len(self.dir), self.dir), "no_system_exe")]
+        for answer, code in cases:
+            for kind in ("cmd", "powershell"):
+                with self.subTest(answer=answer, kind=kind), \
+                        mock.patch.object(cmd_run, "_os_system_dir", return_value=answer):
+                    self.assert_refused(*self.run_fake("echo x", kind), code)
+
+        def check(part):
+            with mock.patch.object(cmd_run, "_os_system_dir", return_value=(len(part), part)):
+                result, spawn = self.run_fake("echo x", "cmd")
+            self.assertIn(result.refused_reason, ("no_system_dir", "no_system_exe"))
+            self.assertEqual(spawn.calls, [])
+        each(self, HOSTILE_PATH_PARTS, check)
 
 
 class InputContractTest(Base):
@@ -353,6 +405,24 @@ class OwnershipTest(Base):
                 if "resume" not in case:
                     resume.assert_not_called()
 
+    def test_interrupt_during_job_assign_kills_the_child_and_is_reraised(self):
+        kernel = self._kernel()
+        view = mock.Mock(**{"contained.return_value": True, "job_is_inheritable.return_value": False})
+        with mock.patch.object(owned_process, "ownership_is_available", return_value=True), \
+                mock.patch.object(owned_process, "_kernel32", kernel), \
+                mock.patch.object(owned_process, "OwnedProcess", return_value=view), \
+                mock.patch.object(owned_process, "_assign_to_job", side_effect=KeyboardInterrupt), \
+                mock.patch.object(cmd_run, "_resume", return_value=True) as resume, \
+                mock.patch.object(cmd_run.subprocess, "Popen") as popen:
+            child = popen.return_value
+            child.configure_mock(pid=1, _handle=5)
+            with self.assertRaises(KeyboardInterrupt):
+                cmd_run.run("echo x", "cmd", self.dir)
+        child.kill.assert_called_once()
+        self.assertIn(77, [c.args[0].value for c in kernel.CloseHandle.call_args_list])  # the job is closed
+        child.communicate.assert_called_once()
+        resume.assert_not_called()  # an unassigned child is never resumed
+
     def test_popen_gets_the_raw_cmd_line_shell_false_cwd_and_suspended(self):
         kernel = self._kernel()
         with mock.patch.object(owned_process, "ownership_is_available", return_value=True), \
@@ -361,7 +431,7 @@ class OwnershipTest(Base):
             result = cmd_run.run("echo x", "cmd", self.dir)
         self.assertEqual(result.refused_reason, "spawn_failed")
         (argv,), kw = popen.call_args
-        self.assertEqual(argv, f'"{cmd_run._system32() / "cmd.exe"}" /d /s /c "echo x"')
+        self.assertEqual(argv, f'"{cmd_run._system_exe("cmd.exe")}" /d /v:off /s /c "echo x"')
         self.assertIs(kw["shell"], False)
         self.assertEqual(kw["cwd"], self.dir)
         self.assertTrue(kw["creationflags"] & owned_process._CREATE_SUSPENDED)
@@ -410,7 +480,7 @@ def units(text):
 
 
 class CmdLineTest(Base):
-    """cmd gets one raw line "<cmd.exe>" /d /s /c "<text>", never list2cmdline's backslash-quote escapes."""
+    """cmd gets one raw line "<cmd.exe>" /d /v:off /s /c "<text>", never list2cmdline's backslash-quote escapes."""
 
     def setUp(self):
         super().setUp()
@@ -424,7 +494,7 @@ class CmdLineTest(Base):
                 self.assertIsNone(result.refused_reason)
 
     def test_autorun_is_skipped_and_only_outer_quotes_are_stripped(self):
-        self.assertTrue(self.prefix.endswith('cmd.exe" /d /s /c "'))
+        self.assertTrue(self.prefix.endswith('cmd.exe" /d /v:off /s /c "'))
 
     def test_line_breaks_are_refused(self):
         for text in ("echo a\necho b", "echo a\r", "echo a\r\necho b", "\n"):
