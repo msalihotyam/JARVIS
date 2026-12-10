@@ -45,8 +45,14 @@ WAITING = "waiting for a free test worker token"
 def write_atomic(path: Path, text: str) -> None:
     """A pool reader sees the old file or the new one, never a truncated one (temp + os.replace).
 
-    TRAINFLAKE1-PMEMFIX: not tp._cas from this thread; on POSIX its lockf lock is per process, so it does not
-    keep out a waiter thread of the same process, which could read the file mid-rewrite ("" = all free)."""
+    TRAINFLAKE1-PMEMFIX: not tp._cas from this thread on POSIX; its lockf lock is per process, so it does not
+    keep out a waiter thread of the same process, which could read the file mid-rewrite ("" = all free).
+    TRAINFLAKE1-PMEMFIX2: on Windows os.replace makes the waiter's own open of the file (tp._cas) fail with
+    PermissionError, so rewrite in place through tp._cas there; msvcrt.locking is per handle and keeps the
+    waiter thread out until the new text is whole."""
+    if os.name == "nt":
+        tp._cas(path, lambda _old: (None, text))
+        return
     tmp = path.with_name(f"{path.name}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     deadline = time.monotonic() + 10
@@ -129,12 +135,28 @@ class PoolTest(unittest.TestCase):
         pool.release()
         self.assertEqual(self.held(), {str(other.pid): 3})
 
+    def test_rewrite_never_swaps_the_file_under_an_open_reader(self):
+        """TRAINFLAKE1-PMEMFIX2: Windows rewrites in place (no os.replace, so a reader's open never fails);
+        POSIX swaps in a whole new file (the reader keeps the old one, never a half-written one)."""
+        path = self.dir / "pool.json"
+        write_atomic(path, json.dumps({"1": 2}))
+        fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))  # a pool reader's handle, as in tp._cas
+        try:
+            write_atomic(path, json.dumps({"1": 1}))
+            os.lseek(fd, 0, os.SEEK_SET)
+            seen = json.loads(os.read(fd, 1 << 16).decode("utf-8"))
+        finally:
+            os.close(fd)
+        self.assertEqual(seen, {"1": 1} if os.name == "nt" else {"1": 2})
+        self.assertEqual(self.held(), {"1": 1})
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["pool.json"])  # no temp left behind
+
     def test_waits_in_the_foreground_until_a_token_is_free(self):
         other = self.other_run()
         write_atomic(self.dir / "pool.json", json.dumps({str(other.pid): 2}))
         pool, out, got = self.pool(2), Out(), []
         with contextlib.redirect_stdout(out):
-            waiter = threading.Thread(target=lambda: got.append(pool.acquire(2)))
+            waiter = threading.Thread(target=lambda: got.append(pool.acquire(2)), daemon=True)
             waiter.start()
             # TRAINFLAKE1-PMEM: wait for the waiting line, not a fixed sleep
             self.assertTrue(out.waiting.wait(10), out.getvalue())
@@ -150,7 +172,7 @@ class PoolTest(unittest.TestCase):
         write_atomic(self.dir / "pool.json", json.dumps({str(other.pid): 3, "garbage": 1}))
         pool, out = self.pool(3), Out()
         got = []
-        waiter = threading.Thread(target=lambda: got.append(pool.acquire(3)))
+        waiter = threading.Thread(target=lambda: got.append(pool.acquire(3)), daemon=True)
         with contextlib.redirect_stdout(out):
             waiter.start()
             self.assertTrue(out.waiting.wait(10), out.getvalue())  # TRAINFLAKE1-PMEMFIX: not a fixed sleep
