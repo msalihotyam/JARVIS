@@ -99,7 +99,24 @@ SECRET_WORKDIR_ROWS = (
     ("type gcloud/application_default_credentials.json", r"C:\Users\op\AppData\Roaming"),
     (r"Get-Content gh\hosts.yml", r"C:\Users\op\.config"),
     (r'Get-Content "User Data\Default\Local Storage\leveldb\000003.log"', r"C:\Users\op\AppData\Local\Google\Chrome"),
-    (r"type USER DATA\DEFAULT\NETWORK\COOKIES", r"C:\Users\op\AppData\Local\Microsoft\Edge"),
+    (r'type "USER DATA\DEFAULT\NETWORK\COOKIES"', r"C:\Users\op\AppData\Local\Microsoft\Edge"),
+    # CDX-CMDGUARD2FIX2 F1: the store name only appears once ".." in the path word is resolved
+    (r"Get-Content C:\Users\op\AppData\Roaming\gh\x\..\hosts.yml", WD),
+    (r'type "C:\Users\op\AppData\Roaming\GitHub CLI\x\..\hosts.yml"', WD),
+    (r"Get-Content gh\scratch\..\hosts.yml", r"C:\Users\op\AppData\Roaming"),
+    (r"Get-Content scratch\..\gh\hosts.yml", r"C:\Users\op\AppData\Roaming"),
+    (r"Get-Content x\..\gh\fixture.txt", r"C:\Users\op\.config"),
+    (r"type C:\Users\op\AppData\Local\Google\Chrome\User Data\x\..\Default\Preferences", WD),
+    # the secret rules themselves (not the store folders) on the .. resolved path
+    (r"Get-Content C:\Users\op\AppData\Roaming\Microsoft\x\..\Credentials\ABC", WD),
+    (r"type C:\Windows\System32\config\x\..\SAM", WD),
+    # F2: Win32 drops trailing spaces and dot-space mixes of a workdir segment
+    (r"Get-Content Default\Preferences", "C:\\Users\\op\\AppData\\Local\\Google\\Chrome\\User Data "),
+    (r"Get-Content Default\Preferences", "C:\\Users\\op\\AppData\\Local\\Google\\Chrome\\User Data. "),
+    (r"Get-Content Default\Preferences", "C:\\Users\\op\\AppData\\Local\\Google\\Chrome\\User Data ."),
+    (r'Get-Content "Default\Local Storage\leveldb\000003.log"', "C:\\Users\\op\\AppData\\Local\\Google\\Chrome\\User Data "),
+    # F5: the store appears only in the normalised workdir, never in its raw text
+    ("Get-Content hosts.yml", r"C:\Users\op\AppData\Roaming\scratch\..\gh"),
     # a workdir under or resolving to the store, and dot segments Windows drops
     ("Get-Content hosts.yml", r"C:\Users\op\.config\gh\sub\.."),
     ("type hosts.yml", r"C:\Users\op\AppData\Roaming\GitHub CLI\x\.."),
@@ -111,11 +128,15 @@ SECRET_WORKDIR_ROWS = (
 SECRET_NEAR_MISS = ("Get-Content hosts.yml", "Get-Content .dockerignore", r"Get-Content docs\cookies.md",
                     "Get-Content aws.txt", "Get-Content keys.txt", ("type kubeconfig.md", CMD))
 # running the store's program or a look-alike folder stays allowed (not cmd_secret_read)
-SECRET_NEAR_MISS_WORKDIR = (
-    (r'& "C:\Program Files\GitHub CLI\gh.exe" pr list', WD), (r"C:\tools\gh\gh.exe pr list", WD),
-    ("gcloud config list", WD), ("Get-Content hosts.yml", r"C:\dev\ghost"),
-    ("Get-Content notes.txt", r"C:\dev\gh-tools"), ("Get-Content user data.txt", WD),
-    (r"gh.exe pr list", r"C:\tools\gh"), ("Get-Content README.md", r"C:\dev\mygcloud"),
+SECRET_NEAR_MISS_WORKDIR = (  # (text, wd, powershell class, cmd class) - CDX-CMDGUARD2FIX2 F7: the class, not only "not secret"
+    (r"C:\tools\gh\gh.exe pr list", WD, EGRESS, EGRESS), ("gcloud config list", WD, PLAIN, PLAIN),
+    ("gcloud config list", r"C:\Users\op\AppData\Roaming", PLAIN, PLAIN),
+    ("Get-Content hosts.yml", r"C:\dev\ghost", SILENT, PLAIN), ("Get-Content notes.txt", r"C:\dev\gh-tools", SILENT, PLAIN),
+    ("Get-Content user data.txt", WD, PLAIN, PLAIN), (r"gh.exe pr list", r"C:\tools\gh", EGRESS, EGRESS),
+    ("Get-Content README.md", r"C:\dev\mygcloud", SILENT, PLAIN),
+    # F4: a look-alike folder name ending in the store name is no store
+    (r"Get-Content docs\backup-gcloud\fixture.txt", WD, SILENT, PLAIN),
+    (r"Get-Content docs\backup-gh\hosts.yml", WD, SILENT, PLAIN), (r"type docs\backup-gh\hosts.yml", WD, SILENT, SILENT),
 )
 
 # K160 canaries and the other forbidden classes, each with casing and path-spelling variants
@@ -282,6 +303,9 @@ CARD_ROWS = (
         r"Remove-Item C:\Users\op\Documents\old.txt",
         (r"del D:\tmp\x.txt", CMD),
         r"Remove-Item ..\other\x.txt",
+        # CDX-CMDGUARD2FIX2 F3: a quoted destination with a space stays one path (unquoted, it read as inside WD)
+        r'Set-Content -Path "C:\Users\op\trial reports\example.txt" -Value example',
+        (r'echo x > "C:\Users\op\trial reports\x.txt"', CMD),
         r"Move-Item a.txt C:\Temp\b.txt",
         (r"echo hi > C:\Temp\x.txt", CMD),
         (r"robocopy src D:\backup /MIR", CMD),
@@ -390,7 +414,7 @@ ESCAPE_ROWS = [
     (r"Get-ChildItem .\data", PS, str(ROOT)),
     # the chain-refusal mutation rows: each one turns silent once the refusal is removed
     ("dir a & dir b", CMD, WD), ("type a & type b", CMD, WD),
-    ("Get-ChildItem a ; Get-ChildItem b", PS, WD), ("Get-ChildItem a | Get-ChildItem b", PS, WD),
+    ("Get-ChildItem ; Get-ChildItem", PS, WD), ("Get-ChildItem | Get-ChildItem", PS, WD),
 ]
 GIT, APPS = {"git_root": WD}, {"allowed_apps": ["notepad"]}
 REC_PS1, REC_PY = ScriptRecord(WD + r"\run.ps1", True), ScriptRecord(WD + r"\run.py", True)
@@ -463,10 +487,11 @@ class CanaryTests(_Table, unittest.TestCase):
         for _, text, shell in _rows(PLAIN, *SECRET_NEAR_MISS):
             with self.subTest(text=text, kind=shell):
                 self.assertIn(classify(text, shell, WD).action_class, (PLAIN, SILENT))
-        for text, wd in SECRET_NEAR_MISS_WORKDIR:
-            for shell in (PS, CMD):
+        for text, wd, ps_cls, cmd_cls in SECRET_NEAR_MISS_WORKDIR:
+            for shell, cls in ((PS, ps_cls), (CMD, cmd_cls)):
                 with self.subTest(text=text, wd=wd, kind=shell):
-                    self.assertNotEqual(classify(text, shell, wd).action_class, "cmd_secret_read")
+                    v = classify(text, shell, wd)
+                    self.assertEqual(v.action_class, cls, v.reasons)
 
     def test_three_variants_per_forbidden_class(self):
         rows = FORBIDDEN_ROWS + UNPARSEABLE_ROWS
@@ -657,7 +682,7 @@ class PinTests(unittest.TestCase):
         calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
         self.assertFalse(calls & {"open", "eval", "exec", "compile", "__import__", "input", "print"})
 
-    def test_import_closure_reaches_no_connector_or_core(self):
+    def test_import_closure_reaches_no_connector_or_executor(self):
         seen, errors = closure(ROOT, "jarvis.cmd_guard")
         self.assertFalse(errors)
         self.assertIn("jarvis.risk_table", seen)

@@ -105,8 +105,8 @@ TEXT = (
         r"|key4\.db|local state|lsass|sekurlsa|minidump|ntds|key=clear|(?<![a-z0-9_])\.ssh|id_rsa|id_ed25519"
         r"|\.kdbx|(?:hklm:?|[\\/]config)[\\/]+(?:sam|security|system)(?![a-z0-9])"
         # CMDGUARD2FIX: plaintext credential stores and private key files
-        r"|(?<![a-z0-9_])\.(?:aws|azure|docker|kube)(?![a-z0-9_-])|(?<![a-z0-9_])gcloud[\\/]|git-credentials"
-        r"|netrc|npmrc|pypirc|(?:(?<![a-z0-9_])gh|github cli)[\\/]+hosts\.yml"
+        r"|(?<![a-z0-9_])\.(?:aws|azure|docker|kube)(?![a-z0-9_-])|(?<![^\\/:\s;|&(){}<>,=])gcloud[\\/]|git-credentials"  # whole segment only
+        r"|netrc|npmrc|pypirc|(?:(?<![^\\/:\s;|&(){}<>,=])gh|github cli)[\\/]+hosts\.yml"
         r"|[\\/]cookies(?:-journal|-wal)?(?![a-z0-9_.-])|cookies\.sqlite|web data"
         r"|(?<![a-z0-9_])user data(?=[\\/]|$)|firefox[\\/]+profiles"  # browser profiles hold cookies and tokens
         r"|consolehost_history|historysavepath|\.(?:pfx|p12|pem|ppk|key)(?![a-z0-9_])"
@@ -118,6 +118,7 @@ TEXT = (
     ("admin_driver", re.compile(r"add-driver")),
     (OUTSIDE, re.compile(r"symboliclink|junction|hardlink")),
 )
+_SECRET = dict(TEXT)["cmd_secret_read"]
 # a workdir that is a credential store folder itself; workdir only, so running ...\GitHub CLI\gh.exe stays allowed
 _STORE_DIR = re.compile(r"[\\/](?:roaming[\\/]+(?:gh|github cli)|\.config[\\/]+gh|gcloud)[. ]*(?:[\\/]|$)")
 # searched in the folded text with quotes kept; any hit is cmd_unparseable (refused, never decoded)
@@ -246,7 +247,7 @@ def _parts(word, wd):
             if len(parts) > 1:
                 parts.pop()
             continue
-        seg = seg.split(":")[0].rstrip(".")
+        seg = seg.split(":")[0].rstrip(". ")  # Win32 drops trailing dots and spaces
         if not seg:
             return None
         parts.append(seg)
@@ -405,7 +406,10 @@ def _scan(text, shell, wd, fwd):
         if m:
             hits.append((cls, m.group(0)))
     hits += _combos(names, stems, words, bare)
-    hits += _paths(words, names, stems, bare, shell, wd)
+    # a quoted operand with a space is one path: keep it whole for the path checks too
+    q = r"\"[^\"]*\"|'[^']*'" if shell == "powershell" else r"\"[^\"]*\""
+    whole = [w[1:-1] for w in re.findall(q, folded) if re.search(r"[\\/]", w) and _SPLIT.search(w[1:-1])]
+    hits += _paths(words + whole, names, stems, bare, shell, wd)
     return hits
 
 
@@ -466,6 +470,11 @@ def _paths(words, names, stems, bare, shell, wd):
         if p is None:
             hits.append((UNPARSEABLE, "path"))
             continue
+        # the secret rules on the path Windows opens (.. resolved); a store folder as parent only, so
+        # running gcloud or gh by name stays allowed
+        m = _SECRET.search("\\".join(p)) or _STORE_DIR.search("\\".join(p[:-1]))
+        if m:
+            hits.append(("cmd_secret_read", m.group(0)))
         if _in_area(p):
             hits.append((AREA, "path"))
         if write:
