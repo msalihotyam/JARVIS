@@ -4184,9 +4184,10 @@ class TestN6LimitedHook(Base):
         self.assertEqual([p.split()[1] for p in refused], ["INT9"], self.pushes)
 
     def test_marked_t1_tick_claim_take_finish(self):
-        from tests.test_n6_limited_run import lr
+        from tests.test_n6_limited_run import lr, write_signed
         from tests.test_work_supervisor import _sit
         self.on()
+        write_signed(self.root / "build" / "n6")  # N6GATE2 (K183): N6's tick needs a signed record
         self.backlog({"id": "A", "tier": "T1", "n6": True})
         n6 = self.root / "build" / "n6"
         ports = lr.Ports(now=lambda: self.t, verify=lambda sha: True, tier=lambda s: "T1",
@@ -13749,11 +13750,11 @@ class TestN6ManagerLease(Base):
 
     def test_real_n6_tick_claims_against_a_lease_holding_conveyor(self):  # F1a / CDX F1
         from jarvis import n6_lease
-        from tests.test_n6_limited_run import _sit, lr
+        from tests.test_n6_limited_run import _sit, lr, write_signed
         n6 = self.path.parent
         self.backlog({"id": "A-1", "tier": "T1", "n6": True})
         n6.mkdir(parents=True, exist_ok=True)
-        (n6 / "LIMITED_ON").write_text("", encoding="utf-8")
+        write_signed(n6)  # N6GATE2 (K183): N6's tick needs a signed record
         ports = lr.Ports(now=lambda: self.t, verify=lambda sha: True, tier=lambda s: "T1",
                          situation=lambda sid: _sit(),
                          run=lambda sid, lease: lr.write_claim(n6, lease), ttl_s=900.0)

@@ -27,6 +27,16 @@ _spec.loader.exec_module(lr)
 
 TIERS = {"A-1": "T1", "B-2": "T2", "INT-3": "T1", "C-4": "T1"}
 T, HEALTHY = 5000.0, n6_sensors.Reading(16.0, 40.0, 50.0)  # injected clock and sensor
+SIGNOFF = "faz1-test"
+
+
+def write_signed(n6, sid=SIGNOFF):
+    """N6GATE2 (K183): a valid Faz 1 sign-off plus a LIMITED_ON record bound to it (temp root only)."""
+    (n6 / "signoff").mkdir(parents=True, exist_ok=True)
+    (n6 / "signoff" / f"{sid}.json").write_text(json.dumps(
+        {"id": sid, "decision": "K171", "signed_at": "2026-12-01T00:00:00Z"}), encoding="utf-8")
+    (n6 / "LIMITED_ON").write_text(json.dumps(
+        {"signoff_id": sid, "decision": "K171", "opened_at": "2026-12-02T00:00:00+00:00"}), encoding="utf-8")
 
 
 class LimitedRun(unittest.TestCase):
@@ -41,7 +51,7 @@ class LimitedRun(unittest.TestCase):
         self.status = "PASS"
 
     def on(self):
-        (self.n6 / "LIMITED_ON").write_text("", encoding="utf-8")
+        write_signed(self.n6)  # K183: LIMITED_ON needs a signed record
 
     def backlog(self, *items):
         n6_deps.enqueue(self.n6 / "deps.json", items)
@@ -72,6 +82,22 @@ class LimitedRun(unittest.TestCase):
         def boom(*a, **k):
             raise AssertionError("an N6 port was called with the switch off")
 
+        notes = lr.tick(self.root, lr.Ports(now=boom, verify=boom, tier=boom, situation=boom,
+                                            run=boom, ttl_s=600.0, page=boom, stop=boom))
+        self.assertEqual(notes, [])
+        self.assertEqual(sorted(p.name for p in self.n6.iterdir()), before)
+        self.assertEqual(self.states(), snap)
+
+    def test_bare_limited_on_file_means_zero_actions(self):  # N6GATE2 (K183)
+        self.backlog(n6_deps.Item("A-1"))
+        (self.n6 / "LIMITED_ON").write_text("on 2026-11-14 by orchestrator\n", encoding="utf-8")
+        before = sorted(p.name for p in self.n6.iterdir())
+        snap = self.states()
+
+        def boom(*a, **k):
+            raise AssertionError("an N6 port was called with an unsigned LIMITED_ON")
+
+        self.assertFalse(lr.switch_on(self.root))
         notes = lr.tick(self.root, lr.Ports(now=boom, verify=boom, tier=boom, situation=boom,
                                             run=boom, ttl_s=600.0, page=boom, stop=boom))
         self.assertEqual(notes, [])

@@ -133,8 +133,11 @@ class Drill:
 
     def switch(self, on: bool) -> None:
         flag = self.n6 / "LIMITED_ON"  # the temp copy's switch, never the live one
-        if on:
-            flag.write_text("", encoding="utf-8")
+        if on:  # N6GATE2 (K183): a signed record bound to a temp Faz 1 sign-off, never an empty file
+            (self.n6 / "signoff").mkdir(exist_ok=True)
+            lr._put(self.n6 / "signoff" / "drill.json",
+                    {"id": "drill", "decision": "K171", "signed_at": "2026-01-01T00:00:00Z"})
+            lr._put(flag, {"signoff_id": "drill", "decision": "K171", "opened_at": "2026-01-01T00:00:00Z"})
         else:
             flag.unlink(missing_ok=True)
         self.log("operator", f"fallback switch {'back to N6' if on else 'flipped to the conveyor'}")

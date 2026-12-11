@@ -60,7 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from jarvis import n6_deps, n6_kpi, n6_lease, n6_sensors, n6_stop  # noqa: E402
+from jarvis import n6_deps, n6_gate, n6_kpi, n6_lease, n6_sensors, n6_stop  # noqa: E402
 from jarvis.n6_breaker import BAD, GOOD  # noqa: E402
 from jarvis.work_planner import n6_next  # noqa: E402
 from jarvis.work_supervisor import DEFAULT_POLICY, Situation, n6_record_finish, supervise  # noqa: E402
@@ -119,7 +119,7 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
 
 def switch_on(root: Path | str) -> bool:
     root = Path(root)
-    return (root / "build" / "n6" / "LIMITED_ON").is_file() \
+    return n6_gate.limited_gate(root).on \
         and not (root / "build" / "conveyor" / "PAUSE").exists()
 
 

@@ -74,6 +74,13 @@ class FallbackDrillTests(unittest.TestCase):
         self.assertEqual(d.claims["S1"], 1)  # S1 is never re-claimed
         self.assertEqual((d.starts["S1"], len(d.started("S1"))), (1, 1))
 
+    def test_a_bare_limited_on_file_ticks_nothing(self):  # N6GATE2 (K183)
+        d = self.d
+        (d.n6 / "LIMITED_ON").write_text("on 2026-11-14 by orchestrator\n", encoding="utf-8")
+        self.assertEqual(d.tick(), [])
+        self.assertFalse((d.n6 / "claim.json").exists())
+        self.assertEqual(d.claims.get("S1", 0), 0)
+
     def test_b_two_managers_after_the_flip_one_wins(self):
         d = self.d
         d.switch(True)
