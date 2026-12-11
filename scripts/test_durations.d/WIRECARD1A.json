@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_card_grant.TestIssue": 1.0, "tests.test_card_grant.TestConsume": 1.0, "tests.test_card_grant.TestSettle": 1.0, "tests.test_card_grant.TestRebuild": 1.0, "tests.test_card_grant.TestHostile": 1.0, "tests.test_card_grant.TestGuards": 1.0}}
