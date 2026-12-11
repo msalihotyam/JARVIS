@@ -164,7 +164,7 @@ class PurityTests(unittest.TestCase):
 # row cannot pass by echoing the data. K160/K162/K163 command and app classes.
 _FORB = (RiskLevel.CRITICAL, Lane.FORBIDDEN)
 _CARD = (RiskLevel.HIGH, Lane.ALWAYS_CARD)
-SPEC_V3 = {
+SPEC_V4 = {
     "dora_scope": _FORB,
     "egress_send": _CARD,
     "irreversible_delete": _CARD,
@@ -181,7 +181,7 @@ SPEC_V3 = {
         ("cmd_delete_outside_workdir", "cmd_egress_post", "cmd_power", "cmd_uninstall", "admin_task",
          "app_taskmgr", "app_regedit_gui"), _CARD),
     "cmd_plain": (RiskLevel.MEDIUM, Lane.ALWAYS_CARD),  # CMDGUARD2: off the allowlist is a card
-    "cmd_silent_allow": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
+    "cmd_silent_allow": (RiskLevel.MEDIUM, Lane.ALWAYS_CARD),  # CMDGUARD4FIX (v4): shell text never silent
     "app_explorer": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
 }
 EXTRAS = (*LEVELS, *HOSTILE_RISK)
@@ -190,50 +190,54 @@ FLAGS = (True, False, *HOSTILE_FLAG)
 
 class CommandClassTests(unittest.TestCase):
     def test_version_and_rows(self):
-        self.assertEqual(TABLE_VERSION, 3)
+        self.assertEqual(TABLE_VERSION, 4)
         self.assertEqual(len(TABLE), 29)
-        self.assertEqual(dict(TABLE), SPEC_V3)  # RISKTABLE1 rows unchanged, new rows exact
+        self.assertEqual(dict(TABLE), SPEC_V4)  # RISKTABLE1 rows unchanged, new rows exact
 
     def test_every_class_resolves_to_its_lane(self):
-        for name, (risk, kind) in SPEC_V3.items():
+        for name, (risk, kind) in SPEC_V4.items():
             for flag in (True, False):
                 want = kind
                 if kind is Lane.SILENT_IN_ENVELOPE and not flag:
                     want = Lane.CARD_OUTSIDE_ENVELOPE
-                self.assertEqual(resolve(name, None, None, flag), (risk, want, 3), (name, flag))
+                self.assertEqual(resolve(name, None, None, flag), (risk, want, 4), (name, flag))
 
     def test_card_and_forbidden_rows_hold_at_every_input(self):
-        strict = {n: row for n, row in SPEC_V3.items() if row[1] is not Lane.SILENT_IN_ENVELOPE}
-        self.assertEqual(len(strict), 24)
+        strict = {n: row for n, row in SPEC_V4.items() if row[1] is not Lane.SILENT_IN_ENVELOPE}
+        self.assertEqual(len(strict), 25)
         self.assertEqual(set(strict), set(STRICT))
         for name, (base, kind) in strict.items():
             for m, c, flag in itertools.product(EXTRAS, EXTRAS, FLAGS):
                 risk, lane, version = resolve(name, m, c, flag)
                 self.assertIs(lane, kind, (name, m, c, flag))
                 self.assertGreaterEqual(risk, base, (name, m, c, flag))
-                if name != "cmd_plain":  # CMDGUARD2: the one MEDIUM card row
+                if name not in ("cmd_plain", "cmd_silent_allow"):  # the two MEDIUM card rows
                     self.assertGreaterEqual(risk, RiskLevel.HIGH, (name, m, c, flag))
-                self.assertEqual(version, 3)
+                self.assertEqual(version, 4)
 
     def test_envelope_classes_follow_the_max_rule(self):
-        for name in ("cmd_silent_allow", "app_explorer"):
-            self.assertEqual(resolve(name, None, RiskLevel.HIGH, True), (RiskLevel.HIGH, Lane.ALWAYS_CARD, 3))
-            self.assertEqual(resolve(name, RiskLevel.CRITICAL, None, True), (RiskLevel.CRITICAL, Lane.ALWAYS_CARD, 3))
+        for name in ("app_explorer",):
+            self.assertEqual(resolve(name, None, RiskLevel.HIGH, True), (RiskLevel.HIGH, Lane.ALWAYS_CARD, 4))
+            self.assertEqual(resolve(name, RiskLevel.CRITICAL, None, True), (RiskLevel.CRITICAL, Lane.ALWAYS_CARD, 4))
             self.assertEqual(resolve(name, None, RiskLevel.LOW, True), resolve(name, None, None, True))
             self.assertEqual(resolve(name, RiskLevel.LOW, RiskLevel.LOW, False),
-                             (RiskLevel.MEDIUM, Lane.CARD_OUTSIDE_ENVELOPE, 3))
+                             (RiskLevel.MEDIUM, Lane.CARD_OUTSIDE_ENVELOPE, 4))
             each(self, HOSTILE_RISK, lambda v, n=name: self.assertEqual(resolve(n, None, v, True), SHUT))
             each(self, HOSTILE_FLAG, lambda v, n=name: self.assertEqual(resolve(n, None, None, v), SHUT))
 
     def test_cmd_plain_is_a_card_even_in_the_envelope(self):
-        for flag in (True, False):
-            self.assertEqual(resolve("cmd_plain", None, None, flag), (RiskLevel.MEDIUM, Lane.ALWAYS_CARD, 3))
-        self.assertEqual(resolve("cmd_plain", None, RiskLevel.HIGH, True), (RiskLevel.HIGH, Lane.ALWAYS_CARD, 3))
+        for name in ("cmd_plain", "cmd_silent_allow"):
+            for flag in (True, False):
+                self.assertEqual(resolve(name, None, None, flag), (RiskLevel.MEDIUM, Lane.ALWAYS_CARD, 4))
+            self.assertEqual(resolve(name, None, RiskLevel.HIGH, True), (RiskLevel.HIGH, Lane.ALWAYS_CARD, 4))
 
     def test_no_class_classify_returns_is_silent_k184(self):
-        """K184: every class cmd_guard.classify can return (all but SILENT, K180) is never silent."""
+        """K184: every cmd_* class in TABLE and every class classify returns (SILENT included) is never silent."""
         from jarvis import cmd_guard
-        for name in (c for c in cmd_guard.ORDER if c != cmd_guard.SILENT):
+        names = {c for c in TABLE if c.startswith("cmd_")} | set(cmd_guard.ORDER)
+        self.assertLessEqual(names, set(TABLE))
+        for name in sorted(names):
+            self.assertIsNot(TABLE[name][1], Lane.SILENT_IN_ENVELOPE, name)
             for flag in (True, False):
                 self.assertNotEqual(resolve(name, None, None, flag)[1], Lane.SILENT_IN_ENVELOPE, (name, flag))
 
@@ -245,7 +249,7 @@ class CommandClassTests(unittest.TestCase):
         each(self, near, lambda v: self.assertEqual(resolve(v, None, None, True), SHUT))
 
     def test_class_ids_are_ascii_and_bounded(self):
-        for name in SPEC_V3:
+        for name in SPEC_V4:
             self.assertTrue(name.isascii(), name)
             self.assertTrue(risk_table._CLASS_ID.fullmatch(name), name)
 

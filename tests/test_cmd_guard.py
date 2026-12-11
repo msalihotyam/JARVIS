@@ -773,13 +773,13 @@ class PathTargetTests(unittest.TestCase):
 class PinTests(unittest.TestCase):
     def test_classes_exist_and_the_order_only_tightens(self):
         self.assertIs(resolve(PLAIN, None, None, True)[1], Lane.ALWAYS_CARD)
-        self.assertIs(resolve(SILENT, None, None, True)[1], Lane.SILENT_IN_ENVELOPE)
-        self.assertIs(resolve(SILENT, None, None, False)[1], Lane.CARD_OUTSIDE_ENVELOPE)
+        self.assertIs(resolve(SILENT, None, None, True)[1], Lane.ALWAYS_CARD)  # CMDGUARD4FIX F2 (K184)
+        self.assertIs(resolve(SILENT, None, None, False)[1], Lane.ALWAYS_CARD)
         self.assertEqual(len(set(ORDER)), len(ORDER))
         for i, cls in enumerate(ORDER):
             with self.subTest(cls=cls):
                 self.assertIn(cls, TABLE)
-                want = Lane.FORBIDDEN if i < 10 else Lane.SILENT_IN_ENVELOPE if cls == SILENT else Lane.ALWAYS_CARD
+                want = Lane.FORBIDDEN if i < 10 else Lane.ALWAYS_CARD
                 self.assertIs(resolve(cls, None, None, True)[1], want)
         self.assertEqual(ORDER[-1], SILENT)
         self.assertLessEqual(set(NAMES) | {cls for cls, _ in TEXT}, set(ORDER))

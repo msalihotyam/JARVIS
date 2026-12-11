@@ -4,9 +4,10 @@ Pure: no I/O, no clock, no state. Imports only the standard library and
 jarvis.contracts (never a connector or jarvis.core), so the N3PIN1 import pin
 stays green. Nothing calls it yet; the computer-use job gate (CUSEJOB1) will.
 RISKTABLE2 (table v2) adds the command and app classes; CMDGUARD2 (table v3)
-adds cmd_silent_allow, the only silent command class, and makes cmd_plain a
-card. jarvis.cmd_guard parses a command into one of them, this module only
-holds the data.
+adds cmd_silent_allow and makes cmd_plain a card; CMDGUARD4FIX (table v4)
+makes cmd_silent_allow a card too, so no shell-text class is silent (K180/K184).
+jarvis.cmd_guard parses a command into one of them, this module only holds the
+data.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from types import MappingProxyType
 
 from jarvis.contracts import RiskLevel
 
-TABLE_VERSION = 3
+TABLE_VERSION = 4
 
 
 class Lane(str, Enum):
@@ -63,8 +64,8 @@ TABLE = MappingProxyType(
         "app_taskmgr": (RiskLevel.HIGH, Lane.ALWAYS_CARD),
         "app_regedit_gui": (RiskLevel.HIGH, Lane.ALWAYS_CARD),
         "cmd_plain": (RiskLevel.MEDIUM, Lane.ALWAYS_CARD),  # any parsed command off the allowlist (K165)
+        "cmd_silent_allow": (RiskLevel.MEDIUM, Lane.ALWAYS_CARD),  # allowlist v1 match; shell text never silent (K180/K184, v4)
         # silent inside the envelope (card outside it):
-        "cmd_silent_allow": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),  # CMDGUARD2 allowlist v1 match
         "app_explorer": (RiskLevel.MEDIUM, Lane.SILENT_IN_ENVELOPE),
     }
 )

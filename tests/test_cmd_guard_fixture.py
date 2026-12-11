@@ -1,4 +1,4 @@
-"""CMDGUARD4 (K180): one row per review finding of CMDGUARD1/2/3; shell text is never silent, a typed op refuses."""
+"""CMDGUARD4 (K180): one row per review finding of CMDGUARD1/2/3/4; shell text is never silent, a typed op refuses."""
 from __future__ import annotations
 
 import re
@@ -19,7 +19,7 @@ GH = r"C:\Users\op\AppData\Roaming\gh"
 T = {"python": r"C:\Py\python.exe", "git": r"C:\Git\git.exe", "apps": {"notepad": r"C:\Windows\notepad.exe"}}
 C1, C1M, X1 = "CLREV-CMDGUARD1", "CLREV-CMDGUARD1FIXM", "CDX-CMDGUARD1FIX"
 C2, C2F, X2, X3 = "CLREV-CMDGUARD2", "CLREV-CMDGUARD2FIX", "CDX-CMDGUARD2FIX2", "CDX-CMDGUARD2FIX3"
-C3, X3F = "CLREV-CMDGUARD3", "CDX-CMDGUARD3FIX"
+C3, X3F, X4 = "CLREV-CMDGUARD3", "CDX-CMDGUARD3FIX", "CDX-CMDGUARD4"
 
 # (report, finding, shell, text, workdir)
 ROWS = [
@@ -64,6 +64,7 @@ ROWS = [
     (X3F, "F6", PS, "Get-ChildItem", r"C:\work\trial:stream"),
     (X3F, "F7", PS, "Get-Process -Name nul", WD),
     (X3F, "F8", PS, "Get-ChildItem -Filter *.local", WD),
+    (X4, "F1", PS, "python tool.py", WD),
 ]
 EXTRA = [(PS, "python -mantigravity.py", WD)]
 
@@ -96,15 +97,16 @@ TYPED = {
     (X3F, "F4"): (GitStatus(), WD, {"python": T["python"], "git": WD + r"\git.exe"}, Refused("untrusted_exe:git")),
     (X3F, "F5"): (ReadFile("NUL .txt"), WD, T, Refused("device_name", CARD)),
     (X3F, "F6"): (ListDir(), r"C:\work\trial:stream", T, Refused("colon", CARD)),
+    (X4, "F1"): (RunScript("tool.py"), WD, T, Refused("script_record", CARD)),
 }
-COUNTS = {C1: 1, C1M: 3, X1: 11, C2: 1, C2F: 1, X2: 9, X3: 6, C3: 1, X3F: 8}
+COUNTS = {C1: 1, C1M: 3, X1: 11, C2: 1, C2F: 1, X2: 9, X3: 6, C3: 1, X3F: 8, X4: 1}
 
 
 class FixtureTests(unittest.TestCase):
     def test_counts_per_report(self):
         self.assertEqual(Counter(r[0] for r in ROWS), COUNTS)
-        self.assertEqual(len(ROWS), 41)
-        self.assertEqual(len({(r[0], r[1]) for r in ROWS}), 41)
+        self.assertEqual(len(ROWS), 42)
+        self.assertEqual(len({(r[0], r[1]) for r in ROWS}), 42)
         self.assertLessEqual(set(TYPED), {(r[0], r[1]) for r in ROWS})
 
     def test_every_finding_is_never_silent_as_shell_text(self):

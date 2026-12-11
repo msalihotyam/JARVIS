@@ -5,6 +5,7 @@ import unittest
 from unittest import mock
 
 from jarvis import typed_ops as t
+from jarvis.cmd_guard import ScriptRecord
 from jarvis.typed_ops import (
     CARD, REFUSE, CopyFile, GitDiff, GitLog, GitShow, GitStatus, LaunchApp, ListDir, ReadFile, Refused, RunScript,
     RunSpec, SearchText, WriteFile, build, shape_key, visible,
@@ -32,7 +33,8 @@ class CatalogTests(unittest.TestCase):
             (SearchText("a.txt", "needle"), PY, ("-I", "-c", t._SEARCH, at("a.txt"), b"needle".hex())),
             (WriteFile("out.txt", "hi"), PY, ("-I", "-c", t._WRITE, at("out.txt"), b"hi".hex())),
             (CopyFile("a.txt", "b.txt"), PY, ("-I", "-c", t._COPY, at("a.txt"), at("b.txt"))),
-            (RunScript("tool.py"), PY, ("-E", "-s", at("tool.py"))),
+            (RunScript("tool.py", ScriptRecord(at("tool.py"), True)), PY, ("-E", "-s", at("tool.py"))),
+            (RunScript(r"sub\tool.py", ScriptRecord(r"c:\USERS\op\trial\SUB\Tool.PY", True)), PY, ("-E", "-s", at("sub", "tool.py"))),
             (LaunchApp("notepad"), NOTE, ()), (LaunchApp("NotePad.exe"), NOTE, ()),
         ]
         for req, exe, tail in rows:
@@ -84,6 +86,21 @@ class CatalogTests(unittest.TestCase):
             (LaunchApp("notepad" * 10), "app_id", REFUSE), (RunScript("run.ps1"), "not_py", REFUSE), (RunScript("a.pyw"), "not_py", REFUSE),
             (LaunchApp("unknown"), "untrusted_exe:unknown", REFUSE),
             ("Get-ChildItem", "unknown_op", REFUSE), (None, "unknown_op", REFUSE),
+            # CDX-CMDGUARD4 F1: a script runs only with its exact record (lines_silent True); else a card
+            (RunScript("tool.py"), "script_record", CARD), (RunScript("tool.py", ScriptRecord(at("tool.py"), False)), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(at("tool.py"), 1)), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(at("tool.py"), "True")), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(at("other.py"), True)), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord("tool.py", True)), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(at("x", "..", "tool.py"), True)), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(at("tool.py") + " ", True)), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(at("sub", "tool.py"), True)), "script_record", CARD),
+            (RunScript("tool.py", {"path": at("tool.py"), "lines_silent": True}), "script_record", CARD),
+            (RunScript("tool.py", ScriptRecord(None, True)), "script_record", CARD),
+            # CDX-CMDGUARD4 F3: database, certificate and key files are protected, any case
+            (ReadFile("client.db"), "protected", REFUSE), (CopyFile("client.CRT", "x.txt"), "protected", REFUSE),
+            (ReadFile("k.Key"), "protected", REFUSE), (ReadFile(r"sub\x.SQLite3"), "protected", REFUSE),
+            (SearchText("c.pem", "a"), "protected", REFUSE), (CopyFile("a.txt", "b.pfx"), "protected", REFUSE),
         ]
         for req, reason, kind in rows:
             with self.subTest(req=req):
@@ -121,18 +138,30 @@ class CatalogTests(unittest.TestCase):
 
     def test_f7_shape_key_exists_exactly_when_build_runs(self):
         a = "op:read_file|in:C:\\USERS\\OP\\TRIAL"
-        self.assertEqual(shape_key(ReadFile("a.txt"), WD), a)
-        self.assertEqual(shape_key(ReadFile("b.txt"), r"c:\users\OP\trial"), a)
-        self.assertEqual(shape_key(ReadFile(r"sub\a.txt"), WD), a + "\\SUB")
-        self.assertEqual(shape_key(GitStatus(), WD), "op:git_status|in:C:\\USERS\\OP\\TRIAL")
+        self.assertEqual(shape_key(ReadFile("a.txt"), WD, T), a)
+        self.assertEqual(shape_key(ReadFile("b.txt"), r"c:\users\OP\trial", T), a)
+        self.assertEqual(shape_key(ReadFile(r"sub\a.txt"), WD, T), a + "\\SUB")
+        self.assertEqual(shape_key(GitStatus(), WD, T), "op:git_status|in:C:\\USERS\\OP\\TRIAL")
+        # CDX-CMDGUARD4 F4: the key follows build on the same trusted table
+        self.assertIsNone(shape_key(LaunchApp("unknown"), WD, T))
+        self.assertIsNone(shape_key(ReadFile("a.txt"), WD, {}))
+        self.assertIsNone(shape_key(GitStatus(), WD, {"python": PY}))
+        self.assertIsNone(shape_key(RunScript("tool.py"), WD, T))
+        self.assertIsNotNone(shape_key(RunScript("tool.py", ScriptRecord(at("tool.py"), True)), WD, T))
+        rec = ScriptRecord(at("tool.py"), True)
         for req in (ReadFile("a.txt"), ReadFile(".."), ReadFile("nul"), ReadFile(r"C:\x\a.txt"), WriteFile("run.ps1", "a"),
-                    CopyFile("a.txt", "b.txt"), GitLog(rev="-x"), RunScript("a.ps1"), LaunchApp("cmd"), "Get-ChildItem", None):
-            with self.subTest(req=req):
-                self.assertEqual(shape_key(req, WD) is not None, isinstance(build(req, WD, T), RunSpec))
+                    CopyFile("a.txt", "b.txt"), GitLog(rev="-x"), RunScript("a.ps1"), LaunchApp("cmd"), "Get-ChildItem", None,
+                    LaunchApp("unknown"), LaunchApp("notepad"), RunScript("tool.py"), RunScript("tool.py", rec), ReadFile("a.db")):
+            for table in (T, {}, None, {"python": PY}):
+                with self.subTest(req=req, table=table):
+                    self.assertEqual(shape_key(req, WD, table) is not None, isinstance(build(req, WD, table), RunSpec))
 
     def test_f8_protected_names_are_hidden_from_lists(self):
         for name, shown in (("notes.txt", True), (".env", False), (".env.local", False), ("a\\b", False), ("", False),
-                            (1, False), (True, False), ("a\x00", False)):
+                            (1, False), (True, False), ("a\x00", False),
+                            ("client.db", False), ("a.CRT", False), ("x.sqlite3", False), ("x.p12", False), ("k.Key", False),
+                            ("a.db.", False), ("a.db ", False), ("a.db. .", False), ("a.db:x", False),
+                            ("A.DB::$DATA", False), ("db.txt", True), ("x.db.txt", True)):
             with self.subTest(name=name):
                 self.assertIs(visible(name), shown)
 
@@ -146,8 +175,7 @@ class CatalogTests(unittest.TestCase):
                     self.assertEqual(out.cwd, WD)
                     self.assertIn(out.exe, (PY, GIT, NOTE))
                     self.assertTrue(all(type(a) is str for a in out.argv))
-                if type(req) is not LaunchApp:  # an app id the table lacks still has a key; build refuses it
-                    self.assertEqual(shape_key(req, WD) is not None, isinstance(out, RunSpec))
+                self.assertEqual(shape_key(req, WD, T) is not None, isinstance(out, RunSpec))
             self.assertIsInstance(build(ListDir(), v, T), (RunSpec, Refused))
             self.assertIsInstance(build(ReadFile("a.txt"), WD, v), Refused)
             self.assertIn(visible(v), (True, False))
@@ -156,7 +184,7 @@ class CatalogTests(unittest.TestCase):
     def test_an_internal_error_is_a_refusal(self):
         with mock.patch.object(t, "_plan", side_effect=ValueError):
             self.assertEqual(build(ReadFile("a.txt"), WD, T), Refused("internal"))
-            self.assertIsNone(shape_key(ReadFile("a.txt"), WD))
+            self.assertIsNone(shape_key(ReadFile("a.txt"), WD, T))
 
 
 if __name__ == "__main__":

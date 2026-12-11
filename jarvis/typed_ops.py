@@ -4,8 +4,9 @@ A request is a frozen dataclass from a fixed catalog. build() turns it into a Ru
 from the injected trusted table, an argv tuple for shell=False, the work folder as cwd) or a Refused with
 a reason and a kind: "card" (the operator may still approve it) or "refuse" (never runs). Pure: no
 subprocess, no file system, no clock. build() is lexical only; resolving real paths (junctions, links)
-and re-checking them inside the work folder is the runner's job. shape_key() uses the same path rule,
-so with a valid trusted table a key exists exactly when build() returns a RunSpec (F7).
+and re-checking them inside the work folder is the runner's job. shape_key() runs the same checks as
+build() on the same trusted table, so a key exists exactly when build() returns a RunSpec (F7).
+RunScript runs only a JARVIS script: it must carry the exact ScriptRecord (lines_silent True) for its path.
 
 Runner contract: trusted = {"python": abs .exe, "git": abs .exe, "apps": {lower-case app id: abs .exe}},
 supplied by JARVIS, never by the model; run argv with shell=False and cwd; cap the output; keep only the
@@ -19,8 +20,8 @@ import string
 from dataclasses import dataclass
 
 from jarvis.cmd_guard import (
-    MAX_WORKDIR_CHARS, _APP, _GIT_REV, _NOT_APPS, _RUNNABLE, _SECRET, _STORE_DIR, _area_parent, _bad_char,
-    _fold, _in_area,
+    MAX_WORKDIR_CHARS, _APP, _GIT_REV, _NOT_APPS, _RUNNABLE, _SECRET, _STORE_DIR, ScriptRecord, _area_parent,
+    _bad_char, _fold, _in_area,
 )
 
 MAX_FIELD_CHARS = 1024
@@ -31,6 +32,8 @@ _UP = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
 _ABS = re.compile(r"[A-Za-z]:\\")
 _DEV = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])[ .]*(?:\..*)?", re.S)
 _NAME_BAD = re.compile(r'[<>"|?*]|~\d')
+# on the _fold-ed last part; Windows drops trailing dots/spaces and ":stream" names the same file
+_KEYFILE = re.compile(r"\.(?:db|sqlite|sqlite3|crt|cer|pem|pfx|p12|key)[. ]*(?::|$)")
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,7 @@ class LaunchApp:
 @dataclass(frozen=True)
 class RunScript:
     path: str
+    record: object = None  # the cmd_guard ScriptRecord of this exact script; anything else is a card
 
 
 @dataclass(frozen=True)
@@ -186,11 +190,31 @@ def _target(v, wd, name):
         if len(segs) <= n or not _same((drive, *segs[:n]), wd):
             raise _No("outside_workdir", CARD)
         segs = segs[n:]
-    folded = tuple(_fold(p) for p in (*wd, *segs))
-    joined = "\\".join(folded)
-    if _in_area(folded) or _SECRET.search(joined) or _STORE_DIR.search(joined):
+    if _protected(tuple(_fold(p) for p in (*wd, *segs))):
         raise _No("protected")
     return segs
+
+
+def _protected(folded):
+    """The one protected-name rule for targets and list_dir entries (F8): JARVIS area, secrets, stores,
+    key/cert/db files."""
+    joined = "\\".join(folded)
+    return bool(_in_area(folded) or _SECRET.search(joined) or _STORE_DIR.search(joined)
+                or _KEYFILE.search(folded[-1]))
+
+
+def _recorded(rec, wd, segs):
+    """True when rec is the exact ScriptRecord of the script at wd+segs and its lines classify silent."""
+    if type(rec) is not ScriptRecord or rec.lines_silent is not True:
+        return False
+    v = rec.path
+    if type(v) is not str or not v or len(v) > MAX_WORKDIR_CHARS or _bad_char(v):
+        return False
+    try:
+        drive, rsegs = _split(v)
+    except _No:
+        return False
+    return bool(drive) and _same((drive, *rsegs), (*wd, *segs))
 
 
 def _writable(v, wd, name):
@@ -287,30 +311,37 @@ def _plan(req, wd):
         segs = _target(req.path, wd, "path")
         if not _fold(segs[-1]).endswith(".py"):
             raise _No("not_py")
+        if not _recorded(req.record, wd, segs):
+            raise _No("script_record", CARD)  # a .py merely present in the work folder is never silent
         return "run_script", segs[:-1], _PY, ("-E", "-s", _at(wd, segs))
     raise _No("unknown_op")
+
+
+def _spec(request, workdir, trusted):
+    """(op name, folder parts, RunSpec) of a request; raises. build() and shape_key() share it (F7)."""
+    wd = _workdir(workdir)
+    name, folder, key, tail = _plan(request, wd)
+    table = trusted if type(trusted) is dict else {}
+    exe = _exe(table.get("apps") if key[0] == "apps" else table, key[-1], wd)
+    return name, (*wd, *folder), RunSpec(exe, (exe, *tail), _at(wd, ()))
 
 
 def build(request, workdir, trusted):
     """RunSpec for a catalog request inside workdir with the exe from trusted, else Refused; never raises."""
     try:
-        wd = _workdir(workdir)
-        _name, _folder, key, tail = _plan(request, wd)
-        table = trusted if type(trusted) is dict else {}
-        exe = _exe(table.get("apps") if key[0] == "apps" else table, key[-1], wd)
-        return RunSpec(exe, (exe, *tail), _at(wd, ()))
+        return _spec(request, workdir, trusted)[2]
     except _No as no:
         return Refused(no.reason, no.kind)
     except Exception:
         return Refused("internal")
 
 
-def shape_key(request, workdir):
-    """"op:<name>|in:<folder>" of a request build() would run, else None (F7); shell text has none."""
+def shape_key(request, workdir, trusted):
+    """"op:<name>|in:<folder>" exactly when build() returns a RunSpec for the same inputs, else None (F7);
+    shell text has none."""
     try:
-        wd = _workdir(workdir)
-        name, folder, _key_, _tail = _plan(request, wd)
-        return "op:%s|in:%s" % (name, "\\".join(_key(s) for s in (*wd, *folder)))
+        name, folder, _spec_ = _spec(request, workdir, trusted)
+        return "op:%s|in:%s" % (name, "\\".join(_key(s) for s in folder))
     except Exception:
         return None
 
@@ -322,7 +353,6 @@ def visible(name):
             return False
         if "\\" in name or "/" in name:
             return False
-        f = _fold(name)
-        return not (_in_area(("c:", f)) or _SECRET.search("\\" + f) or _STORE_DIR.search("\\" + f))
+        return not _protected(("c:", _fold(name)))
     except Exception:
         return False
