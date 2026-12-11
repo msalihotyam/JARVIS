@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_cuse_job.TestShipped": 1.0,
+    "tests.test_cuse_job.TestFileRefusals": 1.0,
+    "tests.test_cuse_job.TestJobRefusals": 1.0,
+    "tests.test_cuse_job.TestCatalogRefusals": 1.0,
+    "tests.test_cuse_job.TestNoSideEffects": 1.0
+  }
+}
