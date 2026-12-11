@@ -1,0 +1,10 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_phone_approve.TableTests": 1.0,
+  "tests.test_phone_approve.PcOnlyTests": 1.0,
+  "tests.test_phone_approve.BoolIsNotIntTests": 1.0,
+  "tests.test_phone_approve.KindTypeTests": 1.0,
+  "tests.test_phone_approve.TitleTests": 1.0
+ }
+}
