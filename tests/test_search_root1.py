@@ -129,6 +129,8 @@ class SearchRootTests(TempRoot):
 class Lenient:
     """Tools that would answer any search: the Session alone must keep "ok" + "" for the root."""
 
+    honey = None  # HONEYTOK1RFIX2: the no-bait default real_tools gives; the Session reads it with no getattr fallback
+
     def search(self, query, path):
         return "notes/a.md:1: needle here"
 
