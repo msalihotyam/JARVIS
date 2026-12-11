@@ -708,6 +708,18 @@ PATH_ROWS = [
     (_OUT, r"copy a.txt ..\b.txt", CMD, WD),
     (_AREA, r"New-Item -Name ..\..\x.txt", PS, WD),
     (_AREA, r"Get-ChildItem -Filter ..\*.txt", PS, WD),
+    # CLREV-CMDGUARD3 F1 / K178-2: a dot-only (Win32: dots and spaces) word in a glob or value slot is a path
+    *[(PLAIN, t, PS, WD) for t in (
+        "Get-ChildItem -Filter ..", "Get-ChildItem sub ..", "Get-ChildItem -Filter .", "Get-ChildItem -FILTER ..",
+        "Get-ChildItem -Filter '. '", "Get-ChildItem -Filter ' ..'", "Get-ChildItem sub .", "Get-ChildItem -Path sub -Filter ..",
+        "Select-String -Pattern .. notes.txt", "Get-Process -Name ..", "Get-Process ..",
+        "Get-ChildItem -Fil ..", "Get-ChildItem -Filter:..", "Get-ChildItem -Exclude ..",
+        # F2 review: every glob word goes through _spath (device names, Win32 trailing dot/space; *. is refused by _spath)
+        "Get-ChildItem -Filter nul", "Get-ChildItem -Filter x.", "Get-ChildItem -Filter 'nul '", "Get-ChildItem sub com1",
+        "Get-ChildItem -Filter *.", "Select-String -Pattern x. notes.txt")],
+    *[(PLAIN, t, CMD, WD) for t in ("where ..", "where .", "where nul", "where con.txt")],
+    (_UNP, "Get-ChildItem -Filter ...", PS, WD),
+    (_AREA, "Set-Content -Path out.txt -Value ..", PS, WD),
 ]
 # an inside path in each spelling: silent
 POS_ROWS = [(t, PS) for t in (
@@ -718,9 +730,11 @@ POS_ROWS = [(t, PS) for t in (
     r"Copy-Item -Path a.txt -Destination sub\b.txt", r"Copy-Item a.txt -Destination sub\b.txt",
     r"Out-File -LiteralPath sub\out.txt", "Set-Content -LiteralPath out.txt -Value hello",
     r"New-Item -ItemType file -Path sub\new.txt", r"Get-Item sub\notes.txt", "Get-Content 'sub\\notes.txt'",
-    'Get-Content "C:\\Users\\op\\trial\\notes.txt"', r"Get-Content C:\USERS\OP\TRIAL\Notes.TXT")] + [(t, CMD) for t in (
+    'Get-Content "C:\\Users\\op\\trial\\notes.txt"', r"Get-Content C:\USERS\OP\TRIAL\Notes.TXT",
+    # a glob that resolves strictly inside stays silent (K178-2 path check, no over-narrowing)
+    "Get-ChildItem -Filter a?.txt", "Select-String -Pattern foo* notes.txt", "Get-Process -Name svc*")] + [(t, CMD) for t in (
     r"type sub\notes.txt", "dir /b sub", r"copy a.txt C:\Users\op\trial\sub\b.txt", r"md C:\Users\op\trial\new",
-    r'type "sub\notes.txt"')]
+    r'type "sub\notes.txt"', "where py*")]
 
 
 def _lane(cls):

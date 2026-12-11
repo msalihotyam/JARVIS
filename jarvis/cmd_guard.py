@@ -646,6 +646,9 @@ def _args(spec, args, shell, wd):
             paths.append(p)
         elif role == _V and re.search(r"[\\/:~]", w) and _spath(w, wd, "read") is None:
             return False  # a value that might be a path counts as one: strictly inside wd or a card
+        elif (role == _G or (role == _V and (_WILD.search(w) or re.search(r"[. ](?:[\\/]|$)", w)))) \
+                and _spath(w, wd, "list") is None:
+            return False  # a glob word, or a value with a wildcard or a Win32-stripped dot/space end, is a path (K178-2)
         elif role is None or (type(role) is tuple and w not in role) or (role == _G and any(c in w for c in "\\/:")):
             return False
     if kind == "list" and seen & {"-recurse", "/s"} and any(_area_parent(_cut(p)) for p in paths):
