@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_gate.TestHardenedParsing": 1.0,
+  "tests.test_n6_gate.TestLimitedGate": 1.0
+ }
+}
