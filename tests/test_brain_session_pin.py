@@ -29,6 +29,8 @@ GOLDEN = [
     "--max-turns", "8", "--max-budget-usd", "1.0000", "--model", "opus",
     # persona row (N5PERSONA1ARGV): the CLI reads the versioned file itself; only its constant path is in argv
     "--append-system-prompt-file", str(Path(bs.__file__).with_name("brain_persona.md")),
+    # formats row (CHARTPROMPT1): a second appended file after the persona; only its constant path is in argv
+    "--append-system-prompt-file", str(Path(bs.__file__).with_name("brain_formats.md")),
 ]
 
 

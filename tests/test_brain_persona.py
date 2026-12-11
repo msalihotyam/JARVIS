@@ -96,7 +96,8 @@ class Base(unittest.TestCase):
 class PersonaArgvTest(Base):
     def test_argv_carries_persona_once_in_append_form(self):
         argv = list(self.build().argv)
-        self.assertEqual(argv.count(FLAG), 1)
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == FLAG],
+                         [str(bs.PERSONA_PATH), str(bs.FORMATS_PATH)])  # CHARTPROMPT1: persona, then formats
         self.assertNotIn("--system-prompt", argv)
         self.assertNotIn("--append-system-prompt", argv)
         self.assertNotIn("--system-prompt-file", argv)
@@ -157,7 +158,7 @@ class PersonaArgvTest(Base):
 
         with mock.patch.object(builtins, "open", spy):
             self.assertIs(type(self.build()), bs.BrainCommand)
-        self.assertEqual(seen, [str(bs.PERSONA_PATH)])
+        self.assertEqual(seen, [str(bs.PERSONA_PATH), str(bs.FORMATS_PATH)])  # CHARTPROMPT1: each once
         each(self, PROTECTED, lambda part: self.assertFalse(any(part in s.lower() for s in seen), part))
 
 

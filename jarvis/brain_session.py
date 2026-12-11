@@ -6,9 +6,10 @@ This module only builds the argv / env / tool-server config and runs it
 through an injected runner; nothing in the running app imports it, and it
 has no default runner, so it can never spawn a real process by itself.
 A build makes one empty folder, the CLI cwd (``CWD_NAME`` in the temp dir).
-A build reads one file, the versioned persona (``PERSONA_PATH``), and passes
-only its path with ``--append-system-prompt-file`` (the text never enters
-argv); missing, oversized or non-UTF-8 refuses.
+A build reads two files, the versioned persona (``PERSONA_PATH``) and then the
+answer formats (``FORMATS_PATH``), and passes only their paths, persona first,
+each with its own ``--append-system-prompt-file`` (the text never enters argv);
+a missing, oversized or non-UTF-8 file refuses.
 
 Every public call returns a value: a result or ``Refused`` / ``Failure``
 with an ASCII code. No exception escapes and no input is echoed.
@@ -40,6 +41,8 @@ _PROTECTED_PARTS = frozenset(("data", ".jarvis"))
 CWD_NAME = "jarvis-brain-cwd"  # the CLI cwd, under the user temp dir
 PERSONA_PATH = Path(__file__).with_name("brain_persona.md")  # N5PERSONA1: Salih's decided persona, versioned
 MAX_PERSONA_BYTES = 2048
+FORMATS_PATH = Path(__file__).with_name("brain_formats.md")  # K141: answer formats, versioned, separate from the persona
+MAX_FORMATS_BYTES = 2048
 
 
 class BrainConfig(NamedTuple):
@@ -143,7 +146,8 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
     budget = config.max_budget_usd
     if type(budget) not in (int, float) or not math.isfinite(budget) or not 0.01 <= budget <= 100:
         raise _Refuse("max_budget_invalid")
-    persona = _persona()
+    persona = _prompt_file(PERSONA_PATH, MAX_PERSONA_BYTES, "persona")
+    formats = _prompt_file(FORMATS_PATH, MAX_FORMATS_BYTES, "formats")
     env = _env(environ)
     mcp_config = json.dumps(
         {"mcpServers": {TOOL_SERVER_NAME: {"command": server, "args": list(config.tool_server_args)}}},
@@ -163,6 +167,7 @@ def _build(config: Any, environ: Any, session_id: str | None) -> BrainCommand:
         # append form: the CLI keeps its own system prompt, the persona only adds tone and address
         # file form (N5PERSONA1ARGV): only the constant absolute path is an argv item, never the text
         "--append-system-prompt-file", persona,
+        "--append-system-prompt-file", formats,  # K141: a second appended part, after the persona
     ]
     if effort is not None:
         argv += ["--effort", effort]
@@ -256,25 +261,26 @@ def _root(value: Any) -> Path:
     return root
 
 
-def _persona() -> str:
-    """The persona file's path, after its text is checked once per build: bounded read, exact byte cap, strict UTF-8.
+def _prompt_file(path: Path, cap: int, name: str) -> str:
+    """A prompt file's path, after its text is checked once per build: bounded read, exact byte cap, strict UTF-8.
 
-    Only the constant path goes to argv; the CLI reads the file itself, so no persona text is ever an argv item."""
+    Only the constant path goes to argv; the CLI reads the file itself, so no prompt text is ever an argv item.
+    Refusal codes are <name>_missing / <name>_too_large / <name>_invalid."""
     try:
-        with open(PERSONA_PATH, "rb") as handle:
-            data = handle.read(MAX_PERSONA_BYTES + 1)
+        with open(path, "rb") as handle:
+            data = handle.read(cap + 1)
     except OSError:
-        raise _Refuse("persona_missing") from None
-    if len(data) > MAX_PERSONA_BYTES:
-        raise _Refuse("persona_too_large")
+        raise _Refuse(name + "_missing") from None
+    if len(data) > cap:
+        raise _Refuse(name + "_too_large")
     try:
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
-        raise _Refuse("persona_invalid") from None
-    # empty, only Unicode whitespace / BOM / ZWSP in any order, or NUL: not a persona
+        raise _Refuse(name + "_invalid") from None
+    # empty, only Unicode whitespace / BOM / ZWSP in any order, or NUL: not a prompt
     if all(c.isspace() or c in "﻿​" for c in text) or "\x00" in text:
-        raise _Refuse("persona_invalid")
-    return str(PERSONA_PATH)
+        raise _Refuse(name + "_invalid")
+    return str(path)
 
 
 def _env(environ: Any) -> dict[str, str]:

@@ -420,17 +420,22 @@ class ChartSpecItemsTest(unittest.TestCase):
             for banned in ("QtCharts", "QtWebEngine", "QtWebView", "QtGraphs", "QtDataVisualization"):
                 self.assertNotIn(banned, text, path.name)
 
-    def test_acceptance_5_no_brain_prompt_change(self):
+    def test_acceptance_5_fence_taught_only_in_the_formats_file(self):
+        # CHARTPROMPT1 supersedes "no brain prompt change": the fence is taught in exactly one place
+        formats = (ROOT / "jarvis" / "brain_formats.md").resolve()
         brains = sorted((ROOT / "jarvis").glob("brain_*.py"))
         self.assertTrue(brains)
         for path in brains:
             text = path.read_text(encoding="utf-8").lower()
             for word in ("chart", "grafik", out.CHART_LINE.lower()):
                 self.assertNotIn(word, text, path.name)
+        teachers = []
         for path in (p for ext in ("py", "md", "txt", "json") for p in (ROOT / "jarvis").rglob("*." + ext)):
             text = path.read_text(encoding="utf-8", errors="replace").lower()
-            for word in ("```chart", "~~~chart"):  # no prompt anywhere teaches the brain the fence
-                self.assertNotIn(word, text, path.name)
+            if any(word in text for word in ("```chart", "~~~chart")):
+                teachers.append(path.resolve())
+        self.assertEqual(teachers, [formats])
+        self.assertIn("```chart", formats.read_text(encoding="utf-8"))
 
     def test_negative_2_the_chart_path_makes_no_network_or_model_call(self):
         got, seen = audited()

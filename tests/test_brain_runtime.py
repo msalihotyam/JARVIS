@@ -397,7 +397,8 @@ class ArgvTest(Base):
     def test_persona_reaches_the_production_argv(self):
         _runner, argv_for, _env = br.adapter(self.config(), str(self.home))
         argv = argv_for(None, None)
-        self.assertEqual(argv.count("--append-system-prompt-file"), 1)
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "--append-system-prompt-file"],
+                         [str(bs.PERSONA_PATH), str(bs.FORMATS_PATH)])  # CHARTPROMPT1: persona, then formats
         self.assertNotIn("--append-system-prompt", argv)
         self.assertEqual(argv[argv.index("--append-system-prompt-file") + 1], str(bs.PERSONA_PATH))
 

@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_formats.FormatsArgvTest": 1.0,
+  "tests.test_brain_formats.FormatsFileTest": 1.0,
+  "tests.test_brain_formats.FormatsRefusalTest": 1.0
+ }
+}
