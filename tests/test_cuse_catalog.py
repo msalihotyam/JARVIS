@@ -445,10 +445,13 @@ class TestValidatorRejects(unittest.TestCase):
 class TestStaticOnly(unittest.TestCase):
     def test_no_runtime_reader_yet(self):
         needle = re.compile(r"\bcuse\b|cuse[/\\]")
+        hits = set()
         for folder in ("jarvis", "scripts"):
             for path in sorted((ROOT / folder).rglob("*.py")):
                 text = path.read_text(encoding="utf-8", errors="replace")
-                self.assertIsNone(needle.search(text), str(path))
+                if needle.search(text):
+                    hits.add(path.relative_to(ROOT).as_posix())
+        self.assertEqual(hits, {"jarvis/cuse_job.py"})  # CUSEJOB1AR grant: the one runtime reader
 
     def test_load_opens_only_catalog_no_network(self):
         opened = []

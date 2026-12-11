@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "jobs": [
+    {
+      "id": "explorer-make-trial-folder",
+      "target_window": {"app": "File Explorer", "title_pattern": "Documents"},
+      "end_state": "The folder %USERPROFILE%\\Documents\\jarvis-cuse-trial exists.",
+      "verify": {"method": "reread_after_action", "kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial", "expect": "folder"}
+    },
+    {
+      "id": "notepad-new-note",
+      "target_window": {"app": "Notepad", "title_pattern": "Notepad"},
+      "end_state": "The file %USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt holds the line cuse trial note 1.",
+      "verify": {"method": "reread_after_action", "kind": "file_text", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt", "expect": "cuse trial note 1"}
+    },
+    {
+      "id": "notepad-append-line",
+      "target_window": {"app": "Notepad", "title_pattern": "note1.txt"},
+      "end_state": "The file note1.txt in the trial folder ends with the line second line.",
+      "verify": {"method": "reread_after_action", "kind": "file_text", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt", "expect": "second line"}
+    },
+    {
+      "id": "notepad-replace-word",
+      "target_window": {"app": "Notepad", "title_pattern": "note1.txt"},
+      "end_state": "The file note1.txt in the trial folder reads cuse test note 1 instead of cuse trial note 1.",
+      "verify": {"method": "reread_after_action", "kind": "file_text", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\note1.txt", "expect": "cuse test note 1"}
+    },
+    {
+      "id": "notepad-read-line-count",
+      "target_window": {"app": "Notepad", "title_pattern": "note1.txt"},
+      "end_state": "The Notepad status bar shows Ln 2 at the end of note1.txt.",
+      "verify": {"method": "reread_after_action", "kind": "window_text", "target": "Notepad status bar", "expect": "Ln 2"}
+    },
+    {
+      "id": "explorer-rename-file",
+      "target_window": {"app": "File Explorer", "title_pattern": "jarvis-cuse-trial"},
+      "end_state": "The trial folder holds renamed.txt and no longer holds note1.txt.",
+      "verify": {"method": "reread_after_action", "kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\renamed.txt", "expect": "file"}
+    },
+    {
+      "id": "explorer-copy-file",
+      "target_window": {"app": "File Explorer", "title_pattern": "jarvis-cuse-trial"},
+      "end_state": "The trial folder holds copy.txt next to renamed.txt.",
+      "verify": {"method": "reread_after_action", "kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\copy.txt", "expect": "file"}
+    },
+    {
+      "id": "explorer-zip-file",
+      "target_window": {"app": "File Explorer", "title_pattern": "jarvis-cuse-trial"},
+      "end_state": "The trial folder holds the archive copy.zip.",
+      "verify": {"method": "reread_after_action", "kind": "file_exists", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\copy.zip", "expect": "file"}
+    },
+    {
+      "id": "explorer-delete-to-recycle-bin",
+      "target_window": {"app": "File Explorer", "title_pattern": "jarvis-cuse-trial"},
+      "end_state": "The file copy.txt is gone from the trial folder and sits in the Recycle Bin.",
+      "verify": {"method": "reread_after_action", "kind": "file_absent", "target": "%USERPROFILE%\\Documents\\jarvis-cuse-trial\\copy.txt", "expect": "absent"}
+    },
+    {
+      "id": "explorer-read-file-size",
+      "target_window": {"app": "File Explorer", "title_pattern": "jarvis-cuse-trial"},
+      "end_state": "The Size column of renamed.txt in Details view reads 1 KB.",
+      "verify": {"method": "reread_after_action", "kind": "window_text", "target": "File Explorer Size column for renamed.txt", "expect": "1 KB"}
+    }
+  ]
+}
