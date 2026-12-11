@@ -3260,6 +3260,18 @@ class Conveyor:
             except Exception as e:
                 self.api_note("CLOSED", f"launch failed: {type(e).__name__}")
                 return False
+            # APILANEMODEL1: the header model is the model the api lane runs (only that token is rewritten)
+            hdr = check_header(text)[0]
+            if hdr is None:
+                self.api_note("CLOSED", "header unreadable")  # never launched; stays ready for a claude lane
+                return False
+            if hdr["model"] != d.model:
+                first, nl, rest = text.partition("\n")
+                text = re.sub(r"(?<!\S)model=\S+", f"model={d.model}", first, count=1) + nl + rest
+                if (check_header(text)[0] or {}).get("model") != d.model:
+                    self.api_note("CLOSED", "header unreadable")
+                    return False
+                self.event("api_header_model", lane=name, old=hdr["model"], new=d.model, at=iso(self.now()))
             wt = self.api_worktree(name, base)  # APILANE2-PSFIX F3: never the canonical checkout
             if wt is None:
                 return False
@@ -3291,7 +3303,8 @@ class Conveyor:
             finally:
                 key = None
             meter = api_lane_cost.Meter(cap=sw.get("per_slice_cap_usd"), clock=self.now)
-            diag = {"t0": self.now(), "first": None, "tail": collections.deque(maxlen=API_RUN_LINES), "err": None}
+            diag = {"t0": self.now(), "first": None, "tail": collections.deque(maxlen=API_RUN_LINES), "err": None,
+                    "turns": None, "result": ""}
 
             def pump():  # the prompt in, the stream-json usage into the Meter (counts only)
                 try:
@@ -3302,6 +3315,10 @@ class Conveyor:
                             ev = json.loads(line)
                             if diag["first"] is None and isinstance(ev, dict) and ev.get("type") in ("result", "error"):
                                 diag["first"] = api_event(ev)  # APILANEDIAG1FIX F3/F8: redacted after decoding
+                            if isinstance(ev, dict) and ev.get("type") == "result" and diag["turns"] is None:
+                                t, r = ev.get("num_turns"), ev.get("result")  # APILANEMODEL1: a no-op run
+                                diag["turns"] = t if type(t) is int else -1  # bool/str/float: not a 0-turn run
+                                diag["result"] = api_redact(api_cap(r)) if isinstance(r, str) else ""
                             meter.feed(ev)
                         except (ValueError, RecursionError):  # a deeply nested line must not kill the pump
                             continue
@@ -3565,6 +3582,10 @@ class Conveyor:
                 continue
             if found and found[1] != INTERIM:
                 self.finish(name, ln, *found)
+            elif diag is not None and diag["turns"] == 0 and "no_usage" in cost.flags:
+                # APILANEMODEL1: a run that did no work is not MISSING: back to ready, never retried by api
+                self.event("api_noop", lane=name, text=diag["result"])
+                self.api_requeue(lanes, name, "api_noop")
             else:
                 ln.update(state="dead", finished=True, status="MISSING", finished_ts=self.now())
                 self.event("finish", lane=name, status="MISSING")
@@ -5908,6 +5929,13 @@ class Conveyor:
                 gate_why = gate_why or wait
                 capped.add(name)
                 continue
+            if worker not in ("codex", "jules"):  # APILANEMODEL1: a claude lane runs the header's model or nothing
+                hm = (check_header(text)[0] or {}).get("model")
+                if hm != s["model"]:
+                    self.event("dispatch_refused", lane=name, reason="header model mismatch",
+                               header=str(hm)[:20], model=str(s["model"])[:20])
+                    slices = [x for x in slices if x is not s]  # stays ready; fail closed
+                    continue
             with self.n6_claim() as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
                 if not ok or self.n6_fresh(name):  # N6-08FIX F4: a lease taken earlier in this pass
                     slices = [x for x in slices if x is not s]

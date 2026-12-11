@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from tests import adversarial
 from tests.test_conveyor import MAIN, Base, conveyor
 
 pol, cost_mod, api = conveyor.api_lane_policy, conveyor.api_lane_cost, conveyor.conveyor_api
@@ -678,3 +679,88 @@ class TestPsFix(ApiLane):
         self.assertEqual([e["reason"] for e in self.events() if e["event"] == "api_lane_stop"],
                          ["per-slice cap reached"])
         self.assert_requeued("per-slice cap reached")
+
+
+def result_line(turns=0, text="nothing to do"):
+    return json.dumps({"type": "result", "num_turns": turns, "result": text, "total_cost_usd": 0,
+                       "session_id": "sess-1"}).encode() + b"\n"
+
+
+class TestHeaderModel(ApiLane):
+    """APILANEMODEL1: the prompt an api lane sends names the model it runs; a 0-turn run is requeued."""
+
+    def test_a_opus_prompt_on_a_sonnet_decision_is_sent_as_sonnet(self):
+        self.assertTrue(self.launch(self.slice_(model="opus"), model="sonnet"))
+        self.c.api_proc["S1"][2].join(timeout=5)
+        first = self.proc.stdin.data.decode().split("\n", 1)[0]
+        self.assertIn("model=sonnet", first)
+        self.assertNotIn("model=opus", first)
+        self.assertEqual(conveyor.check_header(first)[0]["model"], "sonnet")  # still one valid header
+        (argv, _), = self.spawned
+        self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
+        ev, = [e for e in self.events() if e["event"] == "api_header_model"]
+        self.assertEqual((ev["lane"], ev["old"], ev["new"]), ("S1", "opus", "sonnet"))
+        self.assertTrue(ev["at"])
+
+    def test_a_matching_header_is_sent_unchanged(self):
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc["S1"][2].join(timeout=5)
+        self.assertNotIn("api_header_model", [e["event"] for e in self.events()])
+
+    def test_c_an_unreadable_header_is_never_launched(self):
+        def check(model):
+            self.spawned, self.reads, self.c.api_last = [], 0, None
+            self.assertFalse(self.launch(self.slice_(model=model)))
+            self.assertEqual((self.spawned, self.reads), ([], 0))  # no spawn, the key never read
+            self.assertNotIn("S1", self.lanes)  # stays ready for a claude lane
+        adversarial.each(self, ("gpt", "son net", "") + adversarial.HOSTILE_TEXT, check)
+        self.c.api_last = None
+        self.launch(self.slice_(model="gpt"))
+        self.assertEqual(self.c.api_last, ("CLOSED", "header unreadable"))
+
+    def test_b_a_zero_turn_run_goes_back_to_ready_and_is_api_stopped(self):
+        self.envelope()
+        self.proc = FakeProc([result_line(0, "nothing to do " + "x" * 5000)], rc=0)
+        self.assertTrue(self.launch(self.slice_()))
+        self.c.api_proc["S1"][2].join(timeout=5)
+        self.c.api_track(self.lanes)
+        self.assertNotIn("S1", self.lanes)  # ready again, not finished / MISSING
+        self.assertFalse([e for e in self.events() if e["event"] == "finish"])
+        self.assertEqual(self.c.pager_flag("api_stop")["S1"]["reason"], "api_noop")
+        ev, = [e for e in self.events() if e["event"] == "api_noop"]
+        self.assertTrue(ev["text"].startswith("nothing to do"))
+        self.assertLess(len(ev["text"]), 5000)  # clipped by api_cap
+        self.assertFalse(self.launch(self.slice_()))  # never re-burned by the api lane
+        self.assertNotIn(MARK, self.disk_text())
+
+    def test_b_hostile_turn_counts_are_not_a_no_op(self):
+        n = iter(range(100))
+
+        def check(turns):
+            sid, self.lanes = f"H{next(n)}", {}
+            self.proc = FakeProc([result_line(turns)], rc=0)
+            self.assertTrue(self.launch(self.slice_(sid)))
+            self.c.api_proc[sid][2].join(timeout=5)
+            self.c.api_track(self.lanes)
+            self.assertEqual(self.lanes[sid]["status"], "MISSING")
+        adversarial.each(self, adversarial.HOSTILE_NUMBERS + (1, "0"), check)
+
+
+class TestClaudeHeaderModel(Base):
+    def test_a_claude_lane_refuses_a_header_naming_another_model(self):
+        self.backlog({"id": "A"})
+        real = self.c.slice_text
+
+        def swapped(s, lanes=None):
+            text, base = real(s, lanes) if lanes is not None else real(s)
+            return text.replace("model=sonnet", "model=opus", 1), base
+        self.c.slice_text = swapped
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), [])  # never started
+        ev, = [e for e in self.events() if e["event"] == "dispatch_refused"]
+        self.assertEqual((ev["lane"], ev["reason"], ev["header"], ev["model"]),
+                         ("A", "header model mismatch", "opus", "sonnet"))
+        self.assertNotIn("A", self.lanes())  # no lane, not finished: picked again next pass
+        self.c.slice_text = real
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])  # a matching header starts as before
