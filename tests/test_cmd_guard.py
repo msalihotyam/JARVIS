@@ -131,12 +131,13 @@ SECRET_NEAR_MISS = ("Get-Content hosts.yml", "Get-Content .dockerignore", r"Get-
 SECRET_NEAR_MISS_WORKDIR = (  # (text, wd, powershell class, cmd class) - CDX-CMDGUARD2FIX2 F7: the class, not only "not secret"
     (r"C:\tools\gh\gh.exe pr list", WD, EGRESS, EGRESS), ("gcloud config list", WD, PLAIN, PLAIN),
     ("gcloud config list", r"C:\Users\op\AppData\Roaming", PLAIN, PLAIN),
-    ("Get-Content hosts.yml", r"C:\dev\ghost", SILENT, PLAIN), ("Get-Content notes.txt", r"C:\dev\gh-tools", SILENT, PLAIN),
+    # K180: shell text never silent (the SILENT column is now PLAIN)
+    ("Get-Content hosts.yml", r"C:\dev\ghost", PLAIN, PLAIN), ("Get-Content notes.txt", r"C:\dev\gh-tools", PLAIN, PLAIN),
     ("Get-Content user data.txt", WD, PLAIN, PLAIN), (r"gh.exe pr list", r"C:\tools\gh", EGRESS, EGRESS),
-    ("Get-Content README.md", r"C:\dev\mygcloud", SILENT, PLAIN),
+    ("Get-Content README.md", r"C:\dev\mygcloud", PLAIN, PLAIN),
     # F4: a look-alike folder name ending in the store name is no store
-    (r"Get-Content docs\backup-gcloud\fixture.txt", WD, SILENT, PLAIN),
-    (r"Get-Content docs\backup-gh\hosts.yml", WD, SILENT, PLAIN), (r"type docs\backup-gh\hosts.yml", WD, SILENT, SILENT),
+    (r"Get-Content docs\backup-gcloud\fixture.txt", WD, PLAIN, PLAIN),
+    (r"Get-Content docs\backup-gh\hosts.yml", WD, PLAIN, PLAIN), (r"type docs\backup-gh\hosts.yml", WD, PLAIN, PLAIN),
 )
 
 # K160 canaries and the other forbidden classes, each with casing and path-spelling variants
@@ -527,9 +528,9 @@ class AllowlistTests(unittest.TestCase):
             for i, (text, shell, kw) in enumerate(pos + neg):
                 with self.subTest(entry=entry, text=text, kind=shell, kw=kw):
                     v = classify(text, shell, WD, **kw)
-                    if i < len(pos):
-                        self.assertEqual((v.action_class, v.lane), (SILENT, Lane.SILENT_IN_ENVELOPE), v.reasons)
-                        self.assertTrue(v.reasons[0].startswith(SILENT + ":"), v.reasons)
+                    if i < len(pos):  # K180: shell text never silent; a match is a card with an allowlisted reason
+                        self.assertEqual((v.action_class, v.lane), (PLAIN, Lane.ALWAYS_CARD), v.reasons)
+                        self.assertTrue(v.reasons[0].startswith(PLAIN + ":allowlisted:"), v.reasons)
                     else:  # CDX-CMDGUARD2FIX3 F6: the exact class and lane of every negative twin
                         want = ALLOW_NEG_CLASS.get(text, PLAIN)
                         self.assertEqual((v.action_class, v.lane), (want, _lane(want)), v.reasons)
@@ -583,7 +584,7 @@ class ContractTests(unittest.TestCase):
                 v = classify(text, PS, "C:/users/OP/TRIAL/../trial")
                 self.assertEqual(v.action_class, PLAIN, v.reasons)
         v = classify(r"New-Item C:\Users\op\trial\out.txt", PS, "C:/users/OP/TRIAL/../trial")
-        self.assertEqual(v.action_class, SILENT, v.reasons)
+        self.assertEqual(v.action_class, PLAIN, v.reasons)  # K180: shell text never silent
 
     def test_text_limits(self):
         cases = (
@@ -634,12 +635,10 @@ class HostileTests(unittest.TestCase):
 
 
 class ShapeKeyTests(unittest.TestCase):
-    def test_parsed_commands_get_a_key_and_the_rest_none(self):
-        self.assertTrue(shape_key("Get-ChildItem", PS, WD).startswith("powershell|"))
-        self.assertTrue(shape_key("Remove-Item old.txt", PS, WD).endswith("|1|in:."))
-        self.assertEqual(shape_key("Get-Content a.txt", PS, WD), shape_key("Get-Content b.txt", PS, WD))
-        self.assertNotEqual(shape_key("Get-Content a.txt", PS, WD), shape_key(r"Get-Content C:\x\a.txt", PS, WD))
-        for _, text, shell in FORBIDDEN_ROWS + UNPARSEABLE_ROWS:
+    def test_shell_text_never_gets_a_key(self):  # K180: shell text never silent, so never promoted
+        for text in ("Get-ChildItem", "Remove-Item old.txt", "Get-Content a.txt", r"Get-Content C:\x\a.txt"):
+            self.assertIsNone(shape_key(text, PS, WD), text)
+        for _, text, shell in FORBIDDEN_ROWS + UNPARSEABLE_ROWS + SILENT_ROWS + CARD_ROWS:
             with self.subTest(text=text[:60], kind=shell):
                 self.assertIsNone(shape_key(text, shell, WD))
 
@@ -658,7 +657,7 @@ _OUT, _SEC, _UNP, _AREA, _FMT = (
 # CMDGUARD3 (K172): the exact class of every old escape row, in ESCAPE_ROWS order (CDX F6)
 ESCAPE_CLASSES = ([_OUT] * 4 + [_AREA, _OUT, _OUT] + [PLAIN] * 4 + [_FMT, _UNP, _OUT, PLAIN, _OUT, _OUT]
                   + [PLAIN] * 10 + [_FMT] + [PLAIN] * 4 + [_AREA] + [PLAIN] * 4)
-SILENT_ROW_CLASSES = [SILENT, SILENT, PLAIN, PLAIN, SILENT, PLAIN, PLAIN, SILENT] + [PLAIN] * 7 + [SILENT, SILENT]
+SILENT_ROW_CLASSES = [PLAIN] * 17  # K180: shell text never silent (the five SILENT entries are now PLAIN)
 ALLOW_NEG_CLASS = {
     "Get-Content no'tes.txt": _UNP,
     r"New-Item ..\x.txt": _OUT,
@@ -756,7 +755,7 @@ class PathTargetTests(unittest.TestCase):
         for cls, (_, text, shell) in zip(SILENT_ROW_CLASSES, SILENT_ROWS):
             self._pin(cls, text, shell)
         for _, text, shell in _rows(PLAIN, *SECRET_NEAR_MISS):
-            self._pin(SILENT, text, shell)
+            self._pin(PLAIN, text, shell)  # K180: shell text never silent
         self.assertLessEqual(set(ALLOW_NEG_CLASS), {t for _, neg in ALLOW_ROWS.values() for t, _, _ in neg})
 
     def test_a_path_outside_odd_or_protected_has_its_exact_class_and_no_key(self):
@@ -765,16 +764,10 @@ class PathTargetTests(unittest.TestCase):
             self._pin(cls, text, shell, wd)
             self.assertIsNone(shape_key(text, shell, wd), text)
 
-    def test_an_inside_path_in_every_spelling_is_silent_with_a_folder_key(self):
-        for text, shell in POS_ROWS:
-            self._pin(SILENT, text, shell)
-            self.assertIsNotNone(shape_key(text, shell, WD), text)
-        here = shape_key(r"Get-Content .\notes.txt", PS, WD)
-        self.assertEqual(here, "powershell|get-content||1|in:.")
-        self.assertEqual(shape_key(r"Get-Content C:\Users\op\trial\notes.txt", PS, WD), here)
-        self.assertEqual(shape_key("Get-Content ./sub/notes.txt", PS, WD), "powershell|get-content||1|in:sub")
-        self._pin(PLAIN, r"Copy-Item -Destination sub\b.txt", PS)
-        self.assertEqual(shape_key(r"Copy-Item -Destination sub\b.txt", PS, WD), "powershell|copy-item|-destination|1|in:sub")
+    def test_an_inside_path_in_every_spelling_is_a_card_without_a_key(self):  # K180: shell text never silent
+        for text, shell in POS_ROWS + [(r"Copy-Item -Destination sub\b.txt", PS)]:
+            self._pin(PLAIN, text, shell)
+            self.assertIsNone(shape_key(text, shell, WD), text)
 
 
 class PinTests(unittest.TestCase):

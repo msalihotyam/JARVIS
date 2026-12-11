@@ -230,6 +230,13 @@ class CommandClassTests(unittest.TestCase):
             self.assertEqual(resolve("cmd_plain", None, None, flag), (RiskLevel.MEDIUM, Lane.ALWAYS_CARD, 3))
         self.assertEqual(resolve("cmd_plain", None, RiskLevel.HIGH, True), (RiskLevel.HIGH, Lane.ALWAYS_CARD, 3))
 
+    def test_no_class_classify_returns_is_silent_k184(self):
+        """K184: every class cmd_guard.classify can return (all but SILENT, K180) is never silent."""
+        from jarvis import cmd_guard
+        for name in (c for c in cmd_guard.ORDER if c != cmd_guard.SILENT):
+            for flag in (True, False):
+                self.assertNotEqual(resolve(name, None, None, flag)[1], Lane.SILENT_IN_ENVELOPE, (name, flag))
+
     def test_near_miss_names_are_unknown(self):
         near = ["CMD_PLAIN", "Cmd_plain", "cmd_plain ", " cmd_plain", "cmd_plain\n", "cmd-plain", "cmd_plai",
                 "cmd_plainx", "cmd_", "cmd", "app_explorer.exe", "аpp_explorer", "cmd_рlain", "admin_task\x00",

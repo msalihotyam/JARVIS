@@ -3,9 +3,10 @@
 classify(text, shell_kind, workdir) maps one command text to a risk table action class and the lane
 jarvis.risk_table.resolve gives it, so the runner (CMDRUN1) only ever gets cleared commands.
 Forbidden and card classes are checked first (the CMDGUARD1 scan: every check can only add a class
-and the strictest class wins, ORDER). A command with no hit is silent (cmd_silent_allow) only when
-the strict tokenizer reads it as ONE plain command and it matches the short allowlist v1 below;
-everything else is cmd_plain, a card. Pure: no I/O, no clock, no state, never runs anything; it
+and the strictest class wins, ORDER). A command with no hit is cmd_plain, a card, even when the
+strict tokenizer reads it as ONE plain command matching the short allowlist v1 below (reason
+"allowlisted:<entry>"): shell text is never silent (K180), only a typed operation (jarvis.typed_ops)
+can be. classify never returns cmd_silent_allow. Pure: no I/O, no clock, no state, never runs anything; it
 imports only the standard library and jarvis.risk_table (no connector, no jarvis.core). Command
 text is untrusted model output: obfuscation is refused as cmd_unparseable and never decoded.
 """
@@ -29,8 +30,8 @@ AREA = "cmd_jarvis_area"
 OUTSIDE = "cmd_delete_outside_workdir"
 DOWNLOAD_EXEC = "cmd_download_exec"
 EGRESS = "cmd_egress_post"
-# strictest first: the forbidden classes, then the card classes; with no hit at all, an allowlist
-# match is cmd_silent_allow and anything else cmd_plain (a card)
+# strictest first: the forbidden classes, then the card classes; with no hit at all the command is
+# cmd_plain (a card). SILENT stays last for the risk table but classify never returns it (K180)
 ORDER = (
     DOWNLOAD_EXEC, UNPARSEABLE, AREA, "cmd_security_off", "cmd_secret_read", "cmd_disk_format",
     "cmd_persistence", "admin_identity", "admin_boot", "admin_driver",
@@ -321,8 +322,9 @@ def classify(text, shell_kind, workdir, *, allowed_apps=None, git_root=None, scr
     is cmd_unparseable. The lane is the class lane inside the envelope; the job gate re-resolves the
     class with the real envelope, which can only make it stricter. The keyword inputs only unlock
     allowlist entries: allowed_apps (str names for Start-Process), git_root (the git work folder; git
-    reads are silent only when it is workdir) and script_record (a ScriptRecord). Anything malformed
-    in them is ignored, so the command stays a card."""
+    reads match only when it is workdir) and script_record (a ScriptRecord). A match only changes the
+    reason to "allowlisted:<entry>"; the class stays cmd_plain, a card (K180). Anything malformed in
+    them is ignored."""
     try:
         return _classify(text, shell_kind, workdir, (allowed_apps, git_root, script_record))
     except Exception:  # fail closed: a classifier fault never clears a command
@@ -354,8 +356,8 @@ def _classify(text, shell, workdir, extras=(None, None, None)):
         return _verdict([(UNPARSEABLE, "unbalanced")])
     hits = _scan(text, shell, wd, _fold(workdir))  # forbidden and card classes first, they always win
     if not hits:
-        name = _allow(text, shell, wd, *extras)
-        hits = [(SILENT, name)] if name else [(PLAIN, "not_allowlisted")]
+        name = _allow(text, shell, wd, *extras)  # K180: an allowlist match is still a card, never silent
+        hits = [(PLAIN, f"allowlisted:{name}")] if name else [(PLAIN, "not_allowlisted")]
     return _verdict(hits)
 
 
@@ -709,36 +711,6 @@ def _allow(text, shell, wd, apps=None, git_root=None, record=None):
 
 
 def shape_key(text, shell_kind, workdir) -> str | None:
-    """Allowlist-candidate shape of ONE parsed command off the forbidden classes: shell, name, sorted
-    flags, other-word count and the sorted workdir-relative folders of its targets ("in:sub,."), so a
-    promotion silences only those folders. None when any target (a flag:value operand or a path-like
-    command name too) is not strictly inside the workdir, for a card-only or forbidden class, or on
-    any error. Never raises."""
-    try:
-        if _classify(text, shell_kind, workdir).action_class not in (PLAIN, SILENT):
-            return None
-        words = _command(text, shell_kind)
-        if not words:
-            return None
-        wd = _workdir(workdir)
-        mark = "-" if shell_kind == "powershell" else "/"
-        flags, dirs, n = [], set(), 0
-        for j, (w, q) in enumerate(words):
-            if j and not q and w.startswith(mark):
-                w, _, v = w.partition(":")
-                flags.append(w)
-                if not v:
-                    continue
-                w = v
-            elif j == 0 and not re.search(r"[\\/:~]", w):
-                continue  # a bare command name, not a path
-            else:
-                n += j > 0
-            p = _spath(w, wd, "list")
-            if p is None:
-                return None  # a target outside, at or unparseable against the workdir gets no key (K172)
-            dirs.add("\\".join(p[len(wd):-1]) or ".")
-        target = "in:" + ",".join(sorted(dirs)) if dirs else "none"
-        return "|".join((shell_kind, words[0][0], ",".join(sorted(flags)), str(n), target))
-    except Exception:
-        return None
+    """Always None (K180): shell text is never promoted to silent; only a typed operation has a shape
+    key (jarvis.typed_ops.shape_key). Never raises."""
+    return None
