@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import inspect
 import unittest
+import weakref
 from unittest import mock
 
 from jarvis import brain_override as bo
@@ -134,6 +135,74 @@ class ShapeTests(unittest.TestCase):
     def test_results_are_frozen(self):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             BASE.model = "x"
+
+
+class ExactAmountTests(unittest.TestCase):
+    """PSFIX: budget <= ceiling is compared exactly; a budget is never rounded into Effective."""
+
+    def test_amounts_above_2_53_are_exact_from_a_table(self):
+        big = 2**53
+        table = (  # (budget, ceiling, expected stored budget or refusal reason)
+            (big + 1, 2**60, "budget_not_positive"),  # not float-exact: refused, never rounded to 2**53
+            (big + 1, big, "budget_not_positive"),
+            (big + 5, big + 3, "budget_not_positive"),
+            (big + 4, big + 3, "budget_over_ceiling"),  # float(ceiling) rounds up to big + 4
+            (float(big + 4), big + 3, "budget_over_ceiling"),
+            (big, big + 1, float(big)),
+            (float(big), big, float(big)),
+            (big, float(big), float(big)),
+            (2**1000, 2**1000, float(2**1000)),
+        )
+        for budget, ceiling, expected in table:
+            for at_boundary in (True, False):
+                with self.subTest(budget=budget, ceiling=ceiling, at_boundary=at_boundary):
+                    result = run(bo.Override(budget_usd=budget), ceiling=ceiling, at_boundary=at_boundary)
+                    if isinstance(expected, str):
+                        self.assertEqual(result, bo.Refused(expected))
+                    elif at_boundary:
+                        self.assertIs(type(result.budget_usd), float)
+                        self.assertEqual(result.budget_usd, budget)
+                        self.assertEqual(result, bo.Effective(MODEL, "high", expected, "override_turn"))
+                    else:
+                        self.assertEqual(result, BASE)
+
+    def test_base_budget_above_2_53_is_exact(self):
+        self.assertEqual(run(None, base=bo.Effective(MODEL, "high", 2**53 + 1), ceiling=2**60),
+                         bo.Refused("budget_not_positive"))
+        self.assertEqual(run(None, base=bo.Effective(MODEL, "high", 2**53 + 4), ceiling=2**53 + 3),
+                         bo.Refused("budget_over_ceiling"))
+        self.assertEqual(run(None, base=bo.Effective(MODEL, "high", 2**53), ceiling=2**53 + 1),
+                         bo.Effective(MODEL, "high", float(2**53)))
+
+
+class ExactTypeTests(unittest.TestCase):
+    """PSFIX: resolve and consume_turn_scope agree on exact types; no public function raises."""
+
+    def test_subclasses_are_not_trusted(self):
+        class S(str):
+            pass
+
+        class SubOverride(bo.Override):
+            pass
+
+        class SubEffective(bo.Effective):
+            pass
+
+        self.assertIsNone(bo.consume_turn_scope(bo.Override(scope=S("persistent"))))
+        self.assertEqual(run(bo.Override(scope=S("persistent"))), bo.Refused("bad_scope"))
+        self.assertIsNone(bo.consume_turn_scope(SubOverride(scope="persistent")))
+        self.assertEqual(run(SubOverride(scope="persistent")), bo.Refused("bad_scope"))
+        self.assertEqual(run(None, base=SubEffective(MODEL, "high", 1.0)), bo.Refused("unknown_model"))
+
+    def test_expired_weakref_proxy_never_raises(self):
+        for make in (lambda: bo.Override(scope="persistent"), lambda: bo.Effective(MODEL, "high", 1.0)):
+            proxy = weakref.proxy(make())  # the referent dies at once
+            with self.subTest(make=make):
+                with self.assertRaises(ReferenceError):
+                    proxy.scope  # noqa: B018 - proves the proxy is expired
+                self.assertIsNone(bo.consume_turn_scope(proxy))
+                self.assertEqual(run(proxy), bo.Refused("bad_scope"))
+                self.assertEqual(run(None, base=proxy), bo.Refused("unknown_model"))
 
 
 # Spec NEG: no model / auth / network call, no open of data\jarvis.db, ~\.jarvis or .env*.

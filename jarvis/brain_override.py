@@ -42,24 +42,27 @@ class Refused:
     reason: str
 
 
-def _amount(value: Any) -> float | None:
-    """A positive finite number, else None (bool, str, NaN, inf, -0.0, 10**400 refused)."""
+def _amount(value: Any) -> int | float | None:
+    """The value itself when a positive finite number, else None (bool, str, NaN, inf, -0.0, 10**400 refused).
+
+    The original int is kept: int/float comparison is exact, float(int) rounds above 2**53.
+    """
     if type(value) not in (int, float):
         return None
     try:
         number = float(value)
     except OverflowError:
         return None
-    return number if math.isfinite(number) and number > 0 else None
+    return value if math.isfinite(number) and number > 0 else None
 
 
-def _check(model: Any, effort: Any, budget: Any, ceiling: float) -> Refused | None:
+def _check(model: Any, effort: Any, budget: Any, ceiling: int | float) -> Refused | None:
     if type(model) is not str or len(model) > MAX_MODEL_CHARS or model not in MODEL_ALLOWLIST:
         return Refused("unknown_model")
     if effort is not None and (type(effort) is not str or effort not in EFFORT_LADDER):
         return Refused("bad_effort")
     amount = _amount(budget)
-    if amount is None:
+    if amount is None or float(amount) != amount:  # Effective stores a float: refuse, never round
         return Refused("budget_not_positive")
     if amount > ceiling:
         return Refused("budget_over_ceiling")
@@ -71,9 +74,11 @@ def resolve(base: Any, override: Any, ceiling_usd: Any, origin: Any, at_boundary
     ceiling = _amount(ceiling_usd)
     if ceiling is None:  # a NaN/inf ceiling would admit any budget
         return Refused("budget_over_ceiling")
-    model = base.model if isinstance(base, Effective) else None
-    effort = base.effort if isinstance(base, Effective) else None
-    budget = base.budget_usd if isinstance(base, Effective) else None
+    # Exact type() checks: isinstance raises on an expired weakref.proxy, and subclasses are not trusted.
+    exact = type(base) is Effective
+    model = base.model if exact else None
+    effort = base.effort if exact else None
+    budget = base.budget_usd if exact else None
     refused = _check(model, effort, budget, ceiling)
     if refused is not None:
         return refused
@@ -83,7 +88,7 @@ def resolve(base: Any, override: Any, ceiling_usd: Any, origin: Any, at_boundary
     # Origin first: a brain gets the same answer whatever fields it sends.
     if type(origin) is not str or origin != ORIGIN_PC:
         return Refused("override_origin")
-    if not isinstance(override, Override):
+    if type(override) is not Override:
         return Refused("bad_scope")
     if type(override.scope) is not str or override.scope not in SCOPES:
         return Refused("bad_scope")
@@ -100,6 +105,7 @@ def resolve(base: Any, override: Any, ceiling_usd: Any, origin: Any, at_boundary
 
 def consume_turn_scope(state: Any) -> Override | None:
     """The override slot after a turn ends: "turn" expires, "persistent" stays, garbage drops."""
-    if isinstance(state, Override) and state.scope == "persistent":
+    # Same exact checks as resolve: a str-subclass scope or an Override subclass drops.
+    if type(state) is Override and type(state.scope) is str and state.scope == "persistent":
         return state
     return None
