@@ -4,7 +4,7 @@ CANDIDATE FLOW (CONVINT; do NOT move local main yourself):
 0. PREFLIGHT (BLOCKED if any fails): local main == origin/main == {MAIN}; build/reports/{SRC}.md names COMMIT {SHA}.
 1. In your worktree: git switch -c cand/{BRANCH} {MAIN}; git cherry-pick {SHA} (one commit, never merge).
    Expected files only: {FILES}. Paths under build/reports/ are not counted. Anything else or a conflict: STATUS BLOCKED naming it.
-2. Checks: git diff --check {MAIN}..HEAD; python scripts/test_parallel.py <the test modules of the touched modules> (C3: exit 0, report planned units). NO local full suite. No live calls.
+2. Checks: git diff --check {MAIN}..HEAD; python scripts/test_parallel.py <the test modules of the touched modules> plus, when this prompt has a "GUARD MODULES:" line, every module on it, always and in the same run (a member entry never drops one; a red guard is a red run) (C3: exit 0, report planned units). NO local full suite. No live calls.
 3. git push origin HEAD:refs/heads/ci/{BRANCH} (never --force, never main).
 Report <report> = build/reports/{ID}.md: STATUS: CI_PENDING (or BLOCKED); exactly ONE "CANDIDATE SHA: <40 hex>" line and NO "NEW MAIN SHA" line;
 CI BRANCH: ci/{BRANCH}; a PICKS block + FILES line + test counts. Name NO other CI branch. Do NOT restart the conveyor.
