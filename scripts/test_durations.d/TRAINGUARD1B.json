@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_type_gate.TestSkip": 1.0, "tests.test_type_gate.TestRecordBytes": 1.0, "tests.test_type_gate.TestListed": 1.0, "tests.test_type_gate.TestRun": 1.0, "tests.test_type_gate.TestEnv": 1.0, "tests.test_type_gate.TestMain": 1.0, "tests.test_type_gate.TestNeverInstalls": 1.0, "tests.test_type_gate.TestIntTemplate": 1.0}}
