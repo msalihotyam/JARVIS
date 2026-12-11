@@ -1,9 +1,12 @@
 """WIRECARD1A: single-use grant core (pure; no files, no clock, no network)."""
 
 import ast
+import collections
 import pathlib
+import tracemalloc
 import unittest
 from types import MappingProxyType
+from unittest import mock
 
 from jarvis import card_grant as g
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
@@ -30,6 +33,10 @@ class _Str(str):
     pass
 
 
+class _Dict(dict):
+    pass
+
+
 class TestIssue(unittest.TestCase):
     def test_issue_happy(self):
         r = issued()
@@ -41,18 +48,27 @@ class TestIssue(unittest.TestCase):
                                     "card_id": CARD, "digest": DIGEST, "expires_at": EXP})
         self.assertEqual(g.EMPTY.grants, {})  # input book untouched
         self.assertTrue(g.can_retry(r.book, r.grant.grant_id))
-        r.record["state"] = "x"  # mutating the returned record never reaches the book
-        self.assertEqual(g.rebuild([issued().record]), issued().book)
+
+    def test_mutated_record_never_reaches_the_book(self):
+        r, pristine = issued(), issued()
+        r.record.update(digest=OTHER, expires_at=1.0, card_id=CARD2, state="x")
+        self.assertEqual(r.book, pristine.book)
+        self.assertEqual(r.book.grants, {pristine.grant.grant_id: g.Grant(
+            "grant-" + RB.hex(), CARD, DIGEST, EXP, g.ISSUED)})
+        self.assertEqual(g.rebuild([pristine.record]), r.book)
 
     def test_issue_refusals(self):
         b = issued().book
         rows = [
             ("not_approved", dict(status="PENDING")),
             ("not_approved", dict(status="approved")),
+            ("not_approved", dict(status="REJECTED")),
+            ("not_approved", dict(status="EXPIRED")),
             ("expired", dict(now=EXP)),
             ("expired", dict(now=EXP + 1)),
             ("expiry_too_far", dict(expires_at=NOW + g.MAX_TTL_SECONDS + 1)),
             ("already_issued", dict(book=b, random_bytes=RB2)),
+            ("already_issued", dict(book=b)),  # same random bytes too: the card decides, not the id collision
             ("grant_id_taken", dict(book=b, card_id=CARD2)),
             ("malformed", dict(card_id="card-" + "AB" * 16)),
             ("malformed", dict(card_id="card-" + "ab" * 15)),
@@ -193,6 +209,63 @@ class TestRebuild(unittest.TestCase):
         self.assertEqual(g.rebuild(tuple(records)), live)
         self.assertEqual(g.rebuild([]), g.EMPTY)
 
+    def test_rebuild_round_trip_per_end_state(self):
+        r = issued()
+        gid = r.grant.grant_id
+        c = g.consume(gid, DIGEST, NOW + 1, book=r.book)
+        ends = [(g.ISSUED, [r], True), (g.CONSUMED, [r, c], False)]
+        for ok, state in ((True, g.DONE), (False, g.UNKNOWN_OUTCOME)):
+            ends.append((state, [r, c, g.settle(gid, ok, book=c.book)], False))
+        for state, steps, retry in ends:
+            with self.subTest(state=state):
+                book = g.rebuild([step.record for step in steps])
+                self.assertEqual(book, steps[-1].book)
+                self.assertEqual(book.grants[gid].state, state)
+                self.assertIs(g.can_retry(book, gid), retry)
+                self.assertEqual(issued(book, rb=RB2), g.Refused("already_issued"))
+
+    def test_rebuild_is_linear(self):
+        # No timing: one freeze for the whole log, and a full log (a scan or copy per record would never finish).
+        records = [{"event": "issued", "grant_id": f"grant-{i:032x}", "card_id": f"card-{i:032x}",
+                    "digest": DIGEST, "expires_at": EXP} for i in range(g.MAX_RECORDS)]
+        with mock.patch.object(g, "MappingProxyType", wraps=MappingProxyType) as freeze:
+            book = g.rebuild(records)
+        self.assertEqual(freeze.call_count, 1)
+        self.assertEqual(len(book.grants), g.MAX_RECORDS)
+
+    def test_rebuild_uses_one_snapshot(self):
+        record = issued().record
+        real = g._text
+
+        def drop(value, pattern):
+            record.pop("digest", None)  # another thread changes the record after its shape check
+            return real(value, pattern)
+
+        with mock.patch.object(g, "_text", drop):
+            self.assertEqual(g.rebuild([record]), issued().book)
+        records = [issued().record]
+        real_apply = g._apply
+
+        def grow(*args):
+            if len(records) < 5:
+                records.append("junk")  # another thread appends after the cap check
+            return real_apply(*args)
+
+        with mock.patch.object(g, "_apply", grow):
+            self.assertEqual(g.rebuild(records), issued().book)
+
+    def test_oversized_input_is_not_copied(self):
+        huge = {**issued().record, **{f"k{i}": i for i in range(200_000)}}
+        for name, recs in (("log", [None] * (20 * g.MAX_RECORDS)), ("record", [huge])):
+            with self.subTest(name=name):
+                tracemalloc.start()
+                self.addCleanup(tracemalloc.stop)
+                res = g.rebuild(recs)
+                peak = tracemalloc.get_traced_memory()[1]
+                tracemalloc.stop()
+                self.assertEqual(res, g.Refused("malformed"))
+                self.assertLess(peak, 2_000_000)  # a full copy is 5 MB or more
+
     def test_replayed_consume_refuses(self):
         records, _ = self.chain()
         self.assertEqual(g.rebuild(records[:2] + [records[1]]), g.Refused("already_consumed"))
@@ -203,7 +276,8 @@ class TestRebuild(unittest.TestCase):
         r, c, s, r2 = records
         dup_card = {**r2, "card_id": CARD}
         rows = [
-            ("grant_id_taken", [r, r]),
+            ("already_issued", [r, r]),
+            ("grant_id_taken", [r, {**r, "card_id": CARD2}]),
             ("already_issued", [r, dup_card]),
             ("unknown_grant", [c, r]),
             ("unknown_grant", [s]),
@@ -217,6 +291,11 @@ class TestRebuild(unittest.TestCase):
             ("malformed", [{**r, 1: "x"}]),
             ("malformed", [{**r, "expires_at": float("nan")}]),
             ("malformed", [{**r, "expires_at": True}]),
+            ("malformed", [{**r, "expires_at": 0.0}]),  # live never issues a grant that expires at 0
+            ("malformed", [{**r, "expires_at": -0.0}]),
+            ("malformed", [{**r, "expires_at": 0}]),
+            ("malformed", [_Dict(r)]),
+            ("malformed", [{_Str(k): v for k, v in r.items()}]),
             ("malformed", [{**r, "expires_at": 10**400}]),
             ("malformed", [r, c, {**s, "outcome": "consumed"}]),
             ("malformed", [r, c, {**s, "outcome": ["done"]}]),
@@ -293,12 +372,39 @@ class TestHostile(unittest.TestCase):
             {gid: g.Grant(gid, CARD, DIGEST, float("nan"), g.ISSUED)},
             {gid: g.Grant(gid, CARD, DIGEST, EXP, "open")},
             {1: good},
+            {"x": g.Grant("x", CARD, DIGEST, EXP, g.ISSUED)},
+            {gid: g.Grant(_Str(gid), CARD, DIGEST, EXP, g.ISSUED)},
+            {gid: g.Grant(gid, CARD, DIGEST, EXP, _Str(g.ISSUED))},
+            {gid: g.Grant(gid, CARD, DIGEST, 0.0, g.ISSUED)},
+            {gid: good, "grant-" + RB2.hex(): g.Grant("grant-" + RB2.hex(), CARD, DIGEST, EXP, g.ISSUED)},
+            range(1), range(0), "ab", "", b"ab", bytearray(2), memoryview(b"ab"),  # a proxy wraps these too
+            collections.OrderedDict({gid: good}), collections.UserDict({gid: good}),
         ]
         for grants in forged:
             with self.subTest(grants=repr(grants)[:80]):
                 book = g.Book(MappingProxyType(grants))
-                self.assertEqual(g.consume(gid, DIGEST, NOW, book=book), g.Refused("malformed"))
-                self.assertFalse(g.can_retry(book, gid))
+                for res in (issued(book, card=CARD2, rb=bytes(17)), g.consume(gid, DIGEST, NOW, book=book),
+                            g.settle(gid, True, book=book)):
+                    self.assertEqual(res, g.Refused("malformed"))
+                self.assertIs(g.can_retry(book, gid), False)
+
+    def test_caller_dict_behind_the_proxy(self):
+        r = issued()
+        gid = r.grant.grant_id
+        mine = {gid: r.grant}
+        c = g.consume(gid, DIGEST, NOW + 1, book=g.Book(MappingProxyType(mine)))
+        self.assertEqual(mine, {gid: r.grant})  # the input is not written
+        mine.clear()  # and clearing it later does not reach the returned book
+        self.assertEqual(c.book.grants, {gid: c.grant})
+        mine[gid] = r.grant
+        real = g._text
+
+        def grow(value, pattern):
+            mine[len(mine)] = "junk"  # another thread writes while the book is being checked
+            return real(value, pattern)
+
+        with mock.patch.object(g, "_text", grow):
+            self.assertIs(g.can_retry(g.Book(MappingProxyType(mine)), gid), True)
 
 
 class TestGuards(unittest.TestCase):

@@ -99,27 +99,39 @@ def _time(value):
 
 
 def _book(book):
-    """The book when every entry is a well-formed Grant under its own id, else None (forged books refused)."""
+    """(private grants dict, card id set) of a well-formed book, else None (forged books refused).
+
+    The copy is what gets checked and used, so a dict someone still holds behind the proxy cannot change it.
+    """
     if type(book) is not Book or type(book.grants) is not MappingProxyType:
         return None
-    for key, g in book.grants.items():
-        if (type(g) is not Grant or _text(key, _GRANT_ID) is None or g.grant_id != key
-                or _text(g.card_id, _CARD_ID) is None or _text(g.digest, _DIGEST) is None
-                or type(g.expires_at) is not float or _time(g.expires_at) is None
-                or g.state not in (ISSUED, CONSUMED, DONE, UNKNOWN_OUTCOME)):
+    try:
+        grants = book.grants.copy()
+    except Exception:  # a proxy also wraps range, str, bytes: no usable copy() there
+        return None
+    if type(grants) is not dict:
+        return None
+    cards = set()
+    for key, g in grants.items():
+        if (type(g) is not Grant or _text(key, _GRANT_ID) is None
+                or type(g.grant_id) is not str or g.grant_id != key
+                or _text(g.card_id, _CARD_ID) is None or g.card_id in cards or _text(g.digest, _DIGEST) is None
+                or type(g.expires_at) is not float or not _time(g.expires_at)
+                or type(g.state) is not str or g.state not in (ISSUED, CONSUMED, DONE, UNKNOWN_OUTCOME)):
             return None
-    return book
+        cards.add(g.card_id)
+    return grants, cards
 
 
-def _with(book, grant):
-    grants = dict(book.grants)
-    grants[grant.grant_id] = grant
-    return Book(MappingProxyType(grants))
+def _apply(grants, cards, record):
+    """One record onto a private grants dict and its card id set: the new Grant, or Refused with both unchanged.
 
-
-def _apply(book, record):
-    """One record onto the book: (grant, new book) or Refused. The only path that changes a book."""
-    if type(record) is not dict or not all(type(k) is str for k in record):
+    The only path that changes a grant; it never scans or copies the grants.
+    """
+    if type(record) is not dict or len(record) > len(_KEYS["issued"]):  # the widest record; no huge copy
+        return Refused("malformed")
+    record = record.copy()  # checked and read from one snapshot
+    if not all(type(k) is str for k in record):
         return Refused("malformed")
     event = record.get("event")
     if type(event) is not str or event not in _KEYS or set(record) != _KEYS[event]:
@@ -127,17 +139,17 @@ def _apply(book, record):
     grant_id = _text(record["grant_id"], _GRANT_ID)
     if grant_id is None:
         return Refused("malformed")
-    old = book.grants.get(grant_id)
+    old = grants.get(grant_id)
     if event == "issued":
         card_id = _text(record["card_id"], _CARD_ID)
         digest = _text(record["digest"], _DIGEST)
         expires_at = _time(record["expires_at"])
-        if card_id is None or digest is None or expires_at is None:
+        if card_id is None or digest is None or not expires_at:  # issue() never emits 0: it needs now < expires_at
             return Refused("malformed")
+        if card_id in cards:
+            return Refused("already_issued")
         if old is not None:
             return Refused("grant_id_taken")
-        if any(g.card_id == card_id for g in book.grants.values()):
-            return Refused("already_issued")
         grant = Grant(grant_id, card_id, digest, expires_at, ISSUED)
     elif event == "consumed":
         digest = _text(record["digest"], _DIGEST)
@@ -164,14 +176,16 @@ def _apply(book, record):
         if old.state != CONSUMED:
             return Refused("already_settled")
         grant = Grant(grant_id, old.card_id, old.digest, old.expires_at, outcome)
-    return grant, _with(book, grant)
+    grants[grant_id] = grant
+    cards.add(grant.card_id)
+    return grant
 
 
 def issue(card_id, digest, status, expires_at, now, random_bytes, *, book):
     """Issued(grant, book, record) for an APPROVED, unexpired card not issued before; else Refused."""
-    book = _book(book)
+    parts = _book(book)
     now_f, exp_f = _time(now), _time(expires_at)
-    if (book is None or _text(card_id, _CARD_ID) is None or _text(digest, _DIGEST) is None
+    if (parts is None or _text(card_id, _CARD_ID) is None or _text(digest, _DIGEST) is None
             or type(status) is not str or now_f is None or exp_f is None
             or type(random_bytes) is not bytes
             or not MIN_RANDOM_BYTES <= len(random_bytes) <= MAX_RANDOM_BYTES):
@@ -184,54 +198,56 @@ def issue(card_id, digest, status, expires_at, now, random_bytes, *, book):
         return Refused("expiry_too_far")
     record = {"event": "issued", "grant_id": "grant-" + random_bytes.hex(),
               "card_id": card_id, "digest": digest, "expires_at": exp_f}
-    done = _apply(book, record)
+    done = _apply(*parts, record)
     if type(done) is Refused:
         return done
-    return Issued(done[0], done[1], record)
+    return Issued(done, Book(MappingProxyType(parts[0])), record)
 
 
 def consume(grant_id, action_digest, now, *, book):
     """Consumed(grant, book, record) once for an issued, unexpired grant whose digest matches; else Refused."""
-    book = _book(book)
+    parts = _book(book)
     now_f = _time(now)
-    if book is None or now_f is None:
+    if parts is None or now_f is None:
         return Refused("malformed")
     record = {"event": "consumed", "grant_id": grant_id, "digest": action_digest, "at": now_f}
-    done = _apply(book, record)
+    done = _apply(*parts, record)
     if type(done) is Refused:
         return done
-    return Consumed(done[0], done[1], record)
+    return Consumed(done, Book(MappingProxyType(parts[0])), record)
 
 
 def settle(grant_id, receipt_ok, *, book):
     """Settled: a consumed grant becomes done (receipt seen) or unknown_outcome (none); else Refused."""
-    book = _book(book)
-    if book is None or type(receipt_ok) is not bool:
+    parts = _book(book)
+    if parts is None or type(receipt_ok) is not bool:
         return Refused("malformed")
     record = {"event": "settled", "grant_id": grant_id, "outcome": DONE if receipt_ok else UNKNOWN_OUTCOME}
-    done = _apply(book, record)
+    done = _apply(*parts, record)
     if type(done) is Refused:
         return done
-    return Settled(done[0], done[1], record)
+    return Settled(done, Book(MappingProxyType(parts[0])), record)
 
 
 def can_retry(book, grant_id):
     """True only for a known grant still issued; consumed, done and unknown_outcome never retry (K95)."""
-    book = _book(book)
-    if book is None or _text(grant_id, _GRANT_ID) is None:
+    parts = _book(book)
+    if parts is None or _text(grant_id, _GRANT_ID) is None:
         return False
-    grant = book.grants.get(grant_id)
+    grant = parts[0].get(grant_id)
     return grant is not None and grant.state == ISSUED
 
 
 def rebuild(records):
     """The book from its own records in order; any bad record refuses the whole rebuild (fail closed)."""
-    if type(records) not in (list, tuple) or len(records) > MAX_RECORDS:
+    if type(records) not in (list, tuple):
         return Refused("malformed")
-    book = EMPTY
+    records = records[:MAX_RECORDS + 1]  # a bounded snapshot: a list growing meanwhile cannot pass the cap
+    if len(records) > MAX_RECORDS:
+        return Refused("malformed")
+    grants, cards = {}, set()
     for record in records:
-        done = _apply(book, record)
+        done = _apply(grants, cards, record)
         if type(done) is Refused:
             return done
-        book = done[1]
-    return book
+    return Book(MappingProxyType(grants))
