@@ -64,6 +64,13 @@ def ids(vm):
     return [r.entry_id for r in vm.rows]
 
 
+def seeded(faces, n):
+    """K69RACE1: the seeded talk log is ready for the K69 sends only once every face shows its newest reply; a
+    turn count alone already passes on boot's synthetic model, and a send anchored there is K77-spent unread
+    when the worker's seeded model replaces it. Call only while no face awaits a turn (refresh reads nothing)."""
+    return all((face.refresh(), f"reply:k69h-{n - 1}" in ids(face._vm))[1] for face in faces)
+
+
 class ShowOlderUnitTests(unittest.TestCase):
     def vm(self):
         entries = ls._entries({"turns": turns(150)}, {})
@@ -982,6 +989,7 @@ class TurnKeyedHostTests(HostCase):
         svc._wake.set()
         # TURNLANE1FIX2: boot()'s seed already holds n turns (t0..); wait for the worker's log model by id
         self.assertTrue(until(lambda: [t.get("id") for t in svc._model.get("turns", [])[-1:]] == [f"k69h-{n - 1}"]))
+        self.assertTrue(until(lambda: seeded((local, remote), n)))
         for size in ("small", "large"):
             with self.subTest(size=size):
                 self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
