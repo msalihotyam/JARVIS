@@ -5526,7 +5526,7 @@ class Conveyor:
             s = next((x for x in slices if isinstance(x, dict) and x.get("id") == sid), None)
             started_dir = self.inbox / "started"
             reason = None
-            if not (n6 / "LIMITED_ON").is_file():
+            if not n6_limited_on(self.root):
                 reason = "switch off"
             elif INT_RE.match(sid) or (isinstance(e, dict) and e.get("int") is not False):
                 reason = "int"
@@ -6257,7 +6257,7 @@ class Conveyor:
                 if rc != 0:
                     self.event("n6_limited", error=f"killed after {N6_TIMEOUT_S}s" if rc is None else f"exit {rc}")
                 return
-            if not (self.root / "build" / "n6" / "LIMITED_ON").is_file() or (self.base / "PAUSE").exists():
+            if not n6_limited_on(self.root) or (self.base / "PAUSE").exists():
                 return
             if self.n6_lim_ts is not None and self.now() - self.n6_lim_ts < N6_LIMITED_S:
                 return
@@ -8915,6 +8915,17 @@ def n6_manager(path, owner):
         sys.path.append(str(ROOT))
     from jarvis import n6_lease
     return n6_lease.Manager(path, owner)
+
+
+def n6_limited_on(root):
+    """N6GATE2B (K183): LIMITED is on only behind a signed Faz 1 record; any error means off."""
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.append(str(ROOT))
+        from jarvis import n6_gate
+        return n6_gate.limited_gate(root).on
+    except Exception:
+        return False
 
 
 if __name__ == "__main__":

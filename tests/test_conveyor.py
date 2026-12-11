@@ -4101,13 +4101,19 @@ class TestN6ShadowHook(Base):
         self.assertTrue(self.c.n6_due)
 
 
+# N6GATE2B (K183): switch files that are not on next to write_signed's sign-off: bare, no such
+# sign-off, opened before the sign-off
+N6_OFF_RECORDS = ("", *(json.dumps({"signoff_id": s, "decision": "K171", "opened_at": t}) for s, t in (
+    ("no-such-signoff", "2026-12-02T00:00:00Z"), ("faz1-test", "2026-11-30T23:59:59Z"))))
+
+
 class TestN6LimitedHook(Base):
     """N6-LIMIT1: LIMITED_ON ticks n6_limited_run at most every N6_LIMITED_S; n6-marked
     slices start only through N6's claim; absent switch = unchanged conveyor."""
 
     def on(self):
-        (self.root / "build" / "n6").mkdir(parents=True, exist_ok=True)
-        (self.root / "build" / "n6" / "LIMITED_ON").write_text("")
+        from tests.test_n6_limited_run import write_signed
+        write_signed(self.root / "build" / "n6")  # K183: LIMITED_ON needs a signed record
 
     def lim_events(self):
         return [e for e in self.events() if e["event"] == "n6_limited"]
@@ -4119,6 +4125,21 @@ class TestN6LimitedHook(Base):
         self.c.pass_once()
         self.assertEqual(self.fake.bg_names(), ["A"])
         self.assertEqual(self.ledger_procs, [])
+
+    def test_neg_unsigned_switch_or_raising_gate_spawns_no_tick(self):  # N6GATE2B
+        self.on()
+
+        def check(raw):
+            (self.root / "build" / "n6" / "LIMITED_ON").write_text(raw, encoding="utf-8")
+            self.c.n6_limited()
+            self.assertEqual((self.ledger_procs, self.lim_events()), ([], []))
+        adversarial.each(self, N6_OFF_RECORDS, check)
+        self.on()
+        with mock.patch("jarvis.n6_gate.limited_gate", side_effect=RuntimeError("boom")):
+            self.c.n6_limited()
+        self.assertEqual((self.ledger_procs, self.lim_events()), ([], []))
+        self.c.n6_limited()  # the same signed record without the fault: on
+        self.assertEqual(len(self.ledger_procs), 1)
 
     def test_tick_at_most_every_window_and_never_under_pause(self):
         self.on()
@@ -6670,7 +6691,8 @@ class TestN6Lease(Base):
         (n6 / "claim.json").write_text(json.dumps({"epoch": epoch, "slice_id": sid}),
                                        encoding="utf-8")
         if on:
-            (n6 / "LIMITED_ON").write_text("", encoding="utf-8")
+            from tests.test_n6_limited_run import write_signed
+            write_signed(n6)  # K183: LIMITED_ON needs a signed record
         elif (n6 / "LIMITED_ON").exists():
             (n6 / "LIMITED_ON").unlink()
 
@@ -6703,6 +6725,22 @@ class TestN6Lease(Base):
                                  {"epoch": 10 + n, "slice_id": kw["sid"], "state": "refused",
                                   "reason": reason})
         self.assertEqual(self.fake.bg_calls(), [])
+
+    def test_neg_unsigned_switch_or_raising_gate_refuses_the_claim(self):  # N6GATE2B
+        self.backlog({"id": "A", "tier": "T1"})
+        epochs = iter(range(30, 40))
+
+        def check(raw):
+            self.n6_claim("A", epoch=next(epochs))
+            if raw is not None:
+                (self.root / "build" / "n6" / "LIMITED_ON").write_text(raw, encoding="utf-8")
+            self.assertFalse(self.c.n6_take({}, set()))
+            res = self.n6_result()
+            self.assertEqual((res["state"], res["reason"]), ("refused", "switch off"))
+            self.assertEqual(self.fake.bg_calls(), [])
+        adversarial.each(self, N6_OFF_RECORDS, check)
+        with mock.patch("jarvis.n6_gate.limited_gate", side_effect=RuntimeError("boom")):
+            check(None)
 
     def n6_refused(self, lanes=None, more=(), **slice_):
         # N6-WIRE2FIX3: one claim for slice A (shaped by slice_), the reason it is refused with
