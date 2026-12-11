@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_cap_card.DecisionTableTests": 1.0,
+    "tests.test_cap_card.AdversarialTests": 1.0,
+    "tests.test_cap_card.InjectionTests": 1.0,
+    "tests.test_cap_card.PhoneTextTests": 1.0,
+    "tests.test_cap_card.SourceHygieneTests": 1.0
+  }
+}
