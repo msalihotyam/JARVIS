@@ -33,6 +33,7 @@ _FATAL = (KeyboardInterrupt, SystemExit)
 _CHAT_LIMIT = 2**53
 _MAX_DIGITS = 9  # an attempt number suffix "#<n>" has at most this many digits
 _FIXED = {"refused": tb.REFUSED_TEXT, "failed": tb.FAILED_TEXT}
+_WORD_CAP = 40  # FAILSHOW1: a failed reply's word from words(key) is used only up to this length
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,7 @@ class _Run:
 
     def __init__(self, delivery_log, client, chat_id, budget, now, redact, names=None):
         self.log, self.client, self.chat_id, self.left, self.now = delivery_log, client, chat_id, budget, now
-        self.redact, self.names = redact, names
+        self.redact, self.names, self.words = redact, names, None
 
     def _spend(self, need):
         if self.left < need:
@@ -203,6 +204,9 @@ def _copy(line, run):
     """BRAINOUTCHIP1: a clean reply gains one last line naming the written files; a held reply, a flagged
     names line or one the outbound guard refuses leaves the reply's own copy unchanged."""
     text = _FIXED.get(line.kind, line.text)
+    if line.kind == "failed" and callable(run.words):  # FAILSHOW1: the window's short word for the kept code
+        word = _call(lambda: run.words(line.key))
+        text = word if type(word) is str and 0 < len(word) <= _WORD_CAP else text
     plain = _requests(text, line.key, run.chat_id, run.redact)
     if line.kind != "reply" or type(text) is not str or not callable(run.names) or not plain or _held(plain):
         return plain
@@ -291,16 +295,18 @@ def _open(reply_lines, delivery_log, client, clock, settings, redact, names=None
         return Refusal("log_unknown")
 
 
-def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None):
-    """Send the phone copy of each reply without a delivery record, oldest first, within budget."""
-    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names)
+def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, names=None, words=None):
+    """Send the phone copy of each reply without a delivery record, oldest first, within budget.
+    words: optional reply key -> short word for a failed reply (FAILSHOW1); None keeps FAILED_TEXT."""
+    return _guarded(_step, reply_lines, delivery_log, client, clock, settings, redact, names, words)
 
 
-def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None):
+def _step(reply_lines, delivery_log, client, clock, settings, redact, names=None, words=None):
     got = _open(reply_lines, delivery_log, client, clock, settings, redact, names)
     if type(got) is Refusal:
         return got
     replies, run, keys, cap = got
+    run.words = words
     order = sorted((line.time, k) for k, line in replies.items()
                    if "attempt:" + k not in keys and "skipped:" + k not in keys)
     # A notice covers the replies read up to its anchor (log position, not time: a late write can
