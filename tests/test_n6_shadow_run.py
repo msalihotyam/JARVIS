@@ -783,12 +783,21 @@ class RunnerFailureTest(unittest.TestCase):
         self.lane_reads = 0
         self.tears = 0  # N6TORN1: how many loads in a row see lanes.json replaced mid-load
         self.slept: list[float] = []
+        self.now = 0.0  # N6TORN1RFIX CK12: the fake timer main hands judge; sleeps and loads advance it
+        self.costs: list[float] = []  # fake seconds each load takes, in order (then 0)
+
+        def pause(seconds: float) -> None:
+            self.slept.append(seconds)
+            self.now += seconds
+        self.pause = pause
 
     def read(self, real):
         def read(n6, path):
             text = real(n6, path)
             if Path(path).name == "lanes.json":
                 self.lane_reads += 1
+                if self.lane_reads % 2 == 1:  # the first read of each load carries its fake cost
+                    self.now += self.costs.pop(0) if self.costs else 0.0
                 if self.tears and self.lane_reads % 2 == 1:  # the conveyor's os.replace lands mid-load
                     self.tears -= 1
                     (self.root / "build/conveyor/lanes.json").write_text(
@@ -806,7 +815,8 @@ class RunnerFailureTest(unittest.TestCase):
         with mock.patch.object(run, "datetime", Frozen), contextlib.redirect_stderr(err), \
                 mock.patch.object(run.N6, "read", self.read(run.N6.read)), \
                 mock.patch.object(run.time, "sleep", real_sleep):
-            rc = run.main(["--root", str(self.root), "--origin", "live"], sleep=self.slept.append)
+            rc = run.main(["--root", str(self.root), "--origin", "live"], sleep=self.pause,
+                          timer=lambda: self.now)
         real_sleep.assert_not_called()
         return rc, err.getvalue()
 
@@ -928,6 +938,38 @@ class PassRecordTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.slept, [0.2, 0.5, 1.0])
         self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(self.records(), [self.record(False, 3)])
+
+    def torn_pass(self, costs: list[float]) -> None:
+        """N6TORN1RFIX: four tears, each load costing costs[i] on the fake timer."""
+        self.tears, self.costs = 4, list(costs)
+        with mock.patch.object(run, "compare", wraps=run.compare) as compare:
+            rc, _ = self.main()
+        self.assertEqual(rc, 0)
+        compare.assert_not_called()
+        self.assertEqual(len(self.log.read_text(encoding="utf-8").splitlines()), 1)
+        # LIMITS: pauses + rereads after the first load stay inside the budget
+        self.assertLessEqual(self.now - costs[0], run.RETRY_BUDGET_S)
+
+    def test_n6torn1rfix_a_load_over_the_budget_starts_no_reread(self) -> None:
+        self.torn_pass([8.0] * 4)  # the measured real load: 8.1-9.2 s
+        self.assertEqual((self.slept, self.lane_reads), ([], 2))
+        self.assertEqual(self.records(), [self.record(False, 0)])
+
+    def test_n6torn1rfix_records_only_the_rereads_that_fit(self) -> None:
+        self.torn_pass([0.6] * 4)  # 0.2+0.6 and 0.5+0.6 fit, 1.0+0.6 would end at 2.5 s
+        self.assertEqual((self.slept, self.lane_reads), ([0.2, 0.5], 6))
+        self.assertEqual(self.records(), [self.record(False, 2)])
+
+    def test_n6torn1rfix_a_reread_is_estimated_at_the_slowest_load(self) -> None:
+        self.torn_pass([0.5, 0.05, 0.05, 0.05])  # the last load alone (0.05) would let 1.0 through
+        self.assertEqual(self.slept, [0.2, 0.5])
+        self.assertEqual(self.records(), [self.record(False, 2)])
+
+    def test_n6torn1rfix_free_loads_keep_all_three_rereads_inside_the_budget(self) -> None:
+        self.torn_pass([0.0] * 4)
+        self.assertEqual(self.slept, [0.2, 0.5, 1.0])
+        self.assertAlmostEqual(self.now, 1.7)
         self.assertEqual(self.records(), [self.record(False, 3)])
 
     def test_a_clean_pass_records_judged_with_no_retry(self) -> None:

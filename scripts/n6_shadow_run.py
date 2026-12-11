@@ -125,6 +125,7 @@ def branch_tip(n6: N6, root: Path, lane: str, *,
 
 
 RETRY_BACKOFF = (0.2, 0.5, 1.0)  # N6TORN1: pauses before re-reading a torn snapshot (1.7 s max)
+RETRY_BUDGET_S = 2.0  # N6TORN1RFIX: pauses + rereads after the first tear (spec LIMITS: <= 2 s per pass)
 PASSES = "passes.jsonl"  # N6TORN1R: one line per pass under build/n6
 PASSES_OLD = "passes.1.jsonl"
 PASSES_CAP = 1 << 20  # over this many bytes the file is rotated once to PASSES_OLD
@@ -170,7 +171,8 @@ def judge(root: Path, *, clock: Callable[[], datetime],
 
     ``origin`` (live | sweep | replay) is stamped on each note and KPI row for Gate B counting;
     the conveyor spawns this with no arguments, so a plain run is "live". A torn snapshot is
-    re-read after each RETRY_BACKOFF pause (``sleep``, default time.sleep); still torn -> raised."""
+    re-read after each RETRY_BACKOFF pause (``sleep``, default time.sleep) while the pause and
+    the reread fit RETRY_BUDGET_S on ``timer``; still torn or out of budget -> raised."""
     if origin not in ("live", "sweep", "replay"):
         raise ValueError(f"origin must be live, sweep or replay, got {origin!r}")
     switch, db, notes_path = _paths(root)
@@ -210,15 +212,20 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
 
     if head is None:
         _git_dir(root)  # global git trouble fails the run once, not as a per-lane unknown
+    deadline: float | None = None
+    cost = 0.0
     for retry, pause in enumerate((*RETRY_BACKOFF, None)):
-        tally["torn_retries"] = retry
+        tally["torn_retries"] = retry  # rereads actually done before this load
         started = timer()
         try:
             snap = load(root, read=n6.read)  # once per try: a second load doubled the torn window
             break
         except TornSnapshot:
-            if pause is None:
-                raise
+            now = timer()  # only a tear reads the timer again: the clean path keeps two reads
+            deadline = now + RETRY_BUDGET_S if deadline is None else deadline  # set on the first tear
+            cost = max(cost, now - started)  # a reread is estimated at the slowest load seen
+            if pause is None or now + pause + cost > deadline:
+                raise  # N6TORN1RFIX: never start a pause + reread that cannot finish in budget
             (sleep or time.sleep)(pause)
     result = compare(root, clock=clock, read=n6.read, head=head or git_head, snap=snap)
     tally["judged"] = True
@@ -590,7 +597,8 @@ def _failed(root: Path, now: datetime, text: str) -> str:
     return tail
 
 
-def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None = None) -> int:
+def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None = None,
+         timer: Callable[[], float] = time.perf_counter) -> int:
     parser = argparse.ArgumentParser(description="N6 shadow runner (Phase 1)")
     parser.add_argument("--live", type=int, metavar="N", help="print the last N judged slices")
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -606,7 +614,7 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
         print("origin=live (default)", file=sys.stderr)  # a manual run is visible; conveyor path stays live
     try:
         judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),
-              sleep=sleep)
+              sleep=sleep, timer=timer)
     except Exception as error:  # the conveyor spawns this with stderr=DEVNULL: keep the cause
         _failed(root, datetime.now(timezone.utc), traceback.format_exc())
         if not isinstance(error, TornSnapshot):  # a torn snapshot is retried on the next pass
