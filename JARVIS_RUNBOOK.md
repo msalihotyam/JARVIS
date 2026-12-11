@@ -321,6 +321,10 @@ Current role holders live in `JARVIS_ACTIVE_STATE.md`, not here.
 - "Visible" says to whom (model payload vs local user).
 - Verification wording matches what will actually run.
 
+**Komut/kart işi:** sessiz / kart / ret kuralları ve karar numaraları
+`ARCHITECTURE.md` → "Komut modeli (N3)"; komut veya kart işi speclenirken
+oradan alıntıla, burada yeniden yazma.
+
 ## Testing discipline — TEST BUDGET
 
 Tests run with `python -m unittest discover -s tests` (as

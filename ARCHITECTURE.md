@@ -2566,6 +2566,31 @@ Dosya okuma, yerel analiz, özetleme ve normal yerel testler düşük riskli kab
   `--disable-features` anahtarında tutulur; ikinci bir anahtar ilkini geçersiz
   kılar.
 
+### Komut modeli (N3)
+
+Bir komutun sessiz çalışması, kart olması veya reddi; her satır karar numarasıyla biter (K168-10, K173-7).
+
+- Sessiz yol yalnız tipli işlemdir: çalışma klasörü içinde listeleme/okuma/arama, klasör içinde yazma/kopyalama, git status/log/diff/show, izinli uygulamayı başlatma, klasör içindeki JARVIS betiğini çalıştırma (K180).
+- Tipli işlem argv ile, `shell=False`, kurulumda sabitlenen güvenilir mutlak exe yolundan çalışır; exe hiçbir zaman PATH'ten veya çalışma klasöründen alınmaz (K180).
+- Modelden gelen shell metni yalnız sınıflandırılır: yasak, kart veya ret; hiçbir zaman sessiz değildir (K180).
+- İzinli liste (allowlist) içeriği değişmedi: aynı işler sessizdir, artık tipli işlem olarak (K162-1, K165, K180).
+- Sessizlik yalnız her yol argümanı normalize edildikten sonra çalışma klasörünün kesin içindeyse geçerlidir; dışarıdaysa kart, çözümlenemeyen yol ret (K172).
+- Yol olabilecek argüman yol sayılır: glob (`*` `?` `[ ]`) veya `.` / `..` segmenti taşıyan her argüman, bayrak adı ne olursa olsun yol denetiminden geçer (K172, K178-2).
+- Değeri yol olabilen bilinmeyen bayrak karttır, asla sessiz değildir (K178-2).
+- Bilinmeyen komut karttır; çözümlenemeyen komut reddedilir; yasak hat değişmedi (K160-2).
+- Zincir, yönlendirme ve genişletme karttır (K165).
+- UNC/ağ yolları, sürücü kökleri ve kimlik bilgisi depoları her zaman karttır, hiçbir zaman terfi edilemez (K172).
+- Terfi: aynı biçim N = 5 onaydan sonra sessize geçer; yalnız ekleme (insert-only) ve geri alınabilir (K160-1).
+- Terfi yalnız tipli işleme uygulanır (shape_key = işlem + normalize klasör) ve yalnız o shape_key'in klasörünü sessizleştirir (K160-1, K172, K180).
+- Yönetici (UAC) gerektiren her eylem karttır, telefondan tek dokunuşla onaylanır, terfi yoktur (K163).
+
+Durum: aşağıdakilerin hiçbiri canlı değildir; "planlı" = kod henüz main'de yok (K168-10).
+
+- Sınıflandırıcı (sessiz/kart/ret, yol denetimi): CMDGUARD3, yolda — planlı (K162-1, K165, K172).
+- Yol olabilecek argümanın yol sayılması: CMDGUARD3FIX, yolda — planlı (K178-2).
+- Tipli işlem modeli: CMDGUARD4, yolda — planlı (K180).
+- Terfi: PROMOTE1A/1B, bekliyor — planlı (K160-1).
+
 ## 6. Hafıza ve çalışma durumu
 
 Hafıza yalnızca sohbet geçmişi değildir. En az iki katman olacaktır:
