@@ -1,0 +1,136 @@
+"""BRAINOVR1A: pure override resolver (model / effort / budget, turn boundary, origin gate)."""
+
+import dataclasses
+import unittest
+
+from jarvis import brain_override as bo
+from jarvis import brain_runtime, settings
+from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
+
+MODEL = "claude-fable-5-2"
+BASE = bo.Effective(MODEL, "high", 1.0)
+CEILING = 2.0
+
+
+def run(override, *, base=BASE, ceiling=CEILING, origin="pc", at_boundary=True):
+    return bo.resolve(base, override, ceiling, origin, at_boundary)
+
+
+class RefusalTableTests(unittest.TestCase):
+    def test_every_reason_from_a_table(self):
+        table = (
+            (bo.Override(model="claude-unknown-1"), "pc", "unknown_model"),
+            (bo.Override(model="x" * 65), "pc", "unknown_model"),
+            (bo.Override(model=MODEL + "[1m]"), "pc", "unknown_model"),
+            (bo.Override(effort="ultra"), "pc", "bad_effort"),
+            (bo.Override(effort="HIGH"), "pc", "bad_effort"),
+            (bo.Override(budget_usd=0), "pc", "budget_not_positive"),
+            (bo.Override(budget_usd=-1.0), "pc", "budget_not_positive"),
+            (bo.Override(budget_usd=CEILING + 0.01), "pc", "budget_over_ceiling"),
+            (bo.Override(scope="forever"), "pc", "bad_scope"),
+            (bo.Override(scope=None), "pc", "bad_scope"),
+            (bo.Override(model=MODEL), "brain", "override_origin"),
+        )
+        for override, origin, reason in table:
+            for at_boundary in (True, False):
+                with self.subTest(override=override, at_boundary=at_boundary):
+                    self.assertEqual(run(override, origin=origin, at_boundary=at_boundary), bo.Refused(reason))
+
+    def test_brain_phone_remote_origins_are_refused(self):
+        valid = bo.Override(effort="low", budget_usd=0.5, scope="persistent")
+        for origin in ("brain", "phone", "remote", "PC", " pc", "", None, b"pc", 1):
+            with self.subTest(origin=origin):
+                self.assertEqual(run(valid, origin=origin), bo.Refused("override_origin"))
+
+    def test_origin_is_checked_before_any_field(self):
+        hostile = bo.Override(model="evil", effort="ultra", budget_usd=-1, scope="x")
+        self.assertEqual(run(hostile, origin="brain"), bo.Refused("override_origin"))
+
+    def test_over_ceiling_is_refused_not_clamped(self):
+        self.assertEqual(run(bo.Override(budget_usd=CEILING)).budget_usd, CEILING)
+        self.assertEqual(run(bo.Override(budget_usd=CEILING + 0.01)), bo.Refused("budget_over_ceiling"))
+
+
+class ScopeBoundaryTests(unittest.TestCase):
+    def test_scope_by_boundary_table(self):
+        table = (
+            (None, True, BASE),
+            (None, False, BASE),
+            ("turn", True, bo.Effective(MODEL, "low", 0.5, "override_turn")),
+            ("turn", False, BASE),
+            ("persistent", True, bo.Effective(MODEL, "low", 0.5, "override_persistent")),
+            ("persistent", False, BASE),
+        )
+        for scope, at_boundary, expected in table:
+            override = None if scope is None else bo.Override(effort="low", budget_usd=0.5, scope=scope)
+            with self.subTest(scope=scope, at_boundary=at_boundary):
+                self.assertEqual(run(override, at_boundary=at_boundary), expected)
+
+    def test_pending_override_never_changes_running_turn(self):
+        pending = bo.Override(effort="max", budget_usd=CEILING, scope="persistent")
+        for at_boundary in (False, None, 1, "yes", 0):
+            with self.subTest(at_boundary=at_boundary):
+                self.assertEqual(run(pending, at_boundary=at_boundary), BASE)
+        self.assertEqual(run(pending).applied_from, "override_persistent")
+
+    def test_partial_override_keeps_base_fields(self):
+        self.assertEqual(run(bo.Override(effort="max")), bo.Effective(MODEL, "max", 1.0, "override_turn"))
+        self.assertEqual(run(bo.Override(budget_usd=2)), bo.Effective(MODEL, "high", 2.0, "override_turn"))
+
+    def test_consume_turn_scope(self):
+        persistent = bo.Override(effort="low", scope="persistent")
+        self.assertIs(bo.consume_turn_scope(persistent), persistent)
+        self.assertIsNone(bo.consume_turn_scope(bo.Override(effort="low")))
+        for garbage in (None, "persistent", {"scope": "persistent"}, BASE, bo.Override(scope="x")):
+            with self.subTest(garbage=garbage):
+                self.assertIsNone(bo.consume_turn_scope(garbage))
+
+
+class HostileInputTests(unittest.TestCase):
+    def test_hostile_budget_numbers(self):
+        def check(value):
+            self.assertEqual(run(bo.Override(budget_usd=value)), bo.Refused("budget_not_positive"))
+
+        each(self, [v for v in HOSTILE_NUMBERS if v is not None], check)
+
+    def test_hostile_ceiling_refuses(self):
+        def check(value):
+            self.assertEqual(run(None, ceiling=value), bo.Refused("budget_over_ceiling"))
+
+        each(self, HOSTILE_NUMBERS, check)
+
+    def test_hostile_text_model_and_effort(self):
+        def check(value):
+            self.assertEqual(run(bo.Override(model=value)), bo.Refused("unknown_model"))
+            self.assertEqual(run(bo.Override(effort=value)), bo.Refused("bad_effort"))
+
+        each(self, HOSTILE_TEXT, check)
+
+    def test_bad_base_and_override_types_never_raise(self):
+        self.assertEqual(run(None, base=None), bo.Refused("unknown_model"))
+        self.assertEqual(run(None, base=bo.Effective(MODEL, "high", 3.0)), bo.Refused("budget_over_ceiling"))
+        self.assertEqual(run(None, base=bo.Effective(MODEL, "nope", 1.0)), bo.Refused("bad_effort"))
+        self.assertEqual(run({"model": MODEL}), bo.Refused("bad_scope"))
+        self.assertEqual(run(bo.Override(model=["claude-fable-5-2"])), bo.Refused("unknown_model"))
+
+
+class ShapeTests(unittest.TestCase):
+    def test_fields_have_no_persona(self):
+        self.assertEqual([f.name for f in dataclasses.fields(bo.Override)], ["model", "effort", "budget_usd", "scope"])
+        self.assertEqual(
+            [f.name for f in dataclasses.fields(bo.Effective)], ["model", "effort", "budget_usd", "applied_from"]
+        )
+
+    def test_values_map_to_existing_sources(self):
+        self.assertEqual(bo.EFFORT_LADDER, settings.CLAUDE_EFFORT_VALUES)
+        self.assertIn(brain_runtime.MODEL, bo.MODEL_ALLOWLIST)
+        for model in bo.MODEL_ALLOWLIST:
+            self.assertEqual(settings.validate_claude_model(model), model)
+
+    def test_results_are_frozen(self):
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            BASE.model = "x"
+
+
+if __name__ == "__main__":
+    unittest.main()
