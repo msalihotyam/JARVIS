@@ -113,7 +113,7 @@ class TestLintOwnedPaths(unittest.TestCase):
     def test_admitted_backlog_row_is_not_relinted_retroactively(self):
         (self.root / "p.md").write_text("TASK\n", encoding="utf-8")
         s = {"id": "OLD1", "files": ["jarvis/face", "jarvis/face/"], "depends_on": [], "prompt": "p.md"}
-        me = types.SimpleNamespace(root=self.root, find_report=lambda d: None)
+        me = types.SimpleNamespace(root=self.root, find_report=lambda d: None, guard_lint=lambda s, t: None)
         self.assertIsNone(conveyor.Conveyor.backlog_lint(me, s, {"OLD1"}, []))  # every-round lint: grandfathered
         self.assertIsNotNone(conveyor.lint_slice(s, "TASK\n", lambda p: (self.root / p).exists(), set()))
 
