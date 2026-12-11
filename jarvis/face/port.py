@@ -245,6 +245,7 @@ class ViewModel(_Record):
         "proposals",
         "waiting",
         "remaining_ids",
+        "dictation_available",
     )
     _defaults = {
         "open_cards": frozenset(), "link": "unknown", "transcripts": (),
@@ -259,6 +260,7 @@ class ViewModel(_Record):
         "proposals": (),  # REMAININGADD1: the newest deferred inbox records, () = none
         "waiting": 0,  # TURNQUEUE1R: typed turns queued behind the one being asked, 0..WAITING_MAX; shared
         "remaining_ids": (),  # REMAININGADD1Q: item ids parallel to remaining["rows"], () = none (old service)
+        "dictation_available": True,  # DICTAVAIL1: False only when the service has no STT engine; shared
     }
 
     def __init__(self, *args, **kwargs):

@@ -50,10 +50,14 @@ Item {
         sourceComponent: Item {
             objectName: "ringMic"
             property bool hovered: false
+            // DICTAVAIL1: false only when the service has no STT engine; undefined (an older face) keeps it live
+            readonly property bool ready: face.talkReady !== false
+            enabled: ready
             width: dock.t.size_control_min
             height: width
             Accessible.role: Accessible.Button
             Accessible.name: dock.listening ? "Bitir" : "Konuş"
+            Accessible.description: ready || typeof face.talkHint !== "string" ? "" : face.talkHint
 
             Rectangle {
                 objectName: "ringMicHalo"
@@ -82,7 +86,7 @@ Item {
                 width: dock.t.size_glyph
                 height: width
                 ShapePath {
-                    strokeColor: dock.t.color_accent
+                    strokeColor: face.talkReady !== false ? dock.t.color_accent : dock.t.color_disabled_glyph
                     strokeWidth: 1.5
                     fillColor: "transparent"
                     capStyle: ShapePath.RoundCap

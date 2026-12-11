@@ -41,12 +41,17 @@ Item {
         return h > 0 ? h + ":" + ("0" + d.getUTCMinutes()).slice(-2) + ":" + ss : d.getUTCMinutes() + ":" + ss
     }
 
+    // DICTAVAIL1: false only when the service has no STT engine; undefined (an older face) keeps today's button
+    readonly property bool ready: face.talkReady !== false
+    readonly property string hint: ready || typeof face.talkHint !== "string" ? "" : face.talkHint
+
     visible: face.talkAvailable === true
-    enabled: face.talkAvailable === true && phase !== "transcribing"
+    enabled: face.talkAvailable === true && ready && phase !== "transcribing"
     implicitWidth: Math.max(hit, row.implicitWidth + t.space_12 + t.space_16)   // padding 12 left, 16 right
     implicitHeight: hit
     Accessible.role: Accessible.Button
     Accessible.name: label
+    Accessible.description: hint
 
     Timer {
         objectName: "talkTimer"
@@ -86,7 +91,7 @@ Item {
             width: talk.t.size_glyph
             height: width
             ShapePath {
-                strokeColor: talk.enabled ? talk.t.color_accent : talk.t.color_text3
+                strokeColor: !talk.ready ? talk.t.color_disabled_glyph : talk.enabled ? talk.t.color_accent : talk.t.color_text3
                 strokeWidth: talk.t.ring_outer_w
                 fillColor: "transparent"
                 capStyle: ShapePath.RoundCap
@@ -109,7 +114,7 @@ Item {
             elide: Text.ElideRight
             text: talk.label
             textFormat: Text.PlainText
-            color: talk.enabled ? talk.t.color_text1 : talk.t.color_text3
+            color: !talk.ready ? talk.t.color_disabled_glyph : talk.enabled ? talk.t.color_text1 : talk.t.color_text3
             font.pixelSize: talk.t.type_control_size
             font.weight: Font.Medium
         }
