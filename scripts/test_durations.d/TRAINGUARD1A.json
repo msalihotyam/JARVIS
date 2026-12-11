@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_conveyor_trainguard.GuardListTests": 1.0, "tests.test_conveyor_trainguard.TrainPromptTests": 4.0, "tests.test_conveyor_trainguard.ReplayTests": 2.0}}
+{"version": 1, "classes": {"tests.test_conveyor_trainguard.GuardListTests": 1.0, "tests.test_conveyor_trainguard.TrainPromptTests": 4.0, "tests.test_conveyor_trainguard.ReplayTests": 2.0, "tests.test_conveyor_trainguard.NegativeTests": 18.0, "tests.test_conveyor_trainguard.ProbeTests": 1.0}}
