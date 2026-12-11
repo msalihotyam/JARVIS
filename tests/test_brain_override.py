@@ -1,7 +1,11 @@
 """BRAINOVR1A: pure override resolver (model / effort / budget, turn boundary, origin gate)."""
 
+import ast
+import contextlib
 import dataclasses
+import inspect
 import unittest
+from unittest import mock
 
 from jarvis import brain_override as bo
 from jarvis import brain_runtime, settings
@@ -130,6 +134,95 @@ class ShapeTests(unittest.TestCase):
     def test_results_are_frozen(self):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             BASE.model = "x"
+
+
+# Spec NEG: no model / auth / network call, no open of data\jarvis.db, ~\.jarvis or .env*.
+NETWORK = ("socket.socket", "socket.getaddrinfo", "socket.create_connection")
+MODEL_CALL = ("subprocess.Popen", "os.system", "os.startfile", "os.spawnv", "os.execv")
+DATA_OPEN = (
+    "builtins.open", "io.open", "os.open", "os.stat", "os.scandir", "os.listdir", "sqlite3.connect", "os.getenv",
+)
+
+
+def imported_names(tree):
+    """Names the module binds by import (math, dataclass, Any, ...)."""
+    return {
+        (a.asname or a.name).split(".")[0]
+        for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names
+    }
+
+
+def _every_input():
+    """Valid, pending, refused and hostile calls of every public function."""
+    overrides = [None, {"model": MODEL}, bo.Override(effort="max", budget_usd=CEILING, scope="persistent")]
+    overrides += [bo.Override(model=v) for v in HOSTILE_TEXT] + [bo.Override(budget_usd=v) for v in HOSTILE_NUMBERS]
+    overrides += [bo.Override(scope="x"), bo.Override(effort="ultra"), bo.Override(budget_usd=CEILING + 1)]
+    bases = (BASE, None, bo.Effective(MODEL, "nope", 1.0), bo.Effective(MODEL, "high", 3.0))
+    for override in overrides:
+        for origin in ("pc", "brain", None):
+            for at_boundary in (True, False):
+                yield bo.resolve, (BASE, override, CEILING, origin, at_boundary)
+    for base in bases:
+        yield bo.resolve, (base, bo.Override(effort="low"), CEILING, "pc", True)
+    for ceiling in HOSTILE_NUMBERS:
+        yield bo.resolve, (BASE, None, ceiling, "pc", True)
+    for state in overrides + list(bases):
+        yield bo.consume_turn_scope, (state,)
+
+
+class SideEffectTests(unittest.TestCase):
+    def guarded_calls(self, targets):
+        """Run every input with each target replaced by a raising mock; return the touched targets."""
+        calls = list(_every_input())
+        self.assertGreater(len(calls), 100)
+        with contextlib.ExitStack() as stack:
+            mocks = {t: stack.enter_context(mock.patch(t, side_effect=RuntimeError(t), create=True)) for t in targets}
+            results = [fn(*args) for fn, args in calls]  # a touched target raises out of here
+        for result in results:
+            self.assertIsInstance(result, (bo.Effective, bo.Refused, bo.Override, type(None)))
+        return [t for t, m in mocks.items() if m.called]
+
+    def test_no_network_call(self):
+        self.assertEqual(self.guarded_calls(NETWORK), [])
+
+    def test_no_model_or_auth_call(self):
+        self.assertEqual(self.guarded_calls(MODEL_CALL), [])
+
+    def test_no_data_open_db_home_dir_or_env_file(self):
+        self.assertEqual(self.guarded_calls(DATA_OPEN), [])
+
+    def test_module_imports_and_names_are_pure(self):
+        tree = ast.parse(inspect.getsource(bo))
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                imported.add(node.module)
+        # No socket/http/subprocess/sqlite3/os/ctypes/keyring/winreg/importlib and no jarvis module at all.
+        self.assertEqual(imported, {"__future__", "math", "dataclasses", "typing"})
+        banned = {"open", "eval", "exec", "compile", "getattr", "globals", "vars", "breakpoint", "input", "help"}
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        self.assertEqual((names | attrs) & banned, set())
+        # Introspection escapes (__subclasses__, __globals__, __builtins__, __import__) and module hops
+        # such as dataclasses.sys.modules["os"] are refused: only math.isfinite is reached through a module.
+        self.assertEqual({n for n in names | attrs if n.startswith("__")}, set())
+        hops = {
+            n.value.id + "." + n.attr for n in ast.walk(tree)
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in imported_names(tree)
+        }
+        self.assertEqual(hops, {"math.isfinite"})
+        texts = [n.value.lower() for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        for needle in ("jarvis.db", ".jarvis", ".env", "data/", "data\\", "sqlite", "://", "credential"):
+            with self.subTest(needle=needle):
+                self.assertFalse([t[:80] for t in texts if needle in t])
+
+    def test_guard_catches_a_planted_open(self):
+        # The runtime guard is live: a resolver that opens a file is reported, not missed.
+        with mock.patch.object(bo, "consume_turn_scope", lambda state: open(".env")):
+            with self.assertRaises(RuntimeError):
+                self.guarded_calls(DATA_OPEN)
 
 
 if __name__ == "__main__":
