@@ -1,6 +1,8 @@
 import ast
 import dataclasses
 import itertools
+import sys
+import threading
 import unittest
 from pathlib import Path
 
@@ -127,6 +129,93 @@ class PurityTests(unittest.TestCase):
         self.assertEqual(imported, {"dataclasses", "jarvis"})
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
         self.assertFalse(names & {"open", "eval", "exec", "__import__"})
+
+
+_EVENTS = []  # filled only while NoSideEffectTests records; audit hooks cannot be removed
+_RECORDING = []
+
+
+def _audit(event, args):
+    # only the recording thread counts: another test's thread must not leak events in
+    if _RECORDING and _RECORDING[0] == threading.get_ident():
+        _EVENTS.append(event)
+
+
+sys.addaudithook(_audit)
+
+
+class NoSideEffectTests(unittest.TestCase):
+    r"""Spec NEG: no model/auth/network call; data\jarvis.db, ~\.jarvis, .env* never opened.
+
+    Static gate: the module may only use the names, attributes, imports and node kinds it uses
+    today, so no call can reach a file, env var, socket, process or model (direct or obfuscated).
+    Runtime gate: a fresh exec of the module plus decide() over a hostile grid raises no audit event.
+    """
+
+    PATH = ROOT / "jarvis" / "brain_autoup.py"
+    SOURCE = PATH.read_text(encoding="utf-8")
+    NAMES = {"BLOCKED_BY_CEILING", "BLOCKED_BY_OVERRIDE", "Decision", "EFFORT_LADDER", "ESCALATE",
+             "ESCALATE_CODES", "FAILURES", "GIVE_UP", "NEVER_RETRY", "OFFER_RETRY", "REASONS", "STOP_QUOTA",
+             "_say", "action", "ceiling_allows_next", "code", "dataclass", "effort", "escalated_already",
+             "frozenset", "next_effort", "override_effort_set", "reason", "str", "type"}
+    NODES = {"Add", "AnnAssign", "Assign", "Attribute", "BinOp", "BitAnd", "BitOr", "BoolOp", "Call", "ClassDef",
+             "Compare", "Constant", "Dict", "Eq", "Expr", "FunctionDef", "If", "ImportFrom", "IsNot", "Load",
+             "Module", "Name", "NotIn", "Or", "Return", "Set", "Store", "Subscript", "Tuple", "USub", "UnaryOp",
+             "alias", "arg", "arguments", "keyword"}
+
+    def _record(self, fn):
+        before = threading.active_count()
+        _EVENTS.clear()
+        _RECORDING.append(threading.get_ident())
+        try:
+            fn()
+        finally:
+            _RECORDING.clear()
+        events, _EVENTS[:] = set(_EVENTS), []
+        self.assertEqual(threading.active_count(), before)
+        return events
+
+    def test_source_uses_only_the_allowed_names_and_node_kinds(self):
+        tree = ast.parse(self.SOURCE)
+        nodes = list(ast.walk(tree))
+        self.assertLessEqual({type(n).__name__ for n in nodes}, self.NODES)  # no Import, loop, try, with, lambda
+        self.assertLessEqual({n.id for n in nodes if isinstance(n, ast.Name)}, self.NAMES)
+        self.assertLessEqual({n.attr for n in nodes if isinstance(n, ast.Attribute)}, {"index"})
+        self.assertEqual({n.name for n in nodes if isinstance(n, (ast.FunctionDef, ast.ClassDef))},
+                         {"Decision", "_say", "decide"})
+        self.assertEqual({(n.module, al.name, al.asname) for n in nodes if isinstance(n, ast.ImportFrom)
+                          for al in n.names},
+                         {("dataclasses", "dataclass", None), ("jarvis.brain_port", "FAILURES", None)})
+
+    def test_module_load_and_decide_raise_no_audit_event(self):
+        # every open, os.*, socket, subprocess, urllib, ctypes, winreg or sqlite3 call raises an audit event;
+        # the module is executed fresh inside the window, so import-time and first-call effects count too
+        compiled = compile(self.SOURCE, str(self.PATH), "exec")
+        ns = {"__name__": "jarvis.brain_autoup"}
+        hostile = HOSTILE_TEXT + HOSTILE_NUMBERS
+        codes = sorted(FAILURES) + ["unknown_outcome", "quota", "ceiling", None, b"exit", object()]
+
+        def body():
+            exec(compiled, ns)
+            for code, effort in itertools.product(codes + list(hostile), a.EFFORT_LADDER + hostile):
+                ns["decide"](code, effort, False, False, True)
+            for code, flags in itertools.product(codes, itertools.product(FLAG_VALUES, repeat=3)):
+                ns["decide"](code, "medium", *flags)
+
+        events = self._record(body)
+        # only the exec itself and @dataclass building its methods (compile, type attribute set/get, id)
+        self.assertLessEqual(events, {"exec", "compile", "object.__setattr__", "object.__getattr__", "builtins.id"})
+
+    def test_audit_hook_sees_a_file_open(self):
+        # proves the recorder is live: an open() inside the window is caught
+        self.assertIn("open", self._record(self.PATH.read_bytes))
+
+    def test_source_names_no_protected_path_env_network_or_model(self):
+        low = self.SOURCE.lower()
+        for word in ("jarvis.db", ".jarvis", ".env", "environ", "getenv", "sqlite", "socket", "http",
+                     "urllib", "subprocess", "ctypes", "winreg", "keyring", "credential", "anthropic",
+                     "codex", "connector", "token", "auth", "data/", "data\\"):
+            self.assertNotIn(word, low, word)
 
 
 if __name__ == "__main__":
