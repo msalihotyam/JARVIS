@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_autoup.ContractTests": 1.0,
+  "tests.test_brain_autoup.HostileInputTests": 1.0,
+  "tests.test_brain_autoup.PurityTests": 1.0,
+  "tests.test_brain_autoup.TableTests": 1.0
+ }
+}
