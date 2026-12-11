@@ -1,4 +1,5 @@
 """PHONEAPPROVE1A: the phone approval policy table (K191, K159-1)."""
+import inspect
 import unittest
 
 from jarvis import phone_approve as pa
@@ -145,6 +146,31 @@ class TitleTests(unittest.TestCase):
 
     def test_turkish_combining_marks_survive(self):
         self.assertEqual(decide("plan", False, True, "I\u0307 \u0130\u0323 \u0131").text, "I\u0307 \u0130\u0323 \u0131")
+
+
+class PublicSurfaceTests(unittest.TestCase):
+    """PHONEAPPROVE1AFIX (CLREV F1): no public function raises on untrusted input (typed refusal instead)."""
+
+    HOSTILE = HOSTILE_NUMBERS + HOSTILE_TEXT + (b"t", ["ab"], {"a": 1}, (), object(), FakePlan("plan"))
+
+    def public_functions(self):
+        return [f for name, f in inspect.getmembers(pa, inspect.isfunction)
+                if not name.startswith("_") and f.__module__ == pa.__name__]
+
+    def test_only_decide_is_public(self):
+        self.assertEqual([f.__name__ for f in self.public_functions()], ["decide"])
+
+    def test_no_public_function_raises_on_any_argument(self):
+        valid = {"card_kind": "plan", "masked": False, "phone_toggle_on": True, "title": TITLE}
+        for f in self.public_functions():
+            params = list(inspect.signature(f).parameters)
+            for pos in params:
+                def check(v, f=f, pos=pos):
+                    args = {p: (v if p == pos else valid.get(p, v)) for p in params}
+                    self.assertIsInstance(f(**args), (PhoneView, Refused))
+                    self.assertIsInstance(f(*[v] * len(params)), (PhoneView, Refused))
+                with self.subTest(function=f.__name__, arg=pos):
+                    each(self, self.HOSTILE, check)
 
 
 if __name__ == "__main__":

@@ -39,8 +39,8 @@ class Refused:
     reason: str
 
 
-def clean_title(title: str) -> str:
-    """Drop control/format/invisible characters, then cap the length."""
+def _clean_title(title: str) -> str:
+    """Drop control/format/invisible characters, then cap the length. Private: callers check str first."""
     kept = (c for c in title if ord(c) not in _IGNORABLE and unicodedata.category(c)[0] != "C"
             and unicodedata.category(c) not in ("Zl", "Zp"))
     return "".join(kept)[:TITLE_MAX]
@@ -51,7 +51,7 @@ def decide(card_kind: object, masked: object, phone_toggle_on: object, title: ob
         return Refused("title_type")
     if masked is not False:
         return PhoneView(False, LINES["masked"], "masked" if masked is True else "mask_unknown")
-    shown = clean_title(title)
+    shown = _clean_title(title)
     pc = LINES["pc"] + shown
     if type(card_kind) is not str or card_kind not in PC_ONLY | PHONE_OK:
         return PhoneView(False, pc, "unknown_kind")
