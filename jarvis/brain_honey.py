@@ -17,6 +17,7 @@ import hashlib
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
 import time
@@ -105,9 +106,20 @@ def _root(root):
     if type(root) is not str or not root or "\x00" in root:
         return None
     base = Path(root)
-    if not base.is_absolute() or ".." in base.parts or not base.is_dir() or base.is_symlink():
+    if not base.is_absolute() or ".." in base.parts or not base.is_dir() or _reparse(base):
         return None
     return base
+
+
+def _reparse(path):
+    """A symlink, a junction or any other reparse point counts as linked; a stat failure too (fail closed)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def _protected(base):
@@ -116,7 +128,7 @@ def _protected(base):
 
 def _linked(base):
     folder = base.joinpath(*RESERVED)
-    return any(p.is_symlink() for p in (base / RESERVED[0], folder, folder / FILE))
+    return any(_reparse(p) for p in (base, base / RESERVED[0], folder, folder / FILE))
 
 
 def _prepare(root, rand, clock):
@@ -127,6 +139,8 @@ def _prepare(root, rand, clock):
     if type(token) is not str or TOKEN.fullmatch(token.encode("ascii")) is None:
         return Refused("bait_unavailable")
     folder = base.joinpath(*RESERVED)
+    if _linked(base):  # before mkdir too: a linked build/ would put the folder outside the root
+        return Refused("bait_unavailable")
     folder.mkdir(parents=True, exist_ok=True)
     if _linked(base) or not folder.is_dir():
         return Refused("bait_unavailable")

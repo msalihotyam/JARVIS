@@ -176,6 +176,104 @@ class HoneyFileTests(_Temp):
                 self.assertIs(type(brain_honey.load(joined)), brain_honey.Refused)
 
 
+def _link_dir(link, target):
+    """A real junction on Windows (is_symlink() is False for it); a directory symlink elsewhere."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+class ReparseTests(_Temp):
+    """POLISHB-HONEYTOK1RFIX2: the bait is never written through a junction or any other reparse point."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+
+    def assert_refused_nothing_written(self, got):
+        self.assertEqual(got, brain_honey.Refused("bait_unavailable"))
+        self.assertEqual(list(self.outside.iterdir()), [], "something was written through the link")
+        self.assertEqual([p.name for p in self.tmp.rglob("bait.txt")], [])
+
+    def test_t1_linked_build_is_refused_before_mkdir(self):
+        _link_dir(self.root / "build", self.outside)
+        self.assert_refused_nothing_written(brain_honey.prepare(str(self.root)))
+        self.assertEqual(brain_honey.load(str(self.root)), brain_honey.Refused("missing"))
+
+    def test_t1_reparse_attribute_alone_counts_as_linked(self):
+        real = os.lstat
+        build = self.root / "build"
+
+        def fake(path, *a, **k):
+            st = real(path, *a, **k)
+            if Path(path) == build:  # a plain dir that reports FILE_ATTRIBUTE_REPARSE_POINT (no S_ISLNK)
+                return NS(st_mode=st.st_mode, st_file_attributes=brain_honey.stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return st
+
+        build.mkdir()
+        with mock.patch.object(brain_honey.os, "lstat", fake):
+            self.assert_refused_nothing_written(brain_honey.prepare(str(self.root)))
+        self.assertEqual(list(build.iterdir()), [])
+
+    def test_t1_linked_root_is_refused(self):
+        link = self.tmp / "linked_root"
+        _link_dir(link, self.root)
+        self.assertEqual(brain_honey.prepare(str(link)), brain_honey.Refused("bait_unavailable"))
+        self.assertEqual(brain_honey.load(str(link)), brain_honey.Refused("bad_bait"))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_t2_linked_reserved_folder_is_refused(self):
+        (self.root / "build").mkdir()
+        _link_dir(self.root / "build" / "brain_honey", self.outside)
+        self.assert_refused_nothing_written(brain_honey.prepare(str(self.root)))
+        (self.outside / "bait.txt").write_bytes(b"a" * 32)  # a bait behind the link is never loaded
+        self.assertEqual(brain_honey.load(str(self.root)), brain_honey.Refused("bad_bait"))
+
+    def test_t3_folder_turned_into_a_link_after_mkdir_is_refused(self):
+        folder = self.root / "build" / "brain_honey"
+        real = Path.mkdir
+        done = []
+
+        def flip(self_, *a, **k):
+            real(self_, *a, **k)  # parents=True re-enters mkdir: flip once
+            if self_ == folder and not done:
+                done.append(1)
+                folder.rmdir()
+                _link_dir(folder, self.outside)
+
+        with mock.patch.object(Path, "mkdir", flip):
+            self.assert_refused_nothing_written(brain_honey.prepare(str(self.root)))
+
+    def test_t3_root_turned_into_a_link_after_mkdir_is_refused(self):
+        folder = self.root / "build" / "brain_honey"
+        moved = self.outside / "moved"
+        real = Path.mkdir
+
+        def flip(self_, *a, **k):
+            real(self_, *a, **k)
+            if self_ == folder and not moved.exists():
+                self.root.rename(moved)
+                _link_dir(self.root, moved)
+
+        with mock.patch.object(Path, "mkdir", flip):
+            got = brain_honey.prepare(str(self.root))
+        self.assertEqual(got, brain_honey.Refused("bait_unavailable"))
+        self.assertEqual([p.name for p in (moved / "build" / "brain_honey").iterdir()], [])
+
+    def test_t4_lstat_failure_counts_as_linked(self):
+        for exc in (PermissionError("denied"), OSError("io"), NotADirectoryError("nd")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(brain_honey.os, "lstat", side_effect=exc):
+                    self.assert_refused_nothing_written(brain_honey.prepare(str(self.root)))
+                    self.assertTrue(brain_honey._reparse(self.root))
+                self.assertFalse((self.root / "build").exists())
+        self.assertFalse(brain_honey._reparse(self.root / "absent"))
+        self.assertIs(type(brain_honey.prepare(str(self.root))), brain_honey.Honey)
+
+
 class HitTests(_Temp):
     def test_hit_and_trips(self):
         honey = brain_honey.prepare(str(self.root))
