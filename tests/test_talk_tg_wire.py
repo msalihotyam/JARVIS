@@ -34,10 +34,19 @@ def no_socket(case):
 
 
 def settle(inbox):
-    """Waits for the Background fetch started by the last take (the test's stand-in for the next worker tick)."""
+    """Waits for one full intake round started after this call (TGINTAKE1); a closed inbox: joins its thread."""
     thread = getattr(inbox, "_thread", None)
-    if thread is not None:
+    if thread is None:
+        return
+    if getattr(inbox, "_closed", False):
         thread.join(5.0)
+        return
+    start = inbox.rounds
+    for _ in range(500):
+        if inbox.rounds >= start + 2 or not thread.is_alive():
+            return
+        inbox._wake.set()
+        threading.Event().wait(0.01)
 
 
 def drain(inbox):
@@ -231,8 +240,9 @@ class FlowTest(Base):
         items = merged.take(4)
         self.assertEqual([(i["id"], i["text"]) for i in items], [("tg.5", "merhaba")])
         self.assertTrue(merged.ack(items[0]["id"]))
+        settle(got["tg_inbox"])  # TGINTAKE1: the intake round saves the offset after the worker ack
         self.assertEqual(drain(merged), [])  # the client still offers update 5: below the stored offset
-        self.assertEqual(len([c for c in made[0].calls if c[0] == "getUpdates"]), 2)
+        self.assertGreaterEqual(len([c for c in made[0].calls if c[0] == "getUpdates"]), 2)  # TGINTAKE1: rounds poll
         again, made = self.build(updates=[text(5, "merhaba")])  # a restart reads the stored offset
         self.assertEqual(drain(again["tg_inbox"]), [])
         self.assertEqual(made[0].calls[0][1]["offset"], 6)

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_tg_intake.RoundTest": 1.0, "tests.test_tg_intake.IntakeTest": 1.0, "tests.test_tg_intake.RaceTest": 1.0, "tests.test_tg_intake.RestartTest": 1.0, "tests.test_tg_intake.ServiceTest": 1.6}}

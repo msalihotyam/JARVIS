@@ -302,6 +302,7 @@ PINNED_SITES = [  # (file, owner, kind, receiver); only talk_tg_in._advance touc
     ("jarvis/talk_tg_in.py", "_advance", ".dump_state", "off"),
     ("jarvis/talk_tg_in.py", "_advance", ".save", "self._store"),
     ("jarvis/talk_tg_media_work.py", "ack", ".save", "self._cursor"),
+    ("jarvis/talk_tg_wire.py", "IntakeFile", "OffsetFile", ""),  # TGINTAKE1: the intake file, its own path
     ("jarvis/talk_tg_wire.py", "_build", "OffsetFile", ""),
     ("jarvis/talk_tg_wire.py", "_build", "OffsetFile", ""),
     ("jarvis/ui/bridge.py", "_attach_clipboard_image", "'save'", ""),
@@ -342,6 +343,10 @@ class SingleWriterTests(unittest.TestCase):
                                  ("jarvis/talk_tg_wire.py", "store = OffsetFile(state / OFFSET_NAME)")])
         # The wiring hands that one store to the inbox; it never saves it itself.
         self.assertEqual(_calls(_tree("jarvis/talk_tg_wire.py"), "save"), [])
+        # TGINTAKE1: the one IntakeFile write is keep(), called only by the intake round (never the offset store)
+        self.assertEqual(_calls(_tree("jarvis/talk_tg_wire.py"), "keep"), [("_round", "self._intake")])
+        self.assertEqual(_calls(_tree("jarvis/talk_tg_wire.py"), "_replace"),
+                         [("save", "self"), ("keep", "self")])
 
     def test_scan_sees_every_writer_shape(self):
         """F1 class: each shape of a second writer adds a site the pinned list does not hold."""

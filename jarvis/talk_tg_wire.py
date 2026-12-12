@@ -50,6 +50,7 @@ OFFSET_NAME = "telegram_offset.txt"
 DELIVERY_NAME = "telegram_delivery.jsonl"
 QUEUE_NAME = "telegram_media.jsonl"
 MEDIA_TAKEN_NAME = "telegram_media_taken.txt"
+INTAKE_NAME = "telegram_intake.txt"
 KEYS = ("client", "tg_inbox", "delivery_log", "chat_id", "redact")
 _STORE_REASONS = ("not_windows", "read_error", "missing", "malformed")
 
@@ -87,6 +88,10 @@ class OffsetFile:
         return text  # a corrupt text is refused by telegram_offset.load_state
 
     def save(self, text):
+        return self._replace(text)
+
+    def _replace(self, text):
+        """Atomic write of text; False when closed or on any failure."""
         with self._lock:
             if self._closed:
                 return False  # a fetch finishing after stop() writes nothing
@@ -117,18 +122,71 @@ class OffsetFile:
             self._closed = True
 
 
+INTAKE_BOUND = 4  # TGINTAKE1: unanswered phone items held at once (one running turn + 3 waiting, as QUEUE_DEPTH 3)
+INTAKE_SECONDS = 0.5  # the intake thread's round interval; a worker ack wakes it early
+CLOSE_SECONDS = 1.0  # close() joins the intake thread at most this long
+BUSY = "Şu an meşgulüm; bu mesaj alınmadı, biraz sonra yeniden yaz."
+INTAKE_MAX_REFUSED = talk_tg_in.MAX_LIMIT  # refused uids kept: they lie inside one fetch window
+INTAKE_MAX_BYTES = 20 * (INTAKE_MAX_REFUSED + 1)  # 19 digits and a space per uid
+
+
+def _intake_state(data):
+    """(H, R) from intake bytes "H r1 r2 ...": H the highest decided uid, R the refused uids, strictly
+    ascending, each 1..H, at most INTAKE_MAX_REFUSED; anything else raises ValueError."""
+    if len(data) > INTAKE_MAX_BYTES or not re.fullmatch(rb"(?:0|[1-9][0-9]{0,18})(?: [1-9][0-9]{0,18})*", data):
+        raise ValueError("intake file is not uid text")
+    top, *refused = map(int, data.split(b" "))
+    if (top > telegram_offset.MAX_UPDATE_ID or len(refused) > INTAKE_MAX_REFUSED
+            or refused != sorted(set(refused)) or (refused and refused[-1] > top)):
+        raise ValueError("intake file uids are out of order or range")
+    return top, frozenset(refused)
+
+
+class IntakeFile(OffsetFile):
+    """Background's saved BUSY/admit decisions (TGINTAKE1FIX2), replaced atomically like the offset file."""
+
+    def load(self):
+        """(H, R), None when there is no file; raises on a non-regular, oversized or malformed file."""
+        try:
+            if not stat.S_ISREG(os.lstat(self._path).st_mode):
+                raise OSError("intake path is not a regular file")
+        except FileNotFoundError:
+            return None  # first run: nothing decided yet
+        with open(self._path, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):  # swapped between lstat and open
+                raise OSError("intake file was swapped for a non-regular file")
+            return _intake_state(f.read(INTAKE_MAX_BYTES + 1))
+
+    def keep(self, state):
+        """Write (H, R) as load() reads it back; False (never raises) for a state load() would refuse."""
+        try:
+            text = " ".join(map(str, (state[0], *sorted(state[1]))))
+            _intake_state(text.encode("ascii"))  # never write a file the next load refuses
+        except Exception:  # noqa: BLE001
+            return False
+        return self._replace(text) is True
+
+
 class Background:
-    """TgInbox behind one fetch thread: take() never waits on the client.
+    """TgInbox behind one "tg-intake" thread (TGINTAKE1): take() and ack() never wait on the client.
 
-    take starts at most one fetch (no loop) and hands out a finished fetch's items on a later take; ack
-    reaches the inner inbox only between that take and the next one, as MergedInbox routes acks per take."""
+    Every round fetches, holds at most INTAKE_BOUND unanswered items for the worker and answers each
+    extra one once with BUSY. Offset rule: the inner inbox (its offset) is acked only for an item the
+    worker acked after its keyed record and reply line, or one refused with BUSY after the send; a
+    crash before that re-delivers the update and the keyed log records it once. Only the intake
+    thread calls the inner inbox, so TgInbox stays single-threaded. With an intake file the decision
+    (H, refused uids) is saved before anything shows, so after a restart a uid <= H is held again
+    without the bound and a refused one is acked with no second BUSY (TGINTAKE1FIX2); so a crash
+    between that save and the BUSY send drops that BUSY: the uid stays refused and is acked silently."""
 
-    def __init__(self, inner, store, media=None, worker=None, queue=None):
-        self.inner, self._store = inner, store
+    def __init__(self, inner, store, media=None, worker=None, queue=None, busy=None, intake=None):
+        self.inner, self._store, self._busy, self._intake = inner, store, busy, intake
+        self._state = None if intake is not None else (0, frozenset())  # (H, R); None until the file loads
+        self.state_errors = 0
         self._media, self._worker, self._taken = media, worker, frozenset()
-        self._mutex = threading.Lock()
-        self._thread = self._ready = None
-        self._closed = False
+        self._mutex, self._round_lock, self._wake = threading.Lock(), threading.Lock(), threading.Event()
+        self._admitted, self._handled, self.rounds = {}, set(), 0  # uid -> held item; uids done, maybe re-delivered
+        self._thread, self._closed = None, False
         # media slot (TGMEDIAWORK1B): stop the worker, then close the store, the source and the queue
         self._closer = None if media is None else weakref.finalize(
             self, talk_tg_media_work.shut, worker, store, media, queue)
@@ -141,16 +199,14 @@ class Background:
         with self._mutex:
             if self._closed:
                 return []
-            if self._ready is not None:
-                got, self._ready = self._ready, None
-            else:
-                got = []
-                if self._thread is None or not self._thread.is_alive():
-                    self._thread = threading.Thread(target=self._fetch, args=(limit,), name="tg-fetch", daemon=True)
-                    self._thread.start()
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="tg-intake", daemon=True)
+                self._thread.start()
+            room = limit if type(limit) is int and limit > 0 else 0
+            got = [dict(item) for item in self._admitted.values()][:room]  # held until acked: a take renews them
             if self._media is None:
                 return got
-            return got + self._take_media(limit - len(got) if type(limit) is int else 0)
+            return got + self._take_media(room - len(got))
 
     def _take_media(self, room):
         """MediaSource items after the Telegram ones; a failing source gives nothing and blocks nothing."""
@@ -163,14 +219,78 @@ class Background:
         self._taken = frozenset(raw.get("id") for raw in more if type(raw) is dict)
         return more
 
-    def _fetch(self, limit):
-        try:
-            got = self.inner.take(limit)
-        except Exception:  # noqa: BLE001 - TgInbox counts its own failures; nothing to hand out
-            got = []
-        with self._mutex:
-            if not self._closed and type(got) is list and got:
-                self._ready = got
+    def _run(self):
+        while not self._closed:
+            self._wake.clear()
+            try:
+                self._round()
+            except Exception:  # noqa: BLE001 - a failed round leaves everything to the next one
+                pass
+            self._wake.wait(INTAKE_SECONDS)
+
+    def _round(self):
+        """One fetch: hold new items up to the bound, BUSY the rest once, ack the done ones to the inner inbox."""
+        with self._round_lock:
+            if self._state is None:
+                try:
+                    loaded = self._intake.load()
+                except Exception:  # noqa: BLE001 - a bad intake file decides nothing until it is fixed
+                    self.state_errors += 1
+                    return
+                self._state = (0, frozenset()) if loaded is None else loaded
+            try:
+                got = self.inner.take(talk_tg_in.MAX_LIMIT)
+            except Exception:  # noqa: BLE001 - TgInbox counts its own failures
+                got = []
+            top, refused = self._state[0], set(self._state[1])
+            done, busy, uids, hold = [], [], [], {}
+            with self._mutex:  # decide on copies: nothing shows before the decision is saved
+                if self._closed:
+                    return
+                for item in got if type(got) is list else []:
+                    uid = item.get("handle") if type(item) is dict else None
+                    if not (type(uid) is int and 1 <= uid <= telegram_offset.MAX_UPDATE_ID):
+                        continue  # bool, 0, negative or past the update_id range: never held nor saved
+                    uids.append(uid)
+                    if uid in refused or uid in self._handled:
+                        done.append(uid)  # answered or refused: re-delivered until the offset passes it
+                    elif uid in self._admitted or uid in hold:
+                        continue
+                    elif uid <= top or len(self._admitted) + len(hold) < INTAKE_BOUND:
+                        hold[uid] = dict(item)  # <= H and not refused: held before a restart, held again
+                    else:
+                        busy.append(uid)
+                        refused.add(uid)
+            low = min(uids, default=None)  # below the oldest delivered uid the offset has passed: forget those
+            state = (max([top] + uids), frozenset(uid for uid in refused if low is None or uid >= low))
+            if state != self._state:
+                if self._intake is not None:
+                    try:
+                        saved = self._intake.keep(state) is True
+                    except Exception:  # noqa: BLE001
+                        saved = False
+                    if not saved:
+                        return  # nothing shows: the next round decides again from the saved state
+                self._state = state
+            with self._mutex:
+                if not self._closed:
+                    self._admitted.update(hold)
+                    if low is not None:
+                        self._handled = {uid for uid in self._handled if uid >= low}
+            for _ in busy:  # saved as refused: sent even when close() landed after the save
+                try:
+                    self._busy(BUSY)
+                except Exception:  # noqa: BLE001 - a failed send still refuses: the update is dropped
+                    pass
+            with self._mutex:
+                if self._closed:
+                    return
+                for uid in done + busy:
+                    try:
+                        self.inner.ack(uid)
+                    except Exception:  # noqa: BLE001 - still handled: the next round acks it again
+                        pass
+                self.rounds += 1
 
     def ack(self, handle):
         with self._mutex:
@@ -178,20 +298,38 @@ class Background:
                 return False
             try:
                 mine = handle in self._taken
+                uid = handle  # the TgInbox takes the item id "tg.<n>" as its handle too
+                if (type(handle) is str and len(handle) <= 22 and handle.startswith("tg.")  # 19 digits at most
+                        and handle[3:].isascii() and handle[3:].isdigit()):
+                    uid = int(handle[3:])
+                held = not mine and type(uid) is int and uid in self._admitted
             except TypeError:  # an unhashable handle is no one's
                 return False
+            if held:
+                handle = uid
+                del self._admitted[handle]
+                self._handled.add(handle)
+                self._wake.set()  # the intake thread acks it to the inner inbox on its next round
+                return True
             if not mine:
-                return self.inner.ack(handle)
+                return False
             self._taken = self._taken - {handle}
         try:
             return self._media.ack(handle) is True
         except Exception:  # noqa: BLE001
             return False
 
-    def close(self):
-        """No item and no offset write after this returns; a fetch still in the client is left to finish."""
+    def close(self, timeout=None):
+        """No item and no offset write after this returns; the intake thread is joined first (CLOSE_SECONDS)."""
         with self._mutex:
-            self._closed, self._ready = True, None
+            self._closed, thread = True, self._thread
+            self._admitted.clear()
+        self._wake.set()
+        if self._intake is not None:
+            self._intake.close()  # a round still deciding saves nothing more
+        wait = timeout if type(timeout) in (int, float) and 0 <= timeout <= CLOSE_SECONDS else CLOSE_SECONDS
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(wait)
         if self._closer is None:
             self._store.close()
         else:
@@ -448,7 +586,8 @@ def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=No
                                results=(telegram_client.Ok, telegram_client.Refused, telegram_client.Failed),
                                stuck=stuck, notice=send)
 
-    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped), worker, queue)
+    slot = Background(inbox, store, work.MediaSource(queue, OffsetFile(state / MEDIA_TAKEN_NAME), stopped=worker.stopped), worker, queue, busy=send,
+                      intake=IntakeFile(state / INTAKE_NAME))
     return {"client": tg, "tg_inbox": slot, "delivery_log": keyed(state / DELIVERY_NAME),
             "chat_id": chat, "redact": talk_redact.redact}
 

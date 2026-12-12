@@ -503,7 +503,9 @@ class OrderTest(Base):
 
 class SlotTest(Base):
     def test_slot_puts_telegram_first_media_second_and_routes_acks(self):
-        inner = NS(acked=[], counts={}, take=lambda limit: [{"id": "tg.100", "kind": "text", "text": "selam"}])
+        # the TgInbox item shape (talk_tg_in: "handle": update_id); re-delivered until its ack passes the offset
+        inner = NS(acked=[], counts={}, take=lambda limit: [] if inner.acked else [
+            {"id": "tg.100", "kind": "text", "text": "selam", "handle": 100}])
         inner.ack = lambda h: inner.acked.append(h) or True
         store = NS(close=lambda: None)
         src = work.MediaSource(self.q, Cursor())
@@ -516,9 +518,12 @@ class SlotTest(Base):
         got = slot.take(4)
         self.assertEqual([i["id"] for i in got], ["tg.100", "tg.1"])
         self.assertTrue(slot.ack("tg.1"))
+        tw.settle(slot)
         self.assertEqual(inner.acked, [])  # media acks never reach the Telegram offset
         self.assertTrue(slot.ack("tg.100"))
-        self.assertEqual(inner.acked, ["tg.100"])
+        self.assertEqual(inner.acked, [])  # TGINTAKE1: only the intake thread calls the inbox, on its next round
+        tw.settle(slot)
+        self.assertEqual(inner.acked, [100])  # once, by its handle (the update_id)
         src._q = NS(finished=None)  # a broken media source gives nothing and blocks nothing
         tw.settle(slot)
         self.assertEqual(slot.take(4), [])
@@ -768,13 +773,25 @@ class WireTest(tw.Base):
         slot = got["tg_inbox"]
         self.addCleanup(slot.close)
         self.assertIsNone(slot.inner._put)  # the broken queue is never handed to the inbox
-        items = tw.drain(slot)
-        self.assertEqual([i["id"] for i in items], ["tg.2", "tg.4"])
-        self.assertEqual((slot.inner.counts["media_off"], slot.inner.counts["sender"]), (2, 1))
-        self.assertEqual([b["text"] for b in made[0].sends()], [talk_tg_in.MEDIA_OFF])  # told once
-        for item in items:
-            self.assertTrue(slot.ack(item["id"]))
-        self.assertEqual(slot.inner._offset, 6)  # nothing held: every update passed
+        counts = lambda: (slot.inner.counts["media_off"], slot.inner.counts["sender"])  # noqa: E731
+        # TGINTAKE1: fetches run on the tg-intake thread; a long idle wait leaves only its first round and
+        # the ones driven here, so each fetch's counts are exact
+        with mock.patch.object(talk_tg_wire, "INTAKE_SECONDS", 30.0):
+            self.assertEqual(slot.take(4), [])  # starts the thread: nothing shows before its first round
+            for _ in range(500):  # waits on the round counter, not on time
+                if slot.rounds:
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual((slot.rounds, counts()), (1, (2, 1)))  # one fetch: voice 1 + photo 3, voice 5
+            slot._round()  # tg.2 is unacked, so the offset stays at 2: photo 3 and voice 5 come and count again
+            self.assertEqual(counts(), (3, 2))
+            items = slot.take(4)
+            self.assertEqual([i["id"] for i in items], ["tg.2", "tg.4"])
+            self.assertEqual([b["text"] for b in made[0].sends()], [talk_tg_in.MEDIA_OFF])  # told once
+            for item in items:
+                self.assertTrue(slot.ack(item["id"]))
+            tw.settle(slot)  # the intake thread hands both acks to the inbox
+            self.assertEqual(slot.inner._offset, 6)  # nothing held: every update passed
         tw.drain(slot)
         self.assertEqual(len(made[0].sends()), 1)
 
