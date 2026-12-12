@@ -3,11 +3,20 @@
 Every test uses its own TEMP database file and passes ts explicitly (no clock).
 """
 
+import ast
+import contextlib
+import http.client
+import json
+import os
 import re
+import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -335,3 +344,87 @@ class LivePathTest(unittest.TestCase):
             self.assertFalse(path.name.lower().startswith(".env"))
             for root in forbidden:
                 self.assertFalse(path.is_relative_to(root), path)
+
+
+_FRESH_IMPORT = (
+    "import json, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "import jarvis\n"
+    "base = set(sys.modules)\n"
+    "import jarvis.promote_store\n"
+    "print(json.dumps({'all': sorted(sys.modules), 'new': sorted(set(sys.modules) - base)}))\n"
+)
+# network, process, Credential Manager and model client modules (NEG: no model/auth/network call)
+_NET_AUTH_MODEL = ("socket", "_socket", "ssl", "_ssl", "http", "urllib.request", "subprocess", "asyncio", "ctypes",
+                   "_ctypes", "keyring", "win32cred", "anthropic", "openai", "httpx", "requests", "smtplib", "ftplib",
+                   "jarvis.providers", "jarvis.codex", "jarvis.antigravity", "jarvis.connectors", "jarvis.telegram",
+                   "jarvis.gmail", "jarvis.github", "jarvis.browser", "jarvis.policy_proxy", "jarvis.engine_proc",
+                   "jarvis.cmd_run", "jarvis.trusted_exec", "jarvis.core")
+
+
+class NoExternalCallTest(unittest.TestCase):
+    """NEG no model/auth/network call: by import (direct, aliased, dynamic, transitive) and by runtime call."""
+
+    def test_source_imports_only_stdlib_storage(self):
+        tree = ast.parse((ROOT / "jarvis" / "promote_store.py").read_text(encoding="utf-8"))
+        imports, names, attrs, mod_attrs, texts = set(), set(), set(), set(), []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):  # "from os import system" is os.system, not os
+                imports.update(f"{'.' * node.level}{node.module or ''}.{a.name}" for a in node.names)
+            elif isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                attrs.add(node.attr)
+                if isinstance(node.value, ast.Name) and node.value.id in ("os", "re", "sqlite3"):
+                    mod_attrs.add(f"{node.value.id}.{node.attr}")
+            elif isinstance(node, ast.Constant) and type(node.value) is str:
+                texts.append(node.value)
+        self.assertEqual(imports, {"__future__.annotations", "os", "re", "sqlite3", "dataclasses.dataclass"})
+        # allowlist: any other os.* (spawn*, exec*, open, environ, sys...) needs a review of this test
+        self.assertLessEqual(mod_attrs, {"os.fspath", "os.PathLike", "re.compile", "sqlite3.connect",
+                                         "sqlite3.Connection"})
+        self.assertEqual(names & {"__import__", "__builtins__", "importlib", "eval", "exec", "compile", "open",
+                                  "getattr", "globals", "vars"}, set())
+        self.assertEqual(attrs & {"import_module", "__import__", "environ", "getenv", "system", "popen", "startfile",
+                                  "execv", "spawnv", "load_extension", "enable_load_extension"}, set())
+        self.assertEqual([t[:80] for t in texts if "://" in t or t.startswith("\\\\") or "ATTACH" in t.upper()], [])
+
+    def test_fresh_import_loads_no_network_auth_or_model_module(self):
+        # -S: a site .pth (cert injector) importing ssl must not turn this red; promote_store is stdlib-only
+        done = subprocess.run([sys.executable, "-I", "-S", "-c", _FRESH_IMPORT, str(ROOT)], cwd=ROOT,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr[-300:])
+        loaded = json.loads(done.stdout)
+        self.assertEqual([m for m in loaded["new"] if m.split(".")[0] == "jarvis"], ["jarvis.promote_store"])
+        hit = [m for m in loaded["all"] if any(m == f or m.startswith(f + ".") or m.startswith(f + "_")
+                                               for f in _NET_AUTH_MODEL)]
+        self.assertEqual(hit, [])
+
+    def test_full_flow_makes_no_network_or_process_call(self):
+        targets = [(socket.socket, "connect"), (socket.socket, "connect_ex"), (socket, "create_connection"),
+                   (socket, "getaddrinfo"), (urllib.request, "urlopen"), (http.client.HTTPConnection, "connect"),
+                   (subprocess, "Popen"), (os, "system")]
+        if hasattr(os, "startfile"):
+            targets.append((os, "startfile"))
+        spies = []
+        with contextlib.ExitStack() as stack, tempfile.TemporaryDirectory() as tmp:
+            for owner, attr in targets:
+                patcher = mock.patch.object(owner, attr, side_effect=AssertionError(attr))
+                spies.append((attr, stack.enter_context(patcher)))
+            conn = ps.connect(Path(tmp) / "promote.db")
+            self.assertIsInstance(conn, sqlite3.Connection)
+            try:
+                for i in range(ps.N):
+                    self.assertIsInstance(ps.record(conn, KEY, "approved_ok", f"{TS}#{i}"), int)
+                self.assertIs(ps.should_ask(conn, KEY), True)
+                self.assertIsInstance(ps.promote(conn, KEY, TS), int)
+                self.assertIs(ps.is_promoted(conn, KEY), True)
+                self.assertIsInstance(ps.record(conn, KEY, "revoked", TS), int)
+                self.assertEqual(ps.count_since_revoke(conn, KEY), 0)
+                self.assertEqual(ps.record(conn, "git status", "approved_ok", TS), NOT_TYPED)
+            finally:
+                conn.close()
+        # promote_store swallows exceptions, so the proof is the call record, not a raise
+        self.assertEqual([attr for attr, spy in spies if spy.called], [])
