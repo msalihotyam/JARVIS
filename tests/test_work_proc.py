@@ -1,0 +1,323 @@
+"""JOBPROC1: a work-run in its own job-object child (jarvis.work_proc), the work_run kind, start-up recovery."""
+import ast
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+from jarvis import job_registry as jr, job_sources, n6_lease, owned_process, work_ports, work_proc
+from jarvis.core import AgentCore
+from jarvis.face import service_host
+from jarvis.memory import SQLiteMemoryStore
+from jarvis.registry import ToolRegistry
+from jarvis.work_ledger import RunSize, RunState
+from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
+from tests import test_face_service_host as tfsh
+from tests.adversarial import each
+
+REPO = Path(__file__).resolve().parent.parent
+NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
+BOOT, BOOT_B = "0123456789abcdef", "fedcba9876543210"
+CHILD = (f"import sys;sys.path.insert(0,{str(REPO)!r});"
+         "from tests.test_work_proc import child_main;sys.exit(child_main(sys.argv[1:]))")
+OWNED = owned_process.ownership_is_available()
+
+
+def seed(db, run_id="r"):
+    """One approved project run last touched by boot "old", in a TEMP ledger (never data/jarvis.db)."""
+    db.parent.mkdir(parents=True, exist_ok=True)
+    memory = SQLiteMemoryStore(db)
+    core = AgentCore(ToolRegistry(), memory)
+    plan = Plan(goal="repair source", project_root="C:/PM26W1-project",
+                slices=(PlanSlice("s1", "repair a", ("src/a.py",), ("c1",)),),
+                targets=("src/a.py",), connector_classes=(), operation_classes=(),
+                checks=(PlanCheck("c1", ("python", "-m", "unittest", "tests.test_a"), 60, 4096, ()),),
+                budgets=PlanBudget(10, 5, 3, 7200, 50), child_count=1, expires_at=4102444800, new_dependencies=())
+    core.create_project_run(run_id, plan, project_root="C:/PM26W1-project", jarvis_repo=False,
+                            size=RunSize.LARGE, boot_id="old", at=NOW)
+    core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id="old", at=NOW)
+    core.approve_project_plan(run_id, plan.plan_hash, approver="operator", boot_id="old", at=NOW,
+                              expires_at=NOW + timedelta(days=36500))
+
+
+def run_state(db, run_id="r"):
+    return SQLiteMemoryStore(db).latest_work_run(run_id).state
+
+
+def wait_for(pred, timeout=60.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and not pred():
+        time.sleep(0.02)
+    return pred()
+
+
+def child_main(argv):
+    """The test child: work_proc.main with a fake project_drive and two fake steps that wait on a gate file."""
+    state = Path(argv[argv.index("--state") + 1])
+
+    def step():
+        with open(state / "steps.log", "a", encoding="ascii") as f:
+            f.write("step\n")
+        wait_for((state / "gate").exists, 30.0)
+    return work_proc.main(argv, drive=lambda *_a: {}, steps=lambda _core, _run: [step, step])
+
+
+class Tmp(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db, self.state = self.root.joinpath(*job_sources.WORK_DB), self.root / "talk" / "state"
+        self.leases, self.report = self.root / "build" / "work_leases", self.root / "rep.json"
+
+    def argv(self, mode="run", run="r", job="work_run-1", boot=BOOT, db=None):
+        got = ["--mode", mode, "--db", str(db or self.db), "--state", str(self.state),
+               "--lease-dir", str(self.leases), "--boot", boot, "--report", str(self.report)]
+        return got + (["--run", run, "--job", job] if mode == "run" else [])
+
+    def main(self, steps, **kw):
+        code = work_proc.main(self.argv(**kw), drive=lambda *_a: {}, steps=lambda _c, _r: steps)
+        return code, job_sources.read_work_report(self.report)
+
+    def other_lease(self, run_id="r"):
+        return n6_lease.acquire(self.leases / f"{run_id}.json", "other", run_id, 60.0, time.time())
+
+
+class ChildMainTest(Tmp):
+    def setUp(self):
+        super().setUp()
+        seed(self.db)
+
+    def test_pins_match_the_service_side(self):
+        self.assertEqual(work_proc.ENDS, job_sources.WORK_ENDS)
+        self.assertEqual(work_proc.RUNS_CAP, job_sources.RUNS_CAP)
+        self.assertEqual(work_proc.DRIVER_TTL_S, work_ports._DRIVER_TTL_S)
+
+    def test_done_holds_the_lease_during_each_step_and_releases_it(self):
+        seen = []
+        got = self.main([lambda: seen.append(self.other_lease()), lambda: seen.append(1)])
+        self.assertEqual(got, (0, {"end": "done", "runs": []}))
+        self.assertEqual(seen, [None, 1])
+        self.assertIsNotNone(self.other_lease())
+
+    def test_busy_when_another_driver_holds_the_run(self):
+        self.assertIsNotNone(self.other_lease())
+        seen = []
+        self.assertEqual(self.main([lambda: seen.append(1)]), (1, {"end": "busy", "runs": []}))
+        self.assertEqual(seen, [])
+
+    def test_stop_mark_ends_interrupted_at_the_next_boundary(self):
+        seen = []
+        self.state.mkdir(parents=True)  # the service's talk state folder exists before a mark is written
+        marks = jr.FileStopMarkStore(self.state)
+        got = self.main([lambda: seen.append(marks.append("work_run-1")), lambda: seen.append(2)])
+        self.assertEqual(got, (1, {"end": "interrupted", "runs": []}))
+        self.assertEqual(seen, [None])
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        self.assertIsNotNone(self.other_lease())
+
+    def test_unreadable_marks_and_failing_steps_end_failed_and_release(self):
+        with mock.patch.object(jr.FileStopMarkStore, "load", return_value=jr.Refused("corrupt")):
+            self.assertEqual(self.main([lambda: 1 / 0]), (1, {"end": "failed", "runs": []}))
+        self.assertEqual(self.main([lambda: 1 / 0]), (1, {"end": "failed", "runs": []}))
+        self.assertIsNotNone(self.other_lease())
+
+    def test_refusals_before_any_driving(self):
+        self.assertEqual(self.main([], run="nope"), (1, {"end": "unknown_run", "runs": []}))
+        missing = self.root / "none" / "jarvis.db"
+        self.assertEqual(self.main([], db=missing), (1, {"end": "no_db", "runs": []}))
+        self.assertFalse(missing.exists())
+        code = work_proc.main(self.argv())  # production: no project_drive/steps provider yet
+        self.assertEqual((code, job_sources.read_work_report(self.report)), (1, {"end": "no_drive", "runs": []}))
+
+    def test_bad_values_write_bad_args(self):
+        cases = [{"boot": "XYZ"}, {"boot": BOOT.upper()}, {"run": "../r"}, {"run": "a b"}, {"run": "r" * 65},
+                 {"job": "a b"}, {"job": "-x"}, {"mode": "recover", "boot": "0" * 17}]
+        each(self, cases, lambda kw: self.assertEqual(self.main([], **kw), (1, {"end": "bad_args", "runs": []})))
+
+    def test_bad_structure_writes_nothing(self):
+        good = self.argv()
+        cases = [None, "x", tuple(good), good[:-1], good + ["--x", "1"], good[:-2] + ["--run", "r"],
+                 good[:-4], ["--mode", "nope"] + good[2:], good[:-1] + [""], good[:-1] + ["a\x00b"],
+                 good[:-1] + [7], good[:-6] + ["--report", str(self.root / "rep.txt")] + good[-4:]]
+        each(self, cases, lambda argv: self.assertEqual(work_proc.main(argv), 2))
+        self.assertEqual(list(self.root.glob("rep*")), [])
+
+    def test_recover_mode_interrupts_other_boots_runs(self):
+        code = work_proc.main(self.argv(mode="recover"))
+        self.assertEqual((code, job_sources.read_work_report(self.report)), (0, {"end": "done", "runs": ["r"]}))
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        self.assertFalse(work_proc._report(self.report / "x.json", "done", []))  # parent is a file
+
+
+def job(sources, job_id):
+    return next((j for j in sources.jobs() if j.id == job_id), None)
+
+
+def ended(sources, job_id):
+    wait_for(lambda: getattr(job(sources, job_id), "state", None) in jr.ENDED_STATES)
+    return getattr(job(sources, job_id), "state", None)
+
+
+@unittest.skipUnless(OWNED, "needs a kill-on-close job object (Windows)")
+class ChildProcessTest(Tmp):
+    def setUp(self):
+        super().setUp()
+        seed(self.db)
+
+    def runs(self, boot=BOOT, state=None):
+        state = state or self.state
+        sources = job_sources.make(state)
+        work = job_sources.WorkRuns(sources, self.root, state, boot, code=CHILD)
+        self.addCleanup(work.close_all)
+        return sources, work
+
+    def steps(self, state=None):
+        try:
+            return ((state or self.state) / "steps.log").read_text(encoding="ascii").count("step")
+        except OSError:
+            return 0
+
+    def gate(self):
+        (self.state / "gate").write_text("open", encoding="ascii")
+
+    def test_one_driver_per_run_then_done(self):
+        sources, work = self.runs()
+        job_id = work.start("r")
+        self.assertTrue(wait_for(lambda: self.steps() == 1))
+        self.assertEqual(job(sources, job_id).kind, "work_run")
+        self.assertIsNone(self.other_lease())  # the child holds the DRIVERLEASE1 lease for run "r"
+        self.assertEqual(work.start("r").reason, "busy")
+        other_state = self.root / "talk2" / "state"
+        other_sources, other = self.runs(BOOT_B, other_state)  # a second service, same DB and lease file
+        self.assertEqual(ended(other_sources, other.start("r")), "failed")
+        self.assertEqual(self.steps(other_state), 0)
+        self.gate()
+        self.assertEqual(ended(sources, job_id), "done")
+        self.assertEqual(self.steps(), 2)
+        self.assertIsNotNone(self.other_lease())
+
+    def test_stop_mark_interrupts_at_the_next_step_boundary(self):
+        sources, work = self.runs()
+        job_id = work.start("r")
+        self.assertTrue(wait_for(lambda: self.steps() == 1))
+        sources.stop(job_id)
+        self.assertIn(job_id, jr.FileStopMarkStore(self.state).load())
+        self.gate()
+        self.assertEqual(ended(sources, job_id), "stopped")
+        self.assertEqual(self.steps(), 1)
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+
+    def test_closing_the_job_object_kills_the_child(self):
+        sources, work = self.runs()
+        job_id = work.start("r")
+        self.assertTrue(wait_for(lambda: self.steps() == 1))
+        work.close_all()
+        self.assertEqual(ended(sources, job_id), "failed")
+        self.gate()
+        time.sleep(1.0)
+        self.assertEqual(self.steps(), 1)  # a live child would have run step two and released the lease
+        self.assertIsNone(self.other_lease())  # a killed driver's lease stands until its TTL
+        self.assertEqual(work.start("r").reason, "closed")
+
+    def test_restart_mid_run_ends_unknown_outcome_never_two_drivers(self):
+        _sources, first = self.runs()
+        self.assertIs(type(first.start("r")), str)
+        self.assertTrue(wait_for(lambda: self.steps() == 1))
+        first.close_all()  # the service dies mid-run; its job object kills the child
+        sources, second = self.runs(BOOT_B)
+        self.assertEqual(second.recover(), ["r"])
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        self.assertIn(("work_run", "unknown_outcome"), {(j.kind, j.state) for j in sources.jobs()})
+        self.assertEqual(ended(sources, second.start("r")), "failed")  # never retried, never a second driver
+        self.gate()
+        time.sleep(1.0)
+        self.assertEqual(self.steps(), 1)
+
+
+class WorkRunsRefusalTest(Tmp):
+    def make(self, **kw):
+        sources = job_sources.make(self.state)
+        kw.setdefault("available", lambda: True)
+        return sources, job_sources.WorkRuns(sources, self.root, self.state, BOOT, **kw)
+
+    def test_spawn_failure_is_refused_and_leaves_no_child(self):
+        def boom(_argv):
+            raise OSError("no job object")
+        for launch in (boom, lambda _argv: object()):
+            sources, work = self.make(launch=launch)
+            self.assertEqual(work.start("r").reason, "spawn_failed")
+            self.assertEqual(work._live, {})
+            self.assertEqual({(j.kind, j.state) for j in sources.jobs()}, {("work_run", "failed")})
+        seed(self.db)
+        self.assertEqual(work.recover().reason, "spawn_failed")
+
+    def test_refusals_before_any_child(self):
+        launched = []
+        sources, work = self.make(launch=launched.append, available=lambda: False)
+        self.assertEqual(work.start("r").reason, "not_available")
+        each(self, [None, 7, "", "../r", "a b", "r" * 65, "r\x00"],
+             lambda bad: self.assertEqual(work.start(bad).reason, "bad run id"))
+        self.assertEqual(work.recover(), [])  # no ledger yet: nothing to recover, no child
+        bad = job_sources.WorkRuns(sources, self.root, self.state, "XYZ", launch=launched.append)
+        self.assertEqual(bad.start("r").reason, "bad argument")
+        self.assertEqual(launched, [])
+        self.assertEqual(list(sources.jobs()), [])
+
+
+class ServiceHostTest(Tmp):
+    @unittest.skipUnless(OWNED, "needs a kill-on-close job object (Windows)")
+    def test_start_runs_one_recovery_child(self):
+        seed(self.db)
+        argvs = []
+
+        def launch(argv):
+            argvs.append(argv)
+            return owned_process.launch_owned(argv)
+        parts, _ = tfsh.fakes([], work=lambda s, r, st, b: job_sources.WorkRuns(s, r, st, b, launch=launch))
+        host = service_host.build(self.root, tfsh.config(remote_bind=tfsh.REMOTE), parts)
+        try:
+            self.assertIsNone(host.start())
+            self.assertEqual([a[a.index("--mode") + 1] for a in argvs], ["recover"])
+            self.assertIn(("work_run", "unknown_outcome"), {(j.kind, j.state) for j in host._jobs.jobs()})
+        finally:
+            host.stop(1.0)
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+
+    @unittest.skipUnless(OWNED, "needs a kill-on-close job object (Windows)")
+    def test_the_service_process_never_loads_the_work_side(self):
+        seed(self.db)
+        code = ("import json,sys;sys.path.insert(0,sys.argv[1]);from jarvis.face import service_host;"
+                "from jarvis import job_sources;s=job_sources.make(sys.argv[2]);"
+                "w=job_sources.WorkRuns(s,sys.argv[3],sys.argv[2],'0123456789abcdef');print(w.recover());"
+                "print(json.dumps(sorted(m for m in sys.modules if m.split('.')[:2] in (['jarvis','core'],"
+                "['jarvis','app'],['jarvis','work_driver'],['jarvis','dispatch'],['jarvis','work_proc']))))")
+        out = subprocess.run([sys.executable, "-I", "-c", code, str(REPO), str(self.state), str(self.root)],
+                             capture_output=True, text=True, timeout=120, check=False)
+        lines = out.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "['r']", out.stderr)  # a real recovery child ran from this process
+        self.assertEqual(json.loads(lines[-1]), [], out.stderr)
+
+    def test_service_side_imports_no_work_side_module(self):
+        banned = ("jarvis.core", "jarvis.app", "jarvis.work_driver", "jarvis.dispatch", "jarvis.work_proc")
+        paths = [REPO / "jarvis" / "face" / "service_host.py", REPO / "jarvis" / "job_sources.py",
+                 *REPO.glob("jarvis/**/local_service.py")]
+        for path in paths:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+                if isinstance(node, ast.ImportFrom):
+                    names = [node.module or ""] + [f"{node.module}.{a.name}" for a in node.names]
+                self.assertEqual([n for n in names if n.startswith(banned)], [], path)
+
+    def test_no_wire_or_phone_start_path(self):
+        self.assertIn("work_run", jr.KINDS)
+        holders = sorted(p.name for p in (REPO / "jarvis").rglob("*.py")
+                         if "WorkRuns" in p.read_text(encoding="utf-8", errors="replace"))
+        self.assertEqual(holders, ["job_sources.py", "service_host.py", "work_proc.py"])
+        host = (REPO / "jarvis" / "face" / "service_host.py").read_text(encoding="utf-8")
+        self.assertNotIn("_work.start", host)  # the service only recovers and closes work-runs

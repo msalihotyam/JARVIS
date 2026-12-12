@@ -110,7 +110,7 @@ def default_parts() -> dict:
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts}
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": job_sources.WorkRuns}
 
 
 def build(root, config, parts=None) -> Host:
@@ -127,6 +127,7 @@ class Host:
         self._speaker = self._outbox = None
         self._tts = self._closer = None  # F16: the Speaker's engine and the one thread that closes it
         self._boot = ""
+        self._work = None  # JOBPROC1: the work-run children (job_sources.WorkRuns)
         self._servers = {}
         self._wake, self._halt = _Wake(), threading.Event()
         self._devices = 0
@@ -260,6 +261,14 @@ class Host:
                 roots = job_sources.turn_jobs.unknown_roots(talk / "state", done)
                 if roots:
                     jobs.recovered(roots)
+            if jobs is not None and p.get("work") is not None:  # JOBPROC1: once, after recover_at_start
+                try:  # a failed work recovery is said and skipped, never the start
+                    self._work = p["work"](jobs, root, talk / "state", self._boot)
+                    got = self._work.recover()
+                except Exception:  # noqa: BLE001
+                    got = None
+                if type(got) is not list:
+                    say("work_run kurtarma: atlandi")
             said = []  # SPEAKPORT1U / K41-b: the list the service fills and the one Speaker reads
             self._speaker = self._make_speaker(say, said, jobs)
             files = file_blobs.FileBlobs()  # ATTINTAKE1R: one store, filled by the sink and taken by the service
@@ -427,6 +436,11 @@ class Host:
                 self._closer.join(max(0.0, end - time.monotonic()))
                 ok = not self._closer.is_alive() and ok
             except Exception:  # noqa: BLE001 - no thread to close it with: the stop is not done
+                ok = False
+        if self._work is not None:  # JOBPROC1: closing each job object kills its work-run child
+            try:
+                ok = self._work.close_all() is True and ok
+            except Exception:  # noqa: BLE001
                 ok = False
         if self._thread is not None:
             self._thread.join(max(0.0, end - time.monotonic()))

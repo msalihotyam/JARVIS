@@ -16,14 +16,17 @@ Public functions never raise; a refusal is this module's Refused(reason).
 """
 
 import dataclasses
+import json
 import os
+import re
 import secrets
+import sys
 import threading
 import time
 import unicodedata
 from pathlib import Path
 
-from jarvis import brain_out, brain_port
+from jarvis import brain_out, brain_port, owned_process
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
 from jarvis import turn_jobs
@@ -125,6 +128,26 @@ class Sources:
                 job = jr.make_unknown_outcome(root, "brain_turn", title("Tur " + turn[6:], "brain_turn"), now, now)
                 if type(job) is jr.Job:
                     self._jobs[root] = job
+                    added += 1
+            self._prune()
+        return added
+
+    def recovered_work(self, run_ids):
+        """JOBPROC1: one terminal "unknown_outcome" work_run row per run the start-up recovery child
+        interrupted: its in-flight step's outcome is unknown and it is never retried. The count, or Refused."""
+        if type(run_ids) is not list:
+            return Refused("bad runs")
+        now = self._now()
+        if now is None:
+            return Refused("clock_error")
+        added = 0
+        with self._lock:
+            fresh = dict.fromkeys(r for r in run_ids if type(r) is str and _RUN_ID.fullmatch(r))
+            for run_id in list(fresh)[-jr.DONE_LIMIT:]:
+                job_id = "work_run-" + secrets.token_hex(8)
+                job = jr.make_unknown_outcome(job_id, "work_run", title(run_id, "work_run"), now, now)
+                if type(job) is jr.Job:
+                    self._jobs[job_id] = job
                     added += 1
             self._prune()
         return added
@@ -484,3 +507,185 @@ class PhoneMedia:
         except Exception:  # noqa: BLE001
             return Refused("cancel_error")
         return js.CONFIRMED if got is True else Refused(got if type(got) is str else "refused")
+
+
+# JOBPROC1: a work-run runs in its own job-object child (jarvis.work_proc); the service never imports it.
+WORK_MODULE = "jarvis.work_proc"
+_TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
+WORK_CODE = (f"import runpy,sys;sys.path.insert(0,{_TRUSTED_ROOT!r});"
+             f"runpy.run_module({WORK_MODULE!r},run_name='__main__',alter_sys=True)")
+WORK_DB = ("data", "jarvis.db")  # under the service root; the child opens it, never this process
+WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")  # == work_proc.ENDS
+WORK_WAIT = 60.0
+REPORT_CAP = 4096
+RUNS_CAP = 64
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_BOOT = re.compile(r"[0-9a-f]{16}")
+
+
+def read_work_report(path):
+    """The child's one report line, checked at byte level (another process wrote it); else None."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(REPORT_CAP + 1)
+        if len(raw) > REPORT_CAP:
+            return None
+        got = json.loads(raw.decode("utf-8"))
+    except (OSError, TypeError, ValueError, RecursionError):
+        return None
+    if type(got) is not dict or set(got) != {"end", "runs"} or type(got["end"]) is not str or got["end"] not in WORK_ENDS:
+        return None
+    runs = got["runs"]
+    if type(runs) is not list or len(runs) > RUNS_CAP or not all(type(r) is str and _RUN_ID.fullmatch(r) for r in runs):
+        return None
+    return got
+
+
+def _take(path):
+    got = read_work_report(path)
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return got
+
+
+def _close(proc):
+    try:
+        proc.close()  # closing the job object kills the child tree
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+class WorkRuns:
+    """JOBPROC1: start, watch, stop and recover work-runs, each in its own job-object child.
+
+    Only the child's exit and its one report line come back; no child text reaches a window."""
+
+    def __init__(self, sources, root, state, boot, *, code=WORK_CODE, launch=None, available=None,
+                 clock=time.monotonic, wait=WORK_WAIT, poll=0.05):
+        self._sources, self._code, self._launch, self._available = sources, code, launch, available
+        self._clock, self._wait, self._poll, self._boot = clock, wait, poll, boot
+        self._lock, self._halt, self._live, self._closed, self._bad = threading.Lock(), threading.Event(), {}, False, None
+        try:
+            self._db, self._leases = Path(root).joinpath(*WORK_DB), Path(root) / "build" / "work_leases"
+            self._state = Path(state)
+            self._reports = self._state / "work_runs"
+        except TypeError:
+            self._bad = "bad argument"
+        if self._bad is None and (type(boot) is not str or not _BOOT.fullmatch(boot) or type(code) is not str
+                                  or not callable(clock)):
+            self._bad = "bad argument"
+        if self._bad is None and (not isinstance(sources, Sources)
+                                  or sources.register("work_run", self._stopper) is not None):
+            self._bad = "no_jobs"
+
+    def _stopper(self, *_a, **_k):
+        return js.PENDING  # the mark is written; the child reads it at its next step boundary
+
+    def _ready(self):
+        try:
+            return (self._available or owned_process.ownership_is_available)() is True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _spawn(self, mode, report, extra=()):
+        argv = [sys.executable, "-I", "-c", self._code, "--mode", mode, "--db", str(self._db),
+                "--state", str(self._state), "--lease-dir", str(self._leases), "--boot", self._boot,
+                "--report", str(report), *extra]
+        try:
+            self._reports.mkdir(parents=True, exist_ok=True)
+            proc = (self._launch or owned_process.launch_owned)(argv)
+        except Exception:  # noqa: BLE001
+            return Refused("spawn_failed")
+        if not callable(getattr(proc, "alive", None)) or not callable(getattr(proc, "close", None)):
+            _close(proc)
+            return Refused("spawn_failed")
+        return proc
+
+    def start(self, run_id):
+        """Start run_id in its own child: the job id, or a typed refusal (one live child per run id)."""
+        if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
+            return Refused("bad run id")
+        if self._bad is not None:
+            return Refused(self._bad)
+        if not self._ready():
+            return Refused("not_available")
+        with self._lock:
+            if self._closed:
+                return Refused("closed")
+            if run_id in self._live:
+                return Refused("busy")
+            job_id = self._sources.begin("work_run", run_id, stoppable=True)
+            if type(job_id) is not str:
+                return Refused("no_jobs")
+            report = self._reports / f"{job_id}.json"
+            proc = self._spawn("run", report, ("--run", run_id, "--job", job_id))
+            if type(proc) is Refused:
+                self._sources.end(job_id, False)
+                return proc
+            self._live[run_id] = (job_id, proc)
+            try:
+                threading.Thread(target=self._watch, args=(run_id, job_id, proc, report), daemon=True).start()
+            except Exception:  # noqa: BLE001
+                _close(proc)
+                self._live.pop(run_id, None)
+                self._sources.end(job_id, False)
+                return Refused("spawn_failed")
+        return job_id
+
+    def _watch(self, run_id, job_id, proc, report):
+        try:
+            while proc.alive() is True and not self._halt.is_set():
+                self._halt.wait(self._poll)
+        except Exception:  # noqa: BLE001
+            pass
+        _close(proc)
+        got = _take(report)
+        with self._lock:
+            self._live.pop(run_id, None)
+        self._sources.end(job_id, got is not None and got["end"] == "done")
+
+    def recover(self):
+        """Once at start: a child runs recover_project_runs. The interrupted run ids, or a typed refusal."""
+        if self._bad is not None:
+            return Refused(self._bad)
+        try:
+            if not self._db.is_file():
+                return []  # no ledger yet: nothing to recover and no child
+        except OSError:
+            return Refused("no_db")
+        if not self._ready():
+            return Refused("not_available")
+        report = self._reports / f"recover-{self._boot}.json"
+        _take(report)
+        proc = self._spawn("recover", report)
+        if type(proc) is Refused:
+            return proc
+        finished = False
+        try:
+            start = self._clock()
+            while proc.alive() is True:
+                if self._halt.is_set() or self._clock() >= start + self._wait:
+                    break
+                self._halt.wait(self._poll)
+            else:
+                finished = True
+        except Exception:  # noqa: BLE001
+            finished = False
+        finally:
+            _close(proc)
+        got = _take(report) if finished else None
+        if got is None or got["end"] != "done":
+            return Refused("recover_failed")
+        self._sources.recovered_work(got["runs"])
+        return list(got["runs"])
+
+    def close_all(self):
+        """Service stop: closing each job object kills its child. True when every close went through."""
+        self._halt.set()
+        with self._lock:
+            self._closed = True
+            procs = [proc for _job, proc in self._live.values()]
+        return all([_close(proc) for proc in procs])
