@@ -232,7 +232,7 @@ def _load(path, catalog_path):
     return tuple(jobs)
 
 
-def load_jobs(path, catalog_path=DEFAULT_CATALOG):
+def read_jobs(path, catalog_path=DEFAULT_CATALOG):
     """tuple[Job, ...] when every job passes, else Refused(reason code); never raises."""
     try:
         return _load(path, catalog_path)

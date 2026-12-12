@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import cuse_job
-from jarvis.cuse_job import Job, Refused, load_jobs
+from jarvis.cuse_job import Job, Refused, read_jobs
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, deep_json, each
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +45,7 @@ class _Temp(unittest.TestCase):
         self.doc = json.loads(JOBS.read_text(encoding="utf-8"))
 
     def load(self):
-        return load_jobs(self.jobs, self.catalog)
+        return read_jobs(self.jobs, self.catalog)
 
     def write(self, doc):
         self.jobs.write_text(json.dumps(doc), encoding="utf-8")
@@ -134,9 +134,9 @@ class TestFileRefusals(_Temp):
         self.refused("too_big")
 
     def test_missing_and_unreadable(self):
-        self.assertEqual(load_jobs(self.dir / "nope.json", self.catalog), Refused("missing"))
-        self.assertEqual(load_jobs(self.dir, self.catalog), Refused("read_error"))
-        self.assertEqual(load_jobs(None, self.catalog), Refused("read_error"))
+        self.assertEqual(read_jobs(self.dir / "nope.json", self.catalog), Refused("missing"))
+        self.assertEqual(read_jobs(self.dir, self.catalog), Refused("read_error"))
+        self.assertEqual(read_jobs(None, self.catalog), Refused("read_error"))
 
     def test_hostile_json_documents(self):
         expected = ("dup_key", "bad_type", "bad_json", "bad_json", "bad_json", "bad_json",
@@ -290,7 +290,7 @@ class TestCatalogRefusals(_Temp):
                 self.refused(reason)
 
     def test_missing_catalog(self):
-        self.assertEqual(load_jobs(self.jobs, self.dir / "nope.json"), Refused("catalog_missing"))
+        self.assertEqual(read_jobs(self.jobs, self.dir / "nope.json"), Refused("catalog_missing"))
 
 
 class TestNoSideEffects(_Temp):
