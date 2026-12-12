@@ -373,6 +373,102 @@ OPEN = {"operator_pause": False, "memory": {"free_gb": 8.0, "held": False},
         "quota": {"used_pct": 10, "line_pct": 10, "hour": 12}}
 
 
+def guarded_bytes(path: Path) -> bytes:
+    """The N6SNAP1 byte read: guarded, read-only, capped as the runner caps it."""
+    with _guard(path).open("rb") as source:
+        return source.read(n6_shadow.SNAP_MAX_BYTES + 1)
+
+
+class N6ShadowSnapTests(unittest.TestCase):
+    """N6SNAP1 surface of jarvis/n6_shadow.py: snap_id_ok and load(read_bytes=...)."""
+
+    setUp = N6ShadowTests.setUp
+
+    def report(self, lane: str = "CDX-N6-01") -> Path:
+        return self.root / "build" / "reports" / f"{lane}.md"
+
+    def test_snap_id_ok_takes_plain_slice_ids(self) -> None:
+        for lane in ("N6-01", "CDX-N6-01", "INT100B", "a", "N6SNAP1-PS", "x_y", "9" * 64,
+                     "CON1X", "console", "nullable", "COM", "LPT", "com10"):
+            self.assertTrue(n6_shadow.snap_id_ok(lane), lane)
+
+    def test_neg_snap_id_ok_refuses_every_path_or_device_shape(self) -> None:
+        bad: list[object] = [
+            None, 7, b"N6-01", ["N6-01"], "",                       # not a str / empty
+            "N6.01", "..", ".", "a/b", "a\\b", "C:", "C:x", "/abs",  # dot, separators, drive
+            "_x", "-x", "9" * 65, "N6 01", "N6-01\n", "\tN6",       # lead char, length, space
+            "con", "CON", "Prn", "aux", "NUL", "com1", "COM9", "lpt1", "LPT9",  # devices, any case
+            "N6А01", "СON", "Ｎ6", "N6０", "COM¹", "N6​01",  # unicode
+        ]
+        for lane in bad:
+            self.assertFalse(n6_shadow.snap_id_ok(lane), repr(lane))
+
+    def test_read_bytes_keeps_the_exact_bytes_and_decodes_them_once(self) -> None:
+        data = b"\xef\xbb\xbfSTATUS: PASS\r\nline two\rend caf\xc3\xa9\n"
+        self.report().write_bytes(data)
+        calls: list[str] = []
+
+        def counted(path: Path) -> bytes:
+            calls.append(path.name)
+            return guarded_bytes(path)
+
+        def text_read(path: Path) -> str:
+            self.assertNotEqual(path.parent.name, "reports", "reports must not be read as text")
+            return guarded(path)
+        snap = n6_shadow.load(self.root, read=text_read, read_bytes=counted)
+        self.assertEqual(snap.raw["CDX-N6-01"], data)
+        self.assertEqual(snap.reports["CDX-N6-01"], "STATUS: PASS\nline two\nend café\n")
+        self.assertEqual(sorted(calls), sorted(f"{lane}.md" for lane in snap.lanes))
+        self.assertEqual(snap.unreadable, {})
+        legacy = n6_shadow.load(self.root, read=guarded)
+        self.assertEqual(legacy.raw, {})  # the text-only path keeps no bytes
+
+    def test_neg_bad_utf8_bytes_make_only_that_lane_unreadable(self) -> None:
+        for data in (b"STATUS: PASS \xff\n", b"\xc3", "STATUS: PASS\n".encode("utf-16")):
+            self.report().write_bytes(data)
+            snap = n6_shadow.load(self.root, read=guarded, read_bytes=guarded_bytes)
+            self.assertEqual(snap.unreadable.keys(), {"CDX-N6-01"}, repr(data[:20]))
+            self.assertTrue(snap.unreadable["CDX-N6-01"].startswith("UnicodeDecodeError"))
+            self.assertIsNone(snap.reports["CDX-N6-01"])
+            self.assertEqual(snap.raw["CDX-N6-01"], data)  # the judged bytes stay as evidence for _keep
+
+    def test_neg_cap_is_exact_and_an_oversize_report_is_never_parsed(self) -> None:
+        head = b"STATUS: PASS\n"
+        cap = n6_shadow.SNAP_MAX_BYTES
+        self.report().write_bytes(head + b" " * (cap - len(head)))  # exactly the cap: judged
+        snap = n6_shadow.load(self.root, read=guarded, read_bytes=guarded_bytes)
+        self.assertNotIn("CDX-N6-01", snap.unreadable)
+        self.assertTrue(str(snap.reports["CDX-N6-01"]).startswith("STATUS: PASS"))
+        self.assertEqual(len(snap.raw["CDX-N6-01"]), cap)
+        with self.report().open("ab") as tail:
+            tail.write(b" ")  # one byte over
+        real = n6_shadow._decode  # pyright: ignore[reportPrivateUsage]
+
+        def only_capped(data: bytes) -> str:
+            if len(data) > cap:
+                raise AssertionError("an oversize report was parsed")
+            return real(data)
+        with mock.patch.object(n6_shadow, "_decode", side_effect=only_capped):
+            snap = n6_shadow.load(self.root, read=guarded, read_bytes=guarded_bytes)
+        self.assertIsNone(snap.reports["CDX-N6-01"])
+        self.assertEqual(snap.unreadable["CDX-N6-01"], f"report over {cap} bytes")
+        self.assertEqual(len(snap.raw["CDX-N6-01"]), cap + 1)  # the runner marks it snap_oversize
+
+    def test_neg_missing_or_refused_report_keeps_no_bytes(self) -> None:
+        self.report().unlink()
+
+        def refused(path: Path) -> bytes:
+            if path.name == "INT100B.md":
+                raise PermissionError("guard refused")
+            return guarded_bytes(path)
+        snap = n6_shadow.load(self.root, read=guarded, read_bytes=refused)
+        self.assertIsNone(snap.reports["CDX-N6-01"])
+        self.assertNotIn("CDX-N6-01", snap.raw)
+        self.assertNotIn("CDX-N6-01", snap.unreadable)
+        self.assertEqual(snap.unreadable, {"INT100B": "PermissionError: guard refused"})
+        self.assertNotIn("INT100B", snap.raw)
+
+
 def supervised(**changes: object):
     """The G02 decide callback: the real supervisor over a fixed Situation, no files read."""
     from jarvis.work_supervisor import DEFAULT_POLICY, Situation, supervise
