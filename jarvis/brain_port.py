@@ -10,6 +10,9 @@ server's propose tool. The packet travels as stdin bytes, never in argv.
 N5DORAGATE1: before the runner every packet passes the Dora screen
 (jarvis.dora_screen, which reads its deny list once per port); a hit, a
 screen error or an unreadable list is the typed Failure "dora".
+DORASCREEN2: a deny that comes only from PROFILE_WORD passes when the packet
+passes once each exact USERPROFILE prefix at a path start reads as
+PROFILE_TOKEN; the runner still gets the original packet.
 
 Runner contract: runner(argv, stdin=bytes, timeout=seconds) returns the
 exact tuple (exit_code: int, stdout: bytes, session_id: str | None,
@@ -20,12 +23,16 @@ Reply.cli_json in memory only: it is out of repr, equality and hash.
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import re
 import sys
 import threading
 from dataclasses import dataclass, field
 
 from jarvis import brain_out, dora_screen, talk_rotate
+
+_log = logging.getLogger(__name__)
 
 MAX_OUTPUT_BYTES = 16_000
 MAX_REPLY_CHARS = 4000
@@ -42,6 +49,63 @@ DORA_GATE = True
 DORA_UNAVAILABLE = "dora_gate_unavailable"
 _UNLOADED = object()
 _LABELS = ("doubt:type", "doubt:list", "secret", "deny", "doubt:screen")  # dora_screen's fixed labels
+# DORASCREEN2: the Windows profile folder name may hold this listed word; only that exact prefix is skipped.
+PROFILE_WORD = "dora"
+PROFILE_TOKEN = "%USERPROFILE%"
+PROFILE_MAX = 260
+# An absolute drive path: no empty segment, no trailing separator, no control or reserved character.
+_PROFILE = r'[A-Za-z]:(?:[\\/][^\\/\x00-\x1f<>:"|?*]+)+'
+_SEP = "\\/"
+_OPEN = "\"'([<=:,;"  # a path starts at the text start, after whitespace or after one of these
+_CLOSE = "\"')]>,;"  # the prefix ends at a separator, the text end, whitespace or one of these
+
+
+def _up(c):
+    """Ordinal upper case of one character; a length change never matches."""
+    return c.upper()
+
+
+def _starts(text, i):
+    return i == 0 or text[i - 1].isspace() or text[i - 1] in _OPEN
+
+
+def _profile_of(env):
+    """env's exact "USERPROFILE" value upper-cased, or None (no exemption); one log line of length + sha256."""
+    try:
+        values = [v for k, v in env.items() if type(k) is str and k == "USERPROFILE"]
+        value = values[0] if len(values) == 1 else None
+        if type(value) is not str or len(value) > PROFILE_MAX or not re.fullmatch(_PROFILE, value):
+            return None
+        if any(len(_up(c)) != 1 for c in value):
+            return None
+        digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        _log.info("dora screen: profile prefix exempt, length %d, sha256 %s", len(value), digest)
+        return "".join(_up(c) for c in value)
+    except Exception:  # noqa: BLE001 - untrusted env: no exemption
+        return None
+
+
+def _prefix_at(text, i, up):
+    end = i + len(up)
+    if end > len(text) or not (end == len(text) or text[end] in _SEP + _CLOSE or text[end].isspace()):
+        return False
+    for a, b in zip(text[i:end], up):
+        if (a not in _SEP) if b in _SEP else _up(a) != b:
+            return False
+    return True
+
+
+def _profile_copy(text, up):
+    """text with each exact profile prefix at a path start read as PROFILE_TOKEN (screen only)."""
+    parts, last, i = [], 0, 0
+    while i < len(text):
+        if _starts(text, i) and _prefix_at(text, i, up):
+            parts += [text[last:i], PROFILE_TOKEN]
+            i = last = i + len(up)
+        else:
+            i += 1
+    return "".join(parts) + text[last:]
+
 
 FAILURES = {
     "busy": "Another brain call is running.",
@@ -141,6 +205,7 @@ class BrainPort:
         self._seconds = 0.0
         self._deny = _UNLOADED  # loaded on the first gated ask, under the ask lock
         self.dora_reason = ""  # last refusal's fixed screen label, never the text
+        self._profile = _profile_of(env)  # read once: a later env change has no effect
 
     def counters(self) -> Counters:
         return Counters(self._turns, self._seconds, self._rotations, self._failures)
@@ -234,11 +299,21 @@ class BrainPort:
             raise _Bad("dora")
         try:
             ok, label = dora_screen.screen(packet, self._deny)
+            if ok is not True and label == "deny" and self._profile is not None and self._only_profile(packet):
+                ok, label = True, ""
         except Exception:  # noqa: BLE001 - fail closed
             ok, label = False, "doubt:screen"
         if ok is not True:
             self.dora_reason = label if type(label) is str and label in _LABELS else "doubt:screen"
             raise _Bad("dora")
+
+    def _only_profile(self, packet):
+        """True when the deny comes only from PROFILE_WORD and the profile-token copy passes the whole list."""
+        version, shapes, words = self._deny
+        rest = (version, shapes, [w for w in words if w[0] != PROFILE_WORD])
+        if dora_screen.screen(packet, rest) != (True, ""):  # an empty rest is doubt: refused
+            return False
+        return dora_screen.screen(_profile_copy(packet, self._profile), self._deny) == (True, "")
 
     def _once(self, stdin, session, deadline, limit, entry):
         if entry:

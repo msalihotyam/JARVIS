@@ -523,5 +523,11 @@ def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None
     if type(honey) is not brain_honey.Honey:
         return brain_session.Refused("bait_unavailable")
     limit = config.timeout_seconds if limit_seconds is None else limit_seconds
+    try:  # DORASCREEN2: the profile path for the port's Dora screen only; the runner env stays command.env
+        command = brain_session.build(config)
+        if type(command) is brain_session.BrainCommand and type(command.env) is dict and "USERPROFILE" in command.env:
+            env["USERPROFILE"] = command.env["USERPROFILE"]
+    except Exception:  # noqa: BLE001 - no profile, no exemption
+        pass
     return brain_port.BrainPort(runner, argv_for, config.tool_server_command, env, clock, limit, context_limit,
                                 stop=honey.trips)

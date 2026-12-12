@@ -244,6 +244,15 @@ class AskTest(Base):
             self.assertFalse(name.upper().startswith("ANTHROPIC_"), name)
             self.assertNotIn(name.upper(), brain_port.METERED_ENV)
 
+    def test_profile_copy_keeps_runner_env(self):
+        # DORASCREEN2: the port gets only the USERPROFILE key for its Dora screen; the run env is the build env.
+        built = bs.build(self.config()).env
+        port = self.port()
+        self.assertEqual(port._env, {k: v for k, v in built.items() if k == "USERPROFILE"})
+        port.ask(PACKET)
+        (argv, kwargs), = self.calls
+        self.assertEqual(repr(sorted(kwargs["env"].items())).encode("utf-8"), repr(sorted(built.items())).encode("utf-8"))
+
     def test_failures_are_typed(self):
         small = self.config(max_output_bytes=64)
         cases = [
