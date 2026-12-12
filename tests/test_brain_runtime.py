@@ -253,6 +253,27 @@ class AskTest(Base):
         (argv, kwargs), = self.calls
         self.assertEqual(repr(sorted(kwargs["env"].items())).encode("utf-8"), repr(sorted(built.items())).encode("utf-8"))
 
+    def test_profile_copy_needs_exact_key(self):
+        # DORASCREEN2R2FIX: the build env is set here (not the pinned environ); only a plain-str USERPROFILE key is copied.
+        class Key(str):
+            pass
+
+        real, prof, config = bs.build, "C:\\Users\\x", self.config()
+
+        def port_with(key):
+            def build(cfg, *args):
+                command = real(cfg, *args)
+                if cfg is not config:  # the adapter builds from a copy; its runner env stays real
+                    return command
+                return command._replace(env={**{k: v for k, v in command.env.items() if k != "USERPROFILE"}, key: prof})
+            with mock.patch.object(bs, "build", side_effect=build):
+                return self.port(config)
+
+        self.assertEqual(port_with("USERPROFILE")._env.get("USERPROFILE"), prof)
+        port = port_with(Key("USERPROFILE"))
+        self.assertNotIn("USERPROFILE", port._env)
+        self.assertIsNone(port._profile)
+
     def test_failures_are_typed(self):
         small = self.config(max_output_bytes=64)
         cases = [

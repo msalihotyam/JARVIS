@@ -525,8 +525,10 @@ def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None
     limit = config.timeout_seconds if limit_seconds is None else limit_seconds
     try:  # DORASCREEN2: the profile path for the port's Dora screen only; the runner env stays command.env
         command = brain_session.build(config)
-        if type(command) is brain_session.BrainCommand and type(command.env) is dict and "USERPROFILE" in command.env:
-            env["USERPROFILE"] = command.env["USERPROFILE"]
+        if type(command) is brain_session.BrainCommand and type(command.env) is dict:
+            values = [v for k, v in dict.items(command.env) if type(k) is str and k == "USERPROFILE"]  # exact key only
+            if len(values) == 1:
+                env["USERPROFILE"] = values[0]
     except Exception:  # noqa: BLE001 - no profile, no exemption
         pass
     return brain_port.BrainPort(runner, argv_for, config.tool_server_command, env, clock, limit, context_limit,

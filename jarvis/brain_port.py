@@ -10,9 +10,9 @@ server's propose tool. The packet travels as stdin bytes, never in argv.
 N5DORAGATE1: before the runner every packet passes the Dora screen
 (jarvis.dora_screen, which reads its deny list once per port); a hit, a
 screen error or an unreadable list is the typed Failure "dora".
-DORASCREEN2: a deny that comes only from PROFILE_WORD passes when the packet
-passes once each exact USERPROFILE prefix at a path start reads as
-PROFILE_TOKEN; the runner still gets the original packet.
+DORASCREEN2: a deny that comes only from PROFILE_WORD passes when every
+PROFILE_WORD hit lies whole inside one exact USERPROFILE prefix at a path
+start (DORASCREEN2R2FIX); the runner still gets the original packet.
 
 Runner contract: runner(argv, stdin=bytes, timeout=seconds) returns the
 exact tuple (exit_code: int, stdout: bytes, session_id: str | None,
@@ -53,8 +53,9 @@ _LABELS = ("doubt:type", "doubt:list", "secret", "deny", "doubt:screen")  # dora
 PROFILE_WORD = "dora"
 PROFILE_TOKEN = "%USERPROFILE%"
 PROFILE_MAX = 260
-# An absolute drive path: no empty segment, no trailing separator, no control or reserved character.
-_PROFILE = r'[A-Za-z]:(?:[\\/][^\\/\x00-\x1f<>:"|?*]+)+'
+# Exactly C:\Users\<one name>: no separator or reserved char in the name, no trailing dot or space
+# (so no dot segment); control chars are refused by isprintable().
+_PROFILE = r'C:\\Users\\[^\\/<>:"|?*]*[^\\/<>:"|?*. ]'
 _SEP = "\\/"
 _OPEN = "\"'([<=:,;"  # a path starts at the text start, after whitespace or after one of these
 _CLOSE = "\"')]>,;"  # the prefix ends at a separator, the text end, whitespace or one of these
@@ -72,9 +73,11 @@ def _starts(text, i):
 def _profile_of(env):
     """env's exact "USERPROFILE" value upper-cased, or None (no exemption); one log line of length + sha256."""
     try:
-        values = [v for k, v in env.items() if type(k) is str and k == "USERPROFILE"]
+        values = [v for k, v in dict.items(env) if type(k) is str and k == "USERPROFILE"]  # no overridden items()
         value = values[0] if len(values) == 1 else None
-        if type(value) is not str or len(value) > PROFILE_MAX or not re.fullmatch(_PROFILE, value):
+        if type(value) is not str or len(value) > PROFILE_MAX or not value.isprintable():
+            return None
+        if not re.fullmatch(_PROFILE, value):
             return None
         if any(len(_up(c)) != 1 for c in value):
             return None
@@ -86,25 +89,37 @@ def _profile_of(env):
 
 
 def _prefix_at(text, i, up):
+    """up at text[i:], ended by the text end, whitespace, a close char or one single separator."""
     end = i + len(up)
-    if end > len(text) or not (end == len(text) or text[end] in _SEP + _CLOSE or text[end].isspace()):
+    if end > len(text):
         return False
-    for a, b in zip(text[i:end], up):
+    if end < len(text):
+        if not (text[end] in _SEP + _CLOSE or text[end].isspace()):
+            return False
+        if text[end] in _SEP and end + 1 < len(text) and text[end + 1] in _SEP:
+            return False  # a doubled separator ("\\\\" in JSON) is no boundary
+    for k, b in enumerate(up):  # no slice: stops at the first mismatch
+        a = text[i + k]
         if (a not in _SEP) if b in _SEP else _up(a) != b:
             return False
     return True
 
 
-def _profile_copy(text, up):
-    """text with each exact profile prefix at a path start read as PROFILE_TOKEN (screen only)."""
-    parts, last, i = [], 0, 0
+def _profile_spans(text, up):
+    """(start, end) of each exact profile prefix at a path start."""
+    spans, i = [], 0
     while i < len(text):
         if _starts(text, i) and _prefix_at(text, i, up):
-            parts += [text[last:i], PROFILE_TOKEN]
-            i = last = i + len(up)
+            spans.append((i, i + len(up)))
+            i += len(up)
         else:
             i += 1
-    return "".join(parts) + text[last:]
+    return spans
+
+
+def _covered(hits, spans):
+    """True when there is a hit and each hit's whole span lies inside one prefix span."""
+    return bool(hits) and all(any(ps <= s and e <= pe for ps, pe in spans) for s, e in hits)
 
 
 FAILURES = {
@@ -308,12 +323,13 @@ class BrainPort:
             raise _Bad("dora")
 
     def _only_profile(self, packet):
-        """True when the deny comes only from PROFILE_WORD and the profile-token copy passes the whole list."""
+        """True when the deny comes only from PROFILE_WORD and each such hit lies whole inside one profile prefix."""
         version, shapes, words = self._deny
         rest = (version, shapes, [w for w in words if w[0] != PROFILE_WORD])
         if dora_screen.screen(packet, rest) != (True, ""):  # an empty rest is doubt: refused
             return False
-        return dora_screen.screen(_profile_copy(packet, self._profile), self._deny) == (True, "")
+        hits = dora_screen._screen(packet, (version, [], [w for w in words if w[0] == PROFILE_WORD]))
+        return _covered(hits, _profile_spans(packet, self._profile))
 
     def _once(self, stdin, session, deadline, limit, entry):
         if entry:

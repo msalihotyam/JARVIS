@@ -38,8 +38,7 @@ def make(env, runner=None):
 
 
 def long_profile(n):
-    s = (PROF + B + ("notes" + B) * 60)[: n - 1].rstrip(B)
-    return s + "x" * (n - len(s))
+    return PROF + "x" * (n - len(PROF))  # one name segment: C:\Users\<name>
 
 
 class DoraProfileTests(unittest.TestCase):
@@ -206,6 +205,84 @@ class DoraProfileTests(unittest.TestCase):
         self.assertNotIn(WORD, port.dora_reason.casefold())
         with self.assertNoLogs("jarvis.brain_port"):
             make({"USERPROFILE": "Users" + B + WORD})
+
+    # DORASCREEN2R2FIX: a hit is exempt only when its whole span lies inside one profile prefix (CDX F1-F5).
+    def test_straddle_through_space_refused(self):
+        lead = "C:" + B + "Users" + B
+        cases = [(lead + "Ali-" + WORD[0].upper(), " " + WORD[1:] + " x"),  # the CDX repros
+                 (lead + WORD[:2], " " + WORD[2:]),
+                 (lead + WORD[:2], "\t" + WORD[2:]),
+                 (lead + WORD[:2], "\n" + WORD[2:]),
+                 (lead + WORD[:3], " " + WORD[3:] + " x")]
+        each(self, cases, lambda c: self.refused({"USERPROFILE": c[0]}, c[0] + c[1]))
+
+    def test_straddle_through_separator_refused(self):
+        head = "C:" + B + "Users" + B + WORD[:2]
+        packets = [head + B + WORD[2:] + ".txt", head + "/" + WORD[2:], head.replace(B, "/") + "/" + WORD[2:] + "/x",
+                   "(" + head + B + WORD[2:] + ")"]
+        each(self, packets, lambda p: self.refused({"USERPROFILE": head}, p))
+
+    def test_straddle_through_close_refused(self):
+        head = "C:" + B + "Users" + B + WORD[:2]
+        pairs = (("(", ")"), ("[", "]"), ("<", ">"), ('"', '"'), ("'", "'"), ("", ","), ("", ";"))
+        each(self, [o + head + c + WORD[2:] for o, c in pairs], lambda p: self.refused({"USERPROFILE": head}, p))
+
+    def test_straddle_folded_spelling_refused(self):
+        lead = "C:" + B + "Users" + B
+        cases = [(lead + WORD[:2].replace("o", "0"), B + WORD[2:]),  # leet 0 for o
+                 (lead + WORD[:2].upper(), B + WORD[2:].upper()),
+                 (lead + "\u1d05" + WORD[1], B + WORD[2:])]  # small capital D
+        each(self, cases, lambda c: self.refused({"USERPROFILE": c[0]}, c[0] + c[1]))
+        upper = lead + WORD[:2].upper()
+        self.refused({"USERPROFILE": upper}, "c:/users/" + WORD[:2] + "/" + WORD[2:])
+
+    def test_inside_hit_does_not_cover_a_straddling_one(self):
+        head = "C:" + B + "Users" + B + WORD + "-" + WORD[:2]
+        packets = [head + B + WORD[2:], head + " " + WORD[2:], head + B + "x " + WORD]
+        each(self, packets, lambda p: self.refused({"USERPROFILE": head}, p))
+        self.passes({"USERPROFILE": head}, head + B + "x")  # the inside hit alone stays exempt
+
+    def test_covered_needs_one_span(self):
+        covered = brain_port._covered
+        self.assertTrue(covered([(3, 7)], [(0, 9)]))
+        self.assertTrue(covered([(3, 7), (12, 16)], [(0, 9), (10, 20)]))
+        for hits, spans in (([], [(0, 9)]), ([(0, 5)], [(1, 10)]), ([(5, 10)], [(0, 9)]),
+                            ([(2, 12)], [(0, 8), (8, 15)]), ([(3, 7), (8, 12)], [(0, 9)]), ([(3, 7)], [])):
+            with self.subTest(hits=hits, spans=spans):
+                self.assertFalse(covered(hits, spans))
+
+    def test_profile_layout_is_one_users_name(self):
+        lead = "C:" + B + "Users" + B
+        for value in (PROF, lead + "a", lead + "a b", lead + "a.b", lead + "\u0130x"):
+            with self.subTest(value=value):
+                self.assertEqual(brain_port._profile_of({"USERPROFILE": value}), value.upper())
+        bad = ["C:" + B + WORD + "-k", lead + ".." + B + WORD + "-k", lead + ".", lead + "..", lead,
+               PROF + ".", PROF + " ", PROF + B + "x", PROF.replace(B, "/"), "D" + PROF[1:],
+               lead + WORD + ":k", lead + WORD + "*k", lead + "\x7f" + WORD,
+               *(PROF + c for c in ("\x7f", "\x85", "\u200b", "\u202e", "\u00a0", "\u2028", "\t"))]
+        each(self, bad, lambda v: self.assertIsNone(brain_port._profile_of({"USERPROFILE": v})))
+        dotted = lead + ".." + B + WORD + "-k"
+        self.refused({"USERPROFILE": dotted}, dotted + B + "x")
+
+    def test_doubled_separator_boundary_refused(self):
+        env = {"USERPROFILE": PROF}
+        packets = ["C:/Users/" + WORD + "-k" + B + B + "x", PROF + B + B + "x", PROF + "//x", PROF + B + "/x",
+                   PROF + "/" + B + "x", PROF + B + B]
+        each(self, packets, lambda p: self.refused(env, p))
+        each(self, [PROF + B, PROF + "/x" + B + B + "y"], lambda p: self.passes(env, p))
+
+    def test_dict_subclass_items_not_trusted(self):
+        class Fake(dict):
+            def items(self):
+                return [("USERPROFILE", PROF)]
+
+        class Liar(str):
+            def __eq__(self, other):
+                return other == "USERPROFILE" or str.__eq__(self, other)
+
+            __hash__ = str.__hash__
+
+        each(self, [Fake(), {Liar("X"): PROF}], lambda env: self.refused(env, PROF + B + "x"))
 
 
 if __name__ == "__main__":
