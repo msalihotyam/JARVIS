@@ -411,7 +411,7 @@ class PerformanceTests(unittest.TestCase):
 def _talk_redact_candidates(root):
     for path in sorted((root / "jarvis").rglob("*.py")):
         relative_path = path.relative_to(root).as_posix()
-        if path.name != "talk_redact.py" and relative_path != "jarvis/talk_tg_wire.py":
+        if path.name != "talk_redact.py" and relative_path not in ("jarvis/talk_tg_wire.py", "jarvis/egress_one.py"):
             yield path, relative_path
 
 
@@ -608,11 +608,12 @@ class StaticTests(unittest.TestCase):
         _check_no_talk_redact_references(self, ROOT)
 
     def test_speech_modules_stay_under_the_guard(self):
-        # SPEAKNORM1: the speech path is scanned, not exempted; the exemption list stays two names.
+        # SPEAKNORM1: the speech path is scanned, not exempted; the exemption list stays three names
+        # (EGRESSONE1: jarvis/egress_one.py is the K201 shared egress filter).
         scanned = {relative for _, relative in _talk_redact_candidates(ROOT)}
         self.assertLessEqual({"jarvis/talk_tts.py", "jarvis/talk_tts_norm.py"}, scanned)
         every = {p.relative_to(ROOT).as_posix() for p in (ROOT / "jarvis").rglob("*.py")}
-        self.assertEqual(every - scanned, {"jarvis/talk_redact.py", "jarvis/talk_tg_wire.py"})
+        self.assertEqual(every - scanned, {"jarvis/talk_redact.py", "jarvis/talk_tg_wire.py", "jarvis/egress_one.py"})
 
     def test_talk_tg_wire_exemption_matches_exact_path(self):
         with tempfile.TemporaryDirectory() as directory:
