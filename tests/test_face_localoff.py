@@ -320,13 +320,22 @@ class LaunchStartTests(unittest.TestCase):
         runner.assert_not_called()
         check.assert_called_once_with(Cfg.port)
 
-    def test_a_down_service_is_started_with_the_fixed_argv_and_awaited(self):
+    def started_argv(self):  # a down service started once with the fixed argv and awaited until it answers
         runner, check = mock.Mock(return_value=mock.Mock()), mock.Mock(side_effect=[False, False, True])
         self.assertEqual(self.start(runner, check), Cfg.port)
         runner.assert_called_once()
-        self.assertEqual(runner.call_args.args[0],
-                         [sys.executable, "-m", "jarvis.face.service_host", "--root", str(self.root)])
         self.assertEqual(check.call_count, 3)
+        return runner.call_args.args[0]
+
+    def test_a_down_service_is_started_with_the_fixed_argv_and_awaited(self):  # SVCWATCH1: default SUPERVISE
+        self.assertIs(launch.SUPERVISE, True)
+        self.assertEqual(self.started_argv(),
+                         [sys.executable, "-m", "jarvis.face.watch", "--root", str(self.root)])
+
+    def test_supervise_off_starts_service_host_with_the_fixed_argv_and_awaited(self):  # SVCWATCH1 rollback
+        with mock.patch.object(launch, "SUPERVISE", False):
+            argv = self.started_argv()
+        self.assertEqual(argv, [sys.executable, "-m", "jarvis.face.service_host", "--root", str(self.root)])
 
     def test_no_answer_in_time_is_refused_and_the_started_service_is_not_killed(self):
         proc = mock.Mock(returncode=None)

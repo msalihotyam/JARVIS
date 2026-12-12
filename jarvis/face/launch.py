@@ -15,6 +15,10 @@ launch while the service is up starts only a second window; the shell's own wind
 whether it opens. Double-clicking this file works too (a script run puts the repo root first on
 sys.path; both processes start in the repo root). No autostart, no scheduled task, no registry or
 Startup entry: deleting this file leaves the manual two-command start unchanged.
+
+SVCWATCH1: the service is started through its watcher (python -m jarvis.face.watch --root R), which
+runs service_host as its own child and restarts it after a crash (see jarvis/face/watch.py).
+SUPERVISE = False starts service_host directly instead; a manual service_host start is unchanged.
 """
 from __future__ import annotations
 
@@ -37,6 +41,7 @@ POLL = 0.25
 PROBE_TIMEOUT = 0.5
 FAIL = "servis başlamadı: {}"
 REASONS = ("argv", "root", "config", "spawn", "exited", "timeout", "window")
+SUPERVISE = True  # SVCWATCH1 rollback: False starts service_host directly, as in SVCLAUNCH1
 
 
 @dataclass(frozen=True)
@@ -117,7 +122,8 @@ def start(root, runner, clock, check, sleep):
             return Refused("config")
         if _up(check, port):  # probe first: a running service is used, never started twice
             return port
-        proc = _start(runner, [sys.executable, "-m", "jarvis.face.service_host", "--root", str(root)])
+        service = "jarvis.face.watch" if SUPERVISE else "jarvis.face.service_host"
+        proc = _start(runner, [sys.executable, "-m", service, "--root", str(root)])
         if type(proc) is Refused:
             return proc
         deadline = clock() + READY_TIMEOUT

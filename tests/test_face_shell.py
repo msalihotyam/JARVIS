@@ -191,6 +191,9 @@ SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
                   "jarvis.face.service_config": {"jarvis.face.service_config"}}
+# SVCWATCH1 watcher: exactly what watch.py imports (state file, console signals, the launcher's runner and parser).
+WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
+                 "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "jarvis.face.launch": {"jarvis.face.launch"}}
 
 
 def _import_ok(file_name: str, module, names: set) -> bool:
@@ -255,6 +258,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return SHOT_ATTACH_IMPORTS.get(module) == names
     if file_name == "launch.py":  # SVCLAUNCH1: the exact import lines, nothing else
         return LAUNCH_IMPORTS.get(module) == names
+    if file_name == "watch.py":  # SVCWATCH1: the exact import lines, nothing else
+        return WATCH_IMPORTS.get(module) == names
     if file_name == "service_config.py":
         return module in SERVICE_CONFIG_IMPORTS
     if file_name == "timefmt.py":  # FACETIME1B: naive epoch arithmetic only; board's timezone name stays refused
@@ -720,6 +725,7 @@ class StaticTests(unittest.TestCase):
                 with self.subTest(file=file.name, module=module, names=names):
                     # FACESHELL2FIX2: shell.py's own lazy local_service line (SHELL_PY_LAZY) is the one exception
                     lazy = file.name == "shell.py" and (module, names) == SHELL_PY_LAZY
+                    lazy = lazy or (file.name == "watch.py" and (module, names) == ("signal", {"signal"}))  # SVCWATCH1
                     self.assertEqual(lazy, _import_ok(file.name, module, names))
         for module in ("socket", "subprocess", "os", "jarvis.face.port", "http.client", "jarvis.talk_tg_out"):
             with self.subTest(module=module):

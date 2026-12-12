@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_watch.WatchTests": 1.0, "tests.test_face_watch.SignalTests": 1.0, "tests.test_face_watch.StateFileTests": 1.0, "tests.test_face_watch.StaticTests": 1.0, "tests.test_face_watch.RaceTests": 1.0}}
