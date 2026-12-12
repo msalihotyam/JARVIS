@@ -1,0 +1,173 @@
+"""REBASEGATE1: a member origin/main moved under goes back as ONE rebase lane before it can board a train."""
+import json
+import unittest
+
+from tests import adversarial
+from tests import test_conveyor as tc
+from tests import test_conveyor_train as tt
+
+conveyor, ORIGIN = tc.conveyor, tc.ORIGIN
+PARENT, MAINC = "e" * 40, "f" * 40
+RUN = "Run: python scripts/test_parallel.py tests.test_mod_a tests.test_mod_b.TestX (FOREGROUND); git diff --check."
+
+
+class TestRebaseGate(tt.TestTrain):
+    def setUp(self):
+        super().setUp()
+        self.touched = set()  # paths origin/main changed since the member's parent
+        self.logs = []
+        real = self.c.cmd
+
+        def cmd(args, *x, **k):  # a fake git log: main touched a path in self.touched
+            a, n = list(args), len(self.PIN)
+            verb = a[n] if tuple(a[:n]) == self.PIN and len(a) > n else None
+            if verb == "rev-list" and "--parents" in a and a[-1] != "0" * 40:
+                return 0, f"{a[-1]} {PARENT}\n"
+            if verb == "log" and "--" in a:
+                paths = a[a.index("--") + 1:]
+                self.logs.append((a[a.index("--") - 1], paths))
+                return 0, (MAINC + "\n") if set(paths) & self.touched else ""
+            return real(args, *x, **k)
+        self.c.cmd = cmd
+
+    def source(self, src, files, run=RUN):
+        (self.base / "prompts").mkdir(parents=True, exist_ok=True)
+        (self.base / "prompts" / f"{src}.md").write_text(
+            f"@jarvis lane={src} model=opus effort=high base={ORIGIN}\nTASK {src}\n{run}\n", encoding="utf-8")
+        return {"id": src, "files": files + [f"build/reports/{src}.md"], "model": "opus", "effort": "high",
+                "tier": "T2", "chain": ["CLREV", "CDX", "INT"]}
+
+    def backlog_ids(self):
+        return [s["id"] for s in json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]]
+
+    def kinds(self, kind):
+        return [e for e in self.events() if e.get("event") == kind]
+
+    def pending(self):
+        return self.c.load_pager().get("pending", [])
+
+    def assert_queued(self, ap, src, rb):
+        self.assertIn(rb, self.backlog_ids())
+        self.assertNotIn(src, [m["src"] for m in ap["train_ready"]])
+        self.assertNotIn(src + "@", " ".join((ap.get("train_open") or {}).get("members", [])))
+        self.assertEqual([e["id"] for e in self.kinds("rebase_queued")], [rb])
+        self.assertEqual(self.c.chain_pending[0]["step"], "REBASE")
+        self.assertEqual((ap.get("train_cap"), ap.get("train_failed")), (None, None))
+        self.assertNotIn("TRAIN-RED", [p["step"] for p in self.c.chain_pending])
+        self.assertEqual(self.git.pushes(), [])
+
+    def test_member_whose_file_main_changed_gets_rb_lane_train_without_it(self):
+        a, b = "1" * 40, "2" * 40
+        self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/b.py"]))
+        self.touched = {"scripts/a.py"}
+        ap = self.train({"train_ready": [self.mem("A", a, ["scripts/a.py"], 1), self.mem("B", b, ["scripts/b.py"], 2)]})
+        self.assert_queued(ap, "A", "ARB")
+        self.assertEqual(ap["train_open"]["members"], ["B@" + b])
+        rb = next(s for s in json.loads((self.base / "backlog.json").read_text(encoding="utf-8"))["slices"]
+                  if s["id"] == "ARB")
+        self.assertEqual((rb["model"], rb["tier"], rb["chain"], rb["approved"]), ("opus", "T2", ["CLREV", "CDX", "INT"], True))
+        self.assertNotIn("stack", rb)
+        t = self.text("ARB")
+        self.assertTrue(t.startswith(f"@jarvis lane=ARB model=opus effort=high base={ORIGIN}\n"))
+        self.assertIn(f"git cherry-pick --no-commit {a};", t)
+        self.assertIn(RUN, t)
+        self.assertIn("conflict table", t)
+        self.assertIn("Reviews of a pure rebase may be CLREV only.", t)
+        self.assertIn(MAINC[:7], t)
+        self.assertIn("build/reports/ARB.md (new)", t)
+        self.assertIn('ONE commit "fix(conveyor): ARB rebase A onto main"', t)
+        self.assertIsNone(conveyor.check_header(t)[1])
+
+    def test_member_whose_run_line_module_main_changed_gets_rb_lane(self):
+        self.backlog(self.source("A", ["scripts/a.py"]))
+        self.touched = {"tests/test_mod_b.py"}  # tests.test_mod_b.TestX names the module tests/test_mod_b.py
+        ap = self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1)]})
+        self.assert_queued(ap, "A", "ARB")
+        self.assertIsNone(ap.get("train_open"))
+        self.assertEqual(self.logs[0], (f"{PARENT}..{ORIGIN}", ["scripts/a.py", "tests/test_mod_a.py", "tests/test_mod_b.py"]))
+
+    def test_untouched_member_boards_as_today(self):
+        self.backlog(self.source("A", ["scripts/a.py"]))
+        self.touched = {"scripts/other.py"}
+        ap = self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1)]})
+        self.assertEqual(ap["train_open"]["members"], ["A@" + "1" * 40])
+        self.assertNotIn("ARB", self.backlog_ids())
+        self.assertEqual(self.kinds("rebase_queued") + self.kinds("rebase_bounce"), [])
+
+    def test_second_bounce_pages_no_third_lane(self):
+        self.backlog(self.source("A", ["scripts/a.py"]))
+        self.touched = {"scripts/a.py"}
+        ap = self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1)]})
+        self.assertIn("ARB", self.backlog_ids())
+        ap["train_ready"] = [self.mem("ARB", "3" * 40, ["scripts/a.py"], 2)]  # the rebase lane is stale again
+        self.train(ap)
+        self.assertEqual(ap["train_ready"], [])
+        self.assertNotIn("ARBRB", self.backlog_ids())
+        self.assertEqual([(e["src"], e["root"]) for e in self.kinds("rebase_bounce")], [("ARB", "A")])
+        self.assertTrue(any("ARB is stale again" in p for p in self.pending()))
+        ap["train_ready"] = [self.mem("A", "4" * 40, ["scripts/a.py"], 3)]  # the source itself bounces again
+        self.train(ap)
+        self.assertEqual(len(self.kinds("rebase_bounce")), 2)
+        self.assertEqual([e["id"] for e in self.kinds("rebase_queued")], ["ARB"])
+        self.assertEqual(self.git.pushes(), [])
+
+    def test_stack_checked_as_one_unit(self):
+        self.backlog(self.source("A", ["scripts/a.py", "scripts/b.py"]))
+        m = self.mem("A", "2" * 40, ["scripts/a.py", "scripts/b.py"], 1)
+        m["picks"] = ["1" * 40, "2" * 40]
+        self.touched = {"scripts/b.py"}
+        ap = self.train({"train_ready": [m]})
+        self.assert_queued(ap, "A", "ARB")
+        self.assertEqual(len(self.logs), 1)  # one query from the first pick's parent
+        self.assertIn(f"git cherry-pick --no-commit {'1' * 40} {'2' * 40};", self.text("ARB"))
+
+    def test_git_failure_member_boards(self):
+        self.backlog(self.source("A", ["scripts/a.py"]))
+        self.touched = {"scripts/a.py"}
+        self.c.cmd = self.git  # rev-list/log unknown to the fake: rc 1, not proof of staleness
+        ap = self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1)]})
+        self.assertEqual(ap["train_open"]["members"], ["A@" + "1" * 40])
+
+    def test_no_run_line_stale_member_refused_and_paged_still_off_train(self):
+        self.backlog(self.source("A", ["scripts/a.py"], run="no run here"))
+        self.touched = {"scripts/a.py"}
+        ap = self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1)]})
+        self.assertEqual((ap["train_ready"], ap.get("train_open")), ([], None))
+        self.assertNotIn("ARB", self.backlog_ids())
+        self.assertEqual([e["why"] for e in self.kinds("rebase_refused")], ["no Run line"])
+        self.assertTrue(any("no ARB lane" in p for p in self.pending()))
+
+    def test_run_line_file_hostile_bytes_never_raise(self):
+        p = self.base / "prompts" / "H.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        rel = "build/conveyor/prompts/H.md"
+        for raw in (b"Run: tests.test_x\x00\n", b"Run: tests.test_x \xff\xfe\n",
+                    b"Run: tests.test_x\n" + b"a" * conveyor.REBASE_READ_MAX):
+            with self.subTest(raw=raw[:24]):
+                p.write_bytes(raw)
+                self.assertEqual(self.c.run_modules([rel]), ([], None))
+        for bad in ("build/conveyor/prompts", "/etc/passwd", "C:/x.md", "../x.md", "missing.md"):
+            self.assertEqual(self.c.run_modules([bad]), ([], None))
+
+        def check(value):
+            p.write_text(f"Run: tests.test_x {value}\n", encoding="utf-8", errors="surrogatepass")
+            got = self.c.run_modules([rel])  # NUL / non-UTF-8 (surrogate) files are skipped, the rest still parse
+            self.assertTrue(got == ([], None) if ("\x00" in value or "\ud800" in value or "\udfff" in value)
+                            else "tests/test_x.py" in got[0], got)
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+
+    def test_hostile_member_fields_never_raise(self):
+        self.backlog(self.source("A", ["scripts/a.py"]))
+        self.touched = {"scripts/a.py"}
+        for picks in ([], ["short"], [None], ["0" * 40]):
+            m = self.mem("A", "1" * 40, ["scripts/a.py"], 1)
+            m["picks"] = picks
+            self.assertEqual(self.c.train_stale(m, ORIGIN, []), [])
+
+
+for _n in dir(tt.TestTrain):  # only the rebase-gate tests run here
+    if _n.startswith("test_"):
+        setattr(TestRebaseGate, _n, None)
+
+if __name__ == "__main__":
+    unittest.main()

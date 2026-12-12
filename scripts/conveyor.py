@@ -826,6 +826,22 @@ Owned files: {OWNED}. Anything else -> STOP (C2).
 ONE commit "fix({SCOPE}): {ID} {TEXT}".
 Report build/reports/{ID}.md (C7) with "PARENT: {PARENT}".
 """
+# REBASEGATE1: a ready member that origin/main moved under goes back as ONE rebase lane, not into a train
+REBASE_READ_MAX = 256 * 1024  # the prompt/report a Run line is read from: other processes' output
+REBASE_LOG_N = 5  # main commits named per stale verdict (git log -n)
+REBASE_MOD_RE = re.compile(r"\btests(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
+REBASE_TPL = """@jarvis lane={ID} model={MODEL} effort={EFFORT} base={OM}
+LANE RULES: build/conveyor/notes/LANE_RULES.md (CORE + FIX). SMALL (<= 35 tool calls).
+{CHAIN}{TIER}. REBASE of {SRC}: origin/main moved under it. BASE AT the base on line 1; after EnterWorktree: git switch -c {BRANCH} <that base>; git log -1 must equal it.
+Replay the picks of {SRC} in order: git cherry-pick --no-commit {PICKS}; resolve conflicts; then ONE commit, no other change.
+Main commits that touch the member since its first pick's parent: {SINCE}
+{RUN}
+The report has a conflict table: file | main commit | resolution (or none).
+Reviews of a pure rebase may be CLREV only.
+Owned files: {OWNED}. Anything else -> STOP (C2).
+ONE commit "fix({SCOPE}): {ID} rebase {SRC} onto main".
+Report build/reports/{ID}.md (C7) with "PARENT: {PARENT}".
+"""
 # FIXPROMPTDIET1: a repo-relative path:line token, forward slashes only (no drive, root or backslash)
 AUTOFIX_CITE_RE = re.compile(r"(?<![A-Za-z0-9_./\\:-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+):([0-9]{1,6})(?![0-9])")
 AUTOFIX_CITE_MAX, AUTOFIX_CITE_PAD = 12, 40
@@ -6785,6 +6801,109 @@ class Conveyor:
                                if x.strip() and not x.startswith(("index ", "@@"))).encode("utf-8"))
         return h.hexdigest()
 
+    def run_modules(self, paths):
+        """REBASEGATE1: the tests modules (as repo paths) named on the first Run: line of the first of
+        `paths` (repo-relative prompt/report files, other processes' output) that has one. A file that
+        is not a regular file, is over REBASE_READ_MAX, holds NUL or is not UTF-8 is skipped. Never raises."""
+        for rel in paths:
+            try:
+                if Path(rel).is_absolute() or PureWindowsPath(rel).drive or ".." in Path(rel).parts:
+                    continue
+                p = self.root / rel
+                if not stat.S_ISREG(p.lstat().st_mode) or p.lstat().st_size > REBASE_READ_MAX:
+                    continue
+                raw = p.read_bytes()[:REBASE_READ_MAX + 1]
+                if len(raw) > REBASE_READ_MAX or b"\x00" in raw:
+                    continue
+                run = re.search(r"(?m)^Run:.*$", raw.decode("utf-8").lstrip("﻿"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if run:
+                mods = set()
+                for tok in REBASE_MOD_RE.findall(run.group(0)):
+                    parts = tok.split(".")
+                    cut = next((i for i, x in enumerate(parts) if x[:1].isupper()), len(parts))
+                    if cut >= 2:
+                        mods.add("/".join(parts[:cut]) + ".py")
+                return sorted(mods), run.group(0).rstrip()
+        return [], None
+
+    def train_stale(self, m, om, mods):
+        """REBASEGATE1: origin/main commits since the parent of the member's first pick (a stack is one
+        unit) that touch its files or its Run line's test modules; [] = boards as today. A git answer
+        that is not rc 0 is not proof of staleness: [] (the train's CAS and its own run still guard)."""
+        picks = m.get("picks") or []
+        if not picks or not all(isinstance(p, str) and SHA_RE.fullmatch(p) for p in picks):
+            return []
+        paths = sorted({f for f in m["files"] if isinstance(f, str) and f and not f.startswith("@")} | set(mods))
+        rc, out = self.cmd([*GIT_PIN, "rev-list", "--parents", "-n", "1", picks[0]])
+        parts = out.split() if rc == 0 else []
+        if len(parts) < 2 or not SHA_RE.fullmatch(parts[1]) or not paths:
+            return []
+        rc, out = self.cmd([*GIT_PIN, "log", "--format=%H", "-n", str(REBASE_LOG_N), f"{parts[1]}..{om}", "--", *paths])
+        return [x for x in out.split()[:REBASE_LOG_N] if SHA_RE.fullmatch(x)] if rc == 0 else []
+
+    def rebase_member(self, m, om, since, run, lanes, ap):
+        """REBASEGATE1: queue ONE "<SRC>RB" lane for a stale ready member (same tier and model, its picks
+        replayed onto origin/main as one commit, its Run line rerun); a second stale bounce of the same
+        member pages the orchestrator instead. Returns the event kind. Never raises."""
+        src, recs = str(m.get("src")), ap.setdefault("rebase", {})
+        root = next((k for k, r in recs.items() if isinstance(r, dict) and r.get("id") == src), src)
+        if root in recs:
+            self.event("rebase_bounce", src=src, root=root, sha=m.get("sha"), main=om, since=since)
+            self.page(f"rebase: {src} is stale again after {recs[root].get('id')}; no third lane, orchestrator")
+            return "rebase_bounce"
+        nid, slices = f"{root}RB", self.load_backlog()[0]
+        s = next((x for x in slices if isinstance(x, dict) and x.get("id") == src), None)
+        prompt = f"build/conveyor/prompts/{nid}.md"
+        if nid in lanes or any(isinstance(x, dict) and x.get("id") == nid for x in slices) or (self.root / prompt).exists():
+            recs[root] = {"id": nid, "key": m.get("key"), "at": self.now()}  # queued by a pass whose save failed
+            return "rebase_exists"
+        why = None
+        if not s or not run:
+            why = "no source slice" if not s else "no Run line"
+        else:
+            rc, out = self.cmd([*GIT_PIN, "log", "-1", "--format=%s", m["picks"][-1]])
+            sc = re.match(r"\w+\(([\w-]+)\)", (out or "").strip()) if rc == 0 else None
+            rep = f"build/reports/{nid}.md"
+            files = [f for f in s.get("files", []) if f != f"build/reports/{src}.md"] + [rep]
+            vals = {"ID": nid, "MODEL": s.get("model"), "EFFORT": s.get("effort"), "TIER": s.get("tier"), "OM": om,
+                    "SRC": src, "BRANCH": nid.lower(), "PICKS": " ".join(m["picks"]), "SINCE": ", ".join(x[:7] for x in since),
+                    "RUN": run, "SCOPE": sc.group(1) if sc else "conveyor", "PARENT": om[:7],
+                    "CHAIN": "CHAIN: CLREV+CDX\n" if "CDX" in (s.get("chain") or ()) else "",
+                    "OWNED": ", ".join(f if f != rep and (self.root / f).exists() else f"{f} (new)" for f in files)}
+            ptxt = re.sub(r"\{([A-Z]+)\}", lambda g: str(vals[g.group(1)]), REBASE_TPL)
+            new = {"id": nid, "title": f"{nid} rebase {src} onto main", "model": s.get("model"),
+                   "effort": s.get("effort"), "route": "REBASEGATE1 stale before train", "tier": s.get("tier"),
+                   "files": files, "depends_on": [], "approved": True, "prompt": prompt, "chain": s.get("chain")}
+            ids = {x.get("id") for x in slices if isinstance(x, dict)}
+            why = (validate_slice(new) or check_header(ptxt)[1]
+                   or lint_slice(new, ptxt, lambda q: (self.root / q).exists(), ids | set(lanes), owned=False))
+        if not why:
+            f = self.base / "backlog.json"
+            try:
+                blob = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"slices": []}
+            except (OSError, ValueError) as e:
+                blob, why = None, f"backlog.json unreadable: {e}"
+            lst = blob.get("slices") if isinstance(blob, dict) else blob
+            if not why and not isinstance(lst, list):
+                why = "backlog.json: no slices list"
+            if not why:
+                lst.append(new)
+                (self.root / prompt).parent.mkdir(parents=True, exist_ok=True)
+                if not (self.write_atomic(self.root / prompt, ptxt)
+                        and self.write_atomic(f, json.dumps(blob, indent=2, ensure_ascii=False) + "\n")):
+                    why = "write failed"
+        if why:  # fail closed: the stale member still stays off the train; the orchestrator decides
+            self.event("rebase_refused", src=src, sha=m.get("sha"), main=om, why=str(why)[:300])
+            self.page(f"rebase: {src} is stale but no {nid} lane: {str(why)[:120]}")
+            return "rebase_refused"
+        recs[root] = {"id": nid, "key": m.get("key"), "at": self.now()}
+        self.event("rebase_queued", src=src, id=nid, sha=m.get("sha"), main=om, since=since,
+                   model=new["model"], tier=new["tier"])
+        self.chain_pending.append(dict(src=src, step="REBASE", id=nid, sha=m.get("sha"), main=om))
+        return "rebase_queued"
+
     def chain_train(self, lanes, ap, ids):
         """TRAIN1 (architecture v2.3 11.1-11.3): the ready set (chain INTs whose reviews passed) lands in
         ONE train INT: oldest first, <= TRAIN_MAX, pairwise disjoint files, base = origin/main, manifest
@@ -6846,6 +6965,19 @@ class Conveyor:
                for n, x in lanes.items()):
             return  # one INT at a time on main
         ready = [m for m in ready if not all(self.is_ancestor(p, om) for p in m["picks"])]
+        slices = {s.get("id"): s for s in self.load_backlog()[0] if isinstance(s, dict)}
+        fresh = []
+        for m in ready:  # REBASEGATE1: a stale member leaves the ready set; no TRAIN-RED, no cap change
+            s = slices.get(m.get("src")) or {}
+            srcs = [p for p in (s.get("prompt"), f"build/conveyor/prompts/{m.get('src')}.md",
+                                f"build/reports/{m.get('src')}.md") if isinstance(p, str)]
+            mods, run = self.run_modules(srcs)
+            since = self.train_stale(m, om, mods)
+            if since:
+                self.rebase_member(m, om, since, run, lanes, ap)
+            else:
+                fresh.append(m)
+        ready = fresh
         ap["train_ready"] = ready
         picked, used = [], set()
         for m in sorted(ready, key=lambda m: m.get("at") or 0):
