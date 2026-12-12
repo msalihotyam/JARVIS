@@ -41,6 +41,7 @@ class GuardListTests(unittest.TestCase):
                                                  "tests.test_n6_root", "tests.test_conv_request",
                                                  "tests.test_talk_phone_send"))
         self.assertIsInstance(conveyor.TRAIN_GUARDS, tuple)  # immutable: nothing appends to or clears it
+        self.assertLessEqual(set(conveyor.TRAIN_GUARDS), {g.module for g in conveyor.guard_tests.GUARDS})
         for name in conveyor.TRAIN_GUARDS:
             self.assertTrue(ROOT.joinpath(*name.split(".")).with_suffix(".py").is_file(), name)
 

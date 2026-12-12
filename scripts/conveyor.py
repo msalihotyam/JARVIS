@@ -332,10 +332,11 @@ INT_RE = re.compile(r"(?i)^int(?![a-z])")  # integration lanes (INT7, int-x): on
 TRAIN_RE = re.compile(r"(?i)^INT-TRAIN\d+$")  # TRAIN1: a train INT (several ready chain slices in one)
 TRAIN_MAX = 6  # TRAIN1: slices per train (architecture v2.3 11.2)
 # TRAINGUARD1A: static guards that scan all of jarvis/; every train runs them locally whatever its members touch
-# (INT-TRAIN397 added an unpinned offset writer that only test_talk_tg_in_offset sees). A constant: no member
-# entry can add to or drop from it.
-TRAIN_GUARDS = ("tests.test_talk_tg_in_offset", "tests.test_voice_decode", "tests.test_n6_root",
-                "tests.test_conv_request", "tests.test_talk_phone_send")
+# (INT-TRAIN397 added an unpinned offset writer that only the writers guard sees). A constant: no member
+# entry can add to or drop from it. TRAINGUARD1A-FIX1: names come from guard_tests.GUARDS, the one table
+# (SPECGUARD3); an unknown detector key fails at import, loud by design.
+TRAIN_GUARDS = tuple({g.detect: g.module for g in guard_tests.GUARDS}[k]
+                     for k in ("writers", "voice", "n6", "reach", "phone"))
 # LANESPLIT: each lane reads LANE_RULES.md trimmed to its type. A rule block starts at a heading or
 # a rule id (C1.., C5B, C8b, I4b, F1.., KNOWN-RED); "[only: <types>]" at the end of its first line
 # limits it to those types (untagged = every type). Any doubt -> the lane keeps the full file.
