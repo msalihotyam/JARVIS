@@ -43,7 +43,7 @@ from typing import Any
 
 from jarvis import owned_process
 
-__all__ = ["MAX_COMMAND_BYTES", "MAX_OUT_CAP", "MAX_TIMEOUT_S", "Result", "run"]
+__all__ = ["MAX_COMMAND_BYTES", "MAX_OUT_CAP", "MAX_TIMEOUT_S", "Result", "run", "spawn_owned"]
 
 MAX_COMMAND_BYTES = 8 * 1024
 MAX_OUT_CAP = 1 << 20
@@ -232,6 +232,19 @@ def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
         _discard(popen, k32, job)
         raise _Refused("ownership_failed")  # unverified child: killed, never resumed
     return _OwnedChild(popen, int(job))
+
+
+def spawn_owned(argv: list[str], cwd: str) -> Any:
+    """Typed-argv entry to the job-object spawn: the owned child, or a refusal code str when nothing ran.
+
+    Any other exception means the outcome is unknown; the caller must not retry it (K95).
+    """
+    if type(argv) is not list or not argv or not all(type(a) is str for a in argv):
+        return "bad_argv"  # a str would take the raw cmd-line path; only a list reaches here
+    try:
+        return _spawn_owned(argv, cwd)
+    except _Refused as exc:
+        return exc.code
 
 
 def _discard(popen: subprocess.Popen, k32: Any, job: int) -> None:
