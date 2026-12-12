@@ -1,6 +1,11 @@
 """REBASEGATE1: a member origin/main moved under goes back as ONE rebase lane before it can board a train."""
 import json
+import os
+import re
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from tests import adversarial
 from tests import test_conveyor as tc
@@ -9,6 +14,27 @@ from tests import test_conveyor_train as tt
 conveyor, ORIGIN = tc.conveyor, tc.ORIGIN
 PARENT, MAINC = "e" * 40, "f" * 40
 RUN = "Run: python scripts/test_parallel.py tests.test_mod_a tests.test_mod_b.TestX (FOREGROUND); git diff --check."
+PROTECTED = re.compile(r"(^|[\\/])(data[\\/]|jarvis\.db|\.jarvis([\\/]|$)|\.env[^\\/]*$|kpi\.db)", re.I)
+WATCHED = {"open", "os.remove", "os.rmdir", "shutil.rmtree", "os.rename", "sqlite3.connect", "socket.connect",
+           "socket.getaddrinfo", "socket.bind", "urllib.Request", "subprocess.Popen", "os.system", "os.startfile"}
+_AUDIT = []  # (event, [path args], writes) recorded while _ARMED; cleared per recording
+_ARMED = [False]
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+
+def _hook(event, args):  # audit hooks cannot be removed: record only while a NEG test arms it
+    if _ARMED[0] and event in WATCHED:
+        args = tuple(args or ())
+        n = 2 if event == "os.rename" else 1  # open's 2nd arg is its mode, rename's is the target
+        paths = [os.fsdecode(p) for p in args[:n] if isinstance(p, (str, bytes, os.PathLike))]
+        mode, flags = (args + (None, None, None))[1:3]
+        writes = event != "open" or bool(set(str(mode or "")) & set("wax+")) or (
+            mode is None and isinstance(flags, int) and bool(flags & _WRITE_FLAGS))
+        _AUDIT.append((event, paths if event in ("open", "os.rename", "os.remove", "os.rmdir", "shutil.rmtree",
+                                                 "sqlite3.connect") else [repr(args)[:80]], writes))
+
+
+sys.addaudithook(_hook)
 
 
 class TestRebaseGate(tt.TestTrain):
@@ -163,6 +189,75 @@ class TestRebaseGate(tt.TestTrain):
             m = self.mem("A", "1" * 40, ["scripts/a.py"], 1)
             m["picks"] = picks
             self.assertEqual(self.c.train_stale(m, ORIGIN, []), [])
+
+    def recorded(self):
+        """The whole stale path under an armed audit hook: A stale -> ARB queued, untouched B boards, ARB stale
+        again -> bounce, C stale with no Run line -> refused. Returns (git argvs, audit events, files before/after)."""
+        for decoy in ("data/jarvis.db", ".jarvis/settings.json", ".env", ".env.local", "build/n6/kpi.db"):
+            (self.root / decoy).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / decoy).write_bytes(b"decoy")
+        self.backlog(self.source("A", ["scripts/a.py"]), self.source("B", ["scripts/b.py"]),
+                     self.source("C", ["scripts/c.py"], run="no run here"))
+        self.touched, argv, inner = {"scripts/a.py", "scripts/c.py"}, [], self.c.cmd
+        self.c.cmd = lambda args, *x, **k: (argv.append(list(args)), inner(args, *x, **k))[1]
+        before = {p for p in self.root.rglob("*") if p.is_file()}
+        _AUDIT.clear()
+        _ARMED[0] = True
+        try:
+            ap = self.train({"train_ready": [self.mem("A", "1" * 40, ["scripts/a.py"], 1),
+                                             self.mem("C", "5" * 40, ["scripts/c.py"], 3)]})
+            ap["train_ready"] = [self.mem("ARB", "3" * 40, ["scripts/a.py"], 4)]
+            self.train(ap)
+            ap["train_ready"] = [self.mem("B", "2" * 40, ["scripts/b.py"], 2)]
+            self.train(ap)  # an open train is built last: it holds the gate until it lands
+        finally:
+            _ARMED[0] = False
+        self.assertEqual(ap["train_open"]["members"], ["B@" + "2" * 40])
+        self.assertEqual(([e["id"] for e in self.kinds("rebase_queued")], len(self.kinds("rebase_bounce")),
+                          len(self.kinds("rebase_refused"))), (["ARB"], 1, 1))  # every branch of the gate ran
+        return argv, list(_AUDIT), before, {p for p in self.root.rglob("*") if p.is_file()}
+
+    def verbs(self, argv):
+        n = len(self.PIN)
+        return [a[n] if tuple(a[:n]) == self.PIN and len(a) > n else a[0] for a in argv]
+
+    def test_neg_no_network(self):
+        argv, audit, _, _ = self.recorded()
+        net = {"socket.connect", "socket.getaddrinfo", "socket.bind", "urllib.Request", "subprocess.Popen",
+               "os.system", "os.startfile"}
+        self.assertEqual([e for e in audit if e[0] in net], [])
+        self.assertEqual(set(self.verbs(argv)) & {"fetch", "pull", "push", "ls-remote", "clone", "remote"}, set())
+
+    def test_neg_no_push(self):
+        argv, _, _, _ = self.recorded()
+        self.assertEqual(self.git.pushes(), [])
+        self.assertEqual([a for a in argv if "push" in a], [])
+
+    def test_neg_no_deletion(self):
+        argv, audit, before, after = self.recorded()
+        self.assertEqual([e for e in audit if e[0] in ("os.remove", "os.rmdir", "shutil.rmtree")], [])
+        self.assertEqual(before - after, set())
+        self.assertEqual(set(self.verbs(argv)) & {"rm", "clean", "reset", "restore", "stash", "update-ref"}, set())
+        self.assertEqual([a for a in argv if {"-D", "-d", "--delete", "remove", "prune"} & set(a)], [])
+
+    def test_neg_protected_paths_never_opened(self):
+        _, audit, _, _ = self.recorded()
+        self.assertTrue(any(e[0] == "open" for e in audit))  # the hook does see this path's file opens
+        self.assertEqual([e for e in audit if e[0] == "sqlite3.connect"], [])
+        self.assertEqual([e for e in audit if any(PROTECTED.search(p) for p in e[1])], [])
+        self.assertTrue(PROTECTED.search(str(self.root / "data" / "jarvis.db")))  # the pattern itself bites
+        self.assertTrue(PROTECTED.search(str(Path.home() / ".jarvis" / "x")))
+        self.assertTrue(PROTECTED.search(str(self.root / "data" / "x.json")))
+        self.assertFalse(PROTECTED.search(str(self.root / "AppData" / "build" / "x.json")))
+
+    def test_neg_temp_repos_only(self):
+        _, audit, _, _ = self.recorded()
+        tmp, root = Path(tempfile.gettempdir()).resolve(), self.root.resolve()
+        self.assertTrue(root.is_relative_to(tmp))
+        touched = [p for e in audit if e[0] != "sqlite3.connect" for p in e[1]  # a lazy import only reads code
+                   if e[2] or not p.endswith((".py", ".pyc", ".pyd"))]
+        self.assertTrue(touched)
+        self.assertEqual([p for p in touched if not Path(p).resolve().is_relative_to(root)], [])
 
 
 for _n in dir(tt.TestTrain):  # only the rebase-gate tests run here
