@@ -314,5 +314,232 @@ class BrokerCompatTest(unittest.TestCase):
         api._text_args(req.system, list(req.messages), req.max_tokens)  # raises ApiRefused on misfit
 
 
+# PRESCREENSONNET1: T2 pre-screens on Sonnet, one Haiku retry on a broker (budget) refusal
+from unittest import mock  # noqa: E402
+
+from tests import test_conveyor as _tc  # noqa: E402 - the gate fixture (temp dirs, faked credential/network/clock)
+from tests import test_conveyor_api_credits as _cred  # noqa: E402 - the broker fixture (temp root, fake post)
+
+HAIKU, SONNET, FABLE = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"
+NOT_T2 = ("T1", "T0", None, {}.get("tier"), "t2", " T2", "T2 ", "T2\n", "T2\x00", "Ｔ2", "", 2, 2.0, True,
+          b"T2", ["T2"], ("T2",), {"T2": 1}, *adversarial.HOSTILE_TEXT, *adversarial.HOSTILE_NUMBERS)
+
+
+class Budget(Exception):
+    pass
+
+
+class TierSend(FakeSend):
+    """FakeSend whose Sonnet calls raise `sonnet_error` (the broker's refusal); Haiku calls reply as usual."""
+
+    def __init__(self, sonnet_error, reply=PASS):
+        super().__init__(reply)
+        self.sonnet_error = sonnet_error
+
+    def __call__(self, req):
+        self.calls.append(req)
+        if req.model == SONNET:
+            raise self.sonnet_error
+        return self.reply
+
+
+def _only_new_tests(cls, base):  # the reused fixture's own tests run in their own module, not again here
+    for name in dir(base):
+        if name.startswith("test") and callable(getattr(base, name)) and name not in vars(cls):
+            setattr(cls, name, None)
+    return cls
+
+
+class TierTest(unittest.TestCase):
+    def test_t2_selects_sonnet(self):  # acceptance: T2 -> Sonnet; input contract: exactly "T2"
+        self.assertEqual(ps.model_for("T2"), SONNET)
+        self.assertEqual(ps.MODEL_T2, SONNET)
+
+    def test_anything_else_selects_haiku(self):  # input contract: T1, missing, "t2", non-str -> Haiku
+        adversarial.each(self, NOT_T2, lambda v: self.assertEqual(ps.model_for(v), HAIKU))
+
+    def test_no_fable_and_prices_match_broker(self):  # protection: no Fable over the API; credit rules unchanged
+        self.assertNotIn("fable", ps.MODEL_T2.lower())
+        self.assertFalse([m for m in ps.PRICES if "fable" in m.lower()])
+        src = _ROOT / "scripts" / "conveyor_api.py"
+        spec = importlib.util.spec_from_file_location("conveyor_api_prescreen_tier", src)
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        self.assertEqual({m: api.PRICES[m] for m in ps.PRICES}, ps.PRICES)
+        req = ps.build("s", "r", "d", "p", ps.MODEL_T2)
+        self.assertEqual(req.model, SONNET)
+        api._text_args(req.system, list(req.messages), req.max_tokens)  # the broker's shape, unchanged
+
+    def test_build_refuses_unknown_model(self):  # negative: Fable / unknown / non-str model never reaches send
+        bad = (FABLE, "claude-opus-5-5", "CLAUDE-HAIKU-5-5", "", None, 1, b"claude-haiku-5-5", [HAIKU],
+               *adversarial.HOSTILE_TEXT)
+
+        def check(m):
+            self.assertEqual(ps.build("s", "r", "d", "p", m), ps.Refused("bad_input"))
+            send = FakeSend()
+            self.assertEqual(ps.run("s", "r", "d", "p", send=send, ledger=FakeLedger(), model=m), ps.Skipped("input"))
+            self.assertEqual(send.calls, [])
+        adversarial.each(self, bad, check)
+
+    def test_default_request_byte_identical(self):  # acceptance: a default call (no tier) is today's request
+        import dataclasses
+        import hashlib
+        req = ps.build("spec", "rep", "stat", "pre")
+        digest = hashlib.sha256(json.dumps(dataclasses.asdict(req)).encode()).hexdigest()
+        self.assertEqual(digest, "5e35b2cf123816d75a772c48149a60fe07abc2a0e9558451027c53c5c297e72e")  # base 01ce898
+        self.assertEqual(req, ps.build("spec", "rep", "stat", "pre", ps.MODEL))
+        send = FakeSend()
+        ps.run("spec", "rep", "stat", "pre", send=send, ledger=FakeLedger())
+        self.assertEqual(send.calls, [req])
+        send = FakeSend()
+        ps.run_tier("spec", "rep", "stat", "pre", tier="T1", send=send, ledger=FakeLedger(), budget_error=Budget)
+        self.assertEqual(send.calls, [req])
+
+
+class RunTierTest(unittest.TestCase):
+    def tier(self, tier, send, ledger=None, **kw):
+        self.ledger = FakeLedger() if ledger is None else ledger
+        return ps.run_tier("s", "r", "d", "p", tier=tier, send=send, ledger=self.ledger, **kw)
+
+    def test_t2_sends_sonnet_at_sonnet_price(self):  # acceptance: T2 -> Sonnet request
+        send = FakeSend()
+        self.assertEqual(self.tier("T2", send, budget_error=Budget), (ps.Verdict("pass", ()), None))
+        [req] = send.calls
+        self.assertEqual(req, ps.build("s", "r", "d", "p", SONNET))
+        n = len(json.dumps([req.system, list(req.messages)]).encode("utf-8"))
+        self.assertEqual(self.ledger.asked, [("prescreen", ps._usd(n, ps.MAX_TOKENS, SONNET))])
+        self.assertEqual(self.ledger.charged, [("prescreen", n, len(PASS), ps._usd(n, len(PASS), SONNET))])
+
+    def test_other_tiers_send_haiku(self):  # acceptance: T1, missing, "t2", non-str -> Haiku
+        def check(v):
+            send = FakeSend()
+            self.assertEqual(self.tier(v, send, budget_error=Budget), (ps.Verdict("pass", ()), None))
+            self.assertEqual([r.model for r in send.calls], [HAIKU])
+        adversarial.each(self, NOT_T2, check)
+
+    def test_budget_refusal_retries_once_on_haiku(self):  # acceptance: Sonnet budget refusal -> one Haiku retry
+        send = TierSend(Budget("budget: daily stop reached"))
+        self.assertEqual(self.tier("T2", send, budget_error=Budget),
+                         (ps.Verdict("pass", ()), "budget: daily stop reached"))
+        self.assertEqual([r.model for r in send.calls], [SONNET, HAIKU])
+        self.assertEqual(len(self.ledger.charged), 2)  # every attempt is booked, as today
+
+    def test_haiku_refusal_after_fallback_is_final(self):  # negative: exactly ONE retry
+        send = FakeSend(error=Budget("cut switch"))
+        self.assertEqual(self.tier("T2", send, budget_error=Budget), (ps.Skipped("send"), "cut switch"))
+        self.assertEqual([r.model for r in send.calls], [SONNET, HAIKU])
+
+    def test_non_budget_failure_no_retry(self):  # acceptance: a non-budget failure gives no retry
+        for err in (RuntimeError("http 500"), OSError("net"), ValueError("x"), KeyboardInterrupt(), Exception()):
+            with self.subTest(err=repr(err)):
+                send = TierSend(err)
+                self.assertEqual(self.tier("T2", send, budget_error=Budget), (ps.Skipped("send"), None))
+                self.assertEqual([r.model for r in send.calls], [SONNET])
+
+    def test_other_outcomes_no_retry(self):  # negative: bad reply, non-str reply, envelope, no budget class
+        for label, send, ledger, kw, want, calls in (
+                ("bad reply", FakeSend("nope"), None, {"budget_error": Budget}, ps.Skipped("bad_reply"), 1),
+                ("non-str reply", FakeSend(b"{}"), None, {"budget_error": Budget}, ps.Skipped("send"), 1),
+                ("envelope", FakeSend(), FakeLedger(allow=False), {"budget_error": Budget}, ps.Skipped("envelope"), 0),
+                ("no budget class", TierSend(Budget("b")), None, {}, ps.Skipped("send"), 1)):
+            with self.subTest(label):
+                self.assertEqual(self.tier("T2", send, ledger, **kw), (want, None))
+                self.assertEqual(len(send.calls), calls)
+
+    def test_reason_is_capped(self):  # negative: a hostile refusal text never grows the event
+        def check(text):
+            _, reason = self.tier("T2", TierSend(Budget(text)), budget_error=Budget)
+            self.assertEqual(reason, str(Budget(text))[:120])
+            self.assertLessEqual(len(reason), 120)
+        adversarial.each(self, ("x" * 5000, *adversarial.HOSTILE_TEXT), check)
+
+
+class LedgerRowTest(_cred.Base):  # the real broker, a temp root and a fake post: no network
+    def setUp(self):
+        super().setUp()
+        self.snap()
+        self.reply = (200, json.dumps({"content": [{"type": "text", "text": PASS}],
+                                       "usage": {"input_tokens": 10, "output_tokens": 5}}).encode())
+
+    def broker(self, req):
+        return _cred.api.send(ps.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens, root=self.root,
+                              clock=lambda: _cred.NOW, reader=self.reader, post=self.post)
+
+    def test_t2_row_names_sonnet(self):  # acceptance: the ledger row names the model used; no new purpose
+        got = ps.run_tier("s", "r", "d", "p", tier="T2", send=self.broker, ledger=FakeLedger(),
+                          budget_error=_cred.api.ApiRefused)
+        self.assertEqual(got, (ps.Verdict("pass", ()), None))
+        self.assertEqual({(r["purpose"], r["model"]) for r in self.rows()}, {("prescreen", SONNET)})  # every row the broker books
+
+    def test_fallback_row_names_haiku(self):  # acceptance: after a broker refusal the row names Haiku
+        def send(req):
+            if req.model == SONNET:
+                raise _cred.api.ApiRefused("budget: prescreen envelope")
+            return self.broker(req)
+        got = ps.run_tier("s", "r", "d", "p", tier="T2", send=send, ledger=FakeLedger(),
+                          budget_error=_cred.api.ApiRefused)
+        self.assertEqual(got, (ps.Verdict("pass", ()), "budget: prescreen envelope"))
+        self.assertEqual({(r["purpose"], r["model"]) for r in self.rows()}, {("prescreen", HAIKU)})  # every row the broker books
+
+    def test_default_row_names_haiku(self):
+        ps.run_tier("s", "r", "d", "p", tier="T1", send=self.broker, ledger=FakeLedger(),
+                    budget_error=_cred.api.ApiRefused)
+        self.assertEqual({(r["purpose"], r["model"]) for r in self.rows()}, {("prescreen", HAIKU)})  # every row the broker books
+
+
+class GateFallbackTest(_tc.TestPrescreenGate):  # the conveyor fixture: temp dirs, faked credential/network/clock
+    def spy(self, sonnet_error):
+        api, self.models = _tc.conveyor.conveyor_api, []
+
+        def send(purpose, model, system, messages, max_tokens):
+            self.models.append((purpose, model))
+            if model == SONNET:
+                raise sonnet_error
+            return PASS
+        p = mock.patch.object(api, "send", send)
+        p.start()
+        self.addCleanup(p.stop)
+        self.ready()  # the fixture's own (T1) slice, screened on Haiku through the spy
+        self.models.clear()
+        [src] = self.entry("SRC")
+        return src
+
+    def gate(self, src, tier, ap):
+        s = dict(src, tier=tier) if tier is not None else {k: v for k, v in src.items() if k != "tier"}
+        return self.c.prescreen_gate(s, "SRC", "a" * 40, None, ["scripts/a.py"], "e" * 40, ap, set(), {})
+
+    def test_gate_t2_budget_refusal_falls_back(self):  # acceptance: one Haiku retry + prescreen_fallback event
+        api = _tc.conveyor.conveyor_api
+        src, ap = self.spy(api.ApiRefused("budget: day cap")), {}
+        self.assertIsNone(self.gate(src, "T2", ap))
+        self.assertEqual(self.models, [("prescreen", SONNET), ("prescreen", HAIKU)])
+        [e] = self.ev("prescreen_fallback")
+        self.assertEqual((e["src"], e["model"], e["reason"]), ("SRC", HAIKU, "budget: day cap"))
+        [d] = ap["prescreen"]["days"].values()
+        self.assertEqual((d["runs"], d["pass"]), (1, 1))
+
+    def test_gate_t2_other_failure_no_retry(self):  # acceptance: a non-budget failure gives no retry
+        api = _tc.conveyor.conveyor_api
+        src, ap = self.spy(api.ApiError("http 500")), {}
+        self.gate(src, "T2", ap)
+        self.assertEqual(self.models, [("prescreen", SONNET)])
+        self.assertEqual(self.ev("prescreen_fallback"), [])
+        [d] = ap["prescreen"]["days"].values()
+        self.assertEqual(d["skipped:send"], 1)
+
+    def test_gate_non_t2_stays_haiku(self):  # input contract: T1, missing, "t2", non-str from backlog.json
+        api = _tc.conveyor.conveyor_api
+        src = self.spy(api.ApiRefused("budget: day cap"))
+        for tier in ("T1", None, "t2", 2, ["T2"]):
+            with self.subTest(tier=tier):
+                self.models.clear()
+                self.gate(src, tier, {})
+                self.assertEqual(self.models, [("prescreen", HAIKU)])
+        self.assertEqual(self.ev("prescreen_fallback"), [])
+
+
+_only_new_tests(GateFallbackTest, _tc.TestPrescreenGate)
+
+
 if __name__ == "__main__":
     unittest.main()

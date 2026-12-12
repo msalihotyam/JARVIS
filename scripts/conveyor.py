@@ -7253,10 +7253,13 @@ class Conveyor:
             # when it exists; an absent report stays absent, a real miss for the owned_files check
             rel = f"build/reports/{PureWindowsPath(ln['report']).name}" if report is not None else ""
             stat = [*files, f"{rel} (lane report; gitignored, so git cannot list it)"] if chain_report_file(rel) else list(files)
-            v = prescreen.run(spec, report or "", "\n".join(stat), "chain_verify: ok",
-                              send=lambda req: conveyor_api.send(
-                                  prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens),
-                              ledger=Ledger())
+            # PRESCREENSONNET1: T2 on Sonnet (the broker has no effort knob), one Haiku retry on a broker refusal
+            v, fallback = prescreen.run_tier(spec, report or "", "\n".join(stat), "chain_verify: ok", tier=s.get("tier"),
+                                             send=lambda req: conveyor_api.send(
+                                                 prescreen.ENVELOPE, req.model, req.system, list(req.messages), req.max_tokens),
+                                             ledger=Ledger(), budget_error=conveyor_api.ApiRefused)
+            if fallback is not None:
+                self.event("prescreen_fallback", src=src, model=prescreen.MODEL, reason=fallback)
         except Exception:  # noqa: BLE001 - any fault is Skipped("error") and the review starts
             v = prescreen.Skipped("error")
         verdict = v.status if isinstance(v, prescreen.Verdict) and v.status in ("pass", "fix") else None

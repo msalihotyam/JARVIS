@@ -10,10 +10,12 @@ from collections import Counter
 from dataclasses import dataclass
 
 MODEL = "claude-haiku-5-5"
+MODEL_T2 = "claude-sonnet-5-5"  # PRESCREENSONNET1: the API Sonnet id the api lane already uses; never a Fable id
 TEMPERATURE = 0
 MAX_TOKENS = 1200
 ENVELOPE = "prescreen"  # APIBROKER2's envelope name for the pre-review (scripts/conveyor_api.py)
 PRICE_IN, PRICE_OUT = 0.10, 0.50  # USD per Mtok, the Haiku row of conveyor_api.PRICES
+PRICES = {MODEL: (PRICE_IN, PRICE_OUT), MODEL_T2: (2.0, 10.0)}  # the matching rows of conveyor_api.PRICES
 TIMEOUT_S = 30
 CUT = "[kırpıldı]"
 CAPS = {"spec": 24_000, "report": 16_000, "diff_stat": 8_000, "precheck": 8_000}
@@ -66,13 +68,18 @@ def _cut(text, cap):
     return text if len(text) <= cap else text[:cap - len(CUT)] + CUT
 
 
-def build(spec_text, report_text, diff_stat, precheck):
+def model_for(tier):
+    """MODEL_T2 for exactly the str "T2" (backlog.json, an outer boundary); anything else MODEL: fail cheap."""
+    return MODEL_T2 if type(tier) is str and tier == "T2" else MODEL
+
+
+def build(spec_text, report_text, diff_stat, precheck, model=MODEL):
     """Request for the four texts, each cut to its cap (marker included), or Refused("bad_input")."""
     texts = {"spec": spec_text, "report": report_text, "diff_stat": diff_stat, "precheck": precheck}
-    if not all(type(t) is str for t in texts.values()):
+    if not all(type(t) is str for t in texts.values()) or type(model) is not str or model not in PRICES:
         return Refused("bad_input")
     user = _TEMPLATE.format(**{k: _cut(t, CAPS[k]) for k, t in texts.items()})
-    return Request(MODEL, SYSTEM, ({"role": "user", "content": user},), MAX_TOKENS, TEMPERATURE)
+    return Request(model, SYSTEM, ({"role": "user", "content": user},), MAX_TOKENS, TEMPERATURE)
 
 
 def _pairs(pairs):
@@ -115,8 +122,9 @@ def parse(text):
     return bad if None in items else Verdict(status, items)
 
 
-def _usd(tokens_in, tokens_out):
-    return (tokens_in * PRICE_IN + tokens_out * PRICE_OUT) / 1e6
+def _usd(tokens_in, tokens_out, model=MODEL):
+    p_in, p_out = PRICES[model]
+    return (tokens_in * p_in + tokens_out * p_out) / 1e6
 
 
 def _send(send, req, timeout):
@@ -144,18 +152,18 @@ def _skip(reason):
     return Skipped(reason)
 
 
-def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TIMEOUT_S):
+def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TIMEOUT_S, model=MODEL):
     """Verdict, or Skipped(reason) whenever the pre-review cannot run cleanly: the normal review then
     runs as today. ledger.allows(ENVELOPE, worst_usd) must return True before sending;
     ledger.charge(ENVELOPE, tokens_in, tokens_out, usd) books every attempt after it."""
-    req = build(spec_text, report_text, diff_stat, precheck)
+    req = build(spec_text, report_text, diff_stat, precheck, model)
     # bool, str, complex, nan, +-inf, 0 and anything over TIMEOUT_S are refused before any send
     if isinstance(req, Refused) or type(timeout) not in (int, float) or not 0 < timeout <= TIMEOUT_S:
         return _skip("input")
     # upper bounds, the broker's rule: a token is never less than one UTF-8 byte (request or reply)
     tokens_in = len(json.dumps([req.system, list(req.messages)]).encode("utf-8"))
     try:
-        allowed = ledger.allows(ENVELOPE, _usd(tokens_in, MAX_TOKENS)) is True
+        allowed = ledger.allows(ENVELOPE, _usd(tokens_in, MAX_TOKENS, req.model)) is True
     except Exception:
         allowed = False
     if not allowed:
@@ -170,7 +178,7 @@ def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TI
         tokens_out = MAX_TOKENS
     else:
         tokens_out = min(len(reply.encode("utf-8", "surrogatepass")), MAX_TOKENS)
-    usd = _usd(tokens_in, tokens_out)
+    usd = _usd(tokens_in, tokens_out, req.model)
     COUNTERS["tokens_in"] += tokens_in
     COUNTERS["tokens_out"] += tokens_out
     COUNTERS["usd"] += usd
@@ -182,3 +190,24 @@ def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TI
         return _skip(failure)
     verdict = parse(reply)
     return _skip("bad_reply") if isinstance(verdict, Refused) else verdict
+
+
+def run_tier(spec_text, report_text, diff_stat, precheck, *, tier, send, ledger, budget_error=()):
+    """(result, fallback) for a slice tier (PRESCREENSONNET1). Not "T2": run() exactly as before, fallback None.
+    "T2": run() on MODEL_T2; when its send raised `budget_error` (the broker's refusal: nothing was sent) it
+    runs ONCE more on MODEL and fallback is the refusal's text (<= 120 chars); any other outcome is final."""
+    if model_for(tier) != MODEL_T2:
+        return run(spec_text, report_text, diff_stat, precheck, send=send, ledger=ledger), None
+    refusals = []
+
+    def guarded(req):
+        try:
+            return send(req)
+        except budget_error as e:
+            refusals.append(str(e)[:120])
+            raise
+
+    first = run(spec_text, report_text, diff_stat, precheck, send=guarded, ledger=ledger, model=MODEL_T2)
+    if not refusals or first != Skipped("send"):
+        return first, None
+    return run(spec_text, report_text, diff_stat, precheck, send=send, ledger=ledger), refusals[0]
