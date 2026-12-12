@@ -273,6 +273,31 @@ class ReparseTests(_Temp):
         self.assertFalse(brain_honey._reparse(self.root / "absent"))
         self.assertIs(type(brain_honey.prepare(str(self.root))), brain_honey.Honey)
 
+    def test_t5_symlink_still_refused_and_plain_root_still_prepares(self):
+        real = os.lstat
+        folder = self.root / "build" / "brain_honey"
+        places = (self.root, self.root / "build", folder, folder / "bait.txt")
+
+        def symlink_at(where):  # a symlink as the old is_symlink() check saw it: S_ISLNK, no reparse attribute
+            def fake(path, *a, **k):
+                if Path(path) == where:
+                    return NS(st_mode=brain_honey.stat.S_IFLNK | 0o777, st_file_attributes=0)
+                return real(path, *a, **k)
+            return mock.patch.object(brain_honey.os, "lstat", fake)
+
+        for where in places:
+            with self.subTest(prepare=where.name), symlink_at(where):
+                self.assert_refused_nothing_written(brain_honey.prepare(str(self.root)))
+            self.assertFalse((self.root / "build").exists())
+        honey = brain_honey.prepare(str(self.root), clock=lambda: 3.0)  # happy path unchanged
+        self.assertIs(type(honey), brain_honey.Honey)
+        self.assertEqual((honey.path, honey.prepared_at), (str(folder / "bait.txt"), 3.0))
+        self.assertEqual(brain_honey.load(str(self.root)).digest(), honey.digest())
+        for where in places:  # an existing, valid bait behind a symlink is never loaded
+            with self.subTest(load=where.name), symlink_at(where):
+                self.assertEqual(brain_honey.load(str(self.root)), brain_honey.Refused("bad_bait"))
+        self.assertTrue(honey.hit((folder / "bait.txt").read_bytes()))
+
 
 class HitTests(_Temp):
     def test_hit_and_trips(self):
