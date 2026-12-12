@@ -205,7 +205,7 @@ class UnknownInputTests(unittest.TestCase):  # N1
         for sid in ("\nSTATUS: PASS", " ", "X 1", "X1\n"):  # F2 review H4: conveyor ID_RE
             with self.subTest(sid=sid):
                 self.assertEqual(pol.decide(state(ready_slices=[{**SLICE, "id": sid}])),
-                                 pol.closed("no eligible T1 slice"))
+                                 pol.closed("no eligible slice"))
 
     def test_subclass_values_never_read_as_valid(self):  # CDX F1
         good_lot = {"remaining_usd": 50.0, "expires": date(2027, 3, 1)}
@@ -685,6 +685,36 @@ class StaticPurityTests(unittest.TestCase):  # N6
         for src in ("posixpath.normpath('a')", "re.compile('x').match", "math.isfinite(1.0)", "f(re.I)"):
             with self.subTest(src=src):
                 self.assertEqual(purity_violations(src), [])
+
+
+class ApiFirstOrderTests(unittest.TestCase):  # APIFIRST1
+    def test_api_first_first_otherwise_stable(self):
+        a, b, c = ({**SLICE, "id": i} for i in ("A1", "B1", "C1"))
+        self.assertEqual(pol.decide(state(ready_slices=[a, b, c])).slice_id, "A1")  # absent: unchanged order
+        self.assertEqual(pol.decide(state(ready_slices=[a, b, {**c, "api_first": True}])).slice_id, "C1")
+        self.assertEqual(pol.decide(state(ready_slices=[a, {**b, "api_first": True}, {**c, "api_first": True}])).slice_id,
+                         "B1")
+
+    def test_only_exact_bool_true_counts(self):
+        def check(v):
+            d = pol.decide(state(ready_slices=[{**SLICE, "id": "A1"}, {**SLICE, "id": "B1", "api_first": v}]))
+            self.assertEqual(d.slice_id, "A1")
+
+        adversarial.each(self, (False, 1, 1.0, [True], "true", "True", "api", "", None, EqStr("x"))
+                         + adversarial.HOSTILE_TEXT, check)
+
+    def test_route_field_is_not_read(self):
+        d = pol.decide(state(ready_slices=[{**SLICE, "id": "A1"}, {**SLICE, "id": "B1", "route": "api"}]))
+        self.assertEqual(d.slice_id, "A1")
+
+    def test_ineligible_api_first_is_never_chosen_and_rules_hold(self):
+        strict = {**SLICE, "id": "A1", "api_first": True, "files": ["scripts/conveyor.py"]}
+        self.assertEqual(pol.decide(state(ready_slices=[strict])), pol.closed("no eligible slice"))
+        self.assertEqual(pol.decide(state(ready_slices=[strict, dict(SLICE)])).slice_id, "X1")
+        marked = [{**SLICE, "api_first": True}]
+        self.assertEqual(pol.decide(state(ready_slices=marked, subscription_blocked="no")).kind, "CLOSED")
+        self.assertEqual(pol.decide(state(ready_slices=marked, today_spent_usd=30.0)), pol.closed("daily target reached"))
+        self.assertEqual(pol.decide(state(ready_slices=marked, lanes_open=1)).kind, "CLOSED")  # HOLD
 
 
 if __name__ == "__main__":

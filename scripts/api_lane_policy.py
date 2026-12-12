@@ -245,6 +245,15 @@ def decide(state):
     return d
 
 
+def is_api_first(s):
+    """APIFIRST1: the backlog key "api_first" is exactly the bool True (False, 1, "true", ... are not)."""
+    try:
+        v = s.get("api_first") if type(s) is dict else None
+    except Exception:  # a hostile key can raise on lookup
+        return False
+    return type(v) is bool and v is True
+
+
 def _decide(st):
     if type(st) is not dict or set(st) != KEYS:
         return closed("unknown state shape")
@@ -299,7 +308,8 @@ def _decide(st):
         return closed("credit below per-slice cap")
     ready = [s for s in slices if eligible(s) and type(s.get("id")) is str and ID_RE.fullmatch(s["id"])]
     if not ready:
-        return closed("no eligible T1 slice")
+        return closed("no eligible slice")
+    ready.sort(key=lambda s: not is_api_first(s))  # APIFIRST1: api_first first; sort is stable
     late = early_window(credits, today, cap) if today >= EARLY_FROM else month_end(credits, today, cap)
     if quota == "unknown":
         return closed("quota line unknown")

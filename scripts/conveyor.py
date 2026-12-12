@@ -803,6 +803,10 @@ CHAIN_KEY1 = "chain INT: orchestrator key 1"
 CHAIN_MARK = "written by the pre-approved chain"  # line 2 of chain_templates/INT.md
 TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+# APIFIRST1: the api_lane reasons (credit/budget) that hand an api_first slice back to the subscription
+API_FALLBACK = frozenset({"credit exhausted", "credit below per-slice cap", "envelope exhausted",
+                          "envelope below per-slice cap", "credit snapshot older than 14 days",
+                          "daily stop: 2x target"})
 AUTOFIX_ID_RE = re.compile(r"[A-Z0-9][A-Z0-9-]{2,40}")  # CONVAUTOFIX: a review-named FIX slice id
 AUTOFIX_F_RE = re.compile(r"(?m)^[ \t>*`-]*F\d+[ \t]+(BLOCKER|MAJOR|MINOR|NIT)\b.*$")
 AUTOFIX_FIX_RE = re.compile(r"(?m)^[ \t>*`-]*FIX SLICE:[ \t]*(\S+)[ \t]+-[ \t]+(.+)$")
@@ -3146,6 +3150,20 @@ class Conveyor:
         if self.api_last != (kind, reason):
             self.api_last = (kind, reason)
             self.event("api_lane", verdict=kind, reason=reason)
+
+    def api_reserved(self, s):
+        """APIFIRST1: an api_first slice is the API lane's, unless its last verdict closed it for credit/budget;
+        then the subscription may pick it (one api_route_fallback event per slice and reason)."""
+        if not api_lane_policy.is_api_first(s):
+            return False
+        kind, reason = self.api_last or (None, None)
+        if kind not in ("CLOSED", "STOP") or reason not in API_FALLBACK:
+            return True
+        seen = self.api_fallen = getattr(self, "api_fallen", set())
+        if (s["id"], reason) not in seen:
+            seen.add((s["id"], reason))
+            self.event("api_route_fallback", slice=s["id"], reason=reason)
+        return False
 
     def api_state(self, lanes, ready, cap):
         """APILANE2: decide()'s state from the real sources; None (CLOSED) when one is unreadable."""
@@ -5713,6 +5731,8 @@ class Conveyor:
                 reason = self.slice_hold(s, lanes, busy, ids, run_files)
                 if reason is None and not ws and self.route(s)[0] != "claude":  # a stopped one restarts on claude
                     reason = "route not claude"
+                if reason is None and self.api_reserved(s):
+                    reason = "api_first reserved"  # APIFIRST1: an N6 claim never takes the API lane's slice
             if reason is not None:
                 self.n6_answer(epoch, sid, "refused", reason)
                 return False
@@ -5869,6 +5889,11 @@ class Conveyor:
             return found[1]
         if s.get("held") is True:
             return "held: window"  # CONVCTLAPPLY1: hold_slice from the window
+        if "api_first" in s and not api_lane_policy.is_api_first(s):
+            return "held: api_first must be absent or true"  # APIFIRST1: fail closed on any other value
+        if "api_first" in s and (not api_lane_policy.eligible(s) or INT_RE.match(sid) or CDX_DRY_RE.search(sid)
+                             or api_lane_policy.REVIEW_ID_RE.search(sid)):
+            return "held: api_first slice not eligible for the API lane"  # never silently on the subscription
         if sid in getattr(self, "lint_ids", ()) and (why := self.backlog_lint(s, ids, lanes)):
             return "held: " + why  # CONVLINT: never dispatched, the others still are
         if s["tier"] == "T2" and s.get("approved") is not True:
@@ -5919,7 +5944,7 @@ class Conveyor:
                         self.page(f"N6: {sid} is n6-marked but {s.get('tier')}/INT: refused, not started")
             else:
                 view[sid] = "ready"
-                if sid not in skip:
+                if sid not in skip and not self.api_reserved(s):  # APIFIRST1: api_first waits for the API lane
                     choice = choice or s
         return choice, view
 

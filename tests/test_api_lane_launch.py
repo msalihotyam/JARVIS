@@ -764,3 +764,69 @@ class TestClaudeHeaderModel(Base):
         self.c.slice_text = real
         self.c.pass_once()
         self.assertEqual(self.fake.bg_names(), ["A"])  # a matching header starts as before
+
+
+class TestApiFirst(ApiLane):  # APIFIRST1: api_first slices go to the overflow lane first
+    def pick(self, *slices):
+        return self.c.pick_slice(list(slices), self.lanes, set())
+
+    def falls(self):
+        return [(e["slice"], e["reason"]) for e in self.events() if e["event"] == "api_route_fallback"]
+
+    def test_api_first_skipped_by_pick_and_launched_by_the_api_lane(self):
+        s = self.slice_(api_first=True)
+        self.assertEqual(self.pick(s), (None, {"S1": "ready"}))  # ready, but never the subscription's
+        self.assertTrue(self.launch(s))
+        self.assertEqual((len(self.spawned), self.lanes["S1"]["worker"]), (1, "api"))
+        self.assertEqual(self.falls(), [])
+
+    def test_absent_api_first_unchanged(self):
+        s = self.slice_()
+        self.assertEqual(self.pick(s), (s, {"S1": "ready"}))
+        r = self.slice_("S2", api_first=True)
+        self.assertEqual(self.pick(r, s)[0], s)  # the next unmarked slice is picked past it
+
+    def test_route_field_is_not_read(self):  # the free-text "route" never reserves or holds a slice
+        for v in ("api", "source model", True):
+            with self.subTest(route=v):
+                s = self.slice_(route=v)
+                self.assertEqual(self.pick(s), (s, {"S1": "ready"}))
+                self.assertFalse(self.c.api_reserved(s))
+
+    def test_api_first_with_strict_file_or_review_int_id_held(self):
+        for sid, kw in (("S1", {"files": ["scripts/conveyor.py"]}), ("S2", {"tier": "T3"}),
+                        ("INT9", {}), ("CLREV-A", {}), ("S3", {"class": "A"})):
+            with self.subTest(sid=sid):
+                s = self.slice_(sid, api_first=True, **kw)
+                self.assertEqual(self.pick(s), (None, {sid: "held: api_first slice not eligible for the API lane"}))
+
+    def test_bad_api_first_value_held(self):
+        def check(v):
+            s = self.slice_(api_first=v)
+            self.assertEqual(self.pick(s), (None, {"S1": "held: api_first must be absent or true"}))
+        adversarial.each(self, (False, 1, 0, 1.0, "true", "True", "api", ["api"], [True], {"api": 1}, "", None)
+                         + tuple(adversarial.HOSTILE_TEXT), check)
+
+    def test_fallback_on_each_credit_reason_once(self):
+        for reason in sorted(conveyor.API_FALLBACK):
+            for kind in ("CLOSED", "STOP"):
+                with self.subTest(reason=reason, kind=kind):
+                    self.c.api_last, self.c.api_fallen = (kind, reason), set()
+                    before = len(self.falls())
+                    s = self.slice_(api_first=True)
+                    self.assertEqual(self.pick(s)[0], s)
+                    self.assertEqual(self.pick(s)[0], s)  # picked again, still one event
+                    self.assertEqual(self.falls()[before:], [("S1", reason)])
+
+    def test_other_closed_reasons_keep_the_slice_reserved(self):
+        s = self.slice_(api_first=True)
+        for last in (None, ("OPEN", "test"), ("CLOSED", "subscription running"), ("CLOSED", "switch off"),
+                     ("CLOSED", "daily target reached"), ("HOLD", "credit exhausted")):
+            with self.subTest(last=last):
+                self.c.api_last = last
+                self.assertEqual(self.pick(s)[0], None)
+        self.assertEqual(self.falls(), [])
+
+    def test_api_reserved_answers_api_first_only(self):  # the predicate pick_slice and n6_take share
+        self.assertTrue(self.c.api_reserved(self.slice_(api_first=True)))
+        self.assertFalse(self.c.api_reserved(self.slice_()))
