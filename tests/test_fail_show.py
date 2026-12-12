@@ -147,9 +147,9 @@ class ShowHost(unittest.TestCase):
 
 class FailShowAcceptanceTest(ShowHost):
     def test_a1_each_code_shows_its_word_local_remote_and_phone(self):
-        for q in WORD:
+        for i, q in enumerate(WORD):  # TURNQUEUE1R: at most QUEUE_DEPTH + 1 turns in flight, so one at a time
             self.send("local", q)
-        self.wait(WORD)
+            self.wait(list(WORD)[:i + 1])
         self.check_words(WORD)
 
     def test_a1_remote_sends_show_the_same_word(self):
@@ -193,8 +193,7 @@ class FailShowAcceptanceTest(ShowHost):
             self.assertGreaterEqual(sum(r.text == note for r in rows), 2)
 
     def test_ck10_local_and_remote_sends_together_each_show_their_word(self):
-        pairs = (("remote", "q-timeout"), ("local", "q-busy"), ("remote", "q-raise"), ("local", "hello"),
-                 ("local", "q-exit"))
+        pairs = (("remote", "q-timeout"), ("local", "q-busy"), ("remote", "q-raise"), ("local", "hello"))  # 4 = one asked + QUEUE_DEPTH
         sends = [threading.Thread(target=self.send, args=pair) for pair in pairs]
         for t in sends:
             t.start()
@@ -230,7 +229,8 @@ class FailWordTest(unittest.TestCase):
                          {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası",
                           "exit": "beyin hatası", "runner_failed": "beyin hatası", "dora": "Dora kapısı"})
         self.assertEqual(sorted(c for c, w in got.items() if w == "bilinmeyen hata"),
-                         ["bad_limit", "bad_packet", "empty", "metered_env", "oversized", "unreadable"])
+                         ["bad_limit", "bad_packet", "cancelled", "empty", "metered_env", "oversized", "security_stop",
+                          "unreadable"])
 
     def test_a2_unknown_or_malformed_code_is_the_unknown_word(self):
         class Sub(str):
