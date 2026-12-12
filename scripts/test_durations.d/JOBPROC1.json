@@ -3,5 +3,6 @@
   "tests.test_work_proc.ChildMainTest": 3.0,
   "tests.test_work_proc.ChildProcessTest": 30.0,
   "tests.test_work_proc.WorkRunsRefusalTest": 1.0,
-  "tests.test_work_proc.ServiceHostTest": 15.0
+  "tests.test_work_proc.ServiceHostTest": 15.0,
+  "tests.test_work_proc.JobsViewAcceptanceTest": 10.0
 }}

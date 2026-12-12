@@ -1,24 +1,30 @@
 """JOBPROC1: a work-run in its own job-object child (jarvis.work_proc), the work_run kind, start-up recovery."""
 import ast
+import itertools
 import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest import mock
 
 from jarvis import job_registry as jr, job_sources, n6_lease, owned_process, work_ports, work_proc
 from jarvis.core import AgentCore
-from jarvis.face import service_host
+from jarvis.face import net_server, port, service_config, service_host, wire
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.work_ledger import RunSize, RunState
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice
-from tests import test_face_service_host as tfsh
+from tests import test_face_host_feed as tfhf, test_face_service_host as tfsh
 from tests.adversarial import each
+from tests.test_face_host_parity import Transcriber
+from tests.test_face_local_service import until
+from tests.test_face_net_server import TAIL, FakeConn, req
 
 REPO = Path(__file__).resolve().parent.parent
 NOW = datetime(2026, 10, 1, 9, tzinfo=timezone.utc)
@@ -321,3 +327,122 @@ class ServiceHostTest(Tmp):
         self.assertEqual(holders, ["job_sources.py", "service_host.py", "work_proc.py"])
         host = (REPO / "jarvis" / "face" / "service_host.py").read_text(encoding="utf-8")
         self.assertNotIn("_work.start", host)  # the service only recovers and closes work-runs
+
+
+class FakeChild:
+    """A work-run child that runs no code: alive until the test ends it or the service closes it."""
+
+    def __init__(self):
+        self.live = True
+
+    def alive(self):
+        return self.live
+
+    def close(self):
+        self.live = False
+        return True
+
+
+def pane(jobs, name):
+    """(kind, state) per item of one jobs pane, or None when the view carries no jobs dict."""
+    return [(i["kind"], i["state"]) for i in jobs[name]] if type(jobs) is dict and name in jobs else None
+
+
+class JobsViewAcceptanceTest(Tmp):
+    """JOBPROC1R3FIX / C12b, acceptance 4: the real service service_host.build builds shows a "work_run" job
+    in the existing jobs field, remote through the net_server Harness and local through port.LOCAL_DEVICE."""
+
+    RUNNING, FAILED = [("work_run", "sürüyor")], [("work_run", "başarısız")]
+
+    def start_host(self):
+        servers, child, ticks = [], FakeChild(), itertools.count(1000, 10)
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: tfhf.NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")  # in-process: nothing binds
+
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": tfsh.Brain, "clock": lambda: float(next(ticks)),
+                 "wall": lambda: tfhf.NOW, "dictation": lambda _talk: Transcriber(),
+                 "tts": lambda: (NS(speak=lambda _text: b""), ""), "serve": serve,
+                 "work": lambda s, r, st, b: job_sources.WorkRuns(s, r, st, b, launch=lambda _argv: child,
+                                                                  available=lambda: True)}
+        host = service_host.build(self.root, service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start(say=lambda _line: None))
+        self.addCleanup(host.stop, 5.0)
+        paired = host._registry.pair(host._registry.issue_code(tfhf.NOW), "phone", tfhf.NOW)
+
+        def ask(raw):
+            conn = FakeConn(raw)
+            servers[0].handle_connection(conn, TAIL)
+            head, _, body = conn.sent.partition(b"\r\n\r\n")
+            return int(head.split(b" ")[1]), body
+
+        def remote():
+            status, body = ask(req("GET", "/view?since=0", key=paired.key))
+            return wire.decode_view(body)[2].jobs if status == 200 else status
+
+        return NS(host=host, child=child, ask=ask, key=paired.key, sides=(("remote", remote), ("local", lambda: (
+            host._service.view(port.LOCAL_DEVICE).jobs))))
+
+    def started(self):
+        run = self.start_host()
+        for name, side in run.sides:
+            self.assertTrue(until(lambda: pane(side(), "running") == []), name)  # nothing before the start
+        self.assertIs(type(run.host._work.start("r")), str)
+        for name, side in run.sides:
+            self.assertTrue(until(lambda: pane(side(), "running") == self.RUNNING), name)
+        return run
+
+    def test_running_work_run_shows_on_both_sides(self):
+        run = self.started()
+        self.assertEqual([pane(side(), "running") for _n, side in run.sides], [self.RUNNING] * 2)
+
+    def test_ended_work_run_shows_in_done_on_both_sides(self):
+        run = self.started()
+        run.child.live = False  # the child exits with no report: the job ends failed
+        for name, side in run.sides:
+            self.assertTrue(until(lambda: (pane(side(), "running"), pane(side(), "done")) == ([], self.FAILED)), name)
+
+    def test_second_start_is_busy_and_both_sides_keep_one_item(self):
+        run = self.started()
+        self.assertEqual(run.host._work.start("r").reason, "busy")
+        self.assertEqual([pane(side(), "running") for _n, side in run.sides], [self.RUNNING] * 2)
+
+    def test_ck10_remote_and_local_read_together_see_one_work_run(self):
+        run = self.started()
+        seen, problems = [], []
+
+        def read():
+            try:
+                for _ in range(10):
+                    seen.append([pane(side(), "running") for _n, side in run.sides])
+            except Exception as exc:  # noqa: BLE001 - reported below, never swallowed
+                problems.append(repr(exc))
+
+        workers = [threading.Thread(target=read) for _ in range(2)]  # two readers at once, remote and local each
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+        self.assertEqual([], problems)
+        self.assertEqual([[self.RUNNING] * 2] * 20, seen)
+
+    def test_unpaired_remote_read_sees_no_work_run(self):
+        run = self.started()
+        bad = run.key[:-1] + ("1" if run.key[-1] == "0" else "0")
+        for key in (bad, None):
+            status, body = run.ask(req("GET", "/view?since=0", key=key))
+            self.assertNotEqual(status, 200, key)
+            self.assertNotIn(b"work_run", body)
+
+    def test_no_window_command_starts_a_work_run(self):
+        run = self.started()
+        self.assertEqual([], [name for name in port.COMMANDS if "work" in name])  # no window or phone start
+        self.assertEqual([j.kind for j in run.host._jobs.jobs()].count("work_run"), 1)
