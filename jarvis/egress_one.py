@@ -9,7 +9,7 @@ Pure: no I/O, no network, no client import; nothing is sent here. egress_render
 never raises: a bad input or a broken detector is a typed Refused (fail closed).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass
 
 from jarvis import talk_redact
 
@@ -30,11 +30,11 @@ class Rendered:
     data: bytes  # clean: UTF-8 of exactly the scanned text; held: b""
     verdict: str  # "clean" | "held"
     kinds: tuple
-    _seal: object = field(default=None, repr=False, compare=False)
+    # InitVar: the seal is never stored, so replace() rebuilds without it and is refused.
+    _seal: InitVar[object] = None
 
-    def __post_init__(self):
-        # shortcut: replace() copies the seal; fine for the accidental-API threat model.
-        if self._seal is not _SEAL:
+    def __post_init__(self, _seal):
+        if _seal is not _SEAL:
             raise TypeError("Rendered comes only from egress_render")
 
 
