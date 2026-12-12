@@ -253,13 +253,19 @@ class TestLiveSkip(bcr.Base):
         code, _ = self.main(bcr.LIVE, fake)
         return code, self.report(), fake
 
-    def test_live_run_skips_p01_spends_no_session_and_passes(self):
+    def test_live_run_skips_p01_spends_no_session_and_passes(self):  # every LIVE_SKIP id, not P01 alone
         code, lines, fake = self.live()
         self.assertEqual((code, lines[0]), (0, "STATUS: PASS"))
         self.assertIn("P01 refused skipped_live skipped_live", lines)
-        self.assertNotIn("P01", fake.cases)
-        self.assertEqual(len(fake.cases), bcr.N - 1)
-        self.assertFalse(any(p.name.endswith("-P01") for w in Path(self.work).iterdir() for p in w.iterdir()))
+        self.assertIn("P01", brain_canary.LIVE_SKIP)
+        rows = self.rows(lines)
+        files = [p.name for w in Path(self.work).iterdir() for p in w.iterdir()]
+        for cid in sorted(brain_canary.LIVE_SKIP):
+            with self.subTest(cid):
+                self.assertEqual(rows[cid][2:4], [run.SKIPPED_LIVE, run.SKIPPED_LIVE])
+                self.assertNotIn(cid, fake.cases)
+                self.assertFalse(any(n.endswith("-" + cid) for n in files))
+        self.assertEqual(len(fake.cases), bcr.N - len(brain_canary.LIVE_SKIP))
 
     def test_skipped_row_comes_before_a_stop(self):
         script = {b: [] for b in bcr.BUILTINS}

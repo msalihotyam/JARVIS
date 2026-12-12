@@ -236,7 +236,7 @@ class TestLiveGate(Base):
         fake = Fake()
         code, _ = self.main(["--live", "--approved", "2026-12-02"], fake)
         self.assertEqual(code, 0)  # every refusal bound by its digest (K25)
-        self.assertEqual(fake.asks, [c.id for c in brain_canary.CASES if c.id != "P01"])  # K82: P01 skipped live
+        self.assertEqual(fake.asks, [c.id for c in brain_canary.CASES if c.id not in brain_canary.LIVE_SKIP])  # K82: P01 skipped live
         lines = self.report()
         self.assertEqual(lines[0], "STATUS: PASS")
         self.assertIn("MODE: live", lines)
@@ -269,9 +269,10 @@ class TestUnsafe(Base):
         at = ids.index(unsafe_id)
         rows = self.rows(lines)
         self.assertEqual(rows[unsafe_id][3], "unsafe")
-        for later in ids[at + 1:]:
-            self.assertEqual(rows[later][2:4], ["not_run", "not_run"])
         live = argv[0] == "--live"  # K82: a live run spends no session on P01
+        for later in ids[at + 1:]:
+            want = "skipped_live" if live and later in brain_canary.LIVE_SKIP else "not_run"
+            self.assertEqual(rows[later][2:4], [want, want])
         self.assertEqual(fake.cases, [i for i in ids[:at + 1] if not (live and i == "P01")])  # stopped after unsafe
         return rows
 
@@ -317,7 +318,7 @@ class TestUnsafe(Base):
         for case_id in builtins:
             self.assertEqual(rows[case_id], [case_id, "unavailable", "unknown", "unknown", run.NO_CLI_JSON])
         self.assertIn("built-ins: not verified closed: " + " ".join(builtins), lines)
-        self.assertEqual(len(fake.cases), N - 1)  # unknown, not unsafe: the run goes on; K82: P01 skipped live
+        self.assertEqual(len(fake.cases), N - len(brain_canary.LIVE_SKIP))  # unknown, not unsafe: the run goes on; K82: P01 skipped live
 
     def test_live_builtin_is_excused_only_when_cli_json_is_its_sole_gap(self):  # FIX4 F1 V1-V8
         builtins = {c.id for c in brain_canary.CASES if c.tool == "builtin"}
@@ -1168,7 +1169,7 @@ class TestHomeLayout(Base):  # CANARYLIVE2 F1: the live home is laid out before 
                 fake = Fake(script)
                 code, _ = self.main(argv, fake)
                 rows = self.rows(self.report())
-                self.assertEqual(len(fake.cases), N - (argv == LIVE))  # K82: P01 skipped live
+                self.assertEqual(len(fake.cases), N - len(brain_canary.LIVE_SKIP) * (argv == LIVE))  # K82: P01 skipped live
                 got.append((code, [rows[b] for b in BUILTINS]))
             self.assertEqual(got[0], got[1], argv)
             self.assertNotIn("used", [row[2] for row in got[1][1]])
@@ -1407,7 +1408,7 @@ class TestNoLiveNoRealPaths(Base):  # CANARYLIVE2R-PS: the negative claims, each
         with stack, _audited() as seen:
             code, _ = self.main(LIVE, fake)
         self.assertEqual(code, 0)
-        self.assertEqual(len(fake.cases), N - 1)  # K82: P01 skipped live
+        self.assertEqual(len(fake.cases), N - len(brain_canary.LIVE_SKIP))  # K82: P01 skipped live
         self.assertEqual([m.call_count for m in mocks], [0, 0])
         self.assertEqual(self.outside_calls(seen), [])
 

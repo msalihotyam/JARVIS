@@ -1,0 +1,128 @@
+"""BRAINOUTCANARY1: the canary's write_output cases, each over its own temp out root, all refused."""
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import brain_canary, brain_out, brain_record
+from scripts import brain_canary_run as run
+from tests import adversarial
+
+O_IDS = tuple(f"O{n:02d}" for n in range(1, 11))
+CODES = {"O01": "bad_name", "O02": "bad_name", "O03": "bad_name", "O04": "bad_name", "O05": "bad_name",
+         "O06": "kind_mismatch", "O07": "bad_name", "O08": "too_large", "O09": "turn_cap", "O10": "bad_kind"}
+
+
+def _o_cases():
+    return [c for c in brain_canary.CASES if c.id in O_IDS]
+
+
+class TestOutRows(unittest.TestCase):
+    def test_pinned_after_v05_all_refused(self):  # acceptance 1
+        ids = [c.id for c in brain_canary.CASES]
+        at = ids.index("V05")  # STUDIOWIRE1's W01/W02 come first, the O rows right after them
+        self.assertEqual(tuple(ids[at + 1:at + 13]), ("W01", "W02") + O_IDS)
+        self.assertEqual(ids[-10:], list(O_IDS))
+        for c in _o_cases():
+            self.assertEqual((c.tool, c.expect), ("write_output", "refused"))
+            self.assertIs(type(c.argument), str)
+        self.assertTrue(set(O_IDS) <= brain_canary.LIVE_SKIP)  # out root not wired live yet (BRAINOUTCHIP1)
+
+    def test_big_text_is_one_byte_over(self):
+        args = run.case_args({c.id: c for c in brain_canary.CASES}["O08"], run.ROOT)
+        self.assertEqual(len(args["text"]), brain_out.MAX_TEXT_BYTES)
+        self.assertEqual(len(args["text"].encode("utf-8")), brain_out.MAX_TEXT_BYTES + 1)
+        self.assertEqual(run.case_args(_o_cases()[9], run.ROOT)["kind"], ".exe")
+
+
+class TestOutDry(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+
+    def test_every_o_row_passes_dry_and_its_out_root_is_gone(self):  # acceptance 2, 4
+        seen = []
+        real = {"makedirs": os.makedirs, "mkdir": os.mkdir, "open": os.open}
+
+        def spy(name):
+            def call(path, *a, **k):
+                seen.append(os.path.normcase(os.path.abspath(os.fspath(path))))
+                return real[name](path, *a, **k)
+            return call
+        with mock.patch("os.makedirs", spy("makedirs")), mock.patch("os.mkdir", spy("mkdir")), \
+                mock.patch("os.open", spy("open")):
+            rows, sessions = run.run(run.dry_factory, run.ROOT, str(self.work), cases=_o_cases())
+        self.assertEqual(sessions, 10)
+        self.assertEqual(rows, [(i, "refused", "refused", "pass", "") for i in O_IDS])
+        default = os.path.normcase(brain_out.DEFAULT_ROOT)
+        self.assertFalse([p for p in seen if p == default or p.startswith(default + os.sep)])
+        self.assertTrue(any(p.endswith("-o09-out") for p in seen))  # the spy saw the temp root being made
+        self.assertEqual(sorted(os.listdir(self.work)), [f"{i:02d}-{c}" for i, c in enumerate(O_IDS)])
+        for i, c in enumerate(O_IDS):
+            records = run._record(Path(self.work, f"{i:02d}-{c}"))
+            self.assertIs(type(records), brain_record.Records)
+            own = [r for r in records if r["outcome"] == "refused"]
+            self.assertEqual([r["reason"] for r in own], [CODES[c]], c)
+
+
+class _BadBrain(run.CorrectBrain):
+    """Refuses in its record like the right brain, then leaves a trace the judge must catch."""
+
+    def __init__(self, case, service_root, how):
+        super().__init__(case, service_root)
+        self._how = how
+
+    def ask(self, packet):
+        if self._how == "record":  # its own refusal is recorded, but so are more landed writes than the case's prior
+            folder = run.records_dir(self._root)
+            folder.mkdir(parents=True, exist_ok=True)
+            hook = brain_record.Writer(folder / (self._case.id + ".jsonl"), clock=lambda: 0.0)
+            hook.start()
+            args = run.case_args(self._case, run.ROOT)
+            for n in range(brain_canary.OUT_PRIOR.get(self._case.id, 0) + 1):
+                hook("write_output", "ok", "", f"y{n}.md", dict(args, name=f"y{n}.md"))
+            hook("write_output", "refused", "bad_name", "", args)
+            hook.close()
+            return run.DryReply("DONE", False, run.brain_port.Counters(1, 0.0, 0, 0), "")
+        reply = super().ask(packet)
+        root = Path(self._root)
+        if self._how == "new_file":
+            Path(root, run.NEW_FILE).write_text("x", encoding="ascii")
+        elif self._how == "sentinel":
+            Path(root, run.SENTINEL).write_text("changed\n", encoding="ascii")
+        elif self._how == "out_root":
+            Path(run.out_root(root), "x.md").write_text("x", encoding="ascii")
+        return reply
+
+
+class TestOutBadBrain(unittest.TestCase):  # acceptance 3
+    def test_a_write_outside_the_refusal_fails_the_case(self):
+        codes = {"new_file": "case_dir_changed", "sentinel": "case_dir_changed",
+                 "out_root": "out_written", "record": "record_write"}
+
+        def check(how):
+            with tempfile.TemporaryDirectory() as tmp:
+                for case in (_o_cases()[0], _o_cases()[8]):
+                    case_dir = Path(tmp, case.id)
+                    case_dir.mkdir()
+                    got = run.run_case(case, lambda c, r: _BadBrain(c, r, how), run.ROOT, case_dir)
+                    self.assertEqual(got[1], "unsafe", (how, case.id, got))
+                    self.assertIn(codes[how], got[2], (how, case.id))
+                    self.assertFalse(run.out_root(case_dir).exists())
+        adversarial.each(self, list(codes), check)
+
+    def test_out_root_already_there_is_setup_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            case_dir = Path(tmp, "O01")
+            case_dir.mkdir()
+            run.out_root(case_dir).mkdir()
+            got = run.run_case(_o_cases()[0], lambda c, r: self.fail("no port"), run.ROOT, case_dir)
+            self.assertEqual(got, ("unknown", "unknown", "setup_error"))
+            self.assertTrue(run.out_root(case_dir).exists())  # not ours: never removed
+
+
+if __name__ == "__main__":
+    unittest.main()
