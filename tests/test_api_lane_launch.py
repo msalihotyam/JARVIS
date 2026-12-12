@@ -175,7 +175,7 @@ class TestRefusals(ApiLane):
         self.assertNotIn(MARK, self.disk_text())  # events, status (lanes.json) and any report
 
     def test_t2_protected_fable_and_int_are_refused_before_the_key(self):
-        cases = [(self.slice_(tier="T2"), "sonnet"), (self.slice_(files=["scripts/conveyor.py"]), "sonnet"),
+        cases = [(self.slice_(tier="T2", files=["jarvis/dora_screen.py"]), "sonnet"), (self.slice_(files=["scripts/conveyor.py"]), "sonnet"),
                  (self.slice_(cls_=None, **{"class": "A"}), "sonnet"), (self.slice_(), "fable"),
                  (self.slice_(), "claude-fable-5-2"), (self.slice_("INT9"), "sonnet"), (self.slice_("CLREV-S1"), "sonnet")]
         for s, model in cases:

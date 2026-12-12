@@ -1,8 +1,8 @@
 """APILANE1: the pure decision for the API overflow lane (unknown input = closed).
 
 decide(state) -> Decision OPEN(model, effort, slice) | CLOSED(reason) | STOP(reason).
-eligible(slice) -> True only for a tier T1 slice whose files touch no protected path and whose
-class is not security. Pure: no I/O, no clock (today and the reading age are injected), no
+eligible(slice) -> True only for a tier T1 (class B/C) or T2 slice whose files touch no protected
+or STRICT path. Pure: no I/O, no clock (today and the reading age are injected), no
 network, no subprocess, no credential access. Models are an allowlist by construction:
 only MODEL_SONNET, and MODEL_OPUS within OPUS_DAYS of a December 2026 credit's expiry.
 K28 (Salih, 2026-12-03): from EARLY_FROM the lane may open while the subscription runs, under the
@@ -68,6 +68,21 @@ SKIPLIST_RE = re.compile(r"(skip|allow)[_-]?list|load[_-]?sensitive", re.I)
 GRANT_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")  # conveyor grant gate: a file, never a folder
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # conveyor slice id
 SLICE_ID_RE = re.compile(r"[A-Z][A-Z0-9-]{0,63}")  # fullmatch only; ids whose bookkeeping files are exempt
+# APILANET2 (Salih 2026-12-03): security/approval/keys/conveyor-core files never run off-subscription, any tier.
+# Regexes fullmatched on the lowercased path; ".*" also crosses "/" (a folder entry covers its whole subtree).
+STRICT = (r"scripts/conveyor.*\.py", r"scripts/api_lane_policy\.py", r"scripts/conveyor_api\.py", r"scripts/orchbot\.py",
+          r"jarvis/n6_gate\.py", r"jarvis/dora_screen\.py", r"jarvis/brain_port\.py", r"jarvis/brain_runtime\.py",
+          r"jarvis/brain_session\.py", r"jarvis/risk_table\.py", r"jarvis/card_grant\.py", r"jarvis/phone_approve\.py",
+          r"jarvis/workers/.*", r".*key.*", r".*credential.*", r".*approv.*", r".*claude\.md", r".*lane_rules.*",
+          r"\.claude/.*", r"tests/test_load_sensitive\.py")
+STRICT_RE = re.compile("(?s)" + "|".join(STRICT))
+# mirror of conveyor INT_RE / CDX_DRY_RE: review and integration slices are refused at launch, so never eligible
+REVIEW_ID_RE = re.compile(r"(?i)^int(?![a-z])|CDX|DRY|CLREV")
+
+
+def strict(p):
+    """True when p matches STRICT (non-str = strict); "a//b" and "a/./b" are normalized first."""
+    return type(p) is not str or bool(STRICT_RE.fullmatch(posixpath.normpath(p.replace("\\", "/")).lower()))
 
 
 def _hidden_char(ch):
@@ -136,8 +151,10 @@ def eligible(s):
     Conveyor.route sends off-subscription; absent = unmarked = not eligible). Exact built-in types only.
     APIELIGIBLE1: the slice's own scripts/test_durations.d/<id>.json and build/reports/<id>.md (exact
     strings, id matching SLICE_ID_RE, report path not codex-vetoed) are bookkeeping and exempt; at least one
-    other file is still required."""
-    if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] != "T1":
+    other file is still required.
+    APILANET2: tier T2 too, with no class mark needed (absent or A/B/C; anything else closes), unless the id
+    is not a conveyor id (ID_RE) or is a review/integration id (REVIEW_ID_RE, refused at launch). Any tier: no non-bookkeeping file in STRICT."""
+    if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] not in ("T1", "T2"):
         return False
     files = []
     for key in ("files", "owned_files"):
@@ -146,14 +163,18 @@ def eligible(s):
             return False
         files += v
     cls = s.get("class")
-    if type(cls) is not str or cls not in ("B", "C"):
-        return False
     sid = s.get("id")
+    if s["tier"] == "T1":
+        if type(cls) is not str or cls not in ("B", "C"):
+            return False
+    elif ("class" in s and (type(cls) is not str or cls not in ("A", "B", "C"))) or type(sid) is not str \
+            or len(sid) > 64 or not ID_RE.fullmatch(sid) or REVIEW_ID_RE.search(sid):  # 64: conveyor_api CUSTOM_ID_RE
+        return False
     rep = f"build/reports/{sid}.md" if type(sid) is str and SLICE_ID_RE.fullmatch(sid) else ""
     # APIELIGIBLE1FIX: an id whose report name the codex veto refuses (CON, NUL, CLAUDE, AGENTS, ...) exempts nothing
     own = (f"scripts/test_durations.d/{sid}.json", rep) if rep and not codex_veto(rep) else ()
     rest = [f for f in files if not (type(f) is str and f in own)]  # exact str: no __eq__ spoofing
-    return bool(rest) and not any(protected(f) for f in rest)
+    return bool(rest) and not any(protected(f) or strict(f) for f in rest)
 
 
 EPOCH = date(2026, 11, 26)  # the rule was approved on this day; an earlier "today" means the clock went back

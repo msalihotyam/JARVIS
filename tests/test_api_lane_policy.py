@@ -3,6 +3,7 @@
 import ast
 import importlib.util
 import itertools
+import re
 import unittest
 from datetime import date, datetime
 from pathlib import Path
@@ -109,7 +110,8 @@ def late_state(**kw):  # K28 window: a December 2026 lot expiring in 3 days (OPU
 
 class AcceptanceTests(unittest.TestCase):
     def test_open_when_blocked_ready_covered_none_open_fresh(self):  # A1, A2
-        d = pol.decide(state(ready_slices=[{**SLICE, "id": "T2X", "tier": "T2"}, dict(SLICE)]))
+        d = pol.decide(state(ready_slices=[{**SLICE, "id": "T2X", "tier": "T2", "files": ["jarvis/n6_gate.py"]},
+                                           dict(SLICE)]))
         self.assertEqual(d, pol.Decision("OPEN", "", "sonnet", "high", "X1"))
 
     def test_each_missing_open_condition_closes(self):  # A2, A6
@@ -245,7 +247,7 @@ class UnknownInputTests(unittest.TestCase):  # N1
 
 class EligibilityTests(unittest.TestCase):  # N2
     def test_not_eligible(self):
-        for s in ({**SLICE, "tier": "T2"}, {**SLICE, "tier": "T0"}, {**SLICE, "tier": "t1"},
+        for s in ({**SLICE, "tier": "T2", "files": ["jarvis/risk_table.py"]}, {**SLICE, "tier": "T0"}, {**SLICE, "tier": "t1"},
                   {k: v for k, v in SLICE.items() if k != "tier"}, {**SLICE, "class": "security"},
                   {**SLICE, "class": " Security "}, {**SLICE, "class": None}, {**SLICE, "files": []},
                   {**SLICE, "files": "jarvis/x.py"}, {**SLICE, "files": ["jarvis/x.py", 3]},
@@ -305,7 +307,8 @@ class TruthTableTests(unittest.TestCase):  # N3, A6, N5
         for blocked, elig, env, lanes, fresh, late, day in rows:
             make = late_state if late else state
             d = pol.decide(make(subscription_blocked=blocked, lanes_open=lanes,
-                                ready_slices=[{**SLICE, "model": "opus", "tier": "T1" if elig else "T2"}],
+                                ready_slices=[{**SLICE, "model": "opus", "tier": "T1" if elig else "T2",
+                                               "files": SLICE["files"] if elig else ["jarvis/risk_table.py"]}],
                                 envelope_remaining_usd=100.0 if env else 10.0, snapshot_age_s=60 if fresh else pol.SNAPSHOT_MAX_S + 1,
                                 today_spent_usd=daily[day][0], daily_target_usd=daily[day][1]))
             want = ((blocked == "yes" or (late and blocked == "no")) and elig and env and lanes == 0 and fresh
@@ -558,7 +561,7 @@ class OwnRecordExemptionTests(unittest.TestCase):  # APIELIGIBLE1
                 self.assertFalse(pol.eligible(self.foo(path)))
 
     def test_tier_and_class_rules_unchanged(self):  # A4, N5
-        for kw in ({"class": None}, {"class": "A"}, {"tier": "T2"}):
+        for kw in ({"class": None}, {"class": "A"}, {"tier": "T2", "files": ["jarvis/card_grant.py"]}):
             with self.subTest(kw=kw):
                 s = {**self.foo(), **kw}
                 if kw.get("class") is None and "class" in kw:
@@ -566,6 +569,90 @@ class OwnRecordExemptionTests(unittest.TestCase):  # APIELIGIBLE1
                 self.assertFalse(pol.eligible(s))
         self.assertFalse(pol.eligible(DictSub(self.foo())))
         self.assertFalse(pol.eligible({**self.foo(), "files": ListSub(self.foo()["files"])}))
+
+
+class T2EligibilityTests(unittest.TestCase):  # APILANET2
+    T2 = {"id": "BAR2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"]}
+    # one path per STRICT entry, not caught by protected(), so only the STRICT check refuses it
+    STRICT_HITS = ("scripts/conveyor_x.py", "scripts/api_lane_policy.py", "scripts/conveyor_api.py",
+                   "scripts/orchbot.py", "jarvis/n6_gate.py", "jarvis/dora_screen.py", "jarvis/brain_port.py",
+                   "jarvis/brain_runtime.py", "jarvis/brain_session.py", "jarvis/risk_table.py", "jarvis/card_grant.py",
+                   "jarvis/phone_approve.py", "jarvis/workers/a/b.py", "jarvis/hotkey.py", "jarvis/credentials.md",
+                   "jarvis/approve.py", "docs/CLAUDE.md", "docs/lane_rules.md", ".claude/x.md",
+                   "tests/test_load_sensitive.py")
+    UNPROTECTED_STRICT = ("jarvis/n6_gate.py", "jarvis/dora_screen.py", "jarvis/brain_port.py", "jarvis/brain_runtime.py",
+                          "jarvis/brain_session.py", "jarvis/risk_table.py", "jarvis/card_grant.py",
+                          "jarvis/workers/a/b.py", "jarvis/hotkey.py", "docs/lane_rules.md")
+
+    def test_t2_outside_strict_and_protected_is_eligible(self):  # (b)
+        for s in (dict(self.T2), {**self.T2, "class": "A"}, {**self.T2, "class": "B"}, {**self.T2, "class": "C"},
+                  {**self.T2, "files": [*self.T2["files"], "scripts/test_durations.d/BAR2.json", "build/reports/BAR2.md"]},
+                  {**self.T2, "files": ["jarvis/x.py"], "owned_files": ["docs/a.md"]}):
+            with self.subTest(s=s):
+                self.assertTrue(pol.eligible(s))
+        d = pol.decide(state(ready_slices=[dict(self.T2)]))
+        self.assertEqual(d, pol.Decision("OPEN", "", "sonnet", "high", "BAR2"))
+
+    def test_every_strict_entry_refuses_t2_and_t1(self):  # STRICT, any tier
+        self.assertEqual(len(self.STRICT_HITS), len(pol.STRICT))
+        for pat, p in zip(pol.STRICT, self.STRICT_HITS):
+            with self.subTest(pat=pat, p=p):
+                self.assertTrue(re.fullmatch(pat, p.lower()))
+                self.assertTrue(pol.strict(p))
+                self.assertFalse(pol.eligible({**self.T2, "files": ["jarvis/x.py", p]}))
+                self.assertFalse(pol.eligible({**SLICE, "files": ["jarvis/x.py", p]}))
+                self.assertFalse(pol.eligible({**self.T2, "files": ["jarvis/x.py"], "owned_files": [p]}))
+        for p in self.UNPROTECTED_STRICT:  # mutation guard: these pass protected(), only STRICT refuses them
+            with self.subTest(unprotected=p):
+                self.assertFalse(pol.protected(p))
+                self.assertFalse(pol.eligible({**self.T2, "files": [p]}))
+                self.assertFalse(pol.eligible({**SLICE, "files": [p]}))
+
+    def test_strict_spelling_variants_still_strict(self):
+        for p in ("jarvis//n6_gate.py", "jarvis/./risk_table.py", "JARVIS/Card_Grant.py", "jarvis/x/../workers/a.py",
+                  "Docs/Claude.MD", "jarvis/KEYS.py"):
+            with self.subTest(p=p):
+                self.assertTrue(pol.strict(p))
+                self.assertFalse(pol.eligible({**self.T2, "files": [p]}))
+        for p in ("jarvis/x.py", "jarvis/n6_gate_view.py", "docs/a.md"):
+            with self.subTest(p=p):
+                self.assertFalse(pol.strict(p))
+
+    def test_protected_still_refuses_t2(self):  # mutation guard: T2 never skips protected()
+        for p in ("scripts/test_parallel.py", "data/x.json", "uv.lock", ".env", "jarvis/policy_x.py", "jarvis/token.py",
+                  "build/x.md", "jarvis/x.pem", "jarvis/skip_list.py", "jarvis", "../x.py", "jarvis\\x.py",
+                  *adversarial.HOSTILE_PATH_PARTS[:31]):
+            with self.subTest(p=p):
+                self.assertFalse(pol.eligible({**self.T2, "files": ["jarvis/x.py", p]}))
+        self.assertFalse(pol.eligible({**self.T2, "files": ["jarvis/token.py"]}))  # the only file protected
+
+    def test_review_and_integration_ids_refused(self):  # conveyor refuses them at launch
+        for sid in ("CLREV-X1", "CDX-X1", "DRY-X1", "INT9", "int-x", "XCLREV", "BAR-CDX"):
+            with self.subTest(sid=sid):
+                self.assertFalse(pol.eligible({**self.T2, "id": sid}))
+        for sid in ("INTERFACE1", "BAR2", "FOO-1"):
+            with self.subTest(sid=sid):
+                self.assertTrue(pol.eligible({**self.T2, "id": sid}))
+        d = pol.decide(state(ready_slices=[{**self.T2, "id": "CLREV-X1"}, dict(SLICE)]))
+        self.assertEqual((d.kind, d.slice_id), ("OPEN", "X1"))
+
+    def test_malformed_t2_inputs_close(self):  # fail closed; exact built-in types
+        bad = [{**self.T2, "tier": t} for t in ("T3", "t2", " T2", "T2 ", "", None, 2, True, EqStr("T2"), ["T2"])]
+        bad += [{**self.T2, "class": c} for c in (None, "", "a", "D", " B", "security", True, 1, EqStr("B"))]
+        bad += [{**self.T2, "id": i} for i in (None, 1, True, ["BAR2"], EqStr("BAR2"))]
+        bad += [{k: v for k, v in self.T2.items() if k != "id"}]
+        bad += [{**self.T2, "files": f} for f in ("jarvis/x.py", ("jarvis/x.py",), ListSub(["jarvis/x.py"]), None, {},
+                                                  [], ["jarvis/x.py", 3], ["jarvis/x.py", None], ["jarvis/x.py", True],
+                                                  ["jarvis/x.py", b"jarvis/y.py"], ["jarvis/x.py", EqStr("jarvis/y.py")])]
+        bad += [{**self.T2, "owned_files": o} for o in ("docs/a.md", None, [1], ["jarvis/n6_gate.py"])]
+        bad += [DictSub(self.T2), None, "BAR2", ["BAR2"]]
+        adversarial.each(self, bad, lambda s: self.assertFalse(pol.eligible(s)))
+        adversarial.each(self, adversarial.HOSTILE_TEXT,
+                         lambda t: self.assertIs(pol.eligible({**self.T2, "files": ["jarvis/x.py", t]}), False))
+        adversarial.each(self, [*adversarial.HOSTILE_TEXT, *adversarial.HOSTILE_NUMBERS],
+                         lambda t: self.assertIs(pol.eligible({**self.T2, "tier": t}), False))
+        adversarial.each(self, adversarial.HOSTILE_TEXT,
+                         lambda t: self.assertIs(pol.eligible({**self.T2, "id": t}), False))
 
 
 class StaticPurityTests(unittest.TestCase):  # N6
