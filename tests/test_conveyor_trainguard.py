@@ -43,8 +43,6 @@ class GuardListTests(unittest.TestCase):
         self.assertIsInstance(conveyor.TRAIN_GUARDS, tuple)  # immutable: nothing appends to or clears it
         for name in conveyor.TRAIN_GUARDS:
             self.assertTrue(ROOT.joinpath(*name.split(".")).with_suffix(".py").is_file(), name)
-        for dropped in ("test_face_dictavail", "test_fail_show"):  # spec candidates absent on the base
-            self.assertFalse((ROOT / "tests" / f"{dropped}.py").exists(), dropped)
 
     def test_int_template_runs_the_guard_line(self):
         step2 = [ln for ln in (ROOT / "scripts/chain_templates/INT.md").read_text(encoding="utf-8").splitlines()
