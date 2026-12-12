@@ -10,6 +10,7 @@ import hashlib
 import io
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ from unittest import mock
 
 from jarvis import talk_tg_in as tti
 from jarvis import telegram_offset as off
-from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 CHAT = 4242
 NOW = 1700000100
@@ -421,10 +422,21 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(sorted(n for n in names if banned & set(n.split("."))), [])
 
 
+# Another module's tempfile.TemporaryDirectory(dir=tests/fixtures) while parallel runs overlap: untracked, a direct
+# child folder named like a tempfile default (tmp + 8 of [a-z0-9_]) or a path inside it; a bare tmp* FILE stays
+# reported (no trailing slash). Matched on the raw bytes, never on decoded text.
+_TRANSIENT = re.compile(rb"\?\? tests/fixtures/tmp[a-z0-9_]{8}/[^\0]*")
+
+
+def _entries(raw):
+    """`git status --porcelain=v1 -z` bytes -> entries, without another module's transient tmp folder."""
+    return [e.decode("utf-8", "replace") for e in raw.split(b"\0") if e and not _TRANSIENT.fullmatch(e)]
+
+
 def _git_status():
     out = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
                          capture_output=True, check=True, timeout=60).stdout
-    entries = [e for e in out.decode("utf-8", "replace").split("\0") if e]
+    entries = _entries(out)
 
     def digest(entry):  # a rewrite of an already dirty or untracked file keeps its status line; its bytes change
         path = ROOT / entry[3:]
@@ -448,6 +460,28 @@ class GitStatusTests(unittest.TestCase):
         after = _git_status()
         self.assertEqual([e for e in after if e not in before], [])  # nothing new: tracked or untracked
         self.assertEqual([e for e in before if e not in after], [])  # nothing deleted or reverted
+
+    def test_filter_drops_only_another_modules_tmp_folder(self):  # parser rows: fed text, no git call
+        def whole(raw):  # the unfiltered parse: nothing dropped
+            return [x.decode("utf-8", "replace") for x in raw.split(b"\0") if x]
+        ignored = [b"?? tests/fixtures/tmpabcdefgh/a.wav", b"?? tests/fixtures/tmpab_d0fgh/sub/x.json",
+                   b"?? tests/fixtures/tmp0123_789/repo/", b"?? tests/fixtures/tmpabcdefgh/", b"?? tests/fixtures/tmpz_______/\xff.bin"]
+        self.assertEqual(_entries(b"\0".join(ignored) + b"\0"), [])
+        kept = [b"?? tests/fixtures/tmpX/a", b"?? tests/fixtures/tmpabcdefg/a", b"?? tests/fixtures/tmpabcdefghi/a",
+                b"?? tests/fixtures/tmpABCDEFGH/a", "?? tests/fixtures/tmpabcdefgé/a".encode(), b"?? tests/fixtures/tmp-bcdefgh/a",
+                b"?? tests/fixtures/tmpabcdefgh", b"?? tests/fixtures/data.json", b"?? tests/fixtures/",
+                b" M tests/fixtures/tmpabcdefgh", b" M tests/fixtures/tmpabcdefgh/a", b"M  tests/fixtures/tmpabcdefgh/a",
+                b" D tests/fixtures/tmpabcdefgh/a", b"A  tests/fixtures/tmpabcdefgh/a", b"!! tests/fixtures/tmpabcdefgh/a",
+                b"?? tests/tmpabcdefgh/a", b"?? tmpabcdefgh/a", b"?? tests/fixtures/sub/tmpabcdefgh/a",
+                b"?? tests/fixturesX/tmpabcdefgh/a", b"?? x/tests/fixtures/tmpabcdefgh/a", b"??  tests/fixtures/tmpabcdefgh/a",
+                b"?? tests\\fixtures\\tmpabcdefgh\\a", b"?? tests/fixtures/tmpabcdefgh\\a", b"?? Tests/Fixtures/tmpabcdefgh/a"]
+        each(self, kept, lambda e: self.assertEqual(_entries(e + b"\0"), whole(e)))
+        mixed = b"\0".join(x for pair in zip(ignored, kept) for x in pair) + b"\0" + b"\0".join(kept[len(ignored):]) + b"\0"
+        self.assertEqual(_entries(mixed), [e.decode("utf-8", "replace") for e in kept])  # order kept, only tmp dropped
+        hostile = [str(v).encode("utf-8", "surrogatepass") for v in HOSTILE_TEXT + HOSTILE_PATH_PARTS]
+        each(self, hostile, lambda p: self.assertEqual(_entries(b"?? tests/fixtures/" + p + b"\0"),
+                                                       whole(b"?? tests/fixtures/" + p)))
+        each(self, [b"", b"\0", b"\0\0"], lambda raw: self.assertEqual(_entries(raw), []))
 
 
 if __name__ == "__main__":
