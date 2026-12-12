@@ -3,8 +3,12 @@
 Fakes only: a fake credential reader, a fake child (no claude, no network), a fixed clock; the real
 Windows Credential Manager and data/jarvis.db are never touched."""
 import contextlib
+import io
 import json
 import os
+import sqlite3
+import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -830,3 +834,167 @@ class TestApiFirst(ApiLane):  # APIFIRST1: api_first slices go to the overflow l
     def test_api_reserved_answers_api_first_only(self):  # the predicate pick_slice and n6_take share
         self.assertTrue(self.c.api_reserved(self.slice_(api_first=True)))
         self.assertFalse(self.c.api_reserved(self.slice_()))
+
+
+_SEALS = []  # the open seal's event log; the audit hook records only while a seal is open (all threads)
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+READ_EVENTS = frozenset({"os.listdir", "os.scandir"})
+PATH_EVENTS = READ_EVENTS | {"open", "os.rename", "os.remove", "os.rmdir", "os.mkdir", "os.truncate", "os.chmod",
+                             "os.link", "os.symlink", "shutil.rmtree", "shutil.copyfile", "shutil.move"}
+FORBIDDEN = frozenset({"refused", "socket.connect", "socket.sendto", "socket.sendmsg", "socket.getaddrinfo",
+                       "socket.gethostbyname", "socket.gethostbyaddr", "urllib.Request", "http.client.connect",
+                       "subprocess.Popen", "os.system", "os.spawn", "os.exec", "os.posix_spawn", "os.startfile",
+                       "_winapi.CreateProcess", "sqlite3.connect", "ctypes.dlopen"})
+GIT_READ = frozenset({"rev-parse", "show", "diff", "log", "status", "ls-files", "merge-base", "cat-file",
+                      "for-each-ref", "symbolic-ref", "worktree"})
+
+
+def _audit(event, args):  # never raises: a production `except Exception` cannot swallow what is recorded here
+    if _SEALS and (event in PATH_EVENTS or event in FORBIDDEN):
+        for log in _SEALS[-1:]:
+            log.append((event, args))
+
+
+sys.addaudithook(_audit)
+
+
+def _paths(event, args):  # (path, is_write) for each file-system path an audited event names
+    if event == "open":
+        path, mode, flags = (tuple(args) + (None, 0))[:3]
+        write = bool(set(mode if isinstance(mode, str) else "") & set("wax+")) or bool((flags or 0) & WRITE_FLAGS)
+        return [(path, write)] if isinstance(path, (str, bytes, os.PathLike)) else []
+    return [(a, event not in READ_EVENTS and not (event == "shutil.copyfile" and i == 0))
+            for i, a in enumerate(tuple(args)[:2]) if isinstance(a, (str, bytes, os.PathLike))]
+
+
+def _git_read_only(args):  # allowlist: git with -C/-c only, a read verb, `worktree add|list`; anything else fails
+    if isinstance(args, tuple) and args and isinstance(args[0], (list, tuple)):
+        args = args[0]  # (argv, timeout)
+    a = [str(x) for x in args]
+    if not a or Path(a[0]).stem.lower() != "git":
+        return False
+    a = a[1:]
+    while a[:1] in (["-C"], ["-c"]):
+        a = a[2:]
+    return bool(a) and a[0] in GIT_READ and (a[0] != "worktree" or a[1:2] in (["add"], ["list"]))
+
+
+class TestApiFirstSealed(ApiLane):
+    """APIFIRST1R-PS: the spec NEG line as asserts on the api_first paths: no network, no live API/process,
+    no sqlite, no data/ or jarvis.db, ~/.jarvis or .env* access, every write inside the temp checkout, only
+    read-only git (the code-level side of "git status limited to owned files"). A Python audit hook records
+    every thread's C-level file, socket, process and sqlite events, so a swallowed refusal still fails."""
+
+    @contextlib.contextmanager
+    def sealed(self):
+        events = []
+
+        def refuse(what):
+            def no(*a, **kw):
+                events.append(("refused", (what,)))
+                raise AssertionError(f"{what} on the api_first path")
+            return no
+        patches = [mock.patch("os.startfile", refuse("os.startfile"), create=True)]
+        patches += [mock.patch(t, refuse(t)) for t in (
+            "socket.socket.connect", "socket.create_connection", "socket.getaddrinfo", "urllib.request.urlopen",
+            "sqlite3.connect", "subprocess.Popen", "subprocess.run", "os.system")]
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            _SEALS.append(events)
+            stack.callback(_SEALS.remove, events)
+            yield events
+        self.check_sealed(events, self.git.calls + self.wt_calls)
+
+    def check_sealed(self, events, git_calls):
+        root, home = Path(os.path.abspath(self.root)), Path.home()
+        for event, args in events:
+            self.assertNotIn(event, FORBIDDEN, str(args)[:80])
+            for path, write in _paths(event, args):
+                p = Path(os.path.abspath(os.fsdecode(path)))
+                self.assertFalse(p.name.lower().startswith(".env") or p.name.lower() == "jarvis.db", str(p)[-80:])
+                self.assertFalse(any(p.is_relative_to(d) for d in (REPO / "data", root / "data", home / ".jarvis")),
+                                 str(p)[-80:])
+                self.assertTrue(not write or p.is_relative_to(root), f"{event} {str(p)[-80:]}")  # writes stay in temp
+        for args in git_calls:
+            self.assertTrue(_git_read_only(args), str(args)[:120])
+        self.assertEqual((self.api_cred, self.api_net), ([], []))  # credential store / https never reached
+        self.assertEqual((self.posts, self.pushes, self.ledger_procs), ([], [], []))
+
+    def test_neg_pick_and_api_lane_launch_sealed(self):
+        s = self.slice_(api_first=True)
+        with self.sealed() as events:
+            self.assertEqual(self.c.pick_slice([s], self.lanes, set()), (None, {"S1": "ready"}))
+            self.assertTrue(self.launch(s))
+        self.assertEqual((len(self.spawned), self.lanes["S1"]["worker"]), (1, "api"))  # the fake child only
+        self.assertIn("open", [e for e, _ in events])  # the hook saw the run's own file traffic
+
+    def test_neg_fallback_and_bad_value_hold_sealed(self):
+        with self.sealed():
+            self.c.api_last = ("CLOSED", "credit exhausted")
+            s = self.slice_(api_first=True)
+            self.assertEqual(self.c.pick_slice([s], self.lanes, set())[0], s)
+            for v in (False, 1, "true", ".env", "data/jarvis.db") + tuple(adversarial.HOSTILE_TEXT):
+                b = self.slice_("S2", api_first=v)
+                self.assertEqual(self.c.pick_slice([b], self.lanes, set()),
+                                 (None, {"S2": "held: api_first must be absent or true"}))
+                self.assertFalse(pol.is_api_first(b))
+        self.assertEqual(self.spawned, [])
+
+    def test_neg_seal_catches_each_variant(self):  # the seal is not vacuous: every NEG variant trips it
+        root, home = Path(os.path.abspath(self.root)), Path.home()
+        outside = str(root.parent / "outside.txt")
+
+        def in_thread(fn):  # a pump-like thread that swallows its own error
+            def run():
+                with contextlib.suppress(Exception):
+                    fn()
+            t = threading.Thread(target=run)
+            t.start()
+            t.join()
+        # real calls (missing temp paths, in-memory sqlite) inside `except Exception`, as production swallows
+        for what, call in (("socket", lambda: __import__("socket").create_connection(("127.0.0.1", 9))),
+                           ("dns", lambda: __import__("socket").getaddrinfo("example.invalid", 443)),
+                           ("http", lambda: __import__("urllib.request").request.urlopen("https://example.invalid")),
+                           ("process", lambda: __import__("subprocess").run(["claude", "--version"])),
+                           ("sqlite alias", lambda: sqlite3.dbapi2.connect(":memory:").close()),
+                           ("FileIO", lambda: io.FileIO(str(root / "jarvis.db"))),
+                           ("open_code", lambda: io.open_code(str(root / ".env"))),
+                           ("rename src", lambda: os.rename(str(root / ".env.local"), str(root / "ok"))),
+                           ("remove", lambda: os.remove(str(root / "data" / "x.json"))),
+                           ("thread", lambda: in_thread(lambda: io.FileIO(str(root / "JARVIS.DB"))))):
+            with self.subTest(what=what), self.assertRaises(AssertionError):
+                with self.sealed():
+                    with contextlib.suppress(Exception):
+                        call()
+        for ev in (("socket.connect", (None, ("127.0.0.1", 9))), ("socket.sendto", (None, ("127.0.0.1", 9))),
+                   ("urllib.Request", ("https://x", None, {}, "GET")), ("subprocess.Popen", ("claude", [], None, None)),
+                   ("os.system", (b"x",)), ("os.spawn", (0, "x", [], None)), ("os.exec", ("x", [], None)),
+                   ("_winapi.CreateProcess", ("x", "x", None)), ("os.startfile", ("x", None)),
+                   ("ctypes.dlopen", ("x",)), ("open", (str(REPO / "data" / "x.json"), "r", 0)),
+                   ("open", (str(home / ".JARVIS" / "k"), "r", 0)), ("open", (str(root / ".ENV"), None, 0)),
+                   ("open", (outside, "w", 0)), ("open", (outside, None, os.O_WRONLY | os.O_CREAT)),
+                   ("os.rename", (str(root / "a"), outside, -1, -1)), ("os.mkdir", (outside, 0o777, -1)),
+                   ("shutil.rmtree", (outside, None)), ("os.listdir", (str(root / "data"),))):
+            with self.subTest(event=ev[0], args=str(ev[1])[-40:]), self.assertRaises(AssertionError):
+                self.check_sealed([ev], [])
+        for git in (["git", "add", "x"], ["git", "-C", "w", "commit", "-m", "m"], (["git", "stash", "push"], 120),
+                    ["git", "-C", "a", "-C", "b", "reset", "--hard"], ["git", "push"], ["git", "clean", "-fd"],
+                    [*conveyor.GIT_PIN, "-C", "w", "add", "-A"], ["git", "--no-pager", "log"], ["gh", "pr", "list"],
+                    ["curl", "https://x"], ["powershell", "-c", "x"], [r"C:\Program Files\Git\cmd\git.exe", "commit"],
+                    ("git", "commit"), ["git", "--work-tree", "w", "commit"], ["git", "revert", "HEAD"],
+                    ["git", "worktree", "remove", "w"], ["git", "branch", "-D", "x"], ["git", "update-ref", "-d", "r"],
+                    ["git"], ["git", "-C"]):
+            with self.subTest(git=git), self.assertRaises(AssertionError):
+                self.check_sealed([], [git])
+        for attr in ("posts", "pushes", "ledger_procs"):
+            with self.subTest(attr=attr), self.assertRaises(AssertionError), \
+                    mock.patch.object(self, attr, ["x"]):
+                self.check_sealed([], [])
+        with self.sealed():  # allowed: a real write in the temp checkout
+            (root / "ok.txt").write_text("x", encoding="utf-8")
+        self.check_sealed([("open", (str(root / "events.jsonl"), "a", 0)), ("open", (sys.executable, "r", 0)),
+                           ("os.listdir", (str(REPO),))],
+                          [["git", "-C", "w", "rev-parse", "HEAD"], ["git", "worktree", "add", "-b", "x", "p"],
+                           ([*conveyor.GIT_PIN, "-C", "w", "diff", "--name-only"], 60),
+                           [r"C:\Program Files\Git\cmd\git.exe", "status"]])

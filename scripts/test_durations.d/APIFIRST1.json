@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_api_lane_policy.ApiFirstOrderTests": 1.0, "tests.test_api_lane_launch.TestApiFirst": 1.0}}
+{"version": 1, "classes": {"tests.test_api_lane_policy.ApiFirstOrderTests": 1.0, "tests.test_api_lane_launch.TestApiFirst": 1.0, "tests.test_api_lane_launch.TestApiFirstSealed": 1.0}}
