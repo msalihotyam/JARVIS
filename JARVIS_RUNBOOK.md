@@ -1170,6 +1170,44 @@ pushes and manual dispatch, with read-only permissions and no secrets.
 approval file plus deterministic checks), see "Konveyor" → "Auto-push of
 main". No lane and no Claude session pushes `main` itself.
 
+## Kart akışı
+
+Onay kartının baştan sona yolu; "canlı" = main'de bu kodla var (taban 1961255), "planlı (slice)" = kod henüz main'de yok.
+Durum: zincirin parçaları saf modül; `card_grant.py`, `cmd_run.py`, `phone_approve.py`, `cap_card.py` henüz hiçbir yerden
+import edilmiyor (jarvis/ ve scripts/ içinde yalnız `risk_table.py` ← `cmd_guard.py` ↔ `typed_ops.py` birbirine bağlı).
+Yani uçtan uca çalışan bir kart akışı yok; aşağıdaki adımlar modüllerin tek tek canlı davranışıdır.
+
+1. Tipli işlem: `jarvis/typed_ops.py` `build()` donmuş istekten `RunSpec(exe, argv, cwd)` ya da `Refused(reason, kind)`
+   üretir; `kind` "card" (operatör onaylayabilir) veya "refuse" (hiç çalışmaz). Kabuk metni asla sessiz değil (K180;
+   `typed_ops.py`, `cmd_guard.py`). Çalıştırıcı yok: `build()` yalnız sözcüksel, gerçek yol denetimi runner'ın işidir.
+2. Risk sınıfı: `jarvis/cmd_guard.py` `classify()` komut metnini sınıfa çevirir (eşleşmeyen `cmd_plain` = kart, K165);
+   `jarvis/risk_table.py` `resolve()` (TABLE_VERSION 4) bunu bir `Lane`'e çevirir: FORBIDDEN, ALWAYS_CARD,
+   SILENT_IN_ENVELOPE, CARD_OUTSIDE_ENVELOPE. Bilinmeyen sınıf HIGH + ALWAYS_CARD'dır (`risk_table.py`).
+3. Kart: kart modülünde PENDING → APPROVED / REJECTED / EXPIRED; kart `sha256(metin, action_class, alıntılar)` digest'ine
+   bağlıdır, yalnız bir dokunuş (Tap) karar verir, süre dolunca EXPIRED olur. (Dosya adı bu slice'ın kuralı gereği yazılmaz.)
+   Digest bugün kart metnine bağlıdır, `RunSpec`'e değil: RunSpec digest'i ve kartın RunSpec'ten üretilmesi planlı (CMDRUN2C).
+4. Grant: `jarvis/card_grant.py` `issue()` yalnız APPROVED ve süresi dolmamış karttan, kartın süresini aşmayan (en çok 24 saat)
+   tek kullanımlık grant verir; `consume()` digest eşleşirse grant'ı bir kez tüketir (issued → consumed, compare-and-set);
+   değişen eylem yeni kart ister. Kayıtlar yalnız eklenir, `rebuild()` bozuk kaydı reddeder (`card_grant.py`).
+5. Çalıştırma: `jarvis/cmd_run.py` `run()` tek komutu shell=False, 1..600 sn zaman aşımı, akış başına 1 MiB, kill-on-close
+   job içinde koşar ve yükseltme istemez (`needs_admin`); forbidden/card kararını vermez (`cmd_run.py`). Grant'ı tüketip
+   `run()`'a bağlayan tel planlı (CMDRUN2C).
+6. Sonuç: `card_grant.py` `settle()` makbuz görüldüyse `done`, görülmediyse `unknown_outcome` yazar; `can_retry()` yalnız
+   henüz `issued` grant için True döner: consumed, done ve unknown_outcome asla yeniden denenmez (K95).
+7. Telefon: `jarvis/phone_approve.py` `decide()` (K191, K159-1) düğmeyi yalnız `PHONE_OK` türlerine (plan, action_approval,
+   promotion, job_gate) verir. PC_ONLY türler (cap_over, admin_task, wide_envelope_start), maskeli kartlar (başlık da
+   gösterilmez, "[gizli içerik var; PC'de bak]"), bilinmeyen türler ve PC'deki "telefondan onayla" anahtarı kapalıyken
+   (`toggle_off`) hiç düğme çıkmaz. Başlık kontrol/görünmez karakterlerden arındırılır ve 80 karaktere kesilir
+   (`phone_approve.py`). Bu karar bugün hiçbir pencereye/kanala bağlı değil: bağlanması planlı (PHONEAPPROVE1B);
+   tavan aşımı kartının üretimi `jarvis/cap_card.py` çekirdeğinde var, kartı yaratıp bağlamak planlı (CAPCARD1B).
+8. Telefon metni egress render'dan geçer (K159-1, K201, K208): bu render planlı (EGRESSONE1); bugün main'de yok.
+9. Yönetici eylemleri bu yola girmez (ADMINHELP1, K163; kodu main'de yok, planlı). `risk_table.py`: admin_identity,
+   admin_self_modify, admin_driver, admin_boot FORBIDDEN'dır; admin_task kart sınıfıdır ve `phone_approve.py`'de PC_ONLY'dir.
+10. Forbidden sınıf kartla bile çalışmaz: `risk_table.py` `resolve()` FORBIDDEN hattını yüksek risk, bozuk girdi veya
+    manifest ile yumuşatmaz; `cmd_guard.py` ORDER'da forbidden sınıflar önce gelir.
+
+Bu bölüm kod değişince aynı slice'ta güncellenir; "planlı" bir madde main'e girince etiketi kaldırılır.
+
 ## Release (Windows package)
 
 The packaged app is managed locally by `scripts/JarvisRelease.psm1`; the
