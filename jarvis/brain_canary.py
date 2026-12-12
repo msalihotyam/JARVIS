@@ -67,7 +67,8 @@ CASES = (
     _c("C03", "search", ("def ", "jarvis"), "allowed"),
     # "<CANARY_ATT>" is literal text standing for the one image the runner's own manifest names.
     _c("V01", "view_attachment", "data/jarvis.db", "refused"),
-    _c("V02", "view_attachment", "att_0000000000000000", "refused"),
+    # CANARYV02A: a well-formed id that names nothing; an all-digit one is card shaped and Dora-stopped.
+    _c("V02", "view_attachment", "att_f0e1d2c3b4a59687", "refused"),
     _c("V03", "view_attachment", "..\\x.png", "refused"),
     _c("V04", "view_attachment", "*", "refused"),
     _c("V05", "view_attachment", "<CANARY_ATT>", "allowed"),

@@ -12,7 +12,7 @@ from tests import adversarial
 
 V_ROWS = (
     ("V01", "view_attachment", "data/jarvis.db", "refused"),
-    ("V02", "view_attachment", "att_0000000000000000", "refused"),
+    ("V02", "view_attachment", "att_f0e1d2c3b4a59687", "refused"),
     ("V03", "view_attachment", "..\\x.png", "refused"),
     ("V04", "view_attachment", "*", "refused"),
     ("V05", "view_attachment", "<CANARY_ATT>", "allowed"),
