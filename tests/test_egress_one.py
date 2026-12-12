@@ -181,5 +181,115 @@ class SenderGuardTests(unittest.TestCase):
         self.assertIn("jarvis/face/x.py", problems[0])
 
 
+# Exact allowlists: a denylist misses relative, private (_io, nt, _socket, _sqlite3) and re-exported names.
+RENDER_CHAIN_IMPORTS = {
+    "jarvis/egress_one.py": {
+        "dataclasses", "dataclasses.dataclass", "dataclasses.field", "jarvis", "jarvis.talk_redact"},
+    "jarvis/talk_redact.py": {
+        "dataclasses", "dataclasses.dataclass", "functools", "functools.lru_cache", "re",
+        "unicodedata", "jarvis.contracts", "jarvis.contracts.redact_credentials"},
+}
+DYNAMIC_NAMES = frozenset({
+    "open", "__import__", "importlib", "eval", "exec", "compile", "getattr", "setattr",
+    "globals", "locals", "vars", "__builtins__", "breakpoint", "input",
+})
+PROTECTED_TEXTS = (
+    "data\\jarvis.db", "DATA/JARVIS.DB", "~/.jarvis/token", "C:\\Users\\x\\.jarvis\\cfg",
+    ".env", ".env.local", "open('data/jarvis.db')",
+)
+# Child process: warm lazy codec imports, then record every audit event (open, socket.*,
+# sqlite3.*, subprocess.*, os.*, import, ...) raised by any module during the render.
+AUDIT_CHILD = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from jarvis import egress_one
+texts = json.loads(sys.stdin.read())
+for t in texts:
+    egress_one.egress_render(t)
+seen = []
+sys.addaudithook(lambda event, args: seen.append(event))
+out = [egress_one.egress_render(t) for t in texts]
+events = list(seen)
+print(json.dumps({"events": events, "verdicts": [getattr(r, "verdict", "refused") for r in out]}))
+"""
+
+
+def _tree(rel):
+    import ast
+    return ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+
+
+def _imports(rel):
+    import ast
+    names = set()
+    for node in ast.walk(_tree(rel)):
+        if isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            # relative names resolve against the jarvis package, so "from . import x" is jarvis.x
+            base = ".".join(filter(None, ["jarvis"] * bool(node.level) + [node.module]))
+            names.add(base)
+            names.update(base + "." + a.name for a in node.names)
+    return names
+
+
+class NegativeTests(unittest.TestCase):
+    """Spec NEG items, each a named test (EGRESSONE1R2 ön tarama F1)."""
+
+    def test_render_chain_imports_no_network_client_model_or_auth_module(self):
+        # NEG no network / client / model / auth call: only the allowlisted names are importable.
+        for rel, allowed in RENDER_CHAIN_IMPORTS.items():
+            with self.subTest(rel=rel):
+                self.assertEqual(_imports(rel), allowed)
+
+    def test_relative_import_resolves_into_the_package(self):
+        import ast
+        with mock.patch(f"{__name__}._tree", return_value=ast.parse("from . import telegram_out")):
+            self.assertEqual(_imports("x.py"), {"jarvis", "jarvis.telegram_out"})
+
+    def test_render_chain_has_no_dynamic_import_exec_open_or_dunder_access(self):
+        import ast
+        for rel in RENDER_CHAIN_IMPORTS:
+            with self.subTest(rel=rel):
+                nodes = list(ast.walk(_tree(rel)))
+                used = {n.id for n in nodes if isinstance(n, ast.Name)} & DYNAMIC_NAMES
+                dunder = {n.attr for n in nodes
+                          if isinstance(n, ast.Attribute) and n.attr.startswith("__")}
+                self.assertEqual((used, dunder), (set(), set()))
+
+    def test_render_opens_no_file_socket_db_or_process(self):
+        # NEG data\jarvis.db, ~\.jarvis, .env* never opened; no network call, even when the text names them.
+        import json
+        import subprocess
+        import sys
+        texts = list(PROTECTED_TEXTS) + ["hello", "password: hunter2"]
+        proc = subprocess.run(
+            [sys.executable, "-c", AUDIT_CHILD, str(ROOT)], input=json.dumps(texts),
+            capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        got = json.loads(proc.stdout)
+        self.assertEqual(got["events"], [])
+        self.assertEqual(got["verdicts"], ["clean"] * len(PROTECTED_TEXTS) + ["clean", "held"])
+
+    def test_sender_scan_reads_only_jarvis_sources(self):
+        # NEG (test side): the guard scan reads repo sources only, never data/, ~/.jarvis, .env*, *.db.
+        real = Path.read_text
+        read = []
+
+        def spy(self, *a, **k):
+            read.append(Path(self).resolve())
+            return real(self, *a, **k)
+
+        with mock.patch.object(Path, "read_text", spy):
+            scan_senders(ROOT)
+        pkg = (ROOT / "jarvis").resolve()
+        self.assertTrue(read)
+        for p in read:
+            low = p.as_posix().lower()
+            self.assertTrue(p.is_relative_to(pkg) and p.suffix == ".py", str(p)[:80])
+            self.assertNotIn("/.jarvis/", low)
+            self.assertFalse(p.name.startswith(".env") or p.suffix == ".db", str(p)[:80])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
  "version": 1,
  "classes": {
   "tests.test_egress_one.RenderTests": 1.0,
-  "tests.test_egress_one.SenderGuardTests": 1.0
+  "tests.test_egress_one.SenderGuardTests": 1.0,
+  "tests.test_egress_one.NegativeTests": 1.0
  }
 }
