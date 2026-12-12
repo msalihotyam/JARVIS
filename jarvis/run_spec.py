@@ -2,7 +2,9 @@
 
 ``execute`` builds the RunSpec itself with ``typed_ops.build`` (a RunSpec handed in is refused), then
 resolves the real exe and cwd (links, junctions) and re-checks them before anything starts: the exe
-must be the trusted-table value and the cwd must stay inside the work folder. The child runs as an
+must be the trusted-table value and the cwd must stay inside the work folder; every request path is
+resolved too and must stay inside the work folder and pass build() again as its real path (the child
+gets the real paths). The child runs as an
 argv list with shell=False inside ``cmd_run``'s kill-on-close job. A card-kind refusal is
 "card_required" and never spawns; the card path (grant, consume, settle) is not built here.
 An exit code known is "done"; a lost child, a crash after spawn or a timeout is "unknown_outcome"
@@ -10,6 +12,7 @@ and is never retried by this module. No public function raises.
 """
 
 import contextlib
+import dataclasses
 import os
 import re
 import threading
@@ -107,7 +110,60 @@ def _prepare(request: Any, workdir: Any, trusted: Any, grant: Any, timeout_s: An
         return Result(REFUSED, "exe_mismatch")
     if not _inside(_norm(cwd), _norm(workdir)):
         return Result(REFUSED, "cwd_outside_workdir")
+    spec = _resolved(request, workdir, trusted)
+    if isinstance(spec, Result):
+        return spec
     return [exe, *spec.argv[1:]], cwd, *limits
+
+
+def _resolved(request: Any, workdir: str, trusted: dict) -> typed_ops.RunSpec | Result:
+    """The RunSpec rebuilt from the real target paths (links, junctions), or the refusal.
+
+    Each request path must resolve inside the work folder (the cwd check made it its own realpath) and
+    the real relative path must pass build() for the same op again, so a link onto a protected name,
+    into .git or onto a non-recorded script is refused like the name itself. A Git op's .git must not
+    be a link.
+    """
+    # shortcut: a link swapped in between this check and the child's open is not caught, and a
+    # hardlinked file looks like a plain file; close both with handle-based opens in the child if
+    # the work folder ever holds content written by someone other than this user.
+    real = {}
+    for field in ("path", "src", "dst"):
+        value = getattr(request, field, None)
+        if type(value) is not str or value == "":
+            continue  # "" is the work folder itself, already checked as the cwd
+        target = os.path.realpath(os.path.join(workdir, value))
+        if not _inside(_norm(target), _norm(workdir)):
+            return Result(REFUSED, "link_escape")
+        rel = os.path.relpath(target, workdir)
+        real[field] = "" if rel == "." else rel
+    if type(request) in _GIT_OPS:
+        # git walks whole trees (the path, "" = all of it, and .git) and follows junctions inside them
+        dot_git = os.path.join(workdir, ".git")
+        tree = os.path.join(workdir, real.get("path", ""))
+        if _norm(os.path.realpath(dot_git)) != _norm(dot_git) or _link_below(dot_git) or _link_below(tree):
+            return Result(REFUSED, "link_escape")
+    spec = typed_ops.build(dataclasses.replace(request, **real), workdir, trusted)
+    if type(spec) is not typed_ops.RunSpec:
+        return Result(REFUSED, "resolved:" + getattr(spec, "reason", "internal"))
+    return spec
+
+
+def _link_below(top: str) -> bool:
+    """True when a link or junction sits anywhere below the folder ``top``; an unreadable folder counts."""
+    # shortcut: walks the whole tree per Git op, fine for a work folder; cache if git ops get frequent.
+    stack = [top] if os.path.isdir(top) else []
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or entry.is_junction():
+                        return True
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except OSError:
+            return True
+    return False
 
 
 def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:

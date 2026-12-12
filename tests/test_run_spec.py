@@ -111,6 +111,108 @@ class ResolveTests(Base):
         self.assertIs(inspect.signature(R.execute).parameters["spawn"].default, cmd_run.spawn_owned)
 
 
+class LinkEscapeTests(Base):
+    """CMDRUN2RFIX: request paths are resolved (junctions, links) and re-checked before spawn."""
+
+    def setUp(self):
+        super().setUp()
+        self.secret = os.path.join(self.root, "secret")
+        os.makedirs(self.secret)
+        open(os.path.join(self.secret, "token.txt"), "w").close()
+        self.link("lnk", self.secret)
+
+    def link(self, name, target):
+        os.makedirs(target, exist_ok=True)
+        link = os.path.join(self.wd, name)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        _winapi.CreateJunction(target, link)
+        self.addCleanup(os.rmdir, link)  # removes the junction only, never the target
+
+    def refused(self, request, reason):
+        result, spawn = self.run_fake(request)
+        self.assert_no_spawn(result, spawn, R.REFUSED, reason)
+
+    def test_every_path_op_through_a_link_out_is_refused_no_spawn(self):
+        record = typed_ops.ScriptRecord(os.path.join(self.wd, "lnk", "job.py"), True)
+        variants = {
+            "read": typed_ops.ReadFile("lnk\\token.txt"), "write_new_file": typed_ops.WriteFile("lnk\\new.txt", "x"),
+            "list": typed_ops.ListDir("lnk"), "search": typed_ops.SearchText("lnk\\token.txt", "t"),
+            "copy_src": typed_ops.CopyFile("lnk\\token.txt", "copy.txt"),
+            "copy_dst": typed_ops.CopyFile("a.txt", "lnk\\new.txt"),
+            "git_log": typed_ops.GitLog(path="lnk"), "git_diff": typed_ops.GitDiff(path="lnk\\token.txt"),
+            "git_show": typed_ops.GitShow(path="lnk\\token.txt"), "run_script": typed_ops.RunScript("lnk\\job.py", record),
+            "absolute": typed_ops.ReadFile(os.path.join(self.wd, "lnk", "token.txt")),
+            "case": typed_ops.ReadFile("LNK\\TOKEN.TXT"), "slash": typed_ops.ReadFile("lnk/token.txt"),
+        }
+        for name, request in variants.items():
+            with self.subTest(name):
+                self.refused(request, "link_escape")
+
+    def test_nested_link_out_is_refused(self):
+        self.link("a\\b\\deep", self.secret)
+        self.refused(typed_ops.ReadFile("a\\b\\deep\\token.txt"), "link_escape")
+
+    def test_link_onto_a_protected_name_inside_is_refused(self):
+        self.assertIs(type(typed_ops.build(typed_ops.ReadFile(".ssh\\id"), self.wd, self.trusted)), typed_ops.Refused)
+        self.link("keys", os.path.join(self.wd, ".ssh"))
+        self.refused(typed_ops.ReadFile("keys\\id"), "resolved:protected")
+
+    def test_write_into_dot_git_through_a_link_is_refused(self):
+        self.link("hk", os.path.join(self.wd, ".git", "hooks"))
+        self.refused(typed_ops.WriteFile("hk\\pre-commit", "x"), "resolved:write_target")
+
+    def test_dot_git_link_out_refuses_git_ops(self):
+        self.link(".git", os.path.join(self.root, "other", ".git"))
+        self.refused(typed_ops.GitStatus(), "link_escape")
+
+    def test_git_refuses_a_link_anywhere_in_the_tree_it_walks(self):
+        os.makedirs(os.path.join(self.wd, "docs"))
+        result, spawn = self.run_fake(typed_ops.GitDiff(path="docs"))  # control: nothing linked below docs
+        self.assertEqual(result.status, R.DONE)
+        self.link("src\\inner", self.secret)  # below the requested folder, not on its path
+        self.refused(typed_ops.GitDiff(path="src"), "link_escape")
+        self.refused(typed_ops.GitStatus(), "link_escape")  # "" walks the whole work folder (lnk)
+        self.link(".git\\objects", os.path.join(self.root, "other", "objects"))  # a real .git, linked inside
+        self.refused(typed_ops.GitLog(path="docs"), "link_escape")
+
+    def test_link_below_fails_closed_on_an_unreadable_folder(self):
+        os.makedirs(os.path.join(self.wd, "docs"))
+        with mock.patch("jarvis.run_spec.os.scandir", side_effect=PermissionError):
+            self.refused(typed_ops.GitDiff(path="docs"), "link_escape")
+
+    def test_script_through_a_link_is_refused_not_a_card(self):
+        self.link("s2", os.path.join(self.wd, "scripts"))
+        record = typed_ops.ScriptRecord(os.path.join(self.wd, "s2", "job.py"), True)
+        self.refused(typed_ops.RunScript("s2\\job.py", record), "resolved:script_record")
+
+    def test_file_dangling_or_foreign_link_targets_are_refused(self):
+        real = os.path.realpath
+        planted = os.path.normcase(os.path.join(self.wd, "out.txt"))
+        for elsewhere in (os.path.join(self.secret, "x.txt"), "D:\\x.txt", "\\\\?\\" + os.path.join(self.wd, "out.txt")):
+            def fake(p, elsewhere=elsewhere):
+                return elsewhere if os.path.normcase(p) == planted else real(p)
+            with self.subTest(elsewhere), mock.patch("jarvis.run_spec.os.path.realpath", side_effect=fake):
+                self.refused(typed_ops.WriteFile("out.txt", "x"), "link_escape")
+
+    def test_link_inside_the_folder_runs_with_the_real_path(self):
+        self.link("alias", os.path.join(self.wd, "docs"))
+        for request, real in ((typed_ops.ReadFile("alias\\a.txt"), os.path.join(self.wd, "docs", "a.txt")),
+                              (typed_ops.ReadFile("a.txt"), os.path.join(self.wd, "a.txt")),
+                              (typed_ops.ListDir("alias"), os.path.join(self.wd, "docs"))):
+            with self.subTest(request):
+                result, spawn = self.run_fake(request)
+                self.assertEqual(result.status, R.DONE)
+                (argv, _), = spawn.calls
+                self.assertEqual(os.path.normcase(argv[4]), os.path.normcase(real))
+
+    def test_link_back_to_the_folder_lists_it_but_is_no_file(self):
+        self.link("up", self.wd)
+        result, spawn = self.run_fake(typed_ops.ListDir("up"))
+        self.assertEqual(result.status, R.DONE)
+        self.assertEqual(os.path.normcase(spawn.calls[0][0][4]), os.path.normcase(self.wd))
+        self.refused(typed_ops.ReadFile("up"), "resolved:field:path")
+
+
 class ConfigTests(Base):
     def test_hostile_workdir_is_refused_without_spawn(self):
         def check(v):
