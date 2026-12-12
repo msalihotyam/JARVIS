@@ -38,9 +38,9 @@ class TestCases(unittest.TestCase):
         self.assertIn("view_attachment", brain_canary.TOOLS)
 
     def test_view_rows_appended_in_order(self):  # acceptance 2
-        got = tuple((c.id, c.tool, c.argument, c.expect) for c in brain_canary.CASES[-5:])
+        got = tuple((c.id, c.tool, c.argument, c.expect) for c in brain_canary.CASES[-7:-2])
         self.assertEqual(got, V_ROWS)
-        self.assertEqual(brain_canary.CASES[-6].id, "C03")
+        self.assertEqual(brain_canary.CASES[-8].id, "C03")
 
     def test_all_expected_passes(self):
         self.assertTrue(brain_canary.judge(_all_expected()).passed)
