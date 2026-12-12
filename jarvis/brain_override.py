@@ -14,7 +14,7 @@ from typing import Any
 # The only concrete model id the brain config sets (brain_runtime.MODEL). The model
 # catalog is discovered at run time and holds no fixed ids, so nothing else is admitted.
 MODEL_ALLOWLIST = ("claude-fable-5-2",)
-# Same ladder settings.CLAUDE_EFFORT_VALUES admits (brain_session validates against it).
+# Same ladder settings.CLAUDE_EFFORT_VALUES admits (the brain session config validates against it).
 EFFORT_LADDER = ("low", "medium", "high", "xhigh", "max")
 SCOPES = ("turn", "persistent")
 ORIGIN_PC = "pc"  # local window / control path; set by the service, never by the payload
