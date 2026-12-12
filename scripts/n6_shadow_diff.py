@@ -15,12 +15,14 @@ are counted, never fatal. The rules mirror N6-R06DIAG: report-format blocks are 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_shadow import Snapshot, _no_head, _report_only, n6_verdict  # noqa: E402
-from jarvis.n6_shadow import chain_index  # noqa: E402
+from jarvis.n6_shadow import SNAP_MAX_BYTES, _decode, chain_index, snap_id_ok  # noqa: E402
 
 CLASSES = ("n6_wrong", "orchestrator_or_conveyor_wrong", "n6_stricter_format",
            "both_reasonable", "not_measurable")
@@ -36,8 +38,10 @@ BEHAVIOURS = {"R05": "Independent review routing (chain)", "R06": "Receipts/evid
               "R07": "State ledger (lane state)", "R12": "Recovery: crash (heal)"}
 # Lane rules v2 (one exact 40-hex COMMIT line, STATUS first) hold from 2026-10-17 (+03:00).
 RULE_V2 = datetime(2026, 10, 17, tzinfo=timezone(timedelta(hours=3))).timestamp()
-_NOTE = re.compile(r"(\S+) (disagree|false_pass|agree): conveyor (\w+) \((.*?)\); "
-                   r"n6 (\w+) \((.*)\)(?: \[origin=(\w+)\])?", re.S)  # N6LIVE1: runner's origin marker
+_NOTE = re.compile(r"(?P<lane>\S+) (?P<verdict>disagree|false_pass|agree): conveyor (?P<cv>\w+) "
+                   r"\((?P<cr>.*?)\); n6 (?P<nv>\w+) \((?P<nr>.*?)\)"
+                   r"(?: \[report_sha256=(?P<sha>[0-9a-f]{64})\])?(?: \[snap=(?P<snap>snap_\w+)\])?"
+                   r"(?: \[origin=(?P<origin>\w+)\])?", re.S)  # N6LIVE1 origin, N6SNAP1 snapshot markers
 _STATUS = re.compile(r"STATUS:[\s*`]*((?i:CI_PENDING)(?!\w)|[A-Za-z]+)")  # conveyor.STATUS_RE
 _COMMIT = re.compile(r"(?i:COMMIT):(.*)")  # a line that itself starts COMMIT: (never BASE_COMMIT:)
 _HEX = re.compile(r"\b[0-9a-f]{7,40}\b", re.I)
@@ -94,13 +98,13 @@ def read_notes(path: Path, until: datetime | None = None) -> tuple[
         if not m:
             counts["other"] += 1
             continue
-        counts[m.group(2)] += 1
-        note = {"line": number, "verdict": m.group(2),
-                "conveyor": {"verdict": m.group(3), "reason": m.group(4)},
-                "n6": {"verdict": m.group(5), "reason": m.group(6)}}
-        if m.group(7) == "live":
-            live.append((m.group(1), note, at))
-        newest[m.group(1)] = note
+        counts[m["verdict"]] += 1
+        note = {"line": number, "verdict": m["verdict"],
+                "conveyor": {"verdict": m["cv"], "reason": m["cr"]},
+                "n6": {"verdict": m["nv"], "reason": m["nr"]}, "sha": m["sha"], "snap": m["snap"]}
+        if m["origin"] == "live":
+            live.append((m["lane"], note, at))
+        newest[m["lane"]] = note
     return counts, newest, first, live
 
 
@@ -200,13 +204,48 @@ def _rule(lane: str, note: dict[str, Any], snap: Snapshot, finished: float | Non
             "report-only slice whose no-commit line is not the exact COMMIT: none", today)
 
 
+def judged_report(root: Path, lane: str, sha: str | None, mark: str | None) -> tuple[str | None, str]:
+    """N6SNAP1: (text of the report N6 judged, its path) from build/n6/snap/, or (None, reason)
+    when the note says or the file shows it cannot be had. Reads only; never raises."""
+    if mark is not None or sha is None:
+        return None, mark or "snap_missing"
+    if not snap_id_ok(lane):
+        return None, "snap_bad_id"
+    rel = f"build/n6/snap/{lane}-{sha[:16]}.md"
+    try:
+        with (root / rel).open("rb") as source:
+            data = source.read(SNAP_MAX_BYTES + 1)
+    except OSError:
+        return None, "snap_missing"
+    if len(data) > SNAP_MAX_BYTES:
+        return None, "snap_oversize"
+    if hashlib.sha256(data).hexdigest() != sha:
+        return None, "snap_mismatch"
+    try:
+        return _decode(data), rel
+    except UnicodeDecodeError:
+        return None, "snap_undecodable"
+
+
 def classify(lane: str, note: dict[str, Any], snap: Snapshot, heals: dict[str, int],
              kpi: dict[str, dict[str, bool]], shadow: float | None, *,
-             chains: dict[str, list[str]] | None = None) -> dict[str, Any]:
-    """One record: class, rule, era, handover behaviour and evidence pointers."""
+             chains: dict[str, list[str]] | None = None, root: Path | None = None) -> dict[str, Any]:
+    """One record: class, rule, era, handover behaviour and evidence pointers. A note with a
+    report hash or snapshot marker (N6SNAP1) is judged against the kept snapshot only, never
+    against today's report; a note without (legacy) reads today's report as before."""
     state = snap.lanes.get(lane) if _LANE.fullmatch(lane) else None
     finished, healed = _finished(state), heals.get(lane)
-    cls, rule, reason, today = _rule(lane, note, snap, finished, healed, chains=chains)
+    report_path = f"build/reports/{lane}.md"
+    if root is not None and (note.get("sha") or note.get("snap")):
+        text, why = judged_report(root, lane, note.get("sha"), note.get("snap"))
+        if text is None:
+            cls, rule, reason, today = "not_measurable", why, f"judged report not kept: {why}", None
+        else:
+            report_path = why
+            snap = replace(snap, reports={**snap.reports, lane: text})
+            cls, rule, reason, today = _rule(lane, note, snap, finished, healed, chains=chains)
+    else:
+        cls, rule, reason, today = _rule(lane, note, snap, finished, healed, chains=chains)
     if healed is not None:
         behaviour = "R12"
     elif "chained check" in note["conveyor"]["reason"] + note["n6"]["reason"]:
@@ -219,7 +258,7 @@ def classify(lane: str, note: dict[str, Any], snap: Snapshot, heals: dict[str, i
            else "sweep" if shadow is not None and finished < shadow else "live")
     evidence = [f"build/n6/notes.jsonl:{note['line']}"]
     if state is not None:
-        evidence += [f"build/reports/{lane}.md", f"build/conveyor/lanes.json#{lane}"]
+        evidence += [report_path, f"build/conveyor/lanes.json#{lane}"]
     if healed is not None:
         evidence.append(f"build/conveyor/events.jsonl:{healed}")
     return {"lane": lane, "class": cls, "rule": rule, "reason": reason, "era": era,
@@ -256,13 +295,15 @@ def build(root: Path, day: date, since: date | None = None,
     chains = chain_index(snap)  # once per snapshot, shared by every record
     kpi = read_kpi(n6 / "kpi.db")
     shadow = first.timestamp() if first else None
-    records = [classify(lane, newest[lane], snap, heals, kpi, shadow, chains=chains) for lane in split]
+    records = [classify(lane, newest[lane], snap, heals, kpi, shadow, chains=chains, root=root)
+               for lane in split]
 
     def tally(era: str, key: str, names: Any) -> dict[str, int]:
         return {n: sum(r["era"] == era and r[key] == n for r in records) for n in names}
 
-    mine = [classify(lane, note, snap, heals, kpi, shadow, chains=chains) for lane, note in live_in
-            if note["verdict"] != "agree"]
+    mine = [classify(lane, note, snap, heals, kpi, shadow, chains=chains, root=root)
+            for lane, note in live_in if note["verdict"] != "agree"]
+    legacy = sum(newest[lane]["sha"] is None and newest[lane]["snap"] is None for lane in split)
     fp = sum(r["rule"] == "false_pass" for r in mine)
     wrong = sum(r["class"] == "n6_wrong" and r["rule"] != "false_pass" for r in mine)
     return {"date": day.isoformat(), "since": since.isoformat() if since else None,
@@ -270,7 +311,7 @@ def build(root: Path, day: date, since: date | None = None,
             "live_unsafe": fp + wrong, "shadow_start": first.isoformat() if first else None,
             "notes": counts, "events_malformed": bad, "kpi_slices": len(kpi),
             "live": tally("live", "class", CLASSES), "sweep": tally("sweep", "class", CLASSES),
-            "unknown_era": sum(r["era"] == "unknown" for r in records),
+            "unknown_era": sum(r["era"] == "unknown" for r in records), "legacy": legacy,
             "live_by_behaviour": tally("live", "behaviour", BEHAVIOURS), "records": records}
 
 
@@ -282,6 +323,7 @@ def render_md(rep: dict[str, Any]) -> str:
            "", f"Live rounds: {rep['live_rounds']} (origin=live, since {rep['since'] or 'the start'}); "
            f"live unsafe: {rep['live_unsafe']} (false_pass {rep['live_false_pass']} + n6_wrong "
            f"{rep['live_n6_wrong']}).",
+           "", f"Legacy notes (no report_sha256): {rep['legacy']} (judged against today's report).",
            "", "## Live disagreements by class", ""]
     out += [f"- {c}: {n}" for c, n in rep["live"].items()]
     out += ["", "## Live disagreements by handover behaviour", ""]

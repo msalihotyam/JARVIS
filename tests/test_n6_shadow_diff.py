@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import sqlite3
 import tempfile
 import contextlib
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from jarvis import n6_shadow
 from jarvis.n6_kpi import KpiRow, record
+from tests.adversarial import HOSTILE_PATH_PARTS, each
 
 ROOT = Path(__file__).resolve().parents[1]
 _SPEC = importlib.util.spec_from_file_location("n6_shadow_diff", ROOT / "scripts" / "n6_shadow_diff.py")
@@ -286,6 +288,76 @@ class ShadowDiffTest(unittest.TestCase):
             counted = diff.build(self.root, DAY)
         self.assertEqual(counted, plain)
         self.assertEqual(len(built), 1)
+
+
+V1 = f"STATUS: PASS\nCOMMIT: {SHA}\nCOMMIT: {'b' * 40}\n".encode()  # APILANEMODEL1 first version
+V2 = f"STATUS: PASS\nCOMMIT: {SHA}\n"  # the clean rewrite on disk today
+
+
+class SnapDiffTest(unittest.TestCase):
+    """N6SNAP1: a hashed note is judged against the kept snapshot only, never today's report."""
+    setUp, _w, _records = ShadowDiffTest.setUp, ShadowDiffTest._w, ShadowDiffTest._records
+
+    def lane(self, lane: str, marker: str, kept: bytes | None = None, sha: str | None = None) -> dict:
+        path = self.root / "build/conveyor/lanes.json"
+        lanes = json.loads(path.read_text(encoding="utf-8"))
+        lanes[lane] = {"finished": True, "status": "PASS", "finished_ts": _ts(2026, 11, 7),
+                       "files": ["jarvis/q.py"]}
+        path.write_text(json.dumps(lanes), encoding="utf-8")
+        self._w(f"build/reports/{lane}.md", V2)
+        if kept is not None:
+            snap = self.root / "build/n6/snap" / f"{lane}-{(sha or hashlib.sha256(kept).hexdigest())[:16]}.md"
+            snap.parent.mkdir(exist_ok=True)
+            snap.write_bytes(kept)
+        text = (f"{lane} disagree: conveyor pass (lane finished PASS); n6 block "
+                f"(report needs exactly one 40-hex COMMIT){marker} [origin=live]")
+        with (self.root / "build/n6/notes.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": SHADOW.isoformat(), "text": text}) + "\n")
+        return self._records()[lane]
+
+    def test_rewritten_report_is_judged_by_its_first_version_not_n6_wrong(self) -> None:
+        sha = hashlib.sha256(V1).hexdigest()
+        r = self.lane("APILANEMODEL1", f" [report_sha256={sha}]", V1)
+        self.assertNotEqual(r["class"], "n6_wrong")
+        self.assertIn(f"build/n6/snap/APILANEMODEL1-{sha[:16]}.md", r["evidence"])
+        before = sorted(self.root.rglob("*"))
+        rep = diff.build(self.root, DAY)
+        self.assertEqual(rep["legacy"], 3)  # HEALED, OLD, GOOD from setUp
+        self.assertEqual(sorted(self.root.rglob("*")), before)  # the diff only reads snap/
+
+    def test_legacy_note_keeps_todays_behaviour(self) -> None:
+        r = self.lane("APILANEMODEL1", "")
+        self.assertEqual((r["class"], r["rule"]), ("n6_wrong", "rule_accepts"))
+        self.assertIn("build/reports/APILANEMODEL1.md", r["evidence"])
+        rep = diff.build(self.root, DAY)
+        self.assertEqual(rep["legacy"], 4)
+        self.assertIn("Legacy notes (no report_sha256): 4", diff.render_md(rep))
+
+    def test_unkept_snapshot_is_not_measurable_with_the_reason(self) -> None:
+        sha = hashlib.sha256(V1).hexdigest()
+        cases = (("MISS", f" [report_sha256={sha}]", None, "snap_missing"),
+                 ("MISM", f" [report_sha256={sha}]", b"STATUS: PASS\n", "snap_mismatch"),
+                 ("OVER", " [snap=snap_oversize]", None, "snap_oversize"),
+                 ("CONF", f" [report_sha256={sha}] [snap=snap_conflict]", V1, "snap_conflict"),
+                 ("A.B", " [snap=snap_bad_id]", None, "snap_bad_id"))
+        for lane, marker, kept, why in cases:
+            with self.subTest(lane=lane):
+                r = self.lane(lane, marker, kept, sha)
+                self.assertEqual((r["class"], r["rule"]), ("not_measurable", why))
+
+    def test_judged_report_refuses_bad_ids_and_oversize_files(self) -> None:
+        sha = "c" * 64
+        hostile = tuple(p for p in HOSTILE_PATH_PARTS if not (p.isascii() and p.isalnum()))  # "DATA" is a legal id
+        each(self, hostile,
+             lambda lane: self.assertEqual(diff.judged_report(self.root, lane, sha, None), (None, "snap_bad_id")))
+        big = self.root / "build/n6/snap" / f"BIG-{sha[:16]}.md"
+        big.parent.mkdir()
+        big.write_bytes(b"")
+        os.truncate(big, n6_shadow.SNAP_MAX_BYTES + 1)  # sparse, C11
+        self.assertEqual(diff.judged_report(self.root, "BIG", sha, None), (None, "snap_oversize"))
+        undecodable = hashlib.sha256(b"\xff").hexdigest()
+        (self.root / "build/n6/snap" / f"BAD-{undecodable[:16]}.md").write_bytes(b"\xff")
+        self.assertEqual(diff.judged_report(self.root, "BAD", undecodable, None), (None, "snap_undecodable"))
 
 
 if __name__ == "__main__":

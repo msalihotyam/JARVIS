@@ -51,6 +51,24 @@ EXCLUDED = frozenset({"GREEN", "COMPLETE", "INTEGRATED"})
 VERDICTS = ("agree", "disagree", "false_pass", "excluded", "unknown")
 _LANE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+# N6SNAP1: the byte cap on a report N6 reads, judges and keeps under build/n6/snap/.
+SNAP_MAX_BYTES = 256 * 1024
+# conveyor.py ID_RE ([A-Za-z0-9_-]+) and LANE_RE together: the slice id that names a file
+_SNAP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_RESERVED = re.compile(r"(?i)(con|prn|aux|nul|com[0-9]|lpt[0-9])")
+
+
+def snap_id_ok(lane: object) -> bool:
+    """True for a lane id that may name a snapshot file: the conveyor slice id pattern (no path
+    part, drive, dot or separator) and no Windows device name."""
+    return (isinstance(lane, str) and _SNAP_ID.fullmatch(lane) is not None
+            and _RESERVED.fullmatch(lane) is None)
+
+
+def _decode(data: bytes) -> str:
+    """Report bytes as the judged text, as a text-mode utf-8 read gives it: strict utf-8 (a bad
+    byte raises UnicodeDecodeError), no leading BOM, universal newlines."""
+    return data.decode("utf-8").removeprefix("﻿").replace("\r\n", "\n").replace("\r", "\n")
 
 
 class TornSnapshot(ValueError):
@@ -64,6 +82,7 @@ class Snapshot:
     reports: dict[str, str | None]
     padded: tuple[int, ...] = ()  # events.jsonl line numbers whose leading NUL fill was dropped
     unreadable: dict[str, str] = field(default_factory=dict)  # lane -> why its report did not read
+    raw: dict[str, bytes] = field(default_factory=dict)  # lane -> the report bytes read (N6SNAP1)
 
 
 def _json(text: str, what: str) -> Any:
@@ -73,8 +92,13 @@ def _json(text: str, what: str) -> Any:
         raise TornSnapshot(f"{what} does not parse: {error}") from error
 
 
-def load(root: str | os.PathLike[str], *, read: Callable[[Path], str]) -> Snapshot:
-    """One consistent snapshot: lanes.json is read first and last and must not change."""
+def load(root: str | os.PathLike[str], *, read: Callable[[Path], str],
+         read_bytes: Callable[[Path], bytes] | None = None) -> Snapshot:
+    """One consistent snapshot: lanes.json is read first and last and must not change.
+
+    With ``read_bytes`` (N6SNAP1) each report is read ONCE as bytes (the reader caps them at
+    SNAP_MAX_BYTES + 1): the judged text is decoded from those bytes and the bytes are kept in
+    ``raw``; a report over the cap is unreadable, never parsed."""
     conveyor = Path(root) / "build" / "conveyor"
     first = read(conveyor / "lanes.json")
     lanes = _json(first, "lanes.json")
@@ -83,12 +107,22 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str]) -> Snapsh
     lanes = cast(dict[str, dict[str, Any]], lanes)
     reports: dict[str, str | None] = {}
     unreadable: dict[str, str] = {}
+    kept: dict[str, bytes] = {}
     for lane in lanes:  # lanes.json names the lanes, never the reports directory
         if not _LANE.fullmatch(lane):
             raise TornSnapshot(f"lanes.json names a malformed lane: {lane!r}")
+        path = Path(root) / "build" / "reports" / f"{lane}.md"
         try:
-            # the conveyor reads reports as utf-8-sig, so a leading BOM is not report text
-            reports[lane] = read(Path(root) / "build" / "reports" / f"{lane}.md").removeprefix("﻿")
+            if read_bytes is None:
+                # the conveyor reads reports as utf-8-sig, so a leading BOM is not report text
+                reports[lane] = read(path).removeprefix("﻿")
+            else:
+                data = kept[lane] = read_bytes(path)
+                if len(data) > SNAP_MAX_BYTES:
+                    reports[lane] = None
+                    unreadable[lane] = f"report over {SNAP_MAX_BYTES} bytes"
+                    continue
+                reports[lane] = _decode(data)
         except FileNotFoundError:
             reports[lane] = None
         except (UnicodeDecodeError, OSError) as error:  # one lane's bad report, not the pass
@@ -122,7 +156,7 @@ def load(root: str | os.PathLike[str], *, read: Callable[[Path], str]) -> Snapsh
     if read(conveyor / "lanes.json") != first:
         raise TornSnapshot("lanes.json changed while the snapshot was read")
     return Snapshot(lanes, cast(tuple[dict[str, Any], ...], events), reports, tuple(padded),
-                    unreadable)
+                    unreadable, kept)
 
 
 def chain_index(snap: Snapshot) -> dict[str, list[str]]:

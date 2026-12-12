@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -1040,6 +1041,99 @@ class PassRecordTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (self.root / "build").iterdir()), before)
             self.assertFalse((self.root / "build/n6" / "passes.jsonl").exists())
         each(self, HOSTILE_PATH_PARTS, check)
+
+
+class SnapRunTest(unittest.TestCase):
+    """N6SNAP1: the note carries the hash of the bytes judged; those bytes are kept create-only."""
+    setUp, write, on, judge = ShadowRunTest.setUp, ShadowRunTest.write, ShadowRunTest.on, ShadowRunTest.judge
+
+    def note(self, lane: str) -> str:
+        texts = [json.loads(x)["text"] for x in self.notes.read_text(encoding="utf-8").splitlines()]
+        return next(t for t in texts if t.startswith(f"{lane} "))
+
+    def snap(self, data: bytes) -> Path:
+        return self.root / "build/n6/snap" / f"A-{hashlib.sha256(data).hexdigest()[:16]}.md"
+
+    def test_note_hash_and_snapshot_hold_the_exact_bytes_read(self) -> None:
+        data = f"﻿STATUS: PASS\r\nCOMMIT: {SHA}\r\n".encode()
+        (self.root / "build/reports/A.md").write_bytes(data)
+        self.on()
+        self.assertEqual(self.judge(), 4)
+        sha = hashlib.sha256(data).hexdigest()
+        self.assertIn("A agree: conveyor pass", self.note("A"))
+        self.assertIn(f" [report_sha256={sha}] [origin=live]", self.note("A"))
+        self.assertEqual(self.snap(data).read_bytes(), data)
+
+    def test_report_is_read_once_and_the_first_bytes_are_kept(self) -> None:
+        v1, v2 = f"STATUS: PASS\nCOMMIT: {SHA}\n".encode(), b"STATUS: PASS\nrewritten\n"
+        calls: list[str] = []
+
+        def reader(path: Path) -> bytes:
+            calls.append(path.stem)
+            return v1 if calls.count(path.stem) == 1 else v2
+        self.on()
+        with mock.patch.object(run, "_read_capped", reader):
+            self.judge()
+        self.assertEqual(calls.count("A"), 1)
+        self.assertEqual(self.snap(v1).read_bytes(), v1)
+        self.assertIn(f"[report_sha256={hashlib.sha256(v1).hexdigest()}]", self.note("A"))
+
+    def test_conflicting_snapshot_is_never_overwritten(self) -> None:
+        data = (self.root / "build/reports/A.md").read_bytes()
+        self.snap(data).parent.mkdir(parents=True)
+        self.snap(data).write_bytes(b"other bytes")
+        self.on()
+        self.judge()
+        self.assertEqual(self.snap(data).read_bytes(), b"other bytes")
+        self.assertIn(f"[report_sha256={hashlib.sha256(data).hexdigest()}] [snap=snap_conflict]",
+                      self.note("A"))
+
+    def test_same_bytes_snapshot_is_verified_not_a_conflict(self) -> None:
+        data = (self.root / "build/reports/A.md").read_bytes()
+        self.snap(data).parent.mkdir(parents=True)
+        self.snap(data).write_bytes(data)
+        self.on()
+        self.judge()
+        self.assertNotIn("snap=", self.note("A"))
+        self.assertIn("[report_sha256=", self.note("A"))
+
+    def test_bad_lane_id_gives_snap_bad_id_and_no_file(self) -> None:
+        lanes = {**self.lanes, "A.B": self.lanes["A"]}
+        self.write("build/conveyor/lanes.json", json.dumps(lanes))
+        self.write("build/reports/A.B.md", f"STATUS: PASS\nCOMMIT: {SHA}\n")
+        self.write("build/ledger/usage.json", json.dumps({"by_lane": {k: {"total_tokens": 9} for k in lanes}}))
+        self.on()
+        self.judge()
+        self.assertIn(") [snap=snap_bad_id] [origin=live]", self.note("A.B"))
+        self.assertNotIn("report_sha256", self.note("A.B"))
+        self.assertFalse(any("A.B" in p.name for p in (self.root / "build/n6/snap").iterdir()))
+
+    def test_snap_id_refuses_path_parts_and_reserved_names(self) -> None:
+        # a plain word such as "DATA" is a legal lane id, so only the hostile parts that are not one
+        hostile = tuple(p for p in HOSTILE_PATH_PARTS if not (p.isascii() and p.isalnum()))
+        bad = (*hostile, "CON", "nul", "Com1", "lpt9", "aux", "prn", "", "a" * 65, "-x",
+               "a/b", "a\\b", "C:x", "..", "a.b", None, 5)
+        each(self, bad, lambda lane: self.assertFalse(n6_shadow.snap_id_ok(lane)))
+        each(self, ("A", "N6SNAP1", "lane_1-x", "CONX", "a" * 64),
+             lambda lane: self.assertTrue(n6_shadow.snap_id_ok(lane)))
+        each(self, hostile,
+             lambda lane: self.assertEqual(run._keep(self.root, lane, b"x"), " [snap=snap_bad_id]"))
+        self.assertFalse((self.root / "build/n6").exists())
+
+    def test_oversize_report_keeps_no_copy_and_reads_unknown(self) -> None:
+        path = self.root / "build/reports/A.md"
+        os.truncate(path, n6_shadow.SNAP_MAX_BYTES + 1)  # sparse, C11
+        data = run._read_capped(path)
+        self.assertEqual(len(data), n6_shadow.SNAP_MAX_BYTES + 1)
+        self.assertEqual(run._keep(self.root, "A", data), " [snap=snap_oversize]")
+        self.assertFalse((self.root / "build/n6/snap").exists())
+        snap = n6_shadow.load(self.root, read=lambda p: p.read_text(encoding="utf-8"),
+                              read_bytes=run._read_capped)
+        self.assertIsNone(snap.reports["A"])
+        self.assertTrue(snap.unreadable["A"].startswith("report over "))
+        self.on()
+        self.judge()
+        self.assertFalse(any(p.name.startswith("A-") for p in (self.root / "build/n6").rglob("*.md")))
 
 
 if __name__ == "__main__":

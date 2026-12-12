@@ -23,6 +23,7 @@ Row fields (B1), per source:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -42,7 +43,7 @@ sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
 from jarvis.n6_kpi import SOURCES, KpiError, KpiRow, record, rows as read_rows  # noqa: E402
 from jarvis.n6_root import N6, _check_opened, _guard, _open_dir  # noqa: E402  # pyright: ignore[reportPrivateUsage]
 from jarvis.n6_shadow import BLOCK, Snapshot, TornSnapshot, compare, conveyor_verdict, load  # noqa: E402
-from jarvis.n6_shadow import chain_index  # noqa: E402
+from jarvis.n6_shadow import SNAP_MAX_BYTES, chain_index, snap_id_ok  # noqa: E402
 from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
@@ -163,6 +164,53 @@ def _record_pass(root: Path, *, at: datetime, origin: str, judged: bool, torn_re
         print(f"n6_shadow: pass record refused: {error}", file=sys.stderr)
 
 
+def _read_capped(path: Path) -> bytes:
+    """N6SNAP1: a report's bytes, read once through the N6 path guard, capped at SNAP_MAX_BYTES + 1
+    (one byte over is enough to tell an oversize report)."""
+    target = _guard(path)
+    with target.open("rb") as source:
+        _check_opened(source.fileno(), target)
+        return source.read(SNAP_MAX_BYTES + 1)
+
+
+def _keep(root: Path, lane: str, data: bytes | None) -> str:
+    """N6SNAP1: keep the judged report bytes once at build/n6/snap/<lane>-<sha[:16]>.md (create
+    only) and return the note marker. An existing file is verified by hash and never overwritten;
+    a refusal is one stderr line, never a raise."""
+    if data is None:
+        return ""
+    if not snap_id_ok(lane):
+        return " [snap=snap_bad_id]"
+    if len(data) > SNAP_MAX_BYTES:
+        return " [snap=snap_oversize]"
+    sha = hashlib.sha256(data).hexdigest()
+    mark = f" [report_sha256={sha}]"
+    try:
+        snap_dir = _guard(root / "build" / "n6") / "snap"
+        target = _guard(snap_dir / f"{lane}-{sha[:16]}.md")
+        if target.parent != snap_dir:
+            raise PermissionError(f"N6 snapshot outside build/n6/snap: {target}")
+        anchor = next(p for p in target.parents if p.exists())
+        pin = _open_dir(anchor)
+        try:
+            _check_opened(pin, anchor, directory=True)
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                with target.open("xb") as sink:
+                    _check_opened(sink.fileno(), target)
+                    sink.write(data)
+            except FileExistsError:
+                with target.open("rb") as kept:
+                    _check_opened(kept.fileno(), target)
+                    if hashlib.sha256(kept.read(SNAP_MAX_BYTES + 1)).hexdigest() != sha:
+                        return mark + " [snap=snap_conflict]"
+        finally:
+            os.close(pin)
+    except (OSError, ValueError) as error:  # PermissionError is an OSError
+        print(f"N6 {lane}: snapshot refused: {error}", file=sys.stderr)
+    return mark
+
+
 def judge(root: Path, *, clock: Callable[[], datetime],
           timer: Callable[[], float] = time.perf_counter,
           head: Callable[[str], str | None] | None = None, origin: str = "live",
@@ -218,7 +266,7 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
         tally["torn_retries"] = retry  # rereads actually done before this load
         started = timer()
         try:
-            snap = load(root, read=n6.read)  # once per try: a second load doubled the torn window
+            snap = load(root, read=n6.read, read_bytes=_read_capped)  # once per try: a second load doubled the torn window
             break
         except TornSnapshot:
             now = timer()  # only a tear reads the timer again: the clean path keeps two reads
@@ -273,7 +321,7 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
         values = {"conveyor": (len(asks), tokens, seconds, 0),
                   "n6": (by_n6, 0, took, notes.count(f'"text": "{lane} refused:'))}
         n6.note(f"{lane} {verdict}: conveyor {rec['conveyor']['verdict']} "
-                f"({rec['conveyor']['reason']}); n6 {rec['n6']['verdict']} ({rec['n6']['reason']}) [origin={origin}]")
+                f"({rec['conveyor']['reason']}); n6 {rec['n6']['verdict']} ({rec['n6']['reason']}){_keep(root, lane, snap.raw.get(lane))} [origin={origin}]")
         for source in missing:
             salih, quota, finish, security = values[source]
             row = KpiRow(lane, source, passed[source], defects if passed[source] else 0, salih,
