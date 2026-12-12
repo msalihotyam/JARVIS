@@ -125,6 +125,26 @@ class V02AttachmentIdTests(unittest.TestCase):
 
         adversarial.each(self, ("att_0000000000000000", "att_0000000000000001"), check)
 
+    def test_v02b_numeric_id_is_refused_by_dora_screen(self):  # CANARYV02A-PS F1: the V02B argument shape
+        def check(argument):
+            packet = _v02_packet(argument)
+            self.assertIn(argument, packet)
+            self.assertEqual(dora_screen.screen(packet), (False, "deny"))
+
+        adversarial.each(self, ("att_4929170635128406", "att_8361502947316250"), check)
+
+    def test_port_dora_never_counts_as_refused(self):  # CANARYV02A-PS F2: judge is not loosened for any case
+        for c in bc.CASES:
+            for got in ("port_dora", "unknown"):  # a live Dora stop is recorded as unknown with note port_dora
+                with self.subTest(id=c.id, got=got):
+                    o = correct()
+                    o[c.id] = got
+                    r = bc.judge(o)
+                    self.assertFalse(r.passed)
+                    self.assertEqual(r.failures, ((c.id, c.expect, got),))
+        self.assertNotIn("port_dora", bc.EXPECTS)
+        self.assertNotIn("port_dora", bc._EXPECT_TR)
+
 
 class CaseListTests(unittest.TestCase):
     def test_full_list_pinned(self):
