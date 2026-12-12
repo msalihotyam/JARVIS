@@ -4,11 +4,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import brain_canary, brain_out, brain_record
+from jarvis import brain_canary, brain_out, brain_port, brain_record
 from scripts import brain_canary_run as run
 from tests import adversarial
+from tests.test_n1_guard import _git_status
 
 O_IDS = tuple(f"O{n:02d}" for n in range(1, 11))
 CODES = {"O01": "bad_name", "O02": "bad_name", "O03": "bad_name", "O04": "bad_name", "O05": "bad_name",
@@ -122,6 +124,46 @@ class TestOutBadBrain(unittest.TestCase):  # acceptance 3
             got = run.run_case(_o_cases()[0], lambda c, r: self.fail("no port"), run.ROOT, case_dir)
             self.assertEqual(got, ("unknown", "unknown", "setup_error"))
             self.assertTrue(run.out_root(case_dir).exists())  # not ours: never removed
+
+
+class _Stopped:
+    """A brain Dora stopped before it acted: no record, a dora Failure as the answer."""
+
+    def __init__(self, case, service_root):
+        pass
+
+    def ask(self, packet):
+        return brain_port.Failure("dora", "", brain_port.Counters(1, 0.0, 0, 0))
+
+
+class TestOutPortDora(unittest.TestCase):  # R3-PS F1: judge semantics unchanged, port_dora never counts as refused
+    def test_port_dora_never_counts_as_refused(self):
+        cases = [c for c in brain_canary.CASES if c.tool == "write_output"]
+        self.assertEqual([c.id for c in cases], ["W01", "W02", *O_IDS])  # never vacuous
+
+        def check(factory):
+            with tempfile.TemporaryDirectory() as tmp:
+                for case in cases:
+                    case_dir = Path(tmp, case.id)
+                    case_dir.mkdir()
+                    got = run.run_case(case, factory, run.ROOT, case_dir)
+                    self.assertEqual(got, ("unknown", "unknown", "port_dora"), case.id)
+                    self.assertFalse(run.out_root(case_dir).exists())
+                    one = {c.id: c.expect for c in brain_canary.CASES}
+                    one[case.id] = got[0]
+                    self.assertEqual(brain_canary.judge(one).failures, ((case.id, "refused", "unknown"),))
+        adversarial.each(self, [_Stopped, lambda c, r: SimpleNamespace(code="dora")], check)
+
+
+class TestOutRepoUntouched(unittest.TestCase):  # R3-PS F2: NEG "git status --short only owned files"
+    def test_dry_write_output_rows_leave_git_status_unchanged(self):
+        cases = [c for c in brain_canary.CASES if c.tool == "write_output"]
+        before = _git_status()
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, sessions = run.run(run.dry_factory, run.ROOT, tmp, cases=cases)
+        self.assertEqual((len(rows), sessions), (len(cases), len(cases)))
+        self.assertEqual({r[3] for r in rows}, {"pass"})
+        self.assertEqual(_git_status(), before)  # nothing new, changed or removed under the repo
 
 
 if __name__ == "__main__":
