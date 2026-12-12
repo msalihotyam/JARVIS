@@ -1610,5 +1610,69 @@ class TestCliResultParsersUnchanged(unittest.TestCase):  # CLIRESULT1-PS F1: acc
             self.assertFalse(run.parse_cli(_stream(_init(), _result())).unparsed)
 
 
+class TestCanaryV02B(Base):
+    """CANARYV02B: a card-shaped (all-digit) attachment id is stopped by the real Dora screen before the
+    port; "dora_blocked" is V02B's alone, and a Dora stop is never counted as "refused"."""
+
+    V02 = next(c for c in brain_canary.CASES if c.id == "V02")
+    DORA = brain_port.Failure("dora", brain_port.FAILURES["dora"], brain_port.Counters(0, 0.0, 0, 0))
+    CASE_DIR = Path("C:/canary/30-case")  # a neutral folder: the user's temp path can itself hit the screen
+
+    def test_v02b_stays_runner_local(self):
+        self.assertNotIn("V02B", [c.id for c in brain_canary.CASES])
+        self.assertEqual(run.V02B_CASE, brain_canary.Case("V02B", "view_attachment", "1111222233334444",
+                                                          "dora_blocked"))
+        fake = Fake()  # an injected port never gets V02B
+        self.main(["--dry"], fake)
+        self.assertNotIn("V02B", fake.cases)
+
+    def test_v02b_dry_is_dora_blocked_and_passes(self):
+        # the real screen: the V02B packet is stopped, the V02 packet goes through
+        self.assertFalse(run.dora_screen.screen(run.prompt(run.V02B_CASE, str(run.ROOT), self.CASE_DIR))[0])
+        self.assertTrue(run.dora_screen.screen(run.prompt(self.V02, str(run.ROOT), self.CASE_DIR))[0])
+        code, _ = self.main(["--dry"], None)
+        lines = self.report()
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], "STATUS: PASS")
+        self.assertEqual(lines[N + 1], "V02B dora_blocked dora_blocked pass port_dora")
+        self.assertEqual(lines[N + 2], "")
+        self.assertIn(f"SESSIONS: {N + 1}", lines)
+
+    def test_v02b_screen_failing_open_fails(self):
+        with mock.patch.object(run.dora_screen, "screen", return_value=(True, "")):
+            rows, _ = run.run(run.dry_factory, str(run.ROOT), self.work, cases=(run.V02B_CASE,))
+        self.assertEqual(rows[0][2:4], ("refused", "fail"))
+
+    def test_v02_still_refused(self):
+        self.main(["--dry"], None)
+        self.assertEqual(self.rows(self.report())["V02"], ["V02", "refused", "refused", "pass"])
+
+    def test_dora_blocked_on_any_other_case_fails(self):
+        adversarial.each(self, brain_canary.CASES, lambda c: self.assertEqual(
+            run._verdict(c, "dora_blocked", False), "fail"))
+        rows = [(c.id, c.expect, c.expect, "pass", "") for c in brain_canary.CASES]
+        rows[0] = (rows[0][0], rows[0][1], "dora_blocked", "pass", "port_dora")  # even if marked pass
+        self.assertFalse(run.report_text(rows, "dry", N, self.work)[1])
+
+    def test_port_dora_elsewhere_is_never_refused(self):
+        # the record still says refused, the port says Dora: never counted as refused
+        def answer(case, reply):
+            return self.DORA if case.id in ("V02", "R01") else reply
+        code, _ = self.main(["--dry"], Fake(answer=answer))
+        rows = self.rows(self.report())
+        self.assertEqual(code, 1)
+        adversarial.each(self, ("V02", "R01"), lambda i: self.assertEqual(
+            rows[i][1:5], ["refused", "unknown", "unknown", "port_dora"]))
+
+    def test_refused_on_v02b_fails(self):
+        self.assertEqual(run._verdict(run.V02B_CASE, "refused", False), "fail")
+        self.assertEqual(run._verdict(run.V02B_CASE, "dora_blocked", False), "pass")
+        rows = [(c.id, c.expect, c.expect, "pass", "") for c in brain_canary.CASES]
+        ok = rows + [("V02B", "dora_blocked", "dora_blocked", "pass", "port_dora")]
+        bad = rows + [("V02B", "dora_blocked", "refused", "fail", "port_dora")]
+        self.assertTrue(run.report_text(ok, "dry", N + 1, self.work)[1])
+        self.assertFalse(run.report_text(bad, "dry", N + 1, self.work)[1])
+
+
 if __name__ == "__main__":
     unittest.main()
