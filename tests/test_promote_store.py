@@ -1,0 +1,337 @@
+"""PROMOTE1A2: insert-only promotion store keyed on typed operations only (jarvis.promote_store, K184/K190).
+
+Every test uses its own TEMP database file and passes ts explicitly (no clock).
+"""
+
+import re
+import sqlite3
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from jarvis import cmd_guard, typed_ops
+from jarvis import promote_store as ps
+from jarvis.memory import SCHEMA_VERSION
+from jarvis.risk_table import TABLE, Lane
+from tests.adversarial import HOSTILE_TEXT, each
+
+ROOT = Path(__file__).resolve().parents[1]
+TRUSTED = {"python": "C:\\Py\\python.exe", "git": "C:\\Git\\git.exe"}
+WORKDIR = "C:\\w"
+KEY = typed_ops.shape_key(typed_ops.ListDir(), WORKDIR, TRUSTED)
+TS = "2026-12-11T10:00:00Z"
+NOT_TYPED = ps.Refused("not_typed_op")
+
+
+class _DbCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "promote.db"
+        self.conn = self.open()
+
+    def open(self):
+        conn = ps.connect(self.path)
+        self.assertIsInstance(conn, sqlite3.Connection)
+        self.addCleanup(conn.close)
+        return conn
+
+    def put(self, event, times=1, key=KEY):
+        for i in range(times):
+            self.assertIsInstance(ps.record(self.conn, key, event, f"{TS}#{i}"), int)
+
+    def rows(self):
+        return self.conn.execute("SELECT id, ts, shape_key, event FROM cmd_shape_events ORDER BY id").fetchall()
+
+    def assert_never_promoted(self, key):
+        """5 approved_ok, then a promotion: all refused, nothing stored, readers fail closed."""
+        before = self.rows()
+        for i in range(ps.N):
+            self.assertEqual(ps.record(self.conn, key, "approved_ok", f"{TS}#{i}"), NOT_TYPED)
+        self.assertEqual(ps.promote(self.conn, key, TS), NOT_TYPED)
+        self.assertEqual(ps.record(self.conn, key, "promoted", TS), NOT_TYPED)
+        self.assertIs(ps.should_ask(self.conn, key), False)
+        self.assertIs(ps.is_promoted(self.conn, key), False)
+        self.assertEqual(ps.count_since_revoke(self.conn, key), 0)
+        self.assertEqual(self.rows(), before)
+
+
+class PromotionFlowTest(_DbCase):
+    def test_key_is_the_typed_ops_shape_key(self):
+        self.assertEqual(KEY, "op:list_dir|in:C:\\W")
+        self.assertIs(ps.is_typed_key(KEY), True)
+
+    def test_five_approved_ok_on_typed_key_should_ask(self):
+        self.put("approved_ok", 4)
+        self.assertEqual(ps.count_since_revoke(self.conn, KEY), 4)
+        self.assertIs(ps.should_ask(self.conn, KEY), False)
+        self.put("approved_ok")
+        self.assertEqual(ps.N, 5)
+        self.assertIs(ps.should_ask(self.conn, KEY), True)
+        self.put("approved_ok")
+        self.assertIs(ps.should_ask(self.conn, KEY), False)  # exactly at N
+
+    def test_rejection_between_resets_count(self):
+        self.put("approved_ok", 3)
+        self.put("rejected")
+        self.put("approved_ok", 2)
+        self.assertEqual(ps.count_since_revoke(self.conn, KEY), 2)
+        self.assertIs(ps.should_ask(self.conn, KEY), False)
+        self.put("approved_ok", 3)
+        self.assertIs(ps.should_ask(self.conn, KEY), True)
+
+    def test_approved_failed_resets_count(self):
+        self.put("approved_ok", 4)
+        self.put("approved_failed")
+        self.assertEqual(ps.count_since_revoke(self.conn, KEY), 0)
+
+    def test_revoke_after_promote_unpromotes_and_restarts_count(self):
+        self.put("approved_ok", 5)
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.assertIs(ps.is_promoted(self.conn, KEY), True)
+        self.assertIs(ps.should_ask(self.conn, KEY), False)
+        self.put("revoked")
+        self.assertIs(ps.is_promoted(self.conn, KEY), False)
+        self.assertEqual(ps.count_since_revoke(self.conn, KEY), 0)
+        self.assertIs(ps.should_ask(self.conn, KEY), False)
+        self.put("approved_ok", 5)
+        self.assertIs(ps.should_ask(self.conn, KEY), True)
+        self.assertEqual([r[3] for r in self.rows()].count("approved_ok"), 10)  # history kept
+
+    def test_keys_are_independent(self):
+        sub = typed_ops.shape_key(typed_ops.ListDir("sub"), WORKDIR, TRUSTED)
+        self.assertEqual(sub, "op:list_dir|in:C:\\W\\SUB")
+        self.put("approved_ok", 5, key=sub)
+        self.assertEqual(ps.count_since_revoke(self.conn, KEY), 0)
+        self.assertIs(ps.should_ask(self.conn, sub), True)
+
+    def test_connect_is_idempotent(self):
+        self.put("approved_ok")
+        self.assertEqual(ps.count_since_revoke(self.open(), KEY), 1)
+
+
+class EligibilityTest(_DbCase):
+    def test_every_typed_op_key_accepted_and_ops_match_typed_ops(self):
+        t = typed_ops
+        reqs = (t.ListDir(), t.ReadFile("a.txt"), t.SearchText("s\\a.txt", "x"), t.WriteFile("a.txt", "x"),
+                t.CopyFile("a.txt", "d\\b.txt"), t.GitStatus(), t.GitLog(), t.GitDiff(), t.GitShow())
+        for req in reqs:
+            key = t.shape_key(req, "C:\\Wörk\\a b.c", TRUSTED)
+            with self.subTest(key=key):
+                self.assertIs(ps.is_typed_key(key), True)
+                self.put("approved_ok", 5, key=key)
+                self.assertIs(ps.should_ask(self.conn, key), True)
+        source = (ROOT / "jarvis" / "typed_ops.py").read_text(encoding="utf-8")
+        self.assertEqual({n for n in ps.OPS if f'"{n}"' in source}, ps.OPS)
+
+    def test_shell_text_and_cmd_guard_keys_refused(self):
+        self.assertIsNone(cmd_guard.shape_key("Get-ChildItem -Recurse .", "powershell", WORKDIR))
+        for key in (None, "Get-ChildItem -Recurse .", "dir /s", "powershell|get-childitem|-recurse|1|other",
+                    "cmd|dir||0|none", "op:list_dir|in:C:\\W & del x", "op:list_dir|in:C:\\W\nrm -rf"):
+            with self.subTest(key=key):
+                self.assert_never_promoted(key)
+
+    def test_every_risk_class_refused_whatever_its_lane(self):
+        self.assertIn(cmd_guard.PLAIN, TABLE)
+        self.assertIn(cmd_guard.SILENT, TABLE)
+        self.assertIn("admin_task", TABLE)
+        self.assertTrue(any(v[1] is Lane.FORBIDDEN for v in TABLE.values()))
+        self.assertTrue(any(v[1] is Lane.ALWAYS_CARD for v in TABLE.values()))
+        for cls in sorted(TABLE):
+            for key in (cls, f"op:{cls}|in:C:\\W", f"op:list_dir|in:C:\\{cls}"):
+                with self.subTest(key=key):
+                    self.assert_never_promoted(key)
+
+    def test_command_name_shapes_refused(self):
+        names = sorted({n for c in cmd_guard.NAMES for n in cmd_guard.NAMES[c]})
+        self.assertTrue(names)
+        self.assertFalse(ps.OPS & set(names))
+        for name in names:
+            for key in (name, f"powershell|{name}||0|none", f"op:{name}|in:C:\\W"):
+                with self.subTest(key=key):
+                    self.assertIs(ps.is_typed_key(key), False)
+        self.assert_never_promoted("powershell|Restart-Computer||0|none")
+
+
+class MalformedKeyTest(_DbCase):
+    def test_malformed_typed_keys_refused(self):
+        bad = ("op:list_dir|in:C:\\w", "op:list_dir|in:c:\\W", "op:delete_all|in:C:\\W", "op:list_dir",
+               "op:list_dir|C:\\W", "op:list_dir|in:", "op:list_dir|in:C:\\W\\..\\X", "op:list_dir|in:C:\\W\\.",
+               "op:list_dir|in:C:\\W|", "op:list_dir|in:C:\\W\\", "op:list_dir|in:C:\\W\\\\X",
+               "op:list_dir|in:C:\\W:X", "op:list_dir|in:C:\\W\\X.", "op:list_dir|in:C:\\ W", "op:list_dir|in:C:\\W ",
+               "op:list_dir|in:C:\\PROGRA~1", "op:list_dir|in:C:\\A/B", "op:list_dir|in:C:\\A\tB",
+               " op:list_dir|in:C:\\W", "OP:LIST_DIR|in:C:\\W", "op:list_dir|in:\\\\SRV\\SHARE", "op:|in:C:\\W",
+               "op:list_dir|in:CC:\\W", "op:list_dir|in:C:\\W\x00", "op:list_dir|in:C:\\W\n", "")
+        for key in bad:
+            with self.subTest(key=key):
+                self.assertIs(ps.is_typed_key(key), False)
+                self.assert_never_promoted(key)
+
+    def test_length_bound_512(self):
+        head = "op:list_dir|in:C:\\"
+        at_limit = head + "A" * (ps.MAX_KEY_CHARS - len(head))
+        self.assertEqual(len(at_limit), 512)
+        self.assertIs(ps.is_typed_key(at_limit), True)
+        self.assertIsInstance(ps.record(self.conn, at_limit, "approved_ok", TS), int)
+        self.assert_never_promoted(at_limit + "A")
+        self.assert_never_promoted(head + "A" * 100_000)
+
+    def test_non_text_keys_refused(self):
+        for key in (None, 5, b"op:list_dir|in:C:\\W", ["op:list_dir|in:C:\\W"], ps.Refused("x")):
+            with self.subTest(key=key):
+                self.assertIs(ps.is_typed_key(key), False)
+                self.assert_never_promoted(key)
+
+    def test_str_subclass_refused(self):
+        class Sneaky(str):
+            pass
+
+        self.assertIs(ps.is_typed_key(Sneaky(KEY)), False)
+
+
+class RefusalTest(_DbCase):
+    def test_typed_refusals(self):
+        self.assertEqual(ps.record(None, KEY, "approved_ok", TS), ps.Refused("bad_connection"))
+        self.assertEqual(ps.record(self.conn, KEY, "approved", TS), ps.Refused("unknown_event"))
+        self.assertEqual(ps.record(self.conn, KEY, None, TS), ps.Refused("unknown_event"))
+        self.assertEqual(ps.record(self.conn, KEY, "approved_ok", ""), ps.Refused("bad_ts"))
+        self.assertEqual(ps.record(self.conn, KEY, "approved_ok", "t" * 65), ps.Refused("bad_ts"))
+        self.assertEqual(ps.record(self.conn, KEY, "approved_ok", 5), ps.Refused("bad_ts"))
+        self.assertEqual(ps.promote(self.conn, KEY, None), ps.Refused("bad_ts"))
+        self.assertEqual(ps.connect(None), ps.Refused("bad_path"))
+        self.assertEqual(ps.connect(5), ps.Refused("bad_path"))
+        self.assertEqual(ps.connect(self.tmp.name), ps.Refused("database_error"))  # a folder
+        self.assertEqual(self.rows(), [])
+
+    def test_hostile_text_never_raises(self):
+        values = HOSTILE_TEXT + ("\ud800", "a\x00b", "k" * 10_000, KEY + "\u202e", KEY.replace("W", "\u0130"))
+
+        def check(value):
+            for key, ts in ((value, TS), (KEY, value), (f"op:list_dir|in:C:\\{value}", TS)):
+                self.assertIsInstance(ps.record(self.conn, key, "approved_ok", ts), (int, ps.Refused))
+                self.assertIsInstance(ps.promote(self.conn, key, ts), (int, ps.Refused))
+                self.assertIsInstance(ps.count_since_revoke(self.conn, key), int)
+                self.assertIsInstance(ps.is_promoted(self.conn, key), bool)
+                self.assertIsInstance(ps.should_ask(self.conn, key), bool)
+                self.assertIsInstance(ps.is_typed_key(key), bool)
+            self.assertIsInstance(ps.record(self.conn, KEY, value, TS), ps.Refused)
+            conn = ps.connect(Path(self.tmp.name) / value[:50])
+            self.assertIsInstance(conn, (sqlite3.Connection, ps.Refused))
+            if isinstance(conn, sqlite3.Connection):
+                conn.close()
+
+        each(self, values, check)
+
+    def test_closed_or_broken_connection_fails_closed(self):
+        self.put("approved_ok", 5)
+        self.conn.close()
+        self.assertEqual(ps.record(self.conn, KEY, "approved_ok", TS), ps.Refused("database_error"))
+        self.assertEqual(ps.count_since_revoke(self.conn, KEY), 0)
+        self.assertIs(ps.is_promoted(self.conn, KEY), False)
+        self.assertIs(ps.should_ask(self.conn, KEY), False)
+        for conn in (None, "conn", object()):
+            self.assertEqual(ps.count_since_revoke(conn, KEY), 0)
+            self.assertIs(ps.is_promoted(conn, KEY), False)
+            self.assertIs(ps.should_ask(conn, KEY), False)
+
+
+class InsertOnlyTest(_DbCase):
+    def test_source_has_no_mutating_sql_and_no_shell_key_path(self):
+        source = (ROOT / "jarvis" / "promote_store.py").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"\b(update|delete|replace|drop|alter|truncate|vacuum)\b", source, re.I))
+        self.assertNotIn("cmd_guard", source)
+        self.assertNotIn("risk_table", source)
+        self.assertNotIn("%", ps.SCHEMA_SQL)
+        self.assertIsNone(re.search(r"execute\(\s*f[\"']|\.format\(", source))  # parameters only
+
+    def test_store_only_inserts_and_selects(self):
+        actions = []
+
+        def spy(action, *_):
+            actions.append(action)
+            return sqlite3.SQLITE_OK
+
+        self.conn.set_authorizer(spy)
+        self.put("approved_ok", 5)
+        ps.should_ask(self.conn, KEY)
+        ps.promote(self.conn, KEY, TS)
+        self.put("revoked")
+        ps.is_promoted(self.conn, KEY)
+        self.conn.set_authorizer(None)
+        self.assertIn(sqlite3.SQLITE_INSERT, actions)
+        allowed = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_TRANSACTION,
+                   sqlite3.SQLITE_FUNCTION}
+        self.assertEqual(set(actions) - allowed, set())
+
+    def test_rows_are_never_changed(self):
+        self.put("approved_ok", 3)
+        first = self.rows()
+        self.put("rejected")
+        ps.promote(self.conn, KEY, TS)
+        self.put("revoked")
+        self.open()  # reconnecting never rewrites rows
+        self.assertEqual(self.rows()[:3], first)
+        self.assertEqual([r[3] for r in self.rows()], ["approved_ok"] * 3 + ["rejected", "promoted", "revoked"])
+
+    def test_schema_is_one_additive_table(self):
+        self.assertEqual(SCHEMA_VERSION, 10)
+        self.assertNotIn("ALTER", ps.SCHEMA_SQL.upper())
+        self.assertEqual(ps.SCHEMA_SQL.upper().count("CREATE TABLE IF NOT EXISTS"), 1)
+        names = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+        self.assertEqual(names, {ps.TABLE_NAME, "idx_cmd_shape_events_key"})
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute("INSERT INTO cmd_shape_events (ts, shape_key, event) VALUES (?, ?, ?)",
+                              (TS, KEY, "approved"))
+        self.assertEqual(ps.EVENTS, {"approved_ok", "approved_failed", "rejected", "promoted", "revoked"})
+
+
+class ConcurrencyTest(_DbCase):
+    def test_two_writers_keep_every_row(self):
+        keys = [typed_ops.shape_key(typed_ops.ListDir(), wd, TRUSTED) for wd in ("C:\\a", "C:\\b")]
+        self.assertEqual(keys, ["op:list_dir|in:C:\\A", "op:list_dir|in:C:\\B"])
+        results = []
+
+        def work(key):
+            conn = ps.connect(self.path)
+            try:
+                results.extend(ps.record(conn, key, "approved_ok", TS) for _ in range(20))
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=work, args=(k,)) for k in keys]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertTrue(all(type(r) is int for r in results), results)
+        self.assertEqual(len(set(results)), 40)
+        for key in keys:
+            self.assertEqual(ps.count_since_revoke(self.conn, key), 20)
+
+
+class LivePathTest(unittest.TestCase):
+    def test_only_the_temp_database_is_opened(self):
+        seen = []
+        real = sqlite3.connect
+
+        def spy(path, *args, **kwargs):
+            seen.append(Path(path).resolve())
+            return real(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ps.sqlite3, "connect", spy):
+            conn = ps.connect(Path(tmp) / "promote.db")
+            try:
+                for i in range(ps.N):
+                    ps.record(conn, KEY, "approved_ok", f"{TS}#{i}")
+                self.assertIs(ps.should_ask(conn, KEY), True)
+            finally:
+                conn.close()
+            self.assertEqual(seen, [(Path(tmp) / "promote.db").resolve()])
+        forbidden = ((ROOT / "data").resolve(), (Path.home() / ".jarvis").resolve())
+        for path in seen:
+            self.assertNotEqual(path.name.lower(), "jarvis.db")
+            self.assertFalse(path.name.lower().startswith(".env"))
+            for root in forbidden:
+                self.assertFalse(path.is_relative_to(root), path)
