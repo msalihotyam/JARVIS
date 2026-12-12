@@ -17,7 +17,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Protocol
 
-KINDS = ("brain_turn", "speech", "dictation", "phone_media", "send_to_phone", "conveyor_slice")
+KINDS = ("brain_turn", "speech", "dictation", "phone_media", "send_to_phone", "conveyor_slice", "work_run")
 STATES = ("running", "scheduled", "done", "failed", "stopping", "stopped", "stop_failed", "unknown_outcome")
 UNKNOWN_OUTCOME = "unknown_outcome"  # UNKVIS2R2: startup recovery only (make_unknown_outcome), never stoppable
 ENDED_STATES = frozenset({"done", "failed", "stopped", UNKNOWN_OUTCOME})  # stop_failed: the stop failed, the job still runs
