@@ -194,3 +194,14 @@ class FailWordsTests(unittest.TestCase):
         adversarial.each(self, ["meşgul ", "MEŞGUL", *port.FAIL_WORDS, "no_such_code", *adversarial.HOSTILE_TEXT,
                                 *(v for v in adversarial.HOSTILE_NUMBERS if type(v) is str)],
                          refused)
+
+    def test_f2_decorated_state_only_on_brain_turn_rows(self):  # FAILVIS1RFIX F2
+        def pane(kind, state):
+            item = {"id": "t1", "kind": kind, "title": "İş", "state": state, "stoppable": False, "parent": None}
+            return {"skipped": 0, "running": [], "done": [item]}
+        decorated = sorted(port.FAIL_STATE_PREFIX + w for w in {*port.FAIL_WORDS.values(), port.UNKNOWN_FAIL_WORD})
+        adversarial.each(self, decorated, lambda s: self.assertTrue(port.is_canonical_jobs(pane("brain_turn", s))))
+        kinds = ["speech", "brain", "brain_turn ", "Brain_turn", "brain_turn\x00", "x" * 32]
+        adversarial.each(self, [(k, s) for k in kinds for s in decorated],
+                         lambda ks: self.assertFalse(port.is_canonical_jobs(pane(*ks))))
+        adversarial.each(self, kinds, lambda k: self.assertTrue(port.is_canonical_jobs(pane(k, "başarısız"))))

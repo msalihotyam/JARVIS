@@ -294,17 +294,20 @@ class BoardWordTest(ShowHost):
             while not stop.is_set():
                 jobs = self.host._service.view(port.LOCAL_DEVICE).jobs or {}
                 seen.extend(i["state"] for i in jobs.get("done", ()))
-        reader = threading.Thread(target=read)
+        reader = threading.Thread(target=read, daemon=True)
         reader.start()
-        sends = [threading.Thread(target=self.send, args=pair) for pair in pairs]
-        for t in sends:
-            t.start()
-        for t in sends:
-            t.join(10)
-        self.wait([q for _s, q in pairs])
-        self.settle([q for _s, q in pairs])
-        stop.set()
-        reader.join(10)
+        try:  # FAILVIS1RFIX F3: a failed wait/settle still stops and joins the reader
+            sends = [threading.Thread(target=self.send, args=pair) for pair in pairs]
+            for t in sends:
+                t.start()
+            for t in sends:
+                t.join(10)
+            self.wait([q for _s, q in pairs])
+            self.settle([q for _s, q in pairs])
+        finally:
+            stop.set()
+            reader.join(10)
+        self.assertFalse(reader.is_alive())
         self.assertTrue(port.is_canonical_jobs(self.host._service.view(port.LOCAL_DEVICE).jobs))
         self.assertLessEqual(set(seen), port._JOB_STATES)  # every read is a canonical board state
         for board in self.boards():
