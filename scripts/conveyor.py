@@ -1879,7 +1879,9 @@ def chain_findings(text):
     ponytail: a prose finding, a numbered "1. F1: x" or a homoglyph severity passes; the orchestrator's key 1 is the check."""
     return text is None or any(CHAIN_FINDING_RE.match(x) for x in text.splitlines())
 
-CHAIN_GRAVE_RE = re.compile(r"(?i)\b(blocker|blocking|major|critical|high|medium|severe|serious|fatal|data loss|p[0-2])\b")
+# STUCKFIX1FIX F1: plurals, "MAJOR_" and "data-loss" count; an underscore is a word edge here
+CHAIN_GRAVE_RE = re.compile(r"(?i)(?<![a-z0-9])(blocker|blocking|major|critical|high|medium|severe|serious|fatal"
+                            r"|data[\s_-]*loss|p[0-2])s?(?![a-z0-9])")
 
 def chain_strict(tier, files):
     """U1RULE1 (Salih 11-22), U1RULE2B (Salih 12-03, T2 too): any finding stops the chain unless the slice
@@ -1889,13 +1891,102 @@ def chain_strict(tier, files):
         protected_path(p) or p.replace("\\", "/").lower() in PROTECTED_FILES or SKIPLIST_RE.search(p)
         or any(d in p.replace("\\", "/").lower() for d in GRANT_DENY) for p in files)
 
+def chain_ctrl(x):
+    """STUCKFIX1FIX F5: a C0 control character or DEL (NUL included) - never written to POLISH.md."""
+    return any(ord(c) < 32 or ord(c) == 127 for c in x)
+
+
+def chain_link(st):
+    """STUCKFIX1FIX F7: a symlink or any Windows reparse point (a junction included)."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
 def chain_minor_only(text):
     """U1RULE1: the report's finding lines when every one is "F<n> MINOR|NIT" (case-sensitive), the
     report has no non-ASCII letter and names no graver severity; else None (the strict gate decides)."""
     fl = [x.strip() for x in (text or "").splitlines() if CHAIN_FINDING_RE.match(x)]
     ok = (fl and all((m := AUTOFIX_F_RE.match(x)) and m.group(1) in ("MINOR", "NIT") for x in fl)
-          and not any(c.isalpha() and not c.isascii() for c in text) and not CHAIN_GRAVE_RE.search(text))
+          and not any(c.isalpha() and not c.isascii() for c in text) and not CHAIN_GRAVE_RE.search(text)
+          and not any(chain_ctrl(x) for x in fl))  # STUCKFIX1FIX F5
     return fl if ok else None
+
+POLISH_READ_MAX = 8 << 20  # STUCKFIX1: POLISH.md is the orchestrator's file; a bigger one is refused unread
+CHAIN_PATH_TOKEN_RE = re.compile(r"[^\s`'\"()\[\]{},;<>]+")
+
+
+CHAIN_LOC_EXT_RE = re.compile(r"(?i)\.(?:py|pyw|ps1|psm1|md|json|jsonl|toml|ya?ml|txt|cfg|ini|js|ts|qml|sh|bat|cmd|sql"
+                              r"|db|sqlite3?|env|pem|key|lock)$")
+CHAIN_LOC_NUM_RE = re.compile(r"(?i)L?\d+(?:-L?\d+)?")
+# no comma: "No, major issues remain." is not a negation
+CHAIN_NEG_RE = re.compile(r"(?i)(?:[-*]\s*)?no\s+(?:(?:blockers?|blocking|major|critical|high|medium|severe|serious"
+                          r"|fatal|p[0-2]|or|and|nor)[\s/]+)*(?:severity[\s/]+)?(?:issues?|findings?|problems?|defects?"
+                          r"|bugs?)(?:\s+(?:found|remain|remaining|identified|detected|open|left))?\s*\.?")
+# STUCKFIX1FIX F3/F12: the name word of every api_lane_policy.STRICT row (conveyor, n6_gate, workers, key, ...)
+CHAIN_STRICT_WORDS = tuple({[s for s in p.replace("\\.", ".").replace(".*", "").split("/") if s][-1].removesuffix(".py")
+                            for p in api_lane_policy.STRICT})
+
+
+def chain_loc_strict(line, files=()):
+    """STUCKFIX1FIX F2/F3/F4/F12: True when a path token of a finding line names an api_lane_policy STRICT file.
+    "#L3", ":3", ":3-5" and ":L3" anchors are dropped, every trailing part of a path is checked, and a bare
+    file name is resolved against the slice files (no match or several = True). A token over 512 characters is
+    True. Never raises: any error is True (fail closed)."""
+    try:
+        names = [f.replace("\\", "/") for f in files or () if isinstance(f, str)]
+        low = line.lower()
+        # fail closed on any spelling (emphasis, module dots, no extension, odd anchors): a STRICT name word or
+        # the stem of a STRICT slice file anywhere in the line refuses. shortcut: over-refuses prose that
+        # merely says "key" or "conveyor"; a refusal is today's behaviour
+        if any(w in low for w in CHAIN_STRICT_WORDS) or any(
+                (stem := f.rsplit("/", 1)[-1].split(".")[0].lower()) and stem in low
+                for f in names if api_lane_policy.strict(f)):
+            return True
+        for tok in CHAIN_PATH_TOKEN_RE.findall(line):
+            if len(tok) > 512 or tok.count("/") > 16:  # F4: bounded, and the strip below is one pass
+                return True
+            parts = tok.strip("*~!?").split("#", 1)[0].rstrip(".:").split(":")
+            while len(parts) > 1 and CHAIN_LOC_NUM_RE.fullmatch(parts[-1]):
+                parts.pop()
+            p = ":".join(parts).rstrip(".:").replace("\\", "/")
+            if "/" in p:
+                segs = p.split("/")
+                if any(api_lane_policy.strict("/".join(segs[i:])) for i in range(len(segs)) if segs[i]):
+                    return True
+            elif CHAIN_LOC_EXT_RE.search(p):
+                # shortcut: a bare name resolves only against the slice files, a name outside them is refused
+                hit = [f for f in names if f.rsplit("/", 1)[-1].lower() == p.lower()]
+                if len(hit) != 1 or api_lane_policy.strict(hit[0]) or api_lane_policy.strict(p):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
+def chain_polish_auto(text, files=()):
+    """STUCKFIX1: the finding lines of a "STATUS: PASS" review whose every finding line is "F<n> MINOR|NIT"
+    (case-sensitive), ASCII-only without control characters, names no graver severity and points at no
+    api_lane_policy STRICT path (chain_loc_strict, bare names resolved against files); else None.
+    STUCKFIX1FIX F1: a graver severity on any other line refuses too, unless the line is a negated "No ..."
+    line such as "No BLOCKER or MAJOR issue found.". A report over REPORT_PIN_MAX is refused. Never raises."""
+    try:
+        if (not isinstance(text, str) or len(text) > REPORT_PIN_MAX
+                or chain_labelled(text, "STATUS:") != ["STATUS: PASS"]):
+            return None
+        if any(CHAIN_GRAVE_RE.search(y) and not CHAIN_NEG_RE.fullmatch(y.strip()) for y in text.splitlines()):
+            return None
+        # a homoglyph, combining mark, invisible or fullwidth digit anywhere could hide a grave word
+        if not text.isascii() and any(not c.isascii() and (unicodedata.category(c)[0] in "LMNC"
+                                                           or unicodedata.category(c) in ("Zl", "Zp")) for c in text):
+            return None
+        fl = [x.strip() for x in text.splitlines() if CHAIN_FINDING_RE.match(x)]
+        for x in fl:
+            m = AUTOFIX_F_RE.match(x)
+            if (not m or m.group(1) not in ("MINOR", "NIT") or not x.isascii() or chain_ctrl(x)
+                    or chain_loc_strict(x, files)):
+                return None
+        return fl or None
+    except Exception:
+        return None
 
 def chain_codex_ran(text):
     """CONVCHAIN1FIXD: a CDX report has one exact marker, no other CODEX RUN: line and neither refusal phrase.
@@ -7136,6 +7227,50 @@ class Conveyor:
         except (OSError, ValueError):
             return False
 
+    def chain_stack_rebase(self, s, src, sha, key, lanes, ap):
+        """STUCKFIX1: a stack-order refusal at a review step opens REBASEGATE1's one "<SRC>RB" lane through
+        rebase_member as it is (a second bounce pages, no third lane). Returns a suffix for today's refusal,
+        which stays a refusal; "" when no lane could be asked for. Never raises."""
+        try:
+            rc, om = self.cmd(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])  # as chain_verify reads it
+            om = om.strip() if rc == 0 and isinstance(om, str) else ""
+            stack = s.get("stack")
+            if not SHA_RE.fullmatch(om) or not isinstance(stack, list):
+                return ""
+            m = {"src": src, "sha": sha, "key": key, "picks": [*stack, sha],
+                 "files": [f for f in s.get("files") or [] if isinstance(f, str)]}
+            mods, run = self.run_modules([p for p in (s.get("prompt"), f"build/conveyor/prompts/{src}.md",
+                                                      f"build/reports/{src}.md") if isinstance(p, str)])
+            kind = self.rebase_member(m, om, self.train_stale(m, om, mods), run, lanes, ap)
+            return f" (STUCKFIX1: {kind})" if kind in ("rebase_queued", "rebase_bounce", "rebase_exists") else ""
+        except Exception:
+            return ""
+
+    def chain_short_sha(self, text):
+        """STUCKFIX1: the full sha of a report's unique 7-39 hex COMMIT prefix, else None (today's refusal).
+        STUCKFIX1FIX F9: the prefix must name exactly one object (rev-parse --disambiguate, independent of
+        refs); a git error other than rc 0/1/128 raises RuntimeError and a timeout/OSError propagates, so
+        the caller defers the step to the next pass instead of refusing."""
+        try:
+            tok = chain_commit_token(text)
+        except Exception:
+            return None
+        if not (isinstance(tok, str) and re.fullmatch(r"[0-9a-f]{7,39}", tok)):
+            return None
+        # STUCKFIX1FIX F8: exactly one COMMIT line in any case and across every Unicode line break
+        if sum(1 for y in text.splitlines() if re.match(r"(?i)\s*commit\s*:", y)) != 1:
+            return None
+        rc, out = self.cmd([*GIT_PIN, "rev-parse", "--verify", "--quiet", f"{tok}^{{commit}}"])
+        if rc not in (0, 1, 128):
+            raise RuntimeError(f"git rev-parse {tok} rc {rc}")
+        full = out.strip() if rc == 0 and isinstance(out, str) else ""
+        if not (SHA_RE.fullmatch(full) and full.startswith(tok)):
+            return None
+        rc, out = self.cmd([*GIT_PIN, "rev-parse", f"--disambiguate={tok}"])
+        if rc not in (0, 1, 128):
+            raise RuntimeError(f"git rev-parse --disambiguate={tok} rc {rc}")
+        return full if rc == 0 and isinstance(out, str) and out.split() == [full] else None
+
     def chain_verify(self, s, ln, sha):
         """(origin/main, files sha^..sha changes outside build/reports) or (None, why refused);
         RuntimeError when git cannot answer now (chain_walk retries next pass).
@@ -7219,10 +7354,18 @@ class Conveyor:
             return "an INT, CLREV, CDX or AFX lane is never chained"
         src_text = chain_report(ln)  # CONVCHAIN1FIXC: one read per report, so a racing writer cannot split the checks
         sha = chain_commit(src_text)
+        short = None if sha else self.chain_short_sha(src_text)  # STUCKFIX1: a unique 7-39 hex prefix
+        if short:
+            short, sha = chain_commit_token(src_text), short
         if not sha:
             return 'report needs exactly one "COMMIT: <40 hex>" line'
         key = f"{src}@{sha}"
         chain = ap.get("chain", {})
+        if short and key not in chain:  # once, before the first step is recorded; the report is never rewritten
+            try:
+                self.event("chain_sha_resolved", src=src, short=short, sha=sha)
+            except Exception:  # fail closed: today's refusal
+                return 'report needs exactly one "COMMIT: <40 hex>" line'
         rec = chain.get(key)
         tk = rec.get("tekinc") if isinstance(rec, dict) else None  # TEKINC1: the recorded plan outlives the switch
         if tk is not None and not (isinstance(tk, dict) and isinstance(tk.get("reviewer"), str)
@@ -7249,6 +7392,7 @@ class Conveyor:
             if why:
                 return f"checklist: {why}"
         polish = []  # U1RULE1/U1RULE2B: (step, MINOR/NIT line) of a T1/T2 chain, checked against its files below
+        autos = []  # STUCKFIX1: the same for a PASS review whose prose names a graver severity
         for d in [] if post else done:  # every earlier step, so the INT stands on all of its reviews
             prev = lanes.get(d)
             if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
@@ -7256,11 +7400,17 @@ class Conveyor:
             if prev.get("status") != "PASS":
                 return f"{d} did not PASS naming {sha[:7]}"
             text = chain_report(prev)
-            if not chain_review_pass(text) or chain_labelled(text, "COMMIT:") != [f"COMMIT: {sha}"]:
+            if not chain_review_pass(text) or (chain_labelled(text, "COMMIT:") != [f"COMMIT: {sha}"]
+                                               and self.chain_short_sha(text) != sha):  # STUCKFIX1FIX F8
                 return f"{d} did not PASS naming {sha[:7]}"
             minor = chain_minor_only(text) if s.get("tier") in ("T1", "T2") else None
+            auto = None
+            if not minor and s.get("tier") in ("T1", "T2") and d.startswith(("CLREV-", "CDX-")):
+                auto = chain_polish_auto(text, s.get("files") or ()) if chain_findings(text) else None  # STUCKFIX1
             if minor:
                 polish += [(d, x) for x in minor]
+            elif auto:
+                autos += [(d, x) for x in auto]
             elif chain_findings(text):
                 return f"{d} report has a finding line"
             elif chain_labelled(text, "FINDINGS:") != ["FINDINGS: none"]:
@@ -7271,6 +7421,9 @@ class Conveyor:
         nid = f"{step}-{src}"
         main, files = (tk["landed"], list(tk["files"])) if post else self.chain_verify(s, ln, sha)
         if main is None:
+            if not post and step != "INT" and s.get("stack") and isinstance(files, str) \
+                    and "is not the next stacked commit on" in files:
+                return files + self.chain_stack_rebase(s, src, sha, key, lanes, ap)  # STUCKFIX1
             return files
         if not post and s.get("stamp") is True:  # VERIFYSTAMP1: an opted-in slice's commit carries its stamp
             why = self.stamp_check(sha)
@@ -7286,8 +7439,11 @@ class Conveyor:
                 nid = f"{step}-{src}"
         if any(a18_refused(p) for p in files):  # SEEDGUARD1 A18
             return "touches build/conveyor/notes/ or .claude/: refused before INT"
-        if polish and chain_strict(s.get("tier"), files):
-            return f"{polish[0][0]} report has a finding line"
+        bad = [d for d, x in polish + autos if chain_loc_strict(x, files)]  # STUCKFIX1FIX F2/F12: both branches
+        if bad:
+            return f"{bad[0]} report has a finding line"
+        if (polish or autos) and chain_strict(s.get("tier"), files):
+            return f"{(polish or autos)[0][0]} report has a finding line"
         if nid in lanes or nid in ids or self.find_report(nid):
             return f"{nid} already exists"
         if step == "CLREV" and not post and self.load_pace()[0].get("prescreen") is not False:  # PRESCREEN2
@@ -7363,6 +7519,56 @@ class Conveyor:
                         f.write(("\n" if old and not old.endswith(("\n", "\r")) else "") + "".join(y + "\n" for y in add))
             except (OSError, UnicodeDecodeError):
                 return "build/orch/POLISH.md not writable"
+        if autos:  # STUCKFIX1FIX F6/F7/F10/F11: one locked, validated handle; the event before the bytes
+            pol = self.root / "build" / "orch" / "POLISH.md"
+            lock, fd, lk = pol.with_name("POLISH.md.lock"), None, None
+            try:
+                pol.parent.mkdir(parents=True, exist_ok=True)
+                if any(chain_link(q.lstat()) for q in (self.root / "build", pol.parent)):
+                    return "build/orch/POLISH.md not writable"
+                # shortcut: a lock left by a crashed run refuses (visible) until removed by hand, upgrade to an OS lock if it bites
+                lk = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    st = pol.lstat()
+                except FileNotFoundError:
+                    st = None
+                if st is not None and (chain_link(st) or not stat.S_ISREG(st.st_mode) or st.st_size > POLISH_READ_MAX):
+                    return "build/orch/POLISH.md not writable"
+                fd = os.open(pol, os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+                             | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                fst = os.fstat(fd)
+                if (not stat.S_ISREG(fst.st_mode) or fst.st_size > POLISH_READ_MAX
+                        or (st is not None and not os.path.samestat(st, fst))):
+                    return "build/orch/POLISH.md not writable"
+                chunks, got = [], 0
+                while got <= POLISH_READ_MAX and (b := os.read(fd, POLISH_READ_MAX + 1 - got)):
+                    chunks.append(b)
+                    got += len(b)
+                raw = b"".join(chunks)
+                if len(raw) > POLISH_READ_MAX or b"\0" in raw:
+                    return "build/orch/POLISH.md not writable"
+                old = raw.decode("utf-8")
+                have = set(old.splitlines())
+                add = [y for y in dict.fromkeys(f"- {d} (auto, STUCKFIX1): {x}" for d, x in autos) if y not in have]
+                if add:
+                    blob = (("\n" if old and not old.endswith(("\n", "\r")) else "")
+                            + "".join(y + "\n" for y in add)).encode("utf-8")
+                    if len(raw) + len(blob) > POLISH_READ_MAX:
+                        return "build/orch/POLISH.md not writable"
+                    for d in dict.fromkeys(d for d, _ in autos):
+                        k = sum(y.startswith(f"- {d} (auto, STUCKFIX1): ") for y in add)
+                        if k:
+                            self.event("chain_polish_auto", src=src, id=d, count=k)
+                    if os.write(fd, blob) != len(blob):
+                        return "build/orch/POLISH.md not writable"
+            except Exception:
+                return "build/orch/POLISH.md not writable"
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                if lk is not None:
+                    os.close(lk)
+                    lock.unlink(missing_ok=True)
         # TRAIN1: with the train on (pace.json "train", default on) the checked INT is not dispatched
         # per slice: the slice joins the ready set and chain_train lands it with others in one INT
         train = step == "INT" and self.load_pace()[0].get("train") is not False

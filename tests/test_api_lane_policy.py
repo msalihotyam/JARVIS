@@ -717,5 +717,23 @@ class ApiFirstOrderTests(unittest.TestCase):  # APIFIRST1
         self.assertEqual(pol.decide(state(ready_slices=marked, lanes_open=1)).kind, "CLOSED")  # HOLD
 
 
+class ApiOkOptOutTests(unittest.TestCase):  # STUCKFIX1 (ÖN K219): backlog key "api_ok"
+    T2 = {"id": "BAR2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"]}
+
+    def test_absent_or_exactly_true_is_unchanged(self):
+        for base in (dict(SLICE), dict(self.T2)):
+            with self.subTest(base=base["id"]):
+                self.assertTrue(pol.eligible(base))
+                self.assertTrue(pol.eligible({**base, "api_ok": True}))
+        self.assertFalse(pol.eligible({**SLICE, "files": ["scripts/conveyor.py"], "api_ok": True}))  # True grants nothing
+
+    def test_any_other_value_is_not_eligible(self):
+        hostile = (False, "false", 0, None, 1, "true", "True", 1.0, [], {}, [True], IntSub(1),
+                   *[v for v in adversarial.HOSTILE_NUMBERS if v is not True], *adversarial.HOSTILE_TEXT[:20])
+        for base in (dict(SLICE), dict(self.T2)):
+            adversarial.each(self, hostile, lambda v, b=base: self.assertFalse(pol.eligible({**b, "api_ok": v})))
+        self.assertEqual(pol.decide(state(ready_slices=[{**SLICE, "api_ok": False}])), pol.closed("no eligible slice"))
+
+
 if __name__ == "__main__":
     unittest.main()

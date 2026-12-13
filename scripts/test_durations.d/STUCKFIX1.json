@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_conveyor_stuckfix.ShortShaTests": 3.0, "tests.test_conveyor_stuckfix.StackOrderRebaseTests": 2.0, "tests.test_conveyor_stuckfix.AutoPolishTests": 3.0, "tests.test_api_lane_policy.ApiOkOptOutTests": 0.5}}

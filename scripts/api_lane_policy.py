@@ -156,6 +156,8 @@ def eligible(s):
     is not a conveyor id (ID_RE) or is a review/integration id (REVIEW_ID_RE, refused at launch). Any tier: no non-bookkeeping file in STRICT."""
     if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] not in ("T1", "T2"):
         return False
+    if "api_ok" in s and s["api_ok"] is not True:  # STUCKFIX1 (ÖN K219): only absent or exactly True stays eligible
+        return False
     files = []
     for key in ("files", "owned_files"):
         v = s.get(key, [])
