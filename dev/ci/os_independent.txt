@@ -203,7 +203,6 @@ tests.test_task_chain
 tests.test_telegram_wire
 tests.test_test_parallel
 tests.test_test_parallel_infra
-tests.test_test_parallel_memory
 tests.test_test_select
 tests.test_type_gate
 tests.test_usage_ledger
