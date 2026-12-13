@@ -6,7 +6,9 @@ version change). Each row is one event for a typed operation key, the exact
 that verified (approved_ok) or failed (approved_failed), a rejection, a
 promotion or a revocation. Rows are only ever inserted; nothing is changed or
 removed. A key earns a promotion question after N approved_ok runs with no
-rejection or failure since its last revocation.
+rejection or failure since its last revocation, and a promoted row is stored
+only then (record()/promote() refuse it otherwise: not_earned, or
+already_promoted while the key is promoted).
 
 Only a typed operation key is accepted (K184): shell text, a command shape and
 any risk class id (cmd_plain, cmd_silent_allow, always-card, forbidden, admin)
@@ -22,6 +24,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass
 
 N = 5
@@ -33,9 +36,12 @@ EVENTS = frozenset({"approved_ok", "approved_failed", "rejected", "promoted", "r
 OPS = frozenset({"list_dir", "read_file", "search_text", "write_file", "copy_file", "git_status", "git_log",
                  "git_diff", "git_show", "launch_app", "run_script"})
 _BUSY_TIMEOUT_S = 5.0
-_KEY = re.compile(r"op:([a-z_]+)\|in:([A-Z]:(?:\\[^\\]+)*)")
+_KEY = re.compile(r"op:([a-z_]+)\|in:([A-Z]:(?:\\[^\\]+)+)")
 # a folder part as typed_ops leaves it: no lower-case ASCII (upper-cased), no reserved or control character
 _SEG_BAD = re.compile(r'[a-z<>"|?*/:\x00-\x1f]|~\d')
+# typed_ops' device-name pattern; its re.S only matters for a newline, which _SEG_BAD already refuses
+_DEV = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])[ .]*(?:\..*)?")
+_INSERT = "INSERT INTO cmd_shape_events (ts, shape_key, event) VALUES (?, ?, ?)"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cmd_shape_events (
@@ -71,9 +77,17 @@ def is_typed_key(key) -> bool:
     if m is None or m.group(1) not in OPS:
         return False
     for seg in m.group(2).split("\\")[1:]:
-        if seg in (".", "..") or seg != seg.strip(" ") or seg.endswith(".") or _SEG_BAD.search(seg):
+        if (seg in (".", "..") or seg != seg.strip(" ") or seg.endswith(".") or _SEG_BAD.search(seg)
+                or _DEV.fullmatch(seg) or len(seg.upper()) != len(seg) or not all(map(_char_ok, seg))):
             return False
     return True
+
+
+def _char_ok(c):
+    # the command guard's character rule, which typed_ops applies to every folder part
+    if " " <= c <= "~":
+        return True
+    return c >= "\x80" and unicodedata.category(c)[0] in "LN" and unicodedata.normalize("NFKC", c) == c
 
 
 def _conn_ok(conn):
@@ -112,19 +126,63 @@ def record(conn, shape_key, event, ts) -> int | Refused:
         return Refused("unknown_event")
     if not _text_ok(ts, MAX_TS_CHARS):
         return Refused("bad_ts")
+    if event == "promoted":
+        return _insert_earned(conn, shape_key, ts)
     try:
         with conn:
-            cursor = conn.execute(
-                "INSERT INTO cmd_shape_events (ts, shape_key, event) VALUES (?, ?, ?)", (ts, shape_key, event)
-            )
+            cursor = conn.execute(_INSERT, (ts, shape_key, event))
         return cursor.lastrowid
     except Exception:
         return Refused("database_error")
 
 
+def _insert_earned(conn, shape_key, ts):
+    # the earned check and the insert are one write transaction, so no other writer slips in between
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except Exception:
+        return Refused("database_error")  # closed, locked, or the caller already holds a transaction
+    try:
+        if _count(conn, shape_key) < N:
+            verdict = Refused("not_earned")
+        elif _promoted(conn, shape_key):
+            verdict = Refused("already_promoted")
+        else:
+            verdict = conn.execute(_INSERT, (ts, shape_key, "promoted")).lastrowid
+        conn.execute("COMMIT")
+        return verdict
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass  # already refusing; rollback is best effort
+        return Refused("database_error")
+
+
 def promote(conn, shape_key, ts) -> int | Refused:
-    """Record the promotion of a typed operation key. Never raises."""
+    """Record the promotion of a typed operation key once it has N approved_ok runs since its last reset
+    and is not promoted; Refused("not_earned") / Refused("already_promoted") otherwise. Never raises."""
     return record(conn, shape_key, "promoted", ts)
+
+
+def _count(conn, shape_key):
+    row = conn.execute(
+        "SELECT COUNT(*) FROM cmd_shape_events WHERE shape_key = ? AND event = 'approved_ok' AND id > "
+        "COALESCE((SELECT MAX(id) FROM cmd_shape_events WHERE shape_key = ? "
+        "AND event IN ('revoked', 'rejected', 'approved_failed')), 0)",
+        (shape_key, shape_key),
+    ).fetchone()
+    return row[0] if row and type(row[0]) is int else 0
+
+
+def _promoted(conn, shape_key):
+    # compared in SQL: an integer survives any text_factory the caller set on the connection
+    row = conn.execute(
+        "SELECT event = 'promoted' FROM cmd_shape_events WHERE shape_key = ? AND event IN ('promoted', 'revoked') "
+        "ORDER BY id DESC LIMIT 1",
+        (shape_key,),
+    ).fetchone()
+    return row is not None and row[0] == 1
 
 
 def count_since_revoke(conn, shape_key) -> int:
@@ -132,13 +190,7 @@ def count_since_revoke(conn, shape_key) -> int:
     if not _conn_ok(conn) or not is_typed_key(shape_key):
         return 0
     try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM cmd_shape_events WHERE shape_key = ? AND event = 'approved_ok' AND id > "
-            "COALESCE((SELECT MAX(id) FROM cmd_shape_events WHERE shape_key = ? "
-            "AND event IN ('revoked', 'rejected', 'approved_failed')), 0)",
-            (shape_key, shape_key),
-        ).fetchone()
-        return row[0] if row and type(row[0]) is int else 0
+        return _count(conn, shape_key)
     except Exception:
         return 0
 
@@ -148,12 +200,7 @@ def is_promoted(conn, shape_key) -> bool:
     if not _conn_ok(conn) or not is_typed_key(shape_key):
         return False
     try:
-        row = conn.execute(
-            "SELECT event FROM cmd_shape_events WHERE shape_key = ? AND event IN ('promoted', 'revoked') "
-            "ORDER BY id DESC LIMIT 1",
-            (shape_key,),
-        ).fetchone()
-        return row is not None and row[0] == "promoted"
+        return _promoted(conn, shape_key)
     except Exception:
         return False
 

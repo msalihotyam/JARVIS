@@ -164,6 +164,125 @@ class EligibilityTest(_DbCase):
         self.assert_never_promoted("powershell|Restart-Computer||0|none")
 
 
+class EarnedPromotionTest(_DbCase):
+    """NEG F1: a promoted row is stored only after N approved_ok on the same key since its last reset."""
+
+    def assert_refused(self, reason="not_earned"):
+        before, promoted = self.rows(), ps.is_promoted(self.conn, KEY)
+        self.assertEqual(ps.promote(self.conn, KEY, TS), ps.Refused(reason))
+        self.assertEqual(ps.record(self.conn, KEY, "promoted", TS), ps.Refused(reason))
+        self.assertIs(ps.is_promoted(self.conn, KEY), promoted)
+        self.assertEqual(self.rows(), before)
+
+    def promoted_rows(self):
+        return [r[3] for r in self.rows()].count("promoted")
+
+    def test_zero_to_n_minus_one_runs_refused_n_earned(self):
+        for runs in range(ps.N):
+            with self.subTest(runs=runs):
+                self.assertEqual(ps.count_since_revoke(self.conn, KEY), runs)
+                self.assert_refused()
+                self.assertIs(ps.is_promoted(self.conn, KEY), False)
+            self.put("approved_ok")
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.assertIs(ps.is_promoted(self.conn, KEY), True)
+        self.assertEqual(self.promoted_rows(), 1)
+
+    def test_record_promoted_shares_the_gate(self):
+        self.put("approved_ok", ps.N - 1)
+        self.assertEqual(ps.record(self.conn, KEY, "promoted", TS), ps.Refused("not_earned"))
+        self.assertEqual(self.promoted_rows(), 0)
+        self.put("approved_ok")
+        self.assertIsInstance(ps.record(self.conn, KEY, "promoted", TS), int)
+        self.assertEqual(ps.promote(self.conn, KEY, TS), ps.Refused("already_promoted"))
+
+    def test_more_than_n_runs_earned(self):
+        self.put("approved_ok", ps.N + 1)
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+
+    def test_reset_after_n_runs_refused(self):
+        for reset in ("rejected", "approved_failed"):
+            with self.subTest(reset=reset):
+                self.put("approved_ok", ps.N)
+                self.put(reset)
+                self.assert_refused()
+
+    def test_revoked_promotion_needs_n_new_runs(self):
+        self.put("approved_ok", ps.N)
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.put("revoked")
+        self.assert_refused()
+        self.put("approved_ok", ps.N - 1)
+        self.assert_refused()
+        self.put("approved_ok")
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.assertEqual(self.promoted_rows(), 2)
+
+    def test_runs_on_another_key_do_not_count(self):
+        other = typed_ops.shape_key(typed_ops.ListDir("sub"), WORKDIR, TRUSTED)
+        self.put("approved_ok", ps.N, key=other)
+        self.assert_refused()
+
+    def test_already_promoted_refused(self):
+        self.put("approved_ok", ps.N)
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.assert_refused("already_promoted")
+        self.put("approved_ok", ps.N)
+        self.assert_refused("already_promoted")
+        self.assertEqual(self.promoted_rows(), 1)
+
+    def test_text_factory_cannot_skip_already_promoted(self):
+        # a caller's text_factory must not hide the promoted row from the gate or the reader
+        self.put("approved_ok", ps.N)
+        self.conn.text_factory = bytes
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.assertEqual(ps.promote(self.conn, KEY, TS), ps.Refused("already_promoted"))
+        self.assertIs(ps.is_promoted(self.conn, KEY), True)
+        self.conn.text_factory = str
+        self.assertEqual(self.promoted_rows(), 1)
+
+    def test_check_and_insert_hold_the_write_lock(self):
+        # an outside writer between the earned check and the insert must find the database locked
+        self.put("approved_ok", ps.N)
+        seen, real = [], ps._promoted
+
+        def outside_writer(conn, key):
+            other = sqlite3.connect(self.path, timeout=0)
+            try:
+                with other:
+                    other.execute("INSERT INTO cmd_shape_events (ts, shape_key, event) VALUES (?, ?, 'promoted')",
+                                  (TS, KEY))
+                seen.append("inserted")
+            except sqlite3.OperationalError:
+                seen.append("locked")
+            finally:
+                other.close()
+            return real(conn, key)
+
+        with mock.patch.object(ps, "_promoted", outside_writer):
+            self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+        self.assertEqual(seen, ["locked"])
+        self.assertEqual(self.promoted_rows(), 1)
+
+    def test_error_inside_the_gate_refused_and_rolled_back(self):
+        self.put("approved_ok", ps.N)
+        for name in ("_count", "_promoted"):
+            with self.subTest(name=name), mock.patch.object(ps, name, side_effect=sqlite3.OperationalError("x")):
+                self.assertEqual(ps.promote(self.conn, KEY, TS), ps.Refused("database_error"))
+            self.assertIs(self.conn.in_transaction, False)
+        self.assertEqual(self.promoted_rows(), 0)
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
+
+    def test_caller_transaction_or_closed_connection_refused(self):
+        self.put("approved_ok", ps.N)
+        self.conn.execute("BEGIN")
+        self.assertEqual(ps.promote(self.conn, KEY, TS), ps.Refused("database_error"))
+        self.conn.rollback()
+        self.assertEqual(self.promoted_rows(), 0)
+        self.conn.close()
+        self.assertEqual(ps.promote(self.conn, KEY, TS), ps.Refused("database_error"))
+
+
 class MalformedKeyTest(_DbCase):
     def test_malformed_typed_keys_refused(self):
         bad = ("op:list_dir|in:C:\\w", "op:list_dir|in:c:\\W", "op:delete_all|in:C:\\W", "op:list_dir",
@@ -172,11 +291,38 @@ class MalformedKeyTest(_DbCase):
                "op:list_dir|in:C:\\W:X", "op:list_dir|in:C:\\W\\X.", "op:list_dir|in:C:\\ W", "op:list_dir|in:C:\\W ",
                "op:list_dir|in:C:\\PROGRA~1", "op:list_dir|in:C:\\A/B", "op:list_dir|in:C:\\A\tB",
                " op:list_dir|in:C:\\W", "OP:LIST_DIR|in:C:\\W", "op:list_dir|in:\\\\SRV\\SHARE", "op:|in:C:\\W",
-               "op:list_dir|in:CC:\\W", "op:list_dir|in:C:\\W\x00", "op:list_dir|in:C:\\W\n", "")
+               "op:list_dir|in:CC:\\W", "op:list_dir|in:C:\\W\x00", "op:list_dir|in:C:\\W\n", "",
+               # F2: no folder part, device names, and parts typed_ops' character or case-length rule refuses
+               "op:list_dir|in:C:", "op:list_dir|in:C:\\CON", "op:list_dir|in:C:\\NUL\\X", "op:list_dir|in:C:\\W\\AUX",
+               "op:list_dir|in:C:\\COM1", "op:list_dir|in:C:\\LPT9", "op:list_dir|in:C:\\CON.TXT",
+               "op:list_dir|in:C:\\PRN .X", "op:list_dir|in:C:\\COM\u00b9", "op:list_dir|in:C:\\A\u202e",
+               "op:list_dir|in:C:\\A\u00a0B", "op:list_dir|in:C:\\\uff21", "op:list_dir|in:C:\\A\u0301",
+               "op:list_dir|in:C:\\A\x7f", "op:list_dir|in:C:\\\u00a9", "op:list_dir|in:C:\\\u00df")
         for key in bad:
             with self.subTest(key=key):
                 self.assertIs(ps.is_typed_key(key), False)
                 self.assert_never_promoted(key)
+
+    def test_folder_parts_match_typed_ops(self):
+        kept = []
+        for seg in ("CON", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "CON.TXT", "CON .X", "AUX.TAR.GZ",
+                    "NUL ", "COM\u00b9", "LPT\u00b2", "A\u202e", "A\u200b", "A\u00a0B", "\uff21", "\ufb01", "\u2160",
+                    "\u00bd", "A\u0301", "\u00a9", "A\x7f", "\u00df", "\u0149", "\u01c5", "\u00b5", "A\U0001f600",
+                    "COM0", "COM10", "LPT0", "CONX", "CONSOLE", "W\u00f6RK", "A B.C", "\u0661", "\u4e2d", "\u0131",
+                    "\u1e9e"):
+            for folder in ("C:\\" + seg, "C:\\W\\" + seg + "\\X"):
+                key = "op:list_dir|in:" + folder
+                with self.subTest(key=key):
+                    built = typed_ops.shape_key(typed_ops.ListDir(), folder, TRUSTED)
+                    self.assertIs(ps.is_typed_key(key), built == key)
+            if ps.is_typed_key("op:list_dir|in:C:\\" + seg):
+                kept.append(seg)
+        self.assertEqual(kept, ["COM0", "COM10", "LPT0", "CONX", "CONSOLE", "W\u00f6RK", "A B.C", "\u0661", "\u4e2d",
+                                "\u0131", "\u1e9e"])
+
+    def test_device_pattern_is_typed_ops_pattern(self):
+        # same text; typed_ops adds re.S, which only matters for a newline the part check refuses first
+        self.assertEqual(ps._DEV.pattern, typed_ops._DEV.pattern)
 
     def test_length_bound_512(self):
         head = "op:list_dir|in:C:\\"
@@ -278,11 +424,13 @@ class InsertOnlyTest(_DbCase):
         self.put("approved_ok", 3)
         first = self.rows()
         self.put("rejected")
-        ps.promote(self.conn, KEY, TS)
+        self.put("approved_ok", ps.N)
+        self.assertIsInstance(ps.promote(self.conn, KEY, TS), int)
         self.put("revoked")
         self.open()  # reconnecting never rewrites rows
         self.assertEqual(self.rows()[:3], first)
-        self.assertEqual([r[3] for r in self.rows()], ["approved_ok"] * 3 + ["rejected", "promoted", "revoked"])
+        self.assertEqual([r[3] for r in self.rows()],
+                         ["approved_ok"] * 3 + ["rejected"] + ["approved_ok"] * ps.N + ["promoted", "revoked"])
 
     def test_schema_is_one_additive_table(self):
         self.assertEqual(SCHEMA_VERSION, 10)
@@ -377,14 +525,15 @@ class NoExternalCallTest(unittest.TestCase):
                 names.add(node.id)
             elif isinstance(node, ast.Attribute):
                 attrs.add(node.attr)
-                if isinstance(node.value, ast.Name) and node.value.id in ("os", "re", "sqlite3"):
+                if isinstance(node.value, ast.Name) and node.value.id in ("os", "re", "sqlite3", "unicodedata"):
                     mod_attrs.add(f"{node.value.id}.{node.attr}")
             elif isinstance(node, ast.Constant) and type(node.value) is str:
                 texts.append(node.value)
-        self.assertEqual(imports, {"__future__.annotations", "os", "re", "sqlite3", "dataclasses.dataclass"})
+        self.assertEqual(imports, {"__future__.annotations", "os", "re", "sqlite3", "unicodedata",
+                                   "dataclasses.dataclass"})
         # allowlist: any other os.* (spawn*, exec*, open, environ, sys...) needs a review of this test
         self.assertLessEqual(mod_attrs, {"os.fspath", "os.PathLike", "re.compile", "sqlite3.connect",
-                                         "sqlite3.Connection"})
+                                         "sqlite3.Connection", "unicodedata.category", "unicodedata.normalize"})
         self.assertEqual(names & {"__import__", "__builtins__", "importlib", "eval", "exec", "compile", "open",
                                   "getattr", "globals", "vars"}, set())
         self.assertEqual(attrs & {"import_module", "__import__", "environ", "getenv", "system", "popen", "startfile",

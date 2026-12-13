@@ -1,1 +1,1 @@
-{"version": 1, "classes": {"tests.test_promote_store.EligibilityTest": 1.0, "tests.test_promote_store.MalformedKeyTest": 1.0, "tests.test_promote_store.NoExternalCallTest": 1.0}}
+{"version": 1, "classes": {"tests.test_promote_store.EarnedPromotionTest": 1.0, "tests.test_promote_store.EligibilityTest": 1.0,"tests.test_promote_store.MalformedKeyTest": 1.0, "tests.test_promote_store.NoExternalCallTest": 1.0}}
