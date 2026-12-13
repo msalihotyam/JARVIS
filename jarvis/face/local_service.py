@@ -381,6 +381,8 @@ def _refeed(lines, entry, text, screen):
     question goes alone as before. A packet refusal ends the turn failed: the raw text is never sent
     in its place (F3). _PortBrain.ask screens the whole packet once more.
     """
+    if type(text) is str and len(text) > REFEED_BUDGET_CHARS:  # REFEED150K1: the raw question is capped before any screen
+        raise _BrainFailed("bad_packet")
     stored = lines.get(entry)
     if stored is None or stored.kind != "text" or text == DORA_NOTE or screen(text) is not True:
         return text
@@ -389,7 +391,8 @@ def _refeed(lines, entry, text, screen):
         return text
     got = build_packet({"focus": REFEED_FOCUS, "utterance": text, "budget": REFEED_BUDGET_CHARS,
                         "max_turns": REFEED_MAX_TURNS, "turns": turns})
-    if type(got) is not Packet:
+    # REFEED150K1: the caller pins the cap itself, whatever the builder promised
+    if type(got) is not Packet or type(got.text) is not str or len(got.text) > REFEED_BUDGET_CHARS:
         raise _BrainFailed("bad_packet")
     return got.text
 

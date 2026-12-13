@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_refeed.RefeedUnitTests": 1.0,
+  "tests.test_face_refeed.RefeedServiceTests": 3.0,
+  "tests.test_face_refeed.RefeedHostTests": 3.0
+ }
+}

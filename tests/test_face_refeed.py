@@ -110,6 +110,53 @@ class RefeedUnitTests(unittest.TestCase):
         self.assertEqual(self.refeed(rows, "in:pc:3", "q " + WORD), "q " + WORD)  # _PortBrain.ask ends it on the note
         self.assertEqual(self.refeed([("in:pc:5", "text", "solo")], "in:pc:5", "solo"), "solo")
 
+    def history(self, pairs, size):
+        rows = []
+        for n in range(1, pairs + 1):
+            rows += [("in:pc:%d" % n, "text", "u%d-" % n + "x" * size), ("reply:%d" % n, "reply", "j%d-" % n + "y" * size)]
+        rows.append(("in:pc:%d" % (pairs + 1), "text", "qlast"))
+        return rows, "in:pc:%d" % (pairs + 1)
+
+    def test_a_300k_history_is_capped_at_150k_and_keeps_the_newest_turns(self):  # REFEED150K1 a
+        rows, entry = self.history(10, 14_990)  # 20 texts of about 15k: 300k characters in all
+        self.assertGreater(sum(len(r[2]) for r in rows), 299_000)
+        got = self.refeed(rows, entry, "qlast")
+        self.assertLessEqual(len(got), ls.REFEED_BUDGET_CHARS)
+        self.assertNotIn("u1-", got)
+        for kept in ("u10-", "j10-", NEW + "qlast"):
+            self.assertIn(kept, got)
+
+    def test_a_dora_hit_turn_is_dropped_before_the_trim_and_never_comes_back(self):  # REFEED150K1 b
+        rows, entry = self.history(10, 14_990)
+        rows[-2] = ("reply:10", "reply", "j10-" + WORD)  # the newest turn: the trim alone would keep it
+        with mock.patch.object(ls, "build_packet", wraps=ls.build_packet) as built:
+            got = self.refeed(rows, entry, "qlast")
+        self.assertFalse(any(WORD in t["text"] for t in built.call_args.args[0]["turns"]))  # gone before the trim
+        self.assertNotIn(WORD, got)
+        self.assertIn("u10-", got)  # that text only
+        self.assertLessEqual(len(got), ls.REFEED_BUDGET_CHARS)
+
+    def test_under_the_cap_the_packet_is_what_the_builder_gives(self):  # REFEED150K1 c
+        rows = [("in:pc:1", "text", "u1"), ("reply:1", "reply", "j1"), ("in:pc:2", "text", "q2")]
+        turns = [{"focus": ls.REFEED_FOCUS, "role": "user", "text": "u1"},
+                 {"focus": ls.REFEED_FOCUS, "role": "jarvis", "text": "j1"}]
+        want = ls.build_packet({"focus": ls.REFEED_FOCUS, "utterance": "q2", "budget": 150_000,
+                                "max_turns": 100_000, "turns": turns}).text
+        self.assertEqual(self.refeed(rows, "in:pc:2", "q2"), want)
+
+    def test_negative_an_over_cap_utterance_or_packet_is_refused_never_returned(self):
+        rows = [("in:pc:1", "text", "u1"), ("reply:1", "reply", "j1"), ("in:pc:2", "text", "q2")]
+        big = "q" * (ls.REFEED_BUDGET_CHARS + 1)
+        for held in (rows, [("in:pc:2", "text", big)]):  # with past turns and alone
+            with self.assertRaises(ls._BrainFailed) as caught:
+                self.refeed(held, "in:pc:2", big)
+            self.assertEqual(caught.exception.code, "bad_packet")
+        self.assertEqual(len(self.refeed([("in:pc:2", "text", big[:-1])], "in:pc:2", big[:-1])), ls.REFEED_BUDGET_CHARS)
+        over = ls.Packet("p" * (ls.REFEED_BUDGET_CHARS + 1))
+        with mock.patch.object(ls, "build_packet", return_value=over), self.assertRaises(ls._BrainFailed) as caught:
+            self.refeed(rows, "in:pc:2", "q2")
+        self.assertEqual(caught.exception.code, "bad_packet")
+
     def test_hostile_past_text_stays_inside_the_data_blocks(self):
         plain = self.refeed([("in:pc:1", "text", "u1"), ("reply:1", "reply", "j1"), ("in:pc:2", "text", "q2")],
                             "in:pc:2", "q2").count(DELIMITER)
@@ -175,6 +222,25 @@ class RefeedServiceTests(base.Case):
             self.ask(svc, "second", 2)
         self.assertEqual(len(calls), 1)
         self.assertEqual([x.kind for x in replies(svc)].count("reply"), 1)
+
+    def test_negative_an_over_cap_packet_never_reaches_the_brain(self):  # REFEED150K1 (the core caps a typed text at 4000)
+        calls = []
+        svc = self.port_service(calls)
+        self.ask(svc, "first", 1)
+        over = ls.Packet("p" * (ls.REFEED_BUDGET_CHARS + 1))
+        with mock.patch.object(ls, "build_packet", return_value=over):
+            self.ask(svc, "third", 2)
+        self.assertEqual(calls, ["first"])
+        self.assertEqual([x.kind for x in replies(svc)].count("reply"), 1)
+
+    def test_negative_a_dora_hit_question_builds_no_packet(self):  # REFEED150K1
+        calls = []
+        svc = self.port_service(calls)
+        self.ask(svc, "first", 1)
+        with mock.patch.object(ls, "build_packet") as built:
+            self.ask(svc, "hit " + WORD, 2)
+        built.assert_not_called()
+        self.assertEqual(calls, ["first"])
 
     def test_the_whole_packet_passes_the_dora_gate(self):  # DOKUNULAN KORUMALAR: Dora gate on the whole packet
         calls = []
@@ -339,6 +405,14 @@ class RefeedHostTests(base.Case):
         calls = []
         svc = self.ask_all(("remote", "local", "remote"), ("one", "two", "three"), calls)
         self.assert_turns_in_order(calls, svc)
+
+    def test_ck13_an_over_cap_packet_from_phone_or_window_never_reaches_the_brain(self):  # REFEED150K1
+        calls = []
+        over = ls.Packet("p" * (ls.REFEED_BUDGET_CHARS + 1))
+        with mock.patch.object(ls, "build_packet", return_value=over):
+            svc = self.ask_all(("remote", "local", "remote"), ("one", "two", "three"), calls)
+        self.assertEqual(calls, ["one"])
+        self.assertEqual([x.kind for x in replies(svc)].count("reply"), 1)
 
     def test_negative_a_failed_host_turn_never_rides_along(self):
         calls = []
