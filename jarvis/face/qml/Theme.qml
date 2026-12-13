@@ -1,5 +1,7 @@
 // ASTRA1AR: the Astra dark palette as one singleton. Every value is read from face.tokens
 // (jarvis/face/tokens.py); this file holds no colour of its own.
+// ASTRA1B: sans and mono pick the first installed family of the token fallback order
+// (tokens.FAMILY_ORDER, mirrored by tokens.pick_family); no font file is bundled.
 pragma Singleton
 import QtQuick
 
@@ -45,4 +47,11 @@ QtObject {
     readonly property color doneNode: face.tokens.color_done_node
     readonly property color diffPlus: face.tokens.color_diff_plus
     readonly property color approved: face.tokens.color_approved
+    readonly property var families: Qt.fontFamilies()
+    readonly property string sans: families.includes(face.tokens.type_family_sans)
+        ? face.tokens.type_family_sans : face.tokens.type_family_sans_fallback
+    readonly property string mono: families.includes(face.tokens.type_family_mono)
+        ? face.tokens.type_family_mono
+        : families.includes(face.tokens.type_family_mono_fallback)
+            ? face.tokens.type_family_mono_fallback : face.tokens.type_family_mono_fallback_2
 }

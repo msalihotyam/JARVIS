@@ -98,6 +98,7 @@ Item {
             color: face.tokens.color_text2
             font.pixelSize: tb.size
             font.weight: Font.Medium
+            font.family: face.tokens.type_family_sans
         }
         MouseArea {
             id: area

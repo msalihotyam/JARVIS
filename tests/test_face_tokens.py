@@ -55,8 +55,9 @@ EK5_SIZE = {"chip": 24, "glyph": 18}
 EK5_PAIRS = (("needs_you", "needs_you_surface"), ("danger_text", "danger_surface"),
              ("danger_strong", "danger_surface"))
 COLORS.update({n: v for n, (v, _) in EK5_COLORS.items()})
-RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "button": 10}
-SPACE = (4, 6, 8, 10, 12, 14, 16, 20, 24)
+RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "button": 10,
+          **{str(n): n for n in (4, 5, 7, 8, 9, 10, 11, 12, 16, 18, 20)}, "round_percent": 50}  # ASTRA1B
+SPACE = (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48)  # ASTRA1B: was 4..24
 DURATIONS = {"breathe": 4000, "swell": 700, "arc": 1200, "arc2": 2400, "arc3": 3200,
              "ripple": 1600, "ask": 1600}
 RING = {"box": 120, "outer_r": 54, "outer_w": 1.5, "dash_r": 46, "dash_w": 2, "dash_on": 2,
@@ -140,8 +141,9 @@ class AcceptanceTest(unittest.TestCase):
             "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20),
             "family_sans": "Inter", "family_mono": "JetBrains Mono",
             "num": (28, 34), "num_unit": (17, 26), "mono": (13, 20), **TYPE_EXTRA,
-            **EK4_TYPE, **EK4_WEIGHT,
+            **EK4_TYPE, **EK4_WEIGHT, **astra1b_type(),
         })
+        self.assertEqual(dict(TOKENS["shadow"]), SHADOW_SPEC)
         self.assertEqual(dict(TOKENS["radius"]), RADIUS)
         self.assertEqual(dict(TOKENS["space"]), {str(n): n for n in SPACE})
         self.assertEqual(dict(TOKENS["size"]), {
@@ -186,6 +188,10 @@ class AcceptanceTest(unittest.TestCase):
         expected |= {f"type_{n}" for n in EK4_WEIGHT} | {f"size_{n}" for n in EK4_SIZE}
         expected |= {f"size_{n}" for n in EK5_SIZE}
         expected |= {f"size_{n}" for n in K55_SIZE} | {f"font_{n}" for n in K55_FONT}
+        for n, v in astra1b_type().items():  # ASTRA1B
+            expected |= {f"type_{n}_size", f"type_{n}_line"} if isinstance(v, tuple) else {f"type_{n}"}
+        expected |= {f"shadow_{n}_{p}" for n in SHADOW_SPEC
+                     for p in ("x", "y", "blur", "ink_r", "ink_g", "ink_b", "ink_a")}
         self.assertEqual(set(flat), expected)
         self.assertEqual((flat["type_code_size"], flat["size_reading_col_max"]), (14.5, 660))
         self.assertEqual((flat["type_turn_line"], flat["radius_pill"], flat["space_24"],
@@ -609,7 +615,7 @@ class AstraTest(unittest.TestCase):
         self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", text))
         found = re.findall(r"readonly property color (\w+): face\.tokens\.color_(\w+)\n", text)
         self.assertEqual(found, [(camel(k), k) for k in ASTRA])
-        self.assertEqual(text.count("readonly property"), len(ASTRA))
+        self.assertEqual(text.count("readonly property color"), len(ASTRA))
 
 
 class AstraThemeQmlTest(unittest.TestCase):
@@ -651,4 +657,175 @@ class AstraThemeQmlTest(unittest.TestCase):
         theme = probe.property("theme")
         for key in ASTRA:
             self.assertEqual(QColor(theme.property(camel(key))), QColor(served["color_" + key]), key)
+        self.assertEqual(warnings, [])
+
+
+#: ASTRA1B: the Astra scale written out on the test side (size, line, line_max, weight, weight_max).
+ASTRA_TYPE_SPEC = {
+    "featured_time": (26, 35, None, 600, None), "featured_time_short": (20, 27, None, 600, None),
+    "answer_title": (19, 27, None, 600, None), "topics_title": (18, 27, None, 600, None),
+    "mark": (17, 17, None, 650, None), "section_title": (17, 26, None, 600, None),
+    "answer": (16, 26, None, 400, 600), "user_words": (16, 25, None, 400, None),
+    "input": (16, 24, None, 400, None), "topic_name": (15, 22, None, 550, 600),
+    "button": (14, 19, 21, 450, 600), "command": (14, 22, None, 400, None),
+    "caption": (13, 18, 20, 400, 500), "message_time": (12, 17, 18, 400, None),
+}
+SPACE_SPEC = (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48)
+RADIUS_SPEC = (4, 5, 7, 8, 9, 10, 11, 12, 16, 18, 20)
+SHADOW_SPEC = {
+    "card": (0, 18, 70, 2, 6, 23, 0x66), "card_2": (0, 2, 8, 2, 6, 23, 0x38),
+    "ring": (0, 6, 16, 2, 6, 23, 0x59), "ring_2": (0, 1, 4, 2, 6, 23, 0x47),
+    "input": (0, 4, 16, 0, 0, 0, 0x1A), "input_inset": (0, 1, 0, 255, 255, 255, 0x04),
+    "selected": (0, 1, 3, 0, 0, 0, 0x33),
+}
+#: ASTRA1B: old flat key -> the Astra flat key it aliases.
+SCALE_ALIAS_SPEC = {
+    "type_h3": "type_section_title", "type_pane_title": "type_section_title", "type_turn": "type_answer",
+    "type_rail_title": "type_topic_name", "type_rail_title_selected": "type_topic_name",
+    "type_table": "type_command", "type_pane_title_weight": "type_section_title_weight",
+    "type_table_weight": "type_command_weight",
+    "type_rail_title_selected_weight": "type_topic_name_weight_max",
+    "radius_panel": "radius_12", "radius_control": "radius_12", "radius_composer": "radius_16",
+    "radius_code": "radius_8", "radius_button": "radius_10",
+}
+
+
+def astra1b_type() -> dict:
+    """ASTRA1B: the type-group keys this slice adds, built from the spec above."""
+    out = {"family_sans_fallback": "Segoe UI", "family_mono_fallback": "Cascadia Mono",
+           "family_mono_fallback_2": "Consolas", "mark_spacing_em": 0.16}
+    for name, (size, line, line_max, weight, weight_max) in ASTRA_TYPE_SPEC.items():
+        out[name], out[name + "_weight"] = (size, line), weight
+        if line_max is not None:
+            out[name + "_line_max"] = line_max
+        if weight_max is not None:
+            out[name + "_weight_max"] = weight_max
+    return out
+
+
+QML_DIR = ROOT / "jarvis" / "face" / "qml"
+THEME_FILE = QML_DIR / "Theme.qml"
+#: ASTRA1B: literal radius/pixelSize/spacing lines with no token, per file (the report lists them).
+LITERAL_ALLOW = {
+    "ApprovalCard.qml": ["radius: 2"],
+    "Composer.qml": ["radius: Math.max(0, bar.t.radius_composer + s)", "radius: 1", "radius: 1"],
+    "RingDock.qml": ["radius: width / 2", "radius: width / 2", "radius: 2"],
+    "TopicRail.qml": ["radius: width / 2", "spacing: 2", "radius: 2"],
+    "Waveform.qml": ["radius: 1", "radius: wave.bar / 2"],
+}
+
+
+class AstraScaleTest(unittest.TestCase):
+    """ASTRA1B: type, spacing, radii and DARK shadow tokens hold the spec; old keys alias them."""
+
+    def test_type_scale_holds_the_spec(self):
+        flat = as_qml_dict()
+        for name, (size, line, line_max, weight, weight_max) in ASTRA_TYPE_SPEC.items():
+            self.assertEqual((flat[f"type_{name}_size"], flat[f"type_{name}_line"]), (size, line), name)
+            self.assertEqual(flat[f"type_{name}_weight"], weight, name)
+            if line_max is not None:
+                self.assertEqual(flat[f"type_{name}_line_max"], line_max, name)
+            if weight_max is not None:
+                self.assertEqual(flat[f"type_{name}_weight_max"], weight_max, name)
+        self.assertEqual(flat["type_mark_spacing_em"], 0.16)
+
+    def test_space_radius_and_shadow_hold_the_spec(self):
+        flat = as_qml_dict()
+        for n in SPACE_SPEC:
+            self.assertEqual(flat[f"space_{n}"], n)
+        for n in RADIUS_SPEC:
+            self.assertEqual(flat[f"radius_{n}"], n)
+        self.assertEqual(flat["radius_round_percent"], 50)
+        parts = ("x", "y", "blur", "ink_r", "ink_g", "ink_b", "ink_a")
+        for name, spec in SHADOW_SPEC.items():
+            self.assertEqual(tuple(flat[f"shadow_{name}_{p}"] for p in parts), spec, name)
+        self.assertEqual(set(TOKENS["shadow"]), set(SHADOW_SPEC))
+
+    def test_old_keys_alias_the_astra_keys(self):
+        flat = as_qml_dict()
+        for old, new in SCALE_ALIAS_SPEC.items():
+            suffixes = ("_size", "_line") if new + "_size" in flat else ("",)
+            for suffix in suffixes:
+                self.assertEqual(flat[old + suffix], flat[new + suffix], old + suffix)
+        self.assertEqual(flat["radius_pill"], 999)
+
+    def test_family_fallback_order_with_fake_lists(self):
+        sans = tuple(TOKENS["type"][k] for k in tokens.FAMILY_ORDER["sans"])
+        mono = tuple(TOKENS["type"][k] for k in tokens.FAMILY_ORDER["mono"])
+        self.assertEqual(sans, ("Inter", "Segoe UI"))
+        self.assertEqual(mono, ("JetBrains Mono", "Cascadia Mono", "Consolas"))
+        pick = tokens.pick_family
+        self.assertEqual(pick(sans, ["Segoe UI", "Arial"]), "Segoe UI")
+        self.assertEqual(pick(sans, ["Inter", "Segoe UI"]), "Inter")
+        self.assertEqual(pick(sans, []), "Segoe UI")
+        self.assertEqual(pick(mono, []), "Consolas")
+        self.assertEqual(pick(mono, ["Consolas", "Cascadia Mono"]), "Cascadia Mono")
+        self.assertEqual(pick(mono, ["JetBrains Mono", "Consolas"]), "JetBrains Mono")
+
+    def test_theme_qml_resolves_families_in_token_order(self):
+        text = THEME_FILE.read_text(encoding="utf-8")
+        self.assertIn("Qt.fontFamilies()", text)
+        for chain in tokens.FAMILY_ORDER.values():
+            spots = [re.search(r"face\.tokens\.type_" + k + r"\b", text) for k in chain]
+            self.assertTrue(all(spots), chain)
+            starts = [m.start() for m in spots]
+            self.assertEqual(starts, sorted(starts), chain)
+
+
+class AstraQmlLiteralTest(unittest.TestCase):
+    """ASTRA1B: the five swapped QML files hold no literal radius, pixelSize or spacing beyond the list."""
+
+    def test_no_unlisted_literal(self):
+        line_re = re.compile(r"\b(radius|font\.pixelSize|spacing)\s*:\s*([^\n;}]*)")
+        for name, allowed in LITERAL_ALLOW.items():
+            text = (QML_DIR / name).read_text(encoding="utf-8")
+            values = ((m.group(1), m.group(2).split("//")[0].strip()) for m in line_re.finditer(text))
+            hits = [f"{key}: {value}" for key, value in values if re.search(r"(?<![\w.])\d", value)]
+            self.assertEqual(hits, allowed, name)
+
+
+class AstraFontQmlTest(unittest.TestCase):
+    """ASTRA1B: a Composer Text reads type_family_sans and Theme resolves a family (offscreen)."""
+
+    def test_composer_text_family_and_theme_families(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QObject, QUrl
+        from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from jarvis.face import shell
+
+        QApplication.instance() or QApplication([])
+        engine = QQmlApplicationEngine()
+        warnings = []
+        engine.warnings.connect(lambda errs: warnings.extend(e.toString() for e in errs))
+        win, face = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
+                                [(0, 0, 1920, 1040)], 1.0, sample=True)
+
+        def close():
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            QTest.qWait(10)
+        self.addCleanup(close)
+        self.assertIsNotNone(win)
+        served = face.property("tokens")
+        families = []
+        for obj in win.findChildren(QObject):
+            if not obj.metaObject().className().startswith("QQuickText"):
+                continue
+            ctx = QQmlEngine.contextForObject(obj)
+            if ctx is not None and ctx.baseUrl().toString().endswith("Composer.qml"):
+                families.append(obj.property("font").family())
+        self.assertIn(served["type_family_sans"], families)
+        comp = QQmlComponent(engine)
+        comp.setData(b"import QtQuick\nimport JarvisFace 1.0\n"
+                     b"QtObject { property string sans: Theme.sans; property string mono: Theme.mono }",
+                     QUrl("file:///astra1b/probe.qml"))
+        probe = comp.create()
+        self.assertIsNotNone(probe, comp.errorString())
+        probe.setParent(engine)
+        self.assertIn(probe.property("sans"), ("Inter", "Segoe UI"))
+        self.assertIn(probe.property("mono"), ("JetBrains Mono", "Cascadia Mono", "Consolas"))
         self.assertEqual(warnings, [])

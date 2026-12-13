@@ -39,6 +39,33 @@ ALIAS = MappingProxyType({
     "needs_you_surface": "warn_bg", "danger_surface": "danger_bg",
 })
 
+#: ASTRA1B: the Astra type scale (Tasarim 05), (pixel size, line height) plus weights; a range is
+#: written as its low end with a ``_max`` key. Old type keys that match a row alias it below.
+ASTRA_TYPE = MappingProxyType({
+    "featured_time": (26, 35), "featured_time_weight": 600,
+    "featured_time_short": (20, 27), "featured_time_short_weight": 600,
+    "answer_title": (19, 27), "answer_title_weight": 600,
+    "topics_title": (18, 27), "topics_title_weight": 600,
+    "mark": (17, 17), "mark_weight": 650, "mark_spacing_em": 0.16,
+    "section_title": (17, 26), "section_title_weight": 600,
+    "answer": (16, 26), "answer_weight": 400, "answer_weight_max": 600,
+    "user_words": (16, 25), "user_words_weight": 400,
+    "input": (16, 24), "input_weight": 400,
+    "topic_name": (15, 22), "topic_name_weight": 550, "topic_name_weight_max": 600,
+    "button": (14, 19), "button_line_max": 21, "button_weight": 450, "button_weight_max": 600,
+    "command": (14, 22), "command_weight": 400,
+    "caption": (13, 18), "caption_line_max": 20, "caption_weight": 400, "caption_weight_max": 500,
+    "message_time": (12, 17), "message_time_line_max": 18, "message_time_weight": 400,
+})
+#: ASTRA1B: the Astra radii; ``round_percent`` is the spec's 50% (a circle: half the side).
+ASTRA_RADIUS = MappingProxyType({"4": 4, "5": 5, "7": 7, "8": 8, "9": 9, "10": 10, "11": 11, "12": 12,
+                                 "16": 16, "18": 18, "20": 20, "round_percent": 50})
+#: ASTRA1B: family fallback order; QML resolves it in Theme.qml with Qt.fontFamilies().
+FAMILY_ORDER = MappingProxyType({
+    "sans": ("family_sans", "family_sans_fallback"),
+    "mono": ("family_mono", "family_mono_fallback", "family_mono_fallback_2"),
+})
+
 TOKENS = MappingProxyType({
     "color": MappingProxyType({
         # Literal keys so scripts/spec_guard.py can read the group; old name -> its Astra value.
@@ -77,11 +104,11 @@ TOKENS = MappingProxyType({
         # (pixel size, line height)
         "body": (17, 28),
         "h2": (22, 30),
-        "h3": (17, 26),
+        "h3": ASTRA_TYPE["section_title"],
         "code": (14.5, 22),
         "small": (13, 20),
         "label": (12.5, 16),
-        "turn": (16, 26),
+        "turn": ASTRA_TYPE["answer"],
         "cell": (15, 24),
         "meta": (13, 20),
         "control": (14, 20),
@@ -94,18 +121,58 @@ TOKENS = MappingProxyType({
         "num_weight": 600,
         "num_unit_weight": 500,
         "mono_weight": 500,
-        "pane_title": (17, 26),
-        "table": (14, 22),
+        "pane_title": ASTRA_TYPE["section_title"],
+        "table": ASTRA_TYPE["command"],
         "pane_small": (12.5, 18),  # the spec's "small"; type.small (13, 20) is older and kept
-        "rail_title": (15, 22),
-        "rail_title_selected": (15, 22),
-        "pane_title_weight": 600,
-        "table_weight": 400,
+        "rail_title": ASTRA_TYPE["topic_name"],
+        "rail_title_selected": ASTRA_TYPE["topic_name"],
+        "pane_title_weight": ASTRA_TYPE["section_title_weight"],
+        "table_weight": ASTRA_TYPE["command_weight"],
         "pane_small_weight": 400,
         "rail_title_weight": 500,
-        "rail_title_selected_weight": 600,
+        "rail_title_selected_weight": ASTRA_TYPE["topic_name_weight_max"],
         "family_sans": "Inter",
         "family_mono": "JetBrains Mono",
+        "family_sans_fallback": "Segoe UI",
+        "family_mono_fallback": "Cascadia Mono",
+        "family_mono_fallback_2": "Consolas",
+        # ASTRA1B: the Astra rows, one literal key each so spec_guard can read them
+        "featured_time": ASTRA_TYPE["featured_time"],
+        "featured_time_weight": ASTRA_TYPE["featured_time_weight"],
+        "featured_time_short": ASTRA_TYPE["featured_time_short"],
+        "featured_time_short_weight": ASTRA_TYPE["featured_time_short_weight"],
+        "answer_title": ASTRA_TYPE["answer_title"],
+        "answer_title_weight": ASTRA_TYPE["answer_title_weight"],
+        "topics_title": ASTRA_TYPE["topics_title"],
+        "topics_title_weight": ASTRA_TYPE["topics_title_weight"],
+        "mark": ASTRA_TYPE["mark"],
+        "mark_weight": ASTRA_TYPE["mark_weight"],
+        "mark_spacing_em": ASTRA_TYPE["mark_spacing_em"],
+        "section_title": ASTRA_TYPE["section_title"],
+        "section_title_weight": ASTRA_TYPE["section_title_weight"],
+        "answer": ASTRA_TYPE["answer"],
+        "answer_weight": ASTRA_TYPE["answer_weight"],
+        "answer_weight_max": ASTRA_TYPE["answer_weight_max"],
+        "user_words": ASTRA_TYPE["user_words"],
+        "user_words_weight": ASTRA_TYPE["user_words_weight"],
+        "input": ASTRA_TYPE["input"],
+        "input_weight": ASTRA_TYPE["input_weight"],
+        "topic_name": ASTRA_TYPE["topic_name"],
+        "topic_name_weight": ASTRA_TYPE["topic_name_weight"],
+        "topic_name_weight_max": ASTRA_TYPE["topic_name_weight_max"],
+        "button": ASTRA_TYPE["button"],
+        "button_line_max": ASTRA_TYPE["button_line_max"],
+        "button_weight": ASTRA_TYPE["button_weight"],
+        "button_weight_max": ASTRA_TYPE["button_weight_max"],
+        "command": ASTRA_TYPE["command"],
+        "command_weight": ASTRA_TYPE["command_weight"],
+        "caption": ASTRA_TYPE["caption"],
+        "caption_line_max": ASTRA_TYPE["caption_line_max"],
+        "caption_weight": ASTRA_TYPE["caption_weight"],
+        "caption_weight_max": ASTRA_TYPE["caption_weight_max"],
+        "message_time": ASTRA_TYPE["message_time"],
+        "message_time_line_max": ASTRA_TYPE["message_time_line_max"],
+        "message_time_weight": ASTRA_TYPE["message_time_weight"],
     }),
     "size": MappingProxyType({
         "ring": 72,
@@ -163,15 +230,29 @@ TOKENS = MappingProxyType({
         "core_r": 12,
     }),
     "radius": MappingProxyType({
-        "panel": 12,
-        "composer": 16,
-        "control": 12,
-        "code": 8,
+        "panel": ASTRA_RADIUS["12"],
+        "composer": ASTRA_RADIUS["16"],
+        "control": ASTRA_RADIUS["12"],
+        "code": ASTRA_RADIUS["8"],
         "pill": 999,
-        "button": 10,
+        "button": ASTRA_RADIUS["10"],
+        "4": ASTRA_RADIUS["4"], "5": ASTRA_RADIUS["5"], "7": ASTRA_RADIUS["7"], "8": ASTRA_RADIUS["8"],
+        "9": ASTRA_RADIUS["9"], "10": ASTRA_RADIUS["10"], "11": ASTRA_RADIUS["11"], "12": ASTRA_RADIUS["12"],
+        "16": ASTRA_RADIUS["16"], "18": ASTRA_RADIUS["18"], "20": ASTRA_RADIUS["20"],
+        "round_percent": ASTRA_RADIUS["round_percent"],
     }),
     # The spacing scale, keyed by its own value: QML reads ``space_8``.
-    "space": MappingProxyType({str(n): n for n in (4, 6, 8, 10, 12, 14, 16, 20, 24)}),
+    "space": MappingProxyType({str(n): n for n in (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48)}),
+    # ASTRA1B: DARK shadow layers (x, y, blur, ink r, g, b, a 0-255); a second layer has a suffix.
+    "shadow": MappingProxyType({
+        "card": (0, 18, 70, 2, 6, 23, 102),           # #020617 66
+        "card_2": (0, 2, 8, 2, 6, 23, 56),            # #020617 38
+        "ring": (0, 6, 16, 2, 6, 23, 89),             # #020617 59
+        "ring_2": (0, 1, 4, 2, 6, 23, 71),            # #020617 47
+        "input": (0, 4, 16, 0, 0, 0, 26),             # #000000 1A
+        "input_inset": (0, 1, 0, 255, 255, 255, 4),   # inset, #FFFFFF 04
+        "selected": (0, 1, 3, 0, 0, 0, 51),           # #000000 33
+    }),
 })
 
 #: What each colour is for. Lines are borders (never under text); disabled_glyph
@@ -249,7 +330,13 @@ _TUPLE_KEYS = {
     "type": ("size", "line"),
     "size": ("min", "max"),
     "motion": ("x1", "y1", "x2", "y2"),
+    "shadow": ("x", "y", "blur", "ink_r", "ink_g", "ink_b", "ink_a"),
 }
+
+
+def pick_family(chain: tuple, installed) -> str:
+    """The first family of ``chain`` in ``installed``, else the last one (Theme.qml mirrors this)."""
+    return next((name for name in chain if name in installed), chain[-1])
 
 
 def as_qml_dict() -> dict:

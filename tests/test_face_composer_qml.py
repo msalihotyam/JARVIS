@@ -90,6 +90,7 @@ def make_tokens(reduced: bool = False) -> dict:
     out.update({"size_glyph": 18, "ring_outer_w": 1.5})                 # FACECILA5: mic and attach glyphs
     out.update({"size_control_min": 44, "size_chip": 24, "size_attach_name_max": 240, "size_attach_menu_w": 252,
                 "type_label_weight": 600})                           # FACEATTCHIP1: chips, menu, IconButton
+    out["type_family_sans"] = "Inter"                                # ASTRA1BR: Composer text family
     return out
 
 
