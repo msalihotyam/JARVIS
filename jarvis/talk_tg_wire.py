@@ -454,13 +454,15 @@ def _card_lines(got, redact, phone_approve_on=False):
     if not all(type(card) is dict for card in got):
         raise _Held
     got = [dict(card) for card in got]
-    if any(card.get("secret") is not None and card.get("secret") is not False for card in got):
+    # fail closed: a secret that is not exactly False (missing, None, 0, "", truthy) masks the whole copy
+    if any(card.get("secret") is not False for card in got):
         raise _Held
     markup, lines, offered = None, [], False
     for card in got:
         card_id, plan = card.get("card_id"), type(card.get("card_class")) is str and card.get("card_class") == PLAN
-        # masked is False here: the check above already held every card whose secret is not None/False
-        view = phone_approve.decide(card.get("card_class"), False, phone_approve_on is True, card.get("title"))
+        # the card's own mask, not a constant: decide keeps its masked/mask_unknown refusal reachable
+        view = phone_approve.decide(card.get("card_class"), card.get("secret"), phone_approve_on is True,
+                                    card.get("title"))
         if (type(view) is phone_approve.PhoneView and view.buttons is True
                 and plan and not offered and type(card_id) is str and card_id.isascii()
                 and _CARD_ID_RE.fullmatch(card_id) and len(card_id) + 2 <= MAX_CALLBACK_BYTES):
@@ -470,7 +472,9 @@ def _card_lines(got, redact, phone_approve_on=False):
                 markup = {"inline_keyboard": [[{"text": "Onayla", "callback_data": card_id + ":a"},
                                                {"text": "Reddet", "callback_data": card_id + ":r"}]]}
         else:
-            lines.append(_egress(PC_LINE + _title(card.get("title"), redact)) or talk_tg_out.HELD_LINE)
+            shown = _title(card.get("title"), redact)
+            held = shown == talk_tg_out.HELD_LINE  # a held title is the bare held line, never "Onay PC'de: " + it
+            lines.append(talk_tg_out.HELD_LINE if held else _egress(PC_LINE + shown) or talk_tg_out.HELD_LINE)
         offered = offered or plan  # only the first plan card may get buttons, valid id or not
     return lines, markup
 

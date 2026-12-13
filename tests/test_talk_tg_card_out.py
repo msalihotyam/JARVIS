@@ -65,7 +65,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(body["text"], "Cevap\nOnay PC'de: Görev onayı")
         self.assertNotIn("reply_markup", body)
         body = one(self, [card("task", "anahtar " + SECRET)])
-        self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + FIXED_LINE)
+        self.assertEqual(body["text"], "Cevap\n" + FIXED_LINE)
         self.assertNotIn("reply_markup", body)
 
     def test_secret_card_holds_the_whole_copy_without_buttons(self):
@@ -159,7 +159,9 @@ class NegativeTest(unittest.TestCase):
     def test_hostile_titles_are_one_safe_line(self):
         def check(title):
             body = one(self, [card("task", title)])
-            self.assertTrue(body["text"].startswith("Cevap\nOnay PC'de: "), body["text"][:80])
+            line = body["text"].split("\n", 1)[1]  # a held title is the bare held line, else the PC line
+            self.assertTrue(line == FIXED_LINE or line.startswith("Onay PC'de: "), body["text"][:80])
+            self.assertTrue(body["text"].startswith("Cevap\n"), body["text"][:80])
             self.assertEqual(body["text"].count("\n"), 1)
             self.assertIsNone(LEAK.search(body["text"]))
         each(self, [*HOSTILE_TEXT, "a\nb\r\nc", "x" * 5000, None, 5, "   "], check)
@@ -238,12 +240,12 @@ class NegativeTest(unittest.TestCase):
         def check(title):
             self.assertTrue(redact(title).flagged)
             body = one(self, [card("task", title)])
-            self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + FIXED_LINE)
+            self.assertEqual(body["text"], "Cevap\n" + FIXED_LINE)
         each(self, [s[:6] + ch + s[6:] for s in shapes for ch in "​­⁦"], check)
 
     def test_a_secret_across_the_title_clip_is_held(self):
         body = one(self, [card("task", "x" * 190 + SECRET)])
-        self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + FIXED_LINE)
+        self.assertEqual(body["text"], "Cevap\n" + FIXED_LINE)
 
     def test_a_reply_secret_across_the_fit_clip_holds_the_copy(self):
         text = "a" * 7930 + " " + SECRET  # the clip to fit the card line cuts through SECRET

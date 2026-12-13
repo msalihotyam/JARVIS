@@ -52,6 +52,14 @@ class PcOnlyTest(unittest.TestCase):
             self.assertTrue(body["text"].startswith("Cevap\nOnay PC'de: "), body["text"][:60])
         each(self, ["Plan", " plan", "plan ", "x", None, 5, b"plan", *HOSTILE_TEXT], check)
 
+    def test_a_held_title_on_the_pc_line_is_the_bare_held_line(self):
+        def check(title):
+            for kind in ("task", "x", None, *sorted(phone_approve.PC_ONLY)):
+                body, = send([card(kind, title=title)], phone_approve_on=True)
+                self.assertEqual(body["text"], "Cevap\n" + HELD)
+                self.assertNotIn("reply_markup", body)
+        each(self, [SECRET, "anahtar " + SECRET, "password: hunter2", "x" * 9000], check)
+
 
 class MaskedTest(unittest.TestCase):
     def setUp(self):
@@ -66,6 +74,20 @@ class MaskedTest(unittest.TestCase):
             self.assertNotIn("Gizli", dumped)
             self.assertNotIn(TITLE, dumped)
         each(self, [True, 1, "x"], check)
+
+    def test_a_secret_that_is_not_exactly_false_masks_the_card(self):
+        missing = {k: v for k, v in card(title="Gizli başlık " + TITLE).items() if k != "secret"}
+
+        def check(cards):
+            for resend in (False, True):
+                bodies = send(cards, resend=resend, phone_approve_on=True)
+                dumped = json.dumps(bodies, ensure_ascii=False)
+                self.assertEqual(bodies[-1]["text"], phone_approve.LINES["masked"])
+                self.assertNotIn("reply_markup", dumped)
+                self.assertNotIn("Gizli", dumped)
+        odd = [None, 0, 0.0, "", "False", "false", "0", [], {}, b"", [False], (False,)]
+        each(self, [[missing], [card("task", title="Görev"), missing]]
+             + [[card(title="Gizli başlık " + TITLE, secret=flag)] for flag in odd], check)
 
     def test_held_line_is_the_masked_line(self):
         self.assertEqual(HELD, phone_approve.LINES["masked"])
