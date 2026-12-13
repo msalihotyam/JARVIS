@@ -30,6 +30,7 @@ from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
                               SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
                               device_view, is_device, present, validate)
+from jarvis.face.port import FAIL_WORDS, UNKNOWN_FAIL_WORD, fail_word  # noqa: F401 - FAILVIS1: re-exported table
 from jarvis.face.port import clean as _clean_text
 from jarvis.job_registry import build_view
 from jarvis.talk_boundary import REPLY_CAP, KeyedLog, config, wrap
@@ -245,15 +246,8 @@ class _BrainFailed(Exception):
 # N5DORAGATE1: the one system line of a turn the Dora gate kept from the brain (window and phone copy)
 DORA_NOTE = "Dora verisi gibi görünüyor, beyne gönderilmedi"
 
-# FAILSHOW1: a failed turn's row (window and phone copy) is one short word for its kept FAILCODE1 code
-FAIL_WORDS = {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası", "exit": "beyin hatası",
-              "runner_failed": "beyin hatası", "dora": "Dora kapısı"}
-UNKNOWN_FAIL_WORD = "bilinmeyen hata"
-
-
-def fail_word(code):
-    """The fixed word for a failure code; any other value (unmapped, non-str, absent) -> UNKNOWN_FAIL_WORD."""
-    return FAIL_WORDS[code] if type(code) is str and code in FAIL_WORDS else UNKNOWN_FAIL_WORD
+# FAILSHOW1: a failed turn's row (window and phone copy) is one short word for its kept FAILCODE1 code;
+# FAILVIS1: the table (FAIL_WORDS, UNKNOWN_FAIL_WORD, fail_word) lives in port so the board validator reads it too
 
 
 # HONEYTOK1: a bait stop reaches the phone as STOP_WORD only and the window as one fixed system row.
@@ -479,7 +473,9 @@ class LocalService:
     def __init__(self, inbox, log, brain, clock, view=None, lock=None, boot=None, max_pc=10, budget=100,
                  feed=None, feed_clock=time.monotonic, focus=None, outbox=None, jobs=None,
                  speaker=None, said=None, speak_wait=0.2, requests=None, wall=None,
-                 files=None, phone=None, phone_ready=None, attachments=None):
+                 files=None, phone=None, phone_ready=None, attachments=None, fail_codes=None):
+        # FAILVIS1: fail_codes(job_id) -> the kept failure code (BrainTurns.fail_code); None keeps the plain board word
+        self._fail_code_of = fail_codes if callable(fail_codes) else None
         # ATTINTAKE1R: files is the uploaded-file store (FileBlobs), attachments the one AttachIndex writer;
         # either None refuses attach_blob / detach "not_available".
         self._files, self._attach = files, attachments
@@ -915,6 +911,20 @@ class LocalService:
         self._draw(vm)
         return command
 
+    def _board_words(self, snapshot):
+        """FAILVIS1: failed brain_turn id -> its word, folded the way the window row folds it; no link -> unknown."""
+        if self._fail_code_of is None:
+            return None
+        words = {}
+        for job in snapshot:
+            if getattr(job, "kind", None) == "brain_turn" and getattr(job, "state", None) == "failed":
+                try:
+                    code = self._fail_code_of(job.id)
+                except Exception:
+                    code = None
+                words[job.id] = UNKNOWN_FAIL_WORD if code is None else fail_word(_BrainFailed(code).code)
+        return words
+
     def _job_pane(self):
         """FACEJOBS1: JOBVIEW1 output for the jobs field; None without a source or when it cannot be read."""
         if self._jobs is None:
@@ -924,7 +934,7 @@ class LocalService:
             live = {getattr(j, "id", None) for j in snapshot}
             for gone in [oid for oid in self._stop_reasons if oid not in live]:  # F2: a gone job frees its cap slot
                 del self._stop_reasons[gone]
-            pane = jobs_view.build(build_view(snapshot), self._stop_reasons)
+            pane = jobs_view.build(build_view(snapshot), self._stop_reasons, self._board_words(snapshot))
         except Exception:
             return None
         if type(pane) is not dict:

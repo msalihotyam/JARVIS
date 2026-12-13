@@ -222,6 +222,98 @@ class FailShowAcceptanceTest(ShowHost):
         self.assertNotIn(b"fail_code", self.remote()[1])
 
 
+class BoardWordTest(ShowHost):
+    """FAILVIS1: the jobs board (local LOCAL_DEVICE view and remote wire view) shows the window and phone word."""
+
+    def boards(self):
+        """[local, remote] question -> its brain_turn board state, from the done pane."""
+        panes = (self.host._service.view(port.LOCAL_DEVICE).jobs, wire.decode_view(self.remote()[1])[2].jobs)
+        return [{i["title"]: i["state"] for i in (p or {}).get("done", ()) if i["kind"] == "brain_turn"}
+                for p in panes]
+
+    def settle(self, questions):
+        self.assertTrue(until(lambda: all(set(questions) <= set(b) for b in self.boards())), self.boards())
+
+    def no_probe(self):
+        shown = json.dumps(self.host._service.view(port.LOCAL_DEVICE).jobs, ensure_ascii=False)
+        body = self.remote()[1]
+        for probe in PROBES:  # no exception text, path or CLI output anywhere on either board
+            self.assertNotIn(probe, shown)
+            self.assertNotIn(probe.encode().replace(b"\\", b"\\\\"), body)
+        states = [s for board in self.boards() for s in board.values()]
+        self.assertLessEqual(set(states), port._JOB_STATES)
+        for code in (*brain_port.FAILURES, "no_such_code"):  # no raw code in a board state (titles are questions)
+            self.assertFalse(any(code in s for s in states), code)
+
+    def test_a1_board_word_equals_window_and_phone_word_each_code(self):
+        for i, q in enumerate(WORD):  # one at a time: self.sent[i] is the phone copy of the i-th question
+            self.send("local", q)
+            self.wait(list(WORD)[:i + 1])
+        self.check_words(WORD)
+        self.settle(WORD)
+        local, remote, phone = self.local(), self.remote()[0], [t for t, _raw in self.sent]
+        boards = self.boards()
+
+        def check(item):
+            i, q = item
+            self.assertEqual(boards[0][q], "başarısız · " + local[q][0])  # the board word is the window word
+            self.assertEqual(boards[1][q], "başarısız · " + remote[q][0])
+            self.assertEqual(boards[0][q], "başarısız · " + phone[i])  # and the phone word
+            self.assertEqual(boards[0][q], "başarısız · " + WORD[q])
+        adversarial.each(self, list(enumerate(WORD)), check)
+        self.no_probe()
+
+    def test_a2_lost_code_shows_unknown_on_board_and_window(self):
+        self.send("local", "q-timeout")
+        self.wait(["q-timeout"])
+        brain = self.svc._fail_code_of.__self__
+        with brain._lock:
+            brain._codes.clear()  # as after a restart: the code is memory-only
+        with self.svc._vlock:
+            self.svc._fail_codes.clear()
+        self.send("remote", "hello")
+        self.wait(["q-timeout", "hello"])
+        self.assertTrue(until(lambda: self.boards()[0].get("q-timeout") == "başarısız · bilinmeyen hata"))
+        self.settle(["q-timeout", "hello"])
+        for board in self.boards():
+            self.assertEqual(board["q-timeout"], "başarısız · bilinmeyen hata")
+            self.assertEqual(board["q-timeout"], "başarısız · " + self.local()["q-timeout"][0])
+        self.no_probe()
+
+    def test_a3_a_good_turn_row_is_unchanged(self):
+        self.send("local", "hello")
+        self.wait(["hello"])
+        self.settle(["hello"])
+        self.assertEqual([b["hello"] for b in self.boards()], ["bitti", "bitti"])
+
+    def test_ck10_concurrent_sends_and_board_reads_each_show_their_word(self):
+        pairs = (("remote", "q-timeout"), ("local", "q-busy"), ("remote", "q-raise"), ("local", "hello"))
+        seen, stop = [], threading.Event()
+
+        def read():
+            while not stop.is_set():
+                jobs = self.host._service.view(port.LOCAL_DEVICE).jobs or {}
+                seen.extend(i["state"] for i in jobs.get("done", ()))
+        reader = threading.Thread(target=read)
+        reader.start()
+        sends = [threading.Thread(target=self.send, args=pair) for pair in pairs]
+        for t in sends:
+            t.start()
+        for t in sends:
+            t.join(10)
+        self.wait([q for _s, q in pairs])
+        self.settle([q for _s, q in pairs])
+        stop.set()
+        reader.join(10)
+        self.assertTrue(port.is_canonical_jobs(self.host._service.view(port.LOCAL_DEVICE).jobs))
+        self.assertLessEqual(set(seen), port._JOB_STATES)  # every read is a canonical board state
+        for board in self.boards():
+            self.assertEqual({q: board[q] for _s, q in pairs},
+                             {"q-timeout": "başarısız · zaman aşımı", "q-busy": "başarısız · meşgul",
+                              "q-raise": "başarısız · beyin hatası", "hello": "bitti"})
+        self.no_probe()
+
+
 class FailWordTest(unittest.TestCase):
     def test_map_b(self):
         got = {code: local_service.fail_word(code) for code in brain_port.FAILURES}

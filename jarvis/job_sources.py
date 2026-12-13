@@ -297,6 +297,7 @@ class BrainTurns:
         self._port, self._sources = port, sources
         self._lock = threading.Lock()  # never held while taking the Sources or engine lock
         self._live = None
+        self._codes = {}  # FAILVIS1: job id -> failure code, oldest dropped past _CODES_CAP
         try:
             cancel = getattr(getattr(port, "_runner", None), "cancel", None)
         except Exception:
@@ -330,6 +331,7 @@ class BrainTurns:
             return job_id
         if entry and self._link(entry, job_id) is not None:
             self._release()  # no brain turn without its link on disk
+            self._keep(job_id, None)
             self._sources.end(job_id, False)
             return Refused("link_write_failed")
         if self._stoppable:
@@ -346,8 +348,30 @@ class BrainTurns:
         except Exception:
             got = Refused("brain_error")
         self._release()
+        if type(got) is not brain_port.Reply:
+            self._keep(job_id, got)
         self._sources.end(job_id, type(got) is brain_port.Reply)
         return got
+
+    _CODES_CAP = 256
+
+    def _keep(self, job_id, got):
+        """FAILVIS1: job id -> the failed turn's code, memory only; a codeless failure keeps "internal"."""
+        try:
+            code = getattr(got, "code", None)
+        except Exception:
+            code = None
+        with self._lock:
+            self._codes[job_id] = code if type(code) is str else "internal"
+            while len(self._codes) > self._CODES_CAP:
+                del self._codes[next(iter(self._codes))]
+
+    def fail_code(self, job_id):
+        """FAILVIS1: the kept failure code of a brain_turn job, or None (unknown id, a success, evicted); never raises."""
+        if type(job_id) is not str:
+            return None
+        with self._lock:
+            return self._codes.get(job_id)
 
     def _link(self, entry, job_id):
         """None once entry -> job_id is durable in turn_jobs.jsonl, else the refusal."""

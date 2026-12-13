@@ -60,7 +60,21 @@ def is_canonical_topics(value) -> bool:
     return pane_values.is_canonical_topics(value) and _floatless(value)
 
 
-_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor"})
+# FAILSHOW1/FAILVIS1: the one table of a failed turn's word (window row, phone, jobs board); local_service re-exports it
+FAIL_WORDS = {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası", "exit": "beyin hatası",
+              "runner_failed": "beyin hatası", "dora": "Dora kapısı"}
+UNKNOWN_FAIL_WORD = "bilinmeyen hata"
+FAIL_STATE_PREFIX = "başarısız · "  # FAILVIS1: a failed brain_turn board row is this plus one table word
+
+
+def fail_word(code):
+    """The fixed word for a failure code; any other value (unmapped, non-str, absent) -> UNKNOWN_FAIL_WORD."""
+    return FAIL_WORDS[code] if type(code) is str and code in FAIL_WORDS else UNKNOWN_FAIL_WORD
+
+
+_JOB_STATES = (frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız",
+                          "Sonuç bilinmiyor"})
+               | {FAIL_STATE_PREFIX + word for word in (*FAIL_WORDS.values(), UNKNOWN_FAIL_WORD)})
 _JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
 JOB_RUNNING_CAP = 200  # FACEJOBS1: the service shows at most this many running jobs and counts the rest as skipped
 

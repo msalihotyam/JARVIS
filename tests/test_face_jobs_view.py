@@ -1,6 +1,7 @@
 """Contract tests for the common PC job panes."""
 
 import ast
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -8,7 +9,7 @@ from pathlib import Path
 from threading import Barrier
 from types import MappingProxyType
 
-from jarvis.face import jobs_view
+from jarvis.face import jobs_view, port
 from jarvis.job_registry import Job, View, build_view
 from tests import adversarial
 
@@ -140,3 +141,56 @@ class JobsViewTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0)
                 self.assertIn(node.module, allowed)
+
+
+class FailWordsTests(unittest.TestCase):
+    """FAILVIS1: a failed brain_turn row carries the one table word; every other row is unchanged."""
+
+    PLAIN = "başarısız"
+
+    def view(self):
+        return View((_job("run", kind="brain_turn"),), (
+            _job("t1", "failed", kind="brain_turn", ended=6), _job("t2", "failed", kind="brain_turn", ended=5),
+            _job("sp", "failed", kind="speech", ended=4), _job("st", "stopped", kind="brain_turn", ended=3),
+            _job("uo", "unknown_outcome", kind="brain_turn", ended=2), _job("ok", "done", kind="brain_turn", ended=1)),
+            (), True)
+
+    def test_a3_none_is_byte_identical(self):
+        base = jobs_view.build(self.view())
+        self.assertEqual(json.dumps(jobs_view.build(self.view(), None, None)), json.dumps(base))
+        self.assertEqual([i["state"] for i in base["done"]],
+                         ["başarısız", "başarısız", "başarısız", "durduruldu", "Sonuç bilinmiyor", "bitti"])
+
+    def test_a1_each_table_word_and_other_rows_unchanged(self):
+        base = jobs_view.build(self.view())
+
+        def check(word):
+            out = jobs_view.build(self.view(), None, {"t1": word, "sp": word, "st": word, "uo": word, "ok": word})
+            self.assertEqual([i["state"] for i in out["done"][:2]], ["başarısız · " + word, self.PLAIN])
+            self.assertEqual(json.dumps(out["done"][2:]), json.dumps(base["done"][2:]))  # speech/stopped/unknown/done
+            self.assertEqual(json.dumps(out["running"]), json.dumps(base["running"]))
+            self.assertTrue(port.is_canonical_jobs(out))
+        adversarial.each(self, sorted({*port.FAIL_WORDS.values(), port.UNKNOWN_FAIL_WORD}), check)
+
+    def test_a2_malformed_word_keeps_plain_text_and_no_bad_word_is_canonical(self):
+        class Sub(str):
+            pass
+
+        words = [None, b"me\xc5\x9fgul", ["meşgul"], "", " ", "meşgul\x00", "\x1b[31m", "ş" * 25, Sub("meşgul"),
+                 *(v for v in adversarial.HOSTILE_NUMBERS if type(v) is not str)]
+
+        def plain(word):
+            out = jobs_view.build(self.view(), None, {"t1": word})
+            self.assertEqual([i["state"] for i in out["done"][:2]], [self.PLAIN, self.PLAIN])
+            self.assertTrue(port.is_canonical_jobs(out))
+        adversarial.each(self, words, plain)
+        maps = [MappingProxyType({"t1": "meşgul"}), [("t1", "meşgul")], "t1", 7, object()]
+        adversarial.each(self, maps, lambda m: self.assertEqual(
+            [i["state"] for i in jobs_view.build(self.view(), None, m)["done"][:2]], [self.PLAIN, self.PLAIN]))
+
+        def refused(word):  # a raw code or any non-table text never passes the port's board check
+            out = jobs_view.build(self.view(), None, {"t1": word})
+            self.assertTrue(out["done"][0]["state"] == self.PLAIN or not port.is_canonical_jobs(out))
+        adversarial.each(self, ["meşgul ", "MEŞGUL", *port.FAIL_WORDS, "no_such_code", *adversarial.HOSTILE_TEXT,
+                                *(v for v in adversarial.HOSTILE_NUMBERS if type(v) is str)],
+                         refused)
