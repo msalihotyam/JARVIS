@@ -4,6 +4,7 @@ import builtins
 import importlib.util
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -121,31 +122,77 @@ class N6AcceptUnreadableTests(_Root):
         hostile.append(note("L2", "PASS!"))  # verdict outside the verdict alphabet
         self.notes(note("L1", "pass"), *hostile)
         rows, total = self.rows()
-        self.assertEqual(sorted(rows), ["(unreadable)", "L1"])
+        more = len(hostile) - acc.LISTED_MAX  # the hostile set outgrows the listed-row cap
+        self.assertGreater(more, 0)
+        self.assertEqual(sorted(rows), ["(unreadable)", f"(unreadable) +{more} more", "L1"])
         self.assertIn(f"count=1 unreadable={len(hostile)}", total)
         with mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(acc.main([], root=self.root), 0)
 
     def test_long_hostile_note_line_never_reaches_the_regex(self):
-        # N6ACCEPT1R2FIX F1: ~140 KB of lazy-group backtracking bait took 5 s, 1 MiB hours.
+        # N6ACCEPT1R2FIX F1 / CLREV-N6ACCEPT1R2 F1: lazy-group backtracking bait, 1 MiB took hours.
         text = "L9 agree: conveyor pass (x); n6 pass (" + "); n6 pass (" * 10000
         self.notes(note("L1", "pass"), json.dumps({"at": "x", "text": text}).encode())
-        with mock.patch.object(acc, "_NOTE", wraps=acc._NOTE) as rx:
+        real, seen = acc._NOTE, []
+
+        class Guard:  # raises at once instead of backtracking when an over-cap text arrives
+            def fullmatch(self, s):
+                seen.append(len(s))
+                if len(s) > acc.NOTE_LINE_MAX:
+                    raise AssertionError(f"regex ran on {len(s)} chars")
+                return real.fullmatch(s)
+
+        with mock.patch.object(acc, "_NOTE", Guard()):
             rows, total = self.rows()
             with mock.patch("sys.stdout", new=io.StringIO()):
                 self.assertEqual(acc.main([], root=self.root), 0)
         self.assertEqual(sorted(rows), ["(unreadable)", "L1"])
         self.assertIn("count=1 unreadable=1", total)
-        self.assertTrue(rx.fullmatch.called)
-        self.assertLessEqual(max(len(c.args[0]) for c in rx.fullmatch.call_args_list), acc.NOTE_LINE_MAX)
+        self.assertTrue(seen)
 
-    def test_note_line_cap_boundary(self):
-        line = note("L1", "pass")
-        at_cap = line + b" " * (acc.NOTE_LINE_MAX - len(line))  # trailing blanks are valid JSON
-        self.notes(at_cap, note("L2", "pass") + b" " * acc.NOTE_LINE_MAX, b"x" * (acc.NOTE_LINE_MAX + 1))
+    def test_note_line_cap_boundary_counts_bytes_not_characters(self):
+        # CDX F8: valid JSON of exactly cap and cap+1 bytes, padded with a 2-byte character.
+        def padded(lane, size):
+            line = json.dumps({"at": "x", "text": json.loads(note(lane, "pass"))["text"], "pad": ""},
+                              ensure_ascii=False).encode()
+            n = size - len(line)
+            raw = line[:-2] + ("é" * (n // 2) + "x" * (n % 2)).encode() + b'"}'
+            self.assertEqual(len(raw), size)
+            json.loads(raw)  # valid: only the byte cap can make it unreadable
+            return raw
+
+        at_cap, over = padded("L1", acc.NOTE_LINE_MAX), padded("L2", acc.NOTE_LINE_MAX + 1)
+        self.assertLessEqual(len(over.decode()), acc.NOTE_LINE_MAX)  # a character cap would accept it
+        self.notes(at_cap, over)
         rows, total = self.rows()
         self.assertEqual(sorted(rows), ["(unreadable)", "L1"])
-        self.assertIn("count=1 unreadable=2", total)
+        self.assertIn("count=1 unreadable=1", total)
+
+    def test_duplicate_keys_are_unreadable_never_last_wins(self):
+        # CDX F5: a second "text" key must not replace the first one.
+        dup = note("L1", "block")[:-1] + b', "text": ' + json.dumps(json.loads(note("L1", "pass"))["text"]).encode() + b"}"
+        self.notes(dup)
+        rows, total = self.rows()
+        self.assertEqual(sorted(rows), ["(unreadable)"])
+        self.assertIn("count=0 unreadable=1", total)
+
+    def test_unreadable_rows_are_capped_with_a_more_row(self):
+        # CDX F6: one garbage line per byte must not mean one listed row per line.
+        self.notes(note("L1", "pass"), *[b"x"] * (acc.LISTED_MAX + 5))
+        lines = acc.build(self.root).splitlines()
+        listed = [r for r in lines if r.startswith("| (unreadable) |")]
+        self.assertEqual(len(listed), acc.LISTED_MAX)
+        self.assertEqual(listed[-1].split(" | ")[-1], f"build/n6/notes.jsonl:{acc.LISTED_MAX + 1} |")
+        self.assertEqual([r for r in lines if r.startswith("| (unreadable) +")],
+                         ["| (unreadable) +5 more | - | - | - | - | - | build/n6/notes.jsonl |"])
+        self.assertIn(f"count=1 unreadable={acc.LISTED_MAX + 5}", lines[-1])
+
+    def test_slice_rows_are_capped_but_counts_cover_all(self):
+        self.notes(note("A1", "pass"), note("B1", "pass"), note("C1", "block"))
+        with mock.patch.object(acc, "ROWS_MAX", 2):
+            rows, total = self.rows()
+        self.assertEqual(sorted(rows), ["(more) +1 slices", "A1", "B1"])
+        self.assertIn("count=3 unreadable=0 | agreement=33.3% | false_pass=2", total)
 
     def test_over_cap_notes_are_refused_nonzero(self):
         self.notes(note("L1", "pass"))
@@ -227,6 +274,15 @@ class N6AcceptRunLogTests(_Root):
         with mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(acc.main([], root=self.root), 0)
 
+    def test_duplicate_exit_key_is_unreadable_never_last_wins(self):
+        # CDX F5: {"exit":1,"exit":0} was read as exit 0.
+        self.notes(note("L1", "pass"))
+        self.passes(pass_line(RUN_A), b'{"at": "x", "run": "' + RUN_A.encode() + b'", "exit": 1, "exit": 0}')
+        _, total = self.rows()
+        self.assertIn("exit0=- runs=0", total)
+        self.assertIn("exit_not_measurable=1", total)
+        self.assertIn("passes_unreadable=1", total)
+
     def test_over_cap_passes_are_refused_nonzero(self):
         self.notes(note("L1", "pass"))
         self.passes(pass_line(RUN_A), exit_line(RUN_A, 0))
@@ -234,6 +290,124 @@ class N6AcceptRunLogTests(_Root):
             self.assertIsInstance(acc.build(self.root), acc.Refused)
             with mock.patch("sys.stderr", new=io.StringIO()):
                 self.assertNotEqual(acc.main([], root=self.root), 0)
+
+
+def link_dir(target, link):
+    """A directory junction on Windows (no privilege needed), a symlink elsewhere."""
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+FAKE_DB = b"SQLite format 3\x00 fake, TEMP only"
+
+
+class N6AcceptLinkTests(_Root):
+    """P1/P2 (CDX F1, F2): inputs and --out never pass a link; fake TEMP data dirs only."""
+
+    def setUp(self):
+        super().setUp()
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.db = self.data / "jarvis.db"
+        self.db.write_bytes(FAKE_DB)
+        self.report("L1", "PASS")
+        self.notes(note("L1", "pass"))
+
+    def refused(self, *argv):
+        before = sorted(p.name for p in self.data.iterdir())
+        with mock.patch("sys.stderr", new=io.StringIO()) as err, mock.patch("sys.stdout", new=io.StringIO()):
+            self.assertEqual(acc.main(list(argv), root=self.root), 2)
+        self.assertEqual(self.db.read_bytes(), FAKE_DB)
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), before)
+        return err.getvalue()
+
+    def test_out_through_accept_junction_to_data_is_refused(self):
+        link_dir(self.data, self.root / "build" / "n6" / "accept")
+        for raw in ("build/n6/accept/jarvis.db", "build/n6/accept/t.md"):
+            self.refused("--out", raw)
+
+    def test_out_junction_is_refused_even_when_not_data(self):
+        other = self.root / "elsewhere"
+        other.mkdir()
+        link_dir(other, self.root / "build" / "n6" / "accept")
+        self.refused("--out", "build/n6/accept/t.md")
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_out_under_data_is_refused_without_the_link_walk(self):
+        link_dir(self.data, self.root / "build" / "n6" / "accept")
+        with mock.patch.object(acc, "_plain", return_value=None):
+            self.assertIsInstance(acc.out_path(self.root, "build/n6/accept/t.md"), acc.Refused)
+
+    def test_out_names_outside_the_allow_list_are_refused(self):
+        (self.root / "build" / "n6" / "accept").mkdir()
+        for raw in ("jarvis.db", "t.DB", "t.db.md", "t.md.", "t.md ", "x.db:t.md", "t.md:s", "t.txt",
+                    "sub/t.md", ".md", "con.md:x"):
+            self.refused("--out", f"build/n6/accept/{raw}")
+        self.assertEqual(list((self.root / "build" / "n6" / "accept").iterdir()), [])
+
+    def test_existing_or_linked_out_is_never_overwritten(self):
+        accept = self.root / "build" / "n6" / "accept"
+        accept.mkdir()
+        (accept / "t.md").write_text("old")
+        os.link(self.db, accept / "h.md")  # a hard link to the fake db
+        link_dir(self.data, accept / "j.md")
+        for name in ("t.md", "h.md", "j.md"):
+            self.refused("--out", f"build/n6/accept/{name}")
+        self.assertEqual((accept / "t.md").read_text(), "old")
+
+    def test_linked_n6_dir_is_refused_and_never_followed(self):
+        (self.root / "build" / "n6" / "notes.jsonl").replace(self.data / "notes.jsonl")
+        (self.root / "build" / "n6").rmdir()
+        link_dir(self.data, self.root / "build" / "n6")
+        self.assertIsInstance(acc.build(self.root), acc.Refused)
+        self.assertIn("n6: a link", self.refused())
+
+    def test_linked_or_non_plain_inputs_are_refused(self):
+        n6 = self.root / "build" / "n6"
+        seen, real_open = [], builtins.open
+
+        def spy(file, *a, **k):
+            seen.append(str(file))
+            return real_open(file, *a, **k)
+
+        (n6 / "notes.jsonl").unlink()
+        os.link(self.db, n6 / "notes.jsonl")  # hard link: the same file as the fake db
+        with mock.patch("builtins.open", spy):
+            self.assertIsInstance(acc.build(self.root), acc.Refused)
+        self.assertEqual(seen, [])
+        (n6 / "notes.jsonl").unlink()
+        (n6 / "notes.jsonl").mkdir()  # a directory is not a plain file
+        self.assertIsInstance(acc.build(self.root), acc.Refused)
+        (n6 / "notes.jsonl").rmdir()
+        self.notes(note("L1", "pass"))
+        os.link(self.db, n6 / "passes.jsonl")
+        self.assertIsInstance(acc.build(self.root), acc.Refused)
+        (n6 / "passes.jsonl").unlink()
+        link_dir(self.data, n6 / "passes.1.jsonl")
+        self.assertIsInstance(acc.build(self.root), acc.Refused)
+
+    def test_lstat_error_is_refused_not_absent(self):
+        notes = self.root / "build" / "n6" / "notes.jsonl"
+        with mock.patch.object(acc.os, "lstat", side_effect=PermissionError("denied")):
+            self.assertIsInstance(acc._plain(self.root, notes), acc.Refused)
+            self.assertIsInstance(acc._read_capped(self.root, notes, 1 << 20), acc.Refused)
+
+    def test_linked_report_is_unreadable_not_pass(self):
+        report = self.root / "build" / "reports" / "L1.md"
+        report.unlink()
+        (self.data / "r.md").write_text("STATUS: PASS\n")
+        os.link(self.data / "r.md", report)
+        rows, _ = self.rows()
+        self.assertEqual(rows["L1"][1], "UNREADABLE")
+
+    def test_file_replaced_while_opening_is_refused(self):
+        real = os.fstat
+        with mock.patch.object(acc.os, "fstat", lambda fd: os.stat_result((0,) * 10)):
+            self.assertIsInstance(acc.build(self.root), acc.Refused)
+        self.assertIs(os.fstat, real)
 
 
 class N6AcceptNoDatabaseTests(_Root):

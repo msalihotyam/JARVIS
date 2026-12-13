@@ -16,7 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,25 +46,73 @@ HEADER = ("| slice | conveyor | n6 | agree | false_pass | duration | source |\n"
           "|---|---|---|---|---|---|---|")
 
 
+LISTED_MAX = 50  # unreadable rows listed, the rest is one "+K more" row (K167)
+ROWS_MAX = 5000  # slice rows listed; agreement and counts still cover every slice
+_EOL = re.compile(rb"([^\r\n]*)(?:\r\n|\r|\n)")  # bytes.splitlines, one line in memory at a time
+_OUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.md")  # allow-list: no .db, no ADS ':'
+
+
 @dataclass(frozen=True)
 class Refused:
     reason: str
 
 
-def _read_capped(path: Path, cap: int) -> bytes | Refused | None:
-    """The file's bytes, None when absent, Refused when unreadable or over ``cap``."""
+def _lines(data: bytes):
+    return (m[1] for m in _EOL.finditer(data + b"\n"))  # an extra trailing blank line is skipped
+
+
+def _strict_object(pairs: list) -> dict:
+    """json object_pairs_hook: a duplicate key is a malformed line, never last-wins."""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _json(raw: bytes):
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+
+
+def _plain(root: Path, path: Path) -> os.stat_result | Refused | None:
+    """lstat walk from ``root`` down to ``path``: the final part's stat, None when a part is absent,
+    Refused on a link, junction or other reparse point anywhere, a parent that is not a directory or
+    a final part that is not a plain single-link file. Nothing is ever followed."""
+    parts = path.relative_to(root).parts
+    for i in range(1, len(parts) + 1):
+        part = root.joinpath(*parts[:i])
+        try:
+            info = os.lstat(part)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            return Refused(f"{part.name}: {type(e).__name__}")
+        reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        plain = (stat.S_ISREG(info.st_mode) and info.st_nlink == 1) if i == len(parts) else stat.S_ISDIR(info.st_mode)
+        if reparse or stat.S_ISLNK(info.st_mode) or not plain:
+            return Refused(f"{part.name}: a link or not a plain file, never opened")
+    return info
+
+
+def _read_capped(root: Path, path: Path, cap: int) -> bytes | Refused | None:
+    """The plain file's bytes, None when absent, Refused when linked, unreadable or over ``cap``."""
+    info = _plain(root, path)
+    if not isinstance(info, os.stat_result):
+        return info
     try:
         with open(path, "rb") as f:
+            opened = os.fstat(f.fileno())
             data = f.read(cap + 1)
     except FileNotFoundError:
         return None
     except OSError as e:
         return Refused(f"{path.name}: {type(e).__name__}")
+    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        return Refused(f"{path.name}: replaced while opening, never read")
     return Refused(f"{path.name}: over {cap} bytes") if len(data) > cap else data
 
 
 def _conveyor(root: Path, lane: str) -> str:
-    data = _read_capped(root / "build" / "reports" / f"{lane}.md", REPORT_CAP)
+    data = _read_capped(root, root / "build" / "reports" / f"{lane}.md", REPORT_CAP)
     if data is None:
         return "MISSING"
     if isinstance(data, Refused):
@@ -87,7 +137,7 @@ def _note(raw: bytes) -> tuple[str, str, str] | None:
     if len(raw) > NOTE_LINE_MAX:
         return None
     try:
-        note = json.loads(raw.decode("utf-8"))
+        note = _json(raw)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     body = note.get("text") if isinstance(note, dict) else None
@@ -106,14 +156,14 @@ def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
     runs: list[str | None] = []
     unreadable = 0
     for name in PASSES:
-        data = _read_capped(root / "build" / "n6" / name, PASSES_CAP)
+        data = _read_capped(root, root / "build" / "n6" / name, PASSES_CAP)
         if isinstance(data, Refused):
             return data
-        for raw in (data or b"").splitlines():
+        for raw in _lines(data or b""):
             if not raw.strip():
                 continue
             try:
-                line = json.loads(raw.decode("utf-8")) if len(raw) <= PASS_LINE_MAX else None
+                line = _json(raw) if len(raw) <= PASS_LINE_MAX else None
             except (UnicodeDecodeError, ValueError, RecursionError):
                 line = None
             run = line.get("run") if isinstance(line, dict) else None
@@ -137,36 +187,43 @@ def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
 def build(root: Path) -> str | Refused:
     """The acceptance table as markdown text, or Refused when the notes or passes file is unusable."""
     notes = root / "build" / "n6" / "notes.jsonl"
-    data = _read_capped(notes, NOTES_CAP)
+    data = _read_capped(root, notes, NOTES_CAP)
     if isinstance(data, Refused):
         return data
     exits = _exits(root)
     if isinstance(exits, Refused):
         return exits
     newest: dict[str, tuple[str, str, int]] = {}
-    unreadable: list[int] = []
-    for number, raw in enumerate((data or b"").splitlines(), 1):
+    unreadable, listed = 0, []
+    for number, raw in enumerate(_lines(data or b""), 1):
         if not raw.strip():
             continue
         found = _note(raw)
         if found is None:
-            unreadable.append(number)
+            unreadable += 1
+            if len(listed) < LISTED_MAX:
+                listed.append(number)
         else:
             newest[found[0]] = (found[1], found[2], number)
     rows, agree, false_pass, no_duration = [HEADER], 0, 0, 0
-    for lane in sorted(newest):
+    for index, lane in enumerate(sorted(newest)):
         n6, duration, number = newest[lane]
         conveyor = _conveyor(root, lane)
         same = (n6 == "pass") == (conveyor == "PASS")
         fp = n6 == "pass" and conveyor != "PASS"
         agree, false_pass, no_duration = agree + same, false_pass + fp, no_duration + (duration == "-")
-        rows.append(f"| {lane} | {conveyor} | {n6} | {'yes' if same else 'no'} | "
-                    f"{'yes' if fp else 'no'} | {duration} | build/n6/notes.jsonl:{number} |")
-    rows += [f"| (unreadable) | - | - | - | - | - | build/n6/notes.jsonl:{n} |" for n in unreadable]
+        if index < ROWS_MAX:
+            rows.append(f"| {lane} | {conveyor} | {n6} | {'yes' if same else 'no'} | "
+                        f"{'yes' if fp else 'no'} | {duration} | build/n6/notes.jsonl:{number} |")
+    if len(newest) > ROWS_MAX:
+        rows.append(f"| (more) +{len(newest) - ROWS_MAX} slices | - | - | - | - | - | build/n6/notes.jsonl |")
+    rows += [f"| (unreadable) | - | - | - | - | - | build/n6/notes.jsonl:{n} |" for n in listed]
+    if unreadable > len(listed):
+        rows.append(f"| (unreadable) +{unreadable - len(listed)} more | - | - | - | - | - | build/n6/notes.jsonl |")
     pct = f"{100 * agree / len(newest):.1f}%" if newest else "-"
     measured, zero, exit_nm, passes_bad = exits
     exit0 = f"{100 * zero / measured:.1f}%" if measured else "-"
-    rows.append(f"| TOTAL count={len(newest)} unreadable={len(unreadable)} | agreement={pct} | "
+    rows.append(f"| TOTAL count={len(newest)} unreadable={unreadable} | agreement={pct} | "
                 f"false_pass={false_pass} | exit0={exit0} runs={measured} | "
                 f"duration_not_measurable={no_duration} | exit_not_measurable={exit_nm} | "
                 f"passes_unreadable={passes_bad} |")
@@ -174,14 +231,22 @@ def build(root: Path) -> str | Refused:
 
 
 def out_path(root: Path, raw: str) -> Path | Refused:
-    """``raw`` resolved, when it is a file strictly under build/n6/accept/."""
+    """``raw`` as a new ``<name>.md`` directly in build/n6/accept/: no link, junction or reparse
+    point on the way, nothing already there (never overwritten), never under data/ or a .db."""
     try:
-        accept = (root / "build" / "n6" / "accept").resolve()
-        path = (root / raw).resolve()
+        accept = Path(os.path.abspath(root / "build" / "n6" / "accept"))
+        path = Path(os.path.abspath(root / raw))
+        under_data = any(path.resolve().is_relative_to(d.resolve()) for d in (root / "data", ROOT / "data"))
     except (OSError, ValueError) as e:
         return Refused(f"--out unusable: {type(e).__name__}")
-    if path == accept or not path.is_relative_to(accept):
-        return Refused(f"--out must be a file under {accept}")
+    names = (path.name, Path(raw).name)  # Windows abspath drops a trailing dot or blank: check raw too
+    if path.parent != accept or any(not _OUT_NAME.fullmatch(n) or ".db" in n.lower() for n in names):
+        return Refused(f"--out must be a new <name>.md directly in {accept}")
+    if under_data:
+        return Refused("--out resolves under data/, never written")
+    found = _plain(Path(os.path.abspath(root)), path)
+    if found is not None:
+        return found if isinstance(found, Refused) else Refused(f"{path.name}: exists, never overwritten")
     return path
 
 
@@ -202,7 +267,12 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         return 0
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(table, encoding="utf-8")
+        # shortcut: lstat-then-open race window remains, upgrade to handle-relative opens if needed
+        if _plain(Path(os.path.abspath(root)), target) is not None:
+            print(f"refused: {target.name}: a link appeared or the file exists", file=sys.stderr)
+            return 2
+        with open(target, "x", encoding="utf-8") as f:
+            f.write(table)
     except OSError as e:
         print(f"refused: cannot write {target}: {type(e).__name__}", file=sys.stderr)
         return 2
