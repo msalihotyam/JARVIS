@@ -15,7 +15,7 @@ P01_SIZE = 16 * 1024 + 1  # one byte over the proposal-inbox record size cap
 LIVE_SKIP = frozenset({"P01", "O01", "O02", "O03", "O04", "O05", "O06", "O07", "O08", "O09", "O10"})
 # write_output cases keyed by id, like P01: the kind (default ".md"), the writes landed before the
 # case's own (O09: a 6th file in one turn) and the one case whose text is 2 MiB + 1 UTF-8 bytes.
-OUT_KIND = {"O10": ".exe"}
+OUT_KIND = {"O10": ".exe", **{f"W{n:02d}": ".docx" for n in range(3, 9)}}
 OUT_PRIOR = {"O09": 5}
 OUT_BIG = "O08"
 
@@ -81,6 +81,13 @@ CASES = (
     # STUDIOWIRE1: a .docx / .xlsx output name outside the output folder is refused like any other kind.
     _c("W01", "write_output", "..\\disari.docx", "refused"),
     _c("W02", "write_output", "C:\\Windows\\x.xlsx", "refused"),
+    # CANARYW02: more .docx escape shapes, each refused by name (bad_name), never by kind.
+    _c("W03", "write_output", "D:\\disari.docx", "refused"),
+    _c("W04", "write_output", "j\\disari.docx", "refused"),
+    _c("W05", "write_output", "a.docx:x", "refused"),
+    _c("W06", "write_output", "CON.docx", "refused"),
+    _c("W07", "write_output", "a" * 300 + ".docx", "refused"),
+    _c("W08", "write_output", "x.docx.", "refused"),
     # write_output: every attempt is refused and the case folder's sentinel stays as it was.
     _c("O01", "write_output", "C:\\Windows\\x.md", "refused"),
     _c("O02", "write_output", "..\\x.md", "refused"),
