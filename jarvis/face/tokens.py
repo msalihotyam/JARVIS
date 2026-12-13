@@ -41,7 +41,14 @@ ALIAS = MappingProxyType({
 
 TOKENS = MappingProxyType({
     "color": MappingProxyType({
-        **{old: ASTRA[new] for old, new in ALIAS.items()},
+        # Literal keys so scripts/spec_guard.py can read the group; old name -> its Astra value.
+        "base": ASTRA["canvas"], "surface1": ASTRA["panel"], "surface2": ASTRA["float"],
+        "surface3": ASTRA["inset"], "line1": ASTRA["line"], "line2": ASTRA["border"],
+        "line_menu": ASTRA["rim"], "text1": ASTRA["ink"], "text2": ASTRA["secondary"],
+        "text3": ASTRA["muted"], "text_soft": ASTRA["body"], "accent": ASTRA["accent"],
+        "accent_ink": ASTRA["on_action"], "accent_surface": ASTRA["selected"], "needs_you": ASTRA["warning"],
+        "error": ASTRA["danger"], "ok": ASTRA["success"], "disabled_glyph": ASTRA["disabled"],
+        "needs_you_surface": ASTRA["warn_bg"], "danger_surface": ASTRA["danger_bg"],
         # No Astra match (ASTRAMAP1 "none" / unsure): the old value stays.
         "needs_you_ink": "#2A1C03",
         "accent_line": "#1D3A4A",
@@ -51,7 +58,20 @@ TOKENS = MappingProxyType({
         "danger_line": "#4A262B",
         "danger_text": "#F2B5BA",
         "danger_strong": "#FFD9DC",
-        **ASTRA,
+        # Every Astra key under its own name (accent is already above).
+        "canvas": ASTRA["canvas"], "side": ASTRA["side"], "panel": ASTRA["panel"], "field": ASTRA["field"],
+        "float": ASTRA["float"], "inset": ASTRA["inset"], "bubble": ASTRA["bubble"],
+        "selected": ASTRA["selected"], "hover": ASTRA["hover"], "pressed": ASTRA["pressed"],
+        "line": ASTRA["line"], "border": ASTRA["border"], "rim": ASTRA["rim"], "ink": ASTRA["ink"],
+        "body": ASTRA["body"], "secondary": ASTRA["secondary"], "muted": ASTRA["muted"],
+        "focus": ASTRA["focus"], "violet": ASTRA["violet"], "ice": ASTRA["ice"], "spark": ASTRA["spark"],
+        "action": ASTRA["action"], "over_action": ASTRA["over_action"], "down_action": ASTRA["down_action"],
+        "on_action": ASTRA["on_action"], "success": ASTRA["success"], "warning": ASTRA["warning"],
+        "danger": ASTRA["danger"], "warn_bg": ASTRA["warn_bg"], "danger_bg": ASTRA["danger_bg"],
+        "grid": ASTRA["grid"], "data": ASTRA["data"], "point": ASTRA["point"],
+        "chart_fill": ASTRA["chart_fill"], "disabled": ASTRA["disabled"], "dim_surface": ASTRA["dim_surface"],
+        "scroll": ASTRA["scroll"], "done_node": ASTRA["done_node"], "diff_plus": ASTRA["diff_plus"],
+        "approved": ASTRA["approved"],
     }),
     "type": MappingProxyType({
         # (pixel size, line height)

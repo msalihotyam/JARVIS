@@ -69,7 +69,8 @@ class FaceViewTest(unittest.TestCase):
                        "local_" + "service", "talk_" + "card", "def heartbeat", "project_folders", "environ"):
             self.assertNotIn(banned, SOURCE, banned)
         imports = [ln for ln in SOURCE.splitlines() if ln.startswith(("import ", "from "))]
-        self.assertEqual(len(imports), 3)
+        self.assertEqual(len(imports), 4)
+        self.assertEqual(imports[2], "from PySide6.QtQml import qmlRegisterSingletonType")  # ASTRA1AR: registers the Theme singleton
         self.assertFalse([ln for ln in imports if "talk_" in ln or "brain_" in ln])
 
     def test_roles_blocks_and_salih_plain(self):  # acceptance 2, contract 7-8
@@ -683,7 +684,7 @@ class FacePaneTest(unittest.TestCase):  # FACEVIEWPANE1: contract 11-14
         for banned in ("remaining.read", "load_doc", "open(", "socket", "subprocess", "QTimer.singleShot"):
             self.assertNotIn(banned, SOURCE, banned)
         froms = [ln.split()[1] for ln in SOURCE.splitlines() if ln.startswith("from ")]
-        self.assertEqual(froms, ["PySide6.QtCore", "jarvis.face"])
+        self.assertEqual(froms, ["PySide6.QtCore", "PySide6.QtQml", "jarvis.face"])
 
 
 def card(cid, text="metin", pending=True):
@@ -1044,8 +1045,9 @@ class FaceNoticeTest(unittest.TestCase):
     def test_static_only_notice_view_added(self):  # negative 5
         imports = [ln for ln in SOURCE.splitlines() if ln.startswith(("import ", "from "))]
         self.assertEqual(imports[0], "import math")
-        self.assertEqual(len(imports), 3)
-        self.assertIn(" md_blocks, notice_view, port, ", imports[2])
+        self.assertEqual(len(imports), 4)
+        self.assertEqual(imports[2], "from PySide6.QtQml import qmlRegisterSingletonType")
+        self.assertIn(" md_blocks, notice_view, port, ", imports[3])
 
 
 TYPED, ISSUED = "1234 5678", "87654321"  # the code typed into the form and the code pair_code issues

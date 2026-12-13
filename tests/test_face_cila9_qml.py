@@ -294,7 +294,7 @@ class Cila9RailTests(rail_mod.RailCase):
         self.assertEqual((bar.opacity(), thumb.opacity()), (1, 1))
         self.assertAlmostEqual(thumb.width(), TK["space_6"], delta=0.5)
         self.assertTrue(0 <= thumb.x() and thumb.x() + thumb.width() <= bar.width())
-        self.assertEqual(self.color(thumb).upper(), TK["color_line2"])
+        self.assertEqual(self.color(thumb).upper(), rail_mod.TOKENS["color_line2"])  # the rail fake face serves it
         return bar, thumb, lst
 
     def assert_thumb_tracks(self, bar, thumb, lst):

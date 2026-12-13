@@ -595,6 +595,15 @@ class AstraTest(unittest.TestCase):
         for fg, bg in PAIRS:
             self.assertGreaterEqual(contrast(COLORS[fg], COLORS[bg]), 4.5, (fg, bg))
 
+    def test_spec_guard_reads_every_token_key(self):
+        # ASTRA1ARFIX: a ** unpack or computed key makes the guard's AST reader drop the whole table.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("spec_guard_reader", ROOT / "scripts" / "spec_guard.py")
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        groups = guard._token_groups(SOURCE.read_text(encoding="utf-8"))
+        self.assertEqual({g: set(keys) for g, keys in groups.items()}, {g: set(v) for g, v in TOKENS.items()})
+
     def test_theme_qml_reads_face_tokens_and_holds_no_hex(self):
         text = THEME_QML.read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", text))
