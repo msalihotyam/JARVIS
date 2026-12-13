@@ -41,6 +41,7 @@ RULE_V2 = datetime(2026, 10, 17, tzinfo=timezone(timedelta(hours=3))).timestamp(
 _NOTE = re.compile(r"(?P<lane>\S+) (?P<verdict>disagree|false_pass|agree): conveyor (?P<cv>\w+) "
                    r"\((?P<cr>.*?)\); n6 (?P<nv>\w+) \((?P<nr>.*?)\)"
                    r"(?: \[report_sha256=(?P<sha>[0-9a-f]{64})\])?(?: \[snap=(?P<snap>snap_\w+)\])?"
+                   r"(?: \[conveyor_s=(?P<conveyor_s>[-+0-9.e]+)\] \[n6_s=(?P<n6_s>[-+0-9.e]+)\])?"  # N6RUNLOG1
                    r"(?: \[origin=(?P<origin>\w+)\])?", re.S)  # N6LIVE1 origin, N6SNAP1 snapshot markers
 _STATUS = re.compile(r"STATUS:[\s*`]*((?i:CI_PENDING)(?!\w)|[A-Za-z]+)")  # conveyor.STATUS_RE
 _COMMIT = re.compile(r"(?i:COMMIT):(.*)")  # a line that itself starts COMMIT: (never BASE_COMMIT:)

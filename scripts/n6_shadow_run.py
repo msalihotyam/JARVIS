@@ -133,16 +133,32 @@ PASSES_CAP = 1 << 20  # over this many bytes the file is rotated once to PASSES_
 PASS_LINE_MAX = 512
 
 
-def _record_pass(root: Path, *, at: datetime, origin: str, judged: bool, torn_retries: int) -> None:
-    """Append {at, origin, judged, torn_retries} to build/n6/passes.jsonl through the N6 path
-    guard (N6.note's pin + opened-handle checks); a refusal is one stderr line, never a raise."""
+def _record_pass(root: Path, *, at: datetime, origin: str, judged: bool, torn_retries: int,
+                 run_id: str | None = None) -> None:
+    """Append {at, origin, judged, torn_retries} (+ N6RUNLOG1 "run" when main gives one) to
+    build/n6/passes.jsonl."""
+    fields: dict[str, object] = {"at": at.isoformat(), "origin": origin, "judged": judged,
+                                 "torn_retries": torn_retries}
+    if run_id is not None:
+        fields["run"] = run_id
+    _append_pass(root, fields)
+
+
+def _record_exit(root: Path, *, at: datetime, run_id: str, code: int) -> None:
+    """N6RUNLOG1: the exit code is known only after the pass line, so a second line
+    {at, run, exit} keyed to the same run goes beside it in passes.jsonl."""
+    _append_pass(root, {"at": at.isoformat(), "run": run_id, "exit": code})
+
+
+def _append_pass(root: Path, fields: dict[str, object]) -> None:
+    """Append one JSON line to build/n6/passes.jsonl through the N6 path guard (N6.note's pin +
+    opened-handle checks), capped at PASS_LINE_MAX; a refusal is one stderr line, never a raise."""
     try:
         n6_dir = _guard(root / "build" / "n6")
         target = _guard(n6_dir / PASSES)
         if target.parent != n6_dir:
             raise PermissionError(f"N6 pass record outside build/n6: {target}")
-        line = json.dumps({"at": at.isoformat(), "origin": origin, "judged": judged,
-                           "torn_retries": torn_retries}) + "\n"
+        line = json.dumps(fields) + "\n"
         if len(line.encode("utf-8")) > PASS_LINE_MAX:
             raise ValueError(f"N6 pass record over {PASS_LINE_MAX} bytes")
         anchor = next(p for p in target.parents if p.exists())
@@ -214,7 +230,7 @@ def _keep(root: Path, lane: str, data: bytes | None) -> str:
 def judge(root: Path, *, clock: Callable[[], datetime],
           timer: Callable[[], float] = time.perf_counter,
           head: Callable[[str], str | None] | None = None, origin: str = "live",
-          sleep: Callable[[float], None] | None = None) -> int:
+          sleep: Callable[[float], None] | None = None, run_id: str | None = None) -> int:
     """Judge every finished lane that has no rows yet; returns the number of rows written.
 
     ``origin`` (live | sweep | replay) is stamped on each note and KPI row for Gate B counting;
@@ -234,7 +250,7 @@ def judge(root: Path, *, clock: Callable[[], datetime],
                            origin=origin, sleep=sleep)
     finally:
         _record_pass(root, at=clock(), origin=origin, judged=bool(tally["judged"]),
-                     torn_retries=int(tally["torn_retries"]))
+                     torn_retries=int(tally["torn_retries"]), run_id=run_id)
 
 
 def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str, Any], *,
@@ -320,8 +336,10 @@ def _judge_pass(root: Path, n6: N6, db: Path, notes_path: Path, tally: dict[str,
         passed = {s: rec[s]["verdict"] == "pass" for s in SOURCES}
         values = {"conveyor": (len(asks), tokens, seconds, 0),
                   "n6": (by_n6, 0, took, notes.count(f'"text": "{lane} refused:'))}
+        # N6RUNLOG1: both durations are the KpiRow finish_seconds; repr round-trips the float
         n6.note(f"{lane} {verdict}: conveyor {rec['conveyor']['verdict']} "
-                f"({rec['conveyor']['reason']}); n6 {rec['n6']['verdict']} ({rec['n6']['reason']}){_keep(root, lane, snap.raw.get(lane))} [origin={origin}]")
+                f"({rec['conveyor']['reason']}); n6 {rec['n6']['verdict']} ({rec['n6']['reason']}){_keep(root, lane, snap.raw.get(lane))}"
+                f" [conveyor_s={float(seconds)!r}] [n6_s={float(took)!r}] [origin={origin}]")
         for source in missing:
             salih, quota, finish, security = values[source]
             row = KpiRow(lane, source, passed[source], defects if passed[source] else 0, salih,
@@ -660,17 +678,25 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
     if args.origin is None:
         args.origin = "live"
         print("origin=live (default)", file=sys.stderr)  # a manual run is visible; conveyor path stays live
+    run_id = os.urandom(16).hex()  # N6RUNLOG1: keys this run's pass line to its exit line
+    on = _paths(root)[0].is_file()  # off: no exit line either, like the pass line
+    code = 1  # an escaping exception exits 1
     try:
-        judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),
-              sleep=sleep, timer=timer)
-    except Exception as error:  # the conveyor spawns this with stderr=DEVNULL: keep the cause
-        _failed(root, datetime.now(timezone.utc), traceback.format_exc())
-        if not isinstance(error, TornSnapshot):  # a torn snapshot is retried on the next pass
-            return 1
-    feed(root, _jsonl(root / "build" / "n6" / PHASE4_INBOX), clock=lambda: datetime.now(timezone.utc),
-         origin=cast(str, args.origin))
-    daily(root, clock=lambda: datetime.now().astimezone())  # local day; never fails the pass
-    return 0
+        try:
+            judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),
+                  sleep=sleep, timer=timer, run_id=run_id)
+        except Exception as error:  # the conveyor spawns this with stderr=DEVNULL: keep the cause
+            _failed(root, datetime.now(timezone.utc), traceback.format_exc())
+            if not isinstance(error, TornSnapshot):  # a torn snapshot is retried on the next pass
+                return 1
+        feed(root, _jsonl(root / "build" / "n6" / PHASE4_INBOX), clock=lambda: datetime.now(timezone.utc),
+             origin=cast(str, args.origin))
+        daily(root, clock=lambda: datetime.now().astimezone())  # local day; never fails the pass
+        code = 0
+        return 0
+    finally:
+        if on:
+            _record_exit(root, at=datetime.now(timezone.utc), run_id=run_id, code=code)
 
 
 if __name__ == "__main__":

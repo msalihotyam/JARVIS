@@ -82,6 +82,20 @@ class ShadowRunTest(unittest.TestCase):
         self.assertTrue(all(t.endswith(" [origin=live]") for t in lines), lines)
         self.assertEqual({r.origin for r in rows(self.db)}, {"live"})
 
+    def test_n6runlog1_note_carries_both_durations_equal_to_the_kpi_rows(self) -> None:
+        import re
+        self.on()
+        self.judge()  # fake timer: 2.0 s over two lanes -> n6 took 1.0 each
+        notes = {}
+        for line in self.notes.read_text(encoding="utf-8").splitlines():
+            text = json.loads(line)["text"]
+            m = re.search(r" \[conveyor_s=([^\]]+)\] \[n6_s=([^\]]+)\] \[origin=live\]$", text)
+            self.assertIsNotNone(m, text)
+            notes[text.split(" ", 1)[0]] = (float(m[1]), float(m[2]))
+        kpi = {(r.slice_id, r.source): r.finish_seconds for r in rows(self.db)}
+        self.assertEqual(notes, {lane: (kpi[(lane, "conveyor")], kpi[(lane, "n6")]) for lane in ("A", "B")})
+        self.assertEqual(notes, {"A": (60.0, 1.0), "B": (30.0, 1.0)})
+
     def test_main_says_origin_live_on_stderr_only_when_origin_is_not_given(self) -> None:
         import contextlib
         import io
@@ -921,9 +935,18 @@ class PassRecordTest(unittest.TestCase):
     read = RunnerFailureTest.read
     main = RunnerFailureTest.main
 
-    def records(self, name: str = run.PASSES) -> list[dict[str, object]]:
+    def lines(self, name: str = run.PASSES) -> list[dict[str, object]]:
         return [json.loads(line) for line in
                 (self.root / "build/n6" / name).read_text(encoding="utf-8").splitlines()]
+
+    def records(self, name: str = run.PASSES) -> list[dict[str, object]]:
+        """The pass lines, each with its N6RUNLOG1 run id removed once it is checked against an exit line."""
+        lines = self.lines(name)
+        exits = {x["run"] for x in lines if "exit" in x}
+        passes = [x for x in lines if "exit" not in x]
+        for x in passes:
+            self.assertIn(x.pop("run"), exits)
+        return passes
 
     def record(self, judged: bool, torn_retries: int) -> dict[str, object]:
         return {"at": T0.isoformat(), "origin": "live", "judged": judged, "torn_retries": torn_retries}
@@ -985,6 +1008,23 @@ class PassRecordTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(self.records(), [self.record(False, 0)])
 
+    def test_n6runlog1_exit_code_is_a_second_line_keyed_to_the_run(self) -> None:
+        def check(code: int) -> None:
+            passes = self.root / "build/n6" / run.PASSES
+            if passes.exists():
+                passes.unlink()
+            if code:
+                with mock.patch.object(run, "load", side_effect=ValueError("bad snapshot")):
+                    rc, _ = self.main()
+            else:
+                rc, _ = self.main()
+            self.assertEqual(rc, code)
+            first, second = self.lines()
+            self.assertRegex(first["run"], r"\A[0-9a-f]{32}\Z")
+            self.assertEqual(second, {"at": T0.isoformat(), "run": first["run"], "exit": code})
+            self.assertEqual(first["judged"], code == 0)
+        each(self, (0, 1), check)
+
     def test_switch_off_records_nothing(self) -> None:
         (self.root / "build/n6/SHADOW_ON").unlink()
         self.assertEqual(self.main(), (0, ""))
@@ -995,7 +1035,7 @@ class PassRecordTest(unittest.TestCase):
         old = self.root / "build/n6/passes.1.jsonl"
         passes.write_bytes(b"")
         os.truncate(passes, run.PASSES_CAP)  # exactly the cap: no rotation
-        self.assertEqual(self.main(), (0, ""))
+        run._record_pass(self.root, at=T0, origin="live", judged=True, torn_retries=0)  # one append
         self.assertFalse(old.exists())
         self.assertEqual(json.loads(passes.read_bytes()[run.PASSES_CAP:]), self.record(True, 0))  # appended
         for _ in range(2):  # over the cap: rotated, and a second rotation replaces the old file
@@ -1061,7 +1101,7 @@ class SnapRunTest(unittest.TestCase):
         self.assertEqual(self.judge(), 4)
         sha = hashlib.sha256(data).hexdigest()
         self.assertIn("A agree: conveyor pass", self.note("A"))
-        self.assertIn(f" [report_sha256={sha}] [origin=live]", self.note("A"))
+        self.assertIn(f" [report_sha256={sha}] [conveyor_s=", self.note("A"))
         self.assertEqual(self.snap(data).read_bytes(), data)
 
     def test_report_is_read_once_and_the_first_bytes_are_kept(self) -> None:
@@ -1104,7 +1144,7 @@ class SnapRunTest(unittest.TestCase):
         self.write("build/ledger/usage.json", json.dumps({"by_lane": {k: {"total_tokens": 9} for k in lanes}}))
         self.on()
         self.judge()
-        self.assertIn(") [snap=snap_bad_id] [origin=live]", self.note("A.B"))
+        self.assertIn(") [snap=snap_bad_id] [conveyor_s=", self.note("A.B"))
         self.assertNotIn("report_sha256", self.note("A.B"))
         self.assertFalse(any("A.B" in p.name for p in (self.root / "build/n6/snap").iterdir()))
 

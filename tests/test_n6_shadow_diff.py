@@ -98,6 +98,17 @@ class ShadowDiffTest(unittest.TestCase):
         rep = diff.build(self.root, DAY)
         return {r["lane"]: r for r in rep["records"]}
 
+    def test_n6runlog1_an_old_note_without_durations_still_reads_beside_a_new_one(self) -> None:
+        old = _onote("OLDROW", "live", SHADOW)
+        new = json.loads(_onote("NEWROW", "live", SHADOW))
+        new["text"] = new["text"].replace(" [origin=live]", " [conveyor_s=60.0] [n6_s=1.0] [origin=live]")
+        path = self.root / "build/n6/runlog.jsonl"
+        path.write_text(old + "\n" + json.dumps(new) + "\n", encoding="utf-8")
+        counts, newest, _, live = diff.read_notes(path)
+        self.assertEqual((counts["agree"], counts["other"]), (2, 0))
+        self.assertEqual(set(newest), {"OLDROW", "NEWROW"})
+        self.assertEqual(len(live), 2)
+
     def test_healed_lane_with_blocked_report_is_orchestrator_wrong(self) -> None:
         r = self._records()["HEALED"]
         self.assertEqual((r["class"], r["rule"], r["behaviour"], r["era"]),
