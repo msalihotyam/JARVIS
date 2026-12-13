@@ -29,6 +29,7 @@ NOTES_CAP = 16 * 1024 * 1024  # notes.jsonl is ~0.5 MB today
 REPORT_CAP = 1024 * 1024
 PASSES_CAP = 2 * 1024 * 1024  # the runner rotates past 1 MiB on the next write, so allow overshoot
 PASS_LINE_MAX = 512  # n6_shadow_run.PASS_LINE_MAX
+NOTE_LINE_MAX = 1024  # real note lines are < 500 bytes; _NOTE backtracks quadratically on long text
 PASSES = ("passes.1.jsonl", "passes.jsonl")  # oldest first: rotation can split a run's lines
 _VERDICT = re.compile(r"[a-z_]{1,32}")
 _RUN = re.compile(r"[0-9a-f]{32}")
@@ -83,6 +84,8 @@ def _seconds(raw: str | None) -> float | None:
 
 def _note(raw: bytes) -> tuple[str, str, str] | None:
     """(lane, n6 verdict, duration cell) of one verdict note line, None when it is not one."""
+    if len(raw) > NOTE_LINE_MAX:
+        return None
     try:
         note = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):

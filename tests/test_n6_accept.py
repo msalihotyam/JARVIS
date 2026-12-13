@@ -126,6 +126,27 @@ class N6AcceptUnreadableTests(_Root):
         with mock.patch("sys.stdout", new=io.StringIO()):
             self.assertEqual(acc.main([], root=self.root), 0)
 
+    def test_long_hostile_note_line_never_reaches_the_regex(self):
+        # N6ACCEPT1R2FIX F1: ~140 KB of lazy-group backtracking bait took 5 s, 1 MiB hours.
+        text = "L9 agree: conveyor pass (x); n6 pass (" + "); n6 pass (" * 10000
+        self.notes(note("L1", "pass"), json.dumps({"at": "x", "text": text}).encode())
+        with mock.patch.object(acc, "_NOTE", wraps=acc._NOTE) as rx:
+            rows, total = self.rows()
+            with mock.patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(acc.main([], root=self.root), 0)
+        self.assertEqual(sorted(rows), ["(unreadable)", "L1"])
+        self.assertIn("count=1 unreadable=1", total)
+        self.assertTrue(rx.fullmatch.called)
+        self.assertLessEqual(max(len(c.args[0]) for c in rx.fullmatch.call_args_list), acc.NOTE_LINE_MAX)
+
+    def test_note_line_cap_boundary(self):
+        line = note("L1", "pass")
+        at_cap = line + b" " * (acc.NOTE_LINE_MAX - len(line))  # trailing blanks are valid JSON
+        self.notes(at_cap, note("L2", "pass") + b" " * acc.NOTE_LINE_MAX, b"x" * (acc.NOTE_LINE_MAX + 1))
+        rows, total = self.rows()
+        self.assertEqual(sorted(rows), ["(unreadable)", "L1"])
+        self.assertIn("count=1 unreadable=2", total)
+
     def test_over_cap_notes_are_refused_nonzero(self):
         self.notes(note("L1", "pass"))
         with mock.patch.object(acc, "NOTES_CAP", 10):
