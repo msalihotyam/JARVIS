@@ -180,6 +180,82 @@ class QueueTests(Case):
         self.assertIs(io.open, builtins.open)
 
 
+class Crash(BaseException):
+    """A core death the boundary's `except Exception` does not catch."""
+
+
+class Dying(Brain):
+    """Asks are held on the gate; the first one dies once released, the others answer."""
+
+    def __init__(self, gate):
+        super().__init__(gate)
+        self.next = threading.Event()  # holds the asks after the first one in flight
+
+    def ask(self, question, entry=""):
+        self.entries.append(entry)
+        if len(self.entries) == 1:
+            self.gate.wait(30)
+            raise Crash("core died mid-turn")
+        self.next.wait(30)
+        return "ok:" + question
+
+
+class CrashTests(Case):
+    """TURNQUEUE2: a turn whose core died frees its queue place once; a slow turn keeps it."""
+
+    def dying(self):
+        svc, inbox, _brain, gate = self.service()
+        brain = Dying(gate)
+        svc._brain = brain
+        self.addCleanup(brain.next.set)
+        return svc, inbox, brain, gate
+
+    def test_a_core_dying_mid_turn_frees_the_place_and_the_next_turn_runs(self):
+        svc, inbox, brain, gate = self.dying()
+        self.assertEqual([type(svc.send(text(f"t{i}"))) for i in range(4)], [Command] * 4)
+        self.assertTrue(until(lambda: len(brain.entries) == 1 and svc.view().waiting == 3))
+        self.assertEqual(svc.send(text("t4")), Refusal("busy"))
+        first = self.ids(inbox)[0]
+        gate.set()  # the asked turn dies
+        self.assertTrue(until(lambda: len(brain.entries) == 2 and svc.view().waiting == 2))  # next turn runs
+        self.assertNotIn(first, svc._queued)
+        self.assertEqual(len(svc._queued), 3)
+        self.assertTrue(svc._lane.is_alive())
+        self.assertIs(type(svc.send(text("t4"))), Command)  # the freed place takes a new send
+        brain.next.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 5 and svc.view().waiting == 0 and not svc._queued))
+        self.assertEqual(len(set(brain.entries)), 5)  # no turn ran twice, the dead one included
+
+    def test_a_late_ack_after_the_release_neither_releases_again_nor_reruns(self):
+        svc, inbox, brain, gate = self.dying()
+        for i in range(4):
+            svc.send(text(f"t{i}"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1 and svc.view().waiting == 3))
+        first = self.ids(inbox)[0]
+        gate.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 2 and first not in svc._queued))
+        self.assertTrue(until(lambda: svc.view().waiting == 2))
+        before = set(svc._queued)
+        ls._Taking(svc).ack(first)  # the core's ack arrives after the release
+        ls._Taking(svc).ack(first)
+        self.assertEqual((set(svc._queued), svc.view().waiting), (before, 2))  # no other place was freed
+        self.assertEqual(len(brain.entries), 2)  # and the turn was not asked again
+        brain.next.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 4 and not svc._queued))
+        self.assertEqual(len(set(brain.entries)), 4)
+
+    def test_a_slow_but_alive_turn_keeps_its_place(self):
+        svc, _inbox, brain, gate = self.service()
+        for i in range(4):
+            svc.send(text(f"s{i}"))
+        self.assertTrue(until(lambda: len(brain.entries) == 1 and svc.view().waiting == 3))
+        for _ in range(50):  # no clock: many scheduler turns while the ask stays open
+            threading.Event().wait(0.001)
+        self.assertEqual((len(svc._queued), len(brain.entries), svc.send(text("s4"))), (4, 1, Refusal("busy")))
+        gate.set()
+        self.assertTrue(until(lambda: len(brain.entries) == 4 and not svc._queued))
+
+
 class DedupeTests(Case):
     def test_inbox_drops_and_counts_a_duplicate_id(self):
         box = Inbox()
@@ -286,11 +362,16 @@ class GatedHostBrain(HostBrain):
 
     def __init__(self, gate):
         self.gate, self.asked, self._lock = gate, [], threading.Lock()
+        self.crash = 0  # TURNQUEUE2: asks (counted from the next one) that die with a non-Exception once released
 
     def ask(self, *a, **k):
         with self._lock:
             self.asked.append(repr((a, k)))
         self.gate.wait(30)
+        with self._lock:
+            dies, self.crash = self.crash > 0, max(0, self.crash - 1)
+        if dies:
+            raise Crash("core died mid-turn")
         return super().ask(*a, **k)
 
 
@@ -594,6 +675,28 @@ class HostLaneTests(unittest.TestCase):
         self.assertNotIn("waiting", data)
         self.assertLessEqual(set(data), set(port.ViewModel.__slots__) - {"waiting"})  # the pre-update strict check
         self.assertEqual(run.remote_data(True)["waiting"], 1)
+
+
+class HostCrashTests(unittest.TestCase):
+    """CK13: the same on the service service_host.build builds; local window and remote device alike."""
+
+    build = HostSetupTests.build
+
+    def test_a_dying_core_frees_the_place_for_the_local_window_and_the_remote_device(self):
+        run = self.build()
+        run.brain.crash = 1
+        self.assertIs(type(run.local("h0")), Command)
+        self.assertTrue(until(lambda: len(run.brain.asked) == 1))
+        for i in (1, 2, 3):
+            self.assertIs(type(run.local(f"h{i}")), Command)
+        self.assertTrue(until(lambda: run.local_waiting() == 3 and run.remote_waiting() == 3))
+        self.assertEqual(run.remote("h4")[1], Refusal("busy"))
+        run.gate.set()
+        self.assertTrue(until(lambda: len(run.brain.asked) == 4 and run.local_waiting() == 0
+                              and run.remote_waiting() == 0))
+        self.assertEqual(run.remote("h5")[1], None)  # a remote send is accepted again
+        self.assertTrue(until(lambda: len(run.brain.asked) == 5))
+        self.assertEqual(len(set(run.brain.asked)), 5)  # one ask per turn, the dead one not repeated
 
 
 class Rec(threading.Event):

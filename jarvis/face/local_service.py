@@ -1416,10 +1416,14 @@ class _Thinking:
                 got = s._brain.ask(text, entry=entry, packet=packet)
             else:
                 got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)
-        except Exception as exc:
+        except BaseException as exc:  # TURNQUEUE2: a crash that is no Exception must not strand the turn
             s._count("brain_failures", exc)
             if entry:  # FAILCODE1: kept service-side only; any other exception is "internal"
                 s._fail_codes[entry] = exc.code if type(exc) is _BrainFailed else "internal"
+            if not isinstance(exc, Exception):
+                # the boundary catches Exception only: unconverted, this would end the lane thread with the turn
+                # unacked and its queue place held; as a failed turn the core writes the reply and acks it once
+                raise _BrainFailed("internal") from exc
             raise
         finally:
             s._running, s._busy = None, False

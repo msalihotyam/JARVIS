@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_turn_queue.CrashTests": 1.0,
+    "tests.test_turn_queue.HostCrashTests": 1.5
+  }
+}
