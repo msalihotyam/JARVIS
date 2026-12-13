@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_promote_flow.KeyForTest": 0.2,
+  "tests.test_promote_flow.NoAutoPromotionPinTest": 1.0,
+  "tests.test_promote_flow.NoteTest": 0.5,
+  "tests.test_promote_flow.OutcomeEventTest": 0.1
+ }
+}
