@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -267,6 +268,64 @@ class EngineTests(WorkerCase):
             code, out = self.run_worker(frame({"op": "stt", "path": self.audio}) * 2, {"fake": W._faster_whisper})
         self.assertEqual(code, 0)
         self.assertEqual(replies(out), [{"ok": False, "error": "engine_unavailable"}] * 2)
+
+
+class DllDirTests(unittest.TestCase):
+    """STTDLL1: venv nvidia/*/bin folders reach os.add_dll_directory before faster_whisper is imported (fakes only)."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = os.path.realpath(temp.name)
+        self.prefix = os.path.join(self.base, "venv")
+        self.nvidia = os.path.join(self.prefix, "Lib", "site-packages", "nvidia")
+        self.log = []
+
+    def bins(self, *names):
+        for name in names:
+            os.makedirs(os.path.join(self.nvidia, name, "bin"))
+        return [("dll", os.path.join(self.nvidia, name, "bin")) for name in sorted(names)]
+
+    def build(self, os_name="nt"):
+        package = types.ModuleType("faster_whisper")
+
+        def lookup(name):
+            if name != "WhisperModel":
+                raise AttributeError(name)
+            self.log.append(("import", name))
+            return lambda path, **_kw: self.log.append(("model", path))
+
+        package.__getattr__ = lookup
+        with mock.patch.dict(sys.modules, {"faster_whisper": package}), \
+                mock.patch.object(W.sys, "prefix", self.prefix), \
+                mock.patch.object(W.os, "add_dll_directory", lambda p: self.log.append(("dll", p)), create=True), \
+                mock.patch.object(W.os, "name", os_name):
+            transcribe = W._faster_whisper(Path("m"))
+        self.assertTrue(callable(transcribe))
+        return self.log
+
+    LOADED = [("import", "WhisperModel"), ("model", "m")]
+
+    def test_each_bin_folder_added_once_sorted_before_the_import(self):
+        expected = self.bins("cudnn", "cublas")
+        os.makedirs(os.path.join(self.nvidia, "stray"))
+        Path(self.nvidia, "stray", "bin").write_bytes(b"")  # a file named bin is not a folder
+        self.assertEqual(self.build(), expected + self.LOADED)
+
+    def test_no_nvidia_folder_is_a_no_op(self):
+        self.assertEqual(self.build(), self.LOADED)
+
+    def test_junction_bin_or_package_folder_is_skipped(self):
+        expected = self.bins("cublas")
+        os.makedirs(os.path.join(self.base, "elsewhere", "bin"))
+        os.makedirs(os.path.join(self.nvidia, "cudnn"))
+        junction(os.path.join(self.base, "elsewhere", "bin"), os.path.join(self.nvidia, "cudnn", "bin"))
+        junction(os.path.join(self.base, "elsewhere"), os.path.join(self.nvidia, "curand"))
+        self.assertEqual(self.build(), expected + self.LOADED)
+
+    def test_non_windows_never_adds(self):
+        self.bins("cublas", "cudnn")
+        self.assertEqual(self.build(os_name="posix"), self.LOADED)
 
 
 class OfflineTests(unittest.TestCase):

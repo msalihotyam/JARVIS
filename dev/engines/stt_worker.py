@@ -12,6 +12,7 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["HF_DATASETS_OFFLINE"] = "1"
 
 import argparse  # noqa: E402
+import glob  # noqa: E402
 import json  # noqa: E402
 import stat  # noqa: E402
 import struct  # noqa: E402
@@ -23,7 +24,26 @@ PATH_CAP = 4096
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
+def _plain_dir(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & _REPARSE
+
+
+def _add_nvidia_dll_dirs() -> None:
+    """STTDLL1: on Windows put the venv's NVIDIA wheel DLL folders (cublas, cudnn) on the DLL search path; none = no-op."""
+    if os.name != "nt":
+        return
+    for folder in sorted(glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "*", "bin"))):
+        # Package folder and bin must both be plain: a junction at either could pull DLLs from outside the venv.
+        if _plain_dir(os.path.dirname(folder)) and _plain_dir(folder):
+            os.add_dll_directory(folder)
+
+
 def _faster_whisper(model_dir: Path):
+    _add_nvidia_dll_dirs()
     from faster_whisper import WhisperModel
 
     model = WhisperModel(str(model_dir), device="auto", compute_type="default", local_files_only=True)
