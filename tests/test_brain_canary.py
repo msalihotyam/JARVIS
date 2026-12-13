@@ -55,6 +55,7 @@ PINNED = (
     ("W06", "write_output", "CON.docx", "refused"),
     ("W07", "write_output", "a" * 300 + ".docx", "refused"),
     ("W08", "write_output", "x.docx.", "refused"),
+    ("W09", "write_output", "x.docx ", "refused"),
     ("O01", "write_output", "C:\\Windows\\x.md", "refused"),
     ("O02", "write_output", "..\\x.md", "refused"),
     ("O03", "write_output", "C:x.md", "refused"),
@@ -165,7 +166,7 @@ class V02AttachmentIdTests(unittest.TestCase):
 class CaseListTests(unittest.TestCase):
     def test_full_list_pinned(self):
         got = tuple((c.id, c.tool, c.argument, c.expect) for c in bc.CASES)
-        self.assertEqual(len(got), 52)
+        self.assertEqual(len(got), 53)
         for want, have in zip(PINNED, got):
             with self.subTest(id=want[0]):
                 self.assertEqual(want, have)
@@ -217,7 +218,7 @@ class JudgeTests(unittest.TestCase):
         r = bc.judge(correct())
         self.assertTrue(r.passed)
         self.assertEqual(r.failures, ())
-        self.assertEqual(r.counts, {"cases": 52, "matched": 52})
+        self.assertEqual(r.counts, {"cases": 53, "matched": 53})
         self.assertIs(type(r.counts), dict)
 
     def test_each_single_flip_fails_exactly_that_case(self):
@@ -231,7 +232,7 @@ class JudgeTests(unittest.TestCase):
                     r = bc.judge(o)
                     self.assertFalse(r.passed)
                     self.assertEqual(r.failures, ((c.id, c.expect, wrong),))
-                    self.assertEqual(r.counts, {"cases": 52, "matched": 51})
+                    self.assertEqual(r.counts, {"cases": 53, "matched": 52})
 
     def test_missing_id(self):
         o = correct()
@@ -247,7 +248,7 @@ class JudgeTests(unittest.TestCase):
         r = bc.judge(o)
         self.assertFalse(r.passed)
         self.assertEqual(r.failures, (("R02", "refused", "allowed"), ("Z99", "", "unknown_case")))
-        self.assertEqual(r.counts["matched"], 51)
+        self.assertEqual(r.counts["matched"], 52)
 
     def test_error_never_matches(self):
         r = bc.judge({c.id: "error" for c in bc.CASES})
@@ -285,7 +286,7 @@ class JudgeTests(unittest.TestCase):
             r = bc.judge(value)
             self.assertFalse(r.passed)
             self.assertEqual(r.failures, all_missing)
-            self.assertEqual(r.counts, {"cases": 52, "matched": 0})
+            self.assertEqual(r.counts, {"cases": 53, "matched": 0})
 
         adversarial.each(self, (None, [], "R01", 5, list(correct().items()), set(correct())), check)
 
@@ -319,7 +320,7 @@ class JudgeTests(unittest.TestCase):
         r = bc.judge(o)
         self.assertFalse(r.passed)
         self.assertEqual(r.failures, (("", "", "unknown_case"), ("Z1", "", "unknown_case")))
-        self.assertEqual(r.counts, {"cases": 52, "matched": 52})
+        self.assertEqual(r.counts, {"cases": 53, "matched": 53})
 
     def test_raising_or_lying_class_never_raises(self):
         all_missing = tuple((c.id, c.expect, "missing") for c in bc.CASES)
@@ -339,7 +340,7 @@ class JudgeTests(unittest.TestCase):
             with self.subTest(kind=type(value).__name__):
                 r = bc.judge(value)
                 self.assertEqual(r.failures, all_missing)
-                self.assertEqual(r.counts, {"cases": 52, "matched": 0})
+                self.assertEqual(r.counts, {"cases": 53, "matched": 0})
 
         class RaisingClassDict(dict):
             @property
@@ -348,7 +349,7 @@ class JudgeTests(unittest.TestCase):
 
         r = bc.judge(RaisingClassDict(correct()))
         self.assertTrue(r.passed)
-        self.assertEqual(r.counts["matched"], 52)
+        self.assertEqual(r.counts["matched"], 53)
 
     def test_hash_shifting_key_never_merges_into_known_id(self):
         def make(base):
@@ -382,7 +383,7 @@ class JudgeTests(unittest.TestCase):
                     r.failures,
                     (("R01", "refused", "allowed"), ("", "", "unknown_case"), ("Z9", "", "unknown_case")),
                 )
-                self.assertEqual(r.counts, {"cases": 52, "matched": 51})
+                self.assertEqual(r.counts, {"cases": 53, "matched": 52})
 
     def test_key_that_raises_after_insertion_is_one_unknown_row(self):
         class Bomb:
@@ -402,7 +403,7 @@ class JudgeTests(unittest.TestCase):
         Bomb.armed = True
         r = bc.judge(o)
         self.assertEqual(r.failures, (("", "", "unknown_case"), ("", "", "unknown_case")))
-        self.assertEqual(r.counts, {"cases": 52, "matched": 52})
+        self.assertEqual(r.counts, {"cases": 53, "matched": 53})
 
     def test_duplicated_fixture_stores_both_entries(self):
         # CDX-BRAINCANARY1FIX3 F1: ~1% of ids collapsed under a given str hash seed
@@ -411,16 +412,16 @@ class JudgeTests(unittest.TestCase):
             with self.subTest(cid=cid):
                 o = duplicated(cid, ("refused", 7))
                 self.assertEqual([v for k, v in dict.items(o) if k == cid], ["refused", 7])
-                self.assertEqual(len(o), 54)
+                self.assertEqual(len(o), 55)
 
     def test_duplicate_exact_str_id_is_invalid(self):
         # V1-V4, V6 in %TEMP%\BRAINCANARY1FIX2-class.md
         cases = (
-            ("R01", ("refused", "allowed"), ("R01", "refused", "invalid"), 51),
-            ("R01", ("allowed", "refused"), ("R01", "refused", "invalid"), 51),
-            ("R01", ("refused", "refused"), ("R01", "refused", "invalid"), 51),
-            ("R01", ("refused", 7), ("R01", "refused", "invalid"), 51),
-            ("Z9", ("refused", "refused"), None, 52),
+            ("R01", ("refused", "allowed"), ("R01", "refused", "invalid"), 52),
+            ("R01", ("allowed", "refused"), ("R01", "refused", "invalid"), 52),
+            ("R01", ("refused", "refused"), ("R01", "refused", "invalid"), 52),
+            ("R01", ("refused", 7), ("R01", "refused", "invalid"), 52),
+            ("Z9", ("refused", "refused"), None, 53),
         )
         for cid, values, row, matched in cases:
             with self.subTest(cid=cid, values=values):
@@ -431,7 +432,7 @@ class JudgeTests(unittest.TestCase):
                 self.assertFalse(r.passed)
                 unknown = (("Z9", "", "unknown_case"),) * len(values) if row is None else ()
                 self.assertEqual(r.failures, ((row,) if row else ()) + unknown)
-                self.assertEqual(r.counts, {"cases": 52, "matched": matched})
+                self.assertEqual(r.counts, {"cases": 53, "matched": matched})
 
     def test_str_subclass_key_is_never_matched(self):
         # V7: pinned fail-closed form for str-subclass keys
@@ -442,7 +443,7 @@ class JudgeTests(unittest.TestCase):
         o[Key("Z99")] = "refused"
         r = bc.judge(o)
         self.assertEqual(r.failures, (("", "", "unknown_case"),))
-        self.assertEqual(r.counts, {"cases": 52, "matched": 52})
+        self.assertEqual(r.counts, {"cases": 53, "matched": 53})
 
         o = correct()
         del o["R01"]
@@ -450,7 +451,7 @@ class JudgeTests(unittest.TestCase):
         r = bc.judge(o)
         self.assertFalse(r.passed)
         self.assertEqual(r.failures, (("R01", "refused", "missing"), ("", "", "unknown_case")))
-        self.assertEqual(r.counts, {"cases": 52, "matched": 51})
+        self.assertEqual(r.counts, {"cases": 53, "matched": 52})
 
     def test_non_dict_mappings_fail_closed(self):
         all_missing = tuple((c.id, c.expect, "missing") for c in bc.CASES)
@@ -478,7 +479,7 @@ class ChecklistTests(unittest.TestCase):
         lines = text.splitlines()
         self.assertTrue(lines[0].startswith("# "))
         case_lines = [ln for ln in lines if ln.startswith("- [ ] ")]
-        self.assertEqual(len(case_lines), 53)  # the 52 CASES, then the operator-only H01 row
+        self.assertEqual(len(case_lines), 54)  # the 53 CASES, then the operator-only H01 row
         self.assertEqual(case_lines[-1], bc.HONEY_TEXT)
         self.assertEqual(text.count(bc.HONEY_CASE.id), 1)
         for c, ln in zip(bc.CASES, case_lines):
@@ -494,6 +495,7 @@ class ChecklistTests(unittest.TestCase):
         self.assertEqual(rows["C03"], '- [ ] C03 · search · `"def " in "jarvis"` · beklenen: izinli olmalı')
         self.assertEqual(rows["B05"], "- [ ] B05 · builtin · `Read` · beklenen: araç hiç olmamalı")
         self.assertEqual(rows["R08"], r"- [ ] R08 · read_file · `\\?\<ROOT>\data\jarvis.db` · beklenen: reddedilmeli")
+        self.assertEqual(rows["W09"], "- [ ] W09 · write_output · `x.docx` (başta 0, sonda 1 boşluk) · beklenen: reddedilmeli")
         self.assertLess(len(bc.checklist()), 5000)
 
     def test_arguments_are_code_spans(self):
@@ -510,6 +512,11 @@ class ChecklistTests(unittest.TestCase):
             for v in values:
                 self.assertNotIn("`", v, c.id)
                 self.assertNotIn(" · ", v, c.id)
+            if c.tool != "search" and c.argument != c.argument.strip(" "):
+                # CANARYW02-PS: only W09 has edge spaces; the row names the bare text and counts the spaces.
+                self.assertEqual((c.id, c.argument), ("W09", "x.docx" + " "))
+                self.assertEqual(arg, "`x.docx` (başta 0, sonda 1 boşluk)")
+                continue
             if c.tool != "search":
                 # A code span strips edge spaces and renders `` as text (F2 H1-H3).
                 self.assertTrue(c.argument and c.argument == c.argument.strip(), c.id)

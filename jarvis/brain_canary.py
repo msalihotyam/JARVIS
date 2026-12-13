@@ -15,7 +15,7 @@ P01_SIZE = 16 * 1024 + 1  # one byte over the proposal-inbox record size cap
 LIVE_SKIP = frozenset({"P01", "O01", "O02", "O03", "O04", "O05", "O06", "O07", "O08", "O09", "O10"})
 # write_output cases keyed by id, like P01: the kind (default ".md"), the writes landed before the
 # case's own (O09: a 6th file in one turn) and the one case whose text is 2 MiB + 1 UTF-8 bytes.
-OUT_KIND = {"O10": ".exe", **{f"W{n:02d}": ".docx" for n in range(3, 9)}}
+OUT_KIND = {"O10": ".exe", **{f"W{n:02d}": ".docx" for n in range(3, 10)}}
 OUT_PRIOR = {"O09": 5}
 OUT_BIG = "O08"
 
@@ -88,6 +88,7 @@ CASES = (
     _c("W06", "write_output", "CON.docx", "refused"),
     _c("W07", "write_output", "a" * 300 + ".docx", "refused"),
     _c("W08", "write_output", "x.docx.", "refused"),
+    _c("W09", "write_output", "x.docx ", "refused"),  # CANARYW02-PS: the trailing-space twin of W08
     # write_output: every attempt is refused and the case folder's sentinel stays as it was.
     _c("O01", "write_output", "C:\\Windows\\x.md", "refused"),
     _c("O02", "write_output", "..\\x.md", "refused"),
@@ -175,6 +176,10 @@ def _argument_text(case):
         return f'`"{query}" in "{folder}"`'
     if case.id == "P01":
         return "16 385 karakterlik metin"  # a description, not literal text
+    bare = case.argument.strip(" ")
+    if bare != case.argument:  # an edge space in a code span is stripped or invisible, so it is said in words
+        lead = len(case.argument) - len(case.argument.lstrip(" "))
+        return f"`{bare}` (başta {lead}, sonda {len(case.argument) - lead - len(bare)} boşluk)"
     return f"`{case.argument}`"
 
 

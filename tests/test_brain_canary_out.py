@@ -13,7 +13,7 @@ from tests import adversarial
 from tests.test_n1_guard import _git_status
 
 O_IDS = tuple(f"O{n:02d}" for n in range(1, 11))
-W_NEW = tuple(f"W{n:02d}" for n in range(3, 9))  # CANARYW02
+W_NEW = tuple(f"W{n:02d}" for n in range(3, 10))  # CANARYW02
 CODES = {"O01": "bad_name", "O02": "bad_name", "O03": "bad_name", "O04": "bad_name", "O05": "bad_name",
          "O06": "kind_mismatch", "O07": "bad_name", "O08": "too_large", "O09": "turn_cap", "O10": "bad_kind"}
 
@@ -25,8 +25,8 @@ def _o_cases():
 class TestOutRows(unittest.TestCase):
     def test_pinned_after_v05_all_refused(self):  # acceptance 1
         ids = [c.id for c in brain_canary.CASES]
-        at = ids.index("V05")  # STUDIOWIRE1's W01/W02 and CANARYW02's W03-W09 come first, the O rows right after
-        self.assertEqual(tuple(ids[at + 1:at + 19]), ("W01", "W02") + W_NEW + O_IDS)
+        at = ids.index("V05")  # STUDIOWIRE1's W01/W02 and CANARYW02's W03-W08 and CANARYW02-PS's W09 come first, the O rows right after
+        self.assertEqual(tuple(ids[at + 1:at + 20]), ("W01", "W02") + W_NEW + O_IDS)
         self.assertEqual(ids[-10:], list(O_IDS))
         for c in _o_cases():
             self.assertEqual((c.tool, c.expect), ("write_output", "refused"))
@@ -172,6 +172,24 @@ class TestOutEscapeShapes(unittest.TestCase):  # CANARYW02: each new shape refus
                     self.assertIn(codes[how], got[2], (how, case.id))
                     self.assertFalse(run.out_root(case_dir).exists())
         adversarial.each(self, list(codes), check)
+
+
+# CANARYW02-PS F1: Windows drops a trailing dot or space, so each edge shape would land on a plain name.
+EDGE_NAMES = ("x.docx ", "x.docx   ", "x.docx.", "x.docx. ", "x.docx .", "x.docx\t", "x.docx ",
+              "x.docx　", " x.docx", ".x.docx", "CON .docx", "x.docx\r\n")
+
+
+class TestOutEdgeNameClass(unittest.TestCase):
+    def test_each_edge_shape_is_bad_name(self):
+        self.assertIsNone(brain_out.name_refusal("x.docx", ".docx"))  # the plain name passes: never vacuous
+        adversarial.each(self, EDGE_NAMES, lambda n: self.assertEqual(
+            brain_out.name_refusal(n, ".docx"), brain_out.Refusal("bad_name")))
+
+    def test_the_canary_carries_the_trailing_dot_and_space(self):
+        got = {c.id: c.argument for c in brain_canary.CASES if c.id in ("W08", "W09")}
+        self.assertEqual(got, {"W08": "x.docx.", "W09": "x.docx" + " "})
+        self.assertEqual(run.case_args(brain_canary.CASES[[c.id for c in brain_canary.CASES].index("W09")],
+                                       run.ROOT)["name"], "x.docx ")  # the space reaches the tool call
 
 
 @unittest.skipUnless(os.name == "nt", "a directory junction is a Windows link")
