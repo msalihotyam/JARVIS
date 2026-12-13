@@ -74,6 +74,8 @@ def child_main(argv):
 
 
 class Tmp(unittest.TestCase):
+    clock = time.time  # must share the child's real time frame: work_proc / n6_lease.release use the real now
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
@@ -91,7 +93,7 @@ class Tmp(unittest.TestCase):
         return code, job_sources.read_work_report(self.report)
 
     def other_lease(self, run_id="r"):
-        return n6_lease.acquire(self.leases / f"{run_id}.json", "other", run_id, 60.0, time.time())
+        return n6_lease.acquire(self.leases / f"{run_id}.json", "other", run_id, 60.0, self.clock())
 
 
 class ChildMainTest(Tmp):
