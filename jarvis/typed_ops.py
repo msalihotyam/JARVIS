@@ -7,6 +7,8 @@ subprocess, no file system, no clock. build() is lexical only; resolving real pa
 and re-checking them inside the work folder is the runner's job. shape_key() runs the same checks as
 build() on the same trusted table, so a key exists exactly when build() returns a RunSpec (F7).
 RunScript runs only a JARVIS script: it must carry the exact ScriptRecord (lines_silent True) for its path.
+card_build() gives the RunSpec of a card-kind request the operator may approve (CMDRUN2C): only an
+unrecorded .py script inside the work folder; every other request is refused there.
 
 Runner contract: trusted = {"python": abs .exe, "git": abs .exe, "apps": {lower-case app id: abs .exe}},
 supplied by JARVIS, never by the model; run argv with shell=False and cwd; cap the output; keep only the
@@ -272,7 +274,7 @@ _GIT = {GitStatus: ("git_status", "status", ("--short",)), GitLog: ("git_log", "
 _PY = ("python",)
 
 
-def _plan(req, wd):
+def _plan(req, wd, card=False):
     """(op name, folder parts, trusted-table key, argv after the exe) of a catalog request; raises _No."""
     kind = type(req)
     if kind is ListDir:
@@ -311,16 +313,16 @@ def _plan(req, wd):
         segs = _target(req.path, wd, "path")
         if not _fold(segs[-1]).endswith(".py"):
             raise _No("not_py")
-        if not _recorded(req.record, wd, segs):
+        if not card and not _recorded(req.record, wd, segs):
             raise _No("script_record", CARD)  # a .py merely present in the work folder is never silent
         return "run_script", segs[:-1], _PY, ("-E", "-s", _at(wd, segs))
     raise _No("unknown_op")
 
 
-def _spec(request, workdir, trusted):
+def _spec(request, workdir, trusted, card=False):
     """(op name, folder parts, RunSpec) of a request; raises. build() and shape_key() share it (F7)."""
     wd = _workdir(workdir)
-    name, folder, key, tail = _plan(request, wd)
+    name, folder, key, tail = _plan(request, wd, card)
     table = trusted if type(trusted) is dict else {}
     exe = _exe(table.get("apps") if key[0] == "apps" else table, key[-1], wd)
     return name, (*wd, *folder), RunSpec(exe, (exe, *tail), _at(wd, ()))
@@ -332,6 +334,27 @@ def build(request, workdir, trusted):
         return _spec(request, workdir, trusted)[2]
     except _No as no:
         return Refused(no.reason, no.kind)
+    except Exception:
+        return Refused("internal")
+
+
+def card_build(request, workdir, trusted):
+    """RunSpec of a card-kind request (an unrecorded .py script), else Refused (kind "refuse"); never raises.
+
+    A request build() runs silently is "not_a_card"; a refused one keeps its refusal.
+    """
+    try:
+        plain = build(request, workdir, trusted)
+        if type(plain) is RunSpec:
+            return Refused("not_a_card")
+        if plain.kind != CARD:
+            return plain
+        if plain.reason != "script_record":
+            # path-shape cards (device name, colon, UNC, outside the work folder) cannot be re-checked inside it
+            return Refused("card_not_runnable:" + plain.reason)
+        return _spec(request, workdir, trusted, card=True)[2]
+    except _No as no:
+        return Refused(no.reason)
     except Exception:
         return Refused("internal")
 

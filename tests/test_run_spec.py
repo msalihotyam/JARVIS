@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from jarvis import cmd_run, run_spec, typed_ops
+from jarvis import card_grant, cmd_run, run_spec, typed_ops
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 from tests.test_cmd_run import FakeChild, FakeSpawn
 
@@ -51,11 +51,11 @@ class RefuseAndCardTests(Base):
 
     def test_card_kind_with_grant_is_still_card_required_no_spawn(self):
         result, spawn = self.run_fake(typed_ops.RunScript("job.py"), grant=object())
-        self.assert_no_spawn(result, spawn, R.CARD_REQUIRED, "card_path_not_built")
+        self.assert_no_spawn(result, spawn, R.CARD_REQUIRED, "use_run_card")  # only run_card consumes a grant
 
     def test_silent_op_with_grant_is_refused_no_spawn(self):
         result, spawn = self.run_fake(typed_ops.GitStatus(), grant="anything")
-        self.assert_no_spawn(result, spawn, R.REFUSED, "card_path_not_built")
+        self.assert_no_spawn(result, spawn, R.REFUSED, "grant_not_needed")
 
     def test_runspec_passed_directly_is_refused(self):
         spec = typed_ops.RunSpec(self.py, (self.py, "-c", "print(1)"), self.wd)
@@ -313,6 +313,158 @@ class SpawnOwnedTests(unittest.TestCase):
         with mock.patch.object(cmd_run, "_spawn_owned", return_value=child) as inner:
             self.assertIs(cmd_run.spawn_owned(["git"], "C:\\x"), child)
         inner.assert_called_once_with(["git"], "C:\\x")
+
+
+class CardPathTests(Base):
+    """CMDRUN2C: a card-kind request runs once, exactly as approved, only under its grant."""
+
+    JOB = typed_ops.RunScript("job.py")
+
+    def payload(self, request=JOB, trusted=...):
+        card = R.card(request, self.wd, self.trusted if trusted is ... else trusted)
+        self.assertIs(type(card), dict)
+        return card
+
+    def grant(self, digest, expires_at=100.0, book=card_grant.EMPTY):
+        issued = card_grant.issue("card-" + "a" * 32, digest, card_grant.APPROVED, expires_at, 0.0,
+                                  bytes(range(16)), book=book)
+        self.assertIs(type(issued), card_grant.Issued)
+        return issued.grant.grant_id, issued.book
+
+    def go(self, gid, book, request=JOB, now=1.0, child=None, trusted=...):
+        spawn = FakeSpawn(child)
+        out = R.run_card(request, self.wd, self.trusted if trusted is ... else trusted, gid, book, now,
+                         spawn=spawn, clock=lambda: 0.0)
+        self.assertIs(type(out), R.CardRun)
+        self.assertIs(type(out.result), R.Result)
+        return out, spawn
+
+    def test_card_payload_carries_command_folder_reason_and_digest(self):
+        card = self.payload()
+        job = os.path.join(self.wd, "job.py")
+        self.assertEqual(card["command"][0], self.py)
+        self.assertTrue(os.path.normcase(card["command"][-1]) == os.path.normcase(job))
+        self.assertEqual((card["folder"], card["reason"]), (self.wd, "script_record"))
+        spec = typed_ops.RunSpec(self.py, tuple(card["command"]), self.wd)
+        self.assertEqual(card["digest"], R.action_digest(spec))
+
+    def test_approved_digest_runs_once(self):
+        card = self.payload()
+        gid, book = self.grant(card["digest"])
+        out, spawn = self.go(gid, book, child=FakeChild(out=b"ok", code=0))
+        self.assertEqual((out.result.status, out.result.exit_code, out.result.stdout), (R.DONE, 0, "ok"))
+        self.assertEqual(spawn.calls, [(card["command"], card["folder"])])
+        self.assertEqual(out.book.grants[gid].state, card_grant.DONE)
+        self.assertEqual([type(r) for r in out.records], [dict, dict])  # consume + settle, for the ledger
+
+    def test_changed_argv_cwd_or_exe_does_not_run(self):
+        card = self.payload()
+        cmd, cwd = tuple(card["command"]), card["folder"]
+        other = os.path.join(self.root, "bin", "python3.exe")
+        changed = (typed_ops.RunSpec(self.py, (*cmd[:-1], cmd[-1] + "x"), cwd),
+                   typed_ops.RunSpec(self.py, (*cmd, "--extra"), cwd),
+                   typed_ops.RunSpec(self.py, cmd, os.path.join(cwd, "sub")),
+                   typed_ops.RunSpec(other, (other, *cmd[1:]), cwd))
+        for spec in changed:
+            with self.subTest(spec=spec):
+                gid, book = self.grant(R.action_digest(spec))
+                out, spawn = self.go(gid, book)
+                self.assert_no_spawn(out.result, spawn, R.CARD_REQUIRED, "action_changed")
+                self.assertIs(out.book, book)
+                self.assertEqual(out.records, ())
+
+    def test_trusted_exe_swapped_after_approval_does_not_run(self):
+        gid, book = self.grant(self.payload()["digest"])
+        other = os.path.join(self.root, "bin", "python3.exe")
+        open(other, "wb").close()
+        out, spawn = self.go(gid, book, trusted={**self.trusted, "python": other})
+        self.assert_no_spawn(out.result, spawn, R.CARD_REQUIRED, "action_changed")
+        out, spawn = self.go(gid, book, request=typed_ops.RunScript("other.py"))
+        self.assert_no_spawn(out.result, spawn, R.CARD_REQUIRED, "action_changed")
+
+    def test_same_grant_cannot_be_used_twice(self):
+        gid, book = self.grant(self.payload()["digest"])
+        first, spawn = self.go(gid, book)
+        self.assertEqual((first.result.status, len(spawn.calls)), (R.DONE, 1))
+        second, spawn = self.go(gid, first.book)
+        self.assert_no_spawn(second.result, spawn, R.REFUSED, "grant:already_consumed")
+        self.assertIs(second.book, first.book)
+
+    def test_expired_grant_does_not_run(self):
+        gid, book = self.grant(self.payload()["digest"], expires_at=10.0)
+        for now in (10.0, 11.0, 10.0**6):
+            out, spawn = self.go(gid, book, now=now)
+            self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:expired")
+
+    def test_forbidden_op_does_not_run_even_with_a_card(self):
+        gid, book = self.grant(self.payload()["digest"])
+        forbidden = (typed_ops.RunScript("tool.exe"), typed_ops.RunScript("..\\x.py"),
+                     typed_ops.RunScript("C:\\Windows\\x.py"), typed_ops.RunScript("\\\\srv\\s\\x.py"),
+                     typed_ops.LaunchApp("notepad"), typed_ops.GitStatus(), None, "python job.py")
+        for request in forbidden:
+            with self.subTest(request=request):
+                out, spawn = self.go(gid, book, request=request)
+                self.assertEqual((out.result.status, spawn.calls), (R.REFUSED, []))
+                self.assertIs(out.book, book)  # the grant is not even consumed
+                self.assertIs(type(R.card(request, self.wd, self.trusted)), R.Result)
+        out, spawn = self.go(gid, book, request=typed_ops.RunScript("tool.exe"))
+        self.assertEqual(out.result.reason, "not_py")
+
+    def test_consumed_without_receipt_is_unknown_outcome_never_retried(self):
+        gid, book = self.grant(self.payload()["digest"])
+        for child in (FakeChild(wait_error=OSError("gone")), FakeChild(code=None), object()):
+            with self.subTest(child=child):
+                out, spawn = self.go(gid, book, child=child)
+                self.assertEqual((out.result.status, len(spawn.calls)), (R.UNKNOWN, 1))
+                self.assertEqual(out.book.grants[gid].state, card_grant.UNKNOWN_OUTCOME)
+                self.assertFalse(card_grant.can_retry(out.book, gid))
+                again, spawn = self.go(gid, out.book)
+                self.assert_no_spawn(again.result, spawn, R.REFUSED, "grant:already_consumed")
+
+    def test_hostile_grant_ids_and_books_never_run(self):
+        gid, book = self.grant(self.payload()["digest"])
+
+        def check(value):
+            for args in ((value, book), (gid, value)):
+                out, spawn = self.go(*args)
+                self.assertEqual((out.result.status, spawn.calls), (R.REFUSED, []))
+                self.assertTrue(out.result.reason.startswith("grant:"))
+        each(self, (*HOSTILE_TEXT, *HOSTILE_PATH_PARTS, None, 5, "", "grant-" + "0" * 32, gid + " "), check)
+
+    def test_silent_path_is_unchanged(self):
+        out, spawn = self.go("grant-" + "0" * 32, card_grant.EMPTY, request=typed_ops.GitStatus())
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "not_a_card")
+        result, spawn = self.run_fake(typed_ops.GitStatus(), FakeChild(code=0))
+        spec = typed_ops.build(typed_ops.GitStatus(), self.wd, self.trusted)
+        self.assertEqual((result.status, spawn.calls), (R.DONE, [(list(spec.argv), spec.cwd)]))
+
+
+class ActionDigestTests(unittest.TestCase):
+    SPEC = typed_ops.RunSpec("C:\\py.exe", ("C:\\py.exe", "-E", "C:\\w\\a.py"), "C:\\w")
+
+    def test_same_spec_same_digest_any_change_differs(self):
+        d = R.action_digest(self.SPEC)
+        self.assertRegex(d, "^[0-9a-f]{64}$")
+        self.assertEqual(d, R.action_digest(typed_ops.RunSpec(self.SPEC.exe, tuple(list(self.SPEC.argv)), self.SPEC.cwd)))
+        others = (typed_ops.RunSpec("C:\\py2.exe", self.SPEC.argv, self.SPEC.cwd),
+                  typed_ops.RunSpec(self.SPEC.exe, self.SPEC.argv[:-1], self.SPEC.cwd),
+                  typed_ops.RunSpec(self.SPEC.exe, (*self.SPEC.argv[:-1], "C:\\w\\b.py"), self.SPEC.cwd),
+                  typed_ops.RunSpec(self.SPEC.exe, ("C:\\py.exe", "-E C:\\w\\a.py"), self.SPEC.cwd),
+                  typed_ops.RunSpec(self.SPEC.exe, self.SPEC.argv, "C:\\w2"))
+        digests = {R.action_digest(s) for s in others}
+        self.assertEqual(len(digests), len(others))
+        self.assertNotIn(d, digests)
+
+    def test_non_spec_gives_none(self):
+        class S(str):
+            pass
+
+        def check(value):
+            self.assertIsNone(R.action_digest(value))
+        bad = (None, "x", self.SPEC.argv, typed_ops.RunSpec(S("C:\\py.exe"), self.SPEC.argv, "C:\\w"),
+               typed_ops.RunSpec(self.SPEC.exe, list(self.SPEC.argv), "C:\\w"),
+               typed_ops.RunSpec(self.SPEC.exe, (1,), "C:\\w"), typed_ops.RunSpec(None, (), None))
+        each(self, (*bad, *HOSTILE_NUMBERS, *HOSTILE_TEXT), check)
 
 
 if __name__ == "__main__":

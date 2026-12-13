@@ -6,13 +6,21 @@ must be the trusted-table value and the cwd must stay inside the work folder; ev
 resolved too and must stay inside the work folder and pass build() again as its real path (the child
 gets the real paths). The child runs as an
 argv list with shell=False inside ``cmd_run``'s kill-on-close job. A card-kind refusal is
-"card_required" and never spawns; the card path (grant, consume, settle) is not built here.
+"card_required" and never spawns there.
 An exit code known is "done"; a lost child, a crash after spawn or a timeout is "unknown_outcome"
 and is never retried by this module. No public function raises.
+
+Card path (CMDRUN2C): ``card`` shows the RunSpec a card-kind request would run, after the same real
+path checks, with ``action_digest`` of it; the card is bound to that digest. ``run_card`` rebuilds and
+re-checks the RunSpec, consumes the single-use grant against its digest (compare-and-set, expiry)
+and only then spawns once; the grant settles to done or unknown_outcome and is never retried (K95).
+Any change in exe, argv or cwd changes the digest: nothing runs and a new card is required.
 """
 
 import contextlib
 import dataclasses
+import hashlib
+import json
 import os
 import re
 import threading
@@ -21,9 +29,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from jarvis import cmd_run, typed_ops
+from jarvis import card_grant, cmd_run, typed_ops
 
-__all__ = ["CARD_REQUIRED", "DONE", "REFUSED", "UNKNOWN", "Result", "execute"]
+__all__ = ["CARD_REQUIRED", "DONE", "REFUSED", "UNKNOWN", "CardRun", "Result", "action_digest", "card", "execute",
+           "run_card"]
 
 DONE, UNKNOWN, REFUSED, CARD_REQUIRED = "done", "unknown_outcome", "refused", "card_required"
 _GRACE_S = 30.0
@@ -41,6 +50,25 @@ class Result:
     stdout: str = ""
     stderr: str = ""
     truncated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CardRun:
+    result: Result
+    book: Any  # the grant book after this run (unchanged when nothing was consumed)
+    records: tuple = ()  # the grant records this run appended, in order, for the insert-only ledger
+
+
+def action_digest(spec: Any) -> str | None:
+    """sha256 hex of the canonical form of a RunSpec ([exe, [argv...], cwd] as ASCII JSON); else None."""
+    try:
+        if (type(spec) is not typed_ops.RunSpec or type(spec.exe) is not str or type(spec.cwd) is not str
+                or type(spec.argv) is not tuple or not all(type(a) is str for a in spec.argv)):
+            return None
+        blob = json.dumps([spec.exe, list(spec.argv), spec.cwd], ensure_ascii=True, separators=(",", ":"))
+        return hashlib.sha256(blob.encode("ascii")).hexdigest()
+    except Exception:  # noqa: BLE001 - a str subclass trick or a huge argv: no digest
+        return None
 
 
 def _abs(v: Any) -> bool:
@@ -99,10 +127,18 @@ def _prepare(request: Any, workdir: Any, trusted: Any, grant: Any, timeout_s: An
     spec = typed_ops.build(request, workdir, trusted)
     if isinstance(spec, typed_ops.Refused):
         if spec.kind == typed_ops.CARD:
-            return Result(CARD_REQUIRED, spec.reason if grant is None else "card_path_not_built")
+            return Result(CARD_REQUIRED, spec.reason if grant is None else "use_run_card")
         return Result(REFUSED, spec.reason)
     if grant is not None:
-        return Result(REFUSED, "card_path_not_built")  # a grant never widens the silent path
+        return Result(REFUSED, "grant_not_needed")  # a grant never widens the silent path
+    real = _real(request, workdir, trusted, spec, typed_ops.build)
+    if isinstance(real, Result):
+        return real
+    return list(real.argv), real.cwd, *limits
+
+
+def _real(request: Any, workdir: str, trusted: dict, spec: Any, make: Callable[..., Any]) -> typed_ops.RunSpec | Result:
+    """The RunSpec that actually runs (real exe, real cwd, real request paths), or the refusal."""
     if type(spec) is not typed_ops.RunSpec:
         return Result(REFUSED, "internal")
     exe, cwd = os.path.realpath(spec.exe), os.path.realpath(spec.cwd)
@@ -110,17 +146,38 @@ def _prepare(request: Any, workdir: Any, trusted: Any, grant: Any, timeout_s: An
         return Result(REFUSED, "exe_mismatch")
     if not _inside(_norm(cwd), _norm(workdir)):
         return Result(REFUSED, "cwd_outside_workdir")
-    spec = _resolved(request, workdir, trusted)
+    spec = _resolved(request, workdir, trusted, make)
     if isinstance(spec, Result):
         return spec
-    return [exe, *spec.argv[1:]], cwd, *limits
+    return typed_ops.RunSpec(exe, (exe, *spec.argv[1:]), cwd)
 
 
-def _resolved(request: Any, workdir: str, trusted: dict) -> typed_ops.RunSpec | Result:
+def _card_prepare(request: Any, workdir: Any, trusted: Any, timeout_s: Any,
+                  out_cap: Any) -> Result | tuple[typed_ops.RunSpec, str, float, int]:
+    """(real RunSpec, card reason, timeout, cap) of a card-kind request, or the refusal; nothing runs here."""
+    if isinstance(request, (typed_ops.RunSpec, typed_ops.Refused)):
+        return Result(REFUSED, "not_a_request")
+    refusal = _config_refusal(workdir, trusted)
+    if refusal is not None:
+        return Result(REFUSED, refusal)
+    limits = _limits(timeout_s, out_cap)
+    if limits is None:
+        return Result(REFUSED, "bad_limit")
+    spec = typed_ops.card_build(request, workdir, trusted)
+    if type(spec) is not typed_ops.RunSpec:
+        return Result(REFUSED, getattr(spec, "reason", "internal"))  # silent, forbidden or unbuildable
+    real = _real(request, workdir, trusted, spec, typed_ops.card_build)
+    if isinstance(real, Result):
+        return real
+    return real, typed_ops.build(request, workdir, trusted).reason, *limits
+
+
+def _resolved(request: Any, workdir: str, trusted: dict,
+              make: Callable[..., Any] = typed_ops.build) -> typed_ops.RunSpec | Result:
     """The RunSpec rebuilt from the real target paths (links, junctions), or the refusal.
 
     Each request path must resolve inside the work folder (the cwd check made it its own realpath) and
-    the real relative path must pass build() for the same op again, so a link onto a protected name,
+    the real relative path must pass the same builder for the same op again, so a link onto a protected name,
     into .git or onto a non-recorded script is refused like the name itself. A Git op's .git must not
     be a link.
     """
@@ -143,7 +200,7 @@ def _resolved(request: Any, workdir: str, trusted: dict) -> typed_ops.RunSpec | 
         tree = os.path.join(workdir, real.get("path", ""))
         if _norm(os.path.realpath(dot_git)) != _norm(dot_git) or _link_below(dot_git) or _link_below(tree):
             return Result(REFUSED, "link_escape")
-    spec = typed_ops.build(dataclasses.replace(request, **real), workdir, trusted)
+    spec = make(dataclasses.replace(request, **real), workdir, trusted)
     if type(spec) is not typed_ops.RunSpec:
         return Result(REFUSED, "resolved:" + getattr(spec, "reason", "internal"))
     return spec
@@ -208,20 +265,9 @@ def _collect(child: Any, timeout: float, cap: int, clock: Callable[[], float]) -
     return Result(DONE, None, code, stdout, stderr, over[0])
 
 
-def execute(request: Any, workdir: Any, trusted: Any, *, grant: Any = None, timeout_s: Any = 120,
-            out_cap: Any = cmd_run.MAX_OUT_CAP, spawn: Callable[..., Any] = cmd_run.spawn_owned,
-            clock: Callable[[], float] = time.monotonic) -> Result:
-    """Run one silent typed request once; every outcome is a ``Result``, never an exception.
-
-    ``grant`` is accepted only to refuse it: the card path is not built in this module.
-    """
-    try:
-        plan = _prepare(request, workdir, trusted, grant, timeout_s, out_cap)
-    except Exception:  # noqa: BLE001 - nothing has started yet
-        return Result(REFUSED, "internal")
-    if isinstance(plan, Result):
-        return plan
-    argv, cwd, timeout, cap = plan
+def _launch(request: Any, argv: list[str], cwd: str, timeout: float, cap: int, spawn: Callable[..., Any],
+            clock: Callable[[], float]) -> Result:
+    """Spawn once and collect; a spawn refusal is REFUSED (nothing ran), any later fault UNKNOWN."""
     try:
         child = spawn(argv, cwd)
     except Exception:  # noqa: BLE001 - the spawn may have started the child: unknown, not refused
@@ -236,3 +282,70 @@ def execute(request: Any, workdir: Any, trusted: Any, *, grant: Any = None, time
         kept = "\n".join(line for line in result.stdout.splitlines() if typed_ops.visible(line))
         return Result(DONE, None, result.exit_code, kept, result.stderr, result.truncated)
     return result
+
+
+def execute(request: Any, workdir: Any, trusted: Any, *, grant: Any = None, timeout_s: Any = 120,
+            out_cap: Any = cmd_run.MAX_OUT_CAP, spawn: Callable[..., Any] = cmd_run.spawn_owned,
+            clock: Callable[[], float] = time.monotonic) -> Result:
+    """Run one silent typed request once; every outcome is a ``Result``, never an exception.
+
+    ``grant`` is accepted only to refuse it: a card-kind request runs through ``run_card``.
+    """
+    try:
+        plan = _prepare(request, workdir, trusted, grant, timeout_s, out_cap)
+    except Exception:  # noqa: BLE001 - nothing has started yet
+        return Result(REFUSED, "internal")
+    if isinstance(plan, Result):
+        return plan
+    return _launch(request, *plan, spawn, clock)
+
+
+def card(request: Any, workdir: Any, trusted: Any) -> dict | Result:
+    """The card payload of a card-kind request, else a REFUSED ``Result``; never raises, nothing runs.
+
+    {"command": [exe, *args], "folder": cwd, "reason": why a card is needed, "digest": action_digest}:
+    the full command and folder are data for the detail view; the card is bound to the digest.
+    """
+    try:
+        plan = _card_prepare(request, workdir, trusted, 120, 0)
+        if isinstance(plan, Result):
+            return plan
+        spec, reason = plan[0], plan[1]
+        digest = action_digest(spec)
+        if digest is None:
+            return Result(REFUSED, "internal")
+        return {"command": list(spec.argv), "folder": spec.cwd, "reason": reason, "digest": digest}
+    except Exception:  # noqa: BLE001
+        return Result(REFUSED, "internal")
+
+
+def run_card(request: Any, workdir: Any, trusted: Any, grant_id: Any, book: Any, now: Any, *,
+             timeout_s: Any = 120, out_cap: Any = cmd_run.MAX_OUT_CAP,
+             spawn: Callable[..., Any] = cmd_run.spawn_owned, clock: Callable[[], float] = time.monotonic) -> CardRun:
+    """Run one approved card-kind request once under its grant; every outcome is a ``CardRun``.
+
+    The RunSpec is rebuilt and re-checked here and its digest consumed against the grant (single use,
+    unexpired); a changed exe, argv or cwd is "card_required"/"action_changed" and nothing runs. After
+    the consume the grant settles: done with an exit code, otherwise unknown_outcome; never retried.
+    """
+    try:
+        plan = _card_prepare(request, workdir, trusted, timeout_s, out_cap)
+    except Exception:  # noqa: BLE001 - nothing has started yet
+        plan = Result(REFUSED, "internal")
+    if isinstance(plan, Result):
+        return CardRun(plan, book)
+    spec, _reason, timeout, cap = plan
+    used = card_grant.consume(grant_id, action_digest(spec), now, book=book)
+    if type(used) is not card_grant.Consumed:
+        reason = getattr(used, "reason", "internal")
+        if reason == "action_changed":
+            return CardRun(Result(CARD_REQUIRED, reason), book)  # the approved action is not this one
+        return CardRun(Result(REFUSED, "grant:" + reason), book)
+    try:
+        result = _launch(request, list(spec.argv), spec.cwd, timeout, cap, spawn, clock)
+    except Exception:  # noqa: BLE001 - the grant is consumed: the run may or may not have happened
+        result = Result(UNKNOWN, "lost_child")
+    settled = card_grant.settle(grant_id, result.status == DONE, book=used.book)
+    if type(settled) is not card_grant.Settled:
+        return CardRun(result, used.book, (used.record,))  # stays consumed: never retried either
+    return CardRun(result, settled.book, (used.record, settled.record))

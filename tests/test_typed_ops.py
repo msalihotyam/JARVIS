@@ -187,5 +187,48 @@ class CatalogTests(unittest.TestCase):
             self.assertIsNone(shape_key(ReadFile("a.txt"), WD, T))
 
 
+class CardBuildTests(unittest.TestCase):
+    """CMDRUN2C: card_build gives the RunSpec only of a card-kind script request."""
+
+    def test_unrecorded_script_gives_the_run_spec(self):
+        for req, path in ((RunScript("tool.py"), at("tool.py")), (RunScript(r"sub\tool.py"), at("sub", "tool.py")),
+                          (RunScript("tool.py", ScriptRecord(at("other.py"), True)), at("tool.py"))):
+            with self.subTest(req=req):
+                self.assertEqual(t.card_build(req, WD, T), RunSpec(PY, (PY, "-E", "-s", path), WD))
+
+    def test_silent_request_is_not_a_card(self):
+        for req in (GitStatus(), ListDir(), ReadFile("a.txt"), RunScript("tool.py", ScriptRecord(at("tool.py"), True))):
+            with self.subTest(req=req):
+                self.assertEqual(t.card_build(req, WD, T), Refused("not_a_card"))
+
+    def test_refused_request_keeps_its_refusal(self):
+        for req in (RunScript("tool.exe"), RunScript("notes.txt"), None, "python tool.py"):
+            with self.subTest(req=req):
+                got, plain = t.card_build(req, WD, T), build(req, WD, T)
+                self.assertEqual((type(got), got.kind, got.reason), (Refused, REFUSE, plain.reason))
+                self.assertEqual(plain.kind, REFUSE)
+
+    def test_other_card_kinds_are_not_runnable_here(self):
+        for req in (RunScript(r"..\x.py"), RunScript(r"C:\Windows\x.py"), RunScript(r"\\srv\s\x.py")):
+            with self.subTest(req=req):
+                plain = build(req, WD, T)
+                if plain.kind != CARD:
+                    self.assertEqual(t.card_build(req, WD, T), plain)  # refused outright: same refusal
+                    continue
+                self.assertEqual(t.card_build(req, WD, T), Refused("card_not_runnable:" + plain.reason))
+
+    def test_hostile_inputs_are_refused_never_raise(self):
+        def check(value):
+            for args in ((RunScript(value), WD, T), (RunScript("tool.py"), value, T),
+                         (RunScript("tool.py"), WD, {"python": value})):
+                got = t.card_build(*args)
+                self.assertIn(type(got), (Refused, RunSpec))
+                if type(got) is Refused:
+                    self.assertEqual(got.kind, REFUSE)
+        each(self, HOSTILE, check)
+        with mock.patch.object(t, "_spec", side_effect=RuntimeError("x")):
+            self.assertEqual(t.card_build(RunScript("tool.py"), WD, T), Refused("internal"))
+
+
 if __name__ == "__main__":
     unittest.main()
