@@ -1,7 +1,9 @@
 """CMDRUN2: run_spec.execute on the silent path; spawn is always faked, temp dirs only."""
 
 import _winapi
+import hashlib
 import inspect
+import json
 import os
 import tempfile
 import threading
@@ -338,9 +340,17 @@ class Crash(BaseException):
 class CardBase(Base):
     JOB = typed_ops.RunScript("job.py")
 
+    JOB_BYTES = b"print('ok')\n"
+
     def setUp(self):
         super().setUp()
         self.ledger = Ledger()
+        for name, data in (("job.py", self.JOB_BYTES), ("other.py", b"print('other')\n")):
+            with open(os.path.join(self.wd, name), "wb") as f:
+                f.write(data)
+
+    def sha(self, data=JOB_BYTES):
+        return hashlib.sha256(data).hexdigest()
 
     def payload(self, request=JOB, trusted=...):
         card = R.card(request, self.wd, self.trusted if trusted is ... else trusted)
@@ -374,7 +384,7 @@ class CardPathTests(CardBase):
         self.assertTrue(os.path.normcase(card["command"][-1]) == os.path.normcase(job))
         self.assertEqual((card["folder"], card["reason"]), (self.wd, "script_record"))
         spec = typed_ops.RunSpec(self.py, tuple(card["command"]), self.wd)
-        self.assertEqual(card["digest"], R.action_digest(spec))
+        self.assertEqual(card["digest"], R.action_digest(spec, self.sha()))
 
     def test_approved_digest_runs_once(self):
         card = self.payload()
@@ -396,7 +406,7 @@ class CardPathTests(CardBase):
                    typed_ops.RunSpec(other, (other, *cmd[1:]), cwd))
         for spec in changed:
             with self.subTest(spec=spec):
-                gid, book = self.grant(R.action_digest(spec))
+                gid, book = self.grant(R.action_digest(spec, self.sha()))
                 out, spawn = self.go(gid, book)
                 self.assert_no_spawn(out.result, spawn, R.CARD_REQUIRED, "action_changed")
                 self.assertIs(out.book, book)
@@ -588,28 +598,137 @@ class CardCommitTests(CardBase):
                 self.assertIs(out.book, book)
 
 
+class CardContentTests(CardBase):
+    """CMDRUN2CF4: an approved card script runs only with the bytes that were approved."""
+
+    SUB_JOB = typed_ops.RunScript("sub\\job.py")
+
+    def write(self, path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def test_unchanged_script_runs_once(self):
+        card = self.payload()
+        gid, book = self.grant(card["digest"])
+        out, spawn = self.go(gid, book, child=FakeChild(code=0))
+        self.assertEqual((out.result.status, spawn.calls), (R.DONE, [(card["command"], card["folder"])]))
+        os.rename(card["command"][-1], card["command"][-1] + ".moved")  # the pin is released after the run
+
+    def test_content_edited_after_approval_does_not_run(self):
+        gid, book = self.grant(self.payload()["digest"])
+        for data in (self.JOB_BYTES + b"\n", b"", self.JOB_BYTES.upper()):
+            with self.subTest(data=data):
+                self.write(os.path.join(self.wd, "job.py"), data)
+                out, spawn = self.go(gid, book)
+                self.assert_no_spawn(out.result, spawn, R.CARD_REQUIRED, "action_changed")
+                self.assertIs(out.book, book)
+                self.assertEqual((out.records, self.ledger.calls), ((), 0))
+        self.write(os.path.join(self.wd, "job.py"), self.JOB_BYTES)  # the approved bytes back: it runs
+        out, spawn = self.go(gid, book)
+        self.assertEqual((out.result.status, len(spawn.calls)), (R.DONE, 1))
+
+    def test_junction_swapped_in_between_check_and_spawn_does_not_run(self):
+        self.write(os.path.join(self.wd, "sub", "job.py"), self.JOB_BYTES)
+        self.write(os.path.join(self.root, "twin", "job.py"), self.JOB_BYTES)  # identical bytes elsewhere
+        gid, book = self.grant(self.payload(self.SUB_JOB)["digest"])
+        prepare, sub = R._card_prepare, os.path.join(self.wd, "sub")
+
+        def swap_after_check(*args):
+            plan = prepare(*args)
+            os.rename(sub, sub + "_old")
+            _winapi.CreateJunction(os.path.join(self.root, "twin"), sub)
+            self.addCleanup(os.rmdir, sub)  # removes the junction only, never the target
+            return plan
+        with mock.patch.object(R, "_card_prepare", swap_after_check):
+            out, spawn = self.go(gid, book, request=self.SUB_JOB)
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "script_changed")
+        self.assertIs(out.book, book)  # before the consume: the grant is untouched
+        self.assertEqual((out.records, self.ledger.calls), ((), 0))
+
+    def test_pinned_script_cannot_be_changed_or_swapped_until_the_child_exits(self):
+        self.write(os.path.join(self.wd, "sub", "job.py"), self.JOB_BYTES)
+        card = self.payload(self.SUB_JOB)
+        gid, book = self.grant(card["digest"])
+        script, sub = card["command"][-1], os.path.join(self.wd, "sub")
+        failed, spawn = [], FakeSpawn(FakeChild(code=0))
+
+        def append():
+            with open(script, "ab") as f:
+                f.write(b"x")
+        tries = (append, lambda: os.remove(script), lambda: os.rename(script, script + "2"),
+                 lambda: os.rename(sub, sub + "2"), lambda: os.rename(self.wd, self.wd + "2"))
+
+        def hooked(argv, cwd):
+            for attempt in tries:
+                try:
+                    attempt()
+                except OSError:
+                    failed.append(attempt)
+            with open(argv[-1], "rb") as f:  # the child can still read the approved bytes
+                failed.append(f.read())
+            return spawn(argv, cwd)
+        out, _ = self.go(gid, book, request=self.SUB_JOB, spawn=hooked)
+        self.assertEqual((out.result.status, failed), (R.DONE, [*tries, self.JOB_BYTES]))
+
+    def test_missing_script_refuses_before_the_consume(self):
+        gid, book = self.grant(self.payload()["digest"])
+        os.remove(os.path.join(self.wd, "job.py"))
+        out, spawn = self.go(gid, book)
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "script_changed")
+        self.assertIs(out.book, book)
+        self.assertEqual(self.ledger.calls, 0)
+        result = R.card(self.JOB, self.wd, self.trusted)
+        self.assertEqual((result.status, result.reason), (R.REFUSED, "script_unreadable"))
+
+    def test_digest_without_content_hash_fails_closed(self):
+        card = self.payload()
+        spec = typed_ops.RunSpec(self.py, tuple(card["command"]), self.wd)
+        self.assertIsNone(R.action_digest(spec))
+        self.assertIsNone(R.action_digest(spec, None))
+        old = json.dumps([spec.exe, list(spec.argv), spec.cwd], ensure_ascii=True, separators=(",", ":"))
+        gid, book = self.grant(hashlib.sha256(old.encode("ascii")).hexdigest())  # a card from before the hash
+        out, spawn = self.go(gid, book)
+        self.assert_no_spawn(out.result, spawn, R.CARD_REQUIRED, "action_changed")
+        self.assertIs(out.book, book)
+        self.assertEqual(self.ledger.calls, 0)
+
+
 class ActionDigestTests(unittest.TestCase):
     SPEC = typed_ops.RunSpec("C:\\py.exe", ("C:\\py.exe", "-E", "C:\\w\\a.py"), "C:\\w")
+    SHA = "0" * 64
 
     def test_same_spec_same_digest_any_change_differs(self):
-        d = R.action_digest(self.SPEC)
+        d = R.action_digest(self.SPEC, self.SHA)
         self.assertRegex(d, "^[0-9a-f]{64}$")
-        self.assertEqual(d, R.action_digest(typed_ops.RunSpec(self.SPEC.exe, tuple(list(self.SPEC.argv)), self.SPEC.cwd)))
+        self.assertEqual(d, R.action_digest(typed_ops.RunSpec(self.SPEC.exe, tuple(list(self.SPEC.argv)), self.SPEC.cwd),
+                                            "0" * 64))
         others = (typed_ops.RunSpec("C:\\py2.exe", self.SPEC.argv, self.SPEC.cwd),
                   typed_ops.RunSpec(self.SPEC.exe, self.SPEC.argv[:-1], self.SPEC.cwd),
                   typed_ops.RunSpec(self.SPEC.exe, (*self.SPEC.argv[:-1], "C:\\w\\b.py"), self.SPEC.cwd),
                   typed_ops.RunSpec(self.SPEC.exe, ("C:\\py.exe", "-E C:\\w\\a.py"), self.SPEC.cwd),
                   typed_ops.RunSpec(self.SPEC.exe, self.SPEC.argv, "C:\\w2"))
-        digests = {R.action_digest(s) for s in others}
-        self.assertEqual(len(digests), len(others))
+        digests = {R.action_digest(s, self.SHA) for s in others} | {R.action_digest(self.SPEC, "0" * 63 + "1")}
+        self.assertEqual(len(digests), len(others) + 1)
         self.assertNotIn(d, digests)
+
+    def test_bad_content_hash_gives_none(self):
+        class S(str):
+            pass
+
+        def check(value):
+            self.assertIsNone(R.action_digest(self.SPEC, value))
+        bad = (None, "", "0" * 63, "0" * 65, "A" * 64, "g" * 64, " " + "0" * 63, "0" * 64 + "\n",
+               S("0" * 64), b"0" * 64, 0, ["0" * 64])
+        each(self, (*bad, *HOSTILE_NUMBERS, *HOSTILE_TEXT), check)
+        self.assertIsNone(R.action_digest(self.SPEC))
 
     def test_non_spec_gives_none(self):
         class S(str):
             pass
 
         def check(value):
-            self.assertIsNone(R.action_digest(value))
+            self.assertIsNone(R.action_digest(value, self.SHA))
         bad = (None, "x", self.SPEC.argv, typed_ops.RunSpec(S("C:\\py.exe"), self.SPEC.argv, "C:\\w"),
                typed_ops.RunSpec(self.SPEC.exe, list(self.SPEC.argv), "C:\\w"),
                typed_ops.RunSpec(self.SPEC.exe, (1,), "C:\\w"), typed_ops.RunSpec(None, (), None))

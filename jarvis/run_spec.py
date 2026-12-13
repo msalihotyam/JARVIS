@@ -11,11 +11,14 @@ An exit code known is "done"; a lost child, a crash after spawn or a timeout is 
 and is never retried by this module. No public function raises.
 
 Card path (CMDRUN2C): ``card`` shows the RunSpec a card-kind request would run, after the same real
-path checks, with ``action_digest`` of it; the card is bound to that digest. ``run_card`` rebuilds and
-re-checks the RunSpec, consumes the single-use grant against its digest (compare-and-set, expiry),
-has the caller's ``commit`` write that consume durably and only then spawns once; a spawn refusal
-after the consume is UNKNOWN; the grant settles to done or unknown_outcome and is never retried (K95).
-Any change in exe, argv or cwd changes the digest: nothing runs and a new card is required.
+path checks, with ``action_digest`` of it and of the script's content (sha256); the card is bound to
+that digest. ``run_card`` rebuilds and re-checks the RunSpec, opens the script once by handle (read
+sharing only: until the child exits nobody can write it or rename it or a folder above it) at exactly
+its checked real path, hashes those bytes, consumes the single-use grant against that digest
+(compare-and-set, expiry), has the caller's ``commit`` write that consume durably and only then
+spawns once; a spawn refusal after the consume is UNKNOWN; the grant settles to done or
+unknown_outcome and is never retried (K95). Any change in exe, argv, cwd or script content changes
+the digest: nothing runs and a new card is required.
 """
 
 import contextlib
@@ -41,6 +44,8 @@ _CHUNK = 1 << 16
 _GIT_OPS = (typed_ops.GitStatus, typed_ops.GitLog, typed_ops.GitDiff, typed_ops.GitShow)
 _TABLE_KEYS = ("python", "git")
 _DRIVE_ABS = re.compile(r"[A-Za-z]:[\\/]")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_FILE_SHARE_READ, _OPEN_EXISTING = 1, 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,13 +65,19 @@ class CardRun:
     records: tuple = ()  # grant records the caller still appends to its ledger (the consume went via commit)
 
 
-def action_digest(spec: Any) -> str | None:
-    """sha256 hex of the canonical form of a RunSpec ([exe, [argv...], cwd] as ASCII JSON); else None."""
+def action_digest(spec: Any, content_sha: Any = None) -> str | None:
+    """sha256 hex of [exe, [argv...], cwd, content_sha] as ASCII JSON; else None.
+
+    ``content_sha`` is the script's sha256 (64 lowercase hex); without it there is no digest, so a
+    card bound to the older three-part digest never matches and never runs.
+    """
     try:
         if (type(spec) is not typed_ops.RunSpec or type(spec.exe) is not str or type(spec.cwd) is not str
-                or type(spec.argv) is not tuple or not all(type(a) is str for a in spec.argv)):
+                or type(spec.argv) is not tuple or not all(type(a) is str for a in spec.argv)
+                or type(content_sha) is not str or not _SHA256.fullmatch(content_sha)):
             return None
-        blob = json.dumps([spec.exe, list(spec.argv), spec.cwd], ensure_ascii=True, separators=(",", ":"))
+        blob = json.dumps([spec.exe, list(spec.argv), spec.cwd, content_sha], ensure_ascii=True,
+                          separators=(",", ":"))
         return hashlib.sha256(blob.encode("ascii")).hexdigest()
     except Exception:  # noqa: BLE001 - a str subclass trick or a huge argv: no digest
         return None
@@ -182,9 +193,10 @@ def _resolved(request: Any, workdir: str, trusted: dict,
     into .git or onto a non-recorded script is refused like the name itself. A Git op's .git must not
     be a link.
     """
-    # shortcut: a link swapped in between this check and the child's open is not caught, and a
-    # hardlinked file looks like a plain file; close both with handle-based opens in the child if
-    # the work folder ever holds content written by someone other than this user.
+    # shortcut: on the silent path a link swapped in between this check and the child's open is not
+    # caught, and a hardlinked file looks like a plain file (a card's script is pinned and hashed by
+    # _pin instead); add handle-based opens here if the work folder ever holds content written by
+    # someone other than this user.
     real = {}
     for field in ("path", "src", "dst"):
         value = getattr(request, field, None)
@@ -222,6 +234,46 @@ def _link_below(top: str) -> bool:
         except OSError:
             return True
     return False
+
+
+def _pin(path: str) -> tuple[int, str] | None:
+    """(fd, sha256 hex of its bytes) for the file at ``path``, else None; the caller closes the fd.
+
+    The handle shares reading only, so while it is open the file cannot be written, renamed or
+    deleted and no folder above it can be renamed (so not swapped for a link or junction); the child
+    reads these same bytes. None when the open fails or lands anywhere but ``path`` itself (a link or
+    junction swapped in after the path check).
+    """
+    import _winapi  # Windows only, like cmd_run's job object
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    fd = None
+    try:
+        handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, _FILE_SHARE_READ, 0, _OPEN_EXISTING, 0, 0)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
+        final_path = ctypes.WinDLL("kernel32").GetFinalPathNameByHandleW
+        final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+        final_path.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        n = final_path(handle, buf, len(buf), 0)  # 0: the DOS path, "\\?\C:\..."
+        final = buf.value if 0 < n < len(buf) else ""
+        if not final.startswith("\\\\?\\") or final.startswith("\\\\?\\UNC\\") or _norm(final[4:]) != _norm(path):
+            os.close(fd)
+            return None
+        with open(fd, "rb", closefd=False) as f:
+            sha = hashlib.file_digest(f, "sha256").hexdigest()
+        return fd, sha
+    except Exception:  # noqa: BLE001 - unreadable, missing or locked: no pin
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return None
 
 
 def _drain(stream: Any, cap: int, sink: bytearray, over: list[bool]) -> None:
@@ -312,7 +364,11 @@ def card(request: Any, workdir: Any, trusted: Any) -> dict | Result:
         if isinstance(plan, Result):
             return plan
         spec, reason = plan[0], plan[1]
-        digest = action_digest(spec)
+        pinned = _pin(spec.argv[-1]) if spec.argv else None
+        if pinned is None:
+            return Result(REFUSED, "script_unreadable")
+        os.close(pinned[0])
+        digest = action_digest(spec, pinned[1])
         if digest is None:
             return Result(REFUSED, "internal")
         return {"command": list(spec.argv), "folder": spec.cwd, "reason": reason, "digest": digest}
@@ -326,7 +382,9 @@ def run_card(request: Any, workdir: Any, trusted: Any, grant_id: Any, book: Any,
     """Run one approved card-kind request once under its grant; every outcome is a ``CardRun``.
 
     The RunSpec is rebuilt and re-checked here and its digest consumed against the grant (single use,
-    unexpired); a changed exe, argv or cwd is "card_required"/"action_changed" and nothing runs.
+    unexpired); a changed exe, argv, cwd or script content is "card_required"/"action_changed" and
+    nothing runs. The script is pinned by handle (``_pin``) from its hash until the child has exited; a
+    pin that fails (missing, locked, or a link swapped in) is "script_changed" before the consume.
     ``now`` is a zero-argument clock (grant time), read right before the consume, after the file checks.
     ``commit(record)`` is the caller's durable ledger write: it appends the consume record by an atomic
     compare-and-set (only while the stored grant is still issued) and returns True only once the record
@@ -345,11 +403,26 @@ def run_card(request: Any, workdir: Any, trusted: Any, grant_id: Any, book: Any,
     spec, _reason, timeout, cap = plan
     if not callable(commit) or not callable(now):
         return CardRun(Result(REFUSED, "grant:no_commit" if not callable(commit) else "grant:bad_clock"), book)
+    pinned = _pin(spec.argv[-1]) if spec.argv else None
+    if pinned is None:
+        return CardRun(Result(REFUSED, "script_changed"), book)  # before the consume: the grant is untouched
+    try:  # the script stays pinned from its hash until the child has exited
+        return _run_pinned(request, spec, pinned[1], timeout, cap, grant_id, book, now, commit, spawn, clock)
+    finally:
+        os.close(pinned[0])
+
+
+def _run_pinned(request: Any, spec: typed_ops.RunSpec, content_sha: str, timeout: float, cap: int,
+                grant_id: Any, book: Any, now: Callable[[], Any], commit: Callable[..., Any],
+                spawn: Callable[..., Any], clock: Callable[[], float]) -> CardRun:
+    digest = action_digest(spec, content_sha)
+    if digest is None:
+        return CardRun(Result(REFUSED, "internal"), book)
     try:
         at = now()
     except Exception:  # noqa: BLE001 - no time, no consume
         return CardRun(Result(REFUSED, "grant:bad_clock"), book)
-    used = card_grant.consume(grant_id, action_digest(spec), at, book=book)
+    used = card_grant.consume(grant_id, digest, at, book=book)
     if type(used) is not card_grant.Consumed:
         reason = getattr(used, "reason", "internal")
         if reason == "action_changed":
