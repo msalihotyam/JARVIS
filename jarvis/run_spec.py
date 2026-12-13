@@ -12,8 +12,9 @@ and is never retried by this module. No public function raises.
 
 Card path (CMDRUN2C): ``card`` shows the RunSpec a card-kind request would run, after the same real
 path checks, with ``action_digest`` of it; the card is bound to that digest. ``run_card`` rebuilds and
-re-checks the RunSpec, consumes the single-use grant against its digest (compare-and-set, expiry)
-and only then spawns once; the grant settles to done or unknown_outcome and is never retried (K95).
+re-checks the RunSpec, consumes the single-use grant against its digest (compare-and-set, expiry),
+has the caller's ``commit`` write that consume durably and only then spawns once; a spawn refusal
+after the consume is UNKNOWN; the grant settles to done or unknown_outcome and is never retried (K95).
 Any change in exe, argv or cwd changes the digest: nothing runs and a new card is required.
 """
 
@@ -56,7 +57,7 @@ class Result:
 class CardRun:
     result: Result
     book: Any  # the grant book after this run (unchanged when nothing was consumed)
-    records: tuple = ()  # the grant records this run appended, in order, for the insert-only ledger
+    records: tuple = ()  # grant records the caller still appends to its ledger (the consume went via commit)
 
 
 def action_digest(spec: Any) -> str | None:
@@ -320,13 +321,20 @@ def card(request: Any, workdir: Any, trusted: Any) -> dict | Result:
 
 
 def run_card(request: Any, workdir: Any, trusted: Any, grant_id: Any, book: Any, now: Any, *,
-             timeout_s: Any = 120, out_cap: Any = cmd_run.MAX_OUT_CAP,
+             commit: Any = None, timeout_s: Any = 120, out_cap: Any = cmd_run.MAX_OUT_CAP,
              spawn: Callable[..., Any] = cmd_run.spawn_owned, clock: Callable[[], float] = time.monotonic) -> CardRun:
     """Run one approved card-kind request once under its grant; every outcome is a ``CardRun``.
 
     The RunSpec is rebuilt and re-checked here and its digest consumed against the grant (single use,
-    unexpired); a changed exe, argv or cwd is "card_required"/"action_changed" and nothing runs. After
-    the consume the grant settles: done with an exit code, otherwise unknown_outcome; never retried.
+    unexpired); a changed exe, argv or cwd is "card_required"/"action_changed" and nothing runs.
+    ``now`` is a zero-argument clock (grant time), read right before the consume, after the file checks.
+    ``commit(record)`` is the caller's durable ledger write: it appends the consume record by an atomic
+    compare-and-set (only while the stored grant is still issued) and returns True only once the record
+    is durable. Anything but True (or a raise) is "grant:not_committed": nothing spawns, book unchanged.
+    So a crash after the commit, or a second caller on the same book snapshot, can never run it again.
+    After the commit the grant is spent and settles: done with an exit code, otherwise unknown_outcome
+    (a spawn refusal included, so the status is UNKNOWN, not REFUSED); never retried, a new card is needed.
+    ``records`` holds only what the caller still has to append (the settle record).
     """
     try:
         plan = _card_prepare(request, workdir, trusted, timeout_s, out_cap)
@@ -335,17 +343,31 @@ def run_card(request: Any, workdir: Any, trusted: Any, grant_id: Any, book: Any,
     if isinstance(plan, Result):
         return CardRun(plan, book)
     spec, _reason, timeout, cap = plan
-    used = card_grant.consume(grant_id, action_digest(spec), now, book=book)
+    if not callable(commit) or not callable(now):
+        return CardRun(Result(REFUSED, "grant:no_commit" if not callable(commit) else "grant:bad_clock"), book)
+    try:
+        at = now()
+    except Exception:  # noqa: BLE001 - no time, no consume
+        return CardRun(Result(REFUSED, "grant:bad_clock"), book)
+    used = card_grant.consume(grant_id, action_digest(spec), at, book=book)
     if type(used) is not card_grant.Consumed:
         reason = getattr(used, "reason", "internal")
         if reason == "action_changed":
             return CardRun(Result(CARD_REQUIRED, reason), book)  # the approved action is not this one
         return CardRun(Result(REFUSED, "grant:" + reason), book)
     try:
+        committed = commit(dict(used.record)) is True  # a copy: the caller cannot alter the settle input
+    except Exception:  # noqa: BLE001 - a failed write may or may not have landed: nothing runs either way
+        committed = False
+    if not committed:
+        return CardRun(Result(REFUSED, "grant:not_committed"), book)
+    try:
         result = _launch(request, list(spec.argv), spec.cwd, timeout, cap, spawn, clock)
     except Exception:  # noqa: BLE001 - the grant is consumed: the run may or may not have happened
         result = Result(UNKNOWN, "lost_child")
+    if result.status == REFUSED:
+        result = Result(UNKNOWN, "spawn_refused:" + str(result.reason))  # the grant is spent all the same
     settled = card_grant.settle(grant_id, result.status == DONE, book=used.book)
     if type(settled) is not card_grant.Settled:
-        return CardRun(result, used.book, (used.record,))  # stays consumed: never retried either
-    return CardRun(result, settled.book, (used.record, settled.record))
+        return CardRun(result, used.book)  # stays consumed (already durable): never retried either
+    return CardRun(result, settled.book, (settled.record,))

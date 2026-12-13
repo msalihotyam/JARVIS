@@ -4,6 +4,7 @@ import _winapi
 import inspect
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -315,10 +316,31 @@ class SpawnOwnedTests(unittest.TestCase):
         inner.assert_called_once_with(["git"], "C:\\x")
 
 
-class CardPathTests(Base):
-    """CMDRUN2C: a card-kind request runs once, exactly as approved, only under its grant."""
+class Ledger:
+    """A fake durable grant store: commit is an atomic compare-and-set append (False if already spent)."""
 
+    def __init__(self, records=()):
+        self.records, self.lock, self.calls = list(records), threading.Lock(), 0
+
+    def commit(self, record):
+        with self.lock:
+            self.calls += 1
+            if type(card_grant.rebuild([*self.records, record])) is not card_grant.Book:
+                return False
+            self.records.append(record)
+            return True
+
+
+class Crash(BaseException):
+    """The process dies here: nothing after it runs in this life."""
+
+
+class CardBase(Base):
     JOB = typed_ops.RunScript("job.py")
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = Ledger()
 
     def payload(self, request=JOB, trusted=...):
         card = R.card(request, self.wd, self.trusted if trusted is ... else trusted)
@@ -329,15 +351,21 @@ class CardPathTests(Base):
         issued = card_grant.issue("card-" + "a" * 32, digest, card_grant.APPROVED, expires_at, 0.0,
                                   bytes(range(16)), book=book)
         self.assertIs(type(issued), card_grant.Issued)
+        self.ledger = Ledger([issued.record])
         return issued.grant.grant_id, issued.book
 
-    def go(self, gid, book, request=JOB, now=1.0, child=None, trusted=...):
-        spawn = FakeSpawn(child)
-        out = R.run_card(request, self.wd, self.trusted if trusted is ... else trusted, gid, book, now,
-                         spawn=spawn, clock=lambda: 0.0)
+    def go(self, gid, book, request=JOB, now=1.0, child=None, trusted=..., commit=..., spawn=None):
+        spawn = spawn or FakeSpawn(child)
+        out = R.run_card(request, self.wd, self.trusted if trusted is ... else trusted, gid, book,
+                         now if callable(now) else (lambda: now),
+                         commit=self.ledger.commit if commit is ... else commit, spawn=spawn, clock=lambda: 0.0)
         self.assertIs(type(out), R.CardRun)
         self.assertIs(type(out.result), R.Result)
         return out, spawn
+
+
+class CardPathTests(CardBase):
+    """CMDRUN2C: a card-kind request runs once, exactly as approved, only under its grant."""
 
     def test_card_payload_carries_command_folder_reason_and_digest(self):
         card = self.payload()
@@ -355,7 +383,8 @@ class CardPathTests(Base):
         self.assertEqual((out.result.status, out.result.exit_code, out.result.stdout), (R.DONE, 0, "ok"))
         self.assertEqual(spawn.calls, [(card["command"], card["folder"])])
         self.assertEqual(out.book.grants[gid].state, card_grant.DONE)
-        self.assertEqual([type(r) for r in out.records], [dict, dict])  # consume + settle, for the ledger
+        self.assertEqual([r["event"] for r in out.records], ["settled"])  # the consume went in via commit
+        self.assertEqual([r["event"] for r in self.ledger.records], ["issued", "consumed"])
 
     def test_changed_argv_cwd_or_exe_does_not_run(self):
         card = self.payload()
@@ -411,9 +440,9 @@ class CardPathTests(Base):
         self.assertEqual(out.result.reason, "not_py")
 
     def test_consumed_without_receipt_is_unknown_outcome_never_retried(self):
-        gid, book = self.grant(self.payload()["digest"])
         for child in (FakeChild(wait_error=OSError("gone")), FakeChild(code=None), object()):
             with self.subTest(child=child):
+                gid, book = self.grant(self.payload()["digest"])
                 out, spawn = self.go(gid, book, child=child)
                 self.assertEqual((out.result.status, len(spawn.calls)), (R.UNKNOWN, 1))
                 self.assertEqual(out.book.grants[gid].state, card_grant.UNKNOWN_OUTCOME)
@@ -437,6 +466,126 @@ class CardPathTests(Base):
         result, spawn = self.run_fake(typed_ops.GitStatus(), FakeChild(code=0))
         spec = typed_ops.build(typed_ops.GitStatus(), self.wd, self.trusted)
         self.assertEqual((result.status, spawn.calls), (R.DONE, [(list(spec.argv), spec.cwd)]))
+
+
+class CardCommitTests(CardBase):
+    """CMDRUN2CFIX: the consume is durable (caller CAS) before the spawn; a spent grant never runs again."""
+
+    def test_consume_is_committed_before_the_spawn(self):
+        gid, book = self.grant(self.payload()["digest"])
+        seen, spawn = [], FakeSpawn(FakeChild(code=0))
+
+        def hooked(argv, cwd):
+            seen.append([r["event"] for r in self.ledger.records])
+            return spawn(argv, cwd)
+        out, _ = self.go(gid, book, spawn=hooked)
+        self.assertEqual((out.result.status, seen), (R.DONE, [["issued", "consumed"]]))
+
+    def test_two_threads_on_one_issued_grant_spawn_exactly_once(self):
+        gid, book = self.grant(self.payload()["digest"])
+        gate, ledger, spawn, outs = threading.Barrier(2, timeout=10), self.ledger, FakeSpawn(), []
+
+        def commit(record):  # both runs hold the same snapshot and reach the store together
+            gate.wait()
+            return ledger.commit(record)
+
+        def run():
+            outs.append(R.run_card(self.JOB, self.wd, self.trusted, gid, book, lambda: 1.0,
+                                   commit=commit, spawn=spawn, clock=lambda: 0.0))
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual((len(outs), ledger.calls, len(spawn.calls)), (2, 2, 1))
+        self.assertEqual(sorted(o.result.reason or "" for o in outs if o.result.status != R.DONE),
+                         ["grant:not_committed"])
+        self.assertEqual([r["event"] for r in ledger.records], ["issued", "consumed"])
+
+    def test_crash_between_consume_and_spawn_never_runs_again_after_restart(self):
+        gid, book = self.grant(self.payload()["digest"])
+        with self.assertRaises(Crash):
+            self.go(gid, book, spawn=FakeSpawn(error=Crash()))
+        restarted = card_grant.rebuild(self.ledger.records)
+        self.assertEqual(restarted.grants[gid].state, card_grant.CONSUMED)
+        self.assertFalse(card_grant.can_retry(restarted, gid))
+        out, spawn = self.go(gid, restarted)
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:already_consumed")
+        out, spawn = self.go(gid, book)  # a stale pre-crash snapshot: the store says no
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:not_committed")
+        self.assertIs(out.book, book)
+
+    def test_crash_inside_commit_before_the_write_leaves_the_grant_issued_and_nothing_ran(self):
+        gid, book = self.grant(self.payload()["digest"])
+
+        def dies(record):
+            raise Crash()
+        spawn = FakeSpawn()
+        with self.assertRaises(Crash):
+            self.go(gid, book, commit=dies, spawn=spawn)
+        self.assertEqual(spawn.calls, [])
+        restarted = card_grant.rebuild(self.ledger.records)
+        self.assertEqual(restarted.grants[gid].state, card_grant.ISSUED)
+        out, spawn = self.go(gid, restarted)
+        self.assertEqual((out.result.status, len(spawn.calls)), (R.DONE, 1))
+
+    def test_commit_not_true_never_spawns_and_keeps_the_book(self):
+        gid, book = self.grant(self.payload()["digest"])
+
+        def raises(record):
+            raise OSError("disk")
+
+        def lands_then_raises(record):
+            self.ledger.commit(record)
+            raise OSError("ack lost")
+        for commit in (lambda r: False, lambda r: None, lambda r: 1, lambda r: "True", lambda r: object(),
+                       lambda r: [True], raises, lands_then_raises):
+            with self.subTest(commit=commit):
+                out, spawn = self.go(gid, book, commit=commit)
+                self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:not_committed")
+                self.assertIs(out.book, book)
+                self.assertEqual(out.records, ())
+        out, spawn = self.go(gid, card_grant.rebuild(self.ledger.records))  # the lost ack still spent it
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:already_consumed")
+        for commit in (None, "commit", 5):
+            with self.subTest(commit=commit):
+                out, spawn = self.go(gid, book, commit=commit)
+                self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:no_commit")
+                self.assertIs(out.book, book)
+
+    def test_spawn_refusal_after_the_consume_is_unknown_and_spent(self):
+        gid, book = self.grant(self.payload()["digest"])
+        out, spawn = self.go(gid, book, child="spawn_failed")
+        self.assertEqual((out.result.status, out.result.reason, len(spawn.calls)),
+                         (R.UNKNOWN, "spawn_refused:spawn_failed", 1))
+        self.assertEqual(out.book.grants[gid].state, card_grant.UNKNOWN_OUTCOME)
+        self.assertFalse(card_grant.can_retry(out.book, gid))
+        result, _ = self.run_fake(typed_ops.GitStatus(), "spawn_failed")  # the silent path keeps REFUSED
+        self.assertEqual(result.status, R.REFUSED)
+
+    def test_now_is_read_after_the_checks_right_before_the_consume(self):
+        gid, book = self.grant(self.payload()["digest"], expires_at=10.0)
+        t, order, prepare = [1.0], [], R._card_prepare
+
+        def slow_prepare(*args):
+            order.append("prepare")
+            t[0] = 10.0  # the file checks took the grant past its expiry
+            return prepare(*args)
+
+        def now():
+            order.append("now")
+            return t[0]
+        with mock.patch.object(R, "_card_prepare", slow_prepare):
+            out, spawn = self.go(gid, book, now=now)
+        self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:expired")
+        self.assertEqual((order, self.ledger.calls), (["prepare", "now"], 0))
+        for bad in (None, 1.0, "1.0", lambda: 1 / 0):
+            with self.subTest(now=bad):
+                spawn = FakeSpawn()
+                out = R.run_card(self.JOB, self.wd, self.trusted, gid, book, bad, commit=self.ledger.commit,
+                                 spawn=spawn, clock=lambda: 0.0)
+                self.assert_no_spawn(out.result, spawn, R.REFUSED, "grant:bad_clock")
+                self.assertIs(out.book, book)
 
 
 class ActionDigestTests(unittest.TestCase):
