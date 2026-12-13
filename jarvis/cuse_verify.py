@@ -379,13 +379,80 @@ if sys.platform == "win32":
     )
     _GetFinalPath = _sig(_kernel32.GetFinalPathNameByHandleW, [_wt.HANDLE, _wt.LPWSTR, _wt.DWORD, _wt.DWORD], _wt.DWORD)
 
+    class _Name(ctypes.Structure):  # UNICODE_STRING
+        _fields_ = [("Length", _wt.USHORT), ("MaximumLength", _wt.USHORT), ("Buffer", _wt.LPWSTR)]
+
+    class _Where(ctypes.Structure):  # OBJECT_ATTRIBUTES
+        _fields_ = [
+            ("Length", _wt.ULONG),
+            ("RootDirectory", _wt.HANDLE),
+            ("ObjectName", ctypes.POINTER(_Name)),
+            ("Attributes", _wt.ULONG),
+            ("SecurityDescriptor", ctypes.c_void_p),
+            ("SecurityQualityOfService", ctypes.c_void_p),
+        ]
+
+    class _IoStatus(ctypes.Structure):  # IO_STATUS_BLOCK
+        _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_void_p)]
+
+    _ntdll = ctypes.WinDLL("ntdll")
+    _NtCreateFile = _sig(
+        _ntdll.NtCreateFile,
+        [
+            ctypes.POINTER(_wt.HANDLE),
+            _wt.ULONG,
+            ctypes.POINTER(_Where),
+            ctypes.POINTER(_IoStatus),
+            ctypes.c_void_p,
+            _wt.ULONG,
+            _wt.ULONG,
+            _wt.ULONG,
+            _wt.ULONG,
+            ctypes.c_void_p,
+            _wt.ULONG,
+        ],
+        ctypes.c_long,
+    )
+    _StatusToError = _sig(_ntdll.RtlNtStatusToDosError, [ctypes.c_long], _wt.ULONG)
+    _SYNCHRONIZE = 0x00100000
+    _FILE_OPEN = 1  # open only, never create
+    _IN_OPTIONS = 0x00200000 | 0x4000 | 0x20  # OPEN_REPARSE_POINT, FOR_BACKUP_INTENT, SYNCHRONOUS_IO_NONALERT
+    _OBJ_CASE_INSENSITIVE = 0x40
+
+    def _open_in(folder, name):
+        """Open name inside the held folder handle itself, never through a path that could now
+        lead elsewhere; a link named name is opened, not followed."""
+        text = ctypes.create_unicode_buffer(name)
+        size = len(name.encode("utf-16-le"))  # bytes of UTF-16 units: one path part, never near 65534
+        where = _Where(
+            ctypes.sizeof(_Where),
+            msvcrt.get_osfhandle(folder.fd),
+            ctypes.pointer(_Name(size, size, ctypes.cast(text, _wt.LPWSTR))),
+            _OBJ_CASE_INSENSITIVE,
+            None,
+            None,
+        )
+        handle, status = _wt.HANDLE(), _IoStatus()
+        access = _GENERIC_READ | _SYNCHRONIZE
+        code = _NtCreateFile(
+            ctypes.byref(handle), access, ctypes.byref(where), ctypes.byref(status), None, 0, _SHARE, _FILE_OPEN,
+            _IN_OPTIONS, None, 0,
+        )  # fmt: skip
+        if code < 0:
+            raise ctypes.WinError(_StatusToError(code))
+        return handle.value
+
     class _Opened:
-        """One read-only handle wrapped as an fd: fstat, reads and the final path all come from it."""
+        """One read-only handle wrapped as an fd: fstat, reads and the final path all come from it.
+        With holds, path is one name looked up inside that held folder."""
 
         def __init__(self, path, flags, holds=None):
-            handle = _CreateFileW(path, _GENERIC_READ, _SHARE, None, _OPEN_EXISTING, flags, None)
-            if handle is None or handle == _INVALID_HANDLE:
-                raise ctypes.WinError(ctypes.get_last_error())
+            if holds is not None:
+                handle = _open_in(holds, path)
+            else:
+                handle = _CreateFileW(path, _GENERIC_READ, _SHARE, None, _OPEN_EXISTING, flags, None)
+                if handle is None or handle == _INVALID_HANDLE:
+                    raise ctypes.WinError(ctypes.get_last_error())
             try:
                 self.fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
             except BaseException:
@@ -441,11 +508,20 @@ if sys.platform == "win32":
         try:
             if os.path.normcase(held.final_path()) != os.path.normcase(folder):
                 raise OSError("the folder is not where the path says")
-            leaf = _Opened(child, _BACKUP | _NO_FOLLOW, held)  # a gap here is a real absence
+            name = child[len(folder) :].lstrip("\\/")
+            if not name or "\\" in name or "/" in name:
+                raise OSError("no single name below the held folder")
+            try:
+                leaf = _Opened(name, _BACKUP | _NO_FOLLOW, held)  # a gap here is a real absence
+            except FileNotFoundError:
+                _no_device(child)
+                _still_a_folder(held)
+                raise
         except BaseException:
             held.close()
             raise
         try:
+            _still_a_folder(held)
             if child != target:
                 raise OSError("a missing folder appeared")
             if leaf.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -454,6 +530,19 @@ if sys.platform == "win32":
             leaf.close()
             raise
         return leaf
+
+    def _still_a_folder(held):
+        # an empty held folder can still be turned into a junction in place; then no answer counts
+        if held.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError("the held folder became a link")
+
+    def _no_device(path):
+        # Win32 can name a device ("NUL", "COM1") where the folder lookup saw no file; that gap is no answer
+        try:
+            _Opened(path, _BACKUP | _NO_FOLLOW).close()
+        except FileNotFoundError:
+            return
+        raise OSError("the path names something the folder lookup does not")
 
     def _win_processes(limit):
         """Image names from one Toolhelp snapshot, at most limit of them."""
@@ -487,8 +576,9 @@ if sys.platform == "win32":
 
         if not _EnumWindows(_collect, 0) and len(hwnds) < limit:
             raise ctypes.WinError(ctypes.get_last_error())
-        # one char past MAX_TEXT_CHARS: a cut-off long title can never equal an expected one
-        buffer = ctypes.create_unicode_buffer(MAX_TEXT_CHARS + 2)
+        # UTF-16 units: one past the longest expected title (MAX_TEXT_CHARS chars, each up to 2 units),
+        # so a cut-off long title can never equal an expected one
+        buffer = ctypes.create_unicode_buffer(2 * MAX_TEXT_CHARS + 2)
         for hwnd in hwnds:
             if not _IsWindowVisible(hwnd):
                 yield ""

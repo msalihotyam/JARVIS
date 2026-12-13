@@ -587,6 +587,16 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(consts[args[1].id], 0x80000000)  # GENERIC_READ and nothing else
         self.assertEqual(consts[args[2].id] & 0x4, 0)  # no FILE_SHARE_DELETE: what is held cannot move
         self.assertEqual(consts[args[4].id], 3)  # OPEN_EXISTING: never creates
+        relative = [n for n in calls if n.func.id == "_NtCreateFile"]
+        self.assertEqual(len(relative), 1)
+        names = [a.id if isinstance(a, ast.Name) else None for a in relative[0].args]
+        self.assertEqual((names[1], names[6], consts[names[7]]), ("access", "_SHARE", 1))  # FILE_OPEN: never creates
+        accesses = [ast.unparse(n.value) for n in self.nodes if isinstance(n, ast.Assign) and ast.unparse(n).startswith("access =")]
+        self.assertEqual(accesses, ["_GENERIC_READ | _SYNCHRONIZE"])
+        self.assertEqual(consts["_SYNCHRONIZE"], 0x00100000)
+        options = [n.value for n in self.nodes if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == names[8]]
+        parts = {c.value for c in ast.walk(options[0]) if isinstance(c, ast.Constant)}
+        self.assertEqual(parts, {0x00200000, 0x4000, 0x20})  # no link following, backup intent, sync I/O; no delete
         attrs = [n for n in self.nodes if isinstance(n, ast.Attribute)]
         os_attrs = {n.attr for n in attrs if isinstance(n.value, ast.Name) and n.value.id == "os"}
         self.assertLessEqual(os_attrs, {"name", "path", "fstat", "read", "close", "O_RDONLY"})
@@ -616,6 +626,7 @@ class SwapRaceTest(unittest.TestCase):
         self.dora = self.root / "dora"
         self.dora.mkdir()
         (self.dora / "f.bin").write_bytes(SECRET)
+        (self.dora / "bare").mkdir()  # a Dora folder without f.bin
 
     def in_dora(self, path):
         path, dora = os.path.normcase(path), os.path.normcase(str(self.dora))
@@ -643,22 +654,78 @@ class SwapRaceTest(unittest.TestCase):
         (work / "f.bin").unlink()
         self.link_gone(work, work / "f.bin")
 
-    def race(self, kind, swap=None):
+    def swap_parent_to_bare(self, work):
+        work.rename(work.with_name(work.name + ".old"))
+        self.link(self.dora / "bare", work)
+
+    def convert_in_place(self, work, into):
+        """Turn the empty folder work into a junction to into, keeping the same folder object:
+        an open handle to work now names a link. Needs only FILE_WRITE_ATTRIBUTES."""
+        import ctypes
+        import struct
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]  # fmt: skip
+        k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_char_p, wintypes.DWORD,
+                                        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+                                        ctypes.c_void_p]  # fmt: skip
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        sub = ("\\??\\" + str(into)).encode("utf-16-le")
+        data = struct.pack("<HHHH", 0, len(sub), len(sub) + 2, 0) + sub + b"\0\0" + b"\0\0"
+        buf = struct.pack("<IHH", 0xA0000003, len(data), 0) + data  # IO_REPARSE_TAG_MOUNT_POINT
+        handle = k32.CreateFileW(str(work), 0x100, 0x7, None, 3, 0x02000000 | 0x00200000, None)
+        self.assertNotIn(handle, (None, ctypes.c_void_p(-1).value), ctypes.get_last_error())
+        self.addCleanup(os.rmdir, str(work))  # removes the junction, never its target
+        try:
+            done = k32.DeviceIoControl(handle, 0x000900A4, buf, len(buf), None, 0, ctypes.byref(wintypes.DWORD()), None)
+            self.assertTrue(done, ctypes.get_last_error())  # FSCTL_SET_REPARSE_POINT
+        finally:
+            k32.CloseHandle(handle)
+
+    def convert_held_into_dora(self, work):
+        self.convert_in_place(work, self.dora)
+
+    def convert_held_into_bare(self, work):
+        self.convert_in_place(work, self.dora / "bare")
+
+    def race(self, kind, swap=None, during="resolve", file=True, gap=False):
+        """during="resolve": swap after the path checks, before the folder is held;
+        during="leaf": swap after the held folder's final-path check, before the leaf open;
+        gap: the leaf lookup then finds nothing, as a file system may answer inside a link."""
         work = self.root / f"work-{swap.__name__ if swap else 'none'}-{kind}"
         work.mkdir()
-        (work / "f.bin").write_bytes(SECRET)
+        if file:
+            (work / "f.bin").write_bytes(SECRET)
         real = cv.real_probes(self.in_dora)
+        done = []
+
+        def run_swap():
+            swap(work)
+            done.append(swap)  # a swap that raised inside a probe would read as a refusal
 
         def resolve(path):
             target = real.resolve(path)
-            if swap:
-                swap(work)
+            if swap and during == "resolve":
+                run_swap()
             return target
+
+        opened = cv._Opened
+
+        def leaf_open(path, flags, holds=None):
+            if swap and during == "leaf" and holds is not None:
+                run_swap()
+                if gap:
+                    raise FileNotFoundError(path)
+            return opened(path, flags, holds)
 
         fields = {"file_size": {"size": len(SECRET)}, "file_digest": {"sha256": sha(SECRET)}}.get(kind, {})
         exp = {"kind": kind, "path": str(work / "f.bin"), **fields}
-        with mock.patch("os.read", wraps=os.read) as read:
+        with mock.patch("os.read", wraps=os.read) as read, mock.patch.object(cv, "_Opened", leaf_open):
             result = cv.verify(exp, dataclasses.replace(real, resolve=resolve))
+        self.assertEqual(done, [swap] if swap else [])
         return result, read.call_count
 
     def assert_refused(self, swap):
@@ -681,6 +748,45 @@ class SwapRaceTest(unittest.TestCase):
 
     def test_parent_folder_swapped_for_a_junction_into_dora(self):
         self.assert_refused(self.swap_parent)
+
+    def test_parent_folder_swapped_for_a_junction_into_a_dora_folder_without_the_file(self):
+        self.assert_refused(self.swap_parent_to_bare)
+
+    def test_held_folder_turned_into_a_junction_answers_the_same_with_or_without_the_dora_file(self):
+        for kind in FILE_KINDS:
+            with self.subTest(kind=kind):
+                present = self.race(kind, self.convert_held_into_dora, during="leaf", file=False)
+                missing = self.race(kind, self.convert_held_into_bare, during="leaf", file=False)
+                self.assertEqual((present, missing), ((PROBE_ERROR, 0),) * 2)
+
+    def test_held_folder_turned_into_a_junction_is_refused_even_when_the_lookup_finds_nothing(self):
+        for kind in FILE_KINDS:
+            with self.subTest(kind=kind):
+                result = self.race(kind, self.convert_held_into_bare, during="leaf", file=False, gap=True)
+                self.assertEqual(result, (PROBE_ERROR, 0))
+
+    def test_a_name_outside_the_bmp_is_looked_up_whole(self):
+        (self.root / "\U0001f600\U0001f600.bin").write_bytes(SECRET)
+        real = cv.real_probes(self.in_dora)
+        # counted in code points the first lookup would ask for "..b" and the second for the file
+        for name, want in (("\U0001f600\U0001f600.bin", "present"), ("\U0001f600\U0001f600.binzz", "missing")):
+            with self.subTest(name=name):
+                exp = {"kind": "file_exists", "path": str(self.root / name)}
+                self.assertEqual(cv.verify(exp, real).reason, want)
+
+    def test_a_device_name_is_not_answered_as_missing(self):
+        exp = {"kind": "file_absent", "path": str(self.root / "NUL")}
+        self.assertEqual(cv.verify(exp, cv.real_probes(self.in_dora)), PROBE_ERROR)
+
+    def test_a_target_with_no_name_below_its_folder_is_not_opened(self):
+        with self.assertRaisesRegex(OSError, "no single name"):
+            cv._win_open_file(str(self.root) + "\\")
+
+    def test_path_on_a_missing_drive_is_a_probe_error(self):
+        free = [d for d in "ZYXWVUTSRQPONMLKJIHGFED" if not os.path.exists(f"{d}:\\")]
+        self.assertTrue(free)
+        exp = {"kind": "file_exists", "path": f"{free[0]}:\\cuse\\f.bin"}
+        self.assertEqual(cv.verify(exp, cv.real_probes(self.in_dora)), PROBE_ERROR)
 
     def test_parent_folder_swapped_for_a_junction_to_a_missing_dora_folder(self):
         self.assert_refused(self.swap_parent_to_gone)
@@ -725,6 +831,26 @@ class RealWindowsProbesTest(unittest.TestCase):
         exp = {"kind": "process_running", "image": "cuse-verify-no-such-image-0.exe"}
         with mock.patch.object(cv, "MAX_SCANNED", 1):
             self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.UNKNOWN, "scan_limit"))
+
+    def test_title_cut_in_utf16_units_never_equals_a_shorter_expected_title(self):
+        import ctypes
+
+        expected = "a" * 511 + "\U0001f600"  # 512 chars, 513 UTF-16 units
+        caption = expected + "x"
+
+        def text(hwnd, buffer, size):
+            units = caption.encode("utf-16-le")[: 2 * (size - 1)]
+            ctypes.memmove(buffer, units + b"\0\0", len(units) + 2)
+            return len(units) // 2
+
+        exp = {"kind": "window_title", "title": expected}
+        with (
+            mock.patch.object(cv, "_EnumWindows", lambda proc, lparam: proc(1, 0) or 1),
+            mock.patch.object(cv, "_IsWindowVisible", lambda hwnd: 1),
+            mock.patch.object(cv, "_GetWindowTextW", text),
+        ):
+            self.assertEqual(list(cv._win_windows(1)), [caption])
+            self.assertEqual(cv.verify(exp, self.probes), cv.Result(cv.NOT_VERIFIED, "missing"))
 
     def test_broken_snapshot_walk_is_not_absence(self):
         import ctypes
