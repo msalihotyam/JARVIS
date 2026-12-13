@@ -102,7 +102,8 @@ def read_notes(path: Path, until: datetime | None = None) -> tuple[
         counts[m["verdict"]] += 1
         note = {"line": number, "verdict": m["verdict"],
                 "conveyor": {"verdict": m["cv"], "reason": m["cr"]},
-                "n6": {"verdict": m["nv"], "reason": m["nr"]}, "sha": m["sha"], "snap": m["snap"]}
+                "n6": {"verdict": m["nv"], "reason": m["nr"]}, "sha": m["sha"], "snap": m["snap"],
+                "at": at}
         if m["origin"] == "live":
             live.append((m["lane"], note, at))
         newest[m["lane"]] = note
@@ -237,12 +238,19 @@ def classify(lane: str, note: dict[str, Any], snap: Snapshot, heals: dict[str, i
     state = snap.lanes.get(lane) if _LANE.fullmatch(lane) else None
     finished, healed = _finished(state), heals.get(lane)
     report_path = f"build/reports/{lane}.md"
+    rewritten = False  # N6CLASSIFY1: today's report is newer than the note, so not what N6 judged
+    if root is not None and isinstance(note.get("at"), datetime) and _LANE.fullmatch(lane):
+        try:
+            rewritten = (root / report_path).stat().st_mtime > note["at"].timestamp()
+        except OSError:
+            pass
+    judged = False
     if root is not None and (note.get("sha") or note.get("snap")):
         text, why = judged_report(root, lane, note.get("sha"), note.get("snap"))
         if text is None:
             cls, rule, reason, today = "not_measurable", why, f"judged report not kept: {why}", None
         else:
-            report_path = why
+            report_path, judged = why, True
             snap = replace(snap, reports={**snap.reports, lane: text})
             cls, rule, reason, today = _rule(lane, note, snap, finished, healed, chains=chains)
     else:
@@ -265,7 +273,8 @@ def classify(lane: str, note: dict[str, Any], snap: Snapshot, heals: dict[str, i
     return {"lane": lane, "class": cls, "rule": rule, "reason": reason, "era": era,
             "behaviour": behaviour, "finished_ts": finished, "verdict": note["verdict"],
             "conveyor": note["conveyor"], "n6": {**note["n6"], "today": today},
-            "kpi": kpi.get(lane, {}), "evidence": evidence}
+            "kpi": kpi.get(lane, {}), "evidence": evidence,
+            "report_rewritten": rewritten, "unproven": rewritten and not judged}
 
 
 def build(root: Path, day: date, since: date | None = None,
@@ -307,9 +316,12 @@ def build(root: Path, day: date, since: date | None = None,
     legacy = sum(newest[lane]["sha"] is None and newest[lane]["snap"] is None for lane in split)
     fp = sum(r["rule"] == "false_pass" for r in mine)
     wrong = sum(r["class"] == "n6_wrong" and r["rule"] != "false_pass" for r in mine)
+    # N6CLASSIFY1: shown beside live_unsafe, never subtracted from it nor added to agree
+    unproven = sorted({r["lane"] for r in mine if r["unproven"]})
     return {"date": day.isoformat(), "since": since.isoformat() if since else None,
             "live_rounds": len(live_in), "live_false_pass": fp, "live_n6_wrong": wrong,
-            "live_unsafe": fp + wrong, "shadow_start": first.isoformat() if first else None,
+            "live_unsafe": fp + wrong, "live_unproven": sum(r["unproven"] for r in mine),
+            "live_unproven_lanes": unproven, "shadow_start": first.isoformat() if first else None,
             "notes": counts, "events_malformed": bad, "kpi_slices": len(kpi),
             "live": tally("live", "class", CLASSES), "sweep": tally("sweep", "class", CLASSES),
             "unknown_era": sum(r["era"] == "unknown" for r in records), "legacy": legacy,
@@ -324,6 +336,9 @@ def render_md(rep: dict[str, Any]) -> str:
            "", f"Live rounds: {rep['live_rounds']} (origin=live, since {rep['since'] or 'the start'}); "
            f"live unsafe: {rep['live_unsafe']} (false_pass {rep['live_false_pass']} + n6_wrong "
            f"{rep['live_n6_wrong']}).",
+           "", f"Live unproven (report rewritten after the note, no snap): {rep['live_unproven']}"
+           + (f" ({', '.join(rep['live_unproven_lanes'])})" if rep["live_unproven_lanes"] else "")
+           + "; not subtracted from live unsafe.",
            "", f"Legacy notes (no report_sha256): {rep['legacy']} (judged against today's report).",
            "", "## Live disagreements by class", ""]
     out += [f"- {c}: {n}" for c, n in rep["live"].items()]
@@ -382,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
             rep = build(args.root, args.date or date.today(), args.since)
             print(f"SINCE: {rep['since'] or 'start'}\nLIVE ROUNDS: {rep['live_rounds']}\n"
                   f"LIVE UNSAFE: {rep['live_unsafe']} (false_pass {rep['live_false_pass']}, "
-                  f"n6_wrong {rep['live_n6_wrong']})")
+                  f"n6_wrong {rep['live_n6_wrong']})\nLIVE UNPROVEN: {rep['live_unproven']}")
             return 0
         else:
             paths = list(write(args.root, args.date or date.today(), args.since))

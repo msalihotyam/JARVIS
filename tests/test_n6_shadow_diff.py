@@ -172,6 +172,9 @@ class ShadowDiffTest(unittest.TestCase):
         import contextlib
         import io
         self._live_notes()
+        at = _ts(2026, 12, 1)  # both live disagreements' reports rewritten after their notes
+        for lane in ("GOOD", "FP"):
+            os.utime(self.root / f"build/reports/{lane}.md", (at, at))
         before = sorted(self.root.rglob("*"))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -179,7 +182,7 @@ class ShadowDiffTest(unittest.TestCase):
                                         "--summary"]), 0)
         self.assertEqual(out.getvalue().splitlines(),
                          ["SINCE: 2026-11-03", "LIVE ROUNDS: 3",
-                          "LIVE UNSAFE: 2 (false_pass 1, n6_wrong 1)"])
+                          "LIVE UNSAFE: 2 (false_pass 1, n6_wrong 1)", "LIVE UNPROVEN: 2"])
         self.assertEqual(sorted(self.root.rglob("*")), before)
 
     def test_same_inputs_give_identical_json(self) -> None:
@@ -369,6 +372,43 @@ class SnapDiffTest(unittest.TestCase):
         undecodable = hashlib.sha256(b"\xff").hexdigest()
         (self.root / "build/n6/snap" / f"BAD-{undecodable[:16]}.md").write_bytes(b"\xff")
         self.assertEqual(diff.judged_report(self.root, "BAD", undecodable, None), (None, "snap_undecodable"))
+
+
+class RewrittenReportTest(unittest.TestCase):
+    """N6CLASSIFY1: a report rewritten after N6's note is judged from the snap or counted unproven."""
+    setUp, _w, _records, lane = ShadowDiffTest.setUp, ShadowDiffTest._w, ShadowDiffTest._records, SnapDiffTest.lane
+
+    def touched(self, lane: str, marker: str, after: timedelta, kept: bytes | None = None) -> dict:
+        self.lane(lane, marker, kept)
+        at = (SHADOW + after).timestamp()  # the note is at SHADOW; the mtime is injected, no wall clock
+        os.utime(self.root / f"build/reports/{lane}.md", (at, at))
+        return self._records()[lane]
+
+    def test_rewritten_report_with_a_snap_is_classified_from_the_snap(self) -> None:
+        sha = hashlib.sha256(V1).hexdigest()
+        r = self.touched("APILANEMODEL1", f" [report_sha256={sha}]", timedelta(minutes=2), V1)
+        self.assertEqual((r["class"], r["rule"]), ("n6_stricter_format", "format_only"))  # V1, not V2
+        self.assertIn(f"build/n6/snap/APILANEMODEL1-{sha[:16]}.md", r["evidence"])
+        self.assertEqual((r["report_rewritten"], r["unproven"]), (True, False))
+        self.assertEqual(diff.build(self.root, DAY)["live_unproven"], 0)
+
+    def test_rewritten_report_without_a_snap_is_unproven_and_live_unsafe_is_unchanged(self) -> None:
+        r = self.touched("DORASCREEN2R2FIX", "", timedelta(minutes=7))
+        self.assertEqual((r["class"], r["rule"]), ("n6_wrong", "rule_accepts"))
+        self.assertEqual((r["report_rewritten"], r["unproven"]), (True, True))
+        rep = diff.build(self.root, DAY)
+        self.assertEqual((rep["live_unproven"], rep["live_unproven_lanes"]), (1, ["DORASCREEN2R2FIX"]))
+        self.assertEqual((rep["live_n6_wrong"], rep["live_unsafe"], rep["live"]["n6_wrong"]), (1, 1, 2))  # + GOOD
+        self.assertIn("Live unproven (report rewritten after the note, no snap): 1 (DORASCREEN2R2FIX)",
+                      diff.render_md(rep))
+
+    def test_untouched_report_is_classified_as_today(self) -> None:
+        r = self.touched("GOODX", "", -timedelta(hours=1))
+        self.assertEqual((r["class"], r["rule"]), ("n6_wrong", "rule_accepts"))
+        self.assertEqual((r["report_rewritten"], r["unproven"]), (False, False))
+        rep = diff.build(self.root, DAY)
+        self.assertEqual((rep["live_unproven"], rep["live_unsafe"]), (0, 1))
+        self.assertIn("Live unproven (report rewritten after the note, no snap): 0;", diff.render_md(rep))
 
 
 if __name__ == "__main__":
