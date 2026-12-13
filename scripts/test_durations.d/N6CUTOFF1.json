@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_limited_run.N6Cutoff": 1.0
+ }
+}

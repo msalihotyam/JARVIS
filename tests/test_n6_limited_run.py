@@ -30,13 +30,13 @@ T, HEALTHY = 5000.0, n6_sensors.Reading(16.0, 40.0, 50.0)  # injected clock and 
 SIGNOFF = "faz1-test"
 
 
-def write_signed(n6, sid=SIGNOFF):
+def write_signed(n6, sid=SIGNOFF, signed_at="2026-12-01T00:00:00Z", opened_at="2026-12-02T00:00:00+00:00"):
     """N6GATE2 (K183): a valid Faz 1 sign-off plus a LIMITED_ON record bound to it (temp root only)."""
     (n6 / "signoff").mkdir(parents=True, exist_ok=True)
     (n6 / "signoff" / f"{sid}.json").write_text(json.dumps(
-        {"id": sid, "decision": "K171", "signed_at": "2026-12-01T00:00:00Z"}), encoding="utf-8")
+        {"id": sid, "decision": "K171", "signed_at": signed_at}), encoding="utf-8")
     (n6 / "LIMITED_ON").write_text(json.dumps(
-        {"signoff_id": sid, "decision": "K171", "opened_at": "2026-12-02T00:00:00+00:00"}), encoding="utf-8")
+        {"signoff_id": sid, "decision": "K171", "opened_at": opened_at}), encoding="utf-8")
 
 
 class LimitedRun(unittest.TestCase):
@@ -797,8 +797,11 @@ NO_NOTE, NO_GO = "n6 stopped: no root-cause note", "n6 stopped: no operator go f
 class StopGate(unittest.TestCase):
     """N6STOP2B: the runner obeys jarvis.n6_stop under the lease; a stop record gates every tick."""
 
-    setUp, on, backlog, run_port = LimitedRun.setUp, LimitedRun.on, LimitedRun.backlog, LimitedRun.run_port
+    setUp, backlog, run_port = LimitedRun.setUp, LimitedRun.backlog, LimitedRun.run_port
     ports, live, states = LimitedRun.ports, LimitedRun.live, LimitedRun.states
+
+    def on(self):  # N6CUTOFF1: opened at epoch 0, so the OLD (epoch 500) evidence here is LIMITED-phase
+        write_signed(self.n6, signed_at="1970-01-01T00:00:00Z", opened_at="1970-01-01T00:00:00Z")
 
     def go(self, *items, **kw):
         self.on()
@@ -939,6 +942,71 @@ class StopGate(unittest.TestCase):
                 self.assertIn("A-1: handed back (ValueError)", lr.tick(self.root, self.ports(stop=stop)))
         self.assertEqual(self.ran, [])
         self.assertFalse((self.n6 / "kpi.db").exists())
+
+
+BEFORE, AFTER = datetime(2026, 11, 20, tzinfo=timezone.utc), datetime(2026, 12, 10, tzinfo=timezone.utc)
+OPENED = datetime(2026, 12, 2, tzinfo=timezone.utc)  # write_signed's default opened_at
+
+
+class N6Cutoff(unittest.TestCase):
+    """N6CUTOFF1 (K225-1): the stop rule never judges evidence recorded before LIMITED opened."""
+
+    setUp, real = LimitedRun.setUp, StopGate.real
+
+    def row(self, at, defects=0, security=0, sid="Z-9"):
+        n6_kpi.record(self.n6 / "kpi.db", n6_kpi.KpiRow(sid, "n6", True, defects, 0, 0, 1.0, security, at))
+
+    def check(self):
+        return self.real()("A-1")
+
+    def test_false_pass_before_opened_at_is_ignored_after_it_stops(self):  # a, b
+        write_signed(self.n6)
+        self.row(BEFORE, defects=1)
+        self.assertEqual(self.check(), V("CONTINUE", "ok"))
+        self.row(AFTER, defects=1, sid="Z-8")
+        self.assertEqual(self.check(), V("STOP", "false_pass"))
+
+    def test_security_before_opened_at_is_ignored_after_it_stops(self):  # c
+        write_signed(self.n6)
+        self.row(BEFORE, security=1)
+        self.assertEqual(self.check(), V("CONTINUE", "ok"))
+        self.row(AFTER, security=1, sid="Z-8")
+        self.assertEqual(self.check(), V("STOP", "security_incident"))
+
+    def test_a_later_stop_record_wins(self):  # d: the newest cut applies
+        write_signed(self.n6)
+        at = datetime(2026, 12, 5, tzinfo=timezone.utc)
+        (self.n6 / "stop.json").write_text(json.dumps({"id": "0123456789abcdef", "at": at.timestamp()}),
+                                           encoding="utf-8")
+        self.row(datetime(2026, 12, 3, tzinfo=timezone.utc), defects=1)  # after opened_at, before "at"
+        self.assertEqual(self.check(), V("CONTINUE", "ok"))
+        self.row(AFTER, defects=1, sid="Z-8")
+        self.assertEqual(self.check(), V("STOP", "false_pass"))
+
+    def test_an_earlier_stop_record_does_not_undo_the_opened_at_cut(self):
+        write_signed(self.n6)
+        (self.n6 / "stop.json").write_text(json.dumps({"id": "0123456789abcdef", "at": BEFORE.timestamp() - 1}),
+                                           encoding="utf-8")
+        self.row(BEFORE, defects=1)
+        self.assertEqual(self.check(), V("CONTINUE", "ok"))
+
+    def test_gate_off_or_unreadable_record_adds_no_cut(self):
+        self.row(BEFORE, defects=1)
+        cases = {"no record": lambda: None,
+                 "older than sign-off": lambda: write_signed(self.n6, opened_at="2026-11-30T00:00:00Z"),
+                 "not json": lambda: (self.n6 / "LIMITED_ON").write_text("{bad", encoding="utf-8")}
+        for name, make in cases.items():
+            with self.subTest(name):
+                make()
+                self.assertEqual(self.check(), V("STOP", "false_pass"))
+
+    def test_opened_at_is_the_gates_own_validated_read(self):
+        write_signed(self.n6)
+        self.assertEqual(lr._opened_at(self.root), OPENED)
+        real = lr.n6_gate._check(self.root)
+        # the gate read passes, then the record changes before the second read: no extra cut, no raise
+        with mock.patch.object(lr.n6_gate, "_check", side_effect=[real, OSError("changed")]):
+            self.assertIsNone(lr._opened_at(self.root))
 
 
 if __name__ == "__main__":

@@ -523,6 +523,16 @@ def _consult(n6: Path, ports: Ports, sid: str, t0: float) -> str | None:
     return f"{sid}: handed back (n6 stop check: no verdict)"
 
 
+def _opened_at(root: Path) -> datetime | None:
+    """LIMITED_ON's opened_at as jarvis.n6_gate validated it; None when the gate is off or unreadable."""
+    if not n6_gate.limited_gate(root).on:
+        return None
+    try:  # the gate's own validated read (byte cap, strict JSON); never a second parser
+        return n6_gate._check(root)[1]  # pyright: ignore[reportPrivateUsage]
+    except Exception:  # noqa: BLE001 - record changed since the gate read: no extra cut
+        return None
+
+
 def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     """The evaluator's inputs from the real state; never None. Unreadable status raises (no start)."""
     root = Path(root)
@@ -538,10 +548,15 @@ def _stop_inputs(root: Path | str = ROOT) -> dict[str, object]:
     total = sum(r.quota_tokens for r in rows)
     share = 100.0 * sum(r.quota_tokens for r in rows if r.source == "n6") / total if total else 0.0
     # A cleared stop (gate passed) only re-judges evidence newer than it; else an old row re-STOPs forever.
+    # K225-1: nor is evidence from before LIMITED opened judged (stop 717c5443 fired on shadow rows).
     rec = _read_json(n6 / "stop.json")
     at = rec.get("at") if isinstance(rec, dict) else None
-    if _num(at):
-        cut = datetime.fromtimestamp(at, timezone.utc)  # pyright: ignore[reportArgumentType]
+    cuts = [datetime.fromtimestamp(at, timezone.utc)] if _num(at) else []  # pyright: ignore[reportArgumentType]
+    opened = _opened_at(root)
+    if opened is not None:
+        cuts.append(opened)
+    if cuts:
+        cut = max(cuts)
         rows = [r for r in rows if r.recorded_at > cut]
         done = [e for e in done if e.ended_at > cut]
     events = [n6_stop.Event("pass" if e.verdict in GOOD else "blocked", "n6")
