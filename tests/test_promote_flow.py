@@ -3,8 +3,10 @@
 import ast
 import sqlite3
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from jarvis import cmd_guard, typed_ops
 from jarvis import promote_flow as pf
@@ -116,6 +118,91 @@ class NoteTest(_Db):
         self.assertEqual(self.rows(), [])
 
 
+class TwoWritersTest(unittest.TestCase):
+    """PROMOTE1B0FIX F1: a second connection writes between note()'s insert and its decision."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.a, self.b = (ps.connect(Path(tmp.name) / "two.db") for _ in range(2))
+        self.addCleanup(self.a.close)
+        self.addCleanup(self.b.close)
+
+    def ok(self, n, conn=None):
+        for _ in range(n):
+            self.assertIsInstance(ps.record(conn or self.b, KEY, "approved_ok", TS), int)
+
+    def note_a(self, *b_events, outcome="approved_ok", b_key=KEY):
+        """note() on A; B records b_events right after A's row lands, before A decides."""
+        real = ps.record
+
+        def record_then_b(*args):
+            row_id = real(*args)
+            for event in b_events:
+                self.assertIsInstance(real(self.b, b_key, event, TS), int)
+            return row_id
+
+        with mock.patch.object(ps, "record", side_effect=record_then_b):
+            return pf.note(self.a, REQ, WORKDIR, TRUSTED, outcome, TS)
+
+    def note_b(self):
+        return pf.note(self.b, REQ, WORKDIR, TRUSTED, "approved_ok", TS)
+
+    def test_lost_ask_the_fifth_writer_asks_although_a_sixth_landed(self):
+        self.ok(ps.N - 1)
+        self.assertIs(self.note_a("approved_ok"), True)
+        self.assertEqual(ps.count_since_revoke(self.a, KEY), ps.N + 1)
+        self.assertIs(self.note_b(), False)
+
+    def test_double_ask_only_the_fifth_row_asks(self):
+        self.ok(ps.N - 2)
+        self.assertIs(self.note_a("approved_ok"), False)  # A wrote the 4th, B the 5th
+        last = self.b.execute("SELECT MAX(id) FROM cmd_shape_events").fetchone()[0]
+        self.assertIs(pf._ask_at(self.b, KEY, last), True)
+
+    def test_reset_after_our_row_cancels_the_ask(self):
+        for reset in ("rejected", "approved_failed", "revoked"):
+            self.ok(ps.N - 1)
+            self.assertIs(self.note_a(reset), False, reset)
+
+    def test_reset_before_our_row_by_the_other_writer_counts(self):
+        self.ok(ps.N - 2)
+        self.assertIsInstance(ps.record(self.b, KEY, "rejected", TS), int)
+        self.ok(1)
+        self.assertIs(self.note_a(), False)
+
+    def test_promotion_by_the_other_writer_cancels_the_ask(self):
+        self.ok(ps.N)
+        self.assertIsInstance(ps.promote(self.b, KEY, TS), int)
+        self.assertIsInstance(ps.record(self.b, KEY, "revoked", TS), int)
+        self.ok(ps.N - 1)
+        self.assertIs(self.note_a("promoted"), False)
+
+    def test_other_keys_rows_do_not_count(self):
+        other = typed_ops.shape_key(typed_ops.ListDir("sub"), WORKDIR, TRUSTED)
+        self.ok(ps.N - 1)
+        self.assertIs(self.note_a("approved_ok", "rejected", "approved_ok", b_key=other), True)
+        self.assertEqual(ps.count_since_revoke(self.a, other), 1)
+
+    def test_our_own_reset_row_never_asks(self):
+        self.ok(ps.N)
+        for reset in ("rejected", "approved_failed"):
+            self.assertIs(self.note_a(outcome=reset), False)
+            self.ok(ps.N)
+
+    def test_read_error_after_the_write_is_false(self):
+        self.ok(ps.N - 1)
+        self.a.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_SELECT else sqlite3.SQLITE_OK)
+        self.assertIs(self.note_a(), False)
+        self.a.set_authorizer(None)
+        self.assertEqual(ps.count_since_revoke(self.a, KEY), ps.N)
+
+    def test_bad_row_ids_never_ask(self):
+        self.ok(ps.N)
+        for bad in (0, -1):
+            self.assertIs(pf._ask_at(self.a, KEY, bad), False, repr(bad))
+
+
 def _calls_promote(tree):
     """Names the tree calls or references as promote (a call, an attribute, an import alias, a string key)."""
     found = []
@@ -140,19 +227,25 @@ class NoAutoPromotionPinTest(unittest.TestCase):
         self.assertTrue(_calls_promote(ast.parse("from jarvis.promote_store import promote\npromote(c, k, t)")))
 
     def test_no_caller_of_promote_store_promote_outside_tests(self):
-        seen, hits = 0, []
-        for folder in ("jarvis", "scripts", "dev"):
-            for path in (ROOT / folder).rglob("*.py"):
-                tree = ast.parse(path.read_text(encoding="utf-8"))
-                uses_store = any(
-                    (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[-1] == "promote_store")
-                    or (isinstance(n, ast.ImportFrom) and any(a.name == "promote_store" for a in n.names))
-                    or (isinstance(n, ast.Import) and any(a.name.endswith("promote_store") for a in n.names))
-                    for n in ast.walk(tree))
-                seen += 1
-                if uses_store and path.name != "promote_store.py":
-                    hits += [f"{path.relative_to(ROOT)}:{x}" for x in _calls_promote(tree)]
+        seen, hits, tops = 0, [], set()
+        # every tracked .py of the checkout (root, Agent Core, Config, ...), not a folder list; links are never followed
+        listed = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=ROOT, capture_output=True, check=True).stdout
+        for rel in listed.decode("utf-8").split("\0"):
+            path = ROOT / rel
+            if not rel or rel.startswith("tests/") or path.is_symlink() or not path.is_file():
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            uses_store = any(
+                (isinstance(n, ast.ImportFrom) and (n.module or "").split(".")[-1] == "promote_store")
+                or (isinstance(n, ast.ImportFrom) and any(a.name == "promote_store" for a in n.names))
+                or (isinstance(n, ast.Import) and any(a.name.endswith("promote_store") for a in n.names))
+                for n in ast.walk(tree))
+            seen += 1
+            tops.add(rel.split("/")[0])
+            if uses_store and path.name != "promote_store.py":
+                hits += [f"{rel}:{x}" for x in _calls_promote(tree)]
         self.assertGreater(seen, 50)
+        self.assertLessEqual({"jarvis", "scripts", "dev", "contracts.py", "Agent Core", "Config"}, tops)
         self.assertEqual(hits, [])
         store = ast.parse((ROOT / "jarvis" / "promote_store.py").read_text(encoding="utf-8"))
         self.assertEqual([c for c in _calls_promote(store)], [])

@@ -29,8 +29,28 @@ def note(conn, built_request, workdir, trusted, outcome, ts) -> bool:
     """Record the outcome under the request's key; True exactly when a promotion must be asked now.
 
     False when the outcome or key is unusable (nothing is written) or the store refuses the row.
+    The ask is decided as of the row this call wrote, so another writer's rows on the same db can
+    neither steal the question (its N+1th row) nor repeat it.
     """
     event, key = outcome_event(outcome), key_for(built_request, workdir, trusted)
-    if event is None or key is None or type(promote_store.record(conn, key, event, ts)) is not int:
+    if event is None or key is None:
         return False
-    return promote_store.should_ask(conn, key)
+    row_id = promote_store.record(conn, key, event, ts)
+    return type(row_id) is int and _ask_at(conn, key, row_id)
+
+
+# approved_ok rows up to our row, inside the key's current streak (after its latest reset row, whoever wrote it)
+_STREAK_UP_TO = (
+    "SELECT COUNT(*) FROM cmd_shape_events WHERE shape_key = ? AND event = 'approved_ok' AND id <= ? AND id > "
+    "COALESCE((SELECT MAX(id) FROM cmd_shape_events WHERE shape_key = ? "
+    "AND event IN ('revoked', 'rejected', 'approved_failed')), 0)"
+)
+
+
+def _ask_at(conn, key, row_id) -> bool:
+    """True when our row is the Nth approved_ok of a streak still unbroken and the key is not promoted."""
+    try:
+        row = conn.execute(_STREAK_UP_TO, (key, row_id, key)).fetchone()
+    except Exception:
+        return False
+    return row is not None and row[0] == promote_store.N and not promote_store.is_promoted(conn, key)
