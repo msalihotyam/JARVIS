@@ -1,0 +1,13 @@
+{"version": 1, "classes": {
+  "tests.test_night_review_run.TestSelection": 1.0,
+  "tests.test_night_review_run.TestSplit": 1.0,
+  "tests.test_night_review_run.TestExclusion": 1.0,
+  "tests.test_night_review_run.TestDora": 1.0,
+  "tests.test_night_review_run.TestGitFailure": 1.0,
+  "tests.test_night_review_run.TestOncePerDate": 1.0,
+  "tests.test_night_review_run.TestRefused": 1.0,
+  "tests.test_night_review_run.TestFormat": 1.0,
+  "tests.test_night_review_run.TestBadState": 1.0,
+  "tests.test_night_review_run.TestNegative": 1.0,
+  "tests.test_night_review_run.TestHook": 1.0
+}}

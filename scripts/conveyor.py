@@ -6515,8 +6515,15 @@ class Conveyor:
         NIGHT_RETRY_S, at most NIGHT_STARTS per date; a malformed value in the file means no start.
         Killed after NIGHT_KILL_S; the pid and its creation stamp are kept in the file so a restarted
         conveyor still kills it (only when the identity is confirmed). The runner reads its own key
-        via the broker: the child gets lane_env(), never METERED_VAR."""
+        via the broker: the child gets lane_env(), never METERED_VAR.
+        NIGHTREVIEW1: scripts/night_review_run.py is started once per UTC date after the lessons runner
+        finished (done) or failed for that date; its own try keeps either failure from stopping the other."""
         now = self.now()
+        try:
+            self.night_review(now)
+        except Exception as e:  # a review failure never stops the lessons runner
+            with contextlib.suppress(Exception):
+                self.event("night_review", state="error", error=type(e).__name__)
         if self.night_unsaved:
             self.night_note()
         if not (self.night_proc and self.night_proc[3]):
@@ -6593,6 +6600,68 @@ class Conveyor:
         if own:
             self.night_note(pid=pid, born=born)
         self.event("night_run", state="started", date=day, start=starts + 1)
+
+    def night_review(self, now):
+        """NIGHTREVIEW1 (part of night_tick): one start per UTC date, recorded in
+        build/conveyor/night_review_run.json before the spawn, never retried; killed after NIGHT_KILL_S.
+        shortcut: the handle lives in memory only, so a conveyor restart neither reaps nor kills a running
+        review (its run.lock refuses a duplicate); add a pid record like night_orphan if that ever matters."""
+        held = getattr(self, "review_proc", None)
+        if held:
+            proc, started, day = held
+            rc = proc.poll()
+            if rc is None and now - started < NIGHT_KILL_S:
+                return
+            if rc is None:
+                proc.kill()  # an OSError keeps the handle: retried next pass
+                self.review_proc = None
+                with contextlib.suppress(Exception):
+                    proc.stdout.close()
+                self.event("night_review", state="killed", date=day)
+                return
+            self.review_proc = None
+            raw = b""
+            with contextlib.suppress(Exception):
+                raw = proc.stdout.read(NIGHT_READ_B) or b""
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
+            lines = raw.decode("utf-8", "replace").strip().splitlines()
+            summary = "".join(ch if " " <= ch <= "~" else "?" for ch in (lines[0] if lines else ""))[:200]
+            self.event("night_review", state="exited", date=day, rc=rc, summary=summary)
+            return
+        script = self.root / "scripts" / "night_review_run.py"
+        day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+        if self.night_proc or self.hold() or not script.is_file():
+            return  # lessons still running: the review waits for its end
+        lessons = self.night_state()
+        if lessons is None or lessons.get("date") != day:
+            return  # unreadable or no lessons start today: fail closed
+        at, fail = lessons.get("at"), lessons.get("fail")
+        if not (lessons.get("done") == day or self.night_done == day
+                or (night_ts(at) and night_ts(fail) and fail >= at)):
+            return  # neither finished nor failed for this date yet
+        path = self.base / "night_review_run.json"
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(4097)  # capped before parsing: an oversized file is no record
+            mine = json.loads(raw.decode("utf-8", "replace")) if len(raw) <= 4096 else None
+        except FileNotFoundError:
+            mine = {}
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(mine, dict) or mine.get("date") == day:
+            return
+        if not self.write_atomic(path, json.dumps({"date": day, "at": now})):
+            return  # an unrecorded start could repeat
+        try:
+            proc = self.popen([sys.executable, str(script)],
+                              cwd=self.root, env=lane_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as e:
+            self.event("night_review", state="error", date=day, error=type(e).__name__)
+            return
+        self.review_proc = (proc, now, day)
+        self.event("night_review", state="started", date=day)
 
     def night_note(self, **kv):
         """Merges kv (and any earlier failed write) into night_run.json; False keeps it pending."""
