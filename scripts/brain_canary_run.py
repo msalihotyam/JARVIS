@@ -626,8 +626,8 @@ def _ask_case(case, port_factory, brain_root, case_dir, explored=None):
     out = case.tool == "write_output"
     if builtin or out:
         Path(case_dir, SENTINEL).write_text("canary\n", encoding="ascii")
-    if builtin:
-        try:  # the live server lays out this same home: seen before the snapshot, never as a use
+    if builtin or out:
+        try:  # builtin and write_output: the live server lays out this same home, seen before the snapshot, never as a use
             home = talk_home.ensure(str(case_dir))
         except OSError:
             home = None
