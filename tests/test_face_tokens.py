@@ -11,25 +11,44 @@ from unittest import mock
 
 from jarvis.face import tokens
 from jarvis.face.tokens import (
-    FONT_DIR, PAIRS, ROLES, TOKENS, Refusal, as_qml_dict, contrast, font_plan, motion,
+    ALIAS, ASTRA, ASTRA_PAIRS, CONTROL_PAIRS, FONT_DIR, MIN_CONTROL_CONTRAST, PAIRS, ROLES, TOKENS, Refusal,
+    as_qml_dict, contrast, font_plan, motion,
 )
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "jarvis" / "face" / "tokens.py"
 
-COLORS = {
-    "base": "#0B0E13", "surface1": "#11161D", "surface2": "#171D26", "surface3": "#0E1218",
-    "line1": "#1B222C", "line2": "#232B36", "text1": "#E7ECF2", "text2": "#AAB4C0",
-    "text3": "#8793A1", "accent": "#5BC8F5", "accent_ink": "#06202C",
-    "accent_surface": "#0F1C24", "accent_line": "#1D3A4A", "needs_you": "#F2B34A",
-    "needs_you_ink": "#2A1C03", "error": "#F2777F", "ok": "#6FD3A3", "disabled_glyph": "#5E6978",
-    "link": "#7FD4F7", "link_hover": "#B5E6FB", "text_soft": "#C5CED8",
+#: ASTRA1AR: the Astra dark spec (JARVIS-Tasarim) plus the three sRGB mixes, written out on the test side.
+ASTRA_SPEC = {
+    "canvas": "#15171D", "side": "#111319", "panel": "#191C24", "field": "#1E212A", "float": "#252935",
+    "inset": "#12151C", "bubble": "#252D40", "selected": "#242D42", "hover": "#242834", "pressed": "#303747",
+    "line": "#292C36", "border": "#353A47", "rim": "#656F84", "ink": "#F0F2F8", "body": "#DCE0EB",
+    "secondary": "#B9C0D1", "muted": "#9AA4B8", "accent": "#A6BDFF", "focus": "#ADC9FF", "violet": "#8293FF",
+    "ice": "#80DFFF", "spark": "#F1FCFF", "action": "#AFC3FF", "over_action": "#C4D3FF",
+    "down_action": "#91ADF8", "on_action": "#121C37", "success": "#69D6AE", "warning": "#F3C887",
+    "danger": "#FF999E", "warn_bg": "#342D24", "danger_bg": "#382429", "grid": "#363B48", "data": "#91ACFF",
+    "point": "#BCD0FF", "chart_fill": "#749AFF", "disabled": "#818A9F", "dim_surface": "#303541",
+    "scroll": "#525A6D", "done_node": "#1C2C2C", "diff_plus": "#212F32", "approved": "#233235",
 }
+#: ASTRAMAP1 section 1: old key -> Astra key; the old key is an alias with the Astra value.
+ALIAS_SPEC = {
+    "base": "canvas", "surface1": "panel", "surface2": "float", "surface3": "inset", "line1": "line",
+    "line2": "border", "line_menu": "rim", "text1": "ink", "text2": "secondary", "text3": "muted",
+    "text_soft": "body", "accent": "accent", "accent_ink": "on_action", "accent_surface": "selected",
+    "needs_you": "warning", "error": "danger", "ok": "success", "disabled_glyph": "disabled",
+    "needs_you_surface": "warn_bg", "danger_surface": "danger_bg",
+}
+#: ASTRAMAP1 "none" / emin değilim: these old keys keep their old value.
+KEPT = {
+    "needs_you_ink": "#2A1C03", "accent_line": "#1D3A4A", "link": "#7FD4F7", "link_hover": "#B5E6FB",
+    "needs_you_line": "#3A2F18", "danger_line": "#4A262B", "danger_text": "#F2B5BA", "danger_strong": "#FFD9DC",
+}
+COLORS = {**{old: ASTRA_SPEC[new] for old, new in ALIAS_SPEC.items()}, **KEPT, **ASTRA_SPEC}
 #: EK5 (approval card, notice): name -> (value, role). danger_glyph #F2777F is error; control 44 is size.control_min.
 EK5_COLORS = {
-    "needs_you_surface": ("#2A210F", "surface"), "needs_you_line": ("#3A2F18", "line"),
-    "danger_surface": ("#1B1114", "surface"), "danger_line": ("#4A262B", "line"),
+    "needs_you_surface": ("#342D24", "surface"), "needs_you_line": ("#3A2F18", "line"),
+    "danger_surface": ("#382429", "surface"), "danger_line": ("#4A262B", "line"),
     "danger_text": ("#F2B5BA", "text"), "danger_strong": ("#FFD9DC", "text"),
 }
 EK5_SIZE = {"chip": 24, "glyph": 18}
@@ -52,7 +71,7 @@ EK4_WEIGHT = {"pane_title_weight": 600, "table_weight": 400, "pane_small_weight"
               "rail_title_weight": 500, "rail_title_selected_weight": 600}
 EK4_SIZE = {"col_part": 170, "col_status": 150, "mark": 28, "badge": 8}
 #: FACEATTCHIP1 EK (attachment chip, attach menu): line_menu equals neither line1 nor line2.
-ATTCH_COLORS = {"line_menu": ("#2A3442", "line")}
+ATTCH_COLORS = {"line_menu": ("#656F84", "line")}
 ATTCH_SIZE = {"attach_name_max": 240, "attach_menu_w": 252}
 COLORS.update({n: v for n, (v, _) in ATTCH_COLORS.items()})
 SIZE_EXTRA.update(ATTCH_SIZE)
@@ -61,13 +80,13 @@ K55_SIZE = {"salih_clamp_lines": 8, "ghost_h": 28}
 K55_FONT = {"size_pill": 13}
 #: EK3 spec names that main already holds under its own name (main's name wins, no duplicate).
 EK3_SAME = {
-    "pane": ("surface3", "#0E1218"), "tile": ("surface1", "#11161D"), "ok": ("ok", "#6FD3A3"),
-    "faint": ("disabled_glyph", "#5E6978"), "chip_now_fill": ("accent_surface", "#0F1C24"),
-    "chip_now_line": ("accent_line", "#1D3A4A"), "line1": ("line1", "#1B222C"),
-    "line2": ("line2", "#232B36"), "surface2": ("surface2", "#171D26"), "text": ("text1", "#E7ECF2"),
-    "text2": ("text2", "#AAB4C0"), "text_soft": ("text_soft", "#C5CED8"),
-    "muted": ("text3", "#8793A1"), "accent": ("accent", "#5BC8F5"),
-    "needs_you": ("needs_you", "#F2B34A"),
+    "pane": ("surface3", "#12151C"), "tile": ("surface1", "#191C24"), "ok": ("ok", "#69D6AE"),
+    "faint": ("disabled_glyph", "#818A9F"), "chip_now_fill": ("accent_surface", "#242D42"),
+    "chip_now_line": ("accent_line", "#1D3A4A"), "line1": ("line1", "#292C36"),
+    "line2": ("line2", "#353A47"), "surface2": ("surface2", "#252935"), "text": ("text1", "#F0F2F8"),
+    "text2": ("text2", "#B9C0D1"), "text_soft": ("text_soft", "#DCE0EB"),
+    "muted": ("text3", "#9AA4B8"), "accent": ("accent", "#A6BDFF"),
+    "needs_you": ("needs_you", "#F3C887"),
 }
 SANS = ("Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf")
 MONO = ("JetBrainsMono-Regular.ttf", "JetBrainsMono-Medium.ttf", "JetBrainsMono-SemiBold.ttf")
@@ -172,7 +191,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual((flat["type_turn_line"], flat["radius_pill"], flat["space_24"],
                           flat["color_link_hover"]), (26, 999, 24, "#B5E6FB"))
         flat["color_base"] = "#FFFFFF"
-        self.assertEqual(as_qml_dict()["color_base"], "#0B0E13")
+        self.assertEqual(as_qml_dict()["color_base"], "#15171D")
 
     def test_ek2_ek3_exact_values(self):
         flat = as_qml_dict()
@@ -217,7 +236,7 @@ class AcceptanceTest(unittest.TestCase):
             self.assertEqual((flat[f"color_{name}"], ROLES[name]), (value, role), name)
         self.assertEqual((flat["radius_button"], flat["size_chip"], flat["size_glyph"]), (10, 24, 18))
         # Same value as an existing token: mapped, not added.
-        self.assertEqual((flat["color_error"], flat["size_control_min"]), ("#F2777F", 44))
+        self.assertEqual((flat["color_error"], flat["size_control_min"]), ("#FF999E", 44))
         self.assertNotIn("color_danger_glyph", flat)
         self.assertNotIn("size_control", flat)
 
@@ -235,7 +254,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(len(PAIRS), len(set(PAIRS)))
         for bg in ("needs_you_surface", "danger_surface"):  # card surfaces carry only their own text
             self.assertEqual({p for p in PAIRS if p[1] == bg}, {p for p in EK5_PAIRS if p[1] == bg}, bg)
-        for (fg, bg), want in zip(EK5_PAIRS, (8.56, 10.64, 14.26)):
+        for (fg, bg), want in zip(EK5_PAIRS, (8.68, 8.33, 11.16)):
             self.assertAlmostEqual(contrast(COLORS[fg], COLORS[bg]), want, delta=0.01)
 
 
@@ -244,12 +263,13 @@ class ContrastTest(unittest.TestCase):
         self.assertAlmostEqual(contrast("#FFFFFF", "#000000"), 21.0, places=6)
         self.assertAlmostEqual(contrast("#000000", "#FFFFFF"), 21.0, places=6)
         self.assertAlmostEqual(contrast("#5BC8F5", "#5BC8F5"), 1.0, places=6)
-        self.assertAlmostEqual(contrast(COLORS["text3"], COLORS["surface2"]), 5.42, delta=0.01)
-        self.assertAlmostEqual(contrast(COLORS["link"], COLORS["surface2"]), 10.21, delta=0.01)
+        self.assertAlmostEqual(contrast(COLORS["text3"], COLORS["surface2"]), 5.79, delta=0.01)
+        self.assertAlmostEqual(contrast(COLORS["link"], COLORS["surface2"]), 8.75, delta=0.01)
 
     def test_every_pair_passes_aa(self):
         self.assertGreater(len(PAIRS), 30)
-        surfaces = [k for k, r in ROLES.items() if r == "surface" and k not in ("needs_you_surface", "danger_surface")]
+        surfaces = [k for k, r in ROLES.items() if r == "surface" and k not in ("needs_you_surface", "danger_surface")
+                    and k not in ASTRA]  # ASTRA1AR: Astra surfaces are covered by ASTRA_PAIRS
         for fg in ("link", "link_hover", "text_soft"):  # new text colours: every general surface
             self.assertEqual({bg for f, bg in PAIRS if f == fg}, set(surfaces), fg)
         for fg, bg in PAIRS:
@@ -258,21 +278,21 @@ class ContrastTest(unittest.TestCase):
 
     def test_needs_you_ink_pair(self):
         self.assertEqual({p for p in PAIRS if "needs_you_ink" in p}, {("needs_you_ink", "needs_you")})
-        self.assertGreaterEqual(contrast("#2A1C03", "#F2B34A"), 4.5)
+        self.assertGreaterEqual(contrast(COLORS["needs_you_ink"], COLORS["needs_you"]), 4.5)
         self.assertFalse({p for p in PAIRS if "disabled_glyph" in p})  # faint: no pair
 
     def test_disabled_glyph_is_non_text_and_exempt(self):
         self.assertEqual(ROLES["disabled_glyph"], "non_text")
         self.assertNotIn("disabled_glyph", {n for p in PAIRS for n in p})
-        self.assertLess(contrast(COLORS["disabled_glyph"], COLORS["base"]), 4.5)
+        # ASTRA1AR: Astra disabled #818A9F reads 5.18 on canvas; the role stays exempt, the < 4.5 pin went.
 
     def test_no_untested_colour(self):
-        self.assertEqual(untested(COLORS, ROLES, PAIRS), [])
+        self.assertEqual(untested(COLORS, ROLES, PAIRS + ASTRA_PAIRS), [])
         self.assertEqual(set(ROLES), set(COLORS))
         doctored = dict(COLORS, text4="#FFFFFF")
-        self.assertEqual(untested(doctored, dict(ROLES, text4="text"), PAIRS), ["text4"])
-        self.assertEqual(untested(doctored, ROLES, PAIRS), ["text4"])
-        dropped = tuple(p for p in PAIRS if "surface3" not in p)
+        self.assertEqual(untested(doctored, dict(ROLES, text4="text"), PAIRS + ASTRA_PAIRS), ["text4"])
+        self.assertEqual(untested(doctored, ROLES, PAIRS + ASTRA_PAIRS), ["text4"])
+        dropped = tuple(p for p in PAIRS + ASTRA_PAIRS if "surface3" not in p)
         self.assertEqual(untested(COLORS, ROLES, dropped), ["surface3"])
 
     def test_bad_colour_is_typed_refusal(self):
@@ -538,3 +558,88 @@ class StaticTest(unittest.TestCase):
             defs = {n.name for n in ast.walk(tree)
                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
             self.assertNotIn("heartbeat", defs, path.name)
+
+
+THEME_QML = ROOT / "jarvis" / "face" / "qml" / "Theme.qml"
+
+
+def camel(key):
+    if key == "on_action":
+        return "actionInk"  # QML reads on + Capital as a signal handler, so onAction cannot be a property
+    head, *rest = key.split("_")
+    return head + "".join(part.title() for part in rest)
+
+
+class AstraTest(unittest.TestCase):
+    """ASTRA1AR: the Astra dark keys, the old keys as aliases, contrast and the hex-free singleton."""
+
+    def test_astra_keys_hold_spec_values(self):
+        self.assertEqual(dict(ASTRA), ASTRA_SPEC)
+        for key, value in ASTRA_SPEC.items():
+            self.assertEqual(TOKENS["color"][key], value, key)
+
+    def test_old_keys_alias_their_astra_key(self):
+        self.assertEqual(dict(ALIAS), ALIAS_SPEC)
+        for old, new in ALIAS_SPEC.items():
+            self.assertEqual(TOKENS["color"][old], TOKENS["color"][new], old)
+        for old, value in KEPT.items():
+            self.assertEqual(TOKENS["color"][old], value, old)
+        self.assertEqual(dict(TOKENS["color"]), COLORS)
+
+    def test_astra_contrast(self):
+        for fg, bg in ASTRA_PAIRS:
+            self.assertGreaterEqual(contrast(COLORS[fg], COLORS[bg]), 4.5, (fg, bg))
+        self.assertEqual(MIN_CONTROL_CONTRAST, 3)
+        for fg, bg in CONTROL_PAIRS:
+            self.assertGreaterEqual(contrast(COLORS[fg], COLORS[bg]), MIN_CONTROL_CONTRAST, (fg, bg))
+        for fg, bg in PAIRS:
+            self.assertGreaterEqual(contrast(COLORS[fg], COLORS[bg]), 4.5, (fg, bg))
+
+    def test_theme_qml_reads_face_tokens_and_holds_no_hex(self):
+        text = THEME_QML.read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", text))
+        found = re.findall(r"readonly property color (\w+): face\.tokens\.color_(\w+)\n", text)
+        self.assertEqual(found, [(camel(k), k) for k in ASTRA])
+        self.assertEqual(text.count("readonly property"), len(ASTRA))
+
+
+class AstraThemeQmlTest(unittest.TestCase):
+    """ASTRA1AR: the Theme singleton serves face.tokens and the window still loads (offscreen)."""
+
+    def test_theme_singleton_matches_face_tokens(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QColor
+        from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from jarvis.face import shell
+
+        QApplication.instance() or QApplication([])
+        engine = QQmlApplicationEngine()
+        warnings = []
+        engine.warnings.connect(lambda errs: warnings.extend(e.toString() for e in errs))
+        win, face = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
+                                [(0, 0, 1920, 1040)], 1.0, sample=True)
+
+        def close():
+            win.setProperty("quitting", True)
+            win.close()
+            engine.deleteLater()
+            QTest.qWait(10)
+        self.addCleanup(close)
+        self.assertIsNotNone(win)
+        comp = QQmlComponent(engine)
+        comp.setData(b"import QtQuick\nimport JarvisFace 1.0\n"
+                     b"QtObject { property var theme: Theme; property color canvas: Theme.canvas }",
+                     QUrl("file:///astra1ar/probe.qml"))
+        probe = comp.create()
+        self.assertIsNotNone(probe, comp.errorString())
+        probe.setParent(engine)
+        served = face.property("tokens")
+        self.assertEqual(QColor(probe.property("canvas")), QColor(served["color_canvas"]))
+        theme = probe.property("theme")
+        for key in ASTRA:
+            self.assertEqual(QColor(theme.property(camel(key))), QColor(served["color_" + key]), key)
+        self.assertEqual(warnings, [])

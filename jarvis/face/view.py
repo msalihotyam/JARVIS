@@ -11,10 +11,14 @@ import math
 
 from PySide6.QtCore import (QAbstractListModel, QByteArray, QModelIndex, QObject, Property, Qt, QThreadPool, QTimer, QUrl,
                             Signal, Slot)
+from PySide6.QtQml import qmlRegisterSingletonType
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
                          remaining, status_word, tokens, topics_view, dict_bind, talk_flow, draft_split,
                          speak_player, speak_out_qt)
+
+# ASTRA1AR: `import JarvisFace 1.0` gives Theme, the Astra palette read from face.tokens (no value of its own).
+qmlRegisterSingletonType(QUrl.fromLocalFile(__file__).resolved(QUrl("qml/Theme.qml")), "JarvisFace", 1, 0, "Theme")
 
 ROLES = ("entryId", "kind", "who", "sourceLabel", "time", "voiceSeconds", "readMinutes", "blocks", "cardId", "chips",
          "system")

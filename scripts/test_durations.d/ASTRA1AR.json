@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_tokens.AstraTest": 0.1,
+  "tests.test_face_tokens.AstraThemeQmlTest": 3.0
+ }
+}

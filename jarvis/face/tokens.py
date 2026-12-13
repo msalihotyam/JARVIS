@@ -13,36 +13,45 @@ from types import MappingProxyType
 
 _HEX = re.compile(r"#[0-9A-F]{6}")
 
+#: ASTRA1AR: the Astra dark palette (JARVIS-Tasarim, dark only), the single colour source.
+ASTRA = MappingProxyType({
+    "canvas": "#15171D", "side": "#111319", "panel": "#191C24", "field": "#1E212A",
+    "float": "#252935", "inset": "#12151C", "bubble": "#252D40", "selected": "#242D42",
+    "hover": "#242834", "pressed": "#303747",
+    "line": "#292C36", "border": "#353A47", "rim": "#656F84",
+    "ink": "#F0F2F8", "body": "#DCE0EB", "secondary": "#B9C0D1", "muted": "#9AA4B8",
+    "accent": "#A6BDFF", "focus": "#ADC9FF", "violet": "#8293FF", "ice": "#80DFFF", "spark": "#F1FCFF",
+    "action": "#AFC3FF", "over_action": "#C4D3FF", "down_action": "#91ADF8", "on_action": "#121C37",
+    "success": "#69D6AE", "warning": "#F3C887", "danger": "#FF999E",
+    "warn_bg": "#342D24", "danger_bg": "#382429",
+    "grid": "#363B48", "data": "#91ACFF", "point": "#BCD0FF", "chart_fill": "#749AFF",
+    "disabled": "#818A9F", "dim_surface": "#303541", "scroll": "#525A6D",
+    # sRGB mixes: done node 13% success on side, diff label 10% and approved 12% success on panel.
+    "done_node": "#1C2C2C", "diff_plus": "#212F32", "approved": "#233235",
+})
+#: Old face names -> Astra name (ASTRAMAP1 section 1); every QML file keeps reading the old names.
+ALIAS = MappingProxyType({
+    "base": "canvas", "surface1": "panel", "surface2": "float", "surface3": "inset",
+    "line1": "line", "line2": "border", "line_menu": "rim",
+    "text1": "ink", "text2": "secondary", "text3": "muted", "text_soft": "body",
+    "accent": "accent", "accent_ink": "on_action", "accent_surface": "selected",
+    "needs_you": "warning", "error": "danger", "ok": "success", "disabled_glyph": "disabled",
+    "needs_you_surface": "warn_bg", "danger_surface": "danger_bg",
+})
+
 TOKENS = MappingProxyType({
     "color": MappingProxyType({
-        "base": "#0B0E13",
-        "surface1": "#11161D",
-        "surface2": "#171D26",
-        "surface3": "#0E1218",
-        "line1": "#1B222C",
-        "line2": "#232B36",
-        "line_menu": "#2A3442",
-        "text1": "#E7ECF2",
-        "text2": "#AAB4C0",
-        "text3": "#8793A1",
-        "accent": "#5BC8F5",
-        "accent_ink": "#06202C",
-        "accent_surface": "#0F1C24",
-        "accent_line": "#1D3A4A",
-        "needs_you": "#F2B34A",
+        **{old: ASTRA[new] for old, new in ALIAS.items()},
+        # No Astra match (ASTRAMAP1 "none" / unsure): the old value stays.
         "needs_you_ink": "#2A1C03",
-        "error": "#F2777F",
-        "ok": "#6FD3A3",
-        "disabled_glyph": "#5E6978",
+        "accent_line": "#1D3A4A",
         "link": "#7FD4F7",
         "link_hover": "#B5E6FB",
-        "text_soft": "#C5CED8",
-        "needs_you_surface": "#2A210F",
         "needs_you_line": "#3A2F18",
-        "danger_surface": "#1B1114",
         "danger_line": "#4A262B",
         "danger_text": "#F2B5BA",
         "danger_strong": "#FFD9DC",
+        **ASTRA,
     }),
     "type": MappingProxyType({
         # (pixel size, line height)
@@ -157,6 +166,14 @@ ROLES = MappingProxyType({
     "link": "text", "link_hover": "text", "text_soft": "text",
     "danger_text": "text", "danger_strong": "text",
     "disabled_glyph": "non_text",
+    **dict.fromkeys(("canvas", "side", "panel", "field", "float", "inset", "bubble", "selected",
+                     "hover", "pressed", "warn_bg", "danger_bg", "dim_surface", "done_node",
+                     "diff_plus", "approved"), "surface"),
+    **dict.fromkeys(("line", "border", "rim", "grid"), "line"),
+    **dict.fromkeys(("ink", "body", "secondary", "muted", "success", "warning", "danger",
+                     "on_action"), "text"),
+    **dict.fromkeys(("focus", "violet", "ice", "spark", "action", "over_action", "down_action",
+                     "data", "point", "chart_fill", "disabled", "scroll"), "non_text"),
 })
 
 _SURFACES = ("base", "surface1", "surface2", "surface3", "accent_surface")
@@ -168,6 +185,13 @@ PAIRS = tuple((fg, bg) for fg in _ON_SURFACES for bg in _SURFACES) + (
     ("accent_ink", "accent"), ("needs_you_ink", "needs_you"),
     ("needs_you", "needs_you_surface"), ("danger_text", "danger_surface"), ("danger_strong", "danger_surface"))
 MIN_TEXT_CONTRAST = 4.5
+#: ASTRA1AR: Astra text on every Astra surface, ink on the action fills, and controls (>= 3).
+ASTRA_PAIRS = tuple((fg, bg) for fg in ("ink", "body", "secondary", "muted", "accent", "success",
+                                         "warning", "danger")
+                    for bg, role in ROLES.items() if role == "surface" and bg in ASTRA) + tuple(
+    ("on_action", bg) for bg in ("action", "over_action", "down_action"))
+CONTROL_PAIRS = tuple((fg, bg) for fg in ("action", "focus", "rim") for bg in ("canvas", "panel", "field"))
+MIN_CONTROL_CONTRAST = 3
 
 
 @dataclass(frozen=True)
