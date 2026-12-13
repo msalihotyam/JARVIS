@@ -339,10 +339,12 @@ def _launch(request: Any, argv: list[str], cwd: str, timeout: float, cap: int, s
 
 def execute(request: Any, workdir: Any, trusted: Any, *, grant: Any = None, timeout_s: Any = 120,
             out_cap: Any = cmd_run.MAX_OUT_CAP, spawn: Callable[..., Any] = cmd_run.spawn_owned,
-            clock: Callable[[], float] = time.monotonic) -> Result:
+            clock: Callable[[], float] = time.monotonic, promote: Callable[..., Any] | None = None) -> Result:
     """Run one silent typed request once; every outcome is a ``Result``, never an exception.
 
     ``grant`` is accepted only to refuse it: a card-kind request runs through ``run_card``.
+    ``promote(request, workdir, trusted, outcome)`` is told "approved_ok" or "approved_failed" after a
+    run that was built and started; its fault or return value never changes the result (PROMOTE1B1).
     """
     try:
         plan = _prepare(request, workdir, trusted, grant, timeout_s, out_cap)
@@ -350,7 +352,20 @@ def execute(request: Any, workdir: Any, trusted: Any, *, grant: Any = None, time
         return Result(REFUSED, "internal")
     if isinstance(plan, Result):
         return plan
-    return _launch(request, *plan, spawn, clock)
+    result = _launch(request, *plan, spawn, clock)
+    _tell(promote, request, workdir, trusted, result)
+    return result
+
+
+def _tell(promote: Any, request: Any, workdir: Any, trusted: Any, result: Result) -> None:
+    """Report a started run's outcome to the hook; a refusal ran nothing, an unknown outcome counts as failed."""
+    if promote is None or result.status not in (DONE, UNKNOWN):
+        return
+    outcome = "approved_ok" if result.status == DONE and result.exit_code == 0 else "approved_failed"
+    try:
+        promote(request, workdir, trusted, outcome)
+    except Exception:  # noqa: BLE001 - recording never blocks or changes the run's own result
+        pass
 
 
 def card(request: Any, workdir: Any, trusted: Any) -> dict | Result:

@@ -29,8 +29,9 @@ def note(conn, built_request, workdir, trusted, outcome, ts) -> bool:
     """Record the outcome under the request's key; True exactly when a promotion must be asked now.
 
     False when the outcome or key is unusable (nothing is written) or the store refuses the row.
-    The ask is decided as of the row this call wrote, so another writer's rows on the same db can
-    neither steal the question (its N+1th row) nor repeat it.
+    The ask is decided as of the row this call wrote (every approved_ok row from the Nth of the streak
+    on is due), so a later row of another writer on the same db cannot steal it and an earlier row
+    cannot fire it. Whether a question is already open is the caller's rule (one pending at a time).
     """
     event, key = outcome_event(outcome), key_for(built_request, workdir, trusted)
     if event is None or key is None:
@@ -48,9 +49,9 @@ _STREAK_UP_TO = (
 
 
 def _ask_at(conn, key, row_id) -> bool:
-    """True when our row is the Nth approved_ok of a streak still unbroken and the key is not promoted."""
+    """True when our row is the Nth or later approved_ok of a streak still unbroken and the key is not promoted."""
     try:
         row = conn.execute(_STREAK_UP_TO, (key, row_id, key)).fetchone()
     except Exception:
         return False
-    return row is not None and row[0] == promote_store.N and not promote_store.is_promoted(conn, key)
+    return row is not None and row[0] >= promote_store.N and not promote_store.is_promoted(conn, key)

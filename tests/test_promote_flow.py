@@ -73,9 +73,12 @@ class NoteTest(_Db):
     def test_four_runs_never_ask(self):
         self.assertEqual([self.note("approved_ok") for _ in range(ps.N - 1)], [False] * (ps.N - 1))
 
-    def test_sixth_run_does_not_ask_again(self):
-        for _ in range(ps.N):
+    def test_every_run_from_the_fifth_on_is_due_until_the_streak_breaks(self):
+        # PROMOTE1B1: one pending question at a time is the card layer's rule, so an unanswered ask is repeated
+        for _ in range(ps.N - 1):
             self.note("approved_ok")
+        self.assertEqual([self.note("approved_ok") for _ in range(3)], [True] * 3)
+        self.assertIs(self.note("approved_failed"), False)
         self.assertIs(self.note("approved_ok"), False)
 
     def test_failure_or_rejection_between_runs_resets_the_count(self):
@@ -148,13 +151,13 @@ class TwoWritersTest(unittest.TestCase):
     def note_b(self):
         return pf.note(self.b, REQ, WORKDIR, TRUSTED, "approved_ok", TS)
 
-    def test_lost_ask_the_fifth_writer_asks_although_a_sixth_landed(self):
+    def test_every_row_from_the_fifth_on_is_due_even_after_a_sixth_landed(self):
         self.ok(ps.N - 1)
         self.assertIs(self.note_a("approved_ok"), True)
         self.assertEqual(ps.count_since_revoke(self.a, KEY), ps.N + 1)
-        self.assertIs(self.note_b(), False)
+        self.assertIs(self.note_b(), True)  # the one-pending-card rule is the card layer's
 
-    def test_double_ask_only_the_fifth_row_asks(self):
+    def test_double_ask_an_earlier_row_does_not_ask(self):
         self.ok(ps.N - 2)
         self.assertIs(self.note_a("approved_ok"), False)  # A wrote the 4th, B the 5th
         last = self.b.execute("SELECT MAX(id) FROM cmd_shape_events").fetchone()[0]
@@ -242,7 +245,7 @@ class NoAutoPromotionPinTest(unittest.TestCase):
                 for n in ast.walk(tree))
             seen += 1
             tops.add(rel.split("/")[0])
-            if uses_store and path.name != "promote_store.py":
+            if uses_store and rel not in ("jarvis/promote_store.py", "jarvis/promote_card.py"):
                 hits += [f"{rel}:{x}" for x in _calls_promote(tree)]
         self.assertGreater(seen, 50)
         self.assertLessEqual({"jarvis", "scripts", "dev", "contracts.py", "Agent Core", "Config"}, tops)

@@ -302,6 +302,40 @@ class OutcomeTests(Base):
         self.assertEqual((result.status, result.reason, spawn.call_count), (R.REFUSED, "ownership_failed", 1))
 
 
+class PromoteHookTests(Base):
+    def hook(self, request, child=None, **kw):
+        spy = mock.Mock(**kw)
+        result, _ = self.run_fake(request, child, promote=spy)
+        return result, spy
+
+    def test_a_clean_exit_tells_approved_ok_and_the_result_is_unchanged(self):
+        plain, _ = self.run_fake(typed_ops.GitStatus(), FakeChild(out=b"x", code=0))
+        result, spy = self.hook(typed_ops.GitStatus(), FakeChild(out=b"x", code=0))
+        self.assertEqual(result, plain)
+        spy.assert_called_once()
+        self.assertEqual(spy.call_args.args[1:], (self.wd, self.trusted, "approved_ok"))
+
+    def test_a_failed_or_unknown_run_tells_approved_failed(self):
+        for child in (FakeChild(code=3), FakeChild(code=None)):
+            _, spy = self.hook(typed_ops.GitStatus(), child)
+            self.assertEqual(spy.call_args.args[3], "approved_failed")
+
+    def test_a_refused_request_or_spawn_tells_nothing(self):
+        _, spy = self.hook(typed_ops.ReadFile("..\\..\\x.txt"))
+        spy.assert_not_called()
+        spy = mock.Mock()
+        spawn = mock.Mock(return_value="ownership_failed")
+        result = R.execute(typed_ops.GitStatus(), self.wd, self.trusted, spawn=spawn, promote=spy)
+        self.assertEqual(result.status, R.REFUSED)
+        spy.assert_not_called()
+
+    def test_a_raising_hook_never_changes_the_result(self):
+        plain, _ = self.run_fake(typed_ops.GitStatus(), FakeChild(code=0))
+        result, spy = self.hook(typed_ops.GitStatus(), FakeChild(code=0), side_effect=RuntimeError("x"))
+        self.assertEqual(result, plain)
+        spy.assert_called_once()
+
+
 class SpawnOwnedTests(unittest.TestCase):
     def test_non_list_argv_never_reaches_the_spawn(self):
         with mock.patch.object(cmd_run, "_spawn_owned") as inner:
