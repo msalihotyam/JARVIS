@@ -1,0 +1,147 @@
+"""PHONEAPPROVE1B: phone buttons on a card only where phone_approve.decide allows them (K191),
+and every card line the phone gets is the exact text egress_render passed (K201). Hermetic: fake ports."""
+
+import json
+import unittest
+from unittest import mock
+
+from jarvis import egress_one, phone_approve, talk_tg_out
+from jarvis import talk_tg_wire as wire
+from jarvis.talk_redact import FIXED_LINE, redact
+from tests.adversarial import HOSTILE_TEXT, each
+from tests.test_talk_tg_out import S, Clock, ports, reply
+from tests.test_talk_tg_wire import SECRET, no_socket
+
+CID = "card-" + "0123456789abcdef" * 2
+TITLE = "Haftalık plan"
+HELD = talk_tg_out.HELD_LINE
+
+
+def card(cls="plan", title=TITLE, secret=False):
+    return {"card_id": CID, "card_class": cls, "title": title, "secret": secret}
+
+
+def send(cards, *, resend=False, **kw):
+    """The bodies sent for one reply "Cevap" carrying these cards."""
+    log, client, _ = ports()
+    port = lambda key: cards  # noqa: E731
+    if resend:
+        wire.step([reply(1, "Cevap")], log, client, Clock(), S, redact=redact, cards=lambda key: [])
+        got = wire.resend("reply:r1", [reply(1, "Cevap")], log, client, Clock(), S, redact=redact, cards=port, **kw)
+    else:
+        got = wire.step([reply(1, "Cevap")], log, client, Clock(), S, redact=redact, cards=port, **kw)
+    assert got.ok, got
+    return [body for method, body in client.calls if method == "sendMessage"]
+
+
+class PcOnlyTest(unittest.TestCase):
+    def setUp(self):
+        no_socket(self)
+
+    def test_pc_only_kinds_get_the_pc_line_and_no_markup(self):
+        def check(kind):
+            body, = send([card(kind)], phone_approve_on=True)
+            self.assertNotIn("reply_markup", body)
+            self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + TITLE)
+        each(self, sorted(phone_approve.PC_ONLY), check)
+
+    def test_unknown_card_class_gets_no_markup(self):
+        def check(kind):
+            body, = send([card(kind)], phone_approve_on=True)
+            self.assertNotIn("reply_markup", body)
+            self.assertTrue(body["text"].startswith("Cevap\nOnay PC'de: "), body["text"][:60])
+        each(self, ["Plan", " plan", "plan ", "x", None, 5, b"plan", *HOSTILE_TEXT], check)
+
+
+class MaskedTest(unittest.TestCase):
+    def setUp(self):
+        no_socket(self)
+
+    def test_masked_card_shows_the_masked_line_and_never_its_title(self):
+        def check(flag):
+            bodies = send([card(title="Gizli başlık " + TITLE, secret=flag)], phone_approve_on=True)
+            self.assertEqual([b["text"] for b in bodies], [phone_approve.LINES["masked"]])
+            dumped = json.dumps(bodies, ensure_ascii=False)
+            self.assertNotIn("reply_markup", dumped)
+            self.assertNotIn("Gizli", dumped)
+            self.assertNotIn(TITLE, dumped)
+        each(self, [True, 1, "x"], check)
+
+    def test_held_line_is_the_masked_line(self):
+        self.assertEqual(HELD, phone_approve.LINES["masked"])
+        self.assertEqual(HELD, FIXED_LINE)
+
+
+class ToggleTest(unittest.TestCase):
+    def setUp(self):
+        no_socket(self)
+
+    def test_toggle_off_by_default_gives_no_markup_for_any_kind(self):
+        kinds = sorted(phone_approve.PC_ONLY | phone_approve.PHONE_OK) + ["x"]
+
+        def check(kind):
+            for resend in (False, True):
+                body = send([card(kind)], resend=resend)[-1]
+                self.assertNotIn("reply_markup", body)
+                self.assertEqual(body["text"], "Cevap\nOnay PC'de: " + TITLE)
+        each(self, kinds, check)
+
+    def test_a_toggle_that_is_not_exactly_true_is_off(self):
+        def check(flag):
+            body, = send([card()], phone_approve_on=flag)
+            self.assertNotIn("reply_markup", body)
+        each(self, [False, None, 1, "yes", "True", [True]], check)
+
+    def test_toggle_on_unmasked_plan_with_clean_text_gets_markup(self):
+        for resend in (False, True):
+            body = send([card()], resend=resend, phone_approve_on=True)[-1]
+            self.assertEqual(body["text"], "Cevap")
+            self.assertEqual([b["callback_data"] for b in body["reply_markup"]["inline_keyboard"][0]],
+                             [CID + ":a", CID + ":r"])
+
+    def test_toggle_on_flagged_title_is_held_without_markup(self):
+        def check(title):
+            body, = send([card(title=title)], phone_approve_on=True)
+            self.assertEqual(body["text"], "Cevap\n" + HELD)
+            self.assertNotIn("reply_markup", body)
+            self.assertNotIn(SECRET, json.dumps(body, ensure_ascii=False))
+        each(self, [SECRET, "anahtar " + SECRET, "password: hunter2"], check)
+
+    def test_a_title_that_is_not_text_gets_no_markup(self):
+        def check(title):
+            body, = send([card(title=title)], phone_approve_on=True)
+            self.assertNotIn("reply_markup", body)
+        each(self, [None, 5, b"x", ["x"]], check)
+
+
+class EgressTest(unittest.TestCase):
+    def setUp(self):
+        no_socket(self)
+
+    def test_every_card_line_is_exactly_a_text_egress_passed(self):
+        seen, real = [], egress_one.egress_render
+
+        def spy(text):
+            seen.append(text)
+            return real(text)
+
+        with mock.patch.object(wire.egress_one, "egress_render", spy):
+            body, = send([card("task", "Görev"), card("cap_over", "Tavan")])
+        tail = body["text"].split("\n")[1:]
+        self.assertEqual(tail, ["Onay PC'de: Görev", "Onay PC'de: Tavan"])
+        self.assertEqual(seen, tail)
+
+    def test_a_refusing_or_broken_egress_holds_the_line_and_the_buttons(self):
+        def check(fake):
+            with mock.patch.object(wire.egress_one, "egress_render", fake):
+                body, = send([card(), card("task", "Görev")], phone_approve_on=True)
+            self.assertEqual(body["text"], "Cevap\n" + HELD + "\n" + HELD)
+            self.assertNotIn("reply_markup", body)
+
+        def boom(text):
+            raise RuntimeError(SECRET)
+        each(self, [lambda t: egress_one.Refused("redaction_failed"), lambda t: None, boom], check)
+
+
+if __name__ == "__main__":
+    unittest.main()

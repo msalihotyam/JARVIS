@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jarvis import job_sources
+from jarvis import egress_one, job_sources, phone_approve
 from jarvis import talk_boundary as tb
 from jarvis import talk_attach_index, talk_phone_send, talk_redact, talk_tg_in, talk_tg_media_queue, talk_tg_media_work, talk_tg_out
 from jarvis import telegram_client, telegram_offset, telegram_token
@@ -368,24 +368,30 @@ class _Held(Exception):
     """A card we cannot read safely: the whole copy is held."""
 
 
-def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, cards=None):
-    """talk_tg_out.step with approval cards; cards=None is talk_tg_out.step unchanged. Never raises."""
-    return _carded(talk_tg_out.step, (), reply_lines, delivery_log, client, clock, settings, redact, cards)
+def step(reply_lines, delivery_log, client, clock, settings, *, redact=None, cards=None,
+         phone_approve_on: bool = False):
+    """talk_tg_out.step with approval cards; cards=None is talk_tg_out.step unchanged. Never raises.
+
+    Buttons only where phone_approve.decide allows them (off by default, K191)."""
+    return _carded(talk_tg_out.step, (), reply_lines, delivery_log, client, clock, settings, redact, cards,
+                   phone_approve_on)
 
 
-def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, cards=None):
+def resend(key, reply_lines, delivery_log, client, clock, settings, *, redact=None, cards=None,
+           phone_approve_on: bool = False):
     """talk_tg_out.resend through the same card check as step(); cards=None is talk_tg_out.resend unchanged."""
-    return _carded(talk_tg_out.resend, (key,), reply_lines, delivery_log, client, clock, settings, redact, cards)
+    return _carded(talk_tg_out.resend, (key,), reply_lines, delivery_log, client, clock, settings, redact, cards,
+                   phone_approve_on)
 
 
-def _carded(send, head, reply_lines, delivery_log, client, clock, settings, redact, cards):
+def _carded(send, head, reply_lines, delivery_log, client, clock, settings, redact, cards, phone_approve_on=False):
     try:
         # One private copy: talk_tg_out reads settings again, and the caller's dict may change in between.
         settings = dict(settings) if type(settings) is dict else settings
         # Disabled or bad settings touch no port, the cards port included.
         if cards is None or not callable(redact) or type(talk_tg_out._settings(settings)) is talk_tg_out.Refusal:
             return send(*head, reply_lines, delivery_log, client, clock, settings, redact=redact)
-        lines, markups = _with_cards(reply_lines, cards, redact)
+        lines, markups = _with_cards(reply_lines, cards, redact, phone_approve_on is True)
         port = _Buttons(delivery_log, client, markups)
         return send(*head, lines, port, port, clock, settings, redact=redact)
     except (KeyboardInterrupt, SystemExit):
@@ -394,7 +400,7 @@ def _carded(send, head, reply_lines, delivery_log, client, clock, settings, reda
         return talk_tg_out.Refusal("internal_error")
 
 
-def _with_cards(reply_lines, cards, redact):
+def _with_cards(reply_lines, cards, redact, phone_approve_on=False):
     """(private reply lines with card lines added, {reply key: reply_markup}); a non-sequence passes through.
 
     Every forwarded row is a new dict built from the checked line; rows talk_tg_out would ignore are dropped."""
@@ -414,7 +420,7 @@ def _with_cards(reply_lines, cards, redact):
         if line.kind == "reply":
             # shortcut: cards port called for every reply in the log each step, filter by delivery records if the port gets costly
             try:
-                tail, markup = _card_lines(_call(lambda: cards(line.key)), redact)
+                tail, markup = _card_lines(_call(lambda: cards(line.key)), redact, phone_approve_on)
                 text = _fit(line.text, tail, redact)
             except Exception:  # _Held, or a card that broke while read: the copy is held, never sent bare
                 text, markup = talk_tg_out.HELD_LINE, None
@@ -438,8 +444,10 @@ def _fit(text, tail, redact):
     return text[:room] + "…" + tail
 
 
-def _card_lines(got, redact):
-    """([card line], reply_markup or None) for one reply; raises _Held when the cards cannot be trusted."""
+def _card_lines(got, redact, phone_approve_on=False):
+    """([card line], reply_markup or None) for one reply; raises _Held when the cards cannot be trusted.
+
+    Buttons come only from phone_approve.decide; every card line is the exact str egress_render passed (K201)."""
     if type(got) not in (list, tuple):
         raise _Held
     got = list(got)  # one snapshot of the list and of each card: redact below cannot change what was checked
@@ -451,14 +459,26 @@ def _card_lines(got, redact):
     markup, lines, offered = None, [], False
     for card in got:
         card_id, plan = card.get("card_id"), type(card.get("card_class")) is str and card.get("card_class") == PLAN
-        if (plan and not offered and type(card_id) is str and card_id.isascii() and _CARD_ID_RE.fullmatch(card_id)
-                and len(card_id) + 2 <= MAX_CALLBACK_BYTES):
-            markup = {"inline_keyboard": [[{"text": "Onayla", "callback_data": card_id + ":a"},
-                                           {"text": "Reddet", "callback_data": card_id + ":r"}]]}
+        # masked is False here: the check above already held every card whose secret is not None/False
+        view = phone_approve.decide(card.get("card_class"), False, phone_approve_on is True, card.get("title"))
+        if (type(view) is phone_approve.PhoneView and view.buttons is True
+                and plan and not offered and type(card_id) is str and card_id.isascii()
+                and _CARD_ID_RE.fullmatch(card_id) and len(card_id) + 2 <= MAX_CALLBACK_BYTES):
+            if _egress(card["title"]) is None:  # the title is not sent, but a flagged one never gets buttons
+                lines.append(talk_tg_out.HELD_LINE)
+            else:
+                markup = {"inline_keyboard": [[{"text": "Onayla", "callback_data": card_id + ":a"},
+                                               {"text": "Reddet", "callback_data": card_id + ":r"}]]}
         else:
-            lines.append(PC_LINE + _title(card.get("title"), redact))
+            lines.append(_egress(PC_LINE + _title(card.get("title"), redact)) or talk_tg_out.HELD_LINE)
         offered = offered or plan  # only the first plan card may get buttons, valid id or not
     return lines, markup
+
+
+def _egress(text):
+    """text itself when egress_render passes exactly it as clean, else None (held or refused: fail closed)."""
+    got = _call(lambda: egress_one.egress_render(text))
+    return text if type(got) is egress_one.Rendered and got.verdict == "clean" else None
 
 
 def _flagged(text, redact):
@@ -520,7 +540,7 @@ class _Buttons:
 
 
 def build(root, config, reader=None, *, keyed=None, clock=None, client=None, transcriber=None, halt=None,
-          attach=None, jobs=None):
+          attach=None, jobs=None, phone_approve_on: bool = False):
     """The phone pieces as a dict with KEYS, or Off(reason); never raises.
 
     keyed(path) makes the raw keyed delivery log, clock.now() gives wall seconds; client(getter, chat) makes

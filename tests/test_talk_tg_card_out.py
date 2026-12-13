@@ -31,7 +31,7 @@ def buttons(cid):
 
 def run(lines, log, client, table):
     port = table if callable(table) else (lambda key: table.get(key, []))
-    return wire.step(lines, log, client, Clock(), S, redact=redact, cards=port)
+    return wire.step(lines, log, client, Clock(), S, redact=redact, phone_approve_on=True, cards=port)
 
 
 def sends(client):
@@ -209,7 +209,7 @@ class NegativeTest(unittest.TestCase):
             asked = []
             log, client, _ = ports()
             got = wire.step([reply(1)], log, client, Clock(), settings, redact=redact,
-                            cards=lambda key: asked.append(key) or [card()])
+                            phone_approve_on=True, cards=lambda key: asked.append(key) or [card()])
             self.assertFalse(got.ok)
             self.assertEqual((asked, client.calls), ([], []))
         each(self, [{**S, "enabled": False}, {**S, "chat_id": "x"}, None], check)
@@ -262,7 +262,7 @@ class NegativeTest(unittest.TestCase):
             return redact(text)
 
         log, client, _ = ports()
-        wire.step([reply(1, "Cevap")], log, client, Clock(), S, redact=sly, cards=lambda key: live)
+        wire.step([reply(1, "Cevap")], log, client, Clock(), S, redact=sly, phone_approve_on=True, cards=lambda key: live)
         self.assertEqual([b["text"] for b in sends(client)], ["Cevap\nOnay PC'de: ilk\nOnay PC'de: iki"])
 
     def test_a_row_changed_after_the_check_is_never_sent(self):
@@ -272,7 +272,7 @@ class NegativeTest(unittest.TestCase):
                 return [card(secret=True)]
 
             log, client, _ = ports()
-            wire.step([bad, reply(2)], log, client, Clock(), S, redact=redact, cards=port)
+            wire.step([bad, reply(2)], log, client, Clock(), S, redact=redact, phone_approve_on=True, cards=port)
             texts = [b["text"] for b in sends(client)]
             self.assertNotIn("sızdı", "".join(texts))
             self.assertIn(FIXED_LINE, texts)
@@ -284,7 +284,7 @@ class NegativeTest(unittest.TestCase):
         log, client, _ = ports()
         run([reply(1, "Cevap")], log, client, {})
         got = wire.resend("reply:r1", [reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
-                          cards=lambda key: [card(secret=True)])
+                          phone_approve_on=True, cards=lambda key: [card(secret=True)])
         self.assertTrue(got.ok, got)
         self.assertEqual([b["text"] for b in sends(client)], ["Cevap", FIXED_LINE])
 
@@ -293,7 +293,7 @@ class NegativeTest(unittest.TestCase):
         table = {"reply:r1": [card(), card("task", "Görev", CID2)]}
         run([reply(1, "Cevap")], log, client, table)
         wire.resend("reply:r1", [reply(1, "Cevap")], log, client, Clock(), S, redact=redact,
-                    cards=lambda key: table.get(key, []))
+                    phone_approve_on=True, cards=lambda key: table.get(key, []))
         bodies = sends(client)
         self.assertEqual(len(bodies), 2)
         self.assertIn("attempt:reply:r1#2", log.keys())
@@ -327,7 +327,7 @@ class NegativeTest(unittest.TestCase):
             log, client, _ = ports()
             with mock.patch.object(wire.talk_tg_out, "_settings", spy):
                 got = wire.step([reply(1, "Cevap")], log, client, Clock(), live, redact=redact,
-                                cards=lambda key: [card(secret=True)])
+                                phone_approve_on=True, cards=lambda key: [card(secret=True)])
             self.assertNotIn(True, passed)
             if start.get("enabled") is True and start.get("chat_id") == 4242:
                 self.assertEqual([(b["chat_id"], b["text"]) for b in sends(client)], [(4242, FIXED_LINE)])
@@ -348,7 +348,7 @@ class NegativeTest(unittest.TestCase):
 
         log, client, _ = ports()
         with mock.patch.object(tb, "_line", spy):
-            wire.step([row], log, client, Clock(), S, redact=redact, cards=lambda key: [card("task", "Görev")])
+            wire.step([row], log, client, Clock(), S, redact=redact, phone_approve_on=True, cards=lambda key: [card("task", "Görev")])
         self.assertNotIn(True, passed)
         self.assertEqual([b["text"] for b in sends(client)], ["Cevap\nOnay PC'de: Görev"])
 

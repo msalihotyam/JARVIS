@@ -1,0 +1,6 @@
+{"version": 1, "classes": {
+  "tests.test_tg_card_buttons.PcOnlyTest": 1.0,
+  "tests.test_tg_card_buttons.MaskedTest": 1.0,
+  "tests.test_tg_card_buttons.ToggleTest": 1.0,
+  "tests.test_tg_card_buttons.EgressTest": 1.0
+}}

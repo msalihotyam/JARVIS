@@ -17,7 +17,6 @@ from tests.adversarial import HOSTILE_TEXT, each
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "send" + "Message"  # built so this file never trips its own scanner
 GRANDFATHERED = frozenset({
-    "jarvis/talk_tg_wire.py",
     "jarvis/telegram_client.py",
     "jarvis/telegram_out.py",
 })
