@@ -460,9 +460,11 @@ def _card_lines(got, redact, phone_approve_on=False):
     markup, lines, offered = None, [], False
     for card in got:
         card_id, plan = card.get("card_id"), type(card.get("card_class")) is str and card.get("card_class") == PLAN
+        title = card.get("title")
+        # cap first: decide cleans the whole title; an over-cap one is held by _title below and never reaches decide
         # the card's own mask, not a constant: decide keeps its masked/mask_unknown refusal reachable
-        view = phone_approve.decide(card.get("card_class"), card.get("secret"), phone_approve_on is True,
-                                    card.get("title"))
+        view = None if type(title) is str and len(title) > tb.REPLY_CAP else phone_approve.decide(
+            card.get("card_class"), card.get("secret"), phone_approve_on is True, title)
         if (type(view) is phone_approve.PhoneView and view.buttons is True
                 and plan and not offered and type(card_id) is str and card_id.isascii()
                 and _CARD_ID_RE.fullmatch(card_id) and len(card_id) + 2 <= MAX_CALLBACK_BYTES):
@@ -553,12 +555,15 @@ def build(root, config, reader=None, *, keyed=None, clock=None, client=None, tra
     threading.Event) gates the worker's failure lines like every other send; attach (the host's one attachment
     index, K33) goes to the worker unchanged."""
     try:
-        return _build(root, config, reader, keyed, clock, client, transcriber, halt, attach, jobs)
+        return _build(root, config, reader, keyed, clock, client, transcriber, halt, attach, jobs,
+                      phone_approve_on=phone_approve_on)
     except Exception:  # noqa: BLE001 - no exception text: it could carry anything
         return Off("failed")
 
 
-def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None, attach=None, jobs=None):
+def _build(root, config, reader, keyed, clock, client, transcriber=None, halt=None, attach=None, jobs=None, *,
+           phone_approve_on: bool = False):
+    # shortcut: phone_approve_on is accepted and stored nowhere (buttons stay off), PHONETOGGLE1 wires it to the sends
     if getattr(config, "telegram_live", None) is not True:
         return Off("off")  # the store is not read
     chat = getattr(config, "telegram_chat", None)

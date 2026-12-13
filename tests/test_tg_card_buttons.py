@@ -1,6 +1,7 @@
 """PHONEAPPROVE1B: phone buttons on a card only where phone_approve.decide allows them (K191),
 and every card line the phone gets is the exact text egress_render passed (K201). Hermetic: fake ports."""
 
+import inspect
 import json
 import unittest
 from unittest import mock
@@ -15,6 +16,8 @@ from tests.test_talk_tg_wire import SECRET, no_socket
 CID = "card-" + "0123456789abcdef" * 2
 TITLE = "Haftalık plan"
 HELD = talk_tg_out.HELD_LINE
+CAP = wire.tb.REPLY_CAP
+_UNSET = object()
 
 
 def card(cls="plan", title=TITLE, secret=False):
@@ -128,6 +131,35 @@ class ToggleTest(unittest.TestCase):
             self.assertNotIn("reply_markup", body)
             self.assertNotIn(SECRET, json.dumps(body, ensure_ascii=False))
         each(self, [SECRET, "anahtar " + SECRET, "password: hunter2"], check)
+
+    def test_an_over_cap_title_is_held_before_decide_sees_it(self):
+        over = "x" * (CAP + 1)
+
+        def check(kind):
+            for resend in (False, True):
+                for title in (over, over[:-1] + SECRET, "\u202e" * (CAP + 1)):
+                    with mock.patch.object(phone_approve, "decide", wraps=phone_approve.decide) as spy:
+                        body = send([card(kind, title=title)], resend=resend, phone_approve_on=True)[-1]
+                    spy.assert_not_called()
+                    self.assertEqual(body["text"], "Cevap\n" + HELD)
+                    self.assertNotIn("reply_markup", body)
+        each(self, ["plan", "task", "x", None, *sorted(phone_approve.PC_ONLY)], check)
+
+    def test_a_title_at_the_cap_still_reaches_decide(self):
+        with mock.patch.object(phone_approve, "decide", wraps=phone_approve.decide) as spy:
+            send([card(title="x" * CAP)], phone_approve_on=True)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(len(spy.call_args.args[3]), CAP)
+
+    def test_build_forwards_phone_approve_on_to_the_inner_build(self):
+        def check(flag):
+            with mock.patch.object(wire, "_build", return_value="built") as inner:
+                kw = {} if flag is _UNSET else {"phone_approve_on": flag}
+                self.assertEqual(wire.build("root", object(), **kw), "built")
+            self.assertIs(inner.call_args.kwargs["phone_approve_on"], False if flag is _UNSET else flag)
+        each(self, [_UNSET, True, False, None, 1, "True"], check)
+        self.assertIs(inspect.signature(wire._build).parameters["phone_approve_on"].default, False)
+        self.assertIs(inspect.signature(wire.build).parameters["phone_approve_on"].default, False)
 
     def test_a_title_that_is_not_text_gets_no_markup(self):
         def check(title):
