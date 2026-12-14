@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_chain_templates.CdxFlagsTests": 0.1,
+  "tests.test_conveyor.TestChainCdxPace": 3.0
+ }
+}

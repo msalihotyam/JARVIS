@@ -7458,8 +7458,19 @@ class Conveyor:
             return f"template {step}.md unreadable"
         if tpl.startswith("﻿"):
             return f"template {step}.md unreadable"
+        cx = {}
+        if step == "CDX":  # CDXFLAGS1: model/effort from pace.json via the codex worker's validated reader; fail closed
+            try:
+                state = self.codex.reader()
+            except Exception as e:  # any reader failure = no catalogue = no CDX step
+                return f"CDX model: no catalogue ({type(e).__name__})"
+            try:
+                model, effort = self.codex.pace(state.get("models") if isinstance(state, dict) else None)
+            except Exception as e:  # unreadable pace / bad model or effort / odd catalogue shape: no CDX step
+                return f"CDX model: {e}"[:160]
+            cx = {"CODEX_MODEL": model, "CODEX_EFFORT": effort}
         text = fill(tpl, SRC=src, ID=nid, SHA=sha, MAIN=main, TIER=s["tier"], BRANCH=nid.lower(),
-                    FILES=", ".join(files))
+                    FILES=", ".join(files), **cx)
         stack = s.get("stack")
         if stack:  # CONVCHAIN2: review review_base..sha with the stack's reports; INT picks the stack, then sha
             old = f"{sha}^..{sha}" if step != "INT" else f"git cherry-pick {sha} (one commit, never merge)."

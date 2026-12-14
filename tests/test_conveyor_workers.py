@@ -163,10 +163,10 @@ class CheckArgvTest(unittest.TestCase):
             with self.subTest(argv=argv), self.assertRaises(ValueError):
                 check_argv(argv)
 
-    def test_codexmodel1_cdx_template_runs_gpt_6_2_sol(self):
+    def test_codexmodel1_cdx_template_runs_the_pace_model(self):  # CDXFLAGS1: model/effort filled from pace.json
         text = (Path(workers.__file__).parent / "chain_templates" / "CDX.md").read_text(encoding="utf-8")
-        self.assertIn("codex exec -m gpt-6.2-sol -c model_reasoning_effort=high -s read-only", text)
-        self.assertIn('"LABEL: Codex gpt-6.2-sol, read-only sandbox, tools off"', text)
+        self.assertIn("codex exec -m {CODEX_MODEL} -c model_reasoning_effort={CODEX_EFFORT} -s read-only", text)
+        self.assertIn('"LABEL: Codex {CODEX_MODEL}, read-only sandbox, tools off"', text)
         self.assertNotIn("gpt-6.1", text)
 
     def test_cd_must_be_exactly_the_lane_worktree(self):

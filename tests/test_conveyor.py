@@ -27,6 +27,14 @@ _SPEC.loader.exec_module(conveyor)
 Conveyor, parse_header, files_overlap = conveyor.Conveyor, conveyor.parse_header, conveyor.files_overlap
 
 HDR = "@jarvis lane={} model=opus effort=high base=1234567\n"  # FakeGit's main (MAIN) starts 1234567
+CODEX_CATALOGUE = {"models": [{"id": "gpt-6.2-sol", "efforts": ["low", "medium", "high"]}]}
+
+
+def setUpModule():  # CDXFLAGS1: a CDX render reads the catalogue; never the real codex app-server
+    import jarvis.codex
+    patch = mock.patch.object(jarvis.codex, "codex_state", lambda **kw: CODEX_CATALOGUE)
+    patch.start()
+    unittest.addModuleCleanup(patch.stop)
 
 
 class FakeClaude:
@@ -9828,6 +9836,7 @@ class TestChain(AutopilotBase):
             (self.tpl / f.name).write_bytes(f.read_bytes())
         self.base.mkdir(parents=True, exist_ok=True)  # TRAIN1: these tests pin the per-slice INT ("train": false)
         (self.base / "pace.json").write_text(json.dumps({"train": False}), encoding="utf-8")
+        self.c.codex.reader = lambda: CODEX_CATALOGUE  # CDXFLAGS1: fake catalogue, also for test_tekinc
         self.commit()
 
     def commit(self, files=("scripts/a.py",)):
@@ -11270,6 +11279,83 @@ class TestChain(AutopilotBase):
                 self.assertIn("F<n> <SEVERITY>: ...", text)
                 self.assertIn("first line of the file is exactly STATUS: PASS or STATUS: BLOCKED", text)
         self.assertIn('exactly one line "CODEX RUN: rc=0 calls=<1-2>"', (d / "CDX.md").read_text(encoding="utf-8"))
+
+
+class TestChainCdxPace(TestChain):
+    """CDXFLAGS1: the CDX step's codex model/effort come from pace.json through CodexWorker.pace and the
+    account catalogue; any doubt writes no CDX step and returns the reason (fail closed)."""
+
+    def setUp(self):
+        super().setUp()
+        self.pace = self.base / "pace.json"
+        self.assertEqual(self.c.codex.root / "build/conveyor/pace.json", self.pace)  # the file pace() reads
+
+    def cdx(self, pace=None):
+        if pace is not None:
+            self.pace.write_bytes(pace if isinstance(pace, bytes) else json.dumps({"train": False, **pace}).encode())
+        return self.direct({"CLREV-SRC": self.step_ln("CLREV-SRC")}, done=("CLREV-SRC",))
+
+    def test_rendered_cdx_prompt_carries_the_pace_model_and_effort(self):
+        why, ap = self.cdx({"codex_model": "gpt-6.2-sol", "codex_effort": "low"})
+        self.assertIsNone(why)
+        self.assertEqual([s["id"] for s in ap["chain_slices"]], ["CDX-SRC"])
+        text = self.prompt("CDX-SRC").read_text(encoding="utf-8")
+        self.assertIn("codex exec -m gpt-6.2-sol -c model_reasoning_effort=low -s read-only", text)
+        self.assertIn('"LABEL: Codex gpt-6.2-sol, read-only sandbox, tools off"', text)
+        self.assertNotIn("{CODEX_", text)
+
+    def test_absent_keys_and_absent_pace_give_the_defaults(self):
+        for pace in (None, {}, {"pace": 1}):
+            with self.subTest(pace=pace):
+                if self.pace.exists():
+                    self.pace.unlink()
+                self.prompt("CDX-SRC").unlink(missing_ok=True)
+                why, ap = self.cdx(pace)
+                self.assertIsNone(why)
+                text = self.prompt("CDX-SRC").read_text(encoding="utf-8")
+                self.assertIn("codex exec -m gpt-6.2-sol -c model_reasoning_effort=medium -s read-only", text)
+
+    def assert_no_cdx(self, why, ap, part):
+        self.assertIn("CDX model:", why or "")
+        self.assertIn(part, why)
+        self.assertNotIn("chain_slices", ap)
+        self.assertFalse(self.prompt("CDX-SRC").exists())
+
+    def test_model_missing_from_the_catalogue_writes_no_cdx_step(self):
+        self.assert_no_cdx(*self.cdx({"codex_model": "gpt-9-x"}), "not in the catalogue")
+
+    def test_bad_effort_writes_no_cdx_step(self):
+        for effort in ("xhigh", "HIGH", 3, None, ["high"]):
+            with self.subTest(effort=effort):
+                self.assert_no_cdx(*self.cdx({"codex_effort": effort}), "codex_effort")
+
+    def test_unreadable_pace_writes_no_cdx_step(self):
+        for raw in (b"{", b"\xff\xfe", b"[]", b'"x"'):
+            with self.subTest(raw=raw):
+                why, ap = self.cdx(raw)
+                self.assertIn("CDX model:", why or "")
+                self.assertNotIn("chain_slices", ap)
+                self.assertFalse(self.prompt("CDX-SRC").exists())
+
+    def test_no_catalogue_writes_no_cdx_step(self):
+        def down():
+            raise OSError("app-server down")
+        for reader, part in ((down, "no catalogue (OSError)"), (lambda: None, "not in the catalogue"),
+                             (lambda: {"models": "x"}, "not in the catalogue"),
+                             (lambda: {"status": "not_installed"}, "not in the catalogue"),
+                             (lambda: {"models": [{"id": "gpt-6.2-sol", "efforts": 5}]}, "CDX model:")):
+            with self.subTest(part=part):
+                self.c.codex.reader = reader
+                self.assert_no_cdx(*self.cdx(), part)
+
+    def test_the_chain_render_never_changes_the_codex_workers_own_pace(self):
+        before = (self.c.codex.model, self.c.codex.effort)
+        self.assertIsNone(self.cdx({"codex_effort": "high"})[0])
+        self.assertEqual((self.c.codex.model, self.c.codex.effort), before)
+
+
+for _name in [n for n in dir(TestChain) if n.startswith("test") and n not in vars(TestChainCdxPace)]:
+    setattr(TestChainCdxPace, _name, None)  # reuse TestChain's fixture, not its tests (they run in TestChain)
 
 
 class TestChainCommitToken(unittest.TestCase):  # CHAINCOMMIT

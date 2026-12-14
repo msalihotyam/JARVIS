@@ -41,7 +41,8 @@ THREAT = "\n".join((
 THREAT_TEMPLATES = ("CLREV", "CDX", "INT")
 DEFINITION = "<report> = build/reports/{ID}.md"
 SAMPLE = {"SRC": "N6-04", "ID": "CDX-N6-04", "SHA": "a" * 40, "MAIN": "b" * 40, "TIER": "T2",
-          "BRANCH": "cdx-n6-04", "FILES": "jarvis/x.py, tests/test_x.py"}
+          "BRANCH": "cdx-n6-04", "FILES": "jarvis/x.py, tests/test_x.py",
+          "CODEX_MODEL": "gpt-6.2-sol", "CODEX_EFFORT": "high"}
 
 
 def report_templates(folder):
@@ -189,6 +190,33 @@ class ThreatNegativeTests(unittest.TestCase):
         moved = self.text.replace(THREAT + "\n", "").replace(BLOCK + "\n", BLOCK + "\nextra line\n" + THREAT + "\n")
         self.assertIn("threat block does not directly follow the REPORT WRITE line", threat_problems(moved))
         self.assertIn("does not directly follow", threat_problems(THREAT + "\n" + BLOCK + "\n")[0])
+
+
+class CdxFlagsTests(unittest.TestCase):
+    """CDXFLAGS1: codex > 0.171.0 rejects -c tools.view_image=false; the read-only boundary stays."""
+    BEFORE = {"shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "computer_use",
+              "plugins", "hooks", "memories"}
+
+    def setUp(self):
+        text = conveyor.fill((TEMPLATES / "CDX.md").read_text(encoding="utf-8"), **SAMPLE)
+        (self.line,) = [ln for ln in text.splitlines() if "codex exec " in ln]
+        self.argv = self.line.split()
+
+    def test_view_image_is_a_disable_flag(self):
+        self.assertIn("--disable view_image", self.line)
+        self.assertNotIn("tools.view_image", (TEMPLATES / "CDX.md").read_text(encoding="utf-8"))
+
+    def test_disable_set_keeps_every_old_feature_and_view_image(self):
+        from jarvis.codex import CODEX_DISABLED_FEATURES
+        off = {self.argv[i + 1] for i, a in enumerate(self.argv) if a == "--disable"}
+        self.assertLessEqual(self.BEFORE | {"view_image"}, off)
+        self.assertLessEqual(self.BEFORE | {"view_image"}, set(CODEX_DISABLED_FEATURES))
+
+    def test_sandbox_and_isolation_flags_unchanged(self):
+        for flag in ("-s read-only", "-c approval_policy=never", "--ephemeral", "--ignore-user-config",
+                     "--ignore-rules", "-m gpt-6.2-sol -c model_reasoning_effort=high"):
+            with self.subTest(flag=flag):
+                self.assertEqual(self.line.count(f" {flag} "), 1)
 
 
 if __name__ == "__main__":
