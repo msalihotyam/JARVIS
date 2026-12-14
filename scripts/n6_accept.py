@@ -319,8 +319,9 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         return 0
     base = Path(os.path.abspath(root))
     try:
-        # shortcut: a junction swapped in during mkdir can leave an empty dir outside the tree,
-        # upgrade to handle-relative creation if the tool leaves the single-operator setting
+        # shortcut: a junction swapped in during mkdir, or between the walk below and the "x" create,
+        # can leave an empty dir or empty .md outside the tree (CDX-N6ACCEPT2FIX F1, never content or an
+        # overwrite); upgrade to handle-relative creation if the tool leaves the single-operator setting
         target.parent.mkdir(parents=True, exist_ok=True)
         if _plain(base, target) is not None:
             print(f"refused: {target.name}: a link appeared or the file exists", file=sys.stderr)

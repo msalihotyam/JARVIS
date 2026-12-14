@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -491,6 +492,59 @@ class N6AcceptLinkTests(_Root):
             unlink.assert_not_called()  # review H1: no path-based delete, the path may name another file
             self.assertEqual((accept / "t.md").read_bytes(), b"")  # left empty, refused again by "exists"
             (accept / "t.md").unlink()
+
+    def test_out_create_time_path_swap_writes_nothing_and_never_overwrites(self):
+        # CDX-N6ACCEPT2FIX F1: accept swapped for a real junction between the pre-check and the "x" create.
+        # The junction trips the reparse refusal first; the dev/ino compare is pinned by the test above.
+        n6, real_open = self.root / "build" / "n6", builtins.open
+        other = self.root / "elsewhere"
+        other.mkdir()
+
+        def swap_on_create(target):
+            def opener(file, mode="r", *a, **k):
+                if mode == "x":
+                    (n6 / "accept").rename(n6 / "accept.real")
+                    link_dir(target, n6 / "accept")
+                return real_open(file, mode, *a, **k)
+            return opener
+
+        # V1 empty outside dir, V2 data dir holding the name, V3 data dir without it
+        for target, keep, said, left in ((other, None, "while creating", b""),
+                                         (self.data, b"keep", "cannot write", b"keep"),
+                                         (self.data, None, "while creating", b"")):
+            with self.subTest(target=target.name, keep=keep):
+                (target / "t.md").unlink(missing_ok=True)
+                if keep is not None:
+                    (target / "t.md").write_bytes(keep)
+                (n6 / "accept").mkdir()
+                try:
+                    with mock.patch.object(acc, "open", create=True, side_effect=swap_on_create(target)), \
+                            mock.patch("sys.stderr", new=io.StringIO()) as err, \
+                            mock.patch("sys.stdout", new=io.StringIO()):
+                        self.assertEqual(acc.main(["--out", "build/n6/accept/t.md"], root=self.root), 2)
+                    self.assertIn(said, err.getvalue())
+                    self.assertEqual(self.db.read_bytes(), FAKE_DB)
+                    self.assertEqual((target / "t.md").read_bytes(), left)  # residual empty, never content
+                    self.assertEqual(list((n6 / "accept.real").iterdir()), [])  # V5 the real dir got nothing
+                finally:
+                    if (n6 / "accept.real").exists():
+                        os.rmdir(n6 / "accept")  # removes the junction only
+                        (n6 / "accept.real").rename(n6 / "accept")
+                    shutil.rmtree(n6 / "accept")
+
+    def test_out_junction_in_the_mkdir_window_creates_nothing(self):
+        # CDX-N6ACCEPT2FIX F1 V4: accept absent at out_path, a junction appears before the mkdir.
+        other, real_mkdir = self.root / "elsewhere", Path.mkdir
+        other.mkdir()
+
+        def mkdir(path, *a, **k):
+            if path.name == "accept":
+                link_dir(other, path)
+            return real_mkdir(path, *a, **k)
+
+        with mock.patch.object(Path, "mkdir", mkdir):
+            self.assertIn("a link appeared", self.refused("--out", "build/n6/accept/t.md"))
+        self.assertEqual(list(other.iterdir()), [])
 
 
 class N6AcceptNoDatabaseTests(_Root):
