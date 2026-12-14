@@ -11,6 +11,7 @@ are the caller's.
 from __future__ import annotations
 
 import datetime
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -22,51 +23,62 @@ _VIEWS = ("pc", "telegram")
 
 
 def card_text(key: str) -> str:
-    """The exact text a promotion card binds to."""
-    return "Promote " + key + " to run without asking?"
+    """The exact text a promotion card binds to; every char outside printable ASCII, and "<" itself, shows as
+    <U+XXXX>, so an invisible, control or look-alike char is visible and two keys never share one text."""
+    shown = "".join(ch if " " <= ch <= "~" and ch != "<" else "<U+%04X>" % ord(ch) for ch in key)
+    return "Promote " + shown + " to run without asking?"
 
 
 class PromotionCards:
-    """At most one pending promotion card at a time, across all keys."""
+    """At most one pending promotion card at a time, across all keys and threads (one lock guards the state)."""
 
     def __init__(self, conn: Any, *, card_api: Any, clock: Callable[[], float], random_bytes: Callable[[int], bytes],
                  show: Callable[[str, str], Any] | None = None, ttl: float = TTL_SECONDS) -> None:
         self._conn, self._api, self._clock, self._random = conn, card_api, clock, random_bytes
         self._show, self._ttl = show, ttl
+        self._lock = threading.RLock()
         self._cards: dict = {}
         self._open: tuple[str, str] | None = None  # (card_id, key) of the one pending card
 
     def pending(self) -> str | None:
         """The pending card's id, or None; a card past its expiry is dropped so the next due outcome re-asks."""
-        if self._open is None:
-            return None
-        card = self._cards.get(self._open[0])
-        if card is None or card.status != self._api.PENDING or self._clock() >= card.expires_at:
-            self._open = None
-        return self._open[0] if self._open else None
+        with self._lock:
+            if self._open is None:
+                return None
+            card = self._cards.get(self._open[0])
+            if card is None or card.status != self._api.PENDING or self._clock() >= card.expires_at:
+                self._open = None
+            return self._open[0] if self._open else None
 
     def on_outcome(self, request: Any, workdir: Any, trusted: Any, outcome: Any) -> str | None:
-        """Record the outcome; the id of a newly raised card, else None. Never raises."""
+        """Record the outcome; the id of a newly raised and delivered card, else None. Never raises."""
         try:
-            now = self._clock()
-            if not promote_flow.note(self._conn, request, workdir, trusted, outcome, _ts(now)):
-                return None
-            key = promote_flow.key_for(request, workdir, trusted)
-            if key is None or self.pending() is not None:
-                return None
-            made = self._api.create(card_text(key), ACTION_CLASS, [], now, self._ttl, self._random, cards=self._cards)
-            if made.verdict != self._api.CREATED:
-                return None
-            self._cards, self._open = made.cards, (made.card.card_id, key)
-            self._notify(made.card.card_id, key)
-            return made.card.card_id
+            with self._lock:
+                now = self._clock()
+                if not promote_flow.note(self._conn, request, workdir, trusted, outcome, _ts(now)):
+                    return None
+                key = promote_flow.key_for(request, workdir, trusted)
+                if key is None or self.pending() is not None:
+                    return None
+                made = self._api.create(card_text(key), ACTION_CLASS, [], now, self._ttl, self._random, cards=self._cards)
+                if made.verdict != self._api.CREATED:
+                    return None
+                card_id = made.card.card_id
+                self._cards, self._open = made.cards, (card_id, key)
+            if self._notify(card_id, key):
+                return card_id
+            with self._lock:
+                if self._open is not None and self._open[0] == card_id:
+                    self._open = None  # undelivered: free the one slot so the next due outcome asks again
+            return None
         except Exception:  # noqa: BLE001 - asking is best effort and never blocks the run
             return None
 
     def answer(self, card_id: Any, choice: Any, view: Any, sequence: Any) -> str:
         """Apply the operator's tap; returns "promoted", "rejected" or "refused". Never raises."""
         try:
-            return self._answer(card_id, choice, view, sequence)
+            with self._lock:
+                return self._answer(card_id, choice, view, sequence)
         except Exception:  # noqa: BLE001 - fail closed: nothing is promoted
             return "refused"
 
@@ -89,13 +101,15 @@ class PromotionCards:
             return "refused"
         return "promoted" if type(promote_store.promote(self._conn, key, _ts(now))) is int else "refused"
 
-    def _notify(self, card_id: str, key: str) -> None:
+    def _notify(self, card_id: str, key: str) -> bool:
+        """False when the show callback raised (outside the lock, so a slow show never blocks a tap)."""
         if self._show is None:
-            return
+            return True
         try:
             self._show(card_id, card_text(key))
-        except Exception:  # noqa: BLE001 - a failed delivery leaves the card to expire
-            pass
+            return True
+        except Exception:  # noqa: BLE001 - a failed delivery is reported to on_outcome, never raised
+            return False
 
 
 def _ts(now: float) -> str:

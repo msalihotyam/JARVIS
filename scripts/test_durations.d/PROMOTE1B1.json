@@ -3,6 +3,8 @@
  "classes": {
   "tests.test_promote_card.AnswerTest": 1.0,
   "tests.test_promote_card.AskTest": 1.0,
+  "tests.test_promote_card.RaceTest": 1.5,
+  "tests.test_promote_card.RenderTest": 1.0,
   "tests.test_promote_card.WiringTest": 0.1,
   "tests.test_run_spec.PromoteHookTests": 0.2
  }

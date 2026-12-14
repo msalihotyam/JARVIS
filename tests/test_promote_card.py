@@ -2,6 +2,7 @@
 
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,7 +21,8 @@ class _Rig(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.conn = ps.connect(Path(tmp.name) / "card.db")
+        self.db = Path(tmp.name) / "card.db"
+        self.conn = ps.connect(self.db)
         self.assertIsInstance(self.conn, sqlite3.Connection)
         self.addCleanup(self.conn.close)
         self.now, self.n, self.shown = 1_800_000_000.0, 0, []
@@ -110,9 +112,19 @@ class AskTest(_Rig):
             self.assertIsNone(self.go())
         self.assertIsNone(self.cards.pending())
 
-    def test_a_failing_delivery_keeps_the_card(self):
+    def test_a_failing_delivery_frees_the_slot_and_the_next_due_outcome_asks_again(self):
         self.cards._show = mock.Mock(side_effect=OSError("x"))
-        self.assertEqual(self.due(), self.cards.pending())
+        self.go(times=ps.N - 1)
+        self.assertIsNone(self.go())
+        self.assertEqual(self.cards._show.call_count, 1)
+        undelivered = self.cards._show.call_args.args[0]
+        self.assertIsNone(self.cards.pending())
+        self.cards._show = lambda cid, text: self.shown.append((cid, text))
+        card_id = self.go(GIT, times=ps.N)
+        self.assertNotIn(card_id, (None, undelivered))
+        self.assertEqual((self.cards.pending(), self.shown), (card_id, [(card_id, pc.card_text(KEY_GIT))]))
+        self.assertEqual(self.cards.answer(undelivered, "approve", "pc", 1), "refused")
+        self.assertFalse(ps.is_promoted(self.conn, KEY_LIST))
 
 
 class AnswerTest(_Rig):
@@ -169,6 +181,120 @@ class AnswerTest(_Rig):
         card_id = self.due()
         self.conn.close()
         self.assertEqual(self.cards.answer(card_id, "reject", "pc", 1), "refused")
+
+
+class _GatedCards:
+    """The real card layer, with create/resolve held at a gate so a second thread can try to cut in."""
+
+    def __init__(self):
+        self.entered, self.gate = threading.Event(), threading.Event()
+        self.gate.set()
+
+    def __getattr__(self, name):
+        return getattr(talk_card, name)
+
+    def _hold(self):
+        self.entered.set()
+        self.gate.wait(10)
+
+    def create(self, *args, **kwargs):
+        self._hold()
+        return talk_card.create(*args, **kwargs)
+
+    def resolve(self, *args, **kwargs):
+        self._hold()
+        return talk_card.resolve(*args, **kwargs)
+
+
+class RaceTest(_Rig):
+    """Event-ordered two-thread races; a missing lock shows as two cards or a lost ask, never as a timeout."""
+
+    def setUp(self):
+        super().setUp()
+        shared = sqlite3.connect(self.db, check_same_thread=False)
+        self.addCleanup(shared.close)
+        self.api = _GatedCards()
+        self.cards = pc.PromotionCards(shared, card_api=self.api, clock=lambda: self.now, random_bytes=self.rand,
+                                       show=lambda cid, text: self.shown.append((cid, text)))
+
+    def race(self, first, second):
+        out = {}
+        self.api.entered.clear()
+        self.api.gate.clear()
+        a = threading.Thread(target=lambda: out.__setitem__("a", first()))
+        b = threading.Thread(target=lambda: out.__setitem__("b", second()))
+        a.start()
+        self.assertTrue(self.api.entered.wait(10))
+        b.start()
+        b.join(0.2)  # room for b to cut in; a slow machine can only hide a bug, never fail a correct run
+        self.api.gate.set()
+        a.join(10)
+        b.join(10)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        return out["a"], out["b"]
+
+    def test_two_due_outcomes_at_once_raise_one_card(self):
+        self.go(LIST, times=ps.N - 1)
+        self.go(GIT, times=ps.N - 1)
+        a, b = self.race(lambda: self.go(LIST), lambda: self.go(GIT))
+        self.assertIsNotNone(a)
+        self.assertIsNone(b)
+        self.assertEqual((self.cards.pending(), self.shown), (a, [(a, pc.card_text(KEY_LIST))]))
+        self.assertEqual(len(self.cards._cards), 1)
+
+    def test_an_outcome_during_a_tap_waits_and_asks_after_the_tap(self):
+        first = self.due(LIST)
+        self.go(GIT, times=ps.N - 1)
+        a, b = self.race(lambda: self.cards.answer(first, "reject", "pc", 1), lambda: self.go(GIT))
+        self.assertEqual(a, "rejected")
+        self.assertIsNotNone(b)
+        self.assertEqual((self.cards.pending(), self.shown[-1]), (b, (b, pc.card_text(KEY_GIT))))
+        self.assertEqual(self.cards.answer(b, "approve", "pc", 1), "promoted")
+        self.assertEqual((ps.is_promoted(self.conn, KEY_GIT), ps.is_promoted(self.conn, KEY_LIST)), (True, False))
+
+    def test_two_taps_at_once_promote_once(self):
+        first = self.due(LIST)
+        a, b = self.race(lambda: self.cards.answer(first, "approve", "pc", 1),
+                         lambda: self.cards.answer(first, "approve", "telegram", 1))
+        self.assertEqual(sorted((a, b)), ["promoted", "refused"])
+        self.assertEqual(self.events("promoted"), 1)
+
+
+class RenderTest(_Rig):
+    ODD = ("\u115f", "\u3164", "\u200b", "\ufe0f", "\u0301", "\u0430", "\u015f", "\n", "\t", "\x00", "\x7f", "\ud800",
+           "\ue000", "\U000e0100", "\u202e", "<", "<U+0041>", "A", "")
+
+    def test_every_key_char_renders_and_two_keys_never_share_a_text(self):
+        keys = ["op:list_dir|in:C:\\P" + odd for odd in self.ODD]
+        texts = [pc.card_text(k) for k in keys]
+        self.assertEqual(len(set(texts)), len(keys))
+        for key, text in zip(keys, texts):
+            self.assertTrue(all(" " <= ch <= "~" for ch in text), ascii(key))
+            made = talk_card.create(text, pc.ACTION_CLASS, [], self.now, 60.0, self.rand, cards={})
+            self.assertEqual(made.verdict, talk_card.CREATED, ascii(key))
+            tap = talk_card.Tap(made.card.card_id, "approve", "pc", 1, self.now)
+            out = talk_card.resolve(made.cards, tap)
+            self.assertTrue(talk_card.verify(out.card, pc.card_text(key), pc.ACTION_CLASS, []), ascii(key))
+        self.assertEqual(pc.card_text("op:a|in:C:\\B"), "Promote op:a|in:C:\\B to run without asking?")
+
+    def test_a_key_with_an_invisible_letter_is_asked_and_promoted(self):
+        for folder in ("C:\\PROJ\u115f", "C:\\Proj\u0430", "C:\\T\u00fcrk\u015f"):
+            key = typed_ops.shape_key(GIT, folder, TRUSTED)
+            self.assertIsNotNone(key, ascii(folder))
+            for _ in range(ps.N - 1):
+                self.cards.on_outcome(GIT, folder, TRUSTED, OK)
+            card_id = self.cards.on_outcome(GIT, folder, TRUSTED, OK)
+            self.assertIsNotNone(card_id, ascii(folder))
+            self.assertEqual(self.shown[-1], (card_id, pc.card_text(key)))
+            self.assertEqual(self.cards.answer(card_id, "approve", "pc", 1), "promoted")
+            self.assertTrue(ps.is_promoted(self.conn, key), ascii(folder))
+
+    def test_a_key_too_long_to_render_fails_closed(self):
+        self.go(times=ps.N - 1)
+        with mock.patch.object(promote_flow, "key_for", return_value="op:list_dir|in:C:\\" + "\u015f" * 1000):
+            self.assertIsNone(self.go())
+        self.assertEqual((self.cards.pending(), self.shown, self.events("promoted")), (None, [], 0))
+        self.assertIsNotNone(self.go())
 
 
 class WiringTest(unittest.TestCase):
