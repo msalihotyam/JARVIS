@@ -14785,5 +14785,129 @@ class TestCtlApply(Base):
             self.assertIn(part, text)
 
 
+class TestTrainHold(TestChain):
+    """TRAINHOLD1 (K237-1): the train builder skips a held ready member (held is True, or T2 with
+    approved False) instead of boarding it; the member waits in train_ready untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.git.fail[("git", "diff-tree")] = (0, "diff --git a/x b/x\n+x\n")
+        self.c.chain_pending = []
+
+    @staticmethod
+    def mem(src, n, files, at, tier="T1", approved=True, **kw):
+        sha = str(n) * 40
+        return {"key": f"{src}@{sha}", "src": src, "sha": sha, "picks": [sha], "files": files, "tier": tier,
+                "approved": approved, "g3": None, "reports": [f"build/reports/CLREV-{src}.md"],
+                "last": f"CLREV-{src}", "at": at, **kw}
+
+    def train(self, ap):
+        self.c.chain_train({}, ap, set())
+        return ap
+
+    def held_events(self):
+        return [e["keys"] for e in self.events() if e["event"] == "train_held"]
+
+    def manifest(self, tid):
+        return json.loads((self.base / "trains" / f"{tid}.json").read_text(encoding="utf-8"))
+
+    def test_held_true_member_stays_out_and_in_ready(self):
+        a = self.mem("A", 1, ["scripts/a.py"], 1, held=True)
+        b = self.mem("B", 2, ["scripts/b.py"], 2)
+        ap = self.train({"train_ready": [a, b]})
+        self.assertEqual(ap["train_open"]["members"], [b["key"]])
+        self.assertEqual([m["src"] for m in self.manifest("INT-TRAIN1")["members"]], ["B"])
+        self.assertEqual(self.manifest("INT-TRAIN1")["held"], [a["key"]])
+        self.assertEqual(ap["train_ready"], [a, b])
+        self.assertIs(ap["train_ready"][0], a)
+        self.assertEqual(a, self.mem("A", 1, ["scripts/a.py"], 1, held=True))  # untouched
+        self.assertIs(ap["chain_slices"][-1]["approved"], True)
+
+    def test_t2_unapproved_member_stays_out(self):
+        a = self.mem("A", 1, ["scripts/a.py"], 1, tier="T2", approved=False)
+        b = self.mem("B", 2, ["scripts/b.py"], 2, tier="T2")
+        ap = self.train({"train_ready": [a, b]})
+        self.assertEqual(ap["train_open"]["members"], [b["key"]])
+        self.assertEqual(ap["train_ready"], [a, b])
+        self.assertEqual(self.manifest("INT-TRAIN1")["held"], [a["key"]])
+        self.assertIs(ap["chain_slices"][-1]["approved"], True)
+
+    def test_t1_unapproved_alone_boards_as_today(self):
+        a = self.mem("A", 1, ["scripts/a.py"], 1, approved=False)
+        ap = self.train({"train_ready": [a]})
+        self.assertEqual(ap["train_open"]["members"], [a["key"]])
+        self.assertNotIn("approved", ap["chain_slices"][-1])
+        self.assertNotIn("held", self.manifest("INT-TRAIN1"))
+        self.assertEqual(self.held_events(), [])
+
+    def test_other_members_board_exactly_as_before(self):
+        def board(extra):
+            self.c.chain_pending = []
+            for p in (self.base / "trains", self.root / "build/conveyor/prompts"):
+                for f in p.glob("INT-TRAIN*") if p.exists() else ():
+                    f.unlink()
+            # B overlaps C: C waits (T3); the cap 2 stops at D; a held member takes no file and no seat
+            ms = [self.mem("B", 2, ["scripts/a.py"], 2), self.mem("C", 3, ["scripts/a.py", "scripts/c.py"], 3),
+                  self.mem("D", 4, ["scripts/d.py"], 4), self.mem("E", 5, ["scripts/e.py"], 5)]
+            ap = self.train({"train_ready": extra + ms, "train_cap": 2})
+            return ap["train_open"]["members"], self.manifest("INT-TRAIN1")["members"], ap["train_ready"][len(extra):]
+        held = [self.mem("A", 1, ["scripts/a.py", "scripts/d.py"], 0, held=True),
+                self.mem("H", 6, ["scripts/e.py"], 1, tier="T2", approved=False)]
+        self.assertEqual(board(held), board([]))
+        self.assertEqual([k.split("@")[0] for k in board([])[0]], ["B", "D"])
+
+    def test_one_train_held_event_per_pass_with_keys(self):
+        a = self.mem("A", 1, ["scripts/a.py"], 1, held=True)
+        h = self.mem("H", 2, ["scripts/h.py"], 2, tier="T2", approved=False)
+        b = self.mem("B", 3, ["scripts/b.py"], 3)
+        ap = self.train({"train_ready": [a, h, b]})
+        self.assertEqual(self.held_events(), [[a["key"], h["key"]]])
+        self.train({"train_ready": [a, h]})  # a second pass: one more event
+        self.assertEqual(self.held_events(), [[a["key"], h["key"]]] * 2)
+        self.train({"train_ready": [self.mem("C", 4, ["scripts/c.py"], 4)]})  # none held: no event
+        self.assertEqual(len(self.held_events()), 2)
+        self.assertEqual(self.manifest(ap["train_open"]["id"])["held"], [a["key"], h["key"]])
+
+    def test_all_held_no_train_no_int_slice(self):
+        ready = [self.mem("A", 1, ["scripts/a.py"], 1, held=True),
+                 self.mem("H", 2, ["scripts/h.py"], 2, tier="T2", approved=False)]
+        ap = self.train({"train_ready": list(ready)})
+        self.assertEqual(ap["train_ready"], ready)
+        self.assertNotIn("train_open", ap)
+        self.assertNotIn("chain_slices", ap)
+        self.assertEqual(self.c.chain_pending, [])
+        self.assertFalse((self.base / "trains").exists() and any((self.base / "trains").iterdir()))
+        self.assertFalse((self.root / "build/conveyor/prompts/INT-TRAIN1.md").exists())
+
+    def test_held_member_not_removed_rebased_or_stale(self):
+        a = self.mem("A", 1, ["scripts/a.py"], 1, held=True)
+        b = self.mem("B", 2, ["scripts/b.py"], 2, tier="T2", approved=False)
+        self.git.fail[("git", "merge-base", "--is-ancestor", a["sha"], ORIGIN)] = (0, "")  # A's pick landed
+        with mock.patch.object(self.c, "train_stale", return_value=["f" * 40]) as stale, \
+                mock.patch.object(self.c, "rebase_member", return_value="rebase_queued") as rb:
+            ap = self.train({"train_ready": [a, b]})
+        self.assertEqual((stale.call_count, rb.call_count), (0, 0))
+        self.assertEqual(ap["train_ready"], [a, b])
+        self.assertNotIn("train_failed", ap)
+        self.assertNotIn("train_cap", ap)
+
+    def test_hostile_hold_values(self):
+        def check(v):  # only held is True / T2 with approved is False hold; a near miss boards as today
+            for m, want in ((self.mem("A", 1, ["scripts/a.py"], 1, held=v), v is True),
+                            (self.mem("A", 1, ["scripts/a.py"], 1, tier="T2", approved=v), v is False)):
+                ap = self.train({"train_ready": [m]})
+                self.assertEqual("train_open" not in ap, want)
+                self.assertEqual(ap["train_ready"], [m])
+                for p in ((self.base / "trains"), self.root / "build/conveyor/prompts"):
+                    for f in p.glob("INT-TRAIN*") if p.exists() else ():
+                        f.unlink()
+        adversarial.each(self, (*adversarial.HOSTILE_NUMBERS, "True", "false", "t2", " T2", {}, []), check)
+
+
+for _n in dir(TestChain):  # only the hold tests run here; TestChain runs on its own
+    if _n.startswith("test_"):
+        setattr(TestTrainHold, _n, None)
+
+
 if __name__ == "__main__":
     unittest.main()
