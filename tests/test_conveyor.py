@@ -10817,7 +10817,9 @@ class TestChain(AutopilotBase):
             with self.subTest(form=form):
                 self.assertTrue(conveyor.chain_findings(f"STATUS: PASS\n{form}\n"))
                 why, ap = self.review(self.CDXPICK + form + "\n")
-                self.assertEqual(why, "CDX-SRC report has a finding line")
+                # ÖN K234-1 (CDXSTATUS1C, row licence A): PASS + a MAJOR line is refused as a contradiction
+                self.assertEqual(why, "CDX-SRC status/findings contradict" if form == "F1 MAJOR: x"
+                                 else "CDX-SRC report has a finding line")
                 self.assertNotIn("chain_slices", ap)
 
     def test_a_finding_in_the_claude_review_writes_no_int_either(self):
@@ -14907,6 +14909,50 @@ class TestTrainHold(TestChain):
 for _n in dir(TestChain):  # only the hold tests run here; TestChain runs on its own
     if _n.startswith("test_"):
         setattr(TestTrainHold, _n, None)
+
+
+class TestCdxStatusContradict(TestChain):
+    """CDXSTATUS1: a CDX report whose STATUS contradicts its finding lines is refused with its own reason."""
+    HEAD = f"COMMIT: {TestChain.SHA}\nFINDINGS: 2\nCODEX RUN: rc=0 calls=1\n"
+    MINOR = "F1 MINOR: jarvis/x.py:3 - nit - fix\nF2 NIT: jarvis/x.py:4 - style\n"
+    MAJOR = "F1 MAJOR: jarvis/x.py:3 - wrong - fix\nF2 MINOR: jarvis/x.py:4 - nit\n"
+
+    def cdx(self, status, extra):
+        self.commit(("jarvis/x.py",))
+        self.report("CDX-SRC", status, extra=extra)
+        cdx = {"finished": True, "status": status, "base": self.git.main,
+               "report": str(self.root / ".claude/worktrees/wt/build/reports/CDX-SRC.md")}
+        lanes = {"CLREV-SRC": self.step_ln("CLREV-SRC"), "CDX-SRC": cdx}
+        return self.direct(lanes, done=("CLREV-SRC", "CDX-SRC"), tier="T2", files=["jarvis/x.py"])[0]
+
+    def test_pass_with_major_is_refused_as_contradiction(self):
+        self.assertEqual(self.cdx("PASS", self.HEAD + self.MAJOR), "CDX-SRC status/findings contradict")
+
+    def test_blocked_with_minor_only_is_refused_as_contradiction(self):
+        self.assertEqual(self.cdx("BLOCKED", self.HEAD + self.MINOR), "CDX-SRC status/findings contradict")
+
+    def test_pass_with_minor_only_is_accepted(self):
+        self.assertIsNone(self.cdx("PASS", self.HEAD + self.MINOR))
+
+    def test_blocked_failed_run_stays_blocked(self):
+        for run in ("CODEX RUN: rc=1 calls=1\n", "Codex hit a usage limit; resets 14:00\nCODEX RUN: rc=0 calls=1\n",
+                    "Codex did not run\n", ""):
+            with self.subTest(run=run):
+                why = self.cdx("BLOCKED", f"COMMIT: {self.SHA}\nFINDINGS: 2\n" + run + self.MINOR)
+                self.assertEqual(why, f"CDX-SRC did not PASS naming {self.SHA[:7]}")
+
+    def test_blocked_with_major_stays_blocked(self):
+        self.assertEqual(self.cdx("BLOCKED", self.HEAD + self.MAJOR), f"CDX-SRC did not PASS naming {self.SHA[:7]}")
+
+    def test_helper_cases_and_never_raises(self):
+        f = conveyor.chain_status_contradicts
+        self.assertTrue(f("STATUS: PASS\nF3 BLOCKER: x\n"))
+        self.assertFalse(f("STATUS: PASS\nFINDINGS: none\n"))
+        self.assertFalse(f("STATUS: BLOCKED\n" + self.HEAD))  # no finding line at all: no guess
+        self.assertFalse(f("STATUS: BLOCKED\n" + self.HEAD + self.MINOR + "HIGH: unlabelled\n"))  # other severity
+        self.assertFalse(f("STATUS: PASS\nSTATUS: BLOCKED\nF1 MAJOR: x\n"))  # two STATUS lines: refused elsewhere
+        adversarial.each(self, adversarial.HOSTILE_TEXT + adversarial.HOSTILE_NUMBERS + (b"x", ["x"]),
+                         lambda v: self.assertIsInstance(f(v), bool))
 
 
 if __name__ == "__main__":

@@ -1846,6 +1846,22 @@ def chain_review_pass(text):
     """CONVCHAIN1FIXD: the first non-empty line is exactly "STATUS: PASS" and no other line starts "STATUS:"."""
     return text is not None and text.lstrip().startswith("STATUS: PASS") and chain_labelled(text, "STATUS:") == ["STATUS: PASS"]
 
+def chain_status_contradicts(text):
+    """CDXSTATUS1: True when a CDX report's one STATUS line contradicts its finding lines: PASS with an
+    F<n> BLOCKER/MAJOR line, or BLOCKED whose finding lines are all F<n> MINOR/NIT (at least one) while the
+    report proves a clean Codex run. Never guesses which side is right; never raises."""
+    if not isinstance(text, str):
+        return False
+    status = chain_labelled(text, "STATUS:")
+    sev = [m.group(1) for m in AUTOFIX_F_RE.finditer(text)]  # case-sensitive, like every other severity gate
+    if status == ["STATUS: PASS"]:
+        return any(x in ("BLOCKER", "MAJOR") for x in sev)
+    if status != ["STATUS: BLOCKED"] or not chain_codex_ran(text):
+        return False  # a failed run (no clean marker, did not run, usage limit) stays BLOCKED as today
+    found = [x for x in text.splitlines() if CHAIN_FINDING_RE.match(x)]
+    return bool(found) and len(found) == len(sev) and all(x in ("MINOR", "NIT") for x in sev)
+
+
 REPORT_PIN_MAX = 1 << 20  # KONVREPORTPIN1: a review report over 1 MiB is never read whole
 
 
@@ -7406,9 +7422,12 @@ class Conveyor:
             prev = lanes.get(d)
             if not prev or not prev.get("finished") or prev.get("hold") or not self.pin_ok(d, prev):
                 return None  # not dispatched yet, still running, or its report changed after the decision
+            text = chain_report(prev) if d.startswith("CDX-") else None  # read once (CDXSTATUS1)
+            if text is not None and chain_status_contradicts(text):  # CDXSTATUS1: fail closed, never guess
+                return f"{d} status/findings contradict"
             if prev.get("status") != "PASS":
                 return f"{d} did not PASS naming {sha[:7]}"
-            text = chain_report(prev)
+            text = chain_report(prev) if text is None else text
             if not chain_review_pass(text) or (chain_labelled(text, "COMMIT:") != [f"COMMIT: {sha}"]
                                                and self.chain_short_sha(text) != sha):  # STUCKFIX1FIX F8
                 return f"{d} did not PASS naming {sha[:7]}"
