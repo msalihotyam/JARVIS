@@ -117,11 +117,11 @@ class FileKindsTest(unittest.TestCase):
 
     def test_exists(self):
         self.check(file_exp("file_exists", str(self.file)), cv.VERIFIED, "present")
-        self.check(file_exp("file_exists", self.missing), cv.NOT_VERIFIED, "missing")
+        self.check(file_exp("file_exists", self.missing), cv.UNKNOWN, "probe_error")
         self.check(file_exp("file_exists", str(self.root)), cv.NOT_VERIFIED, "not_a_file")
 
     def test_absent(self):
-        self.check(file_exp("file_absent", self.missing), cv.VERIFIED, "missing")
+        self.check(file_exp("file_absent", self.missing), cv.UNKNOWN, "probe_error")
         self.check(file_exp("file_absent", str(self.file)), cv.NOT_VERIFIED, "present")
 
     def test_size(self):
@@ -134,19 +134,19 @@ class FileKindsTest(unittest.TestCase):
         self.check({"kind": "file_size", "path": path, "max": 3}, cv.NOT_VERIFIED, "mismatch")
         self.check({"kind": "file_size", "path": path, "min": 1, "max": 9}, cv.VERIFIED, "match")
         self.check({"kind": "file_size", "path": path, "min": 5, "max": 9}, cv.NOT_VERIFIED, "mismatch")
-        self.check(file_exp("file_size", self.missing), cv.NOT_VERIFIED, "missing")
+        self.check(file_exp("file_size", self.missing), cv.UNKNOWN, "probe_error")
 
     def test_digest(self):
         path = str(self.file)
         self.check(file_exp("file_digest", path, sha256=sha(b"data")), cv.VERIFIED, "match")
         self.check(file_exp("file_digest", path, sha256=sha(b"date")), cv.NOT_VERIFIED, "mismatch")
-        self.check(file_exp("file_digest", self.missing), cv.NOT_VERIFIED, "missing")
+        self.check(file_exp("file_digest", self.missing), cv.UNKNOWN, "probe_error")
         self.check(file_exp("file_digest", str(self.root)), cv.NOT_VERIFIED, "not_a_file")
 
-    def test_missing_folder_is_missing(self):
+    def test_missing_folder_is_no_answer(self):
         deep = str(self.root / "gone" / "deeper" / "f.bin")
-        self.check(file_exp("file_absent", deep), cv.VERIFIED, "missing")
-        self.check(file_exp("file_digest", deep), cv.NOT_VERIFIED, "missing")
+        self.check(file_exp("file_absent", deep), cv.UNKNOWN, "probe_error")
+        self.check(file_exp("file_digest", deep), cv.UNKNOWN, "probe_error")
 
     def test_not_a_directory_is_missing(self):
         probes = fakes(open_file=mock.Mock(side_effect=NotADirectoryError))
@@ -658,11 +658,10 @@ class SwapRaceTest(unittest.TestCase):
         work.rename(work.with_name(work.name + ".old"))
         self.link(self.dora / "bare", work)
 
-    def convert_in_place(self, work, into):
-        """Turn the empty folder work into a junction to into, keeping the same folder object:
-        an open handle to work now names a link. Needs only FILE_WRITE_ATTRIBUTES."""
+    def reparse(self, work, code, buf):
+        """Send one reparse-point control to the folder work through a handle that has only
+        FILE_WRITE_ATTRIBUTES, as an unprivileged second process could."""
         import ctypes
-        import struct
         from ctypes import wintypes
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -673,17 +672,30 @@ class SwapRaceTest(unittest.TestCase):
                                         ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
                                         ctypes.c_void_p]  # fmt: skip
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.CreateFileW(str(work), 0x100, 0x7, None, 3, 0x02000000 | 0x00200000, None)
+        self.assertNotIn(handle, (None, ctypes.c_void_p(-1).value), ctypes.get_last_error())
+        try:
+            done = k32.DeviceIoControl(handle, code, buf, len(buf), None, 0, ctypes.byref(wintypes.DWORD()), None)
+            self.assertTrue(done, ctypes.get_last_error())
+        finally:
+            k32.CloseHandle(handle)
+
+    def convert_in_place(self, work, into):
+        """Turn the empty folder work into a junction to into, keeping the same folder object:
+        an open handle to work now names a link."""
+        import struct
+
         sub = ("\\??\\" + str(into)).encode("utf-16-le")
         data = struct.pack("<HHHH", 0, len(sub), len(sub) + 2, 0) + sub + b"\0\0" + b"\0\0"
         buf = struct.pack("<IHH", 0xA0000003, len(data), 0) + data  # IO_REPARSE_TAG_MOUNT_POINT
-        handle = k32.CreateFileW(str(work), 0x100, 0x7, None, 3, 0x02000000 | 0x00200000, None)
-        self.assertNotIn(handle, (None, ctypes.c_void_p(-1).value), ctypes.get_last_error())
         self.addCleanup(os.rmdir, str(work))  # removes the junction, never its target
-        try:
-            done = k32.DeviceIoControl(handle, 0x000900A4, buf, len(buf), None, 0, ctypes.byref(wintypes.DWORD()), None)
-            self.assertTrue(done, ctypes.get_last_error())  # FSCTL_SET_REPARSE_POINT
-        finally:
-            k32.CloseHandle(handle)
+        self.reparse(work, 0x000900A4, buf)  # FSCTL_SET_REPARSE_POINT
+
+    def revert_in_place(self, work):
+        """Turn the junction work back into the plain empty folder it was."""
+        import struct
+
+        self.reparse(work, 0x000900AC, struct.pack("<IHH", 0xA0000003, 0, 0))  # FSCTL_DELETE_REPARSE_POINT
 
     def convert_held_into_dora(self, work):
         self.convert_in_place(work, self.dora)
@@ -765,11 +777,62 @@ class SwapRaceTest(unittest.TestCase):
                 result = self.race(kind, self.convert_held_into_bare, during="leaf", file=False, gap=True)
                 self.assertEqual(result, (PROBE_ERROR, 0))
 
+    def toggle_around_the_no_answer(self, kind, into):
+        """The held empty work folder is made a junction to into right after the leaf lookup in
+        it found nothing, and made plain again before anything else looks at it, or after verify.
+        Returns the answer, the reads and every open by path made while it was a junction."""
+        work = self.root / f"toggle-{into.name}-{kind}"
+        work.mkdir()
+        events, by_path = [], []
+        opened, still = cv._Opened, cv._still_a_folder
+
+        def revert():
+            if events == ["convert"]:
+                self.revert_in_place(work)
+                events.append("revert")
+
+        def watched_open(path, flags, holds=None):
+            if holds is None and events == ["convert"]:
+                by_path.append(path)
+            try:
+                return opened(path, flags, holds)
+            except FileNotFoundError:
+                if holds is not None and not events:
+                    self.convert_in_place(work, into)
+                    events.append("convert")  # a convert that raised would read as a refusal
+                raise
+
+        def still_a_folder(held):
+            revert()
+            return still(held)
+
+        fields = {"file_size": {"size": len(SECRET)}, "file_digest": {"sha256": sha(SECRET)}}.get(kind, {})
+        exp = {"kind": kind, "path": str(work / "f.bin"), **fields}
+        try:
+            with (
+                mock.patch("os.read", wraps=os.read) as read,
+                mock.patch.object(cv, "_Opened", watched_open),
+                mock.patch.object(cv, "_still_a_folder", still_a_folder),
+            ):
+                result = cv.verify(exp, cv.real_probes(self.in_dora))
+        finally:
+            revert()
+        self.assertEqual(events, ["convert", "revert"])
+        return result, read.call_count, by_path
+
+    def test_held_folder_made_a_junction_only_around_the_no_answer_gives_the_same_bytes(self):
+        for kind in FILE_KINDS:
+            with self.subTest(kind=kind):
+                present = self.toggle_around_the_no_answer(kind, self.dora)
+                absent = self.toggle_around_the_no_answer(kind, self.dora / "bare")
+                self.assertEqual(repr(present), repr(absent))
+                self.assertEqual(present, (PROBE_ERROR, 0, []))
+
     def test_a_name_outside_the_bmp_is_looked_up_whole(self):
         (self.root / "\U0001f600\U0001f600.bin").write_bytes(SECRET)
         real = cv.real_probes(self.in_dora)
         # counted in code points the first lookup would ask for "..b" and the second for the file
-        for name, want in (("\U0001f600\U0001f600.bin", "present"), ("\U0001f600\U0001f600.binzz", "missing")):
+        for name, want in (("\U0001f600\U0001f600.bin", "present"), ("\U0001f600\U0001f600.binzz", "probe_error")):
             with self.subTest(name=name):
                 exp = {"kind": "file_exists", "path": str(self.root / name)}
                 self.assertEqual(cv.verify(exp, real).reason, want)
@@ -781,6 +844,20 @@ class SwapRaceTest(unittest.TestCase):
     def test_a_target_with_no_name_below_its_folder_is_not_opened(self):
         with self.assertRaisesRegex(OSError, "no single name"):
             cv._win_open_file(str(self.root) + "\\")
+
+    def test_nothing_found_is_one_fixed_os_error_never_file_not_found(self):
+        # a FileNotFoundError reaching verify would read as "missing"
+        for path in (self.root / "none.bin", self.root / "gone" / "f.bin", self.dora / "f.bin" / "f.bin"):
+            with self.subTest(path=path), self.assertRaisesRegex(OSError, "nothing found") as caught:
+                cv._win_open_file(str(path))
+            self.assertNotIsInstance(caught.exception, (FileNotFoundError, NotADirectoryError))
+
+    def test_a_folder_that_is_a_junction_is_not_held(self):
+        work = self.root / "via"
+        work.mkdir()
+        self.convert_in_place(work, self.dora)
+        with self.assertRaisesRegex(OSError, "not where the path says"):
+            cv._win_open_file(str(work / "f.bin"))
 
     def test_path_on_a_missing_drive_is_a_probe_error(self):
         free = [d for d in "ZYXWVUTSRQPONMLKJIHGFED" if not os.path.exists(f"{d}:\\")]

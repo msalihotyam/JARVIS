@@ -6,7 +6,8 @@ is never an input. Read-only and pure: every probe is injected, nothing is
 written, no process is started, no network. A probe error is "unknown", never
 "verified". A path inside a Dora scope is never resolved or read: every answer
 comes from one opened handle whose own final path is checked first, so a link
-or junction swapped in after the path checks is refused, never followed.
+or junction swapped in after the path checks is refused, never followed. A real
+file that is not found is "unknown", never "missing": no second open asks why.
 """
 
 import ctypes
@@ -491,58 +492,39 @@ if sys.platform == "win32":
             self.close()
 
     def _win_open_file(target):
-        """Open target read-only without following a link at its end, while holding the nearest
-        existing folder above it after checking that folder's final path is the one target names.
-        A held folder and its parents can be neither renamed nor swapped for a junction, so what
-        opens, or a gap found, is really at target."""
-        child = target
-        while True:
-            folder = os.path.dirname(child)
-            if folder == child:
-                raise OSError("no existing folder above the path")
-            try:
-                held = _Opened(folder, _BACKUP)
-                break
-            except (FileNotFoundError, NotADirectoryError):
-                child = folder
+        """Open target read-only without following a link at its end, while holding its folder
+        after checking that folder's final path is the one target names. A held folder can be
+        neither renamed nor swapped for a junction, so what opens is really at target. Nothing
+        found is never "missing": it is one fixed refusal, and no second open by path asks why,
+        since a held empty folder can be a junction into Dora for that moment."""
+        folder = os.path.dirname(target)
+        name = target[len(folder) :].lstrip("\\/")
+        if not name or "\\" in name or "/" in name:
+            raise OSError("no single name below the held folder")
         try:
-            if os.path.normcase(held.final_path()) != os.path.normcase(folder):
-                raise OSError("the folder is not where the path says")
-            name = child[len(folder) :].lstrip("\\/")
-            if not name or "\\" in name or "/" in name:
-                raise OSError("no single name below the held folder")
+            held = _Opened(folder, _BACKUP)
             try:
-                leaf = _Opened(name, _BACKUP | _NO_FOLLOW, held)  # a gap here is a real absence
-            except FileNotFoundError:
-                _no_device(child)
-                _still_a_folder(held)
+                if os.path.normcase(held.final_path()) != os.path.normcase(folder):
+                    raise OSError("the folder is not where the path says")
+                leaf = _Opened(name, _BACKUP | _NO_FOLLOW, held)
+            except BaseException:
+                held.close()
                 raise
-        except BaseException:
-            held.close()
-            raise
-        try:
-            _still_a_folder(held)
-            if child != target:
-                raise OSError("a missing folder appeared")
-            if leaf.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise OSError("the path ends in a link or a cloud placeholder")
-        except BaseException:
-            leaf.close()
-            raise
+            try:
+                _still_a_folder(held)
+                if leaf.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise OSError("the path ends in a link or a cloud placeholder")
+            except BaseException:
+                leaf.close()
+                raise
+        except (FileNotFoundError, NotADirectoryError):
+            raise OSError("nothing found there, and that is no answer") from None
         return leaf
 
     def _still_a_folder(held):
         # an empty held folder can still be turned into a junction in place; then no answer counts
         if held.stat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise OSError("the held folder became a link")
-
-    def _no_device(path):
-        # Win32 can name a device ("NUL", "COM1") where the folder lookup saw no file; that gap is no answer
-        try:
-            _Opened(path, _BACKUP | _NO_FOLLOW).close()
-        except FileNotFoundError:
-            return
-        raise OSError("the path names something the folder lookup does not")
 
     def _win_processes(limit):
         """Image names from one Toolhelp snapshot, at most limit of them."""
