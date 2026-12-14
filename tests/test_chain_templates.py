@@ -227,5 +227,32 @@ class CdxFlagsTests(unittest.TestCase):
                 self.assertEqual(pairs.count(name), 1)
 
 
+class CdxVerdictRuleTests(unittest.TestCase):
+    """CDXSTATUS1: MINOR-only is PASS; the verdict rule and the severity floor sit once, after OUTPUT."""
+    RULE = ("VERDICT RULE: STATUS follows only the verified severities and the run state. STATUS: BLOCKED only when "
+            "at least one finding line is BLOCKER or MAJOR after your own verification, or when Codex did not run, "
+            "hit a usage limit or exited non-zero; otherwise (no findings, or MINOR / NIT only) STATUS: PASS, with "
+            "every MINOR line kept in the report.")
+    SEVERITY = ("A finding that affects security, signing, or the correctness of an acceptance/KPI computation is "
+                "never MINOR; it is at least MAJOR.")
+
+    def setUp(self):
+        self.text = (TEMPLATES / "CDX.md").read_text(encoding="utf-8")
+
+    def test_rule_and_severity_once(self):
+        self.assertEqual(self.text.count(self.RULE), 1)
+        self.assertEqual(self.text.count(self.SEVERITY), 1)
+        self.assertIn(self.RULE + " " + self.SEVERITY, conveyor.fill(self.text, **SAMPLE).splitlines())
+
+    def test_rule_line_sits_between_output_and_report_write(self):
+        lines = self.text.splitlines()
+        at = lines.index(self.RULE + " " + self.SEVERITY)
+        self.assertTrue(lines[at - 1].startswith("OUTPUT: <report> = build/reports/{ID}.md."))
+        self.assertEqual(lines[at + 1], BLOCK)
+
+    def test_fix_slice_rule_stays(self):
+        self.assertIn("PASS = no real blocker or major; else BLOCKED + one fix slice.", self.text)
+
+
 if __name__ == "__main__":
     unittest.main()
