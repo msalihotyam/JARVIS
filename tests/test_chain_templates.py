@@ -218,6 +218,14 @@ class CdxFlagsTests(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.assertEqual(self.line.count(f" {flag} "), 1)
 
+    def test_cdxfeat2_disables_0_177_4_default_on_features_and_keeps_old(self):
+        new = ("daemon_updates", "daemon_auto_start", "model_catalog_lookup", "pets", "pets_creation",
+               "in_app_local_automation", "browser_annotation_api")
+        pairs = [self.argv[i + 1] for i, a in enumerate(self.argv) if a == "--disable"]
+        for name in (*new, *sorted(self.BEFORE | {"view_image"})):
+            with self.subTest(feature=name):
+                self.assertEqual(pairs.count(name), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

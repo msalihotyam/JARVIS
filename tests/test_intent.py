@@ -1559,6 +1559,24 @@ class CodexProviderTests(IntentTestCase):
         self.assertEqual(codex.NO_CONSOLE_WINDOW, kwargs["creationflags"])                # no console flash
         self.assertEqual(0, self.execute_calls())
 
+    def test_cdxfeat2_disables_0_177_4_default_on_features_once_each(self) -> None:
+        import jarvis.codex as codex
+        previous = ("shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access",
+                    "computer_use", "image_generation", "multi_agent", "view_image", "hooks", "plugins", "memories", "goals",
+                    "sleep_tool", "skill_search", "tool_suggest", "in_app_browser", "code_mode_host", "workspace_dependencies",
+                    "shell_snapshot", "remote_plugin", "skill_mcp_dependency_install", "tool_call_mcp_elicitation",
+                    "guardian_approval")
+        new = ("daemon_updates", "daemon_auto_start", "model_catalog_lookup", "pets", "pets_creation",
+               "in_app_local_automation", "browser_annotation_api")
+        self.assertEqual(previous, codex.CODEX_DISABLED_FEATURES[:len(previous)])
+        self.assertEqual(set(new), set(codex.CODEX_DISABLED_FEATURES[len(previous):]))
+        _, argv = self.run_stream([{"type": "item.completed", "item": {"type": "agent_message", "text": chat_proposal("merhaba")}},
+                                   {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}])
+        disabled = [argv[i + 1] for i, a in enumerate(argv) if a == "--disable"]
+        for name in (*previous, *new):
+            with self.subTest(feature=name):
+                self.assertEqual(1, disabled.count(name))
+
     SOL = {**STATE, "models": [{"id": "gpt-5.6-sol", "name": "GPT-5.6-Sol", "efforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
                                 "default_effort": "low"}]}
 

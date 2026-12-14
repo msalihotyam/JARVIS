@@ -58,12 +58,14 @@ CODEX_EFFORT_VALUES = ("low", "medium", "high", "xhigh", "max", "ultra")
 CODEX_MODEL_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 #: Every feature that can put a tool, an app, a plugin, memory or a hook in
 #: front of the model. Disabled on every call.
+#: 0.177.4 default-on: daemon_updates, daemon_auto_start, model_catalog_lookup, pets, pets_creation, in_app_local_automation, browser_annotation_api.
 CODEX_DISABLED_FEATURES = (
     "shell_tool", "unified_exec", "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access",
     "computer_use", "image_generation", "multi_agent", "view_image", "hooks", "plugins", "memories", "goals",
     "sleep_tool", "skill_search", "tool_suggest", "in_app_browser", "code_mode_host", "workspace_dependencies",
     "shell_snapshot", "remote_plugin", "skill_mcp_dependency_install", "tool_call_mcp_elicitation",
-    "guardian_approval",
+    "guardian_approval", "daemon_updates", "daemon_auto_start", "model_catalog_lookup", "pets", "pets_creation",
+    "in_app_local_automation", "browser_annotation_api",
 )
 CODEX_NO_MEMORIES = ("--disable", "memories")
 #: The catalog tool mode under which EVERY tool goes through the code-mode host.
