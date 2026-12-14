@@ -4,6 +4,7 @@ Usage: python -m dev.stt_bench.run --audio DIR --engines faster-whisper:<model-d
 """
 
 import argparse
+import csv
 import gc
 import math
 import os
@@ -11,6 +12,7 @@ import re
 import statistics
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,7 +99,29 @@ def _row(name, status, results=(), peak=None):
             statistics.median(seconds) if seconds else None, _p90(seconds), *counts, peak)
 
 
-def _run_one(name, factory, phrases, audio_dir, csv, corrector):
+def _recording(engine, texts):
+    """An engine view that keeps each timed transcript by phrase id (the warm-up uses the engine itself)."""
+    def transcribe(audio_path, terms):
+        transcript, seconds = engine.transcribe(audio_path, terms)
+        texts[audio_path.stem] = transcript
+        return transcript, seconds
+    return types.SimpleNamespace(transcribe=transcribe)
+
+
+def _add_text(scratch, texts, corrected):
+    """Append the engine's raw text and the corrected text to every csv row; empty when the phrase was not ok."""
+    with open(scratch, encoding="utf-8", newline="") as written:
+        rows = list(csv.reader(written))
+    rows[0] += ["hypothesis", "corrected"]
+    for row in rows[1:]:
+        text = texts.get(row[0])
+        row += ["", ""] if text is None else [text, corrected.get(text, "")]
+    # a lone surrogate from an engine cannot be UTF-8: it is written escaped instead of costing the file
+    with open(scratch, "w", encoding="utf-8", errors="backslashreplace", newline="") as output:
+        csv.writer(output, lineterminator="\n").writerows(rows)
+
+
+def _run_one(name, factory, phrases, audio_dir, csv_path, corrector):
     wavs = [audio_dir / f"{phrase.id}.wav" for phrase in phrases]
     if not any(wav.is_file() for wav in wavs):
         return _row(name, "missing")[:7] + (0, len(phrases), 0, None)  # no audio: never load the model
@@ -117,16 +141,23 @@ def _run_one(name, factory, phrases, audio_dir, csv, corrector):
             pass
         # bench writes into a private folder; the name is confined only at the move, and os.replace never
         # follows a link at the destination, so one planted while transcription runs is not written through.
-        home = _confine(csv).parent  # the folder links again: the model load may have taken long enough to swap them
+        home = _confine(csv_path).parent  # the folder links again: the model load may have taken long enough to swap them
         with tempfile.TemporaryDirectory(dir=OUT_DIR, ignore_cleanup_errors=True) as private:
             scratch = Path(private) / "out.csv"
             _check_private(Path(private), home)  # nothing is created until the fresh folder is known to be ours
             # created exclusively and held open (no delete sharing on Windows), so the name cannot be swapped for a link
             with open(scratch, "x", encoding="utf-8"):
                 _check_private(Path(private), home)  # held open from here, the folders on its path cannot be renamed
-                results = bench.run_benchmark(engine, phrases, audio_dir, scratch, corrector=corrector)
+                texts, corrected = {}, {}
+
+                def correct(text):
+                    corrected[text] = fixed = corrector(text)
+                    return fixed
+
+                results = bench.run_benchmark(_recording(engine, texts), phrases, audio_dir, scratch, corrector=correct)
+                _add_text(scratch, texts, corrected)
             try:
-                os.replace(scratch, _confine(csv))
+                os.replace(scratch, _confine(csv_path))
                 status = "ok"
             except OSError:  # read-only or held open: the scores stay, the next engine and the table still run
                 status = "csv failed"

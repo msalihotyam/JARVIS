@@ -1,5 +1,6 @@
 import ast
 import builtins
+import csv
 import importlib.abc
 import importlib.util
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dev.stt_bench import bench, engines, run
-from tests.adversarial import HOSTILE_PATH_PARTS, each
+from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 ENGINE_LIBRARIES = {"faster_whisper", "ctranslate2", "torch", "whisper", "transformers"}
 
@@ -114,6 +115,73 @@ class AcceptanceTest(Base):
             code = run.main(["--audio", str(self.audio), "--engines", "absent", "--out", str(self.out_dir / "c.md")])
         self.assertEqual(code, 0)
         self.assertIn("| absent | not installed |", (self.out_dir / "c.md").read_text(encoding="utf-8"))
+
+
+class SaysEngine:
+    def __init__(self, text):
+        self.text = text
+
+    def transcribe(self, audio_path, hint):
+        return self.text, 0.1
+
+
+def fix_carvis(text):
+    return text.replace("carvis", "JARVIS")
+
+
+GOLDEN_TABLE = (  # written by the base commit (before the text columns) for the same inputs
+    b"| engine | status | WER | terms | terms+glossary | median s | p90 s | ok | missing | failed | peak GPU MB |\n"
+    b"|---|---|---|---|---|---|---|---|---|---|---|\n"
+    b"| a | ok | 0.083 | 0.500 | 1.000 | 0.200 | 0.300 | 2 | 27 | 1 | 512.000 |\n"
+    b"| b | ok | 0.083 | 0.500 | 1.000 | 0.200 | 0.300 | 2 | 27 | 1 | - |\n"
+)
+
+
+class TextColumnsTest(Base):
+    def read_csv(self, name):
+        with open(self.out_dir / name, encoding="utf-8", newline="") as file:
+            return list(csv.reader(file))
+
+    def test_csv_records_hypothesis_and_corrected_text(self):
+        for name in ("01", "02", "03"):
+            (self.audio / f"{name}.wav").touch()
+        run.run(self.audio, ["a"], self.out_dir / "t.md", factory=self.factory, corrector=fix_carvis)
+        rows = self.read_csv("t-1.csv")
+        self.assertEqual(rows[0], ["phrase_id", "status", "word_error_rate", "term_hit_rate",
+                                   "corrected_term_hit_rate", "seconds", "hypothesis", "corrected"])
+        self.assertEqual(len(rows), 31)
+        by_id = {row[0]: row for row in rows[1:]}
+        references = {phrase.id: phrase.reference for phrase in bench.load_phrases()}
+        self.assertIn("JARVIS", references["01"])
+        self.assertEqual(by_id["01"][1:2] + by_id["01"][6:],
+                         ["ok", references["01"].replace("JARVIS", "carvis"), references["01"]])
+        self.assertEqual(by_id["03"][6:], [references["03"], references["03"]])
+        self.assertEqual(by_id["02"][1:], ["failed", "", "", "", "", "", ""])  # no text for a failed phrase
+        self.assertEqual(by_id["04"][1:], ["missing", "", "", "", "", "", ""])
+        self.assertNotIn("warm", (self.out_dir / "t-1.csv").read_text(encoding="utf-8"))  # warm-up text is not kept
+
+    def test_hostile_hypothesis_round_trips_through_csv_reader(self):
+        (self.audio / "01.wav").touch()
+        texts = ['a, "b"\nc', 'say "hi", then\r\nstop', ",", '"', "\n", "", *HOSTILE_TEXT]
+
+        def check(text):
+            table = run.run(self.audio, ["s"], self.out_dir / "h.md", factory=lambda name: SaysEngine(text),
+                            corrector=lambda raw: raw + "|fixed")
+            self.assertTrue(table.splitlines()[2].startswith("| s | ok |"))
+            rows = self.read_csv("h-1.csv")
+            self.assertEqual(len(rows), 31)
+            written = text.encode("utf-8", "backslashreplace").decode("utf-8")  # only a lone surrogate changes
+            self.assertEqual(rows[1][:2] + rows[1][6:], ["01", "ok", written, written + "|fixed"])
+            self.assertEqual([row[1] for row in rows[2:]], ["missing"] * 29)
+
+        each(self, texts, check)
+
+    def test_markdown_table_bytes_unchanged(self):
+        for name in ("01", "02", "03"):
+            (self.audio / f"{name}.wav").touch()
+        table = run.run(self.audio, ["a", "b"], self.out_dir / "g.md", factory=self.factory, corrector=fix_carvis)
+        self.assertEqual(table.encode("utf-8"), GOLDEN_TABLE)
+        self.assertEqual((self.out_dir / "g.md").read_bytes(), GOLDEN_TABLE)
 
 
 class FakeWhisperModel:
