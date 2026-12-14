@@ -7,6 +7,7 @@ Everything the children write goes under a TemporaryDirectory.
 """
 import io
 import os
+import re
 import tempfile
 import unittest
 import venv
@@ -73,12 +74,19 @@ def wav_shape(data):
         return w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
 
 
+# Another module's transient tmp folder: parallel modules' TemporaryDirectory(dir=tests/fixtures) (as test_n1_guard _TRANSIENT).
+_TRANSIENT = re.compile(r"tmp[a-z0-9_]{8}")
+_FIXTURES = os.path.join("tests", "fixtures")
+
+
 def snapshot(root):
-    """{relpath: (size, mtime_ns)} of the tree, without .git/, build/ and __pycache__ dirs."""
+    """{relpath: (size, mtime_ns)} of the tree, without .git/, build/, __pycache__ and tests/fixtures/tmp???????? dirs."""
     out = {}
     for top, dirs, files in os.walk(root):
         at_top = os.path.samefile(top, root)
-        dirs[:] = [d for d in dirs if d != "__pycache__" and not (at_top and d in (".git", "build"))]
+        at_fixtures = os.path.relpath(top, root) == _FIXTURES
+        dirs[:] = [d for d in dirs if d != "__pycache__" and not (at_top and d in (".git", "build"))
+                   and not (at_fixtures and _TRANSIENT.fullmatch(d))]
         for name in files:
             path = os.path.join(top, name)
             try:
@@ -241,6 +249,57 @@ class CanaryTests(unittest.TestCase):
         stt.engine.close()
         tts.engine.close()
         self.assertEqual(snapshot(REPO), before)
+
+
+class SnapshotTests(unittest.TestCase):
+    """CANARYTRANS1: the snapshot skips only a direct tests/fixtures/tmp???????? directory."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def put(self, rel, data=b"x"):
+        path = os.path.join(self.root, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "ab") as fh:
+            fh.write(data)
+        return os.path.join(*rel.split("/"))
+
+    def test_fixtures_tmp_dir_created_or_grown_is_ignored(self):
+        self.put("tests/fixtures/keep.txt")
+        before = snapshot(self.root)
+        self.put("tests/fixtures/tmpabc12345/x.jsonl")
+        self.assertEqual(snapshot(self.root), before)
+        self.put("tests/fixtures/tmpabc12345/x.jsonl", b"grown")
+        self.put("tests/fixtures/tmpabc12345/build/pano/board.json")
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_fixtures_tmp_name_as_file_is_snapshotted(self):
+        rel = self.put("tests/fixtures/tmpabc12345")
+        self.assertIn(rel, snapshot(self.root))
+
+    def test_other_tmp_shapes_and_places_are_snapshotted(self):
+        cases = ("tests/fixtures/tmpABC12345/x.jsonl", "tests/fixtures/tmpabc1234/x.jsonl",
+                 "tests/fixtures/tmpabc123456/x.jsonl", "tests/fixtures/sub/tmpabc12345/x.jsonl",
+                 "jarvis/tmpabc12345/x.jsonl", "tests/tmpabc12345/x.jsonl", "tmpabc12345/x.jsonl")
+
+        def check(rel):
+            self.assertIn(self.put(rel), snapshot(self.root))
+
+        each(self, cases, check)
+
+    def test_normal_fixture_file_is_snapshotted_and_change_seen(self):
+        rel = self.put("tests/fixtures/data.json")
+        before = snapshot(self.root)
+        self.assertIn(rel, before)
+        self.put("tests/fixtures/data.json", b"more")
+        self.assertNotEqual(snapshot(self.root), before)
+
+    def test_real_repo_write_outside_build_still_detected(self):
+        before = snapshot(self.root)
+        self.put("jarvis/stray.txt")
+        self.assertNotEqual(snapshot(self.root), before)
 
 
 if __name__ == "__main__":
