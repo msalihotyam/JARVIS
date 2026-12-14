@@ -16,6 +16,10 @@ Building a venv takes two steps. Lanes never do either step.
    - The file must be ASCII. Every requirement is `name==version` with at least one `--hash=sha256:`.
    - Index, URL, `-r`, `-e` and marker lines are refused.
 
+   **STT venv pins (Salih, 14 Dec 2026).** Salih changed `build/stt_venv` by hand on the Predator (13-14 Dec 2026). A rebuilt venv needs the same pins:
+   - `av<17` (installed 16.1.0). av 19 removed the `metadata_errors` argument of `av.open` that faster-whisper passes, so with av 19 every transcription fails with a TypeError. The `stt.in` for pip-compile must carry `av<17`.
+   - Windows GPU: ctranslate2 needs the cuBLAS 12 and cuDNN 9 DLLs (error seen: `Library cublas64_12.dll is not found`). Installed into the venv: `nvidia-cublas-cu12` and `nvidia-cudnn-cu12==9.*`. Their bin folders (`Lib\site-packages\nvidia\cublas\bin` and `Lib\site-packages\nvidia\cudnn\bin`) must be on PATH for the process; today this is set per session. Open: making the worker add them itself is a later code slice.
+
 2. **Setup (by hand on the Predator, Salih or ESKİ).** Run:
 
    ```
