@@ -22,6 +22,19 @@ class TalkGlossaryTests(unittest.TestCase):
             ("N6, N6!", [Replacement("en altı", "N6"), Replacement("EN ALTI", "N6")]),
         )
 
+    def test_misheard_jarvis_in_any_case_becomes_jarvis_as_a_whole_word_only(self):
+        glossary = Glossary.load()
+        for heard in ("şarvis", "Şarvis", "ŞARVIS", "ŞARVİS", "jarvis", "Jarvis", "JARVİS", "carvis", "Carvis", "CARVIS"):
+            with self.subTest(heard=heard):
+                self.assertEqual(glossary.correct(f"{heard} ile başla"), ("JARVIS ile başla", [Replacement(heard, "JARVIS")]))
+        # The tokenizer splits at the apostrophe, so a suffix after it stays (existing rule).
+        self.assertEqual(glossary.correct("Şarvis'le konuş"), ("JARVIS'le konuş", [Replacement("Şarvis", "JARVIS")]))
+        for text in ("şarvisler geldi", "jarvisi aç", "JARVIS ile", "carvisçi", "aşarvis"):
+            with self.subTest(text=text):
+                self.assertEqual(glossary.correct(text), (text, []))
+        # A file without a JARVIS row gets no built-in row.
+        self.assertEqual(self.load_rows([{"canonical": "N6", "aliases": []}]).correct("şarvis"), ("şarvis", []))
+
     def test_alias_inside_longer_word_is_preserved(self):
         glossary = Glossary.load()
         self.assertEqual(glossary.correct("ben altın ve en altın"), ("ben altın ve en altın", []))

@@ -4,7 +4,8 @@ from pathlib import Path
 from unittest.mock import patch
 from unicodedata import normalize
 
-from dev.stt_bench import bench
+from dev.stt_bench import bench, run
+from jarvis.talk_glossary import Glossary
 
 
 class FakeEngine:
@@ -58,6 +59,33 @@ class SttBenchTests(unittest.TestCase):
         self.assertEqual(first, second.read_bytes())
         self.assertIn(b"01,ok,0.3333333333333333,0.0,1.0,0.25", first)
         self.assertEqual(engine.calls, [("01.wav", ("JARVIS",))] * 3)
+
+    def test_default_glossary_corrector_on_the_run_path_lifts_misheard_jarvis(self):
+        # Invented text fixtures in the shape the models emitted; no audio is decoded.
+        heard = {
+            "01": ("Kahvemi alıp JARVIS ile güne başladım.", "kahvemi alıp şarvis ile güne başladım"),
+            "02": ("JARVIS'le kuyruğu aç.", "ŞARVIS'le kuyruğu aç"),
+            "03": ("Bugün JARVIS raporu hazır.", "bugün Şarvis raporu hazır"),
+            "04": ("JARVIS ile kahve içtim.", "jarvis ile kahve içtim"),
+        }
+        phrases = [bench.Phrase(key, reference, ("JARVIS",)) for key, (reference, _) in heard.items()]
+        engine = FakeEngine({f"{key}.wav": (text, 0.1) for key, (_, text) in heard.items()})
+        for key in heard:
+            (self.folder / f"{key}.wav").touch()
+        out_dir = self.folder / "build" / "stt_bench"
+        with patch.object(run, "OUT_DIR", out_dir), patch.object(bench, "load_phrases", return_value=phrases), patch(
+            "socket.socket", side_effect=AssertionError("network")
+        ):
+            table = run.run(self.folder, ["fake"], out_dir / "t.md", factory=lambda name: engine)
+        # run.run built its own corrector (Glossary.load); terms 1/4 raw (jarvis), 4/4 after the glossary.
+        cells = table.splitlines()[2].split(" | ")
+        self.assertEqual((cells[1], cells[3], cells[4]), ("ok", "0.250", "1.000"))
+        glossary = Glossary.load()
+        for reference, text in heard.values():
+            with self.subTest(text=text):
+                corrected = glossary.correct(text)[0]
+                self.assertLessEqual(bench.word_error_rate(reference, corrected), bench.word_error_rate(reference, text))
+                self.assertEqual(bench.term_hit_rate(corrected, ("JARVIS",)), 1.0)
 
     def test_missing_and_failed_rows_continue_to_empty_transcript(self):
         phrases = [bench.Phrase(key, "Kuyruğu aç", ("kuyruğu",))

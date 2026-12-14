@@ -20,6 +20,9 @@ _JOINERS = "".join(map(re.escape, sorted(_JOINER_CHARS)))
 _WORD = rf"\w[\w{_JOINERS}]*"
 _TOKEN = re.compile(rf"{_WORD}|\s+|[^\w\s]")
 _TURKISH_I = str.maketrans({"I": "ı", "İ": "i"})
+# Mishearings of the name that the STT bench saw, merged into a loaded row with this canonical.
+# Each spelling covers every case. "şarvıs" covers "ŞARVIS" because I folds to ı.
+_BUILTIN_ALIASES = {"JARVIS": ("şarvis", "şarvıs", "jarvis", "carvis", "carvıs")}
 
 
 def _dotted_i(token: str) -> str:
@@ -144,6 +147,7 @@ class Glossary:
                 or ("note" in row and not isinstance(note, str))
             ):
                 raise ValueError(f"invalid glossary row {index}")
+            aliases += [alias for alias in _BUILTIN_ALIASES.get(canonical, ()) if alias not in aliases]
             rows.append(GlossaryRow(canonical, tuple(aliases), note))
         return cls(tuple(rows))
 
