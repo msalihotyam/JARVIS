@@ -283,6 +283,47 @@ class N6AcceptRunLogTests(_Root):
         self.assertIn("exit_not_measurable=1", total)
         self.assertIn("passes_unreadable=1", total)
 
+    def test_conflicting_exits_for_one_run_are_unreadable_never_last_wins(self):
+        # CDX-N6ACCEPT2-C2 F8: exit 1 rotated + exit 0 live was read as exit0=100.0%.
+        self.notes(note("L1", "pass"))
+        self.passes(pass_line(RUN_A), exit_line(RUN_A, 1), name="passes.1.jsonl")
+        self.passes(exit_line(RUN_A, 0),  # across files
+                    pass_line(RUN_B), exit_line(RUN_B, 0), exit_line(RUN_B, 0),  # same exit twice: one run
+                    pass_line(RUN_C), exit_line(RUN_C, 0), exit_line(RUN_C, 1), exit_line(RUN_C, 0))  # same file
+        _, total = self.rows()
+        self.assertIn("exit0=100.0% runs=1", total)
+        self.assertIn("exit_not_measurable=2", total)
+        self.assertIn("passes_unreadable=3", total)
+
+    def test_non_json_constants_are_unreadable(self):
+        # CDX-N6ACCEPT2-C2 F10: json.loads accepted NaN / Infinity / -Infinity.
+        lines = [b'{"at": "x", "run": "' + r.encode() + b'", "exit": 0, "pad": ' + c + b'}'
+                 for r, c in ((RUN_A, b"NaN"), (RUN_B, b"Infinity"), (RUN_C, b"-Infinity"))]
+        self.passes(*lines)
+        self.notes(note("L1", "pass"), b'{"at": "x", "text": "L2 agree: conveyor pass (r); n6 pass (w)", "n": NaN}')
+        rows, total = self.rows()
+        self.assertNotIn("L2", rows)
+        self.assertIn("count=1 unreadable=1", total)
+        self.assertIn("exit0=- runs=0", total)
+        self.assertIn("passes_unreadable=3", total)
+
+    def test_pass_line_cap_boundary_counts_bytes_not_characters(self):
+        # CDX-N6ACCEPT2-C2 F12: an otherwise valid exit record isolates the PASS_LINE_MAX guard.
+        def padded(run, size):
+            raw = json.dumps({"at": "x", "run": run, "exit": 0, "pad": ""}).encode()
+            k = size - len(raw)
+            return json.dumps({"at": "x", "run": run, "exit": 0, "pad": "é" * (k // 2) + "x" * (k % 2)},
+                              ensure_ascii=False).encode()
+
+        at, over = padded(RUN_A, acc.PASS_LINE_MAX), padded(RUN_B, acc.PASS_LINE_MAX + 1)
+        self.assertEqual((len(at), len(over)), (acc.PASS_LINE_MAX, acc.PASS_LINE_MAX + 1))
+        self.assertLess(len(over.decode()), acc.PASS_LINE_MAX)  # under the cap in characters
+        self.notes(note("L1", "pass"))
+        self.passes(at, over)
+        _, total = self.rows()
+        self.assertIn("exit0=100.0% runs=1", total)
+        self.assertIn("passes_unreadable=1", total)
+
     def test_over_cap_passes_are_refused_nonzero(self):
         self.notes(note("L1", "pass"))
         self.passes(pass_line(RUN_A), exit_line(RUN_A, 0))
@@ -408,6 +449,47 @@ class N6AcceptLinkTests(_Root):
         with mock.patch.object(acc.os, "fstat", lambda fd: os.stat_result((0,) * 10)):
             self.assertIsInstance(acc.build(self.root), acc.Refused)
         self.assertIs(os.fstat, real)
+
+    def test_swapped_input_is_refused_before_any_read(self):
+        # CDX-N6ACCEPT2-C2 F2: the swapped target was read (cap+1 bytes) before the identity check.
+        reads, real_open = [], builtins.open
+
+        class Spy:
+            def __init__(self, f):
+                self.f = f
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def fileno(self):
+                return self.f.fileno()
+
+            def read(self, n):
+                reads.append(n)
+                return self.f.read(n)
+
+        notes = self.root / "build" / "n6" / "notes.jsonl"
+        with mock.patch.object(acc, "_plain", return_value=os.lstat(self.db)), \
+                mock.patch.object(acc, "open", create=True, side_effect=lambda *a, **k: Spy(real_open(*a, **k))):
+            self.assertIsInstance(acc._read_capped(self.root, notes, 1 << 20), acc.Refused)
+            self.assertIsInstance(acc.build(self.root), acc.Refused)
+        self.assertEqual(reads, [])
+
+    def test_link_appearing_after_out_create_writes_nothing(self):
+        # CDX-N6ACCEPT2-C2 F1: a swap between the pre-check and the "x" create went unnoticed.
+        accept, real = self.root / "build" / "n6" / "accept", acc._plain
+        for after in (acc.Refused("accept: a link"), os.lstat(self.db)):  # link appeared / other file
+            def walk(root, path, after=after):
+                return after if path.name == "t.md" and path.exists() else real(root, path)
+
+            with mock.patch.object(acc, "_plain", walk), mock.patch.object(acc.os, "unlink") as unlink:
+                self.assertIn("nothing written", self.refused("--out", "build/n6/accept/t.md"))
+            unlink.assert_not_called()  # review H1: no path-based delete, the path may name another file
+            self.assertEqual((accept / "t.md").read_bytes(), b"")  # left empty, refused again by "exists"
+            (accept / "t.md").unlink()
 
 
 class N6AcceptNoDatabaseTests(_Root):

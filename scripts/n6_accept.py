@@ -69,8 +69,12 @@ def _strict_object(pairs: list) -> dict:
     return obj
 
 
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _json(raw: bytes):
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object, parse_constant=_no_constant)
 
 
 def _plain(root: Path, path: Path) -> os.stat_result | Refused | None:
@@ -101,13 +105,13 @@ def _read_capped(root: Path, path: Path, cap: int) -> bytes | Refused | None:
     try:
         with open(path, "rb") as f:
             opened = os.fstat(f.fileno())
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                return Refused(f"{path.name}: replaced while opening, never read")
             data = f.read(cap + 1)
     except FileNotFoundError:
         return None
     except OSError as e:
         return Refused(f"{path.name}: {type(e).__name__}")
-    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-        return Refused(f"{path.name}: replaced while opening, never read")
     return Refused(f"{path.name}: over {cap} bytes") if len(data) > cap else data
 
 
@@ -153,6 +157,7 @@ def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
     """(runs with an exit line, of them exit 0, not_measurable pass lines, unreadable lines) from
     passes.1.jsonl + passes.jsonl. Only an int exit keyed to a 32-hex run counts; never guessed."""
     exits: dict[str, int] = {}
+    conflicted: set[str] = set()  # a run with two different exits is never measured (no last-wins)
     runs: list[str | None] = []
     unreadable = 0
     for name in PASSES:
@@ -174,6 +179,10 @@ def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
                 code = line["exit"]
                 if run is None or isinstance(code, bool) or not isinstance(code, int):
                     unreadable += 1
+                elif run in conflicted or exits.get(run, code) != code:
+                    unreadable += 1
+                    conflicted.add(run)
+                    exits.pop(run, None)
                 else:
                     exits[run] = code
             elif "judged" in line:
@@ -265,14 +274,24 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
     if target is None:
         sys.stdout.write(table)
         return 0
+    base = Path(os.path.abspath(root))
     try:
+        # shortcut: a junction swapped in during mkdir can leave an empty dir outside the tree,
+        # upgrade to handle-relative creation if the tool leaves the single-operator setting
         target.parent.mkdir(parents=True, exist_ok=True)
-        # shortcut: lstat-then-open race window remains, upgrade to handle-relative opens if needed
-        if _plain(Path(os.path.abspath(root)), target) is not None:
+        if _plain(base, target) is not None:
             print(f"refused: {target.name}: a link appeared or the file exists", file=sys.stderr)
             return 2
         with open(target, "x", encoding="utf-8") as f:
-            f.write(table)
+            made = os.fstat(f.fileno())
+            now = _plain(base, target)  # re-walk after create: a swap before open is caught here
+            ours = isinstance(now, os.stat_result) and (now.st_dev, now.st_ino) == (made.st_dev, made.st_ino)
+            if ours:
+                f.write(table)
+        if not ours:
+            # never unlink by path: after the handle closes the path may name another file (review H1)
+            print(f"refused: {target.name}: a link appeared while creating, nothing written", file=sys.stderr)
+            return 2
     except OSError as e:
         print(f"refused: cannot write {target}: {type(e).__name__}", file=sys.stderr)
         return 2
