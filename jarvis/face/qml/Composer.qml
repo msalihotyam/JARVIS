@@ -18,8 +18,8 @@ Item {
     // FACECILA11: hover fades with motion_fast on the token curve; reduced motion makes it 0
     readonly property int motionMs: t.motion_fast
     readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
-    readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
-    readonly property real inset: t.space_16 + 2                           // 18 px text inset (FACETOKENS1 EK14)
+    readonly property real hit: t.size_control_min
+    readonly property real inset: t.space_10
     readonly property int maxLines: 2 * 2 * 2
     readonly property bool canSend: c.canSend === true && face.link !== "unreachable"
     readonly property string given: typeof c.text === "string" ? c.text : ""
@@ -144,22 +144,23 @@ Item {
             id: frame
             width: parent.width
             height: body.height
-            Repeater {                                              // soft shadow 0 10 28 at .35: stacked layers
-                id: shade                                           // whose edges spread across the blur (FACETOKENS1 EK7)
+            Repeater {                                              // stacked layers approximate the input shadow
+                id: shade
                 objectName: "composerShadow"
-                readonly property real blur: bar.t.space_14 * 2
-                readonly property real alpha: (2 * 2 * 2 - 1) / (2 * 2 * 2 * 2 + 2 * 2)   // .35
+                readonly property real blur: bar.t.shadow_input_blur
+                readonly property real channelMax: Math.pow(2, 2 * 2 * 2) - 1
+                readonly property real alpha: bar.t.shadow_input_ink_a / channelMax
                 model: 2 * 2 * 2
                 Rectangle {
                     required property int index
                     readonly property real s: shade.blur * (index / (shade.model - 1) - 1 / 2)
-                    x: -s
-                    y: bar.t.space_10 - s
+                    x: bar.t.shadow_input_x - s
+                    y: bar.t.shadow_input_y - s
                     width: Math.max(0, frame.width + 2 * s)
                     height: Math.max(0, frame.height + 2 * s)
                     radius: Math.max(0, bar.t.radius_composer + s)
                     color: Qt.darker(bar.t.color_base, 2 * 2 * 2)
-                    opacity: 1 - Math.pow(1 - shade.alpha, 1 / shade.model)   // the layers stack to .35 inside
+                    opacity: 1 - Math.pow(1 - shade.alpha, 1 / shade.model)
                 }
             }
             Rectangle {
@@ -167,25 +168,34 @@ Item {
                 objectName: "composerBody"
                 width: parent.width
                 height: inner.implicitHeight
-                radius: bar.t.radius_composer
-                color: bar.t.color_surface1
-                border.width: 1
-                border.color: bar.listening ? bar.t.color_accent_line : bar.t.color_line2   // frame 2
+                radius: bar.t.radius_18
+                color: Theme.field
+                border.width: edit.activeFocus ? bar.t.space_2 : 1
+                border.color: edit.activeFocus ? Theme.focus : Theme.rim
+                HoverHandler { id: hover }
+                Rectangle {
+                    anchors.fill: parent
+                    visible: hover.hovered && !edit.activeFocus
+                    radius: body.radius
+                    color: body.color
+                    border.color: Theme.secondary
+                    opacity: 2 / (2 + 2 + 1)
+                }
                 Rectangle {                                         // faint top highlight
                     objectName: "composerHighlight"
-                    x: bar.t.radius_composer
-                    y: 1
+                    x: body.radius
+                    y: bar.t.shadow_input_inset_y
                     width: parent.width - 2 * x
                     height: 1
-                    color: bar.t.color_text3
-                    opacity: 1 / (2 * 2 * 2)
+                    color: Theme.ink
+                    opacity: bar.t.shadow_input_inset_ink_a / shade.channelMax
                 }
                 Item {                                              // transcribing: a 2 px line1 track, a 30% accent runner
                     id: track
                     objectName: "transcribingLine"
                     readonly property bool moving: run.running
                     visible: bar.transcribing
-                    x: bar.t.radius_composer
+                    x: body.radius
                     y: 1
                     width: parent.width - 2 * x
                     height: 2
@@ -282,16 +292,31 @@ Item {
                     Item {
                         id: entry
                         width: parent.width
-                        height: (bar.listening || bar.transcribing ? bar.hit : field.height) + bar.t.space_14
+                        readonly property real gap: bar.t.space_6
+                        readonly property real startX: bar.inset + (mic.visible ? mic.width + gap : 0)
+                        readonly property real rowHeight: field.visible ? field.height : bar.hit
+                        readonly property real inlineWidth: tools.x - gap - startX
+                        // 504 px inclusive. Keep extra status controls clear of the draft too.
+                        readonly property bool wrapped: width <= bar.t.size_mini_box + bar.hit
+                            || inlineWidth < (bar.listening ? listeningRow.implicitWidth
+                                            : bar.transcribing ? transcribing.implicitWidth : bar.hit)
+                        height: 2 * bar.inset + rowHeight + (wrapped ? bar.t.space_8 + bar.hit : 0)
+                        TalkButton {
+                            id: mic
+                            objectName: "talkButton"
+                            visible: bar.variant !== "mini" || face.talkAvailable === true
+                            x: bar.inset
+                            y: bar.inset + entry.rowHeight - height
+                        }
                         Flickable {                                 // grows to 8 lines, then scrolls inside
                             id: field
                             objectName: "composerScroll"
                             readonly property real lineH: edit.contentHeight / Math.max(1, edit.lineCount)
                             visible: !bar.listening && !bar.transcribing
                             enabled: visible                // an invisible item keeps key focus; disabled it gets no input
-                            x: bar.inset
-                            y: bar.t.space_14
-                            width: parent.width - 2 * x
+                            x: entry.startX
+                            y: bar.inset
+                            width: Math.max(bar.hit, entry.wrapped ? entry.width - bar.inset - x : entry.inlineWidth)
                             height: Math.max(bar.hit, Math.min(Math.max(1, edit.lineCount), bar.maxLines) * lineH)
                             contentWidth: width
                             contentHeight: edit.height
@@ -311,11 +336,13 @@ Item {
                                 textFormat: TextEdit.PlainText
                                 wrapMode: TextEdit.Wrap
                                 verticalAlignment: TextEdit.AlignVCenter
-                                color: bar.t.color_text1
-                                selectionColor: bar.t.color_line2
-                                selectedTextColor: bar.t.color_text1
+                                color: Theme.ink
+                                selectionColor: Theme.action
+                                selectedTextColor: Theme.actionInk
                                 selectByMouse: true
-                                font.pixelSize: bar.t.type_turn_size
+                                font.family: Theme.sans
+                                font.pixelSize: bar.t.type_input_size
+                                font.weight: bar.t.type_input_weight
                                 Accessible.role: Accessible.EditableText
                                 Accessible.name: "Mesaj"
                                 onCursorRectangleChanged: field.follow(cursorRectangle)
@@ -344,18 +371,23 @@ Item {
                             elide: Text.ElideRight
                             text: "JARVIS'e yaz ya da Konuş'a tıkla"
                             textFormat: Text.PlainText
-                            color: bar.t.color_text3
-                            font.pixelSize: bar.t.type_turn_size
+                            color: Theme.muted
+                            font.family: Theme.sans
+                            font.pixelSize: bar.t.type_input_size
                         }
                         Row {
+                            id: listeningRow
                             objectName: "listeningRow"
                             visible: bar.listening
-                            x: bar.inset
-                            y: bar.t.space_14
+                            x: entry.startX
+                            y: bar.inset
                             height: bar.hit
-                            spacing: bar.t.space_12
+                            spacing: entry.gap
+                            Waveform {
+                                objectName: "waveform"
+                                anchors.verticalCenter: parent.verticalCenter
+                            }
                             Text {
-                                id: hearing
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: "Dinliyorum"
                                 textFormat: Text.PlainText
@@ -365,17 +397,13 @@ Item {
                                 lineHeight: bar.t.type_control_line
                                 lineHeightMode: Text.FixedHeight
                             }
-                            Waveform {
-                                objectName: "waveform"
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: entry.width - 2 * bar.inset - hearing.width - bar.t.space_12
-                            }
                         }
                         Text {
+                            id: transcribing
                             objectName: "transcribingLabel"
                             visible: bar.transcribing
-                            x: bar.inset
-                            y: bar.t.space_14
+                            x: entry.startX
+                            y: bar.inset
                             height: bar.hit
                             verticalAlignment: Text.AlignVCenter
                             text: "Yazıya çevriliyor…"
@@ -383,21 +411,13 @@ Item {
                             color: bar.t.color_text2
                             font.pixelSize: bar.t.type_turn_size
                         }
-                    }
-                    Item {                                          // tool row: padding 8 / 10 / 10, gap 6
-                        width: parent.width
-                        height: bar.hit + bar.t.space_8 + bar.t.space_10
                         RowLayout {
+                            id: tools
                             objectName: "toolRow"
-                            x: bar.t.space_10
-                            y: bar.t.space_8
-                            width: parent.width - 2 * x
+                            x: entry.width - bar.inset - width
+                            y: entry.height - bar.inset - height
                             height: bar.hit
-                            spacing: bar.t.space_6
-                            TalkButton {
-                                objectName: "talkButton"
-                                visible: bar.variant !== "mini" || face.talkAvailable === true   // frame 5: always there, dim when off
-                            }
+                            spacing: entry.gap
                             IconButton {                                    // FACEATTCHIP1: opens the attach menu; the draft cap is face.attachAvailable (K36)
                                 id: attachBtn
                                 objectName: "attachButton"
@@ -459,9 +479,6 @@ Item {
                                 visible: bar.listening || bar.transcribing || bar.dictNote !== null
                                 label: "Vazgeç"
                                 onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
-                            }
-                            Item {
-                                Layout.fillWidth: true
                             }
                             TextButton {                                    // FACESPEAKBIND1B: one stop control, only while playing
                                 objectName: "susturButton"

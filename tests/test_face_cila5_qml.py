@@ -96,16 +96,16 @@ class Acceptance(base.Rig):
         rows = self.rows()
         self.assertIn("Bitir", self.texts(rows, "talkButton"))
         found = base.bars(rows)
-        self.assertTrue(0 < len(found) <= len(base.LEVELS), len(found))
+        self.assertEqual(len(found), 24)
         self.assertEqual({r["color"] for r in found}, {base.colour("accent")})
-        self.assertLessEqual(max(r["h"] for r in found), 32)
-        self.assertEqual(colour_of(QQmlProperty.read(obj(self, "composerBody"), "border.color")), base.colour("accent_line"))
-        self.set(levels=[])                             # no levels yet: frame 5's static wave shape, not a flat line
+        self.assertLessEqual(max(r["h"] for r in found), 30)
+        self.assertEqual(colour_of(QQmlProperty.read(obj(self, "composerBody"), "border.color")), base.colour("rim"))
+        self.set(levels=[])                             # no levels yet: silence bars
         rest = base.bars(self.rows())
         self.assertFalse(obj(self, "waveFlat").property("visible"))
         self.assertTrue(rest)
         self.assertEqual({r["color"] for r in rest}, {base.colour("accent")})
-        self.assertLessEqual(max(r["h"] for r in rest), 32)
+        self.assertLessEqual(max(r["h"] for r in rest), 30)
 
     def test_a4_attach_opens_the_menu(self) -> None:
         self.open_bar(talkAvailable=True, attachAvailable=True)
@@ -187,9 +187,9 @@ class Design(base.Rig):
         self.open_bar(talkAvailable=True)
         talk, label = obj(self, "talkButton"), by_text(self, "Konuş")
         self.assertEqual((stroke(self), colour_of(label), font(label)),
-                         (base.colour("accent"), base.colour("text1"), (14, True)))
+                         (base.colour("secondary"), base.colour("secondary"), (14, True)))
         row = label.parentItem()
-        self.assertEqual((row.property("x"), talk.property("width")), (12, row.property("width") + 12 + 16))
+        self.assertEqual((row.property("x"), talk.property("width")), (8, row.property("width") + 2 * 8))
         self.set(composer=dict(LISTENING), levels=base.LEVELS)
         self.assertEqual(font(obj(self, "talkClock")), (13, True))
         self.assertRegex(code("TalkButton.qml"), r'"talkClock"[^}]*font\.pixelSize:\s*talk\.t\.type_small_size')  # fake small = meta = mono
@@ -202,7 +202,7 @@ class Design(base.Rig):
         found = kids(obj(self, "waveBars"), "Rectangle")
         self.assertTrue(found)
         self.assertEqual({round(b.property("opacity"), 3) for b in found}, {0.8})
-        self.assertEqual((obj(self, "listeningRow").property("x"), obj(self, "listeningRow").property("y")), (18, 14))
+        self.assertEqual((obj(self, "listeningRow").property("x"), obj(self, "listeningRow").property("y")), (10 + obj(self, "talkButton").width() + 6, 10))
 
     def test_d3_transcribing_line(self) -> None:
         self.open_bar(composer=state_view("transcribing"), talkAvailable=True)
@@ -213,14 +213,14 @@ class Design(base.Rig):
         self.assertAlmostEqual(runner.property("width"), line.property("width") * 0.3, places=3)
         self.assertEqual(obj(self, "transcribingRun").property("duration"), 1200)
         self.assertEqual((obj(self, "transcribingLabel").property("x"), obj(self, "transcribingLabel").property("y")),
-                         (18, 14))
+                         (10 + obj(self, "talkButton").width() + 6, 10))
         self.check_frame(base.WIDTHS["window"], state_view("transcribing"))
 
     def test_d4_field_inset_and_shadow(self) -> None:
         self.open_bar(talkAvailable=True)
         field, hint = obj(self, "composerScroll"), obj(self, "composerPlaceholder")
-        self.assertEqual((field.property("x"), field.property("y")), (18, 14))
-        self.assertEqual((hint.property("x"), hint.property("y")), (18, 14))
+        self.assertEqual((field.property("x"), field.property("y")), (10 + obj(self, "talkButton").width() + 6, 10))
+        self.assertEqual((hint.property("x"), hint.property("y")), (10 + obj(self, "talkButton").width() + 6, 10))
         shade = obj(self, "composerShadow")
         frame = shade.parentItem()
         layers = [c for c in kids(frame, "Rectangle") if not c.objectName()]
@@ -228,11 +228,11 @@ class Design(base.Rig):
         alpha = 1.0
         for r in layers:
             self.assertEqual(colour_of(r), QColor(base.COLORS["base"]).darker(800).name().lower())
-            self.assertAlmostEqual(r.property("y") + r.property("height") / 2 - frame.property("height") / 2, 10, places=3)
+            self.assertAlmostEqual(r.property("y") + r.property("height") / 2 - frame.property("height") / 2, 4, places=3)
             alpha *= 1 - r.property("opacity")
-        self.assertAlmostEqual(1 - alpha, 0.35, places=3)
+        self.assertAlmostEqual(1 - alpha, 26 / 255, places=3)
         spread = sorted(r.property("width") - frame.property("width") for r in layers)
-        self.assertAlmostEqual(spread[-1] - spread[0], 2 * 28, places=3)
+        self.assertAlmostEqual(spread[-1] - spread[0], 2 * 16, places=3)
 
 
 class DesignNegative(base.Rig):
@@ -241,10 +241,10 @@ class DesignNegative(base.Rig):
     def test_n5_disabled_talk_is_text3(self) -> None:
         self.open_bar(composer=state_view("transcribing"), talkAvailable=True)
         self.assertFalse(obj(self, "talkButton").property("enabled"))
-        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("text3"), base.colour("text3")))
+        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("disabled_glyph"), base.colour("disabled_glyph")))
         self.close_all()
         self.open_bar(talkAvailable=False)                  # window: shown but unavailable
-        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("text3"), base.colour("text3")))
+        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("disabled_glyph"), base.colour("disabled_glyph")))
 
     def test_n6_reduced_motion_without_levels_draws_rest_bars(self) -> None:
         for levels in ([], None, {}, ()):
@@ -255,8 +255,8 @@ class DesignNegative(base.Rig):
 
     def test_n7_reduced_motion_with_levels_is_flat(self) -> None:
         self.open_bar(reduced=True, composer=LISTENING, levels=base.LEVELS, talkAvailable=True)
-        self.assertTrue(obj(self, "waveFlat").property("visible"))
-        self.assertEqual(kids(obj(self, "waveBars"), "Rectangle"), [])
+        self.assertFalse(obj(self, "waveFlat").property("visible"))
+        self.assertEqual([b.height() for b in kids(obj(self, "waveBars"), "Rectangle")], [12] * 24)
         self.assertEqual(obj(self, "transcribingRun").property("running"), False)
 
 

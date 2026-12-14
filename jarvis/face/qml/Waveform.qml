@@ -1,58 +1,57 @@
 import QtQuick
 
-// FACEBAR1 + FACECILA5: the listening waveform (frame 2: accent bars, up to 32 px). Bars come from face.levels (0-1, newest last);
-// with no levels yet, frame 5's static wave shape (rest), also when motion is reduced; a flat line only for live levels
-// under reduced motion. Bars are accent at 0.8 opacity. Values outside 0-1 or not numbers are drawn clamped, never trusted.
+// Smoothed RMS history from face.levels, newest on the right. Missing samples are silence.
 Item {
     id: wave
     readonly property var t: face.tokens
     readonly property bool still: t.motion_medium === 0
-    readonly property real bar: t.space_6 / 2                     // 3 px bars with a 3 px gap
-    // frame 5's resting bar heights in px out of 32 (.22 .5 .14 .86 .12 .7 .3 .95), tiled across the row
-    readonly property var rest: [t.space_8, t.space_16, t.space_4, t.space_14 * 2, t.space_4, t.space_12 + t.space_10,
-                                 t.space_10, t.space_16 * 2 - 2]
-    readonly property var shown: {
-        var src = face.levels, out = []
-        var fit = Math.max(0, Math.floor((width + bar) / (bar * 2)))
-        if (!src || typeof src !== "object" || !(src.length > 0)) {   // empty first: the rest shape never moves
-            for (var r = 0; r < fit; r++)
-                out.push(rest[r % rest.length] / tall)
-            return out
-        }
+    readonly property int count: t.space_24
+    readonly property real bar: t.space_10 / (2 * 2)
+    readonly property real gap: t.space_2
+    readonly property real floorHeight: t.space_6 / 2
+    readonly property real tall: t.space_28 + t.space_2
+    implicitHeight: tall
+    implicitWidth: count * bar + (count - 1) * gap
+
+    function barHeight(index) {
         if (still)
-            return out
-        for (var i = Math.max(0, src.length - fit); i < src.length; i++) {
-            var v = Number(src[i])
-            out.push(isFinite(v) ? Math.max(0, Math.min(1, v)) : 0)
-        }
-        return out
+            return t.space_12
+        var src = face.levels
+        var offset = src && typeof src === "object" ? src.length - count + index : -1
+        var rms = offset >= 0 ? Number(src[offset]) : 0
+        // Astra 06: gain 6, noise floor 0.002 and exponent 0.66.
+        var gain = 2 + 2 + 2
+        var ten = 2 * (2 + 2 + 1)
+        var noise = 2 / (ten * ten * ten)
+        var exponent = (gain * ten + gain) / (ten * ten)
+        var level = isFinite(rms) ? Math.max(0, rms - noise) : 0
+        return Math.max(floorHeight, tall * Math.min(1, Math.pow(gain * level, exponent)))
     }
-    readonly property real tall: t.space_16 * 2                   // 32 px tallest bar (FACETOKENS1 EK)
-    implicitHeight: t.space_20 * 2                               // 40 px row (FACETOKENS1 EK)
 
     Rectangle {
         objectName: "waveFlat"
-        visible: wave.shown.length === 0
+        visible: bars.count === 0
         anchors.verticalCenter: parent.verticalCenter
         width: parent.width
-        height: 2
+        height: wave.t.space_2
         radius: 1
         color: wave.t.color_line2
     }
     Row {
         objectName: "waveBars"
         anchors.verticalCenter: parent.verticalCenter
-        spacing: wave.bar
+        spacing: wave.gap
         Repeater {
-            model: wave.shown
+            id: bars
+            model: wave.count
             Rectangle {
-                required property var modelData
+                required property int index
                 anchors.verticalCenter: parent.verticalCenter
                 width: wave.bar
-                height: Math.max(2, modelData * Math.min(wave.height, wave.tall))
+                height: wave.barHeight(index)
                 radius: wave.bar / 2
                 color: wave.t.color_accent
-                opacity: (2 + 2) / (2 + 2 + 1)                   // 0.8 (FACETOKENS1 EK15)
+                opacity: (2 + 2) / (2 + 2 + 1)
             }
         }
     }

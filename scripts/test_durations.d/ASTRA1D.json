@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_astra1d_qml.AstraComposer": 1.4,
+    "tests.test_face_composer_qml.StaticContract": 1.0,
+    "tests.test_face_composer_qml.FrameMatrix": 3.7,
+    "tests.test_face_composer_qml.Look": 1.4,
+    "tests.test_face_composer_qml.Behaviour": 10.1,
+    "tests.test_face_cila5_qml.Contract": 1.0,
+    "tests.test_face_cila5_qml.Acceptance": 2.1,
+    "tests.test_face_cila5_qml.Negative": 1.5,
+    "tests.test_face_cila5_qml.Design": 1.0,
+    "tests.test_face_cila5_qml.DesignNegative": 1.2
+  }
+}

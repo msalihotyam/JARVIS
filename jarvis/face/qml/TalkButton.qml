@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Shapes
+import JarvisFace 1.0
 
 // FACEBAR1 + FACECILA5: the talk toggle. A click (never a hold) calls face.talkToggle("button"). Idle it shows the
 // mic outline (frame 5); listening it shows the accent stop square, the label ("Bitir") and the m:ss counter
@@ -9,7 +10,7 @@ import QtQuick.Shapes
 Item {
     id: talk
     readonly property var t: face.tokens
-    readonly property real hit: t.type_control_line + 2 * t.space_12       // 44 px hit target
+    readonly property real hit: t.size_control_min
     readonly property bool still: t.motion_medium === 0
     readonly property string phase: typeof face.composer.state === "string" ? face.composer.state : ""
     readonly property bool listening: phase === "listening"
@@ -47,7 +48,7 @@ Item {
 
     visible: face.talkAvailable === true
     enabled: face.talkAvailable === true && ready && phase !== "transcribing"
-    implicitWidth: Math.max(hit, row.implicitWidth + t.space_12 + t.space_16)   // padding 12 left, 16 right
+    implicitWidth: Math.max(hit, row.implicitWidth + 2 * t.space_8)
     implicitHeight: hit
     Accessible.role: Accessible.Button
     Accessible.name: label
@@ -73,17 +74,20 @@ Item {
     }
     Rectangle {
         objectName: "talkFace"
-        anchors.fill: parent
-        radius: talk.t.radius_control
-        color: talk.listening ? talk.t.color_accent_surface : talk.t.color_surface2
-        border.width: 1
-        border.color: talk.listening ? talk.t.color_accent : talk.t.color_line2
+        anchors.centerIn: parent
+        width: parent.width
+        height: talk.t.space_40
+        radius: talk.t.radius_12
+        color: pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover
+               : talk.listening ? talk.t.color_accent_surface : "transparent"
+        border.width: talk.listening ? 1 : 0
+        border.color: talk.t.color_accent
     }
     Row {
         id: row
-        x: talk.t.space_12
+        anchors.horizontalCenter: parent.horizontalCenter
         anchors.verticalCenter: parent.verticalCenter
-        spacing: talk.t.space_8
+        spacing: talk.t.space_6
         Shape {                                                    // the mic outline (frame 5): a vector, no image
             objectName: "talkMic"
             visible: !talk.listening
@@ -91,7 +95,8 @@ Item {
             width: talk.t.size_glyph
             height: width
             ShapePath {
-                strokeColor: !talk.ready ? talk.t.color_disabled_glyph : talk.enabled ? talk.t.color_accent : talk.t.color_text3
+                strokeColor: !talk.enabled ? talk.t.color_disabled_glyph
+                             : pointer.containsMouse ? Theme.ink : Theme.secondary
                 strokeWidth: talk.t.ring_outer_w
                 fillColor: "transparent"
                 capStyle: ShapePath.RoundCap
@@ -114,7 +119,9 @@ Item {
             elide: Text.ElideRight
             text: talk.label
             textFormat: Text.PlainText
-            color: !talk.ready ? talk.t.color_disabled_glyph : talk.enabled ? talk.t.color_text1 : talk.t.color_text3
+            color: !talk.enabled ? talk.t.color_disabled_glyph
+                   : pointer.containsMouse || talk.listening ? Theme.ink : Theme.secondary
+            font.family: Theme.sans
             font.pixelSize: talk.t.type_control_size
             font.weight: Font.Medium
         }
@@ -125,12 +132,14 @@ Item {
             text: talk.clock
             textFormat: Text.PlainText
             color: talk.t.color_text2
-            font.family: "JetBrains Mono"
+            font.family: talk.t.type_family_mono
             font.pixelSize: talk.t.type_small_size
             font.weight: Font.Medium
         }
     }
     MouseArea {
+        id: pointer
+        hoverEnabled: true
         anchors.fill: parent
         onClicked: face.talkToggle("button")
     }

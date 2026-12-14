@@ -96,7 +96,7 @@ def make_tokens(reduced: bool = False) -> dict:
                 "type_label_weight": 600})                           # FACEATTCHIP1: chips, menu, IconButton
     out["type_family_sans"] = "Inter"                                # ASTRA1BR: Composer text family
     for k, v in as_qml_dict().items():                               # ASTRA1BRFIX: the keys Theme.qml reads
-        if k.startswith(("color_", "type_family_")):
+        if k.startswith(("color_", "type_", "space_", "radius_", "size_", "shadow_")):
             out.setdefault(k, v)
     return out
 
@@ -465,7 +465,7 @@ class StaticContract(unittest.TestCase):
 
 
 def colour(name: str) -> str:
-    return COLORS[name].lower()
+    return (COLORS[name] if name in COLORS else as_qml_dict()["color_" + name]).lower()
 
 
 def bars(rows: list) -> list:
@@ -514,23 +514,24 @@ class Look(Rig):
         self.open_bar()
         rows = self.check_frame(width, VIEW["empty"])
         body, glow = self.row("composerBody", rows), self.row("composerHighlight", rows)
-        self.assertEqual((body["radius"], body["color"], body["bc"]), (16, colour("surface1"), colour("line2")))
+        self.assertEqual((body["radius"], body["color"], body["bc"]), (18, colour("field"), colour("rim")))
         self.assertEqual((glow["v"], glow["h"]), (True, 1))
         hint = self.row("composerPlaceholder", rows)
         self.assertEqual((hint["v"], hint["text"], hint["color"]),
-                         (True, "JARVIS'e yaz ya da Konuş'a tıkla", colour("text3")))
+                         (True, "JARVIS'e yaz ya da Konuş'a tıkla", colour("muted")))
         talk, plus, mode, send, field = (self.row(n, rows) for n in
                                          ("talkButton", "attachButton", "modeSwitch", "sendButton", "composerScroll"))
-        self.near(talk["x"], 10)                                           # padding 8 / 10 / 10
-        self.near(plus["x"] - (talk["x"] + talk["w"]), 6)                  # gap 6
+        self.near(talk["x"], 10)
+        self.near(field["x"] - (talk["x"] + talk["w"]), 6)
+        self.near(plus["x"] - (field["x"] + field["w"]), 6)
         self.near(send["x"] - (mode["x"] + mode["w"]), 6)
         self.near(send["x"] + send["w"], width - 10)
         self.near(body["y"] + body["h"] - (send["y"] + send["h"]), 10)
-        self.near(send["y"] - (field["y"] + field["h"]), 8)
-        self.assertEqual((send["w"], send["h"], mode["h"]), (44, 44, 44))
+        self.near(send["y"], field["y"])
+        self.assertEqual((send["w"], send["h"], mode["h"]), (44, 44, 30))
         fills = {r["n"]: r["color"] for r in rows if r["n"] in ("modeYazili", "modeSesli")
                  and r["k"].startswith("QQuickRectangle") and r["v"]}
-        self.assertEqual(fills, {"modeSesli": colour("line2")})
+        self.assertEqual(fills, {"modeSesli": colour("dim_surface")})
         self.set(composer=make_composer("typing", "bir\niki\nüç", True))     # grows with the text
         scroll = self.item("composerScroll")
         self.near(scroll.height(), 3 * scroll.property("lineH"))
@@ -565,10 +566,10 @@ class Look(Rig):
         self.set(composer=VIEW["listening"], levels=LEVELS)
         rows = self.check_frame(width, VIEW["listening"])
         found = bars(rows)
-        self.assertEqual(len(found), len(LEVELS))
-        self.assertEqual({b["w"] for b in found}, {3})
+        self.assertEqual(len(found), 24)
+        self.assertEqual({b["w"] for b in found}, {2.5})
         xs = sorted(b["x"] for b in found)
-        self.assertEqual({round(b - a, 3) for a, b in zip(xs, xs[1:])}, {6})
+        self.assertEqual({round(b - a, 3) for a, b in zip(xs, xs[1:])}, {4.5})
         self.assertGreater(len({b["h"] for b in found}), 2)
         self.assertEqual((self.row("waveFlat", rows)["v"], self.row("composerScroll", rows)["v"]), (False, False))
         self.assertEqual(self.texts(rows, "listeningRow"), ["Dinliyorum"])
@@ -578,7 +579,7 @@ class Look(Rig):
         self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), (["Bitir"], ["Vazgeç"]))
         self.set(levels=[])
         rows = self.rows()
-        self.assertEqual(self.row("waveFlat", rows)["v"], False)      # no levels yet: frame 5's static wave shape
+        self.assertEqual(self.row("waveFlat", rows)["v"], False)      # no levels yet: silence bars
         self.assertEqual({b["color"] for b in bars(rows)}, {colour("accent")})
         self.set(composer=VIEW["transcribing"])
         rows = self.check_frame(width, VIEW["transcribing"])
@@ -686,7 +687,7 @@ class Behaviour(Rig):
         self.open_bar(reduced=True, composer=VIEW["listening"], levels=[1.0])
         rows = self.rows()
         self.near(self.row("talkHalo", rows)["w"] - self.row("talkButton", rows)["w"], 2 * 4)
-        self.assertEqual((self.row("waveFlat", rows)["v"], bars(rows)), (True, []))
+        self.assertEqual((self.row("waveFlat", rows)["v"], [b["h"] for b in bars(rows)]), (False, [12] * 24))
         self.set(composer=VIEW["transcribing"])
         line, runner = self.item("transcribingLine"), self.item("transcribingRunner")
         start = runner.x()
@@ -773,7 +774,7 @@ class Behaviour(Rig):
                     self.assertEqual(self.row("correctionSummary", rows)["text"], want)
         self.set(composer=VIEW["listening"], levels=[math.nan, 5, -1, "x", None])
         rows = self.check_frame(WIDTHS["window"], VIEW["listening"])
-        self.assertEqual(len(bars(rows)), 5)
+        self.assertEqual(len(bars(rows)), 24)
         self.set(composer={}, levels=[])
         self.check_frame(WIDTHS["window"], {})
         self.assertEqual(self.face.calls, [])
