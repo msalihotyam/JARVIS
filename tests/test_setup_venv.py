@@ -393,5 +393,44 @@ class TestTwoStepFlow(unittest.TestCase):
             self.assertEqual((target / "requirements.lock").read_bytes(), GOOD)  # the lock as given, not regenerated
 
 
+class TestSttPins(unittest.TestCase):
+    """DOCSSTTPIN1: README step 1 records the hand-made stt_venv pins a rebuilt venv needs."""
+
+    LEAD = "   **STT venv pins (Salih, 14 Dec 2026).**"
+    PINS = (  # whole clauses, so a flipped or truncated sentence fails too
+        LEAD,
+        "   - `av<17` (installed 16.1.0).",
+        "The `stt.in` for pip-compile must carry `av<17`.",
+        "Installed into the venv: `nvidia-cublas-cu12` and `nvidia-cudnn-cu12==9.*`.",
+        "Their bin folders (`Lib\\site-packages\\nvidia\\cublas\\bin` and `Lib\\site-packages\\nvidia\\cudnn\\bin`)"
+        " must be on PATH for the process;",
+        "Open: making the worker add them itself is a later code slice.",
+    )
+
+    def step_one(self):
+        return TestTwoStepFlow.steps(self)[1]
+
+    def missing(self, text):
+        return [p for p in self.PINS if p not in text]
+
+    def test_step_one_records_every_pin(self):
+        _, one, two = TestTwoStepFlow.steps(self)
+        self.assertEqual(self.missing(one), [])
+        self.assertEqual([p for p in self.PINS if p in two], [])
+        self.assertNotIn("<!--", one)  # not hidden in a comment
+        pin_lines = [ln for ln in one.splitlines() if any(p in ln for p in self.PINS[1:])]
+        self.assertEqual([ln[:5] for ln in pin_lines], ["   - ", "   - "])  # bullets inside step 1
+        for name, n in (("`av<", 2), ("nvidia-cublas-cu12", 1), ("nvidia-cudnn-cu12", 1)):
+            self.assertEqual(one.count(name), n, name)  # no second, conflicting pin
+
+    def test_check_fails_without_each_pin_or_its_lines(self):
+        one = self.step_one()
+        for pin in self.PINS:
+            with self.subTest(pin=pin):
+                self.assertEqual(self.missing(one.replace(pin, "")), [pin])
+        kept = "".join(ln for ln in one.splitlines(True) if not any(p in ln for p in self.PINS))
+        self.assertEqual(self.missing(kept), list(self.PINS))
+
+
 if __name__ == "__main__":
     unittest.main()
