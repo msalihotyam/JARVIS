@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "about": "STTCORR1: no new test class; both classes keep their STTBENCH1/TALKGLOSS1 records, so only the two new methods are recorded (seconds, same schema as scripts/test_durations.json).",
+  "classes": {},
+  "tests": {
+    "tests.test_stt_bench.SttBenchTests.test_default_glossary_corrector_on_the_run_path_lifts_misheard_jarvis": 0.2,
+    "tests.test_talk_glossary.TalkGlossaryTests.test_misheard_jarvis_in_any_case_becomes_jarvis_as_a_whole_word_only": 0.05
+  }
+}
