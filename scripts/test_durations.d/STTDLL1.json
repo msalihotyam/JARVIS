@@ -1,6 +1,7 @@
 {
  "version": 1,
  "classes": {
-  "tests.test_stt_worker.DllDirTests": 0.1
+  "tests.test_stt_worker.DllDirTests": 0.1,
+  "tests.test_stt_worker.DllDirWorkerTests": 0.1
  }
 }

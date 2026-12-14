@@ -32,14 +32,22 @@ def _plain_dir(path: str) -> bool:
     return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & _REPARSE
 
 
+_DLL_DIRS: dict = {}  # folder -> add_dll_directory handle; a retried engine load never re-adds a folder
+
+
 def _add_nvidia_dll_dirs() -> None:
     """STTDLL1: on Windows put the venv's NVIDIA wheel DLL folders (cublas, cudnn) on the DLL search path; none = no-op."""
     if os.name != "nt":
         return
-    for folder in sorted(glob.glob(os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", "*", "bin"))):
-        # Package folder and bin must both be plain: a junction at either could pull DLLs from outside the venv.
-        if _plain_dir(os.path.dirname(folder)) and _plain_dir(folder):
-            os.add_dll_directory(folder)
+    lib = os.path.join(sys.prefix, "Lib")
+    site = os.path.join(lib, "site-packages")
+    nvidia = os.path.join(site, "nvidia")
+    # Every step below the prefix must be plain: a junction at any of them could pull DLLs from outside the venv.
+    if not (_plain_dir(lib) and _plain_dir(site) and _plain_dir(nvidia)):
+        return
+    for folder in sorted(glob.glob(os.path.join(glob.escape(nvidia), "*", "bin"))):
+        if folder not in _DLL_DIRS and _plain_dir(os.path.dirname(folder)) and _plain_dir(folder):
+            _DLL_DIRS[folder] = os.add_dll_directory(folder)
 
 
 def _faster_whisper(model_dir: Path):

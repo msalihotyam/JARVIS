@@ -80,6 +80,10 @@ class WorkerCase(unittest.TestCase):
         Path(self.audio).write_bytes(b"RIFF")
         Path(self.outside, "b.wav").write_bytes(b"RIFF")
         self.calls = []
+        # STTDLL1-PS: the DLL step never sees the real interpreter's site-packages nor keeps handles across tests.
+        for patch in (mock.patch.object(W.sys, "prefix", base), mock.patch.dict(W._DLL_DIRS, clear=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def fake(self, model_dir):
         self.calls.append(("load", model_dir))
@@ -297,6 +301,7 @@ class DllDirTests(unittest.TestCase):
 
         package.__getattr__ = lookup
         with mock.patch.dict(sys.modules, {"faster_whisper": package}), \
+                mock.patch.dict(W._DLL_DIRS, clear=True), \
                 mock.patch.object(W.sys, "prefix", self.prefix), \
                 mock.patch.object(W.os, "add_dll_directory", lambda p: self.log.append(("dll", p)), create=True), \
                 mock.patch.object(W.os, "name", os_name):
@@ -323,9 +328,65 @@ class DllDirTests(unittest.TestCase):
         junction(os.path.join(self.base, "elsewhere"), os.path.join(self.nvidia, "curand"))
         self.assertEqual(self.build(), expected + self.LOADED)
 
+    def test_junction_above_the_package_folder_adds_nothing(self):
+        # STTDLL1-PS: a junction at Lib, site-packages or nvidia leaves the venv as much as one at the package folder.
+        for step in (("Lib",), ("Lib", "site-packages"), ("Lib", "site-packages", "nvidia")):
+            with self.subTest(step=step):
+                self.log = []
+                self.prefix = os.path.join(self.base, "venv-" + "-".join(step))
+                self.nvidia = os.path.join(self.prefix, "Lib", "site-packages", "nvidia")
+                outside = os.path.join(self.base, "outside-" + "-".join(step))
+                os.makedirs(os.path.join(outside, *(("Lib", "site-packages", "nvidia")[len(step):]), "cublas", "bin"))
+                os.makedirs(os.path.dirname(os.path.join(self.prefix, *step)), exist_ok=True)
+                junction(outside, os.path.join(self.prefix, *step))
+                self.assertTrue(os.path.isdir(os.path.join(self.nvidia, "cublas", "bin")))
+                self.assertEqual(self.build(), self.LOADED)
+
+    def test_glob_characters_in_the_prefix_are_literal(self):
+        self.prefix = os.path.join(self.base, "venv[1]")
+        self.nvidia = os.path.join(self.prefix, "Lib", "site-packages", "nvidia")
+        expected = self.bins("cublas")
+        self.assertEqual(self.build(), expected + self.LOADED)
+
     def test_non_windows_never_adds(self):
         self.bins("cublas", "cudnn")
         self.assertEqual(self.build(os_name="posix"), self.LOADED)
+
+
+class DllDirWorkerTests(WorkerCase):
+    """STTDLL1-PS acceptance (e): the existing faster_whisper worker contract holds with the DLL step active (fakes only)."""
+
+    def serve_twice(self, add_dll, package=None):
+        prefix = os.path.join(os.path.dirname(self.root), "venv")
+        bins = [os.path.join(prefix, "Lib", "site-packages", "nvidia", name, "bin") for name in ("cublas", "cudnn")]
+        for folder in bins:
+            os.makedirs(folder)
+        with mock.patch.dict(sys.modules, {"faster_whisper": package}), \
+                mock.patch.object(W.sys, "prefix", prefix), \
+                mock.patch.object(W.os, "add_dll_directory", add_dll, create=True), \
+                mock.patch.object(W.os, "name", "nt"):
+            code, out = self.run_worker(frame({"op": "stt", "path": self.audio}) * 2, {"fake": W._faster_whisper})
+        self.assertEqual(code, 0)
+        self.assertEqual(replies(out), [{"ok": False, "error": "engine_unavailable"}] * 2)
+        return bins
+
+    def test_missing_package_after_the_dll_step_is_still_an_error_reply_and_keeps_serving(self):
+        added = []
+        bins = self.serve_twice(added.append)
+        self.assertEqual(added, bins)  # the load is retried per request, but each folder is added once
+
+    def test_dll_directory_refusal_is_engine_unavailable_not_a_crash(self):
+        refused, imported = [], []
+
+        def refuse(path):
+            refused.append(path)
+            raise OSError("add_dll_directory refused")
+
+        package = types.ModuleType("faster_whisper")
+        package.__getattr__ = lambda name: imported.append(name) or (lambda *_a, **_kw: None)
+        bins = self.serve_twice(refuse, package)
+        # Fail-closed: the first refusal stops the load before the engine import; the next request retries.
+        self.assertEqual((refused, imported), ([bins[0], bins[0]], []))
 
 
 class OfflineTests(unittest.TestCase):
