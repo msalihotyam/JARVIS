@@ -22,7 +22,8 @@ HOLD = re.compile(r"\b(?:onPressAndHold|pressAndHoldInterval)\b")
 ACCESS = re.compile(
     r"\b(?:XMLHttpRequest|Qt\.openUrlExternally|Qt\.createQmlObject|WebSocket)\b"
     r"|^\s*import\s+(?!QtQuick(?:\.(?:Controls|Layouts|Window|Shapes|Effects))?"
-    r"(?=\s|;|$))\S+"
+    r"(?=\s|;|$)"
+    r"|JarvisFace\s+1\.0\s*;?\s*$)\S+"  # ASTRA1BRFIXRFIX: our own Theme singleton module (view.py), exactly
 )
 RICH = re.compile(r"\btextFormat\s*:(?!\s*Text\.PlainText\s*(?:[;}]|$))\s*\S.*")
 TIMER = re.compile(r"\bTimer\s*\{")

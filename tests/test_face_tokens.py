@@ -906,7 +906,6 @@ class AstraFontQmlTest(unittest.TestCase):
         from PySide6.QtCore import QObject, QUrl
         from PySide6.QtGui import QFontDatabase
         from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
-        from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
         from jarvis.face import shell
 

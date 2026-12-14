@@ -427,6 +427,20 @@ class StaticContract(unittest.TestCase):
                 self.assertLessEqual(imports, {"QtQuick", "QtQuick.Layouts", "QtQuick.Shapes", "JarvisFace 1.0"})
                 self.assertIsNone(_BANNED.search((QML / name).read_text(encoding="utf-8")))
 
+    def test_contract_admits_only_our_own_module(self) -> None:
+        """ASTRA1BRFIXRFIX: ACCESS lets exactly "import JarvisFace 1.0" through; every other non-Qt import stays refused."""
+        from tests import qml_contract
+        allowed = ("import JarvisFace 1.0", "  import JarvisFace\t1.0;", "import JarvisFace 1.0  // Theme", "import QtQuick")
+        refused = ("import Foo 1.0", "import JarvisFace2 1.0", "import XJarvisFace 1.0", "import JarvisFace.Sub 1.0",
+                   "import JarvisFace 1.0 as X", "import JarvisFace 1.0 as Theme", "import JarvisFace",
+                   "import JarvisFace 2.0", "import JarvisFace 1.01", "import JarvisFace 1.0.1",
+                   "import jarvisface 1.0", "import JARVISFACE 1.0", "import JarvisFаce 1.0",
+                   'import "JarvisFace" 1.0', "import JarvisFace 1.0; import Foo 1.0")
+        for src in allowed:
+            self.assertEqual([], qml_contract.check(src), src)
+        for src in refused:
+            self.assertEqual(["ACCESS"], [f.rule for f in qml_contract.check(src)], src)
+
     def test_every_text_is_plain(self) -> None:
         for name in OWNED:
             with self.subTest(name):
