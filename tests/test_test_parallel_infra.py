@@ -79,6 +79,75 @@ class TimeoutTests(Temp):
         self.assertIn(line, result.output)
 
 
+PASSED = "test_a (tests.test_x.X.test_a) ... ok\n\nRan 1 test in 0.1s\n\nOK\n"
+FAILED = "test_a (tests.test_x.X.test_a) ... FAIL\nFAIL: test_a (tests.test_x.X.test_a)\n\nRan 1 test in 0.1s\n\nFAILED (failures=1)\n"
+
+
+class _Proc:
+    """A fake unittest child: no real subprocess, no real timing."""
+    pid = 4242
+
+    def __init__(self, output, returncode, hang):
+        self.output, self.returncode, self.hang = output, returncode, hang
+
+    def communicate(self, timeout=None):
+        if self.hang and timeout is not None:
+            raise tp.subprocess.TimeoutExpired("python", timeout)
+        return self.output, ""
+
+    def kill(self):
+        pass
+
+
+class StaleRecordTests(unittest.TestCase):
+    """DURSTALE1: a unit past twice its record prints one 'kayıt eskidi' line and nothing else changes."""
+
+    def run_fake(self, record, wall, output=PASSED, returncode=0, hang=False, limit=120.0):
+        unit = tp.Unit("test_x", ["X"], ["tests.test_x.X.test_a"], record, False)
+        out = io.StringIO()
+        with mock.patch.object(tp.subprocess, "Popen", lambda *a, **k: _Proc(output, returncode, hang)), \
+                mock.patch.object(tp.subprocess, "run", lambda *a, **k: None), \
+                mock.patch.object(tp.os, "killpg", lambda *a: None, create=True), \
+                mock.patch.object(tp.time, "monotonic", mock.Mock(side_effect=[100.0, 100.0 + wall])), \
+                mock.patch.object(tp, "unit_timeout", lambda u: limit), contextlib.redirect_stdout(out):
+            result = tp.run_unit(sys.executable, unit, {}, None)
+        return result, [line for line in out.getvalue().splitlines() if line.startswith("kayıt eskidi")]
+
+    def outcome(self, result):
+        return result.returncode, result.ok, result.timed_out, result.failures, result.errors
+
+    def test_past_twice_the_record_prints_the_exact_line(self):
+        result, lines = self.run_fake(15.5, 39.04)
+        self.assertEqual(lines, ["kayıt eskidi: tests.test_x.X 15.5s -> 39.0s"])
+        self.assertEqual(self.outcome(result), self.outcome(self.run_fake(None, 39.04)[0]))
+        self.assertTrue(result.ok)
+
+    def test_a_failed_unit_past_twice_the_record_prints_too(self):
+        result, lines = self.run_fake(10.0, 25.0, FAILED, 1)
+        self.assertEqual(lines, ["kayıt eskidi: tests.test_x.X 10.0s -> 25.0s"])
+        self.assertEqual(self.outcome(result), self.outcome(self.run_fake(None, 25.0, FAILED, 1)[0]))
+        self.assertFalse(result.ok)
+
+    def test_exactly_twice_or_less_prints_nothing(self):
+        for wall in (20.0, 19.9, 5.0):
+            with self.subTest(wall=wall):
+                result, lines = self.run_fake(10.0, wall)
+                self.assertEqual(lines, [])
+                self.assertTrue(result.ok)
+
+    def test_a_timeout_prints_the_limit_as_a_lower_bound(self):
+        result, lines = self.run_fake(15.5, 120.3, "", 1, hang=True)
+        self.assertEqual(lines, ["kayıt eskidi: tests.test_x.X 15.5s -> 120.0s+"])
+        self.assertTrue(result.timed_out)
+        self.assertFalse(result.ok)
+        self.assertEqual(self.outcome(result), self.outcome(self.run_fake(None, 120.3, "", 1, hang=True)[0]))
+
+    def test_no_record_prints_nothing(self):
+        for hang in (False, True):
+            with self.subTest(hang=hang):
+                self.assertEqual(self.run_fake(None, 500.0, hang=hang)[1], [])
+
+
 class UiQueueTests(Temp):
     def lock(self, lane):
         with mock.patch.dict(os.environ, {"CONV_LANE": lane}):

@@ -899,6 +899,10 @@ def run_unit(python: str, unit: Unit, env: dict[str, str], durations: int | None
         output += f"\n{line}\n"
     result = Result(unit, command, proc.returncode, output, time.monotonic() - started)
     result.timed_out = timed_out
+    # DURSTALE1: a stale record makes unit_timeout too tight; say so (a timeout gives only a lower bound).
+    measured = limit if timed_out else result.wall
+    if unit.seconds is not None and measured > 2 * unit.seconds:
+        print(f"kayıt eskidi: {unit.label} {unit.seconds:.1f}s -> {measured:.1f}s{'+' if timed_out else ''}", flush=True)
     return result
 
 
