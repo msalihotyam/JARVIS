@@ -12,15 +12,23 @@ Window {
     readonly property int qtMax: 16777215
     readonly property int corner: 14
     readonly property int readerBar: t.size_reading_col_min
-    readonly property int fullBar: t.size_reading_col_max
-    // FACECILA1: one width and one centre for the reading column and the composer (F37)
-    readonly property int bar: Math.min(middle.width - 2 * t.space_16, shellState === "full" ? fullBar : readerBar)
-    readonly property int railWidth: t.size_rail
-    readonly property int paneWidth: t.size_pane
-    // the only responsive rule: in full the rail is created only when rail + reading column + pane fit
-    readonly property bool railFits: panel.width >= railWidth + paneWidth + fullBar + 2 * t.space_24
-    readonly property int barTop: 8
-    readonly property int barBottom: shellState === "full" ? t.space_20 + 2 : t.space_20   // Tam footer 8 / 22
+    // Astra 03: use the destination panel, even while the native window is animating.
+    readonly property bool full: shellState === "full"
+    readonly property bool wide: panel.width >= 1217
+    readonly property bool compact: paneFits && panel.width < 1056
+    readonly property bool railFits: panel.width > 800
+    readonly property bool paneFits: panel.width >= 960
+    readonly property int railWidth: !railFits ? Math.max(0, Math.min(272, panel.width - t.space_48))
+        : wide ? Math.max(220, Math.min(300, Math.round(panel.width * 0.176))) : compact ? 180 : 204
+    readonly property int paneWidth: !paneFits ? Math.max(0, Math.min(336, panel.width - t.space_48))
+        : wide ? Math.max(300, Math.min(384, Math.round(panel.width * 0.23))) : compact ? 252 : 284
+    readonly property int fullBar: 736
+    readonly property int gutter: !full ? t.space_16 : wide
+        ? Math.max(t.space_24, Math.min(76, Math.round(panel.width * 0.037)))
+        : compact ? t.space_24 : t.space_28
+    readonly property int bar: Math.max(0, Math.min(middle.width - 2 * gutter, full ? fullBar : readerBar))
+    readonly property int barTop: t.space_8
+    readonly property int barBottom: full ? t.space_22 : t.space_20
     property var rects: ({})
     property string shellState: "reader"
     property string lastPanel: "reader"
@@ -139,7 +147,7 @@ Window {
         visible: win.shellState !== "ring"
         width: win.panelRect === null ? win.width : win.panelRect.width
         height: win.panelRect === null ? win.height : win.panelRect.height
-        color: win.t.color_base
+        color: win.t.color_canvas
         radius: win.shellState === "full" ? 0 : win.corner
         border.width: win.shellState === "full" ? 0 : 1
         border.color: win.t.color_line2
@@ -151,25 +159,63 @@ Window {
             y: win.shellState === "full" ? 0 : 1
             width: win.shellState === "full" ? middle.width : parent.width - 2
             full: win.shellState === "full"
+            panelWidth: panel.width
+            railButtonVisible: win.full && !win.railFits
+            paneButtonVisible: win.full && !win.paneFits
             sample: win.sample
+            onDrawerRequested: (left, opener) => {
+                drawer.leftEdge = left
+                drawer.opener = opener
+                drawer.open()
+            }
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
             onShrink: win.go("ring")
         }
-        Loader {                                           // left rail (full only, when it fits)
+        Popup {
+            id: drawer
+            property bool leftEdge: false
+            property Item opener
+            readonly property bool available: leftEdge ? header.railButtonVisible : header.paneButtonVisible
+            onAvailableChanged: if (!available) close()
+            x: leftEdge ? 0 : panel.width - width
+            width: leftEdge ? win.railWidth : win.paneWidth
+            height: panel.height
+            padding: 0
+            modal: true
+            focus: true
+            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+            background: Rectangle { color: win.t.color_side }
+            Overlay.modal: Rectangle { color: Qt.rgba(6 / 255, 9 / 255, 24 / 255, 128 / 255) }
+            enter: Transition {}
+            exit: Transition {}
+            onClosed: {
+                if (opener && opener.visible)
+                    opener.forceActiveFocus()
+                opener = null
+            }
+        }
+        Loader {
             id: rail
             objectName: "railSlot"
-            active: win.shellState === "full" && win.railFits
+            parent: win.railFits ? panel : drawer.contentItem
+            active: win.full && (win.railFits || (drawer.visible && drawer.leftEdge))
             visible: active
             width: win.railWidth
             anchors.top: parent.top
             anchors.bottom: parent.bottom
             anchors.left: parent.left
-            sourceComponent: Component { TopicRail {} }
+            sourceComponent: Component {
+                TopicRail {
+                    headerHeight: header.height
+                    color: win.t.color_side
+                }
+            }
         }
         Loader {                                           // right pane (full only); RightPane picks the tab body
             id: pane
             objectName: "paneSlot"
-            active: win.shellState === "full"
+            parent: win.paneFits ? panel : drawer.contentItem
+            active: win.full && (win.paneFits || (drawer.visible && !drawer.leftEdge))
             visible: active
             width: win.paneWidth
             anchors.top: parent.top
@@ -177,15 +223,30 @@ Window {
             anchors.right: parent.right
             sourceComponent: Component {
                 RightPane {
-                    kalanlarItem: Component { RemainingTab {} }
+                    headerHeight: header.height
+                    color: win.t.color_side
+                    kalanlarItem: Component {
+                        // The existing three-column table needs its original span to keep actions reachable.
+                        ScrollView {
+                            clip: true
+                            contentWidth: remaining.rows.length || remaining.running.length || remaining.done.length
+                                ? Math.max(availableWidth, win.t.size_pane - 2) : availableWidth
+                            contentHeight: availableHeight
+                            RemainingTab {
+                                id: remaining
+                                width: parent.width
+                                height: parent.height
+                            }
+                        }
+                    }
                     konveyorItem: Component { BoardTab {} }
                 }
             }
         }
         Item {                                             // middle column: what the rail and the pane leave
             id: middle
-            x: rail.active ? rail.width : 0
-            width: parent.width - x - (pane.active ? pane.width : 0)
+            x: win.full && win.railFits ? rail.width : 0
+            width: parent.width - x - (win.full && win.paneFits ? pane.width : 0)
             anchors.top: parent.top
             anchors.bottom: parent.bottom
         }

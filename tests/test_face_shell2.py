@@ -333,16 +333,20 @@ class ShellTests(unittest.TestCase):
     def test_full_layout(self) -> None:
         self.go("full")
         self.assertEqual(self.rect("full"), geo(self.win))
-        self.assertEqual(660, self.composer().width())
+        self.assertEqual(736, self.composer().width())
         self.assertEqual(0, self.item("panel").property("radius"))
         self.assertEqual("Pencereye dön", self.item("fullButton").property("label"))
         for name in ("railSlot", "paneSlot"):                              # 1920 wide: rail and pane both fit
             self.assertTrue(self.item(name).property("active"), name)
             self.assertIsNotNone(self.item(name).property("item"), name)
-        narrow = self.another(shell.MemoryStore(), [(0, 0, 1280, 800)], "full")   # below 1628: no rail, pane stays
+        narrow = self.another(shell.MemoryStore(), [(0, 0, 1280, 800)], "full")
+        self.assertTrue(narrow.findChild(QObject, "railSlot").property("active"))
+        self.assertIsNotNone(narrow.findChild(QObject, "railSlot").property("item"))
+        self.assertTrue(narrow.findChild(QObject, "paneSlot").property("active"))
+        narrow = self.another(shell.MemoryStore(), [(0, 0, 800, 800)], "full")
         self.assertFalse(narrow.findChild(QObject, "railSlot").property("active"))
         self.assertIsNone(narrow.findChild(QObject, "railSlot").property("item"))
-        self.assertTrue(narrow.findChild(QObject, "paneSlot").property("active"))
+        self.assertFalse(narrow.findChild(QObject, "paneSlot").property("active"))
 
     def test_closing_reader_or_full_returns_to_the_ring(self) -> None:
         for name in ("reader", "full"):

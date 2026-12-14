@@ -233,7 +233,7 @@ class LayoutTest(RailCase):
         for row in rows:
             self.assertGreaterEqual(row.height(), 44)
             self.assertEqual((row.width(), row.property("radius")), (296, 10))
-        self.assertEqual(self.color(rows[0]), TOKENS["color_surface2"].lower())
+        self.assertEqual(self.color(rows[0]), TOKENS["color_selected"].lower())
         self.assertEqual([QColor(r.property("color")).alpha() for r in rows[1:]], [0, 0, 0])
         self.assertEqual(self.acc(rows[0])["name"], "Konuşma yüzü, 2 sa. Ray ve kart düzeni.")
         self.assertEqual(self.acc(rows[1])["name"], "Telefon, senden bekliyor. Telegram bağlantısı.")
@@ -290,7 +290,7 @@ class BehaviourTest(RailCase):
         self.assertEqual(self.acc(row)["role"], "Button")
         QTest.mouseMove(self.view, QPoint(int(self.at(row)[0] + 30), int(self.at(row)[1] + 10)))
         pump(20)
-        self.assertEqual(self.color(row), TOKENS["color_surface2"].lower())
+        self.assertEqual(self.color(row), TOKENS["color_hover"].lower())
         self.click(row)
         self.assertEqual(self.face.opened, ["t3"])
 
@@ -319,7 +319,7 @@ class BehaviourTest(RailCase):
         items = [dict(SAMPLE["items"][0]), dict(SAMPLE["items"][1], current=True)]
         self.load(FakeFace({"items": items}))
         rows = [self.one("topic_0"), self.one("topic_1")]
-        self.assertEqual([self.color(r) for r in rows], [TOKENS["color_surface2"].lower()] * 2)
+        self.assertEqual([self.color(r) for r in rows], [TOKENS["color_selected"].lower()] * 2)
         self.assertEqual(self.view.rootObject().property("conflicts"), 1)
         self.assertEqual(self.face.opened, [])
 

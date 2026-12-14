@@ -48,6 +48,7 @@ Rectangle {
     function open(topicId) { if (hasFace && typeof face.topicOpen === "function") face.topicOpen(topicId) }
     function recapNow() { if (hasFace && typeof face.recap === "function") face.recap() }
 
+    property int headerHeight: t("size_pane_header")
     width: t("size_rail")
     height: parent ? parent.height : 0
     color: c("color_surface3")
@@ -68,7 +69,7 @@ Rectangle {
             id: header
             objectName: "railHeader"
             anchors { top: parent.top; left: parent.left; right: parent.right }
-            height: rail.t("size_pane_header")
+            height: rail.headerHeight
 
             Row {
                 anchors { left: parent.left; leftMargin: rail.t("space_8"); verticalCenter: parent.verticalCenter }
@@ -193,7 +194,9 @@ Rectangle {
                 width: list.width
                 height: Math.max(rail.t("size_control_min"), body.height + rail.t("space_10") * 2)
                 radius: rail.t("space_10")
-                color: (modelData.current || (hit.item !== null && hit.item.containsMouse)) ? rail.c("color_surface2") : "transparent"
+                color: modelData.current ? (rail.tk.color_selected || rail.c("color_surface2"))
+                    : hit.item && hit.item.pressed ? (rail.tk.color_pressed || rail.c("color_surface2"))
+                    : hit.item && hit.item.containsMouse ? (rail.tk.color_hover || rail.c("color_surface2")) : "transparent"
                 Accessible.role: rail.switchOn ? Accessible.Button : Accessible.ListItem
                 Accessible.name: modelData.title + ", " + (modelData.needsYou ? "senden bekliyor" : modelData.ageLabel) + ". " + modelData.summary
                 Accessible.selectable: true

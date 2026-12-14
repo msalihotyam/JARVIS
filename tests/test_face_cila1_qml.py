@@ -1,4 +1,4 @@
-"""FACECILA1: frame 4 Tam - one 56 px top row (F36), one reading axis (F37), pane tabs (F38), two-line hint (F40)."""
+"""FACECILA1: frame 4 Tam - one top row (F36), one reading axis (F37), pane tabs (F38), two-line hint (F40)."""
 from __future__ import annotations
 
 import unittest
@@ -76,13 +76,13 @@ class Cila1Tests(unittest.TestCase):
             with self.subTest(size=size):
                 win, _face = self.open(*size, True)
                 header, footer = self.find(win, "header"), self.find(win, "footer")
-                self.assertEqual((0.0, 56.0), (self.top(header), header.height()))
+                self.assertEqual((0.0, 68.0), (self.top(header), header.height()))
                 self.assertEqual((self.left(footer), footer.width()), (self.left(header), header.width()))
                 for name in ("railSlot", "paneSlot"):
                     self.assertEqual(0.0, self.top(self.find(win, name)), name)
                 self.assertLessEqual(self.right(header), self.left(self.find(win, "paneSlot")))
                 self.assertFalse(self.find(win, "headerMark").isVisible())
-                self.assertGreaterEqual(self.top(self.find(win, "readingView")), 56.0)
+                self.assertGreaterEqual(self.top(self.find(win, "readingView")), 68.0)
                 for name in ("focusLabel", "statusWord"):
                     self.assertFalse(self.find(win, name).property("truncated"), name)
                 self.row_fits(win)
@@ -90,11 +90,11 @@ class Cila1Tests(unittest.TestCase):
 
     def test_reading_column_and_composer_share_one_axis(self) -> None:                    # acc 2 (F37)
         win, _face = self.open(1920, 1080, True)
-        self.axis(win, 660.0)
+        self.axis(win, 736.0)
         self.assertTrue(win.go("reader"))
         self.axis(win, 640.0)
         win, _face = self.open(*NARROW, True)
-        self.axis(win, 648.0)
+        self.axis(win, 661.0)
 
     def test_one_megabyte_title_elides_inside_the_row(self) -> None:                      # negative 1
         for size in (CANVAS[0], NARROW):

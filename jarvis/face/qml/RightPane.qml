@@ -25,6 +25,8 @@ Rectangle {
     onTabChanged: if (!isKnown(tab)) unknownTab(tab)
     Component.onCompleted: if (!isKnown(tab)) unknownTab(tab)
 
+    property int headerHeight: t.size_pane_header
+    readonly property bool compact: width < t.size_pane
     width: t.size_pane
     height: parent ? parent.height : 0
     color: t.color_surface3
@@ -36,15 +38,15 @@ Rectangle {
         id: header
         objectName: "paneHeader"
         x: 1
-        y: 1
+        y: pane.compact ? 0 : 1
         width: parent.width - 2
-        height: t.size_pane_header
+        height: pane.headerHeight
 
         Row {
             id: tabs
             objectName: "paneTabs"
             anchors.left: parent.left
-            anchors.leftMargin: t.space_16
+            anchors.leftMargin: pane.compact ? t.space_8 : t.space_16
             anchors.verticalCenter: parent.verticalCenter
             spacing: t.space_4                              // Tam: tab gap 4 (F38)
             Accessible.role: Accessible.PageTabList
@@ -59,7 +61,7 @@ Rectangle {
                     required property var modelData
                     readonly property bool on: pane.active === modelData.key
                     objectName: modelData.name
-                    width: Math.max(t.size_control_min, label.implicitWidth + 2 * t.space_14)
+                    width: Math.max(t.size_control_min, label.implicitWidth + 2 * (pane.compact ? t.space_4 : t.space_14))
                     height: t.size_control_min
                     activeFocusOnTab: true
                     Accessible.role: Accessible.PageTab
@@ -106,9 +108,9 @@ Rectangle {
         Item {
             id: side
             anchors.left: tabs.right
-            anchors.leftMargin: t.space_12
+            anchors.leftMargin: pane.compact ? t.space_8 : t.space_12
             anchors.right: parent.right
-            anchors.rightMargin: t.space_12
+            anchors.rightMargin: pane.compact ? t.space_8 : t.space_12
             anchors.top: parent.top
             anchors.bottom: parent.bottom
 
