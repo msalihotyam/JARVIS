@@ -7124,6 +7124,13 @@ class Conveyor:
         if any(INT_RE.match(n) and (not x.get("finished") or x.get("status") == CI_PENDING)
                for n, x in lanes.items()):
             return  # one INT at a time on main
+        # TRAINHOLD1 (K237-1): the standing HOLD RULE pair; a held member waits in train_ready untouched
+        # (not removed, rebased or blamed) instead of boarding a train key 1 can never open
+        orig, hold = ready, [m for m in ready if m.get("held") is True
+                             or (m.get("tier") == "T2" and m.get("approved") is False)]
+        if hold:
+            self.event("train_held", keys=[m.get("key") for m in hold])
+        ready = [m for m in ready if not any(m is h for h in hold)]
         ready = [m for m in ready if not all(self.is_ancestor(p, om) for p in m["picks"])]
         slices = {s.get("id"): s for s in self.load_backlog()[0] if isinstance(s, dict)}
         fresh = []
@@ -7138,7 +7145,7 @@ class Conveyor:
             else:
                 fresh.append(m)
         ready = fresh
-        ap["train_ready"] = ready
+        ap["train_ready"] = [m for m in orig if any(m is x for x in hold + fresh)]
         picked, used = [], set()
         for m in sorted(ready, key=lambda m: m.get("at") or 0):
             if len(picked) >= min(TRAIN_MAX, int(ap.get("train_cap") or TRAIN_MAX)):
@@ -7160,7 +7167,9 @@ class Conveyor:
         manifest = {"id": tid, "start": om, "files": files, "at": self.now(), "members": [
             {"src": m["src"], "sha": m["sha"], "picks": m["picks"], "patch_id": self.train_patch_id(m["picks"]),
              "reports": m["reports"]} for m in picked]}
-        tpl = (self.root / "scripts" / "chain_templates" / "INT.md").read_text(encoding="utf-8")
+        if hold:
+            manifest["held"] = [m.get("key") for m in hold]
+        tpl =(self.root / "scripts" / "chain_templates" / "INT.md").read_text(encoding="utf-8")
         a = picked[0]
         text = fill(tpl, SRC=a["src"], ID=tid, SHA=a["sha"], MAIN=om, TIER=tier, BRANCH=tid.lower(),
                     FILES=", ".join(files))
