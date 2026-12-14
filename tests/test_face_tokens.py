@@ -713,6 +713,57 @@ LITERAL_ALLOW = {
     "TopicRail.qml": ["radius: width / 2", "spacing: 2", "radius: 2"],
     "Waveform.qml": ["radius: 1", "radius: wave.bar / 2"],
 }
+#: ASTRA1BRFIX: font.family values that do not come from Theme (ApprovalCard is outside the slice).
+FAMILY_ALLOW = {"ApprovalCard.qml": ["root.t.type_family_mono"]}
+_PROP_RE = re.compile(r"(?<![\w.])(?:[A-Za-z_]\w*\s*\.\s*)*(radius|topLeftRadius|topRightRadius|bottomLeftRadius|"
+                      r"bottomRightRadius|pixelSize|pointSize|spacing|rowSpacing|columnSpacing|family)\b"
+                      r"\s*(?::|[-+*/]?=(?!=))")
+_OPEN_END = tuple("+-*/%,?:(&|=<>!")                               # a value ending here goes on next line
+_OPEN_START = tuple("+-*/%?:&|.")                                  # a next line starting here continues it
+_NOISE_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?\*/|//[^\n]*', re.S)
+
+
+def _props(text: str) -> list:
+    """(key, value) for every sizing/family property, grouped or dotted, after comments are removed."""
+    text = _NOISE_RE.sub(lambda m: '""' if m.group(0)[0] in "\"'" else " ", text)   # strings, then comments
+    out, pos = [], 0
+    while (m := _PROP_RE.search(text, pos)):
+        i, depth, value = m.end(), 0, ""
+        while i < len(text):
+            ch = text[i]
+            if depth == 0 and (ch in ";}" or (ch == "\n" and value.strip()
+                                                and not value.rstrip().endswith(_OPEN_END)
+                                                and not text[i:].lstrip().startswith(_OPEN_START))):
+                break
+            depth = max(0, depth + (ch in "([{") - (ch in ")]}"))
+            value, i = value + ch, i + 1
+        out.append((m.group(1), " ".join(value.split())))
+        pos = i
+    return out
+
+
+def _literal_hits(text: str) -> list:
+    return [f"{k}: {v}" for k, v in _props(text) if k != "family" and re.search(r"(?<![\w.])\.?\d", v)]
+
+
+def _open_shell(case, engine, build, wait=None):
+    """ASTRA1BRFIX F4: the engine is disposed even when build returns no window."""
+    def dispose():
+        engine.deleteLater()
+        if wait is None:
+            from PySide6.QtTest import QTest
+            QTest.qWait(10)
+        else:
+            wait()
+    case.addCleanup(dispose)
+    win, face = build(engine)
+    case.assertIsNotNone(win)
+
+    def close():
+        win.setProperty("quitting", True)
+        win.close()
+    case.addCleanup(close)                                           # runs first: cleanups are LIFO
+    return win, face
 
 
 class AstraScaleTest(unittest.TestCase):
@@ -771,26 +822,89 @@ class AstraScaleTest(unittest.TestCase):
             starts = [m.start() for m in spots]
             self.assertEqual(starts, sorted(starts), chain)
 
+    def test_theme_qml_picks_by_controlled_font_lists(self):
+        """ASTRA1BRFIX F2: Theme.qml itself, with Qt.fontFamilies() swapped for fixed lists, matches pick_family."""
+        import json
+        from PySide6.QtCore import QUrl
+        from PySide6.QtQml import QQmlComponent, QQmlEngine
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.instance() or QApplication([])
+        text = THEME_FILE.read_text(encoding="utf-8")
+        self.assertEqual((text.count("pragma Singleton\n"), text.count("Qt.fontFamilies()")), (1, 1))
+        flat = tokens.as_qml_dict()
+        engine = QQmlEngine()
+        self.addCleanup(engine.deleteLater)
+        engine.rootContext().setContextProperty("face", {"tokens": flat})
+        chains = {k: tuple(flat["type_" + n] for n in v) for k, v in tokens.FAMILY_ORDER.items()}
+        for installed in ([], ["Inter"], ["Segoe UI"], ["JetBrains Mono"], ["Cascadia Mono"], ["Consolas"],
+                          ["Consolas", "Cascadia Mono"], ["Inter", "JetBrains Mono", "Consolas"],
+                          ["Inter Display", "JetBrains Mono NL", "Segoe UI Variable"]):   # near-miss names
+            with self.subTest(installed=installed):
+                body = text.replace("pragma Singleton\n", "").replace("Qt.fontFamilies()", json.dumps(installed))
+                comp = QQmlComponent(engine)
+                comp.setData(body.encode(), QUrl.fromLocalFile(str(QML_DIR / "ThemeProbe.qml")))
+                theme = comp.create()
+                self.assertIsNotNone(theme, comp.errorString())
+                got = {k: theme.property(k) for k in chains}
+                theme.deleteLater()
+                self.assertEqual(got, {k: tokens.pick_family(c, installed) for k, c in chains.items()})
+
 
 class AstraQmlLiteralTest(unittest.TestCase):
     """ASTRA1B: the five swapped QML files hold no literal radius, pixelSize or spacing beyond the list."""
 
     def test_no_unlisted_literal(self):
-        line_re = re.compile(r"\b(radius|font\.pixelSize|spacing)\s*:\s*([^\n;}]*)")
         for name, allowed in LITERAL_ALLOW.items():
+            self.assertEqual(_literal_hits((QML_DIR / name).read_text(encoding="utf-8")), allowed, name)
+
+    def test_scanner_catches_every_form(self):
+        """ASTRA1BRFIX F3: grouped font, leading-dot decimals, next-line values, '=' and the other size keys."""
+        caught = {
+            "font { pixelSize: 14 }": ["pixelSize: 14"],
+            "font.pixelSize: .5": ["pixelSize: .5"],
+            "radius:\n    4\nx: 1": ["radius: 4"],
+            "radius: t.radius_8 +\n    3": ["radius: t.radius_8 + 3"],
+            "spacing: /* none */ 6 // six": ["spacing: 6"],
+            "onX: { it.radius = 2 }": ["radius: 2"],
+            "background.radius: 4; label.font.pixelSize: 14": ["radius: 4", "pixelSize: 14"],
+            "row.spacing: 6\nLayout.spacing: 2": ["spacing: 6", "spacing: 2"],
+            'text: "http://x"; radius: 4': ["radius: 4"],
+            "radius: t.radius_8\n    + 3": ["radius: t.radius_8 + 3"],
+            "radius: big\n  ? 4 : 2": ["radius: big ? 4 : 2"],
+            "function f() { radius += 2 }": ["radius: 2"],
+            'radius: c ? "a;b" : 4': ['radius: c ? "" : 4'],
+            "function f() { radius = 2 }": ["radius: 2"],
+            "font.pointSize: 9; rowSpacing: 1": ["pointSize: 9", "rowSpacing: 1"],
+            "topLeftRadius: 0": ["topLeftRadius: 0"],
+            "radius: Math.max(0,\n  t.radius_4)": ["radius: Math.max(0, t.radius_4)"],
+        }
+        clean = ["radius: t.radius_8", "spacing: t.space_12", "font.pixelSize: t.type_body_size",
+                 "visible: radius == 2", "radius_4: 1", "x: t.spacing ? 1 : 0", 'text: "spacing: 4"',
+                 "radius: t.radius_8\nwidth: 4"]
+        for src, want in caught.items():
+            self.assertEqual(_literal_hits(src), want, src)
+        for src in clean:
+            self.assertEqual(_literal_hits(src), [], src)
+
+    def test_text_family_comes_from_theme(self):
+        """ASTRA1BRFIX F1: every font.family in the swapped files is Theme.sans or Theme.mono, bar the list."""
+        for name in LITERAL_ALLOW:
             text = (QML_DIR / name).read_text(encoding="utf-8")
-            values = ((m.group(1), m.group(2).split("//")[0].strip()) for m in line_re.finditer(text))
-            hits = [f"{key}: {value}" for key, value in values if re.search(r"(?<![\w.])\d", value)]
-            self.assertEqual(hits, allowed, name)
+            other = [v for k, v in _props(text) if k == "family" and v not in ("Theme.sans", "Theme.mono")]
+            self.assertEqual(other, FAMILY_ALLOW.get(name, []), name)
+        self.assertEqual(_props("font { family: face.tokens.type_family_sans }"),
+                         [("family", "face.tokens.type_family_sans")])
 
 
 class AstraFontQmlTest(unittest.TestCase):
-    """ASTRA1B: a Composer Text reads type_family_sans and Theme resolves a family (offscreen)."""
+    """ASTRA1B: a Composer Text reads Theme.sans and Theme resolves a family (offscreen)."""
 
     def test_composer_text_family_and_theme_families(self):
         import os
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtCore import QObject, QUrl
+        from PySide6.QtGui import QFontDatabase
         from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlEngine
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
@@ -800,25 +914,8 @@ class AstraFontQmlTest(unittest.TestCase):
         engine = QQmlApplicationEngine()
         warnings = []
         engine.warnings.connect(lambda errs: warnings.extend(e.toString() for e in errs))
-        win, face = shell.build(engine, shell.sample_service(), lambda: 0.0, shell.MemoryStore(),
-                                [(0, 0, 1920, 1040)], 1.0, sample=True)
-
-        def close():
-            win.setProperty("quitting", True)
-            win.close()
-            engine.deleteLater()
-            QTest.qWait(10)
-        self.addCleanup(close)
-        self.assertIsNotNone(win)
-        served = face.property("tokens")
-        families = []
-        for obj in win.findChildren(QObject):
-            if not obj.metaObject().className().startswith("QQuickText"):
-                continue
-            ctx = QQmlEngine.contextForObject(obj)
-            if ctx is not None and ctx.baseUrl().toString().endswith("Composer.qml"):
-                families.append(obj.property("font").family())
-        self.assertIn(served["type_family_sans"], families)
+        win, _face = _open_shell(self, engine, lambda e: shell.build(
+            e, shell.sample_service(), lambda: 0.0, shell.MemoryStore(), [(0, 0, 1920, 1040)], 1.0, sample=True))
         comp = QQmlComponent(engine)
         comp.setData(b"import QtQuick\nimport JarvisFace 1.0\n"
                      b"QtObject { property string sans: Theme.sans; property string mono: Theme.mono }",
@@ -826,6 +923,26 @@ class AstraFontQmlTest(unittest.TestCase):
         probe = comp.create()
         self.assertIsNotNone(probe, comp.errorString())
         probe.setParent(engine)
-        self.assertIn(probe.property("sans"), ("Inter", "Segoe UI"))
-        self.assertIn(probe.property("mono"), ("JetBrains Mono", "Cascadia Mono", "Consolas"))
+        installed = QFontDatabase.families()
+        flat = tokens.as_qml_dict()
+        for key in ("sans", "mono"):
+            chain = tuple(flat["type_" + n] for n in tokens.FAMILY_ORDER[key])
+            self.assertEqual(probe.property(key), tokens.pick_family(chain, installed), key)
+        families = []
+        for obj in win.findChildren(QObject):
+            if not obj.metaObject().className().startswith("QQuickText"):
+                continue
+            ctx = QQmlEngine.contextForObject(obj)
+            if ctx is not None and ctx.baseUrl().toString().endswith("Composer.qml"):
+                families.append(obj.property("font").family())
+        self.assertIn(probe.property("sans"), families)                # ASTRA1BRFIX: Composer reads Theme.sans
         self.assertEqual(warnings, [])
+
+    def test_engine_is_disposed_when_the_window_is_missing(self):
+        """ASTRA1BRFIX F4: a None window fails the assert, yet every cleanup runs and the engine is disposed."""
+        from unittest import mock
+        engine, case = mock.MagicMock(), unittest.TestCase()
+        with self.assertRaises(AssertionError):
+            _open_shell(case, engine, lambda e: (None, None), wait=lambda: None)
+        self.assertTrue(case.doCleanups())
+        engine.deleteLater.assert_called_once_with()

@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_face_tokens.AstraScaleTest": 1.5, "tests.test_face_tokens.AstraQmlLiteralTest": 0.2, "tests.test_face_tokens.AstraFontQmlTest": 3.0, "tests.test_face_composer_qml.StaticContract": 0.2, "tests.test_face_composer_qml.Look": 3.0}}

@@ -15,6 +15,7 @@ import re
 import sys
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"                 # an inherited platform must not win
@@ -29,6 +30,9 @@ from PySide6.QtGui import (QColor, QGuiApplication, QImage, QInputMethodEvent, Q
 from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
 from PySide6.QtTest import QTest  # noqa: E402
+
+from jarvis.face import view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
+from jarvis.face.tokens import as_qml_dict  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -91,6 +95,9 @@ def make_tokens(reduced: bool = False) -> dict:
     out.update({"size_control_min": 44, "size_chip": 24, "size_attach_name_max": 240, "size_attach_menu_w": 252,
                 "type_label_weight": 600})                           # FACEATTCHIP1: chips, menu, IconButton
     out["type_family_sans"] = "Inter"                                # ASTRA1BR: Composer text family
+    for k, v in as_qml_dict().items():                               # ASTRA1BRFIX: the keys Theme.qml reads
+        if k.startswith(("color_", "type_family_")):
+            out.setdefault(k, v)
     return out
 
 
@@ -387,7 +394,8 @@ class StaticContract(unittest.TestCase):
     def test_no_bare_numbers_and_no_literal_colours(self) -> None:
         for name in OWNED:
             with self.subTest(name):
-                numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?", _view(name)))
+                numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?",            # a module version is not a size
+                                     re.sub(r"(?m)^import .*$", "", _view(name))))
                 self.assertLessEqual(numbers, {"0", "1", "2"})
                 kept = _view(name, keep_strings=True)
                 self.assertIsNone(re.search(r"#[0-9A-Fa-f]{3,8}\b", kept))
@@ -416,7 +424,7 @@ class StaticContract(unittest.TestCase):
                 self.assertLessEqual(fields, COMPOSER_FIELDS)
                 self.assertTrue(all(a == '"button"' for a in re.findall(r"talkToggle\(([^)]*)\)", kept)))
                 imports = set(re.findall(r"^import\s+(.+?)\s*$", code, re.M))
-                self.assertLessEqual(imports, {"QtQuick", "QtQuick.Layouts", "QtQuick.Shapes"})
+                self.assertLessEqual(imports, {"QtQuick", "QtQuick.Layouts", "QtQuick.Shapes", "JarvisFace 1.0"})
                 self.assertIsNone(_BANNED.search((QML / name).read_text(encoding="utf-8")))
 
     def test_every_text_is_plain(self) -> None:
@@ -472,6 +480,17 @@ class FrameMatrix(Rig):
 
 class Look(Rig):
     """Acceptance 1-3: the body, the tool row, the two places colour appears and the five states."""
+
+    def test_family_falls_back_when_the_preferred_font_is_missing(self) -> None:
+        """ASTRA1BRFIX F1: Composer text takes its family from Theme.sans, so a missing family falls back."""
+        base = make_tokens
+        missing = "ASTRA-NoSuchFont"
+        with mock.patch.object(sys.modules[__name__], "make_tokens",
+                               lambda reduced=False: {**base(reduced), "type_family_sans": missing}):
+            self.open_bar()
+        fonts = {r["font"] for r in self.rows() if r["font"]}
+        self.assertNotIn(missing, fonts)
+        self.assertIn(base()["type_family_sans_fallback"], fonts)
 
     def near(self, a: float, b: float) -> None:
         self.assertAlmostEqual(a, b, delta=1)

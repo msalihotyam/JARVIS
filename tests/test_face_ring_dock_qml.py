@@ -22,6 +22,7 @@ from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 
+from jarvis.face import view  # noqa: E402,F401
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 from tests import qml_contract  # noqa: E402
 

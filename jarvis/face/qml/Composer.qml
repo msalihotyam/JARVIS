@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import JarvisFace 1.0
 
 // FACEBAR1: the bottom bar of canvas frame 5 (window 640, full screen 660, ring box 460 = variant "mini").
 // It draws face.composer and calls face slots; every decision (canSend, labels, corrections) is the model's.
@@ -98,7 +99,7 @@ Item {
             color: face.tokens.color_text2
             font.pixelSize: tb.size
             font.weight: Font.Medium
-            font.family: face.tokens.type_family_sans
+            font.family: Theme.sans                                 // ASTRA1BRFIX: installed family, else the fallback
         }
         MouseArea {
             id: area
