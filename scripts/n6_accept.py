@@ -14,6 +14,7 @@ so each is size-capped and decoded strictly before parsing; a bad note line is a
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -46,6 +47,10 @@ HEADER = ("| slice | conveyor | n6 | agree | false_pass | duration | source |\n"
           "|---|---|---|---|---|---|---|")
 
 
+# rows kept out of the agreement, each counted on its own: report absent, report unreadable, report
+# bytes differ from the note's report_sha256, report without a final PASS/BLOCKED STATUS, a
+# non-finite duration marker, an n6 verdict that is neither pass nor block
+EXCLUDED = ("missing", "bad_report", "report_changed", "torn", "nan", "n6_unmeasured")
 LISTED_MAX = 50  # unreadable rows listed, the rest is one "+K more" row (K167)
 ROWS_MAX = 5000  # slice rows listed; agreement and counts still cover every slice
 _EOL = re.compile(rb"([^\r\n]*)(?:\r\n|\r|\n)")  # bytes.splitlines, one line in memory at a time
@@ -112,19 +117,26 @@ def _read_capped(root: Path, path: Path, cap: int) -> bytes | Refused | None:
         return None
     except OSError as e:
         return Refused(f"{path.name}: {type(e).__name__}")
+    # re-walk after the read: a parent swapped to a junction during the open/read is caught here
+    # (CDX-N6ACCEPT2FIX F2); shortcut: a swap and swap-back across the read still passes, upgrade to
+    # the handle's final path (GetFinalPathNameByHandle) if the tool leaves the single-operator setting
+    after = _plain(root, path)
+    if not isinstance(after, os.stat_result) or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
+        return Refused(f"{path.name}: a link appeared or the file was replaced while reading")
     return Refused(f"{path.name}: over {cap} bytes") if len(data) > cap else data
 
 
-def _conveyor(root: Path, lane: str) -> str:
+def _conveyor(root: Path, lane: str) -> tuple[str, str | None]:
+    """(STATUS, sha256 of the exact bytes read or None when nothing was read)."""
     data = _read_capped(root, root / "build" / "reports" / f"{lane}.md", REPORT_CAP)
     if data is None:
-        return "MISSING"
+        return "MISSING", None
     if isinstance(data, Refused):
-        return "UNREADABLE"
+        return "UNREADABLE", None
     try:
-        return report_status(data.decode("utf-8")) or "NO_STATUS"
+        return report_status(data.decode("utf-8")) or "NO_STATUS", hashlib.sha256(data).hexdigest()
     except UnicodeDecodeError:
-        return "UNREADABLE"
+        return "UNREADABLE", None
 
 
 def _seconds(raw: str | None) -> float | None:
@@ -136,8 +148,16 @@ def _seconds(raw: str | None) -> float | None:
     return value if value is not None and math.isfinite(value) and value >= 0 else None
 
 
-def _note(raw: bytes) -> tuple[str, str, str] | None:
-    """(lane, n6 verdict, duration cell) of one verdict note line, None when it is not one."""
+def _non_finite(raw: str | None) -> bool:
+    try:
+        return raw is not None and not math.isfinite(float(raw))
+    except ValueError:
+        return False
+
+
+def _note(raw: bytes) -> tuple[str, str, str, str | None, bool] | None:
+    """(lane, n6 verdict, duration cell, report_sha256 or None, a non-finite marker) of one verdict
+    note line, None when it is not one."""
     if len(raw) > NOTE_LINE_MAX:
         return None
     try:
@@ -150,7 +170,11 @@ def _note(raw: bytes) -> tuple[str, str, str] | None:
         return None
     cv, n6 = _seconds(m["conveyor_s"]), _seconds(m["n6_s"])
     duration = f"cv={cv!r} n6={n6!r}" if cv is not None and n6 is not None else "-"
-    return m["lane"], m["nv"], duration
+    return m["lane"], m["nv"], duration, m["sha"], _non_finite(m["conveyor_s"]) or _non_finite(m["n6_s"])
+
+
+def _ident(info: os.stat_result | Refused | None):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) if isinstance(info, os.stat_result) else info
 
 
 def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
@@ -160,6 +184,8 @@ def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
     conflicted: set[str] = set()  # a run with two different exits is never measured (no last-wins)
     runs: list[str | None] = []
     unreadable = 0
+    first = root / "build" / "n6" / PASSES[0]
+    before = _ident(_plain(root, first))
     for name in PASSES:
         data = _read_capped(root, root / "build" / "n6" / name, PASSES_CAP)
         if isinstance(data, Refused):
@@ -189,6 +215,8 @@ def _exits(root: Path) -> tuple[int, int, int, int] | Refused:
                 runs.append(run)
             else:
                 unreadable += 1  # neither a pass line nor an exit line
+    if _ident(_plain(root, first)) != before:  # rotated between the two reads (CDX-N6ACCEPT2FIX F3)
+        return Refused(f"{first.name}: rotated while reading, rerun")
     not_measurable = sum(1 for run in runs if run is None or run not in exits)
     return len(exits), sum(1 for c in exits.values() if c == 0), not_measurable, unreadable
 
@@ -202,7 +230,7 @@ def build(root: Path) -> str | Refused:
     exits = _exits(root)
     if isinstance(exits, Refused):
         return exits
-    newest: dict[str, tuple[str, str, int]] = {}
+    newest: dict[str, tuple[str, str, int, str | None, bool]] = {}
     unreadable, listed = 0, []
     for number, raw in enumerate(_lines(data or b""), 1):
         if not raw.strip():
@@ -213,29 +241,44 @@ def build(root: Path) -> str | Refused:
             if len(listed) < LISTED_MAX:
                 listed.append(number)
         else:
-            newest[found[0]] = (found[1], found[2], number)
+            newest[found[0]] = (found[1], found[2], number, found[3], found[4])
     rows, agree, false_pass, no_duration = [HEADER], 0, 0, 0
+    excluded = dict.fromkeys(EXCLUDED, 0)
     for index, lane in enumerate(sorted(newest)):
-        n6, duration, number = newest[lane]
-        conveyor = _conveyor(root, lane)
-        same = (n6 == "pass") == (conveyor == "PASS")
+        n6, duration, number, note_sha, nan = newest[lane]
+        conveyor, read_sha = _conveyor(root, lane)
+        # one category per row, first match wins; only a valid row enters the agreement (K234-2)
+        why = ("missing" if conveyor == "MISSING" else "bad_report" if conveyor == "UNREADABLE"
+               else "report_changed" if note_sha is not None and note_sha != read_sha
+               else "torn" if conveyor not in ("PASS", "BLOCKED") else "nan" if nan
+               else "n6_unmeasured" if n6 not in ("pass", "block") else None)
+        same = why is None and (n6 == "pass") == (conveyor == "PASS")
         fp = n6 == "pass" and conveyor != "PASS"
         agree, false_pass, no_duration = agree + same, false_pass + fp, no_duration + (duration == "-")
+        if why is not None:
+            excluded[why] += 1
         if index < ROWS_MAX:
-            rows.append(f"| {lane} | {conveyor} | {n6} | {'yes' if same else 'no'} | "
+            cell = why or ("yes" if same else "no")
+            rows.append(f"| {lane} | {conveyor} | {n6} | {cell} | "
                         f"{'yes' if fp else 'no'} | {duration} | build/n6/notes.jsonl:{number} |")
     if len(newest) > ROWS_MAX:
         rows.append(f"| (more) +{len(newest) - ROWS_MAX} slices | - | - | - | - | - | build/n6/notes.jsonl |")
     rows += [f"| (unreadable) | - | - | - | - | - | build/n6/notes.jsonl:{n} |" for n in listed]
     if unreadable > len(listed):
         rows.append(f"| (unreadable) +{unreadable - len(listed)} more | - | - | - | - | - | build/n6/notes.jsonl |")
-    pct = f"{100 * agree / len(newest):.1f}%" if newest else "-"
+    out, valid = sum(excluded.values()), len(newest) - sum(excluded.values())
+    # fail-closed: more than 5% excluded (an unreadable note line may hide a lane's newest verdict,
+    # so it counts as excluded) or none valid gives no agreement number
+    seen = len(newest) + unreadable
+    pct = ("-" if not seen else "olculemedi" if (out + unreadable) * 20 > seen or not valid
+           else f"{100 * agree / valid:.1f}%")
     measured, zero, exit_nm, passes_bad = exits
     exit0 = f"{100 * zero / measured:.1f}%" if measured else "-"
     rows.append(f"| TOTAL count={len(newest)} unreadable={unreadable} | agreement={pct} | "
                 f"false_pass={false_pass} | exit0={exit0} runs={measured} | "
                 f"duration_not_measurable={no_duration} | exit_not_measurable={exit_nm} | "
-                f"passes_unreadable={passes_bad} |")
+                f"passes_unreadable={passes_bad} valid={valid} excluded={out} "
+                + " ".join(f"{k}={v}" for k, v in excluded.items()) + " |")
     return "\n".join(rows) + "\n"
 
 

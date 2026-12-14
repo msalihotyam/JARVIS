@@ -192,7 +192,8 @@ class N6AcceptUnreadableTests(_Root):
         with mock.patch.object(acc, "ROWS_MAX", 2):
             rows, total = self.rows()
         self.assertEqual(sorted(rows), ["(more) +1 slices", "A1", "B1"])
-        self.assertIn("count=3 unreadable=0 | agreement=33.3% | false_pass=2", total)
+        # no reports: all three MISSING rows leave the agreement (N6ACCEPT3 F4)
+        self.assertIn("count=3 unreadable=0 | agreement=olculemedi | false_pass=2", total)
 
     def test_over_cap_notes_are_refused_nonzero(self):
         self.notes(note("L1", "pass"))
@@ -510,6 +511,120 @@ class N6AcceptNoDatabaseTests(_Root):
         self.assertTrue(any(s.endswith("notes.jsonl") for s in seen))
         self.assertTrue(any(s.endswith("passes.jsonl") for s in seen))
         self.assertFalse([s for s in seen if s.endswith(".db")])
+
+
+class N6AcceptAgreementTests(_Root):
+    """N6ACCEPT3 (CDX-N6ACCEPT2FIX F2-F5): only rows valid on both sides enter the agreement."""
+
+    def sha(self, lane):
+        import hashlib
+        return " [report_sha256=" + hashlib.sha256((self.root / "build" / "reports" / f"{lane}.md").read_bytes()).hexdigest() + "]"
+
+    def blocked(self, count, missing):
+        lanes = [f"B{i}" for i in range(count)]
+        for lane in lanes[missing:]:
+            self.report(lane, "BLOCKED")
+        self.notes(*(note(lane, "block") for lane in lanes))
+        return self.rows()[1]
+
+    def test_all_blocked_notes_with_missing_reports_give_no_agreement(self):
+        total = self.blocked(3, 3)
+        self.assertIn("agreement=olculemedi", total)
+        self.assertNotIn("100.0%", total)
+        self.assertIn("valid=0 excluded=3 missing=3", total)
+
+    def test_exactly_five_percent_excluded_still_gives_a_number(self):
+        total = self.blocked(20, 1)
+        self.assertIn("agreement=100.0%", total)
+        self.assertIn("valid=19 excluded=1 missing=1", total)
+
+    def test_just_over_five_percent_excluded_gives_no_number(self):
+        total = self.blocked(19, 1)  # 1/19 = 5.26%
+        self.assertIn("agreement=olculemedi", total)
+        self.assertIn("valid=18 excluded=1 missing=1", total)
+
+    def test_each_excluded_category_is_counted_separately(self):
+        (self.root / "build" / "reports" / "U1.md").write_bytes(b"STATUS: PASS\n\xff\n")
+        for lane in ("C1", "N1", "X1"):
+            self.report(lane, "PASS")
+        (self.root / "build" / "reports" / "T1.md").write_text("BRANCH: x\n")  # half-written: no STATUS
+        self.notes(note("M1", "block"), note("U1", "pass"), note("C1", "pass", marks=SHA),
+                   note("T1", "pass"), note("N1", "pass", marks=" [conveyor_s=1e999] [n6_s=1.0]"),
+                   note("X1", "maybe"))
+        rows, total = self.rows()
+        self.assertIn("agreement=olculemedi", total)
+        self.assertIn("valid=0 excluded=6 missing=1 bad_report=1 report_changed=1 torn=1 nan=1 n6_unmeasured=1", total)
+        self.assertEqual([rows[k][3] for k in ("M1", "U1", "C1", "T1", "N1", "X1")],
+                         ["missing", "bad_report", "report_changed", "torn", "nan", "n6_unmeasured"])
+
+    def test_report_sha_mismatch_is_excluded_and_a_match_is_valid(self):
+        for lane in ("S1", "S2"):
+            self.report(lane, "PASS")
+        self.notes(note("S1", "pass", marks=self.sha("S1")), note("S2", "pass", marks=SHA))
+        rows, total = self.rows()
+        self.assertEqual(rows["S1"][3], "yes")
+        self.assertEqual(rows["S2"][3], "report_changed")
+        self.assertIn("valid=1 excluded=1", total)
+        self.assertIn("report_changed=1", total)
+        self.assertIn("agreement=olculemedi", total)
+
+    def test_unreadable_note_lines_count_toward_the_five_percent_gate(self):
+        # F2 review H1/H2: 100 unreadable lines next to 1 valid row used to give 100.0%
+        self.report("L1", "PASS")
+        self.notes(*([b"{bad"] * 100), note("L1", "pass"))
+        total = self.rows()[1]
+        self.assertIn("agreement=olculemedi", total)
+        self.assertIn("unreadable=100", total)
+        # the newest L1 verdict is over the line cap: the older readable one must not give a number
+        self.notes(note("L1", "pass"), note("L1", "block", marks=" " * acc.NOTE_LINE_MAX))
+        self.assertIn("agreement=olculemedi", self.rows()[1])
+        # 19 valid rows + 1 unreadable line = exactly 5%: still a number
+        self.blocked(19, 0)
+        path = self.root / "build" / "n6" / "notes.jsonl"
+        path.write_bytes(path.read_bytes() + b"{bad\n")
+        self.assertIn("agreement=100.0%", self.rows()[1])
+
+    def test_total_row_keeps_the_header_cell_count(self):
+        self.report("L1", "PASS")
+        self.notes(note("L1", "pass"))
+        table = acc.build(self.root).splitlines()
+        self.assertEqual(table[-1].count(" | "), table[0].count(" | "))
+
+    def test_valid_mixed_set_keeps_the_old_agreement(self):
+        self.report("AGREE1", "PASS")
+        self.report("AGREE2", "BLOCKED")
+        self.report("DIS1", "PASS")
+        self.notes(note("AGREE1", "pass", marks=self.sha("AGREE1")), note("AGREE2", "block"),
+                   note("DIS1", "block", "disagree", marks=self.sha("DIS1")))
+        _, total = self.rows()
+        self.assertIn("agreement=66.7%", total)
+        self.assertIn("valid=3 excluded=0", total)
+
+    def test_rotation_between_the_two_passes_reads_is_refused(self):
+        # F3: passes.jsonl rotated onto passes.1.jsonl after passes.1 was read lost B's exit 1.
+        n6 = self.root / "build" / "n6"
+        self.notes(note("L1", "pass"))
+        (n6 / "passes.1.jsonl").write_bytes(pass_line(RUN_A) + b"\n" + exit_line(RUN_A, 0) + b"\n")
+        (n6 / "passes.jsonl").write_bytes(pass_line(RUN_B) + b"\n" + exit_line(RUN_B, 1) + b"\n")
+        real = acc._read_capped
+
+        def rotate(root, path, cap):
+            data = real(root, path, cap)
+            if path.name == "passes.1.jsonl":
+                os.replace(n6 / "passes.jsonl", n6 / "passes.1.jsonl")
+                (n6 / "passes.jsonl").write_bytes(b"")
+            return data
+
+        with mock.patch.object(acc, "_read_capped", side_effect=rotate):
+            self.assertIsInstance(acc.build(self.root), acc.Refused)
+
+    def test_path_swapped_during_the_read_is_refused(self):
+        # F2: the walk after the read must still reach the opened file.
+        self.report("L1", "PASS")
+        path = self.root / "build" / "reports" / "L1.md"
+        self.assertIsInstance(acc._read_capped(self.root, path, 100), bytes)
+        with mock.patch.object(acc, "_plain", side_effect=[os.lstat(path), acc.Refused("swapped")]):
+            self.assertIsInstance(acc._read_capped(self.root, path, 100), acc.Refused)
 
 
 if __name__ == "__main__":
