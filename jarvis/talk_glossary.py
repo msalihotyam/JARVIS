@@ -147,8 +147,17 @@ class Glossary:
                 or ("note" in row and not isinstance(note, str))
             ):
                 raise ValueError(f"invalid glossary row {index}")
-            aliases += [alias for alias in _BUILTIN_ALIASES.get(canonical, ()) if alias not in aliases]
             rows.append(GlossaryRow(canonical, tuple(aliases), note))
+        # A built-in joins only when no row holds its folded key yet, so a file that loads without it still loads.
+        taken = {_term_key(term) for row in rows for term in (row.canonical, *row.aliases)}
+        rows = [
+            GlossaryRow(
+                row.canonical,
+                row.aliases + tuple(alias for alias in _BUILTIN_ALIASES.get(row.canonical, ()) if _term_key(alias) not in taken),
+                row.note,
+            )
+            for row in rows
+        ]
         return cls(tuple(rows))
 
     def build_hint(self, max_chars: int = 256) -> str:

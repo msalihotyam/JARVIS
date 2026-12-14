@@ -4,6 +4,7 @@
   "classes": {},
   "tests": {
     "tests.test_stt_bench.SttBenchTests.test_default_glossary_corrector_on_the_run_path_lifts_misheard_jarvis": 0.2,
-    "tests.test_talk_glossary.TalkGlossaryTests.test_misheard_jarvis_in_any_case_becomes_jarvis_as_a_whole_word_only": 0.05
+    "tests.test_talk_glossary.TalkGlossaryTests.test_misheard_jarvis_in_any_case_becomes_jarvis_as_a_whole_word_only": 0.05,
+    "tests.test_talk_glossary.TalkGlossaryTests.test_builtin_alias_held_by_another_row_is_skipped_and_the_file_still_loads": 0.05
   }
 }
