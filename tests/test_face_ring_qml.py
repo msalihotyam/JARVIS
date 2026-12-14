@@ -2,9 +2,8 @@
 
 * Six states (idle, listening, understanding, thinking, speaking, needs_you), level 0-1, count, size;
   an unknown state draws idle and is reported through a signal.
-* Used at 72 px (desktop ring) and 28 px (header mark: outer ring, main ring and core only).
-* Colour changes only for needs_you; reduced motion stops every animation, the shapes still differ.
-* Runs offscreen against a fake `face` whose `tokens` carry the locked token names; a QML warning fails.
+* The desktop and header rings share Astra visuals. Only listening can move.
+* Runs offscreen against a fake face with the production token map. A QML warning fails.
 """
 from __future__ import annotations
 
@@ -23,6 +22,8 @@ from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from jarvis.face.tokens import TOKENS as FACE_TOKENS, as_qml_dict  # noqa: E402
+
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,31 +32,14 @@ RING_QML = QML_DIR / "StatusRing.qml"
 MOODS = ["idle", "listening", "understanding", "thinking", "speaking", "needs_you"]
 NAMES = {"idle": "Boşta", "listening": "Dinliyor", "understanding": "Anlıyor", "thinking": "Düşünüyor",
          "speaking": "Konuşuyor", "needs_you": "Senden bir şey istiyor"}
-PARTS = ["outerRing", "dashRing", "mainRing", "glow", "ripple1", "ripple2", "arcUnderstand", "arcThinkA",
-         "arcThinkB", "core", "badge"]
-RUNNING = {72: {"idle": 1, "listening": 0, "understanding": 1, "thinking": 3, "speaking": 1, "needs_you": 1},
-           28: {"idle": 1, "listening": 0, "understanding": 0, "thinking": 1, "speaking": 0, "needs_you": 1}}
+PARTS = ["outerRing", "innerOrbit", "mainRing", "innerRing", "core", "dots", "shield", "microphone",
+         "bars", "pendingShield", "badge"]
+ORBITS = {"outerRing", "innerOrbit", "mainRing"}
+STROKES = {"idle": "success", "listening": "ice", "understanding": "accent", "thinking": "accent",
+           "speaking": "accent", "needs_you": "warning"}
 
-# The locked token set (FRONT specs 18, EK2 included), as flat keys like FACETOKENS1 as_qml_dict.
-COLORS = {"base": "#0B0E13", "surface1": "#11161D", "surface2": "#171D26", "surface3": "#0E1218",
-          "line1": "#1B222C", "line2": "#232B36", "text1": "#E7ECF2", "text2": "#AAB4C0", "text3": "#8793A1",
-          "text_soft": "#C5CED8", "accent": "#5BC8F5", "accent_ink": "#06202C", "accent_surface": "#0F1C24",
-          "accent_line": "#1D3A4A", "needs_you": "#F2B34A", "needs_you_ink": "#2A1C03", "error": "#F2777F",
-          "ok": "#6FD3A3", "disabled_glyph": "#5E6978", "link": "#7FD4F7", "link_hover": "#B5E6FB"}
-TYPE = {"body": (17, 28), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22), "small": (13, 20),
-        "label": (12.5, 16), "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20)}
-RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999}
-SPACE = (4, 6, 8, 10, 12, 14, 16, 20, 24)
-MOTION = {"fast": 120, "medium": 200, "slow": 320, "curve_x1": 0.2, "curve_y1": 0, "curve_x2": 0, "curve_y2": 1,
-          "breathe": 4000, "swell": 700, "arc": 1200, "arc2": 2400, "arc3": 3200, "ripple": 1600, "ask": 1600}
-RING = {"box": 120, "outer_r": 54, "outer_w": 1.5, "dash_r": 46, "dash_w": 2, "dash_on": 2, "dash_off": 6,
-        "main_r": 38, "main_w": 4, "glow_r": 20, "core_r": 12}
-TOKENS: dict[str, object] = {
-    **{f"color_{k}": v for k, v in COLORS.items()},
-    **{f"type_{k}_size": s for k, (s, _) in TYPE.items()}, **{f"type_{k}_line": h for k, (_, h) in TYPE.items()},
-    **{f"radius_{k}": v for k, v in RADIUS.items()}, **{f"space_{v}": v for v in SPACE},
-    **{f"motion_{k}": v for k, v in MOTION.items()}, **{f"ring_{k}": v for k, v in RING.items()},
-}
+COLORS = FACE_TOKENS["color"]
+TOKENS = as_qml_dict()
 
 
 class FakeFace(QObject):
@@ -281,71 +265,70 @@ class RingStateTests(RingCase):
         self.set(mood="thinking")                         # FACESHELL1 name is the same property
         self.assertEqual("thinking", self.ring(72).property("state"))
 
-    def test_idle_is_three_static_rings_and_a_breathing_core(self) -> None:
+    def test_idle_is_static_with_a_solid_core(self) -> None:
         ring = self.ring(72)
-        self.assertEqual({"outerRing", "mainRing", "core"}, self.shown_parts(ring))
-        breath = self.part(ring, "breathAnim")
-        self.assertEqual((0.5, 1.0, 4000), (breath.property("from"), breath.property("to"), breath.property("duration")))
-        self.assertEqual(["breathAnim"], [a.objectName() for a in anims(ring) if a.property("running")])
-        core = self.part(ring, "core")                    # the running breath phase drives the core, no clock read
-        self.assertAlmostEqual(ring.property("breath"), core.opacity(), places=6)
-        self.assertTrue(0.5 - 1e-6 <= core.opacity() <= 1 + 1e-6)
+        self.assertEqual(ORBITS | {"innerRing", "core"}, self.shown_parts(ring))
+        self.assertEqual(0, self.running(ring))
+        core = self.part(ring, "core")
+        self.assertEqual((15, 15, 1.0), (core.width(), core.height(), core.opacity()))
+        self.assertEqual(0.75, self.part(ring, "innerRing").opacity())
 
     def test_listening_is_full_strength_and_swells_with_the_level(self) -> None:
         self.set(state="listening", reducedMotion=True)
-        ring, main = self.ring(72), self.part(self.ring(72), "mainRing")
-        self.assertAlmostEqual(1.0, main.opacity())
-        for level, want in ((0, 1.0), (0.5, 1.035), (1, 1.07), (0, 1.0)):
+        ring = self.ring(72)
+        bars = self.part(ring, "bars")
+        self.assertAlmostEqual(1.0, bars.opacity())
+        for level, want in ((0, 2), (0.5, 6), (1, 10), (0, 2)):
             self.set(level=level)
-            self.assertAlmostEqual(want, ring.property("mainScale"), places=6)
-            self.assertAlmostEqual(want, main.scale(), places=6)
-        self.set(reducedMotion=False)                     # no in-flight sample: only where the swell
-        self.set(level=1, ms=900)                         # ends is checked, after a wait past motion_swell
-        self.assertAlmostEqual(1.07, main.scale(), places=3)
-        self.set(state="idle", level=0, ms=900)
-        self.assertAlmostEqual(0.6, main.opacity())
-        self.assertAlmostEqual(1.0, main.scale())
+            self.assertAlmostEqual(want, ring.property("barLength"), places=6)
+            self.assertAlmostEqual(want, bars.property("length"), places=6)
+        ring.setProperty("reducedMotion", False)
+        ring.setProperty("level", 1)
+        swell = self.part(ring, "swellAnim")
+        self.assertEqual((700, True), (swell.property("duration"), swell.property("running")))
+        swell.complete()
+        self.assertAlmostEqual(10, bars.property("length"), places=3)
+        self.assertFalse(swell.property("running"))
+        self.set(state="idle", level=0)
+        self.assertAlmostEqual(1.0, self.part(ring, "mainRing").opacity())
+        self.assertAlmostEqual(2, bars.property("length"))
 
     def test_a_swell_lands_at_once_when_reduced_motion_turns_on_or_the_ring_hides(self) -> None:
         self.set(state="listening")
         rings = [self.ring(size) for size in (72, 28)]
         for key, stop in (("reducedMotion", True), ("visible", False)):
-            for level, want in ((1, 1.07), (0, 1.0)):     # up to the full swell and back down
+            for level, want in ((1, 10), (0, 2)):
                 for ring in rings:
                     ring.setProperty("level", level)      # the swell is now in flight: no pump, not there yet
-                    self.assertGreater(abs(self.part(ring, "mainRing").scale() - want), 0.01, (key, level))
+                    self.assertGreater(abs(self.part(ring, "bars").property("length") - want), 0.01, (key, level))
                     ring.setProperty(key, stop)
                 for ring in rings:
                     for lvl in (level, 0.5, level):        # and a level change while stopped lands at once too
                         ring.setProperty("level", lvl)
                         at = (key, lvl, ring.objectName())
-                        scale = self.part(ring, "mainRing").scale()
-                        self.assertAlmostEqual(ring.property("mainScale"), scale, places=6, msg=at)
+                        length = self.part(ring, "bars").property("length")
+                        self.assertAlmostEqual(ring.property("barLength"), length, places=6, msg=at)
                         self.assertEqual(0, self.running(ring), at)   # the swell animation itself stopped
-                    self.assertAlmostEqual(want, scale, places=6, msg=at)
+                    self.assertAlmostEqual(want, length, places=6, msg=at)
                 self.set(**{key: not stop})
                 for ring in rings:                         # back in motion: no stale swell, nothing in flight
                     at = (key, "resumed", level, ring.objectName())
-                    self.assertAlmostEqual(want, self.part(ring, "mainRing").scale(), places=6, msg=at)
+                    self.assertAlmostEqual(want, self.part(ring, "bars").property("length"), places=6, msg=at)
                     self.assertEqual(0, self.running(ring), at)
 
-    def test_understanding_turns_a_quarter_arc_once_per_arc(self) -> None:
+    def test_understanding_has_three_fixed_arcs(self) -> None:
         self.set(state="understanding")
-        arc = self.part(self.ring(72), "arcUnderstand")
-        self.assertTrue(arc.isVisible())
-        turn = [(a.property("from"), a.property("to"), a.property("duration"), a.property("running")) for a in anims(arc)]
-        self.assertEqual([(0.0, 360.0, 1200, True)], turn)
-        sweeps = [o.property("sweepAngle") for o in arc.findChildren(QObject) if "PathAngleArc" in o.metaObject().className()]
-        self.assertEqual([90.0], sweeps)
+        ring = self.ring(72)
+        self.assertTrue(self.part(ring, "mainRing").isVisible())
+        self.assertEqual(0, self.running(ring))
+        self.assertEqual((3, 100, 20), tuple(ring.property(k) for k in ("arcCount", "sweep", "gap")))
 
-    def test_thinking_turns_two_arcs_opposite_ways_and_can_show_the_elapsed_label(self) -> None:
+    def test_thinking_has_fixed_arcs_and_can_show_the_elapsed_label(self) -> None:
         self.set(state="thinking")
         ring = self.ring(72)
-        for name, want in (("arcThinkA", (0.0, 360.0, 2400)), ("arcThinkB", (360.0, 0.0, 3200))):
-            spin = anims(self.part(ring, name))
-            self.assertEqual([want], [(a.property("from"), a.property("to"), a.property("duration")) for a in spin])
-            self.assertTrue(spin[0].property("running"), name)
-        self.assertTrue(self.part(ring, "breathAnim").property("running"))
+        self.assertEqual((3, 100, 20), tuple(ring.property(k) for k in ("arcCount", "sweep", "gap")))
+        self.assertTrue(self.part(ring, "dots").isVisible())
+        self.assertEqual(0, self.running(ring))
         label = self.part(ring, "elapsedLabel")
         self.assertFalse(label.isVisible())
         self.set(elapsed="12 sn")
@@ -357,34 +340,33 @@ class RingStateTests(RingCase):
         self.assertFalse(label.isVisible())
         self.assertEqual(72, ring.width())
 
-    def test_speaking_draws_two_ripples_half_a_cycle_apart(self) -> None:
-        self.set(state="speaking", ms=120)
+    def test_speaking_draws_three_static_dots_and_arcs(self) -> None:
+        self.set(state="speaking")
         ring = self.ring(72)
-        one, two = self.part(ring, "ripple1"), self.part(ring, "ripple2")
-        self.assertTrue(one.isVisible() and two.isVisible())
-        anim = self.part(ring, "rippleAnim")
-        self.assertEqual((1600, True), (anim.property("duration"), anim.property("running")))
-        self.assertAlmostEqual(0.5, (two.property("p") - one.property("p")) % 1, places=5)
-        self.assertAlmostEqual(0.55 * (1 - one.property("p")), one.opacity(), places=5)
+        self.assertEqual(ORBITS | {"dots"}, self.shown_parts(ring))
+        self.assertEqual(0, self.running(ring))
+        self.assertEqual((3, 100, 20), tuple(ring.property(k) for k in ("arcCount", "sweep", "gap")))
+        self.assertEqual(-60, ring.property("phase"))
         self.set(reducedMotion=True)
-        self.assertEqual((0.0, 0.5), (one.property("p"), two.property("p")))
+        self.assertEqual((-60, 0), (ring.property("phase"), self.running(ring)))
 
-    def test_needs_you_has_its_colour_a_pulse_and_a_count_badge(self) -> None:
+    def test_needs_you_has_its_colour_a_static_shield_and_a_count_badge(self) -> None:
         for mood in MOODS[:5]:
             self.set(state=mood)
-            self.assertEqual("#5bc8f5", self.ring(72).property("stroke").name(), mood)
+            self.assertEqual(COLORS[STROKES[mood]].lower(), self.ring(72).property("stroke").name(), mood)
         self.set(state="needs_you")
         ring = self.ring(72)
-        self.assertEqual("#f2b34a", ring.property("stroke").name())
-        pulse = self.part(ring, "pulseAnim")
-        self.assertEqual((1600, True), (pulse.property("duration"), pulse.property("running")))
+        self.assertEqual(COLORS["warning"].lower(), ring.property("stroke").name())
+        self.assertTrue(self.part(ring, "shield").isVisible())
+        self.assertEqual(0, self.running(ring))
         badge = self.part(ring, "badge")
         self.assertFalse(badge.isVisible())
         self.set(count=3)
         self.assertTrue(badge.isVisible())
         self.assertEqual((72, 0), (badge.x() + badge.width(), badge.y()))   # upper right
         digits = self.part(ring, "badgeText")
-        self.assertEqual(("#f2b34a", "#2a1c03"), (badge.property("color").name(), digits.property("color").name()))
+        self.assertEqual((COLORS["warning"].lower(), COLORS["needs_you_ink"].lower()),
+                         (badge.property("color").name(), digits.property("color").name()))
         self.assertEqual("3", digits.property("text"))
         self.set(count=0)
         self.assertFalse(badge.isVisible())
@@ -413,38 +395,42 @@ class RingStateTests(RingCase):
             for size in (72, 28):
                 self.assertEqual(0, self.running(self.ring(size)), (mood, size))
             ring = self.ring(72)
-            main = self.part(ring, "mainRing")
-            looks.add((frozenset(self.shown_parts(ring)), round(main.scale(), 4), round(main.opacity(), 4)))
+            looks.add((frozenset(self.shown_parts(ring)), ring.property("phase"), ring.property("sweep")))
             self.assertAlmostEqual(1.0, self.part(ring, "core").opacity(), msg=mood)
         self.assertEqual(6, len(looks))
 
     def test_reduced_motion_turned_on_mid_animation_stops_it_in_every_state_at_both_sizes(self) -> None:
         for mood in MOODS:
-            self.set(state=mood, count=3, level=1)
-            self.set(reducedMotion=False, ms=60)   # level before motion: else the swell's NumberAnimation is still running
+            self.set(state=mood, count=3, reducedMotion=True, level=0)
+            self.set(reducedMotion=False)
             for size in (72, 28):
-                self.assertEqual(RUNNING[size][mood], self.running(self.ring(size)), (mood, size))
+                self.ring(size).setProperty("level", 1)
+                self.assertEqual(int(mood == "listening"), self.running(self.ring(size)), (mood, size))
             for size in (72, 28):
                 self.ring(size).setProperty("reducedMotion", True)    # no wait: it must hold at once
             for size in (72, 28):
                 ring, at = self.ring(size), (mood, size)
                 self.assertEqual(0, self.running(ring), at)
                 self.assertAlmostEqual(1.0, self.part(ring, "core").opacity(), msg=at)
-                self.assertAlmostEqual(ring.property("mainScale"), self.part(ring, "mainRing").scale(), places=6, msg=at)
-                self.assertEqual((0.0, 0.5), (self.part(ring, "ripple1").property("p"),
-                                              self.part(ring, "ripple2").property("p")), at)
-            self.set(reducedMotion=False, ms=60)
-            for size in (72, 28):                 # hiding stops the loops too (they gate on moving, not animate)
+                self.assertAlmostEqual(ring.property("barLength"), self.part(ring, "bars").property("length"),
+                                       places=6, msg=at)
+                self.assertEqual((100, 20) if mood in MOODS[2:5] else (154, 26) if mood == "needs_you" else (360, 0),
+                                 (ring.property("sweep"), ring.property("gap")), at)
+            self.set(reducedMotion=False)
+            for size in (72, 28):
+                self.ring(size).setProperty("level", 0)
                 self.ring(size).setProperty("visible", False)
                 self.assertEqual(0, self.running(self.ring(size)), (mood, size, "hidden"))
             self.set(visible=True, reducedMotion=True)
 
-    def test_at_28_px_only_the_outer_ring_main_ring_and_core_are_drawn(self) -> None:
+    def test_at_28_px_the_mark_keeps_the_mood_without_badges_or_labels(self) -> None:
         self.set(count=3, elapsed="7 sn", level=1)
         ring = self.ring(28)
         for mood in MOODS:
             self.set(state=mood)
-            self.assertEqual({"outerRing", "mainRing", "core"}, self.shown_parts(ring), mood)
+            expected = {"idle": ORBITS | {"innerRing", "core"}, "listening": {"innerRing", "microphone", "bars"},
+                        "needs_you": ORBITS | {"shield"}}
+            self.assertEqual(expected.get(mood, ORBITS | {"dots"}), self.shown_parts(ring), mood)
             self.assertFalse(self.part(ring, "elapsedLabel").isVisible(), mood)
             self.assertEqual(28, ring.width(), mood)
 
@@ -469,7 +455,7 @@ class RingNegativeTests(RingCase):
         ring = self.ring(72)
         self.assertEqual(("idle", "Boşta"), (ring.property("shown"), ring.property("label")))
         self.assertEqual(idle, self.shown_parts(ring))
-        self.assertEqual(1, self.running(ring))
+        self.assertEqual(0, self.running(ring))
         self.assertEqual((2, "bogus"), (self.win.property("unknownCount"), self.win.property("lastUnknown")))
 
     def test_level_and_count_are_clamped_and_the_badge_caps_at_9_plus(self) -> None:
@@ -503,7 +489,7 @@ class RingNegativeTests(RingCase):
         for mood in MOODS:
             self.set(state=mood)
             for size in (72, 28):
-                self.assertEqual(RUNNING[size][mood], self.running(self.ring(size)), (mood, size))
+                self.assertEqual(0, self.running(self.ring(size)), (mood, size))
 
     def test_no_warning_in_any_state_at_either_size(self) -> None:
         self.set(level=0.6, count=12, elapsed="7 sn")
@@ -513,13 +499,13 @@ class RingNegativeTests(RingCase):
                 self.set(state=mood, ms=60)
         self.assertEqual([], self.warnings)
 
-    def test_accent_is_the_only_stroke_colour_except_in_needs_you(self) -> None:
-        base, accent, ask = QColor(COLORS["base"]), QColor(COLORS["accent"]), QColor(COLORS["needs_you"])
+    def test_each_mood_uses_only_its_stroke_colour(self) -> None:
+        base = QColor(COLORS["base"])
         frame = QColor(COLORS["line2"])  # FACECILA6: the 72 px disc keeps a neutral frame
         self.set(count=0, level=0)
         for mood in MOODS:
             self.set(state=mood, ms=120)
-            target = ask if mood == "needs_you" else accent
+            target = QColor(COLORS[STROKES[mood]])
             shot = self.ring(72).window().grabWindow()
             strongest = 0.0
             for y in range(shot.height()):

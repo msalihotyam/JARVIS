@@ -1,36 +1,20 @@
 import QtQuick
 import QtQuick.Shapes
 
-// FACERING1: the status ring of canvas frame 3. It only draws what it is given (state, level,
-// count) and reads every colour, size and duration from face.tokens. Three drawings by size: at the
-// drawing box and above, the full ring (shots, board); below it, the desk ring (FACECILA6: the 72 px
-// desktop ring on its own disc with frame and shadow, a simplified 56 px ring inside); below half
-// the box, the 28 px header mark (outer ring, main ring and core only).
+// Astra 09. The host owns the mood and audio level. Only the listening bars move.
 Item {
     id: ring
 
-    // -- ratios, angles and counts: not sizes, colours or durations --
-    readonly property real turn: 360                  // degrees in a full turn
-    readonly property real quarter: 90                // an arc spans about a quarter turn
-    readonly property real thinkSweep: 135            // thinking: the main arc
-    readonly property real innerSweep: 82             // thinking: the inner arc
-    readonly property real swellMax: 1.07             // listening: main ring scale at full level
-    readonly property real breathLow: 0.5             // breathing core: lowest opacity
-    readonly property real halfCycle: 0.5             // speaking: the second ripple trails by half a cycle
-    readonly property real dim: 0.6                   // main ring at rest: desk ring and header mark
-    readonly property real mainRest: 0.55             // main ring at rest: full ring
-    readonly property real track: 0.2                 // main ring under the understanding / thinking arcs
-    readonly property real quiet: 0.45                // header mark: outer ring; full ring: dashed ring in needs_you
-    readonly property real outerRest: 0.25            // full ring: outer ring
-    readonly property real outerAsk: 0.3              // full ring in needs_you, and the desk ring: outer ring
-    readonly property real dashRest: 0.4              // full ring: dashed ring
-    readonly property real glowIdle: 0.1              // full ring: glow disc behind the core, by state
-    readonly property real glowListen: 0.18
-    readonly property real glowStrength: 0.14         // the other states; none while speaking
-    readonly property real innerStrength: 0.7         // thinking: the inner arc
-    readonly property real rippleStart: 0.55         // speaking: ripple opacity as it leaves the core
-    readonly property real shadowStrength: 0.6        // desk ring: the disc shadow
-    readonly property int badgeCap: 9                 // the badge shows "9+" above this
+    // -- ratios, angles and counts --
+    readonly property real turn: 360
+    readonly property real busyStart: 80
+    readonly property real outerStrength: 0.26
+    readonly property real innerStrength: 0.52
+    readonly property real trackStrength: 0.15
+    readonly property real readyStrength: 0.75
+    readonly property real listenStrength: 0.6
+    readonly property real shadowStrength: 0.6
+    readonly property int badgeCap: 9
     // -- end --
 
     state: "idle"                                     // FACEPORT1 name; the component never sets it
@@ -64,35 +48,26 @@ Item {
 
     readonly property real box: t("ring_box")
     readonly property real side: size > 0 ? size : Math.min(width, height)
-    readonly property bool compact: side * 2 < box    // under half the drawing box: the header mark
-    readonly property bool desk: !compact && box > 0 && side < box     // under the drawing box: the desk ring
-    readonly property real drawn: desk ? side - 2 * t("space_8") : side // desk: the ring inside its disc
-    readonly property real k: box > 0 ? drawn / box : 0
-    readonly property bool animate: !reducedMotion
-    readonly property color stroke: c(shown === "needs_you" ? "color_needs_you" : "color_accent")
-    readonly property bool breathing: shown === "idle" || shown === "thinking"
+    readonly property bool compact: side * 2 < box
+    readonly property bool desk: !compact && box > 0 && side <= t("size_ring")
+    readonly property real drawn: desk ? Math.min(box, side - 2 * t("space_2")) : side
+    readonly property real center: box / 2
     readonly property bool elapsedOn: shown === "thinking" && !compact && elapsed !== ""
-    readonly property real mainScale: shown === "listening" ? 1 + (swellMax - 1) * lv : 1
-    readonly property bool arcs: !compact && (shown === "understanding" || shown === "thinking")
-    readonly property real mainBase: compact || desk ? dim : mainRest
-    readonly property real mainStrength: shown === "listening" ? 1 : arcs ? track
-                                       : shown === "needs_you" ? mainBase + (1 - mainBase) * (animate ? pulse : 1)
-                                       : mainBase
-    readonly property real outerStrength: compact ? quiet : desk || shown === "needs_you" ? outerAsk : outerRest
-    // Widths in drawing-box units: desk outer 2 (= ring_dash_w), desk main ring_main_w + 2, full-ring
-    // listening main ring_main_w + 1; the header mark keeps the plain tokens.
-    readonly property real outerLine: sw(desk ? "ring_dash_w" : "ring_outer_w")
-    readonly property real mainLine: Math.max(1, (t("ring_main_w") + (desk ? 2 : shown === "listening" && !compact ? 1 : 0)) * k)
-    readonly property real ripplePhase: animate ? ripple : 0
-    readonly property bool moving: animate && visible        // hidden rings do not animate
-    function u(name) { return t(name) * k }                  // drawing-box units -> px
-    function sw(name) { return Math.max(1, u(name)) }        // stroke width, never under one pixel
-    function rippleWidth(p) { return 2 * (u("ring_core_r") + (u("ring_main_r") - u("ring_core_r")) * p) + sw("ring_dash_w") }
+    readonly property bool listening: shown === "listening"
+    readonly property bool pending: shown === "needs_you"
+    readonly property bool busy: !listening && !pending && shown !== "idle"
+    readonly property color stroke: c(listening ? "color_ice" : pending ? "color_warning"
+                                           : busy ? "color_accent" : "color_success")
+    readonly property int arcCount: listening ? 0 : pending ? t("ring_ask_count") : busy ? t("ring_busy_count") : 1
+    readonly property real sweep: pending ? t("ring_ask_sweep") : busy ? t("ring_busy_sweep") : turn
+    readonly property real gap: pending ? t("ring_ask_gap") : busy ? t("ring_busy_gap") : 0
+    // Give the three work moods distinct fixed positions even with motion disabled.
+    readonly property real phase: pending ? -sweep / 2 : !busy ? 0 : -busyStart
+                                  + (shown === "understanding" ? -gap : shown === "speaking" ? gap : 0)
+    function arcStart(index) { return phase + index * (sweep + gap) }
 
-    // Visual phases, written only by the animations at the bottom.
-    property real breath: 1
-    property real pulse: 1
-    property real ripple: 0
+    readonly property bool moving: listening && visible && !reducedMotion && t("motion_swell") > 0
+    readonly property real barLength: t("ring_bar_min") + lv * (t("ring_bar_max") - t("ring_bar_min"))
 
     implicitWidth: size + (size > 0 && elapsedOn ? t("space_8") + elapsedLabel.implicitWidth : 0)
     implicitHeight: size
@@ -108,14 +83,14 @@ Item {
         Rectangle {  // canvas drop shadow, approximated in two layers (see report)
             objectName: "discShadow"
             visible: ring.desk
-            x: disc.x; y: disc.y + 2
+            x: disc.x; y: disc.y + ring.t("space_2")
             width: disc.width; height: width; radius: width / 2
             color: ring.c("color_base"); opacity: ring.shadowStrength / 2
         }
         Rectangle {
             objectName: "discShadow"
             visible: ring.desk
-            x: disc.x; y: disc.y + 1
+            x: disc.x; y: disc.y + ring.t("shadow_ring_2_y")
             width: disc.width; height: width; radius: width / 2
             color: ring.c("color_base"); opacity: ring.shadowStrength
         }
@@ -124,163 +99,220 @@ Item {
             objectName: "disc"
             visible: ring.desk
             anchors.centerIn: parent
-            width: ring.side - 2 * 2; height: width; radius: width / 2
-            color: ring.c("color_base"); border.width: 1; border.color: ring.c("color_line2")
+            width: ring.drawn; height: width; radius: width / 2
+            color: ring.c("color_base"); border.width: ring.t("ring_orbit_inner_w"); border.color: ring.c("color_line2")
         }
-        Rectangle {
-            objectName: "outerRing"
-            readonly property real line: ring.outerLine
+        Item {
+            id: drawing
             anchors.centerIn: parent
-            width: 2 * ring.u("ring_outer_r") + line; height: width; radius: width / 2
-            color: "transparent"; border.width: line; border.color: ring.stroke
-            opacity: ring.outerStrength
-        }
-        Shape {
-            objectName: "dashRing"
-            visible: !ring.compact && !ring.desk && ring.box > 0 && ring.shown !== "thinking" && ring.shown !== "speaking"
-            anchors.fill: parent
-            opacity: ring.shown === "needs_you" ? ring.quiet : ring.dashRest
-            ShapePath {
-                strokeColor: ring.stroke; fillColor: "transparent"
-                strokeWidth: ring.sw("ring_dash_w")
-                strokeStyle: ring.box > 0 ? ShapePath.DashLine : ShapePath.SolidLine
-                dashPattern: [ring.u("ring_dash_on") / strokeWidth, ring.u("ring_dash_off") / strokeWidth]
-                PathAngleArc {
-                    centerX: ring.side / 2; centerY: ring.side / 2
-                    radiusX: ring.u("ring_dash_r"); radiusY: radiusX
-                    startAngle: 0; sweepAngle: ring.turn
+            width: ring.box; height: width
+            scale: ring.box > 0 ? ring.drawn / ring.box : 0
+
+            Shape {
+                objectName: "outerRing"
+                anchors.fill: parent
+                visible: !ring.listening
+                opacity: ring.outerStrength
+                ShapePath {
+                    strokeColor: ring.stroke; fillColor: "transparent"
+                    strokeWidth: ring.t("ring_orbit_outer_w")
+                    PathAngleArc {
+                        centerX: ring.center; centerY: ring.center
+                        radiusX: ring.t("ring_outer_r"); radiusY: radiusX
+                        startAngle: 0; sweepAngle: ring.turn
+                    }
                 }
             }
-        }
-        Rectangle {
-            objectName: "mainRing"
-            readonly property real line: ring.mainLine
-            anchors.centerIn: parent
-            width: 2 * ring.u("ring_main_r") + line; height: width; radius: width / 2
-            color: "transparent"; border.width: line; border.color: ring.stroke
-            opacity: ring.mainStrength
-            // Disabling a Behavior does not stop its running animation, so the swell
-            // animates a side value the ring drops the moment it stops moving; reading
-            // swell.enabled re-writes swollen past the now-disabled Behavior, which stops it.
-            property real swollen: (swell.enabled, ring.mainScale)
-            scale: ring.moving ? swollen : ring.mainScale
-            Behavior on swollen {
-                id: swell
-                enabled: ring.moving && ring.t("motion_swell") > 0
+            Shape {
+                objectName: "innerOrbit"
+                anchors.fill: parent
+                visible: !ring.listening
+                opacity: ring.innerStrength
+                ShapePath {
+                    strokeColor: ring.stroke; fillColor: "transparent"
+                    strokeWidth: ring.t("ring_orbit_inner_w")
+                    PathAngleArc {
+                        centerX: ring.center; centerY: ring.center
+                        radiusX: ring.t("ring_inner_r"); radiusY: radiusX
+                        startAngle: 0; sweepAngle: ring.turn
+                    }
+                }
+            }
+            Item {
+                objectName: "mainRing"
+                anchors.fill: parent
+                visible: !ring.listening
+                Shape {
+                    anchors.fill: parent
+                    opacity: ring.trackStrength
+                    ShapePath {
+                        strokeColor: ring.stroke; fillColor: "transparent"
+                        strokeWidth: ring.t("ring_main_w")
+                        PathAngleArc {
+                            centerX: ring.center; centerY: ring.center
+                            radiusX: ring.t("ring_main_r"); radiusY: radiusX
+                            startAngle: 0; sweepAngle: ring.turn
+                        }
+                    }
+                }
+                Repeater {
+                    model: ring.t("ring_busy_count")
+                    Shape {
+                        objectName: "statusArc"
+                        anchors.fill: parent
+                        visible: index < ring.arcCount
+                        ShapePath {
+                            strokeColor: ring.stroke; fillColor: "transparent"
+                            strokeWidth: ring.t("ring_main_w"); capStyle: ShapePath.RoundCap
+                            PathAngleArc {
+                                centerX: ring.center; centerY: ring.center
+                                radiusX: ring.t("ring_main_r"); radiusY: radiusX
+                                startAngle: ring.arcStart(index); sweepAngle: ring.sweep
+                            }
+                        }
+                    }
+                }
+            }
+
+            Shape {
+                objectName: "innerRing"
+                visible: ring.shown === "idle" || ring.listening
+                anchors.fill: parent
+                opacity: ring.listening ? ring.listenStrength : ring.readyStrength
+                ShapePath {
+                    strokeColor: ring.stroke; fillColor: "transparent"
+                    strokeWidth: ring.t(ring.listening ? "ring_listen_w" : "ring_ready_w")
+                    PathAngleArc {
+                        centerX: ring.center; centerY: ring.center
+                        radiusX: ring.t(ring.listening ? "ring_listen_r" : "ring_ready_r"); radiusY: radiusX
+                        startAngle: 0; sweepAngle: ring.turn
+                    }
+                }
+            }
+            Rectangle {
+                objectName: "core"
+                visible: ring.shown === "idle"
+                anchors.centerIn: parent
+                width: 2 * ring.t("ring_core_r"); height: width; radius: width / 2
+                color: ring.stroke
+            }
+            Item {
+                objectName: "dots"
+                visible: ring.busy
+                anchors.fill: parent
+                Repeater {
+                    model: ring.t("ring_busy_count")
+                    Rectangle {
+                        objectName: "busyDot"
+                        anchors.centerIn: parent
+                        anchors.horizontalCenterOffset: (index - 1) * ring.t("ring_dot_step")
+                        width: 2 * ring.t("ring_dot_r"); height: width; radius: width / 2
+                        color: ring.stroke
+                    }
+                }
+            }
+            Shape {
+                objectName: "shield"
+                visible: ring.pending
+                anchors.fill: parent
+                ShapePath {
+                    strokeColor: ring.stroke; fillColor: "transparent"
+                    strokeWidth: ring.t("ring_shield_w")
+                    capStyle: ShapePath.RoundCap; joinStyle: ShapePath.RoundJoin
+                    PathSvg {
+                        path: "M34 21.5c3.5 2.2 7 3.7 10.2 4.2V33c0 6-4 10.4-10.2 13.5C27.8 43.4 23.8 39 23.8 33v-7.3c3.2-.5 6.7-2 10.2-4.2ZM34 28.5v6M34 38.8v0.1"
+                    }
+                }
+            }
+            Shape {
+                objectName: "microphone"
+                visible: ring.listening
+                anchors.fill: parent
+                ShapePath {
+                    strokeColor: ring.stroke; fillColor: "transparent"
+                    strokeWidth: ring.t("ring_bar_w"); capStyle: ShapePath.RoundCap
+                    PathSvg {
+                        path: "M30.25 27.25a3.75 3.75 0 0 1 7.5 0v5.5a3.75 3.75 0 0 1-7.5 0ZM26.5 32.75a7.5 7.5 0 0 0 15 0M34 40.5V44M31 44h6"
+                    }
+                }
+            }
+            Item {
+                id: bars
+                objectName: "bars"
+                visible: ring.listening
+                anchors.fill: parent
+
+                // One explicit animation owns the displayed length. A stop always
+                // snaps to the current sample, including when the ring is hidden.
+                property real length: ring.t("ring_bar_min")
+                readonly property real sample: ring.barLength
+                readonly property bool moving: ring.moving
+                onMovingChanged: {
+                    swell.stop()
+                    length = sample
+                }
+                onSampleChanged: {
+                    swell.stop()
+                    if (moving) {
+                        swell.from = length
+                        swell.to = sample
+                        swell.start()
+                    } else {
+                        length = sample
+                    }
+                }
                 NumberAnimation {
-                    duration: ring.t("motion_swell"); easing.type: Easing.Bezier
+                    id: swell
+                    objectName: "swellAnim"
+                    target: bars; property: "length"
+                    duration: ring.t("motion_swell")
+                    easing.type: Easing.Bezier
                     easing.bezierCurve: [ring.t("motion_curve_x1"), ring.t("motion_curve_y1"),
                                          ring.t("motion_curve_x2"), ring.t("motion_curve_y2"), 1, 1]
+                    onFinished: bars.length = bars.sample
                 }
-            }
-        }
-        Rectangle {
-            objectName: "glow"
-            visible: !ring.compact && !ring.desk && ring.shown !== "speaking"
-            anchors.centerIn: parent
-            width: 2 * ring.u("ring_glow_r"); height: width; radius: width / 2
-            color: ring.stroke
-            opacity: ring.shown === "idle" ? ring.glowIdle : ring.shown === "listening" ? ring.glowListen : ring.glowStrength
-        }
-        Rectangle {
-            objectName: "ripple1"
-            readonly property real p: ring.ripplePhase
-            visible: ring.shown === "speaking" && !ring.compact
-            anchors.centerIn: parent
-            width: ring.rippleWidth(p); height: width; radius: width / 2
-            color: "transparent"; border.width: ring.sw("ring_dash_w"); border.color: ring.stroke
-            opacity: ring.rippleStart * (1 - p)
-        }
-        Rectangle {
-            objectName: "ripple2"
-            readonly property real p: (ring.ripplePhase + ring.halfCycle) % 1
-            visible: ring.shown === "speaking" && !ring.compact
-            anchors.centerIn: parent
-            width: ring.rippleWidth(p); height: width; radius: width / 2
-            color: "transparent"; border.width: ring.sw("ring_dash_w"); border.color: ring.stroke
-            opacity: ring.rippleStart * (1 - p)
-        }
-        Item {
-            id: arcUnderstand
-            objectName: "arcUnderstand"
-            visible: ring.shown === "understanding" && !ring.compact
-            anchors.fill: parent
-            Shape {
-                anchors.fill: parent
-                ShapePath {
-                    strokeColor: ring.stroke; fillColor: "transparent"
-                    strokeWidth: ring.mainLine; capStyle: ShapePath.RoundCap
-                    PathAngleArc {
-                        centerX: ring.side / 2; centerY: ring.side / 2
-                        radiusX: ring.u("ring_main_r"); radiusY: radiusX
-                        startAngle: -ring.quarter; sweepAngle: ring.quarter
+                Repeater {
+                    model: ring.t("ring_bar_count")
+                    Item {
+                        objectName: "spoke"
+                        anchors.fill: parent
+                        rotation: index * ring.t("ring_bar_step")
+                        Rectangle {
+                            objectName: "bar"
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: ring.t("ring_bar_w"); height: bars.length + width
+                            radius: width / 2
+                            y: ring.center - ring.t("ring_bar_r") - bars.length - width / 2
+                            color: ring.stroke
+                        }
                     }
                 }
             }
-            RotationAnimator on rotation {
-                running: arcUnderstand.visible && ring.moving && ring.t("motion_arc") > 0
-                from: 0; to: ring.turn; duration: ring.t("motion_arc"); loops: Animation.Infinite
-            }
         }
-        Item {
-            id: arcThinkA
-            objectName: "arcThinkA"
-            visible: ring.shown === "thinking" && !ring.compact
-            anchors.fill: parent
-            Shape {
-                anchors.fill: parent
-                ShapePath {
-                    strokeColor: ring.stroke; fillColor: "transparent"
-                    strokeWidth: ring.mainLine; capStyle: ShapePath.RoundCap
-                    PathAngleArc {
-                        centerX: ring.side / 2; centerY: ring.side / 2
-                        radiusX: ring.u("ring_main_r"); radiusY: radiusX
-                        startAngle: -ring.quarter; sweepAngle: ring.thinkSweep
-                    }
-                }
-            }
-            RotationAnimator on rotation {
-                running: arcThinkA.visible && ring.moving && ring.t("motion_arc2") > 0
-                from: 0; to: ring.turn; duration: ring.t("motion_arc2"); loops: Animation.Infinite
-            }
-        }
-        Item {
-            id: arcThinkB
-            objectName: "arcThinkB"
-            visible: ring.shown === "thinking" && !ring.compact
-            anchors.fill: parent
-            opacity: ring.innerStrength
-            Shape {
-                anchors.fill: parent
-                ShapePath {
-                    strokeColor: ring.stroke; fillColor: "transparent"
-                    strokeWidth: ring.sw("ring_dash_w"); capStyle: ShapePath.RoundCap
-                    PathAngleArc {
-                        centerX: ring.side / 2; centerY: ring.side / 2
-                        // canvas r28 = ring_main_r - space_10 (no ring_inner_r token: FACETOKENS1 EK3)
-                        radiusX: (ring.t("ring_main_r") - ring.t("space_10")) * ring.k; radiusY: radiusX
-                        startAngle: ring.quarter; sweepAngle: ring.innerSweep
-                    }
-                }
-            }
-            RotationAnimator on rotation {           // the opposite way to arcThinkA
-                running: arcThinkB.visible && ring.moving && ring.t("motion_arc3") > 0
-                from: ring.turn; to: 0; duration: ring.t("motion_arc3"); loops: Animation.Infinite
-            }
-        }
+
         Rectangle {
-            objectName: "core"
-            anchors.centerIn: parent
-            width: 2 * (ring.t("ring_core_r") + (ring.desk ? 2 : 0)) * ring.k; height: width; radius: width / 2
-            color: ring.stroke
-            opacity: ring.breathing && ring.animate ? ring.breath : 1
+            objectName: "pendingShield"
+            visible: ring.listening && ring.asks > 0 && !ring.compact
+            anchors.right: disc.right; anchors.bottom: disc.bottom
+            width: ring.t("ring_badge_size"); height: width; radius: width / 2
+            color: ring.c("color_canvas")
+            border.pixelAligned: false
+            border.width: ring.t("ring_badge_w"); border.color: ring.c("color_warning")
+            Shape {
+                anchors.centerIn: parent
+                width: ring.t("space_20"); height: width
+                ShapePath {
+                    strokeColor: ring.c("color_warning"); fillColor: "transparent"
+                    strokeWidth: ring.t("ring_badge_w"); capStyle: ShapePath.RoundCap
+                    PathSvg { path: "m10 2.5 6 2.7v4.2q0 5.1-6 8.1-6-3-6-8.1V5.2ZM10 7v3m0 2.8v.1" }
+                }
+            }
         }
         Rectangle {
             objectName: "badge"
-            // canvas: circle r13 (26 = space_24 + 2), 3 px surface1 separating stroke (no token: FACETOKENS1 EK2)
-            readonly property real line: 2 + 1
-            visible: ring.shown === "needs_you" && ring.asks > 0 && !ring.compact
-            height: ring.t("space_24") + 2
+            readonly property real line: ring.t("ring_count_w")
+            visible: ring.pending && ring.asks > 0 && !ring.compact
+            height: ring.t("ring_count_size")
             width: Math.max(height, digits.implicitWidth + 2 * ring.t("space_4"))  // one digit stays the r13 circle
             x: parent.width - width; y: 0
             radius: ring.t("radius_pill")
@@ -322,22 +354,4 @@ Item {
         onClicked: ring.clicked()
     }
 
-    // Visual phases only; each stops in reduced motion, when hidden, or when its duration is missing.
-    NumberAnimation on breath {
-        objectName: "breathAnim"
-        running: ring.moving && ring.breathing && ring.t("motion_breathe") > 0
-        from: ring.breathLow; to: 1; duration: ring.t("motion_breathe")
-        easing.type: Easing.SineCurve; loops: Animation.Infinite        // low -> 1 -> low in one cycle
-    }
-    NumberAnimation on pulse {
-        objectName: "pulseAnim"
-        running: ring.moving && ring.shown === "needs_you" && ring.t("motion_ask") > 0
-        from: 0; to: 1; duration: ring.t("motion_ask")
-        easing.type: Easing.SineCurve; loops: Animation.Infinite
-    }
-    NumberAnimation on ripple {
-        objectName: "rippleAnim"
-        running: ring.moving && ring.shown === "speaking" && !ring.compact && ring.t("motion_ripple") > 0
-        from: 0; to: 1; duration: ring.t("motion_ripple"); loops: Animation.Infinite
-    }
 }

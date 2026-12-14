@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_astra1f_qml.AstraRingTests": 1.0,
+    "tests.test_face_ring_qml.StaticContractTests": 1.0,
+    "tests.test_face_ring_qml.RingStateTests": 4.6,
+    "tests.test_face_ring_qml.RingNegativeTests": 3.8,
+    "tests.test_face_tokens.AcceptanceTest": 1.0,
+    "tests.test_face_tokens.ContrastTest": 1.0,
+    "tests.test_face_tokens.FontPlanTest": 1.0,
+    "tests.test_face_tokens.StaticTest": 1.0,
+    "tests.test_face_tokens.AstraTest": 1.0,
+    "tests.test_face_tokens.AstraThemeQmlTest": 1.0,
+    "tests.test_face_tokens.AstraScaleTest": 1.0,
+    "tests.test_face_tokens.AstraQmlLiteralTest": 1.0,
+    "tests.test_face_tokens.AstraFontQmlTest": 1.0
+  }
+}

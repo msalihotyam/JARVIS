@@ -60,8 +60,17 @@ RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "b
 SPACE = (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48)  # ASTRA1B: was 4..24
 DURATIONS = {"breathe": 4000, "swell": 700, "arc": 1200, "arc2": 2400, "arc3": 3200,
              "ripple": 1600, "ask": 1600}
-RING = {"box": 120, "outer_r": 54, "outer_w": 1.5, "dash_r": 46, "dash_w": 2, "dash_on": 2,
-        "dash_off": 6, "main_r": 38, "main_w": 4, "glow_r": 20, "core_r": 12}
+RING = {
+    "box": 68, "outer_w": 1.5, "main_r": 26, "main_w": 2.5,
+    "outer_r": 29.5, "orbit_outer_w": 0.9, "inner_r": 21.5, "orbit_inner_w": 1,
+    "ready_r": 15.5, "ready_w": 1.5, "core_r": 7.5,
+    "listen_r": 17, "listen_w": 1.5, "bar_count": 36, "bar_step": 10,
+    "bar_r": 20, "bar_min": 2, "bar_max": 10, "bar_w": 2,
+    "busy_count": 3, "busy_sweep": 100, "busy_gap": 20,
+    "ask_count": 2, "ask_sweep": 154, "ask_gap": 26,
+    "dot_r": 2.65, "dot_step": 9, "shield_w": 2.2,
+    "badge_size": 22, "badge_w": 1.5, "count_size": 26, "count_w": 3,
+}
 TYPE_EXTRA = {"label_weight": 600, "label_caps": 1, "label_spacing_em": 0.04, "num_weight": 600,
               "num_unit_weight": 500, "mono_weight": 500}
 SIZE_EXTRA = {"pane_header": 56, "tab": 36, "bar": 8, "tick_w": 2, "tick_h": 16}
