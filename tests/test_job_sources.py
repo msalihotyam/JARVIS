@@ -6,7 +6,6 @@ import threading
 import time
 import unittest
 
-from jarvis import brain_port
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
 from jarvis import turn_jobs as tj
@@ -576,66 +575,3 @@ class PhoneMediaKindTest(Base):
         each(self, [[], {}, 7, ["voice"], {"voice": 1}, b"voice", *HOSTILE_NUMBERS, *HOSTILE_TEXT, *HOSTILE_JSON],
              check)
         self.assertEqual(self.sources.jobs(), [])
-
-
-class FailCodeTest(Base):
-    """FAILVIS1: BrainTurns keeps each failed turn's code in memory for the jobs board; never raises."""
-
-    COUNTERS = brain_port.Counters(0, 0.0, 0, 0)
-
-    def turns(self, answers):
-        class Answers:
-            def ask(self, text):
-                got = answers[text]
-                if isinstance(got, Exception):
-                    raise got
-                return got
-        return src.BrainTurns(Answers(), self.sources)
-
-    def job(self, title):
-        return next(j.id for j in self.sources.jobs() if j.title == title)
-
-    def test_a1_failure_code_kept_success_and_unknown_are_none(self):
-        turns = self.turns({"a": brain_port.Failure("timeout", "Traceback", self.COUNTERS),
-                            "b": brain_port.Reply("pong", False, self.COUNTERS),
-                            "c": RuntimeError("port fell over C:\\talk\\secret"),
-                            "d": brain_port.Failure("no_such_code", "x", self.COUNTERS), "e": "not a reply"})
-        for q in "abcde":
-            turns.ask(q)
-        got = {q: turns.fail_code(self.job(q)) for q in "abcde"}
-        self.assertEqual(got, {"a": "timeout", "b": None, "c": "internal", "d": "no_such_code", "e": "internal"})
-        self.assertEqual(self.record(self.job("b")).state, "done")
-
-    def test_a2_link_write_failure_keeps_internal(self):
-        port = LinkPort(tj.FileTurnLinks(self.dir))
-        turns = src.BrainTurns(port, self.sources)
-        (self.dir / tj.LINKS_FILE).mkdir()
-        self.assertEqual(turns.ask("q", entry=TurnLinkTest.TG), src.Refused("link_write_failed"))
-        self.assertEqual(turns.fail_code(self.sources.jobs()[-1].id), "internal")
-
-    def test_a2_hostile_ids_are_none(self):
-        turns = self.turns({})
-        each(self, [None, b"x", ["x"], 7, *HOSTILE_TEXT, *HOSTILE_NUMBERS, *HOSTILE_JSON],
-             lambda v: self.assertIsNone(turns.fail_code(v)))
-
-    def test_cap_drops_the_oldest(self):
-        turns = self.turns({q: brain_port.Failure("busy", "x", self.COUNTERS) for q in "xyz"})
-        turns._CODES_CAP = 2
-        for q in "xyz":
-            turns.ask(q)
-        self.assertEqual([turns.fail_code(self.job(q)) for q in "xyz"], [None, "busy", "busy"])
-
-    def test_ck10_concurrent_asks_each_keep_their_code(self):
-        codes = ("busy", "timeout", "exit", "internal") * 4
-        answers = {f"q{i}": brain_port.Failure(c, "x", self.COUNTERS) for i, c in enumerate(codes)}
-        turns, ready = self.turns(answers), threading.Barrier(len(answers))
-
-        def ask(q):
-            ready.wait(5)
-            turns.ask(q)
-        threads = [threading.Thread(target=ask, args=(q,)) for q in answers]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(10)
-        self.assertEqual({q: turns.fail_code(self.job(q)) for q in answers}, {q: a.code for q, a in answers.items()})

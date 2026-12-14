@@ -1,8 +1,4 @@
 {
  "version": 1,
- "classes": {
-  "tests.test_face_jobs_view.FailWordsTests": 0.2,
-  "tests.test_fail_show.BoardWordTest": 6.0,
-  "tests.test_job_sources.FailCodeTest": 2.0
- }
+ "classes": {}
 }

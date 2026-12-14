@@ -15,8 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 
 from jarvis import brain_port, talk_tg_out
-from jarvis.face import local_service, net_server, port, service_config, service_host, wire
+from jarvis.face import jobs_view, local_service, net_server, port, service_config, service_host, wire
 from jarvis.face.port import Command
+from jarvis.job_registry import Job, View
 from jarvis.talk_boundary import FAILED_TEXT
 from jarvis.telegram_client import Ok
 from tests import adversarial
@@ -222,78 +223,117 @@ class FailShowAcceptanceTest(ShowHost):
         self.assertNotIn(b"fail_code", self.remote()[1])
 
 
-class BoardWordTest(ShowHost):
-    """FAILVIS1: the jobs board (local LOCAL_DEVICE view and remote wire view) shows the window and phone word."""
+# FAILVIS1RFIX2 acceptance (a): the BASE ddeae40 jobs-pane check, copied verbatim (read-only); an older peer
+# decodes with exactly this, so the board this build emits must pass it. Only the shared constants come from port.
+_TOPIC_CHARS, _ID_CHARS, MAX_SIZE, JOB_RUNNING_CAP = port._TOPIC_CHARS, port._ID_CHARS, port.MAX_SIZE, port.JOB_RUNNING_CAP
+_JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor"})
+_JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
+
+
+def _job_id_ok(value) -> bool:
+    """The JOBREG1 id rule: [A-Za-z0-9][A-Za-z0-9_.:-]{0,63}."""
+    return (type(value) is str and 0 < len(value) <= 64 and set(value) <= _TOPIC_CHARS
+            and value[0] in _ID_CHARS - {"_", ".", "-"})
+
+
+def _job_item_ok(item) -> bool:
+    if type(item) is not dict or type(item.get("state")) is not str:
+        return False
+    keys = set(item)
+    if keys != _JOB_KEYS and not (item["state"] == "durdurulamadı" and keys == _JOB_KEYS | {"reason"}):
+        return False
+    return (_job_id_ok(item["id"]) and type(item["kind"]) is str and 0 < len(item["kind"]) <= 32
+            and type(item["title"]) is str and len(item["title"]) <= 120 and item["state"] in _JOB_STATES
+            and type(item["stoppable"]) is bool and (item["parent"] is None or _job_id_ok(item["parent"]))
+            and ("reason" not in item or (type(item["reason"]) is str and len(item["reason"]) <= 80)))
+
+
+def base_is_canonical_jobs(value) -> bool:
+    """FACEJOBS1: None (no job source) or JOBVIEW1 output as is: skipped, running, done."""
+    if value is None:
+        return True
+    if type(value) is not dict or set(value) != {"skipped", "running", "done"}:
+        return False
+    skipped, running, done = value["skipped"], value["running"], value["done"]
+    return (type(skipped) is int and 0 <= skipped <= MAX_SIZE and type(running) is list and len(running) <= JOB_RUNNING_CAP
+            and type(done) is list and len(done) <= 20 and all(_job_item_ok(i) for i in running + done))
+
+
+# what base ddeae40 jobs_view.build emits for one failed brain_turn and one good one (acceptance (b) fixture)
+BASE_PANE = {"skipped": 0, "running": [], "done": [
+    {"id": "t1", "kind": "brain_turn", "title": "q-timeout", "state": "başarısız", "stoppable": False, "parent": None},
+    {"id": "t2", "kind": "brain_turn", "title": "hello", "state": "bitti", "stoppable": False, "parent": None}]}
+
+
+class BoardPlainTest(ShowHost):
+    """FAILVIS1RFIX2 (ÖN K233-1 option B): the board on both views stays plain "başarısız", wire unchanged;
+    the failure word is on the window row and the phone copy only (WHAT-2 moved to WIRECAP1)."""
+
+    def panes(self):
+        return [self.host._service.view(port.LOCAL_DEVICE).jobs, wire.decode_view(self.remote()[1])[2].jobs]
 
     def boards(self):
         """[local, remote] question -> its brain_turn board state, from the done pane."""
-        panes = (self.host._service.view(port.LOCAL_DEVICE).jobs, wire.decode_view(self.remote()[1])[2].jobs)
         return [{i["title"]: i["state"] for i in (p or {}).get("done", ()) if i["kind"] == "brain_turn"}
-                for p in panes]
+                for p in self.panes()]
 
     def settle(self, questions):
         self.assertTrue(until(lambda: all(set(questions) <= set(b) for b in self.boards())), self.boards())
 
     def no_probe(self):
-        shown = json.dumps(self.host._service.view(port.LOCAL_DEVICE).jobs, ensure_ascii=False)
+        shown = json.dumps(self.panes()[0], ensure_ascii=False)
         body = self.remote()[1]
         for probe in PROBES:  # no exception text, path or CLI output anywhere on either board
             self.assertNotIn(probe, shown)
             self.assertNotIn(probe.encode().replace(b"\\", b"\\\\"), body)
-        states = [s for board in self.boards() for s in board.values()]
-        self.assertLessEqual(set(states), port._JOB_STATES)
-        for code in (*brain_port.FAILURES, "no_such_code"):  # no raw code in a board state (titles are questions)
-            self.assertFalse(any(code in s for s in states), code)
+        for word in {*WORD.values(), "bilinmeyen hata", "Dora kapısı"}:  # no failure word on any board
+            self.assertNotIn(word, shown)
+        adversarial.each(self, self.panes(), lambda p: self.assertTrue(base_is_canonical_jobs(p)))
 
-    def test_a1_board_word_equals_window_and_phone_word_each_code(self):
+    def test_a_board_is_plain_and_base_canonical_window_and_phone_keep_the_word(self):
         for i, q in enumerate(WORD):  # one at a time: self.sent[i] is the phone copy of the i-th question
             self.send("local", q)
             self.wait(list(WORD)[:i + 1])
-        self.check_words(WORD)
+        self.check_words(WORD)  # window (local + remote rows) and phone: the table word
         self.settle(WORD)
-        local, remote, phone = self.local(), self.remote()[0], [t for t, _raw in self.sent]
-        boards = self.boards()
-
-        def check(item):
-            i, q = item
-            self.assertEqual(boards[0][q], "başarısız · " + local[q][0])  # the board word is the window word
-            self.assertEqual(boards[1][q], "başarısız · " + remote[q][0])
-            self.assertEqual(boards[0][q], "başarısız · " + phone[i])  # and the phone word
-            self.assertEqual(boards[0][q], "başarısız · " + WORD[q])
-        adversarial.each(self, list(enumerate(WORD)), check)
+        adversarial.each(self, self.boards(), lambda b: self.assertEqual(b, dict.fromkeys(WORD, "başarısız")))
         self.no_probe()
 
-    def test_a2_lost_code_shows_unknown_on_board_and_window(self):
-        self.send("local", "q-timeout")
-        self.wait(["q-timeout"])
-        brain = self.svc._fail_code_of.__self__
-        with brain._lock:
-            brain._codes.clear()  # as after a restart: the code is memory-only
-        with self.svc._vlock:
-            self.svc._fail_codes.clear()
+    def test_a_good_turn_row_is_bitti(self):
         self.send("remote", "hello")
-        self.wait(["q-timeout", "hello"])
-        self.assertTrue(until(lambda: self.boards()[0].get("q-timeout") == "başarısız · bilinmeyen hata"))
-        self.settle(["q-timeout", "hello"])
-        for board in self.boards():
-            self.assertEqual(board["q-timeout"], "başarısız · bilinmeyen hata")
-            self.assertEqual(board["q-timeout"], "başarısız · " + self.local()["q-timeout"][0])
-        self.no_probe()
-
-    def test_a3_a_good_turn_row_is_unchanged(self):
-        self.send("local", "hello")
         self.wait(["hello"])
         self.settle(["hello"])
         self.assertEqual([b["hello"] for b in self.boards()], ["bitti", "bitti"])
+        self.no_probe()
 
-    def test_ck10_concurrent_sends_and_board_reads_each_show_their_word(self):
+    def test_b_failed_brain_turn_encodes_byte_identical_to_base(self):
+        self.send("local", "q-timeout")
+        self.wait(["q-timeout"])
+        view = self.host._service.view(port.LOCAL_DEVICE)
+        done = (Job(id="t1", kind="brain_turn", title="q-timeout", state="failed", parent=None, stoppable=False,
+                    started=0, ended=2),
+                Job(id="t2", kind="brain_turn", title="hello", state="done", parent=None, stoppable=False,
+                    started=0, ended=1))
+        emitted = jobs_view.build(View((), done, (), True))
+
+        def encode(jobs):
+            fields = {s: getattr(view, s) for s in port.ViewModel.__slots__} | {"jobs": jobs}
+            return wire.encode_view("boot", 7, port.ViewModel(**fields))
+        self.assertEqual(emitted, BASE_PANE)
+        self.assertEqual(encode(emitted), encode(BASE_PANE))  # the wire bytes are base's bytes
+        self.assertIn(json.dumps(BASE_PANE["done"][0], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(),
+                      encode(emitted))  # the plain state, in the wire's own key order and spacing
+        self.assertTrue(base_is_canonical_jobs(wire.decode_view(encode(emitted))[2].jobs))
+
+    def test_ck10_concurrent_sends_and_board_reads_stay_plain(self):
         pairs = (("remote", "q-timeout"), ("local", "q-busy"), ("remote", "q-raise"), ("local", "hello"))
         seen, stop = [], threading.Event()
 
         def read():
             while not stop.is_set():
-                jobs = self.host._service.view(port.LOCAL_DEVICE).jobs or {}
-                seen.extend(i["state"] for i in jobs.get("done", ()))
+                jobs = self.host._service.view(port.LOCAL_DEVICE).jobs
+                seen.append(base_is_canonical_jobs(jobs))
+                seen.extend(i["state"] for i in (jobs or {}).get("done", ()))
         reader = threading.Thread(target=read, daemon=True)
         reader.start()
         try:  # FAILVIS1RFIX F3: a failed wait/settle still stops and joins the reader
@@ -308,12 +348,13 @@ class BoardWordTest(ShowHost):
             stop.set()
             reader.join(10)
         self.assertFalse(reader.is_alive())
-        self.assertTrue(port.is_canonical_jobs(self.host._service.view(port.LOCAL_DEVICE).jobs))
-        self.assertLessEqual(set(seen), port._JOB_STATES)  # every read is a canonical board state
+        self.assertNotIn(False, seen)  # every read passes the base check
+        self.assertLessEqual({s for s in seen if type(s) is str}, _JOB_STATES)
         for board in self.boards():
             self.assertEqual({q: board[q] for _s, q in pairs},
-                             {"q-timeout": "başarısız · zaman aşımı", "q-busy": "başarısız · meşgul",
-                              "q-raise": "başarısız · beyin hatası", "hello": "bitti"})
+                             {"q-timeout": "başarısız", "q-busy": "başarısız", "q-raise": "başarısız", "hello": "bitti"})
+        local = self.local()
+        self.assertEqual((local["q-timeout"], local["q-busy"]), (("zaman aşımı", True), ("meşgul", True)))
         self.no_probe()
 
 

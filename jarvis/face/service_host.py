@@ -282,8 +282,6 @@ class Host:
                                                  speaker=self._speaker, said=said,
                                                  requests=conv_request.Writer(talk / "state"), wall=p["wall"],
                                                  files=files, feed=feed, feed_clock=p["clock"],
-                                                 fail_codes=(brain.fail_code  # FAILVIS1: the board's failure word
-                                                             if type(brain) is job_sources.BrainTurns else None),
                                                  **{"attachments": self._attach, **phone})
             self._outbox = getattr(inner, "outbox", None)  # the net servers serve the service's own outbox
             self._words = getattr(inner, "fail_word_for", None)  # FAILSHOW1: the phone's failed-turn word
