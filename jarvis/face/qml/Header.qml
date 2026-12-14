@@ -1,4 +1,6 @@
 import QtQuick
+import QtQuick.Controls
+import JarvisFace 1.0
 
 // FACESHELL2: the reader / full header. Ring mark, focus label, status dot + word, then the two
 // window buttons. It draws nothing whose function does not exist yet (no search, no topic switcher).
@@ -8,10 +10,14 @@ Item {
     objectName: "header"
     property bool full: false
     property bool sample: false
+    property int panelWidth: width
+    property bool railButtonVisible: false
+    property bool paneButtonVisible: false
+    signal drawerRequested(bool left, Item opener)
     signal fullToggled()
     signal shrink()
     readonly property var t: face.tokens
-    readonly property int headHeight: 56
+    readonly property int headHeight: !full ? t.size_pane_header : tight ? 52 : panelWidth <= 889 ? 62 : 68
     readonly property int hit: 44
     readonly property int dotSize: t.space_6
     readonly property string mood: typeof face.ring === "string" ? face.ring : "idle"
@@ -21,17 +27,62 @@ Item {
         : mood === "listening" ? "Dinliyor"
         : mood === "transcribing" ? "Yazıya çevriliyor" : "Hazır"   // DictBind ring words
     // FACECILA1: room for the focus label from the siblings' sizes only (never the Row's width: no loop)
-    readonly property real labelRoom: Math.max(0, width - (full ? t.space_24 : t.space_20)
-        - (full ? 0 : t.size_mark + t.space_8) - t.space_8 - dotSize - t.space_8 - wordText.implicitWidth
-        - (sample ? t.space_8 + tag.implicitWidth : 0) - t.space_8 - buttons.width - t.space_8)
+    readonly property bool tight: full && panelWidth <= 640
+    readonly property int gap: tight ? t.space_2 : t.space_8
+    readonly property int inset: tight ? gap : full ? t.space_24 : t.space_20
+    readonly property real rowRoom: Math.max(0, width - inset
+        - (railButtonVisible ? railButton.width + gap : 0)
+        - (full ? 0 : t.size_mark + gap) - gap - dotSize - gap
+        - gap - buttons.width - gap)
+    readonly property real textRoom: Math.max(0, rowRoom - (sample ? gap + tag.width : 0))
+    readonly property real labelRoom: Math.max(0, textRoom - wordText.implicitWidth)
     implicitHeight: headHeight
     height: headHeight
 
+    component DrawerButton: AbstractButton {
+        id: control
+        required property bool leftEdge
+        hoverEnabled: true
+        focusPolicy: Qt.StrongFocus
+        width: head.t.size_control_min
+        height: head.t.size_control_min
+        text: leftEdge ? "Konuları aç" : "İçerik bölmesini aç"
+        Accessible.name: text
+        onClicked: head.drawerRequested(leftEdge, control)
+        background: Rectangle {
+            radius: head.t.radius_8
+            color: control.down ? head.t.color_pressed : control.hovered ? head.t.color_hover : "transparent"
+            border.width: control.visualFocus ? head.t.space_2 : 0
+            border.color: head.t.color_focus
+        }
+        contentItem: Item {
+            Rectangle {
+                anchors.centerIn: parent
+                width: head.t.space_20
+                height: head.t.space_16
+                radius: head.t.radius_4
+                color: "transparent"
+                border.color: head.t.color_secondary
+                Rectangle {
+                    x: control.leftEdge ? head.t.space_6 : parent.width - width - head.t.space_6
+                    width: head.t.space_2
+                    height: parent.height
+                    color: head.t.color_secondary
+                }
+            }
+        }
+    }
+
     Row {
         anchors.left: parent.left
-        anchors.leftMargin: head.full ? head.t.space_24 : head.t.space_20   // padding 0 8 0 20 (Tam: 24)
+        anchors.leftMargin: head.inset
         anchors.verticalCenter: parent.verticalCenter
-        spacing: head.t.space_8                                             // the canvas header gap
+        spacing: head.gap
+        DrawerButton {
+            id: railButton
+            visible: head.railButtonVisible
+            leftEdge: true
+        }
         StatusRing {
             objectName: "headerMark"
             visible: !head.full                            // Tam: the middle header has no mark
@@ -52,6 +103,7 @@ Item {
             maximumLineCount: 1
             elide: Text.ElideRight
             color: head.t.color_text1
+            font.family: Theme.sans
             font.pixelSize: head.t.type_control_size                       // the 14/20 header label
             lineHeight: head.t.type_control_line
             lineHeightMode: Text.FixedHeight
@@ -74,19 +126,25 @@ Item {
             id: wordText
             objectName: "statusWord"
             anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, head.textRoom)
+            elide: Text.ElideRight
             text: face.status && typeof face.status.word === "string" ? face.status.word : head.word
             textFormat: Text.PlainText
             color: head.t.color_text3
+            font.family: Theme.sans
             font.pixelSize: head.t.type_small_size
         }
         Text {
             id: tag
             objectName: "sampleTag"
             visible: head.sample
+            width: Math.min(implicitWidth, head.rowRoom / 2)
+            elide: Text.ElideRight
             anchors.verticalCenter: parent.verticalCenter
             text: "örnek veri"
             textFormat: Text.PlainText
             color: head.t.color_text3
+            font.family: Theme.sans
             font.pixelSize: head.t.type_small_size
         }
     }
@@ -94,9 +152,13 @@ Item {
     Row {
         id: buttons
         anchors.right: parent.right
-        anchors.rightMargin: head.t.space_8
+        anchors.rightMargin: head.gap
         anchors.verticalCenter: parent.verticalCenter
-        spacing: head.t.space_8
+        spacing: head.gap
+        DrawerButton {
+            visible: head.paneButtonVisible
+            leftEdge: false
+        }
         IconButton {
             objectName: "fullButton"
             icon: head.full ? "restore" : "full"

@@ -138,12 +138,12 @@ class FullLayoutTests(unittest.TestCase):
         width = panel.property("width")
         self.assertTrue(rail.property("active"))
         self.assertIsNotNone(win.findChild(QObject, "topicRail"))
-        self.assertEqual((0.0, 320.0), (rail.property("x"), rail.property("width")))
-        self.assertEqual((width - 600, 600.0), (pane.property("x"), pane.property("width")))
-        self.assertEqual((320.0, width - 920), (footer.property("x"), footer.property("width")))
+        self.assertEqual((0.0, 300.0), (rail.property("x"), rail.property("width")))
+        self.assertEqual((width - 384, 384.0), (pane.property("x"), pane.property("width")))
+        self.assertEqual((300.0, width - 684), (footer.property("x"), footer.property("width")))
         composer = footer.childItems()[0]
-        self.assertEqual(660.0, composer.width())                                          # fullBar unchanged
-        self.assertAlmostEqual(320 + (width - 920) / 2, footer.property("x") + composer.x() + composer.width() / 2)
+        self.assertEqual(736.0, composer.width())
+        self.assertAlmostEqual(300 + (width - 684) / 2, footer.property("x") + composer.x() + composer.width() / 2)
 
     def test_one_top_row_rail_header_and_pane_share_y0(self) -> None:                     # FACECILA1 F36
         for width, height in ((1920, 1080), (1920, 1200)):
@@ -153,18 +153,19 @@ class FullLayoutTests(unittest.TestCase):
                 rail, pane = win.findChild(QObject, "railSlot"), win.findChild(QObject, "paneSlot")
                 header = win.findChild(QObject, "header")
                 self.assertEqual((0.0, 0.0), (rail.property("y"), pane.property("y")))
-                self.assertEqual((320.0, 0.0, panel - 920),
+                self.assertEqual((300.0, 0.0, panel - 684),
                                  (header.property("x"), header.property("y"), header.property("width")))
                 cells = [win.findChild(QObject, n).property("height") for n in ("header", "railHeader", "paneHeader")]
-                self.assertEqual([56.0] * 3, cells)
+                self.assertEqual([68.0] * 3, cells)
 
     def test_rail_not_created_below_threshold_pane_stays(self) -> None:                     # acc 3, negative 2
-        for width, rail_on in ((1280, False), (1600, False), (1628, True), (1920, True)):
+        for width, rail_on in ((800, False), (801, True), (959, True), (960, True),
+                               (1280, True), (1600, True), (1628, True), (1920, True)):
             with self.subTest(width=width):
                 win, _face = self.open(width, 900, True)
                 self.assertEqual(rail_on, win.findChild(QObject, "railSlot").property("active"))
                 self.assertEqual(rail_on, win.findChild(QObject, "topicRail") is not None)
-                self.assertTrue(win.findChild(QObject, "paneSlot").property("active"))
+                self.assertEqual(width >= 960, win.findChild(QObject, "paneSlot").property("active"))
                 if not rail_on:
                     self.assertEqual(0.0, win.findChild(QObject, "footer").property("x"))
 
