@@ -571,6 +571,20 @@ class EnvTest(Base):
         self.assertIsNone(result.refused_reason)
         self.assertEqual(len(spawn.calls), 1)
         self.assertEqual(spawn.calls[0][2], {"env": env})
+        self.assertIsNot(spawn.calls[0][2]["env"], env)  # a snapshot, not the caller's object
+
+    def test_a_caller_mutation_after_validation_never_reaches_spawn(self):
+        env = {"SystemRoot": r"C:\Windows"}
+        real_limits = cmd_run._limits
+
+        def mutate(*args):  # runs after the env check, before the spawn
+            env["A=B"], env["SystemRoot"] = "c", "x\x00y"
+            return real_limits(*args)
+        spawn = self.EnvSpawn()
+        with mock.patch.object(cmd_run, "_limits", side_effect=mutate):
+            result = cmd_run.run("Write-Output ok", "powershell", self.dir, spawn=spawn, clock=lambda: 0.0, env=env)
+        self.assertIsNone(result.refused_reason)
+        self.assertEqual(spawn.calls[0][2], {"env": {"SystemRoot": r"C:\Windows"}})
 
     def test_a_bad_env_is_bad_env_and_spawns_nothing(self):
         for env in ({}.items(), [("A", "b")], "A=b", {1: "b"}, {"A": 1}, {"A": None}, {"": "b"}, {"A=B": "c"},

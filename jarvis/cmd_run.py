@@ -266,10 +266,13 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
     refusal = _input_refusal(command_text, shell_kind, workdir)
     if refusal is not None:
         return _refused(refusal)
-    if env is not None and (type(env) is not dict or not all(
-            type(k) is str and type(v) is str and k and "=" not in k and "\x00" not in k + v
-            for k, v in env.items())):
-        return _refused("bad_env")  # CreateProcess would reject these names/values
+    if env is not None:
+        if type(env) is not dict:
+            return _refused("bad_env")
+        env = dict(env)  # one snapshot: a caller mutating its dict later cannot change what was validated
+        if not all(type(k) is str and type(v) is str and k and "=" not in k and "\x00" not in k + v
+                   for k, v in env.items()):
+            return _refused("bad_env")  # CreateProcess would reject these names/values
     limits = _limits(timeout_s, max_timeout_s, out_cap)
     if limits is None:
         return _refused("bad_limit")

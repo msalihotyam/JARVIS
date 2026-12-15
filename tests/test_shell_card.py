@@ -277,6 +277,68 @@ class CwdTest(Base):
         self.assert_nothing_ran(out, spawn, shell_card.REFUSED, "cwd_forbidden")
 
 
+class AliasRootTest(Base):
+    """CMDRUN2SFIX: a forbidden root named through an alias still matches the real cwd."""
+
+    def junction(self, name, target):
+        import _winapi  # junctions need no symlink privilege
+
+        link = self.root / name
+        _winapi.CreateJunction(str(target), str(link))
+        self.addCleanup(os.rmdir, link)  # removes the junction only, never its target
+        return link
+
+    def fake_realpath(self, aliases):
+        real = os.path.realpath
+
+        def fake(p, **kw):
+            if p in aliases:
+                if isinstance(aliases[p], Exception):
+                    raise aliases[p]
+                return aliases[p]
+            return real(p, **kw)
+        patcher = mock.patch.object(os.path, "realpath", side_effect=fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_junction_alias_roots_are_cwd_forbidden(self):
+        whole, parent = self.junction("jw", self.work), self.junction("jr", self.root)
+        for roots in ([str(whole)], [str(parent)], [str(parent / "work")], [str(whole).upper() + "\\"],
+                      [str(parent / "x" / ".." / "work")]):
+            with self.subTest(roots=roots):
+                self.assert_refused_card(self.card(roots=roots), "cwd_forbidden")
+        _, gid, book = self.carded()
+        out, spawn = self.run_card(gid, book, roots=[str(whole)])
+        self.assert_nothing_ran(out, spawn, shell_card.REFUSED, "cwd_forbidden")
+
+    def test_symlink_short_name_and_subst_aliases_are_cwd_forbidden(self):
+        sym, short, subst = str(self.root / "sym"), r"C:\PROGRA~1\WORK", r"Z:\work"
+        self.fake_realpath({sym: self.wd, short: self.wd, subst: str(self.root)})
+        for roots in ([sym], [short], [subst], ["C:\\elsewhere", subst]):
+            with self.subTest(roots=roots):
+                self.assert_refused_card(self.card(roots=roots), "cwd_forbidden")
+
+    def test_the_lexical_form_is_kept(self):
+        self.fake_realpath({str(self.root): r"C:\elsewhere"})
+        self.assert_refused_card(self.card(roots=[str(self.root)]), "cwd_forbidden")
+
+    def test_an_unrelated_or_missing_root_still_cards(self):
+        missing = str(self.root / "missing" / "x")
+        self.assertIs(type(self.card(roots=[missing, str(self.junction("jm", self.sys))])), dict)
+
+    def test_a_root_that_cannot_be_resolved_is_bad_roots(self):
+        for error in (OSError("boom"), ValueError("bad")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch.object(os.path, "realpath", side_effect=error):
+                    self.assert_refused_card(self.card(roots=[r"C:\x"]), "bad_roots")
+        self.fake_realpath({r"C:\x": OSError("boom")})
+        payload = shell_card.card("Write-Output ok", "powershell", self.wd, ())
+        self.assertIs(type(payload), dict)
+        gid, book = self.grant(payload["digest"])
+        out, spawn = self.run_card(gid, book, roots=[r"C:\x"])
+        self.assert_nothing_ran(out, spawn, shell_card.REFUSED, "bad_roots")
+
+
 class EnvAllowListTest(Base):
     def test_planted_names_never_reach_the_child(self):
         _, gid, book = self.carded()

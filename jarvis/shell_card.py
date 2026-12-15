@@ -63,7 +63,10 @@ def _inside(child: str, root: str) -> bool:
 
 
 def _roots(forbidden_roots: Any) -> list[str] | None:
-    """Normalised roots from a bounded list/tuple of absolute local folder strs, else None."""
+    """Each root lexically and as its realpath, from a bounded list/tuple of absolute local folder strs, else None.
+
+    The cwd is compared as its realpath, so a junction/symlink/8.3/subst alias root needs its real form too.
+    """
     if type(forbidden_roots) not in (list, tuple) or len(forbidden_roots) > MAX_ROOTS:
         return None
     out = []
@@ -73,7 +76,11 @@ def _roots(forbidden_roots: Any) -> list[str] | None:
         pure = PureWindowsPath(root)
         if pure.drive.startswith("\\") or not pure.is_absolute():
             return None
-        out.append(_norm(root))
+        try:
+            real = os.path.realpath(root)  # non-strict: a missing root keeps its resolved prefix
+        except (OSError, ValueError):
+            return None
+        out += [_norm(root), _norm(real)]
     return out
 
 
