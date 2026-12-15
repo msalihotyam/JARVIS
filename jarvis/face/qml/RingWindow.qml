@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import JarvisFace 1.0
 
 // FACECILA7: the ring state is the frame-7 dock (RingDock). The rect from Python stays the disc; the window grows
 // left/up only while the box, the strip or the talk button needs room. Outside the disc and the dock's controls the
@@ -18,8 +19,8 @@ Item {
     property bool dragging: false
     property real pressX: 0
     property real pressY: 0
-    readonly property int growLeft: dock.composerOpen ? t.space_16 + t.size_mini_box
-                                    : (dock.answerShown ? t.space_16 + Math.ceil(dock.stripWidth) : 0)
+    readonly property int growLeft: dock.composerOpen ? dock.gap + t.size_mini_box
+                                    : (dock.answerShown ? dock.gap + Math.ceil(dock.stripWidth) : 0)
     readonly property int growUp: Math.max(face.talkAvailable === true ? t.space_12 + t.size_control_min : 0,
                                            dock.composerOpen ? Math.ceil(dock.boxHeight) - t.size_ring : 0)
     property var seen: null              // entryIds of the replies present when the ring state was entered; null = not taken yet
@@ -72,28 +73,29 @@ Item {
         onObjectRemoved: ring.pick()
     }
 
-    Item {                       // the dock's frame-7 margins hang outside the window: the disc sits at its bottom right
-        width: parent.width + ring.t.space_24
-        height: parent.height + ring.t.space_24 + 2
-        RingDock {
-            id: dock
-            answerShown: ring.answerRow !== null
-            answerMinutes: ring.answerRow !== null ? ring.answerRow.minutes : 0
-            answerEntryId: ring.answerRow !== null ? ring.answerRow.entryId : ""   // FACESPEAKBIND1B: the strip's Sesli oku
-            onAnswerOpened: {
-                ring.seen = ring.replyIds()
-                ring.answerRow = null
-                ring.opened()
-            }
+    RingDock {
+        id: dock
+        frameMargin: 0
+        hovered: pointer.containsMouse
+        pressed: pointer.pressed
+        answerShown: ring.answerRow !== null
+        answerMinutes: ring.answerRow !== null ? ring.answerRow.minutes : 0
+        answerEntryId: ring.answerRow !== null ? ring.answerRow.entryId : ""   // FACESPEAKBIND1B: the strip's Sesli oku
+        onAnswerOpened: {
+            ring.seen = ring.replyIds()
+            ring.answerRow = null
+            ring.opened()
         }
     }
 
     MouseArea {
+        id: pointer
         objectName: "ringArea"
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         width: ring.t.size_ring
         height: width
+        hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         cursorShape: Qt.PointingHandCursor
         onPressed: (mouse) => {
@@ -130,11 +132,12 @@ Item {
         id: menu
         objectName: "ringMenu"
         popupType: Popup.Window
+        padding: ring.t.space_4
         background: Rectangle {
-            color: ring.t.color_surface1
-            border.width: 1
-            border.color: ring.t.color_line2
-            radius: ring.t.radius_button
+            color: Theme.float
+            border.width: ring.t.ring_rim_w
+            border.color: Theme.border
+            radius: ring.t.radius_12
         }
         MenuItem {
             id: quitItem
@@ -142,15 +145,21 @@ Item {
             property string accessibleName: text
             text: "JARVIS'i kapat"
             implicitHeight: ring.hit
+            horizontalPadding: ring.t.space_12
             Accessible.name: accessibleName
             contentItem: Text {
                 text: quitItem.text
                 textFormat: Text.PlainText
-                color: ring.t.color_text1
-                font.pixelSize: ring.t.type_control_size
+                color: Theme.ink
+                font.family: Theme.sans
+                font.pixelSize: ring.t.type_button_size
+                font.weight: ring.t.type_button_weight
                 verticalAlignment: Text.AlignVCenter
             }
-            background: Rectangle { color: quitItem.highlighted ? ring.t.color_surface2 : "transparent" }
+            background: Rectangle {
+                radius: ring.t.radius_8
+                color: quitItem.down ? Theme.pressed : quitItem.highlighted ? Theme.hover : "transparent"
+            }
             onTriggered: ring.quitAsked()
         }
     }

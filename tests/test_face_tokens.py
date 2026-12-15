@@ -61,6 +61,7 @@ SPACE = (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48)  # ASTRA1B:
 DURATIONS = {"breathe": 4000, "swell": 700, "arc": 1200, "arc2": 2400, "arc3": 3200,
              "ripple": 1600, "ask": 1600}
 RING = {
+    "rim_w": 1, "press_ms": 70, "bar_still": 7,
     "box": 68, "outer_w": 1.5, "main_r": 26, "main_w": 2.5,
     "outer_r": 29.5, "orbit_outer_w": 0.9, "inner_r": 21.5, "orbit_inner_w": 1,
     "ready_r": 15.5, "ready_w": 1.5, "core_r": 7.5,
@@ -718,7 +719,7 @@ THEME_FILE = QML_DIR / "Theme.qml"
 LITERAL_ALLOW = {
     "ApprovalCard.qml": ["radius: 2"],
     "Composer.qml": ["radius: Math.max(0, bar.t.radius_composer + s)", "radius: 1", "radius: 1"],
-    "RingDock.qml": ["radius: width / 2", "radius: width / 2", "radius: 2"],
+    "RingDock.qml": [],
     "TopicRail.qml": ["radius: width / 2", "spacing: 2", "radius: 2"],
     "Waveform.qml": ["radius: 1", "radius: wave.bar / 2"],
 }

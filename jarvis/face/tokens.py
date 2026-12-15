@@ -218,6 +218,7 @@ TOKENS = MappingProxyType({
     # Astra 09. The drawing box is the disc, independent of the host window.
     "ring": MappingProxyType({
         "box": 68,
+        "rim_w": 1, "press_ms": 70, "bar_still": 7,
         "outer_w": 1.5,  # shared icon stroke
         "main_r": 26, "main_w": 2.5,
         "outer_r": 29.5, "orbit_outer_w": 0.9,
