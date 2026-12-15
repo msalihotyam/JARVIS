@@ -328,6 +328,19 @@ class WorkRecover1Test(Tmp):
         self.assertTrue(work_proc._report(self.report, "done", ids[:3]))
         self.assertEqual(job_sources.read_work_report(self.report)["runs"], ids[:3])
 
+    def test_f2_line_of_exactly_the_cap_is_the_same_bytes_on_disk(self):
+        ids = [f"{i:02d}" + "a" * 62 for i in range(58)] + [f"x{i:02d}" + "b" * 56 for i in range(2)]
+        line = json.dumps({"end": "done", "runs": ids}) + "\n"
+        self.assertEqual((len(line), len(ids)), (job_sources.REPORT_CAP, 60))
+        self.assertTrue(work_proc._report(self.report, "done", ids))
+        raw = self.report.read_bytes()
+        self.assertEqual(raw, line.encode("ascii"))  # no "\r\n" translation, so exactly REPORT_CAP bytes
+        self.assertEqual(job_sources.read_work_report(self.report), {"end": "done", "runs": ids})
+        self.assertTrue(work_proc._report(self.report, "done", ["old"] + ids))  # one char over: the oldest drops
+        self.assertEqual(self.report.read_bytes(), raw)
+        self.assertTrue(work_proc._report(self.report, "done", ["b"] * 3))
+        self.assertEqual(self.report.read_bytes(), b'{"end": "done", "runs": ["b", "b", "b"]}\n')
+
     def test_f3_empty_steps_check_the_stop_mark_and_state(self):
         self.assertEqual(self.main([]), (0, {"end": "done", "runs": []}))
         with mock.patch.object(jr.FileStopMarkStore, "load", return_value=jr.Refused("corrupt")):

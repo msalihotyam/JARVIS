@@ -60,7 +60,7 @@ def _report(path, end, runs):
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(line, encoding="ascii")
+        tmp.write_bytes(line.encode("ascii"))  # bytes: text mode on Windows turns "\n" into "\r\n", one past the cap
         os.replace(tmp, target)
         return True
     except (OSError, ValueError, TypeError):
