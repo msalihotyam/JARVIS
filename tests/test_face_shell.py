@@ -65,7 +65,7 @@ DEVICES_IMPORTS = {"__future__", "argparse", "base64", "contextlib", "dataclasse
 # FACEBIND1 local service: exactly what local_service.py imports (one log file, one lock file, one thread); no network.
 LOCAL_SERVICE_IMPORTS = {"__future__", "json", "os", "queue", "secrets", "threading", "time", "pathlib", "msvcrt", "fcntl",
                          "jarvis.talk_packet",  # N5REFEED1
-                         "jarvis.brain_port", "jarvis.face.port", "jarvis.talk_boundary", "jarvis.talk_core",
+                         "jarvis.brain_port", "jarvis.brain_standby", "jarvis.face.port", "jarvis.talk_boundary", "jarvis.talk_core",
                          # FACEPANEHOOK1 pane feed: board file, topics and remaining doc through pane_feed.
                          "jarvis.face.board_src", "jarvis.face.pane_feed", "jarvis.talk_topics_src", "jarvis.talk_focus",
                          # SPEAKBLOB0 in-memory per-device outbox for the local window's in-process fetch.
@@ -139,7 +139,7 @@ VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "bo
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
-                        "jarvis": {"brain_runtime", "conv_job_source", "conv_request", "job_sources", "talk_attach_index", "talk_boundary", "talk_tg_in",
+                        "jarvis": {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "job_sources", "talk_attach_index", "talk_boundary", "talk_tg_in",
                                    "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine", "voice_decode"},
                         "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
                                         "net_server", "service_config"}}

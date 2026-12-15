@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_brain_standby.NoSwitchTests": 0.1,
+  "tests.test_brain_standby.SurfaceTests": 0.2
+ }
+}

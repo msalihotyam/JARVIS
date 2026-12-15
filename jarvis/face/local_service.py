@@ -27,6 +27,7 @@ import jarvis.face.pane_feed as pane_feed
 import jarvis.face.proposals as face_proposals
 import jarvis.talk_topics_src as talk_topics_src
 from jarvis.brain_port import FAILURES, BrainPort, Failure, Reply
+from jarvis.brain_standby import BrainStandby
 from jarvis.face.port import (CHIP_KINDS, JOB_RUNNING_CAP, LOCAL_DEVICE, MAX_LABEL_CHARS, MAX_SIZE, PHONE_STATES,
                               SPEECH_STATES, WINDOW_ROWS, Chip, Command, Refusal, Row, ViewModel, common_view,
                               device_view, is_device, present, validate)
@@ -281,6 +282,9 @@ class Refeed:
         return self._port.ask(send, entry=entry) if entry else self._port.ask(send)
 
 
+_PORTS = (BrainPort, BrainStandby)  # BRAINSTANDBY1: exact types; the standby wrapper screens and refeeds like a port
+
+
 class _PortBrain:
     """Raw brain over a jarvis.brain_port.BrainPort: ask(text) -> the reply text."""
 
@@ -296,22 +300,22 @@ class _PortBrain:
     def screen(self, text):
         """N5DORAGATE1FIX: False when the BrainPort's Dora screen refuses text; a brain without one passes."""
         try:
-            port = next((p for p in self._hops() if type(p) is BrainPort), None)
-            return port.screen(text) is True if type(port) is BrainPort else True
+            port = next((p for p in self._hops() if type(p) in _PORTS), None)
+            return port.screen(text) is True if type(port) in _PORTS else True
         except Exception:  # noqa: BLE001 - fail closed
             return False
 
     def _feed(self):
         """N5REFEED1FIX2: the Refeed hop over a BrainPort (itself or beneath the one wrapper hop), else None."""
         for hop in self._hops()[:2]:
-            if type(hop) is Refeed and type(hop.__dict__.get("_port")) is BrainPort:
+            if type(hop) is Refeed and type(hop.__dict__.get("_port")) in _PORTS:
                 return hop
         return None
 
     def refeeds(self):
         """N5REFEED1: True when a BrainPort takes the packet with no job wrapper above it recording it."""
         try:
-            return type(self._port) is BrainPort or self._feed() is not None
+            return type(self._port) in _PORTS or self._feed() is not None
         except Exception:  # noqa: BLE001 - fail closed: the question alone, as before
             return False
 
@@ -320,7 +324,7 @@ class _PortBrain:
         if text == DORA_NOTE or not self.screen(text) or (packet is not None and not self.screen(packet)):
             return DORA_NOTE
         feed = self._feed() if packet is not None else None
-        if packet is not None and type(self._port) is BrainPort:
+        if packet is not None and type(self._port) in _PORTS:
             text = packet  # no wrapper above the port: nothing records the question
         elif feed is not None:
             feed.hand(entry, packet)  # N5REFEED1FIX2: BrainTurns records text, the port beneath gets the packet

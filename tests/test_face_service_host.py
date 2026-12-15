@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_port, job_sources, talk_tg_wire, talk_tts, tts_engine
+from jarvis import brain_port, brain_standby, job_sources, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
 
@@ -461,9 +461,12 @@ class BrainWireTest(unittest.TestCase):
     def setUp(self):
         HostTest.setUp(self)
         self.calls, self.ran = [], []
+        self.ports = iter(())  # replaced below once both ports exist
         self.port = brain_port.BrainPort(lambda *a: self.ran.append("runner"),
                                          lambda *a: self.ran.append("argv_for"), "tool", {}, lambda: 0.0, 1, 100)
-        self.fake(lambda settings, root: NS(model="fake"), lambda config, root: self.port)
+        self.standby = brain_port.BrainPort(lambda *a: self.ran.append("runner"),  # BRAINSTANDBY1: the second port
+                                            lambda *a: self.ran.append("argv_for"), "tool", {}, lambda: 0.0, 1, 100)
+        self.fake(lambda settings, root: NS(model="fake"), lambda config, root: next(self.ports, self.standby))
 
     def fake(self, production_config, build_port):
         def config(settings, root):
@@ -493,11 +496,24 @@ class BrainWireTest(unittest.TestCase):
         for odd in (None, NS(brain_live=1), NS(brain_live="true"), object()):
             self.assertEqual(service_host.make_brain(self.root, odd)[1], "off")
         self.assertEqual(self.calls, [])
+        self.ports = iter((self.port,))  # first build: the primary; the next: self.standby
         brain, state = service_host.make_brain(self.root, self.settings('{"brain_live": true}'))
-        self.assertEqual((brain, state), (self.port, "on"))
-        self.assertEqual([c[0] for c in self.calls], ["production_config", "build_port"])
+        self.assertEqual((type(brain), state), (brain_standby.BrainStandby, "on"))
+        self.assertEqual((brain.primary, brain.standby), (self.port, self.standby))  # BRAINSTANDBY1: built, never asked
+        self.assertEqual([c[0] for c in self.calls], ["production_config", "build_port", "build_port"])
         self.assertEqual(self.calls[0][1:], ({}, self.root))  # no brain_root ever reaches the runtime
         self.assertEqual(self.ran, [])  # built, never asked: no session
+
+    def test_a_failed_second_build_leaves_the_bare_primary(self):  # BRAINSTANDBY1: no standby, never no brain
+        def second_fails(_config, _root):
+            if next(self.ports, None) is not None:
+                return self.port
+            raise RuntimeError("boom")
+        self.ports = iter((1,))
+        self.fake(lambda settings, root: NS(model="fake"), second_fails)
+        brain, state = service_host.make_brain(self.root, self.settings('{"brain_live": true}'))
+        self.assertEqual((brain, state), (self.port, "on"))
+        self.assertEqual(self.ran, [])
 
     def test_refusals_and_raises_are_config_or_unavailable(self):
         def boom(*_a):
@@ -892,8 +908,8 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"brain_runtime", "conv_job_source", "conv_request", "job_sources", "talk_attach_index", "talk_boundary",
-                                          "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine",
+        self.assertEqual(used["jarvis"], {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "job_sources",
+                                          "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine",
                                           "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",
                                                "local_service", "net_server", "service_config"})

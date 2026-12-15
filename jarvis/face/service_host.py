@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_runtime, conv_job_source, conv_request, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -70,7 +70,8 @@ def make_brain(root, settings, attachments=None):
         code = getattr(config, "code", None)
         if code is not None:
             return _NoBrain(), "unavailable" if code == "unavailable" else "config"
-        port = brain_runtime.build_port(config, root, attachments=attachments, out_root=job_sources.out_root)
+        port = brain_standby.pair(lambda **own: brain_runtime.build_port(  # BRAINSTANDBY1: a warm second port, no ask
+            config, root, attachments=attachments, out_root=job_sources.out_root, **own))
         if getattr(port, "code", None) is not None or not callable(getattr(port, "ask", None)):
             return _NoBrain(), "config"
         return port, "on"

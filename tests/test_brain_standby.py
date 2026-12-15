@@ -1,0 +1,345 @@
+"""BRAINSTANDBY1: the warm standby brain. Fake ports and TEMP roots only: no subprocess, network, live CLI or DB."""
+import itertools
+import threading
+import unittest
+from types import SimpleNamespace as NS
+
+import tests.test_face_local_service as base
+from jarvis import brain_standby, job_sources
+from jarvis.brain_port import FAILURES, Counters, Failure, Reply
+from jarvis.brain_standby import SWITCH_ON, BrainStandby
+from jarvis.face import local_service as ls
+from jarvis.face import net_server, port, service_config, service_host, wire
+from tests.test_face_host_feed import NOW
+from tests.test_face_host_parity import Transcriber, _speaking_tts
+from tests.test_face_net_server import TAIL, FakeConn, req
+
+ZERO = Counters(0, 0.0, 0, 0)
+NO_SWITCH = ("dora", "security_stop", "cancelled", "busy", "unknown_outcome", "bad_packet", "oversized", "metered_env",
+             "bad_limit")
+
+
+def failure(code):
+    return Failure(code, FAILURES.get(code, code), ZERO)
+
+
+def reply(text):
+    return Reply(text, False, ZERO)
+
+
+class FakePort:
+    """A scripted port: ask() pops the next result (a Failure, a Reply or an exception to raise)."""
+    code = None
+
+    def __init__(self, *results, cancel=None):
+        self.results, self.asks, self.screens = list(results), [], []
+        if cancel is not None:
+            self._runner = NS(cancel=cancel)
+
+    def ask(self, packet, entry=""):
+        self.asks.append((packet, entry))
+        got = self.results.pop(0)
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+    def screen(self, text):
+        self.screens.append(text)
+        return text != "dora-word"
+
+    def counters(self):
+        return ZERO
+
+    def dora_reason(self):
+        return "primary-reason"
+
+
+class SwitchTests(unittest.TestCase):
+    def test_a_primary_timeout_is_completed_by_the_standby_and_the_next_turn_tries_the_primary_first(self):  # a
+        primary, standby = FakePort(failure("timeout"), reply("from-primary")), FakePort(reply("from-standby"))
+        both = BrainStandby(primary, standby)
+        first = both.ask("one", entry="e1")
+        self.assertEqual((type(first), first.text), (Reply, "from-standby"))
+        self.assertEqual((primary.asks, standby.asks), ([("one", "e1")], [("one", "e1")]))  # the same turn, same entry
+        second = both.ask("two")
+        self.assertEqual(second.text, "from-primary")
+        self.assertEqual((len(primary.asks), len(standby.asks)), (2, 1))  # primary first again; standby not asked
+
+    def test_every_switch_code_switches(self):
+        for code in sorted(SWITCH_ON):
+            with self.subTest(code=code):
+                primary, standby = FakePort(failure(code)), FakePort(reply("s"))
+                self.assertEqual(BrainStandby(primary, standby).ask("x").text, "s")
+        self.assertEqual(SWITCH_ON, {"timeout", "exit", "runner_failed", "unreadable", "empty", "internal"})
+        self.assertTrue(SWITCH_ON <= set(FAILURES))
+
+    def test_a_primary_that_raises_is_internal_and_switches(self):
+        primary, standby = FakePort(RuntimeError("boom")), FakePort(reply("s"))
+        self.assertEqual(BrainStandby(primary, standby).ask("x").text, "s")
+
+    def test_a_primary_reply_never_touches_the_standby(self):
+        primary, standby = FakePort(reply("p")), FakePort()
+        self.assertEqual(BrainStandby(primary, standby).ask("x").text, "p")
+        self.assertEqual(standby.asks, [])
+
+    def test_the_standby_is_built_and_unasked_right_after_pair(self):  # b
+        ports = [FakePort(), FakePort()]
+        got = brain_standby.pair(lambda bait: ports.pop(0), prepare=lambda root: "bait")
+        self.assertIs(type(got), BrainStandby)
+        self.assertEqual((got.primary.asks, got.standby.asks), ([], []))  # warm: built, never asked
+        self.assertIsNot(got.standby, got.primary)
+
+    def test_a_plain_entry_is_not_passed_to_a_port_that_never_got_one(self):
+        primary, standby = FakePort(failure("exit")), FakePort(reply("s"))
+        BrainStandby(primary, standby).ask("x")
+        self.assertEqual((primary.asks, standby.asks), ([("x", "")], [("x", "")]))
+
+
+class NoSwitchTests(unittest.TestCase):
+    def test_a_refusal_or_unknown_outcome_never_reaches_the_standby(self):
+        for code in NO_SWITCH:
+            with self.subTest(code=code):
+                bad = failure(code)
+                primary, standby = FakePort(bad), FakePort(reply("never"))
+                got = BrainStandby(primary, standby).ask("x")
+                self.assertIs(got, bad)  # the same Failure, unchanged
+                self.assertEqual(standby.asks, [])  # a packet that hit dora is never sent twice
+                self.assertEqual(len(primary.asks), 1)
+
+    def test_a_non_string_code_never_switches(self):
+        bad = Failure(("timeout",), "x", ZERO)
+        primary, standby = FakePort(bad), FakePort(reply("never"))
+        self.assertIs(BrainStandby(primary, standby).ask("x"), bad)
+        self.assertEqual(standby.asks, [])
+
+    def test_both_fail_surfaces_the_primary_failure(self):
+        first = failure("timeout")
+        both = BrainStandby(FakePort(first), FakePort(failure("exit")))
+        self.assertIs(both.ask("x"), first)
+        both = BrainStandby(FakePort(first), FakePort(RuntimeError("boom")))
+        self.assertIs(both.ask("x"), first)
+        both = BrainStandby(FakePort(first), FakePort(failure("dora")))
+        self.assertIs(both.ask("x"), first)  # a standby refusal is not surfaced in place of the primary's code
+        class Raising:  # a code whose == raises must not escape ask()
+            def __eq__(self, other):
+                raise ValueError("ambiguous")
+            __hash__ = None
+        for code in (("security_stop",), ["cancelled"], Raising()):  # a non-str standby code never surfaces
+            both = BrainStandby(FakePort(first), FakePort(Failure(code, "x", ZERO)))
+            self.assertIs(both.ask("x"), first)
+
+    def test_a_standby_security_stop_or_cancel_is_surfaced_not_the_primary_failure(self):  # BRAINSTANDBY1FIX F1
+        for primary_code in ("timeout", "exit"):
+            for code in ("security_stop", "cancelled"):
+                with self.subTest(primary=primary_code, standby=code):
+                    stop = failure(code)
+                    self.assertIs(BrainStandby(FakePort(failure(primary_code)), FakePort(stop)).ask("x"), stop)
+
+    def test_a_standby_security_stop_reaches_every_hop_as_the_stop_word(self):  # F1 through the real _PortBrain hops
+        sources = NS(register=lambda *_a: None, begin=lambda *_a, **_k: "job-1", end=lambda *_a: None)
+        for make in (lambda b: b, ls.Refeed, lambda b: job_sources.BrainTurns(ls.Refeed(b), sources)):
+            both = BrainStandby(FakePort(failure("timeout")), FakePort(failure("security_stop")))
+            self.assertEqual(ls._PortBrain(make(both)).ask("hello"), ls.STOP_WORD)
+
+    def test_the_wrapper_never_raises_when_both_raise(self):
+        got = BrainStandby(FakePort(RuntimeError("a")), FakePort(RuntimeError("b"))).ask("x")
+        self.assertEqual((type(got), got.code), (Failure, "internal"))
+
+
+class PairTests(unittest.TestCase):
+    def test_one_bait_is_shared_and_prepared_once(self):
+        made, baits, ports = [], [], [FakePort(), FakePort()]
+
+        def prepare(root):
+            made.append(root)
+            return NS(token=len(made))
+
+        def build(bait):
+            baits.append(bait)
+            return ports.pop(0)
+        brain_standby.pair(build, prepare=prepare)
+        self.assertIs(baits[0], baits[1])
+        self.assertIs(baits[0]("r"), baits[1]("r"))
+        self.assertEqual(len(made), 1)
+
+    def test_a_refused_primary_is_returned_as_the_refusal_and_no_standby_is_built(self):
+        refusal, built = NS(code="config_invalid"), []
+
+        def build(bait):
+            built.append(1)
+            return refusal
+        self.assertIs(brain_standby.pair(build, prepare=lambda r: None), refusal)
+        self.assertEqual(len(built), 1)
+
+    def test_a_refused_raising_or_identical_standby_leaves_the_bare_primary(self):
+        primary = FakePort()
+
+        def boom(bait):
+            raise RuntimeError("boom")
+        for second in (lambda: NS(code="unavailable"), boom, lambda: primary, lambda: object()):
+            with self.subTest(second=second):
+                calls = []
+
+                def build(bait):
+                    calls.append(1)
+                    return primary if len(calls) == 1 else second()
+                self.assertIs(brain_standby.pair(build, prepare=lambda r: None), primary)
+                self.assertEqual(len(calls), 2)
+
+
+class RaceTests(unittest.TestCase):
+    def test_a_concurrent_ask_while_the_standby_runs_is_busy_and_never_reenters_the_primary(self):  # CK10
+        gate, inside = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        class Slow(FakePort):
+            def ask(self, packet, entry=""):
+                inside.set()
+                self.asks.append((packet, entry))
+                gate.wait(5)
+                return reply("slow-standby")
+        primary, standby = FakePort(failure("timeout")), Slow()
+        both, out = BrainStandby(primary, standby), []
+        thread = threading.Thread(target=lambda: out.append(both.ask("one")))
+        thread.start()
+        self.assertTrue(inside.wait(5))
+        got = both.ask("two")
+        self.assertEqual((type(got), got.code), (Failure, "busy"))
+        self.assertEqual((len(primary.asks), len(standby.asks)), (1, 1))  # neither port was entered a second time
+        gate.set()
+        thread.join(5)
+        self.assertEqual(out[0].text, "slow-standby")
+        self.assertFalse(both._lock.locked())  # released: the next turn runs
+
+
+class SurfaceTests(unittest.TestCase):
+    def test_cancel_reaches_both_ports_and_one_true_is_true(self):
+        hit = []
+        both = BrainStandby(FakePort(cancel=lambda: hit.append("p") or False),
+                            FakePort(cancel=lambda: hit.append("s") or True))
+        self.assertIs(both._runner.cancel(), True)
+        self.assertEqual(hit, ["p", "s"])
+        raising = BrainStandby(FakePort(cancel=lambda: 1 / 0), FakePort(cancel=lambda: True))
+        self.assertIs(raising._runner.cancel(), True)  # a cancel never raises
+        self.assertIsNone(BrainStandby(FakePort(), FakePort())._runner)
+
+    def test_screen_and_the_rest_are_the_primarys(self):
+        primary, standby = FakePort(), FakePort()
+        both = BrainStandby(primary, standby)
+        self.assertEqual((both.screen("ok"), both.screen("dora-word")), (True, False))
+        self.assertEqual((primary.screens, standby.screens), (["ok", "dora-word"], []))
+        self.assertEqual((both.dora_reason(), both.counters()), ("primary-reason", ZERO))
+
+    def test_counters_sum_both_ports_and_a_raising_counters_counts_as_zero(self):  # BRAINSTANDBY1FIX F2
+        primary, standby = FakePort(), FakePort()
+        primary.counters, standby.counters = (lambda: Counters(2, 1.5, 1, 1)), (lambda: Counters(1, 0.5, 0, 0))
+        self.assertEqual(BrainStandby(primary, standby).counters(), Counters(3, 2.0, 1, 1))
+        standby.counters = lambda: 1 / 0
+        self.assertEqual(BrainStandby(primary, standby).counters(), Counters(2, 1.5, 1, 1))
+        busy = BrainStandby(primary, FakePort(cancel=lambda: False))
+        busy._lock.acquire()
+        self.addCleanup(busy._lock.release)
+        self.assertEqual(busy.ask("x").counters, Counters(2, 1.5, 1, 1))  # a wrapper Failure carries the sum too
+
+    def test_screen_and_refeed_through_the_wrapper_match_a_bare_port(self):  # c
+        def make(wrapped):
+            bare = base.BrainPort(lambda *a: (0, b"ok", "s-1", False), lambda *_: ("brain",), object(), {},
+                                  base.Tick().now, 30.0, 1000)
+            return BrainStandby(bare, base.BrainPort(
+                lambda *a: (0, b"ok", "s-1", False), lambda *_: ("brain",), object(), {}, base.Tick().now, 30.0,
+                1000)) if wrapped else bare
+        word = base.dora_screen.load_deny()[2][0][0]
+        sources = NS(register=lambda *_a: None)
+        for text in ("hello", word):
+            shapes = []
+            for wrapped in (False, True):
+                one = make(wrapped)
+                for brain in (ls._PortBrain(one), ls._PortBrain(ls.Refeed(one)),
+                              ls._PortBrain(job_sources.BrainTurns(ls.Refeed(one), sources))):
+                    shapes.append((wrapped, brain.screen(text), brain.refeeds()))
+            bare_rows, wrapped_rows = ([s[1:] for s in shapes if s[0] is w] for w in (False, True))
+            self.assertEqual(bare_rows, wrapped_rows, text)
+        self.assertTrue(all(s[2] for s in shapes))  # every hop shape still refeeds
+        self.assertFalse(ls._PortBrain(make(True)).screen(word))
+
+
+class StandbyHostTests(base.Case):
+    """CK13: the acceptance through the real service_host.build, the phone over the net_server Harness
+    (FakeConn + handle_connection) and the window as port.LOCAL_DEVICE; fake ports only."""
+
+    @staticmethod
+    def one_port(calls, fail_first):
+        def runner(argv, stdin, timeout):
+            calls.append(stdin.decode("utf-8"))
+            if fail_first and len(calls) == 1:
+                return (1, b"", "s-1", False)  # exit
+            return (0, ("ans%d" % len(calls)).encode(), "s-1", False)
+        return base.BrainPort(runner, lambda *_: ("brain",), object(), {}, base.Tick().now, 30.0, 1000)
+
+    def host(self, built):
+        servers, ticks = [], itertools.count(1000, 10)
+
+        def serve(svc, registry, bind, port_number, interfaces, sink, local_device=None, **options):
+            servers.append(net_server.Server(
+                svc, registry, bind, port_number, interfaces, sink, local_device, view_wait=0, poll=0,
+                clock=lambda: NOW, monotonic=lambda: 0.0, sleep=lambda _s: None, log=lambda _l: None,
+                outbox=options.get("outbox")))
+            ready = threading.Event()
+            ready.set()
+            return NS(listening=ready, stop=lambda *_a: "stopped")
+
+        store = NS(load=lambda *_a: port.Refusal("missing"), load_address=lambda *_a: port.Refusal("missing"),
+                   save=lambda _key: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": lambda: built, "clock": lambda: float(next(ticks)),
+                 "wall": lambda: NOW, "dictation": lambda _talk: Transcriber(), "tts": _speaking_tts, "serve": serve}
+        host = service_host.build(self.tmp(), service_config.ServiceConfig(port=47123), parts)
+        self.assertIsNone(host.start(say=lambda _l: None))
+        self.addCleanup(host.stop, 5.0)
+        return host, servers[0], host._registry.pair(host._registry.issue_code(NOW), "phone", NOW).key
+
+    def run_turns(self, sides, fail_first=True):
+        primary_calls, standby_calls = [], []
+        both = BrainStandby(self.one_port(primary_calls, fail_first), self.one_port(standby_calls, False))
+        self.assertEqual((primary_calls, standby_calls), ([], []))  # the standby exists, zero asks (b)
+        host, server, key = self.host(both)
+        svc = host._service._inner
+        self.assertIs(type(svc._brain._port), job_sources.BrainTurns)
+        self.assertTrue(svc._brain.screen("hello"))  # screen through the real host's hops: the standby counts as a port
+        self.assertTrue(svc._brain.refeeds())
+        for n, (side, question) in enumerate(zip(sides, ("one", "two")), 1):
+            if side == "remote":
+                conn = FakeConn(req("POST", "/command", wire.encode_command(port.Command("send_text", text=question)),
+                                    key))
+                server.handle_connection(conn, TAIL)
+                self.assertTrue(conn.sent.startswith(b"HTTP/1.1 200"), conn.sent[:40])
+            else:
+                host._service.send(base.text(question), device=port.LOCAL_DEVICE)
+            self.assertTrue(base.until(lambda: len([x for x in svc._core.lines.values()
+                                                    if x.key.startswith("reply:")]) >= n), question)
+        texts = [x.text for x in sorted(svc._core.lines.values(), key=lambda x: x.time) if x.key.startswith("reply:")]
+        return texts, primary_calls, standby_calls
+
+    def check(self, sides):
+        texts, primary_calls, standby_calls = self.run_turns(sides)
+        self.assertEqual(texts, ["ans1", "ans2"])  # turn one answered by the standby, turn two by the primary again
+        self.assertEqual((len(primary_calls), len(standby_calls)), (2, 1))  # a: next turn tries the primary first
+        self.assertIn("one", primary_calls[0])
+        self.assertIn("one", standby_calls[0])  # the same turn's packet
+        self.assertIn("two", primary_calls[1])
+
+    def test_ck13_remote_phone_primary_timeout_is_answered_by_the_standby_then_primary_again(self):
+        self.check(("remote", "remote"))
+
+    def test_ck13_local_window_primary_timeout_is_answered_by_the_standby_then_primary_again(self):
+        self.check(("local", "local"))
+
+    def test_ck13_phone_and_window_share_the_standby(self):
+        self.check(("remote", "local"))
+
+    def test_negative_a_healthy_primary_never_asks_the_standby(self):
+        texts, primary_calls, standby_calls = self.run_turns(("local", "remote"), fail_first=False)
+        self.assertEqual((texts, len(primary_calls), standby_calls), (["ans1", "ans2"], 2, []))
+
+
+if __name__ == "__main__":
+    unittest.main()
