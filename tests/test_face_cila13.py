@@ -95,14 +95,14 @@ class ShellRecomputeTests(unittest.TestCase):
 
     def test_16_9_to_16_10_recomputes_once_no_loop(self) -> None:                          # acc 2, negative 3
         win, hits = self.open(work_areas=[(0, 0, 1920, 1032)], scale=1.0)
-        self.assertEqual((1098, 62, 760, 908), self.card(win))
+        self.assertEqual((580, 62, 760, 908), self.card(win))
         self.assertTrue(win._replace([(0, 0, 1920, 1152)], 1.0))
-        self.assertEqual((1, (1040, 69, 811, 1014)), (len(hits), self.card(win)))
+        self.assertEqual((1, (554, 69, 811, 1014)), (len(hits), self.card(win)))
         self.assertFalse(win._replace([(0, 0, 1920, 1152)], 1.0))                          # same area: no write
         self.assertTrue(win._replace([(0, 0, 1920, 1032)], 1.0))
         self.assertFalse(win._replace([(0, 0, 10, 10)], 1.0))                              # refused: rects kept
         QTest.qWait(100)
-        self.assertEqual((2, (1098, 62, 760, 908)), (len(hits), self.card(win)))
+        self.assertEqual((2, (580, 62, 760, 908)), (len(hits), self.card(win)))
 
     def test_live_screen_and_work_area_signals_recompute(self) -> None:                     # acc 2
         areas = [([(0, 0, 1920, 1032)], 1.0)]
@@ -113,11 +113,11 @@ class ShellRecomputeTests(unittest.TestCase):
             self.assertEqual(0, len(hits))                                                   # unchanged: no write
             areas.append(([(0, 0, 1920, 1152)], 1.0))
             screen.availableGeometryChanged.emit(QRect(0, 0, 1920, 1152))
-            self.assertEqual((1, (1040, 69, 811, 1014)), (len(hits), self.card(win)))
+            self.assertEqual((1, (554, 69, 811, 1014)), (len(hits), self.card(win)))
             areas.append(([(0, 0, 1920, 1032)], 1.0))
             win.screenChanged.emit(screen)
             QTest.qWait(100)
-            self.assertEqual((2, (1098, 62, 760, 908)), (len(hits), self.card(win)))
+            self.assertEqual((2, (580, 62, 760, 908)), (len(hits), self.card(win)))
 
 
 class ShotTests(unittest.TestCase):

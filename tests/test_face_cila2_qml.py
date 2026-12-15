@@ -126,7 +126,11 @@ class Cila2Tests(unittest.TestCase):
         for state, win, _face in self.states():
             with self.subTest(state=state):
                 header = self.find(win, "header")
-                owners = [owner(it) for it in walk(header) if it.inherits("QQuickMouseArea")]
+                areas = [it for it in walk(header) if it.inherits("QQuickMouseArea")]
+                drags = [it for it in areas if it.objectName() == "cardDrag"]
+                self.assertEqual(1, len(drags))
+                self.assertIn(owner(drags[0]), (None, drags[0]))
+                owners = [owner(it) for it in areas if it is not drags[0]]
                 self.assertNotIn(None, owners)                                # only the buttons and the mark
                 self.assertEqual(["fullButton", "shrinkButton"],
                                  [o.objectName() for o in owners if kind(o) == "IconButton"])

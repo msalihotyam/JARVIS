@@ -3,7 +3,8 @@
 Pure: screen facts in, one rect out. Work areas come in device pixels as Windows reports them
 (primary screen first); the result is whole logical pixels. Ring and full stay inside the work
 area; the reader is the FACECILA13 floating card (K43, reading_geometry), which keeps 760 wide
-even on a narrower work area. The saved ring position is in logical pixels.
+even on a narrower work area. K43 revised 13 Dec gives the card two horizontal slots.
+The centre default lives in the shell. The saved ring position is in logical pixels.
 """
 
 import math
@@ -11,6 +12,7 @@ from fractions import Fraction
 from typing import NamedTuple
 
 STATES = ("ring", "reader", "full")
+SLOTS = ("center", "right")
 RING = 72
 MARGIN = 24  # ring corner gap
 CARD_WIDTH = (760, 880)  # K43 reader card width bounds, logical px
@@ -31,7 +33,7 @@ class Rect(NamedTuple):
     height: int
 
 
-def rect(state: object, work_area: object, scale: object, saved_ring_pos: object = None) -> Rect:
+def rect(state: object, work_area: object, scale: object, saved_ring_pos: object = None, *, slot="right") -> Rect:
     """Window rect for state on the screen that holds the ring (primary when none does)."""
     if type(state) is not str or state not in STATES:  # exact str: a subclass may override __eq__
         raise GeometryRefused("unknown state")  # fixed text: formatting the input could raise
@@ -46,15 +48,20 @@ def rect(state: object, work_area: object, scale: object, saved_ring_pos: object
         return Rect(ring_x, ring_y, RING, RING)
     if state == "full":
         return Rect(left, top, width, height)
-    return Rect(*reading_geometry((left, top, width, height)))
+    return Rect(*card_slot((left, top, width, height), slot))
 
 
 def reading_geometry(work_area: object) -> tuple:
+    """Original K43 right-edge placement."""
+    return card_slot(work_area, "right")
+
+
+def card_slot(work_area: object, slot: object) -> tuple:
     """K43: logical work area (x, y, width, height), taskbar excluded -> reader card (x, y, width, height).
 
     m = round(0.06 H); h = clamp(H - 2m, 640, 1100), or h = H - 16 and m = 8 when H - 2m < 640;
-    w = clamp(round(0.8 h), 760, 880) capped at 45 % of W, never below 760; m in from the right
-    edge (never left of the work area), vertically centred. Never raises: anything that is not a
+    w = clamp(round(0.8 h), 760, 880) capped at 45 % of W, never below 760. Centre horizontally
+    unless the right slot is requested (m from the edge). Never raises: anything that is not a
     finite rect with a usable height gives CARD_SAFE.
     """
     if not _is_seq(work_area) or len(work_area) != 4:
@@ -77,7 +84,8 @@ def reading_geometry(work_area: object) -> tuple:
         return CARD_SAFE  # height <= 16: no card fits
     cap = math.floor(Fraction(45, 100) * width)
     card_w = max(CARD_WIDTH[0], min(_clamp(_half_up(Fraction(4, 5) * card_h), *CARD_WIDTH), cap))
-    return (max(left, left + width - m - card_w), top + (height - card_h) // 2, card_w, card_h)
+    offset = width - card_w - m if type(slot) is str and slot == "right" else (width - card_w) // 2
+    return (left + max(0, offset), top + (height - card_h) // 2, card_w, card_h)
 
 
 def _half_up(value: Fraction) -> int:

@@ -39,11 +39,30 @@ class _NoBrain:
         return None
 
 
-class MemoryStore:
-    """Ring position store for tests and --shots: nothing touches the disk."""
+def _card(value):
+    """Restore both fields together or use a fresh reader at the centre."""
+    if (type(value) is dict and value.keys() == {"slot", "panel"}
+            and type(value["slot"]) is str and value["slot"] in geometry.SLOTS
+            and type(value["panel"]) is str and value["panel"] in ("reader", "full")):
+        return value.copy()
+    return {"slot": "center", "panel": "reader"}
 
-    def __init__(self, pos=None):
+
+CARD_MAX_BYTES = 256   # the valid record is under 64 bytes
+
+
+def _plain(st):
+    """An lstat result of a regular file that is no symlink, junction or other reparse point."""
+    return (st.st_mode & 0o170000 == 0o100000   # S_IFMT == S_IFREG (a symlink is S_IFLNK)
+            and not getattr(st, "st_file_attributes", 0) & 0x400)   # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+class MemoryStore:
+    """Window state for tests and --shots. Nothing touches the disk."""
+
+    def __init__(self, pos=None, card=None):
         self.pos = pos
+        self._card = _card(card)
 
     def load(self):
         return self.pos
@@ -51,9 +70,15 @@ class MemoryStore:
     def save(self, pos):
         self.pos = pos
 
+    def load_card(self):
+        return self._card.copy()
+
+    def save_card(self, card):
+        self._card = _card(card)
+
 
 class FileStore:
-    """Ring position as JSON under <root>/talk/state; a broken file means no saved position."""
+    """Independent ring position and card preferences under <root>/talk/state."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -70,6 +95,40 @@ class FileStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(json.dumps([int(pos[0]), int(pos[1])]), encoding="utf-8")
         except OSError:
+            pass
+
+    def load_card(self):
+        try:
+            path = self.path.with_name("card.json")
+            st = path.lstat()
+            if not _plain(st) or st.st_size > CARD_MAX_BYTES:
+                return _card(None)
+            with path.open("rb") as f:
+                raw = f.read(CARD_MAX_BYTES + 1)   # the cap holds even if the file grew after lstat
+            if len(raw) > CARD_MAX_BYTES:
+                return _card(None)
+            # Preserve pairs until the field count is checked, including duplicate keys.
+            pairs = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
+            return _card(dict(pairs) if type(pairs) is tuple and len(pairs) == 2 else None)
+        except (OSError, ValueError, RecursionError, OverflowError, MemoryError):
+            return _card(None)
+
+    def save_card(self, card):
+        try:
+            path = self.path.with_name("card.json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if not _plain(path.lstat()):
+                    return   # never write through a link, junction or non-regular entry
+            except FileNotFoundError:
+                pass
+            tmp = path.with_name("card.json.tmp")
+            tmp.unlink(missing_ok=True)   # a leftover, even a link, is removed and never written through
+            with tmp.open("x", encoding="utf-8") as f:   # "x" = exclusive create, refuses a link planted meanwhile
+                f.write(json.dumps(_card(card)))
+            tmp.replace(path)   # atomic: a reader sees the old or the new record, never a torn one
+            # shortcut: one fixed temp name assumes one FileStore writer per root (true today); unique names if a second writer appears.
+        except (OSError, ValueError):
             pass
 
 
@@ -94,12 +153,22 @@ def screens():
     return areas, primary.devicePixelRatio()
 
 
-def rects(work_areas, scale, saved):
+def rects(work_areas, scale, saved, slot="center"):
     out = {}
     for name in geometry.STATES:
-        r = geometry.rect(name, work_areas, scale, saved)   # every state follows the ring's screen
+        r = geometry.rect(name, work_areas, scale, saved, slot=slot)   # every state follows the ring's screen
         out[name] = {"x": r.x, "y": r.y, "width": r.width, "height": r.height}
     return out
+
+
+def _nearest_slot(area, x, window_x):
+    """Equal card widths cancel from the centre distances. First slot wins a tie."""
+    if type(x) is float and -float("inf") < x < float("inf"):
+        x = max(-geometry.COORD_LIMIT, min(x, geometry.COORD_LIMIT))
+    elif type(x) is not int:
+        x = window_x
+    screen = (area["x"], area["y"], area["width"], area["height"])
+    return min(geometry.SLOTS, key=lambda name: abs(x - geometry.card_slot(screen, name)[0]))
 
 
 class _Stamp:
@@ -112,7 +181,7 @@ class _Stamp:
         return time.strftime(fmt, time.localtime(self.seconds))
 
 
-def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start="reader", wall=None):
+def build(engine, service, clock, store, work_areas=None, scale=None, sample=False, start=None, wall=None):
     """Load FaceWindow with ONE FaceView as the "face" context object; return (window, face)."""
     live = work_areas is None or scale is None
     if live:
@@ -132,17 +201,22 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         raise RuntimeError("FaceWindow.qml did not load")
     win = roots[-1]
     shown = {}                                          # the rects last handed to QML
+    card = store.load_card()
+    slot = card["slot"]
 
-    def place():
-        shown["rects"] = rects(work_areas, scale, store.load())
+    def place(animate=False):
+        shown["rects"] = rects(work_areas, scale, store.load(), slot)
         win.setProperty("rects", shown["rects"])
-        win.snap()
+        if animate:
+            win.snapCard()
+        else:
+            win.snap()
 
     def replace(areas, new_scale):
         """FACECILA13: a screen or work-area change recomputes once; the same rects write nothing (no loop)."""
         nonlocal work_areas, scale
         try:
-            new = rects(areas, new_scale, store.load())
+            new = rects(areas, new_scale, store.load(), slot)
         except geometry.GeometryRefused:                # a screen mid-change can report an unusable area
             return False
         work_areas, scale = areas, new_scale
@@ -182,6 +256,16 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
         store.save((x, y))
         place()
 
+    def panel_settled(panel):
+        store.save_card({"slot": slot, "panel": panel})
+
+    def card_dropped(x):
+        nonlocal slot
+        area = shown["rects"]["full"]  # the ring's logical work area even for a drop on another screen
+        slot = _nearest_slot(area, x, win.x())
+        panel_settled("reader")
+        place(animate=True)
+
     def link(url):
         QGuiApplication.clipboard().setText(url)       # decision 2: a link click copies, never opens
         win.setProperty("notice", LINK_NOTICE)
@@ -192,7 +276,9 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
 
     place()
     win.setProperty("sample", bool(sample))
-    win.go(start)
+    win.panelSettled.connect(panel_settled)
+    win.cardDropped.connect(card_dropped)
+    win.go(card["panel"] if start is None else start)
     win.ringMoved.connect(ring_moved)
     face.linkRequested.connect(link)
     face.copyRequested.connect(copy)

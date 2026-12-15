@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "jarvis" / "face" / "qml"
 AREAS = [(0, 0, 1920, 1040)]
 AREAS2 = [(0, 0, 1920, 1040), (1920, 0, 1920, 1040)]                              # primary + a right screen
-CLICKABLE = {"ringArea", "quitItem", "fullButton", "shrinkButton"}   # every shell control
+CLICKABLE = {"ringArea", "quitItem", "fullButton", "shrinkButton", "cardDrag"}   # every shell control
 
 
 def pump(ms: int = 30) -> None:
@@ -143,8 +143,8 @@ class ShellTests(unittest.TestCase):
         pump()
 
     def rect(self, name: str) -> tuple:
-        r = geometry.rect(name, AREAS, 1.0, self.store.load())           # every state follows the ring's screen
-        return (r.x, r.y, r.width, r.height)
+        r = shell.rects(AREAS, 1.0, self.store.load(), self.store.load_card()["slot"])[name]
+        return (r["x"], r["y"], r["width"], r["height"])
 
     def visible_controls(self) -> set:
         """Nearest named owner of every visible interactive item the shell itself draws (F7)."""
@@ -268,7 +268,7 @@ class ShellTests(unittest.TestCase):
             with self.subTest(state=name):
                 self.assertTrue(win.go(name))
                 pump(50)
-                r = geometry.rect(name, AREAS2, 1.0, (2500, 100))
+                r = geometry.rect(name, AREAS2, 1.0, (2500, 100), slot="center")
                 self.assertEqual((r.x, r.y, r.width, r.height), geo(win))
                 self.assertGreaterEqual(win.x(), 1920)           # F1: the secondary screen, not the primary
 
@@ -424,7 +424,7 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(scrolled, flick.property("contentY"))
 
     def test_only_allow_listed_controls_are_visible(self) -> None:
-        for name, allowed in (("reader", {"fullButton", "shrinkButton"}), ("ring", {"ringArea"}),
+        for name, allowed in (("reader", {"fullButton", "shrinkButton", "cardDrag"}), ("ring", {"ringArea"}),
                               ("full", {"fullButton", "shrinkButton"})):
             with self.subTest(state=name):
                 self.go(name)
@@ -434,7 +434,7 @@ class ShellTests(unittest.TestCase):
 SHELL_QML = ("FaceWindow.qml", "Header.qml", "RingWindow.qml", "ServiceOff.qml")
 NAMES = {"faceWindow", "panel", "railSlot", "paneSlot", "copyNotice", "footer", "ringView",
          "ringArea", "ringMenu", "quitItem", "header", "headerMark", "focusLabel", "statusDot",
-         "statusWord", "sampleTag", "fullButton", "shrinkButton", "exportDialog",
+         "statusWord", "sampleTag", "fullButton", "shrinkButton", "cardDrag", "exportDialog",
          "serviceOff", "serviceOffText", "serviceStart"}
 
 

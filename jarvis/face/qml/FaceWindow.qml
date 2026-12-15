@@ -34,12 +34,15 @@ Window {
     property string lastPanel: "reader"
     property string pending: ""
     property bool animating: false
+    property bool snappingCard: false
     property bool sample: false
     property bool quitting: false
     property bool reducedMotion: t.motion_medium === 0
     property int windowMs: typeof t.motion_window === "number" ? t.motion_window : t.motion_slow
     property string notice: ""
     signal ringMoved(int x, int y)
+    signal cardDropped(int x)
+    signal panelSettled(string panel)
     // FACECILA7: in the ring state the window is the disc rect grown left/up by what the dock shows (frame 7)
     // shortcut: growth near the left or top screen edge is not clamped, clamp it when a disc can sit there.
     readonly property var ringRect: rects.ring === undefined ? null
@@ -74,14 +77,27 @@ Window {
         if (name === shellState || reducedMotion || windowMs <= 0) {
             shellState = name
             snap()
+            if (name !== "ring")
+                panelSettled(name)
             return true
         }
+        animateTo(name, r)
+        return true
+    }
+    function snapCard() {
+        if (reducedMotion || windowMs <= 0) {
+            snap()
+            return
+        }
+        snappingCard = true
+        animateTo(shellState, target)
+    }
+    function animateTo(name, r) {
         ax.from = x; ay.from = y; aw.from = width; ah.from = height
         ax.to = r.x; ay.to = r.y; aw.to = r.width; ah.to = r.height
         animating = true
         shellState = name
         anim.start()
-        return true
     }
     function snap() {
         if (target === null)
@@ -91,6 +107,9 @@ Window {
     function settle() {
         animating = false
         snap()
+        if (!snappingCard && shellState !== "ring")
+            panelSettled(shellState)
+        snappingCard = false
         if (pending !== "") {
             var next = pending
             pending = ""
@@ -107,6 +126,8 @@ Window {
     onVisibilityChanged: (shown) => {                     // no maximise: put it back
         if (shown === Window.Maximized || shown === Window.FullScreen)
             Qt.callLater(showNormal)
+        if (shown === Window.Windowed && !animating && shellState !== "ring")
+            snap()
     }
     onClosing: (close) => {                                // closing reader or full returns to the ring
         if (quitting)
@@ -163,6 +184,13 @@ Window {
             railButtonVisible: win.full && !win.railFits
             paneButtonVisible: win.full && !win.paneFits
             sample: win.sample
+            dragEnabled: win.shellState === "reader" && !win.animating
+            onCardDragged: (dx, dy) => {
+                win.x += dx
+                win.y += dy
+            }
+            onCardDropped: win.cardDropped(win.x)
+            onCardCanceled: if (dragEnabled) win.snap()
             onDrawerRequested: (left, opener) => {
                 drawer.leftEdge = left
                 drawer.opener = opener

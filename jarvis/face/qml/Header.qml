@@ -13,6 +13,10 @@ Item {
     property int panelWidth: width
     property bool railButtonVisible: false
     property bool paneButtonVisible: false
+    property bool dragEnabled: true
+    signal cardDragged(real dx, real dy)
+    signal cardDropped()
+    signal cardCanceled()
     signal drawerRequested(bool left, Item opener)
     signal fullToggled()
     signal shrink()
@@ -69,6 +73,46 @@ Item {
                     height: parent.height
                     color: head.t.color_secondary
                 }
+            }
+        }
+    }
+
+    MouseArea {
+        id: cardDrag
+        objectName: "cardDrag"
+        visible: !head.full
+        enabled: head.dragEnabled
+        width: Math.max(head.hit, head.width)
+        height: head.hit
+        anchors.fill: parent
+        Accessible.name: "Kartı taşı"
+        property real pressX: 0
+        property real pressY: 0
+        property bool dragging: false
+        onPressed: (mouse) => {
+            dragging = false
+            pressX = mouse.x
+            pressY = mouse.y
+        }
+        onPositionChanged: (mouse) => {
+            if (!pressed || !(mouse.buttons & Qt.LeftButton))
+                return
+            var dx = mouse.x - pressX, dy = mouse.y - pressY
+            if (!dragging && Math.abs(dx) + Math.abs(dy) < head.t.space_6)
+                return
+            dragging = true
+            head.cardDragged(dx, dy)
+        }
+        onReleased: {
+            if (dragging) {
+                dragging = false
+                head.cardDropped()
+            }
+        }
+        onCanceled: {
+            if (dragging) {
+                dragging = false
+                head.cardCanceled()
             }
         }
     }
