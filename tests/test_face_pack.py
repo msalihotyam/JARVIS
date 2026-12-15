@@ -78,6 +78,7 @@ class PlanTests(unittest.TestCase):
         for rel, _ in result.files:
             self.assertTrue(rel.startswith("jarvis/face/"), rel)
             self.assertNotIn(rel, fp.STUBS)
+        self.assertIn("jarvis/face/dictate3.py", [rel for rel, _ in result.files])  # DICTATE3APACK
 
     def test_client_modules_is_the_exact_tuple(self):
         self.assertEqual(fp.CLIENT_MODULES, (
@@ -85,7 +86,8 @@ class PlanTests(unittest.TestCase):
             "tokens", "composer", "md_blocks", "mic", "hotkey", "talk_flow", "pair_form", "timefmt", "status_word",
             "board_view", "remaining", "topics_view", "card_view",
             "notice_view", "pair_show", "dict_bind", "draft_insert", "mic_qt", "hotkey_bind", "hotkey_msg",
-            "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach"))  # SHOTWIRE1: the shell imports it
+            "draft_split", "speak_player", "speak_out_qt", "conv_receipts", "shot_attach",  # SHOTWIRE1: the shell imports it
+            "dictate3"))  # DICTATE3A: view.py imports it
 
     def test_temp_plan_holds_only_the_allow_list(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -471,7 +473,7 @@ class StaticTests(unittest.TestCase):
 
 
 DICTATION = ("mic", "mic_qt", "talk_flow", "dict_bind", "hotkey", "hotkey_msg", "hotkey_bind",
-             "draft_insert", "draft_split")
+             "draft_insert", "draft_split", "dictate3")
 
 
 class MultimediaTests(unittest.TestCase):
@@ -514,7 +516,7 @@ class MultimediaTests(unittest.TestCase):
         self.assertTrue(built, out)
 
     def test_dictation_module_importing_a_server_module_is_refused(self):
-        cases = [(mod, src, target) for mod in ("draft_split", "mic_qt", "dict_bind", "hotkey_bind")
+        cases = [(mod, src, target) for mod in ("draft_split", "mic_qt", "dict_bind", "hotkey_bind", "dictate3")
                  for src, target in (("from jarvis.face import local_service\n", "jarvis.face.local_service"),
                                      ("import jarvis.talk_core\n", "jarvis.talk_core"))]
 
