@@ -137,8 +137,8 @@ def _run_one(name, factory, phrases, audio_dir, csv_path, corrector):
         first = next(phrase for phrase, wav in zip(phrases, wavs) if wav.is_file())
         try:
             engine.transcribe(audio_dir / f"{first.id}.wav", first.terms)  # warm-up, never timed
-        except Exception:
-            pass
+        except Exception:  # e.g. a missing CUDA DLL: further calls on that engine can block forever, so stop here
+            return _row(name, "warm-up failed")
         # bench writes into a private folder; the name is confined only at the move, and os.replace never
         # follows a link at the destination, so one planted while transcription runs is not written through.
         home = _confine(csv_path).parent  # the folder links again: the model load may have taken long enough to swap them
@@ -179,7 +179,14 @@ def run(audio_dir, names, out, *, factory=None, corrector=None) -> str:
     """Run each engine in turn, releasing it before the next; write and return the table."""
     target = check_out(str(out))
     csvs = [_confine(target.with_name(f"{target.stem}-{index}.csv")) for index in range(1, len(names) + 1)]
-    factory = factory or engines.create
+    if factory is None:
+        # the real engines need the venv's checked cuBLAS/cuDNN folders; CTranslate2 loads cuBLAS lazily by a plain
+        # PATH search that add_dll_directory does not reach, so they also go first on this process's PATH
+        from dev.engines import stt_worker
+
+        stt_worker._add_nvidia_dll_dirs()
+        os.environ["PATH"] = os.pathsep.join([*stt_worker._DLL_DIRS, os.environ.get("PATH", "")])
+        factory = engines.create
     if corrector is None:
         glossary = Glossary.load()
         corrector = lambda text: glossary.correct(text)[0]  # noqa: E731

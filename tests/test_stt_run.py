@@ -184,6 +184,56 @@ class TextColumnsTest(Base):
         self.assertEqual((self.out_dir / "g.md").read_bytes(), GOLDEN_TABLE)
 
 
+class NoCublasEngine(FakeEngine):
+    """Every call fails like faster-whisper without cuBLAS; the real one then blocks in encode, so only one may run."""
+
+    def transcribe(self, audio_path, hint):
+        self.log.append(f"transcribe:{self.name}:{audio_path.name}")
+        raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+
+class HangTest(Base):
+    def test_failed_warm_up_ends_that_engine_and_the_next_engine_writes_text_columns(self):
+        references = {phrase.id: phrase.reference for phrase in bench.load_phrases()}
+        for phrase_id in references:
+            (self.audio / f"{phrase_id}.wav").touch()
+
+        def factory(name):
+            return NoCublasEngine(name, self.log) if name == "nocublas" else self.factory(name)
+
+        table = run.run(self.audio, ["nocublas", "a"], self.out_dir / "w.md", factory=factory, corrector=str.upper)
+        self.assertEqual([entry for entry in self.log if entry.startswith("transcribe:nocublas")],
+                         ["transcribe:nocublas:01.wav"])  # the warm-up only; no timed call on the broken engine
+        self.assertLess(self.log.index("close:nocublas"), self.log.index("create:a"))
+        self.assertIn("| nocublas | warm-up failed | - |", table)
+        self.assertFalse((self.out_dir / "w-1.csv").exists())
+        with open(self.out_dir / "w-2.csv", encoding="utf-8", newline="") as written:
+            rows = list(csv.reader(written))
+        self.assertEqual(rows[0][-2:], ["hypothesis", "corrected"])
+        hypothesis = references["01"].replace("JARVIS", "carvis")
+        self.assertEqual(rows[1][:2] + rows[1][-2:], ["01", "ok", hypothesis, hypothesis.upper()])
+        self.assertEqual(len(rows), 1 + len(references))
+
+    def test_default_factory_adds_the_venv_nvidia_dll_folders_before_the_engine_loads(self):
+        (self.audio / "01.wav").touch()
+        calls, folder = [], str(self.folder / "nvidia" / "cublas" / "bin")
+
+        def create(name):
+            calls.append(("create", os.environ["PATH"].split(os.pathsep)[0]))
+            return FakeEngine(name, self.log)
+
+        with patch.dict(os.environ):  # importing the worker sets the offline variables; the run sets PATH
+            from dev.engines import stt_worker
+
+            with patch.dict(stt_worker._DLL_DIRS, clear=True), \
+                    patch.object(stt_worker, "_add_nvidia_dll_dirs",
+                                 lambda: (calls.append("dll"), stt_worker._DLL_DIRS.update({folder: None}))), \
+                    patch.object(engines, "create", create):
+                table = run.run(self.audio, ["a"], self.out_dir / "d.md", corrector=str.upper)
+        self.assertEqual(calls, ["dll", ("create", folder)])  # cuBLAS is found by a PATH search, not add_dll_directory
+        self.assertIn("| a | ok |", table)
+
+
 class FakeWhisperModel:
     seen = []
 
