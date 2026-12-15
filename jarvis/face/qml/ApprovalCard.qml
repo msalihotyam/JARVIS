@@ -25,11 +25,11 @@ Rectangle {
 
     function str(v) { return typeof v === "string" ? v : "" }
 
-    color: t.color_surface1
-    radius: t.radius_panel
+    color: waiting ? t.color_warn_bg || t.color_needs_you_surface : t.color_surface1
+    radius: t.radius_16 || t.radius_panel
     border.width: 1
     border.color: edge
-    implicitHeight: col.height + t.space_16 + t.space_16 + 2      // 16 top, 18 bottom
+    implicitHeight: col.height + t.space_16 + (t.space_18 || t.space_16)
     Accessible.role: Accessible.Grouping
     Accessible.name: "Onay: " + title
 
@@ -37,9 +37,9 @@ Rectangle {
         id: chip
         property alias label: chipText.text
         property color ink
-        property bool dot: false
+        property bool shield: false
         property real room: root.inner
-        readonly property real pad: root.t.space_10 + root.t.space_10 + (dot ? root.t.space_6 + root.t.space_6 : 0)
+        readonly property real pad: root.t.space_10 * 2 + (shield ? root.t.size_glyph + root.t.space_6 : 0)
         height: root.t.size_chip
         width: chipRow.width + root.t.space_10 + root.t.space_10
         radius: root.t.radius_pill
@@ -48,13 +48,29 @@ Rectangle {
             x: root.t.space_10
             anchors.verticalCenter: parent.verticalCenter
             spacing: root.t.space_6
-            Rectangle {
-                visible: chip.dot
-                width: root.t.space_6
-                height: root.t.space_6
-                radius: 2
-                color: chip.ink
+            Item {
+                objectName: "cardShield"
+                visible: chip.shield
+                width: root.t.size_glyph
+                height: width
                 anchors.verticalCenter: parent.verticalCenter
+                Shape {
+                    anchors.fill: parent
+                    ShapePath {
+                        strokeWidth: root.t.ring_outer_w
+                        strokeColor: chip.ink
+                        fillColor: "transparent"
+                        joinStyle: ShapePath.RoundJoin
+                        PathSvg { path: "M9 1L16 4V8Q16 13 9 17Q2 13 2 8V4Z" }
+                    }
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: root.t.space_4
+                    height: width
+                    radius: 2
+                    color: chip.ink
+                }
             }
             Text {
                 id: chipText
@@ -71,6 +87,11 @@ Rectangle {
         }
     }
 
+    component MonoText: Text {
+        textFormat: Text.PlainText
+        font.family: root.t.type_family_mono
+    }
+
     component CardButton: Rectangle {
         id: button
         property alias label: caption.text
@@ -78,23 +99,33 @@ Rectangle {
         property real side: 0
         property int weight: Font.Normal
         readonly property bool hovered: area.containsMouse
+        readonly property bool pressed: area.pressed
         signal tapped()
         height: root.t.size_control_min
         width: Math.max(root.t.size_control_min, caption.implicitWidth + 2 * side)
-        radius: root.t.radius_button
+        radius: root.t.radius_9 || root.t.radius_button
         activeFocusOnTab: true
         Accessible.role: Accessible.Button
         Keys.onReturnPressed: tapped()
         Keys.onEnterPressed: tapped()
         Keys.onSpacePressed: tapped()
+        Rectangle {
+            visible: button.activeFocus
+            anchors.fill: parent
+            anchors.margins: -root.t.space_4
+            radius: button.radius + root.t.space_4
+            color: "transparent"
+            border.width: root.t.space_2 || root.t.space_4 / 2
+            border.color: root.t.color_focus || root.t.color_accent
+        }
         Text {
             id: caption
             anchors.centerIn: parent
             textFormat: Text.PlainText
             color: button.ink
-            font.pixelSize: root.t.type_control_size
+            font.pixelSize: root.t.type_button_size || root.t.type_control_size
             font.weight: button.weight
-            lineHeight: root.t.type_control_line
+            lineHeight: root.t.type_button_line || root.t.type_control_line
             lineHeightMode: Text.FixedHeight
         }
         MouseArea {
@@ -128,8 +159,8 @@ Rectangle {
                     objectName: "cardWaiting"
                     visible: root.waiting
                     label: "Senden onay bekliyor"
-                    dot: true
-                    ink: root.t.color_needs_you
+                    shield: true
+                    ink: root.t.color_warning || root.t.color_needs_you
                     color: root.t.color_needs_you_surface
                     room: left.room
                 }
@@ -156,7 +187,7 @@ Rectangle {
                     lineHeightMode: Text.FixedHeight
                 }
             }
-            Text {
+            MonoText {
                 id: leftText
                 objectName: "cardLeft"
                 visible: root.leftLabel !== ""
@@ -164,10 +195,8 @@ Rectangle {
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.leftLabel
-                textFormat: Text.PlainText
                 elide: Text.ElideRight
                 color: root.t.color_text2
-                font.family: root.t.type_family_mono
                 font.pixelSize: root.t.type_mono_size
                 font.weight: root.t.type_mono_weight
                 lineHeight: root.t.type_mono_line
@@ -184,23 +213,22 @@ Rectangle {
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: root.t.color_text1
-            font.pixelSize: root.t.type_pane_title_size
-            font.weight: root.t.type_pane_title_weight
-            lineHeight: root.t.type_pane_title_line
+            font.pixelSize: root.t.type_topic_name_size || root.t.type_pane_title_size
+            font.weight: root.t.type_topic_name_weight_max || root.t.type_pane_title_weight
+            lineHeight: root.t.type_topic_name_line || root.t.type_pane_title_line
             lineHeightMode: Text.FixedHeight
         }
         Item { visible: bodyText.visible; width: 1; height: root.t.space_6 }
-        Text {
+        MonoText {
             id: bodyText
             objectName: "cardBody"
             visible: root.body !== ""
             width: parent.width
             text: root.body
-            textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: root.t.color_text_soft
-            font.pixelSize: root.t.type_cell_size
-            lineHeight: root.t.type_cell_line
+            font.pixelSize: root.t.type_command_size || root.t.type_table_size
+            lineHeight: root.t.type_command_line || root.t.type_table_line
             lineHeightMode: Text.FixedHeight
         }
         Item { visible: lock.active; width: 1; height: root.t.space_10 }
@@ -245,16 +273,19 @@ Rectangle {
             visible: active
             width: parent.width
             sourceComponent: Item {
-                height: root.t.size_control_min
+                readonly property bool wrapBasis: basis.visible && choices.width + basis.width + root.t.space_10 > width
+                height: choices.height + (wrapBasis ? root.t.space_10 + basis.height : 0)
                 Row {
+                    id: choices
                     spacing: root.t.space_10
                     CardButton {
                         objectName: "cardApprove"
                         label: "Onayla"
-                        side: root.t.space_16 + 2
+                        side: root.t.space_18 || root.t.space_16
                         weight: Font.DemiBold
-                        ink: root.t.color_accent_ink
-                        color: root.t.color_accent
+                        ink: root.t.color_on_action || root.t.color_accent_ink
+                        color: !enabled ? root.t.color_dim_surface : pressed ? root.t.color_down_action || root.t.color_accent
+                             : hovered ? root.t.color_over_action || root.t.color_accent : root.t.color_action || root.t.color_accent
                         Accessible.name: "Onayla: " + root.title
                         onTapped: face.cardTap(root.cardId, "approve")
                     }
@@ -263,23 +294,26 @@ Rectangle {
                         label: "Reddet"
                         side: root.t.space_14
                         weight: Font.Medium
-                        ink: root.t.color_text1
-                        color: hovered ? root.t.color_surface2 : "transparent"
+                        ink: hovered ? root.t.color_text1 : root.t.color_text2
+                        color: pressed ? root.t.color_pressed || root.t.color_surface2
+                             : hovered ? root.t.color_hover || root.t.color_surface2 : "transparent"
                         border.width: 1
-                        border.color: root.t.color_line2
+                        border.color: root.t.color_rim || root.t.color_line2
                         Accessible.name: "Reddet: " + root.title
                         onTapped: face.cardTap(root.cardId, "reject")
                     }
                 }
                 CardButton {
+                    id: basis
                     objectName: "cardBasis"
                     visible: root.basisAvailable
                     anchors.right: parent.right
+                    y: parent.wrapBasis ? choices.height + root.t.space_10 : 0
                     label: "Dayanağı göster"
                     side: root.t.space_14                   // canvas ghost .gb: 500, pad 0 14, hover surface2
                     weight: Font.Medium
                     ink: root.t.color_text2
-                    color: hovered ? root.t.color_surface2 : "transparent"
+                    color: pressed ? root.t.color_pressed || root.t.color_surface2 : hovered ? root.t.color_surface2 : "transparent"
                     Accessible.name: "Dayanağı göster: " + root.title
                     onTapped: face.cardBasis(root.cardId)
                 }

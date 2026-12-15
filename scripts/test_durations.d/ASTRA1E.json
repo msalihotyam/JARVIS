@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_astra1e_qml.ApprovalTests": 1.0,
+    "tests.test_face_astra1e_qml.ConversationTests": 1.0,
+    "tests.test_face_astra1e_qml.BoardTests": 1.0,
+    "tests.test_face_astra1e_qml.TabTests": 1.0,
+    "tests.test_face_approval_card_qml.StaticContractTests": 1.0,
+    "tests.test_face_approval_card_qml.ApprovalCardTests": 6.6
+  }
+}

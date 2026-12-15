@@ -1,10 +1,13 @@
 import QtQuick
 
-// Salih's turn: a thin panel. Its text arrives as one plain "p" block and is never parsed as markdown.
+// Salih's turn uses a right-aligned bubble. Its single plain "p" block is never parsed as markdown.
 // A notice for the row sits below the panel, outside it.
 Item {
     id: turn
     readonly property var tk: face.tokens
+    readonly property bool bubble: tk.color_bubble !== undefined
+    // Keep a 12% gutter, using the same percentage scale as the board.
+    readonly property real gutter: bubble ? Math.ceil(width * tk.space_12 / (tk.space_10 * tk.space_10)) : 0
     property int hitMin
     property string entryId                     // a key into face.notices; never drawn
     readonly property var notice: pick(face.notices, entryId)
@@ -32,12 +35,14 @@ Item {
     Rectangle {                                 // drawn first, so the content above lies on it
         id: panel
         objectName: "salihTurn"
-        width: turn.width
+        x: turn.gutter
+        width: turn.width - x
         height: content.y + content.height + turn.tk.space_12
-        color: turn.tk.color_surface1
+        color: turn.tk.color_bubble || turn.tk.color_surface1
         border.color: turn.tk.color_line1
-        border.width: 1
-        radius: turn.tk.radius_panel
+        border.width: turn.bubble ? 0 : 1
+        radius: turn.tk.radius_18 || turn.tk.radius_panel
+        bottomRightRadius: turn.tk.radius_4 || radius
     }
 
     Loader {
@@ -51,9 +56,9 @@ Item {
     Column {
         id: content
         objectName: "salihContent"
-        x: turn.tk.space_20
+        x: panel.x + turn.tk.space_20
         y: turn.tk.space_14
-        width: turn.width - turn.tk.space_20 * 2
+        width: Math.max(0, panel.width - turn.tk.space_20 * 2)
         spacing: turn.tk.space_8                // the canvas body p margin-top 8
 
         Row {
@@ -67,7 +72,7 @@ Item {
                 textFormat: Text.PlainText
                 color: turn.tk.color_text1
                 font.weight: Font.DemiBold
-                font.pixelSize: turn.tk.type_meta_size
+                font.pixelSize: turn.tk.type_caption_size || turn.tk.type_meta_size
             }
             Rectangle {
                 objectName: "sourcePill"
@@ -96,7 +101,7 @@ Item {
                 text: turn.time
                 textFormat: Text.PlainText
                 color: turn.tk.color_text3
-                font.pixelSize: turn.tk.type_meta_size
+                font.pixelSize: turn.tk.type_message_time_size || turn.tk.type_meta_size
             }
             Row {
                 id: voiceMeta
@@ -167,7 +172,10 @@ Item {
                 width: parent.width
                 height: turn.tk.size_ghost_h || 0
                 active: expandArea.containsMouse
-                sourceComponent: Rectangle { radius: turn.tk.radius_button; color: turn.tk.color_surface2 }
+                sourceComponent: Rectangle {
+                    radius: turn.tk.radius_8 || turn.tk.radius_button
+                    color: (expandArea.pressed ? turn.tk.color_pressed : turn.tk.color_hover) || turn.tk.color_surface2
+                }
             }
             FaceIcon {
                 objectName: "salihExpandIcon"
@@ -188,7 +196,7 @@ Item {
                 elide: Text.ElideRight
                 text: expandButton.accessibleName
                 textFormat: Text.PlainText
-                color: expandArea.containsMouse ? turn.tk.color_text1 : turn.tk.color_text2
+                color: expandArea.containsMouse ? turn.tk.color_text1 : turn.tk.color_muted || turn.tk.color_text2
                 font.weight: Font.Medium
                 font.pixelSize: turn.tk.type_meta_size
             }

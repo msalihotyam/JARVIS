@@ -44,7 +44,7 @@ Item {
 
         Row {
             objectName: "jarvisMeta"
-            height: turn.tk.type_meta_line
+            height: turn.tk.type_caption_line || turn.tk.type_meta_line
             spacing: turn.tk.space_10
             Text {
                 objectName: "jarvisWho"
@@ -53,7 +53,7 @@ Item {
                 textFormat: Text.PlainText
                 color: turn.tk.color_accent
                 font.weight: Font.DemiBold
-                font.pixelSize: turn.tk.type_meta_size
+                font.pixelSize: turn.tk.type_caption_size || turn.tk.type_meta_size
             }
             Text {
                 objectName: "jarvisTime"
@@ -63,7 +63,7 @@ Item {
                 text: turn.time
                 textFormat: Text.PlainText
                 color: turn.tk.color_text3
-                font.pixelSize: turn.tk.type_meta_size
+                font.pixelSize: turn.tk.type_message_time_size || turn.tk.type_meta_size
             }
             Text {
                 id: readTime
@@ -73,10 +73,11 @@ Item {
                 text: qsTr("yaklaşık %1 dk okuma").arg(turn.readMinutes)
                 textFormat: Text.PlainText
                 color: turn.tk.color_text3
-                font.pixelSize: turn.tk.type_meta_size
+                font.pixelSize: turn.tk.type_message_time_size || turn.tk.type_meta_size
             }
         }
 
+        // Blocks owns the chart slot. Only a chart with labels and series has a delegate.
         Blocks {
             objectName: "answerBlocks"
             width: content.width
@@ -110,7 +111,12 @@ Item {
                 y: turn.tk.space_12 - content.spacing
                 width: parent.width
                 active: turn.notice !== undefined
-                sourceComponent: NoticeBar { notice: turn.notice }
+                sourceComponent: NoticeBar {
+                    notice: turn.notice
+                    color: isError ? t.color_danger_bg || t.color_danger_surface : t.color_surface1
+                    radius: isError && t.radius_16 ? t.radius_16 : t.radius_button
+                    border.color: isError ? t.color_danger || t.color_danger_line : t.color_line2
+                }
             }
         }
 
@@ -164,7 +170,7 @@ Item {
         }
     }
 
-    // the canvas .gb ghost button: a 16 px glyph, then the caption; the caption stays the first child
+    // Keep the full hit target around the smaller neutral face.
     component TextButton: Item {
         id: button
         property int hitMin
@@ -185,9 +191,10 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             text: button.label
             textFormat: Text.PlainText
-            color: area.containsMouse ? button.t.color_text1 : button.t.color_text2
+            color: !button.enabled ? button.t.color_disabled || button.t.color_disabled_glyph
+                 : area.containsMouse ? button.t.color_text1 : button.t.color_muted || button.t.color_text2
             font.weight: Font.Medium
-            font.pixelSize: button.t.type_control_size
+            font.pixelSize: button.t.type_button_size || button.t.type_control_size
         }
         FaceIcon {
             objectName: "actionIcon"
@@ -201,10 +208,18 @@ Item {
             color: caption.color
         }
         Loader {                                // the hover fill; a Loader, so an idle answer holds no Rectangle
-            anchors.fill: parent
+            anchors.centerIn: parent
+            width: parent.width
+            height: button.t.space_32 || button.hitMin
             z: -1
-            active: area.containsMouse
-            sourceComponent: Rectangle { radius: button.t.radius_button; color: button.t.color_surface2 }
+            active: button.enabled && (area.containsMouse || button.activeFocus)
+            sourceComponent: Rectangle {
+                radius: button.t.radius_8 || button.t.radius_button
+                color: area.pressed ? button.t.color_pressed || button.t.color_surface2
+                     : area.containsMouse ? button.t.color_hover || button.t.color_surface2 : "transparent"
+                border.width: button.activeFocus ? button.t.space_2 || button.t.space_4 / 2 : 0
+                border.color: button.t.color_focus || button.t.color_accent
+            }
         }
         MouseArea {
             id: area

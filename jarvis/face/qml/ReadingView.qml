@@ -2,15 +2,15 @@ import QtQuick
 import QtQuick.Templates as T
 
 // FACEREAD1: canvas frame 1, the reading view. It draws face.rows only and calls face slots; it opens nothing.
-// Colours and type come from face.tokens; the two layout sizes below are not in the token set yet.
+// The original reading column remains the fallback for hosts with an older token set.
 Item {
     id: view
     objectName: "readingView"
     readonly property var tk: face.tokens
-    readonly property int columnWidth: 640      // design size reading_col: the column's width on its own
-    property int axisWidth: columnWidth         // FACECILA1: FaceWindow sets the shared reading/composer bar
+    readonly property int columnWidth: 640      // standalone fallback
+    property int axisWidth: tk.size_reading_col_min || columnWidth
     property int topGap: tk.space_16            // Tam: 20 above the first turn
-    readonly property int hitMin: 44            // design size control_min: the smallest clickable side
+    readonly property int hitMin: tk.size_control_min
     readonly property int column: Math.min(axisWidth, width)
     property bool following: true               // the view sticks to the bottom while the user is there
     property bool unseen: false                 // something arrived while the user was scrolled up
@@ -105,7 +105,7 @@ Item {
             width: view.hitMin
             leftPadding: view.hitMin - view.tk.space_6 - view.tk.space_4
             rightPadding: view.tk.space_4
-            contentItem: Rectangle { implicitWidth: view.tk.space_6; radius: width / 2; color: view.tk.color_line2 }
+            contentItem: Rectangle { implicitWidth: view.tk.space_6; radius: width / 2; color: view.tk.color_scroll || view.tk.color_line2 }
         }
 
         delegate: Item {
@@ -221,15 +221,14 @@ Item {
             id: pillFace
             objectName: "newAnswerPillFace"
             width: parent.width
-            height: view.tk.space_20 * 2        // the canvas pill height 40 (no equal size token: FACETOKENS1 EK)
+            height: view.tk.space_40 || view.tk.space_20 * 2
             anchors.verticalCenter: parent.verticalCenter
-            // EK3 not drawn: the canvas shadow colour has no colour token (K40; FACETOKENS1 EK)
             Rectangle {
                 objectName: "newAnswerPillBody"
                 anchors.fill: parent
                 radius: view.tk.radius_pill
-                color: view.tk.color_surface2
-                border.color: view.tk.color_line2
+                color: view.tk.color_float || view.tk.color_surface2
+                border.color: view.tk.color_rim || view.tk.color_line2
                 border.width: 1
             }
         }
@@ -259,11 +258,11 @@ Item {
         Rectangle {                             // drawn like the pill it replaces
             objectName: "pagedStripBody"
             width: parent.width
-            height: view.tk.space_20 * 2
+            height: view.tk.space_40 || view.tk.space_20 * 2
             anchors.verticalCenter: parent.verticalCenter
             radius: view.tk.radius_pill
-            color: view.tk.color_surface2
-            border.color: view.tk.color_line2
+            color: view.tk.color_float || view.tk.color_surface2
+            border.color: view.tk.color_rim || view.tk.color_line2
             border.width: 1
         }
         MouseArea {                             // PSFIX: eats every press, hover and cursor on the body, so no control under it fires; wheel still scrolls

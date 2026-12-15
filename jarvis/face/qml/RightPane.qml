@@ -81,8 +81,25 @@ Rectangle {
                         width: parent.width
                         height: t.size_tab
                         radius: t.space_10   // radius 10 per locked design
-                        color: t.color_surface2
-                        visible: tabItem.on || hit.containsMouse
+                        color: !pane.compact ? t.color_surface2 : hit.pressed ? t.color_pressed : t.color_hover
+                        visible: (!pane.compact && tabItem.on) || (tabItem.enabled && hit.containsMouse)
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -t.space_2
+                        visible: tabItem.activeFocus
+                        color: "transparent"
+                        radius: t.radius_10
+                        border.width: t.space_2
+                        border.color: t.color_focus
+                    }
+                    Rectangle {
+                        objectName: tabItem.modelData.name + "Underline"
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: t.space_2
+                        visible: tabItem.on
+                        color: t.color_accent
                     }
                     Text {
                         id: label
@@ -90,9 +107,11 @@ Rectangle {
                         anchors.centerIn: parent
                         text: tabItem.modelData.label
                         textFormat: Text.PlainText
-                        font.pixelSize: t.type_control_size
+                        font.pixelSize: t.type_button_size
                         font.weight: tabItem.on ? Font.DemiBold : Font.Medium   // Tam: unselected 500
-                        color: tabItem.on ? t.color_text1 : t.color_text2
+                        color: !tabItem.enabled ? t.color_disabled
+                             : !pane.compact ? (tabItem.on ? t.color_text1 : t.color_text2)
+                             : hit.containsMouse ? t.color_ink : tabItem.on ? t.color_accent : t.color_muted
                         Behavior on color { ColorAnimation { objectName: "paneTabLabelMotion"; duration: pane.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: pane.motionCurve } }
                     }
                     MouseArea {

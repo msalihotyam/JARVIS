@@ -75,7 +75,24 @@ Item {
         return out
     }
 
-    Rectangle { anchors.fill: parent; color: tab.tk.color_surface3 }
+    component ActionFace: Rectangle {
+        anchors.fill: parent
+        radius: tab.tk.radius_9
+        color: parent.pressed ? tab.tk.color_pressed : "transparent"
+        border.width: 1
+        border.color: tab.tk.color_rim
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: -tab.tk.space_4
+            visible: parent.parent.activeFocus
+            radius: tab.tk.radius_12
+            color: "transparent"
+            border.width: tab.tk.space_2
+            border.color: tab.tk.color_focus
+        }
+    }
+
+    Rectangle { anchors.fill: parent; color: tab.tk.color_inset }
 
     Flickable {
         id: flick
@@ -109,7 +126,7 @@ Item {
             Text {
                 objectName: "remainingUpdated"
                 width: body.width
-                topPadding: 2
+                topPadding: tab.tk.space_2
                 text: tab.updated !== "" ? qsTr("JARVIS günceller · ") + tab.updated : qsTr("JARVIS günceller")
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
@@ -189,13 +206,7 @@ Item {
                                 Keys.onReturnPressed: face.addRemaining(proposal.modelData.id)
                                 onClicked: face.addRemaining(proposal.modelData.id)
 
-                                Rectangle {
-                                    anchors.fill: parent
-                                    radius: tab.tk.radius_button
-                                    color: "transparent"
-                                    border.width: 1
-                                    border.color: addButton.activeFocus ? tab.tk.color_accent : tab.tk.color_line2
-                                }
+                                ActionFace {}
                                 Text {
                                     objectName: "proposalAddText"
                                     width: addButton.width
@@ -372,13 +383,7 @@ Item {
                             Keys.onReturnPressed: face.removeRemaining(row.modelData.itemId)
                             onClicked: face.removeRemaining(row.modelData.itemId)
 
-                            Rectangle {
-                                anchors.fill: parent
-                                radius: tab.tk.radius_button
-                                color: "transparent"
-                                border.width: 1
-                                border.color: removeButton.activeFocus ? tab.tk.color_accent : tab.tk.color_line2
-                            }
+                            ActionFace {}
                             Text {
                                 objectName: "remainingRemoveText"
                                 width: removeButton.width
@@ -495,13 +500,7 @@ Item {
                                 Keys.onReturnPressed: face.stopJob(jobRow.modelData.id)
                                 onClicked: face.stopJob(jobRow.modelData.id)
 
-                                Rectangle {
-                                    anchors.fill: parent
-                                    radius: tab.tk.radius_button
-                                    color: "transparent"
-                                    border.width: 1
-                                    border.color: stop.activeFocus ? tab.tk.color_accent : tab.tk.color_line2
-                                }
+                                ActionFace {}
                                 Text {
                                     objectName: "jobStopText"
                                     width: stop.width
@@ -522,5 +521,14 @@ Item {
                 }
             }
         }
+    }
+    Rectangle {
+        anchors.fill: parent
+        anchors.margins: tab.tk.space_2 + 1
+        visible: flick.activeFocus
+        radius: tab.tk.radius_8
+        color: "transparent"
+        border.width: tab.tk.space_2
+        border.color: tab.tk.color_focus
     }
 }
