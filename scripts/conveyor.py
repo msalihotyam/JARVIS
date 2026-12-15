@@ -585,8 +585,14 @@ def key1_validated(path, name=None):
     m = APPROVAL_RE.fullmatch(name or Path(path).name)
     if not m or len(m.group(1)) != 40 or not m.group(2):
         return "approval name is not push-<sha40>-<ci>", None
-    try:
-        with open(path, "rb") as f:
+    try:  # APPROVALLINK1: a link is never read; the opened handle must be the file lstat saw (swap caught)
+        st = os.lstat(path)
+        if chain_link(st):
+            return "approval is a link", None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not os.path.samestat(st, os.fstat(f.fileno())):
+                return "approval is a link (swapped between check and read)", None
             raw = f.read(1024)
         first, nl, _ = raw.partition(b"\n")
         first = first.decode("ascii").rstrip("\r")
@@ -8607,7 +8613,15 @@ class Conveyor:
         state, bad = self.load_state(self.push_file, {})
         if bad:  # STATEBAK1: never saved over; attention() shows it
             return
-        files = sorted(f for f in self.approvals.glob("push-*") if f.is_file())
+        try:  # APPROVALLINK1: a linked approvals dir is never read (unreadable lstat: same, fail closed)
+            dir_linked = api_linked(self.approvals)
+        except OSError:
+            dir_linked = True
+        if dir_linked:
+            self.event("push_refused", approval=None, reason="approvals dir is a link")
+            return
+        # a linked push-* (to a file, a dir or nothing) is listed so key1_refusal refuses and moves it
+        files = sorted(f for f in self.approvals.glob("push-*") if f.is_file() or api_linked(f))
         for f in files:
             st = state.get(f.name, {})
             if self.now() - st.get("tried", 0) < PUSH_RETRY_S:

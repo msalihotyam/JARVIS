@@ -14955,5 +14955,145 @@ class TestCdxStatusContradict(TestChain):
                          lambda v: self.assertIsInstance(f(v), bool))
 
 
+class TestApprovalLink(Base):
+    """APPROVALLINK1 (K225 link = refusal): an approval is never read through a symlink, junction or reparse
+    point, neither as a push-* entry nor as the build/approvals dir; a swap between the check and the read is caught."""
+    approve = TestPushGate.approve
+    assert_refused = TestPushGate.assert_refused
+    NAME = f"push-{MAIN}-p2b"
+    REPARSE = 0x400
+
+    def lstat_as(self, path, fn):
+        """conveyor's os.lstat answers fn(real lstat) for path only (os is shared: other paths stay real)."""
+        real, lit = os.lstat, os.path.normcase(os.fspath(path))
+
+        def fake(p, *a, **k):
+            st = real(p, *a, **k)
+            return fn(st) if os.path.normcase(os.fspath(p)) == lit else st
+        return mock.patch.object(conveyor.os, "lstat", side_effect=fake)
+
+    def reparse(self, st):
+        return types.SimpleNamespace(st_mode=st.st_mode, st_file_attributes=self.REPARSE,
+                                     st_ino=st.st_ino, st_dev=st.st_dev)
+
+    def link_dir(self, target, at):
+        """A real dir link (symlink, else a Windows junction which needs no privilege); False when the OS refuses."""
+        try:
+            os.symlink(target, at, target_is_directory=True)
+            return True
+        except (OSError, NotImplementedError):
+            pass
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(at))
+            return True
+        except (ImportError, AttributeError, OSError):
+            return False
+
+    def test_real_file_still_pushes_as_before(self):
+        f = self.approve()
+        self.assertIsNone(conveyor.key1_refusal(f))
+        self.c.pass_once()
+        self.assertEqual(self.git.pushes(), [["git", "push", "origin", f"{MAIN}:refs/heads/main"]])
+        self.assertTrue((f.parent / "done" / f.name).is_file())
+        self.assertEqual([e for e in self.events() if e["event"] == "push_refused"], [])
+
+    def test_symlinked_push_entry_is_refused_and_moved_never_pushed(self):
+        real = key1(self.root / "elsewhere", MAIN, "ci/p2b")  # a valid key 1, reachable only through the link
+        d = self.root / "build" / "approvals"
+        d.mkdir(parents=True, exist_ok=True)
+        try:  # a real symlink where the OS allows one; else lstat reports one (the same branch)
+            os.symlink(real, d / self.NAME)
+            patch = contextlib.nullcontext()
+        except (OSError, NotImplementedError):
+            (d / self.NAME).write_bytes(real.read_bytes())
+            patch = self.lstat_as(d / self.NAME, lambda st: types.SimpleNamespace(
+                st_mode=stat.S_IFLNK | 0o777, st_ino=st.st_ino, st_dev=st.st_dev))
+        with patch:
+            self.assert_refused(self.NAME, "approval is a link")
+        self.assertTrue(real.is_file())  # the link moved, its target untouched
+
+    def test_reparse_point_push_entry_is_refused_always_runs(self):
+        f = self.approve()  # a valid key 1 whose entry lstat reports as a junction/reparse point
+        with self.lstat_as(f, self.reparse):
+            self.assert_refused(f.name, "approval is a link")
+
+    def test_dangling_or_dir_linked_push_entry_is_listed_and_refused(self):
+        d = self.root / "build" / "approvals"
+        (d / self.NAME).mkdir(parents=True)  # not a file: listed only because lstat calls it a reparse point
+        with self.lstat_as(d / self.NAME, self.reparse), \
+                mock.patch.object(conveyor.os, "replace") as rep:
+            self.c.pass_once()
+        (ev,) = [e for e in self.events() if e["event"] == "push_refused"]
+        self.assertEqual((ev["approval"], ev["reason"]), (self.NAME, "approval is a link"))
+        self.assertIn(mock.call(d / self.NAME, d / "done" / f"{self.NAME}.refused"), rep.call_args_list)
+        self.assertEqual(self.git.pushes(), [])
+
+    def test_approvals_dir_as_reparse_point_reads_nothing_one_event_per_pass(self):
+        f = self.approve()
+        with self.lstat_as(f.parent, self.reparse), \
+                mock.patch.object(conveyor, "key1_validated", side_effect=AssertionError("read")) as kv:
+            self.c.pass_once()
+            ev = [e for e in self.events() if e["event"] == "push_refused"]
+            self.assertEqual(ev, [dict(ev[0], approval=None, reason="approvals dir is a link")])
+            self.c.pass_once()
+        kv.assert_not_called()
+        self.assertEqual(len([e for e in self.events() if e["event"] == "push_refused"]), 2)  # once per pass
+        self.assertEqual(self.git.pushes(), [])
+        self.assertTrue(f.is_file())  # nothing moved
+        self.assertFalse((f.parent / "done").exists())
+
+    def test_approvals_dir_unreadable_lstat_fails_closed(self):
+        f = self.approve()
+        real = os.lstat
+
+        def fake(p, *a, **k):
+            if os.path.normcase(os.fspath(p)) == os.path.normcase(os.fspath(f.parent)):
+                raise PermissionError(errno.EACCES, "denied")
+            return real(p, *a, **k)
+        with mock.patch.object(conveyor.os, "lstat", side_effect=fake):
+            self.c.pass_once()
+        (ev,) = [e for e in self.events() if e["event"] == "push_refused"]
+        self.assertEqual(ev["reason"], "approvals dir is a link")
+        self.assertEqual(self.git.pushes(), [])
+        self.assertTrue(f.is_file())
+
+    def test_real_linked_approvals_dir_is_never_read(self):
+        other = self.root / "other-approvals"
+        key1(other, MAIN, "ci/p2b")
+        d = self.root / "build" / "approvals"
+        d.parent.mkdir(parents=True, exist_ok=True)
+        if not self.link_dir(other, d):  # no link possible here: lstat reports one (the same branch)
+            key1(d, MAIN, "ci/p2b")
+            patch = self.lstat_as(d, self.reparse)
+        else:
+            patch = contextlib.nullcontext()
+        with patch:
+            self.c.pass_once()
+        (ev,) = [e for e in self.events() if e["event"] == "push_refused"]
+        self.assertEqual(ev["reason"], "approvals dir is a link")
+        self.assertEqual(self.git.pushes(), [])
+        self.assertTrue((other / self.NAME).is_file())
+        self.assertFalse((other / "done").exists())
+
+    def test_swap_after_check_is_refused(self):
+        f = self.approve()
+        decoy = key1(self.root / "decoy", MAIN, "ci/p2b")  # lstat saw this file; the open gets another one
+        with self.lstat_as(f, lambda st: os.stat(decoy)):
+            self.assertIn("swapped", conveyor.key1_refusal(f))
+            self.assert_refused(f.name, "approval is a link (swapped between check and read)")
+
+    def test_hostile_content_behind_a_link_is_never_read(self):
+        d = self.root / "build" / "approvals"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / self.NAME
+
+        def check(value):
+            f.write_bytes(str(value).encode("utf-8", "surrogatepass"))
+            with self.lstat_as(f, self.reparse),                     mock.patch.object(conveyor.os, "open", side_effect=AssertionError("opened")):
+                self.assertEqual(conveyor.key1_refusal(f), "approval is a link")
+        adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+
+
 if __name__ == "__main__":
     unittest.main()
