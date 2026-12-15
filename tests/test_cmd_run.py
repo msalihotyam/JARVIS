@@ -543,5 +543,58 @@ class RealCmdTest(Base):
         self.assertEqual(cmd_run.run(text + "a", "cmd", self.dir, timeout_s=60).refused_reason, "bad_command")
 
 
+class EnvTest(Base):
+    """CMDRUN2S: env=None keeps spawn(argv, cwd); a dict reaches spawn(..., env=); a bad env spawns nothing."""
+
+    class EnvSpawn(FakeSpawn):
+        def __call__(self, argv, cwd, **kw):
+            self.calls.append((argv, cwd, kw))
+            return self.child
+
+    def setUp(self):
+        super().setUp()
+        self.sys = Path(self.dir) / "Sys32"
+        plant_exes(self.sys)
+        patcher = mock.patch.object(cmd_run, "_os_system_dir", return_value=(len(str(self.sys)), str(self.sys)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_env_none_is_the_two_argument_spawn(self):
+        result, spawn = self.run_fake()  # FakeSpawn takes (argv, cwd) only: an env kwarg would raise
+        self.assertEqual(len(spawn.calls), 1)
+        self.assertEqual((result.exit_code, result.refused_reason), (0, None))
+
+    def test_a_dict_env_reaches_spawn_unchanged(self):
+        env = {"SystemRoot": r"C:\Windows", "PATH": r"C:\Windows\System32"}
+        spawn = self.EnvSpawn()
+        result = cmd_run.run("Write-Output ok", "powershell", self.dir, spawn=spawn, clock=lambda: 0.0, env=env)
+        self.assertIsNone(result.refused_reason)
+        self.assertEqual(len(spawn.calls), 1)
+        self.assertEqual(spawn.calls[0][2], {"env": env})
+        self.assertIsNot(spawn.calls[0][2]["env"], env)  # a snapshot, not the caller's object
+
+    def test_a_caller_mutation_after_validation_never_reaches_spawn(self):
+        env = {"SystemRoot": r"C:\Windows"}
+        real_limits = cmd_run._limits
+
+        def mutate(*args):  # runs after the env check, before the spawn
+            env["A=B"], env["SystemRoot"] = "c", "x\x00y"
+            return real_limits(*args)
+        spawn = self.EnvSpawn()
+        with mock.patch.object(cmd_run, "_limits", side_effect=mutate):
+            result = cmd_run.run("Write-Output ok", "powershell", self.dir, spawn=spawn, clock=lambda: 0.0, env=env)
+        self.assertIsNone(result.refused_reason)
+        self.assertEqual(spawn.calls[0][2], {"env": {"SystemRoot": r"C:\Windows"}})
+
+    def test_a_bad_env_is_bad_env_and_spawns_nothing(self):
+        for env in ({}.items(), [("A", "b")], "A=b", {1: "b"}, {"A": 1}, {"A": None}, {"": "b"}, {"A=B": "c"},
+                    {"A\x00": "b"}, {"A": "b\x00c"}):
+            with self.subTest(env=repr(env)[:30]):
+                spawn = self.EnvSpawn()
+                result = cmd_run.run("Write-Output ok", "powershell", self.dir, spawn=spawn, clock=lambda: 0.0,
+                                     env=env)
+                self.assert_refused(result, spawn, "bad_env")
+
+
 if __name__ == "__main__":
     unittest.main()

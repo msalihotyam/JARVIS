@@ -1,0 +1,13 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_cmd_run.EnvTest": 1.0,
+  "tests.test_shell_card.AliasRootTest": 1.0,
+  "tests.test_shell_card.CardTest": 1.0,
+  "tests.test_shell_card.CwdTest": 1.0,
+  "tests.test_shell_card.DigestTest": 1.0,
+  "tests.test_shell_card.EnvAllowListTest": 1.0,
+  "tests.test_shell_card.InputContractTest": 1.0,
+  "tests.test_shell_card.RunCardTest": 1.0
+ }
+}

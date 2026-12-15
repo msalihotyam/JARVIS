@@ -188,8 +188,8 @@ def _resume(handle: int) -> bool:
     return ntdll.NtResumeProcess(wintypes.HANDLE(handle)) == 0
 
 
-def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
-    """Start ``argv`` suspended, put it in a kill-on-close job, verify, resume.
+def _spawn_owned(argv: list[str] | str, cwd: str, env: dict[str, str] | None = None) -> _OwnedChild:
+    """Start ``argv`` suspended, put it in a kill-on-close job, verify, resume (``env`` None inherits).
 
     ``owned_process.launch_owned`` cannot set cwd or pipes, so its ordering is
     mirrored with its own primitives, as ``work_checks`` and ``brain_runtime`` do.
@@ -210,7 +210,7 @@ def _spawn_owned(argv: list[str] | str, cwd: str) -> _OwnedChild:
         raise _Refused("ownership_failed")
     try:
         popen = subprocess.Popen(  # nosec B603 - absolute System32 exe (list, or cmd's raw line), no shell
-            argv, shell=False, cwd=cwd, stdin=subprocess.DEVNULL,
+            argv, shell=False, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=owned_process._CREATE_SUSPENDED | _NO_WINDOW,
         )
@@ -260,12 +260,19 @@ def _discard(popen: subprocess.Popen, k32: Any, job: int) -> None:
 
 
 def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_timeout_s: Any,
-         out_cap: Any, spawn: Callable[..., Any], clock: Callable[[], float]) -> Result:
+         out_cap: Any, spawn: Callable[..., Any], clock: Callable[[], float], env: Any = None) -> Result:
     if isinstance(workdir, os.PathLike):
         workdir = os.fspath(workdir)
     refusal = _input_refusal(command_text, shell_kind, workdir)
     if refusal is not None:
         return _refused(refusal)
+    if env is not None:
+        if type(env) is not dict:
+            return _refused("bad_env")
+        env = dict(env)  # one snapshot: a caller mutating its dict later cannot change what was validated
+        if not all(type(k) is str and type(v) is str and k and "=" not in k and "\x00" not in k + v
+                   for k, v in env.items()):
+            return _refused("bad_env")  # CreateProcess would reject these names/values
     limits = _limits(timeout_s, max_timeout_s, out_cap)
     if limits is None:
         return _refused("bad_limit")
@@ -274,7 +281,7 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
         return _refused("needs_admin")
     argv = _argv(shell_kind, command_text)  # may refuse bad_command; nothing is spawned then
     deadline = clock() + timeout + _GRACE_S
-    child = spawn(argv, workdir)
+    child = spawn(argv, workdir) if env is None else spawn(argv, workdir, env=env)
     out, err, over = bytearray(), bytearray(), [False]
     readers = [threading.Thread(target=_drain, args=(stream, cap, sink, over), daemon=True)
                for stream, sink in ((child.stdout, out), (child.stderr, err))]
@@ -300,8 +307,11 @@ def _run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any, max_t
 
 def run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any = 120, max_timeout_s: Any = MAX_TIMEOUT_S,
         out_cap: Any = MAX_OUT_CAP, *, spawn: Callable[..., Any] = _spawn_owned,
-        clock: Callable[[], float] = time.monotonic) -> Result:
+        clock: Callable[[], float] = time.monotonic, env: Any = None) -> Result:
     """Run one command; every failure is a ``Result`` with ``refused_reason``, never an exception.
+
+    ``env``: None inherits the parent environment (``spawn(argv, cwd)``); a dict of str to str is the
+    child's whole environment (``spawn(argv, cwd, env=env)``); anything else is refused ``bad_env``.
 
     The caller passes only commands CMDGUARD1 cleared; CMDRUN1 does not decide forbidden/card.
     ``command_text``: a str of at most 8 KiB (UTF-8) with no NUL; ``shell_kind``: "powershell" or
@@ -310,7 +320,7 @@ def run(command_text: Any, shell_kind: Any, workdir: Any, timeout_s: Any = 120, 
     and one raw command line str for cmd.
     """
     try:
-        return _run(command_text, shell_kind, workdir, timeout_s, max_timeout_s, out_cap, spawn, clock)
+        return _run(command_text, shell_kind, workdir, timeout_s, max_timeout_s, out_cap, spawn, clock, env)
     except _Refused as exc:
         return _refused(exc.code)
     except Exception:  # noqa: BLE001 - never raises: any fault is a typed refusal
