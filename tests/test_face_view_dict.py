@@ -411,8 +411,10 @@ class Fix3Test(unittest.TestCase):  # FACEVIEWDICT1FIX3
     def test_c1v1_done_transcript_lands_by_the_event_loop(self):  # F1
         for source in ("button", "ring", "hotkey"):
             with self.subTest(source=source):
-                face, svc, mics = make()
+                clock = Clock()
+                face, svc, mics = make(clock=clock)
                 face.talkToggle(source)
+                clock.t += 0.5  # DICTATE3AFIX C4: a second Delete at the same instant is a bounce
                 face.talkToggle(source)
                 self.assertEqual(face.composer["state"], "transcribing")
                 svc.transcripts = (port.Transcript("b1", "done", "merhaba"),)
@@ -566,9 +568,10 @@ def key_review(before="", text="merhaba dünya"):
     if before:
         face.textEdited(before)
     face.talkToggle("hotkey")
+    clock.t += 0.5  # DICTATE3AFIX C4: start and stop are debounced too
     face.talkToggle("hotkey")
     done(face, svc, text)
-    clock.t += 0.3
+    clock.t += 0.5  # past DEBOUNCE without a float edge
     return face, svc, mics, clock
 
 
@@ -587,18 +590,21 @@ class Dictate3Test(unittest.TestCase):  # DICTATE3A
 
     def test_a_press_inside_the_debounce_is_ignored_and_counted(self):
         face, svc, mics, clock = key_review()
-        clock.t -= 0.05
+        clock.t = face._d3._at + 0.25
         face.talkToggle("hotkey")
         self.assertEqual((sends(svc), len(mics), face._d3.ignored), ([], 1, 1))
-        clock.t += 0.05
+        clock.t = face._d3._at + 0.35
         face.talkToggle("hotkey")
         self.assertEqual(len(sends(svc)), 1)
 
     def test_a_press_while_transcribing_is_ignored(self):
-        face, svc, mics = make()
+        clock = Clock()
+        face, svc, mics = make(clock=clock)
         face.talkToggle("hotkey")
+        clock.t += 0.5
         face.talkToggle("hotkey")
         flow_ignored = face._dict.ignored
+        clock.t += 0.5
         face.talkToggle("hotkey")
         self.assertEqual((face.composer["state"], face._d3.ignored, len(mics)), ("transcribing", 1, 1))
         self.assertEqual(face._dict.ignored, flow_ignored)  # the core held it; the flow never saw it
@@ -654,8 +660,10 @@ class Dictate3Test(unittest.TestCase):  # DICTATE3A
                 no_send_text(self, svc)
 
     def test_mic_or_stt_failure_shows_the_dict_notice_and_goes_idle(self):
-        face, svc, mics = make()
+        clock = Clock()
+        face, svc, mics = make(clock=clock)
         face.talkToggle("hotkey")
+        clock.t += 0.5
         face.talkToggle("hotkey")
         svc.transcripts = (port.Transcript("b1", "failed", reason="busy"),)
         face.refresh()
@@ -674,13 +682,13 @@ class Dictate3Test(unittest.TestCase):  # DICTATE3A
                 face.talkToggle(source)
                 done(face, svc)
                 face.talkToggle(source)
-                self.assertEqual((face.composer["state"], len(mics), face._d3.state), ("listening", 2, "idle"))
+                self.assertEqual((face.composer["state"], len(mics), face._d3.state), ("listening", 2, "recording"))  # C5
                 face.talkCancel()
                 self.assertEqual(face.composer["text"], "merhaba dünya")  # Esc keeps its old meaning
                 no_send_text(self, svc)
         face, svc, mics, _ = key_review()
-        face.talkToggle("button")  # a review the button interrupts is over
-        self.assertEqual((face.composer["state"], face._d3.state), ("listening", "idle"))
+        face.talkToggle("button")  # a review the button interrupts is over: a new shared recording starts
+        self.assertEqual((face.composer["state"], face._d3.state), ("listening", "recording"))  # C5
 
     def test_the_bound_key_and_a_direct_press_share_one_core(self):  # CK10
         clock = Clock()
@@ -690,14 +698,176 @@ class Dictate3Test(unittest.TestCase):  # DICTATE3A
         try:
             self.assertEqual(b.state, "active")
             b._key.on_message(regs[0][0])
+            clock.t += 0.5  # DICTATE3AFIX C4: both routes share one debounce
             face.talkToggle("hotkey")
             done(face, svc)
-            clock.t += 0.3
+            clock.t += 0.5
             b._key.on_message(regs[0][0])
-            face.talkToggle("hotkey")  # a second press right after the send starts a fresh recording
+            clock.t += 0.5
+            face.talkToggle("hotkey")  # a later press after the send starts a fresh recording
             self.assertEqual((len(sends(svc)), len(mics), face.composer["state"]), (1, 2, "listening"))
         finally:
             b.detach()
+
+
+class Fresh(FakeService):
+    """DICTATE3AFIX: a new upload id per dictation; the first `refuse` sends are refused by the port."""
+
+    def __init__(self, refuse=0):
+        super().__init__()
+        self.refuse = refuse
+
+    def upload(self, kind, name, data):
+        self.uploads.append((kind, name, data))
+        return "b%d" % len(self.uploads)
+
+    def send(self, d):
+        if d.get("name") == "send_text" and self.refuse:
+            self.refuse -= 1
+            self.sent.append(d)
+            return port.validate(d, port.ViewModel((), "idle", "", "yazili", "normal", link="unknown"))
+        return super().send(d)
+
+
+def land(face, svc, text="merhaba dünya"):
+    svc.transcripts = (port.Transcript("b%d" % len(svc.uploads), "done", text),)
+    face.refresh()
+
+
+def texts(svc):
+    return [d["text"] for d in sends(svc)]
+
+
+class Dictate3FixTest(unittest.TestCase):  # DICTATE3AFIX
+    def fresh(self, refuse=0, before=""):
+        clock, svc = Clock(), Fresh(refuse)
+        face, _, mics = make(svc=svc, clock=clock)
+        if before:
+            face.textEdited(before)
+        return face, svc, mics, clock
+
+    def dictate(self, face, svc, clock, text="merhaba dünya", start="hotkey"):
+        face.talkToggle(start)
+        clock.t += 0.5
+        face.talkToggle("hotkey")
+        land(face, svc, text)
+        clock.t += 0.5
+
+    def test_c1_the_sent_bytes_are_the_shown_text(self):
+        face, svc, _, clock = self.fresh(before="önce")
+        self.dictate(face, svc, clock)
+        shown = face._c.text
+        face.talkToggle("hotkey")  # review
+        self.assertEqual(texts(svc), [shown])
+        face, svc, _, clock = self.fresh(before="önce")
+        self.dictate(face, svc, clock)
+        face.textEdited("önce düzeltildi")  # edit, then Enter
+        face.send()
+        self.assertEqual(texts(svc), ["önce düzeltildi"])
+        face, svc, _, clock = self.fresh(before="önce")
+        self.dictate(face, svc, clock, "eski")
+        face.talkCancel()  # Esc in review, then a new dictation
+        self.assertEqual(face._c.text, "önce")
+        clock.t += 0.5
+        self.dictate(face, svc, clock, "yeni")
+        shown = face._c.text
+        self.assertNotIn("eski", shown)
+        face.talkToggle("hotkey")
+        self.assertEqual(texts(svc), [shown])
+
+    def test_c1_c6_a_refused_insert_never_arms_review_or_sends(self):
+        face, svc, _, clock = self.fresh(before="önce")
+        real = face._step
+
+        def refuse(name, *a, **k):
+            return "refused" if name == "text_edited" else real(name, *a, **k)
+        face._step = refuse
+        self.dictate(face, svc, clock)
+        face._step = real
+        self.assertNotEqual(face._d3.state, "review")
+        shown = face._c.text
+        face.talkToggle("hotkey")
+        self.assertEqual((texts(svc), face._c.text), ([], shown))
+
+    def test_c2_esc_while_transcribing_cancels_and_a_late_draft_never_lands(self):
+        face, svc, _, clock = self.fresh(before="önce")
+        face.talkToggle("hotkey")
+        clock.t += 0.5
+        face.talkToggle("hotkey")
+        self.assertEqual(face._dict.composer_state(), "transcribing")
+        at_esc = face._c.text
+        face.talkCancel()
+        land(face, svc, "geç")  # the late draft
+        face.refresh()
+        self.assertEqual((face._c.text, texts(svc), face._d3.state), (at_esc, [], "idle"))
+        clock.t += 0.5
+        face.talkToggle("hotkey")  # a new start, never a send
+        self.assertEqual((texts(svc), face._d3.state), ([], "recording"))
+
+    def test_c3_a_refused_send_stays_in_review_and_the_next_delete_retries(self):
+        face, svc, _, clock = self.fresh(refuse=1, before="önce")
+        self.dictate(face, svc, clock)
+        shown = face._c.text
+        self.assertIsNotNone(face.talkToggle("hotkey"))
+        self.assertEqual((face._d3.state, face._c.text), ("review", shown))
+        clock.t += 0.5
+        self.assertIsNone(face.talkToggle("hotkey"))
+        self.assertEqual((texts(svc), face._d3.state), ([shown, shown], "idle"))
+
+    def test_c5_button_and_delete_share_the_states(self):
+        face, svc, _, clock = self.fresh()
+        self.dictate(face, svc, clock, start="button")  # button start, Delete stop
+        self.assertEqual(face._d3.state, "review")
+
+        def no_mic():
+            raise OSError("no mic")
+        face.setDictation(no_mic, True)
+        face.talkToggle("button")  # a start that fails at once
+        face.refresh()
+        self.assertNotIn(face._d3.state, ("review", "edit"))
+        clock.t += 0.5
+        face.talkToggle("hotkey")
+        self.assertEqual(texts(svc), [])
+
+    def test_c7_send_only_on_an_explicit_delete_in_review(self):
+        face, svc, _, clock = self.fresh(refuse=1, before="önce")
+        calls, real = [], face.send
+
+        def spy():
+            calls.append(face._d3.state)
+            return real()
+        face.send = spy
+
+        def step(fn, *a):
+            clock.t += 0.5
+            fn(*a)
+            face.refresh()
+        step(face.talkToggle, "hotkey")                       # start
+        step(face.refresh)                                    # ticks while recording
+        step(face.talkToggle, "hotkey")                       # stop
+        step(land, face, svc, "bir")                          # insert -> review
+        step(face.composerCursor, face._d3._caret, face._d3._caret)  # the insert's caret echo
+        step(face.talkCancel)                                 # Esc in review
+        self.dictate(face, svc, clock, "iki")
+        step(face.textEdited, face._c.text + " x")            # review -> edit
+        step(face.talkToggle, "hotkey")                       # Delete in edit
+        step(face.composerCursor, 0, 0)
+        step(face.talkCancel)
+        self.dictate(face, svc, clock, "üç", start="ring")    # ring start, Delete stop
+        step(face.talkToggle, "button")                       # the button leaves review
+        step(face.talkToggle, "button")
+        land(face, svc, "dört")
+        for _ in range(3):
+            step(face.refresh)
+        self.assertEqual(calls, [])                           # nothing sent by itself
+        self.assertEqual(face._d3.state, "review")
+        step(face.talkToggle, "hotkey")                       # explicit Delete in review, refused
+        self.assertEqual(calls, ["review"])
+        step(face.refresh)
+        step(face.talkToggle, "hotkey")                       # the retry is accepted
+        for _ in range(3):
+            step(face.refresh)
+        self.assertEqual((calls, len(sends(svc))), (["review", "review"], 2))
 
 
 if __name__ == "__main__":

@@ -1140,15 +1140,17 @@ class FaceView(QObject):
         word = self._dict.composer_state() if self._dict is not None else None
         if word is not None:  # a dictation in flight: the draft is not finished
             return self._refuse(word)
-        self._d3.cancel()  # DICTATE3A: a send ends the key's review or edit
         s = self._cut()
         if s is None:
-            return self._step("send")
-
-        def rest(sent):  # only on success: the rest stays, nothing else goes out until the next Gönder
-            self._caret, self._cursor = 0, (0, 0)  # QML's sync() moves the caret unreported: the stored one must follow
-            return composer.replace(sent, state=composer.TYPING if s.rest else composer.EMPTY, text=s.rest)
-        return self._step("send", start=composer.replace(self._c, text=s.head), then=rest)
+            r = self._step("send")
+        else:
+            def rest(sent):  # only on success: the rest stays, nothing else goes out until the next Gönder
+                self._caret, self._cursor = 0, (0, 0)  # QML's sync() moves the caret unreported: the stored one must follow
+                return composer.replace(sent, state=composer.TYPING if s.rest else composer.EMPTY, text=s.rest)
+            r = self._step("send", start=composer.replace(self._c, text=s.head), then=rest)
+        if r is None:
+            self._d3.cancel()  # DICTATE3AFIX C3: only a send that took ends the key's review or edit
+        return r
 
     def _cut(self):
         """The head/rest split of an over-long draft (K21), else None."""
@@ -1166,8 +1168,9 @@ class FaceView(QObject):
             return None
         if self._dict is None:
             return self._step("talk_toggle", source)
-        if source == "hotkey":  # DICTATE3A: only the key reviews and sends; button and ring never come here
-            act = self._d3.press(self._dict.composer_state(), self._c.text)
+        # DICTATE3AFIX C5: every source shares the core's states; only the key is debounced and sends
+        act = self._d3.press(self._dict.composer_state(), self._c.text, source == "hotkey")
+        if source == "hotkey":
             if act == "send":
                 return self.send()  # exactly Gönder, with all its gates
             if act != "toggle":
@@ -1231,9 +1234,10 @@ class FaceView(QObject):
                 new = ins.insert(text, _py_index(text, cur[0]), _py_index(text, cur[1]), added) if cur else ins.append(text, added)
                 at = sum(2 if ord(ch) > 0xFFFF else 1 for ch in new.text[:new.cursor])  # back to UTF-16 units
                 self._caret = at  # before the step: its composerChanged carries the caret QML moves to
-                self._step("text_edited", new.text)
+                took = self._step("text_edited", new.text) is None
                 self._cursor = (at, at) if cur else None
-                self._d3.inserted(at)
+                if took:  # DICTATE3AFIX C6: a refused insert never arms review
+                    self._d3.inserted(at)
             self._d3.sync(b.composer_state())
             ring = b.ring()
             listening = type(ring) is tuple and ring[:1] == ("listening",)

@@ -8,7 +8,7 @@ Nothing is sent from here: press() only names what the window does. No public me
 
 from dataclasses import dataclass
 
-# A press this soon after the draft landed is a bounce, never a send: 3 x the window's 100 ms dictation
+# A key press this soon after the last accepted one or after the draft landed is a bounce: 3 x the window's 100 ms dictation
 # tick and above the ~250 ms keyboard auto-repeat delay, so a held or double-struck Delete cannot send.
 DEBOUNCE = 0.3
 EMPTY_NOTE = "Gönderilecek metin yok"
@@ -28,31 +28,37 @@ class Dictate3:
         self._before = None
         self._caret = None
         self._at = None
+        self._last = None  # the last accepted key press; _idle keeps it so a bounce after a send is still one
 
-    def press(self, flow_word, text):
-        """One key press -> "toggle", "send", "empty", "key" or "ignore"; a Refused on bad input."""
+    def press(self, flow_word, text, key=True):
+        """One press -> "toggle", "send", "empty", "key" or "ignore"; a Refused on bad input.
+
+        key=False is a button or ring press: it shares the states (a start leaves review or edit, a stop
+        arms review once the draft lands) but is never debounced, held while transcribing or a send.
+        """
         try:
             self.note = ""
             if flow_word is not None and type(flow_word) is not str or type(text) is not str:
                 self.ignored += 1
                 return Refused("bad_input")
-            if self.state == "edit":
-                return "key"  # the user is editing: Delete is their key, never the shortcut
-            if flow_word == "transcribing":
-                self.ignored += 1
-                return "ignore"
-            if self.state == "review":
+            if key is not False:
+                if self.state == "edit":
+                    return "key"  # the user is editing: Delete is their key, never the shortcut
                 now = self._now()
-                # rounded to 1 ms: 100.3 - 100.0 is 0.2999... in floats and must not count as inside the window
-                if now is None or self._at is None or 0 <= round(now - self._at, 3) < DEBOUNCE:
+                # every key press (start, stop, send) within DEBOUNCE of the last accepted one is a bounce;
+                # no rounding, a negative elapsed time (clock stepped back) or no clock fails closed
+                if now is None or self._last is not None and now - self._last < DEBOUNCE or \
+                        flow_word == "transcribing" or \
+                        self.state == "review" and (self._at is None or now - self._at < DEBOUNCE):
                     self.ignored += 1
                     return "ignore"
-                if not text.strip():
-                    self.note = EMPTY_NOTE
-                    return "empty"
-                self._idle()
-                return "send"
-            if self.state == "idle" or flow_word is None:
+                self._last = now
+                if self.state == "review":
+                    if not text.strip():
+                        self.note = EMPTY_NOTE
+                        return "empty"
+                    return "send"  # review stays until the window's send took (a refused send can be retried)
+            if self.state in ("idle", "review", "edit") or flow_word is None:
                 self._idle()
                 self.state, self._before = "recording", text
             return "toggle"
