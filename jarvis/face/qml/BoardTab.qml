@@ -112,7 +112,7 @@ Flickable {
             width: tile.width - tab.tk.space_16 * 2
             Item {
                 width: inner.width
-                height: cap.height
+                height: Math.max(cap.height, sideText.visible ? sideText.y + sideText.height : 0)
                 Caption {
                     id: cap
                     visible: true
@@ -128,6 +128,9 @@ Flickable {
                     anchors.baseline: cap.baseline
                     width: Math.min(implicitWidth, parent.width / 2)
                     horizontalAlignment: Text.AlignRight
+                    // ASTRAFIX4: only the side text wraps (two lines, elided past the second); the shared Line stays one line.
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: 2
                 }
             }
             Item {

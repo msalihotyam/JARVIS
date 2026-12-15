@@ -16,7 +16,7 @@ from PySide6.QtQml import QQmlExpression
 from PySide6.QtQuick import QQuickView
 from PySide6.QtTest import QTest
 
-from tests.adversarial import HOSTILE_TEXT
+from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_face_ring_qml import TOKENS as RING_TOKENS, split_code
 
 QML_DIR = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
@@ -351,6 +351,55 @@ class ImageTest(RailCase):
                        if image.pixel(x, y) == target)
             with self.subTest(i=i):
                 self.assertEqual(hits > 0, item.get("needsYou") is True)
+
+
+class TitleWrapTest(RailCase):
+    """ASTRAFIX4: a topic title wraps to at most two lines at the 320 rail; rows stay >= 44."""
+
+    def rows_for(self, titles, needs=False):      # each row with the title drawn inside it, in model order
+        items = [{"topicId": "t%d" % i, "title": t, "ageLabel": "1 sa", "summary": "Kısa özet.", "needsYou": needs}
+                 for i, t in enumerate(titles)]
+        self.load(FakeFace({"items": items}))
+        rows = [self.one("topic_%d" % i) for i in range(len(titles))]
+        return rows, [[c for c in self.walk(r) if c.objectName() == "topicTitle"][0] for r in rows]
+
+    def test_medium_title_takes_two_lines(self):  # V7
+        rows, titles = self.rows_for(["Kısa", "Konuşma yüzü ray düzeni"])
+        self.assertEqual((titles[0].property("lineCount"), titles[0].property("truncated")), (1, False))
+        self.assertEqual((titles[1].property("lineCount"), titles[1].property("truncated")), (2, False))
+        self.assertEqual(titles[1].property("maximumLineCount"), 2)
+        self.assertGreater(rows[1].height(), rows[0].height())
+        self.assertGreaterEqual(rows[0].height(), 44)
+        self.assertEqual(self.items("topicSummary")[1].y() - titles[1].height(), 2)
+
+    def test_long_and_one_word_titles_elide_at_two_lines(self):  # V8, V9
+        for needs in (False, True):
+            with self.subTest(needs=needs):
+                rows, titles = self.rows_for(["Çok uzun başlık " * 40, "x" * 600], needs)
+                for row, title in zip(rows, titles):
+                    self.assertEqual((title.property("lineCount"), title.property("truncated")), (2, True))
+                    self.assertLessEqual(title.width(), 296 - 24)
+                    self.assertGreaterEqual(row.height(), 44)
+                    self.assertLessEqual(self.at(title)[1] + title.height(), self.at(row)[1] + row.height())
+
+    def test_huge_title_drawn_capped_name_kept(self):  # V10
+        big = "Çok uzun başlık " * 5000
+        rows, titles = self.rows_for([big])
+        self.assertEqual(len(titles[0].property("text")), self.rail.property("maxTitleChars"))
+        self.assertEqual(self.rail.property("maxTitleChars"), 240)
+        self.assertTrue(self.acc(rows[0])["name"].startswith(big))
+        self.assertEqual(titles[0].property("lineCount"), 2)
+
+    def test_hostile_titles_stay_bounded(self):  # V11
+        def check(value):
+            self.tearDown()
+            self.setUp()
+            rows, titles = self.rows_for([value * 30, value])
+            for row, title in zip(rows, titles):
+                self.assertLessEqual(title.property("lineCount"), 2)
+                self.assertLessEqual(title.width(), 296 - 24)
+                self.assertGreaterEqual(row.height(), 44)
+        each(self, HOSTILE_TEXT, check)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import board_view  # noqa: E402
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
+from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -703,6 +704,68 @@ class BoardTabTests(unittest.TestCase):
         pump(30)
         self.assertEqual(accent_pixels(), [])
         self.assertTrue(math.isfinite(fw))
+
+    # -- ASTRAFIX4: only the tile side text wraps, to two lines -------------
+
+    def side(self, text):                         # the quota tile's side text and its caption
+        found = self.drawn(text)
+        self.assertEqual(len(found), 1, text[:40])
+        side = found[0]
+        cap = [c for c in side.parentItem().childItems() if c is not side][0]
+        return side, cap
+
+    def assert_side_bounded(self, side, cap):
+        header = side.parentItem()
+        self.assertLessEqual(side.property("lineCount"), 2)
+        self.assertLessEqual(side.width(), header.width() / 2 + 0.5)
+        self.assertLessEqual(self.rect(cap)[0] + cap.width() + TOKENS["space_10"], self.rect(side)[0] + 0.5)
+        self.assertLessEqual(self.rect(side)[0] + side.width(), self.rect(header)[0] + header.width() + 0.5)
+        self.assertGreaterEqual(header.height() + 0.5, side.y() + side.height())
+
+    def test_side_text_wraps_to_two_lines(self):  # V1, V6
+        text = "sıfırlanma Pzt 11:00 · 3 gün kaldı"
+        self.load({**FULL, "resetLabel": text})
+        side, cap = self.side(text)
+        self.assertEqual((side.property("lineCount"), side.property("truncated")), (2, False))
+        self.assert_side_bounded(side, cap)
+        self.assertGreater(side.parentItem().height(), cap.height())
+        self.assertEqual(self.ev(cap, "wrapMode"), 0)          # the shared Line stays one line (NoWrap)
+
+    def test_side_text_past_two_lines_elides(self):  # V2
+        two = "sıfırlanma Pzt 11:00 · 3 gün kaldı"
+        self.load({**FULL, "resetLabel": two})
+        height = self.side(two)[0].height()
+        long = "kaldı " * 400
+        self.face.set_board({**FULL, "resetLabel": long})
+        pump(30)
+        side, cap = self.side(long)
+        self.assertEqual((side.property("lineCount"), side.property("truncated")), (2, True))
+        self.assertEqual(side.height(), height)
+        self.assert_side_bounded(side, cap)
+
+    def test_side_text_one_word_stays_in_cap(self):  # V3
+        self.load({**FULL, "resetLabel": MEGA})
+        side, cap = self.side(MEGA)
+        self.assertTrue(side.property("truncated"))
+        self.assert_side_bounded(side, cap)
+
+    def test_short_side_text_is_one_line(self):   # V4
+        self.load(FULL)
+        side, cap = self.side(FULL["resetLabel"])
+        self.assertEqual((side.property("lineCount"), side.property("truncated")), (1, False))
+        self.assert_side_bounded(side, cap)
+
+    def test_hostile_side_text_stays_bounded(self):  # V5
+        self.load(FULL)
+
+        def check(value):
+            text = value * 40 if len(value) < 1000 else value   # 40 x 100 KB passes QTextLayout's cap on any Text
+            self.face.set_board({**FULL, "resetLabel": text})
+            pump(20)
+            for side in self.drawn(text):
+                self.assert_side_bounded(side, [c for c in side.parentItem().childItems() if c is not side][0])
+            self.assertEqual(self.warnings + _NOISE, [])
+        each(self, HOSTILE_TEXT, check)
 
 
 if __name__ == "__main__":

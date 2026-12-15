@@ -13,6 +13,7 @@ Rectangle {
 
     // -- counts --
     readonly property int maxTopics: 30
+    readonly property int maxTitleChars: 240   // ASTRAFIX4: two title lines never show more; a longer one loops the title width
     // -- end --
 
     readonly property bool hasFace: typeof face !== "undefined" && face !== null
@@ -218,10 +219,11 @@ Rectangle {
                             objectName: "topicTitle"
                             width: Math.min(implicitWidth, Math.max(0, body.width - (row.modelData.needsYou
                                    ? badge.width + needText.width + rail.t("space_8") * 2 : age.width + rail.t("space_8"))))
-                            text: row.modelData.title
+                            text: row.modelData.title.slice(0, rail.maxTitleChars)
                             textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                             elide: Text.ElideRight
-                            maximumLineCount: 1
+                            maximumLineCount: 2
                             color: rail.c("color_text1")
                             font.pixelSize: rail.t("type_rail_title_size")
                             font.weight: row.modelData.current ? rail.t("type_rail_title_selected_weight") : rail.t("type_rail_title_weight")
