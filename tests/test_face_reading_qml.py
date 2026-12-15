@@ -444,8 +444,28 @@ class ReadingViewTests(unittest.TestCase):
         boxes = [self.at(b) for b in self.items("turnBody")]
         self.assertEqual([(x, w) for x, _, w, _ in boxes], [(LEFT, COLUMN)] * 3)
         self.assertEqual(boxes[0][1], TOKENS["space_16"])
-        self.assertEqual(boxes[1][1] - boxes[0][1] - boxes[0][3], TOKENS["space_24"])
-        self.assertEqual(boxes[2][1] - boxes[1][1] - boxes[1][3], TOKENS["space_12"])
+        self.assertEqual(boxes[1][1] - boxes[0][1] - boxes[0][3], 30)
+        self.assertEqual(boxes[2][1] - boxes[1][1] - boxes[1][3], 30)
+
+    def test_thin_scrollbars_only_on_overflow(self):
+        from jarvis.face.tokens import as_qml_dict
+
+        class AstraFace(Face):
+            tokens = Property("QVariantMap", lambda self: as_qml_dict(), constant=True)
+
+        self.load([jarvis("j0", [WIDE])], face=AstraFace)
+        vertical = self.made("readingScroll")[0]
+        self.assertFalse(vertical.isVisible())
+        horizontal = self.one("sideScroll")
+        self.view.resize(900, 100)
+        QGuiApplication.processEvents()
+        self.assertTrue(vertical.isVisible())
+        for bar, dimension in ((vertical, "width"), (horizontal, "height")):
+            self.assertEqual(self.js(bar, "Number(policy)"), 0)  # AsNeeded
+            self.assertTrue(self.js(bar, "background === null"))
+            self.assertEqual(self.js(bar, "contentItem." + dimension), 6)
+            self.assertEqual(self.js(bar, "String(contentItem.color)"), as_qml_dict()["color_scroll"].lower())
+            self.assertEqual(bar.property(dimension), HIT)
 
     def test_axis_width_and_top_gap(self):        # FACECILA1 F37: FaceWindow hands the composer's axis in
         self.load([salih("s0", "Merhaba")])

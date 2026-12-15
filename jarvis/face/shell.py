@@ -16,6 +16,7 @@ from PySide6.QtCore import QLockFile
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
+from PySide6.QtQuickControls2 import QQuickStyle
 
 from jarvis.face import geometry, view
 import jarvis.face.connect as connect                # module level: the import guards walk the whole file
@@ -372,6 +373,7 @@ def export_file(path, text, root=ROOT, home=None):
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
+    QQuickStyle.setStyle("Basic")
     engine = QQmlApplicationEngine()
     if "--check" in argv:
         build(engine, sample_service(), lambda: 0.0, MemoryStore(), sample=True)

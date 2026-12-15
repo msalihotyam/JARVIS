@@ -169,6 +169,7 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "pathlib": {"Path"}, "PySide6.QtGui": {"QGuiApplication"},
                     "PySide6.QtCore": {"QLockFile"},           # FACESHELL2FIX3 F5: the sample instance lock only
                     "PySide6.QtQml": {"QQmlApplicationEngine"}, "PySide6.QtQuick": {"QQuickWindow"},
+                    "PySide6.QtQuickControls2": {"QQuickStyle"},
                     "jarvis.face": {"geometry", "view"},
                     # FACECONNECT1: the service choice and its remote factory, module level (the walk is whole-file)
                     "jarvis.face.connect": {"jarvis.face.connect"}, "jarvis.face.net_client": {"jarvis.face.net_client"},

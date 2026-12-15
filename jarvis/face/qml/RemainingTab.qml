@@ -15,17 +15,22 @@ Item {
     readonly property string title: tab.text(src.title) !== "" ? tab.text(src.title) : qsTr("Kalanlar")
     readonly property string updated: tab.text(src.updatedLabel)
     readonly property var rows: tab.clean(src.rows)
-    readonly property real workWidth: Math.max(0, body.width - tk.size_col_part - tk.size_col_status)
+    // Leave at least one action's width for the work, with a shared header for mixed rows.
+    readonly property real columns: tk.size_col_part + tk.size_col_status
+    readonly property bool stacked: body.width < columns + stopWidth
+        + (rows.some(row => row.itemId !== "") ? stopWidth : 0)
+    readonly property real workWidth: stacked ? body.width : body.width - columns
     readonly property var jobSrc: tab.read(face.jobs)       // JOBVIEW1's pane as is; read once like src
     readonly property var running: tab.jobs(jobSrc.running)
     readonly property var done: tab.jobs(jobSrc.done)
     readonly property real stopWidth: tk.size_control_min * 2
-    readonly property real jobWidth: Math.max(0, body.width - tk.size_col_status - stopWidth)
+    readonly property bool stackJobs: body.width < tk.size_col_status + 2 * stopWidth
     readonly property int longRun: 64           // a run of this many non-spaces breaks anywhere: word wrap of a huge run stalls
     readonly property var longRunRe: new RegExp("\\S{" + longRun + "}")
     readonly property var proposals: tab.props(face.proposals)     // REMAININGADD1Q: the Öneriler strip
     readonly property string notice: tab.text(face.remainingNotice)
     readonly property real addWidth: stopWidth * 2
+    implicitHeight: flick.contentHeight
 
     function read(value) {
         return value !== null && typeof value === "object" ? value : ({})
@@ -99,6 +104,7 @@ Item {
         objectName: "remainingScroll"
         anchors.fill: parent
         clip: true
+        interactive: contentHeight > height    // the containing ScrollView scrolls when it sizes us to content
         flickableDirection: Flickable.VerticalFlick
         boundsBehavior: Flickable.StopAtBounds
         contentWidth: width
@@ -166,7 +172,9 @@ Item {
                             required property var modelData
                             objectName: "proposalRow"
                             width: strip.width
-                            height: 1 + Math.max(proposalText.height, tab.tk.size_control_min)
+                            readonly property bool stacked: width < tab.addWidth + tab.stopWidth
+                            height: 1 + (stacked ? proposalText.height + addButton.height
+                                                 : Math.max(proposalText.height, addButton.height))
 
                             Rectangle {
                                 objectName: "proposalRule"
@@ -178,7 +186,7 @@ Item {
                                 id: proposalText
                                 objectName: "proposalText"
                                 y: 1
-                                width: Math.max(0, proposal.width - tab.addWidth)
+                                width: proposal.stacked ? proposal.width : proposal.width - tab.addWidth
                                 topPadding: tab.tk.space_8 + 1
                                 bottomPadding: tab.tk.space_8 + 1
                                 rightPadding: tab.tk.space_12
@@ -195,8 +203,8 @@ Item {
                                 id: addButton
                                 objectName: "proposalAdd"
                                 x: Math.max(0, proposal.width - tab.addWidth)
-                                y: 1 + Math.max(0, (proposal.height - 1 - height) / 2)
-                                width: tab.addWidth
+                                y: proposal.stacked ? 1 + proposalText.height : 1 + (proposal.height - 1 - height) / 2
+                                width: Math.min(tab.addWidth, proposal.width)
                                 height: tab.tk.size_control_min
                                 activeFocusOnTab: true
                                 Accessible.role: Accessible.Button
@@ -264,12 +272,13 @@ Item {
                 Row {
                     objectName: "remainingHeader"
                     Repeater {
-                        model: [qsTr("PARÇA"), qsTr("KALAN İŞ"), qsTr("DURUM")]
+                        model: tab.stacked ? [qsTr("KALAN İŞ")] : [qsTr("PARÇA"), qsTr("KALAN İŞ"), qsTr("DURUM")]
                         delegate: Text {
                             required property string modelData
                             required property int index
                             objectName: "remainingHead"
-                            width: index === 0 ? tab.tk.size_col_part : index === 1 ? tab.workWidth : tab.tk.size_col_status
+                            width: tab.stacked || index === 1 ? tab.workWidth
+                                : index === 0 ? tab.tk.size_col_part : tab.tk.size_col_status
                             topPadding: tab.tk.space_8
                             bottomPadding: tab.tk.space_8
                             rightPadding: tab.tk.space_12
@@ -299,8 +308,9 @@ Item {
                         Accessible.role: Accessible.ListItem
                         Accessible.name: accessibleName
                         width: table.width
-                        height: 1 + Math.max(part.height, work.height, status.height,
-                                            removeButton.visible ? tab.tk.size_control_min : 0)
+                        readonly property real workHeight: Math.max(work.height, removeButton.visible ? removeButton.height : 0)
+                        height: 1 + (tab.stacked ? workHeight + Math.max(part.height, status.height)
+                                                 : Math.max(workHeight, part.height, status.height))
 
                         Rectangle {
                             objectName: "remainingRule"
@@ -312,15 +322,16 @@ Item {
                             id: part
                             objectName: "remainingPart"
                             Accessible.ignored: true
-                            y: 1
-                            width: tab.tk.size_col_part
+                            y: tab.stacked ? 1 + row.workHeight : 1
+                            width: tab.stacked ? row.width / 2 : tab.tk.size_col_part
                             topPadding: tab.tk.space_8 + 1
                             bottomPadding: tab.tk.space_8 + 1
                             rightPadding: tab.tk.space_12
                             text: row.modelData.part
                             textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            maximumLineCount: 1
+                            maximumLineCount: tab.stacked ? text.length + 1 : 1
+                            wrapMode: tab.stacked ? (tab.longRunRe.test(text) ? Text.WrapAnywhere : Text.Wrap) : Text.NoWrap
+                            elide: tab.stacked ? Text.ElideNone : Text.ElideRight
                             color: tab.tk.color_text1
                             font.pixelSize: tab.tk.type_table_size
                             font.weight: Font.Medium
@@ -331,7 +342,7 @@ Item {
                             id: work
                             objectName: "remainingWork"
                             Accessible.ignored: true
-                            x: tab.tk.size_col_part
+                            x: tab.stacked ? 0 : tab.tk.size_col_part
                             y: 1
                             width: Math.max(0, tab.workWidth - (removeButton.visible ? tab.stopWidth : 0))
                             topPadding: tab.tk.space_8 + 1
@@ -350,16 +361,17 @@ Item {
                             id: status
                             objectName: "remainingStatus"
                             Accessible.ignored: true
-                            x: tab.tk.size_col_part + tab.workWidth
-                            y: 1
-                            width: tab.tk.size_col_status
+                            x: tab.stacked ? part.width : row.width - width
+                            y: part.y
+                            width: tab.stacked ? row.width - part.width : tab.tk.size_col_status
                             topPadding: tab.tk.space_8 + 1
                             bottomPadding: tab.tk.space_8 + 1
                             rightPadding: tab.tk.space_12
                             text: row.modelData.status
                             textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            maximumLineCount: 1
+                            maximumLineCount: tab.stacked ? text.length + 1 : 1
+                            wrapMode: tab.stacked ? (tab.longRunRe.test(text) ? Text.WrapAnywhere : Text.Wrap) : Text.NoWrap
+                            elide: tab.stacked ? Text.ElideNone : Text.ElideRight
                             color: row.needsYou ? tab.tk.color_needs_you
                                 : row.modelData.tone === "later" ? tab.tk.color_text3 : tab.tk.color_text_soft
                             font.pixelSize: tab.tk.type_table_size
@@ -371,8 +383,8 @@ Item {
                             id: removeButton
                             objectName: "remainingRemove"
                             visible: row.modelData.itemId !== ""
-                            x: tab.tk.size_col_part + Math.max(0, tab.workWidth - tab.stopWidth)
-                            y: 1 + Math.max(0, (row.height - 1 - height) / 2)
+                            x: work.x + tab.workWidth - width
+                            y: 1 + Math.max(0, (row.workHeight - height) / 2)
                             width: tab.stopWidth
                             height: tab.tk.size_control_min
                             activeFocusOnTab: true
@@ -438,7 +450,8 @@ Item {
                             readonly property bool failed: modelData.state === "durdurulamadı"
                             objectName: "jobRow"
                             width: section.width
-                            height: 1 + Math.max(jobTitle.height, jobState.height, tab.tk.size_control_min)
+                            readonly property real titleHeight: Math.max(jobTitle.height, tab.tk.size_control_min)
+                            height: 1 + (tab.stackJobs ? titleHeight + jobState.height : Math.max(titleHeight, jobState.height))
 
                             Rectangle {
                                 objectName: "jobRule"
@@ -450,14 +463,14 @@ Item {
                                 id: jobTitle
                                 objectName: "jobTitle"
                                 y: 1
-                                width: tab.jobWidth
+                                width: Math.max(0, jobRow.width - (tab.stackJobs ? 0 : tab.tk.size_col_status)
+                                                - (stop.visible ? stop.width : 0))
                                 topPadding: tab.tk.space_8 + 1
                                 bottomPadding: tab.tk.space_8 + 1
                                 rightPadding: tab.tk.space_12
                                 text: jobRow.modelData.title
                                 textFormat: Text.PlainText
-                                elide: Text.ElideRight
-                                maximumLineCount: 1
+                                wrapMode: tab.longRunRe.test(text) ? Text.WrapAnywhere : Text.Wrap
                                 color: tab.tk.color_text1
                                 font.pixelSize: tab.tk.type_table_size
                                 font.weight: tab.tk.type_table_weight
@@ -467,9 +480,9 @@ Item {
                             Text {                  // the honest result: durduruluyor / durduruldu / durdurulamadı · reason
                                 id: jobState
                                 objectName: "jobState"
-                                x: tab.jobWidth
-                                y: 1
-                                width: tab.tk.size_col_status
+                                x: tab.stackJobs ? 0 : jobTitle.width
+                                y: tab.stackJobs ? 1 + jobRow.titleHeight : 1
+                                width: tab.stackJobs ? jobRow.width : tab.tk.size_col_status
                                 topPadding: tab.tk.space_8 + 1
                                 bottomPadding: tab.tk.space_8 + 1
                                 rightPadding: tab.tk.space_12
@@ -488,8 +501,8 @@ Item {
                                 objectName: "jobStop"
                                 visible: jobRow.modelData.stoppable === true && jobRow.modelData.id !== ""
                                     && (jobRow.modelData.state === "sürüyor" || jobRow.failed)
-                                x: tab.jobWidth + tab.tk.size_col_status
-                                y: 1 + Math.max(0, (jobRow.height - 1 - height) / 2)
+                                x: jobRow.width - width
+                                y: 1 + (jobRow.titleHeight - height) / 2
                                 width: tab.stopWidth
                                 height: tab.tk.size_control_min
                                 activeFocusOnTab: true

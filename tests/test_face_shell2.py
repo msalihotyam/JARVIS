@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtCore import QLockFile, QMetaObject, QObject, QPoint, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
-from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
+from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -323,12 +323,29 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(self.rect("reader"), geo(self.win))
         self.assertEqual(760, self.win.width())  # FACECILA13 K43 card on 1920x1040 (was 880)
         self.assertEqual(56, self.item("header").height())
-        self.assertEqual(14, self.item("panel").property("radius"))
+        self.assertEqual(20, self.item("panel").property("radius"))
         self.assertEqual((640, 8), (self.composer().width(), self.composer().y()))
         self.assertEqual(20, self.item("footer").height() - self.composer().height() - 8)
         self.assertTrue(self.item("sampleTag").isVisible())
         for name in ("headerMark", "focusLabel", "statusDot", "statusWord"):
             self.assertTrue(self.item(name).isVisible(), name)
+
+    def test_card_shadow_layers_only_in_reader(self) -> None:
+        panel = self.item("panel")
+        self.assertEqual(1, QQmlProperty.read(panel, "border.width"))
+        layers = [child for child in self.win.contentItem().childItems()
+                  if child.property("modelData") in ("shadow_card_", "shadow_card_2_")]
+        self.assertEqual(2, len(layers))
+        for layer, dy, blur, alpha in zip(layers, (18, 2), (70, 8), (102, 56)):
+            self.assertTrue(layer.isVisible())
+            self.assertEqual((panel.x(), panel.y(), panel.width(), panel.height()),
+                             (layer.x(), layer.y(), layer.width(), layer.height()))
+            offset = layer.property("offset")
+            self.assertEqual((0, dy, blur, 20), (offset.x(), offset.y(), layer.property("blur"), layer.property("radius")))
+            self.assertEqual((2, 6, 23, alpha), layer.property("color").getRgb())
+        for state in ("full", "ring"):
+            self.go(state)
+            self.assertFalse(any(layer.isVisible() for layer in layers))
 
     def test_full_layout(self) -> None:
         self.go("full")
@@ -511,6 +528,22 @@ class StaticTests(unittest.TestCase):
         writers = {p.name for p in face.rglob("*") if p.suffix in (".py", ".qml")
                    and "clipboard" in p.read_text(encoding="utf-8").lower()}
         self.assertEqual({"shell.py"}, writers)
+
+
+class AstraStyleTests(unittest.TestCase):
+    def test_basic_style_after_application_before_engine(self):
+        events = mock.Mock()
+        with mock.patch.object(shell, "QGuiApplication", events.app), \
+                mock.patch.object(shell, "QQuickStyle", events.style), \
+                mock.patch.object(shell, "QQmlApplicationEngine", events.engine), \
+                mock.patch.object(shell, "build") as build:
+            events.app.instance.return_value = None
+            self.assertEqual(0, shell.main(["--check"]))
+            self.assertEqual(events.mock_calls, [
+                mock.call.app.instance(), mock.call.app(sys.argv[:1]),
+                mock.call.style.setStyle("Basic"), mock.call.engine(),
+            ])
+            self.assertIs(build.call_args.args[0], events.engine.return_value)
 
 
 class ShotsTests(unittest.TestCase):

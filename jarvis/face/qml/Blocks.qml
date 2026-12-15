@@ -246,12 +246,13 @@ Column {
         property int hitMin
         property string accessibleName: qsTr("Yatay kaydırma çubuğu")
         Accessible.name: accessibleName
-        policy: T.ScrollBar.AlwaysOn
+        policy: T.ScrollBar.AsNeeded
+        background: null
         visible: size < 1
         height: hitMin
         topPadding: hitMin - face.tokens.space_6 - face.tokens.space_4
         bottomPadding: face.tokens.space_4
-        contentItem: Rectangle { implicitHeight: face.tokens.space_6; radius: height / 2; color: face.tokens.color_line2 }
+        contentItem: Rectangle { implicitHeight: face.tokens.space_6; radius: height / 2; color: face.tokens.color_scroll || face.tokens.color_line2 }
     }
 
     // each block reads its data from the Loader that holds it; a missing one reads as an empty object

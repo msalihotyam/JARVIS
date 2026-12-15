@@ -100,7 +100,8 @@ Item {
             objectName: "readingScroll"
             property string accessibleName: qsTr("Dikey kaydırma çubuğu")
             Accessible.name: accessibleName
-            policy: T.ScrollBar.AlwaysOn
+            policy: T.ScrollBar.AsNeeded
+            background: null
             visible: size < 1
             width: view.hitMin
             leftPadding: view.hitMin - view.tk.space_6 - view.tk.space_4
@@ -122,8 +123,7 @@ Item {
             required property var blocks
             required property var chips
             required property string cardId
-            readonly property int gap: index === 0 ? 0
-                : who === "jarvis" && kind !== "earlier" ? view.tk.space_24 : view.tk.space_12
+            readonly property int gap: index === 0 ? 0 : view.tk.space_24 + view.tk.space_6
             width: ListView.view.width
             height: gap + body.height
 

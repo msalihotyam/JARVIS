@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
+import QtQuick.Effects
 
 // FACESHELL2: the window shell. Three fixed states (ring, reader, full) whose rects come from
 // Python (geometry.rect); no manual resizing; it hosts components and holds no conversation logic.
@@ -10,7 +11,7 @@ Window {
     readonly property var t: face.tokens
     readonly property var names: ["ring", "reader", "full"]
     readonly property int qtMax: 16777215
-    readonly property int corner: 14
+    readonly property int corner: t.radius_20
     readonly property int readerBar: t.size_reading_col_min
     // Astra 03: use the destination panel, even while the native window is animating.
     readonly property bool full: shellState === "full"
@@ -162,12 +163,48 @@ Window {
         }
     }
 
+    // Keep the shadow inside the fixed native window, without changing its snap rect.
+    Repeater {
+        model: ["shadow_card_", "shadow_card_2_"]
+        RectangularShadow {
+            id: shadow
+            required property string modelData
+            visible: win.shellState === "reader"
+            anchors.fill: panel
+            radius: panel.radius
+            offset: Qt.vector2d(win.t[modelData + "x"], win.t[modelData + "y"])
+            blur: win.t[modelData + "blur"]
+            color: Qt.rgba(win.t[modelData + "ink_r"] / 255, win.t[modelData + "ink_g"] / 255,
+                           win.t[modelData + "ink_b"] / 255, win.t[modelData + "ink_a"] / 255)
+
+            // The software scene graph skips shaders. Approximate the same falloff
+            // with concentric rectangles whose combined opacity reaches the token alpha.
+            Repeater {
+                id: bands
+                model: GraphicsInfo.api === GraphicsInfo.Software ? Math.min(shadow.blur, win.t.space_12) : 0
+                Rectangle {
+                    required property int index
+                    readonly property real spread: shadow.blur * ((index + 1 / 2) / bands.model - 1 / 2)
+                    x: shadow.offset.x - spread
+                    y: shadow.offset.y - spread
+                    width: shadow.width + 2 * spread
+                    height: shadow.height + 2 * spread
+                    radius: Math.max(0, shadow.radius + spread)
+                    color: Qt.rgba(shadow.color.r, shadow.color.g, shadow.color.b,
+                                   1 - Math.pow(1 - shadow.color.a, 1 / bands.model))
+                }
+            }
+        }
+    }
+
     Rectangle {
         id: panel
         objectName: "panel"
         visible: win.shellState !== "ring"
-        width: win.panelRect === null ? win.width : win.panelRect.width
-        height: win.panelRect === null ? win.height : win.panelRect.height
+        x: win.full ? 0 : win.t.space_8
+        y: x
+        width: (win.panelRect === null ? win.width : win.panelRect.width) - 2 * x
+        height: (win.panelRect === null ? win.height : win.panelRect.height) - 2 * y
         color: win.t.color_canvas
         radius: win.shellState === "full" ? 0 : win.corner
         border.width: win.shellState === "full" ? 0 : 1
@@ -254,16 +291,36 @@ Window {
                     headerHeight: header.height
                     color: win.t.color_side
                     kalanlarItem: Component {
-                        // The existing three-column table needs its original span to keep actions reachable.
                         ScrollView {
+                            id: paneScroll
                             clip: true
-                            contentWidth: remaining.rows.length || remaining.running.length || remaining.done.length
-                                ? Math.max(availableWidth, win.t.size_pane - 2) : availableWidth
-                            contentHeight: availableHeight
+                            contentWidth: availableWidth
+                            contentHeight: Math.max(availableHeight, remaining.implicitHeight)
+                            // The tab already has a 24 px gutter. Keep the hit clear of its actions.
+                            rightPadding: win.t.size_control_min - win.t.space_24
+                            background: Rectangle { color: win.t.color_inset }
+                            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                            ScrollBar.vertical: ScrollBar {
+                                parent: paneScroll
+                                x: parent.width - width
+                                height: paneScroll.availableHeight
+                                width: win.t.size_control_min
+                                Accessible.name: qsTr("Dikey kaydırma çubuğu")
+                                policy: ScrollBar.AsNeeded
+                                visible: size < 1
+                                leftPadding: width - win.t.space_6 - win.t.space_4
+                                rightPadding: win.t.space_4
+                                background: null
+                                contentItem: Rectangle {
+                                    implicitWidth: win.t.space_6
+                                    radius: width / 2
+                                    color: win.t.color_scroll
+                                }
+                            }
                             RemainingTab {
                                 id: remaining
-                                width: parent.width
-                                height: parent.height
+                                width: paneScroll.availableWidth
+                                height: paneScroll.contentHeight
                             }
                         }
                     }

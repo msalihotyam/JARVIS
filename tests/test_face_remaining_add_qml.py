@@ -251,6 +251,24 @@ class StripTests(_Window, unittest.TestCase):
 
 
 class ClickTests(_Window, unittest.TestCase):
+    def test_narrow_proposal_and_remove_stay_clickable_after_resize(self):
+        self.load(model(props=[proposal(1)]))
+        for width in (284, 598, 384, 284):
+            self.view.resize(width, H)
+            QGuiApplication.processEvents()
+            for name in ("proposalAdd", "remainingRemove"):
+                button, = self.shown(name)
+                self.assertGreaterEqual(min(button.width(), button.height()), 44)
+                self.assertLessEqual(button.x() + button.width(), button.parentItem().width())
+            text, = self.shown("proposalText")
+            add, = self.shown("proposalAdd")
+            self.assertTrue(text.x() + text.width() <= add.x() or text.y() + text.height() <= add.y())
+        self.click(self.shown("remainingRemove")[0])
+        self.assertEqual([s.get("item_id") for s in self.service.sent], [IDS[0]])
+        self.show(model(keep=(), props=[proposal(1)]))
+        self.click(self.shown("proposalAdd")[0])
+        self.assertEqual([s.get("name") for s in self.service.sent], ["remaining_remove", "remaining_add"])
+
     def test_click_sends_one_add(self):
         self.load(model(props=[proposal(1), proposal(2)]))
         self.click(self.add_button(proposal(2)["summary"]))

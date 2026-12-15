@@ -285,6 +285,42 @@ class RemainingTabTests(unittest.TestCase):
                 flick = self.one("remainingScroll")
                 self.assertEqual(flick.property("contentWidth"), flick.width())
 
+    def test_work_wraps_in_remaining_width_with_and_without_remove(self):
+        for width in (252, 284, 384, 598):
+            with self.subTest(width=width):
+                work = "İş" * 80 + HOSTILE_TEXT[0]
+                rows = [{**SAMPLE["rows"][1], "work": work, "itemId": key} for key in ("r1", "")]
+                self.load({"rows": rows}, width=width)
+                body = width - 2 * TK["space_24"]
+                stacked = width < 598
+                self.assertEqual(self.one("remainingScroll").property("contentWidth"), width)
+                self.assertEqual(self.root.property("stacked"), stacked)
+                self.assertEqual(len(self.rows()), 2)
+                for row, data in zip(self.rows(), rows):
+                    cells = self.cells(row)
+                    text, remove = cells["remainingWork"], cells["remainingRemove"]
+                    part, status = cells["remainingPart"], cells["remainingStatus"]
+                    self.assertEqual(remove.isVisible(), bool(data["itemId"]))
+                    room = body if stacked else body - PART - STATUS
+                    self.assertEqual(text.width(), room - (remove.width() if remove.isVisible() else 0))
+                    self.assertEqual(text.x(), 0 if stacked else PART)
+                    self.assertEqual(text.property("text"), work)
+                    self.assertGreater(text.property("lineCount"), 1)
+                    self.assertFalse(text.property("truncated"))
+                    self.assertLessEqual(text.property("paintedWidth"), text.width())
+                    if remove.isVisible():
+                        self.assertGreaterEqual(min(remove.width(), remove.height()), 44)
+                        self.assertEqual(text.x() + text.width(), remove.x())
+                        self.assertLessEqual(remove.x() + remove.width(), body)
+                    for cell in (part, status):
+                        self.assertLessEqual(cell.x() + cell.width(), body)
+                        self.assertLessEqual(cell.y() + cell.height(), row.height())
+                        if stacked:
+                            self.assertGreaterEqual(cell.y(), text.y() + text.height())
+                        else:
+                            self.assertEqual(cell.y(), text.y())
+                    self.assertLessEqual(part.x() + part.width(), status.x())
+
     def test_rows_cells_and_tone_colours(self):                   # acceptance 3, 4, 5
         self.load(SAMPLE)
         rows, body_x = self.rows(), TK["space_24"]
@@ -457,6 +493,17 @@ class JobSectionTests(unittest.TestCase):
         p = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
         QTest.mouseClick(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
         pump(20)
+
+    def test_narrow_job_keeps_title_and_stop_inside(self):
+        self.show([job(1)], width=284)
+        cells = self.row("iş 1")
+        title, state, stop = cells["jobTitle"], cells["jobState"], cells["jobStop"]
+        self.assertGreater(title.width(), 0)
+        self.assertLessEqual(title.x() + title.width(), stop.x())
+        self.assertLessEqual(stop.x() + stop.width(), stop.parentItem().width())
+        self.assertGreaterEqual(state.y(), title.y() + title.height())
+        self.click(stop)
+        self.assertEqual(self.face.stopped, ["j1"])
 
     def test_two_titled_sections_and_no_scheduled(self):
         self.show([job(1)], [job(2, _STATE_TEXT["done"], False)])

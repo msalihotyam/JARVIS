@@ -129,6 +129,39 @@ class FullLayoutTests(unittest.TestCase):
                     self.assertTrue(win.findChild(QObject, "paneSlot").property("active"))
                     self.assertIsNotNone(win.findChild(QObject, "paneTabs"))
 
+    def test_local_and_remote_panes_reflow_independently(self):
+        local, left = self.open(1920, 1080, True)
+        remote, right = self.open(1100, 800, True)
+        left.setConnection("local", "")
+        right.setConnection("remote", "192.0.2.1")
+        rows = [{"part": "Proje", "work": "uzun" * 40, "status": "sürüyor", "itemId": "a"}] * 20
+        left.put(remaining={"rows": rows})
+        right.put(remaining={"rows": rows})
+        left.put(remaining={"rows": []})
+        for win, width, overflow in ((local, 384, False), (remote, 284, True)):
+            self.assertFalse(win.grabWindow().isNull())  # polish the nested columns before reading the bar
+            pane = win.findChild(QObject, "paneSlot")
+            self.assertEqual(pane.width(), width)
+            tab = pane.findChild(QObject, "remainingTab")
+            scroll = tab.parentItem()
+            while not scroll.inherits("QQuickScrollView"):
+                scroll = scroll.parentItem()
+            self.assertEqual(scroll.property("contentWidth"), scroll.property("availableWidth"))
+            self.assertEqual(tab.width(), scroll.property("availableWidth"))
+            self.assertLessEqual(tab.width(), width)
+            bars = [item for item in scroll.childItems() if item.inherits("QQuickScrollBar")]
+            self.assertEqual(len(bars), 2)
+            vertical = next(item for item in bars if item.property("vertical"))
+            horizontal = next(item for item in bars if item.property("horizontal"))
+            self.assertFalse(horizontal.isVisible())
+            self.assertEqual(vertical.isVisible(), overflow, (width, tab.height(), scroll.height(), vertical.property("size")))
+            if overflow:
+                self.assertEqual(vertical.width(), 44)
+                thumb = vertical.property("contentItem")
+                self.assertEqual(thumb.width(), 6)
+                self.assertEqual(thumb.property("color").name(), win.property("t")["color_scroll"].lower())
+                self.assertIsNone(vertical.property("background"))
+
     def test_columns_at_1920_rail_rest_pane(self) -> None:                                  # acc 1, negative 2
         win, _face = self.open(1920, 1080, True)
         panel = win.findChild(QObject, "panel")
@@ -200,7 +233,7 @@ class FullLayoutTests(unittest.TestCase):
         for name in ("railSlot", "paneSlot"):
             self.assertFalse(win.findChild(QObject, name).property("active"), name)
         footer = win.findChild(QObject, "footer")
-        self.assertEqual((0.0, 760.0), (footer.property("x"), footer.property("width")))
+        self.assertEqual((0.0, 744.0), (footer.property("x"), footer.property("width")))
 
     def test_static_contract(self) -> None:                                                 # negative 4
         text = SOURCE.read_text(encoding="utf-8")
