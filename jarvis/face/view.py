@@ -15,7 +15,7 @@ from PySide6.QtQml import qmlRegisterSingletonType
 
 from jarvis.face import (board_view, card_view, composer, md_blocks, notice_view, port, pair_form, pair_show,
                          remaining, status_word, tokens, topics_view, dict_bind, talk_flow, draft_split,
-                         speak_player, speak_out_qt)
+                         speak_player, speak_out_qt, dictate3)
 
 # ASTRA1AR: `import JarvisFace 1.0` gives Theme, the Astra palette read from face.tokens (no value of its own).
 qmlRegisterSingletonType(QUrl.fromLocalFile(__file__).resolved(QUrl("qml/Theme.qml")), "JarvisFace", 1, 0, "Theme")
@@ -366,6 +366,7 @@ class FaceView(QObject):
         self._dict, self._dict_service, self._cursor, self._levels, self._dict_last = None, False, None, [], None
         self._ring = "idle"  # face.ring: the view's ring, dictation's while it has one
         self._caret = None  # UTF-16 offset QML moves its caret to after a dictated insert
+        self._d3 = dictate3.Dictate3(self._clock)  # DICTATE3A: the dictation key's start, stop and send
         self._dict_timer = QTimer(self)  # 100 ms, re-pulls the view while dictation records, uploads or transcribes
         self._dict_timer.setInterval(100)
         self._dict_timer.timeout.connect(self.refresh)
@@ -1131,6 +1132,7 @@ class FaceView(QObject):
     @Slot(str)
     def textEdited(self, text):
         self._caret = None  # the user's edit: a spent dictation caret must not move the caret again
+        self._d3.edited(text)
         self._step("text_edited", text)
 
     @Slot()
@@ -1138,6 +1140,7 @@ class FaceView(QObject):
         word = self._dict.composer_state() if self._dict is not None else None
         if word is not None:  # a dictation in flight: the draft is not finished
             return self._refuse(word)
+        self._d3.cancel()  # DICTATE3A: a send ends the key's review or edit
         s = self._cut()
         if s is None:
             return self._step("send")
@@ -1163,6 +1166,13 @@ class FaceView(QObject):
             return None
         if self._dict is None:
             return self._step("talk_toggle", source)
+        if source == "hotkey":  # DICTATE3A: only the key reviews and sends; button and ring never come here
+            act = self._d3.press(self._dict.composer_state(), self._c.text)
+            if act == "send":
+                return self.send()  # exactly Gönder, with all its gates
+            if act != "toggle":
+                self.noticesChanged.emit()  # "empty" shows its notice; the other answers only clear one
+                return None
         try:
             if self._dict.available(self._dict_service):
                 # TTSBARGE1FIX2 F2: an active player job (also between chunks), not only an audible chunk
@@ -1181,7 +1191,12 @@ class FaceView(QObject):
     def talkCancel(self):
         if self._dict is None:
             return self._step("talk_cancel")
+        back = self._d3.cancel()
         self._dict.cancel()
+        if type(back) is str and back != self._c.text:  # DICTATE3A: Esc gives back the pre-dictation text
+            self._caret = None
+            self._step("text_edited", back)
+        self.noticesChanged.emit()
         self._dict_tick()
 
     @Slot(int, int)
@@ -1189,6 +1204,7 @@ class FaceView(QObject):
         """The draft caret and selection end as TextEdit counts them (UTF-16 units); dictation inserts there."""
         self._cursor = (cursor, sel_end) if type(cursor) is int and type(sel_end) is int else None
         self._caret = None  # QML placed the caret; the model's offset is spent
+        self._d3.caret(cursor, sel_end)
 
     def setDictation(self, mic_factory, has_service):
         """One DictBind over talk_flow with this window's own service; never sends."""
@@ -1217,6 +1233,8 @@ class FaceView(QObject):
                 self._caret = at  # before the step: its composerChanged carries the caret QML moves to
                 self._step("text_edited", new.text)
                 self._cursor = (at, at) if cur else None
+                self._d3.inserted(at)
+            self._d3.sync(b.composer_state())
             ring = b.ring()
             listening = type(ring) is tuple and ring[:1] == ("listening",)
             self._levels = list(ring[1]) if listening else []
@@ -1382,6 +1400,9 @@ class FaceView(QObject):
             shown = self._dict.notice() if self._dict is not None else None
             if type(shown) is dict:
                 out[shown["id"]] = dict(shown)
+            if self._d3.note:  # DICTATE3A: the key pressed on an empty draft
+                out["dict3"] = {"id": "dict3", "kind": "info", "strong": "", "text": self._d3.note, "mono": "",
+                                "tail": "", "actions": [], "actionLabel": "", "actionId": ""}
         except Exception:  # nosec B110 - the other notices still show
             pass
         out.update({k: dict(v) for k, v in self._notices.items() if k not in out})

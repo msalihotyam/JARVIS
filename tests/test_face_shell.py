@@ -134,7 +134,7 @@ VIEW_IMPORTS = {"csv", "io", "math", "PySide6.QtCore",  # FACEEXPORT1: csv + io 
                 "jarvis.face.talk_flow", "jarvis.face.draft_split"}
 VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "board_view", "remaining", "topics_view",
                    "card_view", "notice_view", "pair_form", "pair_show", "dict_bind", "talk_flow", "draft_split",
-                   "speak_player", "speak_out_qt"}
+                   "speak_player", "speak_out_qt", "dictate3"}
 # FACEHOST1 service host: exactly what service_host.py imports, module -> imported names.
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
@@ -249,6 +249,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return (module == "dataclasses" and names == {"dataclass"}) or (module == "jarvis.face" and names == {"draft_insert"})
     if file_name == "draft_split.py":  # FACEDRAFTSPLIT1B gap-only: the frozen Split record only
         return module == "dataclasses"
+    if file_name == "dictate3.py":  # DICTATE3A gap-only: the frozen Refused record only, no Qt, no port
+        return module == "dataclasses" and names == {"dataclass"}
     if file_name == "speak_player.py":  # FACEPLAY1 gap-only: the frozen Refused record only, no Qt, no port
         return module == "dataclasses" and names == {"dataclass"}
     if file_name == "speak_out_qt.py" and (module, names) in (SPEAK_OUT_QT_LAZY, SPEAK_OUT_QT_CORE, SPEAK_OUT_QT_TIMER):
