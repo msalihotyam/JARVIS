@@ -22,6 +22,7 @@ from jarvis import n6_lease
 ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "bad_args", "no_drive")
 DRIVER_TTL_S = 1800.0  # the work_ports driver lease TTL: one lease file, one driver per run
 RUNS_CAP = 64
+REPORT_CAP = 4096  # == job_sources.REPORT_CAP: the reader drops a longer report whole
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 _BOOT = re.compile(r"[0-9a-f]{16}", re.ASCII)
 _COMMON = ("--mode", "--db", "--state", "--lease-dir", "--boot", "--report")
@@ -49,12 +50,17 @@ def _values_ok(pairs):
 
 
 def _report(path, end, runs):
-    """One ASCII JSON line, written whole (temp file then replace); False when it cannot be."""
+    """One ASCII JSON line of at most REPORT_CAP bytes (the oldest run ids drop first), written whole
+    (temp file then replace); False when it cannot be."""
     try:
+        line = json.dumps({"end": end, "runs": runs}, ensure_ascii=True) + "\n"
+        while len(line) > REPORT_CAP and runs:
+            runs = runs[1:]
+            line = json.dumps({"end": end, "runs": runs}, ensure_ascii=True) + "\n"
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(json.dumps({"end": end, "runs": runs}, ensure_ascii=True) + "\n", encoding="ascii")
+        tmp.write_text(line, encoding="ascii")
         os.replace(tmp, target)
         return True
     except (OSError, ValueError, TypeError):
@@ -107,17 +113,28 @@ def _work(pairs, drive, steps):
     if lease is None:
         return "busy", []  # another driver holds this run (or held it and died before its TTL)
     stops = jr.FileStopMarkStore(Path(pairs["--state"]))
+
+    def stopped():
+        """The end when the run must not step on, else None."""
+        marks = stops.load()
+        if type(marks) is not set:
+            return "failed"  # an unreadable stop file: fail closed, never step blind
+        run = core.memory.latest_work_run(run_id)
+        if job_id in marks:
+            core.advance_project_run(run_id, RunState.INTERRUPTED, boot_id=boot, at=_now_after(run))
+            return "interrupted"
+        if run is None or run.state is RunState.INTERRUPTED:
+            return "interrupted"  # a newer boot's recovery took the run: stop driving it
+        return None
+
     try:
+        end = stopped()  # also before the first step: an empty steps list never ends "done" unchecked
+        if end is not None:
+            return end, []
         for step in steps(core, run_id):
-            marks = stops.load()
-            if type(marks) is not set:
-                return "failed", []  # an unreadable stop file: fail closed, never step blind
-            run = core.memory.latest_work_run(run_id)
-            if job_id in marks:
-                core.advance_project_run(run_id, RunState.INTERRUPTED, boot_id=boot, at=_now_after(run))
-                return "interrupted", []
-            if run is None or run.state is RunState.INTERRUPTED:
-                return "interrupted", []  # a newer boot's recovery took the run: stop driving it
+            end = stopped()
+            if end is not None:
+                return end, []
             lease = n6_lease.renew(path, lease, DRIVER_TTL_S, time.time())
             if lease is None:
                 return "busy", []

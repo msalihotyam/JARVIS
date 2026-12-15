@@ -679,7 +679,8 @@ class WorkRuns:
         got = _take(report) if finished else None
         if got is None or got["end"] != "done":
             return Refused("recover_failed")
-        self._sources.recovered_work(got["runs"])
+        if type(self._sources.recovered_work(got["runs"])) is Refused:
+            return Refused("recover_record_failed")  # K95: the unknown_outcome rows must not vanish silently
         return list(got["runs"])
 
     def close_all(self):

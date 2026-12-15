@@ -278,6 +278,70 @@ class WorkRunsRefusalTest(Tmp):
         self.assertEqual(list(sources.jobs()), [])
 
 
+class WorkRecover1Test(Tmp):
+    """WORKRECOVER1: a lost recover record is refused, the report fits its reader, stop check before step one."""
+
+    def setUp(self):
+        super().setUp()
+        seed(self.db)
+
+    def recover(self, runs, recorded=None):
+        def launch(argv):  # a recovery child that ran: its report is on disk, it has exited
+            Path(argv[argv.index("--report") + 1]).write_text(json.dumps({"end": "done", "runs": runs}), "ascii")
+            child = FakeChild()
+            child.live = False
+            return child
+        sources = job_sources.make(self.state)
+        work = job_sources.WorkRuns(sources, self.root, self.state, BOOT, launch=launch, available=lambda: True)
+        if recorded is None:
+            return sources, work.recover()
+        with mock.patch.object(sources, "recovered_work", return_value=recorded) as spy:
+            got = work.recover()
+        spy.assert_called_once_with(runs)
+        return sources, got
+
+    def test_f1_refused_record_is_refused(self):
+        for reason in ("bad runs", "clock_error"):
+            _sources, got = self.recover(["r"], job_sources.Refused(reason))
+            self.assertIs(type(got), job_sources.Refused)
+            self.assertEqual(got.reason, "recover_record_failed")
+
+    def test_f1_good_list_returns_the_list_and_records_rows(self):
+        sources, got = self.recover(["r", "s"])
+        self.assertEqual(got, ["r", "s"])
+        self.assertEqual([(j.kind, j.state) for j in sources.jobs()], [("work_run", "unknown_outcome")] * 2)
+        self.assertEqual(self.recover(["r"], 1)[1], ["r"])
+
+    def test_f2_full_run_list_fits_the_reader_and_keeps_the_newest(self):
+        self.assertEqual(work_proc.REPORT_CAP, job_sources.REPORT_CAP)
+        ids = [f"{i:02d}" + "a" * 62 for i in range(work_proc.RUNS_CAP)]
+        self.assertTrue(work_proc._report(self.report, "done", ids))
+        size = self.report.stat().st_size
+        self.assertLessEqual(size, job_sources.REPORT_CAP)
+        got = job_sources.read_work_report(self.report)
+        self.assertIsNotNone(got)
+        kept = got["runs"]
+        self.assertTrue(0 < len(kept) < len(ids))
+        self.assertEqual(kept, ids[-len(kept):])
+        one_more = json.dumps({"end": "done", "runs": ids[-len(kept) - 1:]}) + "\n"
+        self.assertGreater(len(one_more), job_sources.REPORT_CAP)  # the newest that fit, not fewer
+        self.assertTrue(work_proc._report(self.report, "done", ids[:3]))
+        self.assertEqual(job_sources.read_work_report(self.report)["runs"], ids[:3])
+
+    def test_f3_empty_steps_check_the_stop_mark_and_state(self):
+        self.assertEqual(self.main([]), (0, {"end": "done", "runs": []}))
+        with mock.patch.object(jr.FileStopMarkStore, "load", return_value=jr.Refused("corrupt")):
+            self.assertEqual(self.main([]), (1, {"end": "failed", "runs": []}))
+        self.state.mkdir(parents=True)
+        jr.FileStopMarkStore(self.state).append("work_run-1")
+        with mock.patch.object(AgentCore, "advance_project_run", autospec=True,
+                               side_effect=AgentCore.advance_project_run) as spy:
+            self.assertEqual(self.main([]), (1, {"end": "interrupted", "runs": []}))
+        self.assertEqual(spy.call_count, 1)
+        self.assertIs(run_state(self.db), RunState.INTERRUPTED)
+        self.assertEqual(self.main([], job="work_run-2"), (1, {"end": "interrupted", "runs": []}))  # run interrupted
+
+
 class ServiceHostTest(Tmp):
     @unittest.skipUnless(OWNED, "needs a kill-on-close job object (Windows)")
     def test_start_runs_one_recovery_child(self):
