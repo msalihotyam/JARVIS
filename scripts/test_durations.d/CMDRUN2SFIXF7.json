@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_cmd_run.SpawnEnvReachesPopenTest": 1.0
+ }
+}

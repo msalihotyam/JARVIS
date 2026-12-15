@@ -596,5 +596,27 @@ class EnvTest(Base):
                 self.assert_refused(result, spawn, "bad_env")
 
 
+class SpawnEnvReachesPopenTest(Base):
+    """CMDRUN2SFIXF7: the allow-listed env given to run() is the env the real _spawn_owned hands Popen."""
+
+    def test_the_dict_env_reaches_popen_and_the_parent_env_does_not(self):
+        if os.name != "nt":
+            return  # reason: job objects are Windows-only; test_parallel allows no new skip
+        seen = []
+
+        def recording_popen(*args, **kw):  # records, then fails: no process ever starts
+            seen.append(kw)
+            raise OSError("recorded")
+        env = {"SystemRoot": r"C:\Windows", "PATH": r"C:\Windows\System32"}
+        with mock.patch.dict(os.environ, {"CMDRUN2SFIXF7_PARENT_ONLY": "leak"}), \
+                mock.patch.object(cmd_run.subprocess, "Popen", side_effect=recording_popen):
+            result = cmd_run.run("Write-Output ok", "powershell", self.dir, timeout_s=60, env=env)
+        self.assertEqual(result, cmd_run.Result(None, "", "", False, False, "spawn_failed"))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["env"], env)  # same keys and values, nothing added
+        self.assertIsNot(seen[0]["env"], os.environ)
+        self.assertNotIn("CMDRUN2SFIXF7_PARENT_ONLY", seen[0]["env"])
+
+
 if __name__ == "__main__":
     unittest.main()
