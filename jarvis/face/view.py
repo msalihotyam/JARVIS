@@ -367,6 +367,7 @@ class FaceView(QObject):
         self._ring = "idle"  # face.ring: the view's ring, dictation's while it has one
         self._caret = None  # UTF-16 offset QML moves its caret to after a dictated insert
         self._d3 = dictate3.Dictate3(self._clock)  # DICTATE3A: the dictation key's start, stop and send
+        self._shown_step = "idle"
         self._dict_timer = QTimer(self)  # 100 ms, re-pulls the view while dictation records, uploads or transcribes
         self._dict_timer.setInterval(100)
         self._dict_timer.timeout.connect(self.refresh)
@@ -1060,10 +1061,21 @@ class FaceView(QObject):
     def serviceStarting(self):
         return self._service_starting
 
+    def _dict_step(self):
+        step = self._d3.state
+        return step if type(step) is str and step in ("recording", "transcribing", "review", "edit") else "idle"
+
+    def _notify_composer(self, changed=False):
+        # A text commit or flow update can already have published this step.
+        step = self._dict_step()
+        if changed or step != self._shown_step:
+            self._shown_step = step
+            self.composerChanged.emit()
+
     def _commit(self, c):
         if c != self._c:
             self._c = c
-            self.composerChanged.emit()
+            self._notify_composer(changed=True)
             if getattr(c, "state", None) == composer.LISTENING:
                 self._play("mic_on")  # FACESPEAKBIND1A2: the mic stops reading aloud
 
@@ -1134,6 +1146,7 @@ class FaceView(QObject):
         self._caret = None  # the user's edit: a spent dictation caret must not move the caret again
         self._d3.edited(text)
         self._step("text_edited", text)
+        self._notify_composer()
 
     @Slot()
     def send(self):
@@ -1150,6 +1163,7 @@ class FaceView(QObject):
             r = self._step("send", start=composer.replace(self._c, text=s.head), then=rest)
         if r is None:
             self._d3.cancel()  # DICTATE3AFIX C3: only a send that took ends the key's review or edit
+            self._notify_composer()
         return r
 
     def _cut(self):
@@ -1208,6 +1222,7 @@ class FaceView(QObject):
         self._cursor = (cursor, sel_end) if type(cursor) is int and type(sel_end) is int else None
         self._caret = None  # QML placed the caret; the model's offset is spent
         self._d3.caret(cursor, sel_end)
+        self._notify_composer()
 
     def setDictation(self, mic_factory, has_service):
         """One DictBind over talk_flow with this window's own service; never sends."""
@@ -1245,9 +1260,11 @@ class FaceView(QObject):
             now = (b.composer_state(), ring, b.notice())
             if now != self._dict_last:
                 self._dict_last = now
-                self.composerChanged.emit()
+                self._notify_composer(changed=True)
                 self.noticesChanged.emit()
                 self._update_status()
+            else:
+                self._notify_composer()  # e.g. cancel in review with the original text already showing
             self.dictChanged.emit() if listening or now[1] is None else None
             if now[0] is not None and not self._dict_timer.isActive():
                 self._dict_timer.start()
@@ -1417,7 +1434,8 @@ class FaceView(QObject):
             c, now = self._c, self._clock()
             listening = c.state == composer.LISTENING and self._t0 is not None and now is not None
             v = composer.view(c, now - self._t0 if listening else None)
-            out = {"state": c.state, "text": c.text, "canSend": v.can_send, "sendReason": v.send_reason,
+            out = {"state": c.state, "dictStep": self._dict_step(), "text": c.text,
+                    "canSend": v.can_send, "sendReason": v.send_reason,
                     "talkLabel": v.talk_label, "elapsed": -1 if v.elapsed_seconds is None else v.elapsed_seconds,
                     "mode": c.mode, "corrections": [list(p) for p in c.corrections], "splitNote": ""}
             s = self._cut()
@@ -1431,7 +1449,8 @@ class FaceView(QObject):
                 out["caret"] = self._caret  # UTF-16 offset after a dictated insert
             return out
         except Exception:
-            return {"state": "empty", "text": "", "canSend": False, "sendReason": "internal", "talkLabel": "Konuş",
+            return {"state": "empty", "dictStep": "idle", "text": "", "canSend": False,
+                    "sendReason": "internal", "talkLabel": "Konuş",
                     "elapsed": -1, "mode": "yazili", "corrections": [], "splitNote": ""}
 
     def _pair_map(self):

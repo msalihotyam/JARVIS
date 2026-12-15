@@ -374,7 +374,7 @@ _BANNED = re.compile(r'Clipboard|clipboard|grabWindow|grabToImage|FileDialog|Fol
                      r'openUrlExternally|QtMultimedia|MediaDevices|AudioInput|Camera|LocalStorage|Qt\.labs|'
                      r'QtWebSockets|WebSocket|https?://|jarvis\.db|import\s+"\.\./|bridge\.')
 COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections",
-                   "caret", "splitNote"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert; FACESENDSPLIT1B
+                   "caret", "splitNote", "dictStep"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert; FACESENDSPLIT1B
 FACE_NAMES = {"draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor",   # FACEVIEWDICT1FIX: dict notice + caret
@@ -406,7 +406,11 @@ class StaticContract(unittest.TestCase):
         for name in OWNED:
             with self.subTest(name):
                 code = _view(name)
-                for pattern in (r"\bBehavior\s+on\s+(?!(?:color|border\.color|opacity)\b)", r"PressAndHold", r"\bShortcut\b",
+                self.assertEqual(len(re.findall(r"\bShortcut\b", code)), 1 if name == "Composer.qml" else 0)
+                if name == "Composer.qml":
+                    self.assertRegex(_view(name, keep_strings=True),
+                                     r'(?m)^\s*Shortcut\s*\{[^{}]*?\bsequence\s*:\s*"Esc"\s*$')
+                for pattern in (r"\bBehavior\s+on\s+(?!(?:color|border\.color|opacity)\b)", r"PressAndHold",
                                 r"\bConnections\b", r"\bStates?\s*\{", r"face(?:\.\w+)+\s*=(?!=)"):
                     self.assertIsNone(re.search(pattern, code), pattern)
                 self.assertEqual(len(re.findall(r"\bKeys\.", code)), 1 if name == "Composer.qml" else 0)

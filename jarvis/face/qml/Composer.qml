@@ -14,6 +14,7 @@ Item {
     readonly property string phase: typeof c.state === "string" ? c.state : ""
     readonly property bool listening: phase === "listening"
     readonly property bool transcribing: phase === "transcribing"
+    readonly property bool reviewing: c.dictStep === "review"
     readonly property bool still: t.motion_medium === 0
     // FACECILA11: hover fades with motion_fast on the token curve; reduced motion makes it 0
     readonly property int motionMs: t.motion_fast
@@ -33,6 +34,14 @@ Item {
     implicitHeight: col.implicitHeight
     onGivenChanged: sync()
     Component.onCompleted: { ready = true; sync() }
+
+    Shortcut {
+        sequence: "Esc"
+        context: Qt.WindowShortcut
+        autoRepeat: false
+        enabled: bar.c.dictStep === "recording" || bar.c.dictStep === "transcribing" || bar.reviewing
+        onActivated: face.talkCancel()
+    }
 
     // Qt may normalise the model text (CRLF, CR), so only edits made outside load and sync() reach textEdited
     function sync() {
@@ -129,6 +138,15 @@ Item {
             text: typeof c.splitNote === "string" ? c.splitNote : ""
             textFormat: Text.PlainText
             color: bar.t.color_text3
+            font.pixelSize: bar.t.type_small_size
+        }
+        Text {
+            objectName: "dictKeyHint"
+            visible: bar.reviewing
+            x: bar.t.space_14
+            text: "Delete: gönder · Esc: vazgeç"
+            textFormat: Text.PlainText
+            color: bar.t.color_text2
             font.pixelSize: bar.t.type_small_size
         }
         Loader {                                                    // retry is the bar's action, cancel is cancelTalk
@@ -476,7 +494,7 @@ Item {
                             TextButton {                                    // frame 5 order: mic, attach, Vazgeç
                                 id: cancelTalk
                                 objectName: "cancelTalk"
-                                visible: bar.listening || bar.transcribing || bar.dictNote !== null
+                                visible: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
                                 label: "Vazgeç"
                                 onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
                             }
