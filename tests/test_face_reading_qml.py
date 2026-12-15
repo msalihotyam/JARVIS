@@ -489,12 +489,9 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual(panel.property("radius"), TOKENS["radius_panel"])
         (px, py, pw, ph), (cx, cy, cw, ch) = self.at(panel), self.at(content)
         self.assertEqual((cy - py, cx - px, px + pw - cx - cw, py + ph - cy - ch), (14, 20, 20, 12))
-        who, pill, time, voice = (self.one(n) for n in ("salihWho", "sourcePill", "salihTime", "voiceText"))
-        self.assertEqual((who.property("text"), self.color(who), self.font(who).weight()), ("Sen", C["text1"], QFont.Weight.DemiBold))
-        label = pill.childItems()[0]
-        self.assertEqual((self.color(pill), label.property("text"), self.color(label)), (C["surface2"], "PC", C["text2"]))
-        self.assertEqual((time.property("text"), self.color(time), voice.property("text")), ("09:41", C["text3"], "sesli · 1:15"))
-        self.assertTrue(self.one("micGlyph").isVisible())
+        header = {"salihMeta", "salihWho", "sourcePill", "salihTime", "voiceMeta", "voiceText", "micGlyph"}
+        self.assertEqual([i.objectName() for i in walk(self.root) if i.objectName() in header], [])   # USERMSG1: no header
+        self.assertEqual(self.at(self.one("salihClamp"))[1], cy)       # the text is the content's first row
         body = self.one("runText", under=self.one("salihBlocks"))
         self.assertEqual((body.property("text"), self.color(body)), ("Bugün ne var?", C["text1"]))
         self.assertLess(abs(self.font(body).pixelSize() - TYPE["turn"][0]), 1)

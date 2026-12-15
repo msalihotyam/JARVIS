@@ -120,10 +120,6 @@ class Cila4bViewTests(unittest.TestCase):
         self.assertFalse(self.one("salihClamp").clip())
         self.in_column()
 
-    def test_source_pill_text_is_13(self):
-        self.load([salih("s0", "Soru")], face=K55Face)
-        self.assertEqual(self.js(self.one("sourcePill").childItems()[0], "font.pixelSize"), TOKENS["font_size_pill"])
-
     def test_new_answer_pill_face_and_shadow(self):
         self.load(chat(40))
         self.wheel(3)
