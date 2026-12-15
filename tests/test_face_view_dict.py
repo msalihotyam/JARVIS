@@ -555,5 +555,150 @@ class Fix3Test(unittest.TestCase):  # FACEVIEWDICT1FIX3
             v.deleteLater()
 
 
+def sends(svc):
+    return [d for d in svc.sent if d.get("name") == "send_text"]
+
+
+def key_review(before="", text="merhaba dünya"):
+    """DICTATE3A: Delete pressed twice, the draft landed, the debounce window passed."""
+    clock = Clock()
+    face, svc, mics = make(clock=clock)
+    if before:
+        face.textEdited(before)
+    face.talkToggle("hotkey")
+    face.talkToggle("hotkey")
+    done(face, svc, text)
+    clock.t += 0.3
+    return face, svc, mics, clock
+
+
+class Dictate3Test(unittest.TestCase):  # DICTATE3A
+    def test_third_press_sends_once_through_send(self):
+        face, svc, mics, _ = key_review("önce")
+        self.assertEqual((face._d3.state, face.composer["text"]), ("review", "önce merhaba dünya"))
+        no_send_text(self, svc)  # nothing sends by itself
+        calls = []
+        real = face.send
+        face.send = lambda: calls.append(1) or real()  # the instance attribute: talkToggle reaches self.send
+        face.talkToggle("hotkey")
+        self.assertEqual((len(calls), len(sends(svc)), len(mics)), (1, 1, 1))
+        self.assertEqual(sends(svc)[0]["text"], "önce merhaba dünya")
+        self.assertEqual(face._d3.state, "idle")
+
+    def test_a_press_inside_the_debounce_is_ignored_and_counted(self):
+        face, svc, mics, clock = key_review()
+        clock.t -= 0.05
+        face.talkToggle("hotkey")
+        self.assertEqual((sends(svc), len(mics), face._d3.ignored), ([], 1, 1))
+        clock.t += 0.05
+        face.talkToggle("hotkey")
+        self.assertEqual(len(sends(svc)), 1)
+
+    def test_a_press_while_transcribing_is_ignored(self):
+        face, svc, mics = make()
+        face.talkToggle("hotkey")
+        face.talkToggle("hotkey")
+        flow_ignored = face._dict.ignored
+        face.talkToggle("hotkey")
+        self.assertEqual((face.composer["state"], face._d3.ignored, len(mics)), ("transcribing", 1, 1))
+        self.assertEqual(face._dict.ignored, flow_ignored)  # the core held it; the flow never saw it
+        done(face, svc)
+        self.assertEqual(face._d3.state, "review")
+        no_send_text(self, svc)
+
+    def test_empty_draft_shows_the_notice_and_never_sends(self):
+        face, svc, mics, _ = key_review(text="   ")
+        face.textEdited("")  # emptied by hand: the core leaves review
+        self.assertEqual(face._d3.state, "idle")
+        face, svc, mics, _ = key_review(text="   ")
+        if face._d3.state == "review":  # the insert kept the blanks
+            face.talkToggle("hotkey")
+            self.assertEqual(face.notices["dict3"]["text"], "Gönderilecek metin yok")
+            self.assertEqual(face.notices["dict3"]["kind"], "info")
+        face, svc, mics, clock = key_review()
+        face._step("text_edited", "  ")  # a model-side blank draft, still in review
+        face.talkToggle("hotkey")
+        self.assertEqual(face.notices["dict3"]["text"], "Gönderilecek metin yok")
+        no_send_text(self, svc)
+        self.assertEqual(len(mics), 1)
+
+    def test_edit_mode_delete_never_sends(self):
+        for how in ("edit", "caret"):
+            with self.subTest(how=how):
+                face, svc, mics, _ = key_review("önce")
+                at = face._d3._caret
+                face.composerCursor(at, at)  # the insert's own caret echo from QML
+                self.assertEqual(face._d3.state, "review")
+                face.textEdited("önce merhaba") if how == "edit" else face.composerCursor(0, 0)
+                self.assertEqual(face._d3.state, "edit")
+                face.talkToggle("hotkey")
+                face.talkToggle("hotkey")
+                self.assertEqual((sends(svc), len(mics), face.composer["state"]), ([], 1, "typing"))
+                face.send()  # Enter / Gönder still send as today
+                self.assertEqual(len(sends(svc)), 1)
+                self.assertEqual(face._d3.state, "idle")
+
+    def test_esc_in_recording_and_review_restores_the_text(self):
+        for before in ("", "önce"):
+            with self.subTest(before=before):
+                face, svc, mics = make()
+                if before:
+                    face.textEdited(before)
+                face.talkToggle("hotkey")
+                face.talkCancel()
+                self.assertEqual((face.composer["text"], face._d3.state, mics[0].calls[0]), (before, "idle", "cancel"))
+                face, svc, mics, _ = key_review(before)
+                self.assertNotEqual(face.composer["text"], before)
+                face.talkCancel()
+                self.assertEqual((face.composer["text"], face._d3.state), (before, "idle"))
+                no_send_text(self, svc)
+
+    def test_mic_or_stt_failure_shows_the_dict_notice_and_goes_idle(self):
+        face, svc, mics = make()
+        face.talkToggle("hotkey")
+        face.talkToggle("hotkey")
+        svc.transcripts = (port.Transcript("b1", "failed", reason="busy"),)
+        face.refresh()
+        self.assertIn("dict", face.notices)
+        self.assertEqual(face._d3.state, "idle")
+        face2 = FaceView(FakeService(), Clock())
+        face2.setDictation(lambda: None, True)  # no mic
+        face2.talkToggle("hotkey")
+        self.assertEqual((list(face2.notices), face2._d3.state), (["dict"], "idle"))
+
+    def test_button_and_ring_after_a_draft_start_a_new_recording(self):
+        for source in ("button", "ring"):
+            with self.subTest(source=source):
+                face, svc, mics = make()
+                face.talkToggle(source)
+                face.talkToggle(source)
+                done(face, svc)
+                face.talkToggle(source)
+                self.assertEqual((face.composer["state"], len(mics), face._d3.state), ("listening", 2, "idle"))
+                face.talkCancel()
+                self.assertEqual(face.composer["text"], "merhaba dünya")  # Esc keeps its old meaning
+                no_send_text(self, svc)
+        face, svc, mics, _ = key_review()
+        face.talkToggle("button")  # a review the button interrupts is over
+        self.assertEqual((face.composer["state"], face._d3.state), ("listening", "idle"))
+
+    def test_the_bound_key_and_a_direct_press_share_one_core(self):  # CK10
+        clock = Clock()
+        face, svc, mics = make(clock=clock)
+        app, regs = FakeApp(), []
+        b = hotkey_bind.attach(app, face.talkToggle, os=(lambda *a: regs.append(a) or True, lambda i: True))
+        try:
+            self.assertEqual(b.state, "active")
+            b._key.on_message(regs[0][0])
+            face.talkToggle("hotkey")
+            done(face, svc)
+            clock.t += 0.3
+            b._key.on_message(regs[0][0])
+            face.talkToggle("hotkey")  # a second press right after the send starts a fresh recording
+            self.assertEqual((len(sends(svc)), len(mics), face.composer["state"]), (1, 2, "listening"))
+        finally:
+            b.detach()
+
+
 if __name__ == "__main__":
     unittest.main()
