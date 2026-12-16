@@ -7,6 +7,7 @@ the real talk_tg_out.step over a fake client); no real brain, model, network, da
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
@@ -117,6 +118,23 @@ class FailTextTest(unittest.TestCase):
             self.assertEqual(lookup(NS(_fail_codes={"in:pc:x": code}), "reply:x"), text)
             self.assertTrue(0 < len(text) <= talk_tg_out._WORD_CAP, (text, len(text)))
             self.assertEqual(local_service.fail_word(code) + "\n" + HINT, text)  # fail_word stays bare
+
+
+class UntouchedModulesTest(unittest.TestCase):
+    def test_n9_hint_lives_only_in_local_service(self):
+        """N9: the brain runtime, auto-upgrade and phone copy modules never learn the hint; it is a face render detail."""
+        jarvis_dir = Path(local_service.__file__).resolve().parents[1]
+        needles = ("RETRY_HINT", "QUALITY_CODES", "fail_text", HINT, "çabayla")  # stem: a reworded copy
+        own_path = jarvis_dir / "face" / "local_service.py"
+        own = own_path.read_text(encoding="utf-8")
+        self.assertEqual([n for n in needles if n not in own], [])  # the scan finds what it looks for
+        others = [p for p in jarvis_dir.rglob("*.py") if p.resolve() != own_path.resolve()]
+        names = {p.name for p in others}
+        self.assertLessEqual({"brain_runtime.py", "brain_autoup.py", "talk_tg_out.py"}, names)
+        for path in others:  # every other runtime module, not only the three the map names
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual([n for n in needles if n in text], [], str(path))
+        self.assertNotIn("talk_tg_out", own)  # N6: local_service never imports the phone copy module
 
 
 if __name__ == "__main__":
