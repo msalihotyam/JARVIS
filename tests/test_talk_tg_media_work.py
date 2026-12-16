@@ -520,8 +520,11 @@ class SlotTest(Base):
         self.assertTrue(slot.ack("tg.1"))
         tw.settle(slot)
         self.assertEqual(inner.acked, [])  # media acks never reach the Telegram offset
+        # ack() wakes the intake thread; holding the round lock keeps its next round (the only inner.ack caller) out
+        self.assertTrue(slot._round_lock.acquire(timeout=5))
         self.assertTrue(slot.ack("tg.100"))
         self.assertEqual(inner.acked, [])  # TGINTAKE1: only the intake thread calls the inbox, on its next round
+        slot._round_lock.release()
         tw.settle(slot)
         self.assertEqual(inner.acked, [100])  # once, by its handle (the update_id)
         src._q = NS(finished=None)  # a broken media source gives nothing and blocks nothing
