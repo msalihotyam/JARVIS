@@ -445,6 +445,21 @@ class RingStateTests(RingCase):
             clicks += 1
             self.assertEqual(clicks, self.win.property("clicks"), size)
 
+    def test_the_desk_disc_is_size_ring_up_to_the_hit_square_and_gone_past_it(self) -> None:
+        # ASTRAFIX6: desk while side <= size_ring + 2 * space_4; the disc is size_ring, never side - 2 * space_2
+        ring = self.ring(72)
+        self.addCleanup(ring.setProperty, "size", 72)
+        hit_side = TOKENS["size_ring"] + 2 * TOKENS["space_4"]
+        for side in (TOKENS["size_ring"] + 2, 72, hit_side):
+            ring.setProperty("size", side)
+            pump(30)
+            disc = self.part(ring, "disc")
+            self.assertEqual((True, True, TOKENS["size_ring"]), (ring.property("desk"), disc.isVisible(), disc.width()), side)
+        for side in (hit_side + 1, hit_side + TOKENS["space_4"]):
+            ring.setProperty("size", side)
+            pump(30)
+            self.assertEqual((False, False), (ring.property("desk"), self.part(ring, "disc").isVisible()), side)
+
 
 class RingNegativeTests(RingCase):
     """Negative 1-5: unknown state, clamping, no animation growth, no warning, one stroke colour."""

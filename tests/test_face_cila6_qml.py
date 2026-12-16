@@ -19,7 +19,7 @@ from PySide6.QtQuick import QQuickItem  # noqa: E402
 
 from jarvis.face.geometry import RING as SIDE  # noqa: E402
 from tests import qml_contract  # noqa: E402
-from tests.test_face_ring_qml import COLORS, MOODS, QML_DIR, RING_QML, FakeFace, pump  # noqa: E402
+from tests.test_face_ring_qml import COLORS, MOODS, QML_DIR, RING_QML, TOKENS, FakeFace, pump  # noqa: E402
 
 HARNESS = f"""
 import QtQuick
@@ -122,6 +122,13 @@ class DeskRingTests(unittest.TestCase):
         for left, top, right, bottom in boxes:
             self.assertTrue(0 <= left and 0 <= top and right <= SIDE and bottom <= SIDE, boxes)
         self.assertGreater(max(box[3] for box in boxes[1:]), boxes[0][3])  # the shadow shows below the disc
+
+    def test_disc_is_size_ring_centred_in_the_ring_hit_square(self) -> None:
+        # ASTRAFIX6: geometry.RING is the hit square (size_ring + 2 * space_4); the disc sits space_4 in from each edge
+        self.assertEqual(TOKENS["size_ring"] + 2 * TOKENS["space_4"], SIDE)
+        (disc,) = self.parts("disc")
+        inset = TOKENS["space_4"]
+        self.assertEqual((inset, inset, SIDE - inset, SIDE - inset), self.scene_box(disc))
 
     def test_hit_area_is_the_whole_ring(self) -> None:
         hit = self.ring.findChild(QQuickItem, "ringHit")
