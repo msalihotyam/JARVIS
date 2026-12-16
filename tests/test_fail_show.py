@@ -223,9 +223,14 @@ class FailShowAcceptanceTest(ShowHost):
         self.assertNotIn(b"fail_code", self.remote()[1])
 
 
-# FAILVIS1RFIX2 acceptance (a): the BASE ddeae40 jobs-pane check, copied verbatim (read-only); an older peer
-# decodes with exactly this, so the board this build emits must pass it. Only the shared constants come from port.
-_TOPIC_CHARS, _ID_CHARS, MAX_SIZE, JOB_RUNNING_CAP = port._TOPIC_CHARS, port._ID_CHARS, port.MAX_SIZE, port.JOB_RUNNING_CAP
+# FAILVIS1RFIX2 acceptance (a): the BASE ddeae40 jobs-pane check, a copy with renamed entry point (read-only); an
+# older peer decodes with exactly this, so the board this build emits must pass it. FAILSHOWTEST1 F2: the four
+# shared constants are ddeae40's values as literals (PinTest pins them to the live port), so a widened port cannot
+# widen this checker with it.
+_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+_TOPIC_CHARS = _ID_CHARS | {":"}
+MAX_SIZE = 2**53
+JOB_RUNNING_CAP = 200
 _JOB_STATES = frozenset({"sürüyor", "zamanlanmış", "durduruluyor", "durduruldu", "durdurulamadı", "bitti", "başarısız", "Sonuç bilinmiyor"})
 _JOB_KEYS = frozenset({"id", "kind", "title", "state", "stoppable", "parent"})
 
@@ -263,6 +268,39 @@ def base_is_canonical_jobs(value) -> bool:
 BASE_PANE = {"skipped": 0, "running": [], "done": [
     {"id": "t1", "kind": "brain_turn", "title": "q-timeout", "state": "başarısız", "stoppable": False, "parent": None},
     {"id": "t2", "kind": "brain_turn", "title": "hello", "state": "bitti", "stoppable": False, "parent": None}]}
+# FAILSHOWTEST1 F1: the full frame ddeae40's encoder writes for BASE_PANE in a fixed view (wire.py, port.py and
+# jobs_view.py are byte-identical to ddeae40 at e998bc7), so an encoder drift shows even if both sides drift together
+BASE_FRAME = ('{"boot":"boot","version":7,"view":{"focus_label":"","jobs":{"done":[{"id":"t1","kind":"brain_turn",'
+              '"parent":null,"state":"başarısız","stoppable":false,"title":"q-timeout"},{"id":"t2","kind":"brain_turn",'
+              '"parent":null,"state":"bitti","stoppable":false,"title":"hello"}],"running":[],"skipped":0},'
+              '"link":"unknown","mode":"yazili","open_cards":[],"ring":"idle","rows":[],"window":"small"},'
+              '"wire":1}').encode()
+
+
+class Workers:
+    """FAILSHOWTEST1 F3/F4: threads whose raise reaches the test thread, all awaited under one shared deadline."""
+
+    def __init__(self):
+        self.errors, self.left, self.cond = [], 0, threading.Condition()
+
+    def start(self, fn, *args):
+        def run():
+            try:
+                fn(*args)
+            except BaseException as exc:  # recorded, then asserted empty on the test thread
+                self.errors.append(f"{type(exc).__name__}: {exc}"[:80])
+            finally:
+                with self.cond:
+                    self.left -= 1
+                    self.cond.notify_all()
+        with self.cond:
+            self.left += 1
+        threading.Thread(target=run, daemon=True).start()
+
+    def done(self, timeout):
+        """True when every started thread has ended within one shared timeout."""
+        with self.cond:
+            return self.cond.wait_for(lambda: self.left == 0, timeout)
 
 
 class BoardPlainTest(ShowHost):
@@ -315,6 +353,8 @@ class BoardPlainTest(ShowHost):
                 Job(id="t2", kind="brain_turn", title="hello", state="done", parent=None, stoppable=False,
                     started=0, ended=1))
         emitted = jobs_view.build(View((), done, (), True))
+        frame = port.ViewModel(rows=(), ring="idle", focus_label="", mode="yazili", window="small", jobs=emitted)
+        self.assertEqual(wire.encode_view("boot", 7, frame), BASE_FRAME)  # F1: fixed base bytes, not today's encoder
 
         def encode(jobs):
             fields = {s: getattr(view, s) for s in port.ViewModel.__slots__} | {"jobs": jobs}
@@ -327,27 +367,29 @@ class BoardPlainTest(ShowHost):
 
     def test_ck10_concurrent_sends_and_board_reads_stay_plain(self):
         pairs = (("remote", "q-timeout"), ("local", "q-busy"), ("remote", "q-raise"), ("local", "hello"))
-        seen, stop = [], threading.Event()
+        seen, stop, reader, senders = [], threading.Event(), Workers(), Workers()
 
         def read():
-            while not stop.is_set():
+            while True:  # FAILSHOWTEST1 F3: reads once before the stop check, then waits on the stop event
                 jobs = self.host._service.view(port.LOCAL_DEVICE).jobs
                 seen.append(base_is_canonical_jobs(jobs))
                 seen.extend(i["state"] for i in (jobs or {}).get("done", ()))
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
-        try:  # FAILVIS1RFIX F3: a failed wait/settle still stops and joins the reader
-            sends = [threading.Thread(target=self.send, args=pair) for pair in pairs]
-            for t in sends:
-                t.start()
-            for t in sends:
-                t.join(10)
+                if stop.wait(0.001):
+                    return
+        reader.start(read)
+        try:  # FAILVIS1RFIX F3: a failed wait/settle still stops and awaits the reader
+            for pair in pairs:
+                senders.start(self.send, *pair)
+            self.assertTrue(senders.done(10.0))  # F4: one shared deadline for every sender
+            self.assertEqual(senders.errors, [])  # F4: a sender raise fails here
             self.wait([q for _s, q in pairs])
             self.settle([q for _s, q in pairs])
         finally:
             stop.set()
-            reader.join(10)
-        self.assertFalse(reader.is_alive())
+            reader_done = reader.done(10.0)
+        self.assertTrue(reader_done)
+        self.assertEqual(reader.errors, [])  # F3: a reader raise fails here
+        self.assertIn(True, seen)  # F3: the reader really read
         self.assertNotIn(False, seen)  # every read passes the base check
         self.assertLessEqual({s for s in seen if type(s) is str}, _JOB_STATES)
         for board in self.boards():
@@ -356,6 +398,26 @@ class BoardPlainTest(ShowHost):
         local = self.local()
         self.assertEqual((local["q-timeout"], local["q-busy"]), (("zaman aşımı", True), ("meşgul", True)))
         self.no_probe()
+
+
+class PinTest(unittest.TestCase):
+    """FAILSHOWTEST1: the base checker's literals stay the live port values; Workers surfaces a thread raise."""
+
+    def test_base_constants_are_the_live_port_values(self):
+        self.assertEqual((port._TOPIC_CHARS, port._ID_CHARS, port.MAX_SIZE, port.JOB_RUNNING_CAP),
+                         (_TOPIC_CHARS, _ID_CHARS, MAX_SIZE, JOB_RUNNING_CAP))
+
+    def test_a_worker_raise_reaches_the_test_thread(self):
+        workers, gate = Workers(), threading.Event()
+
+        def boom():
+            raise RuntimeError("reader fell over")
+        workers.start(gate.wait, 10.0)
+        workers.start(boom)
+        self.assertFalse(workers.done(0.0))  # the gated thread is still running: the shared wait sees it
+        gate.set()
+        self.assertTrue(workers.done(10.0))
+        self.assertEqual(workers.errors, ["RuntimeError: reader fell over"])
 
 
 class FailWordTest(unittest.TestCase):
