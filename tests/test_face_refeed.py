@@ -16,6 +16,7 @@ from tests.adversarial import HOSTILE_TEXT
 from tests.test_face_host_feed import NOW
 from tests.test_face_host_parity import Transcriber, _speaking_tts
 from tests.test_face_net_server import TAIL, FakeConn, req
+from tests.test_talk_attach_intake import PNG
 
 WORD = base.dora_screen.load_deny()[2][0][0]
 NEW = "[new utterance]\n" + DELIMITER + "\n"
@@ -512,6 +513,116 @@ class RefeedAttachServiceTests(base.Case):
         self.assertEqual([x.text for x in replies(svc)], [ls.DORA_NOTE])
 
 
+class Drafts:
+    """ATTBRAIN1FIX: a stateful index: chips pend on the device until bind moves them onto the turn's entry."""
+
+    def __init__(self, records=(), bind=None):
+        self.pend, self.bound, self.binds, self._bind = list(records), {}, [], bind
+
+    def pending(self, device):
+        return tuple(self.pend)
+
+    def bind(self, device, entry):
+        self.binds.append((device, entry))
+        if self._bind is not None:
+            return self._bind()
+        moved, self.pend = tuple(self.pend), []
+        self.bound[entry] = moved
+        return moved
+
+    def for_entry(self, entry):
+        return self.bound.get(entry, ())
+
+
+class RaceInbox(ls.Inbox):
+    """The worker takes the turn and asks the brain before put returns: the widest send/take race."""
+
+    def __init__(self, drafts, calls):
+        super().__init__()
+        self.drafts, self.calls, self.bound_at_put, self.asked_in_put = drafts, calls, [], []
+
+    def put(self, item):
+        self.bound_at_put.append(bool(self.drafts.bound))
+        got = super().put(item)
+        base.until(lambda: self.calls)
+        self.asked_in_put.append(bool(self.calls))
+        return got
+
+
+class RefeedAttachRaceTests(base.Case):
+    """ATTBRAIN1FIX F1/F2/F5: chips are bound before the put; screened ids decide the route."""
+
+    def ask(self, svc, question, answered, device=""):
+        got = svc.send(base.text(question), device=device)
+        self.assertTrue(base.until(lambda: len(replies(svc)) >= answered), question)
+        return got
+
+    def test_race_worker_takes_the_turn_as_put_returns_and_still_gets_the_ids(self):  # V1
+        calls, drafts = [], Drafts([rec(IDS[0], "png")])
+        inbox = RaceInbox(drafts, calls)
+        svc = self.service(ls._PortBrain(fake_port(calls)), inbox=inbox, attachments=drafts)
+        got = self.ask(svc, "race", 1)
+        self.assertEqual((inbox.bound_at_put, inbox.asked_in_put), ([True], [True]))  # the worker did ask inside put
+        self.assertEqual(drafts.binds, [(port.LOCAL_DEVICE, got.entry_id)])
+        self.assertTrue(calls[0].endswith(attach_block(IDS[:1])))
+
+    def test_negative_a_raising_or_refusing_bind_still_answers_the_raw_question(self):  # V2 V3
+        def boom():
+            raise RuntimeError("index down")
+        for bind in (boom, lambda: NS(reason="too_many")):
+            with self.subTest(bind=bind):
+                calls, drafts = [], Drafts([rec(IDS[0], "png")], bind=bind)
+                svc = self.service(ls._PortBrain(fake_port(calls)), attachments=drafts)
+                got = self.ask(svc, "plain", 1)
+                self.assertEqual(got.entry_id, drafts.binds[0][1])
+                self.assertEqual(calls, ["plain"])
+                svc.stop()
+
+    def test_negative_a_failed_put_after_the_bind_refuses_the_turn(self):  # V4: see OPEN ISSUES (no unbind)
+        drafts = Drafts([rec(IDS[0], "png")])
+        svc = self.service(ls._PortBrain(fake_port([])), inbox=base.Raising(ls.Inbox(), "put"), attachments=drafts)
+        got = svc.send(base.text("lost"))
+        self.assertEqual((type(got), got.reason), (port.Refusal, "inbox_unavailable"))
+        self.assertEqual(len(drafts.binds), 1)
+        self.assertEqual(svc._queued, set())
+
+    def test_negative_all_refused_ids_ask_exactly_as_no_ids(self):  # V5 F2
+        asked = []
+        for attach in (Images([rec(DIGITS, "png")]), Images([])):
+            seen = Seen()
+            brain = ls._PortBrain(job_sources.BrainTurns(ls.Refeed(seen), RefeedAttachServiceTests.jobs(None, [])))
+            brain.screen = lambda text: DIGITS not in text  # a non-port chain passes all; refuse the digit run
+            svc = self.service(brain, attachments=attach)
+            self.ask(svc, "one", 1)
+            self.ask(svc, "two", 2)
+            asked.append(seen.asked)
+            svc.stop()
+        self.assertEqual(asked, [["one", "two"], ["one", "two"]])
+
+    def test_negative_a_partly_refused_list_keeps_only_the_passing_ids(self):  # V6
+        seen = Seen()
+        brain = ls._PortBrain(job_sources.BrainTurns(ls.Refeed(seen), RefeedAttachServiceTests.jobs(None, [])))
+        brain.screen = lambda text: DIGITS not in text
+        svc = self.service(brain, attachments=Images([rec(DIGITS, "png"), rec(IDS[0], "png")]))
+        self.ask(svc, "mixed", 1)
+        self.assertTrue(seen.asked[0].endswith(attach_block(IDS[:1])))
+        self.assertNotIn(DIGITS, seen.asked[0])
+
+    def test_negative_a_non_device_sender_never_binds(self):  # V7
+        calls, drafts = [], Drafts([rec(IDS[0], "png")])
+        svc = self.service(ls._PortBrain(fake_port(calls)), attachments=drafts)
+        self.ask(svc, "odd", 1, device="not-a-device")
+        self.assertEqual((drafts.binds, calls), ([], ["odd"]))
+
+    def test_negative_a_raising_or_odd_screen_gives_no_ids(self):  # V8
+        def boom(_i):
+            raise RuntimeError("screen down")
+        source = Images([rec(IDS[0], "png"), rec(IDS[1], "png")])
+        self.assertEqual(ls._attach_ids(source, "in:pc:1", boom), ())
+        self.assertEqual(ls._attach_ids(source, "in:pc:1", lambda _i: 1), ())
+        self.assertEqual(ls._attach_ids(source, "in:pc:1", lambda i: i == IDS[1]), IDS[1:2])
+
+
 class RefeedHostTests(base.Case):
     """CK13: the same acceptance through the real service_host.build, the phone over the net_server
     Harness (FakeConn + handle_connection) and the window as port.LOCAL_DEVICE; fake brain port only."""
@@ -537,7 +648,39 @@ class RefeedHostTests(base.Case):
         self.assertIsNone(host.start(say=lambda _l: None))
         self.addCleanup(host.stop, 5.0)
         key = host._registry.pair(host._registry.issue_code(NOW), "phone", NOW).key
+        if host._attach is not None:  # ATTBRAIN1FIX F6: a fixed id the Dora screen passes (a random one may not)
+            host._attach._token = lambda _n: IDS[0][4:]
         return host, servers[0], key
+
+    def attach_and_ask(self, side, question):  # ATTBRAIN1FIX F6 / C12b: a bound png reaches the brain packet
+        calls = []
+        host, server, key = self.host(calls)
+        svc = host._service._inner
+        if side == "remote":
+            extra = "".join(f"{k}: {v}\r\n" for k, v in wire.encode_blob_headers("file", "a.png").items())
+            conn = FakeConn(req("POST", "/blob", PNG, key, net_server.BLOB_TYPE, extra))
+            server.handle_connection(conn, TAIL)
+            _err, blob = wire.decode_blob_response(conn.sent.split(b"\r\n\r\n", 1)[1])
+            for cmd in (port.Command("attach_blob", blob_id=blob), port.Command("send_text", text=question)):
+                conn = FakeConn(req("POST", "/command", wire.encode_command(cmd), key))
+                server.handle_connection(conn, TAIL)
+                self.assertTrue(conn.sent.startswith(b"HTTP/1.1 200"), conn.sent[:40])
+        else:
+            blob, reason = host._service.put_file("a.png", PNG)
+            self.assertEqual(reason, "")
+            self.assertIsNot(type(host._service.send({"name": "attach_blob", "blob_id": blob},
+                                                     device=port.LOCAL_DEVICE)), port.Refusal)
+            host._service.send(base.text(question), device=port.LOCAL_DEVICE)
+        self.assertTrue(base.until(lambda: len(replies(svc)) >= 1), question)
+        self.assertTrue(calls[-1].endswith(attach_block(IDS[:1])), calls[-1][-200:])
+        self.assertIn(NEW + question + "\n", calls[-1])
+        self.assert_titles(svc, (question,))
+
+    def test_ck13_local_window_bound_png_reaches_the_brain_packet(self):
+        self.attach_and_ask("local", "what is in the window image")
+
+    def test_ck13_remote_phone_bound_png_reaches_the_brain_packet(self):
+        self.attach_and_ask("remote", "what is in the phone image")
 
     def ask_all(self, sides, questions, calls, fail=""):
         host, server, key = self.host(calls, fail)

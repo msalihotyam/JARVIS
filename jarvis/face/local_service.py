@@ -383,13 +383,17 @@ def _refeed_turns(lines, entry, screen):
     return turns
 
 
-def _attach_ids(source, entry):
-    """ATTBRAIN1: ids of the image attachments bound to entry, deduped and capped; () when none or on any error."""
+def _attach_ids(source, entry, screen=None):
+    """ATTBRAIN1: ids of the image attachments bound to entry, deduped and capped; () when none or on any error.
+
+    ATTBRAIN1FIX F2: with a screen, an id it does not pass is left out here, so all-refused ids ask as no ids.
+    """
     try:
         if source is None or not entry:
             return ()
         ids = (r.attachment_id for r in source.for_entry(entry) if r.kind in _ATT_KINDS)
-        return tuple(dict.fromkeys(i for i in ids if type(i) is str))[:_ATT_MAX]
+        ids = tuple(dict.fromkeys(i for i in ids if type(i) is str))[:_ATT_MAX]
+        return ids if screen is None else tuple(i for i in ids if screen(i) is True)
     except Exception:  # noqa: BLE001 - fail closed: the turn asks as it did before
         return ()
 
@@ -1004,6 +1008,12 @@ class LocalService:
             self._n += 1
             item = {"id": f"{self._boot}-{self._n:09d}", "kind": "text", "text": command.text}
             self._queued.add(item["id"])  # TURNLANE1 F2: before the put, so an ack the put races with frees it
+            if self._attach is not None and is_device(device):
+                # ATTBRAIN1FIX F1: bound before the put, so the worker never takes the turn ahead of its chips
+                try:
+                    self._attach.bind(device, "in:pc:" + item["id"])
+                except Exception:  # noqa: BLE001 - a raising bind never drops the turn; it asks without images
+                    pass
             try:
                 self._inbox.put(item)
             except Exception:
@@ -1011,9 +1021,6 @@ class LocalService:
                 item = None
             if item is not None:  # TTSBARGE1: stop only on an accepted text; the core takes it under this lock order
                 self._barge()
-            if item is not None and self._attach is not None and is_device(device):
-                # ATTINTAKE1R: the turn is made as before; then this device's draft chips belong to it
-                self._attach.bind(device, "in:pc:" + item["id"])
         if item is None:
             return self._refuse(Refusal("inbox_unavailable"))
         if self._busy:
@@ -1429,7 +1436,8 @@ class _Thinking:
         s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
         try:
             ported = bool(entry) and type(s._brain) is _PortBrain
-            ids = _attach_ids(s._attach, entry) if ported else ()  # ATTBRAIN1: images bound to this turn
+            # ATTBRAIN1: images bound to this turn; ATTBRAIN1FIX F2: screened before wants is decided
+            ids = _attach_ids(s._attach, entry, s._brain.screen) if ported else ()
             wants = ported and (bool(ids) or s._brain.refeeds())  # N5REFEED1: past turns ride along
             with s._writer.lock:  # the lane asks with the lock released: snapshot the model and the log under it
                 model = s._core.model()
