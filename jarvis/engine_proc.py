@@ -306,9 +306,14 @@ def _bin_dir(venv: Path) -> Path:
 
 
 def child_env(venv) -> dict:
-    """Only PATH (the venv's scripts first) and VIRTUAL_ENV reach the engine."""
+    """Only PATH (the venv's scripts first) and VIRTUAL_ENV reach the engine; on Windows also the parent's
+    non-empty SYSTEMROOT, without which Winsock cannot load (asyncio's _overlapped: WinError 10106)."""
     bin_dir, parent = str(_bin_dir(Path(venv))), os.environ.get("PATH", "")
-    return {"PATH": bin_dir + os.pathsep + parent if parent else bin_dir, "VIRTUAL_ENV": str(venv)}
+    env = {"PATH": bin_dir + os.pathsep + parent if parent else bin_dir, "VIRTUAL_ENV": str(venv)}
+    root = os.environ.get("SYSTEMROOT", "")
+    if os.name == "nt" and root:
+        env["SYSTEMROOT"] = root
+    return env
 
 
 class Engine:

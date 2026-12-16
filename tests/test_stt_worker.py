@@ -273,6 +273,32 @@ class EngineTests(WorkerCase):
         self.assertEqual(code, 0)
         self.assertEqual(replies(out), [{"ok": False, "error": "engine_unavailable"}] * 2)
 
+    def test_failing_loader_writes_one_stderr_line_per_failure(self):  # STTENV1
+        class LoadError(Exception):
+            winerror = 10106
+
+        cases = (
+            (LoadError(r"C:\secret\models\large-v3 cannot load"), "engine_unavailable LoadError winerror=10106\n"),
+            (OSError(2, r"C:\secret\models\large-v3"), "engine_unavailable FileNotFoundError errno=2\n"),
+            (RuntimeError(r"C:\secret"), "engine_unavailable RuntimeError\n"),
+        )
+
+        def check(case):
+            exc, line = case
+
+            def loader(_model_dir):
+                raise exc
+
+            err = io.StringIO()
+            with mock.patch.object(W.sys, "stderr", err):
+                code, out = self.run_worker(frame({"op": "stt", "path": self.audio}) * 2, {"fake": loader})
+            self.assertEqual(code, 0)
+            self.assertEqual(replies(out), [{"ok": False, "error": "engine_unavailable"}] * 2)
+            self.assertEqual(err.getvalue(), line * 2)
+            self.assertNotIn("secret", err.getvalue())
+
+        each(self, cases, check)
+
 
 class DllDirTests(unittest.TestCase):
     """STTDLL1: venv nvidia/*/bin folders reach os.add_dll_directory before faster_whisper is imported (fakes only)."""

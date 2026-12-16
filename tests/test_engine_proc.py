@@ -14,7 +14,7 @@ import threading
 import unicodedata
 import unittest
 import venv
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 import jarvis.engine_proc as ep
@@ -253,8 +253,9 @@ class ProcessTests(unittest.TestCase):
     def test_env_only_path_and_venv(self):
         with mock.patch.dict(os.environ, {"ENGINEPROC_SENTINEL": "x"}):
             got = self.make("env")("a.wav")
-        self.assertEqual(set(json.loads(got)), {"PATH", "VIRTUAL_ENV"})
-        self.assertEqual(set(ep.child_env(self.venv)), {"PATH", "VIRTUAL_ENV"})
+            want = {"PATH", "VIRTUAL_ENV"} | ({"SYSTEMROOT"} if os.name == "nt" and os.environ.get("SYSTEMROOT") else set())
+            self.assertEqual(set(ep.child_env(self.venv)), want)
+        self.assertEqual(set(json.loads(got)), want)
 
     def test_tts_wav_checked(self):
         self.assertEqual(self.make("tts", kind="tts").speak("merhaba"), wav())
@@ -313,6 +314,29 @@ class ProcessTests(unittest.TestCase):
         self.addCleanup(stt.engine.close)
         self.assertEqual(stt.engine._argv[1], str(FAKE.resolve()))
         self.assertEqual(stt("a.wav"), "a.wav")
+
+
+class ChildEnvTests(unittest.TestCase):  # STTENV1: pure child_env checks, no process
+    VENV = "venv"
+
+    def env(self, name, parent):
+        # A pure path: Path() itself picks its class from os.name and refuses PosixPath on Windows.
+        with mock.patch.dict(os.environ, parent, clear=True), mock.patch.object(ep.os, "name", name), \
+                mock.patch.object(ep, "Path", PureWindowsPath):
+            return ep.child_env(self.VENV)
+
+    def test_windows_passes_the_parents_systemroot(self):
+        got = self.env("nt", {"PATH": "p", "SYSTEMROOT": r"C:\Windows", "ENGINEPROC_SENTINEL": "x"})
+        self.assertEqual(set(got), {"PATH", "VIRTUAL_ENV", "SYSTEMROOT"})
+        self.assertEqual(got["SYSTEMROOT"], r"C:\Windows")
+
+    def test_absent_or_empty_systemroot_is_not_added(self):
+        each(self, ({"PATH": "p"}, {"PATH": "p", "SYSTEMROOT": ""}, {"SYSTEMROOT": ""}),
+             lambda parent: self.assertEqual(set(self.env("nt", parent)), {"PATH", "VIRTUAL_ENV"}))
+
+    def test_non_windows_never_gets_systemroot(self):
+        got = self.env("posix", {"PATH": "p", "SYSTEMROOT": r"C:\Windows", "ENGINEPROC_SENTINEL": "x"})
+        self.assertEqual(set(got), {"PATH", "VIRTUAL_ENV"})
 
 
 class BuildTests(unittest.TestCase):

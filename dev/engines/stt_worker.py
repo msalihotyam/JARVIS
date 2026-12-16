@@ -162,6 +162,16 @@ def _answer(raw: str, root: str, state: dict, rid=None) -> bytes:
     return _frame(_reply(raw, root, state), rid)
 
 
+def _note_unavailable(exc: BaseException) -> None:
+    """One stderr line per failed load: the class and its OS code only (the message can hold paths)."""
+    code = next((f" {k}={v}" for k in ("winerror", "errno") if isinstance(v := getattr(exc, k, None), int)), "")
+    try:
+        sys.stderr.write(f"engine_unavailable {type(exc).__name__}{code}\n")
+        sys.stderr.flush()
+    except (AttributeError, OSError, ValueError):  # a missing or closed stderr never turns the reply into a crash
+        pass
+
+
 def _reply(raw: str, root: str, state: dict) -> dict:
     path, error = _check_path(raw, root)
     if error is not None:
@@ -169,7 +179,8 @@ def _reply(raw: str, root: str, state: dict) -> dict:
     if state["engine"] is None:
         try:
             state["engine"] = state["loader"](state["model_dir"])
-        except Exception:  # an import failure or an offline download refusal is an error reply, never a crash
+        except Exception as exc:  # an import failure or an offline download refusal is an error reply, never a crash
+            _note_unavailable(exc)
             return {"ok": False, "error": "engine_unavailable"}
     try:
         text = state["engine"](path)
