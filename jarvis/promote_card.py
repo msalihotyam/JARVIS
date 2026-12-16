@@ -65,16 +65,19 @@ class PromotionCards:
                     return None
                 card_id = made.card.card_id
                 self._cards, self._open = made.cards, (card_id, key)
-            if self._notify(card_id, key):
-                return card_id
-            with self._lock:
-                if self._open is not None and self._open[0] == card_id:
-                    self._open = None  # undelivered: free the one slot so the next due outcome asks again
-                card = self._cards.get(card_id)
-                if card is not None and card.status == self._api.PENDING:
-                    # a tap during a slow show already resolved it otherwise; an unshown card is never kept
-                    self._cards.pop(card_id)
-            return None
+            delivered = False
+            try:
+                delivered = self._notify(card_id, key)
+            finally:  # also on a BaseException from show (KeyboardInterrupt, CancelledError), which then propagates
+                if not delivered:
+                    with self._lock:
+                        if self._open is not None and self._open[0] == card_id:
+                            self._open = None  # undelivered: free the one slot so the next due outcome asks again
+                        card = self._cards.get(card_id)
+                        if card is not None and card.status == self._api.PENDING:
+                            # a tap during a slow show already resolved it otherwise; an unshown card is never kept
+                            self._cards.pop(card_id)
+            return card_id if delivered else None
         except Exception:  # noqa: BLE001 - asking is best effort and never blocks the run
             return None
 

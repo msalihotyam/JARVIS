@@ -1,5 +1,6 @@
 """PROMOTE1B1: the promotion card wiring (fakes and an isolated temp sqlite only; injected clock, no I/O)."""
 
+import asyncio
 import sqlite3
 import tempfile
 import threading
@@ -359,24 +360,46 @@ class PromoteFix2Tests(_Rig):
         self.assertEqual(len(self.pending_cards()), 1)
 
     def test_a_tap_during_a_failing_show_keeps_the_resolved_card(self):
+        seen = []  # show only records: _notify swallows an AssertionError raised inside it
+
         def show(cid, text):
-            self.assertEqual(self.cards.answer(cid, "reject", "pc", 1), "rejected")
+            seen.append(self.cards.answer(cid, "reject", "pc", 1))
             raise OSError("late failure")
         self.cards._show = show
         self.go(times=ps.N - 1)
         self.assertIsNone(self.go())
+        self.assertEqual(seen, ["rejected"])
         (card,) = self.cards._cards.values()
         self.assertEqual((card.status, self.cards._open, self.events("rejected")), (talk_card.REJECTED, None, 1))
 
     def test_expiry_during_a_failing_show_still_drops_the_card(self):
+        seen = []
+
         def show(cid, text):
             self.now += pc.TTL_SECONDS
-            self.assertIsNone(self.cards.pending())  # frees the slot before the failure is seen
+            seen.append(self.cards.pending())  # frees the slot before the failure is seen
             return False
         self.cards._show = show
         self.go(times=ps.N - 1)
         self.assertIsNone(self.go())
+        self.assertEqual(seen, [None])
         self.assertEqual((self.cards._cards, self.cards._open), ({}, None))
+
+    def test_a_base_exception_from_show_propagates_and_leaves_no_pending_card(self):
+        def check(exc):
+            show = mock.Mock(side_effect=exc)
+            self.cards = pc.PromotionCards(self.conn, card_api=talk_card, clock=lambda: self.now,
+                                           random_bytes=self.rand, show=show)
+            with self.assertRaises(exc):
+                self.go(times=ps.N)  # the shared store keeps the streak, so a later value raises earlier
+            self.assertEqual(show.call_count, 1)
+            self.assertEqual((self.pending_cards(), self.cards._cards, self.cards._open, self.cards.pending()),
+                             ([], {}, None, None))
+            self.cards._show = lambda cid, text: self.shown.append((cid, text))
+            card_id = self.go()  # the freed slot asks again at the next due outcome
+            self.assertIsNotNone(card_id)
+            self.assertEqual((self.cards.pending(), [c.card_id for c in self.pending_cards()]), (card_id, [card_id]))
+        adversarial.each(self, (KeyboardInterrupt, asyncio.CancelledError, SystemExit, GeneratorExit), check)
 
 
 class WiringTest(unittest.TestCase):
