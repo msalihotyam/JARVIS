@@ -327,10 +327,10 @@ class StandbyHostTests(base.Case):
         self.assertIn("one", standby_calls[0])  # the same turn's packet
         self.assertIn("two", primary_calls[1])
 
-    def test_ck13_remote_phone_primary_timeout_is_answered_by_the_standby_then_primary_again(self):
+    def test_ck13_remote_phone_primary_exit_is_answered_by_the_standby_then_primary_again(self):  # FIX2 F2
         self.check(("remote", "remote"))
 
-    def test_ck13_local_window_primary_timeout_is_answered_by_the_standby_then_primary_again(self):
+    def test_ck13_local_window_primary_exit_is_answered_by_the_standby_then_primary_again(self):
         self.check(("local", "local"))
 
     def test_ck13_phone_and_window_share_the_standby(self):
@@ -339,6 +339,122 @@ class StandbyHostTests(base.Case):
     def test_negative_a_healthy_primary_never_asks_the_standby(self):
         texts, primary_calls, standby_calls = self.run_turns(("local", "remote"), fail_first=False)
         self.assertEqual((texts, len(primary_calls), standby_calls), (["ans1", "ans2"], 2, []))
+
+
+class StopBeforeStandbyTests(unittest.TestCase):
+    """BRAINSTANDBY1FIX2 F1: a stop recorded during the turn, before the switch, never starts the standby."""
+
+    @staticmethod
+    def stopping(both, result):
+        """A primary that fails, the stop pressed just as it ends (its own cancel answers False: nothing runs)."""
+        def ask(packet, entry=""):
+            both[0]._runner.cancel()
+            if isinstance(result, Exception):
+                raise result
+            return result
+        port = FakePort(cancel=lambda: False)
+        port.ask = ask
+        return port
+
+    def make(self, result, standby):
+        holder = []
+        both = BrainStandby(self.stopping(holder, result), standby)
+        holder.append(both)
+        return both
+
+    def test_a_stop_after_the_primary_failure_never_starts_the_standby(self):
+        self.assertIn("cancelled", FAILURES)  # DECISION (A): the wrapper's own cancelled Failure
+        for result in [failure(code) for code in sorted(SWITCH_ON)] + [RuntimeError("boom")]:
+            with self.subTest(result=result):
+                standby = FakePort(reply("never"), cancel=lambda: False)
+                got = self.make(result, standby).ask("x")
+                self.assertEqual((type(got), got.code, got.text), (Failure, "cancelled", FAILURES["cancelled"]))
+                self.assertEqual(standby.asks, [])
+
+    def test_zero_popen_on_a_real_standby_port(self):
+        popen = []
+        got = self.make(failure("timeout"), StandbyHostTests.one_port(popen, False)).ask("x")
+        self.assertEqual((got.code, popen), ("cancelled", []))  # the standby runner is never called
+
+    def test_the_stop_does_not_leak_into_the_next_turn(self):
+        standby = FakePort(reply("s1"), reply("s2"), cancel=lambda: False)
+        primary = FakePort(failure("timeout"), failure("timeout"), cancel=lambda: False)
+        both = BrainStandby(primary, standby)
+        self.assertIs(both._runner.cancel(), False)  # a stray stop between turns: idle ports answer False
+        self.assertEqual(both.ask("one").text, "s1")  # cleared at the start of the turn
+        holder = []
+        stopped = BrainStandby(self.stopping(holder, failure("timeout")), standby)
+        holder.append(stopped)
+        self.assertEqual(stopped.ask("two").code, "cancelled")
+        stopped.primary.ask = lambda packet, entry="": failure("exit")  # next turn, no stop
+        self.assertEqual(stopped.ask("three").text, "s2")
+        self.assertEqual(len(standby.asks), 2)
+
+    def test_a_cancel_during_the_standby_ends_it_and_the_cancelled_failure_is_surfaced(self):
+        gate, inside, stop = threading.Event(), threading.Event(), failure("cancelled")
+        self.addCleanup(gate.set)
+
+        class Slow(FakePort):
+            def ask(self, packet, entry=""):
+                inside.set()
+                self.asks.append(packet)
+                gate.wait(5)
+                return stop if gate.is_set() else reply("not-stopped")
+        standby = Slow(cancel=lambda: gate.set() or True)
+        both, out = BrainStandby(FakePort(failure("timeout"), cancel=lambda: False), standby), []
+        thread = threading.Thread(target=lambda: out.append(both.ask("x")))
+        thread.start()
+        self.assertTrue(inside.wait(5))
+        self.assertIs(both._runner.cancel(), True)
+        thread.join(5)
+        self.assertIs(out[0], stop)
+        self.assertEqual(standby.asks, ["x"])
+
+    def test_a_stop_never_changes_a_reply_or_a_non_switch_code(self):
+        for result in [reply("p")] + [failure(code) for code in NO_SWITCH] + [Failure(("timeout",), "x", ZERO)]:
+            with self.subTest(result=result):
+                standby = FakePort(reply("never"), cancel=lambda: False)
+                self.assertIs(self.make(result, standby).ask("x"), result)
+                self.assertEqual(standby.asks, [])
+
+    def test_a_cancel_that_raises_is_swallowed_and_the_stop_still_holds(self):
+        def boom():
+            raise RuntimeError("cancel")
+        holder, standby = [], FakePort(reply("never"), cancel=boom)
+        primary = self.stopping(holder, failure("timeout"))
+        primary._runner = NS(cancel=boom)
+        both = BrainStandby(primary, standby)
+        holder.append(both)
+        self.assertIs(both._runner.cancel(), False)  # a bool, never raises
+        self.assertEqual(both.ask("x").code, "cancelled")
+        self.assertEqual(standby.asks, [])
+
+    def test_a_concurrent_ask_is_busy_and_never_clears_a_pending_stop(self):
+        gate, inside = threading.Event(), threading.Event()
+        self.addCleanup(gate.set)
+
+        class Slow(FakePort):
+            def ask(self, packet, entry=""):
+                inside.set()
+                self.asks.append(packet)
+                gate.wait(5)
+                return failure("timeout")
+        primary, standby = Slow(cancel=lambda: False), FakePort(reply("never"), cancel=lambda: False)
+        both, out = BrainStandby(primary, standby), []
+        thread = threading.Thread(target=lambda: out.append(both.ask("one")))
+        thread.start()
+        self.assertTrue(inside.wait(5))
+        self.assertIs(both._runner.cancel(), False)  # the primary's cancel misses; the stop is recorded
+        self.assertEqual(both.ask("two").code, "busy")
+        gate.set()
+        thread.join(5)
+        self.assertEqual((out[0].code, primary.asks, standby.asks), ("cancelled", ["one"], []))
+
+    def test_job_sources_still_reads_the_wrapper_cancel(self):
+        both = BrainStandby(FakePort(cancel=lambda: False), FakePort(cancel=lambda: True))
+        turns = job_sources.BrainTurns(both, NS(register=lambda *_a: None))
+        self.assertEqual((turns._cancel, turns._stoppable), (both._runner.cancel, True))
+        self.assertFalse(both._lock.locked())
 
 
 if __name__ == "__main__":

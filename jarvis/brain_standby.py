@@ -5,6 +5,7 @@ the standby; the next turn tries the primary again. dora, security_stop, cancell
 rest never switch (a refused or unknown outcome is never re-run elsewhere). Both fail: the primary's Failure,
 except a standby security_stop or cancelled, which is surfaced (BRAINSTANDBY1FIX: a bait stop is never masked).
 The standby is only built at start (no ask, no session, no tokens) until a switch uses it. Never raises.
+A stop recorded during the turn before the switch returns cancelled and never starts the standby (BRAINSTANDBY1FIX2).
 """
 
 from __future__ import annotations
@@ -21,12 +22,15 @@ SURFACE = ("security_stop", "cancelled")
 
 
 class _Cancel:
-    """The runner's cancel(): ends whichever of the two ports' calls is running (the idle one answers False)."""
+    """The runner's cancel(): ends whichever of the two ports' calls is running (the idle one answers False).
+    BRAINSTANDBY1FIX2: it also records a per-turn stop, so a stop between the two calls never starts the standby."""
 
     def __init__(self, cancels):
         self._cancels = cancels
+        self.stopped = threading.Event()  # set by cancel(), cleared by ask() at the start of each turn
 
     def cancel(self):
+        self.stopped.set()  # first: a port cancel that raises never skips the record
         done = False
         for cancel in self._cancels:
             try:
@@ -65,9 +69,15 @@ class BrainStandby:
         if not self._lock.acquire(blocking=False):
             return Failure("busy", FAILURES["busy"], self.counters())
         try:
+            if self._runner is not None:
+                self._runner.stopped.clear()  # under the turn lock: a busy ask never clears a pending stop
             first = self._call(self.primary, packet, entry)
             if type(first) is not Failure or type(first.code) is not str or first.code not in SWITCH_ON:
                 return first
+            if self._runner is not None and self._runner.stopped.is_set():
+                # shortcut: a stop after this check and before the standby's Popen still reaches an idle runner
+                # (not_running); closing it needs a pending-stop in the port runner, which is not this module's.
+                return Failure("cancelled", FAILURES["cancelled"], self.counters())
             second = self._call(self.standby, packet, entry)
             if type(second) is Reply or (type(second) is Failure and type(second.code) is str
                                          and second.code in SURFACE):
