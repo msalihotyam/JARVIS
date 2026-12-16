@@ -242,7 +242,10 @@ class FlowTest(Base):
         self.assertTrue(merged.ack(items[0]["id"]))
         settle(got["tg_inbox"])  # TGINTAKE1: the intake round saves the offset after the worker ack
         self.assertEqual(drain(merged), [])  # the client still offers update 5: below the stored offset
-        self.assertGreaterEqual(len([c for c in made[0].calls if c[0] == "getUpdates"]), 2)  # TGINTAKE1: rounds poll
+        tg = got["tg_inbox"]
+        with tg._round_lock:  # no round in flight: one fetch per finished round (talk_tg_wire.py:242, :293)
+            self.assertEqual(len([c for c in made[0].calls if c[0] == "getUpdates"]), tg.rounds)  # TGINTAKE1: rounds poll
+            self.assertGreaterEqual(tg.rounds, 2)
         again, made = self.build(updates=[text(5, "merhaba")])  # a restart reads the stored offset
         self.assertEqual(drain(again["tg_inbox"]), [])
         self.assertEqual(made[0].calls[0][1]["offset"], 6)
