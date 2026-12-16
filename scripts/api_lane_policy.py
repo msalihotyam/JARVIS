@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 MODEL_SONNET, MODEL_OPUS, EFFORT = "sonnet", "opus", "high"
 PER_SLICE_CAP_MAX_USD = 20.0  # ON default until the 2026-12-03 review
-MAX_OVERFLOW_LANES = 1  # ON default until the 2026-12-03 review
+MAX_OVERFLOW_LANES = 4  # APIPAR1 hard ceiling (Salih 16 Dec 13:34); the configured max_lanes is 1..4
 SNAPSHOT_MAX_S = 14 * 86400  # APICREDIT3: a hand credit snapshot older than 14 days closes
 MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: mirror of conveyor_api.margin (a test proves it)
 MONTH_END_DAYS = 5  # the pre-EARLY_FROM month-end rule only
@@ -27,7 +27,7 @@ EARLY_FROM = date(2026, 12, 3)  # K28 (Salih, 2026-12-03): the month-end rule pu
 OPUS_DAYS = 3  # K28: opus only within 3 days of a December 2026 credit's expiry
 KEYS = frozenset({"subscription_blocked", "ready_slices", "envelope_remaining_usd", "per_slice_cap_usd",
                   "lanes_open", "running_cost_usd", "credits", "ledger_ok", "snapshot_age_s", "today",
-                  "today_spent_usd", "daily_target_usd"})
+                  "today_spent_usd", "daily_target_usd", "max_lanes"})
 CREDIT_KEYS = frozenset({"remaining_usd", "expires"})
 
 
@@ -231,6 +231,11 @@ def opus_ok(credits, today, margin):
 HOLD = "overflow lane already open"
 
 
+def max_lanes(v):
+    """APIPAR1: the configured lane count is an exact int 1..MAX_OVERFLOW_LANES; anything else (bool too) is 1."""
+    return v if type(v) is int and 1 <= v <= MAX_OVERFLOW_LANES else 1
+
+
 def decide(state):
     """Unknown input = CLOSED while no overflow lane runs; once lanes_open is anything but exact int 0
     (a lane runs, or the count is unreadable) every unknown/clock-backwards/error result is STOP."""
@@ -290,8 +295,9 @@ def _decide(st):
     usable -= margin(usable)
     if cost >= cap:  # spend at the cap never (re)opens, whatever the lane count says
         return stop("per-slice cap reached")
-    if lanes > 0:  # an overflow lane is running: only STOP or hold
-        if lanes > MAX_OVERFLOW_LANES:
+    no = closed
+    if lanes > 0:  # an overflow lane is running: STOP, hold, or (APIPAR1, below max_lanes) one more OPEN
+        if lanes > MAX_OVERFLOW_LANES or lanes > max_lanes(st["max_lanes"]):  # max 1: identical to main
             return stop("too many overflow lanes")
         if env <= 0:
             return stop("envelope exhausted")
@@ -301,24 +307,26 @@ def _decide(st):
             return stop("credit snapshot older than 14 days")
         if spent >= 2 * target:  # K28: past 1x only blocks the next OPEN; the running slice finishes
             return stop("daily stop: 2x target")
-        return closed(HOLD)
+        if lanes >= max_lanes(st["max_lanes"]):
+            return closed(HOLD)
+        no = lambda _why: closed(HOLD)  # noqa: E731 - a closed open path must never STOP the running lanes
     if old:
-        return closed("credit snapshot older than 14 days")
+        return no("credit snapshot older than 14 days")
     if env < cap:
-        return closed("envelope below per-slice cap")
+        return no("envelope below per-slice cap")
     if usable < cap:
-        return closed("credit below per-slice cap")
+        return no("credit below per-slice cap")
     ready = [s for s in slices if eligible(s) and type(s.get("id")) is str and ID_RE.fullmatch(s["id"])]
     if not ready:
-        return closed("no eligible slice")
+        return no("no eligible slice")
     ready.sort(key=lambda s: not is_api_first(s))  # APIFIRST1: api_first first; sort is stable
     late = early_window(credits, today, cap) if today >= EARLY_FROM else month_end(credits, today, cap)
     if quota == "unknown":
-        return closed("quota line unknown")
+        return no("quota line unknown")
     if quota == "no" and not late:
-        return closed("subscription running")
+        return no("subscription running")
     if not target > 0 or spent >= target:
-        return closed("daily target reached")
+        return no("daily target reached")
     s = ready[0]
     asks_opus = type(s.get("model")) is str and s["model"] == MODEL_OPUS
     model = MODEL_OPUS if asks_opus and opus_ok(credits, today, cap) else MODEL_SONNET

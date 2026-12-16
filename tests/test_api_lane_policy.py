@@ -33,7 +33,7 @@ def state(**kw):
           "per_slice_cap_usd": 20.0, "lanes_open": 0, "running_cost_usd": 0.0,
           "credits": [{"remaining_usd": 50.0, "expires": date(2027, 3, 1)}], "ledger_ok": True, "snapshot_age_s": 60,
           "today": TODAY,
-          "today_spent_usd": 0.0, "daily_target_usd": 30.0}
+          "today_spent_usd": 0.0, "daily_target_usd": 30.0, "max_lanes": 1}
     st.update(kw)
     return st
 
@@ -228,6 +228,8 @@ class UnknownInputTests(unittest.TestCase):  # N1
                 with self.subTest(key=key, v=v):
                     if (key == "ready_slices" and v == []) or (v == 1 and key.endswith(("_usd", "_s", "_open"))):
                         continue  # valid values; covered by the acceptance and truth-table tests
+                    if key == "max_lanes":
+                        continue  # APIPAR1: any bad value is read as 1 (ParallelLanesTests)
                     want = "STOP" if key == "lanes_open" else "CLOSED"  # CLREV F1: lane count unreadable
                     self.assertEqual(pol.decide(state(**{key: v})).kind, want)
         st = state()
@@ -733,6 +735,75 @@ class ApiOkOptOutTests(unittest.TestCase):  # STUCKFIX1 (ÖN K219): backlog key 
         for base in (dict(SLICE), dict(self.T2)):
             adversarial.each(self, hostile, lambda v, b=base: self.assertFalse(pol.eligible({**b, "api_ok": v})))
         self.assertEqual(pol.decide(state(ready_slices=[{**SLICE, "api_ok": False}])), pol.closed("no eligible slice"))
+
+
+class ParallelLanesTests(unittest.TestCase):  # APIPAR1: up to max_lanes (1..4) overflow lanes
+    GRID = [{}, {"envelope_remaining_usd": 0.0}, {"envelope_remaining_usd": 10.0}, {"credits": []},
+            {"today_spent_usd": 60.0}, {"today_spent_usd": 30.0}, {"running_cost_usd": 20.0},
+            {"ready_slices": []}, {"subscription_blocked": "no"}, {"subscription_blocked": "unknown"},
+            {"snapshot_age_s": pol.SNAPSHOT_MAX_S + 1}, {"ledger_ok": False}]
+
+    def test_ceiling_is_four(self):
+        self.assertEqual(pol.MAX_OVERFLOW_LANES, 4)
+        self.assertIn("max_lanes", pol.KEYS)
+
+    def test_max_one_default_rows_unchanged(self):  # every existing row runs at max 1 (state() default)
+        self.assertEqual(pol.decide(state()).kind, "OPEN")
+        self.assertEqual(pol.decide(state(lanes_open=1)), pol.closed(pol.HOLD))
+        self.assertEqual(pol.decide(state(lanes_open=2)), pol.stop("too many overflow lanes"))
+        self.assertEqual(pol.decide(state(lanes_open=1, ready_slices=[])), pol.closed(pol.HOLD))
+
+    def test_max_four_opens_up_to_three_holds_at_four_stops_at_five(self):
+        for n in (1, 2, 3):
+            with self.subTest(lanes=n):
+                self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n)), pol.Decision("OPEN", "", "sonnet", pol.EFFORT, "X1"))
+        self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=4)), pol.closed(pol.HOLD))
+        self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=5)), pol.stop("too many overflow lanes"))
+        self.assertEqual(pol.decide(state(max_lanes=2, lanes_open=2)), pol.closed(pol.HOLD))
+        self.assertEqual(pol.decide(state(max_lanes=2, lanes_open=3)), pol.stop("too many overflow lanes"))
+
+    def test_bad_max_lanes_is_one(self):
+        bad = ["4", True, False, 0, 5, -1, None, 2.0, IntSub(4), [4], {"n": 4}, *adversarial.HOSTILE_NUMBERS]
+
+        def check(v):
+            self.assertEqual(pol.max_lanes(v), 1)
+            for lanes in (0, 1, 2, 3):
+                for kw in self.GRID:
+                    self.assertEqual(pol.decide(state(max_lanes=v, lanes_open=lanes, **kw)),
+                                     pol.decide(state(max_lanes=1, lanes_open=lanes, **kw)), (lanes, kw))
+
+        adversarial.each(self, bad, check)
+        self.assertEqual([pol.max_lanes(v) for v in (1, 2, 3, 4)], [1, 2, 3, 4])
+
+    def test_stop_rules_still_stop_with_lanes_open(self):
+        for lanes in (1, 2, 3):
+            for kw, want in (({"envelope_remaining_usd": 0.0}, pol.stop("envelope exhausted")),
+                             ({"credits": []}, pol.stop("credit exhausted")),
+                             ({"today_spent_usd": 60.0}, pol.stop("daily stop: 2x target")),
+                             ({"running_cost_usd": 20.0}, pol.stop("per-slice cap reached")),
+                             ({"snapshot_age_s": pol.SNAPSHOT_MAX_S + 1}, pol.stop("credit snapshot older than 14 days")),
+                             ({"ledger_ok": False}, pol.stop("ledger unreadable"))):
+                with self.subTest(lanes=lanes, kw=kw):
+                    self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=lanes, **kw)), want)
+
+    def test_closed_open_path_holds_the_running_lanes(self):  # below max: a closed open path never STOPs them
+        for kw in ({"envelope_remaining_usd": 10.0}, {"credits": [{"remaining_usd": 15.0, "expires": date(2027, 3, 1)}]},
+                   {"ready_slices": []}, {"subscription_blocked": "no"}, {"subscription_blocked": "unknown"},
+                   {"today_spent_usd": 30.0}):
+            with self.subTest(kw=kw):
+                self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=2, **kw)), pol.closed(pol.HOLD))
+                self.assertEqual(pol.decide(state(max_lanes=4, **kw)).kind, "CLOSED")
+
+    def test_unknown_shape_closes_and_never_raises(self):
+        st = state(max_lanes=4, lanes_open=2)
+        del st["max_lanes"]
+        self.assertEqual(pol.decide(st).kind, "STOP")  # lanes open: the wrapper's CLOSED -> STOP
+        st = state(max_lanes=4)
+        del st["max_lanes"]
+        self.assertEqual(pol.decide(st).kind, "CLOSED")
+        self.assertEqual(pol.decide({**state(max_lanes=4), "extra": 1}).kind, "CLOSED")
+        adversarial.each(self, [None, [], "x"],  # no readable lane count: fail-closed STOP, as on main
+                         lambda v: self.assertIn(pol.decide(v).kind, ("CLOSED", "STOP")))
 
 
 if __name__ == "__main__":

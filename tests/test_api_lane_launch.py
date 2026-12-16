@@ -998,3 +998,106 @@ class TestApiFirstSealed(ApiLane):
                           [["git", "-C", "w", "rev-parse", "HEAD"], ["git", "worktree", "add", "-b", "x", "p"],
                            ([*conveyor.GIT_PIN, "-C", "w", "diff", "--name-only"], 60),
                            [r"C:\Program Files\Git\cmd\git.exe", "status"]])
+
+
+class ParallelLaunchTests(ApiLane):  # APIPAR1: up to max_lanes overflow children, one per slice id
+    def setUp(self):
+        super().setUp()
+        self.envelope()
+        self.procs = []
+
+    def spawn(self, argv, **kw):  # a fresh fake child per launch
+        self.spawned.append((argv, kw))
+        sess = f"sess-p{len(self.procs) + 1}".encode()  # real children are distinct sessions; the ledger books one row per session
+        self.procs.append(FakeProc([usage_line().replace(b"sess-1", sess)]))
+        self.procs[-1].pid = 5000 + len(self.procs)
+        return self.procs[-1]
+
+    def max_lanes(self, v):
+        self.switch({"enabled": True, "per_slice_cap_usd": 5.0, "max_lanes": v, "decided_by": "test",
+                     "at": "2026-12-09T00:00:00Z"})
+
+    def join(self, *names):
+        for n in names:
+            self.c.api_proc[n][2].join(timeout=5)
+
+    def test_two_lanes_launch_and_a_third_waits(self):
+        self.max_lanes(2)
+        self.assertTrue(self.launch(self.slice_("S1")))
+        self.assertTrue(self.launch(self.slice_("S2")))
+        self.assertFalse(self.launch(self.slice_("S3")))
+        self.join("S1", "S2")
+        self.assertEqual(len(self.spawned), 2)
+        self.assertEqual(sorted(self.c.api_proc), ["S1", "S2"])
+        self.assertEqual({self.lanes[n]["worker"] for n in ("S1", "S2")}, {"api"})
+        self.assertNotIn("S3", self.lanes)
+
+    def test_same_slice_is_never_launched_twice(self):
+        self.max_lanes(4)
+        self.assertTrue(self.launch(self.slice_("S1")))
+        self.assertFalse(self.launch(self.slice_("S1")))  # running on the api
+        self.join("S1")
+        self.c.api_pending["S2"] = 1.0  # an unbooked charge for S2: never relaunched
+        self.assertFalse(self.launch(self.slice_("S2")))
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_each_child_gets_the_key_in_its_own_env_only(self):
+        self.max_lanes(2)
+        before = dict(os.environ)
+        self.assertTrue(self.launch(self.slice_("S1")))
+        self.assertTrue(self.launch(self.slice_("S2")))
+        self.join("S1", "S2")
+        self.assertEqual(dict(os.environ), before)  # the conveyor's own env is untouched
+        (a1, k1), (a2, k2) = self.spawned
+        self.assertIsNot(k1["env"], k2["env"])
+        for argv, kw in self.spawned:
+            self.assertEqual(kw["env"][conveyor.METERED_VAR], KEY)
+            self.assertNotIn(MARK, " ".join(argv))
+        self.assertNotIn(MARK, self.disk_text())
+
+    def test_each_exit_books_its_own_ledger_row(self):
+        self.max_lanes(2)
+        self.assertTrue(self.launch(self.slice_("S1")))
+        self.assertTrue(self.launch(self.slice_("S2")))
+        self.join("S1", "S2")
+        self.c.api_track(self.lanes)  # both healthy at max: HOLD, nothing booked
+        self.assertEqual((self.ledger_rows(), [p.calls for p in self.procs]), ([], [[], []]))
+        for p in self.procs:
+            p.rc = 1
+        for _ in range(3):
+            self.c.api_track(self.lanes)
+        rows = self.ledger_rows()
+        self.assertEqual(sorted((r["purpose"], r["slice"]) for r in rows), [("overflow", "S1"), ("overflow", "S2")])
+        self.assertEqual(self.c.api_proc, {})
+
+    def test_cap_is_per_lane_not_the_sum(self):
+        self.max_lanes(2)
+        self.assertTrue(self.launch(self.slice_("S1")))
+        self.assertTrue(self.launch(self.slice_("S2")))
+        self.join("S1", "S2")
+        meters = [self.c.api_proc[n][1] for n in ("S1", "S2")]
+        with mock.patch.object(pol, "decide", wraps=pol.decide) as spy:
+            self.c.api_track(self.lanes)
+        self.assertEqual(sorted(c[0][0]["running_cost_usd"] for c in spy.call_args_list), sorted(m.usd() for m in meters))
+        self.assertEqual([p.calls for p in self.procs], [[], []])
+
+    def test_absent_or_bad_max_lanes_is_one_lane(self):
+        for i, v in enumerate((None, "2", True, 0, 5, 2.0, -1)):
+            with self.subTest(v=v):
+                if v is None:
+                    self.switch({"enabled": True, "per_slice_cap_usd": 5.0})
+                else:
+                    self.max_lanes(v)
+                self.assertTrue(self.launch(self.slice_(f"A{i}")))
+                self.assertFalse(self.launch(self.slice_(f"B{i}")))
+                self.join(f"A{i}")
+                self.c.api_proc.pop(f"A{i}")
+                self.lanes.pop(f"A{i}")
+
+    def test_oversized_or_non_utf8_switch_never_launches(self):  # CK09: byte level before JSON
+        for raw in (b"{" + b" " * conveyor.API_SWITCH_MAX + b'"enabled": true}', b'{"enabled": true, "x": "\xff"}'):
+            with self.subTest(n=len(raw)):
+                (self.base / "api_lane.json").write_bytes(raw)
+                self.assertIsNone(self.c.api_switch())
+                self.assertFalse(self.launch(self.slice_("S1")))
+        self.assertEqual(self.spawned, [])
