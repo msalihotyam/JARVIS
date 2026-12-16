@@ -114,12 +114,15 @@ _INLINE_MARKS = (
 )
 # Emoji are dropped from spoken runs only, after block classification on the original text.
 # ZWJ and tag characters are format (Cf) characters, so _clean already removed them.
-_EMOJI_CH = "\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u231A\u231B\u23E9-\u23FA"
-_EMOJI_CH_RE = re.compile(f"[{_EMOJI_CH}]")
+# Flat/natural/sharp (266D-266F) and dingbat circled digits (2776-2793) are text, spoken.
+_EMOJI_CH = ("\U0001F000-\U0001FAFF\u2600-\u266C\u2670-\u2775\u2794-\u27BF\u2B00-\u2BFF"
+             "\u231A\u231B\u23E9-\u23FA")
 _EMOJI_F3 = "\u25FD\u25FE\u25B6\u203C\u2049\u2139\u24C2\u2934\u2935\u3030\u303D\u3297\u3299"
+# Keycaps and <any base> FE0F go whole before the marks are stripped, so a "*" base is
+# not a mark first ("1*\uFE0F\u20E3 b", "x*\uFE0F y"); a cue placeholder (NUL) or a space is never a base.
+_SEQUENCE_RE = re.compile(r"[0-9#*]\uFE0F?\u20E3|[^\s\x00]\uFE0F")
 _EMOJI_RE = re.compile(
-    r"[0-9#*]\uFE0F?\u20E3"  # keycap, removed whole
-    rf"|(?:[{_EMOJI_CH}{_EMOJI_F3}](?!\uFE0E)|\uFE0F|(?<!\uFE0E)\u20E3)+"  # FE0E (text) stays text
+    rf"(?:[{_EMOJI_CH}{_EMOJI_F3}](?!\uFE0E)|\uFE0F|(?<!\uFE0E)\u20E3)+"  # FE0E (text) stays text
 )
 
 
@@ -133,7 +136,7 @@ def _clean(text: str) -> str:
         for ch in text
         if ch == "\n"
         or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn")
-        or _EMOJI_CH_RE.match(ch)  # an emoji newer than the Unicode data (Cn) still holds its place
+        or "\U0001FA70" <= ch <= "\U0001FAFF"  # a newer emoji (Cn in older Unicode data) holds its place
     )
 
 
@@ -232,6 +235,7 @@ def _inline(line: str) -> str:
     line = _HASH_RE.sub(_MARK.format("hash"), line)
     line = _WRAPPED_MARK_RE.sub(r"\1", line)
     line = _ESCAPE_RE.sub(r"\1", line)
+    line = _SEQUENCE_RE.sub(" ", line)
     for pattern, repl in _LINE_MARKS + _INLINE_MARKS:
         line = pattern.sub(repl, line)
     line = _EMOJI_RE.sub(" ", line)  # last: links, paths and marks were classified with the emoji in place

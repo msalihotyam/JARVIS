@@ -3,6 +3,7 @@ import io
 import random
 import sys
 import time
+import unicodedata
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -434,6 +435,9 @@ PARTY = "\U0001F389"
 FAMILY = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
 KEYCAP1 = "1\ufe0f\u20e3"
 F3_SYMBOLS = "\u25fd\u25fe\u25b6\u203c\u2049\u2139\u24c2\u2934\u2935\u3030\u303d\u3297\u3299"
+# The first code point of the newer-emoji block that the running Python does not know yet.
+NEW_EMOJI_CN = next((chr(c) for c in range(0x1FA70, 0x1FB00)
+                     if unicodedata.category(chr(c)) == "Cn"), None)
 # NOEMOJI2 acceptance item -> the test that pins it; the report cites this map.
 NOEMOJI2_ACCEPTANCE = {
     "CDX-NOEMOJI1 F1": "test_noemoji1_f1_leading_family_is_prose",
@@ -515,11 +519,14 @@ class NoEmoji2Tests(unittest.TestCase):
 
     def test_fix_f6_line_start_emoji_is_not_indent(self):
         self.assert_spoken(((PARTY + "    prose", "prose"),
-                            ("\U0001FAE9    prose", "prose"),  # unassigned (Cn) in the Unicode data
                             ("\ue000" + PARTY + "    prose", "prose"),
-                            (PARTY + "\ue000    prose", "prose"),  # CDX-NOEMOJI1FIX F6 repro order
-                            ("Giris\n\n\U0001FAE9\tAile burada", "Giris\nAile burada"),
-                            ("iyi\U0001FAE9oldu", "iyi oldu")))
+                            (PARTY + "\ue000    prose", "prose")))  # CDX-NOEMOJI1FIX F6 repro order
+        new = NEW_EMOJI_CN  # unassigned (Cn) in the Unicode data of the running Python
+        if new is None:
+            self.skipTest("no unassigned (Cn) code point in U+1FA70-U+1FAFF on this Python")
+        self.assert_spoken(((new + "    prose", "prose"),
+                            ("Giris\n\n" + new + "\tAile burada", "Giris\nAile burada"),
+                            ("iyi" + new + "oldu", "iyi oldu")))
 
     def test_fix_f7_nbsp_after_emoji(self):
         self.assert_spoken(((PARTY + "\xa0x", "x"),))
@@ -569,6 +576,74 @@ class NoEmoji2Tests(unittest.TestCase):
     def test_max_input_chars_still_enforced(self):
         self.assertEqual(prepare_speech({"text": PARTY * (MAX_INPUT_CHARS + 1)}).reason, "too_long")
         self.assert_empty((PARTY * MAX_INPUT_CHARS,))
+
+
+UNASSIGNED_OLD = "\U0001F02C"  # Cn inside 1F000-1FAFF but outside the newer-emoji block 1FA70-1FAFF
+
+
+class NoEmoji2PolTests(unittest.TestCase):
+    """CDX-NOEMOJI2-PS F1-F5: the MINOR findings of the NOEMOJI2 stack."""
+
+    def assert_spoken(self, rows):
+        each(self, rows, lambda row: self.assertEqual(say(row[0]).spoken, row[1]))
+
+    def test_f1_unassigned_outside_new_emoji_block_dropped(self):
+        self.assert_spoken(((UNASSIGNED_OLD + "~~~\nsecret()\n~~~", CUES["code"]),
+                            ("a" + UNASSIGNED_OLD + "b", "ab"),  # dropped like a control character
+                            ("x\u2b74 y", "x y")))  # Cn inside 2B00-2BFF
+        each(self, (UNASSIGNED_OLD + " x", "\u0378 x", "\U000E0080 x"),
+             lambda text: self.assertEqual(talk_say._clean(text), " x"))
+        if NEW_EMOJI_CN is not None:  # the newer-emoji block keeps its place (test_fix_f6 skips otherwise)
+            self.assertEqual(talk_say._clean(NEW_EMOJI_CN + " x"), NEW_EMOJI_CN + " x")
+
+    def test_f5_no_unassigned_character_reaches_speech(self):
+        def check(text):
+            spoken = say(text).spoken
+            self.assertNotIn("Cn", {unicodedata.category(ch) for ch in spoken}, ascii(spoken))
+            self.assertTrue(spoken.endswith("x"), ascii(spoken))
+        each(self, (UNASSIGNED_OLD + "\ufe0e x", UNASSIGNED_OLD + "\ufe0f x", UNASSIGNED_OLD + " x"), check)
+
+    def test_f2_sharp_flat_natural_and_circled_digits_spoken(self):
+        kept = [chr(c) for c in (*range(0x266D, 0x2670), *range(0x2776, 0x2794))]
+        self.assert_spoken([(f"a {ch} b", f"a {ch} b") for ch in kept])
+        self.assert_spoken((("C\u266f minor \u2713 ok \u2776", "C\u266f minor ok \u2776"),))
+        # Neighbours and the check mark stay dropped (Salih: marks are not read).
+        self.assert_spoken([(f"a {ch} b", "a b") for ch in "\u2713\u2714\u266c\u2670\u2775\u2794\u2600"])
+
+    def test_f3_presentation_sequence_removed_with_its_base(self):
+        self.assert_spoken([(f"a {base}\ufe0f b", "a b") for base in "\u2194\u00a9\u25c0\u00ae\u2122"])
+        self.assert_spoken((("x*\ufe0f y", "x y"),  # "*" FE0F is a sequence: the word before it stays
+                            ("Çok\u2194\ufe0fgüzel", "Çok güzel")))
+        # A base without FE0F is untouched; FE0E (text presentation) keeps its base.
+        self.assert_spoken((("a \u2194 \u00a9 \u25c0 b", "a \u2194 \u00a9 \u25c0 b"),
+                            ("a \u2194\ufe0e \u00a9\ufe0e b", "a \u2194\ufe0e \u00a9\ufe0e b")))
+        # A classified span before FE0F keeps its cue whole (the placeholder is never a base).
+        self.assert_spoken((("Bak `x`\ufe0f son", "Bak " + CUES["code"] + " son"),
+                            ("Dosya core.py\ufe0f son", "Dosya " + CUES["path"] + " son"),
+                            ("Commit a910ffb\ufe0f geldi", "Commit " + CUES["hash"] + " geldi")))
+
+    def test_f4_keycap_removed_before_inline_marks(self):
+        self.assert_spoken((("1*\ufe0f\u20e3 b", "1 b"),
+                            ("1~\u20e3 b", "1 b"),  # a keycap formed by the mark strip loses no digit
+                            ("**kalın***\u20e3 x", "kalın x"),
+                            ("9\ufe0e\u20e3 c", "9\ufe0e\u20e3 c")))
+        # Links and paths are still classified on the original text, keycaps in place.
+        self.assert_spoken((("[a 1\ufe0f\u20e3](https://x.test/gizli) son", "a " + CUES["url"] + " son"),
+                            ("C:\\dev\\1\ufe0f\u20e3\\gizli.py son", CUES["path"] + " son")))
+
+    def test_emoji_only_answer_is_still_refused_empty(self):
+        each(self, (UNASSIGNED_OLD, "\u2194\ufe0f", "\u00a9\ufe0f \u2713", "*\ufe0f\u20e3",
+                    "1\ufe0f\u20e3" + UNASSIGNED_OLD),
+             lambda text: self.assertEqual(prepare_speech({"text": text}), talk_say._refuse("empty")))
+
+    def test_prepare_speech_never_raises_on_the_new_rules(self):
+        pieces = ("\ufe0f", "\ufe0e", "\u20e3", "*", "~", "`", "1", "\u2194", UNASSIGNED_OLD, "\u266f",
+                  "\u2776", "\x00", " ", "\n", "```", "[a](b)", "core.py")
+        rng = random.Random(2052)
+        texts = ["".join(rng.choice(pieces) for _ in range(rng.randrange(1, 40))) for _ in range(300)]
+        texts += [p * 5000 for p in ("\u2194\ufe0f", "*\ufe0f\u20e3", UNASSIGNED_OLD + "\ufe0e")]
+        each(self, texts, lambda text: self.assertIsInstance(prepare_speech({"text": text}),
+                                                             (Speech, Refusal)))
 
 
 class PurityTests(unittest.TestCase):
