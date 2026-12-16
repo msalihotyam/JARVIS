@@ -72,16 +72,29 @@ class _QtSink:
 
     def __init__(self, sink, buffer, audio):
         self._sink, self._buffer, self._audio, self._slot = sink, buffer, audio, None
+        self._on_state = None
 
     def start(self, on_state):
-        self._slot = lambda state: on_state(self._word(state))
+        # A zero-parameter slot: PySide6 then never converts the QAudio::State argument (TypeError otherwise).
+        self._on_state, self._slot = on_state, self._changed
         self._sink.stateChanged.connect(self._slot)
         self._sink.start(self._buffer)
 
+    def _changed(self):
+        self._on_state(self._now())
+
+    def _now(self):
+        try:
+            return self._word(self._sink.state())
+        except Exception:
+            return "error"
+
     def _word(self, state):
-        if state == self._audio.State.IdleState:
+        # By name: state() returns QtAudio enums, which never compare equal to the QAudio ones.
+        if state.name == self._audio.State.IdleState.name:
             return "idle"
-        if state == self._audio.State.StoppedState and self._sink.error() != self._audio.Error.NoError:
+        if state.name == self._audio.State.StoppedState.name and \
+                self._sink.error().name != self._audio.Error.NoError.name:
             return "error"
         return "active"
 

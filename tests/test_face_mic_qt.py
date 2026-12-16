@@ -1,4 +1,5 @@
 import ast
+import inspect
 import os
 import sys
 import tempfile
@@ -30,8 +31,9 @@ class FakeSignal:
         self.slots.remove(slot)
 
     def emit(self, *args):
-        for slot in list(self.slots):
-            slot(*args)
+        for slot in list(self.slots):  # like Qt: a slot taking fewer parameters gets the leading args only
+            params = inspect.signature(slot).parameters.values()
+            slot(*(args if any(p.kind is p.VAR_POSITIONAL for p in params) else args[:len(params)]))
 
 
 class FakeIO:
@@ -141,6 +143,35 @@ class QtSourceTests(unittest.TestCase):
         self.assertEqual((audio.io.readyRead.slots, audio.stateChanged.slots), ([], []))
         audio.push(b"cd")  # a late chunk after release goes nowhere
         self.assertEqual(self.chunks, [b"ab"])
+
+    def test_state_slot_takes_no_argument_and_reads_the_error_itself(self):  # QAUDIOSLOT1 (a)
+        def boom():
+            raise RuntimeError("backend gone")
+        for error, expected in (("NoError", []), ("IOError", [Refused("device_error")]), (boom, [Refused("device_error")])):
+            with self.subTest(error=error):
+                self.errors.clear()
+                harness = Harness()
+                self.started(harness)
+                audio = harness.audios[0]
+                (slot,) = audio.stateChanged.slots
+                self.assertEqual(list(inspect.signature(slot).parameters), [])  # PySide never converts QAudio::State
+                if callable(error):
+                    audio.error = error  # error() raising is unhealthy
+                else:
+                    audio.error_name = error
+                slot()
+                self.assertEqual(self.errors, expected)
+                self.assertEqual(audio.stopped, len(expected))
+
+    def test_late_state_change_after_stop_changes_nothing(self):  # QAUDIOSLOT1 (c)
+        source, _ = self.started()
+        audio = self.harness.audios[0]
+        (slot,) = audio.stateChanged.slots
+        source.stop()
+        audio.error_name = "IOError"
+        slot()
+        audio.push(b"late")
+        self.assertEqual((self.chunks, self.errors, audio.stopped), ([], [], 1))
 
     def test_feed_raising_releases_the_device(self):
         source = QtSource(self.harness.factory)
@@ -271,6 +302,30 @@ class OffThreadStopTests(unittest.TestCase):
         self.assertEqual(self.connected(audio), (0, 0))
         audio.push(b"x")
         self.assertEqual((self.chunks, self.errors), ([], []))
+
+    def test_real_audio_objects_deliver_state_changed_to_a_zero_parameter_callable(self):  # QAUDIOSLOT1 (b)
+        # Constructed only, never started (no audio is recorded or played); a missing device still constructs.
+        from PySide6.QtMultimedia import QAudio, QAudioSink, QAudioSource, QMediaDevices
+
+        from jarvis.face import speak_out_qt
+
+        for cls, device in ((QAudioSink, QMediaDevices.defaultAudioOutput()),
+                            (QAudioSource, QMediaDevices.defaultAudioInput())):
+            with self.subTest(cls=cls.__name__):
+                audio, calls = cls(device.preferredFormat()), []
+
+                def slot():
+                    calls.append("called")
+                audio.stateChanged.connect(slot)  # no TypeError
+                audio.stateChanged.emit(QAudio.State.IdleState)
+                self.pump()
+                self.assertEqual(calls, ["called"])
+                audio.stateChanged.disconnect(slot)
+                if cls is QAudioSink:  # state() returns QtAudio enums, the factory passes QAudio: match by name
+                    sink, real = speak_out_qt._QtSink(audio, None, QAudio), type(audio.state())
+                    self.assertEqual(sink._now(), "active")  # stopped, NoError
+                    self.assertEqual(sink._word(real.IdleState), "idle")
+                shiboken6.delete(audio)
 
     def test_deleted_object_is_not_released_and_stop_does_not_raise(self):
         for on_thread in (True, False):
