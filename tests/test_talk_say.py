@@ -590,7 +590,7 @@ class NoEmoji2PolTests(unittest.TestCase):
     def test_f1_unassigned_outside_new_emoji_block_dropped(self):
         self.assert_spoken(((UNASSIGNED_OLD + "~~~\nsecret()\n~~~", CUES["code"]),
                             ("a" + UNASSIGNED_OLD + "b", "ab"),  # dropped like a control character
-                            ("x\u2b74 y", "x y")))  # Cn inside 2B00-2BFF
+                            ("x\u2b74y", "xy")))  # Cn inside 2B00-2BFF: an emoji would leave a space
         each(self, (UNASSIGNED_OLD + " x", "\u0378 x", "\U000E0080 x"),
              lambda text: self.assertEqual(talk_say._clean(text), " x"))
         if NEW_EMOJI_CN is not None:  # the newer-emoji block keeps its place (test_fix_f6 skips otherwise)
@@ -644,6 +644,37 @@ class NoEmoji2PolTests(unittest.TestCase):
         texts += [p * 5000 for p in ("\u2194\ufe0f", "*\ufe0f\u20e3", UNASSIGNED_OLD + "\ufe0e")]
         each(self, texts, lambda text: self.assertIsInstance(prepare_speech({"text": text}),
                                                              (Speech, Refusal)))
+
+
+class NoEmoji2Pol2Tests(unittest.TestCase):
+    """CDX-NOEMOJI2POL F1, F2, F4: a FE0F never eats text that is not its own base."""
+
+    def assert_spoken(self, rows):
+        each(self, rows, lambda row: self.assertEqual(say(row[0]).spoken, row[1]))
+
+    def test_f1_fe0f_after_dropped_unassigned_eats_no_text(self):
+        self.assert_spoken((("a\U0001F02C️ b", "a b"), ("a͸️ b", "a b")))
+
+    def test_f1_fe0f_after_dropped_control_eats_no_text(self):
+        self.assert_spoken((("a\x01️ b", "a b"), ("a​️ b", "a b"), ("a\x01️️ b", "a b")))
+
+    def test_f2_fe0f_at_link_label_start_keeps_text_before(self):
+        self.assert_spoken((("x[️](https://x.test)", "x " + CUES["url"]),
+                            ("x[️ad](https://x.test) son", "xad " + CUES["url"] + " son")))
+
+    def test_f2_fe0f_at_image_alt_start_keeps_text_before(self):
+        self.assert_spoken((("x![️](https://x.test/a.png)", "x " + CUES["url"]),))
+
+    def test_f4_cn_row_only_the_drop_rule_decides(self):
+        self.assertEqual(unicodedata.category("⭴"), "Cn")
+        self.assert_spoken((("x⭴y", "xy"),))  # kept as an emoji it would become a space: "x y"
+
+    def test_real_emoji_keycap_and_text_presentation_unchanged(self):
+        self.assert_spoken((("a ❤️ b", "a b"),
+                            ("a\x01❤️ b", "a b"),  # a dropped char before the base: base still goes whole
+                            ("a 1️⃣ b", "a b"),
+                            ("a ❤︎ b", "a ❤︎ b"),
+                            ("x*️ y", "x y")))
 
 
 class PurityTests(unittest.TestCase):

@@ -131,13 +131,18 @@ def _clean(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace(" ", "\n").replace(" ", "\n").replace("\t", "    ")  # a tab indent is a code indent
-    return "".join(
-        ch
-        for ch in text
-        if ch == "\n"
-        or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn")
-        or "\U0001FA70" <= ch <= "\U0001FAFF"  # a newer emoji (Cn in older Unicode data) holds its place
-    )
+    out: list[str] = []
+    dropped = False
+    for ch in text:
+        # A FE0F after a dropped char goes with it, so the char before that never becomes its base.
+        dropped = (dropped and ch == "️") or not (
+            ch == "\n"
+            or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn")
+            or "\U0001FA70" <= ch <= "\U0001FAFF"  # a newer emoji (Cn in older Unicode data) holds its place
+        )
+        if not dropped:
+            out.append(ch)
+    return "".join(out)
 
 
 def _blocks(lines: list[str]) -> tuple[list[str], bool]:
@@ -226,9 +231,14 @@ def _paragraph_spans(blocks: list[str]) -> list[str]:
     return out[:-1]
 
 
+def _label(m: re.Match) -> str:
+    """Label or alt text spoken, target not; a leading FE0F would take the text before the label as its base."""
+    return m.group(1).lstrip("️") + " " + _MARK.format("url")
+
+
 def _inline(line: str) -> str:
-    line = _IMAGE_RE.sub(r"\1 " + _MARK.format("url"), line)  # alt text spoken, target not
-    line = _LINK_RE.sub(r"\1 " + _MARK.format("url"), line)  # label spoken, target not
+    line = _IMAGE_RE.sub(_label, line)
+    line = _LINK_RE.sub(_label, line)
     line = _URL_RE.sub(_MARK.format("url"), line)
     line = _HTML_TAG_RE.sub(_tag, line)  # before paths, or "</b>" reads as a path
     line = _PATH_RE.sub(_MARK.format("path"), line)
