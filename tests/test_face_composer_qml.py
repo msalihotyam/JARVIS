@@ -132,13 +132,14 @@ class FakeFace(QObject):
     phoneReadyChanged = Signal()
     speechAvailableChanged = Signal()
     speakingChanged = Signal()
+    fileAttachAvailableChanged = Signal()
 
     def __init__(self, reduced: bool = False, **values) -> None:
         super().__init__()
         self.values = {"tokens": make_tokens(reduced), "composer": make_composer(), "link": "ok",
                        "talkAvailable": True, "attachAvailable": True, "levels": [],
                        "draftChips": [], "shotBusy": False, "phoneReady": False,
-                       "speechAvailable": True, "speaking": False}
+                       "speechAvailable": True, "speaking": False, "fileAttachAvailable": False}
         self.values.update(values)
         self.calls: list[tuple] = []
 
@@ -159,6 +160,8 @@ class FakeFace(QObject):
     phoneReady = Property(bool, lambda s: s.values["phoneReady"], notify=phoneReadyChanged)
     speechAvailable = Property(bool, lambda s: s.values["speechAvailable"], notify=speechAvailableChanged)
     speaking = Property(bool, lambda s: s.values["speaking"], notify=speakingChanged)
+    fileAttachAvailable = Property(bool, lambda s: s.values["fileAttachAvailable"],   # FILEATT1FIX
+                                   notify=fileAttachAvailableChanged)
 
     @Slot()
     def stopSpeaking(self) -> None:
@@ -376,7 +379,7 @@ _BANNED = re.compile(r'Clipboard|clipboard|grabWindow|grabToImage|FileDialog|Fol
                      r'QtWebSockets|WebSocket|https?://|jarvis\.db|import\s+"\.\./|bridge\.')
 COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections",
                    "caret", "splitNote", "dictStep"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert; FACESENDSPLIT1B
-FACE_NAMES = {"draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
+FACE_NAMES = {"fileAttachAvailable", "draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor",   # FACEVIEWDICT1FIX: dict notice + caret
               "speechAvailable", "speaking", "stopSpeaking",  # FACESPEAKBIND1B: selector gate + Sustur

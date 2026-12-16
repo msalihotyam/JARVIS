@@ -8,7 +8,7 @@ Item {
     id: bar
     objectName: "composer"                                          // FACECILA11B: tests read motionMs here
     property string variant: "window"                               // window | full | mini
-    signal attachRequested()                                        // the QML contract has no attach slot yet
+    signal attachRequested()                                        // FILEATT1: "Dosya ekle"; the window opens the file picker
     readonly property var t: face.tokens
     readonly property var c: face.composer
     readonly property string phase: typeof c.state === "string" ? c.state : ""
@@ -500,14 +500,15 @@ Item {
                                 }
                                 onActivated: attachMenu.shown = !attachMenu.shown
                                 onEnabledChanged: if (!enabled) attachMenu.shown = false
-                                Rectangle {                                 // a plain menu, no Popup; one item, "Dosya ekle" is not drawn (K41)
+                                Rectangle {                                 // a plain menu, no Popup; "Dosya ekle" is drawn only when the host can read files (K41)
                                     id: attachMenu
                                     objectName: "attachMenu"
                                     property bool shown: false
                                     function pick() { if (!visible) return; shown = false; face.attachScreenshot() }
+                                    function pickFile() { if (!visible || !attachFile.visible) return; shown = false; bar.attachRequested() }
                                     visible: shown && attachBtn.enabled
                                     width: bar.t.size_attach_menu_w
-                                    height: attachShot.height + 2 * bar.t.space_6
+                                    height: attachShot.height + (face.fileAttachAvailable === true ? attachFile.height : 0) + 2 * bar.t.space_6
                                     parent: bar                                             // out of the clipped field: drawn and clicked over every later item
                                     z: 2
                                     x: shown ? attachBtn.mapToItem(bar, 0, 0).x : 0
@@ -540,6 +541,33 @@ Item {
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: attachMenu.pick()
+                                        }
+                                    }
+                                    Item {                                                  // FILEATT1: the window opens the file picker
+                                        id: attachFile
+                                        objectName: "attachFile"
+                                        visible: face.fileAttachAvailable === true
+                                        y: attachShot.y + attachShot.height
+                                        width: parent.width
+                                        height: bar.hit
+                                        Accessible.role: Accessible.MenuItem
+                                        Accessible.name: "Dosya ekle"
+                                        Accessible.onPressAction: attachMenu.pickFile()
+                                        Text {
+                                            x: bar.t.space_12
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "Dosya ekle"
+                                            textFormat: Text.PlainText
+                                            color: fileArea.containsMouse ? bar.t.color_text1 : bar.t.color_text2
+                                            Behavior on color { ColorAnimation { objectName: "attachFileMotion"; duration: bar.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: bar.motionCurve } }
+                                            font.pixelSize: bar.t.type_control_size
+                                        }
+                                        MouseArea {
+                                            id: fileArea
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: attachMenu.pickFile()
                                         }
                                     }
                                 }

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_file_attach.FileAttachReaderTests": 1.2,
+    "tests.test_face_file_attach.SendBlobTests": 0.2,
+    "tests.test_face_view_attach.FileAttachGateTest": 0.6,
+    "tests.test_face_view_attach.FileAttachSlotTest": 0.5
+  }
+}

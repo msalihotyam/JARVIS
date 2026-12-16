@@ -261,14 +261,14 @@ class FakeWindow:
 
 
 class PublicSurfaceTests(unittest.TestCase):
-    """FACESHOTCAP1FIX: no public name raises; the helpers are private and run only inside take()'s guard."""
+    """FACESHOTCAP1FIX: no public name raises; helpers private; FILEATT1 adds send_blob (shell.py imports it)."""
 
     HOSTILE = (None, "x", b"x", 7, -1, 0, 10**400, float("nan"), True, object(), ["x"], {"x": 1})
 
     def test_public_surface_is_exact(self):
         public = {n for n, v in vars(sa).items() if not n.startswith("_") and callable(v) and getattr(
             v, "__module__", "") == sa.__name__}
-        self.assertEqual(public, {"Done", "Refused", "ShotAttach", "screen_of"})
+        self.assertEqual(public, {"Done", "Refused", "ShotAttach", "screen_of", "send_blob"})
         for gone in ("settle_once", "shrink", "encode", "file_name"):
             self.assertFalse(hasattr(sa, gone), gone)
 

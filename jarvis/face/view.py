@@ -317,6 +317,7 @@ class FaceView(QObject):
     _serviceDone = Signal(str)  # worker -> Qt thread (queued): "" once the service answers, else the failure text
     draftChipsChanged = Signal()
     attachAvailableChanged = Signal()
+    fileAttachAvailableChanged = Signal()  # FILEATT1
     phoneReadyChanged = Signal()
     foldedChanged = Signal()  # FACECILA4C
     _folded = 0  # FACECILA4C: rows above the paged window
@@ -381,6 +382,7 @@ class FaceView(QObject):
         self._draft_chips, self._phone_ready = [], False  # the last good ViewModel's, as QML maps / identity True
         self._dict_ok = True  # DICTAVAIL1: the last good ViewModel's dictation_available; only identity False is off
         self._attach_ok = False  # attachAvailable; _update_attach owns it
+        self._file_attacher, self._file_ok, self._file_busy = None, False, False  # FILEATT1: fileAttachAvailable
         self._speech_ok = self._speaking = False  # FACESPEAKBIND1A2: speechAvailable / speaking
         self._speak_job, self._speak_fed = None, 0
         self._await_turn, self._answer_id, self._await_anchor = None, "", None  # FACECILA4D K74: the turn this device last sent, its reply row
@@ -533,6 +535,14 @@ class FaceView(QObject):
         if ok != self._attach_ok:
             self._attach_ok = ok
             self.attachAvailableChanged.emit()
+        # FILEATT1: the same link / ViewModel / cap rule, a shell reader, an uploading service, and local or loopback
+        file_ok = (callable(self._file_attacher) and type(self._mode) is str and self._mode in ("local", "remote")
+                   and self._link == "ok" and type(self._vm) is port.ViewModel and len(self._draft_chips) < DRAFT_CAP
+                   and self._export_local() is True and callable(getattr(self._service, "upload", None))
+                   and callable(getattr(self._service, "send", None)))
+        if file_ok != self._file_ok:
+            self._file_ok = file_ok
+            self.fileAttachAvailableChanged.emit()
 
     def _update_panes(self):
         """board/remaining/topics from the last good ViewModel and this object's clock; never calls the service.
@@ -1352,6 +1362,37 @@ class FaceView(QObject):
             result = writer(link.toLocalFile(), text)
             if result != "kaydedildi":
                 return self._refuse(result if type(result) is str and result else "export_write_failed").reason
+            return result
+        except Exception:
+            return self._refuse("internal").reason
+
+    # FILEATT1: "Dosya ekle" - the local window's open dialog hands one file:// URL; the shell's reader checks the
+    # path, reads at most the blob cap and uploads it as a draft chip. The remote (Nitro) window never reads disk.
+    def setFileAttacher(self, attacher):
+        """The shell's reader (path, service) -> "eklendi" or a reason; anything else keeps file attach off."""
+        self._file_attacher = attacher if callable(attacher) else None
+        self._update_attach()
+
+    fileAttachAvailable = Property(bool, lambda self: self._file_ok, notify=fileAttachAvailableChanged)
+
+    @Slot(str, result=str)
+    def attachFile(self, url):
+        """The open dialog's accepted file:// URL; "eklendi" or the refusal reason. One attach at a time."""
+        try:
+            if not self._file_ok:
+                return self._refuse("not_available").reason
+            if self._file_busy or self._shot_busy:
+                return self._refuse("busy").reason
+            link = QUrl(url) if type(url) is str and url else QUrl()
+            if not link.isValid() or not link.isLocalFile() or not link.toLocalFile():   # FILEATT1FIX: bare file://
+                return self._refuse("file_not_local").reason
+            self._file_busy = True
+            try:
+                result = self._file_attacher(link.toLocalFile(), self._service)
+            finally:
+                self._file_busy = False
+            if result != "eklendi":
+                return self._refuse(result if type(result) is str and result else "file_attach_failed").reason
             return result
         except Exception:
             return self._refuse("internal").reason
