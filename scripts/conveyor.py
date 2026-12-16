@@ -3514,6 +3514,9 @@ class Conveyor:
         state = self.api_state(lanes, ready, sw.get("per_slice_cap_usd"))
         if state is None:
             return False
+        state["lanes_open"] = max(state["lanes_open"], len(live))  # APIPAR1FIX: a live child reserves its cap
+        if type(state["today_spent_usd"]) in (int, float):
+            state["today_spent_usd"] += sum(self.api_costs())  # APIPAR1FIX: unbooked live spend, as api_track
         d = api_lane_policy.decide(state)
         s = next((x for x in ready if x.get("id") == d.slice_id), None)
         why = (d.reason if d.kind != "OPEN" else "slice not ready" if s is None
