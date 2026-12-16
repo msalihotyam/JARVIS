@@ -9,6 +9,7 @@ from pathlib import Path
 
 from jarvis import talk_say
 from jarvis.talk_say import CUES, MAX_INPUT_CHARS, SPOKEN_CAP, Refusal, Speech, prepare_speech
+from tests.adversarial import each
 
 
 def say(text):
@@ -427,6 +428,95 @@ class ReviewFix3Tests(unittest.TestCase):
 
     def test_cap_prefers_sentence_end_over_midword_cut(self):
         self.assert_said((("A. " + "b" * (SPOKEN_CAP - 2), "A."),), (talk_say.REST,), rest=True)
+
+
+PARTY = "\U0001F389"
+FAMILY = "\U0001F468‍\U0001F469‍\U0001F467"
+KEYCAP1 = "1️⃣"
+F3_SYMBOLS = "◽◾▶‼⁉ℹⓂ⤴⤵〰〽㊗㊙"
+
+
+class NoEmoji2Tests(unittest.TestCase):
+    """Emoji are never spoken; block structure is classified on the original text."""
+
+    def assert_spoken(self, rows):
+        each(self, rows, lambda row: self.assertEqual(say(row[0]).spoken, row[1]))
+
+    def assert_empty(self, texts):
+        each(self, texts, lambda text: self.assertEqual(prepare_speech({"text": text}),
+                                                       prepare_speech({"text": "   "})))
+
+    def test_noemoji1_f1_leading_family_is_prose(self):
+        self.assert_spoken(((FAMILY + " Aile burada", "Aile burada"),
+                            ("Giris\n\n" + FAMILY + " Aile burada", "Giris\nAile burada")))
+
+    def test_noemoji1_f2_keycap_removed_whole(self):
+        self.assert_empty((KEYCAP1,))
+        self.assert_spoken(((KEYCAP1 + " Birinci adım", "Birinci adım"),
+                            ("#️⃣ a *️⃣ b *⃣ c", "a b c"),
+                            ("Adım 2️⃣ tamam", "Adım tamam")))
+
+    def test_noemoji1_f3_symbols_alone_or_with_vs16(self):
+        self.assert_spoken((("◽ x ▶️ ‼️ y", "x y"),))
+        self.assert_spoken([(f"a {ch} b", "a b") for ch in F3_SYMBOLS])
+        self.assert_spoken([(f"a {ch}️ b", "a b") for ch in F3_SYMBOLS])
+        self.assert_empty((F3_SYMBOLS,))
+
+    def test_fix_f1_f5_emoji_only_line_separates_blocks(self):
+        code = CUES["code"]
+        self.assert_spoken((("> intro\n" + PARTY + "\n>     secret()", "intro\n" + code),  # F1
+                            (PARTY + "> intro\n>     secret()", "> intro\n" + code),  # F2
+                            ("    code()\n" + PARTY + "\n    prose", code + "\nprose"),  # F3
+                            (KEYCAP1 + "\n    devam", "devam"),  # F4
+                            ("| a | b |\n" + PARTY + "\nx | y", CUES["table"] + "\nx y")))  # F5
+
+    def test_fix_f6_f7_line_start_emoji_is_not_indent(self):
+        self.assert_spoken(((PARTY + "    prose", "prose"),
+                            ("\U0001FAE9    prose", "prose"),  # unassigned (Cn) in the Unicode data
+                            ("" + PARTY + "    prose", "prose"),
+                            ("Giris\n\n\U0001FAE9\tAile burada", "Giris\nAile burada"),
+                            ("iyi\U0001FAE9oldu", "iyi oldu"),
+                            (PARTY + " x", "x")))  # F7
+
+    def test_fix_f8_fe0e_keycap_is_text(self):
+        self.assert_spoken((("9︎⃣ c", "9︎⃣ c"),
+                            ("☀︎ güneş ▶︎ oynat",
+                             "☀︎ güneş ▶︎ oynat")))
+
+    def test_fix_f9_control_dropped_before_keycap(self):
+        self.assert_spoken((("A1\x00⃣B", "A B"),))
+
+    def test_fix_f10_clean_keeps_emoji_and_indent(self):
+        each(self, (PARTY + "  iki", "x\n\n  iki", "x\n\n  " + PARTY + " iki", PARTY + " x"),
+             lambda text: self.assertEqual(talk_say._clean(text), text))
+
+    def test_emoji_only_input_is_empty(self):
+        self.assert_empty((PARTY, PARTY * 3, FAMILY, KEYCAP1 + " " + PARTY + "\n\n" + F3_SYMBOLS,
+                           "\U0001F44D\U0001F3FD❤️"))
+
+    def test_zwj_skin_tone_vs16_in_prose(self):
+        self.assert_spoken((("Aile " + FAMILY + "‍\U0001F466 burada", "Aile burada"),
+                            ("Tamam \U0001F44D\U0001F3FD dedi", "Tamam dedi"),
+                            ("Çok ❤️ güzel", "Çok güzel"),
+                            ("Merhaba" + PARTY + "dünya", "Merhaba dünya")))
+
+    def test_symbols_and_turkish_letters_kept(self):
+        kept = "Fiyat 25₺, 30°, %50 © çğıöşü ÇĞİÖŞÜ"
+        self.assert_spoken(((kept, kept), (kept + " " + PARTY, kept)))
+
+    def test_emoji_in_code_as_on_main(self):
+        code = CUES["code"]
+        self.assert_spoken((("Bak:\n```\nprint('" + PARTY + "')\n```\nSon.", "Bak:\n" + code),
+                            ("Kod `x" + PARTY + "` burada", "Kod " + code + " burada"),
+                            ("Kod `" + PARTY + "` burada", "Kod " + code + " burada"),
+                            ("Giris\n\n    a = '" + PARTY + "'\n\nSon.", "Giris\n" + code + "\nSon.")))
+
+    def test_link_classified_with_emoji_in_place(self):
+        self.assert_spoken((("https://a.test" + PARTY + "gizli son", CUES["url"] + " son"),))
+
+    def test_max_input_chars_still_enforced(self):
+        self.assertEqual(prepare_speech({"text": PARTY * (MAX_INPUT_CHARS + 1)}).reason, "too_long")
+        self.assert_empty((PARTY * MAX_INPUT_CHARS,))
 
 
 class PurityTests(unittest.TestCase):
