@@ -14,3 +14,5 @@ Bloğun tamamı en çok 8 KiB olur. Bilinmeyen ya da eksik anahtar, NaN veya Inf
 ```chart
 {"type": "bar", "title": "Aylık satış", "labels": ["Oca", "Şub", "Mar"], "series": [{"name": "2026", "values": [12, 15.5, 9]}]}
 ```
+
+- Emoji kullanma; vurgu gerekiyorsa düz metin kullan.

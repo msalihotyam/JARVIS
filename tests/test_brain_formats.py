@@ -53,7 +53,8 @@ class FormatsFileTest(unittest.TestCase):
         text = formats_text()
         each(self, ('"type"', '"title"', '"labels"', '"series"', '"name"', '"values"', '"bar"', '"line"',
                     "80 karakter", "en çok 50", "40 karakter", "1 ile 4", "8 KiB", "NaN", "Infinity",
-                    "yarım grafik yoktur", "kod olarak", "[grafik: PC'de]"),
+                    "yarım grafik yoktur", "kod olarak", "[grafik: PC'de]",
+                    "Emoji kullanma; vurgu gerekiyorsa düz metin kullan."),
              lambda part: self.assertIn(part, text))
 
     def test_chart_only(self):
