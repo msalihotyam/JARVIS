@@ -777,7 +777,7 @@ Column {
                         if (pts.length < 1)
                             continue
                         var c = chart.controls(pts)
-                        if (s === 0 && pts.length > 1) {        // area under the first series: tone fading into the card
+                        if (s === 0 && pts.length > 1) {        // area under the first series: tone fading into the surface
                             ctx.save()
                             ctx.globalAlpha = chart.areaAlpha
                             var fade = ctx.createLinearGradient(0, 0, 0, height)
@@ -799,7 +799,7 @@ Column {
                         ctx.stroke()
                         for (k = 0; k < pts.length; k++) {
                             var r = chart.dotRadius(k, pts.length)
-                            if (k === pts.length - 1) {         // the last point: halo, a card-coloured ring, then the dot
+                            if (k === pts.length - 1) {         // the last point: halo, a surface-coloured ring, then the dot
                                 ctx.globalAlpha = chart.areaAlpha
                                 dot(ctx, pts[k], r + root.tk.space_4, tone)
                                 ctx.globalAlpha = 1
