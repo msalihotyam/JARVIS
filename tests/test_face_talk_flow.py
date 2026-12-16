@@ -5,7 +5,8 @@ import random
 import unittest
 from pathlib import Path
 
-from jarvis.face import mic, port
+from jarvis import talk_stt
+from jarvis.face import mic, port, talk_flow
 from jarvis.face.talk_flow import LIMIT_NOTE, TalkFlow
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
@@ -187,7 +188,7 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual((rig.drafts, rig.service.cleared()[-1]), ([], late))
 
     def test_deadline_is_max_of_90_seconds_and_three_times_the_audio(self):
-        for seconds, deadline in ((10.0, 90.0), (100.0, 300.0)):
+        for seconds, deadline in ((10.0, 150.0), (100.0, 300.0)):
             with self.subTest(seconds=seconds):
                 rig = Rig(result=mic.Wav(b"RIFF", seconds))
                 rig.now[0] = 5.0
@@ -351,3 +352,18 @@ class StaticTests(unittest.TestCase):
                      "net_client", "local_service", "project_folders", "def heartbeat", "talk_card"):
             with self.subTest(word=word):
                 self.assertNotIn(word, text)
+
+
+class EngineErrorTest(unittest.TestCase):  # DICTREASON1
+    def test_engine_error_has_its_own_message_and_keeps_the_audio(self):
+        rig = Rig()
+        blob = rig.record()
+        rig.flow.tick(view(port.Transcript(blob, "failed", "", False, "engine_error")))
+        self.assertEqual((rig.flow.state, rig.flow.reason, rig.flow.message, rig.flow.has_audio),
+                         ("failed", "engine_error", "Dikte motoru hata verdi, tekrar dene", True))
+        rig.flow.retry()  # the held audio goes up again
+        self.assertEqual(rig.flow.state, "transcribing")
+
+    def test_the_view_deadline_is_above_the_queue_floor(self):
+        self.assertEqual(talk_flow.MIN_DEADLINE, 150.0)
+        self.assertGreater(talk_flow.MIN_DEADLINE, talk_stt._engine_timeout(0))

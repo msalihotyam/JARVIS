@@ -7,13 +7,13 @@ The mic, the service, the clock and on_draft are injected; no public method rais
 
 from jarvis.face import mic, port
 
-MIN_DEADLINE = 90.0  # seconds without a result before "timeout"; 3 x audio seconds when longer
+MIN_DEADLINE = 150.0  # seconds without a result before "timeout"; 3 x audio seconds when longer (above the queue's 130)
 LEVELS = 24
 MAX_STALE = 16  # ids to clear later; the view keeps at most port.MAX_TRANSCRIPTS
 MAX_SCAN = 64  # transcripts read per tick
 SOURCES = ("button", "hotkey")
 AUDIO_REFUSALS = ("malformed",)  # the only upload refusal about the audio itself (data not bytes / bad name)
-KEEP_AUDIO = ("busy", "engine_stuck", "timeout")  # failures where retry() with the same audio can help
+KEEP_AUDIO = ("busy", "engine_stuck", "timeout", "engine_error")  # failures where retry() with the same audio can help
 LIMIT_NOTE = "30 dakika sınırına ulaşıldı, kayıt durduruldu"
 MESSAGES = {
     "no_engine": "Dikte motoru kurulu değil",
@@ -22,6 +22,7 @@ MESSAGES = {
     "all_zero": "Ses anlaşılamadı",
     "timeout": "Dikte zaman aşımına uğradı, tekrar dene",
     "engine_stuck": "Dikte motoru takıldı, tekrar dene",
+    "engine_error": "Dikte motoru hata verdi, tekrar dene",
     "upload": "Ses gönderilemedi, tekrar dene",
     "audio": "Ses gönderilemedi",
     "record": "Kayıt alınamadı",
