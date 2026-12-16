@@ -25,7 +25,11 @@ from tests import test_brain_runtime as rt
 NOW = 1_700_000_000.75  # 2023-11-14T22:13:20Z
 LINES = re.compile(rb'(\{"t":-?\d+,"in":-?\d+,"out":-?\d+,"cache_w":-?\d+,"cache_r":-?\d+,'
                    rb'"packet_chars":-?\d+,"spawn_ms":-?\d+,"init_ms":-?\d+,"tool_ms":-?\d+,'
-                   rb'"first_out_ms":-?\d+,"total_ms":-?\d+,"ok":(?:true|false)\}\n)+')
+                   rb'"first_out_ms":-?\d+,"total_ms":-?\d+,"ok":(?:true|false),"rc":-?\d+,'
+                   rb'"sub":"(?:success|error_max_turns|error_max_budget_usd|error_during_execution|other|none)",'
+                   rb'"turns":-?\d+,"err":"(?:false|true|other|none)"\}\n)+')
+# BRAINDIAG1: rt.result_line has no subtype and no num_turns; is_error is False and the fake exit code 0.
+DIAG_OK = {"rc": 0, "sub": "none", "turns": -1, "err": "false"}
 # BRAINWARM1: the fake proc has no stdout, so no event is timed; the scripted clock gives start and end only.
 TIMED = {"spawn_ms": 500, "init_ms": -1, "tool_ms": -1, "first_out_ms": -1, "total_ms": 1000}
 USAGE = {"input_tokens": 12, "output_tokens": 34, "cache_creation_input_tokens": 56, "cache_read_input_tokens": 78}
@@ -69,13 +73,14 @@ class AskLineTest(rt.Base):
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, "in": 12, "out": 34, "cache_w": 56,
                                                    "cache_r": 78, "packet_chars": self.packet_chars(), **TIMED,
-                                                   "ok": True}])
+                                                   "ok": True, **DIAG_OK}])
 
     def test_usage_absent_gives_minus_one_and_same_reply(self):
         reply = self.ask()
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, **NONE,
-                                                   "packet_chars": self.packet_chars(), **TIMED, "ok": True}])
+                                                   "packet_chars": self.packet_chars(), **TIMED, "ok": True,
+                                                   **DIAG_OK}])
 
     def test_hostile_usage_values_give_minus_one(self):
         def check(value):
@@ -128,6 +133,104 @@ class AskLineTest(rt.Base):
         record = re.compile(r"[0-9a-f]{32}\.jsonl")  # each ask gets a fresh record name
         self.assertEqual((record.sub("R", str(argv_a)), kw_a["input"]), (record.sub("R", str(argv_b)), kw_b["input"]))
         self.assertEqual(len(read_lines(self.usage)), 1)
+
+
+class DiagLineTest(rt.Base):
+    """BRAINDIAG1: rc, sub, turns and err on the line of a real build_port ask against the fake CLI."""
+
+    def setUp(self):
+        super().setUp()
+        clock = fixed_clock()
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.usage = self.home / "talk" / "state" / "brain_usage.jsonl"
+
+    def diag(self, code=0, out=None, **over):
+        self.outcome = (code, rt.result_line(**over) if out is None else out)
+        reply = self.port().ask(rt.PACKET)
+        row = read_lines(self.usage)[-1]
+        return reply, {k: row[k] for k in (*bu.DIAG_KEYS, "ok")}
+
+    def assert_sub(self, value, word):
+        self.assertEqual(self.diag(subtype=value)[1]["sub"], word)
+
+    def test_usage_line_has_rc_sub_turns_err(self):
+        self.assertEqual(bu.KEYS[-5:], ("ok", "rc", "sub", "turns", "err"))
+        reply, row = self.diag(subtype="success", num_turns=3)
+        self.assertEqual(reply.text, "cevap")
+        self.assertEqual(row, {"rc": 0, "sub": "success", "turns": 3, "err": "false", "ok": True})
+        self.assertEqual(list(read_lines(self.usage)[-1]), list(bu.KEYS))
+        self.assertEqual(self.diag(code=2, subtype="error_during_execution", num_turns=7, is_error=True)[1],
+                         {"rc": 2, "sub": "error_during_execution", "turns": 7, "err": "true", "ok": False})
+
+    def test_rc_is_minus_one_on_timeout_and_cancel(self):
+        self.outcome = subprocess.TimeoutExpired(["claude"], 5)
+        self.port().ask(rt.PACKET)
+        port = self.port()
+        self.during = lambda: port._runner.cancel()
+        self.outcome = (0, rt.result_line(subtype="success", num_turns=2))
+        port.ask(rt.PACKET)
+        for row in read_lines(self.usage):
+            self.assertEqual({k: row[k] for k in (*bu.DIAG_KEYS, "ok")}, {**dict(zip(bu.DIAG_KEYS, bu.NO_DIAG)),
+                                                                          "ok": False})
+
+    def test_sub_success(self):
+        self.assert_sub("success", "success")
+
+    def test_sub_error_max_turns(self):
+        self.assert_sub("error_max_turns", "error_max_turns")
+
+    def test_sub_error_max_budget_usd(self):
+        self.assert_sub("error_max_budget_usd", "error_max_budget_usd")
+
+    def test_sub_error_during_execution(self):
+        self.assert_sub("error_during_execution", "error_during_execution")
+
+    def test_sub_other(self):
+        for value in ("init", "SUCCESS", "success ", "", "MARKER-SUB", 5, True, ["success"], {"a": 1}):
+            with self.subTest(value=value):
+                self.assert_sub(value, "other")
+
+    def test_sub_none(self):
+        self.assertEqual(self.diag()[1]["sub"], "none")  # result_line has no subtype
+        self.assert_sub(None, "none")
+        self.assertEqual(self.diag(out=b'{"type":"system","subtype":"success"}\n')[1]["sub"], "none")  # no result
+        self.assertEqual(self.diag(out=b"\xff" + rt.result_line(subtype="success"))[1]["sub"], "none")
+
+    def test_err_values_false_true_other_none(self):
+        self.assertEqual(self.diag(is_error=False)[1]["err"], "false")
+        self.assertEqual(self.diag(is_error=True)[1]["err"], "true")
+        for value in (0, 1, "false", "true", None, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(self.diag(is_error=value)[1]["err"], "other")
+        self.assertEqual(self.diag(out=b'{"type":"result","result":"cevap"}')[1]["err"], "none")
+        self.assertEqual(self.diag(out=b'{"type":"system"}')[1]["err"], "none")
+
+    def test_turns_non_int_or_out_of_range_is_minus_one(self):
+        def check(value):
+            self.assertEqual(self.diag(num_turns=value)[1]["turns"], -1)
+        adversarial.each(self, adversarial.HOSTILE_NUMBERS + (-2, 10_001, 2**63, "3", 3.0), check)
+        self.assertEqual([self.diag(num_turns=n)[1]["turns"] for n in (0, 10_000)], [0, 10_000])
+
+    def test_no_cli_text_reaches_disk(self):
+        _, row = self.diag(code=1, text="MARKER-RESULT", subtype="MARKER-SUB", is_error="MARKER-ERR",
+                           num_turns="MARKER-TURNS", model="MARKER-MODEL")
+        self.assertEqual(row, {"rc": 1, "sub": "other", "turns": -1, "err": "other", "ok": False})
+        self.assertTrue(bu.save(self.home, (1, 1, 1, 1), 1, False, clock=lambda: NOW,
+                                diag=(1.5, "MARKER-SUB", "7", "MARKER-ERR")))
+        self.assertTrue(bu.save(self.home, (1, 1, 1, 1), 1, False, clock=lambda: NOW, diag="MARKER-TUPLE"))
+        rows = read_lines(self.usage)
+        self.assertEqual([{k: r[k] for k in bu.DIAG_KEYS} for r in rows[-2:]], [dict(zip(bu.DIAG_KEYS, bu.NO_DIAG))] * 2)
+        self.assertNotIn(b"MARKER", self.usage.read_bytes())
+
+    def test_ok_rule_unchanged(self):
+        out = rt.result_line(is_error=True, subtype="success", num_turns=1)
+        reply, row = self.diag(out=out)
+        self.assertNotEqual(getattr(reply, "text", None), "cevap")
+        self.assertEqual(row, {"rc": 0, "sub": "success", "turns": 1, "err": "true", "ok": False})
+        self.assertIsNone(rt.br._result(out, len(out)))
+        self.assertEqual(self.diag(code=2)[1], {"rc": 2, "sub": "none", "turns": -1, "err": "false", "ok": False})
+        self.assertEqual(self.diag(code=0)[0].text, "cevap")
 
 
 class WriterTest(unittest.TestCase):
@@ -252,6 +355,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(text.splitlines(), [
             "2023-11-14 asks=5 ok=4 in_median=300 in_p90=1000 cache_r_share=0.333 out_median=30 weight_median=450",
+            "2023-11-14 failed sub_none=1 err_none=1",  # BRAINDIAG1: an old line's codes read as unknown
             "unknown asks=1 ok=1 in_median=- in_p90=- cache_r_share=- out_median=- weight_median=-",
             report.FORMULA])
 
@@ -306,6 +410,31 @@ class ReportTest(unittest.TestCase):
     def test_wrong_argument_count(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(report.main([]), 2)
+
+    def test_report_reads_old_and_new_shapes(self):
+        """BRAINDIAG1 D3: 7-key, 12-key and 16-key lines read; failed asks counted per sub and err."""
+        def warm(ok):
+            old = self.row(ok=ok)
+            return {**{k: old[k] for k in report.OLD_KEYS[:-1]}, **dict.fromkeys(report.TIMING_KEYS, -1), "ok": ok}
+
+        def new(ok, rc, sub, turns, err):
+            return {**warm(ok), "rc": rc, "sub": sub, "turns": turns, "err": err}
+
+        self.put([self.row(ok=False), warm(False), new(False, 1, "error_max_turns", 10_000, "true"),
+                  new(False, -(2**63), "other", -1, "other"), new(True, 0, "success", 3, "false"), self.row()])
+        code, text, err = self.run_main()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(text.splitlines()[0].split(" in_median")[0], "2023-11-14 asks=6 ok=2")
+        self.assertEqual(text.splitlines()[1], "2023-11-14 failed sub_error_max_turns=1 sub_other=1 sub_none=2"
+                                               " err_true=1 err_other=1 err_none=2")
+        self.assertEqual(len(text.splitlines()), 3)  # no split line: every timing is -1
+        for bad in ({"rc": 2**63}, {"rc": 1.0}, {"rc": True}, {"sub": "MARKER"}, {"sub": 0}, {"turns": 10_001},
+                    {"turns": -2}, {"turns": "3"}, {"err": "False"}, {"err": False}):
+            with self.subTest(bad=bad):
+                self.put([new(True, 0, "success", 3, "false"), {**new(False, 0, "none", -1, "none"), **bad}])
+                self.assert_refused("line 2: rc, sub, turns or err")
+        self.put([{**new(True, 0, "success", 3, "false"), "extra": 1}])
+        self.assert_refused("line 1: keys are not exactly")
 
 
 if __name__ == "__main__":

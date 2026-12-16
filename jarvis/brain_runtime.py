@@ -39,7 +39,8 @@ TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
               f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
 _FAILED = (1, b"", None, False, None)
-_TIMED_OUT = object()  # _wait's timeout marker: communicate itself may hand back stdout None
+_TIMED_OUT = object()
+_MISSING = object()  # _wait's timeout marker: communicate itself may hand back stdout None
 PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
 KILL_SECONDS = 10  # bound on ending a process tree and reaping it
 
@@ -197,10 +198,13 @@ def adapter(config, service_root, attachments=None, out_root=None):
         text = _result(out, command.max_output_bytes) if done and type(proc.returncode) is int \
             and proc.returncode == 0 else None
         # BRAINUSAGE1: one int-only line per run that reached the CLI; never raises. K27: no CLI JSON on disk.
-        brain_usage.save(service_root, _usage(out, command.max_output_bytes) if done else (-1, -1, -1, -1),
-                         len(stdin.decode("utf-8")), text is not None,
+        # BRAINDIAG1: usage and the why-not codes come from one parse; only ints and fixed words reach disk.
+        payload = _last_result(out, command.max_output_bytes) if done else None
+        rc = proc.returncode if done and type(proc.returncode) is int else -1
+        brain_usage.save(service_root, _usage(payload), len(stdin.decode("utf-8")), text is not None,
                          timings=_timings(out if done else None, arrivals, t0, spawned, ended,
-                                          command.max_output_bytes))
+                                          command.max_output_bytes),
+                         diag=(rc, *_diag(payload)))
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
@@ -431,13 +435,28 @@ def _result(out, limit):
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 
 
-def _usage(out, limit):
-    """The four token counts as ints; a missing, non-int, bool or negative one is -1, never guessed."""
-    payload = _last_result(out, limit)
+def _usage(payload):
+    """The four token counts of a _last_result payload (or None) as ints; a missing, non-int, bool or negative
+    one is -1, never guessed."""
     usage = payload.get("usage") if payload is not None else None
     if not isinstance(usage, dict):
         usage = {}
     return tuple(v if type(v) is int and v >= 0 else -1 for v in (usage.get(k) for k in USAGE_KEYS))
+
+
+def _diag(payload):
+    """BRAINDIAG1: (sub, turns, err) of a _last_result payload (or None), as fixed words and an int only.
+    sub: a known subtype, "other" for any other present value, "none" when there is no event or no subtype.
+    err: "false" / "true" for is_error False / True, "other" for anything else, "none" when missing."""
+    if payload is None:
+        return "none", -1, "none"
+    sub = payload.get("subtype")
+    sub = "none" if sub is None else (sub if type(sub) is str and sub in brain_usage.SUBTYPES else "other")
+    turns = payload.get("num_turns")
+    turns = turns if type(turns) is int and 0 <= turns <= brain_usage.MAX_TURNS else -1
+    err = payload.get("is_error", _MISSING)
+    err = "none" if err is _MISSING else "false" if err is False else "true" if err is True else "other"
+    return sub, turns, err
 
 
 _clock = time.monotonic  # BRAINWARM1's timing clock; tests patch in a scripted one

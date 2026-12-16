@@ -1,11 +1,13 @@
 """BRAINUSAGE1: one int-only usage line per brain ask, appended to <service root>/talk/state/brain_usage.jsonl.
 
 A line is exactly {"t", "in", "out", "cache_w", "cache_r", "packet_chars", "spawn_ms", "init_ms", "tool_ms",
-"first_out_ms", "total_ms", "ok"}: epoch seconds, the four token counts of the CLI result event, the packet length
-in characters, the cold-start split in ms from just before the CLI start (BRAINWARM1: start returned, init event,
-tool server connected, first assistant event, end) and whether the ask gave a reply. No text, id,
-path, model output or tool name is ever written (K27: the CLI JSON itself never reaches disk). A count that is
-missing or not a non-negative int is -1, never guessed.
+"first_out_ms", "total_ms", "ok", "rc", "sub", "turns", "err"}: epoch seconds, the four token counts of the CLI
+result event, the packet length in characters, the cold-start split in ms from just before the CLI start (BRAINWARM1:
+start returned, init event, tool server connected, first assistant event, end), whether the ask gave a reply and
+(BRAINDIAG1) why not: the CLI exit code (-1 unknown), the result event's subtype as one of SUBTYPES / "other" /
+"none", its num_turns (0..MAX_TURNS, else -1) and its is_error as "false" / "true" / "other" / "none". No text, id,
+path, model output or tool name is ever written (K27: the CLI JSON itself never reaches disk; sub and err are only
+these fixed words). A count that is missing or not a non-negative int is -1, never guessed.
 
 Size cap, rule "tail-keep-1MB-at-2MB": when the file has reached CAP_BYTES before an append, only its newest
 KEEP_BYTES are read (one bounded read, whatever the file size), the torn first line is dropped, and the rest
@@ -24,9 +26,16 @@ PATH = ("talk", "state", "brain_usage.jsonl")
 CAP_BYTES = 2_000_000
 KEEP_BYTES = CAP_BYTES // 2
 TIMING_KEYS = ("spawn_ms", "init_ms", "tool_ms", "first_out_ms", "total_ms")
-KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", *TIMING_KEYS, "ok")
+DIAG_KEYS = ("rc", "sub", "turns", "err")  # BRAINDIAG1
+KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", *TIMING_KEYS, "ok", *DIAG_KEYS)
 NO_TIMINGS = (-1,) * len(TIMING_KEYS)
+SUBTYPES = ("success", "error_max_turns", "error_max_budget_usd", "error_during_execution")
+SUB_WORDS = (*SUBTYPES, "other", "none")
+ERR_WORDS = ("false", "true", "other", "none")
+MAX_TURNS = 10_000
+NO_DIAG = (-1, "none", -1, "none")
 MAX_COUNT = 2**63 - 1
+MIN_RC = -(2**63)  # a Windows exit code read as signed, or a POSIX -signal, is still an exit code
 # shortcut: serializes writers in this process only; a second process may lose a line, add a file lock if that matters.
 _LOCK = threading.Lock()
 
@@ -44,14 +53,26 @@ def _regular_or_absent(path):
     return stat.S_ISREG(mode) and not stat.S_ISLNK(mode)
 
 
-def line(counts, packet_chars, ok, now, timings=NO_TIMINGS):
-    """The JSON line (bytes, newline-terminated) for one ask; every value is an int or a bool."""
+def _diag(diag):
+    """(rc, sub, turns, err) with each value an int in range or one of the fixed words; anything else is unknown."""
+    if not isinstance(diag, tuple) or len(diag) != len(DIAG_KEYS):
+        diag = NO_DIAG
+    rc, sub, turns, err = diag
+    return (rc if type(rc) is int and MIN_RC <= rc <= MAX_COUNT else -1,
+            sub if type(sub) is str and sub in SUB_WORDS else "none",
+            turns if type(turns) is int and 0 <= turns <= MAX_TURNS else -1,
+            err if type(err) is str and err in ERR_WORDS else "none")
+
+
+def line(counts, packet_chars, ok, now, timings=NO_TIMINGS, diag=NO_DIAG):
+    """The JSON line (bytes, newline-terminated) for one ask; every value is an int, a bool or a fixed word."""
     if not isinstance(counts, tuple) or len(counts) != 4:
         counts = (-1, -1, -1, -1)
     if not isinstance(timings, tuple) or len(timings) != len(TIMING_KEYS):
         timings = NO_TIMINGS
     t = int(now) if type(now) in (int, float) and 0 <= now <= MAX_COUNT else -1  # NaN and inf fail the range
-    values = (t, *(_count(c) for c in counts), _count(packet_chars), *(_count(v) for v in timings), ok is True)
+    values = (t, *(_count(c) for c in counts), _count(packet_chars), *(_count(v) for v in timings), ok is True,
+              *_diag(diag))
     return (json.dumps(dict(zip(KEYS, values)), separators=(",", ":")) + "\n").encode("ascii")
 
 
@@ -71,10 +92,10 @@ def _trim(path):
     os.replace(part, path)
 
 
-def save(service_root, counts, packet_chars, ok, clock=None, timings=NO_TIMINGS):
+def save(service_root, counts, packet_chars, ok, clock=None, timings=NO_TIMINGS, diag=NO_DIAG):
     """Append one usage line. Returns True when written, False on any failure; never raises."""
     try:
-        data = line(counts, packet_chars, ok, (clock or time.time)(), timings)
+        data = line(counts, packet_chars, ok, (clock or time.time)(), timings, diag)
         folder = Path(str(service_root), *PATH[:-1])
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / PATH[-1]

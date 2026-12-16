@@ -3,12 +3,15 @@
     python scripts/brain_usage_report.py <path to talk/state/brain_usage.jsonl>
 
 Reads only the named file. Refuses a link or any non-regular file, a file over MAX_BYTES (checked before
-reading), bytes that are not ASCII, and any line that is not exactly KEYS (or the older seven keys, whose
-timings read as -1) with int counts and a bool ok. A -1 (not reported) is left out of that column's statistics.
+reading), bytes that are not ASCII, and any line that is not exactly KEYS (or the older seven or twelve keys, whose
+missing timings read as -1 and missing BRAINDIAG1 codes as rc -1, sub "none", turns -1, err "none") with int
+counts, a bool ok and the BRAINDIAG1 codes in range. A -1 (not reported) is left out of that column's statistics.
 
 Per UTC day: asks, median and p90 (nearest rank) of in, cache_r share, median out, the median per-ask
 quota weight; then (BRAINWARM1) a "<day> split" line with median and p90 of each cold-start timing in ms,
-when that day has any. Formula, in input-token equivalents, with the public API price ratios as the estimate:
+when that day has any; then (BRAINDIAG1) a "<day> failed" line with the count of each sub and err value
+among the failed asks, when that day has any. Formula, in input-token equivalents, with the public API price
+ratios as the estimate:
     weight = in + 1.25 * cache_w + 0.1 * cache_r + 5 * out
     cache_r share = sum(cache_r) / sum(in + cache_w + cache_r)
 """
@@ -26,7 +29,14 @@ MAX_T = 253_402_300_799  # 9999-12-31T23:59:59Z, the last second datetime can na
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 TIMING_KEYS = ("spawn_ms", "init_ms", "tool_ms", "first_out_ms", "total_ms")  # BRAINWARM1
 OLD_KEYS = ("t", "in", "out", "cache_w", "cache_r", "packet_chars", "ok")  # BRAINUSAGE1 lines: timings read as -1
-KEYS = (*OLD_KEYS[:-1], *TIMING_KEYS, "ok")
+WARM_KEYS = (*OLD_KEYS[:-1], *TIMING_KEYS, "ok")  # BRAINWARM1 lines: the BRAINDIAG1 codes read as unknown
+DIAG_KEYS = ("rc", "sub", "turns", "err")  # BRAINDIAG1
+KEYS = (*WARM_KEYS, *DIAG_KEYS)
+NO_DIAG = {"rc": -1, "sub": "none", "turns": -1, "err": "none"}
+SUB_WORDS = ("success", "error_max_turns", "error_max_budget_usd", "error_during_execution", "other", "none")
+ERR_WORDS = ("false", "true", "other", "none")
+MIN_RC = -(2**63)
+MAX_TURNS = 10_000
 FORMULA = "weight = in + 1.25*cache_w + 0.1*cache_r + 5*out (input-token equivalents)"
 
 
@@ -59,12 +69,16 @@ def load(path):
             row = json.loads(raw)
         except (ValueError, RecursionError):
             return None, f"line {number}: not JSON"
-        if isinstance(row, dict) and tuple(row) == OLD_KEYS:
-            row = {k: row.get(k, -1) for k in KEYS}
+        if isinstance(row, dict) and tuple(row) in (OLD_KEYS, WARM_KEYS):
+            row = {k: row.get(k, NO_DIAG.get(k, -1)) for k in KEYS}
         if not isinstance(row, dict) or tuple(row) != KEYS:
             return None, f"line {number}: keys are not exactly {', '.join(KEYS)}"
-        if any(type(row[k]) is not int or not -1 <= row[k] <= MAX_COUNT for k in KEYS[:-1]) or type(row["ok"]) is not bool:
+        if any(type(row[k]) is not int or not -1 <= row[k] <= MAX_COUNT for k in WARM_KEYS[:-1]) or type(row["ok"]) is not bool:
             return None, f"line {number}: a count is not an int in -1..2**63-1 or ok is not a bool"
+        if (type(row["rc"]) is not int or not MIN_RC <= row["rc"] <= MAX_COUNT
+                or type(row["turns"]) is not int or not -1 <= row["turns"] <= MAX_TURNS
+                or row["sub"] not in SUB_WORDS or row["err"] not in ERR_WORDS):
+            return None, f"line {number}: rc, sub, turns or err is not one of the BRAINDIAG1 codes"
         if row["t"] > MAX_T:
             return None, f"line {number}: t is after 9999-12-31"
         rows.append(row)
@@ -105,6 +119,11 @@ def summarize(rows):
             out.append(f"{day} split" + "".join(
                 f" {k}_median={_num(statistics.median(v) if v else None)} {k}_p90={_num(_p90(v) if v else None)}"
                 for k, v in timed.items()))
+        failed = [r for r in group if not r["ok"]]
+        if failed:  # BRAINDIAG1: why the failed asks failed, only for a day that has one
+            out.append(f"{day} failed" + "".join(
+                f" {key}_{word}={n}" for key, words in (("sub", SUB_WORDS), ("err", ERR_WORDS)) for word in words
+                if (n := sum(r[key] == word for r in failed))))
     return out
 
 
