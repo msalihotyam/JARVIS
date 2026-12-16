@@ -33,6 +33,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
+from tests.adversarial import HOSTILE_TEXT  # noqa: E402
 
 _APP = QGuiApplication.instance() or QGuiApplication([])
 
@@ -352,7 +353,7 @@ class Rig(unittest.TestCase):
         """Plain text everywhere, accent only where allowed, every control named, 44 x 44, inside the bar."""
         rows = self.rows()
         allowed = ({"talkHalo", "talkFace", "talkGlyph", "composerBody", "waveBars"} if composer.get("state") == "listening" else set()) | \
-            ({"sendButton", "sendGlyph"} if composer.get("canSend") is True and link != "unreachable" else set()) | \
+            ({"sendButton", "sendGlyph", "sendFace"} if composer.get("canSend") is True and link != "unreachable" else set()) | \
             ({"transcribingRunner"} if composer.get("state") == "transcribing" else set())   # FACECILA5FIX2: accent runner
         for r in rows:
             if not r["v"]:
@@ -527,12 +528,12 @@ class Look(Rig):
                                          ("talkButton", "attachButton", "modeSwitch", "sendButton", "composerScroll"))
         self.near(talk["x"], 10)
         self.near(field["x"] - (talk["x"] + talk["w"]), 6)
-        self.near(plus["x"] - (field["x"] + field["w"]), 6)
+        self.near(plus["x"] - (field["x"] + field["w"]), 10)
         self.near(send["x"] - (mode["x"] + mode["w"]), 6)
         self.near(send["x"] + send["w"], width - 10)
         self.near(body["y"] + body["h"] - (send["y"] + send["h"]), 10)
         self.near(send["y"], field["y"])
-        self.assertEqual((send["w"], send["h"], mode["h"]), (44, 44, 30))
+        self.assertEqual((send["w"], send["h"], mode["h"]), (44, 44, 36))
         fills = {r["n"]: r["color"] for r in rows if r["n"] in ("modeYazili", "modeSesli")
                  and r["k"].startswith("QQuickRectangle") and r["v"]}
         self.assertEqual(fills, {"modeSesli": colour("dim_surface")})
@@ -559,10 +560,10 @@ class Look(Rig):
         face, halo, talk = (self.row(n, rows) for n in ("talkFace", "talkHalo", "talkButton"))
         self.assertEqual((face["color"], face["bc"], halo["color"]),
                          (colour("accent_surface"), colour("accent"), colour("accent_line")))
-        self.near(halo["w"] - talk["w"], 2 * 4)
+        self.near(halo["w"] - face["w"], 2 * 4)
         self.set(levels=[0.3, 1.0])                                        # the halo widens with the newest level
         rows = self.rows()
-        self.near(self.row("talkHalo", rows)["w"] - self.row("talkButton", rows)["w"], 2 * 8)
+        self.near(self.row("talkHalo", rows)["w"] - self.row("talkFace", rows)["w"], 2 * 8)
 
     def test_a3_states(self) -> None:
         width = WIDTHS["window"]
@@ -580,7 +581,7 @@ class Look(Rig):
         self.assertEqual(self.row("talkGlyph", rows)["radius"], 3)       # the stop square, 12 x 12 (FACECILA5)
         clock = self.row("talkClock", rows)
         self.assertEqual((clock["v"], clock["text"], clock["font"]), (True, "1:05", "JetBrains Mono"))
-        self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), (["Bitir"], ["Vazgeç"]))
+        self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), ([], ["Vazgeç"]))
         self.set(levels=[])
         rows = self.rows()
         self.assertEqual(self.row("waveFlat", rows)["v"], False)      # no levels yet: silence bars
@@ -690,7 +691,7 @@ class Behaviour(Rig):
     def test_a8_reduced_motion_is_still(self) -> None:
         self.open_bar(reduced=True, composer=VIEW["listening"], levels=[1.0])
         rows = self.rows()
-        self.near(self.row("talkHalo", rows)["w"] - self.row("talkButton", rows)["w"], 2 * 4)
+        self.near(self.row("talkHalo", rows)["w"] - self.row("talkFace", rows)["w"], 2 * 4)
         self.assertEqual((self.row("waveFlat", rows)["v"], [b["h"] for b in bars(rows)]), (False, [12] * 24))
         self.set(composer=VIEW["transcribing"])
         line, runner = self.item("transcribingLine"), self.item("transcribingRunner")
@@ -719,7 +720,7 @@ class Behaviour(Rig):
         self.open_bar(composer=make_composer("typing", text, True))
         field, edit = self.item("composerScroll"), self.item("composerText")
         line = field.property("lineH")
-        self.near(field.height(), 8 * line)
+        self.near(field.height(), self.item("composer").property("draftMax"))
         self.assertGreater(edit.height(), field.height() + line)
         edit.setProperty("cursorPosition", len(text))
         QTest.qWait(20)
@@ -733,7 +734,7 @@ class Behaviour(Rig):
         self.assertLess(time.perf_counter() - began, 20)
         self.assertEqual(len(self.face.calls), 1)
         self.assertTrue(self.face.calls[0] == ("textEdited", payload), "the paste reaches textEdited unchanged")
-        self.assertLessEqual(field.height(), 8 * line + 1)
+        self.assertLessEqual(field.height(), self.item("composer").property("draftMax") + 1)
 
     def test_n5_exact_labels_and_names(self) -> None:
         self.open_bar()
@@ -741,12 +742,12 @@ class Behaviour(Rig):
         self.assertEqual(self.names(rows), {"attachButton": "Ek ekle", "talkButton": "Konuş", "modeYazili": "Yazılı",
                                             "modeSesli": "Sesli", "sendButton": "Gönder", "composerText": "Mesaj"})
         self.assertEqual([self.texts(rows, n) for n in ("talkButton", "modeYazili", "modeSesli", "attachButton")],
-                         [["Konuş"], ["Yazılı"], ["Sesli"], []])
+                         [[], ["Yazılı"], ["Sesli"], []])
         self.set(composer=VIEW["listening"])
         rows = self.check_frame(WIDTHS["window"], VIEW["listening"])
         names = self.names(rows)
         self.assertEqual((names["talkButton"], names["cancelTalk"]), ("Bitir", "Vazgeç"))
-        self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), (["Bitir"], ["Vazgeç"]))
+        self.assertEqual((self.texts(rows, "talkButton"), self.texts(rows, "cancelTalk")), ([], ["Vazgeç"]))
         self.set(composer=VIEW["understood"])
         rows = self.check_frame(WIDTHS["window"], VIEW["understood"])
         self.assertEqual(self.texts(rows, "understoodStrip"), ["Anladığım"])
@@ -772,7 +773,7 @@ class Behaviour(Rig):
                 if kw.get("text") == html:
                     self.assertEqual(self.row("composerText", rows)["text"], html)
                 if "talkLabel" in kw:
-                    self.assertEqual(self.texts(rows, "talkButton"), [kw["talkLabel"] or "Konuş"])
+                    self.assertEqual(self.texts(rows, "talkButton"), [])
                 if kw.get("state") == "understood":
                     want = "1 düzeltme: “" + html + "” → <i>x</i>" if kw["corrections"] == [[html, "<i>x</i>"]] else ""
                     self.assertEqual(self.row("correctionSummary", rows)["text"], want)
@@ -902,6 +903,76 @@ def shots() -> None:
     painter.end()
     sheet.save(str(SHOTS / "contact_sheet.png"))
     print(f"{len(images)} shots and contact_sheet.png in {SHOTS}")
+
+class AstraFix2Negative(Rig):
+    """ASTRAFIX2 F1 C1-C8: icon-only mic, 40/32/30 faces in 44 hits, full-width draft, the hint box with Vazgeç."""
+
+    def ancestors(self, name: str) -> list:
+        out, it = [], self.item(name).parentItem()
+        while it is not None:
+            out.append(it)
+            it = it.parentItem()
+        return out
+
+    def test_c1_mic_draws_no_text(self) -> None:
+        self.open_bar()
+        odd = [{**make_composer("listening"), "talkLabel": v} for v in (None, 7, "<b>x</b> " * 40, *HOSTILE_TEXT[:6])]
+        for composer in (make_composer(), make_composer("listening"), *odd):
+            with self.subTest(composer=composer):
+                self.set(composer=composer)
+                rows = self.rows()
+                self.assertEqual(self.texts(rows, "talkButton"), [])
+                if composer["talkLabel"] in ("Konuş", "Bitir"):
+                    names = {r["on"]: r["acc"] for r in rows if "on" in r and r["v"]}
+                    self.assertEqual(names["talkButton"], composer["talkLabel"])
+
+    def test_c2_c3_faces_in_44_hits(self) -> None:
+        for variant in WIDTHS:
+            with self.subTest(variant=variant):
+                self.open_bar(variant, composer=make_composer("typing", "x", True))
+                for name, size, radius in (("talkFace", 40, 12), ("sendFace", 40, 12), ("attachFace", 32, 10)):
+                    it = self.item(name)
+                    self.assertEqual((it.width(), it.height(), it.property("radius")), (size, size, radius), name)
+                for name in ("modeYazili", "modeSesli"):
+                    pill = self.item(name).childItems()[0]
+                    self.assertEqual((pill.height(), pill.property("radius")), (30, 8), name)
+                for name in ("talkButton", "sendButton", "attachButton", "modeYazili", "modeSesli"):
+                    self.assertGreaterEqual(min(self.item(name).width(), self.item(name).height()), 44, name)
+                self.close_all()
+
+    def test_c4_c5_vazgec_lives_in_the_hint_box(self) -> None:
+        self.open_bar()
+        for state, step in (("empty", "idle"), ("typing", "idle"), ("typing", "edit")):
+            self.set(composer=make_composer(state, "x" if state == "typing" else "", state == "typing", dictStep=step))
+            self.assertEqual((self.item("hintBox").isVisible(), self.item("cancelTalk").isVisible()), (False, False), step)
+        tools = self.item("sendButton").parentItem()
+        for composer in (VIEW["listening"], make_composer("typing", "taslak", True, dictStep="review")):
+            self.set(composer=composer)
+            self.assertTrue(self.item("cancelTalk").isVisible())
+            chain = self.ancestors("cancelTalk")
+            self.assertIn(self.item("hintBox"), chain)
+            self.assertNotIn(tools, chain)
+
+    def test_c6_draft_takes_the_free_width(self) -> None:
+        self.open_bar()
+        for composer in (make_composer("typing", "x", True), make_composer("typing", "taslak", True, dictStep="review")):
+            self.set(composer=composer)
+            rows = self.rows()
+            field, plus = self.row("composerScroll", rows), self.row("attachButton", rows)
+            self.assertAlmostEqual(field["x"] + field["w"] + 10, plus["x"], delta=1)
+
+    def test_c7_draft_height_cap(self) -> None:
+        self.open_bar(composer=make_composer("typing", "\n".join("satır" for _ in range(40)), True))
+        cap = self.item("composer").property("draftMax")
+        self.assertAlmostEqual(cap, min(158, self.win.height() * 21 / 100), places=3)
+        self.assertLessEqual(self.item("composerScroll").height(), cap + 1)
+
+    def test_c8_long_split_note_wraps_in_240(self) -> None:
+        self.open_bar(composer=make_composer("typing", "x", True, splitNote="uzun bölme notu " * 30))
+        box, note = self.item("hintBox"), self.item("splitCounter")
+        self.assertTrue(box.isVisible())
+        self.assertLessEqual(box.width(), 240)
+        self.assertGreater(note.property("lineCount"), 1)
 
 
 if __name__ == "__main__":

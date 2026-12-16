@@ -25,14 +25,14 @@ class AstraComposer(base.Rig):
                 self.assertEqual((field["y"], field["h"]), (10, 44))
                 self.assertEqual(send["x"] + send["w"], width - 10)
                 self.assertEqual(attach["y"], send["y"])
-                self.assertEqual(mode["h"], 30)
-                self.assertEqual(mode["y"] + 15, send["y"] + 22)
+                self.assertEqual(mode["h"], 36)
+                self.assertEqual(mode["y"] + 18, send["y"] + 22)
                 for name in ("modeYazili", "modeSesli"):
                     self.assertEqual(self.row(name, rows)["y"], send["y"])
                     self.assertGreaterEqual(self.row(name, rows)["h"], 44)
                 if width > 504:
                     self.assertEqual(field["y"], send["y"])
-                    self.assertEqual(attach["x"] - field["x"] - field["w"], 6)
+                    self.assertEqual(attach["x"] - field["x"] - field["w"], 10)
                 else:
                     self.assertEqual(field["x"] + field["w"], width - 10)
                     self.assertEqual(send["y"] - field["y"] - field["h"], 8)

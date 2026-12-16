@@ -94,7 +94,7 @@ class Acceptance(base.Rig):
         self.set(composer=dict(LISTENING, elapsed=70))
         self.assertEqual(clock.property("text"), "1:10")
         rows = self.rows()
-        self.assertIn("Bitir", self.texts(rows, "talkButton"))
+        self.assertEqual(self.texts(rows, "talkButton"), [])
         found = base.bars(rows)
         self.assertEqual(len(found), 24)
         self.assertEqual({r["color"] for r in found}, {base.colour("accent")})
@@ -185,11 +185,9 @@ class Design(base.Rig):
 
     def test_d1_talk_button(self) -> None:
         self.open_bar(talkAvailable=True)
-        talk, label = obj(self, "talkButton"), by_text(self, "Konuş")
-        self.assertEqual((stroke(self), colour_of(label), font(label)),
-                         (base.colour("secondary"), base.colour("secondary"), (14, True)))
-        row = label.parentItem()
-        self.assertEqual((row.property("x"), talk.property("width")), (8, row.property("width") + 2 * 8))
+        talk = obj(self, "talkButton")
+        self.assertEqual(stroke(self), base.colour("secondary"))
+        self.assertEqual((talk.property("width"), obj(self, "talkFace").property("width")), (44, 40))
         self.set(composer=dict(LISTENING), levels=base.LEVELS)
         self.assertEqual(font(obj(self, "talkClock")), (13, True))
         self.assertRegex(code("TalkButton.qml"), r'"talkClock"[^}]*font\.pixelSize:\s*talk\.t\.type_small_size')  # fake small = meta = mono
@@ -241,10 +239,10 @@ class DesignNegative(base.Rig):
     def test_n5_disabled_talk_is_text3(self) -> None:
         self.open_bar(composer=state_view("transcribing"), talkAvailable=True)
         self.assertFalse(obj(self, "talkButton").property("enabled"))
-        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("disabled_glyph"), base.colour("disabled_glyph")))
+        self.assertEqual(stroke(self), base.colour("disabled_glyph"))
         self.close_all()
         self.open_bar(talkAvailable=False)                  # window: shown but unavailable
-        self.assertEqual((stroke(self), colour_of(by_text(self, "Konuş"))), (base.colour("disabled_glyph"), base.colour("disabled_glyph")))
+        self.assertEqual(stroke(self), base.colour("disabled_glyph"))
 
     def test_n6_reduced_motion_without_levels_draws_rest_bars(self) -> None:
         for levels in ([], None, {}, ()):

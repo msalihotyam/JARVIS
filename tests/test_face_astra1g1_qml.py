@@ -99,7 +99,7 @@ class AstraDockTests(unittest.TestCase):
         self.assertEqual(dock.colour("color_rim"), QQmlProperty(body, "border.color").read())
         self.assertEqual(T["space_14"], dock.rect(win, dock.find(win, "disc"))[0] - body.width())
         self.assertEqual(T["type_input_size"], dock.find(win, "composerText").property("font").pixelSize())
-        surface(self, dock.find(win, "sendButton"), T["size_control_min"], T["radius_12"],
+        surface(self, dock.find(win, "sendFace"), T["space_40"], T["radius_12"],
                 "color_accent", "color_accent")
 
     def test_shadow_layers_and_quit_menu(self):

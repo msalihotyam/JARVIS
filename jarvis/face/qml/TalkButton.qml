@@ -3,8 +3,9 @@ import QtQuick.Shapes
 import JarvisFace 1.0
 
 // FACEBAR1 + FACECILA5: the talk toggle. A click (never a hold) calls face.talkToggle("button"). Idle it shows the
-// mic outline (frame 5); listening it shows the accent stop square, the label ("Bitir") and the m:ss counter
-// (frame 2), with an accent border, accent_surface fill and a halo that widens with the newest face.levels value.
+// mic outline (frame 5); listening it shows the accent stop square and the m:ss counter (frame 2), with an accent
+// border, accent_surface fill and a halo that widens with the newest face.levels value. ASTRAFIX2: icon-only (the
+// label is only the Accessible.name); the 44 px hit draws a 40 px r12 face and a 22 px mic.
 // The one 1 s Timer (K42) runs only while listening with a usable face.composer.elapsed; it only moves the shown
 // counter between model updates and never calls face.
 Item {
@@ -48,7 +49,8 @@ Item {
 
     visible: face.talkAvailable === true
     enabled: face.talkAvailable === true && ready && phase !== "transcribing"
-    implicitWidth: Math.max(hit, row.implicitWidth + 2 * t.space_8)
+    readonly property real faceWidth: Math.max(t.space_40, row.implicitWidth + 2 * t.space_8)
+    implicitWidth: Math.max(hit, faceWidth)
     implicitHeight: hit
     Accessible.role: Accessible.Button
     Accessible.name: label
@@ -65,17 +67,18 @@ Item {
         objectName: "talkHalo"
         readonly property real spread: talk.t.space_4 + (talk.still ? 0 : talk.level * talk.t.space_4)
         visible: talk.listening
-        x: -spread
-        y: -spread
-        width: talk.width + 2 * spread
-        height: talk.height + 2 * spread
+        x: talkFace.x - spread
+        y: talkFace.y - spread
+        width: talkFace.width + 2 * spread
+        height: talkFace.height + 2 * spread
         radius: talk.t.radius_control + spread
         color: talk.t.color_accent_line
     }
     Rectangle {
+        id: talkFace
         objectName: "talkFace"
         anchors.centerIn: parent
-        width: parent.width
+        width: talk.faceWidth
         height: talk.t.space_40
         radius: talk.t.radius_12
         color: pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover
@@ -94,6 +97,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             width: talk.t.size_glyph
             height: width
+            scale: talk.t.space_22 / talk.t.size_glyph                 // the 18 px path drawn at 22 px
             ShapePath {
                 strokeColor: !talk.enabled ? talk.t.color_disabled_glyph
                              : pointer.containsMouse ? Theme.ink : Theme.secondary
@@ -112,18 +116,6 @@ Item {
             height: width
             radius: talk.t.space_6 / 2                             // 3 px (FACETOKENS1 EK)
             color: talk.t.color_accent
-        }
-        Text {
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(implicitWidth, talk.t.space_20 * 2 * 2)   // a runaway label elides, never widens the row
-            elide: Text.ElideRight
-            text: talk.label
-            textFormat: Text.PlainText
-            color: !talk.enabled ? talk.t.color_disabled_glyph
-                   : pointer.containsMouse || talk.listening ? Theme.ink : Theme.secondary
-            font.family: Theme.sans
-            font.pixelSize: talk.t.type_control_size
-            font.weight: Font.Medium
         }
         Text {
             objectName: "talkClock"

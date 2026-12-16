@@ -1,7 +1,8 @@
 import QtQuick
 import JarvisFace 1.0
 
-// The track is 30 px high. Each radio keeps its own centred, 44 px high pointer target.
+// ASTRAFIX2: the track is 36 px high (pad 3, gap 2, r10); each button draws 30 px (r8, 13 px text) and keeps its
+// own centred, 44 px high pointer target.
 // FACESPEAKBIND1B: Composer draws it only while face.speechAvailable (K41); without it the mode reads as Yazılı.
 Rectangle {
     id: sw
@@ -9,18 +10,20 @@ Rectangle {
     readonly property string mode: face.speechAvailable !== true ? "yazili"
                                    : (typeof face.composer.mode === "string" ? face.composer.mode : "")
     readonly property real hit: t.size_control_min
+    readonly property real pad: t.space_6 / 2                           // 3 px
+    readonly property real buttonH: t.space_28 + t.space_2              // 30 px
     // FACECILA11: a selection change fades with motion_medium on the token curve; reduced motion makes it 0
     readonly property int motionMs: t.motion_medium
     readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     implicitWidth: segs.implicitWidth + 2 * segs.x
-    implicitHeight: t.space_28 + t.space_2
+    implicitHeight: buttonH + 2 * pad
     radius: t.radius_10
     color: Theme.inset
 
     Row {
         id: segs
         anchors.verticalCenter: parent.verticalCenter
-        x: sw.t.space_2
+        x: sw.pad
         spacing: sw.t.space_2
         Repeater {
             model: [{ key: "yazili", label: "Yazılı", name: "modeYazili" },
@@ -41,7 +44,7 @@ Rectangle {
                     visible: seg.selected || pointer.containsMouse || pointer.pressed
                     anchors.centerIn: parent
                     width: parent.width
-                    height: sw.height
+                    height: sw.buttonH
                     radius: sw.t.radius_8
                     color: pointer.pressed ? Theme.pressed : pointer.containsMouse ? Theme.hover : Theme.dimSurface
                     border.width: seg.selected ? 1 : 0
@@ -55,7 +58,7 @@ Rectangle {
                     color: seg.selected || pointer.containsMouse ? Theme.ink : Theme.muted
                     Behavior on color { ColorAnimation { objectName: "modeLabelMotion"; duration: sw.motionMs; easing.type: Easing.BezierSpline; easing.bezierCurve: sw.motionCurve } }
                     font.family: Theme.sans
-                    font.pixelSize: sw.t.type_caption_size
+                    font.pixelSize: sw.t.type_small_size
                     font.weight: sw.t.type_caption_weight_max
                 }
                 MouseArea {

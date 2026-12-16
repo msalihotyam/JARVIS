@@ -21,7 +21,9 @@ Item {
     readonly property var motionCurve: [t.motion_curve_x1, t.motion_curve_y1, t.motion_curve_x2, t.motion_curve_y2, 1, 1]
     readonly property real hit: t.size_control_min
     readonly property real inset: t.space_10
-    readonly property int maxLines: 2 * 2 * 2
+    // ASTRAFIX2: the draft grows to min(158 px, 21 % of the window), then scrolls inside
+    readonly property real draftMax: Math.min(t.space_40 * 2 * 2 - t.space_2,
+        Window.height > 0 ? Window.height * (t.space_20 + 1) / (t.space_40 * 2 + t.space_20) : t.space_40 * 2 * 2)
     readonly property bool canSend: c.canSend === true && face.link !== "unreachable"
     readonly property string given: typeof c.text === "string" ? c.text : ""
     readonly property string fixes: summary(c.corrections)
@@ -131,24 +133,6 @@ Item {
             color: bar.t.color_text2
             font.pixelSize: bar.t.type_small_size
         }
-        Text {
-            objectName: "splitCounter"
-            visible: text !== ""
-            x: bar.t.space_14
-            text: typeof c.splitNote === "string" ? c.splitNote : ""
-            textFormat: Text.PlainText
-            color: bar.t.color_text3
-            font.pixelSize: bar.t.type_small_size
-        }
-        Text {
-            objectName: "dictKeyHint"
-            visible: bar.reviewing
-            x: bar.t.space_14
-            text: "Delete: gönder · Esc: vazgeç"
-            textFormat: Text.PlainText
-            color: bar.t.color_text2
-            font.pixelSize: bar.t.type_small_size
-        }
         Loader {                                                    // retry is the bar's action, cancel is cancelTalk
             objectName: "dictNotice"
             active: bar.dictNote !== null
@@ -156,6 +140,63 @@ Item {
             width: parent.width
             sourceComponent: NoticeBar {
                 notice: bar.dictNote
+            }
+        }
+        Rectangle {                                                 // ASTRAFIX2: the #ringTip-style hint box
+            id: hintBox
+            objectName: "hintBox"
+            readonly property real padX: bar.t.space_14
+            readonly property real room: Math.min(bar.t.size_attach_name_max, col.width - 2 * x) - 2 * padX
+            readonly property bool cancelShown: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
+        visible: splitCounter.text !== "" || bar.reviewing || cancelShown
+            x: bar.t.space_14
+            width: hintCol.implicitWidth + 2 * padX
+            height: hintCol.implicitHeight + 2 * bar.t.space_10
+            radius: bar.t.radius_12
+            color: bar.t.color_float
+            border.width: 1
+            border.color: bar.t.color_border
+            Column {
+                id: hintCol
+                x: hintBox.padX
+                y: bar.t.space_10
+                spacing: bar.t.space_6
+                Text {
+                    id: splitCounter
+                    objectName: "splitCounter"
+                    visible: text !== ""
+                    width: Math.min(implicitWidth, hintBox.room)
+                    wrapMode: Text.Wrap
+                    text: typeof c.splitNote === "string" ? c.splitNote : ""
+                    textFormat: Text.PlainText
+                    color: bar.t.color_text3
+                    font.pixelSize: bar.t.type_small_size
+                }
+                Text {
+                    id: dictKeyHint
+                    objectName: "dictKeyHint"
+                    visible: bar.reviewing
+                    width: Math.min(implicitWidth, hintBox.room)
+                    wrapMode: Text.Wrap
+                    text: "Delete: gönder · Esc: vazgeç"
+                    textFormat: Text.PlainText
+                    color: bar.t.color_text2
+                    font.pixelSize: bar.t.type_small_size
+                }
+                Item {                                              // a text line; the 44 px hit overhangs the padding
+                    visible: hintBox.cancelShown
+                    width: cancelTalk.width
+                    height: bar.t.space_20
+                    TextButton {                                    // the small Vazgeç text action, never a bar button
+                        id: cancelTalk
+                        objectName: "cancelTalk"
+                        visible: hintBox.cancelShown
+                        anchors.verticalCenter: parent.verticalCenter
+                        pad: 0
+                        label: "Vazgeç"
+                        onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
+                    }
+                }
             }
         }
         Item {
@@ -311,9 +352,10 @@ Item {
                         id: entry
                         width: parent.width
                         readonly property real gap: bar.t.space_6
+            readonly property real toolGap: bar.t.space_10       // field right -> tools
                         readonly property real startX: bar.inset + (mic.visible ? mic.width + gap : 0)
                         readonly property real rowHeight: field.visible ? field.height : bar.hit
-                        readonly property real inlineWidth: tools.x - gap - startX
+                        readonly property real inlineWidth: tools.x - toolGap - startX
                         // 504 px inclusive. Keep extra status controls clear of the draft too.
                         readonly property bool wrapped: width <= bar.t.size_mini_box + bar.hit
                             || inlineWidth < (bar.listening ? listeningRow.implicitWidth
@@ -326,7 +368,7 @@ Item {
                             x: bar.inset
                             y: bar.inset + entry.rowHeight - height
                         }
-                        Flickable {                                 // grows to 8 lines, then scrolls inside
+                        Flickable {                                 // grows to bar.draftMax, then scrolls inside
                             id: field
                             objectName: "composerScroll"
                             readonly property real lineH: edit.contentHeight / Math.max(1, edit.lineCount)
@@ -335,7 +377,7 @@ Item {
                             x: entry.startX
                             y: bar.inset
                             width: Math.max(bar.hit, entry.wrapped ? entry.width - bar.inset - x : entry.inlineWidth)
-                            height: Math.max(bar.hit, Math.min(Math.max(1, edit.lineCount), bar.maxLines) * lineH)
+                            height: Math.max(bar.hit, Math.min(Math.max(1, edit.lineCount) * lineH, bar.draftMax))
                             contentWidth: width
                             contentHeight: edit.height
                             clip: true
@@ -445,6 +487,17 @@ Item {
                                 label: "Ek ekle"
                                 Layout.preferredWidth: bar.hit
                                 Layout.preferredHeight: bar.hit
+                                Rectangle {                                 // ASTRAFIX2: the drawn 32 px face inside the 44 px hit
+                                    objectName: "attachFace"
+                                    anchors.centerIn: parent
+                                    z: -1
+                                    width: bar.t.space_32
+                                    height: width
+                                    radius: bar.t.radius_10
+                                    color: attachBtn.color                  // the IconButton fill: clear at rest, surface2 on hover
+                                    border.width: 1
+                                    border.color: bar.t.color_border
+                                }
                                 onActivated: attachMenu.shown = !attachMenu.shown
                                 onEnabledChanged: if (!enabled) attachMenu.shown = false
                                 Rectangle {                                 // a plain menu, no Popup; one item, "Dosya ekle" is not drawn (K41)
@@ -491,13 +544,6 @@ Item {
                                     }
                                 }
                             }
-                            TextButton {                                    // frame 5 order: mic, attach, Vazgeç
-                                id: cancelTalk
-                                objectName: "cancelTalk"
-                                visible: bar.listening || bar.transcribing || bar.reviewing || bar.dictNote !== null
-                                label: "Vazgeç"
-                                onActivated: bar.dictNote !== null ? face.noticeAction("cancel:dict") : face.talkCancel()
-                            }
                             TextButton {                                    // FACESPEAKBIND1B: one stop control, only while playing
                                 objectName: "susturButton"
                                 visible: face.speechAvailable === true && face.speaking === true
@@ -506,7 +552,7 @@ Item {
                             }
                             ModeSwitch {                                    // K41: no speech engine, no selector
                                 objectName: "modeSwitch"
-                                visible: face.speechAvailable === true && !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: Bitir + Vazgeç + Send only
+                                visible: face.speechAvailable === true && !(bar.variant === "mini" && cancelTalk.visible)   // 460 px: the mode hides while dictating
                             }
                             SendButton {
                                 objectName: "sendButton"
