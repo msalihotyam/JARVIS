@@ -329,6 +329,7 @@ KEEP_MAX = 30  # CONVRESERVE: pace.json salih_keep_pct (written by the orchestra
 KEEP_ASK_BEFORE_S = 12 * 3600  # Salih is asked once, this long before window_start + days (Thursday 10:00)
 MIN_LANES = 2  # pace.json min_lanes default (not written; capped by the lane cap when not set)
 INT_RE = re.compile(r"(?i)^int(?![a-z])")  # integration lanes (INT7, int-x): one at a time
+API_SWITCH_MAX = 64 * 1024  # APIPAR1 (CK09): api_lane.json is a few lines; anything bigger is refused
 TRAIN_RE = re.compile(r"(?i)^INT-TRAIN\d+$")  # TRAIN1: a train INT (several ready chain slices in one)
 TRAIN_MAX = 6  # TRAIN1: slices per train (architecture v2.3 11.2)
 # TRAINGUARD1A: static guards that scan all of jarvis/; every train runs them locally whatever its members touch
@@ -3294,6 +3295,21 @@ class Conveyor:
             self.event("api_route_fallback", slice=s["id"], reason=reason)
         return False
 
+    def api_costs(self):
+        """APIPAR1: each live api lane's spend, what its over_cap() compares."""
+        return [max(m.usd(), m.cost.usd if m.cost else 0.0) for _, m, _ in self.api_proc.values()]
+
+    def api_switch(self):
+        """APIPAR1: build/conveyor/api_lane.json (hand-written runtime config) as a dict, else None.
+        Byte level first (CK09): size-capped, strict UTF-8, then JSON; never raises."""
+        try:
+            with open(self.base / "api_lane.json", "rb") as f:
+                raw = f.read(API_SWITCH_MAX + 1)
+            sw = json.loads(raw.decode("utf-8")) if len(raw) <= API_SWITCH_MAX else None
+        except (OSError, ValueError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+            sw = None
+        return sw if type(sw) is dict else None
+
     def api_state(self, lanes, ready, cap):
         """APILANE2: decide()'s state from the real sources; None (CLOSED) when one is unreadable."""
         try:
@@ -3327,11 +3343,12 @@ class Conveyor:
                     "envelope_remaining_usd": max(conveyor_api._envelope_config(self.base)["overflow"] - spend, 0.0),
                     "per_slice_cap_usd": cap,
                     "lanes_open": sum(lanes[n].get("worker") == "api" for n in self.running(lanes)),
-                    "running_cost_usd": sum(max(m.usd(), m.cost.usd if m.cost else 0.0)  # what over_cap() compares
-                                            for _, m, _ in self.api_proc.values()),
+                    # APIPAR1: the cap is per lane, so the costliest live lane (not the sum) meets it
+                    "running_cost_usd": max(self.api_costs(), default=0.0),
                     "credits": [{"remaining_usd": v, "expires": d} for _, v, d in lefts],
                     "ledger_ok": ok, "snapshot_age_s": age,
-                    "today": t.date(), "today_spent_usd": spent, "daily_target_usd": target}
+                    "today": t.date(), "today_spent_usd": spent, "daily_target_usd": target,
+                    "max_lanes": api_lane_policy.max_lanes((self.api_switch() or {}).get("max_lanes"))}
         except Exception as e:  # the type only: a broker message may quote a file
             self.api_note("CLOSED", f"state unreadable: {type(e).__name__}")
             return None
@@ -3478,21 +3495,21 @@ class Conveyor:
         return "BLOCKED"
 
     def api_launch(self, lanes, slices, view, busy):
-        """APILANE2: at most one overflow (api) lane, only with build/conveyor/api_lane.json
+        """APILANE2: at most max_lanes (APIPAR1: 1..4, default 1) overflow (api) lanes, only with build/conveyor/api_lane.json
         enabled (exactly true) and decide() OPEN. The ONLY place a metered key reaches a child:
         read here, put only in that one child's env, never on disk, argv, events or status."""
-        try:
-            sw = json.loads((self.base / "api_lane.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            sw = None
-        if type(sw) is not dict or sw.get("enabled") is not True:
+        sw = self.api_switch()
+        if sw is None or sw.get("enabled") is not True:
             return False
-        if any(lanes[n].get("worker") == "api" for n in self.running(lanes)) or self.api_proc:
-            return False  # one overflow lane at most
+        live = {n for n in self.running(lanes) if lanes[n].get("worker") == "api"} | set(self.api_proc)
+        if len(live) >= api_lane_policy.max_lanes(sw.get("max_lanes")):
+            return False  # APIPAR1: at most max_lanes overflow lanes (absent or bad -> 1)
         if self.now() < self.api_backoff_until:
             return False
         stopped = self.pager_flag("api_stop") or {}  # a stopped slice is never retried here (no second cap burn)
+        busy_ids = live | set(self.api_pending) | set(self.running(lanes))  # APIPAR1: never launched twice
         ready = [s for s in slices if view.get(s.get("id")) == "ready" and s.get("id") not in stopped
+                 and s.get("id") not in busy_ids
                  and not (lanes.get(s.get("id")) or {}).get("window_stopped")]  # CONVSTOPSLICE1FIX2: claude only
         state = self.api_state(lanes, ready, sw.get("per_slice_cap_usd"))
         if state is None:
@@ -3788,8 +3805,10 @@ class Conveyor:
             stop = ln.get("api_stop")
             if rc is None and stop is None:
                 st = self.api_state(lanes, [], meter.cap)
+                if st is not None:  # APIPAR1: the cap rule judges this lane's own spend, not another lane's
+                    st["running_cost_usd"] = max(meter.usd(), meter.cost.usd if meter.cost else 0.0)
                 if st is not None and type(st["today_spent_usd"]) in (int, float):
-                    st["today_spent_usd"] += st["running_cost_usd"]  # APILANE2BFIX2 F3: unbooked live spend
+                    st["today_spent_usd"] += sum(self.api_costs())  # APILANE2BFIX2 F3: all unbooked live spend
                 d = api_lane_policy.decide(st) if st is not None else None
                 why = ("per-slice cap reached" if meter.over_cap() else "state unreadable" if d is None
                        else d.reason if d.kind == "STOP" else None)
