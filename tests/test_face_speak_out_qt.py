@@ -1,8 +1,11 @@
 """FACEPLAYQT1: the Qt audio output adapter, with a fake sink factory only (QtMultimedia is never imported)."""
 import ast
+import enum
+import inspect
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from jarvis.face import speak_out_qt as so
 from jarvis.face import speak_player as sp
@@ -308,6 +311,68 @@ class QtSinkStopTest(unittest.TestCase):  # TTSQBUF1: the buffer stays open at E
         self.assertLess(calls["buffer.setParent(qsink)"], calls["_QtSink(qsink, buffer, QAudio)"])
         attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
         self.assertNotIn("close", attrs)
+
+    def rig(self):  # QAUDIOSLOT1: a real _QtSink over a fake QAudioSink that reports its own state and error
+        log, made = [], []
+
+        def factory(rate, pcm):
+            made.append(so._QtSink(StatefulQAudioSink(log), FakeBuffer(log), FAKE_QAUDIO))
+            return made[-1]
+        done = []
+        out = so.QtOutput(lambda j, i: wav(), lambda j, i: done.append((j, i)), factory=factory, post=lambda fn: None)
+        self.assertEqual(out.play("a", 0), "playing")
+        qsink = made[0]._sink
+        (slot,) = qsink.stateChanged.slots
+        return out, qsink, slot, done
+
+    def test_state_slot_takes_no_argument_and_reports_idle_exactly_once(self):  # QAUDIOSLOT1 (a)
+        out, qsink, slot, done = self.rig()
+        self.assertEqual(list(inspect.signature(slot).parameters), [])  # PySide never converts QAudio::State
+        slot()  # ActiveState: still playing
+        self.assertEqual(done, [])
+        qsink.state_now = FAKE_QAUDIO.State.IdleState
+        slot()
+        slot()  # a second idle after the chunk ended is dropped
+        self.assertEqual(done, [("a", 0)])
+
+    def test_late_state_change_after_stop_changes_nothing(self):  # QAUDIOSLOT1 (c)
+        out, qsink, slot, done = self.rig()
+        out.stop()
+        self.assertEqual(qsink.stateChanged.slots, [])
+        for state in (FAKE_QAUDIO.State.IdleState, FAKE_QAUDIO.State.StoppedState):
+            qsink.state_now, qsink.error_now = state, "IOError"
+            slot()
+        self.assertEqual(done, [])
+
+    def test_state_or_error_raising_reports_error_and_never_raises(self):  # QAUDIOSLOT1 (d)
+        def boom():
+            raise RuntimeError("backend gone")
+        for attr in ("state", "error"):
+            with self.subTest(raising=attr):
+                errors = []
+                qsink = StatefulQAudioSink([])
+                qsink.state_now = FAKE_QAUDIO.State.StoppedState
+                setattr(qsink, attr, boom)
+                sink = so._QtSink(qsink, FakeBuffer([]), FAKE_QAUDIO)
+                sink.start(errors.append)
+                self.assertIsNone(qsink.stateChanged.slots[0]())
+                self.assertEqual(errors, ["error"])
+
+
+FAKE_QAUDIO = SimpleNamespace(State=enum.Enum("State", "ActiveState IdleState StoppedState"),
+                              Error=enum.Enum("Error", "NoError IOError"))
+
+
+class StatefulQAudioSink(FakeQAudioSink):
+    def __init__(self, log, fail=False):
+        super().__init__(log, fail)
+        self.state_now, self.error_now = FAKE_QAUDIO.State.ActiveState, "NoError"
+
+    def state(self):  # another class than FAKE_QAUDIO's enums, like QtAudio vs QAudio: equal only by name
+        return SimpleNamespace(name=self.state_now.name)
+
+    def error(self):
+        return SimpleNamespace(name=self.error_now)
 
 
 class NoDiskTest(unittest.TestCase):
