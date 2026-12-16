@@ -532,7 +532,30 @@ Column {
             readonly property var series: root.arr(block.series)
             readonly property var tones: [root.tk.color_accent, root.tk.color_ok, root.tk.color_needs_you, root.tk.color_link]
             readonly property real slot: plot.width / Math.max(1, labels.length)
-            property string accessibleName: chartTitle.text
+            // CHARTPOL1 named constants: nice steps, tick counts, alphas and curve tension
+            readonly property var niceSteps: [1, 2, 5]
+            readonly property int decade: 10
+            readonly property int maxIntervals: 5
+            readonly property int minIntervals: 3
+            readonly property var groupDigits: new RegExp("\\B(?=(\\d{3})+(?!\\d))", "g")
+            readonly property real areaAlpha: 0.28
+            readonly property real badgeAlpha: 0.1
+            readonly property real tension: 0.35
+            readonly property real strokeWidth: 2.5
+            readonly property var dash: [3, 4]
+            readonly property string unit: root.str(block.unit)
+            readonly property var grid: domain()        // [a, b, step]: ticks a..b times step
+            readonly property int places: grid[2] >= 1 ? 0 : Math.min(decade, Math.ceil(-Math.log10(grid[2])) + 1)
+            readonly property var tickTexts: { var out = []; for (var i = grid[0]; i <= grid[1]; i++) out.push(fmt(i * grid[2], unit, places)); return out }
+            readonly property string headlineText: typeof block.headline === "number" ? fmt(block.headline, unit) : ""
+            readonly property real delta: typeof block.delta === "number" && isFinite(block.delta) ? block.delta : 0
+            readonly property string deltaText: typeof block.delta === "number" && isFinite(block.delta)
+                                                ? (delta > 0 ? "+" : delta < 0 ? "-" : "") + fmt(Math.abs(delta), unit) : ""
+            readonly property color deltaTone: delta > 0 ? root.tk.color_ok : delta < 0 ? root.tk.color_needs_you : root.tk.color_text2
+            readonly property real xWidest: { var w = 0; for (var i = 0; i < labels.length; i++) w = Math.max(w, metrics.advanceWidth(root.str(labels[i]))); return Math.ceil(Math.min(w, (root.tk.space_24 * 2) * 2)) + 1 }
+            // a label wider than its slot may be clamped at an edge by half its width, so thinning then keeps two widths apart
+            readonly property int stride: xWidest + root.tk.space_8 <= slot ? 1 : Math.ceil((xWidest * 2 + root.tk.space_8) / Math.max(1, slot))
+            property string accessibleName: [chartTitle.text, headlineText, deltaText].filter(function (t) { return t !== "" }).join(", ")
             Accessible.role: Accessible.Chart
             Accessible.name: accessibleName
             color: root.tk.color_surface1
@@ -542,25 +565,139 @@ Column {
             implicitHeight: axis.y + axis.height + root.tk.space_14
             function values(s) { return root.arr(s !== null && typeof s === "object" ? s.values : null) }
             function name(s) { return root.str(s !== null && typeof s === "object" ? s.name : null) }
+            function fmt(v, unit, places) {             // tr-TR: "." groups thousands, "," marks decimals
+                if (typeof v !== "number" || !isFinite(v))
+                    return ""
+                var fixed = unit === "TL" || unit === "USD" ? 2 : unit === "%" || unit === "x" ? 1 : -1
+                var s = Math.abs(v).toFixed(fixed >= 0 ? fixed : places === undefined ? 2 : places)
+                if (s.indexOf("e") < 0) {               // toFixed keeps exponent form from 1e21 up
+                    var part = s.split("."), frac = part.length > 1 ? part[1] : ""
+                    frac = fixed >= 0 ? frac : frac.replace(/0+$/, "")
+                    s = part[0].replace(groupDigits, ".") + (frac !== "" ? "," + frac : "")
+                }
+                var sign = v < 0 && s.replace(/[0.,]/g, "") !== "" ? "-" : ""
+                if (unit === "TL" || unit === "USD")
+                    return sign + (unit === "TL" ? "₺" : "$") + s
+                return sign + s + (unit === "%" || unit === "x" ? unit : unit === "s" || unit === "ms" ? " " + unit : "")
+            }
+            function ticks(lo, hi, least) {             // nice 1/2/5 x 10^n step, 3..5 intervals; in step units so 1e308 never overflows
+                if (lo === hi) {
+                    if (lo > 0) lo = 0
+                    else if (lo < 0) hi = 0
+                    else hi = 1
+                }
+                var mag = Math.pow(decade, Math.floor(Math.log10(hi / maxIntervals - lo / maxIntervals)))
+                for (var i = 0; i < maxIntervals && isFinite(mag) && mag > 0; i++, mag *= decade)
+                    for (var j = 0; j < niceSteps.length; j++) {
+                        var step = Math.max(niceSteps[j] * mag, least), a = Math.floor(lo / step), b = Math.ceil(hi / step)
+                        if (isFinite(step) && b - a <= maxIntervals)
+                            return [a, Math.max(b, a + minIntervals), step]
+                    }
+                return [lo < 0 ? -1 : 0, 1, Math.max(Math.abs(lo), Math.abs(hi), 1)]
+            }
+            function domain() {                         // bars stand on 0; a line keeps a tight range, below 0 only if its data is
+                var lo = Infinity, hi = -Infinity
+                for (var s = 0; s < series.length; s++) {
+                    var vs = values(series[s])
+                    for (var i = 0; i < vs.length && i < labels.length; i++)
+                        if (typeof vs[i] === "number" && isFinite(vs[i])) { lo = Math.min(lo, vs[i]); hi = Math.max(hi, vs[i]) }
+                }
+                if (lo > hi)
+                    return [0, minIntervals, 1]
+                if (block.type !== "line") { lo = Math.min(lo, 0); hi = Math.max(hi, 0) }
+                return ticks(lo, hi, unit === "count" ? 1 : 0)
+            }
+            function yAt(units) {                       // a value in step units to a plot y, inset so edge dots stay whole
+                return root.tk.space_6 + (grid[1] - units) / (grid[1] - grid[0]) * (plot.height - root.tk.space_6 * 2)
+            }
+            function controls(pts) {                    // monotone cubic: harmonic-mean slopes, 0 at a turn, so a curve stays between its ends
+                var n = pts.length, d = [], m = [], out = []
+                for (var i = 0; i + 1 < n; i++)
+                    d.push((pts[i + 1][1] - pts[i][1]) / (pts[i + 1][0] - pts[i][0]))
+                for (i = 0; i < n; i++) {
+                    var a = i > 0 ? d[i - 1] : 0, b = i < d.length ? d[i] : 0
+                    m.push(i === 0 ? b : i === n - 1 ? a : a * b <= 0 ? 0 : 2 * a * b / (a + b))
+                }
+                for (i = 0; i + 1 < n; i++) {
+                    var dx = (pts[i + 1][0] - pts[i][0]) * tension
+                    out.push({ax: pts[i][0] + dx, ay: pts[i][1] + dx * m[i], bx: pts[i + 1][0] - dx, by: pts[i + 1][1] - dx * m[i + 1]})
+                }
+                return out
+            }
+            function dotRadius(i, n) { return i === n - 1 ? root.tk.space_10 / 2 : root.tk.space_6 / 2 }
+            FontMetrics { id: metrics; font.pixelSize: root.tk.type_label_size }
             Text {
                 id: chartTitle
                 objectName: "chartTitle"
                 x: root.tk.space_16
                 y: root.tk.space_12
-                width: chart.width - root.tk.space_16 * 2
+                width: chart.width - root.tk.space_16 * 2 - (range.visible ? range.width + root.tk.space_12 : 0)
                 text: root.str(chart.block.title)
                 elide: Text.ElideRight
                 textFormat: Text.PlainText
-                color: root.tk.color_text1
-                font.pixelSize: root.tk.type_cell_size
+                color: (root.tk.color_secondary || root.tk.color_text2)
+                font.pixelSize: (root.tk.type_button_size || root.tk.type_label_size)
                 font.weight: Font.Medium
+            }
+            Text {
+                id: range
+                objectName: "chartRange"
+                visible: text !== ""
+                x: chart.width - root.tk.space_16 - width
+                y: chartTitle.y + (chartTitle.height - height) / 2
+                width: Math.min(implicitWidth, chart.width / 2 - root.tk.space_16)
+                text: root.str(chart.block.range_label)
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                color: (root.tk.color_muted || root.tk.color_text3)
+                font.pixelSize: (root.tk.type_caption_size || root.tk.type_label_size)
+            }
+            Row {
+                id: metric
+                visible: chart.headlineText !== "" || chart.deltaText !== ""
+                x: root.tk.space_16
+                y: chartTitle.y + chartTitle.height + root.tk.space_6
+                spacing: root.tk.space_12
+                Text {
+                    id: headline
+                    objectName: "chartHeadline"
+                    visible: text !== ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(implicitWidth, chart.width - root.tk.space_16 * 2 - (badge.visible ? badge.width + root.tk.space_12 : 0))
+                    text: chart.headlineText
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    color: root.tk.color_text1
+                    font.pixelSize: (root.tk.type_featured_time_size || root.tk.type_label_size * 2)
+                    font.weight: (root.tk.type_featured_time_weight || Font.DemiBold)
+                }
+                Item {
+                    id: badge
+                    objectName: "chartDelta"
+                    readonly property string text: chart.deltaText
+                    readonly property color tone: chart.deltaTone
+                    visible: text !== ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: deltaLabel.implicitWidth + root.tk.space_8 * 2
+                    height: deltaLabel.implicitHeight + (root.tk.space_4 / 2) * 2
+                    Rectangle { anchors.fill: parent; radius: (root.tk.radius_7 || root.tk.radius_code); color: badge.tone; opacity: chart.badgeAlpha }
+                    Text {
+                        id: deltaLabel
+                        anchors.centerIn: parent
+                        text: badge.text
+                        textFormat: Text.PlainText
+                        color: badge.tone
+                        font.pixelSize: (root.tk.type_caption_size || root.tk.type_label_size)
+                    }
+                }
             }
             Flow {
                 id: legend
                 objectName: "chartLegend"
+                visible: chart.series.length > 1
                 x: root.tk.space_16
-                y: chartTitle.y + chartTitle.height + root.tk.space_6
-                width: chartTitle.width
+                y: metric.visible ? metric.y + metric.height + root.tk.space_8 : chartTitle.y + chartTitle.height + root.tk.space_6
+                width: chart.width - root.tk.space_16 * 2
                 spacing: root.tk.space_12
                 Repeater {
                     model: chart.series
@@ -589,50 +726,110 @@ Column {
             Canvas {
                 id: plot
                 objectName: "chartPlot"
-                x: root.tk.space_16
-                y: legend.y + legend.height + root.tk.space_12
-                width: chartTitle.width
+                x: yAxis.x + yAxis.width + root.tk.space_8
+                y: legend.visible ? legend.y + legend.height + root.tk.space_12
+                                  : metric.visible ? metric.y + metric.height + root.tk.space_12 : chartTitle.y + chartTitle.height + root.tk.space_12
+                width: Math.max(1, chart.width - x - root.tk.space_16)
                 height: root.tk.size_col_part
                 onWidthChanged: requestPaint()
+                function yOf(v) { return chart.yAt(v / chart.grid[2]) }
+                function trace(ctx, pts, c) {
+                    ctx.beginPath()
+                    ctx.moveTo(pts[0][0], pts[0][1])
+                    for (var i = 0; i < c.length; i++)
+                        ctx.bezierCurveTo(c[i].ax, c[i].ay, c[i].bx, c[i].by, pts[i + 1][0], pts[i + 1][1])
+                }
+                function dot(ctx, p, r, tone) { ctx.fillStyle = tone; ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, Math.PI * 2); ctx.fill() }
+                function bar(ctx, x, w, base, y) {      // the rounded end faces away from the baseline
+                    var h = y - base, r = Math.min(root.tk.space_4, w / 2, Math.abs(h)), dir = h < 0 ? 1 : -1
+                    if (Math.abs(h) < 1) { ctx.fillRect(x, Math.min(y, base), w, 1); return }
+                    ctx.beginPath()
+                    ctx.moveTo(x, base)
+                    ctx.lineTo(x, y + dir * r)
+                    ctx.quadraticCurveTo(x, y, x + r, y)
+                    ctx.lineTo(x + w - r, y)
+                    ctx.quadraticCurveTo(x + w, y, x + w, y + dir * r)
+                    ctx.lineTo(x + w, base)
+                    ctx.closePath()
+                    ctx.fill()
+                }
                 onPaint: {
-                    var ctx = getContext("2d"), lo = 0, hi = 0, count = chart.series.length
+                    var ctx = getContext("2d"), count = chart.series.length, line = chart.block.type === "line"
                     ctx.reset()
-                    for (var s = 0; s < count; s++) {
-                        var vs = chart.values(chart.series[s])
-                        for (var i = 0; i < vs.length; i++)
-                            if (typeof vs[i] === "number" && isFinite(vs[i])) { lo = Math.min(lo, vs[i]); hi = Math.max(hi, vs[i]) }
-                    }
                     if (chart.labels.length < 1)
                         return
-                    // scale first: hi - lo overflows near 1e308; all zero puts the baseline in the middle
-                    var scale = Math.max(-lo, hi), mark = root.tk.space_6
-                    if (scale === 0) { lo = -1; hi = 1; scale = 1 }
-                    var top = hi / scale, range = top - lo / scale, base = Math.min(height * top / range, height - 1), bar = chart.slot / (count + 1)
-                    ctx.fillStyle = root.tk.color_line2
-                    ctx.fillRect(0, base, width, 1)
-                    for (var t = 0; t < count; t++) {
-                        var v = chart.values(chart.series[t]), tone = chart.tones[t % chart.tones.length], open = false
-                        ctx.fillStyle = tone
-                        ctx.strokeStyle = tone
-                        ctx.lineWidth = 2
-                        ctx.beginPath()
+                    ctx.fillStyle = (root.tk.color_grid || root.tk.color_text3)
+                    for (var g = chart.grid[0]; g <= chart.grid[1]; g++)
+                        for (var gx = 0; gx < width; gx += chart.dash[0] + chart.dash[1])
+                            ctx.fillRect(gx, Math.round(chart.yAt(g)), chart.dash[0], 1)
+                    var bw = chart.slot / (count + 1), base = yOf(0)
+                    for (var s = 0; s < count; s++) {
+                        var v = chart.values(chart.series[s]), tone = chart.tones[s % chart.tones.length], pts = []
                         for (var k = 0; k < v.length && k < chart.labels.length; k++) {
                             if (typeof v[k] !== "number" || !isFinite(v[k]))
                                 continue
-                            var y = height * (top - v[k] / scale) / range, px = chart.slot * k + chart.slot / 2
-                            if (chart.block.type === "line") {
-                                if (open)
-                                    ctx.lineTo(px, y)
-                                else
-                                    ctx.moveTo(px, y)
-                                open = true
-                                ctx.fillRect(px - mark / 2, y - mark / 2, mark, mark)
-                            } else {
-                                ctx.fillRect(chart.slot * k + bar / 2 + bar * t, Math.min(y, base), bar, Math.max(1, Math.abs(y - base)))
-                            }
+                            ctx.fillStyle = tone
+                            if (line)
+                                pts.push([chart.slot * k + chart.slot / 2, yOf(v[k])])
+                            else
+                                bar(ctx, chart.slot * k + bw / 2 + bw * s, bw, base, yOf(v[k]))
                         }
-                        if (chart.block.type === "line")
-                            ctx.stroke()
+                        if (pts.length < 1)
+                            continue
+                        var c = chart.controls(pts)
+                        if (s === 0 && pts.length > 1) {        // area under the first series: tone fading into the card
+                            ctx.save()
+                            ctx.globalAlpha = chart.areaAlpha
+                            var fade = ctx.createLinearGradient(0, 0, 0, height)
+                            fade.addColorStop(0, tone)
+                            fade.addColorStop(1, root.tk.color_surface1)
+                            ctx.fillStyle = fade
+                            trace(ctx, pts, c)
+                            ctx.lineTo(pts[pts.length - 1][0], height)
+                            ctx.lineTo(pts[0][0], height)
+                            ctx.closePath()
+                            ctx.fill()
+                            ctx.restore()
+                        }
+                        ctx.strokeStyle = tone
+                        ctx.lineWidth = chart.strokeWidth
+                        ctx.lineJoin = "round"
+                        ctx.lineCap = "round"
+                        trace(ctx, pts, c)
+                        ctx.stroke()
+                        for (k = 0; k < pts.length; k++) {
+                            var r = chart.dotRadius(k, pts.length)
+                            if (k === pts.length - 1) {         // the last point: halo, a card-coloured ring, then the dot
+                                ctx.globalAlpha = chart.areaAlpha
+                                dot(ctx, pts[k], r + root.tk.space_4, tone)
+                                ctx.globalAlpha = 1
+                                dot(ctx, pts[k], r + 2, root.tk.color_surface1)
+                            }
+                            dot(ctx, pts[k], r, tone)
+                        }
+                    }
+                }
+            }
+            Item {
+                id: yAxis
+                objectName: "chartYAxis"
+                x: root.tk.space_16
+                y: plot.y
+                width: { var w = 0; for (var i = 0; i < chart.tickTexts.length; i++) w = Math.max(w, metrics.advanceWidth(chart.tickTexts[i])); return Math.ceil(Math.min(w, root.tk.size_col_part, chart.width / 2)) + 1 }
+                height: plot.height
+                Repeater {
+                    model: chart.tickTexts
+                    delegate: Text {
+                        required property var modelData
+                        required property int index
+                        y: chart.yAt(chart.grid[0] + index) - height / 2
+                        width: yAxis.width
+                        text: modelData
+                        horizontalAlignment: Text.AlignRight
+                        elide: Text.ElideLeft
+                        textFormat: Text.PlainText
+                        color: root.tk.color_text3
+                        font.pixelSize: root.tk.type_label_size
                     }
                 }
             }
@@ -648,8 +845,9 @@ Column {
                     delegate: Text {
                         required property var modelData
                         required property int index
-                        x: chart.slot * index
-                        width: chart.slot
+                        visible: index % chart.stride === 0
+                        width: Math.min(chart.xWidest, axis.width)
+                        x: Math.max(0, Math.min(axis.width - width, chart.slot * index + chart.slot / 2 - width / 2))
                         text: root.str(modelData)
                         horizontalAlignment: Text.AlignHCenter
                         elide: Text.ElideRight

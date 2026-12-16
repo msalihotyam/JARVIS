@@ -80,6 +80,9 @@ def _block(b):
     elif b.kind == "chart":  # CHARTFENCE1: already validated by md_blocks
         out.update(t="chart", type=b.chart, title=b.title, labels=list(b.labels),
                    series=[{"name": n, "values": list(v)} for n, v in b.series])
+        # CHARTPOL1: optional keys only when present, so an old 4-key block's row stays byte-identical
+        out.update({k: v for k, v in (("headline", b.headline), ("delta", b.delta)) if v is not None})
+        out.update({k: v for k, v in (("range_label", b.range_label), ("unit", b.unit)) if v})
     else:
         out.update(spans=_spans(b.inlines))
     return out

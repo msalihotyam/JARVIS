@@ -258,7 +258,7 @@ class QmlChartTest(unittest.TestCase):
                 self._close()
 
     def test_a_long_series_name_is_elided_inside_a_narrow_legend(self):  # CDX F5
-        text = fence(body(series=[{"name": "W" * 40, "values": [1, 2]}]))
+        text = fence(body(series=[{"name": "W" * 40, "values": [1, 2]}, {"name": "b", "values": [2, 1]}]))  # CHARTPOL1: legend needs 2
         self.load([jarvis("j0", view.blocks_of("jarvis", text))])
         self.view.resize(360, 700)
         reading.pump(80)

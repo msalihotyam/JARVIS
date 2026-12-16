@@ -37,6 +37,9 @@ MAX_CHART_LABEL = 40
 MAX_CHART_SERIES = 4
 MAX_CHART_NAME = 40
 CHART_TYPES = ("bar", "line")
+CHART_KEYS = frozenset({"type", "title", "labels", "series"})
+CHART_OPTIONAL = frozenset({"headline", "delta", "range_label", "unit"})  # CHARTPOL1
+CHART_UNITS = ("count", "%", "s", "ms", "TL", "USD", "x")
 
 _PUNCT = frozenset(string.punctuation)
 _LANG_CHARS = frozenset(string.ascii_letters + string.digits + "_+#.-")
@@ -76,6 +79,10 @@ class Block:
     title: str = ""  # chart
     labels: tuple[str, ...] = ()  # chart: one per point
     series: tuple[tuple[str, tuple[float, ...]], ...] = ()  # chart: (name, values), len(values) == len(labels)
+    headline: float | None = None  # chart, CHARTPOL1: the big value, None when absent
+    delta: float | None = None  # chart: the change badge, None when absent
+    range_label: str = ""  # chart: the range text at the right, "" when absent
+    unit: str = ""  # chart: one of CHART_UNITS, "" when absent
 
 
 @dataclass(frozen=True)
@@ -358,8 +365,10 @@ def _short_str(x: object, cap: int) -> bool:
 def _chart(text: str, language: str) -> Block | None:
     """CHARTFENCE1: a closed chart fence -> chart Block, all or nothing; any rule broken -> None (code).
 
-    Body: exactly {type, title, labels, series}; type bar|line; title str <= 80; labels <= 50 str <= 40;
+    Body: {type, title, labels, series}; type bar|line; title str <= 80; labels <= 50 str <= 40;
     series 1..4 of exactly {name str <= 40, values}: finite int/float (never bool), one per label.
+    CHARTPOL1 optional keys: headline and delta finite int/float (never bool), range_label str <= 40,
+    unit one of CHART_UNITS; any other key or a bad value refuses the whole block.
     The size cap is on the UTF-8 bytes, before json.loads; duplicate keys and NaN/Infinity are refused.
     """
     if language.lower() != "chart":
@@ -368,8 +377,20 @@ def _chart(text: str, language: str) -> Block | None:
         if len(text.encode("utf-8")) > MAX_CHART_BYTES:
             return None
         data = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_constant)
-        if type(data) is not dict or set(data) != {"type", "title", "labels", "series"}:
+        if type(data) is not dict or not CHART_KEYS <= set(data) <= CHART_KEYS | CHART_OPTIONAL:
             return None
+        extra = {k: data[k] for k in ("headline", "delta") if k in data}
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in extra.values()):
+            return None
+        extra = {k: float(v) for k, v in extra.items()}
+        if "range_label" in data:
+            if not _short_str(data["range_label"], MAX_CHART_LABEL):
+                return None
+            extra["range_label"] = data["range_label"]
+        if "unit" in data:
+            if type(data["unit"]) is not str or data["unit"] not in CHART_UNITS:
+                return None
+            extra["unit"] = data["unit"]
         kind, title, labels, series = data["type"], data["title"], data["labels"], data["series"]
         if type(kind) is not str or kind not in CHART_TYPES or not _short_str(title, MAX_CHART_TITLE):
             return None
@@ -389,7 +410,7 @@ def _chart(text: str, language: str) -> Block | None:
             if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
                 return None
             out.append((one["name"], tuple(float(v) for v in values)))
-        return Block("chart", chart=kind, title=title, labels=tuple(labels), series=tuple(out))
+        return Block("chart", chart=kind, title=title, labels=tuple(labels), series=tuple(out), **extra)
     except Exception:  # RecursionError, OverflowError (a huge int), ValueError: no partial drawing
         return None
 

@@ -52,6 +52,7 @@ class FormatsFileTest(unittest.TestCase):
     def test_states_the_contract(self):
         text = formats_text()
         each(self, ('"type"', '"title"', '"labels"', '"series"', '"name"', '"values"', '"bar"', '"line"',
+                    '"headline"', '"delta"', '"range_label"', '"unit"', "count, %, s, ms, TL, USD ya da x",
                     "80 karakter", "en çok 50", "40 karakter", "1 ile 4", "8 KiB", "NaN", "Infinity",
                     "yarım grafik yoktur", "kod olarak", "[grafik: PC'de]",
                     "Emoji kullanma; vurgu gerekiyorsa düz metin kullan."),
@@ -71,6 +72,7 @@ class FormatsFileTest(unittest.TestCase):
         chart = charts[0]
         self.assertEqual((chart.chart, chart.title, chart.labels), ("bar", "Aylık satış", ("Oca", "Şub", "Mar")))
         self.assertEqual(chart.series, (("2026", (12.0, 15.5, 9.0)),))
+        self.assertEqual((chart.headline, chart.delta, chart.unit, chart.range_label), (36.5, 12.5, "TL", ""))
         self.assertFalse([b for b in blocks if b.kind == "code"])
 
     def test_bad_variants_of_the_example_stay_code(self):
