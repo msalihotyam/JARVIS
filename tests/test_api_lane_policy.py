@@ -754,9 +754,11 @@ class ParallelLanesTests(unittest.TestCase):  # APIPAR1: up to max_lanes (1..4) 
         self.assertEqual(pol.decide(state(lanes_open=1, ready_slices=[])), pol.closed(pol.HOLD))
 
     def test_max_four_opens_up_to_three_holds_at_four_stops_at_five(self):
+        rich = [{"remaining_usd": 500.0, "expires": date(2027, 3, 1)}]  # APIPAR1FIX: covers (n+1)*cap
         for n in (1, 2, 3):
             with self.subTest(lanes=n):
-                self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n)), pol.Decision("OPEN", "", "sonnet", pol.EFFORT, "X1"))
+                self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n, credits=rich)),
+                                 pol.Decision("OPEN", "", "sonnet", pol.EFFORT, "X1"))
         self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=4)), pol.closed(pol.HOLD))
         self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=5)), pol.stop("too many overflow lanes"))
         self.assertEqual(pol.decide(state(max_lanes=2, lanes_open=2)), pol.closed(pol.HOLD))
@@ -793,6 +795,30 @@ class ParallelLanesTests(unittest.TestCase):  # APIPAR1: up to max_lanes (1..4) 
             with self.subTest(kw=kw):
                 self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=2, **kw)), pol.closed(pol.HOLD))
                 self.assertEqual(pol.decide(state(max_lanes=4, **kw)).kind, "CLOSED")
+
+    def test_open_reserves_each_running_lanes_full_cap(self):  # APIPAR1FIX F1: env and usable >= (n+1)*cap
+        rich = [{"remaining_usd": 500.0, "expires": date(2027, 3, 1)}]  # usable 475
+        opened = pol.Decision("OPEN", "", "sonnet", pol.EFFORT, "X1")
+        self.assertEqual(pol.decide(state(envelope_remaining_usd=20.0, credits=rich)), opened)  # lanes 0: need = cap
+        self.assertEqual(pol.decide(state(envelope_remaining_usd=19.99, credits=rich)).kind, "CLOSED")
+        for n in (1, 2, 3):
+            need = (n + 1) * 20.0
+            for env in (20.0, need - 20.0, need - 0.01):  # covers the running lanes' caps, not one more
+                with self.subTest(lanes=n, env=env):
+                    self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n, envelope_remaining_usd=env,
+                                                      credits=rich)), pol.closed(pol.HOLD))
+            with self.subTest(lanes=n, env=need):
+                self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n, envelope_remaining_usd=need,
+                                                  credits=rich)), opened)
+            for left in (need / 0.95 - 1.0, need, 21.0 + 2.0):  # usable = left - 5% margin, below need
+                with self.subTest(lanes=n, credit=left):
+                    self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n, envelope_remaining_usd=500.0,
+                                                      credits=[{"remaining_usd": left, "expires": date(2027, 3, 1)}])),
+                                     pol.closed(pol.HOLD))
+            with self.subTest(lanes=n, credit=need / 0.95 + 1.0):
+                self.assertEqual(pol.decide(state(max_lanes=4, lanes_open=n, envelope_remaining_usd=500.0,
+                                                  credits=[{"remaining_usd": need / 0.95 + 1.0,
+                                                            "expires": date(2027, 3, 1)}])), opened)
 
     def test_unknown_shape_closes_and_never_raises(self):
         st = state(max_lanes=4, lanes_open=2)

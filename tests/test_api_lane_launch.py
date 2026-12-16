@@ -1009,7 +1009,8 @@ class ParallelLaunchTests(ApiLane):  # APIPAR1: up to max_lanes overflow childre
     def spawn(self, argv, **kw):  # a fresh fake child per launch
         self.spawned.append((argv, kw))
         sess = f"sess-p{len(self.procs) + 1}".encode()  # real children are distinct sessions; the ledger books one row per session
-        self.procs.append(FakeProc([usage_line().replace(b"sess-1", sess)]))
+        n = 1000 * (len(self.procs) + 1)  # APIPAR1FIX F2: unequal meters per child
+        self.procs.append(FakeProc([usage_line(n).replace(b"sess-1", sess)]))
         self.procs[-1].pid = 5000 + len(self.procs)
         return self.procs[-1]
 
@@ -1075,11 +1076,38 @@ class ParallelLaunchTests(ApiLane):  # APIPAR1: up to max_lanes overflow childre
         self.assertTrue(self.launch(self.slice_("S1")))
         self.assertTrue(self.launch(self.slice_("S2")))
         self.join("S1", "S2")
-        meters = [self.c.api_proc[n][1] for n in ("S1", "S2")]
+        meters = [self.c.api_proc[n][1].usd() for n in self.c.api_proc]  # the order api_track walks them
+        self.assertEqual(len(set(meters)), 2)  # F2: a max() or sum() leak would show
         with mock.patch.object(pol, "decide", wraps=pol.decide) as spy:
             self.c.api_track(self.lanes)
-        self.assertEqual(sorted(c[0][0]["running_cost_usd"] for c in spy.call_args_list), sorted(m.usd() for m in meters))
+        self.assertEqual([c[0][0]["running_cost_usd"] for c in spy.call_args_list], meters)  # each its own lane's
         self.assertEqual([p.calls for p in self.procs], [[], []])
+
+    def test_second_lane_waits_while_the_envelope_covers_one_cap(self):  # APIPAR1FIX F1
+        self.max_lanes(2)
+        self.assertTrue(self.launch(self.slice_("S1")))
+        self.join("S1")
+        live = sum(self.c.api_costs())
+        self.assertGreater(live, 0.0)
+        booked = self.c.api_state(self.lanes, [], 5.0)["today_spent_usd"]
+        seen, real = [], pol.decide
+
+        def only_envelope(env):  # every other open-path input passes; the envelope alone decides
+            def run(st):
+                seen.append(dict(st))
+                return real({**st, "envelope_remaining_usd": env, "subscription_blocked": "yes",
+                             "today_spent_usd": 0.0, "daily_target_usd": 30.0})
+            return run
+
+        # S1 running; S1 only in api_proc (left running()); control: two caps covered -> opens
+        for env, lanes, want in ((9.99, self.lanes, False), (9.99, {}, False), (10.0, self.lanes, True)):
+            with self.subTest(env=env, lanes=sorted(lanes)), mock.patch.object(pol, "decide", side_effect=only_envelope(env)):
+                self.assertEqual(self.c.api_launch(lanes, [self.slice_("S2")], {"S2": "ready"}, set()), want)
+                self.assertEqual(seen[-1]["lanes_open"], 1)
+                self.assertAlmostEqual(seen[-1]["today_spent_usd"], booked + live)  # live spend at launch
+                if not want:
+                    self.assertEqual(self.c.api_last, ("CLOSED", pol.HOLD))
+        self.assertEqual(len(self.spawned), 2)
 
     def test_absent_or_bad_max_lanes_is_one_lane(self):
         for i, v in enumerate((None, "2", True, 0, 5, 2.0, -1)):

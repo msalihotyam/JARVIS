@@ -312,9 +312,10 @@ def _decide(st):
         no = lambda _why: closed(HOLD)  # noqa: E731 - a closed open path must never STOP the running lanes
     if old:
         return no("credit snapshot older than 14 days")
-    if env < cap:
+    need = (lanes + 1) * cap  # APIPAR1FIX: each running lane may still spend its full cap, unbooked
+    if env < need:
         return no("envelope below per-slice cap")
-    if usable < cap:
+    if usable < need:
         return no("credit below per-slice cap")
     ready = [s for s in slices if eligible(s) and type(s.get("id")) is str and ID_RE.fullmatch(s["id"])]
     if not ready:
