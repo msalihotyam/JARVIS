@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis.face import shell, shot_attach
+from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
 
 
 class FakeClient:
@@ -90,8 +91,38 @@ class FileAttachReaderTests(unittest.TestCase):
         small = self.put("grows.txt", b"0123456789")
         with mock.patch.object(shell, "FILE_LIMIT", 9), mock.patch.object(Path, "lstat") as lstat:
             lstat.return_value = os.lstat(small)._replace(st_size=4) if hasattr(os.lstat(small), "_replace") \
-                else mock.Mock(st_mode=0o100644, st_size=4, st_file_attributes=0)
+                else mock.Mock(st_mode=0o100644, st_size=4, st_file_attributes=0, st_nlink=1)
             self.assertEqual("file_too_big", self.attach(small))
+
+    def test_a_hard_linked_file_is_refused(self):
+        # FILEATT1FIX: a second name may point into a protected tree (repo/data, ~/.jarvis)
+        secret = self.put("jarvis.txt", where="repo/data")
+        link = self.tmp / "docs" / "innocent.txt"
+        try:
+            os.link(secret, link)
+        except OSError:
+            self.skipTest("no hard link on this volume")
+        client = FakeClient()
+        self.assertEqual("file_linked", self.attach(str(link), client))
+        self.assertEqual([], client.calls)
+
+    def test_a_link_count_above_one_is_refused_without_a_real_link(self):
+        path = self.put("a.txt")
+        st = mock.Mock(st_mode=0o100644, st_size=7, st_file_attributes=0, st_nlink=2)
+        client = FakeClient()
+        with mock.patch.object(Path, "lstat", return_value=st):
+            self.assertEqual("file_linked", self.attach(path, client))
+        self.assertEqual([], client.calls)
+
+    def test_hostile_corpus_is_refused_with_a_file_reason_and_never_read(self):
+        def check(value):
+            for path in (value, str(self.tmp / "docs") + "\\" + str(value) + ".txt"):
+                client = FakeClient()
+                got = self.attach(path, client)
+                self.assertIsInstance(got, str)
+                self.assertTrue(got.startswith("file_"), got)
+                self.assertEqual([], client.calls)
+        each(self, HOSTILE_PATH_PARTS + HOSTILE_TEXT + HOSTILE_NUMBERS + HOSTILE_JSON, check)
 
     def test_upload_and_send_refusals_pass_through(self):
         path = self.put("a.csv")

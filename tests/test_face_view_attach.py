@@ -299,5 +299,190 @@ class LocalRemoteTest(unittest.TestCase):
                                            {"name": "attachment_to_phone", "attachment_id": C}])
 
 
+# FILEATT1FIX: the Dosya ekle gate (fileAttachAvailable) and the attachFile slot; the attacher is a fake, no file IO
+FULL = tuple(port.Chip(f"{i}.txt", "1 KB", "file", attachment_id=f"att_{i}" + "0" * 15, origin="pc")
+             for i in range(4))   # DRAFT_CAP chips with valid ids
+URL = "file:///C:/docs/a.txt"
+
+
+class UploadService(FakeService):
+    def __init__(self, view, origin="local"):
+        super().__init__(view, origin)
+        self.uploads = []
+
+    def upload(self, kind, name, data):
+        self.uploads.append((kind, name))
+        return "b1"
+
+
+class NoSendService:
+    def __init__(self, view):
+        self.vm = view
+
+    def view(self):
+        return self.vm
+
+    def upload(self, kind, name, data):
+        return "b1"
+
+
+class Attacher:
+    def __init__(self, result="eklendi"):
+        self.result, self.calls = result, []
+
+    def __call__(self, path, service):
+        self.calls.append((path, service))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result(path, service) if callable(self.result) else self.result
+
+
+def file_face(view=None, mode="local", address="", service=None, attacher=None):
+    service = service if service is not None else UploadService(view if view is not None else vm())
+    face = FaceView(service, Clock())
+    face.setConnection(mode, address)
+    attacher = attacher if attacher is not None else Attacher()
+    face.setFileAttacher(attacher)
+    return face, service, attacher
+
+
+class FileAttachGateTest(unittest.TestCase):
+    def test_true_only_when_every_condition_holds(self):
+        for mode, address in (("local", ""), ("remote", "127.0.0.1"), ("remote", "::1")):
+            with self.subTest(mode=mode, address=address):
+                face, _, _ = file_face(mode=mode, address=address)
+                self.assertTrue(face.fileAttachAvailable)
+                self.assertFalse(face.attachAvailable)   # no shooter: the screenshot gate is its own
+
+    def test_false_for_each_missing_condition(self):
+        cases = {"remote_lan": dict(mode="remote", address="192.168.1.20"),
+                 "remote_other_loopback": dict(mode="remote", address="127.0.0.2"),
+                 "remote_no_address": dict(mode="remote", address=None),
+                 "mode_not_str": dict(mode=None),
+                 "mode_unknown": dict(mode="phone"),
+                 "no_upload": dict(service=FakeService(vm())),
+                 "no_send": dict(service=NoSendService(vm())),
+                 "link_down": dict(view=vm(link="unreachable")),
+                 "draft_at_cap": dict(view=vm(draft_chips=FULL)),
+                 "attacher_not_callable": dict(attacher="attach_file")}
+        for name, kw in cases.items():
+            with self.subTest(case=name):
+                face, _, _ = file_face(**kw)
+                self.assertFalse(face.fileAttachAvailable)
+                self.assertEqual("not_available", face.attachFile(URL))
+
+    def test_draft_one_below_cap_is_still_open(self):
+        face, _, _ = file_face(vm(draft_chips=FULL[:3]))
+        self.assertTrue(face.fileAttachAvailable)
+
+    def test_set_file_attacher_wires_the_gate(self):
+        face = FaceView(UploadService(vm()), Clock())
+        face.setConnection("local", "")
+        count = []
+        face.fileAttachAvailableChanged.connect(lambda: count.append(face.fileAttachAvailable))
+        self.assertFalse(face.fileAttachAvailable)                   # nothing wired yet
+        attacher = Attacher()
+        face.setFileAttacher(attacher)
+        face.setFileAttacher(attacher)                               # same state: no second signal
+        self.assertEqual(count, [True])
+        self.assertEqual("eklendi", face.attachFile(URL))
+        self.assertEqual(len(attacher.calls), 1)
+        face.setFileAttacher(None)
+        self.assertEqual(count, [True, False])
+        self.assertEqual("not_available", face.attachFile(URL))
+        self.assertEqual(len(attacher.calls), 1)
+
+    def test_notifies_on_the_same_changes_as_attach_available(self):
+        shooter = Shooter()
+        service = UploadService(vm())
+        face = FaceView(service, Clock(), shooter=shooter)
+        shooter.face = face
+        face.setConnection("local", "")
+        face.setFileAttacher(Attacher())
+        counts = {"shot": 0, "file": 0}
+        face.attachAvailableChanged.connect(lambda: counts.__setitem__("shot", counts["shot"] + 1))
+        face.fileAttachAvailableChanged.connect(lambda: counts.__setitem__("file", counts["file"] + 1))
+        self.assertTrue(face.attachAvailable and face.fileAttachAvailable)
+        face.refresh()                                               # nothing changed: no signal
+        self.assertEqual(counts, {"shot": 0, "file": 0})
+        for change, both in ((vm(link="unreachable"), False), (vm(), True), (vm(draft_chips=FULL), False),
+                             (vm(draft_chips=FULL[:3]), True)):
+            service.vm = change
+            face.refresh()
+            self.assertEqual((face.attachAvailable, face.fileAttachAvailable), (both, both))
+        self.assertEqual(counts, {"shot": 4, "file": 4})
+        face.setConnection("remote", "192.168.1.20")                 # only the file gate looks at the address
+        self.assertEqual((face.attachAvailable, face.fileAttachAvailable), (True, False))
+        self.assertEqual(counts, {"shot": 4, "file": 5})
+        face.setConnection("remote", "127.0.0.1")
+        self.assertEqual(counts, {"shot": 4, "file": 6})
+
+
+class FileAttachSlotTest(unittest.TestCase):
+    def test_accepted_calls_the_attacher_once_with_the_local_path_and_service(self):
+        face, service, attacher = file_face()
+        refusals = []
+        face.lastRefusalChanged.connect(lambda: refusals.append(face.lastRefusal))
+        self.assertEqual("eklendi", face.attachFile(URL))
+        self.assertEqual(attacher.calls, [("C:/docs/a.txt", service)])
+        self.assertEqual(refusals, [])
+        self.assertEqual("eklendi", face.attachFile(URL))            # not left busy
+        self.assertEqual(len(attacher.calls), 2)
+
+    def test_not_available_never_calls_the_attacher(self):
+        face, _, attacher = file_face(vm(link="unreachable"))
+        self.assertEqual("not_available", face.attachFile(URL))
+        self.assertEqual(face.lastRefusal, "not_available")
+        self.assertEqual(attacher.calls, [])
+
+    def test_busy_while_a_screenshot_or_another_file_runs(self):
+        face, _, attacher = file_face()
+        face._shot_busy = True
+        self.assertEqual("busy", face.attachFile(URL))
+        self.assertEqual(attacher.calls, [])
+        face._shot_busy = False
+        inner = []
+        attacher.result = lambda path, service: inner.append(face.attachFile(URL)) or "eklendi"
+        self.assertEqual("eklendi", face.attachFile(URL))
+        self.assertEqual(inner, ["busy"])                            # re-entry while the first read runs
+        self.assertEqual(len(attacher.calls), 1)
+
+    def test_a_url_that_is_no_local_file_is_refused(self):
+        face, _, attacher = file_face()
+
+        def check(url):
+            self.assertEqual("file_not_local", face.attachFile(url))
+        each(self, ("", "https://example.invalid/a.txt", "a.txt", "file://", "ftp://h/a.txt", None, 5, b"x")
+             + HOSTILE_TEXT, check)
+        self.assertEqual(attacher.calls, [])
+
+    def test_reasons_pass_through_and_bad_results_become_file_attach_failed(self):
+        cases = {"file_too_big": "file_too_big", "file_protected": "file_protected", "upload_failed": "upload_failed",
+                 "": "file_attach_failed", None: "file_attach_failed", 5: "file_attach_failed",
+                 True: "file_attach_failed", ("eklendi",): "file_attach_failed"}
+        for result, want in cases.items():
+            with self.subTest(result=result):
+                face, _, attacher = file_face(attacher=Attacher(result))
+                self.assertEqual(want, face.attachFile(URL))
+                self.assertEqual(face.lastRefusal, want)
+                self.assertEqual(len(attacher.calls), 1)
+
+    def test_an_attacher_raise_is_internal_and_clears_busy(self):
+        face, _, attacher = file_face(attacher=Attacher(RuntimeError("boom")))
+        self.assertEqual("internal", face.attachFile(URL))
+        self.assertEqual(face.lastRefusal, "internal")
+        attacher.result = "eklendi"
+        self.assertEqual("eklendi", face.attachFile(URL))
+
+    def test_predator_local_and_loopback_agree_and_nitro_lan_never_reads(self):
+        out = {}
+        for mode, address in (("local", ""), ("remote", "127.0.0.1"), ("remote", "192.168.1.20")):
+            face, _, attacher = file_face(mode=mode, address=address)
+            out[address or mode] = (face.attachFile(URL), face.attachFile("https://x/a.txt"), len(attacher.calls))
+        self.assertEqual(out["local"], ("eklendi", "file_not_local", 1))
+        self.assertEqual(out["127.0.0.1"], out["local"])
+        self.assertEqual(out["192.168.1.20"], ("not_available", "not_available", 0))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -195,8 +195,8 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
                                          None, service, lambda: _Stamp(stamp()))
     face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall)
     engine.rootContext().setContextProperty("face", face)
-    face.setExporter(export_file)
-    face.setFileAttacher(attach_file)                   # FILEATT1: off unless local or loopback with an uploader                       # FACEEXPORT1: refused unless local or loopback
+    face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
+    face.setFileAttacher(attach_file)                   # FILEATT1: off unless local or loopback with an uploader
     engine.load(QML)
     roots = engine.rootObjects()
     if not roots:
@@ -356,10 +356,12 @@ def attach_file(path, client, root=ROOT, home=None):
             return "file_kind"
         try:
             st = target.lstat()
-        except OSError:
+        except (OSError, ValueError):                   # ValueError: path too long for Windows
             return "file_not_a_file"
         if not _plain(st):
             return "file_not_a_file"
+        if st.st_nlink > 1:                         # FILEATT1FIX: a hard link may name a protected file
+            return "file_linked"
         if st.st_size > FILE_LIMIT:
             return "file_too_big"
         if st.st_size == 0:

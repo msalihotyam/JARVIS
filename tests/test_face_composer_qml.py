@@ -132,13 +132,14 @@ class FakeFace(QObject):
     phoneReadyChanged = Signal()
     speechAvailableChanged = Signal()
     speakingChanged = Signal()
+    fileAttachAvailableChanged = Signal()
 
     def __init__(self, reduced: bool = False, **values) -> None:
         super().__init__()
         self.values = {"tokens": make_tokens(reduced), "composer": make_composer(), "link": "ok",
                        "talkAvailable": True, "attachAvailable": True, "levels": [],
                        "draftChips": [], "shotBusy": False, "phoneReady": False,
-                       "speechAvailable": True, "speaking": False}
+                       "speechAvailable": True, "speaking": False, "fileAttachAvailable": False}
         self.values.update(values)
         self.calls: list[tuple] = []
 
@@ -159,6 +160,8 @@ class FakeFace(QObject):
     phoneReady = Property(bool, lambda s: s.values["phoneReady"], notify=phoneReadyChanged)
     speechAvailable = Property(bool, lambda s: s.values["speechAvailable"], notify=speechAvailableChanged)
     speaking = Property(bool, lambda s: s.values["speaking"], notify=speakingChanged)
+    fileAttachAvailable = Property(bool, lambda s: s.values["fileAttachAvailable"],   # FILEATT1FIX
+                                   notify=fileAttachAvailableChanged)
 
     @Slot()
     def stopSpeaking(self) -> None:

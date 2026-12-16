@@ -72,6 +72,30 @@ class ComposerAttach(base.Rig):
         self.assertEqual(named(menu, "attachFile"), [self.item("attachFile")])   # FILEATT1: hidden without a reader
         self.assertFalse(self.item("attachFile").isVisible())
 
+    def test_open_menu_shows_dosya_ekle_only_with_a_reader(self) -> None:
+        # FILEATT1FIX (CDX F4): checked while the menu is open, not after it closes
+        pad = 2 * base.make_tokens()["space_6"]
+        for available in (True, False):
+            with self.subTest(available=available):
+                self.open_bar("full", fileAttachAvailable=available)
+                self.click("attachButton")
+                menu, shot, file = self.item("attachMenu"), self.item("attachShot"), self.item("attachFile")
+                self.assertTrue(menu.isVisible())
+                self.assertEqual(file.isVisible(), available)
+                self.assertEqual(menu.height(), shot.height() + (file.height() if available else 0) + pad)
+                self.close_all()
+
+    def test_dosya_ekle_asks_the_window_once_and_closes_the_menu(self) -> None:
+        self.open_bar("full", fileAttachAvailable=True)
+        asked = []
+        self.item("composer").attachRequested.connect(lambda: asked.append(1))
+        self.click("attachButton")
+        self.assertGreaterEqual(self.item("attachFile").height(), 44)
+        self.click("attachFile")
+        self.assertEqual(asked, [1])
+        self.assertFalse(self.item("attachMenu").isVisible())
+        self.assertEqual(self.face.calls, [])
+
     def test_mini_variant_has_no_attach(self) -> None:
         self.open_bar("mini")
         self.assertFalse(self.item("attachButton").isVisible())

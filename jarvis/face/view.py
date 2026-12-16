@@ -1384,7 +1384,7 @@ class FaceView(QObject):
             if self._file_busy or self._shot_busy:
                 return self._refuse("busy").reason
             link = QUrl(url) if type(url) is str and url else QUrl()
-            if not link.isValid() or not link.isLocalFile():
+            if not link.isValid() or not link.isLocalFile() or not link.toLocalFile():   # FILEATT1FIX: bare file://
                 return self._refuse("file_not_local").reason
             self._file_busy = True
             try:
