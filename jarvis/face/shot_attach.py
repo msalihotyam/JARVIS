@@ -128,17 +128,24 @@ class ShotAttach:
         if isinstance(encoded, Refused):
             return encoded
         data, ext = encoded
-        name = _file_name(self._clock(), ext)
-        try:
-            blob_id = upload("file", name, data)
-        except Exception:
-            return Refused("unavailable")
-        if _reason(blob_id):
-            return Refused(_reason(blob_id))
-        if not isinstance(blob_id, str) or not blob_id:
-            return Refused("upload_failed")
-        try:
-            result = self._client.send({"name": "attach_blob", "blob_id": blob_id})
-        except Exception:
-            return Refused("unavailable")
-        return Refused(_reason(result)) if _reason(result) else Done()
+        return send_blob(self._client, _file_name(self._clock(), ext), data)
+
+
+def send_blob(client, name, data):
+    """FILEATT1: upload bytes as a "file" blob and send attach_blob; Done() or Refused(reason), never raises."""
+    upload = getattr(client, "upload", None)
+    if not callable(upload):
+        return Refused("not_available")
+    try:
+        blob_id = upload("file", name, data)
+    except Exception:
+        return Refused("unavailable")
+    if _reason(blob_id):
+        return Refused(_reason(blob_id))
+    if not isinstance(blob_id, str) or not blob_id:
+        return Refused("upload_failed")
+    try:
+        result = client.send({"name": "attach_blob", "blob_id": blob_id})
+    except Exception:
+        return Refused("unavailable")
+    return Refused(_reason(result)) if _reason(result) else Done()

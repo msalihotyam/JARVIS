@@ -56,7 +56,7 @@ class ComposerAttach(base.Rig):
                 self.assertEqual(self.face.calls, [])
                 self.close_all()
 
-    def test_menu_has_one_item_and_picks_a_screenshot_once(self) -> None:
+    def test_menu_has_two_items_and_picks_a_screenshot_once(self) -> None:
         self.open_bar("full")
         self.click("attachButton")
         menu = self.item("attachMenu")
@@ -69,6 +69,8 @@ class ComposerAttach(base.Rig):
         self.click("attachShot")
         self.assertEqual(self.face.calls, [("attachScreenshot",)])
         self.assertFalse(menu.isVisible())
+        self.assertEqual(named(menu, "attachFile"), [self.item("attachFile")])   # FILEATT1: hidden without a reader
+        self.assertFalse(self.item("attachFile").isVisible())
 
     def test_mini_variant_has_no_attach(self) -> None:
         self.open_bar("mini")
@@ -202,7 +204,8 @@ class Static(unittest.TestCase):
             with self.subTest(name=name):
                 view = base._view(name)
                 self.assertIsNone(re.search(r"\bTimer\b|onPressAndHold|console\.log|[Cc]lipboard|FileDialog", view))
-                self.assertNotIn("Dosya ekle", base._view(name, keep_strings=True))
+                (self.assertIn if name == "Composer.qml" else self.assertNotIn)(   # FILEATT1
+                    "Dosya ekle", base._view(name, keep_strings=True))
 
     def test_names_and_wiring(self) -> None:
         chip = base._view("AttachChip.qml", keep_strings=True)
@@ -210,7 +213,8 @@ class Static(unittest.TestCase):
             self.assertIn(s, chip)
         composer = base._view("Composer.qml", keep_strings=True)
         for s in ('"Ekran görüntüsü"', "face.attachScreenshot()", "face.attachAvailable", "face.shotBusy",
-                  "size_attach_menu_w", "color_line_menu", 'objectName: "attachButton"'):
+                  "size_attach_menu_w", "color_line_menu", 'objectName: "attachButton"',
+                  "bar.attachRequested()", "attachFile", "face.fileAttachAvailable"):
             self.assertIn(s, composer)
         self.assertNotRegex(composer, r"draftChips\.length\s*[<>]=?\s*\d")
         self.assertIn("AttachChip", base._view("SalihTurn.qml"))

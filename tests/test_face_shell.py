@@ -150,17 +150,24 @@ QML_BANNED = r"Clipboard|clipboard|grabWindow|grabToImage|FileDialog|FolderDialo
              r"QtWebSockets|WebSocket|https?://|jarvis\.db|import \"\.\./|bridge\."
 
 
+DIALOGS = (("exportDialog", "SaveFile"), ("attachFileDialog", "OpenFile"))   # FILEATT1: the two pinned dialogs
+
+
 def _strip_export_dialog(text):
-    """FACEEXPORT1FIX CDX F6: exactly one FileDialog declaration, the SaveFile exportDialog; only it is removed."""
+    """FACEEXPORT1FIX CDX F6 / FILEATT1: exactly two FileDialog declarations, the SaveFile exportDialog and the
+    OpenFile attachFileDialog, in that order; only they are removed."""
     blocks = re.findall(r"\bFileDialog\s*\{[^{}]*\}", text)
-    if (len(blocks) != 1 or len(re.findall(r"\bFileDialog\s*\{", text)) != 1
-            or 'objectName: "exportDialog"' not in blocks[0]
-            or not re.search(r"^\s*fileMode:\s*FileDialog\.SaveFile\s*$", blocks[0], re.M)
-            or text.count("fileMode") != 1):              # no second assignment, inside or outside the block
+    if (len(blocks) != len(DIALOGS) or len(re.findall(r"\bFileDialog\s*\{", text)) != len(DIALOGS)
+            or text.count("fileMode") != len(DIALOGS)):   # no other assignment, inside or outside the blocks
         return None
-    # FACEEXPORT1FIX3 CDX F6: only the declaration token and the SaveFile line go; the body stays scanned
-    body = re.sub(r"^\s*fileMode:\s*FileDialog\.SaveFile\s*$", "", blocks[0], count=1, flags=re.M)
-    return text.replace(blocks[0], body.replace("FileDialog", "", 1), 1)
+    for block, (name, mode) in zip(blocks, DIALOGS):
+        line = r"^\s*fileMode:\s*FileDialog\." + mode + r"\s*$"
+        if f'objectName: "{name}"' not in block or not re.search(line, block, re.M):
+            return None
+        # FACEEXPORT1FIX3 CDX F6: only the declaration token and the fileMode line go; the body stays scanned
+        body = re.sub(line, "", block, count=1, flags=re.M)
+        text = text.replace(block, body.replace("FileDialog", "", 1), 1)
+    return text.replace("attachFileDialog", "attachPicker")   # the pinned name only; any other FileDialog stays
 
 
 # FACESHELL2 window shell: exactly what shell.py imports, module -> imported names (one FaceView, geometry,
@@ -972,17 +979,21 @@ class StaticTests(unittest.TestCase):
         for path in (FACE / "qml").glob("*.qml"):
             with self.subTest(file=path.name):
                 text = path.read_text(encoding="utf-8")
-                if path.name == "FaceWindow.qml":       # FACEEXPORT1: the one save dialog, nothing else
+                if path.name == "FaceWindow.qml":       # FACEEXPORT1 / FILEATT1: the save and open dialogs, nothing else
                     text = _strip_export_dialog(text)
                     self.assertIsNotNone(text)
                 self.assertNotRegex(text, QML_BANNED)
 
-    def test_export_dialog_strip_is_pinned_to_the_one_save_declaration(self) -> None:
-        # FACEEXPORT1FIX CDX F6: an open dialog, a second dialog or a stray FileDialog use is never stripped
+    def test_export_dialog_strip_is_pinned_to_the_save_and_open_declarations(self) -> None:
+        # FACEEXPORT1FIX CDX F6 / FILEATT1: a swapped mode or name, a third dialog or a stray FileDialog use is
+        # never stripped
         text = (FACE / "qml" / "FaceWindow.qml").read_text(encoding="utf-8")
         block = re.search(r"\bFileDialog\s*\{[^{}]*\}", text).group(0)
         self.assertIsNone(_strip_export_dialog(text.replace("FileDialog.SaveFile", "FileDialog.OpenFile")))
+        self.assertIsNone(_strip_export_dialog(text.replace("FileDialog.OpenFile", "FileDialog.SaveFile")))
+        self.assertIsNone(_strip_export_dialog(text.replace("FileDialog.OpenFile", "FileDialog.OpenFiles")))
         self.assertIsNone(_strip_export_dialog(text.replace('"exportDialog"', '"otherDialog"')))
+        self.assertIsNone(_strip_export_dialog(text.replace('"attachFileDialog"', '"otherDialog"')))
         self.assertIsNone(_strip_export_dialog(text + "\n" + block))
         self.assertIsNone(_strip_export_dialog(text.replace("exportDialog.open()", "exportDialog.fileMode = 0; exportDialog.open()")))
         self.assertIsNone(_strip_export_dialog(text.replace('defaultSuffix: "md"', 'defaultSuffix: "md"\n        Component.onCompleted: fileMode = FileDialog.OpenFile')))

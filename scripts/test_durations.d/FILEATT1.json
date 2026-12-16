@@ -1,0 +1,4 @@
+{
+  "tests.test_face_file_attach.FileAttachReaderTests": 1.0,
+  "tests.test_face_file_attach.SendBlobTests": 0.2
+}

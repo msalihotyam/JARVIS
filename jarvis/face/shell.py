@@ -195,7 +195,8 @@ def build(engine, service, clock, store, work_areas=None, scale=None, sample=Fal
                                          None, service, lambda: _Stamp(stamp()))
     face = view.FaceView(service, clock, engine, shooter=shooter, wall=wall)
     engine.rootContext().setContextProperty("face", face)
-    face.setExporter(export_file)                       # FACEEXPORT1: refused unless local or loopback
+    face.setExporter(export_file)
+    face.setFileAttacher(attach_file)                   # FILEATT1: off unless local or loopback with an uploader                       # FACEEXPORT1: refused unless local or loopback
     engine.load(QML)
     roots = engine.rootObjects()
     if not roots:
@@ -311,6 +312,73 @@ def shots_target(directory, name):
     return target if target.parent == base else None
 
 
+def _pick(path, root, home):
+    """The dialog's path resolved, or "bad_path" / "protected": UNC, ADS, NUL, reserved names, a link as the last
+    component and anything under the repo root, data or ~/.jarvis are refused. Callers keep their own try."""
+    raw = path if type(path) is str else ""
+    drive = 2 if (raw[1:2] == ":" and raw[2:3] in ("\\", "/")       # C:answer.md is drive-relative
+                  and raw[:1].isascii() and raw[:1].isalpha()) else 0
+    if (not drive or "\x00" in raw or raw.replace("/", "\\").startswith(("\\\\", "\\??\\"))
+            or ":" in raw[drive:]):
+        return "bad_path"
+    link = Path(raw)
+    # shortcut: the link check, resolve() and the open/replace are separate steps, so a same-user process that swaps in
+    # a link or junction between them can redirect the save or read (it can already reach those files; no privilege
+    # is crossed); upgrade to a handle-level open (CreateFile without reparse follow) if the window ever matters
+    if link.is_symlink() or getattr(link, "is_junction", lambda: False)():
+        return "bad_path"                               # the last component is a link: never followed
+    target = link.resolve()
+    if str(target).replace("/", "\\").startswith("\\\\") or not target.name:
+        return "bad_path"
+    if any(_bad(part) for part in Path(raw).parts[1:] + target.parts[1:]):
+        return "bad_path"
+    home = Path.home() if home is None else Path(home)
+    for guard in (Path(root), Path(root) / "data", home / ".jarvis"):
+        guard = guard.resolve()
+        if target == guard or guard in target.parents:
+            return "protected"
+    return target
+
+
+FILE_LIMIT = 8 * 1024 * 1024   # FILEATT1: net_server.BLOB_LIMIT; the server refuses a bigger blob anyway
+
+
+def attach_file(path, client, root=ROOT, home=None):
+    """FILEATT1: read the file the open dialog picked and upload it as a draft chip through client.
+
+    Returns "eklendi" or a refusal reason. The path rules are export_file's; the kind is one of port.CHIP_KINDS by
+    extension; the size is checked before the read and the read takes at most FILE_LIMIT + 1 bytes."""
+    try:
+        target = _pick(path, root, home)
+        if type(target) is str:
+            return "file_" + target
+        if target.suffix.lower().lstrip(".") not in view.port.CHIP_KINDS:
+            return "file_kind"
+        try:
+            st = target.lstat()
+        except OSError:
+            return "file_not_a_file"
+        if not _plain(st):
+            return "file_not_a_file"
+        if st.st_size > FILE_LIMIT:
+            return "file_too_big"
+        if st.st_size == 0:
+            return "file_empty"
+        try:
+            with open(target, "rb") as handle:
+                data = handle.read(FILE_LIMIT + 1)
+        except OSError:
+            return "file_read_failed"
+        if len(data) > FILE_LIMIT:                      # it grew after the size check
+            return "file_too_big"
+        if not data:
+            return "file_empty"
+        done = shot_attach.send_blob(client, target.name, data)
+        return done.reason if isinstance(done, shot_attach.Refused) else "eklendi"
+    except Exception:
+        return "internal"
+
+
 def export_file(path, text, root=ROOT, home=None):
     """FACEEXPORT1: write text to the file the save dialog picked; the dialog already asked about overwriting.
 
@@ -319,28 +387,9 @@ def export_file(path, text, root=ROOT, home=None):
     try:
         if type(text) is not str:
             return "export_bad_text"
-        raw = path if type(path) is str else ""
-        drive = 2 if (raw[1:2] == ":" and raw[2:3] in ("\\", "/")       # C:answer.md is drive-relative
-                      and raw[:1].isascii() and raw[:1].isalpha()) else 0
-        if (not drive or "\x00" in raw or raw.replace("/", "\\").startswith(("\\\\", "\\??\\"))
-                or ":" in raw[drive:]):
-            return "export_bad_path"
-        link = Path(raw)
-        # shortcut: the link check, resolve() and replace() are separate steps, so a same-user process that swaps in a
-        # link or junction between them can redirect the save (it can already write those files; no privilege is
-        # crossed); upgrade to a handle-level open (CreateFile without reparse follow) if the window ever matters
-        if link.is_symlink() or getattr(link, "is_junction", lambda: False)():
-            return "export_bad_path"                    # the last component is a link: never followed
-        target = link.resolve()
-        if str(target).replace("/", "\\").startswith("\\\\") or not target.name:
-            return "export_bad_path"
-        if any(_bad(part) for part in Path(raw).parts[1:] + target.parts[1:]):
-            return "export_bad_path"
-        home = Path.home() if home is None else Path(home)
-        for guard in (Path(root), Path(root) / "data", home / ".jarvis"):
-            guard = guard.resolve()
-            if target == guard or guard in target.parents:
-                return "export_protected"
+        target = _pick(path, root, home)
+        if type(target) is str:
+            return "export_" + target
         if target.is_dir() or not target.parent.is_dir():
             return "export_not_a_file"
         made = None                                     # our own tmp, removed on every failure

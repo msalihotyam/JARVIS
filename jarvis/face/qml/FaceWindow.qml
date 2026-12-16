@@ -374,6 +374,7 @@ Window {
                 anchors.horizontalCenter: parent.horizontalCenter
                 variant: win.shellState === "full" ? "full" : "window"
                 width: win.bar
+                onAttachRequested: attachFileDialog.open()
             }
         }
     }
@@ -397,5 +398,12 @@ Window {
         nameFilters: ["Markdown (*.md)"]
         defaultSuffix: "md"
         onAccepted: win.notice = face.exportSave(entryId, blockIndex, selectedFile.toString())
+    }
+    FileDialog {                                    // FILEATT1: Python reads and checks the picked file
+        id: attachFileDialog
+        objectName: "attachFileDialog"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["Dosyalar (*.txt *.md *.csv *.json *.xlsx *.docx *.png *.jpg *.pdf *.webp)"]
+        onAccepted: win.notice = face.attachFile(selectedFile.toString())
     }
 }

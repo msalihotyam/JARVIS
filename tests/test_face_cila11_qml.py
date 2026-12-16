@@ -28,6 +28,7 @@ QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 ANIMS = {"sendFillMotion": "motion_fast", "sendBorderMotion": "motion_fast", "sendGlyphMotion": "motion_fast",
          "iconButtonFillMotion": "motion_fast", "iconButtonGlyphMotion": "motion_fast",
          "textButtonFillMotion": "motion_fast", "attachShotMotion": "motion_fast",
+         "attachFileMotion": "motion_fast",
          "modeLabelMotion": "motion_medium", "paneTabLabelMotion": "motion_medium"}
 # one on-screen instance of every control whose motionMs / motionCurve an animation above reads
 HOSTS = {"sendButton": "motion_fast", "fullButton": "motion_fast", "cancelTalk": "motion_fast",

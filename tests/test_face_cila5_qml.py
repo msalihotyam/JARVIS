@@ -2,7 +2,7 @@
 
 Talk and attach are always shown at 640/660 (the ring dock's mini is unchanged), the mic is a vector, and while
 listening the stop square, "Bitir", the m:ss counter ticked by the one 1 s Timer (K42) and accent bars from
-face.levels. Attach opens the FACEATTCHIP1 menu (one item, "Ekran görüntüsü"; K41).
+face.levels. Attach opens the FACEATTCHIP1 menu (two items, "Ekran görüntüsü"; K41).
 """
 
 from PySide6.QtQml import QQmlProperty

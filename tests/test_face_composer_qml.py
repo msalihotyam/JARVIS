@@ -376,7 +376,7 @@ _BANNED = re.compile(r'Clipboard|clipboard|grabWindow|grabToImage|FileDialog|Fol
                      r'QtWebSockets|WebSocket|https?://|jarvis\.db|import\s+"\.\./|bridge\.')
 COMPOSER_FIELDS = {"state", "text", "canSend", "sendReason", "talkLabel", "elapsed", "mode", "corrections",
                    "caret", "splitNote", "dictStep"}   # FACEVIEWDICT1FIX3: caret offset after a dictated insert; FACESENDSPLIT1B
-FACE_NAMES = {"draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
+FACE_NAMES = {"fileAttachAvailable", "draftChips", "shotBusy", "attachScreenshot", "tokens", "composer", "link", "talkAvailable", "attachAvailable", "levels",
               "textEdited", "send", "talkToggle", "talkCancel", "modeSet", "undoCorrections",
               "notices", "noticeAction", "composerCursor",   # FACEVIEWDICT1FIX: dict notice + caret
               "speechAvailable", "speaking", "stopSpeaking",  # FACESPEAKBIND1B: selector gate + Sustur
