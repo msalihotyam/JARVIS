@@ -275,6 +275,21 @@ class SnapshotTests(unittest.TestCase):
         self.put("tests/fixtures/tmpabc12345/build/pano/board.json")
         self.assertEqual(snapshot(self.root), before)
 
+    def test_fixtures_underscore_tmp_dir_created_or_grown_is_ignored(self):
+        """CANARYTEST1: tempfile names may carry "_" (_TRANSIENT's [a-z0-9_]); created, grown and nested are all skipped."""
+        self.put("tests/fixtures/keep.txt")
+
+        def ignored(name):
+            before = snapshot(self.root)
+            self.put(f"tests/fixtures/{name}/x.jsonl")
+            self.assertEqual(snapshot(self.root), before, "created")
+            self.put(f"tests/fixtures/{name}/x.jsonl", b"grown")
+            self.assertEqual(snapshot(self.root), before, "grown")
+            self.put(f"tests/fixtures/{name}/build/pano/board.json")
+            self.assertEqual(snapshot(self.root), before, "nested")
+
+        each(self, ("tmpabc_2345", "tmp_8x9yz12", "tmp________"), ignored)
+
     def test_fixtures_tmp_name_as_file_is_snapshotted(self):
         rel = self.put("tests/fixtures/tmpabc12345")
         self.assertIn(rel, snapshot(self.root))
@@ -282,7 +297,8 @@ class SnapshotTests(unittest.TestCase):
     def test_other_tmp_shapes_and_places_are_snapshotted(self):
         cases = ("tests/fixtures/tmpABC12345/x.jsonl", "tests/fixtures/tmpabc1234/x.jsonl",
                  "tests/fixtures/tmpabc123456/x.jsonl", "tests/fixtures/sub/tmpabc12345/x.jsonl",
-                 "jarvis/tmpabc12345/x.jsonl", "tests/tmpabc12345/x.jsonl", "tmpabc12345/x.jsonl")
+                 "jarvis/tmpabc12345/x.jsonl", "tests/tmpabc12345/x.jsonl", "tmpabc12345/x.jsonl",
+                 "tests/fixtures/tmpabc_234/x.jsonl")  # CANARYTEST1: underscore, 7 chars after "tmp"
 
         def check(rel):
             self.assertIn(self.put(rel), snapshot(self.root))
