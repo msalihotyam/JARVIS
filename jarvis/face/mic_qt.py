@@ -118,7 +118,7 @@ class QtSource:
         except Exception:
             self._fail()
 
-    def _changed(self, *_):
+    def _changed(self):  # no parameter: PySide6 then never converts the QAudio::State argument
         if self._io is not None and not self._healthy():
             self._fail()
 
