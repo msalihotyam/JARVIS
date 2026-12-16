@@ -10,12 +10,13 @@ Item {
     property string time
     property int readMinutes                    // 0: hide the reading time
     property var blocks: []
-    property bool collapsed: false              // set by the view: the answer shows its first block
+    property bool collapsed: false              // set by the view: a long answer is clipped to size_salih_clamp_lines lines
     signal collapseToggled()                    // the view keeps the state per entryId; the delegate may be destroyed
     property string cardId                      // a key into face.cards; never drawn
     readonly property var card: pick(face.cards, cardId)
     readonly property var notice: pick(face.notices, entryId)
     implicitHeight: content.height
+    HoverHandler { id: hover }                  // MSGACTIONS1: the action row shows while the pointer is over the turn
     readonly property var tables: {             // FACEEXPORT1: the shown table blocks' indexes, one CSV button each
         const out = []
         const list = turn.blocks
@@ -78,13 +79,24 @@ Item {
         }
 
         // Blocks owns the chart slot. Only a chart with labels and series has a delegate.
-        Blocks {
-            objectName: "answerBlocks"
+        Item {                                  // MSGACTIONS1: Daralt clips a long answer like the salihClamp; all blocks stay drawn
+            id: answerClamp
+            objectName: "answerClamp"
+            readonly property real lineH: metrics.lineSpacing
+            readonly property real limit: lineH * (turn.tk.size_salih_clamp_lines || 0)
+            readonly property bool truncated: limit > 0 && answerBlocks.height > limit + lineH / 2   // a pre-K55 token set: no clamp
             width: content.width
-            blocks: turn.blocks
-            collapsed: turn.collapsed
-            hitMin: turn.hitMin
-            entryId: turn.entryId
+            height: truncated && turn.collapsed ? limit : answerBlocks.height
+            clip: truncated && turn.collapsed
+            FontMetrics { id: metrics; font.pixelSize: turn.tk.type_turn_size }
+            Blocks {
+                id: answerBlocks
+                objectName: "answerBlocks"
+                width: content.width
+                blocks: turn.blocks
+                hitMin: turn.hitMin
+                entryId: turn.entryId
+            }
         }
 
         Item {                                  // the Column's spacing plus the offset makes the design gap
@@ -121,9 +133,20 @@ Item {
         }
 
         Flow {  // FACEEXPORT1FIX3 CDX F4: one CSV button per table wraps inside the reading column
+            id: actions
             objectName: "answerActions"
+            // MSGACTIONS1: hover or a focused button shows the row; hidden it keeps its height and takes no input
+            readonly property bool focusInside: {
+                for (let i = turn.Window.activeFocusItem; i !== null && i !== undefined; i = i.parent)
+                    if (i === actions)
+                        return true
+                return false
+            }
+            readonly property bool shown: hover.hovered || focusInside
             width: content.width
             spacing: turn.tk.space_4
+            opacity: shown ? 1 : 0
+            enabled: shown
             TextButton {
                 objectName: "copyButton"
                 hitMin: turn.hitMin
@@ -152,6 +175,7 @@ Item {
             }
             TextButton {
                 objectName: "collapseButton"
+                visible: answerClamp.truncated          // MSGACTIONS1: only a long answer can be clipped
                 hitMin: turn.hitMin
                 icon: turn.collapsed ? "" : "collapse"  // the canvas has no Genişlet glyph
                 label: turn.collapsed ? qsTr("Genişlet") : qsTr("Daralt")

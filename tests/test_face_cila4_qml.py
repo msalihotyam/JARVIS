@@ -37,7 +37,7 @@ class Cila4ViewTests(unittest.TestCase):
         for n in ("setUp", "tearDown", "load", "_close", "at", "items", "one", "color", "js", "click"))
 
     def test_reply_actions_carry_canvas_glyphs(self):
-        self.load([jarvis("j0", [reading.para("Cevap")])])
+        self.load([jarvis("j0", [reading.para(reading.LONG_ANSWER)])], face=reading.ClampFace)   # MSGACTIONS1: Daralt needs a long answer
         for name, glyph in (("copyButton", "copy"), ("collapseButton", "collapse")):
             icon = self.one("actionIcon", under=self.one(name))
             self.assertEqual(icon.property("name"), glyph, name)
@@ -45,7 +45,7 @@ class Cila4ViewTests(unittest.TestCase):
         self.assertEqual(self.js(self.one("answerActions"), "spacing"), TOKENS["space_4"])
 
     def test_collapsed_answer_shows_genislet_without_glyph(self):
-        self.load([jarvis("j0", [reading.para("Cevap")])])
+        self.load([jarvis("j0", [reading.para(reading.LONG_ANSWER)])], face=reading.ClampFace)   # MSGACTIONS1: Daralt needs a long answer
         self.click(self.one("collapseButton"))
         reading.pump()
         button = self.one("collapseButton")
@@ -53,7 +53,7 @@ class Cila4ViewTests(unittest.TestCase):
         self.assertEqual(self.items("actionIcon", under=button), [])
 
     def test_actions_keep_names_and_call_each_slot_once(self):
-        self.load([jarvis("j0", [reading.para("Cevap")])])
+        self.load([jarvis("j0", [reading.para(reading.LONG_ANSWER)])], face=reading.ClampFace)   # MSGACTIONS1: Daralt needs a long answer
         self.face.set_read_aloud(True)
         reading.pump()
         names = [self.one(n).property("accessibleName") for n in ("copyButton", "collapseButton", "readAloudButton")]

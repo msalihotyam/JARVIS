@@ -23,6 +23,7 @@ from PySide6.QtQml import QQmlExpression  # noqa: E402
 from PySide6.QtQuick import QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
+from jarvis.face import tokens as face_tokens  # noqa: E402
 from tests import qml_contract  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT  # noqa: E402
 
@@ -197,6 +198,18 @@ class CardFace(Face):
         self.calls.append(("noticeAction", action))
 
 
+CLAMP = {**TOKENS, "size_salih_clamp_lines": face_tokens.TOKENS["size"]["salih_clamp_lines"]}   # MSGACTIONS1: TOKENS stays pre-K55
+LONG_ANSWER = "kelime " * 90                     # ~12 lines: past the 8 line clamp, its turn shorter than the view
+
+
+class ClampFace(Face):
+    tokens = Property("QVariantMap", lambda self: CLAMP, constant=True)
+
+
+class ClampCardFace(CardFace):
+    tokens = Property("QVariantMap", lambda self: CLAMP, constant=True)
+
+
 _SEEN: list = []                                  # network, process or live-database events seen while a view is up
 _RECORD = [False]
 _WATCH = ("socket.", "urllib.", "subprocess.", "os.system", "os.exec", "os.spawn", "os.startfile", "webbrowser.")
@@ -250,8 +263,26 @@ class StaticContractTests(unittest.TestCase):
                 self.assertLessEqual(imports, allowed)
                 self.assertIsNone(banned.search(code_only(text)))
 
+    def test_msgactions1_turn_keeps_the_qml_contract(self):
+        """MSGACTIONS1 acceptance: qml_contract == [] with its names present; every turn.tk token it reads exists."""
+        names = ("answerClamp", "answerBlocks", "answerActions", "copyButton", "collapseButton")
+        text = source("JarvisTurn.qml")
+        self.assertEqual(qml_contract.check(text, names), [])
+        read = re.compile(r"\btk\s*\??\.\s*(\w+)")      # turn.tk.x, tk.x, tk?.x, spaced
+        used = set(read.findall(code_only(text)))
+        self.assertIn("size_salih_clamp_lines", used)
+        self.assertLessEqual(used, set(face_tokens.as_qml_dict()))
+        for name in names:                     # negative: a dropped name is a finding, also when only a comment keeps it
+            with self.subTest(dropped=name):
+                gone = text.replace(f'objectName: "{name}"', f'// objectName: "{name}"')
+                self.assertIn(("NAME", name), [(f.rule, f.detail) for f in qml_contract.check(gone, names)])
+        for alias in ("turn.tk.", "tk.", "turn.tk?.", "turn . tk . "):   # negative: an unknown token fails the subset
+            with self.subTest(alias=alias):
+                fake = set(read.findall(code_only(text + f"\nx: {alias}size_no_such_token")))
+                self.assertIn("size_no_such_token", fake)
+
     def test_colours_and_sizes_come_from_tokens(self):
-        named = {"ReadingView.qml": {"readonly property int columnWidth: 640", "readonly property int hitMin: 44"}}
+        named ={"ReadingView.qml": {"readonly property int columnWidth: 640", "readonly property int hitMin: 44"}}
         for name in OWNED:
             with self.subTest(name):
                 text = no_comments(source(name))
@@ -432,6 +463,16 @@ class ReadingViewTests(unittest.TestCase):
         QTest.mouseClick(self.view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(int(c.x()), int(c.y())))
         pump()
 
+    def hover(self, item):                        # MSGACTIONS1: the pointer rests on the item's centre
+        c = item.mapToScene(QPointF(item.width() / 2, item.height() / 2))
+        QTest.mouseMove(self.view, QPoint(1, 1))      # a move to the last test's point sends no event
+        QTest.mouseMove(self.view, QPoint(int(c.x()), int(c.y())))
+        pump()
+
+    def press(self, item):                        # MSGACTIONS1: hover shows the action row, then click
+        self.hover(item)
+        self.click(item)
+
     def wheel(self, notches):                     # positive notches scroll up, towards older turns
         pos = QPointF(450, 350)
         event = QWheelEvent(pos, pos, QPoint(0, 0), QPoint(0, 120 * notches), Qt.MouseButton.NoButton,
@@ -506,10 +547,11 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual((time.property("text"), self.color(time)), ("09:42", C["text3"]))
         self.assertEqual([t.property("text") for t in self.items("readTime")], ["yaklaşık 3 dk okuma"])
         buttons = self.items("copyButton") + self.items("collapseButton")
-        self.assertEqual(len(buttons), 4)
-        for button in buttons:
+        self.assertEqual(len(buttons), 2)                                           # a short answer has no Daralt
+        self.hover(who)                                                             # MSGACTIONS1: the row shows on hover
+        for button in self.items("copyButton", under=first):
             self.assertEqual((button.height(), self.color(button.childItems()[0])), (HIT, C["text2"]))
-        self.assertEqual({b.childItems()[0].property("text") for b in buttons}, {"Daralt", "Kopyala"})
+        self.assertEqual({b.childItems()[0].property("text") for b in buttons}, {"Kopyala"})
         self.assertEqual(self.items("readAloudButton"), [])
 
     def test_headings_paragraph_and_styled_spans(self):
@@ -603,13 +645,19 @@ class ReadingViewTests(unittest.TestCase):
                 self._close()
 
     def test_copy_collapse_and_read_aloud(self):
-        self.load([jarvis("j0", ALL_BLOCKS[:3])])
-        blocks, collapse = self.one("answerBlocks"), self.one("collapseButton")
-        self.assertEqual(len(self.shown(blocks)), 3)
+        self.load([jarvis("j0", [para(LONG_ANSWER), para("Son.")])], face=ClampFace)
+        clamp, blocks, collapse = self.one("answerClamp"), self.one("answerBlocks"), self.one("collapseButton")
+        self.assertEqual((clamp.clip(), clamp.height(), len(self.shown(blocks))), (False, blocks.height(), 2))  # starts open
+        self.hover(collapse)
         self.click(collapse)
-        self.assertEqual((len(self.shown(blocks)), collapse.childItems()[0].property("text")), (1, "Genişlet"))
+        self.assertEqual((clamp.clip(), len(self.shown(blocks)), collapse.childItems()[0].property("text")),
+                         (True, 2, "Genişlet"))                                     # MSGACTIONS1: clipped, no block dropped
+        self.assertAlmostEqual(clamp.height(), self.js(clamp, "limit"), delta=0.01)
+        self.assertLess(clamp.height(), blocks.height())
+        self.hover(collapse)
         self.click(collapse)
-        self.assertEqual((len(self.shown(blocks)), collapse.childItems()[0].property("text")), (3, "Daralt"))
+        self.assertEqual((clamp.clip(), clamp.height(), collapse.childItems()[0].property("text")),
+                         (False, blocks.height(), "Daralt"))
         self.click(self.one("copyButton"))
         self.assertEqual(self.items("readAloudButton"), [])
         self.face.set_talk(True)                  # dictation on is not read-aloud (FACEVIEWDICT1FIX F4)
@@ -620,56 +668,55 @@ class ReadingViewTests(unittest.TestCase):
         self.click(self.one("readAloudButton"))
         self.assertEqual(self.face.calls, [("copyText", "j0"), ("speakEntry", "j0")])   # FACESPEAKBIND1B
 
-    def answer(self, index):                      # bring row `index` to the top: its button, blocks shown, label
+    def answer(self, index):                      # bring row `index` to the top: its button, clipped, label
         self.js(self.flick, f"positionViewAtIndex({index}, 0)")
         pump()
         eid = self.rows._rows[index]["entryId"]
         turns = [t for t in self.items("jarvisTurn") if t.property("entryId") == eid]
         self.assertEqual(len(turns), 1, eid)
         button = self.one("collapseButton", under=turns[0])
-        return button, len(self.shown(self.one("answerBlocks", under=turns[0]))), button.childItems()[0].property("text")
+        return button, self.one("answerClamp", under=turns[0]).clip(), button.childItems()[0].property("text")
 
     def test_collapse_survives_scrolling_far_away(self):
-        self.load(chat(299) + [jarvis("jz", ALL_BLOCKS[:3])])
-        self.click(self.answer(299)[0])
-        self.assertEqual(self.answer(299)[1:], (1, "Genişlet"))
+        self.load(chat(299) + [jarvis("jz", [para(LONG_ANSWER)])], face=ClampFace)
+        self.press(self.answer(299)[0])
+        self.assertEqual(self.answer(299)[1:], (True, "Genişlet"))
         self.js(self.flick, "positionViewAtBeginning()")
         pump(80)
         self.assertEqual([t for t in self.items("jarvisTurn") if t.property("entryId") == "jz"], [])
         self.js(self.root, "toEnd()")
         pump(80)
-        self.assertEqual(self.answer(299)[1:], (1, "Genişlet"))
-        self.click(self.answer(299)[0])
-        self.assertEqual(self.answer(299)[1:], (3, "Daralt"))
+        self.assertEqual(self.answer(299)[1:], (True, "Genişlet"))
+        self.press(self.answer(299)[0])
+        self.assertEqual(self.answer(299)[1:], (False, "Daralt"))
         self.assertEqual(self.face.calls, [])
 
     def test_collapse_is_kept_per_entry_id(self):
-        two = [para("bir"), para("iki")]
+        two = [para(LONG_ANSWER)]                 # MSGACTIONS1: only a long answer has Daralt
         rows = [jarvis(eid, two) for eid in ("__proto__", "constructor", "toString", "a", "A")]
-        self.load(rows)
+        self.load(rows, face=ClampFace)
 
         def shown():
             return [self.answer(i)[1] for i in range(len(self.rows._rows))]
         for index in (0, 1, 3):
-            self.click(self.answer(index)[0])
-        self.assertEqual(shown(), [1, 1, 2, 1, 2])
+            self.press(self.answer(index)[0])
+        self.assertEqual(shown(), [True, True, False, True, False])
         self.rows.append(jarvis("b", two))
         pump(60)
-        self.click(self.answer(5)[0])
+        self.press(self.answer(5)[0])
         self.rows.extend_last(two + [para("üç")])
         pump(60)
-        self.assertEqual(shown(), [1, 1, 2, 1, 2, 1])
+        self.assertEqual(shown(), [True, True, False, True, False, True])
         self.rows.reset(rows)
         pump(80)
-        self.assertEqual(shown(), [1, 1, 2, 1, 2])
+        self.assertEqual(shown(), [True, True, False, True, False])
         self.assertEqual(self.face.calls, [])
 
     def test_collapse_without_an_entry_id_does_nothing(self):
-        self.load([jarvis("", ALL_BLOCKS[:3])])
+        self.load([jarvis("", [para(LONG_ANSWER)])], face=ClampFace)
         button = self.one("collapseButton")
-        self.click(button)
-        self.assertEqual((len(self.shown(self.one("answerBlocks"))), button.childItems()[0].property("text")),
-                         (3, "Daralt"))
+        self.press(button)
+        self.assertEqual((self.one("answerClamp").clip(), button.childItems()[0].property("text")), (False, "Daralt"))
         self.assertEqual((self.js(self.root, "Object.keys(collapsedIds).length"), self.face.calls), (0, []))
 
     def test_a_queued_follow_yields_to_a_scroll_up(self):
@@ -782,7 +829,7 @@ class ReadingViewTests(unittest.TestCase):
         self.assertEqual([b.property("item") is None for b in self.items("turnBody")].count(True), 1)
         self.js(self.root, "['j0', 'j1', 'j2', 'j3', 'j5'].forEach(id => toggleCollapsed(id))")   # collapse throws nothing
         pump()
-        self.assertEqual([len(self.shown(b)) for b in self.items("answerBlocks")], [0, 0, 0, 0, 0])
+        self.assertEqual([len(self.shown(b)) for b in self.items("answerBlocks")], [7, 0, 0, 0, 0])   # clips, drops none
 
     def test_every_clickable_is_named_and_large_enough(self):
         self.load([salih("s0", "Soru"), jarvis("j0", ALL_BLOCKS), jarvis("j1", [WIDE])], talk=True)
@@ -818,7 +865,7 @@ class ReadingViewTests(unittest.TestCase):
     def test_card_and_notice_sit_in_the_row_at_column_width(self):
         self.load_maps([salih("s0", "Soru"), jarvis("j0", [para("Cevap.")], cardId="c1")],
                        {"c1": CARD}, {"s0": NOTICE, "j0": NOTICE})
-        panel, blocks = self.one("salihTurn"), self.one("answerBlocks")
+        panel, blocks = self.one("salihTurn"), self.one("answerClamp")   # MSGACTIONS1: the card sits below the clamp
         card, actions = self.one("approvalCard"), self.one("answerActions")
         first, second = self.items("noticeBar")
         bottom = lambda item: self.at(item)[1] + self.at(item)[3]   # noqa: E731
@@ -843,11 +890,54 @@ class ReadingViewTests(unittest.TestCase):
                 self.assertNotIn(slot, code_only(source(name)), name)
 
     def test_collapse_keeps_the_card_and_the_notice(self):
-        self.load_maps([jarvis("j0", [para("Bir."), para("İki.")], cardId="c1")], {"c1": CARD}, {"j0": NOTICE})
-        self.click(self.one("collapseButton"))
-        self.assertEqual(len(self.shown(self.one("answerBlocks"))), 1)
-        self.one("approvalCard")
+        self.load([jarvis("j0", [para(LONG_ANSWER), para("İki.")], cardId="c1")], face=ClampCardFace)
+        self.face.set_maps({"c1": CARD}, {"j0": NOTICE})
+        pump(80)
+        self.press(self.one("collapseButton"))
+        clamp = self.one("answerClamp")
+        self.assertTrue(clamp.clip())
+        self.assertAlmostEqual(self.at(self.one("approvalCard"))[1],
+                               self.at(clamp)[1] + clamp.height() + TOKENS["space_16"], delta=0.01)
         self.one("noticeBar")
+
+    # MSGACTIONS1: the action row shows on hover or focus; Daralt only on a long answer.
+
+    def test_answer_actions_show_on_hover_or_focus(self):
+        self.load([jarvis("j0", [para("Cevap.")])])
+        actions, who, copy = self.one("answerActions"), self.one("jarvisWho"), self.one("copyButton")
+        state = lambda: (actions.opacity(), actions.isEnabled())   # noqa: E731
+        self.assertEqual(state(), (0, False))
+        self.assertGreater(actions.height(), 0)                     # hidden, it keeps its height
+        self.hover(who)
+        self.assertEqual(state(), (1, True))
+        self.hover(copy)
+        self.assertEqual(state(), (1, True))
+        QTest.mouseMove(self.view, QPoint(5, 5))                    # off the turn
+        pump()
+        self.assertEqual(state(), (0, False))
+        self.hover(who)
+        self.js(copy, "forceActiveFocus()")
+        QTest.mouseMove(self.view, QPoint(5, 5))
+        pump()
+        self.assertTrue(copy.hasActiveFocus())
+        self.assertEqual(state(), (1, True))                        # a focused button keeps the row
+        self.assertEqual(self.face.calls, [])
+
+    def test_daralt_only_on_a_long_answer(self):
+        self.load([jarvis("j0", [para("Kısa.")]), jarvis("j1", [para(LONG_ANSWER)])], face=ClampFace)
+        turns = {t.property("entryId"): t for t in self.items("jarvisTurn")}
+        self.assertEqual(self.items("collapseButton", under=turns["j0"]), [])
+        self.assertEqual(len(self.items("copyButton", under=turns["j0"])), 1)
+        self.one("collapseButton", under=turns["j1"])
+
+    def test_no_clamp_token_no_daralt(self):
+        self.load([jarvis("j0", [para(LONG_ANSWER)])])              # the pre-K55 token set
+        self.assertEqual(self.items("collapseButton"), [])
+        clamp = self.one("answerClamp")
+        self.assertEqual((clamp.clip(), clamp.height()), (False, self.one("answerBlocks").height()))
+
+    def test_read_aloud_keeps_its_literal_gate(self):
+        self.assertIn("visible: face.readAloudAvailable === true", source("JarvisTurn.qml"))
 
     def test_maps_that_are_not_objects_or_missing_keys_draw_nothing(self):
         rows = [salih("s0", "Soru"), jarvis("j0", [para("Cevap.")], cardId="c1"),
