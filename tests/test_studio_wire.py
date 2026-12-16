@@ -158,11 +158,12 @@ class SharedPathTests(_Root):
         f = self.folder()
         with mock.patch.dict(bo._PRODUCERS, {".docx": _fake(), ".xlsx": _fake()}):
             for name, kind in (("a.md", ".md"), ("b.csv", ".csv"), ("c.docx", ".docx"),
-                               ("d.xlsx", ".xlsx"), ("e.svg", ".svg")):
+                               ("d.xlsx", ".xlsx"), ("e.svg", ".svg"), ("a2.md", ".md"), ("b2.csv", ".csv"),
+                               ("c2.docx", ".docx"), ("d2.xlsx", ".xlsx"), ("e2.html", ".html")):
                 self.assertEqual(f.write(name, kind, "{}"), name)
             self.assertEqual(f.write("f.docx", ".docx", "{}"), bo.Refusal("turn_cap"))
             self.assertEqual(f.write("g.md", ".md", "x"), bo.Refusal("turn_cap"))
-        self.assertEqual(len(self.files()), 5)
+        self.assertEqual(len(self.files()), 10)
 
     def test_total_cap_shared_with_text_kinds(self):
         f = self.folder(max_total=10)

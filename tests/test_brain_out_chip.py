@@ -154,11 +154,11 @@ class RuntimeOutputsTest(tbr.Base):
     def test_two_landed_names_come_back_in_order(self):
         self.assertEqual(self.ask(self.wrote(("write_output", "ok", "a.md"), ("write_output", "ok", "b.csv"))), TWO)
 
-    def test_only_valid_landed_names_survive_at_most_five(self):
+    def test_only_valid_landed_names_survive_at_most_ten(self):
         calls = [("write_output", "refused", "r.md"), ("write_output", "ok", "../x.md"),
                  ("write_output", "ok", "C:x.md"), ("write_output", "ok", "a.exe")]
-        calls += [("write_output", "ok", f"n{i}.md") for i in range(7)]
-        self.assertEqual(self.ask(self.wrote(*calls)), tuple(f"n{i}.md" for i in range(5)))
+        calls += [("write_output", "ok", f"n{i}.md") for i in range(12)]
+        self.assertEqual(self.ask(self.wrote(*calls)), tuple(f"n{i}.md" for i in range(10)))
 
     def test_a_collision_suffixed_landed_name_comes_back(self):
         calls = (("write_output", "ok", "rapor.md"), ("write_output", "ok", "rapor (2).md"),
@@ -191,10 +191,10 @@ class RuntimeOutputsTest(tbr.Base):
 
 
 class BrainPortOutputsTest(unittest.TestCase):
-    def test_valid_names_in_order_at_most_five(self):
+    def test_valid_names_in_order_at_most_ten(self):
         self.assertEqual(brain_port._outputs(TWO), TWO)
         self.assertEqual(brain_port._outputs(("a.md", "../b.md", "c.csv")), ("a.md", "c.csv"))
-        self.assertEqual(brain_port._outputs(tuple(f"n{i}.md" for i in range(7))), tuple(f"n{i}.md" for i in range(5)))
+        self.assertEqual(brain_port._outputs(tuple(f"n{i}.md" for i in range(12))), tuple(f"n{i}.md" for i in range(10)))
         for bad in ("a.md", None, 3, {"a.md": 1}):
             self.assertEqual(brain_port._outputs(bad), ())
 

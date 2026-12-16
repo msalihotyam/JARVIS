@@ -34,8 +34,8 @@ _STUDIO_KINDS = (".docx", ".xlsx")  # bytes come from a studio producer, importe
 _PRODUCERS = {}  # test seam: kind -> render function used in place of the studio producer
 MAX_NAME = 100
 MAX_TEXT_BYTES = 2 * 1024 * 1024
-MAX_WRITES = 5  # per brain_serve process
-MAX_TOTAL_BYTES = 10 * 1024 * 1024
+MAX_WRITES = 10  # per turn = per brain_serve process (the CLI spawns one per ask)
+MAX_TOTAL_BYTES = 20 * 1024 * 1024  # per turn
 MAX_SUFFIX = 99
 
 _NAME = re.compile("[A-Za-z0-9 ._\\-çğıöşüÇĞİÖŞÜ]{1,%d}" % MAX_NAME)

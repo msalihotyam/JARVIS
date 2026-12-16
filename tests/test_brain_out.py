@@ -234,7 +234,7 @@ class NeverOverwriteTests(Case):
 class CapTests(Case):
     def test_default_caps(self):
         self.assertEqual((bo.MAX_TEXT_BYTES, bo.MAX_WRITES, bo.MAX_TOTAL_BYTES, bo.MAX_NAME),
-                         (2 * 1024 * 1024, 5, 10 * 1024 * 1024, 100))
+                         (2 * 1024 * 1024, 10, 20 * 1024 * 1024, 100))
         self.assertEqual(bo.KINDS, (".csv", ".md", ".html", ".svg", ".docx", ".xlsx"))
         self.assertTrue(bo.DEFAULT_ROOT.endswith("\\Documents\\JARVIS\\ciktilar"))
         self.assertEqual(bo.DEFAULT_ROOT, os.path.expanduser("~") + "\\Documents\\JARVIS\\ciktilar")
@@ -248,14 +248,14 @@ class CapTests(Case):
         self.assertEqual(out.write("a.md", ".md", "çç"), "a.md")  # 2 chars, 4 bytes
         self.assertEqual(out.write("b.md", ".md", "çça"), bo.Refusal("too_large"))  # 3 chars, 5 bytes
 
-    def test_the_sixth_write_is_turn_cap_and_refusals_do_not_count(self):
+    def test_the_eleventh_write_is_turn_cap_and_refusals_do_not_count(self):
         out = self.folder()
-        for _ in range(5):
+        for _ in range(10):
             self.assertEqual(out.write("CON.md", ".md", "x"), bo.Refusal("bad_name"))
-        for i in range(5):
+        for i in range(10):
             self.assertEqual(out.write("w.md", ".md", "x"), "w.md" if i == 0 else "w (%d).md" % (i + 1))
         self.assertEqual(out.write("z.md", ".md", "x"), bo.Refusal("turn_cap"))
-        self.assertEqual(len(self.files()), 5)
+        self.assertEqual(len(self.files()), 10)
 
     def test_the_session_total_is_capped(self):
         out = self.folder(max_total=10)
@@ -263,6 +263,40 @@ class CapTests(Case):
         self.assertEqual(out.write("b.md", ".md", "12345"), bo.Refusal("session_cap"))
         self.assertEqual(out.write("c.md", ".md", "1234"), "c.md")
         self.assertEqual(out.write("d.md", ".md", "1"), bo.Refusal("session_cap"))
+
+
+class TurnCapTests(Case):
+    """BRAINOUTCAP1: one brain_serve process serves one turn; 10 writes and 20 MiB per turn, 2 MiB per file."""
+
+    REFUSED = (("CON.md", ".md", "x", "bad_name"), ("a.md", ".csv", "x", "kind_mismatch"),
+               ("a.exe", ".exe", "x", "bad_kind"), ("a.md", ".md", None, "bad_text"),
+               ("a.md", ".md", "\ud800", "bad_text"), ("a.md", ".md", "a" * (2 * 1024 * 1024 + 1), "too_large"))
+
+    def test_ten_writes_land_and_the_eleventh_is_turn_cap(self):
+        out = self.folder()
+        for i in range(10):
+            self.assertEqual(out.write("t%d.md" % i, ".md", "x"), "t%d.md" % i)
+        self.assertEqual(out.write("t10.md", ".md", "x"), bo.Refusal("turn_cap"))
+        self.assertEqual(out.write("t10.csv", ".csv", "x"), bo.Refusal("turn_cap"))
+        self.assertEqual(self.files(), sorted("t%d.md" % i for i in range(10)))
+
+    def test_refusals_between_writes_do_not_count_toward_the_turn(self):
+        out = self.folder()
+        for i in range(10):
+            for name, kind, text, code in self.REFUSED:
+                self.assertEqual(out.write(name, kind, text), bo.Refusal(code))
+            self.assertEqual(out.write("t%d.md" % i, ".md", "x"), "t%d.md" % i)
+        self.assertEqual(out.write("t10.md", ".md", "x"), bo.Refusal("turn_cap"))
+        self.assertEqual(len(self.files()), 10)
+
+    def test_twenty_mib_land_and_one_byte_more_is_session_cap(self):
+        out = self.folder(max_writes=11)  # 10 x 2 MiB is exactly the default total; the 11th write tests the byte cap
+        full = "a" * bo.MAX_TEXT_BYTES
+        for i in range(10):
+            self.assertEqual(out.write("t%d.md" % i, ".md", full), "t%d.md" % i)
+        self.assertEqual(out.write("t10.md", ".md", "a"), bo.Refusal("session_cap"))
+        self.assertEqual(sum(os.path.getsize(self.root / n) for n in self.files()), 20 * 1024 * 1024)
+        self.assertEqual(len(self.files()), 10)
 
 
 class RootTests(Case):

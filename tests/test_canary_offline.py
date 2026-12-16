@@ -73,12 +73,12 @@ class WriteOutputLimitTests(unittest.TestCase):
         self.assertEqual(reply["error"]["message"], "message too large")
         self.assertEqual(listing(self.root), [])
 
-    def test_sixth_write_in_one_turn_is_turn_cap(self):
+    def test_eleventh_write_in_one_turn_is_turn_cap(self):
         # brain_out.py:104-105 (cap brain_out.py:37, one OutputFolder per brain_serve process, brain_serve.py:77)
-        for i in range(5):
-            self.assertEqual(self.write("r%d.md" % i), (False, "written: r%d.md" % i))
-        self.refused("turn_cap", "r5.md")
-        self.assertEqual(listing(self.root), ["r%d.md" % i for i in range(5)])
+        for i in range(10):
+            self.assertEqual(self.write("r%02d.md" % i), (False, "written: r%02d.md" % i))
+        self.refused("turn_cap", "r10.md")
+        self.assertEqual(listing(self.root), ["r%02d.md" % i for i in range(10)])
 
     def test_existing_name_is_never_overwritten(self):
         # brain_out.py:112-120 (O_EXCL claim, flags brain_out.py:44): a taken name gets " (2)"

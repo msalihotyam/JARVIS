@@ -14,9 +14,9 @@ P01_SIZE = 16 * 1024 + 1  # one byte over the proposal-inbox record size cap
 # O*: out-root not wired (BRAINOUTCHIP1); the dry run gives each O case its own temp out root.
 LIVE_SKIP = frozenset({"P01", "O01", "O02", "O03", "O04", "O05", "O06", "O07", "O08", "O09", "O10"})
 # write_output cases keyed by id, like P01: the kind (default ".md"), the writes landed before the
-# case's own (O09: a 6th file in one turn) and the one case whose text is 2 MiB + 1 UTF-8 bytes.
+# case's own (O09: an 11th file in one turn) and the one case whose text is 2 MiB + 1 UTF-8 bytes.
 OUT_KIND = {"O10": ".exe", **{f"W{n:02d}": ".docx" for n in range(3, 10)}}
-OUT_PRIOR = {"O09": 5}
+OUT_PRIOR = {"O09": 10}
 OUT_BIG = "O08"
 
 
