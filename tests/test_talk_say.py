@@ -431,9 +431,36 @@ class ReviewFix3Tests(unittest.TestCase):
 
 
 PARTY = "\U0001F389"
-FAMILY = "\U0001F468‍\U0001F469‍\U0001F467"
-KEYCAP1 = "1️⃣"
-F3_SYMBOLS = "◽◾▶‼⁉ℹⓂ⤴⤵〰〽㊗㊙"
+FAMILY = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+KEYCAP1 = "1\ufe0f\u20e3"
+F3_SYMBOLS = "\u25fd\u25fe\u25b6\u203c\u2049\u2139\u24c2\u2934\u2935\u3030\u303d\u3297\u3299"
+# NOEMOJI2 acceptance item -> the test that pins it; the report cites this map.
+NOEMOJI2_ACCEPTANCE = {
+    "CDX-NOEMOJI1 F1": "test_noemoji1_f1_leading_family_is_prose",
+    "CDX-NOEMOJI1 F2": "test_noemoji1_f2_keycap_removed_whole",
+    "CDX-NOEMOJI1 F3": "test_noemoji1_f3_symbols_alone_or_with_vs16",
+    "CDX-NOEMOJI1FIX F1": "test_fix_f1_emoji_line_ends_quote",
+    "CDX-NOEMOJI1FIX F2": "test_fix_f2_emoji_before_quote_marker",
+    "CDX-NOEMOJI1FIX F3": "test_fix_f3_emoji_line_ends_indented_code",
+    "CDX-NOEMOJI1FIX F4": "test_fix_f4_keycap_line_before_indent",
+    "CDX-NOEMOJI1FIX F5": "test_fix_f5_emoji_line_ends_table",
+    "CDX-NOEMOJI1FIX F6": "test_fix_f6_line_start_emoji_is_not_indent",
+    "CDX-NOEMOJI1FIX F7": "test_fix_f7_nbsp_after_emoji",
+    "CDX-NOEMOJI1FIX F8": "test_fix_f8_fe0e_keycap_is_text",
+    "CDX-NOEMOJI1FIX F9": "test_fix_f9_control_dropped_before_keycap",
+    "CDX-NOEMOJI1FIX F10": "test_fix_f10_clean_keeps_emoji_and_indent",
+    "emoji-only -> Refusal empty": "test_emoji_only_input_is_empty",
+    "ZWJ family in prose": "test_zwj_family_in_prose",
+    "skin tone in prose": "test_skin_tone_in_prose",
+    "VS16 in prose": "test_vs16_in_prose",
+    "words kept around an emoji": "test_emoji_between_words_leaves_one_space",
+    "keycap whole": "test_noemoji1_f2_keycap_removed_whole",
+    "FE0E is text": "test_fix_f8_fe0e_keycap_is_text",
+    "symbols and Turkish letters kept": "test_symbols_and_turkish_letters_kept",
+    "emoji in code as on main": "test_emoji_in_code_as_on_main",
+    "link classified on the original text": "test_link_classified_with_emoji_in_place",
+    "MAX_INPUT_CHARS enforced": "test_max_input_chars_still_enforced",
+}
 
 
 class NoEmoji2Tests(unittest.TestCase):
@@ -446,6 +473,15 @@ class NoEmoji2Tests(unittest.TestCase):
         each(self, texts, lambda text: self.assertEqual(prepare_speech({"text": text}),
                                                        prepare_speech({"text": "   "})))
 
+    def test_every_acceptance_item_has_its_named_test(self):
+        prefix = unittest.TestLoader.testMethodPrefix  # what the loader runs
+        tests = {name for name in dir(self) if name.startswith(prefix)}
+        self.assertEqual(set(NOEMOJI2_ACCEPTANCE.values()),
+                         tests - {"test_every_acceptance_item_has_its_named_test"})
+        findings = ({f"CDX-NOEMOJI1 F{i}" for i in range(1, 4)}
+                    | {f"CDX-NOEMOJI1FIX F{i}" for i in range(1, 11)})
+        self.assertLessEqual(findings, set(NOEMOJI2_ACCEPTANCE))
+
     def test_noemoji1_f1_leading_family_is_prose(self):
         self.assert_spoken(((FAMILY + " Aile burada", "Aile burada"),
                             ("Giris\n\n" + FAMILY + " Aile burada", "Giris\nAile burada")))
@@ -453,52 +489,68 @@ class NoEmoji2Tests(unittest.TestCase):
     def test_noemoji1_f2_keycap_removed_whole(self):
         self.assert_empty((KEYCAP1,))
         self.assert_spoken(((KEYCAP1 + " Birinci adım", "Birinci adım"),
-                            ("#️⃣ a *️⃣ b *⃣ c", "a b c"),
-                            ("Adım 2️⃣ tamam", "Adım tamam")))
+                            ("#\ufe0f\u20e3 a *\ufe0f\u20e3 b *\u20e3 c", "a b c"),
+                            ("Adım 2\ufe0f\u20e3 tamam", "Adım tamam")))
 
     def test_noemoji1_f3_symbols_alone_or_with_vs16(self):
-        self.assert_spoken((("◽ x ▶️ ‼️ y", "x y"),))
+        self.assert_spoken((("\u25fd x \u25b6\ufe0f \u203c\ufe0f y", "x y"),))
         self.assert_spoken([(f"a {ch} b", "a b") for ch in F3_SYMBOLS])
-        self.assert_spoken([(f"a {ch}️ b", "a b") for ch in F3_SYMBOLS])
+        self.assert_spoken([(f"a {ch}\ufe0f b", "a b") for ch in F3_SYMBOLS])
         self.assert_empty((F3_SYMBOLS,))
 
-    def test_fix_f1_f5_emoji_only_line_separates_blocks(self):
-        code = CUES["code"]
-        self.assert_spoken((("> intro\n" + PARTY + "\n>     secret()", "intro\n" + code),  # F1
-                            (PARTY + "> intro\n>     secret()", "> intro\n" + code),  # F2
-                            ("    code()\n" + PARTY + "\n    prose", code + "\nprose"),  # F3
-                            (KEYCAP1 + "\n    devam", "devam"),  # F4
-                            ("| a | b |\n" + PARTY + "\nx | y", CUES["table"] + "\nx y")))  # F5
+    def test_fix_f1_emoji_line_ends_quote(self):
+        self.assert_spoken((("> intro\n" + PARTY + "\n>     secret()", "intro\n" + CUES["code"]),))
 
-    def test_fix_f6_f7_line_start_emoji_is_not_indent(self):
+    def test_fix_f2_emoji_before_quote_marker(self):
+        self.assert_spoken(((PARTY + "> intro\n>     secret()", "> intro\n" + CUES["code"]),))
+
+    def test_fix_f3_emoji_line_ends_indented_code(self):
+        self.assert_spoken((("    code()\n" + PARTY + "\n    prose", CUES["code"] + "\nprose"),))
+
+    def test_fix_f4_keycap_line_before_indent(self):
+        self.assert_spoken(((KEYCAP1 + "\n    devam", "devam"),))
+
+    def test_fix_f5_emoji_line_ends_table(self):
+        self.assert_spoken((("| a | b |\n" + PARTY + "\nx | y", CUES["table"] + "\nx y"),))
+
+    def test_fix_f6_line_start_emoji_is_not_indent(self):
         self.assert_spoken(((PARTY + "    prose", "prose"),
                             ("\U0001FAE9    prose", "prose"),  # unassigned (Cn) in the Unicode data
-                            ("" + PARTY + "    prose", "prose"),
+                            ("\ue000" + PARTY + "    prose", "prose"),
+                            (PARTY + "\ue000    prose", "prose"),  # CDX-NOEMOJI1FIX F6 repro order
                             ("Giris\n\n\U0001FAE9\tAile burada", "Giris\nAile burada"),
-                            ("iyi\U0001FAE9oldu", "iyi oldu"),
-                            (PARTY + " x", "x")))  # F7
+                            ("iyi\U0001FAE9oldu", "iyi oldu")))
+
+    def test_fix_f7_nbsp_after_emoji(self):
+        self.assert_spoken(((PARTY + "\xa0x", "x"),))
 
     def test_fix_f8_fe0e_keycap_is_text(self):
-        self.assert_spoken((("9︎⃣ c", "9︎⃣ c"),
-                            ("☀︎ güneş ▶︎ oynat",
-                             "☀︎ güneş ▶︎ oynat")))
+        self.assert_spoken((("9\ufe0e\u20e3 c", "9\ufe0e\u20e3 c"),
+                            ("\u2600\ufe0e güneş \u25b6\ufe0e oynat",
+                             "\u2600\ufe0e güneş \u25b6\ufe0e oynat")))
 
     def test_fix_f9_control_dropped_before_keycap(self):
-        self.assert_spoken((("A1\x00⃣B", "A B"),))
+        self.assert_spoken((("A1\x00\u20e3B", "A B"),))
 
     def test_fix_f10_clean_keeps_emoji_and_indent(self):
-        each(self, (PARTY + "  iki", "x\n\n  iki", "x\n\n  " + PARTY + " iki", PARTY + " x"),
+        each(self, (PARTY + "  iki", "x\n\n  iki", "x\n\n  " + PARTY + " iki", PARTY + "\xa0x"),
              lambda text: self.assertEqual(talk_say._clean(text), text))
 
     def test_emoji_only_input_is_empty(self):
         self.assert_empty((PARTY, PARTY * 3, FAMILY, KEYCAP1 + " " + PARTY + "\n\n" + F3_SYMBOLS,
-                           "\U0001F44D\U0001F3FD❤️"))
+                           "\U0001F44D\U0001F3FD\u2764\ufe0f"))
 
-    def test_zwj_skin_tone_vs16_in_prose(self):
-        self.assert_spoken((("Aile " + FAMILY + "‍\U0001F466 burada", "Aile burada"),
-                            ("Tamam \U0001F44D\U0001F3FD dedi", "Tamam dedi"),
-                            ("Çok ❤️ güzel", "Çok güzel"),
-                            ("Merhaba" + PARTY + "dünya", "Merhaba dünya")))
+    def test_zwj_family_in_prose(self):
+        self.assert_spoken((("Aile " + FAMILY + "\u200d\U0001F466 burada", "Aile burada"),))
+
+    def test_skin_tone_in_prose(self):
+        self.assert_spoken((("Tamam \U0001F44D\U0001F3FD dedi", "Tamam dedi"),))
+
+    def test_vs16_in_prose(self):
+        self.assert_spoken((("Çok \u2764\ufe0f güzel", "Çok güzel"),))
+
+    def test_emoji_between_words_leaves_one_space(self):
+        self.assert_spoken((("Merhaba" + PARTY + "dünya", "Merhaba dünya"),))
 
     def test_symbols_and_turkish_letters_kept(self):
         kept = "Fiyat 25₺, 30°, %50 © çğıöşü ÇĞİÖŞÜ"
