@@ -58,6 +58,8 @@ PAGE_ROWS = 100  # FACECILA4C: one show_older step
 REFEED_BUDGET_CHARS = 150_000  # N5REFEED1: the whole brain packet's character budget, counted after its cleaning
 REFEED_MAX_TURNS = 100_000  # large on purpose: the budget alone decides how many past turns ride along
 REFEED_FOCUS = "pc"  # the keyed log rows carry no topic, so the whole log (PC and phone turns) is one focus
+_ATT_KINDS = frozenset({"png", "jpg", "webp"})  # ATTBRAIN1: the brain's viewable kinds (a test pins them to its map)
+_ATT_MAX = 64  # ATTBRAIN1: the brain's per-turn attachment cap (a test pins it)
 
 
 class _NoFocus:
@@ -319,11 +321,15 @@ class _PortBrain:
         except Exception:  # noqa: BLE001 - fail closed: the question alone, as before
             return False
 
-    def ask(self, text, entry="", packet=None):
+    def ask(self, text, entry="", packet=None, ids=()):
         # A gated turn (or its retry) ends on the note; a refused retry target never reaches a job wrapper's record.
         if text == DORA_NOTE or not self.screen(text) or (packet is not None and not self.screen(packet)):
             return DORA_NOTE
         feed = self._feed() if packet is not None else None
+        if packet is not None and ids and feed is None:  # ATTBRAIN1: image ids reach any port under a Refeed hop
+            feed = next((h for h in self._hops()[:2] if type(h) is Refeed), None)
+            if feed is None and getattr(self._port, "_port", None) is None:
+                text = packet  # a bare port: nothing above it records the question
         if packet is not None and type(self._port) in _PORTS:
             text = packet  # no wrapper above the port: nothing records the question
         elif feed is not None:
@@ -377,13 +383,24 @@ def _refeed_turns(lines, entry, screen):
     return turns
 
 
-def _refeed(lines, entry, text, screen):
+def _attach_ids(source, entry):
+    """ATTBRAIN1: ids of the image attachments bound to entry, deduped and capped; () when none or on any error."""
+    try:
+        if source is None or not entry:
+            return ()
+        ids = (r.attachment_id for r in source.for_entry(entry) if r.kind in _ATT_KINDS)
+        return tuple(dict.fromkeys(i for i in ids if type(i) is str))[:_ATT_MAX]
+    except Exception:  # noqa: BLE001 - fail closed: the turn asks as it did before
+        return ()
+
+
+def _refeed(lines, entry, text, screen, ids=()):
     """N5REFEED1: the brain question as a talk packet carrying the earlier turns of the one keyed log.
 
     Input is the log rows the core already holds (no new read). A retry asks its target as today (F4);
-    a text the screen refuses ends on the note in _PortBrain.ask. With no earlier turn passing, the
-    question goes alone as before. A packet refusal ends the turn failed: the raw text is never sent
-    in its place (F3). _PortBrain.ask screens the whole packet once more.
+    a text the screen refuses ends on the note in _PortBrain.ask. With no earlier turn passing and no
+    bound image id, the question goes alone as before. A packet refusal ends the turn failed: the raw
+    text is never sent in its place (F3). _PortBrain.ask screens the whole packet once more.
     """
     if type(text) is str and len(text) > REFEED_BUDGET_CHARS:  # REFEED150K1: the raw question is capped before any screen
         raise _BrainFailed("bad_packet")
@@ -391,10 +408,11 @@ def _refeed(lines, entry, text, screen):
     if stored is None or stored.kind != "text" or text == DORA_NOTE or screen(text) is not True:
         return text
     turns = _refeed_turns(lines, entry, screen)
-    if not turns:
+    ids = tuple(i for i in ids if screen(i) is True)  # ATTBRAIN1: a digit-run id the screen refuses is left out, not the turn
+    if not turns and not ids:
         return text
     got = build_packet({"focus": REFEED_FOCUS, "utterance": text, "budget": REFEED_BUDGET_CHARS,
-                        "max_turns": REFEED_MAX_TURNS, "turns": turns})
+                        "max_turns": REFEED_MAX_TURNS, "turns": turns, "attachments": list(ids)})
     # REFEED150K1: the caller pins the cap itself, whatever the builder promised
     if type(got) is not Packet or type(got.text) is not str or len(got.text) > REFEED_BUDGET_CHARS:
         raise _BrainFailed("bad_packet")
@@ -1410,13 +1428,17 @@ class _Thinking:
             else "recovered"
         s._running, s._busy = (entry, source), True  # TURNLANE1 F1: key and source of the turn in ask
         try:
-            wants = bool(entry) and type(s._brain) is _PortBrain and s._brain.refeeds()  # N5REFEED1: past turns ride along
+            ported = bool(entry) and type(s._brain) is _PortBrain
+            ids = _attach_ids(s._attach, entry) if ported else ()  # ATTBRAIN1: images bound to this turn
+            wants = ported and (bool(ids) or s._brain.refeeds())  # N5REFEED1: past turns ride along
             with s._writer.lock:  # the lane asks with the lock released: snapshot the model and the log under it
                 model = s._core.model()
                 lines = dict(s._core.lines) if wants else None
                 s._publish(model)  # POLISHB-TURNLANE1RB2 F4: under the lock, so no newer view is replaced
-            packet = _refeed(lines, entry, text, s._brain.screen) if wants else None
-            if packet is not None and packet != text:  # N5REFEED1FIX2: the job above the port keeps text
+            packet = _refeed(lines, entry, text, s._brain.screen, ids) if wants else None
+            if packet is not None and packet != text and ids:
+                got = s._brain.ask(text, entry=entry, packet=packet, ids=ids)
+            elif packet is not None and packet != text:  # N5REFEED1FIX2: the job above the port keeps text
                 got = s._brain.ask(text, entry=entry, packet=packet)
             else:
                 got = s._brain.ask(text, entry=entry) if entry else s._brain.ask(text)

@@ -335,6 +335,183 @@ class RefeedHopTests(unittest.TestCase):
         self.assertTrue(brain.refeeds())
 
 
+IDS = ("att_a1b2c3d4e5f6a7b8", "att_b2c3d4e5f6a7b8c9", "att_c3d4e5f6a7b8c9d0")
+DIGITS = "att_" + "1" * 16  # a digit run the Dora screen refuses
+DOC = "att_" + "d" * 16
+
+
+def rec(aid, kind):
+    return NS(attachment_id=aid, kind=kind, name="f." + kind, bytes=10, origin="pc", phone="")
+
+
+class Images:
+    """Attachment index stand-in: the same bound records on every PC turn, no pending drafts."""
+
+    def __init__(self, records=(), boom=False):
+        self.records, self.boom, self.asked = tuple(records), boom, []
+
+    def for_entry(self, entry):
+        self.asked.append(entry)
+        if self.boom:
+            raise RuntimeError("index down")
+        return self.records
+
+    def pending(self, device):
+        return ()
+
+    def bind(self, device, entry):
+        return ()
+
+
+class Seen:
+    """A two-argument port that is no BrainPort: records what reaches it."""
+
+    def __init__(self):
+        self.asked = []
+
+    def ask(self, text, entry=""):
+        self.asked.append(text)
+        return base.Reply("ok", False, base.Counters(1, 0.0, 0, 0))
+
+
+def attach_block(ids):
+    return "[attachments]\n" + DELIMITER + "\n" + "\n".join(ids) + "\n" + DELIMITER + "\n"
+
+
+class RefeedAttachUnitTests(unittest.TestCase):
+    """ATTBRAIN1: the image ids bound to the turn ride in the packet's attachment list."""
+
+    def refeed(self, rows, entry, text, ids=()):
+        return ls._refeed(lines(rows), entry, text, ls._PortBrain(fake_port([])).screen, ids)
+
+    def test_kinds_and_cap_match_the_brains_view(self):
+        from jarvis.brain_turn_manifest import KIND_MAP
+        from jarvis.brain_view import MAX_ATTACHMENTS
+        self.assertEqual(ls._ATT_KINDS, set(KIND_MAP))
+        self.assertEqual(ls._ATT_MAX, MAX_ATTACHMENTS)
+
+    def test_only_image_ids_are_taken_deduped_and_capped(self):
+        source = Images([rec(IDS[0], "png"), rec(DOC, "docx"), rec(IDS[1], "jpg"), rec("att_" + "e" * 16, "txt"),
+                         rec(IDS[2], "webp"), rec(IDS[0], "png"), rec(None, "png")])
+        self.assertEqual(ls._attach_ids(source, "in:pc:1"), IDS)
+        many = Images([rec("att_%016x" % n, "png") for n in range(ls._ATT_MAX + 6)])
+        self.assertEqual(len(ls._attach_ids(many, "in:pc:1")), ls._ATT_MAX)
+        self.assertEqual(ls._attach_ids(source, ""), ())
+        self.assertEqual(ls._attach_ids(None, "in:pc:1"), ())
+
+    def test_no_earlier_turn_and_an_image_gives_a_packet_with_the_id(self):  # map case 1
+        got = self.refeed([("in:pc:1", "text", "solo")], "in:pc:1", "solo", IDS[:1])
+        self.assertIn(NEW + "solo\n" + DELIMITER, got)
+        self.assertTrue(got.endswith(attach_block(IDS[:1])))
+        self.assertNotIn("user:\n", got)
+
+    def test_earlier_turns_and_an_image_give_the_turns_and_the_ids(self):  # map case 2
+        got = self.refeed([("in:pc:1", "text", "u1-alpha"), ("reply:1", "reply", "j1-ok"),
+                           ("in:pc:2", "text", "q2")], "in:pc:2", "q2", IDS)
+        for kept in ("user:\n" + DELIMITER + "\nu1-alpha\n", "jarvis:\n" + DELIMITER + "\nj1-ok\n", NEW + "q2\n"):
+            self.assertIn(kept, got)
+        self.assertTrue(got.endswith(attach_block(IDS)))
+
+    def test_no_bound_image_is_byte_identical_to_before(self):  # map case 3 and the docx-only case
+        rows = [("in:pc:1", "text", "u1"), ("reply:1", "reply", "j1"), ("in:pc:2", "text", "q2")]
+        docx = ls._attach_ids(Images([rec(DOC, "docx")]), "in:pc:2")
+        self.assertEqual(docx, ())
+        self.assertEqual(self.refeed(rows, "in:pc:2", "q2", docx), ls._refeed(lines(rows), "in:pc:2", "q2",
+                                                                               ls._PortBrain(fake_port([])).screen))
+        self.assertEqual(self.refeed([("in:pc:1", "text", "solo")], "in:pc:1", "solo", docx), "solo")
+        self.assertTrue(self.refeed(rows, "in:pc:2", "q2").endswith(attach_block(())))
+
+    def test_an_id_the_screen_refuses_is_left_out_not_the_turn(self):
+        self.assertEqual(self.refeed([("in:pc:1", "text", "solo")], "in:pc:1", "solo", (DIGITS,)), "solo")
+        got = self.refeed([("in:pc:1", "text", "solo")], "in:pc:1", "solo", (DIGITS, IDS[0]))
+        self.assertTrue(got.endswith(attach_block(IDS[:1])))
+        self.assertNotIn(DIGITS, got)
+
+    def test_a_retry_or_gated_question_with_an_image_stays_raw(self):
+        self.assertEqual(self.refeed([("in:pc:1", "retry", "0")], "in:pc:1", "again", IDS), "again")
+        hit = "hit " + WORD
+        self.assertEqual(self.refeed([("in:pc:1", "text", hit)], "in:pc:1", hit, IDS), hit)
+
+    def test_a_raising_source_gives_no_ids(self):
+        for source in (Images(boom=True), NS(for_entry=lambda e: 5), NS(for_entry=lambda e: (object(),)), NS()):
+            self.assertEqual(ls._attach_ids(source, "in:pc:1"), ())
+
+    def test_hostile_ids_are_refused_typed_or_sent_as_data(self):
+        for bad in HOSTILE_TEXT:
+            with self.subTest(bad=bad[:20]):
+                try:
+                    got = self.refeed([("in:pc:1", "text", "q")], "in:pc:1", "q", (bad,))
+                except ls._BrainFailed as exc:
+                    self.assertEqual(exc.code, "bad_packet")
+                    continue
+                if got == "q":  # the screen refused the id: it is left out
+                    continue
+                self.assertEqual(got.count(NEW + "q\n" + DELIMITER), 1)
+                self.assertTrue(got.endswith(DELIMITER + "\n"))
+
+
+class RefeedAttachServiceTests(base.Case):
+    """ATTBRAIN1 end to end: the bound image ids reach the port; the job record keeps the raw question."""
+
+    def ask(self, svc, question, answered):
+        svc.send(base.text(question))
+        self.assertTrue(base.until(lambda: len(replies(svc)) >= answered), question)
+
+    def jobs(self, begun):
+        return NS(register=lambda *_a: None, begin=lambda kind, text, stoppable=False: begun.append(text) or "j1",
+                  end=lambda *_a: None, _links=NS(append=lambda *_a: None))
+
+    def test_a_job_chain_over_a_non_port_brain_gets_the_ids_and_records_the_raw_text(self):
+        seen, begun = Seen(), []
+        brain = ls._PortBrain(job_sources.BrainTurns(ls.Refeed(seen), self.jobs(begun)))
+        self.assertFalse(brain.refeeds())  # the wants gate alone would send the question bare
+        svc = self.service(brain, attachments=Images([rec(IDS[0], "png"), rec(DOC, "docx")]))
+        self.ask(svc, "what is this", 1)
+        self.assertEqual(begun, ["what is this"])
+        self.assertIn(NEW + "what is this\n", seen.asked[0])
+        self.assertTrue(seen.asked[0].endswith(attach_block(IDS[:1])))
+        self.assertNotIn(DOC, seen.asked[0])
+
+    def test_a_brain_port_turn_with_an_image_and_no_past_turn_gets_a_packet(self):
+        calls = []
+        svc = self.service(ls._PortBrain(fake_port(calls)), attachments=Images([rec(IDS[1], "jpg")]))
+        self.ask(svc, "look", 1)
+        self.assertTrue(calls[0].endswith(attach_block(IDS[1:2])))
+        self.ask(svc, "again", 2)
+        self.assertIn("user:\n" + DELIMITER + "\nlook\n", calls[1])
+        self.assertTrue(calls[1].endswith(attach_block(IDS[1:2])))
+
+    def test_a_bare_port_with_an_image_gets_the_packet(self):
+        port = base.Port()
+        svc = self.service(ls._PortBrain(port), attachments=Images([rec(IDS[2], "webp")]))
+        self.ask(svc, "bare", 1)
+        self.assertTrue(port.asked[0].endswith(attach_block(IDS[2:])))
+
+    def test_negative_no_image_a_raising_index_or_no_index_asks_the_raw_question(self):
+        for attach in (Images([rec(DOC, "docx")]), Images(boom=True), None):
+            with self.subTest(attach=attach):
+                calls = []
+                svc = self.service(ls._PortBrain(fake_port(calls)), attachments=attach)
+                self.ask(svc, "plain", 1)
+                self.assertEqual(calls, ["plain"])
+                svc.stop()
+
+    def test_negative_an_unknown_wrapper_with_no_refeed_gets_the_question_alone(self):
+        seen = Seen()
+        svc = self.service(ls._PortBrain(NS(_port=seen, ask=seen.ask)), attachments=Images([rec(IDS[0], "png")]))
+        self.ask(svc, "wrapped", 1)
+        self.assertEqual(seen.asked, ["wrapped"])
+
+    def test_the_dora_screen_runs_on_the_whole_packet_with_ids(self):
+        calls = []
+        svc = self.service(ls._PortBrain(fake_port(calls)), attachments=Images([rec(IDS[0], "png")]))
+        slipped = [{"focus": ls.REFEED_FOCUS, "role": "user", "text": "slipped " + WORD}]
+        with mock.patch.object(ls, "_refeed_turns", return_value=slipped):
+            self.ask(svc, "clean question", 1)
+        self.assertEqual(calls, [])
+        self.assertEqual([x.text for x in replies(svc)], [ls.DORA_NOTE])
+
+
 class RefeedHostTests(base.Case):
     """CK13: the same acceptance through the real service_host.build, the phone over the net_server
     Harness (FakeConn + handle_connection) and the window as port.LOCAL_DEVICE; fake brain port only."""
