@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import cmd_guard, promote_card as pc
+from tests import adversarial
 from jarvis import promote_flow, promote_store as ps, talk_card, typed_ops
 
 TRUSTED = {"python": "C:\\Py\\python.exe", "git": "C:\\Git\\git.exe"}
@@ -295,6 +296,87 @@ class RenderTest(_Rig):
             self.assertIsNone(self.go())
         self.assertEqual((self.cards.pending(), self.shown, self.events("promoted")), (None, [], 0))
         self.assertIsNotNone(self.go())
+
+
+class PromoteFix2Tests(_Rig):
+    """PROMOTE1B1FIX2 (K247/K248-1): an undelivered card is pruned; an exact False from show is not a delivery."""
+
+    def pending_cards(self):
+        return [c for c in self.cards._cards.values() if c.status == self.cards._api.PENDING]
+
+    def test_show_raising_five_times_leaves_no_pending_card(self):
+        self.cards._show = mock.Mock(side_effect=OSError("x"))
+        self.go(times=ps.N - 1)
+        for i in range(5):
+            self.assertIsNone(self.go(), i)
+            self.assertEqual((self.cards._show.call_count, self.cards._open), (i + 1, None))
+            self.assertEqual((self.pending_cards(), self.cards._cards, self.cards.pending()), ([], {}, None))
+
+    def test_show_returning_false_is_not_delivered_and_the_next_due_outcome_asks_again(self):
+        self.cards._show = mock.Mock(return_value=False)
+        self.go(times=ps.N - 1)
+        self.assertIsNone(self.go())
+        dropped = self.cards._show.call_args.args[0]
+        self.assertEqual((self.pending_cards(), self.cards._open, self.cards.pending()), ([], None, None))
+        self.cards._show = lambda cid, text: self.shown.append((cid, text))
+        card_id = self.go()
+        self.assertNotIn(card_id, (None, dropped))
+        self.assertEqual((self.cards.pending(), self.shown), (card_id, [(card_id, pc.card_text(KEY_LIST))]))
+
+    def test_any_return_other_than_false_is_delivered_as_today(self):
+        def check(value):
+            cards = pc.PromotionCards(self.conn, card_api=talk_card, clock=lambda: self.now, random_bytes=self.rand,
+                                      show=lambda cid, text: value)
+            asked = [cid for cid in (cards.on_outcome(LIST, WORKDIR, TRUSTED, OK) for _ in range(ps.N)) if cid]
+            self.assertEqual(len(asked), 1)  # the shared store keeps the streak, so a later value asks earlier
+            card_id = asked[0]
+            self.assertEqual(cards.pending(), card_id)
+            self.assertEqual([c.card_id for c in cards._cards.values() if c.status == talk_card.PENDING], [card_id])
+        values = (None, 0, "", 0.0, [], {}, (), "False", "false", 1, True, object())
+        adversarial.each(self, values + tuple(v for v in adversarial.HOSTILE_NUMBERS if v is not False), check)
+
+    def test_a_tap_on_a_dropped_card_is_refused(self):
+        self.cards._show = mock.Mock(return_value=False)
+        self.go(times=ps.N - 1)
+        self.go()
+        dropped = self.cards._show.call_args.args[0]
+        self.assertEqual(self.cards.answer(dropped, "approve", "pc", 1), "refused")
+        self.cards._show = lambda cid, text: self.shown.append((cid, text))
+        live = self.go()
+        for choice in ("approve", "reject"):
+            self.assertEqual(self.cards.answer(dropped, choice, "telegram", 2), "refused")
+        self.assertEqual((self.cards.pending(), ps.is_promoted(self.conn, KEY_LIST), self.events("rejected")), (live, False, 0))
+
+    def test_a_successful_ask_after_failures_leaves_exactly_one_pending_card(self):
+        self.go(times=ps.N - 1)
+        for side in ({"side_effect": OSError("x")}, {"return_value": False}, {"side_effect": RuntimeError("y")}):
+            self.cards._show = mock.Mock(**side)
+            self.assertIsNone(self.go())
+        self.cards._show = lambda cid, text: self.shown.append((cid, text))
+        card_id = self.go()
+        self.assertEqual(([c.card_id for c in self.pending_cards()], list(self.cards._cards)), ([card_id], [card_id]))
+        self.assertIsNone(self.go())
+        self.assertEqual(len(self.pending_cards()), 1)
+
+    def test_a_tap_during_a_failing_show_keeps_the_resolved_card(self):
+        def show(cid, text):
+            self.assertEqual(self.cards.answer(cid, "reject", "pc", 1), "rejected")
+            raise OSError("late failure")
+        self.cards._show = show
+        self.go(times=ps.N - 1)
+        self.assertIsNone(self.go())
+        (card,) = self.cards._cards.values()
+        self.assertEqual((card.status, self.cards._open, self.events("rejected")), (talk_card.REJECTED, None, 1))
+
+    def test_expiry_during_a_failing_show_still_drops_the_card(self):
+        def show(cid, text):
+            self.now += pc.TTL_SECONDS
+            self.assertIsNone(self.cards.pending())  # frees the slot before the failure is seen
+            return False
+        self.cards._show = show
+        self.go(times=ps.N - 1)
+        self.assertIsNone(self.go())
+        self.assertEqual((self.cards._cards, self.cards._open), ({}, None))
 
 
 class WiringTest(unittest.TestCase):

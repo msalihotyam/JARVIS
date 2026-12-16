@@ -70,6 +70,10 @@ class PromotionCards:
             with self._lock:
                 if self._open is not None and self._open[0] == card_id:
                     self._open = None  # undelivered: free the one slot so the next due outcome asks again
+                card = self._cards.get(card_id)
+                if card is not None and card.status == self._api.PENDING:
+                    # a tap during a slow show already resolved it otherwise; an unshown card is never kept
+                    self._cards.pop(card_id)
             return None
         except Exception:  # noqa: BLE001 - asking is best effort and never blocks the run
             return None
@@ -102,12 +106,12 @@ class PromotionCards:
         return "promoted" if type(promote_store.promote(self._conn, key, _ts(now))) is int else "refused"
 
     def _notify(self, card_id: str, key: str) -> bool:
-        """False when the show callback raised (outside the lock, so a slow show never blocks a tap)."""
+        """False when the show callback raised or returned exactly False (outside the lock, so a slow show never
+        blocks a tap); any other return value counts as delivered."""
         if self._show is None:
             return True
         try:
-            self._show(card_id, card_text(key))
-            return True
+            return self._show(card_id, card_text(key)) is not False
         except Exception:  # noqa: BLE001 - a failed delivery is reported to on_outcome, never raised
             return False
 
