@@ -298,9 +298,14 @@ class SnapshotTests(unittest.TestCase):
         cases = ("tests/fixtures/tmpABC12345/x.jsonl", "tests/fixtures/tmpabc1234/x.jsonl",
                  "tests/fixtures/tmpabc123456/x.jsonl", "tests/fixtures/sub/tmpabc12345/x.jsonl",
                  "jarvis/tmpabc12345/x.jsonl", "tests/tmpabc12345/x.jsonl", "tmpabc12345/x.jsonl",
-                 "tests/fixtures/tmpabc_234/x.jsonl")  # CANARYTEST1: underscore, 7 chars after "tmp"
+                 "tests/fixtures/tmpabc_234/x.jsonl",  # CANARYTEST1: underscore, 7 chars after "tmp"
+                 # CANARYTEST2: (snapshotted 7-char, ignored 8-char) underscore pair; red if the class drops "_" or the length loosens
+                 ("tests/fixtures/tmpabc_234/x.jsonl", "tests/fixtures/tmpab_12345/x.jsonl"))
 
         def check(rel):
+            if isinstance(rel, tuple):
+                rel, sibling = rel
+                self.assertNotIn(self.put(sibling), snapshot(self.root))
             self.assertIn(self.put(rel), snapshot(self.root))
 
         each(self, cases, check)
