@@ -368,22 +368,31 @@ class BoardPlainTest(ShowHost):
     def test_ck10_concurrent_sends_and_board_reads_stay_plain(self):
         pairs = (("remote", "q-timeout"), ("local", "q-busy"), ("remote", "q-raise"), ("local", "hello"))
         seen, stop, reader, senders = [], threading.Event(), Workers(), Workers()
+        # TESTPOL1: one read ends before any sender starts and one starts after all end, so the reads span the sends
+        first_read, senders_over, late_read = threading.Event(), threading.Event(), threading.Event()
 
         def read():
             while True:  # FAILSHOWTEST1 F3: reads once before the stop check, then waits on the stop event
+                late = senders_over.is_set()  # taken before the read, so a read begun mid-send never counts as late
                 jobs = self.host._service.view(port.LOCAL_DEVICE).jobs
                 seen.append(base_is_canonical_jobs(jobs))
                 seen.extend(i["state"] for i in (jobs or {}).get("done", ()))
+                first_read.set()
+                if late:
+                    late_read.set()
                 if stop.wait(0.001):
                     return
         reader.start(read)
         try:  # FAILVIS1RFIX F3: a failed wait/settle still stops and awaits the reader
+            self.assertTrue(first_read.wait(10.0))  # TESTPOL1: a read finished before the first sender starts
             for pair in pairs:
                 senders.start(self.send, *pair)
             self.assertTrue(senders.done(10.0))  # F4: one shared deadline for every sender
             self.assertEqual(senders.errors, [])  # F4: a sender raise fails here
             self.wait([q for _s, q in pairs])
             self.settle([q for _s, q in pairs])
+            senders_over.set()
+            self.assertTrue(late_read.wait(10.0))  # TESTPOL1: a read began after every send settled
         finally:
             stop.set()
             reader_done = reader.done(10.0)
