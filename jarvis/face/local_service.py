@@ -250,13 +250,23 @@ DORA_NOTE = "Dora verisi gibi görünüyor, beyne gönderilmedi"
 
 # FAILSHOW1: a failed turn's row (window and phone copy) is one short word for its kept FAILCODE1 code
 FAIL_WORDS = {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası", "exit": "beyin hatası",
-              "runner_failed": "beyin hatası", "dora": "Dora kapısı"}
+              "runner_failed": "beyin hatası", "dora": "Dora kapısı", "empty": "boş yanıt",
+              "unreadable": "okunamadı"}
 UNKNOWN_FAIL_WORD = "bilinmeyen hata"
+# AUTOUP1BC (K231-4, option C): a quality failure shows one fixed retry line; nothing is re-run
+QUALITY_CODES = frozenset({"empty", "unreadable", "timeout"})
+RETRY_HINT = "Yüksek çabayla denenebilir."
 
 
 def fail_word(code):
     """The fixed word for a failure code; any other value (unmapped, non-str, absent) -> UNKNOWN_FAIL_WORD."""
     return FAIL_WORDS[code] if type(code) is str and code in FAIL_WORDS else UNKNOWN_FAIL_WORD
+
+
+def fail_text(code):
+    """fail_word plus RETRY_HINT for an exact-str quality code; never raises."""
+    word = fail_word(code)
+    return word + "\n" + RETRY_HINT if type(code) is str and code in QUALITY_CODES else word
 
 
 # HONEYTOK1: a bait stop reaches the phone as STOP_WORD only and the window as one fixed system row.
@@ -495,7 +505,7 @@ def _entries(model, notes=None, codes=None):
             if turn["state"] == "failed":
                 code = (codes or {}).get("in:pc:" + ident)
                 rows[-1]["fail_code"] = "internal" if code is None else code
-                rows[-1]["text"] = fail_word(code)  # FAILSHOW1: absent (e.g. after a restart) -> unknown word
+                rows[-1]["text"] = fail_text(code)  # FAILSHOW1: absent (e.g. after a restart) -> unknown word
     return rows
 
 
@@ -593,7 +603,7 @@ class LocalService:
         """FAILSHOW1: the phone copy's word for a failed reply key "reply:<id>"; never raises."""
         if type(key) is not str or not key.startswith("reply:"):
             return UNKNOWN_FAIL_WORD
-        return fail_word(self._fail_codes.get("in:pc:" + key[6:]))
+        return fail_text(self._fail_codes.get("in:pc:" + key[6:]))
 
     def view(self, device=None):
         """The latest ViewModel. VIEWDEV1: None is the common view (private fields empty) and never blocks;

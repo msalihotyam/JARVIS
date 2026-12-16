@@ -38,9 +38,14 @@ ANSWERS = {  # question -> what the fake brain port answers
     "q-internal": brain_port.Failure("internal", "port fell over", COUNTERS),
     "q-unknown": brain_port.Failure("no_such_code", "x", COUNTERS),  # FAILCODE1 folds it to internal
     "q-dora": brain_port.Failure("dora", "x", COUNTERS),
+    "q-empty": brain_port.Failure("empty", "Traceback C:\\talk\\secret", COUNTERS),  # AUTOUP1BC quality codes
+    "q-unreadable": brain_port.Failure("unreadable", "stderr: exit 2 /usr/bin/claude", COUNTERS),
+    "q-oversized": brain_port.Failure("oversized", "port fell over", COUNTERS),  # not quality: no hint
 }
-WORD = {"q-busy": "meşgul", "q-timeout": "zaman aşımı", "q-exit": "beyin hatası", "q-runner": "beyin hatası",
-        "q-internal": "beyin hatası", "q-unknown": "beyin hatası", "q-raise": "beyin hatası"}
+WORD = {"q-busy": "meşgul", "q-timeout": "zaman aşımı\n" + local_service.RETRY_HINT, "q-exit": "beyin hatası",
+        "q-runner": "beyin hatası", "q-internal": "beyin hatası", "q-unknown": "beyin hatası",
+        "q-raise": "beyin hatası", "q-empty": "boş yanıt\n" + local_service.RETRY_HINT,
+        "q-unreadable": "okunamadı\n" + local_service.RETRY_HINT, "q-oversized": "bilinmeyen hata"}
 COMMAND_NAMES = ['attach_blob', 'attach_file', 'attach_screenshot', 'attachment_to_phone', 'card_tap',
                  'conveyor_control', 'detach', 'pair_code', 'recap', 'remaining_add', 'remaining_remove',
                  'resize', 'send_text', 'send_to_phone',
@@ -324,7 +329,8 @@ class BoardPlainTest(ShowHost):
         for probe in PROBES:  # no exception text, path or CLI output anywhere on either board
             self.assertNotIn(probe, shown)
             self.assertNotIn(probe.encode().replace(b"\\", b"\\\\"), body)
-        for word in {*WORD.values(), "bilinmeyen hata", "Dora kapısı"}:  # no failure word on any board
+        for word in {*WORD.values(), *local_service.FAIL_WORDS.values(), local_service.RETRY_HINT, "bilinmeyen hata",
+                     "Dora kapısı"}:  # no failure word or retry hint on any board
             self.assertNotIn(word, shown)
         adversarial.each(self, self.panes(), lambda p: self.assertTrue(base_is_canonical_jobs(p)))
 
@@ -405,7 +411,7 @@ class BoardPlainTest(ShowHost):
             self.assertEqual({q: board[q] for _s, q in pairs},
                              {"q-timeout": "başarısız", "q-busy": "başarısız", "q-raise": "başarısız", "hello": "bitti"})
         local = self.local()
-        self.assertEqual((local["q-timeout"], local["q-busy"]), (("zaman aşımı", True), ("meşgul", True)))
+        self.assertEqual((local["q-timeout"], local["q-busy"]), ((WORD["q-timeout"], True), (WORD["q-busy"], True)))
         self.no_probe()
 
 
@@ -434,10 +440,10 @@ class FailWordTest(unittest.TestCase):
         got = {code: local_service.fail_word(code) for code in brain_port.FAILURES}
         self.assertEqual({c: w for c, w in got.items() if w != "bilinmeyen hata"},
                          {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası",
-                          "exit": "beyin hatası", "runner_failed": "beyin hatası", "dora": "Dora kapısı"})
+                          "exit": "beyin hatası", "runner_failed": "beyin hatası", "dora": "Dora kapısı",
+                          "empty": "boş yanıt", "unreadable": "okunamadı"})
         self.assertEqual(sorted(c for c, w in got.items() if w == "bilinmeyen hata"),
-                         ["bad_limit", "bad_packet", "cancelled", "empty", "metered_env", "oversized", "security_stop",
-                          "unreadable"])
+                         ["bad_limit", "bad_packet", "cancelled", "metered_env", "oversized", "security_stop"])
 
     def test_a2_unknown_or_malformed_code_is_the_unknown_word(self):
         class Sub(str):
