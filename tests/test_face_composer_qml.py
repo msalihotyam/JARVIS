@@ -1,6 +1,6 @@
 """FACEBAR1: the bottom bar of canvas frame 5 (Composer.qml with TalkButton, ModeSwitch, SendButton, Waveform).
 
-* One body at three widths (640 window, 660 full screen, 460 ring box = "mini"); it draws face.composer
+* One body at three widths (720 reader card, 736 full screen, 460 ring box = "mini"); it draws face.composer
   and calls face slots only; colour only on the listening talk button and on Send when canSend.
 * Driven by a fake `face` (FACEVIEW1 is not awaited); tokens carry exactly the contract names and values.
 * Zero QML warnings in every state and width; no file, network, clipboard or database access.
@@ -40,7 +40,7 @@ _APP = QGuiApplication.instance() or QGuiApplication([])
 ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "jarvis" / "face" / "qml"
 OWNED = ["Composer.qml", "TalkButton.qml", "ModeSwitch.qml", "SendButton.qml", "Waveform.qml"]
-WIDTHS = {"window": 640, "full": 660, "mini": 460}
+WIDTHS = {"window": 720, "full": 736, "mini": 460}  # ASTRAFIX5SRB-PS: the Astra axis (cila1 acc 2)
 STATES = ["empty", "typing", "listening", "transcribing", "understood"]
 SHOTS = ROOT / "build" / "face_shots" / "FACEBAR1"
 
@@ -75,9 +75,9 @@ COLORS = {"base": "#0B0E13", "surface1": "#11161D", "surface2": "#171D26", "surf
           "accent_line": "#1D3A4A", "needs_you": "#F2B34A", "error": "#F2777F", "ok": "#6FD3A3",
           "disabled_glyph": "#5E6978", "link": "#7FD3F7", "link_hover": "#A6E1FA",
           "line_menu": "#2A3442", "danger_text": "#F2B5BA"}                       # FACEATTCHIP1
-TYPE = {"body": (17, 28), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22), "small": (13, 20),
+TYPE = {"body": (16, 26), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22), "small": (13, 20),
         "label": (12.5, 16), "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20)}
-RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "button": 10}
+RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 5, "pill": 999, "button": 10}
 SPACE = [4, 6, 8, 10, 12, 14, 16, 20, 24]
 MOTION = {"fast": 120, "medium": 200, "slow": 320}
 CURVE = {"x1": 0.2, "y1": 0, "x2": 0, "y2": 1}
@@ -391,6 +391,13 @@ def _view(name: str, keep_strings: bool = False) -> str:
 
 class StaticContract(unittest.TestCase):
     """Negative 2: the QML contract read from the source of the five owned files."""
+
+    def test_fixture_tables_follow_the_real_tokens(self) -> None:          # ASTRAFIX5SRB-PS: no stale copy
+        real = as_qml_dict()
+        for k, (size, line) in TYPE.items():
+            self.assertEqual((size, line), (real[f"type_{k}_size"], real[f"type_{k}_line"]), k)
+        self.assertEqual(RADIUS["code"], real["radius_code"])
+        self.assertEqual(WIDTHS["full"], real["size_reading_col_max"])
 
     def test_no_bare_numbers_and_no_literal_colours(self) -> None:
         for name in OWNED:

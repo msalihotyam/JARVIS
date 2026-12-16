@@ -40,12 +40,12 @@ COLORS = {"base": "#0B0E13", "surface1": "#11161D", "surface2": "#171D26", "surf
           "text_soft": "#9AA5B2", "accent": "#5BC8F5", "accent_ink": "#06202C", "accent_surface": "#0F1C24",
           "accent_line": "#1D3A4A", "needs_you": "#F2B34A", "error": "#F2777F", "ok": "#6FD3A3",
           "disabled_glyph": "#5E6978", "link": "#7FD3F7", "link_hover": "#A9E2FA"}
-TYPE = {"body": (17, 28), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22), "small": (13, 20),
+TYPE = {"body": (16, 26), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22), "small": (13, 20),
         "label": (12.5, 16), "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20)}
 TOKENS: dict = {f"color_{k}": v for k, v in COLORS.items()}
 TOKENS.update({f"type_{k}_size": size for k, (size, _) in TYPE.items()})
 TOKENS.update({f"type_{k}_line": line for k, (_, line) in TYPE.items()})
-TOKENS.update({"radius_panel": 12, "radius_composer": 16, "radius_control": 12, "radius_code": 8, "radius_pill": 999})
+TOKENS.update({"radius_panel": 12, "radius_composer": 16, "radius_control": 12, "radius_code": 5, "radius_pill": 999})
 TOKENS.update({f"space_{n}": n for n in (4, 6, 8, 10, 12, 14, 16, 20, 24)})
 TOKENS.update({"motion_fast": 120, "motion_base": 200, "motion_slow": 320, "motion_curve": [0.2, 0, 0, 1]})
 TOKENS.update({"size_col_part": 170, "size_col_status": 150})
@@ -251,6 +251,14 @@ def code_only(text):                              # comments and string literals
 
 class StaticContractTests(unittest.TestCase):
     """The QML contract read from the source: what the files may name, draw with and react to."""
+
+    def test_fixture_tables_follow_the_real_tokens(self):                  # ASTRAFIX5SRB-PS: no stale copy
+        from jarvis.face.tokens import as_qml_dict
+        real = as_qml_dict()
+        for k, (size, line) in TYPE.items():
+            self.assertEqual((size, line), (real[f"type_{k}_size"], real[f"type_{k}_line"]), k)
+        self.assertEqual(TOKENS["radius_code"], real["radius_code"])
+        self.assertEqual(COLUMN, real["size_reading_col_max"])
 
     def test_imports_and_no_outside_world(self):
         allowed = {"import QtQuick", "import QtQuick.Templates as T"}
