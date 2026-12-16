@@ -229,6 +229,87 @@ class StopTest(unittest.TestCase):
         self.assertEqual(so.QtOutput(lambda j, i: b"", boom, boom, factory=FakeFactory(), post=boom).play("a", 0), BAD)
 
 
+class FakeSignal:
+    def __init__(self, log):
+        self.log, self.slots = log, []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def disconnect(self, slot):
+        self.log.append("disconnect")
+        self.slots.remove(slot)
+
+
+class FakeQAudioSink:
+    def __init__(self, log, fail=False):
+        self.log, self.fail, self.stateChanged = log, fail, FakeSignal(log)
+
+    def start(self, buffer):
+        self.log.append("start")
+
+    def stop(self):
+        self.log.append("stop")
+        if self.fail:
+            raise RuntimeError("backend gone")
+
+
+class FakeBuffer:
+    def __init__(self, log, fail=False):
+        self.log, self.fail = log, fail
+
+    def size(self):
+        return 16
+
+    def seek(self, pos):
+        self.log.append(("seek", pos))
+        if self.fail:
+            raise RuntimeError("seek")
+
+    def close(self):
+        self.log.append("close")
+
+
+class QtSinkStopTest(unittest.TestCase):  # TTSQBUF1: the buffer stays open at EOF after stop
+    def make(self, fail=False):
+        log = []
+        return log, so._QtSink(FakeQAudioSink(log, fail), FakeBuffer(log, fail), object())
+
+    def test_stop_order_is_disconnect_stop_then_seek_to_end_never_close(self):
+        log, sink = self.make()
+        sink.start(lambda word: None)
+        sink.stop()
+        self.assertEqual(log, ["start", "disconnect", "stop", ("seek", 16)])
+        self.assertEqual(sink._sink.stateChanged.slots, [])
+
+    def test_stop_twice_is_safe_and_never_closes(self):
+        log, sink = self.make()
+        sink.start(lambda word: None)
+        sink.stop()
+        sink.stop()  # the slot is already gone: a second disconnect raises inside _call
+        self.assertNotIn("close", log)
+        self.assertEqual(log.count(("seek", 16)), 2)
+
+    def test_a_raising_stop_or_seek_is_swallowed(self):
+        log, sink = self.make(fail=True)
+        sink.start(lambda word: None)
+        self.assertIsNone(sink.stop())
+        self.assertEqual(log, ["start", "disconnect", "stop", ("seek", 16)])
+
+    def test_stop_before_start_still_seeks_to_end(self):
+        log, sink = self.make()
+        sink.stop()
+        self.assertEqual(log, ["stop", ("seek", 16)])
+
+    def test_factory_parents_the_buffer_to_the_sink_and_never_closes_it(self):  # F2, static: no audio device
+        tree = ast.parse(MODULE.read_text(encoding="utf-8"))
+        factory = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_qt_factory")
+        calls = {ast.unparse(n): n.lineno for n in ast.walk(factory) if isinstance(n, ast.Call)}
+        self.assertLess(calls["buffer.setParent(qsink)"], calls["_QtSink(qsink, buffer, QAudio)"])
+        attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+        self.assertNotIn("close", attrs)
+
+
 class NoDiskTest(unittest.TestCase):
     def test_playing_writes_nothing_to_disk(self):  # A3
         writes, active = [], [True]

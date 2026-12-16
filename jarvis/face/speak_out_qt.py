@@ -89,7 +89,8 @@ class _QtSink:
         if self._slot is not None:
             _call(self._sink.stateChanged.disconnect, self._slot)  # first: stop() emits stateChanged at once
         _call(self._sink.stop)
-        _call(self._buffer.close)
+        # stay open at EOF, never closed: a late Qt pull after stop() reads 0 bytes, not a closed device
+        _call(lambda: self._buffer.seek(self._buffer.size()))
 
 
 def _qt_factory(rate, pcm):
@@ -107,7 +108,9 @@ def _qt_factory(rate, pcm):
     buffer.setData(QByteArray(pcm))
     if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
         return None
-    return _QtSink(QAudioSink(device, fmt), buffer, QAudio)
+    qsink = QAudioSink(device, fmt)
+    buffer.setParent(qsink)  # the buffer dies with the sink, after its backend, whatever the GC order
+    return _QtSink(qsink, buffer, QAudio)
 
 
 def _qt_post(fn):
