@@ -321,10 +321,10 @@ class ShellTests(unittest.TestCase):
 
     def test_reader_layout(self) -> None:
         self.assertEqual(self.rect("reader"), geo(self.win))
-        self.assertEqual(760, self.win.width())  # FACECILA13 K43 card on 1920x1040 (was 880)
+        self.assertEqual(768, self.win.width())  # ASTRAFIX5 card on 1920x1040 (was 760)
         self.assertEqual(56, self.item("header").height())
         self.assertEqual(20, self.item("panel").property("radius"))
-        self.assertEqual((640, 8), (self.composer().width(), self.composer().y()))
+        self.assertEqual((720, 8), (self.composer().width(), self.composer().y()))  # 736 column clamps in a 768 card
         self.assertEqual(20, self.item("footer").height() - self.composer().height() - 8)
         self.assertTrue(self.item("sampleTag").isVisible())
         for name in ("headerMark", "focusLabel", "statusDot", "statusWord"):

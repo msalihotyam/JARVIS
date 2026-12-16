@@ -92,7 +92,7 @@ class Cila1Tests(unittest.TestCase):
         win, _face = self.open(1920, 1080, True)
         self.axis(win, 736.0)
         self.assertTrue(win.go("reader"))
-        self.axis(win, 640.0)
+        self.axis(win, 720.0)  # ASTRAFIX5: the 768 reader card clamps the 736 column
         win, _face = self.open(*NARROW, True)
         self.axis(win, 661.0)
 

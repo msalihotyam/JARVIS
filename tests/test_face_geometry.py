@@ -30,40 +30,41 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(g.rect("ring", HD, 1, (1870, 1000)), (1920 - 72, 1040 - 72, 72, 72))  # centre on, edge off: clamped
 
     def test_3_reader_right_aligned_and_narrow_screen(self):
-        # FACECILA13 K43 (was the 880 x (height - 48) reader with a 24 px cut)
-        self.assertEqual(g.rect("reader", HD, 1), (1920 - 62 - 760, 62, 760, 916))
-        self.assertEqual(g.rect("reader", (0, 0, 900, 1040), 1), (900 - 62 - 760, 62, 760, 916))
-        self.assertEqual(g.rect("reader", HD, 2), (960 - 8 - 760, 8, 760, 504))  # 520 high: h = H - 16, m = 8
-        self.assertEqual(g.rect("reader", HD, 2.5), (0, 8, 760, 400))  # 768 wide: 760 kept, x = work-area x
+        # ASTRAFIX5 caps (was FACECILA13 K43 760 x clamp(H - 2m), before that 880 x (height - 48))
+        self.assertEqual(g.rect("reader", HD, 1), (1920 - 62 - 768, 96, 768, 848))  # 16:9 class
+        self.assertEqual(g.rect("reader", (0, 0, 900, 1040), 1), (900 - 62 - 736, 83, 736, 874))  # 16:10 class
+        self.assertEqual(g.rect("reader", HD, 2), (960 - 8 - 768, 8, 768, 504))  # 520 high: h = H - 16, m = 8
+        self.assertEqual(g.rect("reader", HD, 2.5), (0, 8, 768, 400))  # 768 wide: w = W, x = work-area x
 
-    def test_3b_reader_880_wide_from_880_up_margin_shrinks(self):  # test id kept; FACECILA13 K43 width rows
-        # width -> reader x (logical) at H 1040 (m 62, 760 x 916): x = max(left, right - m - 760)
-        for width, x in ((600, 0), (760, 0), (822, 0), (823, 1), (900, 78), (1000, 178)):
+    def test_3b_reader_880_wide_from_880_up_margin_shrinks(self):  # test id kept; ASTRAFIX5 width rows
+        # width -> reader (logical) at H 1040 (16:10 class, m 62, 874 high): w = min(736, W), x = max(left, right - m - w)
+        for width, x, w in ((600, 0, 600), (736, 0, 736), (760, 0, 736), (798, 0, 736), (799, 1, 736),
+                            (900, 102, 736), (1000, 202, 736)):
             with self.subTest(width=width):
-                self.assertEqual(g.rect("reader", (0, 0, width, 1040), 1), (x, 62, 760, 916))
-        self.assertEqual(g.rect("reader", (0, 0, 1366, 728), 1.5), (910 - 8 - 760, 8, 760, 469))  # 910 x 485 logical
-        self.assertEqual(g.rect("reader", [HD, (-900, 0, 900, 1040)], 1, (-500, 500)), (-900 + 900 - 62 - 760, 62, 760, 916))
+                self.assertEqual(g.rect("reader", (0, 0, width, 1040), 1), (x, 83, w, 874))
+        self.assertEqual(g.rect("reader", (0, 0, 1366, 728), 1.5), (910 - 8 - 768, 8, 768, 469))  # 910 x 485 logical
+        self.assertEqual(g.rect("reader", [HD, (-900, 0, 900, 1040)], 1, (-500, 500)), (-900 + 900 - 62 - 736, 83, 736, 874))
         for width in range(1300, 1420, 3):  # device px; logical band ~743..1136 across scales, origin off-zero
             for s in (1.25, 1.5, 1.75):
                 area = (-width * 2 + 1, 7, width, 1040)
                 with self.subTest(width=width, s=s):
                     r, full = g.rect("reader", area, s), g.rect("full", area, s)
                     self.assertEqual(r, g.reading_geometry(tuple(full)))
-                    self.assertGreaterEqual(r.width, 760)
+                    self.assertLessEqual(r.width, full.width)  # ASTRAFIX5: never wider than the work area
                     self.assertGreaterEqual(r.x, full.x)
                     if full.width >= r.width:
                         self.assertTrue(inside(r, area, s), r)
 
     def test_3c_reader_880_wide_from_320_high_vertical_margin_shrinks(self):  # test id kept; FACECILA13 K43 height rows
-        # height -> (x, y, w, h) at W 1920: m = round(0.06 H), h = clamp(H - 2m, 640, 1100), else h = H - 16, m = 8
-        for height, want in ((72, (1152, 8, 760, 56)), (680, (1152, 8, 760, 664)), (727, (1152, 8, 760, 711)),
-                             (728, (1116, 44, 760, 640)), (1032, (1098, 62, 760, 908)),
-                             (1152, (1040, 69, 811, 1014)), (1252, (981, 76, 864, 1100))):  # 1252: 45 % cap of 1920
+        # height -> (x, y, w, h) at W 1920: m = round(0.06 H), h = min(cap h, round(share H)), else h = H - 16, m = 8
+        for height, want in ((72, (1144, 8, 768, 56)), (680, (1144, 8, 768, 664)), (727, (1144, 8, 768, 711)),
+                             (728, (1108, 51, 768, 626)), (1032, (1090, 92, 768, 848)),
+                             (1152, (1115, 136, 736, 880)), (1252, (1109, 186, 736, 880))):  # 1152 up: 16:10 class
             with self.subTest(height=height):
                 self.assertEqual(g.rect("reader", (0, 0, 1920, height), 1), want)
-        self.assertEqual(g.rect("reader", (0, 0, 900, 319), 1), (132, 8, 760, 303))
-        self.assertEqual(g.rect("reader", (0, 0, 5120, 1440), 4), (1280 - 8 - 760, 8, 760, 344))  # 32:9 at 400 %: 1280x360
-        self.assertEqual(g.rect("reader", [HD, (-900, 0, 900, 350)], 1, (-500, 100)), (-768, 8, 760, 334))
+        self.assertEqual(g.rect("reader", (0, 0, 900, 319), 1), (124, 8, 768, 303))
+        self.assertEqual(g.rect("reader", (0, 0, 5120, 1440), 4), (1280 - 8 - 768, 8, 768, 344))  # 32:9 at 400 %: 1280x360
+        self.assertEqual(g.rect("reader", [HD, (-900, 0, 900, 350)], 1, (-500, 100)), (-776, 8, 768, 334))
         for height in range(400, 560, 7):  # device px; logical ~228..448 across scales, odd origin
             for s in (1.25, 1.5, 1.75):
                 area = (-2001, -height - 3, 1700, height)
@@ -83,8 +84,8 @@ class AcceptanceTests(unittest.TestCase):
                 for state in g.STATES:
                     r, full = g.rect(state, area, s, (10**6, 10**6)), g.rect("full", area, s)
                     with self.subTest(area=area, s=s, state=state):
-                        if state == "reader":  # FACECILA13 K43: 760 wide even when wider than the work area
-                            self.assertGreaterEqual(r.width, 760)
+                        if state == "reader":  # ASTRAFIX5: never wider than the work area
+                            self.assertLessEqual(r.width, full.width)
                             self.assertGreaterEqual(r.x, full.x)
                             self.assertTrue(full.y <= r.y and r.y + r.height <= full.y + full.height, r)
                             if full.width >= r.width:
@@ -98,7 +99,7 @@ class AcceptanceTests(unittest.TestCase):
         screens = [HD, LEFT_4K]
         on_left = (-1000, 500)
         self.assertEqual(g.rect("ring", screens, 1, on_left), (-1000, 500, 72, 72))
-        self.assertEqual(g.rect("reader", screens, 1, on_left), (-127 - 880, 510, 880, 1100))  # K43: m 127, h 1100
+        self.assertEqual(g.rect("reader", screens, 1, on_left), (-127 - 768, 636, 768, 848))  # ASTRAFIX5: m 127, 16:9 cap
         self.assertEqual(g.rect("full", screens, 1, on_left), (-3840, 0, 3840, 2120))
         self.assertEqual(g.rect("full", [HD], 1, on_left), (0, 0, 1920, 1040))  # left screen unplugged
         self.assertEqual(g.rect("ring", [HD], 1, on_left), (1824, 944, 72, 72))
@@ -121,6 +122,17 @@ class AcceptanceTests(unittest.TestCase):
         self.assertEqual(g.rect("ring", HD, 1, (-30, 500)), (0, 500, 72, 72))
         self.assertEqual(g.rect("ring", HD, 1, (500, -30)), (500, 0, 72, 72))
         self.assertEqual(g.rect("ring", LEFT_4K, 1, (-3870, -30)), (-3840, 0, 72, 72))
+
+    def test_8_astrafix5_caps_examples_and_class_boundary(self):
+        # Tasarim examples (full work area ratio), then W/H exactly 1.7 is the 16:9 class
+        for area, want in (((0, 0, 1440, 900), (352, 72, 736, 756)), ((0, 0, 1366, 768), (299, 54, 768, 660)),
+                           ((0, 0, 1700, 1000), (466, 76, 768, 848)), ((0, 0, 1699, 1000), (481, 80, 736, 840))):
+            with self.subTest(area=area):
+                self.assertEqual(g.card_slot(area, "center"), want)
+        # CARD_SAFE is the smallest card of the table: no table row is narrower or shorter
+        table = ((2560, 1552), (1920, 1152), (1920, 1032), (2560, 1392), (1366, 728), (2560, 1504), (3840, 2112))
+        cards = [g.card_slot((0, 0, w, h), "right") for w, h in table]
+        self.assertEqual(g.CARD_SAFE[2:], (min(c[2] for c in cards), min(c[3] for c in cards)))
 
 
 class NegativeTests(unittest.TestCase):
@@ -148,9 +160,9 @@ class NegativeTests(unittest.TestCase):
                 self.assertEqual(g.rect("ring", HD, 1, pos), default)
 
     def test_3_tiny_work_area_reader_is_full_never_negative(self):
-        # FACECILA13 K43 (was reader == full): 760 kept, x never left of the work area, h = H - 16 when short
-        for area, want in (((0, 0, 300, 1040), (0, 62, 760, 916)), ((0, 0, 1920, 300), (1152, 8, 760, 284)),
-                           ((0, 0, 72, 72), (0, 8, 760, 56)), ((0, 0, 100, 80), (0, 8, 760, 64))):
+        # ASTRAFIX5 (was K43 760 kept): w = min(cap, W), x never left of the work area, h = H - 16 when short
+        for area, want in (((0, 0, 300, 1040), (0, 83, 300, 874)), ((0, 0, 1920, 300), (1144, 8, 768, 284)),
+                           ((0, 0, 72, 72), (0, 8, 72, 56)), ((0, 0, 100, 80), (0, 8, 100, 64))):
             for s in (1,):
                 with self.subTest(area=area):
                     self.assertEqual(g.rect("reader", area, s), want)

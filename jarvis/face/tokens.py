@@ -102,7 +102,7 @@ TOKENS = MappingProxyType({
     }),
     "type": MappingProxyType({
         # (pixel size, line height)
-        "body": (17, 28),
+        "body": (16, 26),
         "h2": (22, 30),
         "h3": ASTRA_TYPE["section_title"],
         "code": (14.5, 22),
@@ -177,7 +177,7 @@ TOKENS = MappingProxyType({
     "size": MappingProxyType({
         "ring": 72,
         "control_min": 44,
-        "reading_col": (640, 660),  # (min, max)
+        "reading_col": (736, 736),  # (min, max); ASTRAFIX5: one 736 column (Astra)
         "reader_width": 880,
         "rail": 320,
         "pane": 600,
@@ -237,7 +237,7 @@ TOKENS = MappingProxyType({
         "panel": ASTRA_RADIUS["12"],
         "composer": ASTRA_RADIUS["16"],
         "control": ASTRA_RADIUS["12"],
-        "code": ASTRA_RADIUS["8"],
+        "code": ASTRA_RADIUS["5"],
         "pill": 999,
         "button": ASTRA_RADIUS["10"],
         "4": ASTRA_RADIUS["4"], "5": ASTRA_RADIUS["5"], "7": ASTRA_RADIUS["7"], "8": ASTRA_RADIUS["8"],

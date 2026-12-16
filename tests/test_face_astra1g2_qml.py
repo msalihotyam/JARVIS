@@ -19,8 +19,8 @@ from tests import adversarial  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
 AREA = (0, 0, 1920, 1032)
-CENTER = (580, 62, 760, 908)
-RIGHT = (1098, 62, 760, 908)
+CENTER = (576, 92, 768, 848)
+RIGHT = (1090, 92, 768, 848)
 DEFAULT = {"slot": "center", "panel": "reader"}
 DOCKED = {"slot": "right", "panel": "reader"}
 FULL = {"slot": "right", "panel": "full"}
@@ -112,8 +112,8 @@ class CardTests(unittest.TestCase):
         for bad in (None, (), "x", (0, 0, 10, 16), *((0, 0, v, 1000) for v in adversarial.HOSTILE_NUMBERS)):
             for slot in geometry.SLOTS:
                 self.assertEqual(geometry.CARD_SAFE, geometry.card_slot(bad, slot))
-        self.assertEqual((-500, 62, 760, 908), geometry.card_slot((-500, 0, 600, 1032), "center"))
-        self.assertEqual((-620, 62, 760, 908), geometry.card_slot((-1200, 0, 1921, 1032), "center"))
+        self.assertEqual((-500, 82, 600, 867), geometry.card_slot((-500, 0, 600, 1032), "center"))
+        self.assertEqual((-624, 92, 768, 848), geometry.card_slot((-1200, 0, 1921, 1032), "center"))
         header, drag = item(win, "header"), item(win, "cardDrag")
         self.assertEqual((0, 0, header.width(), header.height()), (drag.x(), drag.y(), drag.width(), drag.height()))
 
@@ -125,12 +125,12 @@ class CardTests(unittest.TestCase):
             for dx, goal, card in ((300, RIGHT, DOCKED), (-300, CENTER, DEFAULT)):
                 x = win.x() + dx
                 p = self.move(win, dx, 15)
-                self.assertEqual((x, 77, 760, 908), rect(win))
+                self.assertEqual((x, 107, 768, 848), rect(win))
                 save.assert_not_called()
                 QTest.mouseRelease(win, LEFT, NONE, p)
                 self.assertTrue(win.property("animating"))
                 self.assertEqual([x], drops.at(drops.count() - 1))
-                self.assertEqual((x, 77, 760, 908), rect(win))
+                self.assertEqual((x, 107, 768, 848), rect(win))
                 self.settle(win)
                 self.assertEqual((goal, card), (rect(win), self.store.load_card()))
                 save.assert_called_once_with(card)
@@ -171,13 +171,13 @@ class CardTests(unittest.TestCase):
     def test_jump_tie_and_secondary_screen(self):
         self.store = shell.MemoryStore((2000, 100))
         win = self.open(areas=[(0, 0, 3840, 2064), (3840, 80, 3840, 2064)], scale=2)
-        for dx, x, card in ((260, 3018, DOCKED), (-259, 2500, DEFAULT)):
+        for dx, x, card in ((258, 3010, DOCKED), (-257, 2496, DEFAULT)):   # midpoint 2753: one past it, then the tie
             self.drag(win, dx, -20)
             self.assertFalse(win.property("animating"))
-            self.assertEqual((x, 102, 760, 908), rect(win))
+            self.assertEqual((x, 132, 768, 848), rect(win))
             self.assertEqual(card, self.store.load_card())
         win.cardDropped.emit(999999)
-        self.assertEqual((3018, 102, 760, 908), rect(win))
+        self.assertEqual((3010, 132, 768, 848), rect(win))
         self.assertTrue(win._replace([AREA], 1.0))
         self.assertEqual(RIGHT, rect(win))
         win.cardDropped.emit(-999999)
@@ -186,11 +186,11 @@ class CardTests(unittest.TestCase):
 
     def test_drop_inputs(self):
         area = shell.rects(AREA, 1, None)["full"]
-        for value in (*adversarial.HOSTILE_NUMBERS, {}, [], 839.5, -10**400):
-            expected = "right" if type(value) in (int, float) and 839 < value < float("inf") else "center"
+        for value in (*adversarial.HOSTILE_NUMBERS, {}, [], 833.5, -10**400):
+            expected = "right" if type(value) in (int, float) and 833 < value < float("inf") else "center"
             self.assertEqual(expected, shell._nearest_slot(area, value, CENTER[0]))
         self.assertEqual("right", shell._nearest_slot(area, None, RIGHT[0]))
-        self.assertEqual("center", shell._nearest_slot(area, 839, RIGHT[0]))
+        self.assertEqual("center", shell._nearest_slot(area, 833, RIGHT[0]))  # ASTRAFIX5 midpoint (576+1090)/2
 
     def test_file_reopens_full_then_reader_at_last_slot(self):
         store = shell.FileStore(self.ring)

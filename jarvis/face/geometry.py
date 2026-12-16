@@ -2,8 +2,8 @@
 
 Pure: screen facts in, one rect out. Work areas come in device pixels as Windows reports them
 (primary screen first); the result is whole logical pixels. Ring and full stay inside the work
-area; the reader is the FACECILA13 floating card (K43, reading_geometry), which keeps 760 wide
-even on a narrower work area. K43 revised 13 Dec gives the card two horizontal slots.
+area; the reader is the FACECILA13 floating card (K43, reading_geometry), sized by the ASTRAFIX5
+caps and never wider than the work area. K43 revised 13 Dec gives the card two horizontal slots.
 The centre default lives in the shell. The saved ring position is in logical pixels.
 """
 
@@ -15,9 +15,13 @@ STATES = ("ring", "reader", "full")
 SLOTS = ("center", "right")
 RING = 72
 MARGIN = 24  # ring corner gap
-CARD_WIDTH = (760, 880)  # K43 reader card width bounds, logical px
-CARD_HEIGHT = (640, 1100)  # K43 reader card height bounds, logical px
-CARD_SAFE = (0, 0, CARD_WIDTH[0], CARD_HEIGHT[0])  # K43 negative 1: unusable input -> minimum card at the origin
+# ASTRAFIX5 (Salih, supersedes K43 for the card size): (min W/H ratio, cap w, cap h, height share), logical px
+CARD_CAPS = ((Fraction(17, 10), 768, 848, Fraction(86, 100)),  # 16:9 class and wider
+             (Fraction(0), 736, 880, Fraction(84, 100)))  # 16:10 class and taller
+CARD_SHORT = 640  # K43: H - 2m below this -> h = H - 16, m = 8
+# K43 negative 1: unusable input -> the smallest card of the K43 table at the origin;
+# w 736 = the 16:10 cap (1920x1152), h 626 = round(0.86 * 728) (1366x728)
+CARD_SAFE = (0, 0, 736, 626)
 SCALE_RANGE = (1, 5)  # Windows display scale 100 % .. 500 %
 COORD_LIMIT = 2**31  # Windows screen coordinates are 32-bit
 
@@ -59,10 +63,10 @@ def reading_geometry(work_area: object) -> tuple:
 def card_slot(work_area: object, slot: object) -> tuple:
     """K43: logical work area (x, y, width, height), taskbar excluded -> reader card (x, y, width, height).
 
-    m = round(0.06 H); h = clamp(H - 2m, 640, 1100), or h = H - 16 and m = 8 when H - 2m < 640;
-    w = clamp(round(0.8 h), 760, 880) capped at 45 % of W, never below 760. Centre horizontally
-    unless the right slot is requested (m from the edge). Never raises: anything that is not a
-    finite rect with a usable height gives CARD_SAFE.
+    W/H >= 1.7: cap 768 x 848, share 0.86; else cap 736 x 880, share 0.84 (full work area).
+    h = min(cap h, round(share * H)), or h = H - 16 and m = 8 when H - 2m < 640 (m = round(0.06 H));
+    w = min(cap w, W). Centre horizontally unless the right slot is requested (m from the edge).
+    Never raises: anything that is not a finite rect with a usable height gives CARD_SAFE.
     """
     if not _is_seq(work_area) or len(work_area) != 4:
         return CARD_SAFE
@@ -77,13 +81,14 @@ def card_slot(work_area: object, slot: object) -> tuple:
     if width <= 0 or height <= 0:
         return CARD_SAFE
     m = _half_up(Fraction(6, 100) * height)
-    card_h = _clamp(height - 2 * m, *CARD_HEIGHT)
-    if height - 2 * m < CARD_HEIGHT[0]:
+    ratio = Fraction(width, height)
+    cap_w, cap_h, share = next(caps[1:] for caps in CARD_CAPS if ratio >= caps[0])
+    card_h = min(cap_h, _half_up(share * height))
+    if height - 2 * m < CARD_SHORT:
         card_h, m = height - 16, 8
     if card_h <= 0:
         return CARD_SAFE  # height <= 16: no card fits
-    cap = math.floor(Fraction(45, 100) * width)
-    card_w = max(CARD_WIDTH[0], min(_clamp(_half_up(Fraction(4, 5) * card_h), *CARD_WIDTH), cap))
+    card_w = min(cap_w, width)
     offset = width - card_w - m if type(slot) is str and slot == "right" else (width - card_w) // 2
     return (left + max(0, offset), top + (height - card_h) // 2, card_w, card_h)
 

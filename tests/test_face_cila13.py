@@ -22,18 +22,18 @@ from jarvis.face.shot_samples import samples  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
 FACE = Path(__file__).resolve().parents[1] / "jarvis" / "face"
-SAFE = (0, 0, 760, 640)
-TABLE = (  # logical work area -> card (x, y, w, h)
-    ((0, 0, 2560, 1552), (1587, 226, 880, 1100)),   # 2560x1600: top/bottom 226, right 93
-    ((0, 0, 1920, 1152), (1040, 69, 811, 1014)),    # 1920x1200: m 69
-    ((0, 0, 1920, 1032), (1098, 62, 760, 908)),     # 1920x1080: m 62
-    ((0, 0, 2560, 1392), (1596, 146, 880, 1100)),   # 2560x1440: top/bottom 146, right 84
-    ((0, 0, 1366, 728), (562, 44, 760, 640)),       # m 44
-    ((0, 0, 1280, 680), (512, 8, 760, 664)),        # H - 2m < 640: h = H - 16, m 8
-    ((0, 0, 2560, 1504), (1590, 202, 880, 1100)),   # a 2560x1552 screen
-    ((0, 0, 3840, 2112), (2833, 506, 880, 1100)),
-    ((-3840, 0, 3840, 2120), (-1007, 510, 880, 1100)),   # left of the primary
-    ((1920, 40, 1920, 1032), (3018, 102, 760, 908)),     # right of the primary, taskbar on top
+SAFE = (0, 0, 736, 626)
+TABLE = (  # logical work area -> card (x, y, w, h); ASTRAFIX5 caps 768x848 (W/H >= 1.7) / 736x880
+    ((0, 0, 2560, 1552), (1731, 336, 736, 880)),    # 2560x1600: right 93
+    ((0, 0, 1920, 1152), (1115, 136, 736, 880)),    # 1920x1200: m 69
+    ((0, 0, 1920, 1032), (1090, 92, 768, 848)),     # 1920x1080: m 62
+    ((0, 0, 2560, 1392), (1708, 272, 768, 848)),    # 2560x1440: right 84
+    ((0, 0, 1366, 728), (554, 51, 768, 626)),       # m 44, h = round(0.86 * 728)
+    ((0, 0, 1280, 680), (504, 8, 768, 664)),        # H - 2m < 640: h = H - 16, m 8
+    ((0, 0, 2560, 1504), (1702, 328, 768, 848)),    # a 2560x1552 screen
+    ((0, 0, 3840, 2112), (2945, 632, 768, 848)),
+    ((-3840, 0, 3840, 2120), (-895, 636, 768, 848)),     # left of the primary
+    ((1920, 40, 1920, 1032), (3010, 132, 768, 848)),     # right of the primary, taskbar on top
 )
 
 
@@ -50,7 +50,7 @@ class KTableTests(unittest.TestCase):
                 self.assertEqual(area, tuple(g.rect("full", [area], 1)))
                 x, y, w, h = area
                 self.assertEqual((x + w - 96, y + h - 96, 72, 72), tuple(g.rect("ring", [area], 1)))
-        self.assertEqual((1098, 62, 760, 908), tuple(g.rect("reader", [(0, 0, 3840, 2064)], 2)))  # logical px
+        self.assertEqual((1090, 92, 768, 848), tuple(g.rect("reader", [(0, 0, 3840, 2064)], 2)))  # logical px
 
 
 class NegativeTests(unittest.TestCase):
@@ -66,9 +66,9 @@ class NegativeTests(unittest.TestCase):
         for left, width in ((0, 700), (100, 800), (0, 883), (-500, 600)):
             with self.subTest(left=left, width=width):
                 x, y, w, h = g.reading_geometry((left, 0, width, 1032))
-                self.assertEqual((760, 908, 62), (w, h, y))
+                self.assertEqual((min(736, width), 867, 82), (w, h, y))   # 16:10 class: 0.84 * 1032
                 self.assertGreaterEqual(x, left)
-                self.assertEqual(max(left, left + width - 62 - 760), x)
+                self.assertEqual(max(left, left + width - 62 - w), x)
 
 
 class ShellRecomputeTests(unittest.TestCase):
@@ -95,14 +95,14 @@ class ShellRecomputeTests(unittest.TestCase):
 
     def test_16_9_to_16_10_recomputes_once_no_loop(self) -> None:                          # acc 2, negative 3
         win, hits = self.open(work_areas=[(0, 0, 1920, 1032)], scale=1.0)
-        self.assertEqual((580, 62, 760, 908), self.card(win))
+        self.assertEqual((576, 92, 768, 848), self.card(win))
         self.assertTrue(win._replace([(0, 0, 1920, 1152)], 1.0))
-        self.assertEqual((1, (554, 69, 811, 1014)), (len(hits), self.card(win)))
+        self.assertEqual((1, (592, 136, 736, 880)), (len(hits), self.card(win)))
         self.assertFalse(win._replace([(0, 0, 1920, 1152)], 1.0))                          # same area: no write
         self.assertTrue(win._replace([(0, 0, 1920, 1032)], 1.0))
         self.assertFalse(win._replace([(0, 0, 10, 10)], 1.0))                              # refused: rects kept
         QTest.qWait(100)
-        self.assertEqual((2, (580, 62, 760, 908)), (len(hits), self.card(win)))
+        self.assertEqual((2, (576, 92, 768, 848)), (len(hits), self.card(win)))
 
     def test_live_screen_and_work_area_signals_recompute(self) -> None:                     # acc 2
         areas = [([(0, 0, 1920, 1032)], 1.0)]
@@ -113,11 +113,11 @@ class ShellRecomputeTests(unittest.TestCase):
             self.assertEqual(0, len(hits))                                                   # unchanged: no write
             areas.append(([(0, 0, 1920, 1152)], 1.0))
             screen.availableGeometryChanged.emit(QRect(0, 0, 1920, 1152))
-            self.assertEqual((1, (554, 69, 811, 1014)), (len(hits), self.card(win)))
+            self.assertEqual((1, (592, 136, 736, 880)), (len(hits), self.card(win)))
             areas.append(([(0, 0, 1920, 1032)], 1.0))
             win.screenChanged.emit(screen)
             QTest.qWait(100)
-            self.assertEqual((2, (580, 62, 760, 908)), (len(hits), self.card(win)))
+            self.assertEqual((2, (576, 92, 768, 848)), (len(hits), self.card(win)))
 
 
 class ShotTests(unittest.TestCase):
@@ -134,7 +134,7 @@ class ShotTests(unittest.TestCase):
                         image = QImage(str(shot.path))
                         self.assertEqual(size, (image.width(), image.height()))
         self.assertEqual("f1_turn_blocks_1920x1200", run_shots._stem("f1_turn_blocks", (1920, 1200)))
-        for (width, height), card in (((1920, 1080), (760, 908)), ((1920, 1200), (811, 1014))):
+        for (width, height), card in (((1920, 1080), (768, 848)), ((1920, 1200), (736, 880))):
             self.assertEqual(card, g.reading_geometry((0, 0, width, height - 48))[2:])   # 48 px taskbar
 
 

@@ -55,7 +55,7 @@ EK5_SIZE = {"chip": 24, "glyph": 18}
 EK5_PAIRS = (("needs_you", "needs_you_surface"), ("danger_text", "danger_surface"),
              ("danger_strong", "danger_surface"))
 COLORS.update({n: v for n, (v, _) in EK5_COLORS.items()})
-RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 8, "pill": 999, "button": 10,
+RADIUS = {"panel": 12, "composer": 16, "control": 12, "code": 5, "pill": 999, "button": 10,
           **{str(n): n for n in (4, 5, 7, 8, 9, 10, 11, 12, 16, 18, 20)}, "round_percent": 50}  # ASTRA1B
 SPACE = (2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48)  # ASTRA1B: was 4..24
 DURATIONS = {"breathe": 4000, "swell": 700, "arc": 1200, "arc2": 2400, "arc3": 3200,
@@ -146,7 +146,7 @@ class AcceptanceTest(unittest.TestCase):
     def test_locked_values(self):
         self.assertEqual(dict(TOKENS["color"]), COLORS)
         self.assertEqual(dict(TOKENS["type"]), {
-            "body": (17, 28), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22),
+            "body": (16, 26), "h2": (22, 30), "h3": (17, 26), "code": (14.5, 22),
             "small": (13, 20), "label": (12.5, 16),
             "turn": (16, 26), "cell": (15, 24), "meta": (13, 20), "control": (14, 20),
             "family_sans": "Inter", "family_mono": "JetBrains Mono",
@@ -157,7 +157,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(dict(TOKENS["radius"]), RADIUS)
         self.assertEqual(dict(TOKENS["space"]), {str(n): n for n in SPACE})
         self.assertEqual(dict(TOKENS["size"]), {
-            "ring": 72, "control_min": 44, "reading_col": (640, 660), "reader_width": 880,
+            "ring": 72, "control_min": 44, "reading_col": (736, 736), "reader_width": 880,
             "rail": 320, "pane": 600, "composer_radius": 16, "mini_box": 460, **SIZE_EXTRA,
             **EK4_SIZE, **EK5_SIZE, **K55_SIZE,
         })
@@ -203,7 +203,7 @@ class AcceptanceTest(unittest.TestCase):
         expected |= {f"shadow_{n}_{p}" for n in SHADOW_SPEC
                      for p in ("x", "y", "blur", "ink_r", "ink_g", "ink_b", "ink_a")}
         self.assertEqual(set(flat), expected)
-        self.assertEqual((flat["type_code_size"], flat["size_reading_col_max"]), (14.5, 660))
+        self.assertEqual((flat["type_code_size"], flat["size_reading_col_max"]), (14.5, 736))
         self.assertEqual((flat["type_turn_line"], flat["radius_pill"], flat["space_24"],
                           flat["color_link_hover"]), (26, 999, 24, "#B5E6FB"))
         flat["color_base"] = "#FFFFFF"
@@ -696,7 +696,7 @@ SCALE_ALIAS_SPEC = {
     "type_table_weight": "type_command_weight",
     "type_rail_title_selected_weight": "type_topic_name_weight_max",
     "radius_panel": "radius_12", "radius_control": "radius_12", "radius_composer": "radius_16",
-    "radius_code": "radius_8", "radius_button": "radius_10",
+    "radius_code": "radius_5", "radius_button": "radius_10",
 }
 
 

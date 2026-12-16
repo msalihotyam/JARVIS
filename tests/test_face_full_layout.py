@@ -229,11 +229,11 @@ class FullLayoutTests(unittest.TestCase):
         self.assertTrue(win.go("reader"))
         QTest.qWait(50)
         self.assertEqual("reader", win.property("shellState"))
-        self.assertEqual(760, win.width())  # FACECILA13 K43 card on 1920x1080 (was 880)
+        self.assertEqual(768, win.width())  # ASTRAFIX5 card on 1920x1080 (was 760)
         for name in ("railSlot", "paneSlot"):
             self.assertFalse(win.findChild(QObject, name).property("active"), name)
         footer = win.findChild(QObject, "footer")
-        self.assertEqual((0.0, 744.0), (footer.property("x"), footer.property("width")))
+        self.assertEqual((0.0, 752.0), (footer.property("x"), footer.property("width")))
 
     def test_static_contract(self) -> None:                                                 # negative 4
         text = SOURCE.read_text(encoding="utf-8")

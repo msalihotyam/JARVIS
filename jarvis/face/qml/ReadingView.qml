@@ -7,7 +7,7 @@ Item {
     id: view
     objectName: "readingView"
     readonly property var tk: face.tokens
-    readonly property int columnWidth: 640      // standalone fallback
+    readonly property int columnWidth: 736      // standalone fallback
     property int axisWidth: tk.size_reading_col_min || columnWidth
     property int topGap: tk.space_16            // Tam: 20 above the first turn
     readonly property int hitMin: tk.size_control_min

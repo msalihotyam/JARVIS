@@ -32,7 +32,7 @@ _APP = QGuiApplication.instance() or QGuiApplication([])
 ROOT = Path(__file__).resolve().parents[1]
 QML = ROOT / "jarvis" / "face" / "qml"
 OWNED = ("ReadingView.qml", "SalihTurn.qml", "JarvisTurn.qml", "Blocks.qml")
-COLUMN, LEFT, HIT = 640, 130, 44                  # the test window is 900 wide, so the column starts at 130
+COLUMN, LEFT, HIT = 736, 82, 44                   # the test window is 900 wide, so the column starts at 82
 LONG = "Ü" * 10_000                               # one 10 000-character word
 
 COLORS = {"base": "#0B0E13", "surface1": "#11161D", "surface2": "#171D26", "surface3": "#0E1218",
@@ -282,7 +282,7 @@ class StaticContractTests(unittest.TestCase):
                 self.assertIn("size_no_such_token", fake)
 
     def test_colours_and_sizes_come_from_tokens(self):
-        named ={"ReadingView.qml": {"readonly property int columnWidth: 640", "readonly property int hitMin: 44"}}
+        named ={"ReadingView.qml": {"readonly property int columnWidth: 736", "readonly property int hitMin: 44"}}
         for name in OWNED:
             with self.subTest(name):
                 text = no_comments(source(name))
