@@ -49,7 +49,7 @@ class KTableTests(unittest.TestCase):
                 self.assertEqual(want, tuple(g.rect("reader", [area], 1)))
                 self.assertEqual(area, tuple(g.rect("full", [area], 1)))
                 x, y, w, h = area
-                self.assertEqual((x + w - 96, y + h - 96, 72, 72), tuple(g.rect("ring", [area], 1)))
+                self.assertEqual((x + w - 92, y + h - 92, 76, 76), tuple(g.rect("ring", [area], 1)))
         self.assertEqual((1090, 92, 768, 848), tuple(g.rect("reader", [(0, 0, 3840, 2064)], 2)))  # logical px
 
 

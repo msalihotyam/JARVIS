@@ -73,7 +73,7 @@ class AstraDockTests(unittest.TestCase):
     def test_disc_and_pointer_states(self):
         win, face = self.window(talkAvailable=False)
         hit, disc = dock.find(win, "ringArea"), dock.find(win, "disc")
-        self.assertEqual((T["size_ring"],) * 2, (win.width(), win.height()))
+        self.assertEqual((T["size_ring"],) * 2, (win.width(), win.height()))  # F5-3: a 76 hit in a 68 harness window
         self.assertEqual((win.width(), win.height()), (hit.width(), hit.height()))
         self.assertEqual(center(hit), center(disc))
         side = T["ring_box"]
@@ -90,9 +90,7 @@ class AstraDockTests(unittest.TestCase):
 
     def test_mini_geometry_and_palette(self):
         win, _ = self.window(composer=dock.composer("typing", "Merhaba"))
-        mic, body = dock.find(win, "ringMic"), dock.find(win, "composerBody")
-        self.assertEqual((T["size_control_min"],) * 2, (mic.width(), mic.height()))
-        surface(self, dock.find(win, "ringMicFace"), T["space_40"], T["radius_12"], "color_field", "color_rim")
+        body = dock.find(win, "composerBody")
         self.assertEqual(T["size_mini_box"], body.width())
         self.assertEqual(T["radius_18"], body.property("radius"))
         self.assertEqual(dock.colour("color_field"), body.property("color"))

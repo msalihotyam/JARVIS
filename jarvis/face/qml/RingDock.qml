@@ -1,8 +1,9 @@
-// FACERINGDOCK1B: StatusRing bottom-right, the talk button above it,
-// the mini Composer to its left while a talk turn or a draft is open. The dock itself sends nothing; the root
-// item takes no mouse input, so the window outside its children stays click-through.
+// FACERINGDOCK1B: StatusRing bottom-right, the mini Composer to its left while a talk turn or a draft is open.
+// The dock itself sends nothing; the root item takes no mouse input, so the window outside its children stays
+// click-through.
 // FACECILA7: the strip Cevap hazır (AnswerStrip) sits left of the ring when a reply came while the window was the
-// ring; an open box keeps that place first; the talk button gets a hover face.
+// ring; an open box keeps that place first.
+// ASTRAFIX6: the dock is one disc; dictation shows on it (no separate talk button).
 import QtQuick
 import QtQuick.Shapes
 
@@ -20,6 +21,7 @@ Item {
     readonly property var c: face.composer && typeof face.composer === "object" ? face.composer : ({})
     readonly property string phase: typeof c.state === "string" ? c.state : ""
     readonly property bool listening: phase === "listening"
+    readonly property bool dictating: listening || phase === "transcribing" || phase === "understood"
     readonly property bool composerOpen: phase === "listening" || phase === "transcribing" || phase === "understood"
                                          || (typeof c.text === "string" && c.text !== "")
     readonly property bool still: t.motion_medium === 0
@@ -74,7 +76,8 @@ Item {
         id: ring
         objectName: "dockRing"
         size: dock.t.size_ring
-        mood: typeof face.ring === "string" ? face.ring : "idle"
+        mood: dock.listening ? "listening" : dock.phase === "transcribing" ? "understanding"
+              : typeof face.ring === "string" ? face.ring : "idle"
         reducedMotion: dock.still
         level: dock.still ? (dock.t.ring_bar_still - dock.t.ring_bar_min)
                             / (dock.t.ring_bar_max - dock.t.ring_bar_min) : dock.level
@@ -102,79 +105,6 @@ Item {
         anchors.rightMargin: dock.frameMargin
         anchors.bottom: parent.bottom
         anchors.bottomMargin: dock.frameMargin
-    }
-
-    Loader {
-        objectName: "ringMicLoader"
-        active: face.talkAvailable === true
-        x: ring.x + (dock.t.size_ring - width) / 2
-        anchors.bottom: ring.top
-        anchors.bottomMargin: dock.t.space_12
-        sourceComponent: Item {
-            objectName: "ringMic"
-            property bool hovered: false
-            // DICTAVAIL1: false only when the service has no STT engine; undefined (an older face) keeps it live
-            readonly property bool ready: face.talkReady !== false
-            enabled: ready
-            width: dock.t.size_control_min
-            height: width
-            Accessible.role: Accessible.Button
-            Accessible.name: dock.listening ? "Bitir" : "Konuş"
-            Accessible.description: ready || typeof face.talkHint !== "string" ? "" : face.talkHint
-
-            Rectangle {
-                objectName: "ringMicHalo"
-                readonly property real spread: dock.t.space_4 + (dock.still ? 0 : dock.level * dock.t.space_4)
-                visible: dock.listening
-                anchors.centerIn: parent
-                width: dock.t.space_40 + 2 * spread
-                height: width
-                radius: dock.t.radius_12 + spread
-                color: dock.t.color_accent_line
-            }
-            Rectangle {
-                objectName: "ringMicFace"
-                anchors.centerIn: parent
-                width: dock.t.space_40
-                height: width
-                radius: dock.t.radius_12
-                color: dock.listening ? dock.t.color_selected
-                                      : (parent.hovered ? dock.t.color_hover : dock.t.color_field)
-                border.width: dock.t.ring_rim_w
-                border.color: dock.listening ? dock.t.color_ice : dock.t.color_rim
-            }
-            Shape {
-                objectName: "ringMicGlyph"
-                visible: !dock.listening
-                anchors.centerIn: parent
-                width: dock.t.size_glyph
-                height: width
-                ShapePath {
-                    strokeColor: face.talkReady !== false ? dock.t.color_secondary : dock.t.color_disabled_glyph
-                    strokeWidth: dock.t.ring_outer_w
-                    fillColor: "transparent"
-                    capStyle: ShapePath.RoundCap
-                    PathSvg { path: "M9 2.5a2.5 2.5 0 012.5 2.5v4a2.5 2.5 0 01-5 0V5A2.5 2.5 0 019 2.5z" }
-                    PathSvg { path: "M4.5 9a4.5 4.5 0 009 0M9 13.5V16" }
-                }
-            }
-            Rectangle {
-                objectName: "ringMicStop"
-                visible: dock.listening
-                anchors.centerIn: parent
-                width: dock.t.space_12
-                height: width
-                radius: dock.t.space_2
-                color: dock.t.color_ice
-            }
-            MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onContainsMouseChanged: parent.hovered = containsMouse
-                onClicked: face.talkToggle("ring")
-            }
-        }
     }
 
     Loader {

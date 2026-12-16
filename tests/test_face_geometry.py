@@ -25,9 +25,9 @@ class AcceptanceTests(unittest.TestCase):
                 self.assertTrue(all(type(v) is int for v in r), (state, s, r))
 
     def test_2_ring_default_bottom_right_and_saved(self):
-        self.assertEqual(g.rect("ring", HD, 1), (1920 - 24 - 72, 1040 - 24 - 72, 72, 72))
-        self.assertEqual(g.rect("ring", HD, 1, (100, 200)), (100, 200, 72, 72))
-        self.assertEqual(g.rect("ring", HD, 1, (1870, 1000)), (1920 - 72, 1040 - 72, 72, 72))  # centre on, edge off: clamped
+        self.assertEqual(g.rect("ring", HD, 1), (1920 - 16 - 76, 1040 - 16 - 76, 76, 76))
+        self.assertEqual(g.rect("ring", HD, 1, (100, 200)), (100, 200, 76, 76))
+        self.assertEqual(g.rect("ring", HD, 1, (1870, 1000)), (1920 - 76, 1040 - 76, 76, 76))  # centre on, edge off: clamped
 
     def test_3_reader_right_aligned_and_narrow_screen(self):
         # ASTRAFIX5 caps (was FACECILA13 K43 760 x clamp(H - 2m), before that 880 x (height - 48))
@@ -57,7 +57,7 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_3c_reader_880_wide_from_320_high_vertical_margin_shrinks(self):  # test id kept; FACECILA13 K43 height rows
         # height -> (x, y, w, h) at W 1920: m = round(0.06 H), h = min(cap h, round(share H)), else h = H - 16, m = 8
-        for height, want in ((72, (1144, 8, 768, 56)), (680, (1144, 8, 768, 664)), (727, (1144, 8, 768, 711)),
+        for height, want in ((76, (1144, 8, 768, 60)), (680, (1144, 8, 768, 664)), (727, (1144, 8, 768, 711)),
                              (728, (1108, 51, 768, 626)), (1032, (1090, 92, 768, 848)),
                              (1152, (1115, 136, 736, 880)), (1252, (1109, 186, 736, 880))):  # 1152 up: 16:10 class
             with self.subTest(height=height):
@@ -98,18 +98,19 @@ class AcceptanceTests(unittest.TestCase):
     def test_6_ring_screen_used_removed_screen_falls_back_to_primary(self):
         screens = [HD, LEFT_4K]
         on_left = (-1000, 500)
-        self.assertEqual(g.rect("ring", screens, 1, on_left), (-1000, 500, 72, 72))
+        self.assertEqual(g.rect("ring", screens, 1, on_left), (-1000, 500, 76, 76))
         self.assertEqual(g.rect("reader", screens, 1, on_left), (-127 - 768, 636, 768, 848))  # ASTRAFIX5: m 127, 16:9 cap
         self.assertEqual(g.rect("full", screens, 1, on_left), (-3840, 0, 3840, 2120))
         self.assertEqual(g.rect("full", [HD], 1, on_left), (0, 0, 1920, 1040))  # left screen unplugged
-        self.assertEqual(g.rect("ring", [HD], 1, on_left), (1824, 944, 72, 72))
+        self.assertEqual(g.rect("ring", [HD], 1, on_left), (1828, 948, 76, 76))
 
     def test_7_ring_rect_is_the_bare_disc_and_its_top_left_round_trips(self):
         # FACECILA7-PS: QML grows the ring window left/up from this rect and ring_moved saves the disc's
         # top-left, so the rect stays the RING x RING disc and an on-screen top-left comes back unchanged
         cases = [(HD, s, pos) for s in SCALES for pos in ((0, 0), (100, 200), (500, 300))]
-        cases += [(HD, 1, (1920 - 72, 1040 - 72)), (HD, 1, (0, 1040 - 72)), (HD, 1, (1920 - 72, 0)),
-                  (LEFT_4K, 1, (-3840, 0)), (LEFT_4K, 1, (-72, 2120 - 72)), ([HD, LEFT_4K], 1, (-3840, 2120 - 72))]
+        R = g.RING
+        cases += [(HD, 1, (1920 - R, 1040 - R)), (HD, 1, (0, 1040 - R)), (HD, 1, (1920 - R, 0)),
+                  (LEFT_4K, 1, (-3840, 0)), (LEFT_4K, 1, (-R, 2120 - R)), ([HD, LEFT_4K], 1, (-3840, 2120 - R))]
         for area, s, pos in cases:
             with self.subTest(area=area, s=s, pos=pos):
                 r = g.rect("ring", area, s, pos)
@@ -119,9 +120,31 @@ class AcceptanceTests(unittest.TestCase):
     def test_7b_disc_clamped_for_itself_at_the_left_and_top_edges(self):
         # FACECILA7-PS: a top-left just off the left/top edge (centre on screen) clamps the disc to that edge;
         # the grown dock window is QML's, not geometry's (parent OPEN ISSUE: no left/top clamp for it)
-        self.assertEqual(g.rect("ring", HD, 1, (-30, 500)), (0, 500, 72, 72))
-        self.assertEqual(g.rect("ring", HD, 1, (500, -30)), (500, 0, 72, 72))
-        self.assertEqual(g.rect("ring", LEFT_4K, 1, (-3870, -30)), (-3840, 0, 72, 72))
+        self.assertEqual(g.rect("ring", HD, 1, (-30, 500)), (0, 500, 76, 76))
+        self.assertEqual(g.rect("ring", HD, 1, (500, -30)), (500, 0, 76, 76))
+        self.assertEqual(g.rect("ring", LEFT_4K, 1, (-3870, -30)), (-3840, 0, 76, 76))
+
+    def test_7c_old_72_24_saved_places_stay_or_clamp_inside(self):
+        # ASTRAFIX6: a top-left saved with the old 72 hit and 24 margin comes back whole inside the work area
+        for pos, want in (((1824, 944), (1824, 944)), ((1848, 968), (1844, 964)), ((0, 968), (0, 964)),
+                          ((1848, 0), (1844, 0))):
+            with self.subTest(pos=pos):
+                r = g.rect("ring", HD, 1, pos)
+                self.assertEqual(r, (*want, g.RING, g.RING))
+                self.assertTrue(inside(r, HD, 1), r)
+        from tests import adversarial
+        for n in adversarial.HOSTILE_NUMBERS:
+            with self.subTest(n=repr(n)[:40]):
+                r = g.rect("ring", HD, 1, (n, n))
+                self.assertEqual(r[2:], (g.RING, g.RING))
+                self.assertTrue(inside(r, HD, 1), r)
+
+    def test_7d_ring_hit_is_the_68_disc_plus_two_space_4(self):
+        from jarvis.face.tokens import as_qml_dict
+        t = as_qml_dict()
+        self.assertEqual((76, 68, 16), (g.RING, t["size_ring"], g.MARGIN))
+        self.assertEqual(g.RING, t["size_ring"] + 2 * t["space_4"])
+        self.assertEqual(20, g.MARGIN + t["space_4"])  # the disc edge 20 px from the work-area edge
 
     def test_8_astrafix5_caps_examples_and_class_boundary(self):
         # Tasarim examples (full work area ratio), then W/H exactly 1.7 is the 16:9 class
@@ -162,7 +185,7 @@ class NegativeTests(unittest.TestCase):
     def test_3_tiny_work_area_reader_is_full_never_negative(self):
         # ASTRAFIX5 (was K43 760 kept): w = min(cap, W), x never left of the work area, h = H - 16 when short
         for area, want in (((0, 0, 300, 1040), (0, 83, 300, 874)), ((0, 0, 1920, 300), (1144, 8, 768, 284)),
-                           ((0, 0, 72, 72), (0, 8, 72, 56)), ((0, 0, 100, 80), (0, 8, 100, 64))):
+                           ((0, 0, 76, 76), (0, 8, 76, 60)), ((0, 0, 100, 80), (0, 8, 100, 64))):
             for s in (1,):
                 with self.subTest(area=area):
                     self.assertEqual(g.rect("reader", area, s), want)

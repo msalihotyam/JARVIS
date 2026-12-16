@@ -2,9 +2,10 @@ import QtQuick
 import QtQuick.Controls
 import JarvisFace 1.0
 
-// FACECILA7: the ring state is the frame-7 dock (RingDock). The rect from Python stays the disc; the window grows
-// left/up only while the box, the strip or the talk button needs room. Outside the disc and the dock's controls the
+// FACECILA7: the ring state is the frame-7 dock (RingDock). The rect from Python stays the disc's hit square; the
+// window grows left/up only while the box or the strip needs room. Outside the disc and the dock's controls the
 // window takes no mouse input.
+// ASTRAFIX6: one disc (size_ring) centred in the ringHit square; while dictating a click toggles the talk turn.
 Item {
     id: ring
     objectName: "ringView"
@@ -16,18 +17,27 @@ Item {
     readonly property var t: face.tokens
     readonly property int slop: 6
     readonly property int hit: 44
+    readonly property int ringHit: t.size_ring + 2 * t.space_4
+    // the hit square: ringHit in the real window, never more than the room a host gives it
+    readonly property real hitSide: Math.max(0, Math.min(ringHit, width - growLeft, height - growUp))
     property bool dragging: false
     property real pressX: 0
     property real pressY: 0
     readonly property int growLeft: dock.composerOpen ? dock.gap + t.size_mini_box
                                     : (dock.answerShown ? dock.gap + Math.ceil(dock.stripWidth) : 0)
-    readonly property int growUp: Math.max(face.talkAvailable === true ? t.space_12 + t.size_control_min : 0,
-                                           dock.composerOpen ? Math.ceil(dock.boxHeight) - t.size_ring : 0)
+    readonly property int growUp: dock.composerOpen ? Math.max(0, Math.ceil(dock.boxHeight) - t.size_ring) : 0
     property var seen: null              // entryIds of the replies present when the ring state was entered; null = not taken yet
     property QtObject answerRow: null
     Accessible.role: Accessible.Button
-    Accessible.name: accessibleName
-    Accessible.onPressAction: ring.opened()
+    Accessible.name: dock.dictating ? "Bitir" : accessibleName
+    Accessible.onPressAction: ring.activate()
+
+    function activate() {                // one gesture for the click and the accessible press
+        if (dock.dictating)
+            face.talkToggle("ring")
+        else
+            ring.opened()
+    }
     Component.onCompleted: seen = replyIds()
     onVisibleChanged: {
         seen = replyIds()
@@ -75,7 +85,7 @@ Item {
 
     RingDock {
         id: dock
-        frameMargin: 0
+        frameMargin: (ring.hitSide - ring.t.size_ring) / 2
         hovered: pointer.containsMouse
         pressed: pointer.pressed
         answerShown: ring.answerRow !== null
@@ -93,7 +103,7 @@ Item {
         objectName: "ringArea"
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        width: ring.t.size_ring
+        width: ring.hitSide
         height: width
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.RightButton
@@ -123,7 +133,7 @@ Item {
             if (mouse.button === Qt.RightButton)
                 menu.popup()
             else if (!ring.dragging)
-                ring.opened()
+                ring.activate()
             ring.dragging = false
         }
     }

@@ -120,7 +120,7 @@ class Host(unittest.TestCase):
 class DockTests(Host):
     FACE = RowsFace
 
-    def test_a1_ring_state_is_the_dock_and_talk_calls_the_shell_slot(self):
+    def test_a1_ring_state_is_the_dock_and_the_disc_is_the_one_click(self):
         self.show()
         ring, area = self.find("dockRing"), self.find("ringArea")
         self.assertTrue(ring.isVisible())
@@ -129,8 +129,30 @@ class DockTests(Host):
         ax, ay, aw, ah = self.box(area)
         self.assertAlmostEqual(rx + rw / 2, ax + aw / 2, delta=1)
         self.assertAlmostEqual(ry + rh / 2, ay + ah / 2, delta=1)
-        self.click(self.loaded("ringMicLoader"))
-        self.assertEqual([("talkToggle", "ring")], self.face.calls)
+        from PySide6.QtQml import QQmlEngine, QQmlExpression
+        from tests import adversarial
+
+        def name():
+            a = self.find("ringView")                                          # the window root carries the name
+            return QQmlExpression(QQmlEngine.contextForObject(a), a, "Accessible.name").evaluate()[0]
+        idle = name()
+        self.click(area)                                                        # ASTRAFIX6: idle disc opens
+        self.assertEqual((1, []), (self.win.property("openedCount"), self.face.calls))
+        self.show()                                                             # the host hides the ring on open
+        for n, state in enumerate(("listening", "transcribing", "understood"), 1):   # talk on: the disc ends it
+            self.face.set(composer=composer(state, "a" if state == "understood" else ""))
+            pump()
+            self.assertEqual("Bitir", name())
+            self.click(self.find("ringArea"))
+            self.assertEqual([("talkToggle", "ring")] * n, self.face.calls)
+        odd = [v for v in adversarial.HOSTILE_TEXT[:8] if isinstance(v, str)] + ["Listening", ""]
+        for state in odd:                                                       # anything else opens
+            self.face.set(composer=composer(state))
+            pump()
+            self.assertEqual(idle, name())
+            self.show()
+            self.click(self.find("ringArea"))
+        self.assertEqual((1 + len(odd), 3), (self.win.property("openedCount"), len(self.face.calls)))
         self.assertIn("RingDock {", read("RingWindow.qml"))
 
     def test_a2_reply_in_ring_shows_strip_and_open_reads_it(self):
@@ -148,21 +170,20 @@ class DockTests(Host):
 
     def test_a3_window_grows_only_for_what_the_dock_shows(self):
         t, view = TOKENS, self.find("ringView")
-        talk = t["space_12"] + t["size_control_min"]
         self.show()
         self.assertEqual(0, view.property("growLeft"))
-        self.assertEqual(talk, view.property("growUp"))
+        self.assertEqual(0, view.property("growUp"))                         # ASTRAFIX6: no button above the disc
         self.face.add("jarvis", "answer", 2)
         strip = self.strip()
-        self.assertEqual(t["space_12"] + math.ceil(strip.width()), view.property("growLeft"))
+        self.assertEqual(t["space_14"] + math.ceil(strip.width()), view.property("growLeft"))
         sx, _, sw, _ = self.box(strip)
-        self.assertAlmostEqual(self.box(self.find("dockRing"))[0] - t["space_12"], sx + sw, delta=1)
+        self.assertAlmostEqual(self.box(self.find("dockRing"))[0] - t["space_14"], sx + sw, delta=1)
         self.face.set(composer=composer("typing", "Yarın"))
         pump()
         self.assertIsNone(self.strip())                                         # the open box keeps the place
         box = self.loaded("dockComposerLoader")
-        self.assertEqual(t["space_12"] + t["size_mini_box"], view.property("growLeft"))
-        self.assertEqual(max(talk, math.ceil(box.height()) - t["size_ring"]), view.property("growUp"))
+        self.assertEqual(t["space_14"] + t["size_mini_box"], view.property("growLeft"))
+        self.assertEqual(max(0, math.ceil(box.height()) - t["size_ring"]), view.property("growUp"))
         self.face.set(talkAvailable=False, composer=composer())
         pump()
         self.assertIsNotNone(self.strip())
@@ -380,7 +401,7 @@ class TalkTests(unittest.TestCase):
 
 class StaticTests(unittest.TestCase):
     def test_contract_and_banned_text(self):
-        for name, clickable in (("AnswerStrip.qml", ("answerRead", "answerOpen")), ("RingDock.qml", ("ringMic",)),
+        for name, clickable in (("AnswerStrip.qml", ("answerRead", "answerOpen")), ("RingDock.qml", ()),
                                 ("RingWindow.qml", ("ringArea", "quitItem")), ("FaceWindow.qml", ())):
             with self.subTest(name=name):
                 text = read(name)

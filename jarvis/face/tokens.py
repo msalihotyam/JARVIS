@@ -175,7 +175,7 @@ TOKENS = MappingProxyType({
         "message_time_weight": ASTRA_TYPE["message_time_weight"],
     }),
     "size": MappingProxyType({
-        "ring": 72,
+        "ring": 68,
         "control_min": 44,
         "reading_col": (736, 736),  # (min, max); ASTRAFIX5: one 736 column (Astra)
         "reader_width": 880,

@@ -1,0 +1,21 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_face_astra1g1_qml.AstraDockTests": 0.8,
+  "tests.test_face_cila12_qml.CanvasDrawTest": 5.8,
+  "tests.test_face_cila13.KTableTests": 0.1,
+  "tests.test_face_cila7_qml.DockTests": 6.8,
+  "tests.test_face_cila7_qml.StaticTests": 0.1,
+  "tests.test_face_dictavail.WindowFlagTests": 1.3,
+  "tests.test_face_geometry.AcceptanceTests": 0.1,
+  "tests.test_face_geometry.NegativeTests": 0.1,
+  "tests.test_face_ring_dock_qml.ColourTests": 0.5,
+  "tests.test_face_ring_dock_qml.ContractTests": 0.1,
+  "tests.test_face_ring_dock_qml.InputTests": 0.7,
+  "tests.test_face_ring_dock_qml.LayoutTests": 0.5,
+  "tests.test_face_ring_dock_qml.PresenceTests": 2.2,
+  "tests.test_face_shell2.ShellTests": 9.2,
+  "tests.test_face_shell2.StaticTests": 0.1,
+  "tests.test_face_tokens.AcceptanceTest": 0.1
+ }
+}

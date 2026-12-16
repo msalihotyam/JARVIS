@@ -5,6 +5,8 @@ Pure: screen facts in, one rect out. Work areas come in device pixels as Windows
 area; the reader is the FACECILA13 floating card (K43, reading_geometry), sized by the ASTRAFIX5
 caps and never wider than the work area. K43 revised 13 Dec gives the card two horizontal slots.
 The centre default lives in the shell. The saved ring position is in logical pixels.
+ASTRAFIX6: RING is the dock's hit square (a 68 disc centred in 76), MARGIN its corner gap, so the
+disc edge sits MARGIN + 4 = 20 px from the work-area edge.
 """
 
 import math
@@ -13,8 +15,8 @@ from typing import NamedTuple
 
 STATES = ("ring", "reader", "full")
 SLOTS = ("center", "right")
-RING = 72
-MARGIN = 24  # ring corner gap
+RING = 76  # ring hit square: tokens size_ring + 2 * space_4
+MARGIN = 16  # ring corner gap (hit square edge to work-area edge)
 # ASTRAFIX5 (Salih, supersedes K43 for the card size): (min W/H ratio, cap w, cap h, height share), logical px
 CARD_CAPS = ((Fraction(17, 10), 768, 848, Fraction(86, 100)),  # 16:9 class and wider
              (Fraction(0), 736, 880, Fraction(84, 100)))  # 16:10 class and taller

@@ -97,7 +97,7 @@ _HOSTS = {  # sized from root: the unshown window's contentItem is still 0 x 0
     # frame 3 shows the ring states large; at its dock size a 10px grid sees only the background
     "StatusRing.qml": ("StatusRing { x: (root.width - size) / 2; y: (root.height - size) / 2; size: 480; "
                        'mood: typeof face.ring === "string" ? face.ring : "idle" }'),
-    # frame 7 dock, 3x from its corner: the closed dock is a ring, its mic and a button (talkAvailable set), too small for the blank check
+    # frame 7 dock, 3x from its corner: the closed dock is one disc (ASTRAFIX6), too small for the blank check
     "f7_dock_open": ("Item { width: root.width; height: root.height; scale: 3; "
                      "transformOrigin: Item.BottomRight; RingDock {} }"),
     "f7_dock_closed": ("Item { width: root.width; height: root.height; scale: 3; "

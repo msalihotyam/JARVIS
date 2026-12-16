@@ -53,7 +53,7 @@ def link_service():
 
 
 def talk_service():
-    """The sample service plus an upload, so the face can offer the talk button (FACECILA7 growUp)."""
+    """The sample service plus an upload, so the face offers talk (ASTRAFIX6: on the disc itself)."""
     service = shell.sample_service()
     service.upload = lambda kind, name, data: None
     return service
@@ -238,7 +238,7 @@ class ShellTests(unittest.TestCase):
         pump(10)
         left, up = ring.property("growLeft"), ring.property("growUp")
         self.assertGreater(left, 0)
-        self.assertGreater(up, 0)
+        self.assertEqual(0, up)   # ASTRAFIX6: only the mini box grows up; the strip grows left
 
         def grown():
             x, y, w, h = self.rect("ring")
@@ -272,12 +272,6 @@ class ShellTests(unittest.TestCase):
                 self.assertEqual((r.x, r.y, r.width, r.height), geo(win))
                 self.assertGreaterEqual(win.x(), 1920)           # F1: the secondary screen, not the primary
 
-    def test_the_mic_sits_above_the_ring_and_never_covers_its_click_area(self) -> None:
-        self.go("ring")
-        area = self.item("ringArea")
-        self.assertEqual(72, area.height())
-        self.assertEqual(self.win.height(), area.y() + area.height())  # F6: the click area is the disc at the window's bottom right
-
     def test_reduced_motion_is_instant(self) -> None:
         self.win.go("full")
         self.assertFalse(self.win.property("animating"))
@@ -291,9 +285,9 @@ class ShellTests(unittest.TestCase):
 
     def test_ring_click_opens_the_reader_and_a_drag_moves_and_saves(self) -> None:
         self.go("ring")
-        self.assertEqual(72, self.win.width())
+        self.assertEqual((geometry.RING,) * 2, (self.win.width(), self.item("ringArea").width()))  # F5-3: 76 hit
         self.assertTrue(self.item("dockRing").isVisible())
-        self.assertIsNone(self.win.findChild(QObject, "ringMic"))     # face.talkAvailable is False: the dock does not load the talk button
+        self.assertIsNone(self.win.findChild(QObject, "ringMic"))     # ASTRAFIX6: no separate talk button
         self.assertEqual("JARVIS'i kapat", self.item("quitItem").property("text"))
         start = self.at("ringArea")
         QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
@@ -484,6 +478,8 @@ class StaticTests(unittest.TestCase):
         for name in ("Header.qml", "RingWindow.qml"):
             text = (QML / name).read_text(encoding="utf-8")
             self.assertIn("readonly property int hit: 44", text)
+            if name == "RingWindow.qml":
+                self.assertIn("readonly property int ringHit: t.size_ring + 2 * t.space_4", text)
             for m in re.finditer(r"\bMouseArea\s*\{", text):
                 start, owner = block(text, m.start())
                 with self.subTest(file=name, at=start):

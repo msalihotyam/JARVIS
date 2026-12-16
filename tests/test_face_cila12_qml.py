@@ -85,14 +85,13 @@ class CanvasDrawTest(unittest.TestCase):
             shot = run_shots.shoot(name, values, self.tmp)
         return shot, (found or [set()])[0]
 
-    def test_both_dock_samples_draw_the_ring_mic(self):
-        s = shot_samples.samples()
+    def test_both_dock_samples_draw_the_one_disc(self):
+        s = shot_samples.samples()  # ASTRAFIX6: the dock is one disc, no separate talk button
         for name in ("f7_dock_open", "f7_dock_closed"):
             shot, names = self.names_at_grab(name, s[name])
             self.assertEqual(shot.state, "drawn", name)
-            self.assertIn("ringMic", names, name)
-        _shot, names = self.names_at_grab("f7_dock_closed", dict(s["f7_dock_closed"], talkAvailable=False))
-        self.assertNotIn("ringMic", names)   # the check sees the flag
+            self.assertIn("dockRing", names, name)
+            self.assertNotIn("ringMic", names, name)
 
     def test_size_not_offered_is_refused(self):
         each(self, ((1, 1), (1920, 1081), "x"),

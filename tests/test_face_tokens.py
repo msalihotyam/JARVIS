@@ -157,7 +157,7 @@ class AcceptanceTest(unittest.TestCase):
         self.assertEqual(dict(TOKENS["radius"]), RADIUS)
         self.assertEqual(dict(TOKENS["space"]), {str(n): n for n in SPACE})
         self.assertEqual(dict(TOKENS["size"]), {
-            "ring": 72, "control_min": 44, "reading_col": (736, 736), "reader_width": 880,
+            "ring": 68, "control_min": 44, "reading_col": (736, 736), "reader_width": 880,
             "rail": 320, "pane": 600, "composer_radius": 16, "mini_box": 460, **SIZE_EXTRA,
             **EK4_SIZE, **EK5_SIZE, **K55_SIZE,
         })

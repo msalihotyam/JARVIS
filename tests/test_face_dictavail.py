@@ -329,7 +329,7 @@ class WindowFlagTests(Audited):
     def started(self):
         return sum(m.calls.count("start") for m in Mic.made)
 
-    CONTROLS = (("reader", "talkButton", "talkMic"), ("ring", "ringMic", "ringMicGlyph"))
+    CONTROLS = (("reader", "talkButton", "talkMic"),)   # ASTRAFIX6: the ring has no talk button
 
     def test_off_dims_every_konus_control_and_every_press_is_a_no_op(self) -> None:  # acceptance 3
         for start, control, glyph in self.CONTROLS:

@@ -1,8 +1,8 @@
 """FACERINGDOCK1B: the ring-state dock of canvas frame 7 (RingDock.qml).
 
-* StatusRing 72 px bottom-right (24 right, 26 bottom), the 44 px round talk button 12 above it, and the
-  mini Composer (460 wide) 16 left of the ring, bottom-aligned, only while a talk turn or a draft is open.
-* The dock sends nothing itself; only a ringMic click calls face.talkToggle("ring"). The root takes no mouse.
+* StatusRing 68 px bottom-right (space_20 right and bottom), one disc and no talk button (ASTRAFIX6), and the
+  mini Composer (460 wide) 14 left of the ring, bottom-aligned, only while a talk turn or a draft is open.
+* The dock sends nothing itself; the window's disc hit calls the face. The root takes no mouse.
 * Runs offscreen against a fake `face` carrying the real flat tokens; a single QML warning fails.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ from PySide6.QtCore import qInstallMessageHandler, QtMsgType  # noqa: E402
 from PySide6.QtGui import QColor, QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
-from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 from jarvis.face import view  # noqa: E402,F401
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
@@ -266,7 +266,7 @@ class LayoutTests(Rig):
         rx, ry, _, rh = rect(self.win, self.item("dockRing"))
         x, y, w, h = rect(self.win, self.item("answerStrip"))
         self.assertGreater(w, 0)
-        self.assertAlmostEqual(rx - (x + w), TOKENS["space_12"], places=3)
+        self.assertAlmostEqual(rx - (x + w), TOKENS["space_14"], places=3)
         self.assertAlmostEqual(y + h / 2, ry + rh / 2, delta=0.5)  # anchors align centred items to whole pixels
         self.assertAlmostEqual(dock.property("stripWidth"), w, places=3)
         self.assertIn("3", self.item("answerMinutes").property("text"))
@@ -278,46 +278,26 @@ class LayoutTests(Rig):
         self.assertEqual((dock.width(), dock.height()), (W, H))
         x, y, w, h = rect(self.win, ring)
         self.assertEqual((w, h), (TOKENS["size_ring"], TOKENS["size_ring"]))
-        self.assertEqual(W - (x + w), TOKENS["space_18"])
-        self.assertEqual(H - (y + h), TOKENS["space_18"])
+        self.assertEqual(W - (x + w), TOKENS["space_20"])
+        self.assertEqual(H - (y + h), TOKENS["space_20"])
         self.assertEqual(ring.property("mood"), "thinking")
 
-    def test_mic_round_centred_above_ring(self) -> None:
+    def test_disc_shows_the_talk_state_and_no_button(self) -> None:
+        # ASTRAFIX6: one disc; listening draws StatusRing's own mic, transcribing its understanding mood
         self.open()
-        rx, ry, rw, _ = rect(self.win, self.item("dockRing"))
-        x, y, w, h = rect(self.win, self.item("ringMic"))
-        self.assertEqual((w, h), (TOKENS["size_control_min"],) * 2)
-        self.assertEqual(x + w / 2, rx + rw / 2)
-        self.assertEqual(ry - (y + h), TOKENS["space_12"])
-        body = self.item("ringMicFace")
-        self.assertEqual(body.property("radius"), TOKENS["radius_12"])
-        self.assertEqual(body.property("color"), colour("color_field"))
-        self.assertEqual(self.pen("ringMicFace"), (1, colour("color_rim")))
-        glyph = self.item("ringMicGlyph")
-        self.assertTrue(glyph.isVisible())
-        self.assertEqual((glyph.width(), glyph.height()), (TOKENS["size_glyph"],) * 2)
-        self.assertFalse(self.item("ringMicStop").isVisible())
-        self.assertFalse(self.item("ringMicHalo").isVisible())
-        self.assertEqual(self.acc("ringMic"), "Konuş")
-
-    def test_mic_while_listening(self) -> None:
-        self.open(composer=composer("listening"), levels=[1.0])
-        body, stop = self.item("ringMicFace"), self.item("ringMicStop")
-        self.assertEqual(body.property("color"), colour("color_accent_surface"))
-        self.assertEqual(self.pen("ringMicFace"), (1, colour("color_ice")))
-        self.assertFalse(self.item("ringMicGlyph").isVisible())
-        self.assertTrue(stop.isVisible())
-        self.assertEqual((stop.width(), stop.height(), stop.property("radius")), (TOKENS["space_12"],) * 2 + (2,))
-        self.assertEqual(stop.property("color"), colour("color_ice"))
-        halo = self.item("ringMicHalo")
-        self.assertTrue(halo.isVisible())
-        self.assertEqual(halo.property("color"), colour("color_accent_line"))
-        self.assertEqual(halo.property("spread"), 2 * TOKENS["space_4"])
-        self.assertEqual(self.acc("ringMic"), "Bitir")
-
-    def test_halo_still_under_reduced_motion(self) -> None:
-        self.open(reduced=True, composer=composer("listening"), levels=[1.0])
-        self.assertEqual(self.item("ringMicHalo").property("spread"), TOKENS["space_4"])
+        dock = self.item("dock")
+        self.assertIsNone(self.item("ringMic"))
+        self.assertFalse(dock.property("dictating"))
+        for state, text, mood in (("listening", "", "listening"), ("transcribing", "", "understanding"),
+                                  ("understood", "a", None)):
+            with self.subTest(state=state):
+                self.face.set(composer=composer(state, text))
+                QTest.qWait(30)
+                self.assertTrue(dock.property("dictating"))
+                if mood:
+                    self.assertEqual(self.item("dockRing").property("mood"), mood)
+                self.assertIsNone(self.item("ringMic"))
+        self.assertEqual(self.face.calls, [])
 
     def test_composer_left_of_ring_bottom_aligned(self) -> None:
         self.open(composer=composer("typing", "Yarın"))
@@ -326,7 +306,7 @@ class LayoutTests(Rig):
         x, y, w, h = rect(self.win, comp)
         self.assertEqual(comp.property("variant"), "mini")
         self.assertEqual(w, TOKENS["size_mini_box"])
-        self.assertEqual(rx - (x + w), TOKENS["space_12"])
+        self.assertEqual(rx - (x + w), TOKENS["space_14"])
         self.assertEqual(y + h, ry + rh)
 
 
@@ -349,12 +329,13 @@ class PresenceTests(Rig):
         QTest.qWait(30)
         self.assertIsNone(self.item("dockComposer"))
 
-    def test_no_talk_means_no_mic(self) -> None:
+    def test_talk_available_never_adds_a_button(self) -> None:
         self.open(talkAvailable=False)
         self.assertIsNone(self.item("ringMic"))
         self.face.set(talkAvailable=True)
         QTest.qWait(30)
-        self.assertIsNotNone(self.item("ringMic"))
+        self.assertIsNone(self.item("ringMic"))   # ASTRAFIX6: talk lives on the disc
+        self.assertIsNotNone(self.item("dockRing"))
 
     def test_zero_warnings_in_every_scene(self) -> None:
         for name, values in SCENES.items():
@@ -397,36 +378,16 @@ class InputTests(Rig):
         self.assertEqual(self.win.property("opened"), 1)
         self.assertEqual(self.face.calls, [])
 
-    def test_hover_faces_on_mic_and_open(self) -> None:
-        # FACECILA7-PS (F46): hovering the mic or "Aç" gives surface2; leaving gives the resting face back
+    def test_hover_face_on_open(self) -> None:
+        # FACECILA7-PS (F46): hovering "Aç" gives surface2; leaving gives the resting face back
         self.open()
         self.show_strip()
-        mic, button = self.item("ringMicFace"), self.item("answerOpen")
-        self.hover("ringMic")
-        self.assertEqual(mic.property("color"), colour("color_hover"))
-        self.hover()
-        self.assertEqual(mic.property("color"), colour("color_field"))
+        button = self.item("answerOpen")
         self.hover("answerOpen")
         self.assertEqual(button.property("color"), colour("color_surface2"))
         self.hover()
         self.assertEqual(button.property("color").alpha(), 0)
         self.assertEqual((self.face.calls, self.win.property("opened")), ([], 0))
-
-    def test_hover_keeps_the_accent_while_listening(self) -> None:
-        # FACECILA7-PS (F46): hover never paints over the listening face
-        self.open(composer=composer("listening"), levels=[1.0])
-        for name in ("ringMic", None):
-            self.hover(name)
-            self.assertEqual(self.item("ringMicFace").property("color"), colour("color_accent_surface"))
-
-    def test_mic_click_toggles_once(self) -> None:
-        self.open()
-        spy = QSignalSpy(self.face.toggled)
-        x, y, w, h = rect(self.win, self.item("ringMic"))
-        self.click(x + w / 2, y + h / 2)
-        self.assertEqual(spy.count(), 1)
-        self.assertEqual(spy.at(0), ["ring"])
-        self.assertEqual(self.face.calls, [("talkToggle", "ring")])
 
     def test_dock_sends_nothing_and_is_click_through(self) -> None:
         self.open()
@@ -460,28 +421,21 @@ class ColourTests(Rig):
                     bad.append((x, y))
         return bad
 
-    def test_accent_only_on_mic_while_listening(self) -> None:
+    def test_accent_only_on_ring_and_box_while_listening(self) -> None:
         self.open()
         ring = rect(self.win, self.item("dockRing"))
-        mx, my, mw, mh = rect(self.win, self.item("ringMic"))
-        shot = self.win.grabWindow()
-        self.assertTrue(near(shot.pixelColor(int(mx + 6), int(my + mh / 2)), colour("color_field")))
-        self.assertEqual(self.accent_outside([ring, (mx, my, mw, mh)]), [])
+        self.assertEqual(self.accent_outside([ring]), [])
         self.face.set(composer=composer("listening"))
         QTest.qWait(50)
-        shot = self.win.grabWindow()
-        self.assertTrue(near(shot.pixelColor(int(mx + 6), int(my + mh / 2)), colour("color_accent_surface")))
-        spread = TOKENS["space_4"] * 2
-        halo = (mx - spread, my - spread, mw + 2 * spread, mh + 2 * spread)
         comp = rect(self.win, self.item("dockComposer"))
-        self.assertEqual(self.accent_outside([ring, halo, comp]), [])
+        self.assertEqual(self.accent_outside([ring, comp]), [])
 
 
 class ContractTests(unittest.TestCase):
     text = DOCK_QML.read_text(encoding="utf-8")
 
     def test_contract_checker_passes(self) -> None:
-        self.assertEqual(qml_contract.check(self.text, ("ringMic",)), [])
+        self.assertEqual(qml_contract.check(self.text, ()), [])
 
     def test_no_timer_hold_log_or_keys(self) -> None:
         for word in ("Timer", "onPressAndHold", "console.", "Shortcut", "Keys."):

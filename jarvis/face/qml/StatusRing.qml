@@ -49,8 +49,8 @@ Item {
     readonly property real box: t("ring_box")
     readonly property real side: size > 0 ? size : Math.min(width, height)
     readonly property bool compact: side * 2 < box
-    readonly property bool desk: !compact && box > 0 && side <= t("size_ring")
-    readonly property real drawn: desk ? Math.min(box, side - 2 * t("space_2")) : side
+    readonly property bool desk: !compact && box > 0 && side <= t("size_ring") + 2 * t("space_4")   // up to the ring hit
+    readonly property real drawn: desk ? Math.min(t("size_ring"), side) : side
     readonly property real center: box / 2
     readonly property bool elapsedOn: shown === "thinking" && !compact && elapsed !== ""
     readonly property bool listening: shown === "listening"
