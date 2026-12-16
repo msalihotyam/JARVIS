@@ -3,6 +3,7 @@ import QtQuick.Shapes
 
 // FACECARD1: the approval card of canvas frame 2. It draws the `card` record and calls
 // face.cardTap / face.cardBasis; every rule (who may decide, the time left, the result) is the model's.
+// ASTRAFIX3R: drawn as Astra's .decision: a dark card in every state, only the 36 px shield box is amber.
 Rectangle {
     id: root
     objectName: "approvalCard"
@@ -20,16 +21,17 @@ Rectangle {
     readonly property bool basisAvailable: c.basisAvailable === true
     readonly property string resultLabel: str(c.resultLabel)
     readonly property bool decides: waiting && canDecide && lockNote === ""
-    readonly property color edge: waiting && canDecide ? t.color_needs_you_line : t.color_line2
-    readonly property real inner: Math.max(0, width - t.space_20 - t.space_20)
+    readonly property color edge: t.color_border || t.color_line2
+    readonly property real pad: t.space_18 || t.space_16
+    readonly property real inner: Math.max(0, width - pad - pad)
 
     function str(v) { return typeof v === "string" ? v : "" }
 
-    color: waiting ? t.color_warn_bg || t.color_needs_you_surface : t.color_surface1
+    color: t.color_panel || t.color_surface1
     radius: t.radius_16 || t.radius_panel
     border.width: 1
     border.color: edge
-    implicitHeight: col.height + t.space_16 + (t.space_18 || t.space_16)
+    implicitHeight: col.height + t.space_16 + (buttons.active ? t.space_12 : t.space_16)   // 16 under the 36 px face
     Accessible.role: Accessible.Grouping
     Accessible.name: "Onay: " + title
 
@@ -37,64 +39,34 @@ Rectangle {
         id: chip
         property alias label: chipText.text
         property color ink
-        property bool shield: false
         property real room: root.inner
-        readonly property real pad: root.t.space_10 * 2 + (shield ? root.t.size_glyph + root.t.space_6 : 0)
+        readonly property real pad: root.t.space_10 * 2
         height: root.t.size_chip
-        width: chipRow.width + root.t.space_10 + root.t.space_10
+        width: chipText.width + root.t.space_10 + root.t.space_10
         radius: root.t.radius_pill
-        Row {
-            id: chipRow
+        Text {
+            id: chipText
             x: root.t.space_10
+            width: Math.max(0, Math.min(implicitWidth, chip.room - chip.pad))
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: chip.ink
+            font.pixelSize: root.t.type_label_size      // canvas .chip 500 12.5/16 (pixelSize is an int: 13)
+            font.weight: Font.Medium
+            lineHeight: root.t.type_label_line
+            lineHeightMode: Text.FixedHeight
             anchors.verticalCenter: parent.verticalCenter
-            spacing: root.t.space_6
-            Item {
-                objectName: "cardShield"
-                visible: chip.shield
-                width: root.t.size_glyph
-                height: width
-                anchors.verticalCenter: parent.verticalCenter
-                Shape {
-                    anchors.fill: parent
-                    ShapePath {
-                        strokeWidth: root.t.ring_outer_w
-                        strokeColor: chip.ink
-                        fillColor: "transparent"
-                        joinStyle: ShapePath.RoundJoin
-                        PathSvg { path: "M9 1L16 4V8Q16 13 9 17Q2 13 2 8V4Z" }
-                    }
-                }
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: root.t.space_4
-                    height: width
-                    radius: 2
-                    color: chip.ink
-                }
-            }
-            Text {
-                id: chipText
-                width: Math.max(0, Math.min(implicitWidth, chip.room - chip.pad))
-                textFormat: Text.PlainText
-                elide: Text.ElideRight
-                color: chip.ink
-                font.pixelSize: root.t.type_label_size      // canvas .chip 500 12.5/16 (pixelSize is an int: 13)
-                font.weight: Font.Medium
-                lineHeight: root.t.type_label_line
-                lineHeightMode: Text.FixedHeight
-                anchors.verticalCenter: parent.verticalCenter
-            }
         }
     }
 
-    component MonoText: Text {
-        textFormat: Text.PlainText
-        font.family: root.t.type_family_mono
-    }
-
-    component CardButton: Rectangle {
+    component CardButton: Item {                        // the 44 px hit; the 36 px face is drawn inside it
         id: button
         property alias label: caption.text
+        property alias border: face.border
+        property color color: "transparent"
+        property real radius: root.t.radius_9 || root.t.radius_button
+        property real textSize: root.t.type_button_size || root.t.type_control_size
+        property real textLine: root.t.type_button_line || root.t.type_control_line
         property color ink
         property real side: 0
         property int weight: Font.Normal
@@ -103,15 +75,22 @@ Rectangle {
         signal tapped()
         height: root.t.size_control_min
         width: Math.max(root.t.size_control_min, caption.implicitWidth + 2 * side)
-        radius: root.t.radius_9 || root.t.radius_button
         activeFocusOnTab: true
         Accessible.role: Accessible.Button
         Keys.onReturnPressed: tapped()
         Keys.onEnterPressed: tapped()
         Keys.onSpacePressed: tapped()
         Rectangle {
+            id: face
+            width: parent.width
+            height: root.t.size_tab || root.t.size_control_min
+            anchors.verticalCenter: parent.verticalCenter
+            radius: button.radius
+            color: button.color
+        }
+        Rectangle {
             visible: button.activeFocus
-            anchors.fill: parent
+            anchors.fill: face
             anchors.margins: -root.t.space_4
             radius: button.radius + root.t.space_4
             color: "transparent"
@@ -123,9 +102,9 @@ Rectangle {
             anchors.centerIn: parent
             textFormat: Text.PlainText
             color: button.ink
-            font.pixelSize: root.t.type_button_size || root.t.type_control_size
+            font.pixelSize: button.textSize
             font.weight: button.weight
-            lineHeight: root.t.type_button_line || root.t.type_control_line
+            lineHeight: button.textLine
             lineHeightMode: Text.FixedHeight
         }
         MouseArea {
@@ -141,7 +120,7 @@ Rectangle {
     Column {
         id: col
         objectName: "cardColumn"
-        x: root.t.space_20
+        x: root.pad
         y: root.t.space_16
         width: root.inner
         Item {
@@ -151,7 +130,7 @@ Rectangle {
             height: root.t.size_chip
             Row {
                 id: left
-                readonly property real room: Math.max(0, top.width - (leftText.visible ? leftText.width + root.t.space_8 : 0))
+                readonly property real room: top.width
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: root.t.space_8
                 Chip {
@@ -159,7 +138,6 @@ Rectangle {
                     objectName: "cardWaiting"
                     visible: root.waiting
                     label: "Senden onay bekliyor"
-                    shield: true
                     ink: root.t.color_warning || root.t.color_needs_you
                     color: root.t.color_needs_you_surface
                     room: left.room
@@ -187,49 +165,92 @@ Rectangle {
                     lineHeightMode: Text.FixedHeight
                 }
             }
-            MonoText {
-                id: leftText
-                objectName: "cardLeft"
-                visible: root.leftLabel !== ""
-                width: Math.min(implicitWidth, parent.width / 2)
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                text: root.leftLabel
-                elide: Text.ElideRight
-                color: root.t.color_text2
-                font.pixelSize: root.t.type_mono_size
-                font.weight: root.t.type_mono_weight
-                lineHeight: root.t.type_mono_line
-                lineHeightMode: Text.FixedHeight
+        }
+        Item { visible: request.visible; width: 1; height: root.t.space_12 }
+        Row {                                           // Astra .request: the icon box, then title and body
+            id: request
+            visible: root.title !== "" || root.body !== "" || root.leftLabel !== ""
+            width: parent.width
+            spacing: root.t.space_12                    // canvas gap 13
+            Rectangle {
+                id: shield
+                objectName: "cardShield"
+                visible: root.waiting
+                width: root.t.size_tab || root.t.size_control_min
+                height: width
+                radius: root.t.radius_11 || root.t.radius_control
+                color: root.t.color_warn_bg || root.t.color_needs_you_surface
+                Shape {
+                    width: root.t.size_glyph
+                    height: width
+                    anchors.centerIn: parent
+                    scale: root.t.space_20 / root.t.size_glyph     // the 18-unit path drawn at the 20 px icon size
+                    ShapePath {
+                        strokeWidth: root.t.ring_outer_w
+                        strokeColor: root.t.color_warning || root.t.color_needs_you
+                        fillColor: "transparent"
+                        joinStyle: ShapePath.RoundJoin
+                        PathSvg { path: "M9 1L16 4V8Q16 13 9 17Q2 13 2 8V4Z" }
+                    }
+                }
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: root.t.space_4
+                    height: width
+                    radius: 2
+                    color: root.t.color_warning || root.t.color_needs_you
+                }
             }
-        }
-        Item { visible: titleText.visible; width: 1; height: root.t.space_12 }
-        Text {
-            id: titleText
-            objectName: "cardTitle"
-            visible: root.title !== ""
-            width: parent.width
-            text: root.title
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            color: root.t.color_text1
-            font.pixelSize: root.t.type_topic_name_size || root.t.type_pane_title_size
-            font.weight: root.t.type_topic_name_weight_max || root.t.type_pane_title_weight
-            lineHeight: root.t.type_topic_name_line || root.t.type_pane_title_line
-            lineHeightMode: Text.FixedHeight
-        }
-        Item { visible: bodyText.visible; width: 1; height: root.t.space_6 }
-        MonoText {
-            id: bodyText
-            objectName: "cardBody"
-            visible: root.body !== ""
-            width: parent.width
-            text: root.body
-            wrapMode: Text.Wrap
-            color: root.t.color_text_soft
-            font.pixelSize: root.t.type_command_size || root.t.type_table_size
-            lineHeight: root.t.type_command_line || root.t.type_table_line
-            lineHeightMode: Text.FixedHeight
+            Column {
+                id: info
+                width: Math.max(0, request.width - (shield.visible ? request.spacing + shield.width : 0))
+                Item {
+                    width: parent.width
+                    height: Math.max(titleText.visible ? titleText.height : 0, leftText.visible ? leftText.height : 0)
+                    Text {
+                        id: titleText
+                        objectName: "cardTitle"
+                        visible: root.title !== ""
+                        width: Math.max(0, parent.width - (leftText.visible ? leftText.width + root.t.space_8 : 0))
+                        text: root.title
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        color: root.t.color_text1
+                        font.pixelSize: root.t.type_topic_name_size || root.t.type_pane_title_size
+                        font.weight: root.t.type_topic_name_weight_max || root.t.type_pane_title_weight
+                        lineHeight: root.t.type_topic_name_line || root.t.type_pane_title_line
+                        lineHeightMode: Text.FixedHeight
+                    }
+                    Text {                              // the time, right-aligned on the title's first line
+                        id: leftText
+                        objectName: "cardLeft"
+                        visible: root.leftLabel !== ""
+                        width: Math.min(implicitWidth, parent.width / 2)
+                        anchors.right: parent.right
+                        text: root.leftLabel
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: root.t.color_secondary || root.t.color_text2
+                        font.pixelSize: root.t.type_meta_size || root.t.type_mono_size
+                        lineHeight: titleText.lineHeight
+                        lineHeightMode: Text.FixedHeight
+                    }
+                }
+                Item { visible: titleText.visible && bodyText.visible; width: 1; height: root.t.space_4 }   // canvas 3
+                Text {
+                    id: bodyText
+                    objectName: "cardBody"
+                    visible: root.body !== ""
+                    width: parent.width
+                    text: root.body
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: root.t.color_secondary || root.t.color_text2
+                    font.pixelSize: root.t.type_command_size || root.t.type_table_size
+                    lineHeight: root.t.type_command_line || root.t.type_table_line
+                    lineHeightMode: Text.FixedHeight
+                }
+            }
         }
         Item { visible: lock.active; width: 1; height: root.t.space_10 }
         Loader {
@@ -265,7 +286,7 @@ Rectangle {
                 }
             }
         }
-        Item { visible: buttons.active; width: 1; height: root.t.space_14 }
+        Item { visible: buttons.active; width: 1; height: root.t.space_12 }   // 16 above the 36 px face
         Loader {
             id: buttons
             objectName: "cardButtons"
@@ -273,15 +294,16 @@ Rectangle {
             visible: active
             width: parent.width
             sourceComponent: Item {
-                readonly property bool wrapBasis: basis.visible && choices.width + basis.width + root.t.space_10 > width
-                height: choices.height + (wrapBasis ? root.t.space_10 + basis.height : 0)
+                readonly property bool wrapBasis: basis.visible && choices.width + basis.width + root.t.space_8 > width
+                height: choices.height + (wrapBasis ? root.t.space_8 + basis.height : 0)
                 Row {
                     id: choices
-                    spacing: root.t.space_10
+                    anchors.right: parent.right
+                    spacing: root.t.space_8
                     CardButton {
                         objectName: "cardApprove"
                         label: "Onayla"
-                        side: root.t.space_18 || root.t.space_16
+                        side: root.t.space_14                       // canvas pad 0 15
                         weight: Font.DemiBold
                         ink: root.t.color_on_action || root.t.color_accent_ink
                         color: !enabled ? root.t.color_dim_surface : pressed ? root.t.color_down_action || root.t.color_accent
@@ -303,16 +325,17 @@ Rectangle {
                         onTapped: face.cardTap(root.cardId, "reject")
                     }
                 }
-                CardButton {
+                CardButton {                            // declared last so the tab order stays approve, reject, basis
                     id: basis
                     objectName: "cardBasis"
                     visible: root.basisAvailable
-                    anchors.right: parent.right
-                    y: parent.wrapBasis ? choices.height + root.t.space_10 : 0
+                    y: parent.wrapBasis ? choices.height + root.t.space_8 : 0
                     label: "Dayanağı göster"
-                    side: root.t.space_14                   // canvas ghost .gb: 500, pad 0 14, hover surface2
+                    side: root.t.space_8                    // canvas .details: left, 13 px, pad 0 8, hover surface2
+                    textSize: root.t.type_caption_size || root.t.type_button_size || root.t.type_control_size
+                    textLine: root.t.type_caption_line || root.t.type_button_line || root.t.type_control_line
                     weight: Font.Medium
-                    ink: root.t.color_text2
+                    ink: root.t.color_secondary || root.t.color_text2
                     color: pressed ? root.t.color_pressed || root.t.color_surface2 : hovered ? root.t.color_surface2 : "transparent"
                     Accessible.name: "Dayanağı göster: " + root.title
                     onTapped: face.cardBasis(root.cardId)

@@ -251,47 +251,64 @@ class ApprovalCardTests(unittest.TestCase):
     def test_frame(self):                                             # acceptance 1
         self.load(PLAN)
         col = self.one("cardColumn")
-        self.assertEqual(self.color(self.root), tk("color_warn_bg"))
         self.assertEqual(self.root.property("radius"), TK["radius_16"])
-        self.assertEqual((col.x(), col.y(), col.width()), (20, 16, W - 40))
-        self.assertNear(self.root.property("implicitHeight"), col.height() + 16 + 18)
-        self.assertEqual(self.color(self.root, "edge"), tk("color_needs_you_line"))
-        for card in (SECURITY, DECIDED, dict(PLAN, canDecide=False), dict(PLAN, waiting=False)):
-            self.show(card)
-            self.assertEqual(self.color(self.root, "edge"), tk("color_line2"), card)
+        self.assertEqual((col.x(), col.y(), col.width()), (18, 16, W - 36))
+        self.assertNear(self.root.property("implicitHeight"), col.height() + 16 + 12)   # 16 under the 36 px face
+        for card in (PLAN, SECURITY, DECIDED, dict(PLAN, canDecide=False), dict(PLAN, waiting=False)):
+            self.show(card)                                           # Astra .decision: dark in every state
+            self.assertEqual(self.color(self.root), tk("color_panel"), card)
+            self.assertEqual(self.color(self.root, "edge"), tk("color_border"), card)
+
+    def test_shield_box_is_the_only_amber(self):                      # Astra .statusIcon
+        self.load(PLAN)
+        shield, title = self.one("cardShield"), self.one("cardTitle")
+        self.assertTrue(shield.isVisible())
+        self.assertEqual((shield.width(), shield.height()), (TK["size_tab"], TK["size_tab"]))
+        self.assertEqual((shield.width(), shield.property("radius")), (36, TK["radius_11"]))
+        self.assertEqual(self.color(shield), tk("color_warn_bg"))
+        path, = (o for o in shield.findChildren(QObject) if "ShapePath" in o.metaObject().className())
+        self.assertEqual(self.color(path, "strokeColor"), tk("color_warning"))
+        dot, = self.kids(shield, "QQuickRectangle")
+        self.assertEqual((dot.width(), dot.height(), dot.property("radius")), (4, 4, 2))
+        self.assertNear(self.at(title)[0] - self.at(shield)[0] - shield.width(), 12)
+        self.assertNear(self.at(title)[1], self.at(shield)[1])
+        self.show(DECIDED)
+        self.assertFalse(self.one("cardShield").isVisible())
 
     def test_top_row(self):                                           # acceptance 2
         self.load(PLAN)
-        wait, cls, left, top = (self.one(n) for n in ("cardWaiting", "cardClass", "cardLeft", "cardTop"))
+        wait, cls, left, title = (self.one(n) for n in ("cardWaiting", "cardClass", "cardLeft", "cardTitle"))
         self.assertEqual((wait.height(), wait.property("radius")), (TK["size_chip"], TK["radius_pill"]))
         self.assertEqual(self.color(wait), tk("color_needs_you_surface"))
-        dot, = (r for r in self.kids(wait, "QQuickRectangle") if r.isVisible())
-        self.assertEqual((dot.width(), dot.height(), dot.property("radius")), (4, 4, 2))
-        self.assertEqual(self.color(dot), tk("color_needs_you"))
-        self.assertNear(self.at(dot)[0] - self.at(wait)[0], 17)
+        self.assertEqual(self.kids(wait, "QQuickRectangle"), [])      # the shield moved to cardShield
         text, = self.kids(wait, "QQuickText")
         self.assertEqual(text.property("text"), "Senden onay bekliyor")
         self.assertEqual(text.property("font").pixelSize(), int(TK["type_label_size"] + 0.5))  # int: 12.5 -> 13
         self.assertEqual((text.property("lineHeight"), self.color(text)), (TK["type_label_line"], tk("color_needs_you")))
         self.assertEqual(weight(text.property("font")), QFont.Weight.Medium.value)
-        self.assertNear(self.at(text)[0] - self.at(dot)[0], 11 + 6)
+        self.assertNear(self.at(text)[0] - self.at(wait)[0], 10)
         self.assertNear(self.at(wait)[0] + wait.width() - self.at(text)[0] - text.width(), 10)
         self.assertNear(self.at(cls)[0] - self.at(wait)[0] - wait.width(), 8)
         self.assertEqual(self.color(cls), tk("color_surface2"))
         self.assertEqual(self.color(self.kids(cls, "QQuickText")[0]), tk("color_text2"))
-        self.assertEqual(left.property("text"), "04:59")
-        self.assertEqual(left.property("font").family(), TK["type_family_mono"])
-        self.assertTypeOf(left, "mono", "color_text2")
-        self.assertNear(self.at(left)[0] + left.width(), self.at(top)[0] + top.width())
+        self.assertEqual(left.property("text"), "04:59")              # the time stays, on the title row
+        self.assertNotEqual(left.property("font").family(), TK["type_family_mono"])
+        self.assertEqual(left.property("font").pixelSize(), TK["type_meta_size"])
+        self.assertEqual(self.color(left), tk("color_secondary"))
+        row = left.parentItem()
+        self.assertNear(self.at(left)[1], self.at(title)[1])
+        self.assertNear(self.at(left)[0] + left.width(), self.at(row)[0] + row.width())
+        self.assertNear(self.at(row)[0] + row.width(), self.at(self.root)[0] + W - 18)
 
     def test_title_and_body(self):                                    # acceptance 3
         self.load(PLAN)
         top, title, body = (self.one(n) for n in ("cardTop", "cardTitle", "cardBody"))
         self.assertEqual((title.property("text"), body.property("text")), (PLAN["title"], PLAN["body"]))
         self.assertNear(self.gap(top, title), 12)
-        self.assertNear(self.gap(title, body), 6)
+        self.assertNear(self.gap(title, body), 4)
         self.assertTypeOf(title, "topic_name", "color_text1")
-        self.assertTypeOf(body, "command", "color_text_soft")
+        self.assertTypeOf(body, "command", "color_secondary")
+        self.assertNotEqual(body.property("font").family(), TK["type_family_mono"])   # body font, not mono
         self.assertEqual(self.items("cardLockNote"), [])
 
     def test_lock_row_and_no_buttons(self):                           # acceptance 4, negative 2
@@ -315,21 +332,27 @@ class ApprovalCardTests(unittest.TestCase):
         self.load(PLAN)
         body, row = self.one("cardBody"), self.one("cardButtons")
         ok, no, basis = (self.one(n) for n in CLICKABLE)
-        self.assertNear(self.gap(body, row), 14)
-        for button, side in ((ok, 18), (no, 14)):
+        self.assertNear(self.gap(body, row), 12)                      # + 4 of the 44 px hit = 16 above the face
+        for button, side in ((ok, 14), (no, 14), (basis, 8)):
             caption, = self.kids(button, "QQuickText")
-            self.assertEqual(button.height(), 44)
+            self.assertEqual(button.height(), 44)                     # the hit stays 44
+            face, = (r for r in self.kids(button, "QQuickRectangle") if r.isVisible())
+            self.assertEqual(face.height(), TK["size_tab"])           # the 36 px face inside it
+            self.assertNear(self.at(face)[1] - self.at(button)[1], 4)
             self.assertNear(button.width() - caption.property("implicitWidth"), 2 * side)
         self.assertGreaterEqual(min(ok.width(), no.width(), basis.width(), basis.height()), 44)
-        self.assertNear(self.at(no)[0] - self.at(ok)[0] - ok.width(), 10)
-        self.assertNear(self.at(basis)[0] + basis.width(), self.at(row)[0] + row.width())
+        self.assertNear(self.at(no)[0] - self.at(ok)[0] - ok.width(), 8)
+        self.assertNear(self.at(no)[0] + no.width(), self.at(row)[0] + row.width())
+        self.assertNear(self.at(basis)[0], self.at(row)[0])           # details on the left
+        self.assertNear(self.at(basis)[1], self.at(ok)[1])
         cap = {b.objectName(): self.kids(b, "QQuickText")[0] for b in (ok, no, basis)}
         self.assertEqual([cap[n].property("text") for n in CLICKABLE], ["Onayla", "Reddet", "Dayanağı göster"])
         self.assertEqual((self.color(ok), ok.property("radius")), (tk("color_action"), TK["radius_9"]))
         self.assertEqual(self.color(cap["cardApprove"]), tk("color_on_action"))
         self.assertEqual(weight(cap["cardApprove"].property("font")), QFont.Weight.DemiBold.value)
         self.assertEqual(self.color(cap["cardReject"]), tk("color_secondary"))
-        self.assertEqual(self.color(cap["cardBasis"]), tk("color_text2"))
+        self.assertEqual(self.color(cap["cardBasis"]), tk("color_secondary"))
+        self.assertEqual(cap["cardBasis"].property("font").pixelSize(), TK["type_caption_size"])
         self.assertEqual(QColor(no.property("color")).alpha(), 0)
         x, y, w, h = self.at(no)
         QTest.mouseMove(self.view, QPointF(x + w / 2, y + h / 2).toPoint())
@@ -393,9 +416,10 @@ class ApprovalCardTests(unittest.TestCase):
 
     def test_huge_title_and_body_wrap_inside(self):                   # negative 4
         self.load(dict(PLAN, title=BIG, body=BIG))
-        for name in ("cardTitle", "cardBody"):
+        room = W - 36 - 36 - 12                                       # padding, shield box, gap
+        for name, width in (("cardTitle", room - self.one("cardLeft").width() - 8), ("cardBody", room)):
             text = self.one(name)
-            self.assertEqual(text.width(), W - 40)
+            self.assertNear(text.width(), width)
             self.assertLessEqual(text.property("contentWidth"), text.width() + 0.5)
             self.assertGreater(text.property("lineCount"), 1)
         self.assertEqual(self.view.grabWindow().width(), W)

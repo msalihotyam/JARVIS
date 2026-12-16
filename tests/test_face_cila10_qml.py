@@ -115,7 +115,7 @@ class Cila10ViewTests(unittest.TestCase):
             caption, = texts(button)
             self.assertEqual(card_mod.weight(caption.property("font")), want, button.objectName())
         caption, = texts(basis)
-        self.assertAlmostEqual(basis.width() - caption.property("implicitWidth"), 2 * TK["space_14"], places=3)
+        self.assertAlmostEqual(basis.width() - caption.property("implicitWidth"), 2 * TK["space_8"], places=3)
         self.assertEqual(QColor(basis.property("color")).alpha(), 0)
         self.hover(basis)
         self.assertEqual(QColor(basis.property("color")).name().upper(), card_mod.tk("color_surface2"))

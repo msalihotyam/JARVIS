@@ -724,7 +724,7 @@ LITERAL_ALLOW = {
     "Waveform.qml": ["radius: 1", "radius: wave.bar / 2"],
 }
 #: ASTRA1BRFIX: font.family values that do not come from Theme (ApprovalCard is outside the slice).
-FAMILY_ALLOW = {"ApprovalCard.qml": ["root.t.type_family_mono"]}
+FAMILY_ALLOW = {}                                                  # ASTRAFIX3R: the card's body and time are Theme.sans
 _PROP_RE = re.compile(r"(?<![\w.])(?:[A-Za-z_]\w*\s*\.\s*)*(radius|topLeftRadius|topRightRadius|bottomLeftRadius|"
                       r"bottomRightRadius|pixelSize|pointSize|spacing|rowSpacing|columnSpacing|family)\b"
                       r"\s*(?::|[-+*/]?=(?!=))")
