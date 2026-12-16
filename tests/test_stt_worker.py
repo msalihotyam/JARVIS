@@ -17,6 +17,7 @@ from unittest import mock
 from tests.adversarial import HOSTILE_JSON, HOSTILE_PATH_PARTS, deep_json, each
 
 REPO = Path(__file__).resolve().parents[1]
+ORIG_PATH = os.pathsep.join([os.path.join("C:", os.sep, "orig", "bin"), os.path.join("C:", os.sep, "tools")])
 WORKER = REPO / "dev" / "engines" / "stt_worker.py"
 
 
@@ -81,7 +82,9 @@ class WorkerCase(unittest.TestCase):
         Path(self.outside, "b.wav").write_bytes(b"RIFF")
         self.calls = []
         # STTDLL1-PS: the DLL step never sees the real interpreter's site-packages nor keeps handles across tests.
-        for patch in (mock.patch.object(W.sys, "prefix", base), mock.patch.dict(W._DLL_DIRS, clear=True)):
+        # STTDLL2: and never leaves fake folders on the real PATH.
+        for patch in (mock.patch.object(W.sys, "prefix", base), mock.patch.dict(W._DLL_DIRS, clear=True),
+                      mock.patch.dict(W.os.environ)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -299,6 +302,50 @@ class EngineTests(WorkerCase):
 
         each(self, cases, check)
 
+    def test_failing_transcribe_writes_one_stderr_line(self):  # STTDLL2
+        class DllError(RuntimeError):
+            winerror = 126
+
+        cases = (
+            (RuntimeError(r"Library cublas64_12.dll is not found in C:\secret"), "engine_failed RuntimeError\n"),
+            (DllError(r"C:\secret\cudnn"), "engine_failed DllError winerror=126\n"),
+            (OSError(2, r"C:\secret\a.wav"), "engine_failed FileNotFoundError errno=2\n"),
+        )
+
+        def check(case):
+            exc, line = case
+
+            def loader(_model_dir):
+                def transcribe(_path):
+                    raise exc
+
+                return transcribe
+
+            err = io.StringIO()
+            with mock.patch.object(W.sys, "stderr", err):
+                reply = self.ask(self.audio, {"fake": loader})
+            self.assertEqual(reply, {"ok": False, "error": "engine_failed"})
+            self.assertEqual(err.getvalue(), line)
+            self.assertNotIn("secret", err.getvalue())
+
+        each(self, cases, check)
+
+    def test_missing_or_closed_stderr_still_gives_the_engine_failed_reply(self):  # STTDLL2
+        closed = io.StringIO()
+        closed.close()
+
+        def loader(_model_dir):
+            def transcribe(_path):
+                raise RuntimeError("decoder")
+
+            return transcribe
+
+        def check(stderr):
+            with mock.patch.object(W.sys, "stderr", stderr):
+                self.assertEqual(self.ask(self.audio, {"fake": loader}), {"ok": False, "error": "engine_failed"})
+
+        each(self, (closed, None), check)
+
 
 class DllDirTests(unittest.TestCase):
     """STTDLL1: venv nvidia/*/bin folders reach os.add_dll_directory before faster_whisper is imported (fakes only)."""
@@ -310,28 +357,36 @@ class DllDirTests(unittest.TestCase):
         self.prefix = os.path.join(self.base, "venv")
         self.nvidia = os.path.join(self.prefix, "Lib", "site-packages", "nvidia")
         self.log = []
+        self.env_path = ORIG_PATH  # None = PATH absent
+        self.paths_at_import = []
 
     def bins(self, *names):
         for name in names:
             os.makedirs(os.path.join(self.nvidia, name, "bin"))
         return [("dll", os.path.join(self.nvidia, name, "bin")) for name in sorted(names)]
 
-    def build(self, os_name="nt"):
+    def build(self, os_name="nt", loads=1):
         package = types.ModuleType("faster_whisper")
 
         def lookup(name):
             if name != "WhisperModel":
                 raise AttributeError(name)
             self.log.append(("import", name))
+            self.paths_at_import.append(os.environ.get("PATH"))  # STTDLL2: PATH as the engine import sees it
             return lambda path, **_kw: self.log.append(("model", path))
 
         package.__getattr__ = lookup
         with mock.patch.dict(sys.modules, {"faster_whisper": package}), \
                 mock.patch.dict(W._DLL_DIRS, clear=True), \
+                mock.patch.dict(W.os.environ), \
                 mock.patch.object(W.sys, "prefix", self.prefix), \
                 mock.patch.object(W.os, "add_dll_directory", lambda p: self.log.append(("dll", p)), create=True), \
                 mock.patch.object(W.os, "name", os_name):
-            transcribe = W._faster_whisper(Path("m"))
+            os.environ.pop("PATH", None)
+            if self.env_path is not None:
+                os.environ["PATH"] = self.env_path
+            for _ in range(loads):
+                transcribe = W._faster_whisper(Path("m"))
         self.assertTrue(callable(transcribe))
         return self.log
 
@@ -377,6 +432,53 @@ class DllDirTests(unittest.TestCase):
     def test_non_windows_never_adds(self):
         self.bins("cublas", "cudnn")
         self.assertEqual(self.build(os_name="posix"), self.LOADED)
+
+    # STTDLL2: the same accepted folders also lead PATH before the engine import (CTranslate2 ignores add_dll_directory).
+    def folders(self, *names):
+        return [os.path.join(self.nvidia, name, "bin") for name in names]
+
+    def test_path_gets_the_accepted_folders_sorted_before_the_import(self):
+        expected = self.bins("cudnn", "cublas")
+        self.assertEqual(self.build(), expected + self.LOADED)
+        self.assertEqual(self.paths_at_import, [os.pathsep.join(self.folders("cublas", "cudnn") + [ORIG_PATH])])
+
+    def test_second_load_adds_nothing_to_either_path(self):
+        expected = self.bins("cublas", "cudnn")
+        self.assertEqual(self.build(loads=2), expected + self.LOADED * 2)
+        self.assertEqual(self.paths_at_import, [os.pathsep.join(self.folders("cublas", "cudnn") + [ORIG_PATH])] * 2)
+
+    def test_absent_path_becomes_just_the_folders(self):
+        self.env_path = None
+        self.bins("cublas", "cudnn")
+        self.build()
+        self.assertEqual(self.paths_at_import, [os.pathsep.join(self.folders("cublas", "cudnn"))])
+
+    def test_non_windows_leaves_path_alone(self):
+        self.bins("cublas", "cudnn")
+        self.build(os_name="posix")
+        self.assertEqual(self.paths_at_import, [ORIG_PATH])
+
+    def test_junction_folder_reaches_neither_path(self):
+        expected = self.bins("cublas")
+        os.makedirs(os.path.join(self.base, "elsewhere", "bin"))
+        os.makedirs(os.path.join(self.nvidia, "cudnn"))
+        junction(os.path.join(self.base, "elsewhere", "bin"), os.path.join(self.nvidia, "cudnn", "bin"))
+        junction(os.path.join(self.base, "elsewhere"), os.path.join(self.nvidia, "curand"))
+        self.assertEqual(self.build(), expected + self.LOADED)
+        self.assertEqual(self.paths_at_import, [os.pathsep.join(self.folders("cublas") + [ORIG_PATH])])
+
+    def test_junction_above_the_package_folder_reaches_neither_path(self):
+        for step in (("Lib",), ("Lib", "site-packages"), ("Lib", "site-packages", "nvidia")):
+            with self.subTest(step=step):
+                self.log, self.paths_at_import = [], []
+                self.prefix = os.path.join(self.base, "venvp-" + "-".join(step))
+                self.nvidia = os.path.join(self.prefix, "Lib", "site-packages", "nvidia")
+                outside = os.path.join(self.base, "outsidep-" + "-".join(step))
+                os.makedirs(os.path.join(outside, *(("Lib", "site-packages", "nvidia")[len(step):]), "cublas", "bin"))
+                os.makedirs(os.path.dirname(os.path.join(self.prefix, *step)), exist_ok=True)
+                junction(outside, os.path.join(self.prefix, *step))
+                self.assertEqual(self.build(), self.LOADED)
+                self.assertEqual(self.paths_at_import, [ORIG_PATH])
 
 
 class DllDirWorkerTests(WorkerCase):

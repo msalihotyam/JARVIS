@@ -45,9 +45,13 @@ def _add_nvidia_dll_dirs() -> None:
     # Every step below the prefix must be plain: a junction at any of them could pull DLLs from outside the venv.
     if not (_plain_dir(lib) and _plain_dir(site) and _plain_dir(nvidia)):
         return
+    old_path, head = os.environ.get("PATH"), []
     for folder in sorted(glob.glob(os.path.join(glob.escape(nvidia), "*", "bin"))):
         if folder not in _DLL_DIRS and _plain_dir(os.path.dirname(folder)) and _plain_dir(folder):
             _DLL_DIRS[folder] = os.add_dll_directory(folder)
+            # STTDLL2: CTranslate2 loads cuBLAS/cuDNN with a plain LoadLibrary that ignores add_dll_directory.
+            head.append(folder)
+            os.environ["PATH"] = os.pathsep.join(head + ([old_path] if old_path else []))
 
 
 def _faster_whisper(model_dir: Path):
@@ -162,11 +166,11 @@ def _answer(raw: str, root: str, state: dict, rid=None) -> bytes:
     return _frame(_reply(raw, root, state), rid)
 
 
-def _note_unavailable(exc: BaseException) -> None:
-    """One stderr line per failed load: the class and its OS code only (the message can hold paths)."""
+def _note(error: str, exc: BaseException) -> None:
+    """One stderr line per failed load or transcribe: the class and its OS code only (the message can hold paths)."""
     code = next((f" {k}={v}" for k in ("winerror", "errno") if isinstance(v := getattr(exc, k, None), int)), "")
     try:
-        sys.stderr.write(f"engine_unavailable {type(exc).__name__}{code}\n")
+        sys.stderr.write(f"{error} {type(exc).__name__}{code}\n")
         sys.stderr.flush()
     except (AttributeError, OSError, ValueError):  # a missing or closed stderr never turns the reply into a crash
         pass
@@ -180,11 +184,12 @@ def _reply(raw: str, root: str, state: dict) -> dict:
         try:
             state["engine"] = state["loader"](state["model_dir"])
         except Exception as exc:  # an import failure or an offline download refusal is an error reply, never a crash
-            _note_unavailable(exc)
+            _note("engine_unavailable", exc)
             return {"ok": False, "error": "engine_unavailable"}
     try:
         text = state["engine"](path)
-    except Exception:
+    except Exception as exc:
+        _note("engine_failed", exc)
         return {"ok": False, "error": "engine_failed"}
     if not isinstance(text, str):
         return {"ok": False, "error": "bad_engine_output"}
