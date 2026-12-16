@@ -149,7 +149,7 @@ def _write_audio(path: Path, audio: bytes) -> None:
 
 
 def _engine_timeout(audio_seconds: float) -> float:
-    return max(60, 2 * audio_seconds)
+    return max(130, 2 * audio_seconds)  # DICTREASON1: above the worker's 120 s, so a cold model load is waited for
 
 
 def _clean(text: str) -> str:

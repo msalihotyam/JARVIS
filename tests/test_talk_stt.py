@@ -378,8 +378,8 @@ class TranscriberTests(unittest.TestCase):
         self.assert_no_audio()
 
     def test_timeout_formula_and_offline_imports(self):
-        self.assertEqual(stt._engine_timeout(0.3), 60)
-        self.assertEqual(stt._engine_timeout(45), 90)
+        self.assertEqual(stt._engine_timeout(0.3), 130)
+        self.assertEqual(stt._engine_timeout(45), 130)
         self.assertEqual(stt._engine_timeout(1800), 3600)
         module = ast.parse(Path(stt.__file__).read_text(encoding="utf-8"))
         imports = set()
@@ -393,3 +393,11 @@ class TranscriberTests(unittest.TestCase):
             "math", "os", "pathlib", "re", "secrets", "stat", "struct", "threading",
             "time", "typing", "unicodedata",
         })
+
+
+class EngineTimeoutFloorTests(unittest.TestCase):  # DICTREASON1: a cold model load (worker: 120 s) is waited for
+    def test_floor_is_130_seconds(self):
+        for seconds, want in ((0, 130), (0.3, 130), (65, 130), (65.5, 131), (1800, 3600)):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(stt._engine_timeout(seconds), want)
+        self.assertGreater(stt._engine_timeout(0), 120)

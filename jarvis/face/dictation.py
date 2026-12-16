@@ -18,13 +18,42 @@ _TRACKED = 2 * port.MAX_TRANSCRIPTS  # ids the queue may still answer; present()
 _CLEARABLE = port.ViewModel((), "idle", "", "yazili", "ring", link="ok")
 
 
+def _code(reason):
+    """A short ASCII identifier reason as is, else "refused": a path, a long or a Unicode-trick text never
+    reaches the log (str.isidentifier alone admits joiners and combining marks)."""
+    ok = type(reason) is str and reason.isascii() and reason.isidentifier() and len(reason) <= 32
+    return reason if ok else "refused"
+
+
 def _warn(reason):
     """One line, a reason code only: a path never reaches the log."""
-    code = reason if type(reason) is str and reason.isidentifier() and len(reason) <= 32 else "refused"
     try:
-        print(f"stt: no_engine {code}", flush=True)
+        print(f"stt: no_engine {_code(reason)}", flush=True)
     except Exception:
         pass  # no console: the engine is still off
+
+
+class _EngineRefused(Exception):
+    """DICTREASON1: raised for an engine Refused so the queue's job reason is "engine_error", not "not_text"."""
+
+
+class _Checked(engine_proc.Stt):
+    """The queue's engine (still an Stt): a Refused prints one line with its code only (never .detail) and
+    raises _EngineRefused; any other answer passes unchanged."""
+
+    def __init__(self, inner):
+        super().__init__(getattr(inner, "engine", None))
+        self.inner = inner
+
+    def __call__(self, path):
+        got = self.inner(path)
+        if isinstance(got, engine_proc.Refused):
+            try:
+                print(f"stt: engine_refused {_code(got.reason)}", flush=True)
+            except Exception:
+                pass  # no console: the job still fails engine_error
+            raise _EngineRefused()
+        return got
 
 
 def _engine(talk, home):
@@ -37,7 +66,7 @@ def _engine(talk, home):
         args = ("--adapter", "faster_whisper", "--model-dir", model_dir, "--spool-root", str(talk / "stt"))
         got = engine_proc.stt(venv, script, args=args, timeout=engine_proc.TIMEOUTS["stt"])
         if not isinstance(got, engine_proc.Refused):
-            return got  # the worker starts on the first upload, not here
+            return _Checked(got)  # the worker starts on the first upload, not here
         reason = got.reason  # never got.detail: it may hold path text
     if reason:
         _warn(reason)

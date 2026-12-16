@@ -1,20 +1,25 @@
 """FACEDICT1C: the dictation wrapper of the service process (fakes only; no engine, no network)."""
 
 import ast
+import contextlib
+import io
 import random
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import jarvis.face.dictation as dictation
 import jarvis.face.net_server as net_server
 import jarvis.face.port as port
 from jarvis import job_sources
 from jarvis.face import service_config, service_host
-from tests.adversarial import each
+from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_face_service_host import REMOTE, fakes
+from tests.test_talk_stt import wav
 
 ROOT = Path(__file__).resolve().parents[1]
 UNKNOWN = "a" * 32
@@ -307,6 +312,83 @@ class FileStoreSinkTest(unittest.TestCase):  # FILEBLOB1: kind "file" goes to th
             self.assertEqual(self.svc.sink("audio", "a.wav", body, device="d"), bare.sink("audio", "a.wav", body))
         self.assertEqual(list(self.t.jobs), list(bare.sink.transcriber.jobs))
         self.assertEqual(repr(self.store), "FileBlobs(pending=0, bytes=0)")
+
+
+class EngineRefusalTest(unittest.TestCase):  # DICTREASON1: a Refused is engine_error with one code-only line
+    SECRET = "C:/Users/secret/talk/stt/a.wav"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    @staticmethod
+    def checked(answer):
+        return dictation._Checked(dictation.engine_proc.Stt(types.SimpleNamespace(request=lambda kind, body: answer)))
+
+    def queue_result(self, engine):
+        queue = dictation.talk_stt.Transcriber(engine, None, lambda: 1234, self.root / "talk" / "stt", dictation.talk_stt.Limits())
+        self.addCleanup(queue.close)
+        job = queue.submit(wav())
+        for _ in range(1000):
+            got = queue.result(job)
+            if got.status != "pending":
+                return got
+            time.sleep(0.005)
+        self.fail("no terminal result")
+
+    def test_a_refused_prints_its_code_only_and_the_job_fails_engine_error(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            got = self.queue_result(self.checked(dictation.engine_proc.Refused("engine_error", detail=self.SECRET)))
+        self.assertEqual((got.status, got.reason), ("failed", "engine_error"))
+        self.assertEqual(out.getvalue(), "stt: engine_refused engine_error\n")
+        self.assertNotIn("secret", out.getvalue())
+
+    def test_a_str_passes_through(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = self.queue_result(self.checked("merhaba"))
+        self.assertEqual((got.status, got.text), ("done", "merhaba"))
+        self.assertEqual(out.getvalue(), "")
+
+    def test_any_other_answer_is_returned_as_is(self):
+        def check(value):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIs(self.checked(value)("a.wav"), value)
+            self.assertEqual(out.getvalue(), "")
+        each(self, ("merhaba", "", None, b"merhaba", 5, ["x"], object()), check)
+
+    def test_hostile_reasons_print_refused_never_the_text(self):
+        def check(reason):
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(dictation._EngineRefused):
+                self.checked(dictation.engine_proc.Refused(reason, detail=self.SECRET))("a.wav")
+            self.assertEqual(out.getvalue(), "stt: engine_refused refused\n")
+        each(self, ("x" * 33, "a b", "no-engine", "", self.SECRET, None, 5, b"no_engine", ["x"])
+             + tuple(HOSTILE_TEXT), check)
+
+    def test_engine_codes_and_a_32_char_code_print_as_is(self):  # DICTREASON1-PS: the accept side of the code check
+        def check(reason):
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(dictation._EngineRefused):
+                self.checked(dictation.engine_proc.Refused(reason, detail=self.SECRET))("a.wav")
+            self.assertEqual(out.getvalue(), f"stt: engine_refused {reason}\n")
+        each(self, ("engine_down", "bad_frame", "crashed", "stale_reply", "bad_input", "bad_request", "engine_error",
+                    "a" * 32), check)
+
+    def test_a_raising_print_still_fails_engine_error(self):
+        with mock.patch("builtins.print", side_effect=OSError("no console")) as printed:
+            got = self.queue_result(self.checked(dictation.engine_proc.Refused("engine_error")))
+        self.assertEqual((got.status, got.reason), ("failed", "engine_error"))
+        self.assertTrue(printed.called)
+
+    def test_the_configured_engine_is_wrapped(self):
+        stt = dictation.engine_proc.Stt(types.SimpleNamespace(request=lambda kind, body: "x"))
+        conf = {"stt": (("venv", "script.py", "model"), "")}
+        with mock.patch.object(dictation.engine_conf, "load", return_value=conf), \
+                mock.patch.object(dictation.engine_proc, "stt", return_value=stt):
+            got = dictation._engine(self.root, self.root)
+        self.assertIs(type(got), dictation._Checked)
+        self.assertIs(got.inner, stt)
+        self.assertIs(got.engine, stt.engine)
 
 
 if __name__ == "__main__":
