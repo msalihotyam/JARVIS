@@ -274,8 +274,9 @@ class StripViewTests(unittest.TestCase):
     def test_strip_body_eats_input_meant_for_the_card_under_it(self):
         self.load(CARD_CHAT, face=PagedCardFace)
         self.face.set_maps({f"c{i}": dict(reading.CARD, cardId=f"c{i}") for i in range(6)}, None)
-        # with and without "Cevap hazır" the strip width differs; at 900 the short strip covers no card button
-        for width, answer in ((900, "j99"), (480, "j99"), (480, "")):
+        # from 736 px the 736 column is centred and the "Cevap hazır" body falls exactly in the Basis/Approve gap;
+        # at 660 the clamped column puts Basis 36 px under it; the short strip (no "Cevap hazır") covers a button only when narrow
+        for width, answer in ((660, "j99"), (480, "j99"), (480, "")):
             self.view.resize(width, 700)
             self.face.page(3, answer)
             pump(80)
