@@ -303,29 +303,53 @@ class OffThreadStopTests(unittest.TestCase):
         audio.push(b"x")
         self.assertEqual((self.chunks, self.errors), ([], []))
 
-    def test_real_audio_objects_deliver_state_changed_to_a_zero_parameter_callable(self):  # QAUDIOSLOT1 (b)
+    def real_audio_rows(self):  # QAUDIOSLOT1FIXCI: returns the classes whose device rows had no real device
         # Constructed only, never started (no audio is recorded or played); a missing device still constructs.
         from PySide6.QtMultimedia import QAudio, QAudioSink, QAudioSource, QMediaDevices
 
         from jarvis.face import speak_out_qt
 
-        for cls, device in ((QAudioSink, QMediaDevices.defaultAudioOutput()),
-                            (QAudioSource, QMediaDevices.defaultAudioInput())):
+        no_device = []
+        for cls, device, present in ((QAudioSink, QMediaDevices.defaultAudioOutput(), QMediaDevices.audioOutputs()),
+                                     (QAudioSource, QMediaDevices.defaultAudioInput(), QMediaDevices.audioInputs())):
             with self.subTest(cls=cls.__name__):
-                audio, calls = cls(device.preferredFormat()), []
+                audio, calls = cls(device, device.preferredFormat()), []
+                try:
+                    def slot():
+                        calls.append("called")
+                    audio.stateChanged.connect(slot)  # no TypeError
+                    audio.stateChanged.emit(QAudio.State.IdleState)
+                    self.pump()
+                    self.assertEqual(calls, ["called"])
+                    audio.stateChanged.disconnect(slot)
+                    if device.isNull() or device not in present:  # a CI runner has no audio endpoint: its sink errors
+                        no_device.append(cls.__name__)
+                        continue
+                    if cls is QAudioSink:  # state() returns QtAudio enums, the factory passes QAudio: match by name
+                        sink, real = speak_out_qt._QtSink(audio, None, QAudio), type(audio.state())
+                        self.assertEqual(sink._now(), "active")  # stopped, NoError
+                        self.assertEqual(sink._word(real.IdleState), "idle")
+                finally:
+                    shiboken6.delete(audio)
+        return no_device
 
-                def slot():
-                    calls.append("called")
-                audio.stateChanged.connect(slot)  # no TypeError
-                audio.stateChanged.emit(QAudio.State.IdleState)
-                self.pump()
-                self.assertEqual(calls, ["called"])
-                audio.stateChanged.disconnect(slot)
-                if cls is QAudioSink:  # state() returns QtAudio enums, the factory passes QAudio: match by name
-                    sink, real = speak_out_qt._QtSink(audio, None, QAudio), type(audio.state())
-                    self.assertEqual(sink._now(), "active")  # stopped, NoError
-                    self.assertEqual(sink._word(real.IdleState), "idle")
-                shiboken6.delete(audio)
+    def test_real_audio_objects_deliver_state_changed_to_a_zero_parameter_callable(self):  # QAUDIOSLOT1 (b)
+        self.real_audio_rows()  # device rows run only where a real default device exists
+
+    def test_device_less_runner_still_checks_the_zero_parameter_callable(self):  # QAUDIOSLOT1FIXCI
+        from PySide6.QtMultimedia import QAudioDevice, QMediaDevices
+
+        # each means no endpoint: null default device (listed or not), a default device the lists do not contain
+        null = QAudioDevice()
+        for case, out, inp, listed in (("null", null, null, []), ("null listed", null, null, [null]),
+                                       ("unlisted", QMediaDevices.defaultAudioOutput(),
+                                        QMediaDevices.defaultAudioInput(), [])):
+            with self.subTest(case=case), \
+                    patch.object(QMediaDevices, "defaultAudioOutput", return_value=out), \
+                    patch.object(QMediaDevices, "defaultAudioInput", return_value=inp), \
+                    patch.object(QMediaDevices, "audioOutputs", return_value=listed), \
+                    patch.object(QMediaDevices, "audioInputs", return_value=listed):
+                self.assertEqual(self.real_audio_rows(), ["QAudioSink", "QAudioSource"])
 
     def test_deleted_object_is_not_released_and_stop_does_not_raise(self):
         for on_thread in (True, False):
