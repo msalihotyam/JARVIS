@@ -614,7 +614,7 @@ def settings_refusal(root):
     write path to CONTROL_PATHS), else why."""
     try:
         deny = json.loads((Path(root) / SETTINGS).read_text(encoding="utf-8"))["permissions"]["deny"]
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:  # RecursionError: a nesting bomb
         return f"{SETTINGS} unreadable or without permissions.deny: {type(e).__name__}"
     missing = [d for d in REQUIRED_DENY if not isinstance(deny, list) or d not in deny]
     return f"{SETTINGS} deny lacks {missing}" if missing else None
@@ -3306,7 +3306,7 @@ class Conveyor:
             with open(self.base / "api_lane.json", "rb") as f:
                 raw = f.read(API_SWITCH_MAX + 1)
             sw = json.loads(raw.decode("utf-8")) if len(raw) <= API_SWITCH_MAX else None
-        except (OSError, ValueError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        except (OSError, ValueError, RecursionError):  # ValueError: UnicodeDecodeError/JSONDecodeError; RecursionError: a nesting bomb
             sw = None
         return sw if type(sw) is dict else None
 

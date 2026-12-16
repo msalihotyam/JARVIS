@@ -1129,3 +1129,23 @@ class ParallelLaunchTests(ApiLane):  # APIPAR1: up to max_lanes overflow childre
                 self.assertIsNone(self.c.api_switch())
                 self.assertFalse(self.launch(self.slice_("S1")))
         self.assertEqual(self.spawned, [])
+
+    def test_nesting_bomb_switch_never_launches(self):  # APIPAR1FIX2: RecursionError is no ValueError
+        for raw in (b"[" * 60000, b'{"a":' * 13000, b'{"enabled": true, "x": ' + b"[" * 50000, b'[{"a":' * 10000):
+            with self.subTest(head=raw[:12]):
+                self.assertLessEqual(len(raw), conveyor.API_SWITCH_MAX)  # under the byte cap: depth, not size
+                with self.assertRaises(RecursionError):
+                    json.loads(raw)
+                (self.base / "api_lane.json").write_bytes(raw)
+                self.assertIsNone(self.c.api_switch())
+                self.assertFalse(self.launch(self.slice_("S1")))
+        self.assertEqual((self.spawned, self.reads), ([], 0))
+
+    def test_nesting_bomb_settings_refuses_launch(self):  # the deny list read on the same launch path
+        p = self.root / conveyor.SETTINGS
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"[" * 60000)
+        self.assertIn("RecursionError", conveyor.settings_refusal(self.root))
+        self.assertFalse(self.launch(self.slice_("S1")))
+        self.assertEqual(self.c.api_last, ("CLOSED", conveyor.settings_refusal(self.root)))  # refused there, not earlier
+        self.assertEqual(self.spawned, [])
