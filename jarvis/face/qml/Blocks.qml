@@ -543,10 +543,11 @@ Column {
             readonly property real tension: 0.35
             readonly property real strokeWidth: 2.5
             readonly property var dash: [3, 4]
+            readonly property real safeUnits: 1e15      // CHARTPOL1FFIX: grid ends stay where a + 1 is exact (below 2^53)
             readonly property string unit: root.str(block.unit)
             readonly property var grid: domain()        // [a, b, step]: ticks a..b times step
             readonly property int places: grid[2] >= 1 ? 0 : Math.min(decade, Math.ceil(-Math.log10(grid[2])) + 1)
-            readonly property var tickTexts: { var out = []; for (var i = grid[0]; i <= grid[1]; i++) out.push(fmt(i * grid[2], unit, places)); return out }
+            readonly property var tickTexts: { var out = []; for (var k = 0; k <= steps(grid); k++) out.push(fmt((grid[0] + k) * grid[2], unit, places)); return out }
             readonly property string headlineText: typeof block.headline === "number" ? fmt(block.headline, unit) : ""
             readonly property real delta: typeof block.delta === "number" && isFinite(block.delta) ? block.delta : 0
             readonly property string deltaText: typeof block.delta === "number" && isFinite(block.delta)
@@ -590,10 +591,15 @@ Column {
                 for (var i = 0; i < maxIntervals && isFinite(mag) && mag > 0; i++, mag *= decade)
                     for (var j = 0; j < niceSteps.length; j++) {
                         var step = Math.max(niceSteps[j] * mag, least), a = Math.floor(lo / step), b = Math.ceil(hi / step)
-                        if (isFinite(step) && b - a <= maxIntervals)
-                            return [a, Math.max(b, a + minIntervals), step]
+                        var top = Math.max(b, a + minIntervals)
+                        if (isFinite(step) && b - a <= maxIntervals && Math.abs(a) <= safeUnits && Math.abs(top) <= safeUnits)
+                            return [a, top, step]
                     }
                 return [lo < 0 ? -1 : 0, 1, Math.max(Math.abs(lo), Math.abs(hi), 1)]
+            }
+            function steps(g) {                         // tick intervals a..b as a small whole count, else -1: no ticks, never a float loop
+                var n = g[1] - g[0]
+                return isFinite(n) && n === Math.floor(n) && n >= 0 && n <= maxIntervals + 1 ? n : -1
             }
             function domain() {                         // bars stand on 0; a line keeps a tight range, below 0 only if its data is
                 var lo = Infinity, hi = -Infinity
@@ -759,9 +765,9 @@ Column {
                     if (chart.labels.length < 1)
                         return
                     ctx.fillStyle = (root.tk.color_grid || root.tk.color_text3)
-                    for (var g = chart.grid[0]; g <= chart.grid[1]; g++)
+                    for (var g = 0; g <= chart.steps(chart.grid); g++)
                         for (var gx = 0; gx < width; gx += chart.dash[0] + chart.dash[1])
-                            ctx.fillRect(gx, Math.round(chart.yAt(g)), chart.dash[0], 1)
+                            ctx.fillRect(gx, Math.round(chart.yAt(chart.grid[0] + g)), chart.dash[0], 1)
                     var bw = chart.slot / (count + 1), base = yOf(0)
                     for (var s = 0; s < count; s++) {
                         var v = chart.values(chart.series[s]), tone = chart.tones[s % chart.tones.length], pts = []

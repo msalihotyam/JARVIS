@@ -2,7 +2,11 @@
 
 import json
 import math
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 from jarvis.face import md_blocks, view
 from tests import test_face_reading_qml as reading
@@ -16,6 +20,18 @@ OLD_ROW = ('[{"t": "chart", "level": 0, "spans": [], "items": [], "head": [], "r
            '"series": [{"name": "2026", "values": [3.0, 4.5]}]}]')
 OLD = {"type": "line", "series": [{"name": "2026", "values": [3, 4.5]}]}
 FULL = dict(OLD, headline=36.5, delta=12.5, range_label="Son 30 gün", unit="TL")
+ROOT = Path(__file__).resolve().parents[1]
+# CHARTPOL1FFIX: builds one line chart in a child process, so a hanging tick loop is a timeout, never a hung suite
+CHILD = """import json, sys
+from tests.test_face_chartpol_qml import ChartpolQmlTest
+t = ChartpolQmlTest()
+t.setUp()
+box = t.show(type="line", labels=["a", "b"], series=[{"name": "a", "values": json.loads(sys.argv[1])}])
+axis = t.one("chartYAxis", box)
+print(json.dumps({"ticks": t.call(box, "tickTexts"), "grid": t.call(box, "grid"), "max": t.js(box, "maxIntervals"),
+                  "shown": [i.property("text") for i in t.items(under=axis) if i.inherits("QQuickText")]}))
+t.tearDown()
+"""
 
 
 def chart_of(text):
@@ -201,6 +217,60 @@ class ChartpolQmlTest(unittest.TestCase):
                 box = self.show(labels=["a", "b", "c"], series=series)
                 self.assertEqual(len([t for t in self.items(under=self.one("chartLegend", box)) if t.inherits("QQuickText")]), n)
                 self._close()
+
+    def test_ticks_grid_within_safe_units(self):
+        box = self.show(**OLD)
+        safe, most = self.js(box, "safeUnits"), self.js(box, "maxIntervals")
+        self.assertTrue(isinstance(safe, (int, float)) and 1 <= safe <= 1e15, safe)
+        self.assertEqual(10 ** round(math.log10(safe)), safe)  # a power of ten
+        cases = ((1e15, 1e15 + 1, 0), (-1e16, -1e16 + 2, 0), (1e16, 1e16 + 2, 0), (1e16, 1e16 + 2, 1),
+                 (9007199254740992, 9007199254740994, 0), (-9007199254740994, -9007199254740992, 1),
+                 (1e300, 1.0000000000000002e300, 0), (-1e300, 1e300, 0), (-1.7e308, 1.7e308, 0), (0, 5e-324, 0),
+                 (1e-300, 3e-300, 0), (123, 98765, 0))
+
+        def check(case):
+            a, b, step = self.call(box, "ticks(%r, %r, %r)" % case)
+            self.assertTrue(abs(a) <= safe and abs(b) <= safe, (case, a, b))
+            self.assertTrue(a == int(a) and b == int(b) and 1 <= b - a <= most + 1 and step > 0, (case, a, b, step))
+            self.assertEqual(self.js(box, f"steps([{a}, {b}, {step}])"), b - a)
+        each(self, cases, check)
+        # C1: a grid that is not a small whole count of intervals draws no ticks (a loop of -1 runs zero times)
+        bad = ("[0, Infinity, 1]", "[-Infinity, 0, 1]", "[NaN, 1, 1]", "[0, 1e300, 1]", "[0, 2.5, 1]", "[3, 1, 1]",
+               f"[0, {most + 2}, 1]")
+        each(self, bad, lambda g: self.assertEqual(self.js(box, f"steps({g})"), -1, g))
+        self.assertEqual(self.js(box, f"steps([0, {most + 1}, 1])"), most + 1)
+        self.assertEqual(self.js(box, "steps([6, 9, 0.5])"), 3)
+
+    def test_ordinary_grid_unchanged(self):
+        bars = dict(type="bar", labels=["a", "b"], series=[{"name": "a", "values": [-3, 2]}], unit="count")
+        for change, grid, texts in ((OLD, [6, 9, 0.5], ["3", "3,5", "4", "4,5"]),
+                                    (FULL, [6, 9, 0.5], ["₺3,00", "₺3,50", "₺4,00", "₺4,50"]),
+                                    (bars, [-3, 2, 1], ["-3", "-2", "-1", "0", "1", "2"])):
+            with self.subTest(change=change):
+                box = self.show(**change)
+                self.assertEqual((self.call(box, "grid"), self.call(box, "tickTexts")), (grid, texts))
+                axis = self.one("chartYAxis", box)
+                self.assertEqual(sorted(t.property("text") for t in self.items(under=axis) if t.inherits("QQuickText")),
+                                 sorted(texts))
+                self._close()
+
+
+class ChartpolHugeTest(unittest.TestCase):
+    def test_huge_line_values_terminate_and_ticks_are_bounded(self):
+        def check(values):
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            try:
+                done = subprocess.run([sys.executable, "-c", CHILD, json.dumps(values)], cwd=ROOT, env=env, capture_output=True,
+                                      text=True, encoding="utf-8", errors="replace", timeout=60)
+            except subprocess.TimeoutExpired:
+                self.fail(f"a line chart of {values} did not finish creating in 60 s")
+            self.assertEqual(done.returncode, 0, done.stderr[-300:])
+            out = json.loads(done.stdout.strip().splitlines()[-1])
+            ticks = out["ticks"]
+            self.assertLessEqual(len(ticks), out["max"] + 2, ticks)
+            self.assertEqual(sorted(out["shown"]), sorted(ticks))
+            self.assertTrue(all(ticks) and len(set(ticks)) == len(ticks), ticks)  # an empty list is C1's "no ticks"
+        each(self, [[1e16, 1e16 + 2], [9007199254740992, 9007199254740994]], check)
 
 
 if __name__ == "__main__":
