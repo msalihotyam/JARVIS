@@ -11,6 +11,7 @@ other failure is ``Refused("unavailable")``; partial text is never returned.
 """
 from __future__ import annotations
 
+import re
 from collections import namedtuple
 from urllib.parse import urlsplit
 
@@ -23,17 +24,28 @@ Ok = namedtuple("Ok", "answer urls domains")
 Refused = namedtuple("Refused", "code")
 
 
+_LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
+#: A DNS name: ASCII labels (punycode xn-- included), at least one dot, a top label with a letter (so no IP literal).
+_HOST = re.compile(rf"(?:{_LABEL}\.)+(?=[a-z0-9-]*[a-z]){_LABEL}")
+#: urlsplit silently drops tab/CR/LF (so "a.example\tsecret" parses as host "a.examplesecret"): such a URL is never trusted.
+_RAW_BAD = re.compile(r"[\s\x00-\x1f\x7f\\]")
+
+
+def _host(url):
+    """The URL's host when it is a valid DNS name, else ``""``: never path, port, address or escape material."""
+    # ASCII only: lower() maps e.g. KELVIN SIGN U+212A to "k", so a non-ASCII host could pass as another name
+    if type(url) is not str or not url.isascii() or _RAW_BAD.search(url):
+        return ""
+    try:
+        host = urlsplit(url).hostname
+    except (ValueError, TypeError, AttributeError):
+        return ""
+    return host if type(host) is str and len(host) <= 253 and _HOST.fullmatch(host) else ""
+
+
 def _domains(urls):
-    """Host names only, lower case, first-seen order: no path, query or credentials."""
-    seen = []
-    for url in urls:
-        try:
-            host = urlsplit(url).hostname
-        except ValueError:
-            host = None
-        if host and host not in seen:
-            seen.append(host)
-    return tuple(seen)
+    """Valid host names only, lower case, first-seen order: no path, query or credentials."""
+    return tuple(dict.fromkeys(host for host in map(_host, urls) if host))
 
 
 def _default_factory(timeout):
@@ -87,5 +99,5 @@ def _search(adapter, query):
     reply, sources, _cited = intent.parse_research(structured if structured is not None else answer.content, links)
     if not reply:
         return Refused("unavailable")
-    urls = tuple(source["url"] for source in sources if type(source.get("url")) is str)
+    urls = tuple(source["url"] for source in sources if type(source.get("url")) is str and _host(source["url"]))
     return Ok(reply, urls, _domains(urls))

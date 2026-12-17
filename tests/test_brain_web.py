@@ -14,6 +14,7 @@ from unittest import mock
 from jarvis import brain_tools as bt
 from jarvis import brain_web, dora_screen, intent
 from jarvis.connectors.claude_code import TIMEOUT_MESSAGE
+from jarvis.contracts import BillingClass
 from tests import test_brain_tools as tbt
 
 CARD = "4111111111111111 kart limiti"
@@ -139,13 +140,99 @@ class ToolTests(unittest.TestCase):
         tools = dataclasses.replace(tbt.Fake().tools(), searcher=searcher_of(self.OK))
         bt.serve(io.BytesIO(data), io.BytesIO(), tools, lambda *row: seen.append(row))
         self.assertEqual([r[:4] for r in seen], [("web_search", "ok", "", "news.example.com,docs.example.org")])
+        for row in seen:
+            self.assertNotIn("secret", json.dumps(row[3]))
         long = brain_web.Ok("a", ("https://x/",), tuple("d%03d.example" % i for i in range(40)))
         seen.clear()
         bt.serve(io.BytesIO(data), io.BytesIO(), dataclasses.replace(tools, searcher=searcher_of(long)),
                  lambda *row: seen.append(row))
         self.assertEqual(seen[0][3], ",".join(long.domains)[:200])
-        for row in seen:
-            self.assertNotIn("secret", json.dumps(row[3]))
+
+
+def found(*urls, answer="Hava açık."):
+    """A successful research result whose search returned (and the answer cites) exactly ``urls``."""
+    data = {"structured": {"answer": answer, "sources": list(urls)},
+            "search_links": [{"title": "T%d" % i, "url": url} for i, url in enumerate(urls)]}
+    return SimpleNamespace(ok=True, error=None, data=data)
+
+
+def record_of(searcher, query="hava durumu istanbul"):
+    """(reply text, record rows) of one web_search call served through the brain tool."""
+    seen, out = [], io.BytesIO()
+    data = tbt.line(tbt.INIT) + tbt.line(tbt.call("web_search", query=query))
+    bt.serve(io.BytesIO(data), out, dataclasses.replace(tbt.Fake().tools(), searcher=searcher),
+             lambda *row: seen.append(row))
+    reply = [r for r in map(json.loads, out.getvalue().splitlines()) if r.get("id") == 1][-1]
+    return "".join(tbt.text_of(reply)), seen
+
+
+class HostTests(unittest.TestCase):
+    GOOD = "https://news.example.com/a"
+    CDX = "https://x.example.com\\secret-path/a?q=hidden"
+
+    def test_backslash_host_never_reaches_record(self):  # F1
+        bad = (self.CDX, "https://x.example.com%40evil.example/p", "https://x%2Eexample.com/p",
+               "https://192.168.1.10/p", "https://[::1]/p", "https:///p", "https://:80/p",
+               "https://x.example.com\tsecret/p", "https://localhost/p", "https://-x.example.com/p",
+               "https://x-.example.com/p", "https://%s.example/p" % ("a" * 64),
+               "https://%s.example/p" % ".".join(["a" * 60] * 5), "https://bücher.example/p", "https://K.example.com/p")
+        for url in bad:
+            with self.subTest(url=url):
+                self.assertEqual(brain_web._host(url), "")
+                self.assertEqual(brain_web._domains((url,)), ())
+        for host in ("a@b.example", "a%40b.example", "a\\b.example", "a:b.example", "a b.example", "", "1.2.3.4"):
+            with self.subTest(host=host):
+                self.assertIsNone(brain_web._HOST.fullmatch(host))
+        out = brain_web.make_searcher(Factory(Adapter(result=found(self.GOOD, *bad))))("hava durumu istanbul")
+        self.assertEqual(out, brain_web.Ok("Hava açık.", (self.GOOD,), ("news.example.com",)))
+        text, seen = record_of(searcher_of(out))
+        self.assertEqual([r[:4] for r in seen], [("web_search", "ok", "", "news.example.com")])
+        for word in ("secret", "hidden", "evil", "\\"):
+            self.assertNotIn(word, json.dumps(seen) + text)
+        only_bad = brain_web.make_searcher(Factory(Adapter(result=found(self.CDX))))("hava durumu istanbul")
+        self.assertEqual(only_bad, brain_web.Ok("Hava açık.", (), ()))
+
+    def test_valid_idn_punycode_host_kept(self):  # F1
+        urls = ("https://xn--bcher-kva.example/p", "https://WWW.Example-1.co.uk:8443/p?q=1",
+                "https://%s.example/p" % ("a" * 63))
+        self.assertEqual(brain_web._domains(urls),
+                         ("xn--bcher-kva.example", "www.example-1.co.uk", "a" * 63 + ".example"))
+        out = brain_web.make_searcher(Factory(Adapter(result=found(*urls))))("hava durumu istanbul")
+        self.assertEqual(out.urls, urls)
+
+
+class RoundTripTests(unittest.TestCase):
+    def test_real_adapter_argv_is_websearch_only_and_timeout_60(self):  # F2 (N8 stronger)
+        calls = []
+
+        def run_process(adapter, task, command, *rest):
+            calls.append((list(command), adapter.timeout_seconds))
+            return 1, "", "boom"
+
+        cls = intent.ClaudeResearchAdapter
+        with mock.patch.object(cls, "availability", lambda self: SimpleNamespace(available=True)), \
+                mock.patch.object(cls, "billing_route", lambda self: (BillingClass.SUBSCRIPTION_INCLUDED, "test")), \
+                mock.patch.object(cls, "_argv0", lambda self: "claude"), \
+                mock.patch.object(cls, "_run_process", run_process):
+            out = brain_web.make_searcher()("hava durumu istanbul")  # the default factory: the real adapter
+        self.assertIsInstance(out, brain_web.Refused)
+        self.assertEqual(len(calls), 1)
+        argv, timeout = calls[0]
+        self.assertEqual(timeout, 60)
+        self.assertEqual(argv[argv.index("--tools") + 1], "WebSearch")
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], "WebSearch")
+        self.assertNotIn("WebFetch", " ".join(argv))
+
+    def test_fake_success_round_trip_answer_urls_domains(self):  # F3
+        urls = ("https://news.example.com/a?id=7", "https://Docs.Example.org/p")
+        adapter = Adapter(result=found(*urls, answer="İstanbul'da hava 12 derece."))
+        out = brain_web.make_searcher(Factory(adapter))("hava durumu istanbul")
+        self.assertEqual(out, brain_web.Ok("İstanbul'da hava 12 derece.", urls,
+                                           ("news.example.com", "docs.example.org")))
+        text, seen = record_of(searcher_of(out))
+        self.assertEqual(text, bt.WEB_LABEL + out.answer + "\nSources:\n" + "\n".join(urls))
+        self.assertEqual([r[:4] for r in seen], [("web_search", "ok", "", ",".join(out.domains))])
+        self.assertEqual(adapter.completes, 1)
 
 
 if __name__ == "__main__":
