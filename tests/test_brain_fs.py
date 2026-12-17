@@ -150,6 +150,41 @@ class RefusedNameTests(RootCase):
             self.assertIn(need, names)
 
 
+class ConveyorStateTests(RootCase):
+    # BRAINBUDGET1: the conveyor's MB-sized machine state is refused; its prose and code stay readable.
+    STATE = ["build/conveyor/status.json", "build/conveyor/backlog.json", "build/conveyor/events.jsonl"]
+    PROSE = ["build/conveyor/prompts/x.md", "build/conveyor/notes/LANE_RULES.md", "build/pano/story.json",
+             "scripts/conveyor.py"]
+
+    def setUp(self):
+        super().setUp()
+        for rel in self.STATE + self.PROSE:
+            self.write(rel, b"hello conveyor\n")
+
+    def test_conveyor_state_json_refused(self):
+        places = [*self.STATE, *("docs/" + p for p in self.STATE),
+                  *(".claude/worktrees/w1/" + p for p in self.STATE),
+                  "BUILD/Conveyor/Status.JSON", "build/CONVEYOR/backlog.Json", "Build/conveyor/EVENTS.JSONL",
+                  "build/conveyor/lanes.json"]
+        for place in places:
+            for call in calls(self.fs):
+                with self.subTest(place=place, call=call):
+                    self.assertRefused(call(place), "refused_name")
+        names = [e.name for e in self.fs.list_dir("build/conveyor").entries]
+        self.assertEqual(sorted(names), ["notes", "prompts"])
+        found = {m.path for m in self.fs.search("hello conveyor").matches}
+        self.assertEqual(found, set(self.PROSE))
+
+    def test_conveyor_markdown_and_pano_still_readable(self):
+        for rel in self.PROSE:
+            with self.subTest(rel=rel):
+                got = self.fs.read_file(rel)
+                self.assertIsInstance(got, brain_fs.FileText, got)
+                self.assertEqual(got.text, "hello conveyor\n")
+        names = [e.name for e in self.fs.list_dir("build/conveyor/notes").entries]
+        self.assertEqual(names, ["LANE_RULES.md"])
+
+
 # Negative 2: refused from the raw text alone, before any realpath / stat port call.
 NO_RESOLVE_FORMS = ["DATA~1", "ENV~1", "docs/GITHUB~1", "x:stream", "x::$DATA", "a.", "a ", " a",
                     "docs/notes.md.", "CON", "con.txt", "NUL.png", "COM\u00b9", "lpt9", "a/b\\c",

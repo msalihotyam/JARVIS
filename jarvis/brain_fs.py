@@ -75,6 +75,8 @@ REFUSED_NAMES = (
     (".netrc",),
     (".pypirc",),
     ("talk", "state"),
+    ("build", "conveyor", "*.json"),  # conveyor machine state (MB-sized); its .md prompts and notes stay readable
+    ("build", "conveyor", "*.jsonl"),
 )
 
 MAX_PATH_CHARS = 1024

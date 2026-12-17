@@ -163,7 +163,7 @@ class ConfigTest(Base):
         which.assert_called_once_with("claude")
         self.assertEqual(config, bs.BrainConfig(command=self.cli, root=str(self.repo), model="claude-fable-5-2",
                                                 tool_server_command=sys.executable, effort="high",
-                                                resumable=False))
+                                                resumable=False, max_budget_usd=2.0))
         self.assertIs(type(bs.build(config)), bs.BrainCommand)
 
     def test_brain_root_falls_back_to_root(self):
@@ -199,6 +199,23 @@ class ConfigTest(Base):
         for shim in ("claude.cmd", "claude.CMD", "claude.Bat", "claude.bat"):
             with self.subTest(shim=shim), mock.patch.object(br.shutil, "which", return_value=str(self.tmp / shim)):
                 self.assertEqual(br.production_config({}, str(self.tmp)), bs.Refused("unavailable"))
+
+
+class BudgetTest(Base):
+    def test_runtime_budget_is_two_usd(self):
+        # BRAINBUDGET1: the argv brain_runtime actually runs carries the 2 USD cap; turns stay 8.
+        self.assertEqual(br.MAX_BUDGET_USD, 2.0)
+        self.port().ask(PACKET)
+        (argv, _), = self.calls
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "2.0000")
+        self.assertEqual(argv[argv.index("--max-turns") + 1], "8")
+
+    def test_session_default_budget_unchanged(self):
+        default = bs.BrainConfig(command=self.cli, root=str(self.repo), model=br.MODEL,
+                                 tool_server_command=sys.executable)
+        self.assertEqual((default.max_budget_usd, default.max_turns), (1.0, 8))
+        argv = bs.build(default).argv
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "1.0000")
 
 
 class AskTest(Base):

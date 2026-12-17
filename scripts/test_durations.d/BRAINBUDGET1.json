@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_runtime.BudgetTest": 1.0,
+    "tests.test_brain_fs.ConveyorStateTests": 1.0
+  }
+}

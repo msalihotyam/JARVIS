@@ -26,6 +26,7 @@ from jarvis import (brain_honey, brain_port, brain_record, brain_session, brain_
 
 MODEL = "claude-fable-5-2"
 EFFORT = "high"
+MAX_BUDGET_USD = 2.0  # BRAINBUDGET1: 1.0 stopped every turn (error_max_budget_usd at turns 8-9)
 CLI = "claude"
 RECORDS = ("talk", "state", "brain_records")  # under the service root
 CONTEXT_LIMIT_CHARS = 150_000
@@ -63,6 +64,7 @@ def production_config(settings, root):
     config = brain_session.BrainConfig(
         command=command, root=root, model=MODEL,
         tool_server_command=sys.executable, effort=EFFORT, resumable=False,
+        max_budget_usd=MAX_BUDGET_USD,
     )
     return _with_brain_root(config, settings)
 
