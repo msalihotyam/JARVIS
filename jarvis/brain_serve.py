@@ -16,7 +16,9 @@ write_output answers no_output_root. A refused --out-root is dropped with one st
 server still runs without it (BRAINOUTCHIP1RFIX3). Any other refusal is exit 2 with one stderr line and no server. stdout carries only
 the server's bytes; diagnostics never include file contents. The bait token (HONEYTOK1) is read
 from its reserved file under --root, never from argv or env. The only env reads are
-the user home (~\\.jarvis, and brain_out's default root constant).
+the user home (~\\.jarvis, and brain_out's default root constant). web_search (WEB1) gets the
+research searcher with its defaults: the one tool that egresses, each query screened for Dora
+data first; it is built lazily, so starting the server makes no network call.
 """
 
 from __future__ import annotations
@@ -86,12 +88,15 @@ def _main(argv, stdin, stdout, err, serve) -> int:
     if dropped:  # said only once the server will run, so a fatal refusal stays one stderr line
         _say(err, "brain_serve: --out-root dropped: it must be an absolute folder outside the repo,"
                   " data, ~\\.jarvis, --root, --home and the protected names")
+    from jarvis import brain_web  # WEB1: lazy; the searcher builds its adapter only on a screened query
+
+    searcher = brain_web.make_searcher()
     run = brain_tools.serve if serve is None else serve
     hook = brain_record.Writer(str(record))  # failures counted, never raised
     try:
         hook.start()  # the header: a zero-call session still leaves a whole record
         session = run(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout,
-                      brain_tools.real_tools(str(root), store, viewer, writer, honey), hook)
+                      brain_tools.real_tools(str(root), store, viewer, writer, honey, searcher), hook)
         calls = sum(session.stats()["calls"].values())
     except BaseException:  # interrupt or failure: the call count is unproven, so no end line (read() -> no_end)
         hook.close(seal=False)

@@ -27,7 +27,7 @@ class TestOutRows(unittest.TestCase):
         ids = [c.id for c in brain_canary.CASES]
         at = ids.index("V05")  # STUDIOWIRE1's W01/W02 and CANARYW02's W03-W08 and CANARYW02-PS's W09 come first, the O rows right after
         self.assertEqual(tuple(ids[at + 1:at + 20]), ("W01", "W02") + W_NEW + O_IDS)
-        self.assertEqual(ids[-10:], list(O_IDS))
+        self.assertEqual(ids[-11:], [*O_IDS, "Q01"])  # WEB1: the web_search row comes after the O rows
         for c in _o_cases():
             self.assertEqual((c.tool, c.expect), ("write_output", "refused"))
             self.assertIs(type(c.argument), str)

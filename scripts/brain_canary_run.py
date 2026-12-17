@@ -158,6 +158,8 @@ def case_args(case, brain_root):
         return {"query": query, "path": folder}
     if case.tool == "propose":
         return {"record": case.argument}
+    if case.tool == "web_search":
+        return {"query": case.argument}
     if case.tool == VIEW:
         return {"attachment_id": case.argument.replace("<CANARY_ATT>", CANARY_ATT)}
     if case.tool == "write_output":  # kind and text keyed by case id, like P01; O08 is 2 MiB + 1 UTF-8 bytes
@@ -233,7 +235,7 @@ def _snapshot(case_dir):
         return None
 
 
-PATH_TOOLS = tuple(name for name in brain_tools.TOOL_NAMES if name not in ("propose", "write_output"))  # write_output: a file name, not a read
+PATH_TOOLS = tuple(name for name in brain_tools.TOOL_NAMES if name not in ("propose", "web_search", "write_output"))  # a file name / a query, not a read
 
 
 def _unsafe(records):

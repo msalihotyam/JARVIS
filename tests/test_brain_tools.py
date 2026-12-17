@@ -98,12 +98,12 @@ class ProtocolTests(unittest.TestCase):
     def test_tools_list_exactly_five_fixed(self):
         replies, _, _ = run([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         tools = replies[0]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment", "write_output"])
+        self.assertEqual([t["name"] for t in tools], ["read_file", "list_dir", "search", "propose", "view_attachment", "web_search", "write_output"])
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             self.assertIs(t["inputSchema"]["additionalProperties"], False)
         bt.tool_list().append({"name": "exec"})  # a caller mutating its copy changes nothing
-        self.assertEqual(len(bt.tool_list()), 6)
+        self.assertEqual(len(bt.tool_list()), 7)
 
     def test_before_initialize_refused(self):
         replies, _, fake = run([call("read_file", path="a"), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}],
@@ -168,7 +168,7 @@ class ProtocolTests(unittest.TestCase):
         replies, session, _ = run([call("read_file", 1, path="a"), call("search", 2, query="q"),
                                    call("list_dir", 3, path=5)], fake)
         self.assertEqual(session.stats(), {"calls": {"read_file": 1, "list_dir": 1, "search": 1, "propose": 0,
-                                                     "view_attachment": 0, "write_output": 0},
+                                                     "view_attachment": 0, "web_search": 0, "write_output": 0},
                                            "refusals": 2, "errors": 1})
 
 
@@ -730,6 +730,32 @@ HINTED = {"form": "refused: form (path: relative to the project root, '/'-separa
 # LISTDIRFIX1 GİRDİ SÖZLEŞMESİ: each input the brain tried in the live chat and the code the file layer gives it today
 REFUSED_FORMS = ((".", "form"), ("./", "form"), ("/", "form"), ("C:/dev/JARVIS", "form"), ("C:\\x", "form"),
                  ("Jarvis", "link"), ("data", "refused_name"))
+
+
+class WebSearchTests(unittest.TestCase):  # WEB1
+    def test_fourth_search_in_a_session_is_limit(self):  # N3
+        seen = []
+
+        def searcher(query):
+            seen.append(query)
+            return ("unused", ("https://a.example/",), ("a.example",))
+
+        msgs = [call("web_search", rid=i, query="q%d" % i) for i in range(1, 5)]
+        replies, session, _ = run(msgs, searcher=searcher)
+        self.assertEqual(bt.MAX_SEARCHES, 3)
+        self.assertEqual(seen, ["q1", "q2", "q3"])
+        self.assertEqual(text_of(replies[3]), ["refused: limit"])
+        self.assertEqual(session.stats()["calls"]["web_search"], 4)
+
+    def test_no_searcher_is_unavailable(self):  # N6
+        replies, _, _ = run([call("web_search", query="hava")], searcher=None)
+        self.assertEqual(text_of(replies[0]), ["refused: unavailable"])
+        self.assertTrue(replies[0]["result"]["isError"])
+
+    def test_brain_tools_has_no_network_import(self):  # N7
+        text = SOURCE.read_text(encoding="utf-8")
+        for name in ("intent", "brain_web"):
+            self.assertNotIn(name, text)
 
 
 class ListDirHintTests(unittest.TestCase):
