@@ -1,0 +1,113 @@
+"""DAYSUM1: pure day summary formatter (AC9). Injected clock only; no I/O."""
+
+import ast
+import pathlib
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from jarvis import day_summary
+from jarvis.day_summary import EMPTY, REFUSED, summarize
+
+TR = timezone(timedelta(hours=3))
+NOW = datetime(2026, 12, 17, 12, 0, tzinfo=TR)
+
+
+def ms(dt):
+    return int(dt.timestamp() * 1000)
+
+
+def local(h, m=0, day=17):
+    return ms(datetime(2026, 12, day, h, m, tzinfo=TR))
+
+
+class DaySummaryTests(unittest.TestCase):
+    def test_empty_day_fixed_line(self):
+        self.assertEqual(summarize([], NOW), "Bugün kayıtlı iş yok.")
+        self.assertEqual(summarize([("dün", "done", local(10, day=16), local(11, day=16))], NOW), EMPTY)
+
+    def test_unknown_outcome_never_done(self):
+        text = summarize([("A", "unknown_outcome", local(9), local(10)), ("B", "done", local(8), local(9))], NOW)
+        self.assertEqual(text, "Bugün 2 iş: 1 bitti, 1 sonucu bilinmiyor\n• B — bitti\n• A — sonucu bilinmiyor")
+        self.assertEqual(summarize([("A", "unknown_outcome", local(9), None)], NOW).splitlines()[1], "• A — sonucu bilinmiyor")
+        # ended None means still running: a done claim without an end time is not shown as done
+        self.assertEqual(summarize([("C", "done", local(9), None)], NOW).splitlines()[1], "• C — sürüyor")
+
+    def test_state_map(self):
+        rows = [(s, s, local(1, i), local(2)) for i, s in enumerate(("done", "failed", "stopped", "running", "x"))]
+        rows.append(("n", None, local(3), local(4)))
+        lines = summarize(rows, NOW).splitlines()
+        self.assertEqual(lines[0], "Bugün 6 iş: 1 bitti, 1 olmadı, 1 durduruldu, 1 sürüyor, 2 durumu belirsiz")
+        self.assertEqual(lines[1:], ["• done — bitti", "• failed — olmadı", "• stopped — durduruldu",
+                                     "• running — sürüyor", "• x — durumu belirsiz", "• n — durumu belirsiz"])
+
+    def test_local_day_window_edges(self):
+        rows = [("dün", "done", local(23, 59, day=16), local(23, 59, day=16)),
+                ("gece", "done", local(0, 0), local(0, 1)),
+                ("yarın", "done", local(0, 0, day=18), None)]
+        self.assertEqual(summarize(rows, NOW), "Bugün 1 iş: 1 bitti\n• gece — bitti")
+        self.assertEqual(summarize(rows, datetime(2026, 12, 17, 0, 0, tzinfo=TR)), "Bugün 1 iş: 1 bitti\n• gece — bitti")
+        self.assertEqual(summarize(rows, datetime(2026, 12, 17, 23, 59, 59, 999000, tzinfo=TR)).count("•"), 1)
+
+    def test_utc_midnight_row_counted_by_local_day(self):
+        # 17 Dec 01:30 local is 16 Dec 22:30 UTC: counted for the local 17th, also when now is given in UTC
+        row = ("erken", "failed", local(1, 30), local(2))
+        self.assertEqual(datetime.fromtimestamp(row[2] / 1000, timezone.utc).day, 16)
+        self.assertEqual(summarize([row], NOW.astimezone(timezone.utc)), "Bugün 1 iş: 1 olmadı\n• erken — olmadı")
+        self.assertEqual(summarize([row], datetime(2026, 12, 16, 22, 0, tzinfo=timezone.utc)).count("•"), 1)  # local 17th 01:00
+        self.assertEqual(summarize([row], datetime(2026, 12, 16, 20, 59, tzinfo=timezone.utc)), EMPTY)  # local 16th 23:59
+        self.assertEqual(summarize([row], NOW, offset_minutes=0), EMPTY)
+
+    def test_more_than_20_jobs_clipped(self):
+        rows = [(f"iş {i:02d}", "done", local(1, i), local(2)) for i in range(23)]
+        lines = summarize(rows, NOW).splitlines()
+        self.assertEqual(lines[0], "Bugün 23 iş: 23 bitti")
+        self.assertEqual(len(lines), 1 + 20 + 1)
+        self.assertEqual(lines[1], "• iş 00 — bitti")
+        self.assertEqual(lines[20], "• iş 19 — bitti")
+        self.assertEqual(lines[-1], "… ve 3 iş daha")
+        self.assertEqual(len(summarize(rows[:20], NOW).splitlines()), 21)
+
+    def test_title_clipped_and_control_chars_removed(self):
+        rows = [("a\x00b\nc‮d\x1b" + "x" * 200, "done", local(5), local(6)), ("\x07\t", "done", local(6), local(7))]
+        lines = summarize(rows, NOW).splitlines()
+        self.assertEqual(len(lines), 3)
+        title = lines[1][len("• "):-len(" — bitti")]
+        self.assertEqual(len(title), 80)
+        self.assertTrue(title.startswith("ab cd" + "x"))
+        self.assertFalse(any(ord(c) < 32 or c == "‮" for c in lines[1]))
+        self.assertEqual(lines[2], "• (başlıksız) — bitti")
+
+    def test_bad_input_refused_never_raises(self):
+        self.assertEqual(summarize([], datetime(2026, 12, 17, 12)), REFUSED)
+        self.assertEqual(summarize([], "now"), REFUSED)
+        self.assertEqual(summarize([], NOW, offset_minutes=True), REFUSED)
+        self.assertEqual(summarize([], NOW, offset_minutes=15 * 60), REFUSED)
+        self.assertEqual(summarize(None, NOW), REFUSED)
+
+        def boom():
+            yield ("ok", "done", local(5), local(6))
+            raise RuntimeError("x")
+
+        self.assertEqual(summarize(boom(), NOW), REFUSED)
+        bad = [("a",), ("b", "done", "5", None), ("c", "done", local(5), "6"), ("d", "done", True, None), None,
+               ["e", "done", local(5), local(6)]]
+        self.assertEqual(summarize(bad, NOW), "Bugün 1 iş: 1 bitti\n• e — bitti")
+
+    def test_no_forbidden_imports(self):
+        tree = ast.parse(pathlib.Path(day_summary.__file__).read_text(encoding="utf-8"))
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.add(node.module or "")
+                names.update(f"{node.module}.{a.name}" for a in node.names)
+        for name in names:
+            parts = name.split(".")
+            self.assertFalse({"telegram_out", "talk_tg_out", "app"} & set(parts), name)
+            self.assertFalse(name.startswith("jarvis.face") or "face" in parts, name)
+        self.assertTrue(names <= {"unicodedata", "datetime", "datetime.datetime"}, sorted(names))
+
+
+if __name__ == "__main__":
+    unittest.main()
