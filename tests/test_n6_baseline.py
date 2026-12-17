@@ -172,6 +172,16 @@ class NegativeTests(Fixture):
         self.assertEqual(doc["excluded"], {"fix_lane": 3, "int_lane": 3})
         self.assertEqual(sum(g["n"] for g in doc["groups"].values()), 1)
 
+    def test_neg_n6_run_slice_is_excluded_from_the_baseline(self):
+        self.ledger(lane("A1", 10), lane("A2", 10))
+        t = datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)
+        n6_kpi.record_limited(self.kpi, n6_kpi.LimitedEvent("A2", "run1", t, t, "PASS", "0123abcd"))
+        before = self.kpi.read_bytes()
+        doc = self.doc()
+        self.assertEqual(doc["excluded"], {"n6_run": 1})  # N6 is never measured against itself
+        self.assertEqual(doc["groups"]["code/claude"]["n"], 1)
+        self.assertEqual(self.kpi.read_bytes(), before)  # read-only
+
     def test_refuses_to_write_under_conveyor_or_acceptance(self):
         self.standard()
         other = tempfile.TemporaryDirectory()  # another checkout, outside --root

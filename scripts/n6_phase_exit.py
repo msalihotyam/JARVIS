@@ -22,12 +22,13 @@ import sqlite3
 import statistics
 import sys
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
-from jarvis.n6_kpi import KpiRow, limited_events, rows as read_rows  # noqa: E402
+from jarvis.n6_kpi import KpiRow, SliceEnd, limited_events, rows as read_rows, slice_ends  # noqa: E402
 
 PASS, NOT_YET, FAIL = "PASS", "NOT_YET", "FAIL"
 MIN_SLICES = 10
@@ -39,8 +40,8 @@ E8 = (  # key, line, better, the formula printed as evidence
     ("a", "E8a_PASS_RATE", "higher", "accepted/n vs baseline pass_rate"),
     ("b", "E8b_POST_ACCEPT", "lower", "defects/accepted vs post_accept_failures/kpi_rows_measured"),
     ("c", "E8c_INTERVENTIONS", "lower", "interventions/n vs interventions/interventions_n"),
-    ("d", "E8d_QUOTA", "lower", "quota/accepted vs quota_per_accepted"),
-    ("e", "E8e_FINISH", "lower", "median finish_seconds vs 1.10 x finish_seconds_median"),
+    ("d", "E8d_QUOTA", "lower", "slice_end tokens/accepted vs quota_per_accepted"),
+    ("e", "E8e_FINISH", "lower", "median slice_end ended_at-started_at vs 1.10 x finish_seconds_median"),
 )
 
 
@@ -125,14 +126,38 @@ def baseline_rates(group: dict[str, Any] | None) -> tuple[dict[str, float | None
     return rates, ""
 
 
-def n6_rates(side: list[KpiRow]) -> dict[str, float]:
+def end_gaps(counted: list[str], ends: dict[str, SliceEnd]) -> dict[str, list[str]]:
+    """N6EXIT2 (G1a): why a counted slice's n6_slice_end cannot give E8d/E8e; empty -> readable.
+    Every counted slice needs its reading (stricter than accepted-only: never a false PASS)."""
+    found = [ends[s] for s in counted if s in ends]
+
+    def named(label: str, bad: list[str]) -> list[str]:
+        return [f"{label}: {' '.join(bad)}"] if bad else []
+    absent = named("missing slice_end", [s for s in counted if s not in ends])
+    timed = [e for e in found if e.started_at is not None and e.ended_at is not None]
+    return {"d": absent + named("missing tokens", [e.slice_id for e in found if e.tokens is None]),
+            "e": absent + named("missing started_at", [e.slice_id for e in found if e.started_at is None])
+            + named("missing ended_at", [e.slice_id for e in found if e.ended_at is None])
+            + named("ended_at before started_at",
+                    [e.slice_id for e in timed if cast(float, e.ended_at) < cast(float, e.started_at)])}
+
+
+def n6_rates(side: list[KpiRow], ends: dict[str, SliceEnd]) -> dict[str, float]:
+    """E8a-c from the live kpi rows; E8d/E8e from n6_slice_end (tokens, wall time), so a shadow
+    row's zero quota or finish is never read. d/e are left out unless every reading is present."""
     accepted = [r for r in side if r.passed]
     per_accepted = (lambda total: total / len(accepted)) if accepted else (lambda total: math.inf)
-    return {"a": len(accepted) / len(side),
-            "b": per_accepted(sum(r.post_accept_defects for r in accepted)),
-            "c": sum(r.salih_interventions for r in side) / len(side),
-            "d": per_accepted(sum(r.quota_tokens for r in accepted)),
-            "e": statistics.median(r.finish_seconds for r in side)}
+    rates = {"a": len(accepted) / len(side),
+             "b": per_accepted(sum(r.post_accept_defects for r in accepted)),
+             "c": sum(r.salih_interventions for r in side) / len(side)}
+    mine = [ends[r.slice_id] for r in side if r.slice_id in ends]
+    tokens = [e.tokens for e in mine if e.tokens is not None and e.slice_id in {r.slice_id for r in accepted}]
+    walls = [e.ended_at - e.started_at for e in mine if e.started_at is not None and e.ended_at is not None]
+    if len(mine) == len(side) and len(tokens) == len(accepted):
+        rates["d"] = per_accepted(sum(tokens))
+    if len(mine) == len(side) and len(walls) == len(side):
+        rates["e"] = statistics.median(walls)
+    return rates
 
 
 def tiers(path: Path) -> dict[str, object]:
@@ -224,6 +249,10 @@ def evaluate(root: Path, db: Path, baseline: Path, group: str, backlog: Path,
     try:  # absent db: no readings; sqlite3.connect would create it
         events = limited_events(db) if db.is_file() else ()
         n6 = list(read_rows(db, source="n6")) if db.is_file() else []
+        ends: dict[str, SliceEnd] = {}
+        if db.is_file():
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+                ends = {e.slice_id: e for e in slice_ends(connection)}
     except (sqlite3.Error, ValueError) as error:  # KpiError is a ValueError
         raise Refused(f"unreadable kpi db {db}: {error}") from error
     ids = sorted({e.slice_id for e in events})
@@ -237,25 +266,35 @@ def evaluate(root: Path, db: Path, baseline: Path, group: str, backlog: Path,
     missing = (["no counted N6 slice"] if not counted else []) + (
         [f"no live n6 kpi row for {' '.join(gaps)}"] if gaps else [])
     rates, why = baseline_rates(base)
-    ours = n6_rates([live[s] for s in counted]) if not missing else {}
+    ours = n6_rates([live[s] for s in counted], ends) if not missing else {}
+    holes = end_gaps(counted, ends) if not missing else {}
     for key, name, better, formula in E8:
         theirs = rates.get(key)
-        if missing or why or theirs is None:
+        mine = ours.get(key)
+        if missing or why or theirs is None or holes.get(key) or mine is None:
             reasons = missing + ([why] if why else []) + (
-                [f"baseline {group} reading missing"] if not why and theirs is None else [])
+                [f"baseline {group} reading missing"] if not why and theirs is None else []) + (
+                holes.get(key) or ([] if missing or mine is not None else ["n6 reading missing"]))
             lines.append((name, NOT_YET, f"{formula}: {'; '.join(reasons)}"))
             continue
-        mine = ours[key]
         ok = math.isfinite(mine) and (mine >= theirs if better == "higher" else mine <= theirs)
         lines.append((name, PASS if ok else NOT_YET,
                       f"{formula}: n6 {mine:.4g} vs baseline {group} {theirs:.4g}"
                       f" ({better} is better, n={len(counted)})"))
-    # Any n6 row of any origin: one false PASS or one incident fails the phase.
-    for name, bad in (("FALSE_PASS", [r.slice_id for r in n6 if r.passed and r.post_accept_defects > 0]),
-                      ("SECURITY", [r.slice_id for r in n6 if r.security_incidents > 0])):
+    # G3 ruling: one false PASS on a limited slice (any tier) fails the phase; a shadow-only
+    # false PASS is listed, never counted or hidden. One incident on any n6 row fails the phase.
+    limited = set(ids)
+    false_pass = [r.slice_id for r in n6 if r.passed and r.post_accept_defects > 0]
+    counted_fp = [s for s in false_pass if s in limited]
+    shadow = [s for s in false_pass if s not in limited]
+    incidents = [r.slice_id for r in n6 if r.security_incidents > 0]
+    for name, bad, text in (
+            ("FALSE_PASS", counted_fp, f"{len(counted_fp)} over {len(limited)} limited slices:"
+             f" {' '.join(counted_fp) or 'none'}; shadow-only rows not in the limited window:"
+             f" {' '.join(shadow) or 'none'}"),
+            ("SECURITY", incidents, f"{len(incidents)} over {len(n6)} n6 rows: {' '.join(incidents) or 'none'}")):
         status = FAIL if bad else NOT_YET if missing else PASS
-        lines.append((name, status, f"{len(bad)} over {len(n6)} n6 rows: {' '.join(bad) or 'none'}"
-                      + (f"; {'; '.join(missing)}" if missing and not bad else "")))
+        lines.append((name, status, text + (f"; {'; '.join(missing)}" if missing and not bad else "")))
     lines.append(("TWO_MANAGER", *two_manager(ci_record)))
     lines.append(("FALLBACK_DRILL", *drill(drill_receipt, root)))
     return lines

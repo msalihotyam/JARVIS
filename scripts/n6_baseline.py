@@ -42,7 +42,8 @@ WRITERS = ("claude", "codex")
 GOOD = frozenset({"PASS", "COMPLETE", "DONE", "GREEN", "OK"})  # = scripts/conveyor.py GOOD
 _INT_RE = re.compile(r"(?i)^int(?![a-z])")  # = scripts/conveyor.py INT_RE
 DEFINITIONS = {
-    "slice": "one lane name with a dispatch and a finish event; int, fix and jules lanes excluded",
+    "slice": "one lane name with a dispatch and a finish event; int, fix, jules and N6-run"
+             " (n6_limited_event) lanes excluded",
     "class": "scripts/conveyor.py lane_type: review = CLREV*/CDX*, code = the rest",
     "writer": "codex if a route event has worker codex or a codex_commit event exists, else claude;"
               " a codex lane with neither (non-auto, never committed) is not visible in the ledger",
@@ -134,6 +135,20 @@ def load_kpi(path: Path) -> dict[str, tuple[int, int]]:
     return {str(r[0]): (int(r[1]), int(r[2])) for r in got}  # pyright: ignore[reportAny]
 
 
+def load_limited(path: Path) -> frozenset[str]:
+    """N6EXIT2: slice ids with an n6_limited_event (N6 ran them), opened read-only; the baseline
+    never measures N6 against itself. No table -> empty."""
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                           " AND name = 'n6_limited_event'").fetchone() is None:
+                return frozenset()
+            got = con.execute("SELECT DISTINCT slice_id FROM n6_limited_event").fetchall()
+    except sqlite3.Error as error:
+        raise BaselineError(f"{path}: unreadable kpi database: {error}") from error
+    return frozenset(str(r[0]) for r in got)  # pyright: ignore[reportAny]
+
+
 def _lanes(events: list[dict[str, object]]) -> dict[str, _Lane]:
     lanes: dict[str, _Lane] = {}
     for event in events:
@@ -185,8 +200,10 @@ def _group(members: list[tuple[str, _Lane]], kpi: dict[str, tuple[int, int]]) ->
 
 
 def compute(events: list[dict[str, object]], kpi: dict[str, tuple[int, int]],
-            since: datetime | None = None, until: datetime | None = None) -> dict[str, object]:
-    """The baseline document (no sources): groups per class/writer, exclusions and window."""
+            since: datetime | None = None, until: datetime | None = None,
+            limited: frozenset[str] = frozenset()) -> dict[str, object]:
+    """The baseline document (no sources): groups per class/writer, exclusions and window.
+    ``limited``: lane names N6 ran (n6_limited_event), excluded as n6_run."""
     excluded: Counter[str] = Counter()
     members: dict[str, list[tuple[str, _Lane]]] = {f"{c}/{w}": [] for c in CLASSES for w in WRITERS}
     for name, lane in sorted(_lanes(events).items()):
@@ -195,6 +212,8 @@ def compute(events: list[dict[str, object]], kpi: dict[str, tuple[int, int]],
             excluded["no_dispatch"] += 1
         elif (since and lane.start < since) or (until and lane.start >= until):
             excluded["outside_window"] += 1
+        elif name in limited:
+            excluded["n6_run"] += 1
         elif cls not in CLASSES:
             excluded[f"{cls}_lane"] += 1
         elif lane.jules:
@@ -289,7 +308,8 @@ def build(events_path: Path, kpi_path: Path, root: Path, since: datetime | None 
     events = read_events(_not_operator(events_path, root))
     present = kpi_target.is_file()  # sqlite would otherwise create an empty file
     kpi = load_kpi(kpi_target) if present else {}
-    doc = compute(events, kpi, since, until)
+    limited = load_limited(kpi_target) if present else frozenset[str]()
+    doc = compute(events, kpi, since, until, limited)
     doc["sources"] = {
         "events": {"path": str(events_path.resolve()), "lines": len(events),
                    "sha256": _sha(events_path.read_bytes())},

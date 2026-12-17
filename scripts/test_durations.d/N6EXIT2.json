@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_phase_exit.PhaseExitTests": 4.0,
+  "tests.test_n6_baseline.NegativeTests": 1.0
+ }
+}

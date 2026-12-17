@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ GROUP = {"n": 20, "accepted": 10, "small_sample": False, "pass_rate": 0.5, "post
          "kpi_rows_measured": 10, "interventions": 10, "interventions_n": 20,
          "quota_per_accepted": 1000.0, "finish_seconds_median": 100.0}
 ROW = n6_kpi.KpiRow("S00", "n6", True, 0, 0, 500, 105.0, 0, T0, "live")
+END = {"started_at": 1000.0, "ended_at": 1105.0, "tokens": 500}  # wall time 105 s (threshold 110)
 TEST_ID = "tests.test_n6_lease.LeaseTests.test_neg_two_managers_exactly_one_wins"
 CI = {"green": True, "accounted": True, "failures": 0, "errors": 0, "skips": [],
       "dispatched": ["tests.test_n6_lease.LeaseTests"], "durations": [[0.1, TEST_ID]]}
@@ -48,13 +50,22 @@ def write_baseline(root, group=None, pinned=None):
         f"{pinned or hashlib.sha256(data).hexdigest()}  baseline.json\n", encoding="ascii")
 
 
-def seed(root, slices=10, rows=None, tier="T1", **row):
+def record_end(root, sid, **fields):
+    with contextlib.closing(sqlite3.connect(n6dir(root) / "kpi.db")) as connection:
+        result = n6_kpi.record_slice_end(connection, slice_id=sid, **fields)
+    assert result.status == "written" and not result.dropped, result  # a bad seed never passes silently
+
+
+def seed(root, slices=10, rows=None, tier="T1", ends=None, end=None, **row):
+    """ends: how many seeded rows also get an n6_slice_end row (default all); end: its overrides."""
     db = n6dir(root) / "kpi.db"
     db.parent.mkdir(parents=True, exist_ok=True)
     for sid in IDS[:slices]:
         n6_kpi.record_limited(db, n6_kpi.LimitedEvent(sid, "run1", T0, T0, "PASS", "0123abcd"))
     for sid in IDS[:slices if rows is None else rows]:
         n6_kpi.record(db, dataclasses.replace(ROW, slice_id=sid, **row))
+    for sid in IDS[:(slices if rows is None else rows) if ends is None else ends]:
+        record_end(root, sid, **{**END, **(end or {})})
     write_json(root / "build" / "conveyor" / "backlog.json",
                {"slices": [{"id": sid, "tier": tier} for sid in IDS]})
 
@@ -167,6 +178,83 @@ class PhaseExitTests(unittest.TestCase):
                 seed(root, slices=1, **seeding)
                 code, text, lines = run(root)
                 self.assertEqual((code, lines["OVERALL"]), (1, "FAIL"), text)
+
+    def test_neg_false_pass_on_a_limited_slice_still_fails_the_phase(self):
+        full(self.root)
+        db = n6dir(self.root) / "kpi.db"
+        n6_kpi.record_limited(db, n6_kpi.LimitedEvent("S10", "run2", T0, T0, "PASS", "0123abcd"))
+        n6_kpi.record(db, dataclasses.replace(ROW, slice_id="S10", post_accept_defects=1, origin="sweep"))
+        write_json(self.root / "build" / "conveyor" / "backlog.json",  # S10 is T2: limited, not T1-counted
+                   {"slices": [{"id": sid, "tier": "T2" if sid == "S10" else "T1"} for sid in IDS]})
+        code, text, lines = run(self.root)
+        self.assertEqual((code, status(lines, "FALSE_PASS"), lines["OVERALL"]), (1, "FAIL", "FAIL"), text)
+        self.assertIn("1 over 11 limited slices: S10;", lines["FALSE_PASS"])
+
+    def test_neg_shadow_only_false_pass_row_is_listed_not_counted(self):
+        full(self.root)
+        n6_kpi.record(n6dir(self.root) / "kpi.db",
+                      dataclasses.replace(ROW, slice_id="S11", post_accept_defects=1, origin="sweep"))
+        code, text, lines = run(self.root)
+        self.assertEqual((code, status(lines, "FALSE_PASS"), lines["OVERALL"]), (0, "PASS", "PASS"), text)
+        self.assertIn("0 over 10 limited slices: none;", lines["FALSE_PASS"])
+        self.assertIn("shadow-only rows not in the limited window: S11", lines["FALSE_PASS"])
+
+    def test_neg_security_incident_on_a_shadow_only_row_still_fails(self):
+        full(self.root)
+        n6_kpi.record(n6dir(self.root) / "kpi.db",
+                      dataclasses.replace(ROW, slice_id="S11", security_incidents=1, origin="sweep"))
+        code, text, lines = run(self.root)
+        self.assertEqual((code, status(lines, "SECURITY"), lines["OVERALL"]), (1, "FAIL", "FAIL"), text)
+        self.assertIn("1 over 11 n6 rows: S11", lines["SECURITY"])
+
+    def test_neg_e8d_counted_slice_with_null_tokens_is_not_yet_never_zero(self):
+        full(self.root, ends=9)
+        record_end(self.root, "S09", started_at=1000.0, ended_at=1105.0)  # tokens NULL
+        code, text, lines = run(self.root)
+        self.assertEqual((code, status(lines, "E8d_QUOTA"), lines["OVERALL"]), (1, "NOT_YET", "NOT_YET"), text)
+        self.assertIn("missing tokens: S09", lines["E8d_QUOTA"])
+        self.assertNotIn("n6 ", lines["E8d_QUOTA"])  # no partial or zero reading is shown
+        self.assertEqual(status(lines, "E8e_FINISH"), "PASS", text)
+
+    def test_neg_e8e_counted_slice_without_slice_end_times_is_not_yet(self):
+        with self.subTest("no slice_end row"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full(root, ends=9)
+            code, text, lines = run(root)
+            self.assertEqual(lines["OVERALL"], "NOT_YET", text)
+            for key in ("E8d_QUOTA", "E8e_FINISH"):
+                self.assertEqual(status(lines, key), "NOT_YET", text)
+                self.assertIn("missing slice_end: S09", lines[key])
+        with self.subTest("NULL started_at and ended_at"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full(root, ends=9)
+            record_end(root, "S09", tokens=500)
+            code, text, lines = run(root)
+            self.assertEqual((status(lines, "E8e_FINISH"), lines["OVERALL"]), ("NOT_YET", "NOT_YET"), text)
+            self.assertIn("missing started_at: S09", lines["E8e_FINISH"])
+            self.assertIn("missing ended_at: S09", lines["E8e_FINISH"])
+            self.assertEqual(status(lines, "E8d_QUOTA"), "PASS", text)
+
+    def test_neg_shadow_row_zero_quota_and_finish_are_not_read_for_e8(self):
+        full(self.root, quota_tokens=0, finish_seconds=0.0, end={"tokens": 5000, "ended_at": 1500.0})
+        code, text, lines = run(self.root)
+        self.assertEqual(lines["OVERALL"], "NOT_YET", text)
+        self.assertEqual(status(lines, "E8d_QUOTA"), "NOT_YET")
+        self.assertIn("n6 5000 vs", lines["E8d_QUOTA"])
+        self.assertEqual(status(lines, "E8e_FINISH"), "NOT_YET")
+        self.assertIn("n6 500 vs", lines["E8e_FINISH"])
+
+    def test_e8e_uses_slice_end_wall_time(self):
+        full(self.root, finish_seconds=999.0)
+        code, text, lines = run(self.root)
+        self.assertEqual((code, status(lines, "E8e_FINISH")), (0, "PASS"), text)
+        self.assertIn("n6 105 vs", lines["E8e_FINISH"])
+        with self.subTest("slow wall time"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full(root, end={"ended_at": 1200.0})
+            code, text, lines = run(root)
+            self.assertEqual((status(lines, "E8e_FINISH"), lines["OVERALL"]), ("NOT_YET", "NOT_YET"), text)
+            self.assertIn("n6 200 vs", lines["E8e_FINISH"])
 
     def test_neg_baseline_hash_mismatch_refuses_and_writes_nothing(self):
         full(self.root)
