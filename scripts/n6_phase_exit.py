@@ -23,12 +23,17 @@ import statistics
 import sys
 from collections.abc import Callable
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
-from jarvis.n6_kpi import KpiRow, SliceEnd, limited_events, rows as read_rows, slice_ends  # noqa: E402
+from jarvis.n6_kpi import KpiRow, LimitedEvent, SliceEnd, slice_ends  # noqa: E402
+
+MAX_DB_BYTES = 64 * 1024 * 1024  # CK09: kpi.db is written by other processes; capped before parsing
+MAX_ROWS = 100_000  # per table read
+_SQLITE = b"SQLite format 3\x00"
 
 PASS, NOT_YET, FAIL = "PASS", "NOT_YET", "FAIL"
 MIN_SLICES = 10
@@ -59,6 +64,70 @@ def _json(path: Path) -> Any:
 def _ascii(text: str) -> str:
     """Input-derived text escaped to ASCII, so no stdout encoding or lone surrogate can crash the print/write."""
     return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _table(connection: sqlite3.Connection, name: str) -> bool:
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                              " AND name = ? COLLATE NOCASE", (name,)).fetchone() is not None
+
+
+def _capped(connection: sqlite3.Connection, sql: str, what: str) -> list[tuple[Any, ...]]:
+    got = cast(list[tuple[Any, ...]], connection.execute(sql + " LIMIT ?", (MAX_ROWS + 1,)).fetchall())
+    if len(got) > MAX_ROWS:
+        raise Refused(f"{what}: more than {MAX_ROWS} rows")
+    return got
+
+
+def read_db(db: Path) -> tuple[list[LimitedEvent], list[KpiRow], dict[str, SliceEnd]]:
+    """N6EXIT2-PSFIX: limited events, n6 rows (with origins) and slice ends from ONE read-only
+    connection in ONE read transaction, so no writer can land between the reads."""
+    if not db.is_file():  # absent db: no readings; sqlite3.connect would create it
+        return [], [], {}
+    try:
+        size = db.stat().st_size
+        if size > MAX_DB_BYTES:
+            raise Refused(f"kpi db {db}: {size} bytes over the {MAX_DB_BYTES} byte cap")
+        if size:
+            with db.open("rb") as handle:
+                if handle.read(len(_SQLITE)) != _SQLITE:
+                    raise Refused(f"kpi db {db}: not an SQLite database")
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            connection.execute("BEGIN")  # one snapshot: the shared lock holds until the rollback
+            try:
+                events = [LimitedEvent(str(r[0]), str(r[1]), datetime.fromisoformat(str(r[2])),
+                                       datetime.fromisoformat(str(r[3])), str(r[4]), str(r[5]))
+                          for r in _capped(connection, "SELECT slice_id, run_id, started_at, ended_at, verdict,"
+                                           " receipt_id FROM n6_limited_event ORDER BY slice_id, run_id",
+                                           "n6_limited_event")] if _table(connection, "n6_limited_event") else []
+                origins = {(str(a), str(b)): str(c) for a, b, c in _capped(
+                    connection, "SELECT slice_id, source, origin FROM n6_kpi_origin WHERE source = 'n6'",
+                    "n6_kpi_origin")} if _table(connection, "n6_kpi_origin") else {}
+                n6 = [KpiRow(str(r[0]), str(r[1]), bool(r[2]), int(r[3]), int(r[4]), int(r[5]), float(r[6]),
+                             int(r[7]), datetime.fromisoformat(str(r[8])),
+                             origins.get((str(r[0]), str(r[1])), "unknown"))
+                      for r in _capped(connection, "SELECT slice_id, source, passed, post_accept_defects,"
+                                       " salih_interventions, quota_tokens, finish_seconds, security_incidents,"
+                                       " recorded_at FROM n6_kpi_row WHERE source = 'n6' ORDER BY slice_id, source",
+                                       "n6_kpi_row")] if _table(connection, "n6_kpi_row") else []
+                ends: dict[str, SliceEnd] = {}
+                if _table(connection, "n6_slice_end"):
+                    count = int(connection.execute("SELECT COUNT(*) FROM n6_slice_end").fetchone()[0])
+                    if count > MAX_ROWS:
+                        raise Refused(f"n6_slice_end: more than {MAX_ROWS} rows")
+                    read = slice_ends(connection)
+                    if len(read) != count:  # its case-sensitive lookup missed a case-varied table
+                        raise Refused(f"n6_slice_end: read {len(read)} of {count} rows")
+                    for end in read:
+                        if end.slice_id in ends:
+                            raise Refused(f"n6_slice_end: duplicate slice_id {end.slice_id}")
+                        ends[end.slice_id] = end
+            finally:
+                connection.rollback()
+    except Refused:
+        raise
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as error:  # KpiError is a ValueError
+        raise Refused(f"unreadable kpi db {db}: {_ascii(str(error))[:200]}") from error
+    return events, n6, ends
 
 
 def _num(value: object, name: str) -> float | None:
@@ -151,7 +220,8 @@ def n6_rates(side: list[KpiRow], ends: dict[str, SliceEnd]) -> dict[str, float]:
              "b": per_accepted(sum(r.post_accept_defects for r in accepted)),
              "c": sum(r.salih_interventions for r in side) / len(side)}
     mine = [ends[r.slice_id] for r in side if r.slice_id in ends]
-    tokens = [e.tokens for e in mine if e.tokens is not None and e.slice_id in {r.slice_id for r in accepted}]
+    accepted_ids = {r.slice_id for r in accepted}
+    tokens = [e.tokens for e in mine if e.tokens is not None and e.slice_id in accepted_ids]
     walls = [e.ended_at - e.started_at for e in mine if e.started_at is not None and e.ended_at is not None]
     if len(mine) == len(side) and len(tokens) == len(accepted):
         rates["d"] = per_accepted(sum(tokens))
@@ -246,15 +316,7 @@ def evaluate(root: Path, db: Path, baseline: Path, group: str, backlog: Path,
         raise Refused(f"{db} is operator data, never opened")
     base = load_baseline(baseline, group)
     tier = tiers(backlog)
-    try:  # absent db: no readings; sqlite3.connect would create it
-        events = limited_events(db) if db.is_file() else ()
-        n6 = list(read_rows(db, source="n6")) if db.is_file() else []
-        ends: dict[str, SliceEnd] = {}
-        if db.is_file():
-            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-                ends = {e.slice_id: e for e in slice_ends(connection)}
-    except (sqlite3.Error, ValueError) as error:  # KpiError is a ValueError
-        raise Refused(f"unreadable kpi db {db}: {error}") from error
+    events, n6, ends = read_db(db)
     ids = sorted({e.slice_id for e in events})
     counted = [s for s in ids if tier.get(s) == "T1"]  # unknown tier is not counted
     other = [s for s in ids if s not in counted]

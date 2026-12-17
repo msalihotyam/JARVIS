@@ -1,5 +1,6 @@
 """N6P2EXIT1: the read-only Phase 2 exit check of dev/n6/N6_KIT.md (negative-first)."""
 
+import ast
 import contextlib
 import dataclasses
 import hashlib
@@ -13,6 +14,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from jarvis import n6_kpi
 
@@ -95,6 +97,45 @@ def snapshot(root):
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
+def assert_single_def(case, cls, name):
+    """Exactly one real ``def`` binds the name in this file's class body; the method is that def."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    body = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls.__name__).body
+    binds = [type(n) for n in body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
+             or isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
+             or isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name]
+    case.assertEqual(binds, [ast.FunctionDef], name)
+    method = cls.__dict__[name]
+    case.assertEqual((method.__qualname__, method.__module__), (f"{cls.__name__}.{name}", __name__))
+    case.assertEqual(Path(method.__code__.co_filename).resolve(), Path(__file__).resolve())
+
+
+def spy(log, on_select=None):
+    """sqlite3.connect wrapped: logs each connect and every statement with in_transaction."""
+    real = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connection = real(*args, **kwargs)
+        log.append(("connect", args, kwargs))
+
+        def trace(sql, c=connection):
+            log.append((id(c), sql.lstrip().upper(), c.in_transaction))
+            if on_select and sql.lstrip().upper().startswith("SELECT"):
+                on_select()
+        connection.set_trace_callback(trace)
+        return connection
+    return mock.patch("sqlite3.connect", connect)
+
+
+def rename(db, *tables):
+    """Case-varied table names (SQLite refuses a case-only rename, so via a temp name)."""
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        for table in tables:
+            connection.execute(f"ALTER TABLE {table} RENAME TO {table}_tmp")
+            connection.execute(f"ALTER TABLE {table}_tmp RENAME TO {table.upper()}")
+
+
 class PhaseExitTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -135,7 +176,111 @@ class PhaseExitTests(unittest.TestCase):
                 self.assertFalse(getattr(method, "__unittest_skip__", False), name)
                 self.assertFalse(getattr(method, "__unittest_expecting_failure__", False), name)
                 self.assertNotIn("SkipTest", inspect.getsource(method).replace("skipTest", "SkipTest"))
-                self.assertEqual(Path(__file__).read_text(encoding="utf-8").count(f"def {name}("), 1)
+                assert_single_def(self, PhaseExitTests, name)
+
+    def test_neg_one_read_only_connection_and_one_transaction(self):
+        # N6EXIT2-PSFIX F1 V3/V4/V7: one ?mode=ro connection, BEGIN first, every read inside it
+        full(self.root)
+        log = []
+        with spy(log):
+            code, text, _ = run(self.root)
+        self.assertEqual(code, 0, text)
+        connects = [entry for entry in log if entry[0] == "connect"]
+        self.assertEqual(len(connects), 1, connects)
+        (_, args, kwargs), = connects
+        self.assertTrue(str(args[0]).startswith("file:") and str(args[0]).endswith("?mode=ro"), args)
+        self.assertIs(kwargs.get("uri"), True)
+        statements = [entry for entry in log if entry[0] != "connect"]
+        self.assertEqual(statements[0][1], "BEGIN")
+        selects = [entry for entry in statements if entry[1].startswith("SELECT")]
+        self.assertTrue(all(in_transaction for _, _, in_transaction in selects), selects)
+        for table in ("N6_LIMITED_EVENT", "N6_KPI_ORIGIN", "N6_KPI_ROW", "FROM N6_SLICE_END ORDER"):
+            self.assertTrue(any(table in entry[1] for entry in selects), table)
+        self.assertFalse([s for s in statements if not s[1].startswith(("BEGIN", "SELECT", "ROLLBACK"))])
+
+    def test_neg_writer_between_the_reads_cannot_commit(self):
+        # F1 V1/V2/V5: an event, row, origin or slice end landing between two reads must not be seen
+        full(self.root)
+        db = n6dir(self.root) / "kpi.db"
+        before = db.read_bytes()
+        writer = sqlite3.connect(db, timeout=0, isolation_level=None)
+        self.addCleanup(writer.close)
+        log, outcomes = [], []
+
+        def write():
+            if sum(1 for entry in log if entry[0] != "connect" and entry[1].startswith("SELECT")) > 1:
+                try:
+                    writer.execute(f"CREATE TABLE probe{len(outcomes)} (x)")
+                    outcomes.append("committed")
+                except sqlite3.OperationalError as error:
+                    outcomes.append(str(error))
+        with spy(log, write):
+            code, text, lines = run(self.root)
+        self.assertEqual((code, lines["OVERALL"]), (0, "PASS"), text)
+        self.assertGreaterEqual(len(outcomes), 5)
+        self.assertEqual(set(outcomes), {"database is locked"})
+        self.assertEqual(db.read_bytes(), before)
+
+    def test_neg_absent_kpi_db_is_not_created(self):
+        # F1 V6
+        full(self.root)
+        db = n6dir(self.root) / "kpi.db"
+        db.unlink()
+        code, text, lines = run(self.root)
+        self.assertEqual((code, lines["OVERALL"]), (1, "NOT_YET"), text)
+        self.assertFalse(db.exists())
+
+    def test_neg_kpi_db_over_the_caps_or_not_sqlite_is_refused(self):
+        # F1 V8 / F5 (CK09): size, per-table rows and the header are checked before any reading
+        full(self.root)
+        record_end(self.root, "S10", **END)
+        record_end(self.root, "S11", **END)  # 12 slice ends, 10 events, 10 rows
+        db = n6dir(self.root) / "kpi.db"
+        for name, value, needle in (("MAX_DB_BYTES", db.stat().st_size - 1, "byte cap"),
+                                    ("MAX_ROWS", 9, "n6_limited_event: more than 9 rows"),
+                                    ("MAX_ROWS", 11, "n6_slice_end: more than 11 rows")):
+            with self.subTest(needle=needle), mock.patch.object(px, name, value):
+                code, text, _ = run(self.root)
+                self.assertEqual(code, 2, text)
+                self.assertIn(needle, text)
+        db.write_bytes(b"not an sqlite file" + bytes(100))
+        code, text, _ = run(self.root)
+        self.assertEqual(code, 2, text)
+        self.assertIn("not an SQLite database", text)
+
+    def test_neg_duplicate_slice_end_is_refused(self):
+        # F9: a slice_end table without its UNIQUE must not let a second row overwrite the first
+        full(self.root)
+        with contextlib.closing(sqlite3.connect(n6dir(self.root) / "kpi.db")) as connection, connection:
+            connection.execute("ALTER TABLE n6_slice_end RENAME TO old_end")
+            connection.execute("CREATE TABLE n6_slice_end AS SELECT * FROM old_end")
+            connection.execute("INSERT INTO n6_slice_end SELECT * FROM old_end WHERE slice_id = 'S00'")
+            connection.execute("DROP TABLE old_end")
+        code, text, _ = run(self.root)
+        self.assertEqual(code, 2, text)
+        self.assertIn("duplicate slice_id S00", text)
+
+    def test_neg_case_varied_table_names_are_read_or_refused(self):
+        # F7: the sqlite_master lookup is NOCASE; n6_kpi.slice_ends is not, so that one fails closed
+        full(self.root)
+        db = n6dir(self.root) / "kpi.db"
+        rename(db, "n6_limited_event", "n6_kpi_origin", "n6_kpi_row")
+        code, text, lines = run(self.root)
+        self.assertEqual((code, lines["OVERALL"]), (0, "PASS"), text)
+        rename(db, "n6_slice_end")
+        code, text, _ = run(self.root)
+        self.assertEqual(code, 2, text)
+        self.assertIn("n6_slice_end: read 0 of 10 rows", text)
+
+    def test_neg_sqlite_error_text_is_ascii_and_truncated(self):
+        # F10
+        full(self.root)
+        with mock.patch.object(px, "slice_ends", side_effect=sqlite3.OperationalError("ğ" * 500)):
+            code, text, _ = run(self.root)
+        self.assertEqual(code, 2, text)
+        self.assertTrue(text.isascii(), text)
+        self.assertIn("\\u011f", text)
+        self.assertLess(text.count("\\u011f"), 40)  # 200 escaped characters, not 500 escapes
 
     def test_neg_nine_slices_is_not_yet(self):
         full(self.root, slices=9)

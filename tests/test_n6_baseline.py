@@ -1,5 +1,6 @@
 """N6BASE1: E8 conveyor baseline per lane class and writer, recomputed read-only."""
 
+import ast
 import contextlib
 import hashlib
 import importlib.util
@@ -7,6 +8,7 @@ import inspect
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -38,6 +40,41 @@ def lane(name, minutes, status="PASS", route="slice model", start=0, salih=0, co
         end = t + timedelta(minutes=minutes)
         out.append({"event": "finish", "lane": name, "ts": end.isoformat(), "status": status})
     return out
+
+
+def assert_single_def(case, cls, name):
+    """Exactly one real ``def`` binds the name in this file's class body; the method is that def."""
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    body = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls.__name__).body
+    binds = [type(n) for n in body
+             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
+             or isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets)
+             or isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == name]
+    case.assertEqual(binds, [ast.FunctionDef], name)
+    method = cls.__dict__[name]
+    case.assertEqual((method.__qualname__, method.__module__), (f"{cls.__name__}.{name}", __name__))
+    case.assertEqual(Path(method.__code__.co_filename).resolve(), Path(__file__).resolve())
+
+
+def spy(log):
+    """sqlite3.connect wrapped: logs each connect and every statement with in_transaction."""
+    real = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        connection = real(*args, **kwargs)
+        log.append(("connect", args, kwargs))
+        connection.set_trace_callback(lambda sql, c=connection: log.append(
+            (id(c), sql.lstrip().upper(), c.in_transaction)))
+        return connection
+    return mock.patch("sqlite3.connect", connect)
+
+
+def rename(db, *tables):
+    """Case-varied table names (SQLite refuses a case-only rename, so via a temp name)."""
+    with contextlib.closing(sqlite3.connect(db)) as connection:
+        for table in tables:
+            connection.execute(f"ALTER TABLE {table} RENAME TO {table}_tmp")
+            connection.execute(f"ALTER TABLE {table}_tmp RENAME TO {table.upper()}")
 
 
 class Fixture(unittest.TestCase):
@@ -173,15 +210,80 @@ class NegativeTests(Fixture):
         self.assertEqual(doc["excluded"], {"fix_lane": 3, "int_lane": 3})
         self.assertEqual(sum(g["n"] for g in doc["groups"].values()), 1)
 
-    def test_neg_n6_run_slice_is_excluded_from_the_baseline(self):
-        self.ledger(lane("A1", 10), lane("A2", 10))
+    def limited(self, *names):
         t = datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)
-        n6_kpi.record_limited(self.kpi, n6_kpi.LimitedEvent("A2", "run1", t, t, "PASS", "0123abcd"))
+        for name in names:
+            n6_kpi.record_limited(self.kpi, n6_kpi.LimitedEvent(name, "run1", t, t, "PASS", "0123abcd"))
+
+    def test_neg_n6_run_slice_is_excluded_from_the_baseline(self):
+        # N6EXIT2-PSFIX F3: A1 and A2 differ in status and time, so the kept lane is provably A1
+        self.ledger(lane("A1", 10), lane("A2", 30, status="BLOCKED"))
+        self.limited("A2")
         before = self.kpi.read_bytes()
         doc = self.doc()
         self.assertEqual(doc["excluded"], {"n6_run": 1})  # N6 is never measured against itself
-        self.assertEqual(doc["groups"]["code/claude"]["n"], 1)
+        code = doc["groups"]["code/claude"]
+        self.assertEqual((code["n"], code["accepted"], code["pass_rate"], code["finish_seconds_median"]),
+                         (1, 1, 1.0, 600.0))  # A2 kept instead would read (1, 0, 0.0, 1800.0)
         self.assertEqual(self.kpi.read_bytes(), before)  # read-only
+
+    def test_neg_case_varied_tables_are_still_read(self):
+        # F7: the sqlite_master lookup is NOCASE
+        self.ledger(lane("A1", 10), lane("A2", 10))
+        self.limited("A2")
+        self.kpi_row("A1", 1, 100)
+        rename(self.kpi, "n6_limited_event", "n6_kpi_row")
+        doc = self.doc()
+        self.assertEqual(doc["excluded"], {"n6_run": 1})
+        self.assertEqual(doc["groups"]["code/claude"]["kpi_rows_measured"], 1)
+
+    def test_neg_kpi_db_over_the_caps_or_not_sqlite_is_refused(self):
+        # F5 (CK09): size, per-table rows and the header are checked; nothing is written
+        self.standard()  # 2 conveyor kpi rows
+        self.limited("A1", "A2", "A3")  # 3 limited events
+        for name, value, needle in (("MAX_KPI_BYTES", self.kpi.stat().st_size - 1, "byte cap"),
+                                    ("MAX_KPI_ROWS", 1, "n6_kpi_row has more than 1 rows"),
+                                    ("MAX_KPI_ROWS", 2, "n6_limited_event has more than 2 rows")):
+            with self.subTest(needle=needle), mock.patch.object(nb, name, value):
+                code, text = self.run_out()
+                self.assertEqual(code, 2, text)
+                self.assertIn(needle, text)
+                self.assertFalse(self.out.exists())
+        self.kpi.write_bytes(b"not an sqlite file" + bytes(100))
+        code, text = self.run_out()
+        self.assertEqual(code, 2, text)
+        self.assertIn("not an SQLite database", text)
+        self.assertFalse(self.out.exists())
+
+    def test_neg_kpi_db_read_is_one_read_only_transaction(self):
+        # F11: one ?mode=ro connection, BEGIN first, both reads inside it, nothing written
+        self.standard()
+        self.limited("A2")
+        log = []
+        with spy(log):
+            self.doc()
+        connects = [entry for entry in log if entry[0] == "connect"]
+        self.assertEqual(len(connects), 1, connects)
+        (_, args, kwargs), = connects
+        self.assertTrue(str(args[0]).startswith("file:") and str(args[0]).endswith("?mode=ro"), args)
+        self.assertIs(kwargs.get("uri"), True)
+        statements = [entry for entry in log if entry[0] != "connect"]
+        self.assertEqual(statements[0][1], "BEGIN")
+        selects = [entry for entry in statements if entry[1].startswith("SELECT")]
+        self.assertTrue(all(in_transaction for _, _, in_transaction in selects), selects)
+        for table in ("FROM N6_KPI_ROW WHERE", "FROM N6_LIMITED_EVENT"):
+            self.assertTrue(any(table in entry[1] for entry in selects), table)
+        self.assertFalse([s for s in statements if not s[1].startswith(("BEGIN", "SELECT", "ROLLBACK"))])
+
+    def test_neg_sqlite_error_text_is_ascii_and_truncated(self):
+        # F10
+        self.standard()
+        with mock.patch("sqlite3.connect", side_effect=sqlite3.OperationalError("ğ" * 500)):
+            code, text = self.run_out()
+        self.assertEqual(code, 2, text)
+        self.assertTrue(text.isascii(), text)
+        self.assertIn("\\u011f", text)
+        self.assertLess(text.count("\\u011f"), 40)  # 200 escaped characters, not 500 escapes
 
     def test_spec_named_tests_exist_and_are_not_skipped(self):
         # N6EXIT2-PS: the N6EXIT2 spec names this test; a rename, removal or skip must fail here
@@ -191,7 +293,7 @@ class NegativeTests(Fixture):
         self.assertFalse(getattr(method, "__unittest_skip__", False))
         self.assertFalse(getattr(method, "__unittest_expecting_failure__", False))
         self.assertNotIn("SkipTest", inspect.getsource(method).replace("skipTest", "SkipTest"))
-        self.assertEqual(Path(__file__).read_text(encoding="utf-8").count(f"def {name}("), 1)
+        assert_single_def(self, NegativeTests, name)
 
     def test_refuses_to_write_under_conveyor_or_acceptance(self):
         self.standard()

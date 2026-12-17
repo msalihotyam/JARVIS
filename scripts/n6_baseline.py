@@ -121,32 +121,47 @@ def read_events(path: Path) -> list[dict[str, object]]:
     return events
 
 
-def load_kpi(path: Path) -> dict[str, tuple[int, int]]:
-    """slice -> (post_accept_defects, quota_tokens) of the conveyor rows, opened read-only."""
-    try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
-                           " AND name = 'n6_kpi_row'").fetchone() is None:
-                return {}
-            got = con.execute("SELECT slice_id, post_accept_defects, quota_tokens"
-                              " FROM n6_kpi_row WHERE source = 'conveyor'").fetchall()
-    except sqlite3.Error as error:
-        raise BaselineError(f"{path}: unreadable kpi database: {error}") from error
-    return {str(r[0]): (int(r[1]), int(r[2])) for r in got}  # pyright: ignore[reportAny]
+MAX_KPI_BYTES = 64 * 1024 * 1024  # CK09: kpi.db is written by other processes; capped before parsing
+MAX_KPI_ROWS = 100_000  # per table read
+_SQLITE = b"SQLite format 3\x00"
 
 
-def load_limited(path: Path) -> frozenset[str]:
-    """N6EXIT2: slice ids with an n6_limited_event (N6 ran them), opened read-only; the baseline
-    never measures N6 against itself. No table -> empty."""
+def load_kpi_db(path: Path) -> tuple[dict[str, tuple[int, int]], frozenset[str]]:
+    """(slice -> (post_accept_defects, quota_tokens) of the conveyor rows, slice ids with an
+    n6_limited_event) from ONE read-only connection in ONE read transaction. N6EXIT2: the
+    baseline never measures N6 against itself. No table -> empty."""
+    def capped(con: sqlite3.Connection, table: str, sql: str) -> list[tuple[object, ...]]:
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                       " AND name = ? COLLATE NOCASE", (table,)).fetchone() is None:
+            return []
+        got = cast(list[tuple[object, ...]], con.execute(sql + " LIMIT ?", (MAX_KPI_ROWS + 1,)).fetchall())
+        if len(got) > MAX_KPI_ROWS:
+            raise BaselineError(f"{path}: {table} has more than {MAX_KPI_ROWS} rows")
+        return got
+
     try:
+        size = path.stat().st_size
+        if size > MAX_KPI_BYTES:
+            raise BaselineError(f"{path}: kpi database {size} bytes over the {MAX_KPI_BYTES} byte cap")
+        if size:
+            with path.open("rb") as handle:
+                if handle.read(len(_SQLITE)) != _SQLITE:
+                    raise BaselineError(f"{path}: not an SQLite database")
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
-                           " AND name = 'n6_limited_event'").fetchone() is None:
-                return frozenset()
-            got = con.execute("SELECT DISTINCT slice_id FROM n6_limited_event").fetchall()
-    except sqlite3.Error as error:
-        raise BaselineError(f"{path}: unreadable kpi database: {error}") from error
-    return frozenset(str(r[0]) for r in got)  # pyright: ignore[reportAny]
+            con.execute("BEGIN")  # one snapshot: the shared lock holds until the rollback
+            try:
+                kpi = capped(con, "n6_kpi_row", "SELECT slice_id, post_accept_defects, quota_tokens"
+                             " FROM n6_kpi_row WHERE source = 'conveyor'")
+                limited = capped(con, "n6_limited_event", "SELECT DISTINCT slice_id FROM n6_limited_event")
+            finally:
+                con.rollback()
+        return ({str(r[0]): (int(cast(int, r[1])), int(cast(int, r[2]))) for r in kpi},
+                frozenset(str(r[0]) for r in limited))
+    except BaselineError:
+        raise
+    except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as error:
+        text = str(error).encode("ascii", "backslashreplace").decode("ascii")[:200]
+        raise BaselineError(f"{path}: unreadable kpi database: {text}") from error
 
 
 def _lanes(events: list[dict[str, object]]) -> dict[str, _Lane]:
@@ -307,8 +322,7 @@ def build(events_path: Path, kpi_path: Path, root: Path, since: datetime | None 
     kpi_target = _not_operator(kpi_path, root)
     events = read_events(_not_operator(events_path, root))
     present = kpi_target.is_file()  # sqlite would otherwise create an empty file
-    kpi = load_kpi(kpi_target) if present else {}
-    limited = load_limited(kpi_target) if present else frozenset[str]()
+    kpi, limited = load_kpi_db(kpi_target) if present else ({}, frozenset[str]())
     doc = compute(events, kpi, since, until, limited)
     doc["sources"] = {
         "events": {"path": str(events_path.resolve()), "lines": len(events),
