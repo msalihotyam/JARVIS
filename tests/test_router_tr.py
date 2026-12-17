@@ -401,6 +401,49 @@ class VoiceControlTests(unittest.TestCase):
                 got = route(text)
                 self.assertFalse(got.lane == "L0" and got.intent in self._CONTROL, got)
 
+    def assertNotControl(self, texts):
+        for text in texts:
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertFalse(got.lane == "L0" and got.intent in self._CONTROL, got)
+
+    def test_separator_variants_same_phrase(self):
+        # normalize() folds every non-word run to one space, so these are "devam et" itself.
+        self.assertControl(("devam-et", "devam_et", "devam et", "devam​et"), "resume")
+
+    def test_near_miss_homoglyph_not_control(self):
+        self.assertNotControl(("devаm", "durуm", "bеklet"))  # Cyrillic a, u, e
+
+    def test_near_miss_suffix_not_control(self):
+        self.assertNotControl(("devamı", "durumu", "durumda", "duraklatıldı", "beklesin",
+                               "durumlar", "devam'ı", "durum’u", "ne durumdasın"))
+
+    def test_near_miss_negation_not_control(self):
+        self.assertNotControl(("devam etmeyelim", "duraklatmayın", "bekletmeyin",
+                               "DEVAM ETMEYİN", "konu değiştirmeyelim"))
+
+    def test_near_miss_reorder_not_control(self):
+        self.assertNotControl(("et devam", "konu yeni", "değiştir konu", "ne durum"))
+
+    def test_near_miss_truncation_not_control(self):
+        self.assertNotControl(("devam e", "durakla", "yeni kon", "konu değiş"))
+
+    def test_near_miss_repetition_not_control(self):
+        self.assertNotControl(("devam devam", "jarvis jarvis devam", "devam lütfen lütfen",
+                               "durum ne durum"))
+
+    def test_near_miss_wrapper_not_control(self):
+        self.assertNotControl(("lütfen devam et", "hey devam", "ya devam", "devam ya"))
+
+    def test_near_miss_question_not_control(self):
+        self.assertNotControl(("devam mı", "durum mu", "duraklat mı", "devam et mi",
+                               "beklet mi", "yeni konu mu"))
+
+    def test_empty_not_l0(self):
+        for text in ("", "   ", "jarvis", "lütfen", "jarvis lütfen"):
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text).lane, "L0")
+
     def test_cancel_phrases_unchanged(self):
         self.assertControl(("iptal", "iptal et", "vazgeç", "dur", "durdur", "İPTAL",
                             "Jarvis, iptal et lütfen."), "cancel")
