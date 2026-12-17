@@ -7,7 +7,8 @@ from pathlib import Path
 from jarvis.router_tr import Route, normalize, route
 
 _CORPUS = Path(__file__).parent / "fixtures" / "router_tr_corpus.jsonl"
-_L0_INTENTS = {"time.now", "date.today", "greet", "thanks", "close_window", "cancel"}
+_L0_INTENTS = {"time.now", "date.today", "greet", "thanks", "close_window", "cancel",
+               "pause", "resume", "status", "new_topic"}
 
 
 def _rows():
@@ -282,7 +283,9 @@ class ActionClosedSetTests(unittest.TestCase):
                              ("kapat", "close_window"), ("Tamam kapat", "close_window"),
                              ("pencereyi kapat", "close_window"),
                              ("Jarvis, iptal et lütfen.", "cancel"),
-                             ("jarvis kapat", "close_window"), ("kapat lütfen", "close_window")):
+                             ("jarvis kapat", "close_window"), ("kapat lütfen", "close_window"),
+                             ("Duraklat.", "pause"), ("Jarvis, devam et lütfen.", "resume"),
+                             ("Ne durumdayız?", "status"), ("yeni konu aç", "new_topic")):
             with self.subTest(text=text):
                 self.assertEqual((route(text).lane, route(text).intent), ("L0", intent))
 
@@ -349,6 +352,61 @@ class ActionClosedSetTests(unittest.TestCase):
         self.assertNotL0(("O an saat kaç olmuş?", "O günün tarihi ne?", "o kapat", "kapa",
                           "ipta"))
         self.assertEqual(route("saat kaç").intent, "time.now")
+
+
+class VoiceControlTests(unittest.TestCase):
+    """VOICECMD1 (AC1): exact control phrases are L0 before proposal and _NOW checks."""
+
+    _CONTROL = {"cancel", "pause", "resume", "status", "new_topic"}
+
+    def assertControl(self, texts, intent):
+        for text in texts:
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertEqual((got.lane, got.intent), ("L0", intent))
+
+    def test_pause_phrases_l0(self):
+        self.assertControl(("duraklat", "beklet", "DURAKLAT!", "Beklet.",
+                            "Jarvis, duraklat lütfen."), "pause")
+
+    def test_resume_phrases_l0(self):
+        self.assertControl(("devam et", "devam", "DEVAM ET.", "Devam!",
+                            "jarvis devam et"), "resume")
+
+    def test_status_phrases_l0(self):
+        self.assertControl(("durum ne", "ne durumdayız", "durum", "Durum ne?",
+                            "NE DURUMDAYIZ?", "ne durumdayiz", "Jarvis, durum."), "status")
+
+    def test_new_topic_phrases_l0(self):
+        self.assertControl(("konu değiştir", "yeni konu", "yeni konu aç", "KONU DEĞİŞTİR!",
+                            "konu degistir", "Yeni konu aç lütfen."), "new_topic")
+
+    def test_devam_edelim_still_proposal(self):
+        for text in ("devam edelim", "devam edelim mi"):
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertEqual(got.lane, "L2")
+                self.assertNotEqual(got.intent, "resume")
+
+    def test_son_durum_still_now_l2(self):
+        got = route("son durum")
+        self.assertEqual(got.lane, "L2")
+        self.assertNotEqual(got.intent, "status")
+
+    def test_near_miss_not_control(self):
+        for text in ("iptal etme", "iptal et şu maili", "devam ettik", "durumu anlat",
+                     "duraklatma", "devam etme", "durum nasıl ne", "yeni konular",
+                     "konu değiştirme", "hayır devam"):
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertFalse(got.lane == "L0" and got.intent in self._CONTROL, got)
+
+    def test_cancel_phrases_unchanged(self):
+        self.assertControl(("iptal", "iptal et", "vazgeç", "dur", "durdur", "İPTAL",
+                            "Jarvis, iptal et lütfen."), "cancel")
+        for text in ("kapat", "tamam kapat", "pencereyi kapat"):
+            with self.subTest(text=text):
+                self.assertEqual(route(text).intent, "close_window")
 
 
 if __name__ == "__main__":

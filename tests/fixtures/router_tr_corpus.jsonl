@@ -445,3 +445,13 @@
 {"text": "Bir kahve kaç?", "lane": "L2", "intent": ""}
 {"text": "Yemek için rezervasyon istiyorum.", "lane": "L2", "intent": ""}
 {"text": "Tarih kaç?", "lane": "L2", "intent": ""}
+{"text": "duraklat", "lane": "L0", "intent": "pause"}
+{"text": "beklet", "lane": "L0", "intent": "pause"}
+{"text": "devam et", "lane": "L0", "intent": "resume"}
+{"text": "devam", "lane": "L0", "intent": "resume"}
+{"text": "durum ne", "lane": "L0", "intent": "status"}
+{"text": "ne durumdayız", "lane": "L0", "intent": "status"}
+{"text": "durum", "lane": "L0", "intent": "status"}
+{"text": "konu değiştir", "lane": "L0", "intent": "new_topic"}
+{"text": "yeni konu", "lane": "L0", "intent": "new_topic"}
+{"text": "yeni konu aç", "lane": "L0", "intent": "new_topic"}

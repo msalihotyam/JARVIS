@@ -1,7 +1,8 @@
 """Deterministic Turkish lane router (speed plan S2; app.py routes with it only when the fast-model settings are set).
 
 route(text) picks the lane before any model call:
-  L0  answerable locally (time, date, greeting, thanks, close, cancel, stop)
+  L0  answerable locally (time, date, greeting, thanks, close, cancel, stop,
+      pause, resume, status, new topic)
   L1  short chit-chat or a one-line factual question, no tools
   L2  one-turn task that needs tools, files or live data
   L3  long, multi-step or background project work
@@ -65,7 +66,12 @@ _SOFT = _rx(r"""
 # and one optional leading "jarvis" / trailing "lutfen". Nothing else is added.
 _L0_ACTION = {"iptal": "cancel", "iptal et": "cancel", "vazgec": "cancel",
               "dur": "cancel", "durdur": "cancel", "kapat": "close_window",
-              "tamam kapat": "close_window", "pencereyi kapat": "close_window"}
+              "tamam kapat": "close_window", "pencereyi kapat": "close_window",
+              # VOICECMD1 (AC1): voice control phrases the face acts on without a model turn.
+              "duraklat": "pause", "beklet": "pause", "devam et": "resume", "devam": "resume",
+              "durum ne": "status", "ne durumdayiz": "status", "durum": "status",
+              "konu degistir": "new_topic", "yeni konu": "new_topic",
+              "yeni konu ac": "new_topic"}
 
 # Read-only L0 intents: (intent, core pattern on the normalized text, extra
 # words it may contain)
