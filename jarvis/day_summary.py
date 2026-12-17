@@ -3,10 +3,11 @@
 summarize(rows, now, offset_minutes) turns (title, state, started_ms, ended_ms|None) rows into fixed
 Turkish text for the local day [00:00, 24:00) at UTC+offset_minutes. Stdlib only, no I/O, no wall
 clock; it never raises - unusable input gives the fixed REFUSED line.
+local_day / local_minute / summarize_at take wall-clock seconds from the caller (DAYTICK1).
 """
 
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 EMPTY = "Bugün kayıtlı iş yok."
 REFUSED = "Günlük özet hazırlanamadı."
@@ -85,3 +86,44 @@ def summarize(rows, now, offset_minutes=180):
     if len(jobs) > MAX_LINES:
         lines.append(f"… ve {len(jobs) - MAX_LINES} iş daha")
     return "\n".join(lines)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _aware(wall):
+    """wall seconds as an aware UTC datetime, or None (bool, non-number, nan/inf, out of range)."""
+    try:
+        if isinstance(wall, bool) or not isinstance(wall, (int, float)) or wall != wall:
+            return None
+        return _EPOCH + timedelta(seconds=wall)  # not fromtimestamp: it raises for negative values on Windows
+    except Exception:
+        return None
+
+
+def _local(wall, offset_minutes):
+    now = _aware(wall)
+    if now is None or not _is_int(offset_minutes) or abs(offset_minutes) > _OFFSET_MAX:
+        return None
+    try:
+        return now + timedelta(minutes=offset_minutes)
+    except Exception:
+        return None
+
+
+def local_day(wall, offset_minutes=180):
+    """"YYYY-MM-DD" of the local day at UTC+offset_minutes, or None on bad input."""
+    local = _local(wall, offset_minutes)
+    return None if local is None else f"{local.year:04d}-{local.month:02d}-{local.day:02d}"
+
+
+def local_minute(wall, offset_minutes=180):
+    """Minutes since local midnight (0..1439), or None on bad input."""
+    local = _local(wall, offset_minutes)
+    return None if local is None else local.hour * 60 + local.minute
+
+
+def summarize_at(rows, wall, offset_minutes=180):
+    """summarize() at wall-clock seconds; REFUSED on bad input."""
+    now = _aware(wall)
+    return REFUSED if now is None else summarize(rows, now, offset_minutes)

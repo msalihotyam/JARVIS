@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from jarvis import day_summary
-from jarvis.day_summary import EMPTY, REFUSED, summarize
+from jarvis.day_summary import EMPTY, REFUSED, local_day, local_minute, summarize, summarize_at
 
 TR = timezone(timedelta(hours=3))
 NOW = datetime(2026, 12, 17, 12, 0, tzinfo=TR)
@@ -106,7 +106,39 @@ class DaySummaryTests(unittest.TestCase):
             parts = name.split(".")
             self.assertFalse({"telegram_out", "talk_tg_out", "app"} & set(parts), name)
             self.assertFalse(name.startswith("jarvis.face") or "face" in parts, name)
-        self.assertTrue(names <= {"unicodedata", "datetime", "datetime.datetime"}, sorted(names))
+        self.assertTrue(names <= {"unicodedata", "datetime", "datetime.datetime", "datetime.timedelta",
+                                  "datetime.timezone"}, sorted(names))
+
+
+class LocalHelperTests(unittest.TestCase):
+    """DAYTICK1: wall-clock seconds -> local day / minute; the caller injects the wall clock."""
+
+    def test_local_day_and_minute_istanbul(self):
+        last = datetime(2026, 12, 17, 20, 59, 59, tzinfo=timezone.utc).timestamp()
+        self.assertEqual((local_day(last), local_minute(last)), ("2026-12-17", 23 * 60 + 59))
+        self.assertEqual((local_day(last + 1), local_minute(last + 1)), ("2026-12-18", 0))
+        self.assertEqual((local_day(int(last) + 1), local_minute(last + 0.5)), ("2026-12-18", 23 * 60 + 59))
+        self.assertEqual((local_day(last, 0), local_minute(last, 0)), ("2026-12-17", 20 * 60 + 59))
+        self.assertEqual(local_minute(datetime(2026, 12, 17, 18, 30, tzinfo=timezone.utc).timestamp()), 21 * 60 + 30)
+        self.assertEqual(local_day(-1.0), "1970-01-01")  # 1969-12-31 23:59:59 UTC is 02:59:59 local
+
+    def test_local_helpers_refuse_bad_input(self):
+        for bad in (None, "1", True, False, float("nan"), float("inf"), -float("inf"), 1e30, [1]):
+            with self.subTest(bad=bad):
+                self.assertIsNone(local_day(bad))
+                self.assertIsNone(local_minute(bad))
+                self.assertEqual(summarize_at([], bad), REFUSED)
+        for off in (True, 15 * 60, "180", 1.5):
+            self.assertIsNone(local_day(0, off))
+            self.assertIsNone(local_minute(0, off))
+            self.assertEqual(summarize_at([], 0, off), REFUSED)
+
+    def test_summarize_at_matches_summarize(self):
+        rows = [("A", "done", local(9), local(10)), ("dün", "done", local(9, day=16), local(10, day=16))]
+        for now in (NOW, datetime(2026, 12, 17, 0, 0, tzinfo=TR), datetime(2026, 12, 17, 23, 59, 59, tzinfo=TR)):
+            self.assertEqual(summarize_at(rows, now.timestamp()), summarize(rows, now))
+            self.assertEqual(summarize_at(rows, now.timestamp(), 0), summarize(rows, now, offset_minutes=0))
+        self.assertEqual(summarize_at([], NOW.timestamp()), EMPTY)
 
 
 if __name__ == "__main__":

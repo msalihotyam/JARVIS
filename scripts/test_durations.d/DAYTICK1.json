@@ -1,0 +1,1 @@
+{"version": 1, "classes": {"tests.test_day_summary.LocalHelperTests": 0.1, "tests.test_day_tick.DayTickTests": 0.3, "tests.test_day_tick.DayTickLoopTests": 0.2, "tests.test_day_tick.DayTickRaceTests": 0.2}}

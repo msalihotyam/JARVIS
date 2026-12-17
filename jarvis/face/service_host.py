@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -28,6 +28,7 @@ PHONE_INTERVAL = 2.0  # no version hook beyond the view push: the loop also wake
 PHONE_BUDGET = 100
 BACKOFF_START, BACKOFF_MAX = 0.5, 30.0
 LISTEN_WAIT = 2.0
+DAY_TICK_MINUTE = 21 * 60 + 30  # DAYTICK1: the evening day summary goes out once a day from 21:30 local
 
 
 def _engine_close(tts):
@@ -133,7 +134,7 @@ class Host:
         self._wake, self._halt = _Wake(), threading.Event()
         self._devices = 0
         self._counts = {"phone_steps": 0, "phone_errors": 0, "phone_refusals": 0, "telegram_no_client": 0,
-                        "telegram_failed": 0,
+                        "telegram_failed": 0, "day_tick_errors": 0,
                         **{name: int(getattr(config, name, False) is True) for name in (
                             "brain_live_ignored", "telegram_live_ignored", "telegram_chat_ignored")}}
 
@@ -384,6 +385,7 @@ class Host:
                 self._wake.event.clear()  # cleared before the step: a view pushed during it wakes the next one
             if self._halt.is_set():
                 return
+            self._day_tick()
             try:
                 got = p["phone_step"](self._log.read(), log, client, _Now(p["wall"]),
                                       {"enabled": True, "chat_id": tg["chat_id"], "budget": p["phone_budget"]},
@@ -397,6 +399,50 @@ class Host:
             except Exception:
                 self._counts["phone_errors"] += 1
                 delay = backoff(delay)
+
+    def _day_tick(self):
+        """DAYTICK1: from 21:30 local, once a day, the day summary as one reply line in the talk log; the
+        phone step then sends it like any reply. The sent day is written first: a crash between the two
+        loses one summary, never sends two. Any failure is counted and never stops the phone loop."""
+        try:
+            wall = self._p["wall"]()
+            minute, today = day_summary.local_minute(wall), day_summary.local_day(wall)
+            if self._halt.is_set() or minute is None or today is None or minute < DAY_TICK_MINUTE:
+                return
+            path = Path(self._root) / "talk" / "state" / "day_tick.txt"
+            try:
+                stored = path.read_text(encoding="ascii")
+            except FileNotFoundError:
+                stored = "0000-00-00"  # never sent: older than any day
+            except (OSError, UnicodeError):
+                stored = None
+            good = (type(stored) is str and len(stored) == 10 and stored[4] == stored[7] == "-"
+                    and (stored[:4] + stored[5:7] + stored[8:]).isdigit())
+            if not good:  # unreadable, empty or malformed: today counts as sent
+                self._day_write(path, today)
+                return
+            if stored >= today:  # sent today, or the clock moved back: nothing, the file stays
+                return
+            jobs = getattr(self, "_jobs", None)
+            rows = [(j.title, j.state, j.started, j.ended) for j in jobs.jobs()] if isinstance(jobs, job_sources.Sources) else []
+            text = day_summary.summarize_at(rows, wall)
+            # the raw KeyedFile, not a second KeyedLog wrap (F3 pin: one transcript store, one wrap);
+            # the log's own time base (the core clock continues past its last line), not wall-clock ms
+            times = [x["time"] for x in self._log.read() if type(x) is dict and type(x.get("time")) is int]
+            key = "reply:daysum-" + today
+            line = {"key": key, "kind": "reply", "text": text, "time": max(times, default=0) + 1}
+            self._day_write(path, today)
+            if self._log.append(key, line) not in ("ok", "exists"):
+                raise RuntimeError("append failed")
+        except Exception:  # noqa: BLE001 - counted; the phone step runs either way
+            self._counts["day_tick_errors"] += 1
+
+    @staticmethod
+    def _day_write(path, day):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(day, encoding="ascii")
+        tmp.replace(path)
 
     def _names(self, key):
         """BRAINOUTCHIP1: reply key -> the file names its turn wrote, for the phone copy's last line; () when none."""

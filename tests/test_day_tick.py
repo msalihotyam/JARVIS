@@ -1,0 +1,208 @@
+"""DAYTICK1: the evening day summary goes to the talk log once a day from 21:30 local (AC9).
+
+Fake wall clock, temp root, real KeyedFile talk log; no real talk/, no live DB, no network."""
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+from jarvis import day_summary, job_sources, talk_tg_out
+from jarvis.face import local_service, service_host
+
+TR = timezone(timedelta(hours=3))
+
+
+def wall(day, h, m, s=0):
+    return datetime(2026, 12, day, h, m, s, tzinfo=TR).timestamp()
+
+
+class FakeSources(job_sources.Sources):
+    def __init__(self, rows):  # noqa: D107 - no real job store: only jobs() is read
+        self._rows = rows
+
+    def jobs(self):
+        return list(self._rows)
+
+
+class RaisingLog:
+    def __init__(self, inner):
+        self.inner, self.calls = inner, 0
+
+    def read(self):
+        return self.inner.read()
+
+    def append(self, _key, _line):
+        self.calls += 1
+        raise OSError("disk")
+
+
+class DayTickTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.now = [wall(17, 21, 30)]
+        self.state = self.root / "talk" / "state" / "day_tick.txt"
+        self.log = local_service.KeyedFile(self.root / "talk" / local_service.LOG_NAME)
+
+    def host(self, jobs=None, log=None, **parts):
+        host = service_host.build(self.root, NS(), {"wall": lambda: self.now[0], **parts})
+        host._log = self.log if log is None else log
+        host._jobs = FakeSources([]) if jobs is None else jobs
+        return host
+
+    def summaries(self):
+        return [x for x in self.log.read() if x["key"].startswith("reply:daysum-")]
+
+    def test_before_2130_sends_nothing(self):
+        self.now[0] = wall(17, 21, 29, 59)
+        host = self.host()
+        host._day_tick()
+        self.assertEqual((self.summaries(), self.state.exists(), host._counts["day_tick_errors"]), ([], False, 0))
+
+    def test_at_2130_appends_one_entry(self):
+        job = NS(title="rapor", state="done", started=int(wall(17, 9, 0) * 1000), ended=int(wall(17, 9, 5) * 1000))
+        self.log.append("in:pc:b-000000001", {"key": "in:pc:b-000000001", "kind": "text", "text": "x", "time": 41})
+        host = self.host(FakeSources([job]))
+        host._day_tick()
+        got = self.summaries()
+        self.assertEqual(got, [{"key": "reply:daysum-2026-12-17", "kind": "reply", "time": 42,
+                                "text": day_summary.summarize_at([("rapor", "done", job.started, job.ended)], self.now[0])}])
+        self.assertEqual(got[0]["text"], "Bugün 1 iş: 1 bitti\n• rapor — bitti")
+        self.assertEqual(self.state.read_text(encoding="ascii"), "2026-12-17")
+        self.assertEqual(host._counts["day_tick_errors"], 0)
+
+    def test_second_pass_same_day_appends_nothing(self):
+        host = self.host()
+        host._day_tick()
+        self.now[0] = wall(17, 23, 59, 59)
+        host._day_tick()
+        self.assertEqual(len(self.summaries()), 1)
+
+    def test_restart_same_day_appends_nothing(self):
+        self.host()._day_tick()
+        self.now[0] = wall(17, 22, 0)
+        with mock.patch.object(day_summary, "summarize_at", side_effect=AssertionError("not asked")):
+            fresh = self.host()
+            fresh._day_tick()
+        self.assertEqual((len(self.summaries()), fresh._counts["day_tick_errors"]), (1, 0))
+
+    def test_next_day_appends_again(self):
+        host = self.host()
+        host._day_tick()
+        self.now[0] = wall(18, 9, 0)
+        host._day_tick()  # the 18th before 21:30: nothing yet
+        self.assertEqual(len(self.summaries()), 1)
+        self.now[0] = wall(18, 21, 30)
+        host._day_tick()
+        self.assertEqual([x["key"] for x in self.summaries()], ["reply:daysum-2026-12-17", "reply:daysum-2026-12-18"])
+        self.assertEqual(self.state.read_text(encoding="ascii"), "2026-12-18")
+
+    def test_clock_moved_back_does_not_resend_or_rewrite(self):
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text("2026-12-18", encoding="ascii")
+        before = self.state.stat().st_mtime_ns
+        host = self.host()
+        host._day_tick()
+        self.assertEqual((self.summaries(), self.state.read_text(encoding="ascii")), ([], "2026-12-18"))
+        self.assertEqual(self.state.stat().st_mtime_ns, before)
+
+    def test_malformed_file_writes_today_and_sends_nothing(self):
+        self.state.parent.mkdir(parents=True)
+        for bad in (b"garbage", b"2026-12-1x", b"2026/12/16", b"\xff\xfe", b"2026-12-16\n", b""):
+            with self.subTest(bad=bad):
+                self.state.write_bytes(bad)
+                host = self.host()
+                host._day_tick()
+                self.assertEqual(self.summaries(), [])
+                self.assertEqual(self.state.read_text(encoding="ascii"), "2026-12-17")
+
+    def test_empty_day_sends_fixed_empty_line(self):
+        old = NS(title="dün", state="done", started=int(wall(16, 9, 0) * 1000), ended=None)
+        self.host(FakeSources([old]))._day_tick()
+        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.EMPTY])
+
+    def test_no_jobs_source_still_sends_empty_line(self):
+        self.host(job_sources.Refused("marks_unreadable"))._day_tick()
+        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.EMPTY])
+
+    def test_file_written_before_entry(self):
+        bad = RaisingLog(self.log)
+        host = self.host(log=bad)
+        host._day_tick()
+        self.assertEqual((bad.calls, host._counts["day_tick_errors"]), (1, 1))
+        self.assertEqual(self.state.read_text(encoding="ascii"), "2026-12-17")
+        host._day_tick()  # no retry the same day
+        self.assertEqual((bad.calls, host._counts["day_tick_errors"], self.summaries()), (1, 1, []))
+
+    def test_halt_set_appends_nothing(self):
+        host = self.host()
+        host._halt.set()
+        host._day_tick()
+        self.assertEqual((self.summaries(), self.state.exists()), ([], False))
+
+
+class DayTickLoopTests(DayTickTests.__base__):
+    """The tick runs inside the phone loop, before the phone step, and never stops it."""
+
+    setUp = DayTickTests.setUp
+    host = DayTickTests.host
+
+    def run_phone(self, host):
+        seen = []
+
+        def step(lines, *_a, **_k):
+            seen.append(lines)
+            host._halt.set()
+        host._p["phone_step"], host._p["phone_interval"] = step, 0.01
+        host._tg = {"client": NS(), "delivery_log": NS(), "chat_id": 1, "redact": None}
+        host._phone()
+        return seen
+
+    def test_tick_error_does_not_stop_phone_step(self):
+        host = self.host()
+        with mock.patch.object(day_summary, "summarize_at", side_effect=RuntimeError("x")):
+            seen = self.run_phone(host)
+        self.assertEqual((len(seen), host._counts["day_tick_errors"], host._counts["phone_steps"]), (1, 1, 1))
+
+    def test_entry_goes_through_phone_step_unchanged(self):
+        host = self.host()
+        seen = self.run_phone(host)
+        entry = {"key": "reply:daysum-2026-12-17", "kind": "reply", "text": day_summary.EMPTY, "time": 1}
+        self.assertEqual(seen, [[entry]])
+        self.assertIn(entry["key"], talk_tg_out._replies(seen[0]))  # the real step's own line check takes it
+        refused = talk_tg_out.step(seen[0], NS(), NS(), NS(now=lambda: 0), {"enabled": True, "chat_id": 0})
+        self.assertEqual(getattr(refused, "reason", None), "bad_settings")  # a wrong chat id is still refused
+
+
+class DayTickRaceTests(DayTickTests.__base__):
+    """CK10: the talk log has two writers now, the core worker and the phone thread's tick."""
+
+    setUp = DayTickTests.setUp
+    host = DayTickTests.host
+
+    def test_core_append_and_tick_both_land(self):
+        host = self.host()
+        go = threading.Barrier(2)
+
+        def core():
+            go.wait(5)
+            for n in range(50):
+                key = f"reply:b-{n:09d}"
+                self.log.append(key, {"key": key, "kind": "reply", "text": "ok", "time": n})
+        t = threading.Thread(target=core)
+        t.start()
+        go.wait(5)
+        host._day_tick()
+        t.join(5)
+        keys = [x["key"] for x in self.log.read()]
+        self.assertEqual(len(keys), 51)
+        self.assertEqual(keys.count("reply:daysum-2026-12-17"), 1)
+        self.assertEqual(host._counts["day_tick_errors"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
