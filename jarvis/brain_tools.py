@@ -71,7 +71,7 @@ def protected_name(path) -> bool:
 # per tool: argument -> (type, required)
 _ARGS = {
     "read_file": {"path": (str, True), "offset": (int, False)},
-    "list_dir": {"path": (str, True), "offset": (int, False)},
+    "list_dir": {"path": (str, False), "offset": (int, False)},  # LISTDIRFIX1: absent path = the root
     "search": {"query": (str, True), "path": (str, False), "offset": (int, False)},
     "propose": {"record": (str, True)},
     "view_attachment": {"attachment_id": (str, True)},
@@ -79,10 +79,12 @@ _ARGS = {
 }
 _LIMITS = {"path": MAX_PATH_CHARS, "query": MAX_QUERY_CHARS, "attachment_id": MAX_ID_CHARS,
            "name": MAX_OUT_NAME, "kind": 8, "text": MAX_OUT_TEXT}
+_PATH_RULE = (" Path: relative to the project root, '/'-separated, no leading '/', no '.' or '..'"
+              " segment%s; names are case-exact.")
 _DESCRIPTIONS = {
-    "read_file": "Read a text file under the project root.",
-    "list_dir": "List a folder under the project root.",
-    "search": "Literal text search under the project root.",
+    "read_file": "Read a text file under the project root." + _PATH_RULE % "",
+    "list_dir": "List a folder under the project root." + _PATH_RULE % ", '' is the root",
+    "search": "Literal text search under the project root." + _PATH_RULE % ", '' is the root",
     "propose": "Put one proposal record into the inbox.",
     "view_attachment": "View one image attached to the current turn.",
     "write_output": ("Write one file into JARVIS's output folder; never overwrites. .csv .md .html .svg: text"
@@ -180,8 +182,16 @@ def _result(rid, result):
     return {"jsonrpc": "2.0", "id": rid, "result": result}
 
 
-def _tool_error(code):
-    return {"content": [{"type": "text", "text": "refused: " + code}], "isError": True}
+_HINTS = {  # LISTDIRFIX1: fixed path-tool hints; never echo the requested path
+    "form": " (path: relative to the project root, '/'-separated, '' is the root)",
+    "link": " (names are case-exact; links are not followed)",
+    "refused_name": " (this name is not readable)",
+}
+
+
+def _tool_error(code, hint=False):
+    return {"content": [{"type": "text", "text": "refused: " + code + (_HINTS.get(code, "") if hint else "")}],
+            "isError": True}
 
 
 def _tool_text(text, offset):
@@ -342,13 +352,13 @@ class Session:
             if name == "search":
                 out = self._tools.search(args["query"], args.get("path", ""))
             else:
-                out = getattr(self._tools, name)(args["path"])
+                out = getattr(self._tools, name)(args.get("path", ""))
         except Exception:  # RecursionError included; no exception text or path echoed
             return _result(rid, self._fail("tool_failed"))
         if name == "search" and type(out) is str and args.get("path", "") != "" and _record_target(args["path"]) == "":
             out = Refused("form")  # K81: a search recorded "ok" with target "" only ever means the root
         if isinstance(out, Refused):
-            return _result(rid, self._refuse(out))
+            return _result(rid, self._refuse(out, hint=True))
         if type(out) is not str:
             return _result(rid, self._fail("bad_result"))
         if _bait(self._tools.honey, out):  # HONEYTOK1: the bait never reaches the brain
@@ -416,11 +426,11 @@ class Session:
         code = getattr(out, "code", None)
         return self._refuse(Refused(code)) if type(code) is str else self._fail("bad_result")
 
-    def _refuse(self, refusal):
+    def _refuse(self, refusal, hint=False):
         self._refusals += 1
         code = refusal.code
         self._code = code if type(code) is str and _CODE.fullmatch(code) else "refused"
-        return _tool_error(self._code)
+        return _tool_error(self._code, hint)
 
     def _fail(self, code):
         self._errors += 1

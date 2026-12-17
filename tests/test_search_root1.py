@@ -35,6 +35,8 @@ REFUSED = (
     "notes\\a.md", "a/b\\c", "\\notes", "notes\\",  # mixed or backslash separators
     "notes/a\uff0fb", "a\uff0fb", "\uff0e\uff0e", "notes/\u200b", "\u202enotes",  # folded separator, dot-dot, invisible
 ) + LOOKALIKES
+HINTS = {"form": " (path: relative to the project root, '/'-separated, '' is the root)",  # LISTDIRFIX1 fixed hints
+         "refused_name": " (this name is not readable)"}
 BAD_ARGUMENTS = (5, None, True, 1.5, ["x"], {"p": "x"}, "y" * (bt.MAX_PATH_CHARS + 1), "a/" * 600)  # non-str, too long
 
 
@@ -76,7 +78,7 @@ class SearchRootTests(TempRoot):
             outcome, reason, target, reply = self.search(path)
             self.assertEqual((outcome, target), ("refused", ""))
             self.assertIn(reason, ("form", "nul", "refused_name"))
-            self.assertEqual(reply["result"]["content"][0]["text"], "refused: " + reason)
+            self.assertEqual(reply["result"]["content"][0]["text"], "refused: " + reason + HINTS.get(reason, ""))
 
         each(self, REFUSED, check)
 

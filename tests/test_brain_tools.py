@@ -724,5 +724,113 @@ class WriteOutputTests(unittest.TestCase):
         self.assertEqual(writer.calls, [])
 
 
+HINTED = {"form": "refused: form (path: relative to the project root, '/'-separated, '' is the root)",
+          "link": "refused: link (names are case-exact; links are not followed)",
+          "refused_name": "refused: refused_name (this name is not readable)"}
+# LISTDIRFIX1 GİRDİ SÖZLEŞMESİ: each input the brain tried in the live chat and the code the file layer gives it today
+REFUSED_FORMS = ((".", "form"), ("./", "form"), ("/", "form"), ("C:/dev/JARVIS", "form"), ("C:\\x", "form"),
+                 ("Jarvis", "link"), ("data", "refused_name"))
+
+
+class ListDirHintTests(unittest.TestCase):
+    """LISTDIRFIX1: the path rule in the descriptions, list_dir's path defaults to the root, refusal hints."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "root"
+        (self.root / "jarvis").mkdir(parents=True)
+        (self.root / "jarvis" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (self.root / "data").mkdir()
+        (self.root / "README.md").write_text("hi\n", encoding="utf-8")
+        self.tools = bt.real_tools(str(self.root), lambda data: "rec-1")
+
+    def real(self, arguments, name="list_dir"):
+        """One call through the real Session over the real path policy: (reply text, hook record)."""
+        seen = []
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        out = io.BytesIO()
+        bt.serve(io.BytesIO(line(INIT) + line(msg)), out, self.tools, lambda *a: seen.append(a[:4]))
+        reply = json.loads(out.getvalue().split(b"\n")[1])
+        self.assertEqual(len(seen), 1)
+        return text_of(reply), seen[0]
+
+    def test_descriptions_state_the_path_rule(self):
+        tools = {t["name"]: t for t in bt.tool_list()}
+        for name in ("read_file", "list_dir", "search"):
+            with self.subTest(name=name):
+                text = tools[name]["description"]
+                for part in ("relative to the project root", "'/'-separated", "no leading '/'",
+                             "no '.' or '..' segment", "case-exact"):
+                    self.assertIn(part, text)
+        for name in ("list_dir", "search"):
+            self.assertIn("'' is the root", tools[name]["description"])
+        self.assertNotIn("'' is the root", tools["read_file"]["description"])
+        self.assertEqual(bt.TOOL_NAMES[-1], "write_output")
+        self.assertNotIn("case-exact", tools["write_output"]["description"])
+
+    def test_list_dir_schema_path_is_optional(self):
+        schema = [t for t in bt.tool_list() if t["name"] == "list_dir"][0]["inputSchema"]
+        self.assertEqual(schema["required"], [])
+        self.assertEqual(schema["properties"]["path"], {"type": "string", "maxLength": bt.MAX_PATH_CHARS})
+
+    def test_omitted_path_lists_the_root(self):
+        replies, _, fake = run([call("list_dir", 1), call("list_dir", 2, offset=0)])
+        self.assertEqual(fake.calls, [("list_dir", ""), ("list_dir", "")])
+        self.assertEqual([r["result"]["isError"] for r in replies], [False, False])
+        texts, record = self.real({})
+        self.assertEqual(texts, self.real({"path": ""})[0])
+        self.assertEqual(texts[0].splitlines(), ["README.md", "jarvis/"])  # a refused name is not listed
+        self.assertEqual(record, ("list_dir", "ok", "", ""))
+
+    def test_jarvis_lists_as_today(self):
+        texts, record = self.real({"path": "jarvis"})
+        self.assertEqual(texts, ["a.py"])
+        self.assertEqual(record, ("list_dir", "ok", "", "jarvis"))
+
+    def test_none_and_non_str_path_stay_bad_arguments(self):
+        for value in (None, 5, ["jarvis"], {"p": "x"}, True):
+            with self.subTest(value=value):
+                texts, record = self.real({"path": value})
+                self.assertEqual(texts, ["refused: bad_arguments"])
+                self.assertEqual(record[:3], ("list_dir", "error", "bad_arguments"))
+
+    def test_each_refused_form_keeps_its_code_and_gets_its_hint(self):
+        for path, code in REFUSED_FORMS:
+            for name, arguments in (("list_dir", {"path": path}), ("read_file", {"path": path + "/a.py"}),
+                                    ("search", {"query": "x", "path": path})):
+                with self.subTest(name=name, path=path):
+                    texts, record = self.real(arguments, name)
+                    self.assertEqual(record[:3], (name, "refused", code))  # the recorded reason stays the bare code
+                    self.assertEqual(texts, [HINTED[code]])
+
+    def test_hint_never_holds_the_input(self):
+        def check(part):
+            for code, text in HINTED.items():
+                replies, _, _ = run([call("list_dir", path=part)], Fake(text=bt.Refused(code)))
+                self.assertEqual(text_of(replies[0]), [text])  # fixed per code: nothing of the path
+        each(self, HOSTILE_PATH_PARTS, check)
+        for path in ("C:/dev/JARVIS", "C:\\x", "Jarvis"):
+            self.assertNotIn(path, self.real({"path": path})[0][0])
+
+    def test_other_codes_byte_identical(self):
+        for code in ("nul", "too_long", "type", "outside_root", "protected_path", "not_found", "bad_argument",
+                     "Form", "form_", "links"):
+            with self.subTest(code=code):
+                replies, _, _ = run([call("list_dir", path="a")], Fake(text=bt.Refused(code)))
+                self.assertEqual(replies[0]["result"], {"content": [{"type": "text", "text": "refused: " + code}],
+                                                        "isError": True})
+        self.assertEqual(self.real({"path": "a\x00b"})[0], ["refused: nul"])
+        self.assertEqual(self.real({"path": "a" * 2000})[0], ["refused: bad_arguments"])
+
+    def test_hint_only_on_the_path_tools(self):
+        replies, _, _ = run([call("propose", record=VALID)], Fake(verdict=bt.Refused("form")))
+        self.assertEqual(text_of(replies[0]), ["refused: form"])
+        for code in HINTED:
+            with self.subTest(code=code):
+                replies, _, _ = run([wcall({"name": "x.md", "kind": ".md", "text": "t"})], writer=Writer(bt.Refused(code)))
+                self.assertEqual(text_of(replies[0]), ["refused: " + code])
+
+
 if __name__ == "__main__":
     unittest.main()
