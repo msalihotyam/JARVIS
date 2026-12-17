@@ -118,7 +118,7 @@ class ApiLane(Base):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(f"@jarvis lane={sid} model=sonnet effort=high base=main\nDo the slice.\n")
         return {"id": sid, "tier": "T1", "class": "B", "files": ["jarvis/x.py"],
-                "prompt": f"build/conveyor/prompts/{sid}.md", "model": "sonnet", "effort": "high", **kw}
+                "prompt": f"build/conveyor/prompts/{sid}.md", "model": "sonnet", "effort": "high", "api_ok": True, **kw}
 
     def launch(self, s, model="sonnet"):
         d = pol.Decision("OPEN", "test", model, "high", s["id"])

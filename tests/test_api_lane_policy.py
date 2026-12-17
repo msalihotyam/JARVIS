@@ -25,7 +25,7 @@ pol = _load("api_lane_policy", "scripts/api_lane_policy.py")
 SOURCE = (ROOT / "scripts" / "api_lane_policy.py").read_text(encoding="utf-8")
 FORBIDDEN_MODEL = "fa" + "ble"
 TODAY = date(2026, 11, 27)
-SLICE = {"id": "X1", "tier": "T1", "class": "B", "files": ["jarvis/x.py", "tests/test_x.py"]}
+SLICE = {"id": "X1", "tier": "T1", "class": "B", "files": ["jarvis/x.py", "tests/test_x.py"], "api_ok": True}
 
 
 def state(**kw):
@@ -143,7 +143,7 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_eligible_t1_clean_files_not_security(self):  # A4
         self.assertTrue(pol.eligible(SLICE))
-        self.assertTrue(pol.eligible({"tier": "T1", "class": "C", "owned_files": ["jarvis/a.py"]}))
+        self.assertTrue(pol.eligible({"tier": "T1", "class": "C", "owned_files": ["jarvis/a.py"], "api_ok": True}))
 
     def test_stop_conditions_with_a_lane_open(self):  # A5, A6
         for kw, why in (({"running_cost_usd": 20.0}, "per-slice cap reached"),
@@ -500,7 +500,7 @@ class OwnRecordExemptionTests(unittest.TestCase):  # APIELIGIBLE1
     PRODUCT = ["jarvis/x.py", "tests/test_x.py"]
 
     def foo(self, *extra, **kw):
-        return {"id": "FOO1", "tier": "T1", "class": "B", "files": [*self.PRODUCT, self.REC, self.REP, *extra], **kw}
+        return {"id": "FOO1", "tier": "T1", "class": "B", "files": [*self.PRODUCT, self.REC, self.REP, *extra], "api_ok": True, **kw}
 
     def test_own_record_and_report_are_exempt(self):  # A1, A2
         self.assertTrue(pol.eligible(self.foo()))
@@ -574,7 +574,7 @@ class OwnRecordExemptionTests(unittest.TestCase):  # APIELIGIBLE1
 
 
 class T2EligibilityTests(unittest.TestCase):  # APILANET2
-    T2 = {"id": "BAR2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"]}
+    T2 = {"id": "BAR2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"], "api_ok": True}
     # one path per STRICT entry, not caught by protected(), so only the STRICT check refuses it
     STRICT_HITS = ("scripts/conveyor_x.py", "scripts/api_lane_policy.py", "scripts/conveyor_api.py",
                    "scripts/orchbot.py", "jarvis/n6_gate.py", "jarvis/dora_screen.py", "jarvis/brain_port.py",
@@ -720,7 +720,7 @@ class ApiFirstOrderTests(unittest.TestCase):  # APIFIRST1
 
 
 class ApiOkOptOutTests(unittest.TestCase):  # STUCKFIX1 (ÖN K219): backlog key "api_ok"
-    T2 = {"id": "BAR2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"]}
+    T2 = {"id": "BAR2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"], "api_ok": True}
 
     def test_absent_or_exactly_true_is_unchanged(self):
         for base in (dict(SLICE), dict(self.T2)):
@@ -830,6 +830,80 @@ class ParallelLanesTests(unittest.TestCase):  # APIPAR1: up to max_lanes (1..4) 
         self.assertEqual(pol.decide({**state(max_lanes=4), "extra": 1}).kind, "CLOSED")
         adversarial.each(self, [None, [], "x"],  # no readable lane count: fail-closed STOP, as on main
                          lambda v: self.assertIn(pol.decide(v).kind, ("CLOSED", "STOP")))
+
+
+class ApiGuardTests(unittest.TestCase):  # APIGUARD1 (ÖN K250-2, K219): api_ok exactly True; no face/QML owner
+    T1 = {"id": "G1", "tier": "T1", "class": "B", "files": ["jarvis/x.py", "tests/test_x.py"]}
+    T2 = {"id": "G2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"]}
+
+    def refused_api_ok(self, value):
+        for base in (self.T1, self.T2):
+            self.assertFalse(pol.eligible({**base, "api_ok": value}))
+
+    def refused_files(self, files):
+        for base in (self.T1, self.T2):
+            s = {**base, "files": files, "api_ok": True}
+            self.assertFalse(pol.eligible(s))
+            self.assertEqual(pol.decide(state(ready_slices=[s])), pol.closed("no eligible slice"))
+
+    def test_absent_api_ok_refused(self):
+        for base in (self.T1, self.T2):
+            self.assertFalse(pol.eligible(dict(base)))
+            self.assertEqual(pol.decide(state(ready_slices=[dict(base)])), pol.closed("no eligible slice"))
+
+    def test_api_ok_false_refused(self):
+        self.refused_api_ok(False)
+
+    def test_api_ok_none_refused(self):
+        self.refused_api_ok(None)
+
+    def test_api_ok_string_true_refused(self):
+        self.refused_api_ok("true")
+
+    def test_api_ok_int_one_refused(self):
+        self.refused_api_ok(1)
+
+    def test_api_ok_bool_subclass_stand_in_refused(self):
+        self.refused_api_ok(IntSub(1))  # bool cannot be subclassed; an int subclass equal to True stands in
+
+    def test_api_ok_hostile_values_refused(self):
+        hostile = (*[v for v in adversarial.HOSTILE_NUMBERS if v is not True], *adversarial.HOSTILE_TEXT)
+        adversarial.each(self, hostile, self.refused_api_ok)
+
+    def test_face_backslash_refused(self):
+        self.refused_files(["jarvis\\face\\x.py"])
+
+    def test_face_dot_slash_refused(self):
+        self.refused_files(["./jarvis/face/x.py"])
+
+    def test_face_mixed_case_refused(self):
+        self.refused_files(["JARVIS/Face/x.py"])
+
+    def test_face_dotdot_refused(self):
+        self.refused_files(["jarvis/face/../face/x.py"])
+
+    def test_face_plain_refused(self):
+        self.refused_files(["jarvis/face/x.py"])
+
+    def test_face_with_clean_files_and_bookkeeping_refused(self):
+        self.refused_files(["jarvis/x.py", "jarvis/face/x.py", "scripts/test_durations.d/G1.json"])
+
+    def test_qml_under_jarvis_refused(self):
+        adversarial.each(self, ["jarvis/x.qml", "jarvis/ui/Main.qml", "jarvis/a/b/c.QML"],
+                         lambda f: self.refused_files([f]))
+
+    def test_js_under_jarvis_refused(self):
+        adversarial.each(self, ["jarvis/x.js", "jarvis/ui/util.JS"], lambda f: self.refused_files([f]))
+
+    def test_non_face_t2_api_ok_true_eligible(self):
+        s = {**self.T2, "api_ok": True}
+        self.assertTrue(pol.eligible(s))
+        self.assertEqual(pol.decide(state(ready_slices=[s])).kind, "OPEN")
+
+    def test_t1_class_b_api_ok_true_eligible(self):
+        s = {**self.T1, "api_ok": True}
+        self.assertTrue(pol.eligible(s))
+        self.assertEqual(pol.decide(state(ready_slices=[s])).kind, "OPEN")
 
 
 if __name__ == "__main__":

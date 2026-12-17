@@ -153,10 +153,13 @@ def eligible(s):
     strings, id matching SLICE_ID_RE, report path not codex-vetoed) are bookkeeping and exempt; at least one
     other file is still required.
     APILANET2: tier T2 too, with no class mark needed (absent or A/B/C; anything else closes), unless the id
-    is not a conveyor id (ID_RE) or is a review/integration id (REVIEW_ID_RE, refused at launch). Any tier: no non-bookkeeping file in STRICT."""
+    is not a conveyor id (ID_RE) or is a review/integration id (REVIEW_ID_RE, refused at launch). Any tier: no non-bookkeeping file in STRICT.
+    APIGUARD1 (K219 routing rule, ÖN K250-2): fail closed - (1) "api_ok" must be exactly True (absent, None,
+    "true", 1, ... = not eligible); (2) no non-bookkeeping file under jarvis/face/ and no .qml or .js file under
+    jarvis/ (case-insensitive, backslashes unified, normpath'd as strict() does), even with api_ok True."""
     if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] not in ("T1", "T2"):
         return False
-    if "api_ok" in s and s["api_ok"] is not True:  # STUCKFIX1 (ÖN K219): only absent or exactly True stays eligible
+    if s.get("api_ok") is not True:  # APIGUARD1 (K219/K250): absent no longer admits
         return False
     files = []
     for key in ("files", "owned_files"):
@@ -176,7 +179,15 @@ def eligible(s):
     # APIELIGIBLE1FIX: an id whose report name the codex veto refuses (CON, NUL, CLAUDE, AGENTS, ...) exempts nothing
     own = (f"scripts/test_durations.d/{sid}.json", rep) if rep and not codex_veto(rep) else ()
     rest = [f for f in files if not (type(f) is str and f in own)]  # exact str: no __eq__ spoofing
-    return bool(rest) and not any(protected(f) or strict(f) for f in rest)
+    return bool(rest) and not any(protected(f) or strict(f) or _face_owner(f) for f in rest)
+
+
+def _face_owner(p):
+    """APIGUARD1 (K219): a window-layer file (under jarvis/face/, or .qml/.js under jarvis/); non-str = True."""
+    if type(p) is not str:
+        return True
+    q = posixpath.normpath(p.replace("\\", "/")).lower()
+    return q.startswith("jarvis/face/") or (q.startswith("jarvis/") and q.endswith((".qml", ".js")))
 
 
 EPOCH = date(2026, 11, 26)  # the rule was approved on this day; an earlier "today" means the clock went back
