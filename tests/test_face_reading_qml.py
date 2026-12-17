@@ -290,7 +290,8 @@ class StaticContractTests(unittest.TestCase):
                 self.assertIn("size_no_such_token", fake)
 
     def test_colours_and_sizes_come_from_tokens(self):
-        named ={"ReadingView.qml": {"readonly property int columnWidth: 736", "readonly property int hitMin: 44"},
+        named ={"ReadingView.qml": {"readonly property int columnWidth: 736", "readonly property int hitMin: 44",
+                                   "readonly property int quoteMax: 4000"},
                 "Blocks.qml": {"readonly property var niceSteps: [1, 2, 5]", "readonly property int decade: 10",  # CHARTPOL1 chart
                                "readonly property int maxIntervals: 5", "readonly property int minIntervals: 3",
                                'readonly property var groupDigits: new RegExp("\\\\B(?=(\\\\d{3})+(?!\\\\d))", "g")',

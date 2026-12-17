@@ -23,6 +23,50 @@ Item {
     onPagedChanged: pickAnswer()
     onAnswerKeyChanged: pickAnswer()
 
+    readonly property int quoteMax: 4000        // composer.MAX_SEND_CHARS
+    readonly property Item quoteSource: {
+        var edit = view.Window.activeFocusItem
+        for (var p = edit; p; p = p.parent) {
+            if (p === list.contentItem)
+                return edit.readOnly === true && typeof edit.selectedText === "string"
+                    && edit.selectedText.length > 0 ? edit : null
+        }
+        return null
+    }
+    property Item previousSource: null
+    onQuoteSourceChanged: {
+        if (previousSource && previousSource.selectedText)
+            previousSource.deselect()
+        previousSource = quoteSource
+    }
+    readonly property bool quoteOpen: {
+        var c = face && face.composer
+        return !!c && typeof c.text === "string" && typeof face.textEdited === "function"
+            && c.state !== "listening" && c.state !== "transcribing"
+            && c.dictStep !== "recording" && c.dictStep !== "transcribing"
+    }
+
+    function quote() {
+        var edit = quoteSource
+        if (!edit || !quoteOpen)
+            return
+        var draft = face.composer.text
+        var room = quoteMax - draft.length - 2  // reserve the blank line before the draft
+        var lines = edit.selectedText.split(/\r\n|[\r\n\u2028\u2029]/), out = []
+        for (var i = 0; i < lines.length && room >= 2; i++) {
+            var line = "> " + lines[i]
+            if (line.length > room)             // keep whole lines, including both halves of any surrogate pair
+                continue
+            out.push(line)
+            room -= line.length + 1
+        }
+        if (out.length) {
+            face.textEdited(out.join("\n") + "\n\n" + draft)
+            if (edit)
+                edit.deselect()
+        }
+    }
+
     function pickAnswer() {
         var shown = false
         for (var i = 0; i < shownIds.count; i++) {
@@ -186,6 +230,54 @@ Item {
                     }
                     MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: if (typeof face.showOlder === "function") face.showOlder() }
                 }
+            }
+        }
+    }
+
+    // Outside the message delegates so the selectable text cannot take the button's press.
+    Item {
+        id: quoteLayer
+        anchors.fill: parent
+        readonly property rect line: {
+            var edit = view.quoteSource
+            if (!edit)
+                return Qt.rect(0, 0, 0, 0)
+            // mapToItem and positionToRectangle don't expose their scroll and layout dependencies.
+            var scroll = list.contentY, viewportWidth = view.width, textWidth = edit.width
+            return edit.mapToItem(quoteLayer, edit.positionToRectangle(edit.selectionEnd))
+        }
+        Rectangle {
+            id: quoteButton
+            objectName: "quoteButton"
+            property string accessibleName: qsTr("Alıntıla")
+            Accessible.role: Accessible.Button
+            Accessible.name: accessibleName
+            visible: view.quoteOpen && view.quoteSource !== null
+                && quoteLayer.line.y >= 0 && quoteLayer.line.y < list.height
+            width: Math.max(view.hitMin, quoteLabel.implicitWidth + view.tk.space_10 * 2)
+            height: view.hitMin
+            x: Math.max(0, Math.min(quoteLayer.line.x, view.width - width))
+            y: {
+                var below = quoteLayer.line.y + quoteLayer.line.height
+                return below + height <= list.height ? below : Math.max(0, quoteLayer.line.y - height)
+            }
+            radius: view.tk.radius_button
+            color: view.tk.color_surface2
+            border.color: quoteArea.containsMouse ? view.tk.color_accent_line : view.tk.color_line2
+            Text {
+                id: quoteLabel
+                anchors.centerIn: parent
+                text: quoteButton.accessibleName
+                textFormat: Text.PlainText
+                color: view.tk.color_text1
+                font.pixelSize: view.tk.type_control_size
+            }
+            MouseArea {
+                id: quoteArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: view.quote()
             }
         }
     }

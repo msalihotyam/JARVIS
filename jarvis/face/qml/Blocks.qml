@@ -152,6 +152,7 @@ Column {
             textFormat: TextEdit.PlainText
             readOnly: true
             selectByMouse: true
+            persistentSelection: true
             wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
             horizontalAlignment: run.align
             color: run.tone
@@ -177,6 +178,7 @@ Column {
                     textFormat: TextEdit.PlainText
                     readOnly: true
                     selectByMouse: !link
+                    persistentSelection: true
                     wrapMode: TextEdit.WrapAnywhere
                     color: link ? (area.containsMouse ? run.tk.color_link_hover : run.tk.color_link) : modelData.b ? run.strongTone : run.tone
                     selectionColor: run.tk.color_accent_line

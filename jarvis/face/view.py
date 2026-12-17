@@ -88,10 +88,22 @@ def _block(b):
     return out
 
 
+def _plain(t, text):
+    return dict(_EMPTY_BLOCK, t=t, spans=[{"s": text, "b": False, "i": False, "c": False, "href": ""}])
+
+
 def blocks_of(who, text):
-    """QML blocks: Salih text is one plain p block (never markdown), JARVIS text goes through md_blocks."""
+    """Salih's leading "> " lines form a single note. Only JARVIS text goes through md_blocks.
+
+    Keep the note label empty so a quoted "[!WARNING]" stays literal.
+    """
     if who == "salih":
-        return [dict(_EMPTY_BLOCK, spans=[{"s": text, "b": False, "i": False, "c": False, "href": ""}])]
+        lines = text.split("\n") if type(text) is str else []
+        n = next((i for i, line in enumerate(lines) if not line.startswith("> ")), len(lines))
+        if n == 0:
+            return [_plain("p", text)]
+        rest = "\n".join(lines[n:]).lstrip("\r\n")
+        return [_plain("note", "\n".join(line[2:] for line in lines[:n]))] + ([_plain("p", rest)] if rest else [])
     return [_block(b) for b in md_blocks.parse(text[:md_blocks.MAX_INPUT_CHARS]).blocks]
 
 

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_quote_qml.QuoteBlocksTests": 0.2,
+    "tests.test_face_quote_qml.QuoteButtonSourceTests": 0.2,
+    "tests.test_face_quote_qml.QuoteButtonQmlTests": 3.0
+  }
+}
