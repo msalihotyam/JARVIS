@@ -8,7 +8,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 
-from jarvis.face import hotkey_bind, mic, port  # noqa: E402
+from jarvis.face import hotkey_bind, mic, port, talk_flow  # noqa: E402
 from jarvis.face.view import FaceView  # noqa: E402
 from tests.adversarial import HOSTILE_TEXT, each  # noqa: E402
 
@@ -436,7 +436,7 @@ class Fix3Test(unittest.TestCase):  # FACEVIEWDICT1FIX3
         face, svc, mics = make(clock=clock)
         face.talkToggle("button")
         face.talkToggle("button")
-        clock.t += 91.0
+        clock.t += talk_flow.MIN_DEADLINE + 1.0
         self.assertTrue(spin(lambda: "dict" in face.notices))
         self.assertIn("retry", face.notices["dict"]["actions"])
         self.assertFalse(face._dict_timer.isActive())
