@@ -7976,12 +7976,18 @@ class Conveyor:
             model, route = "opus", "escalated after BLOCKED"
         else:
             model, route = s["model"], "source model"
-        # CONVEFFORT1: the last FIX before the series parks runs one effort level higher (max stays
-        # max); an effort outside EFFORTS is kept so validate_slice refuses it below
+        # CONVEFFORT1: the last FIX before the series parks runs one effort level higher; EFFORTCAP1:
+        # a FIX row never exceeds xhigh (Salih: no lane runs at max), a max source is lowered to xhigh;
+        # an effort outside EFFORTS is kept so validate_slice refuses it below
         effort = s["effort"]
-        if n == AUTOFIX_MAX and effort in EFFORTS:
-            effort = EFFORTS[min(EFFORTS.index(effort) + 1, len(EFFORTS) - 1)]
-            route = f"{route}; effort+1 on the 2nd FIX"
+        if effort in EFFORTS:
+            was = EFFORTS.index(effort)
+            now = min(was + (n == AUTOFIX_MAX), EFFORTS.index("xhigh"))
+            if now > was:
+                route = f"{route}; effort+1 on the 2nd FIX"
+            elif now < was:
+                route = f"{route}; effort capped at xhigh"
+            effort = EFFORTS[now]
         vals = {"ID": nid, "MODEL": model, "EFFORT": effort, "TIER": s["tier"], "SHA": sha, "SRC": src,
                 "STACK": " -> ".join(x[:7] for x in stack), "RB": rb[:7], "BRANCH": nid.lower(),
                 "REVIEW": f"build/reports/{name}.md", "SRCREP": f"build/reports/{src}.md",

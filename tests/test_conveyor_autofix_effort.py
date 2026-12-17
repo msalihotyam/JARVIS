@@ -8,10 +8,11 @@ from tests import adversarial
 
 conveyor = tc.conveyor
 NOTE = "; effort+1 on the 2nd FIX"
+CAP = "; effort capped at xhigh"
 
 
 class TestAutoFixEffort(tc.TestReviewAutoFix):
-    """FIX 1 keeps the source effort, FIX 2 takes the next level, max stays max, the cap still parks."""
+    """FIX 1 keeps the source effort, FIX 2 takes the next level, never above xhigh, the cap still parks."""
 
     def fix(self, nid):
         return f"F1 MAJOR the gate is open\nFIX SLICE: {nid} - close the gate\n"
@@ -42,25 +43,49 @@ class TestAutoFixEffort(tc.TestReviewAutoFix):
         self.assertIn("model=opus effort=high", head2)
         self.assertIsNone(conveyor.check_header(head2)[1])
 
-    def test_each_level_steps_once_and_max_stays_max(self):
+    def test_each_level_steps_once_and_caps_at_xhigh(self):
         self.ready()
-        for i, (src, want) in enumerate((("medium", "high"), ("high", "xhigh"),
-                                         ("xhigh", "max"), ("max", "max"))):
+        for i, (src, want, note) in enumerate((("medium", "high", NOTE), ("high", "xhigh", NOTE),
+                                               ("xhigh", "xhigh", ""), ("max", "xhigh", CAP))):
             with self.subTest(src=src):
                 self.patch_src(effort=src, auto_fix=1, model="opus")  # the source is FIX 1 (n=2)
                 nid = f"SRCFIX{i}"
                 self.blocked(self.fix(nid))
                 e, new, head = self.queued(nid)
                 self.assertEqual((e["effort"], new["effort"], new["model"], new["auto_fix"]), (want, want, "opus", 2))
-                self.assertEqual((e["route"], new["route"]), ("source model" + NOTE,) * 2)
+                self.assertEqual((e["route"], new["route"]), ("source model" + note,) * 2)
                 self.assertIn(f"effort={want}", head)
 
-    def test_first_fix_keeps_a_max_source_unchanged(self):
+    def test_first_fix_caps_a_max_source_at_xhigh(self):
         self.ready()
         self.patch_src(effort="max", model="opus")
         self.blocked(self.fix("SRCFIX"))
+        e, new, head = self.queued("SRCFIX")
+        self.assertEqual((e["effort"], new["effort"], new["route"], new["auto_fix"]),
+                         ("xhigh", "xhigh", "source model" + CAP, 1))
+        self.assertIn("effort=xhigh", head)
+
+    def test_second_fix_of_xhigh_source_has_no_effort_suffix(self):
+        self.ready()
+        self.patch_src(effort="xhigh", auto_fix=1, model="opus")
+        self.blocked(self.fix("SRCFIX"))
         e, new, _ = self.queued("SRCFIX")
-        self.assertEqual((e["effort"], new["effort"], new["route"], new["auto_fix"]), ("max", "max", "source model", 1))
+        self.assertEqual((e["effort"], new["effort"], new["route"], new["auto_fix"]),
+                         ("xhigh", "xhigh", "source model", 2))
+        self.assertNotIn("effort+1", new["route"])
+
+    def test_no_fix_row_ever_has_max_effort(self):
+        self.ready()
+        for i, (src, auto) in enumerate((s, a) for s in conveyor.EFFORTS for a in (None, 1)):
+            with self.subTest(src=src, fix=2 if auto else 1):
+                self.patch_src(effort=src, auto_fix=auto, model="opus")
+                nid = f"SRCFIX{i}"
+                self.blocked(self.fix(nid))
+                e, new, head = self.queued(nid)
+                self.assertEqual(new["auto_fix"], 2 if auto else 1)
+                self.assertNotEqual(e["effort"], "max")
+                self.assertNotEqual(new["effort"], "max")
+                self.assertNotIn("effort=max", head)
 
     def test_series_cap_still_parks_at_three(self):
         self.ready()
