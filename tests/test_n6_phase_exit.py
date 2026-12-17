@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import sqlite3
@@ -113,6 +114,28 @@ class PhaseExitTests(unittest.TestCase):
         report = px.REPORT.as_posix()
         self.assertEqual(after.pop(report).decode("utf-8").splitlines(), text.splitlines())
         self.assertEqual(after, before)  # nothing else written, no -wal/-shm, db bytes unchanged
+
+    def test_spec_named_tests_exist_and_are_not_skipped(self):
+        # N6EXIT2-PS: the N6EXIT2 spec names these; a rename, removal or skip must fail here
+        for name in ("test_neg_false_pass_on_a_limited_slice_still_fails_the_phase",
+                     "test_neg_shadow_only_false_pass_row_is_listed_not_counted",
+                     "test_neg_security_incident_on_a_shadow_only_row_still_fails",
+                     "test_neg_e8d_counted_slice_with_null_tokens_is_not_yet_never_zero",
+                     "test_neg_e8e_counted_slice_without_slice_end_times_is_not_yet",
+                     "test_neg_shadow_row_zero_quota_and_finish_are_not_read_for_e8",
+                     "test_e8e_uses_slice_end_wall_time",
+                     "test_neg_any_missing_reading_is_not_yet_never_pass",
+                     "test_neg_counted_slice_without_live_kpi_row_is_not_yet",
+                     "test_neg_one_false_pass_or_incident_fails_regardless_of_the_rest",
+                     "test_neg_rehearsal_drill_is_labelled_rehearsal_not_counted",
+                     "test_neg_live_drill_receipt_without_slice_id_is_not_yet"):
+            with self.subTest(name=name):
+                method = PhaseExitTests.__dict__.get(name)  # on this class, not inherited
+                self.assertTrue(callable(method) and method.__name__ == name, name)  # no alias
+                self.assertFalse(getattr(method, "__unittest_skip__", False), name)
+                self.assertFalse(getattr(method, "__unittest_expecting_failure__", False), name)
+                self.assertNotIn("SkipTest", inspect.getsource(method).replace("skipTest", "SkipTest"))
+                self.assertEqual(Path(__file__).read_text(encoding="utf-8").count(f"def {name}("), 1)
 
     def test_neg_nine_slices_is_not_yet(self):
         full(self.root, slices=9)

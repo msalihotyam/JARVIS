@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -181,6 +182,16 @@ class NegativeTests(Fixture):
         self.assertEqual(doc["excluded"], {"n6_run": 1})  # N6 is never measured against itself
         self.assertEqual(doc["groups"]["code/claude"]["n"], 1)
         self.assertEqual(self.kpi.read_bytes(), before)  # read-only
+
+    def test_spec_named_tests_exist_and_are_not_skipped(self):
+        # N6EXIT2-PS: the N6EXIT2 spec names this test; a rename, removal or skip must fail here
+        name = "test_neg_n6_run_slice_is_excluded_from_the_baseline"
+        method = NegativeTests.__dict__.get(name)  # on this class, not inherited
+        self.assertTrue(callable(method) and method.__name__ == name)  # no alias
+        self.assertFalse(getattr(method, "__unittest_skip__", False))
+        self.assertFalse(getattr(method, "__unittest_expecting_failure__", False))
+        self.assertNotIn("SkipTest", inspect.getsource(method).replace("skipTest", "SkipTest"))
+        self.assertEqual(Path(__file__).read_text(encoding="utf-8").count(f"def {name}("), 1)
 
     def test_refuses_to_write_under_conveyor_or_acceptance(self):
         self.standard()
