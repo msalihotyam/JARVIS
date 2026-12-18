@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_claudemd_contract.ClaudeMdContractTests": 0.3,
+  "tests.test_smoke1_doc.Smoke1DocTests": 1.0
+ }
+}

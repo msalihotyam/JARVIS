@@ -58,9 +58,7 @@ Test ve bitiş (etkileşimli oturumlarda; lane'lerde LANE_RULES C3-C7):
   denetim veya refactor ekleme. Neden: kabulden sonra iterasyon kapsamı şişirir.
 - Gerekli tam suite yalnız tier gerektiriyorsa, dondurulmuş ağaçta bir kez.
   Neden: suite pahalıdır (runbook → "Testing discipline").
-- Kural D: yalnız yük-duyarlı listedeki testler düşerse her biri tek başına bir
-  kez yeniden koşulur, geçerse koşu yeşildir (ikisini de kaydet); başka her
-  hata bloklar. Neden: makine boş değildir.
+- Kural D: yalnız yük-duyarlı listedeki testler düşerse her biri tek başına bir kez yeniden koşulur (ayrıntı runbook → "Testing discipline"). Neden: makine boş değildir.
 - Fail-closed: belirsizlik, daha yüksek risk tier'ı veya başka lane'in dosyası
   çıkarsa dur ve raporla. Neden: sessiz genişleme güvenlik ve çakışma riskidir.
 - Commit öncesi `git diff --check`; amend yalnız aynı commit'i tamamlamak
