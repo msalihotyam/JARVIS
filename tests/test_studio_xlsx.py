@@ -16,11 +16,15 @@ import io
 import math
 import os
 import pathlib
+import struct
 import sys
 import tempfile
+import time
+import tracemalloc
 import types
 import unittest
 import zipfile
+import zlib
 from unittest import mock
 
 from jarvis import studio_xlsx
@@ -569,6 +573,589 @@ class RoundTripTests(unittest.TestCase):
             self.assertIsInstance(data, bytes)
             self.assertNotEqual(created, [])  # the patch saw the library's temp files
             self.assertEqual([p for p in created if os.path.exists(p)], [])
+
+
+CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+WB_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+MACRO_TYPE = "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+
+
+def content_types(extra=""):
+    return ('<Types xmlns="%s"><Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="%s"/>%s</Types>' % (CT_NS, WB_TYPE, extra))
+
+
+def xlsx_parts(sheets=1, rid="r:id", rel=""):
+    decl = "".join('<sheet name="S%d" sheetId="%d" %s="rId%d"/>' % (i, i, rid, i) for i in range(1, sheets + 1))
+    rels = "".join('<Relationship Id="rId%d" Type="%s/worksheet" Target="worksheets/sheet%d.xml"%s/>'
+                   % (i, REL_NS, i, rel) for i in range(1, sheets + 1))
+    parts = {"[Content_Types].xml": content_types(),
+             "xl/workbook.xml": '<workbook xmlns="%s" xmlns:r="%s"><sheets>%s</sheets></workbook>'
+                                % (MAIN_NS, REL_NS, decl),
+             "xl/_rels/workbook.xml.rels": '<Relationships xmlns="%s">%s</Relationships>' % (PKG_REL_NS, rels)}
+    parts.update({"xl/worksheets/sheet%d.xml" % i: "<worksheet/>" for i in range(1, sheets + 1)})
+    return parts
+
+
+def xlsx_bytes(changes=None, sheets=1, **kwargs):
+    """A well-formed archive as zipfile writes it; a None value in changes drops that part."""
+    parts = xlsx_parts(sheets, **kwargs)
+    parts.update(changes or {})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, body in parts.items():
+            if body is not None:
+                info = zipfile.ZipInfo(name, (2000, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, body)
+    return buf.getvalue()
+
+
+def deflate(body):
+    stream = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return stream.compress(body) + stream.flush()
+
+
+def local_record(nb, data, method, crc, usize, flags=0, desc=None, sig=b"PK\x07\x08"):
+    """One local header, its data and, with flag bit 3, a data descriptor (desc overrides it),
+    signed unless sig is b""."""
+    sizes = (0, 0, 0) if flags & 8 else (crc, len(data), usize)
+    head = struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, flags, method, 0, 0, *sizes, len(nb), 0)
+    tail = sig + struct.pack("<3L", *(desc or (crc, len(data), usize))) if flags & 8 else b""
+    return head + nb + data + tail
+
+
+def m(name, data=b"<a/>", **kw):
+    return dict(name=name, data=data, **kw)
+
+
+def hand_zip(*members):
+    """A zip written byte by byte; a member with "at" gets no local record of its own: its
+    central entry points at that offset instead."""
+    out, central = b"", b""
+    for member in members:
+        name, data, at = member["name"], member["data"], member.get("at")
+        method, flags = member.get("method", 0), member.get("flags", 0)
+        crc, usize = member.get("crc", zlib.crc32(data)), member.get("usize", len(data))
+        nb = name if type(name) is bytes else name.encode()
+        if at is None:
+            at, out = len(out), out + local_record(nb, data, method, crc, usize, flags, member.get("desc"),
+                                                   member.get("sig", b"PK\x07\x08"))
+        central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, flags, method, 0, 0, crc, len(data),
+                               usize, len(nb), 0, 0, 0, 0, 0, at) + nb
+    n = len(members)
+    return out + central + struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, n, n, len(central), len(out), 0)
+
+
+@contextlib.contextmanager
+def inflate_spy():
+    """Every zlib.decompressobj made while active, each with its (max_length, output size) calls."""
+    made, real = [], zlib.decompressobj
+
+    class Spy:
+        def __init__(self, wbits):
+            self.inner, self.calls = real(wbits), []
+            made.append(self)
+
+        def decompress(self, data, max_length=0):
+            out = self.inner.decompress(data, max_length)
+            self.calls.append((max_length, len(out)))
+            return out
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    with mock.patch.object(zlib, "decompressobj", Spy):
+        yield made
+
+
+class ZipValidatorTests(unittest.TestCase):
+    def refused(self, raw, reason):
+        self.assertEqual(studio_xlsx.load_xlsx(raw), Refused(reason))
+
+    def test_load_bounds_inflate_of_lying_member_size(self):  # XLSXLOAD1 CDX F1
+        body = b"<a/>" * 30_000
+        with inflate_spy() as made:
+            self.refused(hand_zip(m("xl/a.xml", deflate(body), method=8, usize=10, crc=zlib.crc32(body))),
+                         "not_xlsx:stream")
+        self.assertEqual([s.calls for s in made], [[(11, 11)]])  # stopped one byte past the claim
+
+    def test_load_refuses_short_member_stream(self):  # XLSXLOAD1 CDX F1
+        body = b"<a/>" * 1000
+        whole = deflate(body)
+        for data in (whole[:len(whole) // 2], whole + b"tail", b"\xff" * 8):  # the last is not deflate
+            with self.subTest(size=len(data)):
+                self.refused(hand_zip(m("xl/a.xml", data, method=8, usize=len(body), crc=zlib.crc32(body))),
+                             "not_xlsx:stream")
+
+    def test_load_refuses_stored_size_mismatch(self):  # XLSXLOAD1 CDX F1
+        self.refused(hand_zip(m("xl/a.xml", usize=5)), "not_xlsx:stored")
+        self.refused(hand_zip(m("xl/a.xml", crc=1)), "not_xlsx:size")
+        raw = bytearray(hand_zip(m("xl/a.xml")))
+        raw[14:18] = struct.pack("<L", 1)  # the local header's crc alone disagrees with the central one
+        self.refused(bytes(raw), "not_xlsx:size")
+
+    def test_load_refuses_duplicate_member_names(self):  # CDX F3
+        for other in ("xl/a.xml", "XL/A.xml"):
+            with self.subTest(other=other):
+                self.refused(hand_zip(m("xl/a.xml"), m(other)), "not_xlsx:duplicate")
+
+    def test_load_refuses_shared_local_record(self):  # XLSXLOAD1FIX F2
+        self.refused(hand_zip(m("xl/a.xml"), m("xl/b.xml", at=0)), "not_xlsx:overlap")
+        big = b"a" * (1 << 20)
+        one = dict(data=deflate(big), method=8, usize=len(big), crc=zlib.crc32(big))
+        raw = hand_zip(m("m000.xml", **one), *[m("m%03d.xml" % i, at=0, **one) for i in range(1, 201)])
+        with inflate_spy() as made:
+            self.refused(raw, "too_large:packed")
+        self.assertEqual(made, [])  # the work bound: no member is inflated at all
+
+    def test_load_refuses_overlapping_member_ranges(self):  # XLSXLOAD1FIX F2
+        inner = local_record(b"xl/b.xml", b"<b/>", 0, zlib.crc32(b"<b/>"), 4)
+        self.refused(hand_zip(m("xl/a.bin", inner), m("xl/b.xml", b"<b/>", at=30 + len("xl/a.bin"))),
+                     "not_xlsx:overlap")
+
+    def test_load_refuses_backslash_and_dotdot_names(self):
+        for name in ("xl\\a.xml", "../a.xml", "xl/../a.xml", "./a.xml", "/xl/a.xml", "c:a.xml", "a\x00.xml",
+                     "xl/", "x" * 256):
+            with self.subTest(name=name):
+                self.refused(hand_zip(m(name)), "not_xlsx:name")
+        self.refused(hand_zip(m(b"\xff.xml", flags=0x800)), "not_xlsx:name")
+
+    def test_load_refuses_encrypted_member(self):
+        for flag in (0x1, 0x40, 0x2000):
+            with self.subTest(flag=flag):
+                self.refused(hand_zip(m("xl/a.xml", flags=flag)), "not_xlsx:encrypted")
+
+    def test_load_refuses_member_count_over_cap(self):
+        self.assertEqual(studio_xlsx.MAX_MEMBERS, 1000)
+        self.refused(hand_zip(*[m("p%d.xml" % i) for i in range(1001)]), "too_large:members")
+        self.refused(hand_zip(*[m("p%d.xml" % i) for i in range(1000)]), "not_xlsx:content_types")
+
+    def test_load_refuses_ratio_over_cap(self):
+        self.assertEqual(studio_xlsx.MAX_RATIO, 1100)
+        data = deflate(b"a" * 100)
+        self.refused(hand_zip(m("xl/a.xml", data, method=8, usize=len(data) * 1100 + 1)), "too_large:ratio")
+        self.refused(hand_zip(m("xl/a.xml", data, method=8, usize=len(data) * 1100)), "not_xlsx:size")
+
+    def test_load_refuses_bad_end_record_zip64_and_method(self):
+        good = hand_zip(m("xl/a.xml"))
+        body, end = good[:-22], good[-22:]
+        self.refused(body, "not_xlsx:eocd")
+        self.refused(body + end[:-2] + b"\x16\x00" + end, "not_xlsx:eocd")  # a second end record as comment
+        self.refused(body + b"PK\x06\x07" + bytes(16) + end, "not_xlsx:zip64")
+        self.refused(hand_zip(m("xl/a.xml", usize=0xFFFFFFFF)), "not_xlsx:zip64")
+        self.refused(hand_zip(m("xl/a.xml", method=12)), "not_xlsx:method")
+
+    def test_load_refuses_bad_input(self):
+        for data in (bytearray(hand_zip(m("xl/a.xml"))), "PK", None, memoryview(b"PK")):
+            with self.subTest(kind=type(data).__name__):
+                self.refused(data, "bad_input:data")
+        with mock.patch.object(studio_xlsx, "MAX_INPUT", 10):
+            self.refused(bytes(11), "bad_input:data")
+
+    def test_validate_zip_checks_descriptors_and_local_names(self):
+        self.refused(hand_zip(m("xl/a.xml", flags=8)), "not_xlsx:content_types")  # the zip checks pass
+        self.refused(hand_zip(m("xl/a.xml", flags=8, desc=(zlib.crc32(b"<a/>"), 4, 5))), "not_xlsx:size")
+        self.refused(hand_zip(m("xl/a.xml")).replace(b"xl/a.xml", b"xl/b.xml", 1), "not_xlsx:local")
+
+    def test_validate_zip_inflates_each_member_once(self):
+        with inflate_spy() as made:
+            manifest = studio_xlsx.validate_zip(xlsx_bytes())
+        self.assertEqual(sorted(manifest), sorted(xlsx_parts()))
+        self.assertEqual(len(made), len(manifest))
+        self.assertEqual(manifest["xl/worksheets/sheet1.xml"], b"<worksheet/>")
+
+
+@contextlib.contextmanager
+def openpyxl_spy(**kw):
+    """The fake library with a load_workbook spy; openpyxl itself is not needed."""
+    with library({"openpyxl"}), fake_library():
+        with mock.patch.object(sys.modules["openpyxl"], "load_workbook", create=True, **kw) as spy:
+            yield spy
+
+
+class ManifestGateTests(unittest.TestCase):
+    def refused(self, raw, reason):
+        self.assertEqual(studio_xlsx.load_xlsx(raw), Refused(reason))
+
+    def override(self, part, kind):
+        return content_types('<Override PartName="%s" ContentType="%s"/>' % (part, kind))
+
+    def test_load_refuses_macro_content_type(self):
+        for i, changes in enumerate(({"[Content_Types].xml": content_types().replace(WB_TYPE, MACRO_TYPE)},
+                                     {"[Content_Types].xml": self.override("/xl/m.xml", MACRO_TYPE)},
+                                     {"xl/vbaProject.bin": "x"}, {"xl/macrosheets/sheet1.xml": "<a/>"})):
+            with self.subTest(case=i):
+                self.refused(xlsx_bytes(changes), "macro")
+
+    def test_load_refuses_escaped_macro_content_type(self):  # XLSXLOAD1 CDX F2
+        escaped = MACRO_TYPE.replace("macroE", "macro&#x45;")
+        for ct in (content_types().replace(WB_TYPE, escaped),
+                   self.override("/xl/m.xml", escaped.replace("&#x45;", "&#69;")),
+                   self.override("/xl/vba&#80;roject.bin", "application/x")):
+            with self.subTest(ct=ct[-80:]):
+                self.refused(xlsx_bytes({"[Content_Types].xml": ct}), "macro")
+
+    def test_load_refuses_macro_word_in_element_text(self):  # XLSXLOAD1FIX F1
+        for extra in ("vbaProject", "macro&#69;nabled", "<![CDATA[macrosheet]]>",
+                      '<Override PartName="/xl/m.xml" ContentType="x"><t>macroEnabled</t></Override>'):
+            with self.subTest(extra=extra):
+                self.refused(xlsx_bytes({"[Content_Types].xml": content_types(extra)}), "macro")
+
+    def test_load_refuses_manifest_dtd(self):  # XLSXLOAD1 CDX F2
+        entity = '<!DOCTYPE Types [<!ENTITY m "macroEnabled">]>'
+        for doctype in ("<!DOCTYPE Types>", entity):
+            with self.subTest(doctype=doctype):
+                self.refused(xlsx_bytes({"[Content_Types].xml": doctype + content_types()}), "not_xlsx:dtd")
+        self.refused(xlsx_bytes({"xl/workbook.xml": "<!DOCTYPE w>" + xlsx_parts()["xl/workbook.xml"]}),
+                     "not_xlsx:dtd")
+        with mock.patch.object(studio_xlsx, "_refuse_doctype", lambda *a: None):  # the entity event alone
+            self.refused(xlsx_bytes({"[Content_Types].xml": entity + content_types()}), "not_xlsx:dtd")
+
+    def test_load_bounds_manifest_size(self):
+        with mock.patch.object(studio_xlsx, "MAX_MANIFEST", 10):
+            self.refused(xlsx_bytes(), "too_large:manifest")
+
+    def test_load_refuses_external_entity_ref(self):
+        part = '<!DOCTYPE a [<!ENTITY x SYSTEM "file:///c:/windows/win.ini">]><a>&x;</a>'
+        with mock.patch.object(studio_xlsx, "_refuse_doctype", lambda *a: None), \
+                mock.patch.object(studio_xlsx, "_refuse_entity", lambda *a: None):  # the reference event alone
+            self.refused(xlsx_bytes({"xl/x.xml": part}), "not_xlsx:dtd")
+
+    def test_load_bounds_sheet_declarations_before_openpyxl(self):  # XLSXLOAD1FIX F5
+        with openpyxl_spy(side_effect=ValueError) as load:
+            self.refused(xlsx_bytes(sheets=studio_xlsx.MAX_SHEETS + 1), "too_large:sheets")
+            load.assert_not_called()
+            self.refused(xlsx_bytes(sheets=studio_xlsx.MAX_SHEETS), "load_failed")
+            load.assert_called_once()
+
+    def test_load_refuses_missing_sheet_target(self):  # XLSXLOAD1 CDX F5
+        for case in (dict(changes={"xl/worksheets/sheet1.xml": None}), dict(rid="id"),
+                     dict(rel=' TargetMode="External"'), dict(changes={"xl/_rels/workbook.xml.rels": None})):
+            with self.subTest(case=case):
+                self.refused(xlsx_bytes(**case), "not_xlsx:sheet_target")
+
+    def test_load_pins_one_workbook_part(self):
+        self.refused(xlsx_bytes({"[Content_Types].xml": self.override("/xl/b.xml", WB_TYPE)}), "not_xlsx:workbook")
+        self.refused(xlsx_bytes({"xl/workbook.xml": None}), "not_xlsx:workbook")
+
+    def test_load_bounds_namespace_name(self):  # XLSXLOAD2A CDX F1
+        cap = studio_xlsx.MAX_NAMESPACE
+        over, at_cap = "urn:" + "u" * (cap - 3), "urn:" + "u" * (cap - 4)
+        sheet = '<worksheet xmlns="" xmlns:p="%s"><p:x p:a="1"/></worksheet>'
+        for name, body in (("xl/worksheets/sheet1.xml", sheet % over),  # a part only the bare pass reads
+                           ("[Content_Types].xml", content_types().replace(CT_NS, over)),  # default namespace
+                           ("xl/workbook.xml", xlsx_parts()["xl/workbook.xml"].replace(REL_NS, over)),
+                           ("xl/_rels/workbook.xml.rels", '<Relationships xmlns="%s"/>' % over)):
+            with self.subTest(part=name):
+                self.refused(xlsx_bytes({name: body}), "too_large:namespace")
+        with openpyxl_spy(side_effect=ValueError) as load:  # the cap itself and xmlns="" (no name) pass
+            self.refused(xlsx_bytes({"xl/worksheets/sheet1.xml": sheet % at_cap}), "load_failed")
+            load.assert_called_once()
+
+    def test_load_takes_every_sheets_child_as_a_declaration(self):  # XLSXLOAD2A CDX F2
+        wb = xlsx_parts()["xl/workbook.xml"]
+        extra = "".join('<x name="X%d" sheetId="%d" r:id="rId1"/>' % (i, i + 2) for i in range(studio_xlsx.MAX_SHEETS))
+        with openpyxl_spy(side_effect=ValueError) as load:  # one sheet and 20 x children: openpyxl reads 21
+            self.refused(xlsx_bytes({"xl/workbook.xml": wb.replace("</sheets>", extra + "</sheets>")}),
+                         "too_large:sheets")
+            load.assert_not_called()
+        self.refused(xlsx_bytes({"xl/workbook.xml": wb.replace("</sheets>", '<x r:id="rId9"/></sheets>')}),
+                     "not_xlsx:sheet_target")
+        for body in ("<workbook/>", wb.replace("</sheets>", "</sheets><sheets/>"),
+                     wb.replace("</sheets>", "<sheets/></sheets>"),
+                     wb.replace("<sheets>", "<x><sheets>").replace("</sheets>", "</sheets></x>")):
+            with self.subTest(body=body):
+                self.refused(xlsx_bytes({"xl/workbook.xml": body}), "not_xlsx:workbook")
+
+    def test_load_refuses_empty_relationship_ids(self):  # XLSXLOAD2A CDX F6
+        wb, rels = xlsx_parts()["xl/workbook.xml"], xlsx_parts()["xl/_rels/workbook.xml.rels"]
+        for wb_new, rels_new in ((wb.replace(' r:id="rId1"', ""), rels.replace(' Id="rId1"', "")),
+                                 (wb.replace('r:id="rId1"', 'r:id=""'), rels.replace('Id="rId1"', 'Id=""')),
+                                 (wb, rels.replace("</R", '<Relationship Target="worksheets/sheet1.xml"/></R'))):
+            with self.subTest(wb=wb_new, rels=rels_new):
+                self.refused(xlsx_bytes({"xl/workbook.xml": wb_new, "xl/_rels/workbook.xml.rels": rels_new}),
+                             "not_xlsx:rels")
+
+    def test_load_reads_only_direct_relationship_children(self):  # XLSXLOAD2A CDX F7
+        rels = xlsx_parts()["xl/_rels/workbook.xml.rels"]
+        root = rels[:rels.index(">") + 1]  # the namespaced root start tag
+        inner = rels[len(root):-len("</Relationships>")]
+        for body in ("%s<ignored>%s</ignored></Relationships>" % (root, inner), "<x>%s</x>" % inner,
+                     "<x>%s%s</Relationships></x>" % (root, inner),
+                     "%s<Relationships>%s</Relationships></Relationships>" % (root, inner),
+                     rels.replace("/>", "><x/></Relationship>"),
+                     rels.replace("</R", "<ignored/></R")):  # openpyxl reads every direct child as a Relationship
+            with self.subTest(body=body):
+                self.refused(xlsx_bytes({"xl/_rels/workbook.xml.rels": body}), "not_xlsx:rels")
+
+
+class LoadTests(unittest.TestCase):
+    def test_load_without_openpyxl_is_studio_missing(self):
+        with library(set()):
+            self.assertEqual(studio_xlsx.load_xlsx(xlsx_bytes()), MISSING)
+
+    def test_load_hands_openpyxl_only_validated_xml_parts(self):
+        with openpyxl_spy(side_effect=ValueError) as load:
+            self.assertEqual(studio_xlsx.load_xlsx(xlsx_bytes({"xl/media/a.png": "png"})), Refused("load_failed"))
+        (stream,), kwargs = load.call_args
+        self.assertEqual(kwargs, dict(read_only=True, keep_vba=False, keep_links=False, data_only=False))
+        with zipfile.ZipFile(stream) as z:
+            self.assertEqual(sorted(z.namelist()), sorted(xlsx_parts()))
+            self.assertEqual({info.compress_type for info in z.infolist()}, {zipfile.ZIP_STORED})
+
+    def test_load_reads_book_shape_and_counts_rows(self):
+        ws = types.SimpleNamespace(title="Data", reset_dimensions=lambda: None,
+                                   iter_rows=lambda values_only: iter([("a", 1), ("b", 2.5)]))
+        wb = mock.Mock(worksheets=[ws], sheetnames=["Data"])
+        with openpyxl_spy(return_value=wb):
+            self.assertEqual(studio_xlsx.load_xlsx(xlsx_bytes()),
+                             {"sheets": [{"name": "Data", "rows": [["a", 1], ["b", 2.5]]}]})
+            with mock.patch.object(studio_xlsx, "MAX_ROWS", 1):
+                self.assertEqual(studio_xlsx.load_xlsx(xlsx_bytes()), studio_xlsx._bad("rows"))
+        self.assertEqual(wb.close.call_count, 2)
+
+
+clock = time.perf_counter  # the injected clock of the cost test (CK12)
+X14AC_NS = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"
+LONG_URI = "urn:" + "u" * 252  # exactly MAX_NAMESPACE characters
+
+
+def crc_forged(prefix, target):
+    """prefix plus four bytes chosen so that zlib.crc32 of the result equals target."""
+    table = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
+        table.append(c)
+    top = {t >> 24: i for i, t in enumerate(table)}
+    reg, idx = target ^ 0xFFFFFFFF, []
+    for _ in range(4):
+        i = top[reg >> 24]
+        idx.append(i)
+        reg = ((reg ^ table[i]) << 8) & 0xFFFFFFFF
+    reg, out = zlib.crc32(prefix) ^ 0xFFFFFFFF, bytearray()
+    for i in reversed(idx):
+        out.append((reg ^ i) & 0xFF)
+        reg = (reg >> 8) ^ table[i]
+    return prefix + bytes(out)
+
+
+class NarrowedReadTests(unittest.TestCase):  # XLSXLOAD2R: the cost-amplification class and F2-F7
+    def refused(self, raw, reason):
+        with openpyxl_spy(side_effect=ValueError) as load:
+            self.assertEqual(studio_xlsx.load_xlsx(raw), Refused(reason))
+        load.assert_not_called()
+
+    def passes(self, raw):
+        with openpyxl_spy(side_effect=ValueError) as load:
+            self.assertEqual(studio_xlsx.load_xlsx(raw), Refused("load_failed"))
+        load.assert_called_once()
+
+    def sheet(self, body):
+        return xlsx_bytes({"xl/worksheets/sheet1.xml": body})
+
+    def test_load_refuses_many_prefixed_attributes(self):  # CDX-XLSXLOAD2AFIX F1 repro
+        many = " ".join('p:a%d="1"' % i for i in range(5000))
+        raw = self.sheet('<worksheet xmlns:p="%s" %s/>' % (LONG_URI, many))
+        with openpyxl_spy(side_effect=ValueError) as load:
+            self.assertTrue(studio_xlsx.load_xlsx(raw).reason.startswith("too_large:"))
+        load.assert_not_called()
+        self.refused(raw, "too_large:attributes")
+        rows = '<row x14ac:dyDescent="0.25"/>' * studio_xlsx.MAX_ROWS  # Excel writes one on every row
+        self.passes(self.sheet('<worksheet xmlns:x14ac="%s" xmlns:p="%s" %s>%s</worksheet>'
+                               % (X14AC_NS, LONG_URI, " ".join('p:a%d="1"' % i for i in range(60)), rows)))
+
+    def test_gate_cost_linear_with_long_uri_attributes(self):  # CDX-XLSXLOAD2AFIX F1
+        rows = '<r p:a="1"/>' * (studio_xlsx.MAX_PREFIXED_ATTRS_PART + 1)
+        across = '<worksheet xmlns:p="%s">%s</worksheet>' % (LONG_URI, rows)
+        one = '<worksheet xmlns:p="%s" %s/>' % (LONG_URI, " ".join('p:a%d="1"' % i for i in range(100_000)))
+        self.assertLess(max(len(across), len(one)), studio_xlsx.MAX_PART)
+        raws = [self.sheet(across), self.sheet(one)]
+        start = clock()
+        got = [studio_xlsx.validate_zip(raw) for raw in raws]
+        elapsed = clock() - start
+        self.assertEqual(got, [Refused("too_large:prefixed"), Refused("too_large:attributes")])
+        self.assertLess(elapsed, 2.0)  # stopped in the start handler; a generous bound for a loaded box
+
+    def test_load_refuses_too_many_elements(self):
+        self.assertEqual(studio_xlsx.MAX_ELEMENTS_PART,
+                         4 * studio_xlsx.MAX_TOTAL_CELLS + 2 * studio_xlsx.MAX_ROWS + 100_000)
+        with mock.patch.object(studio_xlsx, "MAX_ELEMENTS_PART", 50):
+            self.passes(self.sheet("<worksheet>%s</worksheet>" % ("<r/>" * 49)))
+            self.refused(self.sheet("<worksheet>%s</worksheet>" % ("<r/>" * 50)), "too_large:elements")
+
+    def test_load_refuses_deep_nesting(self):  # CDX-XLSXLOAD2A F3
+        def nested(levels):
+            return "<worksheet>%s%s</worksheet>" % ("<a>" * (levels - 1), "</a>" * (levels - 1))
+
+        self.passes(self.sheet(nested(studio_xlsx.MAX_DEPTH)))
+        self.refused(self.sheet(nested(studio_xlsx.MAX_DEPTH + 1)), "too_large:depth")
+
+    def test_load_refuses_too_many_attributes_on_one_element(self):
+        plain = " ".join('a%d="1"' % i for i in range(studio_xlsx.MAX_ATTRS_ELEMENT))
+        self.passes(self.sheet("<worksheet %s/>" % plain))
+        self.refused(self.sheet('<worksheet xmlns:p="urn:p" %s/>' % plain), "too_large:attributes")
+
+    def test_gate_bounds_one_huge_tag(self):  # F2 review D1: expat builds every attribute of a tag before the handler
+        raw = self.sheet("<worksheet %s/>" % " ".join('a%x="1"' % k for k in range(400_000)))
+        tracemalloc.start()
+        try:
+            got = studio_xlsx.load_xlsx(raw)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(got, Refused("too_large:attributes"))
+        self.assertLess(peak, 24 * 1024 * 1024)  # refused while expat still buffers the tag; memory, not time
+        text = " ".join(str(k) for k in range(100_000))  # long text keeps firing events and passes
+        self.assertGreater(len(text), 2 * studio_xlsx.MAX_TAG_BYTES)
+        self.passes(self.sheet("<worksheet><x>%s</x></worksheet>" % text))
+
+    def test_load_refuses_many_distinct_prefixes(self):  # F2 review D2: xmlns:p and raw names had no budget
+        def declaring(count):
+            return "<worksheet>%s</worksheet>" % "".join(
+                '<p%d:x xmlns:p%d="urn:p"/>' % (k, k) for k in range(count))
+
+        self.passes(self.sheet(declaring(studio_xlsx.MAX_NAMES_PART // 2 - 1)))
+        self.refused(self.sheet(declaring(studio_xlsx.MAX_NAMES_PART)), "too_large:names")
+        unused = "".join("<a %s/>" % " ".join('xmlns:q%d="urn:q"' % (60 * e + k) for k in range(60))
+                         for e in range(40))
+        self.refused(self.sheet("<worksheet>%s</worksheet>" % unused), "too_large:names")
+
+    def test_load_refuses_unbound_prefix(self):
+        for body in ("<worksheet><p:x/></worksheet>", '<worksheet q:a="1"/>',
+                     '<worksheet><a xmlns:p="urn:p"/><p:x/></worksheet>', '<worksheet :a="1"/>'):
+            with self.subTest(body=body):
+                self.refused(self.sheet(body), "not_xlsx:namespace")
+        for body in ('<worksheet xmlns:p="urn:p"><a><p:x p:a="1"/></a></worksheet>',
+                     '<worksheet><p:x p:a="1" xmlns:p="urn:p"/></worksheet>'):
+            with self.subTest(body=body):
+                self.passes(self.sheet(body))
+
+    def test_load_refuses_rebound_prefix_same_element(self):
+        self.refused(self.sheet('<worksheet xmlns:p="urn:a" xmlns:p="urn:b"/>'), "not_xlsx:xml")
+        for body in ('<worksheet xmlns:xml="urn:x"/>', '<worksheet xmlns:xmlns="urn:x"/>',
+                     '<worksheet xmlns:p=""/>', '<worksheet xmlns:p="http://www.w3.org/XML/1998/namespace"/>',
+                     '<worksheet xmlns:p="urn:a" xmlns:q="urn:a" p:a="1" q:a="2"/>'):
+            with self.subTest(body=body):
+                self.refused(self.sheet(body), "not_xlsx:namespace")
+        self.passes(self.sheet('<worksheet xmlns:p="urn:a"><x xmlns:p="urn:b"><p:y/></x><p:z/></worksheet>'))
+
+    def book(self, inner, root='<workbook xmlns="%s" xmlns:r="%s">' % (MAIN_NS, REL_NS), end="</workbook>"):
+        return xlsx_bytes({"xl/workbook.xml": root + inner + end})
+
+    def test_load_refuses_child_inside_sheet_declaration(self):  # CDX-XLSXLOAD2AFIX F2
+        self.refused(self.book('<sheets><sheet name="S1" sheetId="1" r:id="rId1"><id>rId2</id></sheet></sheets>'),
+                     "not_xlsx:workbook")
+
+    def test_load_refuses_nested_workbook_root(self):  # CDX-XLSXLOAD2AFIX F3
+        sheets = '<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets>'
+        self.refused(self.book(sheets, '<outer><workbook xmlns="%s" xmlns:r="%s">' % (MAIN_NS, REL_NS),
+                               "</workbook></outer>"), "not_xlsx:workbook")
+        self.refused(self.book('<x:sheets><x:sheet name="S1" sheetId="1" r:id="rId1"/></x:sheets>',
+                               '<x:workbook xmlns:x="urn:other" xmlns:r="%s">' % REL_NS, "</x:workbook>"),
+                     "not_xlsx:workbook")
+
+    def test_load_accepts_vendor_sheets_in_extlst(self):  # CDX-XLSXLOAD2AFIX F4
+        ext = ('<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets><extLst>'
+               '<ext uri="a"><x15:sheets xmlns:x15="urn:x15"><x15:sheet/><x15:sheet/></x15:sheets></ext>'
+               '<ext uri="b"><sheets><sheet name="Z" sheetId="9" r:id="rId9"/></sheets></ext></extLst>')
+        ws = types.SimpleNamespace(title="Data", reset_dimensions=lambda: None,
+                                   iter_rows=lambda values_only: iter([("a", 1), ("b", 2.5)]))
+        wb = mock.Mock(worksheets=[ws], sheetnames=["Data"])
+        with openpyxl_spy(return_value=wb) as load:
+            got = studio_xlsx.load_xlsx(self.book(ext))
+        load.assert_called_once()
+        self.assertEqual(got, {"sheets": [{"name": "Data", "rows": [["a", 1], ["b", 2.5]]}]})
+
+    def test_load_refuses_duplicate_relationship_id(self):  # CDX-XLSXLOAD2AFIX F6
+        rels = ('<Relationships xmlns="%s"><Relationship Id="rId1" Type="%s/worksheet" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId1" Type="%s/styles" Target="styles.xml"/></Relationships>'
+                % (PKG_REL_NS, REL_NS, REL_NS))
+        self.refused(xlsx_bytes({"xl/_rels/workbook.xml.rels": rels}), "not_xlsx:rels")
+        # N5: a Relationship counts only as a direct (package-rel namespace, "Relationship")
+        # child; a bare or foreign-namespace one is not a relationship and refuses
+        for odd in ('<Relationships><Relationship Id="rId1" Type="%s/worksheet" Target="worksheets/sheet1.xml"/>'
+                    '</Relationships>' % REL_NS,
+                    '<Relationships xmlns="%s" xmlns:o="urn:o"><o:Relationship Id="rId1" Type="%s/worksheet"'
+                    ' Target="worksheets/sheet1.xml"/></Relationships>' % (PKG_REL_NS, REL_NS)):
+            self.refused(xlsx_bytes({"xl/_rels/workbook.xml.rels": odd}), "not_xlsx:rels")
+
+    def test_load_refuses_too_large_unzipped(self):  # CDX-XLSXLOAD2AFIX F7, narrowed N1
+        self.assertEqual((studio_xlsx.MAX_UNZIPPED, studio_xlsx.MAX_PART), (16 << 20, 16 << 20))
+        members = [m("xl/a%d.xml" % i, b"\0" * 15_000, method=8, usize=1 << 20) for i in range(17)]
+        with inflate_spy() as made:
+            got = studio_xlsx.validate_zip(hand_zip(*members))
+        self.assertEqual(got, Refused("too_large:unzipped"))
+        self.assertEqual(made, [])
+
+    def test_descriptor_crc_equal_to_signature_accepted(self):  # CDX-XLSXLOAD2AFIX F5
+        data = crc_forged(b"media", 0x08074B50)
+        self.assertEqual(zlib.crc32(data), 0x08074B50)  # its descriptor starts with the signature bytes
+        parts = [m(name, body.encode()) for name, body in xlsx_parts().items()]
+        for sig in (b"", b"PK\x07\x08"):
+            with self.subTest(sig=sig):
+                got = studio_xlsx.validate_zip(hand_zip(*parts, m("xl/media/a.bin", data, flags=8, sig=sig)))
+                self.assertIsInstance(got, dict)
+                self.assertEqual(got["xl/media/a.bin"], data)
+                bad = m("xl/media/a.bin", data, flags=8, sig=sig, desc=(0x08074B50, len(data) + 1, len(data)))
+                self.assertEqual(studio_xlsx.validate_zip(hand_zip(*parts, bad)), Refused("not_xlsx:size"))
+
+    def test_gate_runs_on_every_part_openpyxl_reads(self):  # N3: openpyxl never gets an ungated part
+        extra = {"xl/sharedStrings.xml": '<sst xmlns="%s"/>' % MAIN_NS,
+                 "xl/styles.xml": '<styleSheet xmlns="%s"/>' % MAIN_NS}
+        parts = xlsx_parts()
+        parts.update(extra)
+        deep = "<a>" * studio_xlsx.MAX_DEPTH + "</a>" * studio_xlsx.MAX_DEPTH
+
+        def deepen(body):  # MAX_DEPTH nested elements right inside the root: one level too deep
+            end = body.index(">")
+            if body[end - 1] == "/":
+                return body[:end - 1] + ">" + deep + "</%s>" % body[1:end - 1].split()[0]
+            return body[:end + 1] + deep + body[end + 1:]
+
+        for name, body in parts.items():
+            with self.subTest(part=name):
+                self.refused(xlsx_bytes({**extra, name: deepen(body)}), "too_large:depth")
+        with mock.patch.object(studio_xlsx, "_gate", wraps=studio_xlsx._gate) as gate:
+            with openpyxl_spy(side_effect=ValueError) as load:
+                self.assertEqual(studio_xlsx.load_xlsx(xlsx_bytes(extra)), Refused("load_failed"))
+        gated = [bytes(call.args[0]) for call in gate.call_args_list]
+        given = zipfile.ZipFile(load.call_args.args[0])
+        self.assertEqual(sorted(given.namelist()), sorted(parts))
+        for name in given.namelist():
+            self.assertIn(given.read(name), gated, name)
+
+    def test_load_refuses_too_many_distinct_names(self):  # openpyxl caches each expanded name
+        def distinct(n):
+            return self.sheet("<worksheet>%s</worksheet>" % "".join("<e%d/>" % i for i in range(n)))
+
+        self.passes(distinct(studio_xlsx.MAX_NAMES_PART - 1))
+        self.refused(distinct(studio_xlsx.MAX_NAMES_PART), "too_large:names")
+
+    def test_load_refuses_part_over_max_part(self):  # N1: one XML part over MAX_PART
+        body = "<worksheet>%s</worksheet>" % ("<r/>" * 200)
+        self.assertGreater(len(body), max(len(v) for v in xlsx_parts().values()))
+        with mock.patch.object(studio_xlsx, "MAX_PART", len(body)):
+            self.passes(self.sheet(body))
+            self.refused(self.sheet(body + " "), "too_large:part")
+
+    def test_load_matches_resolved_names_not_prefixes(self):  # N2
+        ct = ('<c:Types xmlns:c="%s"><c:Default Extension="xml" ContentType="application/xml"/>'
+              '<c:Override PartName="/xl/workbook.xml" ContentType="%s"/></c:Types>' % (CT_NS, WB_TYPE))
+        wb = ('<x:workbook xmlns:x="%s" xmlns:q="%s"><x:sheets><x:sheet name="S1" sheetId="1" q:id="rId1"/>'
+              '</x:sheets></x:workbook>' % (MAIN_NS, REL_NS))
+        self.passes(xlsx_bytes({"[Content_Types].xml": ct, "xl/workbook.xml": wb}))
+        self.refused(xlsx_bytes({"xl/workbook.xml": wb.replace(REL_NS, "urn:other")}), "not_xlsx:sheet_target")
+        self.refused(xlsx_bytes({"[Content_Types].xml": content_types(
+            '<o:Override xmlns:o="urn:o" PartName="/xl/a.xml" ContentType="application/xml"/>')}),
+            "not_xlsx:content_types")
+        self.refused(self.book('<o:sheets xmlns:o="urn:o"/><sheets><sheet name="S1" sheetId="1" r:id="rId1"/>'
+                               '</sheets>'), "not_xlsx:workbook")
 
 
 if __name__ == "__main__":
