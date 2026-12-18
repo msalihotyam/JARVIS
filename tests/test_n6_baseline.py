@@ -227,6 +227,57 @@ class NegativeTests(Fixture):
                          (1, 1, 1.0, 600.0))  # A2 kept instead would read (1, 0, 0.0, 1800.0)
         self.assertEqual(self.kpi.read_bytes(), before)  # read-only
 
+    def test_neg_n6_run_membership_uses_a_set_built_once(self):
+        # N6EXIT2-PSFIX2-PS F11: `name in limited` hits the frozenset load_kpi_db builds once; a
+        # list, tuple or per-lane rebuilt set costs n*m compares or hashes, counted here (no timing)
+        class Counted(str):
+            calls = 0
+
+            def __eq__(self, other):
+                Counted.calls += 1
+                return str.__eq__(self, other)
+
+            def __hash__(self):
+                Counted.calls += 1
+                return str.__hash__(self)
+
+            def __ne__(self, other):  # an `all(s != x ...)` scan
+                Counted.calls += 1
+                return str.__ne__(self, other)
+
+        self.limited("A1")
+        self.assertIs(type(nb.load_kpi_db(self.kpi)[1]), frozenset)
+        n, m = 1500, 1500
+        events = [e for i in range(n) for e in lane(f"A{i}", 10)]
+        class Limited(frozenset):
+            hits = 0
+
+            def __contains__(self, item):
+                Limited.hits += 1
+                return frozenset.__contains__(self, item)
+
+        limited = Limited([Counted(f"A{i}") for i in range(0, n, 2)] + [Counted(f"X{i}") for i in range(m)])
+        Counted.calls = 0
+        doc = nb.compute(events, {}, limited=limited)
+        self.assertLess(Counted.calls, 4 * (n + m), Counted.calls)  # quadratic is >= n*m
+        # a per-lane set(limited) copies stored hashes (no __hash__ call): the given set is never asked
+        self.assertEqual(Limited.hits, n)
+        self.assertEqual(doc["excluded"], {"n6_run": n // 2})
+        self.assertEqual(doc["groups"]["code/claude"]["n"], n // 2)
+        # a per-lane copy of a container built once reuses stored hashes so the count misses it
+        for fn in (nb.compute, nb._group):
+            for node in ast.walk(ast.parse(inspect.getsource(fn))):
+                if isinstance(node, ast.Compare):
+                    for op, right in zip(node.ops, node.comparators):
+                        if isinstance(op, (ast.In, ast.NotIn)):
+                            self.assertIsInstance(right, (ast.Name, ast.Attribute),
+                                                  (fn.__name__, ast.unparse(node)))
+        # build() hands compute the frozenset load_kpi_db built, not a sorted or listed copy
+        self.events.write_text("", encoding="utf-8")
+        with mock.patch.object(nb, "compute", wraps=nb.compute) as spy:
+            nb.build(self.events, self.kpi, self.root)
+        self.assertIs(type(spy.call_args.args[4]), frozenset)
+
     def test_neg_case_varied_tables_are_still_read(self):
         # F7: the sqlite_master lookup is NOCASE
         self.ledger(lane("A1", 10), lane("A2", 10))

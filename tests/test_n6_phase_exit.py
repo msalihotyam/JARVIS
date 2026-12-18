@@ -184,7 +184,8 @@ class PhaseExitTests(unittest.TestCase):
                      "test_t2_limited_slice_counted",  # N6EXIT2-PSFIX2 G3
                      "test_tierless_limited_slice_counted",
                      "test_limited_slice_without_kpi_row_not_yet",
-                     "test_immutable_open_creates_no_side_file"):  # N6EXIT2-PSFIX2 F2
+                     "test_immutable_open_creates_no_side_file",  # N6EXIT2-PSFIX2 F2
+                     "test_neg_membership_uses_a_set_built_once"):  # N6EXIT2-PSFIX2-PS F11
             with self.subTest(name=name):
                 method = PhaseExitTests.__dict__.get(name)  # on this class, not inherited
                 self.assertTrue(callable(method) and method.__name__ == name, name)  # no alias
@@ -482,6 +483,59 @@ class PhaseExitTests(unittest.TestCase):
         self.assertEqual((code, status(lines, "FALSE_PASS"), lines["OVERALL"]), (0, "PASS", "PASS"), text)
         self.assertIn("0 over 10 limited slices: none;", lines["FALSE_PASS"])
         self.assertIn("shadow-only rows not in the limited window: S11", lines["FALSE_PASS"])
+
+    def test_neg_membership_uses_a_set_built_once(self):
+        # N6EXIT2-PSFIX2-PS F11: limited/live/ends lookups hash into containers built once; a list,
+        # tuple or per-row rebuilt set costs n*m compares or hashes, counted here (no timing)
+        class Counted(str):
+            calls = 0
+
+            def __eq__(self, other):
+                Counted.calls += 1
+                return str.__eq__(self, other)
+
+            def __hash__(self):
+                Counted.calls += 1
+                return str.__hash__(self)
+
+            def __ne__(self, other):  # an `all(s != x ...)` scan
+                Counted.calls += 1
+                return str.__ne__(self, other)
+
+        full(self.root)
+        n, m = 1500, 1500
+        real = px.read_db
+
+        def fresh(prefix, count):  # read_db yields a distinct str object per table row
+            return [Counted(f"{prefix}{i:04d}") for i in range(count)]
+
+        def big(db):
+            events, _, _ = real(db)
+            rows = [dataclasses.replace(ROW, slice_id=s, post_accept_defects=int(i == 0))
+                    for i, s in enumerate(fresh("L", n))]
+            rows += [dataclasses.replace(ROW, slice_id=s, post_accept_defects=1, origin="sweep")
+                     for s in fresh("W", m)]
+            ends = {s: n6_kpi.SliceEnd(s, **END) for s in fresh("L", n)}
+            out = [dataclasses.replace(events[0], slice_id=s) for s in fresh("L", n)]
+            Counted.calls = 0
+            return out, rows, ends
+
+        with mock.patch.object(px, "read_db", big):
+            _, text, lines = run(self.root)
+        self.assertLess(Counted.calls, 40 * (n + m), Counted.calls)  # quadratic is >= n*m
+        self.assertEqual(status(lines, "FALSE_PASS"), "FAIL", text)
+        self.assertIn(f"1 over {n} limited slices: L0000;", lines["FALSE_PASS"])
+        self.assertTrue(lines["FALSE_PASS"].endswith(" W1498 W1499"), text)
+        self.assertIn(f"{n} N6-run slices", lines["SLICES"])
+        # a per-row copy (set(live), dict(ends), set(limited)) reuses stored hashes so the count
+        # misses it: every membership test here must hit a bare name built once
+        for fn in (px.evaluate, px.n6_rates, px.end_gaps):
+            for node in ast.walk(ast.parse(inspect.getsource(fn))):
+                if isinstance(node, ast.Compare):
+                    for op, right in zip(node.ops, node.comparators):
+                        if isinstance(op, (ast.In, ast.NotIn)):
+                            self.assertIsInstance(right, (ast.Name, ast.Attribute),
+                                                  (fn.__name__, ast.unparse(node)))
 
     def test_neg_security_incident_on_a_shadow_only_row_still_fails(self):
         full(self.root)
