@@ -23,6 +23,7 @@ from jarvis import brain_fs, brain_port, brain_record, brain_tools
 from jarvis import brain_runtime as br
 from jarvis import brain_session as bs
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
+from jarvis.trusted_exec import NO_CONSOLE_WINDOW
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, deep_json, each
 
 SOURCE = Path(br.__file__)
@@ -1023,12 +1024,25 @@ class JobTest(Base):
             seen.append((self.procs[-1].args, self.procs[-1].kwargs, bool(kernel.log)))
         (argv0, kwargs0, job0), (argv1, kwargs1, job1) = seen
         self.assertEqual((len(argv0), kwargs0, job0, job1),
-                         (len(argv1), {**kwargs1, "creationflags": 0}, False, True))
+                         (len(argv1), {**kwargs1, "creationflags": NO_CONSOLE_WINDOW}, False, True))
         changed = [(a, b) for a, b in zip(argv0, argv1) if a != b]  # only the per-call record file name differs
         self.assertEqual(len(changed), 1)
         self.assertTrue(all(".jsonl" in a and ".jsonl" in b for a, b in changed), changed)
         self.assertEqual(set(kwargs1), {"cwd", "env", "stdin", "stdout", "stderr", "shell", "creationflags"})
-        self.assertEqual(kwargs1["creationflags"], br.owned_process._CREATE_SUSPENDED)  # 0x4, nothing else
+        self.assertEqual(kwargs1["creationflags"], br.owned_process._CREATE_SUSPENDED | NO_CONSOLE_WINDOW)  # NOWINDOW1
+
+    def test_brain_launch_passes_no_console_window_with_and_without_job(self):  # NOWINDOW1 W1
+        self.assertEqual(br.NO_CONSOLE_WINDOW, NO_CONSOLE_WINDOW)
+        for available, expected in ((False, NO_CONSOLE_WINDOW),
+                                    (True, br.owned_process._CREATE_SUSPENDED | NO_CONSOLE_WINDOW)):
+            with self.subTest(available=available):
+                runner, argv_for = self.adapter()
+                self.run_once(runner, argv_for, FakeKernel(), available=available)
+                flags = self.procs[-1].kwargs["creationflags"]
+                self.assertEqual(flags, expected)
+                self.assertEqual(flags & NO_CONSOLE_WINDOW, NO_CONSOLE_WINDOW)
+                for forbidden in (0x00000010, 0x00000008, 0x00000200):  # new console, detached, new group
+                    self.assertEqual(flags & forbidden, 0)
 
     def test_hostile_kernel_answers_never_break_the_call(self):  # outer boundary: whatever kernel32 hands back
         def check(value):

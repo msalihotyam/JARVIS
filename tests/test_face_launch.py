@@ -5,7 +5,9 @@ file write happens; the real talk/ folder and data/jarvis.db are never opened.
 """
 from __future__ import annotations
 
+import ast
 import contextlib
+import inspect
 import io
 import os
 import runpy
@@ -21,6 +23,7 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from jarvis.face import launch  # noqa: E402
 from jarvis import run_registry  # noqa: E402
+from jarvis.trusted_exec import NO_CONSOLE_WINDOW  # noqa: E402
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -279,8 +282,43 @@ class RegistryTests(Base):
 class DefaultsTests(unittest.TestCase):
     def test_default_runner_is_a_fixed_argv_without_shell(self):
         with mock.patch.object(launch.subprocess, "Popen") as popen:
-            launch.run(WINDOW)
-        popen.assert_called_once_with(WINDOW, shell=False, cwd=str(launch.ROOT))  # double-click cwd is jarvis/face
+            launch.run(WINDOW, has_console=lambda: True)
+        popen.assert_called_once_with(WINDOW, shell=False, cwd=str(launch.ROOT),  # double-click cwd is jarvis/face
+                                      creationflags=0)  # NOWINDOW1: a console parent is shared, no flag
+
+    def _run_flags(self, platform, has_console):
+        with mock.patch.object(launch.sys, "platform", platform), \
+                mock.patch.object(launch.subprocess, "Popen") as popen:
+            launch.run(WINDOW, has_console=has_console)
+        popen.assert_called_once()
+        self.assertEqual(popen.call_args.args, (WINDOW,))
+        self.assertEqual(set(popen.call_args.kwargs), {"shell", "cwd", "creationflags"})
+        self.assertEqual(popen.call_args.kwargs["shell"], False)
+        self.assertEqual(popen.call_args.kwargs["cwd"], str(launch.ROOT))
+        return popen.call_args.kwargs["creationflags"]
+
+    def test_launch_run_hides_child_console_without_parent_console(self):  # NOWINDOW1 W2
+        self.assertEqual(launch.NO_CONSOLE_WINDOW, NO_CONSOLE_WINDOW)
+        if sys.platform == "win32":
+            self.assertEqual(NO_CONSOLE_WINDOW, 0x08000000)  # CREATE_NO_WINDOW, never a new console
+        self.assertEqual(self._run_flags("win32", lambda: False), NO_CONSOLE_WINDOW)
+
+    def test_launch_run_shares_console_when_parent_has_one(self):  # NOWINDOW1 W2
+        self.assertEqual(self._run_flags("win32", lambda: True), 0)
+
+    def test_launch_run_off_windows_never_asks_the_console_probe(self):  # NOWINDOW1 W2: non-win32 unchanged
+        asked = []
+        self.assertEqual(self._run_flags("linux", lambda: asked.append(1) or False), 0)
+        self.assertEqual(asked, [])
+
+    def test_default_console_probe_is_the_registry_one_and_a_failure_hides(self):  # NOWINDOW1 W2
+        self.assertIs(inspect.signature(launch.run).parameters["has_console"].default,
+                      run_registry.has_console_window)
+        for error in (OSError, AttributeError, ValueError):
+            with self.subTest(error=error), mock.patch("ctypes.WinDLL", side_effect=error, create=True):
+                self.assertIs(run_registry.has_console_window(), False)  # never raises
+                self.assertEqual(self._run_flags("win32", run_registry.has_console_window), NO_CONSOLE_WINDOW)
+        self.assertIn(run_registry.has_console_window(), (True, False))  # the real probe never raises either
 
     def test_double_click_script_run_puts_the_repo_root_first_on_sys_path(self):
         out = io.StringIO()
@@ -313,11 +351,24 @@ class DefaultsTests(unittest.TestCase):
         self.assertEqual((stop.exception.code, out.getvalue()), (2, "servis başlamadı: argv\n"))
 
     def test_no_autostart_kill_or_shell_in_the_source(self):
+        # KORUMA NOWINDOW1 (Salih 14:53): a hidden child console is allowed; new console/detach stay forbidden
         source = (REPO / "jarvis" / "face" / "launch.py").read_text(encoding="utf-8")
         for word in ("winreg", "schtasks", "Startup\\", "RunOnce", "CurrentVersion", "shell=True", ".kill(",
                      ".terminate(", "QLockFile", "InstanceLock", " open(", ".open(", "write_", "CREATE_NEW_CONSOLE",
-                     "creationflags", "jarvis.face.port"):
+                     "DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "jarvis.face.port"):
             self.assertNotIn(word, source)
+        tree = ast.parse(source)
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+        self.assertEqual([kw for call in calls for kw in call.keywords if kw.arg is None], [])  # no **kwargs
+        flags = [kw.value for call in calls for kw in call.keywords if kw.arg == "creationflags"]
+        self.assertEqual(len(flags), 1)
+        self.assertEqual(source.count("creationflags"), len(flags))  # spelled nowhere else
+        values = [flags[0].body, flags[0].orelse] if isinstance(flags[0], ast.IfExp) else flags
+        self.assertEqual({ast.unparse(v) for v in values} - {"NO_CONSOLE_WINDOW", "0"}, set())
+        defined = [ast.unparse(node.value) for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                   and any(ast.unparse(t) == "NO_CONSOLE_WINDOW" for t in node.targets)]
+        self.assertEqual(defined, ["getattr(subprocess, 'CREATE_NO_WINDOW', 0)"])
+        self.assertEqual(launch.NO_CONSOLE_WINDOW, NO_CONSOLE_WINDOW)
 
 
 class RollbackTests(Base):

@@ -9,8 +9,9 @@ polling until the deadline and opens the window if loopback answers. Only then d
 or timeout print one line "servis başlamadı: <reason>" ("exited" when the started service is gone)
 and return 2; the window is never started against a dead service and no service is ever stopped.
 
-The launcher holds no lock, owns no state and writes no file. The service and the window share the
-launcher's console: Ctrl+C there or closing it stops them too, so leave that console open. A second
+The launcher holds no lock, owns no state and writes no file. Started from a console, the service and
+the window share it: Ctrl+C there or closing it stops them too, so leave that console open. Started
+without one (pythonw, jarvis_ctl), they run with no console window (NOWINDOW1). A second
 launch while the service is up starts only a second window; the shell's own window lock decides
 whether it opens. Double-clicking this file works too (a script run puts the repo root first on
 sys.path; both processes start in the repo root). No autostart, no scheduled task, no registry or
@@ -43,6 +44,8 @@ PROBE_TIMEOUT = 0.5
 FAIL = "servis başlamadı: {}"
 REASONS = ("argv", "root", "config", "spawn", "exited", "timeout", "window")
 SUPERVISE = True  # SVCWATCH1 rollback: False starts service_host directly, as in SVCLAUNCH1
+# trusted_exec.NO_CONSOLE_WINDOW's value, spelled here because this module's import set is pinned (tested)
+NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 @dataclass(frozen=True)
@@ -63,10 +66,14 @@ def probe(port) -> bool:
     return True
 
 
-def run(argv):
-    """The default runner: a separate process, fixed argv list, no shell, shared console, cwd = ROOT
-    (a double-click starts in jarvis/face, where -m would not find jarvis)."""
-    return subprocess.Popen(argv, shell=False, cwd=str(ROOT))  # nosec B603 - fixed argv of our own modules
+def run(argv, *, has_console=run_registry.has_console_window):
+    """The default runner: a separate process, fixed argv list, no shell, cwd = ROOT (a double-click
+    starts in jarvis/face, where -m would not find jarvis). NOWINDOW1: on Windows a launcher with no
+    console window (pythonw, jarvis_ctl) starts the child without one, so no console pops up; a launcher
+    with a console shares it as before."""
+    hidden = sys.platform == "win32" and not has_console()
+    return subprocess.Popen(argv, shell=False, cwd=str(ROOT),  # nosec B603 - fixed argv of our own modules
+                            creationflags=NO_CONSOLE_WINDOW if hidden else 0)
 
 
 def parse_root(argv) -> Path | Refused:

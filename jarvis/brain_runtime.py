@@ -44,6 +44,8 @@ _TIMED_OUT = object()
 _MISSING = object()  # _wait's timeout marker: communicate itself may hand back stdout None
 PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
 KILL_SECONDS = 10  # bound on ending a process tree and reaping it
+# trusted_exec.NO_CONSOLE_WINDOW's value; spelled here because this module's dependency set is pinned (tested)
+NO_CONSOLE_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 # The cancel marker lives in brain_port (this module imports it): ask() maps it to the typed "cancelled".
@@ -172,7 +174,7 @@ def adapter(config, service_root, attachments=None, out_root=None):
         proc = subprocess.Popen(  # nosec B603 - list argv from brain_session.build, no shell
             list(command.argv), cwd=str(command.cwd), env=command.env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
-            creationflags=owned_process._CREATE_SUSPENDED if suspended else 0,
+            creationflags=(owned_process._CREATE_SUSPENDED | NO_CONSOLE_WINDOW) if suspended else NO_CONSOLE_WINDOW,
         )
         spawned, arrivals = _clock(), []
         if sys.platform == "win32" and getattr(proc, "stdout", None) is not None:

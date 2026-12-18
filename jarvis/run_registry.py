@@ -132,6 +132,20 @@ def _own_create_time():
         return None
 
 
+def has_console_window():
+    """NOWINDOW1: True when this process has a console window (GetConsoleWindow != 0); False when it has
+    none (pythonw) or the probe fails, so a child of it then runs hidden. Never raises."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # private: argtypes never leak to others
+        k32.GetConsoleWindow.argtypes = []
+        k32.GetConsoleWindow.restype = wintypes.HWND
+        return bool(k32.GetConsoleWindow())
+    except Exception:  # not Windows, or no kernel32
+        return False
+
+
 def register(root, kind, *, pid=None, create_time=None, fs=None):
     """Write this process's <kind>.json under root -> Ok(path) | Refused; never raises, never deletes."""
     try:
