@@ -235,6 +235,7 @@ Window {
             }
             onFullToggled: win.go(win.shellState === "full" ? "reader" : "full")
             onShrink: win.go("ring")
+            onQuitAsked: ringItem.quitAsked()               // WINCLOSE1: the ring menu's one quit path
         }
         Popup {
             id: drawer

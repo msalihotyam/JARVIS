@@ -143,6 +143,9 @@ Item {
         objectName: "ringMenu"
         popupType: Popup.Window
         padding: ring.t.space_4
+        // WINCLOSE1: the custom background has no implicit width and the menu's list reports none, so without this
+        // the menu was only its padding wide (8 px) and the quit item got width 0
+        contentWidth: quitItem.implicitWidth
         background: Rectangle {
             color: Theme.float
             border.width: ring.t.ring_rim_w

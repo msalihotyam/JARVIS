@@ -13,7 +13,8 @@ from tests import qml_contract
 from tests import test_face_full_layout as full  # module alias: its TestCase is not collected twice
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
-NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült")}
+NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült"),
+         "closeButton": ("JARVIS'i kapat", "JARVIS'i kapat")}
 TONES = {"ok": "color_ok", "busy": "color_accent", "needs_you": "color_needs_you", "down": "color_error"}
 
 
@@ -72,7 +73,7 @@ class Cila2Tests(unittest.TestCase):
             with self.subTest(state=state):
                 header = self.find(win, "header")
                 buttons = [it for it in walk(header) if kind(it) == "IconButton"]
-                self.assertEqual(["fullButton", "shrinkButton"], [b.objectName() for b in buttons])
+                self.assertEqual(["fullButton", "shrinkButton", "closeButton"], [b.objectName() for b in buttons])
                 for button in buttons:
                     old = NAMES[button.objectName()][0 if state == "full" else 1]
                     self.assertEqual(old, button.property("label"))
@@ -85,7 +86,7 @@ class Cila2Tests(unittest.TestCase):
         # the scan: every IconButton in the header carries a label, and the button names itself with it
         source = (QML / "Header.qml").read_text(encoding="utf-8")
         blocks = re.findall(r"IconButton \{(.*?)\n        \}", source, re.S)
-        self.assertEqual(2, len(blocks))
+        self.assertEqual(3, len(blocks))
         for block in blocks:
             self.assertRegex(block, r'objectName: "\w+Button"')
             self.assertRegex(block, r'label: .*"[^"]+"')
@@ -132,7 +133,7 @@ class Cila2Tests(unittest.TestCase):
                 self.assertIn(owner(drags[0]), (None, drags[0]))
                 owners = [owner(it) for it in areas if it is not drags[0]]
                 self.assertNotIn(None, owners)                                # only the buttons and the mark
-                self.assertEqual(["fullButton", "shrinkButton"],
+                self.assertEqual(["fullButton", "shrinkButton", "closeButton"],
                                  [o.objectName() for o in owners if kind(o) == "IconButton"])
                 names = [it.objectName().lower() for it in walk(header)]
                 self.assertFalse([n for n in names if "search" in n or "topic" in n or "ara" == n])
@@ -164,7 +165,9 @@ class Cila2Tests(unittest.TestCase):
                 self.assertEqual(word.property("color"), tag.property("color"))      # both text3
                 full_b, shrink_b = self.find(win, "fullButton"), self.find(win, "shrinkButton")
                 self.assertEqual(8.0, self.left(shrink_b) - self.left(full_b) - full_b.width())
-                self.assertEqual(8.0, self.left(header) + header.width() - self.left(shrink_b) - shrink_b.width())
+                close_b = self.find(win, "closeButton")                    # WINCLOSE1: the close button is last
+                self.assertEqual(8.0, self.left(close_b) - self.left(shrink_b) - shrink_b.width())
+                self.assertEqual(8.0, self.left(header) + header.width() - self.left(close_b) - close_b.width())
 
     def test_label_room_comes_from_sibling_sizes(self) -> None:                       # ESKİ (a)
         win, _face = self.open(1920, 1080, True)
@@ -173,7 +176,7 @@ class Cila2Tests(unittest.TestCase):
         header = self.find(win, "header")
         word, tag = self.find(win, "statusWord"), self.find(win, "sampleTag")
         expected = (header.width() - 20 - (28 + 8) - 8 - 6 - 8 - word.property("implicitWidth")
-                    - (8 + tag.property("implicitWidth")) - 8 - (44 + 8 + 44) - 8)
+                    - (8 + tag.property("implicitWidth")) - 8 - (44 + 8 + 44 + 8 + 44) - 8)
         self.assertAlmostEqual(max(0.0, expected), header.property("labelRoom"), delta=0.01)
 
     def put_status(self, face, status) -> None:
@@ -236,7 +239,7 @@ class Cila2Tests(unittest.TestCase):
         self.assertIn("reducedMotion: head.t.motion_medium === 0\n", source)
 
     def test_static_contract(self) -> None:
-        for name, clickable in (("Header.qml", ("fullButton", "shrinkButton")), ("IconButton.qml", ()),
+        for name, clickable in (("Header.qml", ("fullButton", "shrinkButton", "closeButton")), ("IconButton.qml", ()),
                                 ("FaceIcon.qml", ())):
             with self.subTest(name):
                 text = (QML / name).read_text(encoding="utf-8")

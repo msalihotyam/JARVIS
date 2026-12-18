@@ -20,6 +20,7 @@ Item {
     signal drawerRequested(bool left, Item opener)
     signal fullToggled()
     signal shrink()
+    signal quitAsked()
     readonly property var t: face.tokens
     readonly property int headHeight: !full ? t.size_pane_header : tight ? 52 : panelWidth <= 889 ? 62 : 68
     readonly property int hit: 44
@@ -214,6 +215,12 @@ Item {
             icon: "ring"
             label: "Halkaya küçült"
             onActivated: head.shrink()
+        }
+        IconButton {
+            objectName: "closeButton"
+            icon: "close"
+            label: "JARVIS'i kapat"
+            onActivated: head.quitAsked()
         }
     }
 
