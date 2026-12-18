@@ -78,7 +78,8 @@ DICT: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     _TC + ".name": (("tests/test_" + _TC + ".py",), _IMPORTERS),
     "conveyor.protected": (("tests/test_conveyor.py",), ("scripts/conveyor.py",)),
     "backlog.crlf": (("tests/test_conveyor.py",), ()),
-    "durations": (("tests/test_durations.py",), ("scripts/test_durations.d/*.json",)),
+    # SPECGUARD4: no repo test pins the real shards (the loader/precheck tests use temp folders), so declare-only
+    "durations": ((), ("scripts/test_durations.d/*.json",)),
     "protected_paths": ((), ()),
     "conv_request.importers": (("tests/test_conv_request.py",), _IMPORTERS),
     "engine_proc.importers": (("tests/test_engine_proc.py",), _IMPORTERS),

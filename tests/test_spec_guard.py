@@ -588,6 +588,20 @@ class RealRepoTests(Base):
         self.assertTrue(sg._token_known(groups, "space", "4"))
         self.assertTrue(sg.check(decl() + "TOKEN: space.space_4\n", ["docs/x.md (new)"], REPO).ok)
 
+    def test_every_guard_test_path_is_tracked(self):
+        # SPECGUARD4: a guard naming a missing test file asks every spec to own it, which no spec can satisfy
+        tracked = sg._tracked(REPO)
+        self.assertIsNotNone(tracked)
+        for name, (tests, _) in sg.DICT.items():
+            for path in tests:
+                with self.subTest(guard=name, path=path):
+                    self.assertIn(path.casefold(), tracked)
+
+    def test_shard_slice_needs_no_test_file(self):
+        shard = "scripts/test_durations.d/SPECGUARD4X.json (new)"
+        self.assertEqual(self.run_check(decl("durations"), [shard]).reasons, ())
+        self.refused(self.run_check(decl(), [shard]), "guard_missing: durations")
+
     def test_source_never_names_a_guarded_module_whole(self):
         # Import guards scan scripts/*.py for these names (CI shard 14/16 on 4cc10bf: the telegram guard).
         source = (REPO / "scripts" / "spec_guard.py").read_text(encoding="utf-8")
