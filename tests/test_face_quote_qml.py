@@ -153,6 +153,42 @@ class QuoteButtonQmlTests(unittest.TestCase):
         self.click(self.one("quoteButton"))
         self.assertEqual(self.face.calls, [("textEdited", "> iki\n\n" + draft)])
 
+    def test_line_that_does_not_fit_ends_the_quote(self):
+        draft = "x" * 3990                      # room 8: "> a" fits, then 4 left
+        cases = [
+            ("a\nimportant qualification\nb", "> a"),
+            ("a\nccc\nb\nc\nd", "> a"),
+            ("a\r\nlong line\r\nb", "> a"),
+            ("a\u2028long line\u2028b", "> a"),
+            ("a\n😀😀😀\nb", "> a"),
+            ("a\nlong line\n\nb", "> a"),
+            ("long line\nlong line\na\nlong line\nb", "> a"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.message(text, draft)
+                self.click(self.one("quoteButton"))
+                self.assertEqual(self.face.calls, [("textEdited", expected + "\n\n" + draft)])
+                self._close()
+
+    def test_blank_lines_never_start_or_end_the_quote(self):
+        for text, draft, expected in [
+            ("\nb", "x" * 3996, None),                       # room 2: only the blank line fits
+            ("\nlong line\nb", "x" * 3990, "> b"),           # D1: leading blank and over-long lines dropped
+            ("   ", "taslak", None),
+            ("\n \na\n\nb\n\n", "taslak", "> a\n> \n> b"),   # inner blank line kept
+            ("a\n\nlong line", "x" * 3990, "> a"),
+        ]:
+            with self.subTest(text=text):
+                edit = self.message(text, draft)
+                self.click(self.one("quoteButton"))
+                if expected is None:
+                    self.assertEqual(self.face.calls, [])
+                    self.assertEqual(edit.property("selectedText"), text)
+                else:
+                    self.assertEqual(self.face.calls, [("textEdited", expected + "\n\n" + draft)])
+                self._close()
+
     def test_surrogate_pair_on_boundary_never_split(self):
         for remaining, expected in [(9, "> a"), (10, "> a\n> 😀")]:
             with self.subTest(remaining=remaining):
@@ -209,6 +245,7 @@ class QuoteButtonQmlTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.message("Merhaba", **fields)
                 self.assertEqual(self.items("quoteButton"), [])
+                self.js(self.root, "quote()")   # the guard inside quote(), not only the hidden button
                 self.assertEqual(self.face.calls, [])
                 self._close()
 

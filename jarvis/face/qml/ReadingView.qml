@@ -55,11 +55,18 @@ Item {
         var lines = edit.selectedText.split(/\r\n|[\r\n\u2028\u2029]/), out = []
         for (var i = 0; i < lines.length && room >= 2; i++) {
             var line = "> " + lines[i]
-            if (line.length > room)             // keep whole lines, including both halves of any surrogate pair
-                continue
+            if (!out.length && !lines[i].trim())
+                continue                        // a quote never starts with a blank line (nothing real fits -> draft unchanged)
+            if (line.length > room) {           // keep whole lines, including both halves of any surrogate pair
+                if (out.length)
+                    break                       // never skip a middle line: the quote stays one contiguous run
+                continue                        // spec D1: only leading lines that never fit are dropped
+            }
             out.push(line)
             room -= line.length + 1
         }
+        while (out.length && !out[out.length - 1].slice(2).trim())
+            out.pop()                           // nor ends with one
         if (out.length) {
             face.textEdited(out.join("\n") + "\n\n" + draft)
             if (edit)
