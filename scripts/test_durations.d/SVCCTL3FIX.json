@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_jarvis_ctl.AmbiguousTests": 1.0
+  }
+}

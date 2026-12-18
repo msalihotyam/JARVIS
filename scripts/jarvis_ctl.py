@@ -7,7 +7,11 @@ a process without a record is never opened. No tree kill, never this process or 
 Stdlib only (ctypes), Windows only. The Win32 calls, spawner, shortcut runner, clock, sleep, output
 and message box are injectable; tests use fakes and never open, start or end a real process.
 
-Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid (nothing ended), 4 a recorded
+A record is stale only when OpenProcess fails with ERROR_INVALID_PARAMETER or the pid has another
+creation time; any other failure (access denied, unreadable error or time, odd wait) is "belirsiz".
+
+Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid or belirsiz (nothing ended or
+started; after a terminate only an odd wait result gives 3), 4 a recorded
 process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
 script could not be started, 1 unexpected error. A non-zero exit started from a shortcut (pythonw,
 no console) also shows one message box with the last line.
@@ -38,6 +42,7 @@ QUERY, TERMINATE, SYNCHRONIZE = 0x1000, 0x0001, 0x00100000  # PROCESS_QUERY_LIMI
 ACCESS = QUERY | TERMINATE | SYNCHRONIZE
 ALIVE_ACCESS = QUERY | SYNCHRONIZE
 WAIT_OBJECT_0, WAIT_TIMEOUT = 0, 258
+ERROR_INVALID_PARAMETER = 87  # OpenProcess on a pid that does not exist: the only proof a record is stale
 STOP_WAIT_MS = 5000
 ORDER = ("service_host", "watch", "launch")  # the service first: nothing it serves outlives it
 LINKS = (("JARVIS Başlat.lnk", "start"), ("JARVIS Kapat.lnk", "stop"),
@@ -79,6 +84,7 @@ class Deps:
     sleep: Callable
     out: Callable = _out
     alert: Callable | None = None
+    last_error: Callable | None = None  # () -> the Win32 error of the failed OpenProcess (GetLastError)
     last: str = ""
 
 
@@ -114,36 +120,72 @@ def _pid(v) -> bool:
     return type(v) is int and v > 0
 
 
+def _probe(deps, rec, access):
+    """(handle, None): the record's process, its creation time checked on that open handle (the caller
+    closes it). (None, None): stale, only when OpenProcess fails with ERROR_INVALID_PARAMETER (no such
+    pid) or the pid now belongs to another creation time. (None, reason): ambiguous, anything else."""
+    try:
+        h = deps.open_process(access, rec.pid)
+    except Exception:
+        return None, "açılamadı"
+    if not h:
+        err = _call(deps.last_error) if deps.last_error is not None else None
+        if type(err) is not int:
+            return None, "hata okunamadı"
+        return (None, None) if err == ERROR_INVALID_PARAMETER else (None, f"açılamadı {err}")
+    t = _call(deps.process_times, h)
+    if type(t) is int and t == rec.create_time:
+        return h, None
+    _call(deps.close_handle, h)
+    return (None, None) if type(t) is int else (None, "zaman okunamadı")
+
+
+def _belirsiz(deps, rec, why) -> int:
+    _say(deps, f"belirsiz {rec.kind} {rec.pid}: {why}")
+    return 3
+
+
 def stop_records(records, deps, *, self_pid, parent_pid) -> int | Refused:
-    """End each record in ORDER: open its pid, read the creation time on THAT handle and terminate THAT
-    handle only when it equals the record; the handle is always closed. Never self_pid or parent_pid
-    (both required real pids, else Refused). 0 when every live record ended, 4 when one is still alive."""
+    """First probe every record in ORDER (never self_pid or parent_pid, both required real pids, else
+    Refused): one ambiguous record refuses with 3 before anything is terminated. Then, in ORDER, terminate
+    each matching process through the SAME handle its creation time was checked on; every handle is
+    closed. 0 when every live record ended, 4 when one is still alive, 3 when a wait result is neither
+    signalled nor timeout (the later records are not touched)."""
     if not _pid(self_pid) or not _pid(parent_pid):
         return Refused("self")
-    left = False
-    for rec in sorted(records, key=lambda r: ORDER.index(r.kind)):
-        if rec.pid in (self_pid, parent_pid):
-            _say(deps, f"atlandı {rec.kind} {rec.pid}")
-            left = True
-            continue
-        h = _call(deps.open_process, ACCESS, rec.pid)
-        if not h:
-            _say(deps, f"bayat {rec.kind} {rec.pid}")
-            continue
-        try:
-            t = _call(deps.process_times, h)
-            if type(t) is not int or t != rec.create_time:
+    plan = []  # (rec, handle or None); handle None: "atlandı" for self/parent, else "bayat"
+    try:
+        for rec in sorted(records, key=lambda r: ORDER.index(r.kind)):
+            if rec.pid in (self_pid, parent_pid):
+                plan.append((rec, None))
+                continue
+            h, why = _probe(deps, rec, ACCESS)
+            if why is not None:
+                return _belirsiz(deps, rec, why)
+            plan.append((rec, h))
+        left = False
+        for rec, h in plan:
+            if rec.pid in (self_pid, parent_pid):
+                _say(deps, f"atlandı {rec.kind} {rec.pid}")
+                left = True
+                continue
+            if not h:
                 _say(deps, f"bayat {rec.kind} {rec.pid}")
                 continue
             _call(deps.terminate, h)
-            if _call(deps.wait, h, STOP_WAIT_MS) == WAIT_OBJECT_0:
+            w = _call(deps.wait, h, STOP_WAIT_MS)
+            if type(w) is int and w == WAIT_OBJECT_0:
                 _say(deps, f"durduruldu {rec.kind} {rec.pid}")
-            else:
+            elif type(w) is int and w == WAIT_TIMEOUT:
                 _say(deps, f"kalan {rec.kind} {rec.pid}")
                 left = True
-        finally:
-            _call(deps.close_handle, h)
-    return 4 if left else 0
+            else:
+                return _belirsiz(deps, rec, f"bekleme {w}")
+        return 4 if left else 0
+    finally:
+        for _, h in plan:
+            if h:
+                _call(deps.close_handle, h)
 
 
 def _records(deps, root):
@@ -169,20 +211,37 @@ def stop(root, deps, *, self_pid, parent_pid) -> int:
     return code
 
 
-def _alive(deps, rec) -> bool:
-    """The recorded process still runs: same creation time on one handle, not yet signalled."""
-    h = _call(deps.open_process, ALIVE_ACCESS, rec.pid)
+def _alive(deps, rec) -> bool | str:
+    """True: the recorded process still runs (same creation time on one handle, not yet signalled).
+    False: stale or exited. A str: the reason the state is ambiguous."""
+    h, why = _probe(deps, rec, ALIVE_ACCESS)
     if not h:
-        return False
+        return False if why is None else why
     try:
-        t = _call(deps.process_times, h)
-        return type(t) is int and t == rec.create_time and _call(deps.wait, h, 0) == WAIT_TIMEOUT
+        w = _call(deps.wait, h, 0)
+        if type(w) is int and w in (WAIT_TIMEOUT, WAIT_OBJECT_0):
+            return w == WAIT_TIMEOUT
+        return f"bekleme {w}"
     finally:
         _call(deps.close_handle, h)
 
 
-def _live_service(deps, recs) -> bool:
-    return any(r.kind == "service_host" and _alive(deps, r) for r in recs)
+def _states(deps, recs):
+    """[(rec, alive)] in ORDER, or None after printing the one "belirsiz" line of the first ambiguous record."""
+    got = []
+    for rec in sorted(recs, key=lambda r: ORDER.index(r.kind)):
+        a = _alive(deps, rec)
+        if type(a) is str:
+            _belirsiz(deps, rec, a)
+            return None
+        got.append((rec, a))
+    return got
+
+
+def _live_service(deps, recs) -> bool | None:
+    """Every record probed (fail closed): None when one is ambiguous, else whether a service_host lives."""
+    got = _states(deps, recs)
+    return None if got is None else any(r.kind == "service_host" and a for r, a in got)
 
 
 def _spawn(deps, root) -> int:
@@ -200,7 +259,10 @@ def _poll(root, deps) -> int:
         recs = _records(deps, root)
         if recs is None:
             return 3
-        if _live_service(deps, recs):
+        live = _live_service(deps, recs)
+        if live is None:
+            return 3
+        if live:
             _say(deps, "açıldı")
             return 0
         if deps.clock() >= deadline:
@@ -214,7 +276,10 @@ def start(root, deps) -> int:
     recs = _records(deps, root)
     if recs is None:
         return 3
-    if _live_service(deps, recs):
+    live = _live_service(deps, recs)
+    if live is None:
+        return 3
+    if live:
         _say(deps, "zaten çalışıyor")
         return _spawn(deps, root)
     return _spawn(deps, root) or _poll(root, deps)
@@ -224,10 +289,13 @@ def status(root, deps) -> int:
     recs = _records(deps, root)
     if recs is None:
         return 3
+    got = _states(deps, recs)
+    if got is None:
+        return 3
     if not recs:
         _say(deps, "kayıt yok")
-    for rec in sorted(recs, key=lambda r: ORDER.index(r.kind)):
-        _say(deps, f"{rec.kind} {rec.pid} {'canlı' if _alive(deps, rec) else 'bayat'}")
+    for rec, a in got:
+        _say(deps, f"{rec.kind} {rec.pid} {'canlı' if a else 'bayat'}")
     return 0
 
 
@@ -385,7 +453,8 @@ def default_deps() -> Deps | Refused:
 
     return Deps(lambda access, pid: k.OpenProcess(access, False, pid), times,
                 lambda h: bool(k.TerminateProcess(h, 1)), k.WaitForSingleObject, k.CloseHandle,
-                spawn, run_ps, time.monotonic, time.sleep, alert=_box if _windowless() else None)
+                spawn, run_ps, time.monotonic, time.sleep, alert=_box if _windowless() else None,
+                last_error=ctypes.get_last_error)
 
 
 def run(argv, deps, self_pid=None, parent_pid=None) -> int:

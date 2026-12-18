@@ -84,16 +84,20 @@ class World:
     a call on a handle this world did not hand out, or already closed; a terminate before the creation
     time was read on that same handle, or through a handle opened without TERMINATE."""
 
-    def __init__(self, procs=None, stubborn=()):
+    def __init__(self, procs=None, stubborn=(), denied=()):
         self.procs = {pid: [ct, True] for pid, ct in (procs or {}).items()}
-        self.stubborn = set(stubborn)
+        self.stubborn, self.denied = set(stubborn), set(denied)
         self.errors, self.opened, self.handles, self.events, self.waits = [], [], [], [], []
         self.spawns, self.lines, self.alerts, self.slept = [], [], [], []
-        self.t, self.on_spawn, self.on_sleep = 0.0, None, None
+        self.t, self.on_spawn, self.on_sleep, self.err = 0.0, None, None, None
 
     def open_process(self, access, pid):
         self.opened.append((access, pid))
+        if pid in self.denied:  # a live process this user may not open
+            self.err = 5
+            return 0
         if pid not in self.procs or not self.procs[pid][1]:
+            self.err = C.ERROR_INVALID_PARAMETER  # what OpenProcess reports for a pid that does not exist
             return 0
         h = Handle(pid, access)
         self.handles.append(h)
@@ -153,7 +157,7 @@ class World:
     def deps(self, **kw):
         d = C.Deps(self.open_process, self.process_times, self.terminate, self.wait, self.close_handle,
                    self.spawner, self.shortcut_runner, self.clock, self.sleep, out=self.lines.append,
-                   alert=self.alerts.append)
+                   alert=self.alerts.append, last_error=lambda: self.err)
         for k, v in kw.items():
             setattr(d, k, v)
         return d
@@ -192,8 +196,8 @@ class StopTests(unittest.TestCase):
         def boom(access, pid):
             raise OSError("access denied")
         w = World({102: 2002})
-        self.assertEqual(self.stop(w, open_process=boom), 0)
-        self.assertEqual((w.lines, w.terminated()), (["bayat watch 102"], []))
+        self.assertEqual(self.stop(w, open_process=boom), 3)  # SVCCTL3FIX: a raising open is not proof of absence
+        self.assertEqual((w.lines, w.terminated()), (["belirsiz watch 102: açılamadı"], []))
 
     def test_create_time_mismatch_is_stale_and_kills_nothing(self):
         rec(self.rt, "service_host", 101, 1001)
@@ -202,8 +206,8 @@ class StopTests(unittest.TestCase):
         self.assertEqual((w.lines, w.terminated(), w.errors), (["bayat service_host 101"], [], []))
         self.assertTrue(w.handles[0].closed)
         w = World({101: 1001})
-        self.assertEqual(self.stop(w, process_times=lambda h: None), 0)
-        self.assertEqual((w.lines, w.terminated()), (["bayat service_host 101"], []))
+        self.assertEqual(self.stop(w, process_times=lambda h: None), 3)  # SVCCTL3FIX: unreadable time is belirsiz
+        self.assertEqual((w.lines, w.terminated()), (["belirsiz service_host 101: zaman okunamadı"], []))
         self.assertTrue(w.handles[0].closed)
 
     def test_one_invalid_record_kills_nothing(self):
@@ -246,7 +250,7 @@ class StopTests(unittest.TestCase):
         self.assertEqual((w.lines, w.opened), (["kayıt yok"], []))
         self.assertEqual([f.name for f in dataclasses.fields(C.Deps)],
                          ["open_process", "process_times", "terminate", "wait", "close_handle", "spawner",
-                          "shortcut_runner", "clock", "sleep", "out", "alert", "last"])  # no process lister
+                          "shortcut_runner", "clock", "sleep", "out", "alert", "last_error", "last"])  # no process lister
 
     def test_bom_records_are_exit_3(self):
         # F19
@@ -400,6 +404,124 @@ class RestartStatusTests(unittest.TestCase):
         w = World({102: 2002})
         self.assertEqual(self.cmd("status", w), 3)
         self.assertEqual((w.lines, w.opened), (["kayıt geçersiz: watch.json: kind/stem"], []))
+
+
+class AmbiguousTests(unittest.TestCase):
+    """SVCCTL3FIX: only ERROR_INVALID_PARAMETER on open or another creation time is stale; any other probe
+    failure is belirsiz and refuses with exit 3 before anything is terminated or spawned."""
+
+    def setUp(self):
+        self.rt = fresh()
+
+    def cmd(self, name, w, **kw):
+        return C.run([name, "--root", str(self.rt)], w.deps(**kw), self_pid=SELF, parent_pid=PARENT)
+
+    def nothing_done(self, w):
+        self.assertEqual((w.terminated(), w.spawns, w.errors), ([], [], []))
+        self.assertTrue(all(h.closed for h in w.handles))
+
+    def test_stop_refuses_access_denied_record(self):
+        rec(self.rt, "watch", 102, 2002)
+        rec(self.rt, "service_host", 101, 1001)
+        w = World({101: 1001, 102: 2002}, denied={102})  # the live service is opened first, then 102 is denied
+        self.assertEqual(self.cmd("stop", w), 3)
+        self.assertEqual(w.lines, ["belirsiz watch 102: açılamadı 5"])
+        self.nothing_done(w)
+
+    def test_stop_refuses_when_last_error_is_unreadable(self):
+        rec(self.rt, "watch", 102, 2002)
+        for last_error in (lambda: None, lambda: True, lambda: "87", self.fail_call):
+            w = World({102: 2002}, denied={102})
+            self.assertEqual(self.cmd("stop", w, last_error=last_error), 3)
+            self.assertEqual(w.lines, ["belirsiz watch 102: hata okunamadı"])
+            self.nothing_done(w)
+        w = World()
+        self.assertEqual(self.cmd("stop", w, last_error=None), 3)  # no reader at all is not proof of absence
+        self.assertEqual(w.lines, ["belirsiz watch 102: hata okunamadı"])
+
+    @staticmethod
+    def fail_call():
+        raise OSError("x")
+
+    def test_stop_refuses_when_process_times_fail(self):
+        rec(self.rt, "service_host", 101, 1001)
+        for times in (self.fail_call, lambda h: None, lambda h: True, lambda h: 1001.0, lambda h: "1001"):
+            w = World({101: 1001})
+            self.assertEqual(self.cmd("stop", w, process_times=times), 3)
+            self.assertEqual(w.lines, ["belirsiz service_host 101: zaman okunamadı"])
+            self.nothing_done(w)
+            self.assertEqual(len(w.handles), 1)
+
+    def test_stop_refuses_odd_wait_after_terminate(self):
+        rec(self.rt, "service_host", 101, 1001)
+        w = World({101: 1001})
+        self.assertEqual(self.cmd("stop", w, wait=lambda h, ms: 0xFFFFFFFF), 3)  # WAIT_FAILED
+        self.assertEqual(w.lines, ["belirsiz service_host 101: bekleme 4294967295"])
+        self.assertTrue(all(h.closed for h in w.handles))
+
+    def test_start_refuses_ambiguous_record_and_spawns_nothing(self):
+        rec(self.rt, "watch", 102, 2002)
+        rec(self.rt, "service_host", 101, 1001)  # stale: gone, so only 102 decides
+        w = World({102: 2002}, denied={102})
+        self.assertEqual(self.cmd("start", w), 3)
+        self.assertEqual((w.lines, w.slept), (["belirsiz watch 102: açılamadı 5"], []))
+        self.nothing_done(w)
+
+    def test_start_refuses_ambiguous_record_that_appears_while_polling(self):
+        w = World()
+
+        def denied_host():
+            if 201 not in w.denied:
+                w.denied.add(201)
+                rec(self.rt, "service_host", 201, 2001)
+        w.on_sleep = denied_host
+        self.assertEqual(self.cmd("start", w), 3)
+        self.assertEqual((w.lines, len(w.spawns), w.slept), (["belirsiz service_host 201: açılamadı 5"], 1, [C.POLL]))
+
+    def test_restart_refuses_ambiguous_record_and_never_starts(self):
+        rec(self.rt, "watch", 102, 2002)
+        rec(self.rt, "service_host", 101, 1001)
+        w = World({101: 1001, 102: 2002}, denied={102})
+        self.assertEqual(self.cmd("restart", w), 3)
+        self.assertEqual(w.lines, ["belirsiz watch 102: açılamadı 5"])
+        self.nothing_done(w)
+        self.assertEqual(w.slept, [])
+
+    def test_not_found_pid_is_still_stale(self):
+        rec(self.rt, "watch", 102, 2002)
+        w = World()
+        self.assertEqual(self.cmd("stop", w), 0)
+        self.assertEqual((w.lines, w.err), (["bayat watch 102"], C.ERROR_INVALID_PARAMETER))
+        self.nothing_done(w)
+        w = World()
+        self.assertEqual(self.cmd("status", w), 0)
+        self.assertEqual(w.lines, ["watch 102 bayat"])
+
+    def test_reused_pid_is_still_stale(self):
+        rec(self.rt, "service_host", 101, 1001)
+        w = World({101: 7777})
+        self.assertEqual(self.cmd("stop", w), 0)
+        self.assertEqual(w.lines, ["bayat service_host 101"])
+        self.nothing_done(w)
+        w = World({101: 7777})
+        self.assertEqual(self.cmd("status", w), 0)
+        self.assertEqual(w.lines, ["service_host 101 bayat"])
+        self.nothing_done(w)
+
+    def test_status_prints_belirsiz_for_access_denied(self):
+        rec(self.rt, "watch", 102, 2002)
+        rec(self.rt, "service_host", 101, 1001)
+        w = World({101: 1001, 102: 2002}, denied={102})
+        self.assertEqual(self.cmd("status", w), 3)
+        self.assertEqual(w.lines, ["belirsiz watch 102: açılamadı 5"])
+        self.nothing_done(w)
+
+    def test_status_refuses_odd_wait(self):
+        rec(self.rt, "service_host", 101, 1001)
+        w = World({101: 1001})
+        self.assertEqual(self.cmd("status", w, wait=lambda h, ms: None), 3)
+        self.assertEqual(w.lines, ["belirsiz service_host 101: bekleme None"])
+        self.nothing_done(w)
 
 
 class EnvSourceTests(unittest.TestCase):
