@@ -139,7 +139,7 @@ VIEW_FACE_NAMES = {"composer", "md_blocks", "port", "tokens", "status_word", "bo
 SERVICE_HOST_IMPORTS = {"__future__": {"annotations"}, "argparse": {"argparse"}, "signal": {"signal"},
                         "sys": {"sys"}, "threading": {"threading"}, "time": {"time"},
                         "dataclasses": {"dataclass"}, "pathlib": {"Path"},
-                        "jarvis": {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "job_sources", "talk_attach_index", "talk_boundary", "talk_tg_in",
+                        "jarvis": {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "job_sources", "run_registry", "talk_attach_index", "talk_boundary", "talk_tg_in",
                                    "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine", "voice_decode"},
                         "jarvis.face": {"devices", "dictation", "file_blobs", "keystore", "local_pair", "local_service",
                                         "net_server", "service_config"}}
@@ -199,11 +199,12 @@ SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass
 # SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
-                  "jarvis.face.service_config": {"jarvis.face.service_config"}}
+                  "jarvis.face.service_config": {"jarvis.face.service_config"}, "jarvis.run_registry": {"jarvis.run_registry"}}
 # SVCWATCH1 watcher: exactly what watch.py imports (state file, console signals, the launcher's runner and parser).
 WATCH_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
                  "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "pathlib": {"Path"},
-                 "jarvis.face.launch": {"jarvis.face.launch"}}
+                 "jarvis.face.launch": {"jarvis.face.launch"},
+                 "jarvis.run_registry": {"jarvis.run_registry"}}
 # SVCAUTOSTART1 logon registration: exactly what autostart.py imports (the per-user Run value via a lazy winreg).
 AUTOSTART_IMPORTS = {"__future__": {"annotations"}, "sys": {"sys"}, "dataclasses": {"dataclass"},
                      "pathlib": {"Path"}, "winreg": {"winreg"}}

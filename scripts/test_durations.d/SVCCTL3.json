@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_run_registry.InvalidTests": 1.0,
+    "tests.test_run_registry.RegisterTests": 1.0,
+    "tests.test_run_registry.ReadAllTests": 1.0,
+    "tests.test_jarvis_ctl.StopTests": 1.0,
+    "tests.test_jarvis_ctl.StartTests": 1.0,
+    "tests.test_jarvis_ctl.RestartStatusTests": 1.0,
+    "tests.test_jarvis_ctl.EnvSourceTests": 1.0,
+    "tests.test_jarvis_ctl.ArgvTests": 1.0,
+    "tests.test_jarvis_ctl.InstallTests": 1.0,
+    "tests.test_jarvis_ctl.MainTests": 1.0,
+    "tests.test_face_watch.RegistryTests": 1.0,
+    "tests.test_face_launch.RegistryTests": 1.0
+  }
+}

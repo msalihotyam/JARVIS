@@ -33,6 +33,7 @@ if not __package__:  # run as a file (double-click): jarvis is importable only f
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import jarvis.face.service_config as service_config  # noqa: E402
+import jarvis.run_registry as run_registry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]  # the shell has no --root; it always uses this root
 LOOPBACK = "127.0.0.1"
@@ -140,6 +141,9 @@ def launch(argv, runner, clock, check, sleep) -> int:
     root = parse_root(argv)
     if type(root) is Refused:
         return _fail(root.reason)
+    registered = run_registry.register(root, "launch")
+    if type(registered) is run_registry.Refused:
+        print(f"run_registry: {registered.reason}", flush=True)
     port = start(root, runner, clock, check, sleep)
     if type(port) is Refused:
         return _fail(port.reason)

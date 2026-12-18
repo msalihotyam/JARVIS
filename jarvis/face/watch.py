@@ -35,6 +35,7 @@ if not __package__:  # run as a file (the logon Run value): jarvis is importable
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import jarvis.face.launch as launch  # noqa: E402
+import jarvis.run_registry as run_registry  # noqa: E402
 
 MAX_RESTARTS = 3
 WINDOW_S = 600.0
@@ -171,6 +172,9 @@ def main(argv=None, runner=None, clock=None, sleep=None) -> int:
     if type(root) is launch.Refused:
         _say(REFUSED.format(root.reason))
         return 2
+    registered = run_registry.register(root, "watch")
+    if type(registered) is run_registry.Refused:
+        _say(f"run_registry: {registered.reason}")
     watch = Watch(root, runner or launch.run, clock or time.monotonic, sleep or time.sleep)
     old = {}
     for name in ("SIGINT", "SIGBREAK"):

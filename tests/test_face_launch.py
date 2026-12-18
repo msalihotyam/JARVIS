@@ -20,6 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from jarvis.face import launch  # noqa: E402
+from jarvis import run_registry  # noqa: E402
 from tests.adversarial import HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
@@ -112,6 +113,14 @@ class Base(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.service = [sys.executable, "-m", "jarvis.face.watch", "--root", str(self.root)]
+        self.run_regs = []
+
+        def _register(root, kind, **_kw):
+            self.run_regs.append((root, kind))
+            return run_registry.Ok()
+        run_patch = mock.patch.object(run_registry, "register", side_effect=_register)
+        self.run_reg = run_patch.start()
+        self.addCleanup(run_patch.stop)
 
     def config(self, raw: bytes) -> None:
         state = self.root / "talk" / "state"
@@ -252,6 +261,19 @@ class LaunchTests(Base):
         self.assertEqual(code, 2)
         self.assertEqual(stream.buffer.getvalue(), b"servis ba?lamad?: timeout\r\n" if os.linesep == "\r\n"
                          else b"servis ba?lamad?: timeout\n")
+
+
+class RegistryTests(Base):
+    def test_registers_once_as_launch(self):
+        self.assertEqual(self.go(Rig([True])), (0, ""))
+        self.assertEqual([k for _, k in self.run_regs], ["launch"])
+        self.assertEqual(type(self.root)(self.run_regs[0][0]).resolve(), self.root.resolve())
+
+    def test_failing_register_does_not_stop_main(self):
+        self.run_reg.side_effect = lambda root, kind, **_kw: run_registry.Refused("io")
+        code, out = self.go(Rig([True]))
+        self.assertEqual((code, self.run_reg.call_count), (0, 1))
+        self.assertIn("run_registry: io", out)
 
 
 class DefaultsTests(unittest.TestCase):

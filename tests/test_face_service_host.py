@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_port, brain_standby, job_sources, talk_tg_wire, talk_tts, tts_engine
+from jarvis import brain_port, brain_standby, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
 
@@ -107,6 +107,14 @@ class HostTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root, self.log = Path(self.tmp.name), []
+        self.run_regs = []
+
+        def _register(root, kind, **_kw):
+            self.run_regs.append((root, kind))
+            return run_registry.Ok()
+        run_patch = mock.patch.object(run_registry, "register", side_effect=_register)
+        self.run_reg = run_patch.start()
+        self.addCleanup(run_patch.stop)
 
     def host(self, cfg=None, **kw):
         parts, state = fakes(self.log, **kw)
@@ -314,6 +322,18 @@ class HostTest(unittest.TestCase):
         self.assertEqual((code, lines[-1]), (2, "start_failure: lock already_running"))
         code, lines = self.run_main(stop_result="still_running")
         self.assertEqual((code, lines[-1]), (3, "still_running"))
+
+    def test_run_registry_called_once_as_service_host(self):
+        code, lines = self.run_main()
+        self.assertEqual((code, lines[-1]), (0, "stopped"))
+        self.assertEqual([k for _, k in self.run_regs], ["service_host"])
+        self.assertEqual(Path(self.run_regs[0][0]).resolve(), Path(self.root).resolve())
+
+    def test_run_registry_failure_keeps_main_running(self):
+        self.run_reg.side_effect = lambda root, kind, **_kw: run_registry.Refused("io")
+        code, lines = self.run_main()
+        self.assertEqual((code, lines[-1], self.run_reg.call_count), (0, "stopped", 1))
+        self.assertIn("run_registry: io", lines)
 
 
 class Brain:
@@ -908,7 +928,7 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "job_sources",
+        self.assertEqual(used["jarvis"], {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "job_sources", "run_registry",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine",
                                           "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",

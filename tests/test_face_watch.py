@@ -23,6 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from jarvis.face import launch, watch  # noqa: E402
+from jarvis import run_registry  # noqa: E402
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each, narrow_stdout  # noqa: E402
 
 FACE = Path(watch.__file__).resolve().parent
@@ -121,6 +122,14 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.child = [sys.executable, "-m", "jarvis.face.service_host", "--root", str(self.root)]
         self.state_file = self.root / "talk" / "state" / "watch.json"
+        self.run_regs = []
+
+        def _register(root, kind, **_kw):
+            self.run_regs.append((root, kind))
+            return run_registry.Ok()
+        run_patch = mock.patch.object(run_registry, "register", side_effect=_register)
+        self.run_reg = run_patch.start()
+        self.addCleanup(run_patch.stop)
 
     def go(self, rig, argv=None):
         out = io.StringIO()
@@ -246,6 +255,19 @@ class WatchTests(Base):
         self.assertEqual((code, len(rig.started)), (0, 2))
 
 
+class RegistryTests(Base):
+    def test_registers_once_as_watch(self):
+        self.assertEqual(self.go(Rig([Proc(0)])), (0, ""))
+        self.assertEqual([k for _, k in self.run_regs], ["watch"])
+        self.assertEqual(type(self.root)(self.run_regs[0][0]).resolve(), self.root.resolve())
+
+    def test_failing_register_does_not_stop_main(self):
+        self.run_reg.side_effect = lambda root, kind, **_kw: run_registry.Refused("io")
+        code, out = self.go(Rig([Proc(0)]))
+        self.assertEqual((code, self.run_reg.call_count), (0, 1))
+        self.assertIn("run_registry: io", out)
+
+
 class SignalTests(Base):
     def test_ctrl_c_during_the_restart_delay_means_no_restart(self):
         for name in [n for n in ("SIGINT", "SIGBREAK") if hasattr(signal, n)]:
@@ -295,7 +317,8 @@ class StateFileTests(Base):
 class StaticTests(unittest.TestCase):
     EXPECTED = {"__future__": {"annotations"}, "json": {"json"}, "os": {"os"}, "signal": {"signal"},
                 "sys": {"sys"}, "time": {"time"}, "uuid": {"uuid"}, "pathlib": {"Path"},
-                "jarvis.face.launch": {"jarvis.face.launch"}}
+                "jarvis.face.launch": {"jarvis.face.launch"},
+                "jarvis.run_registry": {"jarvis.run_registry"}}
 
     @staticmethod
     def imports(source):

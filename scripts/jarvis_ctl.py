@@ -1,0 +1,428 @@
+"""SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R].
+
+Start, stop and restart JARVIS of root R through its identity registry (jarvis/run_registry.py):
+service_host, watch and launch each record their pid and process creation time in R/build/run. Stop
+ends a recorded process only when, through ONE handle, its creation time still equals the record;
+a process without a record is never opened. No tree kill, never this process or its parent.
+Stdlib only (ctypes), Windows only. The Win32 calls, spawner, shortcut runner, clock, sleep, output
+and message box are injectable; tests use fakes and never open, start or end a real process.
+
+Exit codes: 0 done, 2 argv, root or not Windows, 3 a record is invalid (nothing ended), 4 a recorded
+process is still alive after stop, 5 no live service after start, 6 the launcher or the shortcut
+script could not be started, 1 unexpected error. A non-zero exit started from a shortcut (pythonw,
+no console) also shows one message box with the last line.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import re
+import subprocess  # nosec B404 - fixed argv lists (powershell, this repo's launcher), never a shell
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from jarvis import run_registry  # noqa: E402
+
+CMDS = ("start", "stop", "restart", "status", "install-shortcuts")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+START_WAIT = 20.0
+POLL = 0.5
+QUERY, TERMINATE, SYNCHRONIZE = 0x1000, 0x0001, 0x00100000  # PROCESS_QUERY_LIMITED_INFORMATION, ...
+ACCESS = QUERY | TERMINATE | SYNCHRONIZE
+ALIVE_ACCESS = QUERY | SYNCHRONIZE
+WAIT_OBJECT_0, WAIT_TIMEOUT = 0, 258
+STOP_WAIT_MS = 5000
+ORDER = ("service_host", "watch", "launch")  # the service first: nothing it serves outlives it
+LINKS = (("JARVIS Başlat.lnk", "start"), ("JARVIS Kapat.lnk", "stop"),
+         ("JARVIS Yeniden Başlat.lnk", "restart"))
+PS_QUOTES = "'‘’‚‛"  # PowerShell treats all of these as a single quote
+ENV_KEYS = frozenset((
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP", "HOME",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN",
+    "COMPUTERNAME", "PROGRAMDATA", "ALLUSERSPROFILE", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "PROGRAMW6432", "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "PYTHONIOENCODING", "PYTHONUTF8"))
+
+
+@dataclass(frozen=True)
+class Refused:
+    reason: str
+
+
+def _out(line):
+    try:
+        print(line, flush=True)
+    except Exception:  # a console that cannot encode "ı" / "ş" still gets the line
+        try:
+            print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:  # nosec B110 - no usable stdout (pythonw): the last line still reaches the box
+            pass
+
+
+@dataclass
+class Deps:
+    open_process: Callable  # (access, pid) -> handle, falsy on failure (OpenProcess)
+    process_times: Callable  # handle -> creation FILETIME int, None on failure (GetProcessTimes)
+    terminate: Callable  # handle -> bool (TerminateProcess)
+    wait: Callable  # (handle, ms) -> WAIT_OBJECT_0 | WAIT_TIMEOUT | ... (WaitForSingleObject)
+    close_handle: Callable  # handle -> None (CloseHandle)
+    spawner: Callable
+    shortcut_runner: Callable
+    clock: Callable
+    sleep: Callable
+    out: Callable = _out
+    alert: Callable | None = None
+    last: str = ""
+
+
+def norm(text) -> str:
+    """Case-folded, / and \\ unified, quotes removed; "" for anything that is not a str."""
+    if type(text) is not str:
+        return ""
+    return text.replace('"', "").replace("'", "").replace("/", "\\").lower()
+
+
+def child_env(environ) -> dict:
+    """The launcher's environment: an allow-list (Windows basics and JARVIS_*), so no GIT_* or other
+    caller state leaks into JARVIS."""
+    return {k: v for k, v in environ.items() if k.upper() in ENV_KEYS or k.upper().startswith("JARVIS_")}
+
+
+def _say(deps, line):
+    deps.last = line
+    try:
+        deps.out(line)
+    except Exception:  # nosec B110 - output is best effort; the exit code and the box still report
+        pass
+
+
+def _call(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:
+        return None
+
+
+def _pid(v) -> bool:
+    return type(v) is int and v > 0
+
+
+def stop_records(records, deps, *, self_pid, parent_pid) -> int | Refused:
+    """End each record in ORDER: open its pid, read the creation time on THAT handle and terminate THAT
+    handle only when it equals the record; the handle is always closed. Never self_pid or parent_pid
+    (both required real pids, else Refused). 0 when every live record ended, 4 when one is still alive."""
+    if not _pid(self_pid) or not _pid(parent_pid):
+        return Refused("self")
+    left = False
+    for rec in sorted(records, key=lambda r: ORDER.index(r.kind)):
+        if rec.pid in (self_pid, parent_pid):
+            _say(deps, f"atlandı {rec.kind} {rec.pid}")
+            left = True
+            continue
+        h = _call(deps.open_process, ACCESS, rec.pid)
+        if not h:
+            _say(deps, f"bayat {rec.kind} {rec.pid}")
+            continue
+        try:
+            t = _call(deps.process_times, h)
+            if type(t) is not int or t != rec.create_time:
+                _say(deps, f"bayat {rec.kind} {rec.pid}")
+                continue
+            _call(deps.terminate, h)
+            if _call(deps.wait, h, STOP_WAIT_MS) == WAIT_OBJECT_0:
+                _say(deps, f"durduruldu {rec.kind} {rec.pid}")
+            else:
+                _say(deps, f"kalan {rec.kind} {rec.pid}")
+                left = True
+        finally:
+            _call(deps.close_handle, h)
+    return 4 if left else 0
+
+
+def _records(deps, root):
+    """The valid records of root, or None after printing the one refusal line."""
+    got = run_registry.read_all(root)
+    if type(got) is not run_registry.Records:
+        _say(deps, f"kayıt geçersiz: {getattr(got, 'file', '')}: {getattr(got, 'reason', '?')}")
+        return None
+    return got.records
+
+
+def stop(root, deps, *, self_pid, parent_pid) -> int:
+    recs = _records(deps, root)
+    if recs is None:
+        return 3
+    if not recs:
+        _say(deps, "kayıt yok")
+        return 0
+    code = stop_records(recs, deps, self_pid=self_pid, parent_pid=parent_pid)
+    if type(code) is Refused:
+        _say(deps, "süreç kimliği yok")
+        return 1
+    return code
+
+
+def _alive(deps, rec) -> bool:
+    """The recorded process still runs: same creation time on one handle, not yet signalled."""
+    h = _call(deps.open_process, ALIVE_ACCESS, rec.pid)
+    if not h:
+        return False
+    try:
+        t = _call(deps.process_times, h)
+        return type(t) is int and t == rec.create_time and _call(deps.wait, h, 0) == WAIT_TIMEOUT
+    finally:
+        _call(deps.close_handle, h)
+
+
+def _live_service(deps, recs) -> bool:
+    return any(r.kind == "service_host" and _alive(deps, r) for r in recs)
+
+
+def _spawn(deps, root) -> int:
+    argv = [sys.executable, "-m", "jarvis.face.launch", "--root", str(root)]
+    if _call(deps.spawner, argv, str(root)) is not True:
+        _say(deps, "başlatılamadı")
+        return 6
+    return 0
+
+
+def _poll(root, deps) -> int:
+    """A live service_host record within START_WAIT (injected clock and sleep) -> 0, else 5 (3: invalid)."""
+    deadline = deps.clock() + START_WAIT
+    while True:
+        recs = _records(deps, root)
+        if recs is None:
+            return 3
+        if _live_service(deps, recs):
+            _say(deps, "açıldı")
+            return 0
+        if deps.clock() >= deadline:
+            _say(deps, "servis açılmadı")
+            return 5
+        deps.sleep(POLL)
+
+
+def start(root, deps) -> int:
+    """A live recorded service gets only the launcher (its window); otherwise a cold start and a poll."""
+    recs = _records(deps, root)
+    if recs is None:
+        return 3
+    if _live_service(deps, recs):
+        _say(deps, "zaten çalışıyor")
+        return _spawn(deps, root)
+    return _spawn(deps, root) or _poll(root, deps)
+
+
+def status(root, deps) -> int:
+    recs = _records(deps, root)
+    if recs is None:
+        return 3
+    if not recs:
+        _say(deps, "kayıt yok")
+    for rec in sorted(recs, key=lambda r: ORDER.index(r.kind)):
+        _say(deps, f"{rec.kind} {rec.pid} {'canlı' if _alive(deps, rec) else 'bayat'}")
+    return 0
+
+
+USAGE = "kullanım: jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R]"
+OUT_CAP = 1024 * 1024  # bytes of shortcut-script stdout read at most
+
+
+def parse_argv(argv):
+    """[cmd] or [cmd, "--root", R] -> (cmd, resolved R); R must hold jarvis/face/launch.py."""
+    if type(argv) not in (list, tuple) or any(type(a) is not str for a in argv):
+        return Refused("argv")
+    if len(argv) not in (1, 3) or argv[0] not in CMDS:
+        return Refused("argv")
+    if len(argv) == 3 and (argv[1] != "--root" or not argv[2] or "\x00" in argv[2]):
+        return Refused("argv")
+    try:
+        root = Path(argv[2]).resolve() if len(argv) == 3 else REPO
+        ok = (root / "jarvis" / "face" / "launch.py").is_file()
+    except Exception:
+        return Refused("root")
+    return (argv[0], root) if ok else Refused("root")
+
+
+def _psq(s) -> str:
+    """A PowerShell single-quoted literal: every quote PowerShell reads as ' is doubled."""
+    return "'" + "".join(c * 2 if c in PS_QUOTES else c for c in s) + "'"
+
+
+def _wq(s) -> str:
+    """A Windows argv token in double quotes (trailing backslashes doubled so the quote stays closing)."""
+    return '"' + re.sub(r"(\\+)$", r"\1\1", s) + '"'
+
+
+def link_args(root, cmd) -> str:
+    return _wq(root.rstrip("\\") + "\\scripts\\jarvis_ctl.py") + " " + cmd + " --root " + _wq(root)
+
+
+def _bad(v) -> bool:
+    if type(v) is not str or not v or any(c in v for c in '"\x00\r\n'):
+        return True
+    try:
+        v.encode("utf-16-le")
+    except Exception:  # a lone surrogate
+        return True
+    return False
+
+
+def shortcut_script(root, target, icon=None):
+    """The PowerShell text that writes the three LINKS on the Desktop and lists other .lnk files naming
+    root. Pure; Refused for a value with a double quote, NUL, CR/LF or a lone surrogate."""
+    if any(_bad(v) for v in (root, target)) or (icon is not None and _bad(icon)):
+        return Refused("shortcut")
+    lines = ["$ErrorActionPreference='Stop'", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8",
+             "$d=[Environment]::GetFolderPath('Desktop')", "if(-not $d){throw 'no desktop'}",
+             "$w=New-Object -ComObject WScript.Shell"]
+    for name, cmd in LINKS:
+        lines += [f"$s=$w.CreateShortcut((Join-Path $d {_psq(name)}))", f"$s.TargetPath={_psq(target)}",
+                  f"$s.Arguments={_psq(link_args(root, cmd))}", f"$s.WorkingDirectory={_psq(root)}"]
+        if icon is not None:
+            lines.append(f"$s.IconLocation={_psq(icon + ',0')}")
+        lines.append("$s.Save(); 'SHORTCUT '+$s.FullName")
+    lines += [f"$r={_psq(norm(root).rstrip(chr(92)))}", "$own=@(" + ",".join(_psq(n) for n, _ in LINKS) + ")",
+              "Get-ChildItem -LiteralPath $d -Filter *.lnk | Where-Object { $own -notcontains $_.Name } | "
+              "ForEach-Object { try { $l=$w.CreateShortcut($_.FullName); "
+              "$t=($l.TargetPath+' '+$l.Arguments).ToLowerInvariant().Replace('/','\\').Replace('\"','')"
+              ".Replace(\"'\",''); if($t.Contains($r)){'OTHER '+$_.FullName} } catch {} }"]
+    return "\n".join(lines) + "\n"
+
+
+def target_exe() -> str:
+    exe = Path(sys.executable)
+    w = exe.with_name("pythonw.exe")
+    return str(w) if w.is_file() else str(exe)
+
+
+def _ps_lines(res):
+    """(rc, stdout bytes) -> lines; None unless rc 0 and capped strict UTF-8."""
+    if type(res) is not tuple or len(res) != 2 or type(res[0]) is not int or res[0] != 0:
+        return None
+    if type(res[1]) is not bytes or len(res[1]) > OUT_CAP:
+        return None
+    try:
+        return res[1].decode("utf-8").lstrip("\ufeff").splitlines()
+    except Exception:
+        return None
+
+
+def install(root, deps) -> int:
+    ico = root / "jarvis" / "ui" / "qml" / "assets" / "app.ico"
+    script = shortcut_script(str(root), target_exe(), str(ico) if ico.is_file() else None)
+    lines = None if type(script) is Refused else _ps_lines(_call(deps.shortcut_runner, script))
+    links = [ln[9:] for ln in lines or () if ln.startswith("SHORTCUT ")]
+    if len(links) != len(LINKS):
+        _say(deps, "kısayollar kurulamadı")
+        return 6
+    for path in links:
+        _say(deps, "kısayol: " + path)
+    for ln in lines:
+        if ln.startswith("OTHER "):
+            _say(deps, "R'yi açan başka kısayol: " + ln[6:])
+    return 0
+
+
+def spawn(argv, cwd) -> bool:
+    """Detached, no window, own process group, allow-listed env: the launcher outlives this script."""
+    subprocess.Popen(argv, cwd=cwd, shell=False, stdin=subprocess.DEVNULL,  # nosec B603
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=child_env(os.environ),
+                     creationflags=NO_WINDOW | NEW_GROUP, close_fds=True)
+    return True
+
+
+def run_ps(script):
+    b64 = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64],  # nosec B603 B607
+                       capture_output=True, timeout=120, shell=False, creationflags=NO_WINDOW)
+    return (r.returncode, r.stdout)
+
+
+def _box(line):
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, str(line), "JARVIS", 0x10)
+
+
+def _windowless() -> bool:
+    return sys.stdout is None or Path(sys.executable).name.lower() == "pythonw.exe"
+
+
+def _windows() -> bool:
+    return os.name == "nt"
+
+
+def default_deps() -> Deps | Refused:
+    """The real Win32 calls through a private kernel32 (argtypes never leak); Refused("os") elsewhere."""
+    if not _windows():
+        return Refused("os")
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k.TerminateProcess.restype = wintypes.BOOL
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+
+    def times(h):
+        ft = [wintypes.FILETIME() for _ in range(4)]
+        if not k.GetProcessTimes(h, *(ctypes.byref(f) for f in ft)):
+            return None
+        return (ft[0].dwHighDateTime << 32) | ft[0].dwLowDateTime
+
+    return Deps(lambda access, pid: k.OpenProcess(access, False, pid), times,
+                lambda h: bool(k.TerminateProcess(h, 1)), k.WaitForSingleObject, k.CloseHandle,
+                spawn, run_ps, time.monotonic, time.sleep, alert=_box if _windowless() else None)
+
+
+def run(argv, deps, self_pid=None, parent_pid=None) -> int:
+    parsed = parse_argv(argv)
+    if type(parsed) is Refused:
+        _say(deps, USAGE if parsed.reason == "argv" else "kök geçersiz")
+        return 2
+    cmd, root = parsed
+    if cmd == "install-shortcuts":
+        return install(root, deps)
+    if cmd == "status":
+        return status(root, deps)
+    if cmd == "start":
+        return start(root, deps)
+    code = stop(root, deps, self_pid=os.getpid() if self_pid is None else self_pid,
+                parent_pid=os.getppid() if parent_pid is None else parent_pid)
+    return code or (start(root, deps) if cmd == "restart" else 0)
+
+
+def main(argv=None, deps=None) -> int:
+    """Never raises. A non-zero exit also goes to deps.alert (pythonw: one message box)."""
+    try:
+        deps = deps if deps is not None else default_deps()
+    except Exception:
+        return 1
+    if type(deps) is Refused:
+        _out("yalnız Windows")
+        return 2
+    try:
+        code = run(sys.argv[1:] if argv is None else argv, deps)
+    except Exception:
+        _say(deps, "beklenmeyen hata")
+        code = 1
+    if code != 0 and deps.alert is not None:
+        _call(deps.alert, deps.last or f"çıkış {code}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

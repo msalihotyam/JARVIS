@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, job_sources, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -550,6 +550,9 @@ def main(argv=None, parts=None, quit=None) -> int:
     if _refused(config):
         print("start_failure: config", flush=True)
         return 2
+    registered = run_registry.register(root, "service_host")
+    if type(registered) is run_registry.Refused:
+        print(f"run_registry: {registered.reason}", flush=True)
     host = build(root, config, parts)
     failed = host.start(say=lambda line: print(line, flush=True))
     if failed is not None:
