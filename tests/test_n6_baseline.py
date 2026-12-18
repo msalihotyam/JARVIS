@@ -265,7 +265,8 @@ class NegativeTests(Fixture):
         connects = [entry for entry in log if entry[0] == "connect"]
         self.assertEqual(len(connects), 1, connects)
         (_, args, kwargs), = connects
-        self.assertTrue(str(args[0]).startswith("file:") and str(args[0]).endswith("?mode=ro"), args)
+        self.assertTrue(str(args[0]).startswith("file:")
+                        and str(args[0]).endswith("?mode=ro&immutable=1"), args)  # PSFIX2 F2
         self.assertIs(kwargs.get("uri"), True)
         statements = [entry for entry in log if entry[0] != "connect"]
         self.assertEqual(statements[0][1], "BEGIN")
@@ -274,6 +275,88 @@ class NegativeTests(Fixture):
         for table in ("FROM N6_KPI_ROW WHERE", "FROM N6_LIMITED_EVENT"):
             self.assertTrue(any(table in entry[1] for entry in selects), table)
         self.assertFalse([s for s in statements if not s[1].startswith(("BEGIN", "SELECT", "ROLLBACK"))])
+
+    def test_neg_side_file_beside_kpi_db_is_refused(self):
+        # N6EXIT2-PSFIX2 F2: a WAL db or a writer mid-write is never read; no side file is created
+        self.standard()
+        names = sorted(p.name for p in self.kpi.parent.iterdir())
+        nb.load_kpi_db(self.kpi)
+        self.assertEqual(sorted(p.name for p in self.kpi.parent.iterdir()), names)  # immutable open
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix):
+                side = Path(f"{self.kpi}{suffix}")
+                side.write_bytes(b"")
+                try:
+                    code, text = self.run_out()
+                finally:
+                    side.unlink()
+                self.assertEqual(code, 2, text)
+                self.assertIn(f"a {suffix} file exists beside", text)
+                self.assertFalse(self.out.exists())
+
+    def test_neg_writer_during_the_read_is_refused(self):
+        # PSFIX2 F2: immutable=1 takes no lock; a commit landing before the post-read check is refused
+        self.standard()
+        real = sqlite3.connect
+        kpi = self.kpi
+
+        class Proxy:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def rollback(self):  # after both reads: a writer commits before the before/after compare
+                self.connection.rollback()
+                with contextlib.closing(real(kpi)) as writer, writer:
+                    writer.execute("CREATE TABLE probe (x)")
+        with mock.patch("sqlite3.connect", lambda *a, **k: Proxy(real(*a, **k))):
+            code, text = self.run_out()
+        self.assertEqual(code, 2, text)
+        self.assertIn("changed while being read", text)
+        self.assertFalse(self.out.exists())
+
+    def test_neg_kpi_cells_of_a_wrong_type_are_refused(self):
+        # PSFIX2 F3: counters only an exact int in [0, 2**53] (no bool, float or str), ids a str of 1..200
+        def loosen(column, value):
+            with contextlib.closing(sqlite3.connect(self.kpi)) as connection, connection:
+                columns = [row[1] for row in connection.execute("PRAGMA table_info(n6_kpi_row)")]
+                connection.execute("ALTER TABLE n6_kpi_row RENAME TO loose_old")
+                connection.execute(f"CREATE TABLE n6_kpi_row ({', '.join(columns)})")  # typeless: no coercion
+                connection.execute("INSERT INTO n6_kpi_row SELECT * FROM loose_old")
+                connection.execute("DROP TABLE loose_old")
+                connection.execute(f"UPDATE n6_kpi_row SET {column} = ?", (value,))  # nosec B608 - test constants
+        self.standard()
+        pristine = self.kpi.read_bytes()
+        for column, value in (("post_accept_defects", 0.5), ("post_accept_defects", "1"),
+                              ("quota_tokens", 2 ** 53 + 1), ("quota_tokens", -1), ("quota_tokens", 1.0),
+                              ("slice_id", 7), ("slice_id", "A" * 201)):
+            with self.subTest(column=column, value=value):
+                self.kpi.write_bytes(pristine)
+                self.out.unlink(missing_ok=True)
+                loosen(column, value)
+                code, text = self.run_out()
+                self.assertEqual(code, 2, text)
+                self.assertIn(f"n6_kpi_row.{column}: not", text)
+                self.assertFalse(self.out.exists())
+        self.kpi.write_bytes(pristine)
+        loosen("quota_tokens", 2 ** 53)
+        self.assertEqual(self.run_out()[0], 0)  # 2**53 itself is in range
+        with self.assertRaises(nb.BaselineError):
+            nb._kpi_count(True, "x")  # a bool is not an int here
+
+    def test_neg_decoded_budget_and_out_of_memory_are_refused(self):
+        # PSFIX2 F7: over the decoded-size budget or a MemoryError -> exit 2, never a traceback
+        self.standard()
+        for patch, needle in ((mock.patch.object(nb, "MAX_KPI_DECODED", 1), "char budget"),
+                              (mock.patch("sqlite3.connect", side_effect=MemoryError), "out of memory")):
+            with self.subTest(needle), patch:
+                code, text = self.run_out()
+                self.assertEqual(code, 2, text)
+                self.assertIn(needle, text)
+                self.assertNotIn("Traceback", text)
+                self.assertFalse(self.out.exists())
 
     def test_neg_sqlite_error_text_is_ascii_and_truncated(self):
         # F10

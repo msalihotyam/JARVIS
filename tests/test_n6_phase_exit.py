@@ -128,6 +128,17 @@ def spy(log, on_select=None):
     return mock.patch("sqlite3.connect", connect)
 
 
+def loosen(db, table, column, value):
+    """The table rebuilt with typeless columns (no affinity coercion), then column = value on every row."""
+    with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+        columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+        connection.execute(f"ALTER TABLE {table} RENAME TO loose_old")
+        connection.execute(f"CREATE TABLE {table} ({', '.join(columns)})")
+        connection.execute(f"INSERT INTO {table} SELECT * FROM loose_old")  # nosec B608 - test-constant names
+        connection.execute("DROP TABLE loose_old")
+        connection.execute(f"UPDATE {table} SET {column} = ?", (value,))  # nosec B608 - test-constant names
+
+
 def rename(db, *tables):
     """Case-varied table names (SQLite refuses a case-only rename, so via a temp name)."""
     with contextlib.closing(sqlite3.connect(db)) as connection:
@@ -169,7 +180,11 @@ class PhaseExitTests(unittest.TestCase):
                      "test_neg_counted_slice_without_live_kpi_row_is_not_yet",
                      "test_neg_one_false_pass_or_incident_fails_regardless_of_the_rest",
                      "test_neg_rehearsal_drill_is_labelled_rehearsal_not_counted",
-                     "test_neg_live_drill_receipt_without_slice_id_is_not_yet"):
+                     "test_neg_live_drill_receipt_without_slice_id_is_not_yet",
+                     "test_t2_limited_slice_counted",  # N6EXIT2-PSFIX2 G3
+                     "test_tierless_limited_slice_counted",
+                     "test_limited_slice_without_kpi_row_not_yet",
+                     "test_immutable_open_creates_no_side_file"):  # N6EXIT2-PSFIX2 F2
             with self.subTest(name=name):
                 method = PhaseExitTests.__dict__.get(name)  # on this class, not inherited
                 self.assertTrue(callable(method) and method.__name__ == name, name)  # no alias
@@ -188,7 +203,8 @@ class PhaseExitTests(unittest.TestCase):
         connects = [entry for entry in log if entry[0] == "connect"]
         self.assertEqual(len(connects), 1, connects)
         (_, args, kwargs), = connects
-        self.assertTrue(str(args[0]).startswith("file:") and str(args[0]).endswith("?mode=ro"), args)
+        self.assertTrue(str(args[0]).startswith("file:")
+                        and str(args[0]).endswith("?mode=ro&immutable=1"), args)  # PSFIX2 F2
         self.assertIs(kwargs.get("uri"), True)
         statements = [entry for entry in log if entry[0] != "connect"]
         self.assertEqual(statements[0][1], "BEGIN")
@@ -198,28 +214,103 @@ class PhaseExitTests(unittest.TestCase):
             self.assertTrue(any(table in entry[1] for entry in selects), table)
         self.assertFalse([s for s in statements if not s[1].startswith(("BEGIN", "SELECT", "ROLLBACK"))])
 
-    def test_neg_writer_between_the_reads_cannot_commit(self):
-        # F1 V1/V2/V5: an event, row, origin or slice end landing between two reads must not be seen
+    def test_neg_writer_during_the_read_is_refused(self):
+        # PSFIX2 F2: immutable=1 takes no lock, so a commit landing between two reads is caught by the
+        # before/after (side files, size, mtime, header) check: refused, never a torn snapshot evaluated
         full(self.root)
         db = n6dir(self.root) / "kpi.db"
-        before = db.read_bytes()
         writer = sqlite3.connect(db, timeout=0, isolation_level=None)
         self.addCleanup(writer.close)
         log, outcomes = [], []
 
         def write():
-            if sum(1 for entry in log if entry[0] != "connect" and entry[1].startswith("SELECT")) > 1:
-                try:
-                    writer.execute(f"CREATE TABLE probe{len(outcomes)} (x)")
-                    outcomes.append("committed")
-                except sqlite3.OperationalError as error:
-                    outcomes.append(str(error))
+            if not outcomes and sum(1 for e in log if e[0] != "connect" and e[1].startswith("SELECT")) > 1:
+                writer.execute("CREATE TABLE probe (x)")
+                outcomes.append("committed")
         with spy(log, write):
-            code, text, lines = run(self.root)
-        self.assertEqual((code, lines["OVERALL"]), (0, "PASS"), text)
-        self.assertGreaterEqual(len(outcomes), 5)
-        self.assertEqual(set(outcomes), {"database is locked"})
-        self.assertEqual(db.read_bytes(), before)
+            code, text, _ = run(self.root)
+        self.assertEqual(outcomes, ["committed"])
+        self.assertEqual(code, 2, text)
+        self.assertIn("changed while being read", text)
+
+    def test_neg_side_file_beside_kpi_db_is_refused(self):
+        # PSFIX2 F2: a WAL db or a writer mid-write is never read (immutable=1 would ignore it)
+        full(self.root)
+        db = n6dir(self.root) / "kpi.db"
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix):
+                side = Path(f"{db}{suffix}")
+                side.write_bytes(b"")
+                try:
+                    code, text, _ = run(self.root)
+                finally:
+                    side.unlink()
+                self.assertEqual(code, 2, text)
+                self.assertIn(f"a {suffix} file exists beside it", text)
+
+    def test_immutable_open_creates_no_side_file(self):
+        # PSFIX2 F2: the TEMP db dir lists the same before, during every SELECT and after the read
+        full(self.root)
+        db = n6dir(self.root) / "kpi.db"
+
+        def names():
+            return tuple(sorted(p.name for p in db.parent.iterdir()))
+        before, data, seen = names(), db.read_bytes(), []
+        with spy([], lambda: seen.append(names())):
+            px.read_db(db)
+        self.assertGreater(len(seen), 3)
+        self.assertEqual(set(seen) | {names()}, {before})
+        self.assertEqual(db.read_bytes(), data)
+
+    def test_neg_kpi_cells_of_a_wrong_type_are_refused(self):
+        # PSFIX2 F3: passed only the int 0/1, counters only an exact int in [0, 2**53], ids a str of 1..200
+        for column, value in (("passed", "1"), ("passed", 2), ("passed", 1.0),
+                              ("post_accept_defects", 0.5), ("post_accept_defects", "0"),
+                              ("quota_tokens", 2 ** 53 + 1), ("quota_tokens", -1),
+                              ("finish_seconds", -1.0), ("finish_seconds", float("inf")),
+                              ("slice_id", 7), ("slice_id", "S" * 201), ("slice_id", "")):
+            with self.subTest(column=column, value=value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                full(root)
+                loosen(n6dir(root) / "kpi.db", "n6_kpi_row", column, value)
+                code, text, _ = run(root)
+                self.assertEqual(code, 2, text)
+                self.assertIn(f"{column}: not", text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full(root)
+            loosen(n6dir(root) / "kpi.db", "n6_kpi_row", "quota_tokens", 2 ** 53)
+            code, text, _ = run(root)
+            self.assertNotEqual(code, 2, text)  # 2**53 itself is in range
+        for check in (px._flag, px._count):
+            with self.assertRaises(px.Refused):
+                check(True, "x")  # a bool is not an int here
+
+    def test_neg_decoded_budget_and_out_of_memory_are_refused(self):
+        # PSFIX2 F7: over the decoded-size budget or a MemoryError -> exit 2, never a traceback or PASS
+        full(self.root)
+        for patch, needle in ((mock.patch.object(px, "MAX_DECODED", 10), "char budget"),
+                              (mock.patch.object(px, "slice_ends", side_effect=MemoryError), "out of memory")):
+            with self.subTest(needle), patch:
+                code, text, _ = run(self.root)
+                self.assertEqual(code, 2, text)
+                self.assertIn(needle, text)
+                self.assertNotIn("Traceback", text)
+
+    def test_neg_duplicate_refusal_names_an_escaped_cut_id(self):
+        # PSFIX2 F10: the refusal is built from the ASCII-escaped id cut to 80 chars, never the raw id
+        full(self.root)
+        with contextlib.closing(sqlite3.connect(n6dir(self.root) / "kpi.db")) as connection, connection:
+            connection.execute("ALTER TABLE n6_slice_end RENAME TO old_end")
+            connection.execute("CREATE TABLE n6_slice_end AS SELECT * FROM old_end")
+            connection.execute("INSERT INTO n6_slice_end SELECT * FROM old_end WHERE slice_id = 'S00'")
+            connection.execute("DROP TABLE old_end")
+            connection.execute("UPDATE n6_slice_end SET slice_id = ? WHERE slice_id = 'S00'", ("ğ" * 100 + "\n",))
+        code, text, _ = run(self.root)
+        self.assertEqual(code, 2, text)
+        self.assertTrue(text.isascii(), text)
+        line = next(row for row in text.splitlines() if "duplicate slice_id " in row)
+        self.assertEqual(line.split("duplicate slice_id ", 1)[1], ("\\u011f" * 14)[:80])
 
     def test_neg_absent_kpi_db_is_not_created(self):
         # F1 V6
@@ -286,13 +377,38 @@ class PhaseExitTests(unittest.TestCase):
         full(self.root, slices=9)
         code, text, lines = run(self.root)
         self.assertEqual((code, status(lines, "SLICES"), lines["OVERALL"]), (1, "NOT_YET", "NOT_YET"))
-        self.assertIn("9 N6-run T1 slices", lines["SLICES"])
+        self.assertIn("9 N6-run slices", lines["SLICES"])
 
-    def test_neg_non_t1_tier_is_not_counted(self):
+    def test_t2_limited_slice_counted(self):
+        # N6EXIT2-PSFIX2 G3: every slice with an n6_limited record counts, whatever its tier
         full(self.root, tier="T2")
         code, text, lines = run(self.root)
-        self.assertEqual((code, status(lines, "SLICES"), lines["OVERALL"]), (1, "NOT_YET", "NOT_YET"))
-        self.assertIn("0 N6-run T1 slices", lines["SLICES"])
+        self.assertEqual((code, status(lines, "SLICES"), lines["OVERALL"]), (0, "PASS", "PASS"), text)
+        self.assertIn("10 N6-run slices", lines["SLICES"])
+        self.assertIn("tier unknown (counted): S00", lines["SLICES"])
+
+    def test_tierless_limited_slice_counted(self):
+        # G3: a limited slice missing from the backlog, or listed without a tier, still counts
+        for name, slices in (("not listed", []), ("no tier", [{"id": sid} for sid in IDS])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                full(root)
+                write_json(root / "build" / "conveyor" / "backlog.json", {"slices": slices})
+                code, text, lines = run(root)
+                self.assertEqual((code, status(lines, "SLICES"), lines["OVERALL"]), (0, "PASS", "PASS"), text)
+                self.assertIn("10 N6-run slices", lines["SLICES"])
+
+    def test_limited_slice_without_kpi_row_not_yet(self):
+        # G3: a limited slice (any tier) with no live kpi row makes what it feeds NOT_YET, never PASS
+        full(self.root)
+        n6_kpi.record_limited(n6dir(self.root) / "kpi.db",
+                              n6_kpi.LimitedEvent("S10", "run1", T0, T0, "PASS", "0123abcd"))
+        code, text, lines = run(self.root)
+        self.assertEqual((code, status(lines, "SLICES"), lines["OVERALL"]), (1, "PASS", "NOT_YET"), text)
+        for key in ("E8a_PASS_RATE", "E8b_POST_ACCEPT", "E8c_INTERVENTIONS", "E8d_QUOTA", "E8e_FINISH",
+                    "FALSE_PASS", "SECURITY"):
+            self.assertEqual(status(lines, key), "NOT_YET", key)
+        self.assertIn("no live n6 kpi row for S10", lines["E8a_PASS_RATE"])
 
     def test_neg_any_missing_reading_is_not_yet_never_pass(self):
         def no(name):

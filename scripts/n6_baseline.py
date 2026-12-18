@@ -2,7 +2,7 @@
 """N6BASE1: the conveyor baseline for E8 per lane class and writer, recomputed read-only.
 
 Reads the conveyor ledger (``build/conveyor/events.jsonl``) and the conveyor rows of
-``build/n6/kpi.db`` (opened ``mode=ro``) and writes ``build/n6/baseline.json`` plus
+``build/n6/kpi.db`` (opened ``mode=ro&immutable=1``, refused beside a -wal/-shm/-journal) and writes ``build/n6/baseline.json`` plus
 ``baseline.json.sha256`` ("<sha256>  baseline.json", the SHA256SUMS form). One slice is one lane
 name. Class is the conveyor's own ``lane_type`` (code / review); int lanes (INT*, DRY*, route
 "integration") and fix lanes (*FIX*, -AFX, -S) are not slices and are only counted as excluded.
@@ -26,6 +26,7 @@ import sqlite3
 import statistics
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
@@ -123,42 +124,83 @@ def read_events(path: Path) -> list[dict[str, object]]:
 
 MAX_KPI_BYTES = 64 * 1024 * 1024  # CK09: kpi.db is written by other processes; capped before parsing
 MAX_KPI_ROWS = 100_000  # per table read
+MAX_KPI_DECODED = 64 * 1024 * 1024  # F7: decoded str/bytes length summed over every cell one load reads
+MAX_KPI_COUNT = 2 ** 53  # counters: exact int in [0, 2**53]
+MAX_KPI_ID = 200  # slice_id: exact str of 1..200 chars
+_SIDE_FILES = ("-wal", "-shm", "-journal")  # F2: a WAL db or a writer mid-transaction; never read
 _SQLITE = b"SQLite format 3\x00"
+
+
+def _kpi_count(value: object, field: str) -> int:
+    """F3: an exact int in [0, 2**53]; bool, float, text and NULL are refused, never coerced."""
+    if type(value) is not int or not 0 <= value <= MAX_KPI_COUNT:
+        raise BaselineError(f"{field}: not an int in [0, {MAX_KPI_COUNT}]")
+    return value
+
+
+def _kpi_sid(value: object, field: str) -> str:
+    if type(value) is not str or not 0 < len(value) <= MAX_KPI_ID:
+        raise BaselineError(f"{field}: not a str of 1..{MAX_KPI_ID} chars")
+    return value
 
 
 def load_kpi_db(path: Path) -> tuple[dict[str, tuple[int, int]], frozenset[str]]:
     """(slice -> (post_accept_defects, quota_tokens) of the conveyor rows, slice ids with an
     n6_limited_event) from ONE read-only connection in ONE read transaction. N6EXIT2: the
-    baseline never measures N6 against itself. No table -> empty."""
+    baseline never measures N6 against itself. No table -> empty. N6EXIT2-PSFIX2: refused when a
+    -wal/-shm/-journal file sits beside it, else opened ``mode=ro&immutable=1`` (creates no side
+    file); every cell strictly typed, rows read one by one under one decoded-size budget."""
+    left = [MAX_KPI_DECODED]
+
     def capped(con: sqlite3.Connection, table: str, sql: str) -> list[tuple[object, ...]]:
         if con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
                        " AND name = ? COLLATE NOCASE", (table,)).fetchone() is None:
             return []
-        got = cast(list[tuple[object, ...]], con.execute(sql + " LIMIT ?", (MAX_KPI_ROWS + 1,)).fetchall())
-        if len(got) > MAX_KPI_ROWS:
-            raise BaselineError(f"{path}: {table} has more than {MAX_KPI_ROWS} rows")
+        got: list[tuple[object, ...]] = []
+        for row in cast(Iterable[tuple[object, ...]], con.execute(sql + " LIMIT ?", (MAX_KPI_ROWS + 1,))):
+            if len(got) == MAX_KPI_ROWS:
+                raise BaselineError(f"{path}: {table} has more than {MAX_KPI_ROWS} rows")
+            left[0] -= sum(len(cell) for cell in row if isinstance(cell, (str, bytes)))
+            if left[0] < 0:
+                raise BaselineError(f"{path}: {table} decoded rows over the {MAX_KPI_DECODED} char budget")
+            got.append(row)
         return got
 
+    def quiet() -> tuple[int, int, bytes]:
+        """F2: no side file, then (size, mtime, 100-byte header incl. the change counter)."""
+        for suffix in _SIDE_FILES:
+            if Path(f"{resolved}{suffix}").exists():
+                raise BaselineError(f"{path}: a {suffix} file exists beside the kpi database"
+                                    " (WAL or a writer mid-write); not read")
+        stat = resolved.stat()
+        with resolved.open("rb") as handle:
+            return stat.st_size, stat.st_mtime_ns, handle.read(100)
+
     try:
-        size = path.stat().st_size
-        if size > MAX_KPI_BYTES:
-            raise BaselineError(f"{path}: kpi database {size} bytes over the {MAX_KPI_BYTES} byte cap")
-        if size:
-            with path.open("rb") as handle:
-                if handle.read(len(_SQLITE)) != _SQLITE:
-                    raise BaselineError(f"{path}: not an SQLite database")
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as con:
-            con.execute("BEGIN")  # one snapshot: the shared lock holds until the rollback
+        resolved = path.resolve()
+        before = quiet()
+        if before[0] > MAX_KPI_BYTES:
+            raise BaselineError(f"{path}: kpi database {before[0]} bytes over the {MAX_KPI_BYTES} byte cap")
+        if before[0] and before[2][:len(_SQLITE)] != _SQLITE:
+            raise BaselineError(f"{path}: not an SQLite database")
+        with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True)) as con:
+            con.execute("BEGIN")  # one read transaction; immutable=1 takes no lock, so see below
             try:
                 kpi = capped(con, "n6_kpi_row", "SELECT slice_id, post_accept_defects, quota_tokens"
                              " FROM n6_kpi_row WHERE source = 'conveyor'")
                 limited = capped(con, "n6_limited_event", "SELECT DISTINCT slice_id FROM n6_limited_event")
             finally:
                 con.rollback()
-        return ({str(r[0]): (int(cast(int, r[1])), int(cast(int, r[2]))) for r in kpi},
-                frozenset(str(r[0]) for r in limited))
+        if quiet() != before:  # a writer landed during the lock-free read: never use a torn snapshot
+            raise BaselineError(f"{path}: kpi database changed while being read; not used")
+        return ({_kpi_sid(r[0], "n6_kpi_row.slice_id"): (_kpi_count(r[1], "n6_kpi_row.post_accept_defects"),
+                                                         _kpi_count(r[2], "n6_kpi_row.quota_tokens"))
+                 for r in kpi},
+                frozenset(_kpi_sid(r[0], "n6_limited_event.slice_id") for r in limited))
     except BaselineError:
         raise
+    except MemoryError as error:  # F7: a cell too large to decode; never a traceback
+        raise BaselineError(f"{path}: unreadable kpi database: out of memory while reading") from error
     except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as error:
         text = str(error).encode("ascii", "backslashreplace").decode("ascii")[:200]
         raise BaselineError(f"{path}: unreadable kpi database: {text}") from error

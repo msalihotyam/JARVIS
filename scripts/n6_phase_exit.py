@@ -21,7 +21,7 @@ import re
 import sqlite3
 import statistics
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +33,10 @@ from jarvis.n6_kpi import KpiRow, LimitedEvent, SliceEnd, slice_ends  # noqa: E4
 
 MAX_DB_BYTES = 64 * 1024 * 1024  # CK09: kpi.db is written by other processes; capped before parsing
 MAX_ROWS = 100_000  # per table read
+MAX_DECODED = 64 * 1024 * 1024  # F7: decoded str/bytes length summed over every cell one read_db reads
+MAX_COUNT = 2 ** 53  # counters: exact int in [0, 2**53]
+MAX_ID = 200  # slice_id: exact str of 1..200 chars
+_SIDE_FILES = ("-wal", "-shm", "-journal")  # F2: a WAL db or a writer mid-transaction; never read
 _SQLITE = b"SQLite format 3\x00"
 
 PASS, NOT_YET, FAIL = "PASS", "NOT_YET", "FAIL"
@@ -71,60 +75,135 @@ def _table(connection: sqlite3.Connection, name: str) -> bool:
                               " AND name = ? COLLATE NOCASE", (name,)).fetchone() is not None
 
 
-def _capped(connection: sqlite3.Connection, sql: str, what: str) -> list[tuple[Any, ...]]:
-    got = cast(list[tuple[Any, ...]], connection.execute(sql + " LIMIT ?", (MAX_ROWS + 1,)).fetchall())
-    if len(got) > MAX_ROWS:
-        raise Refused(f"{what}: more than {MAX_ROWS} rows")
+def _count(value: object, field: str) -> int:
+    """F3: an exact int in [0, 2**53]; bool, float, text and NULL are refused, never coerced."""
+    if type(value) is not int or not 0 <= value <= MAX_COUNT:
+        raise Refused(f"{field}: not an int in [0, {MAX_COUNT}]")
+    return value
+
+
+def _flag(value: object, field: str) -> bool:
+    if type(value) is not int or value not in (0, 1):
+        raise Refused(f"{field}: not the int 0 or 1")
+    return value == 1
+
+
+def _text(value: object, field: str) -> str:
+    if type(value) is not str:
+        raise Refused(f"{field}: not a text value")
+    return value
+
+
+def _sid(value: object, field: str) -> str:
+    if type(value) is not str or not 0 < len(value) <= MAX_ID:
+        raise Refused(f"{field}: not a str of 1..{MAX_ID} chars")
+    return value
+
+
+def _seconds(value: object, field: str) -> float:
+    if type(value) is not int and type(value) is not float:  # REAL column: exact int or float only
+        raise Refused(f"{field}: not a number")
+    number = float(cast(float, value))
+    if not math.isfinite(number) or number < 0:
+        raise Refused(f"{field}: not a finite number >= 0")
+    return number
+
+
+def _rows(connection: sqlite3.Connection, sql: str, what: str, left: list[int]) -> list[tuple[Any, ...]]:
+    """F7: rows one by one under MAX_ROWS and the decoded-length budget ``left[0]`` shared by every read."""
+    got: list[tuple[Any, ...]] = []
+    for row in cast(Iterable[tuple[Any, ...]], connection.execute(sql + " LIMIT ?", (MAX_ROWS + 1,))):
+        if len(got) == MAX_ROWS:
+            raise Refused(f"{what}: more than {MAX_ROWS} rows")
+        left[0] -= sum(len(cell) for cell in row if isinstance(cell, (str, bytes)))
+        if left[0] < 0:
+            raise Refused(f"{what}: decoded rows over the {MAX_DECODED} char budget")
+        got.append(row)
     return got
 
 
 def read_db(db: Path) -> tuple[list[LimitedEvent], list[KpiRow], dict[str, SliceEnd]]:
     """N6EXIT2-PSFIX: limited events, n6 rows (with origins) and slice ends from ONE read-only
-    connection in ONE read transaction, so no writer can land between the reads."""
+    connection in ONE read transaction, so no writer can land between the reads. N6EXIT2-PSFIX2:
+    refused when a -wal/-shm/-journal file sits beside it, else opened ``mode=ro&immutable=1``
+    (creates no side file); every cell strictly typed, every read under one decoded-size budget."""
     if not db.is_file():  # absent db: no readings; sqlite3.connect would create it
         return [], [], {}
+
+    def quiet() -> tuple[int, int, bytes]:
+        """F2: no side file, then (size, mtime, 100-byte header incl. the change counter)."""
+        for suffix in _SIDE_FILES:
+            if Path(f"{resolved}{suffix}").exists():
+                raise Refused(f"kpi db {db}: a {suffix} file exists beside it (WAL or a writer mid-write);"
+                              " not read")
+        stat = resolved.stat()
+        with resolved.open("rb") as handle:
+            return stat.st_size, stat.st_mtime_ns, handle.read(100)
+
     try:
-        size = db.stat().st_size
-        if size > MAX_DB_BYTES:
-            raise Refused(f"kpi db {db}: {size} bytes over the {MAX_DB_BYTES} byte cap")
-        if size:
-            with db.open("rb") as handle:
-                if handle.read(len(_SQLITE)) != _SQLITE:
-                    raise Refused(f"kpi db {db}: not an SQLite database")
-        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
-            connection.execute("BEGIN")  # one snapshot: the shared lock holds until the rollback
+        resolved = db.resolve()
+        before = quiet()
+        if before[0] > MAX_DB_BYTES:
+            raise Refused(f"kpi db {db}: {before[0]} bytes over the {MAX_DB_BYTES} byte cap")
+        if before[0] and before[2][:len(_SQLITE)] != _SQLITE:
+            raise Refused(f"kpi db {db}: not an SQLite database")
+        with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            connection.execute("BEGIN")  # one read transaction; immutable=1 takes no lock, so see below
             try:
-                events = [LimitedEvent(str(r[0]), str(r[1]), datetime.fromisoformat(str(r[2])),
-                                       datetime.fromisoformat(str(r[3])), str(r[4]), str(r[5]))
-                          for r in _capped(connection, "SELECT slice_id, run_id, started_at, ended_at, verdict,"
-                                           " receipt_id FROM n6_limited_event ORDER BY slice_id, run_id",
-                                           "n6_limited_event")] if _table(connection, "n6_limited_event") else []
-                origins = {(str(a), str(b)): str(c) for a, b, c in _capped(
-                    connection, "SELECT slice_id, source, origin FROM n6_kpi_origin WHERE source = 'n6'",
-                    "n6_kpi_origin")} if _table(connection, "n6_kpi_origin") else {}
-                n6 = [KpiRow(str(r[0]), str(r[1]), bool(r[2]), int(r[3]), int(r[4]), int(r[5]), float(r[6]),
-                             int(r[7]), datetime.fromisoformat(str(r[8])),
-                             origins.get((str(r[0]), str(r[1])), "unknown"))
-                      for r in _capped(connection, "SELECT slice_id, source, passed, post_accept_defects,"
-                                       " salih_interventions, quota_tokens, finish_seconds, security_incidents,"
-                                       " recorded_at FROM n6_kpi_row WHERE source = 'n6' ORDER BY slice_id, source",
-                                       "n6_kpi_row")] if _table(connection, "n6_kpi_row") else []
+                left = [MAX_DECODED]
+                events: list[LimitedEvent] = []
+                if _table(connection, "n6_limited_event"):
+                    for r in _rows(connection, "SELECT slice_id, run_id, started_at, ended_at, verdict, receipt_id"
+                                   " FROM n6_limited_event ORDER BY slice_id, run_id", "n6_limited_event", left):
+                        f = "n6_limited_event."
+                        events.append(LimitedEvent(
+                            _sid(r[0], f + "slice_id"), _text(r[1], f + "run_id"),
+                            datetime.fromisoformat(_text(r[2], f + "started_at")),
+                            datetime.fromisoformat(_text(r[3], f + "ended_at")),
+                            _text(r[4], f + "verdict"), _text(r[5], f + "receipt_id")))
+                origins: dict[tuple[str, str], str] = {}
+                if _table(connection, "n6_kpi_origin"):
+                    for r in _rows(connection, "SELECT slice_id, source, origin FROM n6_kpi_origin"
+                                   " WHERE source = 'n6'", "n6_kpi_origin", left):
+                        f = "n6_kpi_origin."
+                        origins[(_sid(r[0], f + "slice_id"), _text(r[1], f + "source"))] = _text(r[2], f + "origin")
+                n6: list[KpiRow] = []
+                if _table(connection, "n6_kpi_row"):
+                    for r in _rows(connection, "SELECT slice_id, source, passed, post_accept_defects,"
+                                   " salih_interventions, quota_tokens, finish_seconds, security_incidents,"
+                                   " recorded_at FROM n6_kpi_row WHERE source = 'n6' ORDER BY slice_id, source",
+                                   "n6_kpi_row", left):
+                        f = "n6_kpi_row."
+                        sid, source = _sid(r[0], f + "slice_id"), _text(r[1], f + "source")
+                        n6.append(KpiRow(
+                            sid, source, _flag(r[2], f + "passed"), _count(r[3], f + "post_accept_defects"),
+                            _count(r[4], f + "salih_interventions"), _count(r[5], f + "quota_tokens"),
+                            _seconds(r[6], f + "finish_seconds"), _count(r[7], f + "security_incidents"),
+                            datetime.fromisoformat(_text(r[8], f + "recorded_at")),
+                            origins.get((sid, source), "unknown")))
                 ends: dict[str, SliceEnd] = {}
                 if _table(connection, "n6_slice_end"):
-                    count = int(connection.execute("SELECT COUNT(*) FROM n6_slice_end").fetchone()[0])
-                    if count > MAX_ROWS:
-                        raise Refused(f"n6_slice_end: more than {MAX_ROWS} rows")
+                    # the columns slice_ends reads, under the same budget, before its unbounded fetchall
+                    raw = _rows(connection, "SELECT slice_id, started_at, ended_at, lane_count, fix_rounds,"
+                                " verdict, tokens FROM n6_slice_end", "n6_slice_end", left)
+                    seen: set[str] = set()
+                    for r in raw:
+                        sid = _sid(r[0], "n6_slice_end.slice_id")
+                        if sid in seen:
+                            raise Refused(f"n6_slice_end: duplicate slice_id {_ascii(sid)[:80]}")  # F10
+                        seen.add(sid)
                     read = slice_ends(connection)
-                    if len(read) != count:  # its case-sensitive lookup missed a case-varied table
-                        raise Refused(f"n6_slice_end: read {len(read)} of {count} rows")
-                    for end in read:
-                        if end.slice_id in ends:
-                            raise Refused(f"n6_slice_end: duplicate slice_id {end.slice_id}")
-                        ends[end.slice_id] = end
+                    if len(read) != len(raw):  # its case-sensitive lookup missed a case-varied table
+                        raise Refused(f"n6_slice_end: read {len(read)} of {len(raw)} rows")
+                    ends = {end.slice_id: end for end in read}
             finally:
                 connection.rollback()
+        if quiet() != before:  # a writer landed during the lock-free read: never evaluate a torn snapshot
+            raise Refused(f"kpi db {db}: changed while being read; not evaluated")
     except Refused:
         raise
+    except MemoryError as error:  # F7: a cell too large to decode; never a traceback, never PASS
+        raise Refused(f"unreadable kpi db {db}: out of memory while reading") from error
     except (sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as error:  # KpiError is a ValueError
         raise Refused(f"unreadable kpi db {db}: {_ascii(str(error))[:200]}") from error
     return events, n6, ends
@@ -318,11 +397,12 @@ def evaluate(root: Path, db: Path, baseline: Path, group: str, backlog: Path,
     tier = tiers(backlog)
     events, n6, ends = read_db(db)
     ids = sorted({e.slice_id for e in events})
-    counted = [s for s in ids if tier.get(s) == "T1"]  # unknown tier is not counted
-    other = [s for s in ids if s not in counted]
+    limited = set(ids)  # F11: membership against a set built once
+    counted = ids  # N6EXIT2-PSFIX2 (G3): every limited slice counts, whatever its tier
+    other = [s for s in ids if tier.get(s) != "T1"]  # evidence only, never excluded
     lines = [("SLICES", PASS if len(counted) >= MIN_SLICES else NOT_YET,
-              f"{len(counted)} N6-run T1 slices with an n6_limited record (need {MIN_SLICES}):"
-              f" {' '.join(counted) or 'none'}; not T1 or tier unknown: {' '.join(other) or 'none'}")]
+              f"{len(counted)} N6-run slices with an n6_limited record, any tier (need {MIN_SLICES}):"
+              f" {' '.join(counted) or 'none'}; not T1 or tier unknown (counted): {' '.join(other) or 'none'}")]
     live = {r.slice_id: r for r in n6 if r.origin == "live"}
     gaps = [s for s in counted if s not in live]
     missing = (["no counted N6 slice"] if not counted else []) + (
@@ -345,7 +425,6 @@ def evaluate(root: Path, db: Path, baseline: Path, group: str, backlog: Path,
                       f" ({better} is better, n={len(counted)})"))
     # G3 ruling: one false PASS on a limited slice (any tier) fails the phase; a shadow-only
     # false PASS is listed, never counted or hidden. One incident on any n6 row fails the phase.
-    limited = set(ids)
     false_pass = [r.slice_id for r in n6 if r.passed and r.post_accept_defects > 0]
     counted_fp = [s for s in false_pass if s in limited]
     shadow = [s for s in false_pass if s not in limited]
