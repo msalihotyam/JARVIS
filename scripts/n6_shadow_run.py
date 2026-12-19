@@ -647,25 +647,29 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
 # N6P4INBOX1: the conveyor ledger is ~12 MB and grows, so a pass reads only its tail window
 CI_LEDGER_TAIL_BYTES = 4 * 1024 * 1024
 INBOX_MAX_BYTES = 8 * 1024 * 1024  # over this the inbox is not re-read: append nothing (no duplicates)
+CI_EVENT_MAX_BYTES = 64 * 1024  # F3: one encoded inbox event; a real (lane, sha) holds a few rows
+_LOCK_OFFSET = 1 << 30  # F1: the nt lock byte, far past INBOX_MAX_BYTES of content
 _CI_ROWS = ("ci_pending", "ci_rerun", "ci_result")
 
 
 def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] | None:
     """Complete JSON-object lines, read as bytes and capped; None when missing, unreadable or (not
-    ``tail``) over ``cap``. A cut first line (tail window) and an unterminated last line are dropped."""
+    ``tail``) over ``cap``. A cut first line (tail window) is dropped; an unterminated last line is
+    dropped from the ledger (``tail``: a writer may be mid-line) but kept from the inbox (F2)."""
     try:
         with path.open("rb") as source:
             size = os.fstat(source.fileno()).st_size
             if size > cap and not tail:
                 return None
-            source.seek(max(0, size - cap))
-            pieces = source.read(cap).split(b"\n")
+            start = max(0, size - cap)
+            source.seek(max(0, start - 1))  # F5: one byte more, so a window starting on a row keeps it
+            pieces = source.read(cap + (start > 0)).split(b"\n")
     except OSError:
         return None
-    if size > cap:
-        pieces = pieces[1:]
+    if start:
+        pieces = pieces[1:]  # b"" when the byte before the window is LF, else the cut line
     rows: list[dict[str, Any]] = []
-    for piece in pieces[:-1]:
+    for piece in pieces[:-1] if tail else pieces:
         try:
             row = json.loads(piece.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -677,56 +681,108 @@ def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] |
 
 def ci_inbox(root: Path, *, required: list[str] | None = None) -> int:
     """N6P4INBOX1: ci_watch inbox events built only from build/conveyor/events.jsonl rows; returns
-    events appended to phase4_inbox.jsonl. One event per ci_result (lane, 40-hex sha) that the
-    lane's next finish row closes; ``events`` is that lane's ci rows up to it. No on-disk source
-    holds the required-check list, so the live caller passes none and feed() judges as today."""
+    events appended to phase4_inbox.jsonl. One event per distinct (lane, 40-hex sha) ci_result with
+    a str ts that the lane's next finish row closes (F4, F9). ``events`` is bounded (F3): the lane's
+    ci rows for that sha, then the lane's last ci_result when it is another sha, so compare_finish
+    still sees which sha the finish closed (sha_unbound stays truthful). No on-disk source holds
+    the required-check list, so the live caller passes none and feed() judges as today."""
     switch, _, _ = _paths(root)
-    if not switch.exists():
+    if not switch.is_file():  # F8: main()'s switch test; a directory named SHADOW_ON is OFF
         return 0
     rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
     if not rows:
         return 0
-    inbox = root / "build" / "n6" / PHASE4_INBOX
-    known = _object_lines(inbox, INBOX_MAX_BYTES, tail=False) if inbox.exists() else []
-    if known is None:  # an unreadable inbox would re-append every event
-        return 0
-    seen = {r.get("event_id") for r in known}
-    history: dict[str, list[dict[str, Any]]] = {}
-    waiting: dict[str, tuple[str, str, str]] = {}
-    out: list[dict[str, Any]] = []
+    mine: dict[tuple[str, Any], list[dict[str, Any]]] = {}  # (lane, sha) -> its ci rows, never pruned
+    last: dict[str, dict[str, Any]] = {}  # lane -> its last ci_result row
+    waiting: dict[str, dict[str, str]] = {}  # lane -> sha -> event_id, closed by the next finish
+    out: list[tuple[str, bytes]] = []
     for row in rows:
         kind, lane = row.get("event"), row.get("lane")
         if not isinstance(lane, str) or not lane:
             continue
+        sha, ts = row.get("sha"), row.get("ts")
         if kind in _CI_ROWS:
-            history.setdefault(lane, []).append(row)
-            sha, ts = row.get("sha"), row.get("ts")
-            if kind == "ci_result" and isinstance(sha, str) and _SHA40.fullmatch(sha):
-                text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in history[lane])
-                waiting[lane] = (f"ci_watch:{lane}:{sha}:{ts if isinstance(ts, str) else ''}", sha, text)
+            if isinstance(sha, str):
+                mine.setdefault((lane, sha), []).append(row)
+            if kind == "ci_result":
+                last[lane] = row
+                if isinstance(sha, str) and _SHA40.fullmatch(sha) and isinstance(ts, str) and ts:
+                    waiting.setdefault(lane, {})[sha] = f"ci_watch:{lane}:{sha}:{ts}"
         elif kind == "finish" and lane in waiting:
-            eid, sha, text = waiting.pop(lane)
-            if eid in seen:
-                continue
-            seen.add(eid)
-            given: dict[str, Any] = {"sha": sha, "events": text, "finish": row}
-            if required is not None:
-                given["required"] = list(required)
-            out.append({"event_id": eid, "origin": "live", "inputs": {"ci_watch": given}})
+            for want, eid in waiting.pop(lane).items():
+                bound = mine[(lane, want)] + ([last[lane]] if last[lane].get("sha") != want else [])
+                given: dict[str, Any] = {"sha": want, "finish": row}
+                if required is not None:
+                    given["required"] = list(required)
+                try:  # F7: one row that cannot be encoded is skipped alone
+                    given["events"] = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in bound)
+                    event = {"event_id": eid, "origin": "live", "inputs": {"ci_watch": given}}
+                    json.dumps(event, sort_keys=True, ensure_ascii=False).encode("utf-8")  # raises on a lone surrogate
+                    # ASCII on disk: U+2028/NEL never split a line in feed's splitlines(), no multibyte to tear
+                    given["events"] = "".join(json.dumps(r) + "\n" for r in bound)
+                    line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")
+                except (ValueError, RecursionError):
+                    continue
+                if len(line) <= CI_EVENT_MAX_BYTES:  # F3: the whole event; over the cap is skipped, never cut
+                    out.append((eid, line))
     if not out:
         return 0
-    payload = "".join(json.dumps(e, sort_keys=True, ensure_ascii=False) + "\n" for e in out).encode("utf-8")
+    inbox = root / "build" / "n6" / PHASE4_INBOX
     try:
         inbox.parent.mkdir(parents=True, exist_ok=True)
+        lock = os.open(inbox, os.O_RDWR | os.O_CREAT)  # the inbox is its own lock: no second written path
+    except OSError:
+        return 0
+    try:
+        try:
+            _inbox_lock(lock)
+        except OSError:  # F1: another pass holds read-dedup-append; its events or the next pass's
+            return 0
+        try:
+            return _append_new(inbox, out)
+        finally:
+            _inbox_lock(lock, unlock=True)
+    finally:
+        os.close(lock)
+
+
+def _inbox_lock(fd: int, unlock: bool = False) -> None:
+    """F1: a non-blocking exclusive lock held on the inbox fd (conveyor.py's real_instance_lock); raises
+    OSError when another handle holds it, dropped when the handle closes. On nt the locked byte sits at
+    _LOCK_OFFSET, far past any content (INBOX_MAX_BYTES), so the mandatory lock never blocks a read or append."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, _LOCK_OFFSET, 0)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _append_new(inbox: Path, out: list[tuple[str, bytes]]) -> int:
+    """Under the inbox lock: append the events whose id the inbox does not hold yet, in one write."""
+    known = _object_lines(inbox, INBOX_MAX_BYTES, tail=False) if inbox.exists() else []
+    if known is None:  # an unreadable inbox would re-append every event
+        return 0
+    seen = {e for r in known if isinstance(e := r.get("event_id"), str) and e}  # F6: [1] is unhashable
+    lines = []
+    for eid, line in out:
+        if eid not in seen:
+            seen.add(eid)
+            lines.append(line)
+    if not lines:
+        return 0
+    payload = b"".join(lines)
+    try:
         with inbox.open("ab+") as sink:
             if sink.seek(0, os.SEEK_END):
                 sink.seek(-1, os.SEEK_END)
-                if sink.read(1) != b"\n":  # a torn last line must not swallow the first new event
+                if sink.read(1) != b"\n":  # a torn or unterminated last line stays its own line
                     payload = b"\n" + payload
             sink.write(payload)  # one append write per pass
     except OSError:
         return 0
-    return len(out)
+    return len(lines)
 
 
 RUNNER_ERRORS = "runner_errors.log"

@@ -811,9 +811,11 @@ class Phase4InboxTest(unittest.TestCase):
 
     def test_neg_malformed_or_non_dict_line_skipped(self) -> None:
         junk = b'not json\n[1, 2]\n"text"\n\xff\xfe\n{"event": "ci_result", "lane": "L1", '
-        self.ledger(ci_failure(), raw=junk + b"\n", tail=b'{"event": "finish", "lane": "L1"')  # torn last write
-        self.assertEqual(run.ci_inbox(self.root), 1)
+        torn = b'{"ts": "t3", "event": "finish", "lane": "L2", "id": "f2", "status": "BLOCKED"}'
+        self.ledger(ci_failure() + ci_failure(lane="L2")[:2], raw=junk + b"\n", tail=torn)  # valid, no LF
+        self.assertEqual(run.ci_inbox(self.root), 1)  # L2's unterminated finish closes nothing
         (event,) = self.events()
+        self.assertEqual(event["event_id"], f"ci_watch:L1:{SHA}:t2")
         given = event["inputs"]["ci_watch"]
         self.assertEqual(given["events"].count("\n"), 2)  # only the lane's ci_pending + ci_result
         self.assertNotIn("not json", given["events"])
@@ -862,9 +864,121 @@ class Phase4InboxTest(unittest.TestCase):
             self.assertEqual(run.main(["--root", str(self.root)]), 1)
         self.assertEqual(seen, [True])
         self.assertEqual(len(self.events()), 1)
-        with mock.patch.object(run, "ci_inbox", side_effect=OSError("boom")), mock.patch.object(run, "judge"), \
+        with mock.patch.object(run, "ci_inbox", side_effect=OSError("boom")), \
+                mock.patch.object(run, "judge") as judge, \
                 mock.patch.object(run, "daily"), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(run.main(["--root", str(self.root)]), 0)  # the producer never stops a pass
+        judge.assert_called_once()
+
+    def test_neg_f1_overlapping_passes_no_duplicate_event_id(self) -> None:
+        self.ledger(ci_failure())
+        held = os.open(self.inbox, os.O_RDWR | os.O_CREAT)
+        self.addCleanup(os.close, held)
+        run._inbox_lock(held)  # another pass is inside read-dedup-append
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertEqual(self.inbox.read_bytes(), b"")  # the lock byte never blocks a reader
+        run._inbox_lock(held, unlock=True)
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        nested: list[int] = []
+        real = run._object_lines
+
+        def overlapping(path: Path, cap: int, *, tail: bool) -> object:
+            got = real(path, cap, tail=tail)
+            if not tail and not nested:  # a second pass starts after this pass read the inbox
+                nested.append(run.ci_inbox(self.root))
+            return got
+
+        self.ledger(ci_failure() + ci_failure(sha="b" * 40, ts="t9"))
+        with mock.patch.object(run, "_object_lines", side_effect=overlapping):
+            self.assertEqual(run.ci_inbox(self.root), 1)
+        self.assertEqual(nested, [0])
+        ids = [e["event_id"] for e in self.events()]
+        self.assertEqual(sorted(ids), sorted(set(ids)))
+        self.assertEqual(len(ids), 2)
+
+    def test_neg_f2_last_line_without_lf_not_reappended(self) -> None:
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        self.inbox.write_bytes(self.inbox.read_bytes().rstrip(b"\n"))
+        before = self.inbox.read_bytes()
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertEqual(self.inbox.read_bytes(), before)
+
+    def test_neg_f3_event_payload_bounded(self) -> None:
+        rows: list[dict[str, object]] = []
+        for n in range(40):
+            rows += ci_failure(sha=f"{n:040x}", ts=f"t{n}")
+        self.ledger(rows)
+        self.assertEqual(run.ci_inbox(self.root), 40)
+        for event in self.events():  # no cumulative lane history: the sha's pending + result only
+            self.assertEqual(event["inputs"]["ci_watch"]["events"].count("\n"), 2)
+        big = ci_failure(lane="L2")
+        big[1]["url"] = "x" * run.CI_EVENT_MAX_BYTES
+        self.ledger(rows + big)
+        self.assertEqual(run.ci_inbox(self.root), 0)  # over the cap: skipped, never cut
+        fat = ci_failure(lane="L3")[:2] + ci_failure(lane="L3", sha="b" * 40, ts="t3")
+        fat[-1]["reason"] = "x" * run.CI_EVENT_MAX_BYTES  # one oversized finish closing two shas
+        self.ledger(rows + fat)
+        self.assertEqual(run.ci_inbox(self.root), 0)  # the cap bounds the whole event, not only its ledger text
+
+    def test_neg_f5_window_boundary_keeps_first_row(self) -> None:
+        body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in ci_failure()).encode("utf-8")
+        self.ledger(ci_failure(), raw=b'{"pad": 1}\n')
+        with mock.patch.object(run, "CI_LEDGER_TAIL_BYTES", len(body)):  # window starts right after an LF
+            self.assertEqual(run.ci_inbox(self.root), 1)
+        self.assertEqual(self.events()[0]["inputs"]["ci_watch"]["events"].count("\n"), 2)
+        self.inbox.unlink()
+        with mock.patch.object(run, "CI_LEDGER_TAIL_BYTES", len(body) - 1):  # window cuts ci_pending
+            self.assertEqual(run.ci_inbox(self.root), 1)
+        self.assertEqual(self.events()[0]["inputs"]["ci_watch"]["events"].count("\n"), 1)
+
+    def test_neg_f6_bad_event_id_skipped_producer_continues(self) -> None:
+        self.inbox.write_bytes(b'{"event_id": [1]}\n{"event_id": ""}\n{"event_id": 7}\n{"event_id": {}}\n')
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        self.assertEqual(self.events()[-1]["event_id"], f"ci_watch:L1:{SHA}:t2")
+
+    def test_neg_f7_unencodable_row_skipped_alone(self) -> None:
+        bad = ci_failure()
+        bad[2]["reason"] = "CI: \ud800"  # a lone surrogate: valid JSON escape, not UTF-8 encodable
+        good = ci_failure(lane="L2")
+        good[2]["reason"] = "CI: red \x85"  # line separators feed's str.splitlines() would cut on
+        self.ledger(good, raw=b"".join(json.dumps(r).encode("ascii") + b"\n" for r in bad))
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        (event,) = self.events()
+        self.assertEqual(event["event_id"], f"ci_watch:L2:{SHA}:t2")
+        self.assertTrue(self.inbox.read_bytes().isascii())
+        self.assertEqual(len(self.inbox.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_neg_f8_shadow_on_directory_is_off(self) -> None:
+        switch = self.root / "build/n6/SHADOW_ON"
+        switch.unlink()
+        switch.mkdir()
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_neg_f9_missing_ts_row_skipped(self) -> None:
+        missing = ci_failure()
+        del missing[1]["ts"]
+        number = ci_failure(sha="b" * 40)
+        number[1]["ts"] = 5
+        self.ledger(missing + number)
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_f4_two_shas_same_lane_two_events(self) -> None:
+        other = "b" * 40
+        self.ledger(ci_failure()[:2] + ci_failure(sha=other, ts="t3"))  # two results, one finish
+        self.assertEqual(run.ci_inbox(self.root), 2)
+        first, second = self.events()
+        self.assertEqual(first["event_id"], f"ci_watch:L1:{SHA}:t2")
+        self.assertEqual(second["event_id"], f"ci_watch:L1:{other}:t3")
+        for event in (first, second):  # the finish closed `other`: SHA's event stays sha_unbound
+            text = event["inputs"]["ci_watch"]["events"]
+            self.assertEqual(json.loads(text.splitlines()[-1])["sha"], other)
+        self.assertEqual(first["inputs"]["ci_watch"]["events"].count("\n"), 3)
+        self.assertEqual(second["inputs"]["ci_watch"]["events"].count("\n"), 2)
 
     def test_ci_result_gives_one_inbox_event_and_one_phase4_row(self) -> None:
         self.ledger(ci_failure())
