@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -112,7 +112,8 @@ def default_parts() -> dict:
             "brain": None, "telegram": None, "secret_reader": None, "phone_step": talk_tg_out.step, "clock": time.monotonic,
             "wall": time.time, "interfaces": None, "server_options": {}, "phone_interval": PHONE_INTERVAL,
             "phone_budget": PHONE_BUDGET, "listen_wait": LISTEN_WAIT, "dictation": dictation.default_transcriber,
-            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": job_sources.WorkRuns}
+            "voice": voice_decode.for_phone, "tts": tts_engine.make_tts, "work": job_sources.WorkRuns,
+            "screen": dora_screen.screen}
 
 
 def build(root, config, parts=None) -> Host:
@@ -426,6 +427,13 @@ class Host:
             jobs = getattr(self, "_jobs", None)
             rows = [(j.title, j.state, j.started, j.ended) for j in jobs.jobs()] if isinstance(jobs, job_sources.Sources) else []
             text = day_summary.summarize_at(rows, wall)
+            try:  # DAYSHOW1: titles may hold a name or a secret; only exactly (True, "") lets the text leave
+                r = self._p["screen"](text)  # no ==: (1, ""), a str subclass or an __eq__ object would pass
+                passed = type(r) is tuple and len(r) == 2 and r[0] is True and type(r[1]) is str and r[1] == ""
+            except Exception:  # noqa: BLE001 - fail closed
+                passed = False
+            if passed is not True:
+                text = day_summary.REFUSED
             # the raw KeyedFile, not a second KeyedLog wrap (F3 pin: one transcript store, one wrap);
             # the log's own time base (the core clock continues past its last line), not wall-clock ms
             times = [x["time"] for x in self._log.read() if type(x) is dict and type(x.get("time")) is int]

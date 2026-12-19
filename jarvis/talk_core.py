@@ -13,6 +13,7 @@ from jarvis.talk_boundary import (
 )
 
 NO_BUDGET = Refused("budget")
+_ZEROS = str.maketrans("123456789", "000000000")  # a YYYY-MM-DD day reads "0000-00-00"; other numerals stay
 
 
 class _Inline:
@@ -200,10 +201,18 @@ class Core:
         self._write(line)
 
     def model(self):
-        """Plain mappings: one turn per in line, oldest first."""
+        """Plain mappings: one turn per in line, oldest first.
+
+        DAYSHOW1: a "reply:daysum-<day>" line (the screened text the phone sent) is one system turn of its own;
+        kind "refused" is the only shape the window draws as a single system row. Other reply keys draw nothing.
+        """
         turns = []
         for line in sorted(self.lines.values(), key=lambda x: (x.time, x.key)):
-            if line.key.startswith("in:pc:"):
+            if line.key.startswith("reply:daysum-"):  # only the reply the day tick writes: kind reply, YYYY-MM-DD
+                if line.kind == "reply" and line.key[13:].translate(_ZEROS) == "0000-00-00":
+                    turns.append({"id": line.key[6:], "kind": "refused", "text": line.text, "state": "refused",
+                                  "reply": None})
+            elif line.key.startswith("in:pc:"):
                 ident = line.key[6:]
                 end = self.lines.get(line.key if line.kind == "refused" else "reply:" + ident)
                 turns.append({

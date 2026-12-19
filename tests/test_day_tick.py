@@ -57,6 +57,60 @@ class DayTickTests(unittest.TestCase):
     def summaries(self):
         return [x for x in self.log.read() if x["key"].startswith("reply:daysum-")]
 
+    def job(self, title):
+        return NS(title=title, state="done", started=int(wall(17, 9, 0) * 1000), ended=int(wall(17, 9, 5) * 1000))
+
+    def test_day_tick_dora_hit_sends_refused_line(self):
+        seen = []
+        host = self.host(FakeSources([self.job("rapor")]), screen=lambda t: seen.append(t) or (False, "deny"))
+        host._day_tick()
+        self.assertEqual(seen, ["Bugün 1 iş: 1 bitti\n• rapor — bitti"])  # the summary itself is screened
+        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.REFUSED])
+        self.assertEqual(host._counts["day_tick_errors"], 0)
+
+    def test_day_tick_screen_error_fails_closed(self):
+        class Str(str):
+            pass
+
+        class Tup(tuple):
+            pass
+
+        class Any:
+            def __eq__(self, other):
+                return True
+
+            __hash__ = None
+
+        # DAYSHOW1FIX2: each of these == (True, "") but is not exactly it
+        from decimal import Decimal
+        bads = (mock.Mock(side_effect=RuntimeError("screen")), lambda t: None, lambda t: (True, "x"),
+                lambda t: [True, ""], lambda t: True, lambda t: (1, ""), lambda t: (1.0, ""), lambda t: (1 + 0j, ""),
+                lambda t: (Decimal(1), ""), lambda t: (True, Str("")), lambda t: Tup((True, "")), lambda t: Any(),
+                lambda t: (True, "", None), lambda t: (True,))
+        for n, bad in enumerate(bads):
+            with self.subTest(n=n):
+                self.log = local_service.KeyedFile(self.root / f"talk{n}" / local_service.LOG_NAME)  # a fresh day
+                self.state.unlink(missing_ok=True)
+                host = self.host(FakeSources([self.job("rapor")]), screen=bad)
+                host._day_tick()
+                self.assertEqual([x["text"] for x in self.summaries()], [day_summary.REFUSED])
+                self.assertNotIn("rapor", " ".join(x["text"] for x in self.summaries()))
+                self.assertEqual(host._counts["day_tick_errors"], 0)
+
+    def test_day_tick_secret_shaped_title_not_sent(self):
+        secret = "sk-" + "ant-" + "x" * 40
+        host = self.host(FakeSources([self.job(secret)]))  # the real Dora screen
+        host._day_tick()
+        self.assertEqual([x["text"] for x in self.summaries()], [day_summary.REFUSED])
+        self.assertNotIn(secret, " ".join(x["text"] for x in self.log.read()))
+        self.assertEqual(self.state.read_text(encoding="ascii"), "2026-12-17")
+
+    def test_day_tick_clean_summary_unchanged(self):
+        job = self.job("rapor")
+        self.host(FakeSources([job]))._day_tick()  # the real Dora screen lets a clean summary through as it is
+        want = day_summary.summarize_at([("rapor", "done", job.started, job.ended)], self.now[0])
+        self.assertEqual([x["text"] for x in self.summaries()], [want])
+
     def test_before_2130_sends_nothing(self):
         self.now[0] = wall(17, 21, 29, 59)
         host = self.host()
@@ -202,6 +256,73 @@ class DayTickRaceTests(DayTickTests.__base__):
         self.assertEqual(len(keys), 51)
         self.assertEqual(keys.count("reply:daysum-2026-12-17"), 1)
         self.assertEqual(host._counts["day_tick_errors"], 0)
+
+
+class _Drawn:
+    """Each drawn view notifies a Condition, so the test waits on events, not time."""
+
+    def __init__(self, inner, cond):
+        self.inner, self.cond = inner, cond
+
+    def show(self, model):
+        self.inner.show(model)
+        with self.cond:
+            self.cond.notify_all()
+
+
+class DayShowHostTests(unittest.TestCase):
+    """CK13 / DAYSHOW1: service_host.build, the real talk log and core; the screened day line is one system row
+    in the local window (port.LOCAL_DEVICE) and a paired remote (net_server Harness, FakeConn, no socket)."""
+
+    def test_refused_day_is_shown_in_local_and_remote_views(self):
+        from jarvis.face import port as fport
+        from jarvis.face import service_config, wire
+        from tests import test_face_service_host as tsh
+        from tests.test_face_net_server import Harness, req
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ticks, cond = [1000.0], threading.Condition()
+
+        def clock():
+            ticks[0] += 0.01
+            return ticks[0]
+
+        def service(*a, view, **k):
+            return local_service.LocalService(*a, view=_Drawn(view, cond), **k)
+
+        def serve(*_a, **_k):
+            listening = threading.Event()
+            listening.set()
+            return NS(listening=listening, stop=lambda *_a: "stopped")
+        store = NS(load=lambda *_a: fport.Refusal("missing"), load_address=lambda *_a: fport.Refusal("missing"),
+                   save=lambda *_a: None, save_address=lambda *_a: None)
+        parts = {"store": lambda: store, "brain": tsh.Brain, "clock": clock, "wall": lambda: wall(17, 21, 30),
+                 "service": service, "serve": serve, "server_options": {},
+                 "dictation": tsh._no_home_dictation, "tts": tsh._no_tts}
+        host = service_host.build(Path(tmp.name), service_config.ServiceConfig(), parts)
+        self.assertIsNone(host.start())
+        self.addCleanup(host.stop, 5.0)
+        secret = "sk-" + "ant-" + "x" * 40
+        started = int(wall(17, 9, 0) * 1000)
+        host._jobs = FakeSources([NS(title=secret, state="done", started=started, ended=started + 5000)])
+        host._day_tick()  # the phone thread's tick, on the host's own talk log
+        svc = host._service
+        self.assertIs(type(svc.send({"name": "send_text", "text": "hi"}, device=fport.LOCAL_DEVICE)), fport.Command)
+
+        def day(rows):
+            return [(r.who, r.text) for r in rows if r.text == day_summary.REFUSED]
+        with cond:  # every draw notifies; the timeout is only a hang guard, never asserted on
+            self.assertTrue(cond.wait_for(lambda: day(svc.view(fport.LOCAL_DEVICE).rows), 60))
+        local = svc.view(fport.LOCAL_DEVICE).rows
+        h = Harness(self, service=svc)
+        _dev, key = h.pair("remote")
+        status, body = h.ask(req("GET", "/view?since=0", key=key))
+        self.assertEqual(status, 200)
+        remote = wire.decode_view(body)[2].rows
+        for name, rows in (("local", local), ("remote", remote)):
+            with self.subTest(view=name):
+                self.assertEqual(day(rows), [(fport.WHO["system"], day_summary.REFUSED)])
+                self.assertFalse([r for r in rows if secret in (r.text or "")])
 
 
 if __name__ == "__main__":

@@ -469,6 +469,42 @@ class FaultMatrixTests(unittest.TestCase):
                     self.assertEqual(steps[-1][1]["held"], [])
 
 
+class DaySummaryModelTests(unittest.TestCase):
+    """DAYSHOW1: the phone's screened day summary line is drawn in the window; other reply keys are not."""
+
+    def test_model_ignores_other_reply_keys(self):
+        w = World()
+        for key in ("reply:x-1", "reply:tg.1", "reply:daysum"):  # no in line, and not "reply:daysum-<day>"
+            w.log.lines.append({"key": key, "kind": "reply", "text": "gizli", "time": 5})
+        model = w.core().step()
+        self.assertEqual(model["turns"], [])
+        self.assertEqual(w.shown[-1], model)
+
+    def test_model_ignores_daysum_keys_of_wrong_kind_or_day_shape(self):
+        # DAYSHOW1FIX2: each key passes the boundary's KEY_RE, so only the core's filter keeps it out
+        bad = [("reply:daysum-" + day, "reply") for day in (
+            "", "x", "2026-12-1", "2026-12-170", "2026_12_17", "2026-1a-17", "20261217", "2026-12-17-", "-2026-12-17",
+            "2026.12.17", "12-17-2026", "2026--12-17")]
+        bad += [("reply:daysum-2026-12-17", kind) for kind in ("failed", "refused")]
+        for key, kind in bad:
+            with self.subTest(key=key, kind=kind):
+                w = World()
+                w.log.lines.append({"key": key, "kind": kind, "text": "gizli", "time": 5})
+                model = w.core().step()
+                self.assertEqual(model["turns"], [])
+
+    def test_model_shows_daysum_line(self):
+        from jarvis.face import local_service
+        w = World(text("a1", "merhaba"))
+        w.log.lines.append({"key": "reply:daysum-2026-12-17", "kind": "reply", "text": "Bugün 1 iş: 1 bitti", "time": 1})
+        model = w.core().step()
+        self.assertEqual(model["turns"][0], {"id": "daysum-2026-12-17", "kind": "refused", "text": "Bugün 1 iş: 1 bitti",
+                                             "state": "refused", "reply": None})
+        self.assertEqual([t["id"] for t in model["turns"]], ["daysum-2026-12-17", "a1"])  # time order, own turn
+        rows = [r for r in local_service._entries(model, {}, {}) if "daysum" in r["id"]]
+        self.assertEqual([(r["who"], r["text"]) for r in rows], [("system", "Bugün 1 iş: 1 bitti")])  # one row only
+
+
 def source(name):
     return (ROOT / "jarvis" / (name + ".py")).read_text(encoding="utf-8")
 
