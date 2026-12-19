@@ -795,6 +795,8 @@ class Phase4InboxTest(unittest.TestCase):
         (self.root / "build/n6").mkdir(parents=True)
         (self.root / "build/n6/SHADOW_ON").write_text("on\n", encoding="utf-8")
         (self.root / "build/conveyor").mkdir(parents=True)
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/conveyor.py").write_text('REQUIRED_WORKFLOWS = ("tests",)\n', encoding="utf-8")
         self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
 
     def ledger(self, rows: list[dict[str, object]], *, raw: bytes = b"", tail: bytes = b"") -> None:
@@ -980,19 +982,103 @@ class Phase4InboxTest(unittest.TestCase):
         self.assertEqual(first["inputs"]["ci_watch"]["events"].count("\n"), 3)
         self.assertEqual(second["inputs"]["ci_watch"]["events"].count("\n"), 2)
 
-    def test_ci_result_gives_one_inbox_event_and_one_phase4_row(self) -> None:
+
+class Phase4RequiredTest(unittest.TestCase):
+    """N6P4REQ1: ci_watch inbox events carry the conveyor's REQUIRED_WORKFLOWS, read without import."""
+
+    setUp = Phase4InboxTest.setUp
+    ledger = Phase4InboxTest.ledger
+    events = Phase4InboxTest.events
+
+    def log(self) -> list[str]:
+        path = self.root / "build/n6/phase4_errors.log"
+        return [line.split(" ", 1)[1] for line in path.read_text("utf-8").splitlines()] if path.exists() else []
+
+    def closed(self, source: bytes) -> None:
+        (self.root / "scripts/conveyor.py").write_bytes(source)
+        self.assertIsNone(run.required_workflows(self.root))
+        self.assertEqual(run.ci_inbox(self.root, clock=lambda: T0), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_neg_required_source_missing_writes_no_events(self) -> None:
+        (self.root / "scripts/conveyor.py").unlink()
         self.ledger(ci_failure())
-        self.assertEqual(run.ci_inbox(self.root), 1)  # live call: no on-disk required-check list
-        self.assertNotIn("required", self.events()[0]["inputs"]["ci_watch"])
-        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 0)
-        self.assertIn("ci_watch 'ci_watch:L1:", (self.root / "build/n6/phase4_errors.log").read_text("utf-8"))
-        self.ledger(ci_failure() + ci_failure(lane="L2"))
-        self.assertEqual(run.ci_inbox(self.root, required=["tests"]), 1)
+        for _ in range(2):
+            self.assertEqual(run.ci_inbox(self.root, clock=lambda: T0), 0)
+        self.assertFalse(self.inbox.exists())
+        self.assertEqual(self.log(), [run.REQ_UNREADABLE])  # one line, not one per pass
+
+    def test_neg_required_source_not_a_literal_tuple_writes_no_events(self) -> None:
+        self.ledger(ci_failure())
+        for source in (b'REQUIRED_WORKFLOWS = tuple(["tests"])\n', b'REQUIRED_WORKFLOWS = ("tests",) + EXTRA\n',
+                       b'REQUIRED_WORKFLOWS = ("tests",)\nREQUIRED_WORKFLOWS = ("lint",)\n',
+                       b'REQUIRED_WORKFLOWS: tuple = ("tests",)\n', b'REQUIRED_WORKFLOWS = "tests"\n',
+                       b'REQUIRED_WORKFLOWS = ("tests", 1)\n', b'REQUIRED_WORKFLOWS = (f"tests",)\n',
+                       b'REQUIRED_WORKFLOWS = A = ("tests",)\n', b'if X:\n    REQUIRED_WORKFLOWS = ("tests",)\n',
+                       b'REQUIRED_WORKFLOWS = ("tests",)\ndef f():\n    global REQUIRED_WORKFLOWS\n',
+                       b'REQUIRED_WORKFLOWS = ("tests",)\nfrom x import y as REQUIRED_WORKFLOWS\n',
+                       b'REQUIRED_WORKFLOWS = ("tests",\n', b'REQUIRED_WORKFLOWS = ("tests",)\n\xff\n', b'X = 1\n'):
+            with self.subTest(source=source):
+                self.closed(source)
+        with mock.patch.object(run, "CONVEYOR_MAX_BYTES", 16):  # over the cap: not parsed at all
+            self.closed(b'REQUIRED_WORKFLOWS = ("tests",)\n')
+        self.assertEqual(self.log(), [run.REQ_UNREADABLE])  # same clock-day: logged once
+
+    def test_neg_required_duplicate_or_empty_name_writes_no_events(self) -> None:
+        self.ledger(ci_failure())
+        for value in (b'("tests", "tests")', b'("",)', b'(" ",)', b'("tests", "")', b'()', b'[]'):
+            with self.subTest(value=value):
+                self.closed(b"REQUIRED_WORKFLOWS = " + value + b"\n")
+
+    def test_neg_same_keyerror_logged_once_per_run(self) -> None:
+        old = {"event_id": f"ci_watch:L1:{SHA}:t2", "origin": "live", "inputs": {"ci_watch": {"sha": SHA}}}
+        line = f"ci_watch {old['event_id']!r}: KeyError"
+        self.assertEqual(run.feed(self.root, [old, dict(old)], clock=lambda: T0), 0)
+        self.assertEqual(self.log(), [line])  # twice in one run: one line
+        self.assertEqual(run.feed(self.root, [old], clock=lambda: T0 + timedelta(hours=11)), 0)
+        self.assertEqual(self.log(), [line])  # same day: not again
+        self.assertEqual(run.feed(self.root, [old], clock=lambda: T0 + timedelta(days=1)), 0)
+        self.assertEqual(self.log(), [line, line])  # next day: once more (bounded per day)
+
+    def test_neg_no_duplicate_phase4_row_after_reemit(self) -> None:
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root, clock=lambda: T0), 1)
+        (event,) = self.events()
+        del event["inputs"]["ci_watch"]["required"]  # as N6P4INBOX1 wrote it
+        self.inbox.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+        self.assertEqual(run.ci_inbox(self.root, clock=lambda: T0), 1)  # the ledger's id is held: re-emit only
+        (self.root / "build/conveyor/events.jsonl").unlink()  # the re-emit needs no ledger
+        self.assertEqual(run.ci_inbox(self.root, clock=lambda: T0), 0)
+        old, new = self.events()
+        self.assertEqual(new["event_id"], old["event_id"] + "#required")
+        self.assertEqual(new["inputs"]["ci_watch"], {**old["inputs"]["ci_watch"], "required": ["tests"]})
         self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 1)
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 0)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual((row["event_id"], row["group"]), (new["event_id"], "R17R18"))
+        self.assertEqual(row["n6_decision"], row["conveyor_decision"])
+
+    def test_required_equals_conveyor_required_workflows(self) -> None:
+        spec = importlib.util.spec_from_file_location("conveyor", ROOT / "scripts" / "conveyor.py")
+        assert spec is not None and spec.loader is not None
+        conveyor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conveyor)
+        got = run.required_workflows(ROOT)  # the real file, parsed, never imported by the producer
+        self.assertIsNotNone(got)
+        self.assertEqual(tuple(got or ()), conveyor.REQUIRED_WORKFLOWS)
+
+    def test_live_event_with_required_gives_one_r17r18_row(self) -> None:
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root, clock=lambda: T0), 1)
+        (event,) = self.events()
+        self.assertEqual(event["inputs"]["ci_watch"]["required"], ["tests"])
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 1)
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 0)
         (row,) = run.shadow_rows(self.root)
         self.assertEqual((row["group"], row["port"], row["origin"]), ("R17R18", "ci_watch", "live"))
-        self.assertEqual(row["event_id"], f"ci_watch:L2:{SHA}:t2")
+        self.assertEqual(row["event_id"], f"ci_watch:L1:{SHA}:t2")
         self.assertEqual(row["n6_decision"], row["conveyor_decision"])
+        self.assertFalse((self.root / "build/n6/phase4_errors.log").exists())
 
 
 class RunnerFailureTest(unittest.TestCase):

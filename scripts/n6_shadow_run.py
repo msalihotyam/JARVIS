@@ -23,6 +23,7 @@ Row fields (B1), per source:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import importlib.util
 import json
@@ -636,12 +637,37 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
         with (base / PHASE4).open("a", encoding="utf-8") as out:
             out.writelines(json.dumps(r, sort_keys=True) + "\n" for r in rows_out)
         if errors:
-            stamp = clock().isoformat()
-            with (base / PHASE4_ERRORS).open("a", encoding="utf-8") as log:
-                log.writelines(f"{stamp} {e}\n" for e in errors)
+            _log_errors(base, errors, clock())
     except OSError:
         return 0
     return len(rows_out)
+
+
+ERRORS_TAIL_BYTES = 1024 * 1024  # N6P4REQ1: the window of phase4_errors.log the daily dedup reads
+
+
+def _log_errors(base: Path, errors: list[str], now: datetime) -> None:
+    """N6P4REQ1 R2: append each error text at most once per call and once per clock-day (the
+    stamp's date): a text the log's tail already holds under today's date is not written again.
+    Raises OSError; the caller decides."""
+    stamp = now.isoformat()
+    day = stamp[:10]
+    path = base / PHASE4_ERRORS
+    done: set[str] = set()
+    if path.exists():
+        with path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            source.seek(max(0, size - ERRORS_TAIL_BYTES))
+            lines = source.read(ERRORS_TAIL_BYTES).decode("utf-8", errors="replace").split("\n")
+        # shortcut: a day with over 1 MiB of distinct errors may repeat an older text; still bounded by the distinct set
+        for line in lines[1:] if size > ERRORS_TAIL_BYTES else lines:
+            when, _, text = line.rstrip("\r").partition(" ")  # text-mode append writes \r\n on Windows
+            if when[:10] == day:
+                done.add(text)
+    fresh = [e for e in dict.fromkeys(errors) if e not in done]
+    if fresh:
+        with path.open("a", encoding="utf-8") as log:
+            log.writelines(f"{stamp} {e}\n" for e in fresh)
 
 
 # N6P4INBOX1: the conveyor ledger is ~12 MB and grows, so a pass reads only its tail window
@@ -650,6 +676,38 @@ INBOX_MAX_BYTES = 8 * 1024 * 1024  # over this the inbox is not re-read: append 
 CI_EVENT_MAX_BYTES = 64 * 1024  # F3: one encoded inbox event; a real (lane, sha) holds a few rows
 _LOCK_OFFSET = 1 << 30  # F1: the nt lock byte, far past INBOX_MAX_BYTES of content
 _CI_ROWS = ("ci_pending", "ci_rerun", "ci_result")
+CONVEYOR_MAX_BYTES = 4 * 1024 * 1024  # N6P4REQ1: scripts/conveyor.py is ~0.6 MB
+_REQ_NAME = "REQUIRED_WORKFLOWS"
+REQ_UNREADABLE = "ci_inbox: required-check source unreadable (scripts/conveyor.py REQUIRED_WORKFLOWS)"
+REEMIT_SUFFIX = "#required"
+
+
+def required_workflows(root: Path) -> list[str] | None:
+    """N6P4REQ1 R1: the conveyor's own required workflow set (the one it waits for), read from
+    scripts/conveyor.py without importing it: bytes, size-capped, ast-parsed. Exactly one binding of
+    REQUIRED_WORKFLOWS in the file, a top-level plain assignment of a tuple/list of non-empty,
+    unique str literals; anything else is None (the caller fails closed)."""
+    try:
+        with (root / "scripts" / "conveyor.py").open("rb") as source:
+            data = source.read(CONVEYOR_MAX_BYTES + 1)
+        if len(data) > CONVEYOR_MAX_BYTES:
+            return None
+        tree = ast.parse(data)
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    binds = [n for n in ast.walk(tree)
+             if (isinstance(n, ast.Name) and n.id == _REQ_NAME and not isinstance(n.ctx, ast.Load))
+             or (isinstance(n, (ast.Global, ast.Nonlocal)) and _REQ_NAME in n.names)
+             or (isinstance(n, ast.alias) and (n.asname or n.name) == _REQ_NAME)
+             or (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == _REQ_NAME)]
+    assign = next((s for s in tree.body if isinstance(s, ast.Assign) and s.targets == binds), None)
+    if len(binds) != 1 or assign is None or not isinstance(assign.value, (ast.Tuple, ast.List)):
+        return None
+    elts = assign.value.elts
+    names = [e.value for e in elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    if not names or len(names) != len(elts) or len(set(names)) != len(names) or not all(n.strip() for n in names):
+        return None
+    return names
 
 
 def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] | None:
@@ -679,24 +737,34 @@ def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] |
     return rows
 
 
-def ci_inbox(root: Path, *, required: list[str] | None = None) -> int:
+def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> int:
     """N6P4INBOX1: ci_watch inbox events built only from build/conveyor/events.jsonl rows; returns
     events appended to phase4_inbox.jsonl. One event per distinct (lane, 40-hex sha) ci_result with
     a str ts that the lane's next finish row closes (F4, F9). ``events`` is bounded (F3): the lane's
     ci rows for that sha, then the lane's last ci_result when it is another sha, so compare_finish
-    still sees which sha the finish closed (sha_unbound stays truthful). No on-disk source holds
-    the required-check list, so the live caller passes none and feed() judges as today."""
+    still sees which sha the finish closed (sha_unbound stays truthful). N6P4REQ1: every event
+    carries ``required`` = the conveyor's REQUIRED_WORKFLOWS (required_workflows); an unreadable
+    source writes no event and logs one line (fail closed). Inbox events from before this carry
+    none and could never be judged (KeyError): _append_new re-emits each once with it."""
     switch, _, _ = _paths(root)
     if not switch.is_file():  # F8: main()'s switch test; a directory named SHADOW_ON is OFF
         return 0
     rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
-    if not rows:
+    inbox = root / "build" / "n6" / PHASE4_INBOX
+    if not rows and not inbox.exists():  # nothing to build or re-emit: the source is not read
+        return 0
+    required = required_workflows(root)
+    if required is None:
+        try:
+            _log_errors(root / "build" / "n6", [REQ_UNREADABLE], clock())
+        except OSError:
+            pass
         return 0
     mine: dict[tuple[str, Any], list[dict[str, Any]]] = {}  # (lane, sha) -> its ci rows, never pruned
     last: dict[str, dict[str, Any]] = {}  # lane -> its last ci_result row
     waiting: dict[str, dict[str, str]] = {}  # lane -> sha -> event_id, closed by the next finish
     out: list[tuple[str, bytes]] = []
-    for row in rows:
+    for row in rows or []:
         kind, lane = row.get("event"), row.get("lane")
         if not isinstance(lane, str) or not lane:
             continue
@@ -711,9 +779,7 @@ def ci_inbox(root: Path, *, required: list[str] | None = None) -> int:
         elif kind == "finish" and lane in waiting:
             for want, eid in waiting.pop(lane).items():
                 bound = mine[(lane, want)] + ([last[lane]] if last[lane].get("sha") != want else [])
-                given: dict[str, Any] = {"sha": want, "finish": row}
-                if required is not None:
-                    given["required"] = list(required)
+                given: dict[str, Any] = {"sha": want, "finish": row, "required": list(required)}
                 try:  # F7: one row that cannot be encoded is skipped alone
                     given["events"] = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in bound)
                     event = {"event_id": eid, "origin": "live", "inputs": {"ci_watch": given}}
@@ -725,9 +791,8 @@ def ci_inbox(root: Path, *, required: list[str] | None = None) -> int:
                     continue
                 if len(line) <= CI_EVENT_MAX_BYTES:  # F3: the whole event; over the cap is skipped, never cut
                     out.append((eid, line))
-    if not out:
+    if not out and not inbox.exists():
         return 0
-    inbox = root / "build" / "n6" / PHASE4_INBOX
     try:
         inbox.parent.mkdir(parents=True, exist_ok=True)
         lock = os.open(inbox, os.O_RDWR | os.O_CREAT)  # the inbox is its own lock: no second written path
@@ -739,7 +804,7 @@ def ci_inbox(root: Path, *, required: list[str] | None = None) -> int:
         except OSError:  # F1: another pass holds read-dedup-append; its events or the next pass's
             return 0
         try:
-            return _append_new(inbox, out)
+            return _append_new(inbox, out, required)
         finally:
             _inbox_lock(lock, unlock=True)
     finally:
@@ -759,8 +824,11 @@ def _inbox_lock(fd: int, unlock: bool = False) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _append_new(inbox: Path, out: list[tuple[str, bytes]]) -> int:
-    """Under the inbox lock: append the events whose id the inbox does not hold yet, in one write."""
+def _append_new(inbox: Path, out: list[tuple[str, bytes]], required: list[str]) -> int:
+    """Under the inbox lock: append the events whose id the inbox does not hold yet, in one write.
+    N6P4REQ1: a held ci_watch event without ``required`` (written before N6P4REQ1) always raises
+    KeyError in _ci_watch, so it never got a row; it is re-emitted once as ``<id>#required`` with
+    only its ci_watch input plus ``required``, so feed's (group, event_id) dedup gives one row."""
     known = _object_lines(inbox, INBOX_MAX_BYTES, tail=False) if inbox.exists() else []
     if known is None:  # an unreadable inbox would re-append every event
         return 0
@@ -769,6 +837,23 @@ def _append_new(inbox: Path, out: list[tuple[str, bytes]]) -> int:
     for eid, line in out:
         if eid not in seen:
             seen.add(eid)
+            lines.append(line)
+    for row in known:
+        eid, inputs = row.get("event_id"), row.get("inputs")
+        given = inputs.get("ci_watch") if isinstance(inputs, dict) else None
+        if not isinstance(eid, str) or not eid or not isinstance(given, dict) or "required" in given:
+            continue
+        new = eid + REEMIT_SUFFIX
+        if new in seen:
+            continue
+        event = {"event_id": new, "origin": row.get("origin"),
+                 "inputs": {"ci_watch": {**given, "required": list(required)}}}
+        try:
+            line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")
+        except (ValueError, RecursionError, TypeError):
+            continue
+        if len(line) <= CI_EVENT_MAX_BYTES:
+            seen.add(new)
             lines.append(line)
     if not lines:
         return 0
