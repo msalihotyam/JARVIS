@@ -115,43 +115,64 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
         return [*notes, f"{sid}: n6_slice_end record failed ({type(exc).__name__})"]
     if status not in ("written", "duplicate"):
         notes.append(f"{sid}: n6_slice_end record {status}")
-    _fill_tokens(n6, sid)
+    _fill_tokens(n6, sid, end)
     return notes
 
 
 _USAGE_MAX = 32 * 1024 * 1024  # usage.json also carries the whole sessions list
 
 
-def _ledger_tokens(n6: Path, sid: str) -> int | None:
-    """by_lane[sid].total_tokens of build/ledger/usage.json, read as n6_shadow_run does;
-    unreadable, oversize, not UTF-8, bad JSON, absent lane or a non-int value = None (missing)."""
+def _ledger(n6: Path) -> tuple[float, dict[str, object]] | None:
+    """(generated_at as epoch s, by_lane) of build/ledger/usage.json, read as n6_shadow_run does;
+    unreadable, oversize, not UTF-8, bad JSON, a generated_at that is not a tz-aware ISO string
+    or a non-dict by_lane = None (missing)."""
     try:
         with (n6.parent / "ledger" / "usage.json").open("rb") as handle:
             raw = handle.read(_USAGE_MAX + 1)  # CK09: another process writes it; cap before parsing
         if len(raw) > _USAGE_MAX:
             return None
-        usage = json.loads(raw.decode("utf-8")).get("by_lane", {})
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError, AttributeError):
+        data = json.loads(raw.decode("utf-8"))
+        stamp = datetime.fromisoformat(data["generated_at"])
+        at = stamp.timestamp() if stamp.utcoffset() is not None else None
+        usage = data.get("by_lane", {})
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, AttributeError, KeyError,
+            TypeError, OverflowError, MemoryError):
         return None
-    entry = usage.get(sid) if isinstance(usage, dict) else None
-    tokens = entry.get("total_tokens") if isinstance(entry, dict) else None
+    return (at, usage) if at is not None and isinstance(usage, dict) else None
+
+
+def _lane_tokens(usage: dict[str, object], sid: str) -> int | None:
+    """by_lane[sid].total_tokens as a strict int; absent lane or a non-int value = None."""
+    entry = usage.get(sid)
+    tokens = entry.get("total_tokens") if isinstance(entry, dict) else None  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     return None if isinstance(tokens, bool) or not isinstance(tokens, int) else tokens
 
 
-def _fill_tokens(n6: Path, sid: str) -> None:
+def _fill_tokens(n6: Path, sid: str, end: float) -> None:
     """N6KPITOKENS1: fill the end row's NULL tokens; a missing reading stays NULL (never 0) and is
     one stderr line (as n6_shadow_run reports an unreadable ledger), never a run failure. Not in
-    the returned notes, so a run without a ledger prints the same tick lines as before."""
-    tokens = _ledger_tokens(n6, sid)
-    if tokens is None:
-        print(f"{sid}: tokens missing (build/ledger/usage.json by_lane)", file=sys.stderr)
-        return
+    the returned notes, so a run without a ledger prints the same tick lines as before.
+    N6KPITOKENS1FIX: generated_at is the scan START and fill is once, so a slice is filled only
+    from a ledger stamped at or after its last run end (an earlier scan may hold a partial total);
+    each emit also fills any other slice whose NULL tokens a fresh ledger now covers."""
+    ledger, status = _ledger(n6), "missing"
     try:
         with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
-            status = n6_kpi.fill_slice_tokens(connection, sid, tokens).status
+            last = n6_kpi.last_run_ends(connection) if ledger else {}
+            known = last.get(sid, end)
+            last[sid] = None if known is None else max(known, end)  # None: an unreadable run end
+            for row in n6_kpi.slice_ends(connection) if ledger else ():
+                ran, tokens = last.get(row.slice_id, row.ended_at), _lane_tokens(ledger[1], row.slice_id)
+                if row.tokens is not None:
+                    status = "duplicate" if row.slice_id == sid else status
+                elif ran is not None and max(ran, row.ended_at or ran) <= ledger[0] and tokens is not None:
+                    filled = n6_kpi.fill_slice_tokens(connection, row.slice_id, tokens).status
+                    status = filled if row.slice_id == sid else status
     except Exception as exc:  # noqa: BLE001 - evidence only, never a run failure
         status = f"failed ({type(exc).__name__})"
-    if status not in ("written", "duplicate"):
+    if status == "missing":
+        print(f"{sid}: tokens missing (build/ledger/usage.json by_lane)", file=sys.stderr)
+    elif status not in ("written", "duplicate"):
         print(f"{sid}: n6_slice_end tokens {status}", file=sys.stderr)
 
 

@@ -350,6 +350,26 @@ def backfill_slice_ends(connection: sqlite3.Connection) -> int:
     return connection.total_changes - before
 
 
+def last_run_ends(connection: sqlite3.Connection) -> dict[str, float | None]:
+    """N6KPITOKENS1FIX: per slice, the latest ended_at (epoch s) of its n6_limited events; a slice
+    with any unreadable end maps to None (its last end is unknown). {} when the table is absent."""
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                          " AND name = 'n6_limited_event'").fetchone() is None:
+        return {}
+    factory = connection.text_factory  # pyright: ignore[reportAny]
+    connection.text_factory = lambda raw: raw.decode("utf-8", "surrogateescape")  # pyright: ignore[reportUnknownLambdaType, reportUnknownMemberType]
+    try:
+        fetched = connection.execute("SELECT slice_id, ended_at FROM n6_limited_event").fetchall()
+    finally:
+        connection.text_factory = factory
+    last: dict[str, float | None] = {}
+    for sid, ended in fetched:  # pyright: ignore[reportAny]
+        end, before = _epoch(ended), last.get(str(sid), 0.0)
+        at = end[1] if end else None
+        last[str(sid)] = None if at is None or before is None else max(before, at)
+    return last
+
+
 def slice_ends(connection: sqlite3.Connection) -> tuple[SliceEnd, ...]:
     """All end rows in slice order (pure read); () when the table does not exist yet."""
     if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"

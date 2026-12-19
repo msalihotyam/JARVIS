@@ -462,6 +462,9 @@ class ClaimFlow(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.n6.iterdir()), [])
 
 
+FRESH = "1970-01-01T03:17:40+03:00"  # usage.json generated_at (IST) == the emit end 1060.0
+
+
 class LimitedEvidence(unittest.TestCase):
     """N6EVT1: one durable n6_limited record per slice N6 ran end to end; read-only backfill."""
 
@@ -616,22 +619,66 @@ class LimitedEvidence(unittest.TestCase):
         ledger.mkdir(parents=True, exist_ok=True)
         (ledger / "usage.json").write_bytes(data)
 
-    def emit_quiet(self, sid, run_id="7"):
+    def emit_quiet(self, sid, run_id="7", start=1000.0, end=1060.0):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            notes = lr._emit(self.n6, sid, run_id, 1000.0, 1060.0, "PASS", "abcd1234")
+            notes = lr._emit(self.n6, sid, run_id, start, end, "PASS", "abcd1234")
         return notes, err.getvalue()
 
     def tokens(self, sid):
         return {e.slice_id: e.tokens for e in self.ends()}[sid]
 
+    def ledger(self, by_lane, stamp=FRESH):  # usage.json as scripts/usage_ledger.py writes it (IST stamp)
+        self.usage(json.dumps({"generated_at": stamp, "by_lane": by_lane}).encode())
+
     def test_emit_fills_tokens_from_usage_ledger(self):
-        self.usage(json.dumps({"by_lane": {"A-1": {"total_tokens": 4321}, "B-2": {"total_tokens": 0}}}).encode())
+        self.ledger({"A-1": {"total_tokens": 4321}, "B-2": {"total_tokens": 0}})
         self.assertEqual(self.emit_quiet("A-1"), ([], ""))
         self.assertEqual(self.emit_quiet("B-2"), ([], ""))
         self.assertEqual((self.tokens("A-1"), self.tokens("B-2")), (4321, 0))  # 0 is a real reading
-        self.usage(json.dumps({"by_lane": {"A-1": {"total_tokens": 9999}}}).encode())
+        self.ledger({"A-1": {"total_tokens": 9999}})
         self.assertEqual(self.emit_quiet("A-1", "8"), ([], ""))  # a resumed run never overwrites
+        self.assertEqual(self.tokens("A-1"), 4321)
+
+    def test_neg_stale_ledger_leaves_tokens_null(self):
+        # CDX F1: generated_at is the scan START; a scan before the slice end may hold a partial total
+        stamps = {"stale": "1970-01-01T03:17:39+03:00", "absent": None, "int": 99999, "null": "null",
+                  "bool": True, "list": [FRESH], "garbage": "yesterday", "naive": "1970-01-01T03:17:40",
+                  "year1": "0001-01-01T00:00:00+03:00", "truncated": "1970-01-01T03:17:40+03:00"}
+        for n, (name, stamp) in enumerate(stamps.items()):
+            with self.subTest(name):
+                sid = f"T{n}"
+                data = {"by_lane": {sid: {"total_tokens": 55}}}
+                if stamp is not None:
+                    data["generated_at"] = None if stamp == "null" else stamp
+                self.usage(json.dumps(data).encode())
+                end = 1060.5 if name == "truncated" else 1060.0  # the stamp drops the .5 s: fail-closed
+                notes, err = self.emit_quiet(sid, end=end)
+                self.assertEqual((notes, err.strip()), ([], f"{sid}: tokens missing (build/ledger/usage.json by_lane)"))
+                self.assertIsNone(self.tokens(sid))
+
+    def test_ledger_stamped_at_the_slice_end_fills_in_any_offset(self):
+        for sid, stamp in (("U-1", FRESH), ("U-2", "1970-01-01T00:17:40+00:00"), ("U-3", "1970-01-01T00:17:41Z")):
+            with self.subTest(sid):
+                self.ledger({sid: {"total_tokens": 8}}, stamp)
+                self.assertEqual(self.emit_quiet(sid), ([], ""))
+                self.assertEqual(self.tokens(sid), 8)
+
+    def test_stale_slice_is_filled_by_a_later_emit_once_the_ledger_is_fresh(self):
+        self.ledger({"A-1": {"total_tokens": 10}}, "1970-01-01T03:17:00+03:00")
+        self.assertIn("A-1: tokens missing", self.emit_quiet("A-1")[1])
+        self.ledger({"A-1": {"total_tokens": 4321}, "B-2": {"total_tokens": 6}})
+        self.assertEqual(self.emit_quiet("B-2"), ([], ""))
+        self.assertEqual((self.tokens("A-1"), self.tokens("B-2")), (4321, 6))
+
+    def test_neg_resumed_slice_waits_for_a_ledger_after_its_last_run(self):
+        self.assertIn("A-1: tokens missing", self.emit_quiet("A-1")[1])  # no ledger yet
+        self.ledger({"A-1": {"total_tokens": 10}, "B-2": {"total_tokens": 6}})  # stamped 1060
+        self.assertIn("A-1: tokens missing", self.emit_quiet("A-1", "8", 1900.0, 2000.0)[1])
+        self.assertEqual(self.emit_quiet("B-2"), ([], ""))  # its catch-up must not take A-1's partial 10
+        self.assertEqual((self.tokens("A-1"), self.tokens("B-2")), (None, 6))
+        self.ledger({"A-1": {"total_tokens": 4321}}, "1970-01-01T03:33:20+03:00")  # = 2000
+        self.assertEqual(self.emit_quiet("C-3")[0], [])
         self.assertEqual(self.tokens("A-1"), 4321)
 
     def test_neg_unreadable_usage_ledger_leaves_tokens_null_not_zero(self):
@@ -648,7 +695,8 @@ class LimitedEvidence(unittest.TestCase):
                 ledger = self.root / "build" / "ledger" / "usage.json"
                 if data is None:
                     ledger.unlink(missing_ok=True)
-                else:
+                else:  # a fresh stamp, so each case fails on its own guard and not on staleness
+                    data = data.replace(b'{"by_lane"', b'{"generated_at": "%s", "by_lane"' % FRESH.encode())
                     self.usage(data.replace(b'"S"', f'"{sid}"'.encode()))
                 cap = len(data.replace(b'"S"', f'"{sid}"'.encode()).rstrip()) if name == "oversize" else lr._USAGE_MAX
                 with mock.patch.object(lr, "_USAGE_MAX", cap):
@@ -656,13 +704,13 @@ class LimitedEvidence(unittest.TestCase):
                 self.assertEqual(notes, [])  # never a run note, never a stop
                 self.assertIn(f"{sid}: tokens missing", err)
                 self.assertIsNone(self.tokens(sid))  # NULL, not 0
-        self.usage(b'{"by_lane": {"N": {"total_tokens": -3}}}')  # an int the writer refuses
+        self.ledger({"N": {"total_tokens": -3}})  # an int the writer refuses
         notes, err = self.emit_quiet("N")
         self.assertEqual((notes, err.strip()), ([], "N: n6_slice_end tokens refused"))
         self.assertIsNone(self.tokens("N"))
 
     def test_neg_absent_lane_leaves_tokens_null(self):
-        self.usage(json.dumps({"by_lane": {"A-1-FIX": {"total_tokens": 77}}}).encode())
+        self.ledger({"A-1-FIX": {"total_tokens": 77}})
         notes, err = self.emit_quiet("A-1")
         self.assertEqual((notes, err.strip()), ([], "A-1: tokens missing (build/ledger/usage.json by_lane)"))
         self.assertIsNone(self.tokens("A-1"))
