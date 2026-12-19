@@ -104,7 +104,7 @@ class InvalidTests(Base):
 
     def test_kind_outside_the_enum(self):
         self.assertEqual(R.parse("watch.json", self.raw("WATCH"), self.root), R.Refused("kind", "watch.json"))
-        self.refused(self.raw("shell"), "kind", "shell.json")
+        self.refused(self.raw("window"), "kind", "window.json")  # WINCLOSE2: "shell" is a kind now
 
     def test_kind_differs_from_the_file_stem(self):
         self.refused(self.raw("launch"), "kind/stem")
@@ -195,7 +195,7 @@ class RegisterTests(Base):
         self.assertEqual(os.listdir(self.run_dir), ["service_host.json"])
 
     def test_refusals_write_nothing(self):
-        for args, kw, want in (((self.root, "shell"), {}, R.Refused("kind")), ((self.root, 5), {}, R.Refused("kind")),
+        for args, kw, want in (((self.root, "window"), {}, R.Refused("kind")), ((self.root, 5), {}, R.Refused("kind")),
                                ((None, "watch"), {}, R.Refused("root")),
                                ((self.root, "watch"), {"pid": 7}, R.Refused("pid", "watch.json")),
                                ((self.root, "watch"), {"pid": True}, R.Refused("pid", "watch.json")),

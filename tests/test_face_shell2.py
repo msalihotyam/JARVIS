@@ -22,6 +22,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from jarvis.face import geometry, shell, view  # noqa: E402
+import jarvis.run_registry as run_registry  # noqa: E402
 from tests.test_face_talk_flow import FakeMic  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
@@ -590,7 +591,9 @@ class BusyTests(unittest.TestCase):
         self.lock_path = Path(tmp.name) / "face-sample.lock"
         for patcher in (mock.patch.object(shell, "SAMPLE_LOCK", self.lock_path),   # never ROOT/talk/state
                         mock.patch.object(shell, "SERVICE_OFF_SCREEN", False),  # LOCALOFF1 grant: the in-process fallback
-                        mock.patch.object(shell.connect.keystore, "default", return_value=self.store())):
+                        mock.patch.object(shell.connect.keystore, "default", return_value=self.store()),
+                        # WINCLOSE2: never the real build/run/shell.json
+                        mock.patch.object(run_registry, "register", return_value=run_registry.Ok(""))):
             patcher.start()
             self.addCleanup(patcher.stop)
 

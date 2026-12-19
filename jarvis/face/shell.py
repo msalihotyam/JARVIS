@@ -478,6 +478,14 @@ def main(argv=None) -> int:
         if not lock.tryLock(0):
             print(BUSY, file=sys.stderr)
             return 3
+    try:
+        import jarvis.run_registry as run_registry  # WINCLOSE2: lazy; the client-only face pack ships without it
+    except ImportError:
+        run_registry = None
+    if run_registry is not None:                        # WINCLOSE2: only a window that will show; Kapat ends it by identity
+        registered = run_registry.register(ROOT, "shell")
+        if type(registered) is run_registry.Refused:
+            print(f"run_registry: {registered.reason}", file=sys.stderr)
     win, _face = build(engine, choice.service, time.monotonic,
                        FileStore(ROOT / "talk" / "state" / "ring.json"), sample=choice.mode == "sample", wall=time.time)
     win.setProperty("connectMode", choice.mode)

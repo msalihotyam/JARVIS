@@ -1,8 +1,8 @@
 """SVCCTL3: the identity registry of JARVIS processes - <realpath(root)>/build/run/<kind>.json.
 
-service_host, watch and launch each register once at start: their pid and process creation time (a
-Windows FILETIME), so scripts/jarvis_ctl.py ends a process only while both still match through one
-handle. Closed schema 1, exactly {"schema": 1, "kind": <kind>, "pid": <int>, "create_time": <int>,
+service_host, watch, launch and shell (WINCLOSE2: the shown window) each register once at start: their
+pid and process creation time (a Windows FILETIME), so scripts/jarvis_ctl.py ends a process only while
+both still match through one handle. Closed schema 1, exactly {"schema": 1, "kind": <kind>, "pid": <int>, "create_time": <int>,
 "root": <realpath(root)>}; anything else is INVALID and read_all refuses the whole directory. A record
 is never deleted: the next register of its kind overwrites it (tmp in build/run, then os.replace).
 Stdlib only (ctypes), no network; no public function raises (a typed Refused instead).
@@ -15,7 +15,7 @@ import uuid
 from dataclasses import dataclass
 
 SCHEMA = 1
-KINDS = ("watch", "service_host", "launch")
+KINDS = ("watch", "service_host", "launch", "shell")
 KEYS = frozenset(("schema", "kind", "pid", "create_time", "root"))
 CAP = 4096  # bytes of one record file read at most
 PID_MIN = 8  # 0 Idle, 4 System: never a JARVIS process

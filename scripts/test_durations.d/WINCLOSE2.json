@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_winclose2.CtlTests": 0.5,
+  "tests.test_winclose2.ShellTests": 2.0
+ }
+}

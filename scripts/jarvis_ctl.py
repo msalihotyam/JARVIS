@@ -1,7 +1,8 @@
 """SVCCTL3: python scripts/jarvis_ctl.py {start|stop|restart|status|install-shortcuts} [--root R].
 
 Start, stop and restart JARVIS of root R through its identity registry (jarvis/run_registry.py):
-service_host, watch and launch each record their pid and process creation time in R/build/run. Stop
+four kinds - shell (the window), service_host, watch and launch - each record their pid and process
+creation time in R/build/run. Stop
 ends a recorded process only when, through ONE handle, its creation time still equals the record;
 a process without a record is never opened. No tree kill, never this process or its parent.
 Stdlib only (ctypes), Windows only. The Win32 calls, spawner, shortcut runner, clock, sleep, output
@@ -44,7 +45,7 @@ ALIVE_ACCESS = QUERY | SYNCHRONIZE
 WAIT_OBJECT_0, WAIT_TIMEOUT = 0, 258
 ERROR_INVALID_PARAMETER = 87  # OpenProcess on a pid that does not exist: the only proof a record is stale
 STOP_WAIT_MS = 5000
-ORDER = ("service_host", "watch", "launch")  # the service first: nothing it serves outlives it
+ORDER = ("shell", "service_host", "watch", "launch")  # WINCLOSE2: the window, then the service it uses
 LINKS = (("JARVIS Başlat.lnk", "start"), ("JARVIS Kapat.lnk", "stop"),
          ("JARVIS Yeniden Başlat.lnk", "restart"))
 PS_QUOTES = "'‘’‚‛"  # PowerShell treats all of these as a single quote

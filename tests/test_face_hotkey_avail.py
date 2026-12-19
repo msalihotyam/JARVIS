@@ -6,6 +6,7 @@ from unittest.mock import DEFAULT, Mock, patch
 
 from PySide6.QtCore import QObject, Signal
 
+import jarvis.run_registry as run_registry
 from jarvis.face import hotkey, hotkey_bind, shell
 from tests.adversarial import each
 
@@ -66,6 +67,7 @@ class HotkeyAvailabilityTest(unittest.TestCase):
             patch.object(shell.connect.keystore, "default"),
             patch.object(shell.connect, "choose", return_value=choice),
             patch.object(shell, "FileStore"),
+            patch.object(run_registry, "register", return_value=run_registry.Ok("")),  # never the real build/run
             patch.object(shell, "build", return_value=(Mock(), self.face)),
             patch.object(hotkey, "default_os", return_value=(self.register, self.unregister)),
             patch.object(hotkey_bind, "sys", SimpleNamespace(platform="win32")),

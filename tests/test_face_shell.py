@@ -184,7 +184,8 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.hotkey_bind": {"jarvis.face.hotkey_bind"},
                     "PySide6.QtMultimedia": {"PySide6.QtMultimedia"},
                     "jarvis.face.shot_attach": {"jarvis.face.shot_attach"},  # SHOTWIRE1: the paired window's shooter
-                    "jarvis.face.launch": {"jarvis.face.launch"}}
+                    "jarvis.face.launch": {"jarvis.face.launch"},
+                    "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
 # FACEHOTKEYBIND1 talk key binding: exactly what hotkey_bind.py imports (the native filter, two hotkey siblings, a log).
@@ -1021,7 +1022,10 @@ class StaticTests(unittest.TestCase):
                               ("jarvis.brain_port", {"x"}), ("jarvis.face", {"view", "port"}),
                               ("jarvis.face", {"geometry", "local_service", "view"}),
                               ("jarvis.face", {"local_service", "view"}),
-                              ("PySide6.QtCore", {"QLockFile", "QFile"}), ("PySide6.QtCore", {"QObject"})):
+                              ("PySide6.QtCore", {"QLockFile", "QFile"}), ("PySide6.QtCore", {"QObject"}),
+                              # WINCLOSE2: only the whole-module run_registry import, never a from-import
+                              ("jarvis.run_registry", {"register"}), ("jarvis", {"run_registry"}),
+                              ("jarvis.run_registry", {"jarvis.run_registry", "register"})):
             self.assertFalse(_import_ok("shell.py", module, names), (module, names))
 
 

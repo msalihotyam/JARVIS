@@ -566,6 +566,7 @@ class WindowMultimediaTests(unittest.TestCase):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         import jarvis.face.hotkey_bind as hotkey_bind
         from jarvis.face import shell, view
+        import jarvis.run_registry as run_registry
         service = view.port.FakeService([])
         service.upload = lambda *a, **k: None          # a service that could take the recording
         face = view.FaceView(service, lambda: 0.0)
@@ -579,7 +580,8 @@ class WindowMultimediaTests(unittest.TestCase):
                 mock.patch.object(shell.connect.keystore, "default", return_value=None), \
                 mock.patch.object(shell, "build", return_value=(win, face)), \
                 mock.patch.object(hotkey_bind, "attach", return_value=None) as self.attach, \
-                contextlib.redirect_stderr(err):
+                mock.patch.object(run_registry, "register", return_value=run_registry.Ok("")), \
+                contextlib.redirect_stderr(err):   # WINCLOSE2: never the real build/run/shell.json
             qt_app.instance.return_value = app
             code = shell.main([])
         return code, win, face, err.getvalue()
