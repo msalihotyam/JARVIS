@@ -212,6 +212,39 @@ class SliceEndTests(unittest.TestCase):
                          n6_kpi.SliceEndResult("duplicate"))
         self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A", verdict="PASS", tokens=5),))
 
+    def test_fill_slice_tokens_fills_null_once(self):
+        c = self.connect()
+        n6_kpi.record_slice_end(c, slice_id="A", verdict="PASS")
+        n6_kpi.record_slice_end(c, slice_id="B")
+        self.assertEqual(n6_kpi.fill_slice_tokens(c, "A", 1234), n6_kpi.SliceEndResult("written"))
+        self.assertEqual(n6_kpi.fill_slice_tokens(c, "A", 99), n6_kpi.SliceEndResult("duplicate"))
+        self.assertEqual(n6_kpi.fill_slice_tokens(c, "B", 0), n6_kpi.SliceEndResult("written"))  # a real 0
+        self.assertEqual(n6_kpi.fill_slice_tokens(c, "Z", 5), n6_kpi.SliceEndResult("duplicate"))  # no row
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A", verdict="PASS", tokens=1234),
+                                                n6_kpi.SliceEnd("B", tokens=0)))
+
+    def test_neg_fill_slice_tokens_never_overwrites_a_non_null_value(self):
+        c = self.connect()
+        n6_kpi.record_slice_end(c, slice_id="A", tokens=7)
+        self.assertEqual(n6_kpi.fill_slice_tokens(c, "A", 9), n6_kpi.SliceEndResult("duplicate"))
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A", tokens=7),))
+
+    def test_neg_fill_slice_tokens_rejects_negative_or_bool(self):
+        c = self.connect()
+        n6_kpi.record_slice_end(c, slice_id="A")
+        for bad in (-1, True, False, 1.5, 5.0, "5", None, 2**63):
+            with self.subTest(tokens=bad):
+                self.assertEqual(n6_kpi.fill_slice_tokens(c, "A", bad),
+                                 n6_kpi.SliceEndResult("refused", ("tokens",)))
+        for sid in ("", "a b", 5, None):
+            with self.subTest(slice_id=sid):
+                self.assertEqual(n6_kpi.fill_slice_tokens(c, sid, 5), n6_kpi.SliceEndResult("refused"))
+        self.assertEqual(n6_kpi.slice_ends(c), (n6_kpi.SliceEnd("A"),))  # still NULL, never 0
+        fresh = sqlite3.connect(":memory:")  # no table: one UPDATE, no table created
+        self.addCleanup(fresh.close)
+        self.assertEqual(n6_kpi.fill_slice_tokens(fresh, "A", 5), n6_kpi.SliceEndResult("error"))
+        self.assertIsNone(fresh.execute("SELECT name FROM sqlite_master WHERE name='n6_slice_end'").fetchone())
+
     def test_neg_megabyte_verdict_is_cut(self):
         c = self.connect()
         n6_kpi.record_slice_end(c, slice_id="A", verdict="x" * 1_000_000)

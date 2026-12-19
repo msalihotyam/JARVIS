@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_kpi.SliceEndTests": 0.3,
+  "tests.test_n6_limited_run.LimitedEvidence": 1.2
+ }
+}

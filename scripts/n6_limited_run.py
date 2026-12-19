@@ -95,8 +95,9 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
             sid, run_id, utc[0], utc[1], verdict, receipt))  # pyright: ignore[reportArgumentType]
     except (n6_kpi.KpiError, sqlite3.Error, OSError, ValueError, TypeError, OverflowError) as exc:
         return [f"{sid}: n6_limited record refused ({str(exc)[:80]})"]
-    # N6KPIROW1B (G07): the per-slice end row; lane_count, fix_rounds and tokens are not known
-    # here, so they stay NULL (missing). A writer failure never fails the run; it is one note.
+    # N6KPIROW1B (G07): the per-slice end row; lane_count and fix_rounds are not known here, so
+    # they stay NULL (missing); tokens come from the usage ledger below (N6KPITOKENS1).
+    # A writer failure never fails the run; it is one note.
     # N6KPIROW1BFIX2: backfill first, so every slice (this one included: its event is already
     # in n6_limited_event) gets its first-by-instant row whatever slice emits first after an
     # upgrade; the live write below is then a duplicate, or the fallback when backfill fails.
@@ -114,7 +115,44 @@ def _emit(n6: Path, sid: str, run_id: str, start: float, end: float, verdict: st
         return [*notes, f"{sid}: n6_slice_end record failed ({type(exc).__name__})"]
     if status not in ("written", "duplicate"):
         notes.append(f"{sid}: n6_slice_end record {status}")
+    _fill_tokens(n6, sid)
     return notes
+
+
+_USAGE_MAX = 32 * 1024 * 1024  # usage.json also carries the whole sessions list
+
+
+def _ledger_tokens(n6: Path, sid: str) -> int | None:
+    """by_lane[sid].total_tokens of build/ledger/usage.json, read as n6_shadow_run does;
+    unreadable, oversize, not UTF-8, bad JSON, absent lane or a non-int value = None (missing)."""
+    try:
+        with (n6.parent / "ledger" / "usage.json").open("rb") as handle:
+            raw = handle.read(_USAGE_MAX + 1)  # CK09: another process writes it; cap before parsing
+        if len(raw) > _USAGE_MAX:
+            return None
+        usage = json.loads(raw.decode("utf-8")).get("by_lane", {})
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError, AttributeError):
+        return None
+    entry = usage.get(sid) if isinstance(usage, dict) else None
+    tokens = entry.get("total_tokens") if isinstance(entry, dict) else None
+    return None if isinstance(tokens, bool) or not isinstance(tokens, int) else tokens
+
+
+def _fill_tokens(n6: Path, sid: str) -> None:
+    """N6KPITOKENS1: fill the end row's NULL tokens; a missing reading stays NULL (never 0) and is
+    one stderr line (as n6_shadow_run reports an unreadable ledger), never a run failure. Not in
+    the returned notes, so a run without a ledger prints the same tick lines as before."""
+    tokens = _ledger_tokens(n6, sid)
+    if tokens is None:
+        print(f"{sid}: tokens missing (build/ledger/usage.json by_lane)", file=sys.stderr)
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(n6 / "kpi.db")) as connection:
+            status = n6_kpi.fill_slice_tokens(connection, sid, tokens).status
+    except Exception as exc:  # noqa: BLE001 - evidence only, never a run failure
+        status = f"failed ({type(exc).__name__})"
+    if status not in ("written", "duplicate"):
+        print(f"{sid}: n6_slice_end tokens {status}", file=sys.stderr)
 
 
 def switch_on(root: Path | str) -> bool:

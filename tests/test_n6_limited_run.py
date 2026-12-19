@@ -611,6 +611,62 @@ class LimitedEvidence(unittest.TestCase):
         self.assertEqual(len(self.events()), 1)
         self.assertEqual([e.slice_id for e in self.ends()], ["A-1"])  # the live end row still written
 
+    def usage(self, data: bytes) -> None:
+        ledger = self.root / "build" / "ledger"
+        ledger.mkdir(parents=True, exist_ok=True)
+        (ledger / "usage.json").write_bytes(data)
+
+    def emit_quiet(self, sid, run_id="7"):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            notes = lr._emit(self.n6, sid, run_id, 1000.0, 1060.0, "PASS", "abcd1234")
+        return notes, err.getvalue()
+
+    def tokens(self, sid):
+        return {e.slice_id: e.tokens for e in self.ends()}[sid]
+
+    def test_emit_fills_tokens_from_usage_ledger(self):
+        self.usage(json.dumps({"by_lane": {"A-1": {"total_tokens": 4321}, "B-2": {"total_tokens": 0}}}).encode())
+        self.assertEqual(self.emit_quiet("A-1"), ([], ""))
+        self.assertEqual(self.emit_quiet("B-2"), ([], ""))
+        self.assertEqual((self.tokens("A-1"), self.tokens("B-2")), (4321, 0))  # 0 is a real reading
+        self.usage(json.dumps({"by_lane": {"A-1": {"total_tokens": 9999}}}).encode())
+        self.assertEqual(self.emit_quiet("A-1", "8"), ([], ""))  # a resumed run never overwrites
+        self.assertEqual(self.tokens("A-1"), 4321)
+
+    def test_neg_unreadable_usage_ledger_leaves_tokens_null_not_zero(self):
+        cases = {"none": None, "badjson": b"{not json", "notutf8": b'{"by_lane": "\xff"}',
+                 "toplist": b"[1]", "lanelist": b'{"by_lane": [1]}', "entryint": b'{"by_lane": {"S": 5}}',
+                 "bool": b'{"by_lane": {"S": {"total_tokens": true}}}',
+                 "str": b'{"by_lane": {"S": {"total_tokens": "5"}}}',
+                 "float": b'{"by_lane": {"S": {"total_tokens": 5.0}}}',
+                 # valid JSON + trailing spaces: only the size cap (not a parse error) can refuse it
+                 "oversize": b'{"by_lane": {"S": {"total_tokens": 5}}}' + b" " * 64}
+        for n, (name, data) in enumerate(cases.items()):
+            with self.subTest(name):
+                sid = f"S{n}"
+                ledger = self.root / "build" / "ledger" / "usage.json"
+                if data is None:
+                    ledger.unlink(missing_ok=True)
+                else:
+                    self.usage(data.replace(b'"S"', f'"{sid}"'.encode()))
+                cap = len(data.replace(b'"S"', f'"{sid}"'.encode()).rstrip()) if name == "oversize" else lr._USAGE_MAX
+                with mock.patch.object(lr, "_USAGE_MAX", cap):
+                    notes, err = self.emit_quiet(sid)
+                self.assertEqual(notes, [])  # never a run note, never a stop
+                self.assertIn(f"{sid}: tokens missing", err)
+                self.assertIsNone(self.tokens(sid))  # NULL, not 0
+        self.usage(b'{"by_lane": {"N": {"total_tokens": -3}}}')  # an int the writer refuses
+        notes, err = self.emit_quiet("N")
+        self.assertEqual((notes, err.strip()), ([], "N: n6_slice_end tokens refused"))
+        self.assertIsNone(self.tokens("N"))
+
+    def test_neg_absent_lane_leaves_tokens_null(self):
+        self.usage(json.dumps({"by_lane": {"A-1-FIX": {"total_tokens": 77}}}).encode())
+        notes, err = self.emit_quiet("A-1")
+        self.assertEqual((notes, err.strip()), ([], "A-1: tokens missing (build/ledger/usage.json by_lane)"))
+        self.assertIsNone(self.tokens("A-1"))
+
     def write_evidence(self):
         conv = self.root / "build" / "conveyor"
         conv.mkdir(parents=True, exist_ok=True)

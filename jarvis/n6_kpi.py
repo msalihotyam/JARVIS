@@ -291,6 +291,25 @@ def record_slice_end(connection: sqlite3.Connection, **fields: object) -> SliceE
     return SliceEndResult("written" if cursor.rowcount == 1 else "duplicate", dropped)
 
 
+def fill_slice_tokens(connection: sqlite3.Connection, slice_id: object, tokens: object) -> SliceEndResult:
+    """N6KPITOKENS1: set a NULL ``tokens`` once; never raises, never overwrites, never invents 0.
+    refused: bad slice_id, or tokens not a non-negative int (bool/float/str/None) -> dropped ("tokens",).
+    written: the NULL was filled; duplicate: no row, or tokens already set (kept unchanged)."""
+    if not isinstance(slice_id, str) or not _SLICE_ID.fullmatch(slice_id):
+        return SliceEndResult("refused")
+    value = _int(tokens)
+    if value is None:
+        return SliceEndResult("refused", ("tokens",))
+    try:
+        with connection:
+            cursor = connection.execute(
+                "UPDATE n6_slice_end SET tokens=? WHERE slice_id=? AND tokens IS NULL",
+                (value, str.__str__(slice_id)))
+    except Exception:  # never raises: a missing table or broken connection is reported, not thrown
+        return SliceEndResult("error")
+    return SliceEndResult("written" if cursor.rowcount == 1 else "duplicate")
+
+
 def _epoch(text: object) -> tuple[datetime, float | None] | None:
     try:
         at = datetime.fromisoformat(text)  # pyright: ignore[reportArgumentType]
