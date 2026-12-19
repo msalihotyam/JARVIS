@@ -33,7 +33,7 @@ is the old observer in scripts/n6_fallback_drill.py, cited by line.
 
 Overall rule, in this order:
 
-1) any NOT_YET -> NOT_YET
+1) any row NOT_YET -> NOT_YET
 2) else lost > 0 or doubled > 0 -> FAIL
 3) else PASS
 

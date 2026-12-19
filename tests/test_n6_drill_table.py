@@ -16,7 +16,7 @@ if "n6_drill_table" not in sys.modules:
     sys.modules["n6_drill_table"] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules["n6_drill_table"])
 table = sys.modules["n6_drill_table"]
-RULE = ("1) any NOT_YET -> NOT_YET", "2) else lost > 0 or doubled > 0 -> FAIL", "3) else PASS")
+RULE = ("1) any row NOT_YET -> NOT_YET","2) else lost > 0 or doubled > 0 -> FAIL", "3) else PASS")
 
 
 def doc_rows(text: str) -> list[dict]:
@@ -49,7 +49,8 @@ class DrillTableTests(unittest.TestCase):
 
     def test_neg_doc_and_rows_disagree_is_detected(self):
         self.assertEqual(disagreements(self.text, table.ROWS), [])
-        pos = [self.text.index(rule) for rule in RULE]
+        self.assertIn("| id | begin state | end state | claim sources | lane state | outcome | source |", self.text)
+        pos =[self.text.index(rule) for rule in RULE]
         self.assertEqual(pos, sorted(pos))
         self.assertGreater(pos[0], self.text.index("| DT21 |"))
         swapped = list(table.ROWS)
@@ -93,15 +94,25 @@ class DrillTableTests(unittest.TestCase):
         self.assertEqual((by_tag("K260-2b")["outcome"], "F1" in by_tag("K260-2b")["source"].split()), ("lost", True))
         self.assertIn("drilled slice included", by_tag("K260-2b")["lane"])  # F1: lane still in lanes.json
         self.assertEqual(by_tag("K260-2c")["outcome"], "lost")  # absent at end, no done record
+        self.assertIn("no done record", by_tag("K260-2c")["end"])
         self.assertEqual(by_tag("K260-2d")["outcome"], "NOT_YET")  # pending stays pending, K260-1
         self.assertIn("K260-1", by_tag("K260-2d")["source"].split())
+        self.assertIn("ended early", self.text)  # K260-1: a drill that ended early is NOT_YET
         self.assertEqual(by_tag("K260-2e")["outcome"], "doubled")  # second claimant or epoch, F2 and F8
         self.assertEqual({"F2", "F8"} & set(by_tag("K260-2e")["source"].split()), {"F2", "F8"})
+        for part in ("claim.json", "lease.json", "claim_result.json", "a begin epoch included"):
+            self.assertIn(part, by_tag("K260-2e")["claims"])
+        self.assertEqual(by_tag("K260-2e")["begin"], "any")  # every slice, not only the drilled one (F8)
         self.assertEqual(by_tag("K260-2f")["outcome"], "NOT_YET")  # started-marker name, F3
         self.assertEqual(by_tag("K260-2g")["outcome"], "NOT_YET")  # empty claim_result, F4
         self.assertEqual(by_tag("K260-2h")["outcome"], "NOT_YET")  # contradiction, F5
+        self.assertIn("any slice", by_tag("K260-2h")["end"])
         self.assertEqual(by_tag("K260-2i")["outcome"], "NOT_YET")  # duplicate key or bad JSON, F6
+        for part in ("duplicate JSON key", "malformed", "partial"):
+            self.assertIn(part, by_tag("K260-2i")["end"])
+        self.assertIn("object_pairs_hook that refuses a duplicate key", self.text)
         self.assertEqual(by_tag("K260-2j")["outcome"], "ok")  # finished before begin: adds no lost or doubled
+        self.assertIn("finished before begin is not counted", self.text)
         self.assertIs(by_tag("K260-2k"), table.ROWS[-1])  # catch-all last
         self.assertEqual(by_tag("K260-2l")["outcome"], "NOT_YET")  # empty begin baseline, F9
         self.assertEqual(by_tag("K260-2m")["outcome"], "NOT_YET")  # finished not boolean true, F11
