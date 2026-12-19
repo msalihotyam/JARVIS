@@ -775,6 +775,112 @@ class Phase4FeedTest(unittest.TestCase):
         self.assertFalse((self.root / "build/n6/phase4.jsonl").exists())
 
 
+URL = "https://github.com/o/r/actions/runs/1"
+
+
+def ci_failure(lane: str = "L1", sha: str = SHA, ts: str = "t2") -> list[dict[str, object]]:
+    """A conveyor CI failure as conveyor.py writes it: ci_pending, ci_result, then ci_done's finish."""
+    return [{"ts": "t1", "event": "ci_pending", "lane": lane, "sha": sha, "branch": f"ci/{lane}"},
+            {"ts": ts, "event": "ci_result", "lane": lane, "sha": sha, "result": "failure", "url": URL},
+            {"ts": ts, "event": "finish", "lane": lane, "id": "f1", "status": "BLOCKED",
+             "reason": f"CI: {URL} failure"}]
+
+
+class Phase4InboxTest(unittest.TestCase):
+    """N6P4INBOX1: ci_inbox builds ci_watch inbox events only from the conveyor ledger on disk."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "build/n6").mkdir(parents=True)
+        (self.root / "build/n6/SHADOW_ON").write_text("on\n", encoding="utf-8")
+        (self.root / "build/conveyor").mkdir(parents=True)
+        self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
+
+    def ledger(self, rows: list[dict[str, object]], *, raw: bytes = b"", tail: bytes = b"") -> None:
+        body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8")
+        (self.root / "build/conveyor/events.jsonl").write_bytes(raw + body + tail)
+
+    def events(self) -> list[dict[str, object]]:
+        return [json.loads(line) for line in self.inbox.read_text("utf-8").splitlines()]
+
+    def test_neg_missing_events_writes_no_inbox_no_error(self) -> None:
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        self.assertFalse((self.root / "build/n6/phase4_errors.log").exists())
+
+    def test_neg_malformed_or_non_dict_line_skipped(self) -> None:
+        junk = b'not json\n[1, 2]\n"text"\n\xff\xfe\n{"event": "ci_result", "lane": "L1", '
+        self.ledger(ci_failure(), raw=junk + b"\n", tail=b'{"event": "finish", "lane": "L1"')  # torn last write
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        (event,) = self.events()
+        given = event["inputs"]["ci_watch"]
+        self.assertEqual(given["events"].count("\n"), 2)  # only the lane's ci_pending + ci_result
+        self.assertNotIn("not json", given["events"])
+
+    def test_neg_ci_result_without_sha_not_written(self) -> None:
+        rows = ci_failure()
+        del rows[1]["sha"]
+        short = ci_failure(lane="L2", sha="abc")
+        open_ = ci_failure(lane="L3")[:2]  # no finish yet: not a finished event
+        self.ledger(rows + short + open_)
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_neg_second_run_writes_no_duplicate_event_id(self) -> None:
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        later = "b" * 40
+        self.ledger(ci_failure() + ci_failure(sha=later, ts="t9"))
+        with self.inbox.open("ab") as torn:
+            torn.write(b'{"event_id": "half')  # a torn inbox tail is not glued to the next event
+        self.assertEqual(run.ci_inbox(self.root), 1)
+        lines = self.inbox.read_text("utf-8").splitlines()
+        ids = [json.loads(line)["event_id"] for line in lines if line.endswith("}") and "inputs" in line]
+        self.assertEqual(len(ids), len(set(ids)), ids)
+        self.assertEqual(len(ids), 2)
+        text = json.loads(lines[-1])["inputs"]["ci_watch"]["events"]
+        self.assertEqual(json.loads(text.splitlines()[-1])["sha"], later)  # the lane's last ci_result binds
+
+    def test_neg_switch_off_writes_no_inbox(self) -> None:
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_neg_producer_runs_before_judge_and_survives_judge_failure(self) -> None:
+        self.ledger(ci_failure())
+        seen: list[bool] = []
+
+        def dies(*_: object, **__: object) -> None:
+            seen.append(self.inbox.exists())
+            raise RuntimeError("judge died")
+
+        with mock.patch.object(run, "judge", side_effect=dies), mock.patch.object(run, "daily"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(run.main(["--root", str(self.root)]), 1)
+        self.assertEqual(seen, [True])
+        self.assertEqual(len(self.events()), 1)
+        with mock.patch.object(run, "ci_inbox", side_effect=OSError("boom")), mock.patch.object(run, "judge"), \
+                mock.patch.object(run, "daily"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(run.main(["--root", str(self.root)]), 0)  # the producer never stops a pass
+
+    def test_ci_result_gives_one_inbox_event_and_one_phase4_row(self) -> None:
+        self.ledger(ci_failure())
+        self.assertEqual(run.ci_inbox(self.root), 1)  # live call: no on-disk required-check list
+        self.assertNotIn("required", self.events()[0]["inputs"]["ci_watch"])
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 0)
+        self.assertIn("ci_watch 'ci_watch:L1:", (self.root / "build/n6/phase4_errors.log").read_text("utf-8"))
+        self.ledger(ci_failure() + ci_failure(lane="L2"))
+        self.assertEqual(run.ci_inbox(self.root, required=["tests"]), 1)
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 1)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual((row["group"], row["port"], row["origin"]), ("R17R18", "ci_watch", "live"))
+        self.assertEqual(row["event_id"], f"ci_watch:L2:{SHA}:t2")
+        self.assertEqual(row["n6_decision"], row["conveyor_decision"])
+
+
 class RunnerFailureTest(unittest.TestCase):
     """DETOX-N6SHADOWDIAG1: the conveyor spawns main() with stderr=DEVNULL, so an escaped
     exception was a bare "exit 1"; main now keeps a capped tail in build/n6/runner_errors.log."""

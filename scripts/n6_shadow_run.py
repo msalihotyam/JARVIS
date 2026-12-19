@@ -644,6 +644,91 @@ def feed(root: Path, events: list[dict[str, Any]], *, clock: Callable[[], dateti
     return len(rows_out)
 
 
+# N6P4INBOX1: the conveyor ledger is ~12 MB and grows, so a pass reads only its tail window
+CI_LEDGER_TAIL_BYTES = 4 * 1024 * 1024
+INBOX_MAX_BYTES = 8 * 1024 * 1024  # over this the inbox is not re-read: append nothing (no duplicates)
+_CI_ROWS = ("ci_pending", "ci_rerun", "ci_result")
+
+
+def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] | None:
+    """Complete JSON-object lines, read as bytes and capped; None when missing, unreadable or (not
+    ``tail``) over ``cap``. A cut first line (tail window) and an unterminated last line are dropped."""
+    try:
+        with path.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            if size > cap and not tail:
+                return None
+            source.seek(max(0, size - cap))
+            pieces = source.read(cap).split(b"\n")
+    except OSError:
+        return None
+    if size > cap:
+        pieces = pieces[1:]
+    rows: list[dict[str, Any]] = []
+    for piece in pieces[:-1]:
+        try:
+            row = json.loads(piece.decode("utf-8"))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict):
+            rows.append(cast("dict[str, Any]", row))
+    return rows
+
+
+def ci_inbox(root: Path, *, required: list[str] | None = None) -> int:
+    """N6P4INBOX1: ci_watch inbox events built only from build/conveyor/events.jsonl rows; returns
+    events appended to phase4_inbox.jsonl. One event per ci_result (lane, 40-hex sha) that the
+    lane's next finish row closes; ``events`` is that lane's ci rows up to it. No on-disk source
+    holds the required-check list, so the live caller passes none and feed() judges as today."""
+    switch, _, _ = _paths(root)
+    if not switch.exists():
+        return 0
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    if not rows:
+        return 0
+    inbox = root / "build" / "n6" / PHASE4_INBOX
+    known = _object_lines(inbox, INBOX_MAX_BYTES, tail=False) if inbox.exists() else []
+    if known is None:  # an unreadable inbox would re-append every event
+        return 0
+    seen = {r.get("event_id") for r in known}
+    history: dict[str, list[dict[str, Any]]] = {}
+    waiting: dict[str, tuple[str, str, str]] = {}
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        kind, lane = row.get("event"), row.get("lane")
+        if not isinstance(lane, str) or not lane:
+            continue
+        if kind in _CI_ROWS:
+            history.setdefault(lane, []).append(row)
+            sha, ts = row.get("sha"), row.get("ts")
+            if kind == "ci_result" and isinstance(sha, str) and _SHA40.fullmatch(sha):
+                text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in history[lane])
+                waiting[lane] = (f"ci_watch:{lane}:{sha}:{ts if isinstance(ts, str) else ''}", sha, text)
+        elif kind == "finish" and lane in waiting:
+            eid, sha, text = waiting.pop(lane)
+            if eid in seen:
+                continue
+            seen.add(eid)
+            given: dict[str, Any] = {"sha": sha, "events": text, "finish": row}
+            if required is not None:
+                given["required"] = list(required)
+            out.append({"event_id": eid, "origin": "live", "inputs": {"ci_watch": given}})
+    if not out:
+        return 0
+    payload = "".join(json.dumps(e, sort_keys=True, ensure_ascii=False) + "\n" for e in out).encode("utf-8")
+    try:
+        inbox.parent.mkdir(parents=True, exist_ok=True)
+        with inbox.open("ab+") as sink:
+            if sink.seek(0, os.SEEK_END):
+                sink.seek(-1, os.SEEK_END)
+                if sink.read(1) != b"\n":  # a torn last line must not swallow the first new event
+                    payload = b"\n" + payload
+            sink.write(payload)  # one append write per pass
+    except OSError:
+        return 0
+    return len(out)
+
+
 RUNNER_ERRORS = "runner_errors.log"
 TAIL = 300
 
@@ -682,6 +767,10 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
     on = _paths(root)[0].is_file()  # off: no exit line either, like the pass line
     code = 1  # an escaping exception exits 1
     try:
+        try:  # N6P4INBOX1: before judge(), so a pass that dies in judge still fills the inbox
+            ci_inbox(root)
+        except Exception:  # noqa: BLE001 - the producer never stops a pass
+            pass
         try:
             judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),
                   sleep=sleep, timer=timer, run_id=run_id)
