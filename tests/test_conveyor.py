@@ -949,6 +949,105 @@ class TestLintSlice(unittest.TestCase):
         self.assertIsNone(self.lint("X", deps=["A"]))
 
 
+class TestBaseRefreshPrompt(Base):
+    """CONVBASE1: a refreshed base rewrites the whole prompt (body too) and its on-disk file."""
+    OLD = "0123456" + "b" * 33
+    NEW = "c" * 40
+
+    def setUp(self):
+        super().setUp()
+        self.git.main = self.NEW
+
+    def slice(self, sid, base, body):
+        self.backlog({"id": sid})
+        p = self.base / "prompts" / f"{sid}.md"
+        p.write_bytes(f"@jarvis lane={sid} model=opus effort=high base={base}\r\n{body}".encode("utf-8"))
+        return p
+
+    def body(self, sha):
+        return f"BASE: {sha}\r\nPARENT: {sha[:7]}\r\nkeep 0123456x 1234abc x{sha[:7]}\r\n"
+
+    def refreshed(self):
+        return [e for e in self.events() if e["event"] == "base_refreshed"]
+
+    def test_base_refresh_rewrites_body_full_and_short_sha(self):
+        self.slice("A", self.OLD, self.body(self.OLD))
+        text, base = self.c.slice_text({"id": "A", "prompt": "build/conveyor/prompts/A.md", "model": "opus",
+                                        "effort": "high", "tier": "T2"}, {})
+        self.assertEqual(base, self.NEW)
+        self.assertEqual(text, f"@jarvis lane=A model=opus effort=high base={self.NEW}\n"
+                               f"BASE: {self.NEW}\nPARENT: {self.NEW[:7]}\n"  # read_text: universal newlines
+                               f"keep 0123456x 1234abc x{self.OLD[:7]}\n")  # whole words only
+        self.slice("S", "0123456", "ONE commit on 0123456\n")  # a 7-char base becomes the full new sha
+        text, base = self.c.slice_text({"id": "S", "prompt": "build/conveyor/prompts/S.md", "model": "opus",
+                                        "effort": "high", "tier": "T2"}, {})
+        self.assertEqual(text.split("\n", 1)[1], f"ONE commit on {self.NEW}\n")
+
+    def test_base_refresh_rewrites_prompt_file_atomically(self):
+        p = self.slice("A", self.OLD, self.body(self.OLD))
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertEqual(p.read_bytes(), (f"@jarvis lane=A model=opus effort=high base={self.NEW}\r\n"
+                                          f"BASE: {self.NEW}\r\nPARENT: {self.NEW[:7]}\r\n"
+                                          f"keep 0123456x 1234abc x{self.OLD[:7]}\r\n").encode("utf-8"))
+        self.assertEqual(sorted(x.name for x in p.parent.iterdir()), ["A.md"])  # no tmp left behind
+        (ev,) = self.refreshed()
+        self.assertEqual((ev["old"], ev["new"], ev["prompt_rewritten"]), (self.OLD, self.NEW, True))
+        self.assertIn(f"BASE: {self.NEW}", self.fake.bg_calls()[0][10])
+
+    def test_base_refresh_write_failure_does_not_block_dispatch(self):
+        p = self.slice("A", self.OLD, self.body(self.OLD))
+        self.backlog({"id": "A"})
+        before, real = p.read_bytes(), os.replace
+
+        def deny(src, dst, *a, **kw):
+            if Path(dst) == p:
+                raise PermissionError("locked")
+            return real(src, dst, *a, **kw)
+
+        with mock.patch.object(conveyor.os, "replace", deny):
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertIn(f"BASE: {self.NEW}", self.fake.bg_calls()[0][10])  # the lane still got the new base
+        self.assertEqual(p.read_bytes(), before)
+        self.assertEqual(sorted(x.name for x in p.parent.iterdir()), ["A.md"])
+        (fail,) = [e for e in self.events() if e["event"] == "base_refresh_write_failed"]
+        self.assertEqual((fail["slice"], fail["error"]), ("A", "PermissionError"))
+        self.assertIs(self.refreshed()[0]["prompt_rewritten"], False)
+        self.assertFalse(self.c.rewrite_prompt({"id": "B", "prompt": "build/conveyor/prompts/B.md"}, "a", "b"))
+        with mock.patch.object(conveyor, "PROMPT_MAX_BYTES", 10):  # CK09: an oversized file is not rewritten
+            self.assertFalse(self.c.rewrite_prompt({"id": "A", "prompt": "build/conveyor/prompts/A.md"},
+                                                   self.OLD, self.NEW))
+        self.assertEqual(p.read_bytes(), before)
+
+    def test_base_main_and_stacked_slices_untouched(self):
+        m = self.slice("M", "main", f"BASE AT {self.OLD}\r\n")
+        r = self.slice("R", self.OLD, self.body(self.OLD))
+        self.backlog({"id": "M"}, {"id": "R"})
+        self.report("CLREV-R", "PASS")  # reviewed: held, never refreshed
+        before = {x: x.read_bytes() for x in (m, r)}
+        stacked = {"id": "R", "prompt": "build/conveyor/prompts/R.md", "model": "opus", "effort": "high",
+                   "stack": ["d" * 40], "review_base": "f" * 40}
+        self.assertNotIn(self.NEW, self.c.slice_text(stacked, {})[0])
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["M"])
+        self.assertIn(f"BASE AT {self.OLD}", self.fake.bg_calls()[0][10])
+        self.assertEqual({x: x.read_bytes() for x in (m, r)}, before)
+        self.assertEqual(self.refreshed(), [])
+        self.c.pass_once()  # a started slice is not refreshed again
+        self.assertEqual({x: x.read_bytes() for x in (m, r)}, before)
+
+    def test_slice_lint_has_no_side_effect(self):
+        p = self.slice("A", self.OLD, self.body(self.OLD))
+        s = {"id": "A", "prompt": "build/conveyor/prompts/A.md", "model": "opus", "effort": "high", "tier": "T2"}
+        before = p.read_bytes()
+        self.c.slice_lint(s, {})
+        self.c.slice_text(s, {})
+        self.assertEqual(p.read_bytes(), before)
+        self.assertEqual(sorted(x.name for x in p.parent.iterdir()), ["A.md"])
+        self.assertEqual([e for e in self.events() if e["event"].startswith("base_refresh")], [])
+
+
 class TestFinishedByReport(Base):
     def start3(self):
         self.backlog({"id": "A"}, {"id": "B"}, {"id": "C"}, {"id": "D"})

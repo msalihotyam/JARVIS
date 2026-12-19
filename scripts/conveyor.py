@@ -887,6 +887,16 @@ def sha_matches(a, b):
     return len(x) >= 7 and len(y) >= 7 and (x.startswith(y) or y.startswith(x))
 
 
+PROMPT_MAX_BYTES = 1024 * 1024  # CONVBASE1 (CK09): a refreshed prompt file bigger than this is not rewritten
+
+
+def rebase_text(text, old, new):
+    """CONVBASE1: a prompt whose base followed main: the old sha (whole word) becomes the new one and
+    the old 7-char prefix (whole word) the new prefix; nothing else changes."""
+    text = re.sub(rf"\b{re.escape(old)}\b", new, text)
+    return re.sub(rf"\b{re.escape(old[:7])}\b", new[:7], text) if len(old) > 7 else text
+
+
 def check_header(text, main=None):
     """(header dict, None) or (None, reason), by the lint's rules: header.ts parseHeader,
     then lint.ts's base check against canonical main's HEAD (`main`; None = unknown, passes)."""
@@ -5910,11 +5920,12 @@ class Conveyor:
                 return False
             dest = self.started_path(sid)
             dest.write_text(text, encoding="utf-8")
+            rewritten = old not in ("main", base) and self.rewrite_prompt(s, old, base)  # CONVBASE1
         self.record(lanes, sid, lane_id, s["model"], s["effort"], base, dest,
                     files=s.get("files", []), slice_=True, rules=s.get("rules"), **trial)
         busy.add(sid)
         if old not in ("main", base):  # BASEAUTO1
-            self.event("base_refreshed", slice=sid, old=old, new=base)
+            self.event("base_refreshed", slice=sid, old=old, new=base, prompt_rewritten=rewritten)
         self.event("dispatch", lane=sid, id=lane_id, model=s["model"], effort=s["effort"],
                    file=dest.name, backlog=True, tier=s["tier"], n6=True, **trial)
         self.n6_answer(epoch, sid, "started")
@@ -6146,7 +6157,7 @@ class Conveyor:
             base = self.main_head() or base  # CONVINTDEP: the main int_pushed verified this pass
         elif (base != "main" and lanes is not None and (main := self.main_head())
               and not sha_matches(base, main) and self.unstarted(s, lanes)):
-            base = main
+            rest, base = rebase_text(rest, base, main), main  # CONVBASE1: the body follows, not only line 1
         # line 2, not the header: check_header refuses any other key on the @jarvis line
         note = (f"NOTE: this lane runs with CLAUDE_CODE_SUBAGENT_MODEL={s['subagent_model']}: the default "
                 "subagent model; an agent's own model: frontmatter and a per-spawn model still win.\n"
@@ -6172,6 +6183,26 @@ class Conveyor:
         except OSError:
             return None
         return check_header(text, self.main_head() if base != "main" else None)[1]
+
+    def rewrite_prompt(self, s, old, new):
+        """CONVBASE1: the on-disk prompt follows a refreshed base (report_check reads it), through a
+        tmp file in the same folder + os.replace (never a partial file). True when rewritten; any
+        failure -> one base_refresh_write_failed event and False (dispatch goes on)."""
+        p = self.root / s["prompt"]
+        tmp = p.with_name(f"{p.name}.{os.urandom(8).hex()}.tmp")
+        try:
+            if p.stat().st_size > PROMPT_MAX_BYTES:
+                raise ValueError("prompt too big")
+            data = rebase_text(p.read_bytes().decode("utf-8"), old, new).encode("utf-8")  # bytes: CRLF/BOM kept
+            with open(tmp, "xb") as f:
+                f.write(data)
+            os.replace(tmp, p)
+            return True
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
+            self.event("base_refresh_write_failed", slice=s["id"], error=type(exc).__name__)
+            return False
 
     def note_backlog_errors(self, errors):
         """One backlog-invalid attention episode per distinct error text."""
@@ -6254,6 +6285,7 @@ class Conveyor:
                     continue
                 dest = self.started_path(name)
                 dest.write_text(text, encoding="utf-8")
+                rewritten = old not in ("main", base) and self.rewrite_prompt(s, old, base)  # CONVBASE1
             self.record(lanes, name, sid, s["model"], s["effort"], base, dest,
                         files=s.get("files", []), slice_=True, rules=s.get("rules"),
                         worker=worker if worker in ("codex", "jules") else None, **trial)
@@ -6263,7 +6295,7 @@ class Conveyor:
             busy.add(name)
             started = True
             if old not in ("main", base):  # BASEAUTO1: a stale base of an unstarted slice followed main
-                self.event("base_refreshed", slice=name, old=old, new=base)
+                self.event("base_refreshed", slice=name, old=old, new=base, prompt_rewritten=rewritten)
             model, effort = s["model"], s["effort"]
             if codex:  # CODEXMODEL1FIX: what CodexWorker started with, never the slice's Claude model
                 info = lanes[name].get("codex")
