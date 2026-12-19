@@ -2,7 +2,7 @@
 
 route(text) picks the lane before any model call:
   L0  answerable locally (time, date, greeting, thanks, close, cancel, stop,
-      pause, resume, status, new topic)
+      pause, resume, status, new topic, day summary)
   L1  short chit-chat or a one-line factual question, no tools
   L2  one-turn task that needs tools, files or live data
   L3  long, multi-step or background project work
@@ -71,7 +71,10 @@ _L0_ACTION = {"iptal": "cancel", "iptal et": "cancel", "vazgec": "cancel",
               "duraklat": "pause", "beklet": "pause", "devam et": "resume", "devam": "resume",
               "durum ne": "status", "ne durumdayiz": "status", "durum": "status",
               "konu degistir": "new_topic", "yeni konu": "new_topic",
-              "yeni konu ac": "new_topic"}
+              "yeni konu ac": "new_topic",
+              # DAYASK1 (V2 AC9): the day-summary question, exact forms only.
+              "bugun ne yaptin": "day_summary", "bugun neler yaptin": "day_summary",
+              "gunun ozeti": "day_summary"}
 
 # Read-only L0 intents: (intent, core pattern on the normalized text, extra
 # words it may contain)

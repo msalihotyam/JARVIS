@@ -8,7 +8,7 @@ from jarvis.router_tr import Route, normalize, route
 
 _CORPUS = Path(__file__).parent / "fixtures" / "router_tr_corpus.jsonl"
 _L0_INTENTS = {"time.now", "date.today", "greet", "thanks", "close_window", "cancel",
-               "pause", "resume", "status", "new_topic"}
+               "pause", "resume", "status", "new_topic", "day_summary"}
 
 
 def _rows():
@@ -450,6 +450,56 @@ class VoiceControlTests(unittest.TestCase):
         for text in ("kapat", "tamam kapat", "pencereyi kapat"):
             with self.subTest(text=text):
                 self.assertEqual(route(text).intent, "close_window")
+
+
+class DaySummaryTests(unittest.TestCase):
+    """DAYASK1 (V2 AC9): "bugün ne yaptın" is the exact L0 intent day_summary."""
+
+    def assertNotDaySummary(self, texts):
+        for text in texts:
+            with self.subTest(text=text):
+                self.assertNotEqual(route(text).intent, "day_summary")
+
+    def test_bugun_hava_nasil_not_day_summary(self):
+        got = route("bugün hava nasıl")
+        self.assertEqual(got.lane, "L2")
+        self.assertNotDaySummary(("bugün hava nasıl", "bugün ne var", "bugün nasılsın",
+                                  "bugün ne yapalım", "bugün ne yapacaksın"))
+
+    def test_ne_yaptin_alone_not_day_summary(self):
+        self.assertNotDaySummary(("ne yaptın", "neler yaptın", "bugün", "özeti",
+                                  "dün ne yaptın", "bugün ne yaptın dosyayı aç",
+                                  "lütfen bugün ne yaptın", "bugün ne yaptın mı",
+                                  "günün özetini çıkar", "ne yaptın bugün", "bugun ne yaptınız",
+                                  "jarvis jarvis bugün ne yaptın"))
+
+    def test_son_durum_still_now_l2(self):
+        got = route("son durum")
+        self.assertEqual(got.lane, "L2")
+        self.assertNotIn(got.intent, ("status", "day_summary"))
+        self.assertEqual((route("durum").lane, route("durum").intent), ("L0", "status"))
+
+    def test_devam_edelim_still_proposal(self):
+        for text in ("devam edelim", "devam edelim mi"):
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertEqual((got.lane, got.reason), ("L2", "l2:proposal to act"))
+        self.assertEqual(route("iptal et").intent, "cancel")
+
+    def test_bugun_ne_yaptin_is_l0_day_summary(self):
+        for text in ("bugün ne yaptın", "bugün neler yaptın", "günün özeti",
+                     "Bugün ne yaptın?", "BUGÜN NELER YAPTIN", "bugun ne yaptin",
+                     "Günün özeti."):
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertEqual((got.lane, got.intent), ("L0", "day_summary"))
+
+    def test_jarvis_prefix_and_lutfen_suffix_stripped(self):
+        for text in ("Jarvis, bugün ne yaptın?", "bugün neler yaptın lütfen",
+                     "jarvis günün özeti lütfen"):
+            with self.subTest(text=text):
+                got = route(text)
+                self.assertEqual((got.lane, got.intent), ("L0", "day_summary"))
 
 
 if __name__ == "__main__":

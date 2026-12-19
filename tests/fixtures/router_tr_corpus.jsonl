@@ -455,3 +455,8 @@
 {"text": "konu değiştir", "lane": "L0", "intent": "new_topic"}
 {"text": "yeni konu", "lane": "L0", "intent": "new_topic"}
 {"text": "yeni konu aç", "lane": "L0", "intent": "new_topic"}
+{"text": "bugün ne yaptın", "lane": "L0", "intent": "day_summary"}
+{"text": "bugün neler yaptın", "lane": "L0", "intent": "day_summary"}
+{"text": "günün özeti", "lane": "L0", "intent": "day_summary"}
+{"text": "Jarvis, bugün ne yaptın lütfen?", "lane": "L0", "intent": "day_summary"}
+{"text": "ne yaptın", "lane": "L2", "intent": "task"}
