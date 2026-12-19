@@ -38,8 +38,12 @@ per-part budgets (attributes, prefixed attributes, elements, depth, distinct nam
 and openpyxl's later one are linear in the part. The macro decision reads the parsed
 [Content_Types].xml (attribute values and element text) and the part names, never raw bytes.
 xl/workbook.xml has one main-namespace sheets element under its workbook root, declaring at most
-MAX_SHEETS sheets, each with its relationship (unique non-empty Id) and part present. openpyxl
-then reads, read-only and without macros or external links, a stored zip rebuilt from the
+MAX_SHEETS sheets, each with its relationship (unique non-empty Id) and part present. Each sheet
+part is then walked once more (XLSXBOUND1): shared formulas stay inside the grid and, per part,
+within MAX_TOTAL_CHARS once copied into every cell they cover (too_large:formula); cell references
+strictly increase (not_xlsx:cell_order); a shared-string index lies below the count of
+xl/sharedStrings.xml (not_xlsx:sst_index); nothing nests in a cell's v or f (not_xlsx:cell).
+openpyxl then reads, read-only and without macros or external links, a stored zip rebuilt from the
 validated XML parts only. The book has the shape render_xlsx takes; formula cells keep
 their text; a cell type render_xlsx refuses and anything over the caps above is refused, never cut.
 Reasons: bad_input:data, not_xlsx:<check>, too_large:<cap>, macro, bad_input:<field>, load_failed.
@@ -117,6 +121,10 @@ _XML_NS = "http://www.w3.org/XML/1998/namespace"
 _XMLNS_NS = "http://www.w3.org/2000/xmlns/"
 _REL_ID = (_REL_NS, "id")
 _SHEETS = (_MAIN_NS, "sheets")
+_ROW, _V, _F = (_MAIN_NS, "row"), (_MAIN_NS, "v"), (_MAIN_NS, "f")
+_CELL_REF = re.compile("([A-Z]{1,3})([1-9][0-9]{0,6})")  # A1 reference; the digit limit keeps int() small
+_DIGITS = re.compile("[0-9]{1,9}")  # a shared-string index or count; longer ones are not trusted
+_SHARED_CELL_CHARS = MAX_TOTAL_CHARS // MAX_TOTAL_CELLS  # per cell a shared formula covers: "=" and the cell itself
 
 
 def _bad(field):
@@ -473,7 +481,7 @@ def _refuse_external(*_):
     raise _No("not_xlsx:dtd")
 
 
-def _gate(body, visit=None, text=None):
+def _gate(body, visit=None, text=None, close=None):
     """Parse one XML part with stdlib expat (K182) WITHOUT namespace expansion: no name is ever
     built from a namespace URI. Tag and attribute names stay the raw prefixed names and the gate
     resolves each prefix itself from the xmlns / xmlns:p attributes of the element and its
@@ -488,7 +496,8 @@ def _gate(body, visit=None, text=None):
     byte search (K239).
     visit(path, name, attrs) sees each element: path holds the resolved ancestor names, a name is
     (namespace or None, local), attrs maps (namespace, local) for a prefixed attribute and the
-    plain name for an unprefixed one. A text list collects every attribute value and all text."""
+    plain name for an unprefixed one. A text list collects every attribute value and all text.
+    close(path, name) sees each end tag, path again without the closed element."""
     parser = expat.ParserCreate()
     parser.ordered_attributes = True
     parser.StartDoctypeDeclHandler = _refuse_doctype
@@ -559,7 +568,9 @@ def _gate(body, visit=None, text=None):
         last[0] = parser.CurrentByteIndex
         for prefix in opened.pop():
             scope[prefix].pop()
-        path.pop()
+        name = path.pop()
+        if close is not None:
+            close(path, name)
 
     def chars(data):
         last[0] = parser.CurrentByteIndex
@@ -655,12 +666,116 @@ def _sheets(xml, records):
         raise _No("not_xlsx:workbook")
     if "xl/_rels/workbook.xml.rels" in xml:
         _gate(xml["xl/_rels/workbook.xml.rels"], relationship)
+    parts = []
     for attrs in found:
         rel = rels.get(attrs.get(_REL_ID)) or {}
         target = rel.get("Target", "")
         part = target[1:] if target.startswith("/") else "xl/" + target
         if not rel or rel.get("TargetMode") == "External" or part not in xml:
             raise _No("not_xlsx:sheet_target")
+        parts.append(part)
+    return parts
+
+
+def _coordinate(ref):
+    """(row, column) of an A1 cell reference, or None when ref is not one."""
+    match = _CELL_REF.fullmatch(ref)
+    if match is None:
+        return None
+    column = 0
+    for letter in match.group(1):
+        column = column * 26 + ord(letter) - 64
+    return int(match.group(2)), column
+
+
+def _shared_strings(xml):
+    """X3: how many shared strings openpyxl may index, None without xl/sharedStrings.xml: the
+    main-namespace si elements (openpyxl collects them at any depth), never more than a declared
+    uniqueCount or count."""
+    body = xml.get("xl/sharedStrings.xml")
+    if body is None:
+        return None
+    found, declared = [0], []
+
+    def visit(path, name, attrs):
+        if name == (_MAIN_NS, "si"):
+            found[0] += 1
+        elif not path:
+            declared.extend(int(attrs[key]) for key in ("uniqueCount", "count")
+                            if _DIGITS.fullmatch(attrs.get(key, "")))
+
+    _gate(body, visit)
+    return min([found[0], *declared])
+
+
+def _cells(body, strings):
+    """X1-X3 over one worksheet part, before openpyxl reads it. openpyxl takes every child of a
+    main-namespace row as a cell and the v and f children of a cell by name; no element may sit
+    inside such a v or f. X2: the r of a cell is an A1 reference and the references strictly
+    increase in document order (row, then column), so none repeats or goes back; a cell without
+    r is not checked. X3: the v of a t="s" cell is a decimal index below the shared-string count;
+    with no shared-strings part none is. X1: openpyxl copies the master text of a shared formula
+    into every cell naming its si, wherever that cell is. So a shared f sits in a cell with r and
+    has an si; the first f of an si is its master and has a ref inside the grid; every later one
+    has no ref and no text and its cell lies inside the master's ref. Over the masters of the
+    part, cells in ref times (text length + _SHARED_CELL_CHARS) stays within MAX_TOTAL_CHARS."""
+    buf, cells, masters = [], {}, {}
+    state = {"last": (0, 0), "open": None, "total": 0}
+
+    def visit(path, name, attrs):
+        if state["open"] is not None:
+            raise _No("not_xlsx:cell")  # openpyxl would read only the text before it
+        del buf[:]  # only the text of the v or f now open is kept
+        if path and path[-1] == _ROW:
+            at = attrs.get("r")
+            if at is not None:
+                at = _coordinate(at)
+                if at is None or at <= state["last"]:
+                    raise _No("not_xlsx:cell_order")
+                state["last"] = at
+            cells[len(path)] = at, attrs.get("t")
+        elif len(path) >= 2 and path[-2] == _ROW and name in (_V, _F):
+            at, kind = cells[len(path) - 1]
+            state["open"] = name, kind, None
+            if name == _F and attrs.get("t") == "shared":
+                state["open"] = name, kind, _shared(attrs, at, masters)
+
+    def close(path, name):
+        if state["open"] is None or len(path) < 2 or path[-2] != _ROW:
+            return
+        _, kind, box = state["open"]
+        state["open"], value = None, "".join(buf)
+        if name == _V and kind == "s":
+            if strings is None or not _DIGITS.fullmatch(value) or int(value) >= strings:
+                raise _No("not_xlsx:sst_index")
+        elif box == "use":
+            if value:
+                raise _No("too_large:formula")  # openpyxl would take it as a new master
+        elif box is not None:
+            state["total"] += (box[2] - box[0] + 1) * (box[3] - box[1] + 1) * (len(value) + _SHARED_CELL_CHARS)
+            if state["total"] > MAX_TOTAL_CHARS:
+                raise _No("too_large:formula")
+
+    _gate(body, visit, buf, close)
+
+
+def _shared(attrs, at, masters):
+    """X1 for one shared f in the cell at: the master's ref box (row, col, row, col), or "use"."""
+    si, ref = attrs.get("si"), attrs.get("ref")
+    if at is None or si is None:
+        raise _No("too_large:formula")  # openpyxl would place it at no known cell
+    if ref is None:
+        box = masters.get(si)
+        if box is None or not (box[0] <= at[0] <= box[2] and box[1] <= at[1] <= box[3]):
+            raise _No("too_large:formula")
+        return "use"
+    first, colon, end = ref.partition(":")
+    first, end = _coordinate(first), _coordinate(end if colon else first)
+    if si in masters or first is None or end is None or first[0] > end[0] or first[1] > end[1] \
+            or end[0] > MAX_ROWS or end[1] > MAX_CELLS_PER_ROW:
+        raise _No("too_large:formula")  # a second master, or a ref off the grid
+    masters[si] = box = (*first, *end)
+    return box
 
 
 def validate_zip(raw):
@@ -681,7 +796,10 @@ def validate_zip(raw):
             if len(body) > MAX_PART:
                 raise _No("too_large:part")
             _gate(body)
-        _sheets(xml, _content_types(xml, manifest))
+        parts = _sheets(xml, _content_types(xml, manifest))
+        strings = _shared_strings(xml)
+        for part in parts:
+            _cells(xml[part], strings)
         return manifest
     except _No as no:
         return Refused(no.args[0])

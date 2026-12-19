@@ -1158,5 +1158,98 @@ class NarrowedReadTests(unittest.TestCase):  # XLSXLOAD2R: the cost-amplificatio
                                '</sheets>'), "not_xlsx:workbook")
 
 
+def grid(*rows, strings=None):
+    """An archive whose sheet1 holds these rows (each a row's inner XML); strings is the si count
+    of an added xl/sharedStrings.xml, or a ready sharedStrings body."""
+    sheet = '<worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>' % (
+        MAIN_NS, "".join('<row r="%d">%s</row>' % (i, row) for i, row in enumerate(rows, 1)))
+    changes = {"xl/worksheets/sheet1.xml": sheet}
+    if type(strings) is int:
+        strings = '<sst xmlns="%s">%s</sst>' % (MAIN_NS, "<si><t>s</t></si>" * strings)
+    if strings is not None:
+        changes["xl/sharedStrings.xml"] = strings
+    return xlsx_bytes(changes)
+
+
+def shared(cell, si="0", ref=None, text=""):
+    attrs = ' si="%s"' % si if si is not None else ""
+    attrs += ' ref="%s"' % ref if ref is not None else ""
+    return '<c r="%s"><f t="shared"%s>%s</f></c>' % (cell, attrs, text)
+
+
+class BoundTests(unittest.TestCase):  # XLSXBOUND1: X1-X3 in our own pass, before openpyxl
+    def refused(self, raw, reason):
+        self.assertEqual(studio_xlsx.validate_zip(raw), Refused(reason))
+
+    def passes(self, raw):
+        self.assertIsInstance(studio_xlsx.validate_zip(raw), dict)
+
+    def test_shared_formula_large_range_refused(self):
+        raw = grid(shared("A1", ref="A1:GR10000", text="B1+" * 10))  # a 30-character formula
+        with mock.patch.object(studio_xlsx.studio_deps, "require") as require:
+            self.assertEqual(studio_xlsx.load_xlsx(raw), Refused("too_large:formula"))
+        require.assert_not_called()
+
+    def test_shared_formula_small_range_passes_the_gate(self):
+        self.passes(grid(shared("A1", ref="A1:A3", text="B1+1"), shared("A2"), shared("A3")))
+        rows = studio_xlsx.MAX_TOTAL_CHARS // (4 + studio_xlsx._SHARED_CELL_CHARS) // 200  # 200 columns: A-GR
+        self.passes(grid(shared("A1", ref="A1:GR%d" % rows, text="B1+1")))
+        self.refused(grid(shared("A1", ref="A1:GR%d" % (rows + 1), text="B1+1")), "too_large:formula")
+        self.refused(grid(shared("A1", ref="A1:GR%d" % rows, text="B1+1"),  # the bound is per part, over masters
+                          shared("A2", si="1", ref="A2:A100", text="B1+1")), "too_large:formula")
+
+    def test_shared_formula_bad_ref_or_orphan_si_refused(self):
+        master = shared("A1", ref="A1:A3", text="B1")
+        cases = {"malformed": [shared("A1", ref="A1:")], "lower case": [shared("A1", ref="a1:a3")],
+                 "row zero": [shared("A1", ref="A0:A3")], "reversed": [shared("A1", ref="B3:A1")],
+                 "past the rows": [shared("A1", ref="A1:A10001")], "past the columns": [shared("A1", ref="A1:GS1")],
+                 "orphan si": [shared("A1", si="1")], "si twice": [master, shared("A2", ref="A2:A3", text="B2")],
+                 "no si": [master.replace(' si="0"', "")], "use with text": [master, shared("A2", text="C9")],
+                 "use with space": [master, shared("A2", text=" ")], "use outside ref": [master, shared("B1")],
+                 "use without r": [master, '<c><f t="shared" si="0"/></c>']}
+        for name, cells in cases.items():
+            with self.subTest(case=name):
+                self.refused(grid("".join(cells)), "too_large:formula")
+        self.passes(grid(shared("B2", ref="B2")))  # a one-cell ref
+
+    def test_duplicate_cell_coordinate_refused(self):
+        self.refused(grid('<c r="A1"/><c r="A1"/>'), "not_xlsx:cell_order")
+        self.refused(grid('<c r="A1"/>', '<c r="A1"/>'), "not_xlsx:cell_order")
+        for r in ("a1", "A01", "A", "1", "AAAA1", "A1 ", "A12345678"):
+            with self.subTest(r=r):
+                self.refused(grid('<c r="%s"/>' % r), "not_xlsx:cell_order")
+
+    def test_cell_coordinate_backwards_refused(self):
+        self.refused(grid('<c r="B1"/><c r="A1"/>'), "not_xlsx:cell_order")
+        self.refused(grid('<c r="A2"/>', '<c r="Z1"/>'), "not_xlsx:cell_order")
+        self.passes(grid('<c r="A1"/><c/><c r="C1"/>', '<c r="A2"/>'))  # a cell without r is not checked
+
+    def test_sst_index_negative_or_out_of_range_refused(self):
+        for v in ("-1", "2", "1e3", "", " 1", "1234567890"):
+            with self.subTest(v=v):
+                self.refused(grid('<c r="A1" t="s"><v>%s</v></c>' % v, strings=2), "not_xlsx:sst_index")
+        cell = '<c r="A1" t="s"><v>1</v></c>'
+        self.passes(grid(cell, strings=2))
+        for root in ('<sst xmlns="%s" count="1">', '<sst xmlns="%s" uniqueCount="1" count="9">'):
+            with self.subTest(root=root):
+                body = (root % MAIN_NS) + "<si><t>a</t></si>" * 2 + "</sst>"
+                self.refused(grid(cell, strings=body), "not_xlsx:sst_index")
+        body = '<sst xmlns="%s" count="x9">%s</sst>' % (MAIN_NS, "<si><t>a</t></si>" * 2)  # not a count: si decide
+        self.passes(grid(cell, strings=body))
+        self.refused(grid('<c r="A1" t="s"><v>0<x/>5</v></c>', strings=2), "not_xlsx:cell")
+        self.refused(grid('<c r="A1"><f>1<x/>+2</f></c>'), "not_xlsx:cell")
+
+    def test_sst_index_without_shared_strings_part_refused(self):
+        self.refused(grid('<c r="A1" t="s"><v>0</v></c>'), "not_xlsx:sst_index")
+
+    def test_existing_valid_workbooks_still_pass(self):
+        self.passes(xlsx_bytes())
+        self.passes(xlsx_bytes(sheets=3))
+        self.passes(grid('<c r="A1" t="s"><v>0</v></c><c r="B1"><f>SUM(C1:C9)</f><v>3</v></c>'
+                         '<c r="C1" t="str"><f t="array" ref="C1:C2">A1</f><v>x</v></c><c t="n"><v>-1e3</v></c>',
+                         '<c r="A2" t="inlineStr"><is><t>a</t></is></c>' + shared("B2", ref="B2:C3", text="A1*2")
+                         + shared("C2"), shared("B3") + shared("C3"), strings=1))
+
+
 if __name__ == "__main__":
     unittest.main()
