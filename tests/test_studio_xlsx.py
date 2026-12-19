@@ -1158,16 +1158,25 @@ class NarrowedReadTests(unittest.TestCase):  # XLSXLOAD2R: the cost-amplificatio
                                '</sheets>'), "not_xlsx:workbook")
 
 
-def grid(*rows, strings=None):
+SST_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+
+
+def sheet_data(rows):
+    return {"xl/worksheets/sheet1.xml": '<worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>' % (MAIN_NS, rows)}
+
+
+def grid(*rows, strings=None, more=None):
     """An archive whose sheet1 holds these rows (each a row's inner XML); strings is the si count
-    of an added xl/sharedStrings.xml, or a ready sharedStrings body."""
-    sheet = '<worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>' % (
-        MAIN_NS, "".join('<row r="%d">%s</row>' % (i, row) for i, row in enumerate(rows, 1)))
-    changes = {"xl/worksheets/sheet1.xml": sheet}
+    of an added xl/sharedStrings.xml (with its content-type override), or a ready sharedStrings
+    body; more is a dict of parts set last."""
+    changes = sheet_data("".join('<row r="%d">%s</row>' % (i, row) for i, row in enumerate(rows, 1)))
     if type(strings) is int:
         strings = '<sst xmlns="%s">%s</sst>' % (MAIN_NS, "<si><t>s</t></si>" * strings)
     if strings is not None:
         changes["xl/sharedStrings.xml"] = strings
+        changes["[Content_Types].xml"] = content_types(
+            '<Override PartName="/xl/sharedStrings.xml" ContentType="%s"/>' % SST_TYPE)
+    changes.update(more or {})
     return xlsx_bytes(changes)
 
 
@@ -1192,11 +1201,12 @@ class BoundTests(unittest.TestCase):  # XLSXBOUND1: X1-X3 in our own pass, befor
 
     def test_shared_formula_small_range_passes_the_gate(self):
         self.passes(grid(shared("A1", ref="A1:A3", text="B1+1"), shared("A2"), shared("A3")))
-        rows = studio_xlsx.MAX_TOTAL_CHARS // (4 + studio_xlsx._SHARED_CELL_CHARS) // 200  # 200 columns: A-GR
+        # "B1+1": 4 chars, two digit runs (4 more each), one letter run (1 more), the per-cell overhead
+        rows = studio_xlsx.MAX_TOTAL_CHARS // (4 + 4 * 2 + 1 + studio_xlsx._SHARED_CELL_CHARS) // 200  # 200 columns: A-GR
         self.passes(grid(shared("A1", ref="A1:GR%d" % rows, text="B1+1")))
         self.refused(grid(shared("A1", ref="A1:GR%d" % (rows + 1), text="B1+1")), "too_large:formula")
         self.refused(grid(shared("A1", ref="A1:GR%d" % rows, text="B1+1"),  # the bound is per part, over masters
-                          shared("A2", si="1", ref="A2:A100", text="B1+1")), "too_large:formula")
+                          shared("A2", si="1", ref="A2:A1000", text="B1+1")), "too_large:formula")
 
     def test_shared_formula_bad_ref_or_orphan_si_refused(self):
         master = shared("A1", ref="A1:A3", text="B1")
@@ -1205,12 +1215,74 @@ class BoundTests(unittest.TestCase):  # XLSXBOUND1: X1-X3 in our own pass, befor
                  "past the rows": [shared("A1", ref="A1:A10001")], "past the columns": [shared("A1", ref="A1:GS1")],
                  "orphan si": [shared("A1", si="1")], "si twice": [master, shared("A2", ref="A2:A3", text="B2")],
                  "no si": [master.replace(' si="0"', "")], "use with text": [master, shared("A2", text="C9")],
-                 "use with space": [master, shared("A2", text=" ")], "use outside ref": [master, shared("B1")],
-                 "use without r": [master, '<c><f t="shared" si="0"/></c>']}
-        for name, cells in cases.items():
+                 "use with space": [master, shared("A2", text=" ")], "use outside ref": [master + shared("B1")],
+                 "use without r": [master + '<c><f t="shared" si="0"/></c>']}
+        for name, rows in cases.items():  # each item is one row
             with self.subTest(case=name):
-                self.refused(grid("".join(cells)), "too_large:formula")
-        self.passes(grid(shared("B2", ref="B2")))  # a one-cell ref
+                self.refused(grid(*rows), "too_large:formula")
+        self.passes(grid("", shared("B2", ref="B2", text="1")))  # a one-cell ref
+
+    def test_shared_master_outside_ref_refused(self):
+        for cell in (shared("A1", ref="A2:GR2", text="B1"), shared("C1", ref="A1:B1", text="B1"),
+                     shared("A1", ref="B1:C1", text="B1"), '<c><f t="shared" ref="A1:A3" si="0">1</f></c>'):
+            with self.subTest(cell=cell):
+                self.refused(grid(cell), "too_large:formula")
+        self.passes(grid(shared("B1", ref="A1:C1", text="B1")))  # inside, though not at a corner
+
+    def test_shared_translated_growth_charged(self):
+        refs = "A1+" * 30 + "A1"  # 31 relative refs, each can grow by 4 row digits and 1 column letter per copy
+        quoted = '"%s"' % ("x" * (len(refs) - 2))  # the same length with nothing to translate
+        self.refused(grid(shared("A1", ref="A1:A10000", text=refs)), "too_large:formula")
+        self.passes(grid(shared("A1", ref="A1:A10000", text=quoted)))
+        self.passes(grid(shared("A1", ref="A1:A10000", text="A1+A1")))
+        # the worst copy in a MAX_ROWS x MAX_CELLS_PER_ROW grid (master A1, cell GR10000) fits the charge
+        for text, worst in (("A1", "GR10000"), ("A1:B2", "GR10000:GS10001"), ("Z99", "HQ10098"), ("1:1", "10000:10000")):
+            with self.subTest(text=text):
+                self.assertGreaterEqual(studio_xlsx._shared_charge(text) - studio_xlsx._SHARED_CELL_CHARS, len(worst))
+
+    def test_sst_part_from_content_types_override(self):
+        decoy = '<sst xmlns="%s" count="99">%s</sst>' % (MAIN_NS, "<si><t>a</t></si>" * 99)
+        real = '<sst xmlns="%s"><si><t>a</t></si></sst>' % MAIN_NS
+        ct = content_types('<Override PartName="/xl/strs.xml" ContentType="%s"/>'  # openpyxl takes the first
+                           '<Override PartName="/xl/sharedStrings.xml" ContentType="%s"/>' % (SST_TYPE, SST_TYPE))
+        more = {"[Content_Types].xml": ct, "xl/strs.xml": real}
+        cell = '<c r="A1" t="s"><v>%d</v></c>'
+        self.refused(grid(cell % 1, strings=decoy, more=more), "not_xlsx:sst_index")
+        self.passes(grid(cell % 0, strings=decoy, more=more))
+        self.refused(grid(cell % 0, more={"xl/sharedStrings.xml": decoy}), "not_xlsx:sst_index")  # no override
+
+    def test_sst_cell_without_v_refused(self):
+        for cell in ('<c r="A1" t="s"/>', '<c r="A1" t="s"><f>1</f></c>', '<c r="A1" t="s"><is><v>0</v></is></c>'):
+            with self.subTest(cell=cell):
+                self.refused(grid(cell, strings=1), "not_xlsx:sst_index")
+        self.refused(grid('<c r="A1" t="s"/>'), "not_xlsx:sst_index")
+
+    def test_cell_order_per_physical_row(self):
+        self.refused(grid('<c r="B1"/><c r="A2"/>'), "not_xlsx:cell_order")  # one row, column goes back
+        self.refused(grid('<c r="A1"/>', '<c r="B1"/>'), "not_xlsx:cell_order")  # row 1 in two rows
+        self.refused(xlsx_bytes(sheet_data('<row><c r="A1"/></row><row><c r="B1"/></row>')), "not_xlsx:cell_order")
+        self.refused(xlsx_bytes(sheet_data('<row><c r="A1"/><c r="B2"/></row>')), "not_xlsx:cell_order")
+        self.passes(xlsx_bytes(sheet_data('<row><c r="A1"/></row><row><c r="A2"/><c r="B2"/></row><row r="5"/>')))
+        for rows in ('<row r="0"/>', '<row r="01"/>', '<row r="x"/>', '<row r="12345678"/>',
+                     '<row r="2"/><row r="2"/>', '<row r="3"/><row r="2"/>', '<row r="2"/><row><c r="A1"/></row>'):
+            with self.subTest(rows=rows):
+                self.refused(xlsx_bytes(sheet_data(rows)), "not_xlsx:cell_order")
+        self.refused(xlsx_bytes(sheet_data('<row><row r="1"/></row>')), "not_xlsx:cell")
+
+    def test_sst_index_leading_zeros_ok(self):
+        for v in ("0000000000", "01", "0001", "0" * 5000 + "1"):
+            with self.subTest(v=v[-12:]):
+                self.passes(grid('<c r="A1" t="s"><v>%s</v></c>' % v, strings=2))
+        self.refused(grid('<c r="A1" t="s"><v>%s</v></c>' % ("0" * 5000 + "2"), strings=2), "not_xlsx:sst_index")
+        body = '<sst xmlns="%s" count="001">%s</sst>' % (MAIN_NS, "<si><t>a</t></si>" * 2)  # a count of 1
+        self.passes(grid('<c r="A1" t="s"><v>0</v></c>', strings=body))
+        self.refused(grid('<c r="A1" t="s"><v>1</v></c>', strings=body), "not_xlsx:sst_index")
+
+    def test_empty_master_and_second_f_refused(self):
+        self.refused(grid(shared("A1", ref="A1:A3")), "too_large:formula")
+        self.refused(grid('<c r="A1"><f>1</f><f>2</f></c>'), "not_xlsx:cell")
+        self.refused(grid('<c r="A1"><f>1</f><f t="shared" ref="A1:A3" si="0">B1</f></c>'), "not_xlsx:cell")
+        self.passes(grid('<c r="A1"><f>1</f><v>1</v></c>'))
 
     def test_duplicate_cell_coordinate_refused(self):
         self.refused(grid('<c r="A1"/><c r="A1"/>'), "not_xlsx:cell_order")
