@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_voice_cmd.ActionTests": 0.1,
+  "tests.test_voice_cmd.NegativeTests": 0.1
+ }
+}

@@ -261,6 +261,8 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return module == "dataclasses"
     if file_name == "dictate3.py":  # DICTATE3A gap-only: the frozen Refused record only, no Qt, no port
         return module == "dataclasses" and names == {"dataclass"}
+    if file_name == "voice_cmd.py":  # VOICECMD2 pure dispatcher: the frozen action records only, no Qt, no port
+        return module == "dataclasses" and names == {"dataclass"}
     if file_name == "speak_player.py":  # FACEPLAY1 gap-only: the frozen Refused record only, no Qt, no port
         return module == "dataclasses" and names == {"dataclass"}
     if file_name == "speak_out_qt.py" and (module, names) in (SPEAK_OUT_QT_LAZY, SPEAK_OUT_QT_CORE, SPEAK_OUT_QT_TIMER):

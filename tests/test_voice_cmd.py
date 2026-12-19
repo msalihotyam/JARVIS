@@ -1,0 +1,101 @@
+"""VOICECMD2: the pure voice-command dispatcher (negatives first)."""
+
+import ast
+import unittest
+from pathlib import Path
+from types import MappingProxyType
+
+from jarvis.face import voice_cmd as vc
+from jarvis.router_tr import Route, route
+
+SRC = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "voice_cmd.py"
+
+
+def _view(*jobs, topic=None):
+    return MappingProxyType({"jobs": tuple(jobs), "topic": topic})
+
+
+def _l0(intent):
+    return Route("L0", intent, 0.95, "l0:" + intent)
+
+
+class NegativeTests(unittest.TestCase):
+    def test_non_l0_returns_none(self):
+        view = _view(("j1", "Rapor", "running", True))
+        for text in ("merhaba nasılsın", "bugün hava nasıl", "kapat"):
+            self.assertIsNone(vc.decide(route(text), view), text)  # kapat: close_window stays chat today
+        self.assertIsNone(vc.decide(Route("L2", "cancel", 0.95, "x"), view))
+        self.assertIsNone(vc.decide(_l0("unknown_intent"), view))
+        self.assertIsNone(vc.decide(None, view))
+
+    def test_devam_edelim_is_not_resume(self):
+        r = route("devam edelim")
+        self.assertNotEqual(r.lane, "L0")  # VOICECMD1 pin: a proposal, never an L0 resume
+        self.assertIsNone(vc.decide(r, _view()))
+
+    def test_cancel_zero_jobs_asks(self):
+        self.assertEqual(vc.decide(route("iptal"), _view()), vc.ASK_CANCEL)
+        self.assertEqual(vc.decide(route("iptal"), _view(("j1", "Rapor", "done", True))), vc.ASK_CANCEL)
+        self.assertEqual(vc.decide(route("iptal"), MappingProxyType({})), vc.ASK_CANCEL)
+        self.assertEqual(vc.decide(route("iptal"), _view(("c1", "Konveyör", "running", False))), vc.ASK_CANCEL)
+
+    def test_cancel_two_jobs_asks(self):
+        action = vc.decide(route("durdur"), _view(("j1", "Gizli rapor", "running", True), ("j2", "Özel iş", "running", True)))
+        self.assertEqual(action, vc.ASK_CANCEL)
+        self.assertNotIn("Gizli", action.text)
+        self.assertNotIn("j1", action.text)
+
+    def test_cancel_skips_unknown_outcome_and_stop_failed(self):
+        only_bad = _view(("j1", "A", "unknown_outcome", True), ("j2", "B", "stop_failed", True))
+        self.assertEqual(vc.decide(route("iptal"), only_bad), vc.ASK_CANCEL)
+        mixed = _view(("j1", "A", "unknown_outcome", True), ("j2", "B", "stop_failed", True), ("j3", "C", "running", True))
+        self.assertEqual(vc.decide(route("iptal"), mixed), vc.StopJob("j3"))
+
+    def test_resume_needs_confirm(self):
+        for text in ("devam et", "devam"):
+            action = vc.decide(route(text), _view(("j1", "A", "unknown_outcome", True)))
+            self.assertEqual(action, vc.Confirm(vc.ConveyorControl("resume")), text)
+            self.assertIsNot(type(action), vc.ConveyorControl)
+
+
+class ActionTests(unittest.TestCase):
+    def test_status_touches_nothing(self):
+        rows = (("j1", "Gizli rapor", "running", True), ("j2", "B", "done", True), ("j3", "C", "done", True))
+        view = _view(*rows)
+        action = vc.decide(route("durum"), view)
+        self.assertEqual(action, vc.StatusText("3 iş: 1 sürüyor, 2 bitti."))
+        self.assertNotIn("Gizli", action.text)
+        self.assertEqual(view["jobs"], rows)
+        self.assertEqual(vc.decide(route("durum"), _view()), vc.StatusText("Kayıtlı iş yok."))
+
+    def test_cancel_single_stoppable_targets_it(self):
+        view = _view(("j1", "A", "done", True), ("j2", "B", "running", True), ("bad",), ["j4", "D", "running", True],
+                     ("j5", "E", "running", 1), ("c1", "Konveyör", "running", False))
+        self.assertEqual(vc.decide(route("iptal et"), view), vc.StopJob("j2"))
+
+    def test_pause_maps_conveyor_pause(self):
+        for text in ("duraklat", "beklet"):
+            self.assertEqual(vc.decide(route(text), _view()), vc.ConveyorControl("pause"), text)
+        self.assertIs(vc.CONTROL, vc.ConveyorControl)
+
+    def test_new_topic_maps_topic_open(self):
+        self.assertEqual(vc.decide(route("yeni konu"), _view(topic="  Bütçe  ")), vc.TopicOpen("Bütçe"))
+        for topic in (None, "", "   ", 7):
+            self.assertEqual(vc.decide(route("konu degistir"), _view(topic=topic)), vc.ASK_TOPIC, repr(topic))
+
+    def test_day_summary_maps_summary(self):
+        self.assertEqual(vc.decide(_l0("day_summary"), _view(("j1", "A", "done", True))), vc.DaySummary())
+
+    def test_module_imports_no_io(self):
+        mods = set()
+        for node in ast.walk(ast.parse(SRC.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                mods |= {a.name for a in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                mods.add(node.module or "")
+        self.assertEqual(mods, {"dataclasses"})
+        self.assertFalse(any(n in SRC.read_text(encoding="utf-8") for n in ("open(", "__import__", "importlib")))
+
+
+if __name__ == "__main__":
+    unittest.main()
