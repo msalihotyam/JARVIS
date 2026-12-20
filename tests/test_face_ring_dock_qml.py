@@ -16,7 +16,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
 from PySide6.QtCore import Property, Q_ARG, QMetaObject, QObject, QPointF, Qt, QUrl, Signal, Slot  # noqa: E402
-from PySide6.QtCore import qInstallMessageHandler, QtMsgType  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QDeadlineTimer, QEvent, qInstallMessageHandler, QtMsgType  # noqa: E402
 from PySide6.QtGui import QColor, QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
@@ -195,6 +195,23 @@ def near(px: QColor, c: QColor, tol: int = 3) -> bool:
     return max(abs(px.red() - c.red()), abs(px.green() - c.green()), abs(px.blue() - c.blue())) <= tol
 
 
+def pump() -> None:
+    """Deliver posted events and deferred deletes now; no wall-clock wait."""
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def wait_for(condition) -> bool:
+    """Pump until `condition()` holds, 5 s upper bound (as tests/test_face_astra1e_qml.py; no QTest.qWaitFor)."""
+    deadline = QDeadlineTimer(5000)
+    while not condition():
+        if deadline.hasExpired():
+            return False
+        pump()
+        QTest.qWait(10)
+    return True
+
+
 class Rig(unittest.TestCase):
     def setUp(self) -> None:
         self.opened: list = []
@@ -205,7 +222,7 @@ class Rig(unittest.TestCase):
             win.close()
             win.deleteLater()
             engine.deleteLater()
-        QTest.qWait(1)
+        pump()
         self.assertEqual(_MESSAGES, [], "QML warnings")
 
     def open(self, cls=FakeFace, reduced: bool = False, **values):
@@ -218,8 +235,10 @@ class Rig(unittest.TestCase):
         win = comp.create()
         if win is None:
             raise AssertionError(comp.errorString())
+        frames: list = []
+        win.frameSwapped.connect(lambda: frames.append(1))
         QTest.qWaitForWindowExposed(win)
-        QTest.qWait(50)
+        self.assertTrue(wait_for(lambda: frames), "first frame")  # the scene rendered once (was a 50 ms sleep)
         self.opened.append((face, engine, win))
         self.face, self.win = face, win
         return win
@@ -238,7 +257,7 @@ class Rig(unittest.TestCase):
 
     def click(self, x: float, y: float) -> None:
         QTest.mouseClick(self.win, Qt.LeftButton, Qt.NoModifier, QPointF(x, y).toPoint())
-        QTest.qWait(10)
+        pump()
 
     def hover(self, name: str | None = None) -> None:
         """Move the mouse onto the middle of item `name`, or onto the empty top-left corner."""
@@ -247,14 +266,14 @@ class Rig(unittest.TestCase):
             x, y, w, h = rect(self.win, self.item(name))
             x, y = x + w / 2, y + h / 2
         QTest.mouseMove(self.win, QPointF(x, y).toPoint())
-        QTest.qWait(20)
+        pump()
 
     def show_strip(self, minutes: float = 3):
         """What RingWindow does when a reply lands in the ring state (FACECILA7)."""
         dock = self.item("dock")
         dock.setProperty("answerMinutes", minutes)
         dock.setProperty("answerShown", True)
-        QTest.qWait(30)
+        wait_for(lambda: self.item("answerStrip") is not None)
         return dock
 
 
@@ -292,7 +311,8 @@ class LayoutTests(Rig):
                                   ("understood", "a", None)):
             with self.subTest(state=state):
                 self.face.set(composer=composer(state, text))
-                QTest.qWait(30)
+                wait_for(lambda: dock.property("dictating")
+                         and mood in (None, self.item("dockRing").property("mood")))
                 self.assertTrue(dock.property("dictating"))
                 if mood:
                     self.assertEqual(self.item("dockRing").property("mood"), mood)
@@ -323,17 +343,17 @@ class PresenceTests(Rig):
         self.open()
         self.assertIsNone(self.item("dockComposer"))
         self.face.set(composer=composer("listening"))
-        QTest.qWait(30)
+        wait_for(lambda: self.item("dockComposer") is not None)
         self.assertIsNotNone(self.item("dockComposer"))
         self.face.set(composer=composer())
-        QTest.qWait(30)
+        wait_for(lambda: self.item("dockComposer") is None)
         self.assertIsNone(self.item("dockComposer"))
 
     def test_talk_available_never_adds_a_button(self) -> None:
         self.open(talkAvailable=False)
         self.assertIsNone(self.item("ringMic"))
         self.face.set(talkAvailable=True)
-        QTest.qWait(30)
+        pump()  # bindings follow the notify signal synchronously; nothing to wait for
         self.assertIsNone(self.item("ringMic"))   # ASTRAFIX6: talk lives on the disc
         self.assertIsNotNone(self.item("dockRing"))
 
@@ -355,12 +375,13 @@ class PresenceTests(Rig):
         for value, shown in ((composer("typing", "a"), False), (composer("listening"), False),
                              (composer("empty", "a"), False), (composer(), True), (composer("typing", ""), True)):
             self.face.set(composer=value)
-            QTest.qWait(30)
+            wait_for(lambda: (self.item("answerStrip") is not None) == shown
+                     and (self.item("dockComposer") is not None) != shown)
             with self.subTest(state=value["state"], text=value["text"]):
                 self.assertEqual(self.item("answerStrip") is not None, shown)
                 self.assertEqual(self.item("dockComposer") is not None, not shown)
         dock.setProperty("answerShown", False)
-        QTest.qWait(30)
+        wait_for(lambda: self.item("answerStrip") is None)
         self.assertIsNone(self.item("answerStrip"))
         self.assertEqual(self.face.calls, [])
 
@@ -375,6 +396,7 @@ class InputTests(Rig):
         self.assertEqual(self.win.property("opened"), 0)
         x, y, w, h = rect(self.win, self.item("answerOpen"))
         self.click(x + w / 2, y + h / 2)
+        wait_for(lambda: self.win.property("opened") == 1)
         self.assertEqual(self.win.property("opened"), 1)
         self.assertEqual(self.face.calls, [])
 
@@ -384,8 +406,10 @@ class InputTests(Rig):
         self.show_strip()
         button = self.item("answerOpen")
         self.hover("answerOpen")
+        wait_for(lambda: button.property("color") == colour("color_surface2"))
         self.assertEqual(button.property("color"), colour("color_surface2"))
         self.hover()
+        wait_for(lambda: button.property("color").alpha() == 0)
         self.assertEqual(button.property("color").alpha(), 0)
         self.assertEqual((self.face.calls, self.win.property("opened")), ([], 0))
 
@@ -393,9 +417,9 @@ class InputTests(Rig):
         self.open()
         for name, values in SCENES.items():
             self.face.set(**{"composer": composer(), "talkAvailable": True, **values})
-            QTest.qWait(20)
+            pump()  # each scene only has to build and drop without a warning or a call
         self.face.set(composer=composer(), talkAvailable=True)
-        QTest.qWait(20)
+        wait_for(lambda: self.item("dockComposer") is None)
         dock = self.item("dock")
         self.assertEqual(dock.acceptedMouseButtons(), Qt.NoButton)
         self.assertIsNone(dock.childAt(10, 10))
@@ -426,8 +450,8 @@ class ColourTests(Rig):
         ring = rect(self.win, self.item("dockRing"))
         self.assertEqual(self.accent_outside([ring]), [])
         self.face.set(composer=composer("listening"))
-        QTest.qWait(50)
-        comp = rect(self.win, self.item("dockComposer"))
+        wait_for(lambda: self.item("dockComposer") is not None)
+        comp =rect(self.win, self.item("dockComposer"))
         self.assertEqual(self.accent_outside([ring, comp]), [])
 
 
