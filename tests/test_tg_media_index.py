@@ -6,6 +6,7 @@ import re
 import struct
 import threading
 import unittest
+import warnings
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -138,7 +139,7 @@ class IndexTest(Base):
         adversarial.each(self, adversarial.HOSTILE_PATH_PARTS, lambda name: self.assertIsNone(w._index(path, name, 9)))
         adversarial.each(self, [None, 5, b"x.png", ""], lambda name: self.assertIsNone(w._index(path, name, 9)))
         for r in self.ix.for_entry("in:pc:tg.9"):  # every stored name is a plain file name
-            self.assertFalse(set("/\:") & set(r.name), r.name)
+            self.assertFalse(set(r"/\:") & set(r.name), r.name)
 
     def test_stored_path_never_appears(self):  # negative 4
         e = self.run_one(tmw.photo(1, size=len(PNG)), attach=self.ix)
@@ -269,6 +270,13 @@ class WiringTest(unittest.TestCase):
         self.assertIn("transcriber, halt, attach, jobs,\n                      phone_approve_on=phone_approve_on)",
                       wire_src)  # build -> _build
         self.assertIsNone(inspect.signature(work.Worker).parameters["attach"].default)
+
+
+class ImportTest(unittest.TestCase):
+    def test_module_imports_without_syntax_warning(self):  # TESTWARN1: no invalid escape sequence
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(Path(__file__).read_text(encoding="utf-8"), __file__, "exec")
 
 
 if __name__ == "__main__":
