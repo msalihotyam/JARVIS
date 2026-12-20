@@ -6,9 +6,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QFont
-from PySide6.QtTest import QTest
-
 from tests import qml_contract
+from tests.helpers import CHECK_FLOOR_MS, wait_until
 from tests import test_face_full_layout as full  # module alias: its TestCase is not collected twice
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
@@ -48,9 +47,9 @@ class Cila1Tests(unittest.TestCase):
         return self.left(item) + item.width()
 
     def axis(self, win, width: float) -> None:
-        QTest.qWait(50)
         view = self.find(win, "readingView")
         composer = self.find(win, "footer").childItems()[0]
+        wait_until(lambda: (view.property("column"), composer.width()) == (width, width), CHECK_FLOOR_MS)
         self.assertEqual((width, width), (view.property("column"), composer.width()))
         # every turn sits at x = (row.width - column) / 2, so the column shares the view's centre
         self.assertAlmostEqual(self.left(view) + view.width() / 2, self.left(composer) + width / 2, delta=1)
@@ -102,7 +101,7 @@ class Cila1Tests(unittest.TestCase):
                 win, _face = self.open(*size, True)
                 label = self.find(win, "focusLabel")
                 label.setProperty("text", LONG)
-                QTest.qWait(20)
+                wait_until(lambda: label.property("truncated"), CHECK_FLOOR_MS)
                 self.assertTrue(label.property("truncated"))
                 self.row_fits(win)
 
@@ -125,7 +124,8 @@ class Cila1Tests(unittest.TestCase):
         win, _face = self.open(1920, 1080, True)
         self.assertEqual((22, 20), (win.property("barBottom"), self.find(win, "readingList").property("topMargin")))
         self.assertTrue(win.go("reader"))
-        QTest.qWait(50)
+        wait_until(lambda: (win.property("barBottom"), self.find(win, "readingList").property("topMargin")) == (20, 16),
+                   CHECK_FLOOR_MS)
         self.assertEqual((20, 16), (win.property("barBottom"), self.find(win, "readingList").property("topMargin")))
 
     def test_static_contract(self) -> None:

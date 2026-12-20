@@ -10,6 +10,8 @@ from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QObject, QPointF, Q
 from PySide6.QtQml import QQmlComponent, QQmlEngine
 from PySide6.QtTest import QSignalSpy, QTest
 
+from tests.helpers import CHECK_FLOOR_MS, wait_until
+
 HOST = b"""import QtQuick
 Window {
     id: host
@@ -60,7 +62,7 @@ class RingMenuTests(unittest.TestCase):
     def open_menu(self) -> None:
         self.assertFalse(self.menu.property("opened"))
         QTest.mouseClick(self.win, Qt.RightButton, Qt.NoModifier, center(dock.find(self.win, "ringArea")))
-        QTest.qWait(100)
+        wait_until(lambda: self.menu.property("opened"), CHECK_FLOOR_MS)
         self.assertTrue(self.menu.property("opened"))
 
     def test_ring_right_click_menu_has_visible_item(self) -> None:
@@ -76,7 +78,7 @@ class RingMenuTests(unittest.TestCase):
         self.open_menu()
         target = self.item.window()                       # the popup's own window, or the host when inline
         QTest.mouseClick(target, Qt.LeftButton, Qt.NoModifier, center(self.item))
-        QTest.qWait(50)
+        wait_until(lambda: self.win.property("quits") == 1 and not self.menu.property("opened"), CHECK_FLOOR_MS)
         self.assertEqual(1, self.win.property("quits"))
         self.assertFalse(self.menu.property("opened"))
 
@@ -112,14 +114,11 @@ class ShellCloseTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.go(state)
                 self.win.close()                                      # Alt+F4 / the title bar close
-                pump(50)
+                wait_until(lambda: self.win.property("shellState") == "ring", CHECK_FLOOR_MS)
                 self.assertEqual("ring", self.win.property("shellState"))
                 self.assertTrue(self.win.isVisible())
                 self.assertFalse(self.win.property("quitting"))
                 self.assertEqual(0, self.quits.count())
-
-
-pump = shell2.pump
 
 
 if __name__ == "__main__":

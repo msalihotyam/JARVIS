@@ -15,14 +15,15 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QLockFile, QMetaObject, QObject, QPoint, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import SIGNAL, QCoreApplication, QEvent, QLockFile, QMetaObject, QObject, QPoint, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
 from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine, QQmlProperty  # noqa: E402
-from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from jarvis.face import geometry, shell, view  # noqa: E402
 import jarvis.run_registry as run_registry  # noqa: E402
+from tests.helpers import CHECK_FLOOR_MS, wait_until  # noqa: E402
 from tests.test_face_talk_flow import FakeMic  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
@@ -35,6 +36,13 @@ CLICKABLE = {"ringArea", "quitItem", "fullButton", "shrinkButton", "closeButton"
 
 def pump(ms: int = 30) -> None:
     QTest.qWait(ms)
+
+
+def frame(case, win) -> None:
+    """WAITSMALL1: wait for the window's next rendered frame (queued events, polish and sync ran); bounded, fails the test."""
+    spy = QSignalSpy(win, SIGNAL("frameSwapped()"))
+    win.update()
+    case.assertTrue(spy.wait(CHECK_FLOOR_MS), "no frame rendered")
 
 
 def geo(win) -> tuple:
@@ -86,7 +94,7 @@ class ShellTests(unittest.TestCase):
         self.addCleanup(self._close)
         self.win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(self.win))
-        pump(50)
+        frame(self, self.win)
 
     def _message(self, kind, _context, text) -> None:
         if kind != QtMsgType.QtDebugMsg and re.search(r"\.qml|QML|Binding loop|Polish loop|Layout", text):
@@ -96,7 +104,7 @@ class ShellTests(unittest.TestCase):
         self.win.setProperty("quitting", True)
         self.win.close()
         self.engine.deleteLater()
-        pump(10)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def another(self, store, areas, start):
         """A second window from its own engine and the given store (F1, F8); closed with the test."""
@@ -110,15 +118,13 @@ class ShellTests(unittest.TestCase):
             win.setProperty("quitting", True)
             win.close()
             engine.deleteLater()
-            pump(10)
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.addCleanup(close)
         win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(win))
-        for _ in range(250):                                    # build's go(start) animated before reducedMotion
-            if not win.property("animating"):
-                break
-            pump(20)
-        pump(50)
+        # build's go(start) animated before reducedMotion
+        self.assertTrue(wait_until(lambda: not win.property("animating"), CHECK_FLOOR_MS), "animation did not end")
+        frame(self, win)
         return win
 
     def tearDown(self) -> None:
@@ -131,7 +137,7 @@ class ShellTests(unittest.TestCase):
 
     def go(self, name: str) -> None:
         self.assertTrue(self.win.go(name))
-        pump(50)
+        frame(self, self.win)
         self.assertEqual(name, self.win.property("shellState"))
 
     def at(self, name: str, dx: int = 0):
@@ -141,7 +147,7 @@ class ShellTests(unittest.TestCase):
     def click(self, name: str, button=Qt.MouseButton.LeftButton) -> None:
         self.assertTrue(self.item(name).isVisible(), name)
         QTest.mouseClick(self.win, button, Qt.KeyboardModifier.NoModifier, self.at(name))
-        pump()
+        frame(self, self.win)
 
     def rect(self, name: str) -> tuple:
         r = shell.rects(AREAS, 1.0, self.store.load(), self.store.load_card()["slot"])[name]
@@ -175,7 +181,7 @@ class ShellTests(unittest.TestCase):
                 self.assertTrue(self.win.flags() & Qt.WindowType.FramelessWindowHint)
                 self.assertFalse(self.win.flags() & Qt.WindowType.WindowMaximizeButtonHint)
                 self.win.setProperty("width", self.win.width() + 50)
-                pump(50)
+                pump(50)  # real wait: absence check - the put-back ends where it started and no signal marks it
                 self.assertEqual(self.rect(name), geo(self.win))
         self.assertFalse(self.win.go("bogus"))           # negative 3: an unknown state is refused
         self.assertEqual("reader", self.win.property("shellState"))
@@ -187,10 +193,8 @@ class ShellTests(unittest.TestCase):
         self.assertTrue(self.win.go("ring"))
         self.assertEqual("ring", self.win.property("pending"))
         self.assertEqual("full", self.win.property("shellState"))
-        for _ in range(250):
-            if self.win.property("shellState") == "ring" and not self.win.property("animating"):
-                break
-            pump(20)
+        self.assertTrue(wait_until(lambda: self.win.property("shellState") == "ring"
+                                   and not self.win.property("animating"), CHECK_FLOOR_MS))
         self.assertFalse(self.win.property("animating"))
         self.assertEqual(self.rect("ring"), geo(self.win))
 
@@ -200,26 +204,23 @@ class ShellTests(unittest.TestCase):
         self.assertTrue(self.win.property("animating"))
         QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
         QTest.mouseMove(self.win, self.at("ringArea", 30))
-        pump(10)
+        _APP.processEvents()                                    # deliver the move while the animation still runs
         QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                            self.at("ringArea", 30))
         self.assertTrue(self.win.property("animating"))
         self.assertIsNone(self.store.load())                    # F3: no save from a drag during the animation
-        for _ in range(250):
-            if not self.win.property("animating"):
-                break
-            pump(20)
+        self.assertTrue(wait_until(lambda: not self.win.property("animating"), CHECK_FLOOR_MS))
         self.assertEqual("ring", self.win.property("shellState"))   # the drag was not a click
         self.assertEqual(self.rect("ring"), geo(self.win))
 
     def test_a_grown_ring_window_drag_saves_the_disc_and_does_not_jump(self) -> None:
         self.face.setDictation(FakeMic, True)                      # the talk button grows the ring window up
-        pump(10)
+        frame(self, self.win)
         self.go("ring")
         rows = shell.sample_service().views[0].rows + (view.port.Row("j2", "text", "JARVIS", "", "Rapor hazır.", "09:25"),)
         self.face._service.views = [view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader", link="ok")]
         self.face.refresh()                                        # K74: a reply no turn of this device asked for ...
-        pump(10)
+        frame(self, self.win)
         ring = self.item("ringView")
         self.assertEqual(0, ring.property("growLeft"))             # ... shows no strip (ORCH-FACECILA4DFIX2 F1)
         real_send, slots = self.face._service.send, view.port.Command.__slots__
@@ -236,7 +237,8 @@ class ShellTests(unittest.TestCase):
         rows += (view.port.Row("reply:t-000000009", "text", "JARVIS", "", "Rapor hazır.", "09:26"),)
         self.face._service.views = [view.port.ViewModel(rows, "idle", "Proje · Konu", "yazili", "reader")]
         self.face.refresh()                                        # ... its reply in the ring shows the strip: growLeft
-        pump(10)
+        wait_until(lambda: ring.property("growLeft") > 0, CHECK_FLOOR_MS)
+        frame(self, self.win)
         left, up = ring.property("growLeft"), ring.property("growUp")
         self.assertGreater(left, 0)
         self.assertEqual(0, up)   # ASTRAFIX6: only the mini box grows up; the strip grows left
@@ -249,18 +251,18 @@ class ShellTests(unittest.TestCase):
         QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
         for step in (-4, -12, -30):
             QTest.mouseMove(self.win, self.at("ringArea", step) + QPoint(0, step))   # up and left: y is checked too
-            pump(10)
+            frame(self, self.win)
         before = geo(self.win)
         self.assertNotEqual(grown()[:2], before[:2])               # the drag moved the window on both axes
         self.assertNotEqual(grown()[1], before[1])
         QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
-        pump(50)
+        pump(50)  # real wait: absence check - the window must not jump after the drag and no signal marks it
         self.assertEqual("ring", self.win.property("shellState"))  # the drag was not a click
         self.assertEqual((before[0] + left, before[1] + up), tuple(self.store.load()))   # the disc's top left
         self.assertEqual(before, geo(self.win))                    # the snap after the save does not jump
         self.assertEqual(grown(), geo(self.win))
         QMetaObject.invokeMethod(self.win, "snap")                 # the saved place is the one a later snap returns to
-        pump(10)
+        pump(10)  # real wait: absence check - the snap keeps the window where it is and no signal marks it
         self.assertEqual(before, geo(self.win))
 
     def test_reader_and_full_follow_the_ring_to_its_screen(self) -> None:
@@ -268,7 +270,7 @@ class ShellTests(unittest.TestCase):
         for name in ("ring", "reader", "full", "reader"):
             with self.subTest(state=name):
                 self.assertTrue(win.go(name))
-                pump(50)
+                frame(self, win)
                 r = geometry.rect(name, AREAS2, 1.0, (2500, 100), slot="center")
                 self.assertEqual((r.x, r.y, r.width, r.height), geo(win))
                 self.assertGreaterEqual(win.x(), 1920)           # F1: the secondary screen, not the primary
@@ -294,9 +296,9 @@ class ShellTests(unittest.TestCase):
         QTest.mousePress(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
         for step in (4, 12, 30):
             QTest.mouseMove(self.win, self.at("ringArea", step - 0))
-            pump(10)
+            frame(self, self.win)
         QTest.mouseRelease(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at("ringArea"))
-        pump(50)
+        wait_until(lambda: self.store.load() is not None and self.rect("ring") == geo(self.win), CHECK_FLOOR_MS)
         self.assertEqual("ring", self.win.property("shellState"))   # a drag is not a click
         self.assertIsNotNone(self.store.load())
         self.assertEqual(self.rect("ring"), geo(self.win))
@@ -365,7 +367,7 @@ class ShellTests(unittest.TestCase):
             with self.subTest(state=name):
                 self.go(name)
                 self.win.close()
-                pump(50)
+                wait_until(lambda: self.win.property("shellState") == "ring", CHECK_FLOOR_MS)
                 self.assertEqual("ring", self.win.property("shellState"))
                 self.assertTrue(self.win.isVisible())
 
@@ -374,7 +376,7 @@ class ShellTests(unittest.TestCase):
         link = next(i for i in walk(self.win.contentItem()) if i.objectName() == "linkArea" and i.isVisible())
         QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                          link.mapToScene(QPointF(link.width() / 2, link.height() / 2)).toPoint())
-        pump()
+        wait_until(lambda: QGuiApplication.clipboard().text() == "https://example.invalid/a", CHECK_FLOOR_MS)
         self.assertEqual("https://example.invalid/a", QGuiApplication.clipboard().text())
         self.assertEqual("Bağlantı kopyalandı", self.item("copyNotice").property("text"))
         self.assertTrue(self.item("copyNotice").isVisible())
@@ -391,7 +393,7 @@ class ShellTests(unittest.TestCase):
         self.assertIsInstance(text, str)
         QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                          button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint())
-        pump()
+        wait_until(lambda: QGuiApplication.clipboard().text() == text, CHECK_FLOOR_MS)
         self.assertEqual(text, QGuiApplication.clipboard().text())
         self.assertEqual("Kopyalandı", self.item("copyNotice").property("text"))
         self.assertTrue(self.item("copyNotice").isVisible())
@@ -405,7 +407,7 @@ class ShellTests(unittest.TestCase):
                 QGuiApplication.clipboard().setText("keep")
                 self.win.setProperty("notice", "")
                 self.assertEqual("", self.face.copyText(entry))
-                pump()
+                frame(self, self.win)
                 self.assertEqual("keep", QGuiApplication.clipboard().text())
                 self.assertEqual("", self.win.property("notice"))
 
@@ -425,7 +427,7 @@ class ShellTests(unittest.TestCase):
         self.assertIsNotNone(flick)
         field.setProperty("text", "taslak metin")
         flick.setProperty("contentY", flick.property("contentY") - 300.0)   # up: the view stops following the end
-        pump()
+        frame(self, self.win)
         scrolled = flick.property("contentY")
         self.click("fullButton")
         self.click("shrinkButton")
