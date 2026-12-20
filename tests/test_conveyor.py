@@ -3059,6 +3059,29 @@ class TestOneIntegrationLane(Base):
         self.assertEqual(self.view()["INT-2"], "int_busy")
 
 
+class TestIntseqSnapshot(unittest.TestCase):
+    """N6P4INBOX3: the R31 snapshot is bounded and never stops a dispatch."""
+
+    def snap(self, rows, head="a" * 40):
+        seen = []
+        ns = types.SimpleNamespace(main_head=head if callable(head) else (lambda: head),
+                                   event=lambda kind, **kw: seen.append((kind, kw)))
+        conveyor.Conveyor.intseq_snapshot(ns, "INT1", rows)
+        return seen
+
+    def test_neg_bounded_candidates(self):
+        rows = [{"id": f"INT{n}", "base": "b" * 40, "notes": "x"} for n in range(conveyor.INTSEQ_MAX_CANDIDATES + 1)]
+        ((kind, kw),) = self.snap(rows)
+        self.assertEqual((kind, kw), ("intseq_snapshot", {"chosen": "INT1", "main_sha": "a" * 40, "truncated": True}))
+        ((_, kw),) = self.snap(rows[:2])
+        self.assertEqual(kw["candidates"], [{"id": "INT0", "base": "b" * 40}, {"id": "INT1", "base": "b" * 40}])
+
+    def test_neg_snapshot_error_never_raises(self):
+        def boom():
+            raise OSError("no git")
+        self.assertEqual(self.snap([{"id": "INT1"}], head=boom), [])
+
+
 KEY = "sk-ant-SECRET-reader-key-42"
 
 

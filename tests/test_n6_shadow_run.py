@@ -1081,6 +1081,80 @@ class Phase4RequiredTest(unittest.TestCase):
         self.assertFalse((self.root / "build/n6/phase4_errors.log").exists())
 
 
+class Phase4IntseqTest(unittest.TestCase):
+    """N6P4INBOX3: an INT dispatch snapshot in the ledger reaches the R31 judge, origin live."""
+
+    MAIN = "a" * 40
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "build/n6").mkdir(parents=True)
+        (self.root / "build/n6/SHADOW_ON").write_text("", encoding="utf-8")
+        (self.root / "build/conveyor").mkdir(parents=True)
+        self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
+
+    def cand(self, n: int = 90) -> dict:
+        return {"id": f"INT{n}", "picks": [f"{n:040x}"], "files": [f"scripts/a{n}.py"], "key": "auto",
+                "protected": False, "patch_ids": [f"{n + 1000:040x}"], "age_s": 10, "base": self.MAIN}
+
+    def snap(self, **over) -> dict:
+        row = {"ts": "2026-12-21T10:00:00Z", "event": "intseq_snapshot", "chosen": "INT90",
+               "main_sha": self.MAIN, "candidates": [self.cand()]}
+        row.update(over)
+        return {k: v for k, v in row.items() if v is not None}
+
+    def ledger(self, *rows: dict) -> None:
+        (self.root / "build/conveyor/events.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def events(self) -> list:
+        return [json.loads(x) for x in self.inbox.read_text("utf-8").splitlines()]
+
+    def test_neg_missing_main_sha_no_row(self) -> None:
+        self.ledger(self.snap(main_sha=None), self.snap(main_sha="abc1234"), self.snap(main_sha=7))
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        self.assertEqual(run.shadow_rows(self.root), [])
+
+    def test_neg_bounded_candidates(self) -> None:
+        many = [self.cand(n) for n in range(90, 90 + run.INTSEQ_MAX_CANDIDATES + 1)]
+        self.ledger(self.snap(candidates=many), self.snap(candidates=[]), self.snap(candidates="x"),
+                    {"ts": "t", "event": "intseq_snapshot", "chosen": "INT90", "main_sha": self.MAIN,
+                     "truncated": True})
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        self.ledger(self.snap(candidates=many[:run.INTSEQ_MAX_CANDIDATES]))
+        self.assertEqual(run.intseq_inbox(self.root), 1)  # the cap itself is accepted
+
+    def test_neg_no_switch_no_inbox(self) -> None:
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.ledger(self.snap())
+        self.assertEqual(run.intseq_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+
+    def test_int_dispatch_reaches_judge(self) -> None:
+        self.ledger({"event": "dispatch", "lane": "INT90"}, self.snap())
+        self.assertEqual(run.intseq_inbox(self.root), 1)
+        self.assertEqual(run.intseq_inbox(self.root), 0)  # deduped by event id
+        (event,) = self.events()
+        self.assertEqual(event["event_id"], "intseq:INT90:2026-12-21T10:00:00Z")
+        self.assertEqual(event["inputs"]["intseq"]["events"], [{"event": "dispatch", "lane": "INT90"}])
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 1)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual((row["group"], row["port"]), ("R31", "intseq"))
+        self.assertEqual(row["n6_decision"], row["conveyor_decision"])  # N6 orders the one INT the conveyor chose
+
+    def test_origin_is_live(self) -> None:
+        self.ledger(self.snap())
+        self.assertEqual(run.intseq_inbox(self.root), 1)
+        (event,) = self.events()
+        self.assertEqual(event["origin"], "live")
+        run.feed(self.root, self.events(), clock=lambda: T0)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual(row["origin"], "live")
+
+
 class RunnerFailureTest(unittest.TestCase):
     """DETOX-N6SHADOWDIAG1: the conveyor spawns main() with stderr=DEVNULL, so an escaped
     exception was a bare "exit 1"; main now keeps a capped tail in build/n6/runner_errors.log."""

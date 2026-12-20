@@ -811,6 +811,56 @@ def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now
         os.close(lock)
 
 
+INTSEQ_MAX_CANDIDATES = 24  # N6P4INBOX3: conveyor.py's own cap; a longer list is not judged
+INTSEQ_EVENT_MAX_BYTES = 64 * 1024
+
+
+def intseq_inbox(root: Path) -> int:
+    """N6P4INBOX3: intseq (R31) inbox events built only from the conveyor's ``intseq_snapshot`` rows
+    in build/conveyor/events.jsonl (byte-read, tail-capped); returns events appended. A row needs a
+    40-hex main_sha, a str chosen id and ts, and a candidate list within the cap (a truncated row has
+    none): anything else writes nothing. Shadow only: the judge's verdict changes nothing."""
+    if not _paths(root)[0].is_file():
+        return 0
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    out: list[tuple[str, bytes]] = []
+    for row in rows or []:
+        chosen, sha, ts, cands = row.get("chosen"), row.get("main_sha"), row.get("ts"), row.get("candidates")
+        if (row.get("event") != "intseq_snapshot" or "truncated" in row
+                or not (isinstance(chosen, str) and chosen and isinstance(ts, str) and ts)
+                or not (isinstance(sha, str) and _SHA40.fullmatch(sha))
+                or type(cands) is not list or not 0 < len(cands) <= INTSEQ_MAX_CANDIDATES):
+            continue
+        eid = f"intseq:{chosen}:{ts}"
+        event = {"event_id": eid, "origin": "live", "inputs": {"intseq": {
+            "candidates": cands, "main_sha": sha, "events": [{"event": "dispatch", "lane": chosen}]}}}
+        try:
+            line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")
+        except (ValueError, RecursionError, TypeError):
+            continue
+        if len(line) <= INTSEQ_EVENT_MAX_BYTES:  # over the cap is skipped, never cut
+            out.append((eid, line))
+    if not out:
+        return 0
+    inbox = root / "build" / "n6" / PHASE4_INBOX
+    try:
+        inbox.parent.mkdir(parents=True, exist_ok=True)
+        lock = os.open(inbox, os.O_RDWR | os.O_CREAT)
+    except OSError:
+        return 0
+    try:
+        try:
+            _inbox_lock(lock)
+        except OSError:
+            return 0
+        try:
+            return _append_new(inbox, out, [], reemit=False)  # the ci_watch re-emit is ci_inbox's alone
+        finally:
+            _inbox_lock(lock, unlock=True)
+    finally:
+        os.close(lock)
+
+
 def _inbox_lock(fd: int, unlock: bool = False) -> None:
     """F1: a non-blocking exclusive lock held on the inbox fd (conveyor.py's real_instance_lock); raises
     OSError when another handle holds it, dropped when the handle closes. On nt the locked byte sits at
@@ -824,7 +874,7 @@ def _inbox_lock(fd: int, unlock: bool = False) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN if unlock else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def _append_new(inbox: Path, out: list[tuple[str, bytes]], required: list[str]) -> int:
+def _append_new(inbox: Path, out: list[tuple[str, bytes]], required: list[str], *, reemit: bool = True) -> int:
     """Under the inbox lock: append the events whose id the inbox does not hold yet, in one write.
     N6P4REQ1: a held ci_watch event without ``required`` (written before N6P4REQ1) always raises
     KeyError in _ci_watch, so it never got a row; it is re-emitted once as ``<id>#required`` with
@@ -838,7 +888,7 @@ def _append_new(inbox: Path, out: list[tuple[str, bytes]], required: list[str]) 
         if eid not in seen:
             seen.add(eid)
             lines.append(line)
-    for row in known:
+    for row in known if reemit else []:
         eid, inputs = row.get("event_id"), row.get("inputs")
         given = inputs.get("ci_watch") if isinstance(inputs, dict) else None
         if not isinstance(eid, str) or not eid or not isinstance(given, dict) or "required" in given:
@@ -911,6 +961,10 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
         try:  # N6P4INBOX1: before judge(), so a pass that dies in judge still fills the inbox
             ci_inbox(root)
         except Exception:  # noqa: BLE001 - the producer never stops a pass
+            pass
+        try:  # N6P4INBOX3: the R31 producer, the same rule
+            intseq_inbox(root)
+        except Exception:  # noqa: BLE001
             pass
         try:
             judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),

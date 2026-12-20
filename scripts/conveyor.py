@@ -328,7 +328,11 @@ TR_DAYS = ("Pzt", "Sal", "Çrş", "Prş", "Cum", "Cmt", "Paz")  # DURUM6: by dat
 KEEP_MAX = 30  # CONVRESERVE: pace.json salih_keep_pct (written by the orchestrator only) 0..KEEP_MAX
 KEEP_ASK_BEFORE_S = 12 * 3600  # Salih is asked once, this long before window_start + days (Thursday 10:00)
 MIN_LANES = 2  # pace.json min_lanes default (not written; capped by the lane cap when not set)
-INT_RE = re.compile(r"(?i)^int(?![a-z])")  # integration lanes (INT7, int-x): one at a time
+INT_RE = re.compile(r"(?i)^int(?![a-z])")
+# N6P4INBOX3: the R31 snapshot at an INT dispatch (shadow only; jarvis/n6_intseq.py candidate keys)
+INTSEQ_FIELDS = ("id", "picks", "files", "key", "protected", "patch_ids", "age_s", "base", "contracts")
+INTSEQ_MAX_CANDIDATES = 24
+INTSEQ_SNAPSHOT_MAX_BYTES = 32 * 1024  # integration lanes (INT7, int-x): one at a time
 API_SWITCH_MAX = 64 * 1024  # APIPAR1 (CK09): api_lane.json is a few lines; anything bigger is refused
 TRAIN_RE = re.compile(r"(?i)^INT-TRAIN\d+$")  # TRAIN1: a train INT (several ready chain slices in one)
 TRAIN_MAX = 6  # TRAIN1: slices per train (architecture v2.3 11.2)
@@ -2437,6 +2441,20 @@ class Conveyor:
         rec = {"ts": iso(self.now()), "event": kind, **kw}
         with open(self.base / "events.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def intseq_snapshot(self, chosen, rows):
+        """N6P4INBOX3: shadow-only R31 input written just before an INT dispatch event. Only the
+        n6_intseq candidate fields a row really has (never invented); over a cap the record says
+        truncated with no candidates (never a cut list). Never raises: nothing here gates dispatch."""
+        try:
+            cands = [{k: r[k] for k in INTSEQ_FIELDS if k in r} for r in rows]
+            rec = {"chosen": chosen, "main_sha": self.main_head(), "candidates": cands}
+            if len(cands) > INTSEQ_MAX_CANDIDATES or \
+                    len(json.dumps(rec, ensure_ascii=True)) > INTSEQ_SNAPSHOT_MAX_BYTES:
+                rec = {"chosen": chosen, "main_sha": rec["main_sha"], "truncated": True}
+            self.event("intseq_snapshot", **rec)
+        except Exception:  # noqa: BLE001 - a shadow record never stops a dispatch
+            pass
 
     def error(self, msg, **kw):
         self.last_error = f"{iso(self.now())} {msg}"
@@ -5623,6 +5641,8 @@ class Conveyor:
             self.record(lanes, name, sid, hdr["model"], hdr["effort"], hdr["base"], dest)
             busy.add(name)
             started = True
+            if INT_RE.match(name):  # N6P4INBOX3: an inbox INT knows only its own id and base
+                self.intseq_snapshot(name, [{"id": name, "base": hdr["base"]}])
             self.event("dispatch", lane=name, id=sid, model=hdr["model"],
                        effort=hdr["effort"], file=dest.name)
         waiting = list(self.inbox.glob("*.md"))
@@ -6350,6 +6370,10 @@ class Conveyor:
                 info = lanes[name].get("codex")
                 info = info if isinstance(info, dict) else {}
                 model, effort = info.get("model"), info.get("effort")
+            if INT_RE.match(name):  # N6P4INBOX3: the chosen INT and the other ready INT slices
+                self.intseq_snapshot(name, [{**s, "base": base}] + [
+                    x for x in slices if x is not s and INT_RE.match(str(x.get("id")))
+                    and view.get(x.get("id")) == "ready"])
             self.event("dispatch", lane=name, id=sid, model=model, effort=effort,
                        file=dest.name, backlog=True, tier=s["tier"],
                        route=s.get("route") if isinstance(s.get("route"), str) else "slice model", **trial)
