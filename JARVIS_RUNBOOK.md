@@ -373,18 +373,22 @@ Tests run with `python -m unittest discover -s tests` (as
   and the CI shards; regenerate it now and then with `--write-durations
   scripts/test_durations.json`. Unrecorded units still run (least-loaded
   slot).
-- Measured (S0b, 4746 tests, same set as the serial discover): local full
-  suite 1398 s -> 445 s wall; `test_ui` ~530 s -> 176 s.
+- Measured at S0b (then 4746 tests, same set as the serial discover): local
+  full suite 1398 s -> 445 s wall; `test_ui` ~530 s -> 176 s. The suite has
+  grown since (about 20318 test cases by unittest discovery on 2026-12-20);
+  the current count is what `python -m unittest discover -s tests` or the
+  `scripts\test_parallel.py` summary reports, not a number here.
 - Slowest tests: add `-Durations N` (either mode; serial prints them natively).
 
 **CI (Salih 2026-10-02; S0b 2026-10-06):** a required FULL suite may be
 satisfied by a green GitHub Actions run (`scripts\ci.ps1`) on the EXACT
-commit (same SHA), reported with the run URL. The workflow runs 4
-duration-balanced shards (`--shard I/4`) plus one aggregate job that checks
-the count and the exact id set against a fresh discovery and gives the one
-result. Measured: 56.7 min -> 11.3 min wall, 35.7 job-minutes (run
-37452034169). The local serial runner stays the reference when results
-disagree.
+commit (same SHA), reported with the run URL. The workflow runs N
+duration-balanced shards (`--shard I/N`; N = 16 on 2026-12-20, the source is
+the shard matrix in `.github/workflows/tests.yml`) plus one aggregate job
+that checks the count and the exact id set against a fresh discovery and
+gives the one result. Measured at S0b with 4 shards: 56.7 min -> 11.3 min
+wall, 35.7 job-minutes (run 37452034169). The local serial runner stays the
+reference when results disagree.
 
 **Load-sensitive rerun rule D (Salih 2026-10-02; replaces the idle-machine
 requirement):** the machine is not idle. If, in a required run, the ONLY
