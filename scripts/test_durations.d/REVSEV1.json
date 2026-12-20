@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_chain_templates.SelfMadeSeverityTests": 0.1
+ }
+}

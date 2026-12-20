@@ -254,5 +254,114 @@ class CdxVerdictRuleTests(unittest.TestCase):
         self.assertIn("PASS = no real blocker or major; else BLOCKED + one fix slice.", self.text)
 
 
+SELF_MADE = "\n".join((
+    "- Self-made data (CDXSEV1; internal API whose input only JARVIS's own code or JARVIS's own files produce). "
+    "This class sets only the severity, not the scope: these are MINOR, not MAJOR: deep nesting or size of JARVIS's "
+    "own JSON / config / state files; slow (quadratic) regex or parsing over JARVIS's own lines; duplicate JSON keys, "
+    "BOM, U+2028 / NUL / control characters, bool-vs-number (1.0 == True), str / dict subclasses and huge numbers in "
+    "data only JARVIS writes; symlinks or junctions inside JARVIS's own build/ folders; two JARVIS processes that the "
+    "conveyor never runs at the same time. A file the user or another program can write is External boundary, never "
+    "self-made.",
+    "- Never downgraded (these stay MAJOR / BLOCKER even on self-made data): any security invariant (read-only "
+    "boundary, allow-lists, secret / redaction leak, unauthorised live calls, Dora data, process kill targets); the "
+    "external boundary class unchanged; data loss or corruption; a silently wrong acceptance / KPI / money / count "
+    "result; a crash or hang on input that occurs in normal use; a broken existing test or guard; a race the conveyor "
+    "can actually produce. In doubt: MAJOR (fail closed).",
+    "- A downgrade is visible: for each finding this class downgrades, write one line at line start in the form "
+    "`CHECK: downgraded F<n> per CDXSEV1 self-made data: <why>`.",
+))
+SELF_MADE_TEMPLATES = ("CDX", "CLREV")
+KEEPS_MAJOR = ("any security invariant", "read-only boundary", "allow-lists", "secret / redaction leak",
+               "unauthorised live calls", "Dora data", "process kill targets", "the external boundary class unchanged",
+               "data loss or corruption", "a silently wrong acceptance / KPI / money / count result",
+               "a crash or hang on input that occurs in normal use", "a broken existing test or guard",
+               "a race the conveyor can actually produce", "In doubt: MAJOR (fail closed).")
+CHECK_LINE = "`CHECK: downgraded F<n> per CDXSEV1 self-made data: <why>`"
+# sha256 of each machine line at base d49ca56; CDXSEV1 may only add lines to the THREAT MODEL block.
+MACHINE = {
+    "CDX": {"   JARVIS_NTFY_TOPIC= codex exec": "ac657cb1d3e3c74d", "OUTPUT: ": "aac3db4232f0a8be",
+            "VERDICT RULE:": "252d44b60c61e1a6", "Write each finding": "717e9d9046edefe3",
+            "READ-ONLY on source": "2a8470bcbcff136d"},
+    "CLREV": {"OUTPUT: ": "6212f8d3d20bff03", "Write each finding": "717e9d9046edefe3",
+              "READ-ONLY on source": "ac4333ca15a272a0"},
+}
+
+
+def self_made_problems(text):
+    """[] when text carries SELF_MADE once, directly after THREAT, and every never-downgrade item is in it."""
+    if not isinstance(text, str):
+        return ["not text"]
+    out = threat_problems(text)
+    lines, want = text.splitlines(), (THREAT + "\n" + SELF_MADE).split("\n")
+    at = [i for i in range(len(lines) - len(want) + 1) if lines[i:i + len(want)] == want]
+    if len(at) != 1:
+        out.append(f"self-made block after THREAT present {len(at)} times, want exactly 1")
+    keep = [ln for ln in lines if ln.startswith("- Never downgraded")]
+    for item in KEEPS_MAJOR:
+        if len(keep) != 1 or item not in keep[0]:
+            out.append(f"never-downgrade item missing: {item[:60]}")
+    return out
+
+
+class SelfMadeSeverityTests(unittest.TestCase):
+    """CDXSEV1: self-made-data edge cases are MINOR; security and the listed classes stay MAJOR."""
+
+    def setUp(self):
+        self.texts = {n: (TEMPLATES / f"{n}.md").read_text(encoding="utf-8") for n in SELF_MADE_TEMPLATES}
+
+    def test_neg_security_invariants_never_downgraded_text(self):
+        text = self.texts["CDX"]
+        self.assertEqual(self_made_problems(text), [])
+        for item in KEEPS_MAJOR:
+            with self.subTest(item=item):
+                self.assertTrue(self_made_problems(text.replace(item, "x", 1)))
+        # the original security line of THREAT stays and is not narrowed
+        self.assertTrue(self_made_problems(text.replace("ban on unauthorised live calls", "x", 1)))
+        self.assertNotIn("Dora data", SELF_MADE.split("\n")[0])
+
+    def test_neg_external_boundary_block_unchanged(self):
+        external = THREAT.split("\n")[2]
+        for name in (*SELF_MADE_TEMPLATES, "INT"):
+            with self.subTest(template=name):
+                text = (TEMPLATES / f"{name}.md").read_text(encoding="utf-8")
+                self.assertEqual(text.splitlines().count(external), 1)
+                self.assertEqual(threat_problems(text), [])
+        broken = self.texts["CLREV"].replace("depth and size attacks", "depth attacks", 1)
+        self.assertTrue(self_made_problems(broken))
+        self.assertNotIn("External boundary (", SELF_MADE)
+
+    def test_neg_machine_lines_unchanged(self):
+        import hashlib
+        for name, pins in MACHINE.items():
+            lines = self.texts[name].splitlines()
+            for prefix, digest in pins.items():
+                with self.subTest(template=name, line=prefix):
+                    (line,) = [ln for ln in lines if ln.startswith(prefix)]
+                    self.assertEqual(hashlib.sha256(line.encode("utf-8")).hexdigest()[:16], digest)
+        for line in SELF_MADE.split("\n"):  # new lines can never read as a finding or machine line
+            self.assertTrue(line.startswith("- "))
+            self.assertNotRegex(line, r"\{[A-Z_]+\}|<report>|build/reports/|[\x00 ]")
+
+    def test_self_made_data_class_present_in_cdx_and_clrev(self):
+        for name, text in self.texts.items():
+            with self.subTest(template=name):
+                self.assertEqual(self_made_problems(text), [])
+                self.assertEqual(text.count(SELF_MADE), 1)
+                self.assertIn(SELF_MADE, conveyor.fill(text, **SAMPLE))
+        for item in ("deep nesting or size", "slow (quadratic) regex", "duplicate JSON keys", "BOM",
+                     "U+2028 / NUL / control characters", "bool-vs-number (1.0 == True)", "huge numbers",
+                     "symlinks or junctions inside JARVIS's own build/ folders", "these are MINOR, not MAJOR",
+                     "two JARVIS processes that the conveyor never runs at the same time"):
+            self.assertIn(item, SELF_MADE.split("\n")[0])
+
+    def test_downgrade_check_line_named(self):
+        for name, text in self.texts.items():
+            with self.subTest(template=name):
+                self.assertEqual(text.count(CHECK_LINE), 1)
+                self.assertTrue(self_made_problems(text.replace(CHECK_LINE, "`CHECK: <why>`")))
+        self.assertTrue(CHECK_LINE.strip("`").startswith("CHECK: "))
+        self.assertNotRegex(SELF_MADE, r'"[A-Z][A-Z ]*: ')  # quoted forms are machine lines the conveyor parses
+
+
 if __name__ == "__main__":
     unittest.main()
