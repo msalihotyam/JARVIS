@@ -93,9 +93,16 @@ if _IS_WINDOWS:  # pragma: no branch - this file is about Windows lifetimes
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
 _STILL_ACTIVE = 259
+
+#: A child that only idles. real wait: it is the stand-in's own lifetime, not a
+#: test wait; the 600 s bound ends a leaked process on its own.
+_IDLE_CHILD = (sys.executable, "-c", "import time; time.sleep(600)")
 
 
 def process_alive(pid: int) -> bool:
@@ -108,6 +115,18 @@ def process_alive(pid: int) -> bool:
         if not _kernel32.GetExitCodeProcess(wintypes.HANDLE(handle), ctypes.byref(code)):
             return False
         return code.value == _STILL_ACTIVE
+    finally:
+        _kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+
+def wait_exit(pid: int, timeout: float = REAPED_TIMEOUT) -> None:
+    """Block until ``pid`` exits or ``timeout`` passes: a kernel wait on the
+    process object, so it returns the moment the exit happens - no poll."""
+    handle = _kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
+    if not handle:
+        return  # already gone; the caller's assert asks the OS again
+    try:
+        _kernel32.WaitForSingleObject(wintypes.HANDLE(handle), int(timeout * 1000))
     finally:
         _kernel32.CloseHandle(wintypes.HANDLE(handle))
 
@@ -127,6 +146,7 @@ def kill_pid(pid: int) -> None:
 #: What the grandchild runs: it starts a child of its OWN, writes both pids
 #: where the test can read them, and then does nothing for a long time. Its
 #: own child is what proves the job holds a TREE and not one process.
+#: real wait: both sleep(600) are child lifetimes (see _IDLE_CHILD), not test waits.
 _GRANDCHILD = (
     "import os, subprocess, sys, time, pathlib\n"
     "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
@@ -155,7 +175,7 @@ def _parent_source(*, owned: bool, marker: str, pids: str) -> str:
         f"PIDS = {pids!r}\n"
         + launcher
         + f"pathlib.Path({marker!r}).write_text(str(pid))\n"
-        "time.sleep(600)\n"
+        "time.sleep(600)\n"  # real wait: the parent's lifetime (see _IDLE_CHILD)
     )
 
 
@@ -196,15 +216,13 @@ class ProcessLifetimeCase(unittest.TestCase):
                 pids = (int(text[0]), int(text[1]))
                 self.started.extend(pids)
                 return pids
-            time.sleep(0.05)
+            time.sleep(0.05)  # bounded poll: the pids arrive in a file another process writes
         self.fail("the browser stand-in never reported its process tree")
 
     def assert_reaped(self, pid: int, what: str) -> None:
-        deadline = time.monotonic() + REAPED_TIMEOUT
-        while time.monotonic() < deadline:
-            if not process_alive(pid):
-                return
-            time.sleep(0.05)
+        wait_exit(pid)
+        if not process_alive(pid):
+            return
         self.fail(f"{what} (pid {pid}) outlived the process that owned it")
 
 
@@ -218,7 +236,8 @@ class ControlTests(ProcessLifetimeCase):
         parent.kill()
         parent.wait(timeout=30)
         # Watched, not glanced at: still there well after the owner is gone.
-        time.sleep(SURVIVED_SECONDS)
+        # real wait: survival is a claim over a window; returns early only if the child dies.
+        wait_exit(child, timeout=SURVIVED_SECONDS)
         self.assertTrue(
             process_alive(child),
             "the control case did not reproduce: the unowned child died anyway",
@@ -256,8 +275,15 @@ class OwnedLifetimeTests(ProcessLifetimeCase):
                 "-c",
                 # Exits on its own, but not before the stand-in has reported
                 # its tree - otherwise the job closes with nothing to observe.
+                # It waits on that condition (bounded), not on a timer; a stdin
+                # pipe would not do: the stand-in inherits no handles and dies.
                 _parent_source(owned=True, marker=self.marker, pids=self.pids).replace(
-                    "time.sleep(600)\n", "time.sleep(4)\n", 1
+                    "time.sleep(600)\n",
+                    "deadline = time.monotonic() + 30\n"
+                    "while time.monotonic() < deadline and len((pathlib.Path(PIDS).read_text()"
+                    " if pathlib.Path(PIDS).exists() else '').split()) < 2:\n"
+                    "    time.sleep(0.05)\n",
+                    1,
                 ),
             ],
             stdout=subprocess.DEVNULL,
@@ -275,7 +301,7 @@ class JobConfigurationTests(unittest.TestCase):
     """The job is configured to kill, and to let nothing escape."""
 
     def owned(self):
-        process = launch_owned([sys.executable, "-c", "import time; time.sleep(600)"])
+        process = launch_owned(_IDLE_CHILD)
         self.addCleanup(process.close)
         return process
 
@@ -296,13 +322,11 @@ class JobConfigurationTests(unittest.TestCase):
         self.assertTrue(process.contained())
 
     def test_closing_the_job_terminates_the_child(self) -> None:
-        process = launch_owned([sys.executable, "-c", "import time; time.sleep(600)"])
+        process = launch_owned(_IDLE_CHILD)
         pid = process.pid
         self.assertTrue(process_alive(pid))
         process.close()
-        deadline = time.monotonic() + REAPED_TIMEOUT
-        while time.monotonic() < deadline and process_alive(pid):
-            time.sleep(0.05)
+        wait_exit(pid)
         self.assertFalse(process_alive(pid))
         # And a released binding reports itself gone rather than half-alive.
         self.assertFalse(process.alive())
@@ -317,7 +341,7 @@ class JobConfigurationTests(unittest.TestCase):
             return False
 
         with self.assertRaises(ProcessOwnershipError):
-            launch_owned([sys.executable, "-c", "import time; time.sleep(600)"], assign=refuse)
+            launch_owned(_IDLE_CHILD, assign=refuse)
         self.assertEqual(1, len(seen), "the child was never created, so nothing was proved")
 
     def test_an_empty_command_starts_nothing(self) -> None:
@@ -445,7 +469,7 @@ class AttachOwnershipTests(unittest.TestCase):
         whatever happens to be answering."""
         endpoint = _Endpoint()
         self.addCleanup(endpoint.stop)
-        mine = launch_owned([sys.executable, "-c", "import time; time.sleep(600)"])
+        mine = launch_owned(_IDLE_CHILD)
         self.addCleanup(mine.close)
         import jarvis.browser_cdp as cdp
 
@@ -475,9 +499,7 @@ class AttachOwnershipTests(unittest.TestCase):
         )
         self.assertIsNotNone(owned_browser(port))
         started[0].close()
-        deadline = time.monotonic() + REAPED_TIMEOUT
-        while time.monotonic() < deadline and process_alive(started[0].pid):
-            time.sleep(0.05)
+        wait_exit(started[0].pid)
         self.assertIsNone(owned_browser(port))
 
     def test_a_browser_that_cannot_be_owned_is_never_started_unowned(self) -> None:
@@ -498,7 +520,7 @@ class AttachOwnershipTests(unittest.TestCase):
         """The race the endpoint check exists for: the port was free when the
         browser was launched, and something else answered first."""
         port = _free_port()
-        mine = launch_owned([sys.executable, "-c", "import time; time.sleep(600)"])
+        mine = launch_owned(_IDLE_CHILD)
         self.addCleanup(mine.close)
 
         def spawn(command):
@@ -521,7 +543,7 @@ class AttachOwnershipTests(unittest.TestCase):
 
     def test_a_browser_that_never_answers_is_not_left_running(self) -> None:
         """An owned-but-unusable browser is released, not abandoned."""
-        started = launch_owned([sys.executable, "-c", "import time; time.sleep(600)"])
+        started = launch_owned(_IDLE_CHILD)
         self.addCleanup(started.close)
         port = _free_port()
         import jarvis.browser_cdp as cdp
@@ -538,9 +560,7 @@ class AttachOwnershipTests(unittest.TestCase):
                 sleep=lambda seconds: None,
             )
         self.assertIsNone(owned_browser(port))
-        deadline = time.monotonic() + REAPED_TIMEOUT
-        while time.monotonic() < deadline and process_alive(started.pid):
-            time.sleep(0.05)
+        wait_exit(started.pid)
         self.assertFalse(process_alive(started.pid))
 
     def test_a_browser_that_exits_early_is_reported_not_waited_out(self) -> None:
@@ -548,9 +568,7 @@ class AttachOwnershipTests(unittest.TestCase):
         port = _free_port()
         gone = launch_owned([sys.executable, "-c", "pass"])
         self.addCleanup(gone.close)
-        deadline = time.monotonic() + REAPED_TIMEOUT
-        while time.monotonic() < deadline and gone.alive():
-            time.sleep(0.05)
+        wait_exit(gone.pid)
         with self.assertRaises(BrowserCommandFailed) as raised:
             attached_browser(
                 profile_dir=self.profile,
@@ -574,15 +592,13 @@ class AttachOwnershipTests(unittest.TestCase):
         own Chrome) is untouched."""
         import jarvis.browser_cdp as cdp
 
-        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        bystander = subprocess.Popen(_IDLE_CHILD)
         self.addCleanup(bystander.kill)
         mine = self.stand_in(_free_port())
         cdp._OWNED_BROWSERS[9_999] = mine
         cdp.release_owned_browsers()
         cdp.release_browser_policies()
-        deadline = time.monotonic() + REAPED_TIMEOUT
-        while time.monotonic() < deadline and process_alive(mine.pid):
-            time.sleep(0.05)
+        wait_exit(mine.pid)
         self.assertFalse(process_alive(mine.pid))                      # ours: gone with its job
         self.assertIsNone(bystander.poll())                            # theirs: still running
         self.assertTrue(process_alive(bystander.pid))
