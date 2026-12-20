@@ -201,9 +201,9 @@ def pump() -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
-def wait_for(condition) -> bool:
-    """Pump until `condition()` holds, 5 s upper bound (as tests/test_face_astra1e_qml.py; no QTest.qWaitFor)."""
-    deadline = QDeadlineTimer(5000)
+def wait_for(condition, ms: int = 5000) -> bool:
+    """Pump until `condition()` holds, `ms` upper bound (as tests/test_face_astra1e_qml.py; no QTest.qWaitFor)."""
+    deadline = QDeadlineTimer(ms)
     while not condition():
         if deadline.hasExpired():
             return False
@@ -240,8 +240,15 @@ class Rig(unittest.TestCase):
         QTest.qWaitForWindowExposed(win)
         self.assertTrue(wait_for(lambda: frames), "first frame")  # the scene rendered once (was a 50 ms sleep)
         self.opened.append((face, engine, win))
-        self.face, self.win = face, win
+        self.face, self.win, self.frames = face, win, frames
         return win
+
+    def settle(self, condition=lambda: True, what: str = "", ms: int = 5000) -> None:
+        """Assert `condition` holds in time, then wait for one fresh frame (polish + render) drawn after it."""
+        self.assertTrue(wait_for(condition, ms), what)
+        seen = len(self.frames)
+        self.win.update()
+        self.assertTrue(wait_for(lambda: len(self.frames) > seen, ms), what + ": rendered frame")
 
     def item(self, name: str):
         return find(self.win, name)
@@ -268,12 +275,17 @@ class Rig(unittest.TestCase):
         QTest.mouseMove(self.win, QPointF(x, y).toPoint())
         pump()
 
-    def show_strip(self, minutes: float = 3):
-        """What RingWindow does when a reply lands in the ring state (FACECILA7)."""
+    def show_strip(self, minutes: float = 3, ms: int = 5000):
+        """What RingWindow does when a reply lands in the ring state (FACECILA7); returns once the strip's Row
+        has placed "Aç" after the title and a frame showing it rendered."""
         dock = self.item("dock")
         dock.setProperty("answerMinutes", minutes)
         dock.setProperty("answerShown", True)
-        wait_for(lambda: self.item("answerStrip") is not None)
+
+        def laid_out() -> bool:
+            strip, title, button = (self.item(n) for n in ("answerStrip", "answerTitle", "answerOpen"))
+            return None not in (strip, title, button) and strip.width() > 0 and button.x() > title.x()
+        self.settle(laid_out, "answer strip laid out", ms)
         return dock
 
 
@@ -311,8 +323,8 @@ class LayoutTests(Rig):
                                   ("understood", "a", None)):
             with self.subTest(state=state):
                 self.face.set(composer=composer(state, text))
-                wait_for(lambda: dock.property("dictating")
-                         and mood in (None, self.item("dockRing").property("mood")))
+                self.settle(lambda: dock.property("dictating")
+                            and mood in (None, self.item("dockRing").property("mood")), state)
                 self.assertTrue(dock.property("dictating"))
                 if mood:
                     self.assertEqual(self.item("dockRing").property("mood"), mood)
@@ -343,10 +355,10 @@ class PresenceTests(Rig):
         self.open()
         self.assertIsNone(self.item("dockComposer"))
         self.face.set(composer=composer("listening"))
-        wait_for(lambda: self.item("dockComposer") is not None)
+        self.settle(lambda: self.item("dockComposer") is not None, "composer opens")
         self.assertIsNotNone(self.item("dockComposer"))
         self.face.set(composer=composer())
-        wait_for(lambda: self.item("dockComposer") is None)
+        self.settle(lambda: self.item("dockComposer") is None, "composer closes")
         self.assertIsNone(self.item("dockComposer"))
 
     def test_talk_available_never_adds_a_button(self) -> None:
@@ -375,13 +387,13 @@ class PresenceTests(Rig):
         for value, shown in ((composer("typing", "a"), False), (composer("listening"), False),
                              (composer("empty", "a"), False), (composer(), True), (composer("typing", ""), True)):
             self.face.set(composer=value)
-            wait_for(lambda: (self.item("answerStrip") is not None) == shown
-                     and (self.item("dockComposer") is not None) != shown)
+            self.settle(lambda: (self.item("answerStrip") is not None) == shown
+                        and (self.item("dockComposer") is not None) != shown, value["state"])
             with self.subTest(state=value["state"], text=value["text"]):
                 self.assertEqual(self.item("answerStrip") is not None, shown)
                 self.assertEqual(self.item("dockComposer") is not None, not shown)
         dock.setProperty("answerShown", False)
-        wait_for(lambda: self.item("answerStrip") is None)
+        self.settle(lambda: self.item("answerStrip") is None, "strip hidden")
         self.assertIsNone(self.item("answerStrip"))
         self.assertEqual(self.face.calls, [])
 
@@ -396,7 +408,7 @@ class InputTests(Rig):
         self.assertEqual(self.win.property("opened"), 0)
         x, y, w, h = rect(self.win, self.item("answerOpen"))
         self.click(x + w / 2, y + h / 2)
-        wait_for(lambda: self.win.property("opened") == 1)
+        self.settle(lambda: self.win.property("opened") == 1, "opened once")
         self.assertEqual(self.win.property("opened"), 1)
         self.assertEqual(self.face.calls, [])
 
@@ -406,10 +418,10 @@ class InputTests(Rig):
         self.show_strip()
         button = self.item("answerOpen")
         self.hover("answerOpen")
-        wait_for(lambda: button.property("color") == colour("color_surface2"))
+        self.settle(lambda: button.property("color") == colour("color_surface2"), "hover face")
         self.assertEqual(button.property("color"), colour("color_surface2"))
         self.hover()
-        wait_for(lambda: button.property("color").alpha() == 0)
+        self.settle(lambda: button.property("color").alpha() == 0, "resting face")
         self.assertEqual(button.property("color").alpha(), 0)
         self.assertEqual((self.face.calls, self.win.property("opened")), ([], 0))
 
@@ -417,9 +429,11 @@ class InputTests(Rig):
         self.open()
         for name, values in SCENES.items():
             self.face.set(**{"composer": composer(), "talkAvailable": True, **values})
-            pump()  # each scene only has to build and drop without a warning or a call
+            boxed = "composer" in values  # every SCENES composer is an open box
+            # each scene builds, polishes and renders a frame, then drops, without a warning or a call
+            self.settle(lambda: (self.item("dockComposer") is not None) == boxed, name)
         self.face.set(composer=composer(), talkAvailable=True)
-        wait_for(lambda: self.item("dockComposer") is None)
+        self.settle(lambda: self.item("dockComposer") is None, "box closed")
         dock = self.item("dock")
         self.assertEqual(dock.acceptedMouseButtons(), Qt.NoButton)
         self.assertIsNone(dock.childAt(10, 10))
@@ -450,9 +464,35 @@ class ColourTests(Rig):
         ring = rect(self.win, self.item("dockRing"))
         self.assertEqual(self.accent_outside([ring]), [])
         self.face.set(composer=composer("listening"))
-        wait_for(lambda: self.item("dockComposer") is not None)
-        comp =rect(self.win, self.item("dockComposer"))
+        self.settle(lambda: self.item("dockComposer") is not None, "composer opens")
+        comp = rect(self.win, self.item("dockComposer"))
         self.assertEqual(self.accent_outside([ring, comp]), [])
+
+
+class WaitTests(Rig):
+    """WAITRINGDOCK1FIX: a wait asserts its own result and returns only after a frame drew the state it waited for."""
+
+    def test_show_strip_returns_after_a_frame_with_the_row_laid_out(self) -> None:
+        self.open()
+        seen = len(self.frames)
+        self.show_strip()
+        self.assertGreater(len(self.frames), seen, "no frame rendered the strip")
+        self.assertGreater(self.item("answerOpen").x(), self.item("answerTitle").x())
+
+    def test_show_strip_fails_when_the_strip_never_comes(self) -> None:
+        self.open(composer=composer("typing", "a"))  # an open box beats the strip
+        with self.assertRaises(AssertionError):
+            self.show_strip(ms=300)
+        self.assertIsNone(self.item("answerStrip"))
+
+    def test_settle_renders_a_frame_after_the_change(self) -> None:
+        self.open()
+        seen = len(self.frames)
+        self.face.set(composer=composer("listening"))
+        self.settle(lambda: self.item("dockComposer") is not None, "composer opens")
+        self.assertGreater(len(self.frames), seen, "no frame rendered the composer")
+        with self.assertRaises(AssertionError):
+            self.settle(lambda: False, "never", ms=100)
 
 
 class ContractTests(unittest.TestCase):
