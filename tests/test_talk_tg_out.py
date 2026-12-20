@@ -380,5 +380,59 @@ class NegativeTest(unittest.TestCase):
             self.assertNotIn(banned, source.lower())
 
 
+TABLE = "| **Ad:** | Salih |\n| **Yaş:** | 3 |"  # Salih 20 Dec 23:29: the guard refuses "**Ad:**"
+LONG = "uzun " * 1000 + "\n" + TABLE  # two chunks; only the last one is refused
+
+
+class GuardRefusedCopyTest(unittest.TestCase):
+    """TGOUTGUARD1: a copy the outbound guard refuses reaches the phone as one fixed line, never silence."""
+
+    def test_neg_refused_copy_sends_no_original_text(self):
+        for text in (TABLE, LONG):
+            for names in (None, lambda key: ("a.md",)):
+                log, client, _ = ports()
+                out.step([reply(1, text)], log, client, Clock(), S, redact=clean, names=names)
+                self.assertEqual([c[1]["text"] for c in client.calls], [out.GUARD_LINE])
+                seen = repr(client.calls) + repr(log.lines)
+                for fragment in ("Ad:", "Salih", "uzun", "Dosya", "a.md", "a[.]md"):
+                    self.assertNotIn(fragment, seen)
+
+    def test_neg_refused_copy_not_retried(self):
+        log, client, events = ports()
+        step([reply(1, TABLE)], log, client)
+        got = step([reply(1, TABLE)], log, client)
+        self.assertEqual((got.outcomes, len(client.calls)), ((), 1))
+        self.assertEqual(log.keys(), ["attempt:reply:r1", "sent:reply:r1"])
+        self.assertEqual([e for e in events if e[0] == "call"], [("call", out.GUARD_LINE)])
+
+    def test_refused_copy_sends_fixed_line(self):
+        self.assertEqual(out.GUARD_LINE, "[bu cevap telefona uygun değil; PC'de bak]")
+        self.assertIs(type(out.build_request({"chat_id": 4242, "kind": "text", "text": out.GUARD_LINE,
+                                              "silent": True}, 4242)), out.Request)
+        log, client, _ = ports()
+        got = step([reply(1, TABLE)], log, client)
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual(client.calls, [("sendMessage", {"chat_id": 4242, "text": out.GUARD_LINE,
+                                                         "disable_notification": True,
+                                                         "link_preview_options": {"is_disabled": True}})])
+        self.assertEqual(out.VIEW_TEXT[out.status("reply:r1", log)], "telefon kopyası: gönderildi")
+        got = out.resend("reply:r1", [reply(1, TABLE)], log, client, Clock(), S, redact=clean)
+        self.assertEqual(got.outcomes, (("reply:r1", "sent"),))
+        self.assertEqual([c[1]["text"] for c in client.calls], [out.GUARD_LINE] * 2)
+        log, client, _ = ports(lambda: Refused("x"))  # a server refusal of the fixed line stays "failed"
+        step([reply(1, TABLE)], log, client)
+        self.assertEqual(out.status("reply:r1", log), "failed")
+
+    def test_clean_copy_unchanged(self):
+        log, client, _ = ports()
+        out.step([reply(1, "Ad: Salih"), reply(2, "uzun " * 1000)], log, client, Clock(), S, redact=clean,
+                 names=lambda key: ("a.md",) if key == "reply:r1" else None)
+        texts = [c[1]["text"] for c in client.calls]
+        self.assertEqual(texts[0], "Ad: Salih\nDosya: a[.]md")
+        self.assertEqual(len(texts), 3)
+        self.assertNotIn(out.GUARD_LINE, texts)
+        self.assertEqual(" ".join(texts[1:]).split().count("uzun"), 1000)  # chunks carry only "(i/n)" marks
+
+
 if __name__ == "__main__":
     unittest.main()

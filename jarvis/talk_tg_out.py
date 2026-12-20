@@ -26,6 +26,7 @@ from jarvis.telegram_out import Request, build_request
 SENT, FAILED, UNKNOWN, NONE = "sent", "failed", "unknown", "none"
 HELD_LINE = "[gizli içerik var; PC'de bak]"  # equals the filter's FIXED_LINE (tested)
 CHART_LINE = "[grafik: PC'de]"  # CHARTFENCE1: a chart fence, valid or not, never reaches the phone
+GUARD_LINE = "[bu cevap telefona uygun değil; PC'de bak]"  # TGOUTGUARD1: a copy the outbound guard refuses
 VIEW_TEXT = {SENT: "telefon kopyası: gönderildi", FAILED: "telefon kopyası: gönderilemedi",
              UNKNOWN: "telefon kopyası: belirsiz", NONE: ""}
 DEFAULT_BUDGET, DEFAULT_CAP = 100, 20
@@ -179,6 +180,7 @@ def _requests(text, key, chat_id, redact):
 
     A flagged or unscannable text becomes HELD_LINE alone: no fragment of it leaves.
     Chart fences become CHART_LINE first, so the filter scans the final text.
+    TGOUTGUARD1: when the outbound guard refuses any chunk, the whole copy is GUARD_LINE alone (never silence).
     """
     text = _call(lambda: _charts(text))
     clean = getattr(_call(lambda: redact(text)), "flagged", None) is False
@@ -189,6 +191,8 @@ def _requests(text, key, chat_id, redact):
         return None
     out = tuple(build_request({"chat_id": chat_id, "kind": "text", "text": action.get("text"), "silent": True},
                               chat_id) for action in actions)
+    if not all(type(request) is Request for request in out):
+        out = (build_request({"chat_id": chat_id, "kind": "text", "text": GUARD_LINE, "silent": True}, chat_id),)
     return out if all(type(request) is Request for request in out) else None
 
 
@@ -197,7 +201,7 @@ def _clean(text, redact):
 
 
 def _held(requests):
-    return requests[0].body.get("text") == HELD_LINE
+    return requests[0].body.get("text") in (HELD_LINE, GUARD_LINE)  # a refused copy never retries with names
 
 
 def _copy(line, run):
