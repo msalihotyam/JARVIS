@@ -428,6 +428,18 @@ class ClaimFlow(unittest.TestCase):
         self.assertEqual(self.state(), "pending")
         self.assertFalse((self.n6 / "claim.json").exists())
 
+    def test_n6_settle_does_not_hand_back_kept_claim(self):
+        # N6PACEFAIR1 (P1): the conveyor renews a paced claim's lease (n6_lease.renew, its call); past
+        # the claim's first expiry N6 still sees it pending, never hands it back
+        claim = self.claimed()
+        self.assertEqual(claim["expires"], 1600.0)
+        self.assertIsNotNone(n6_lease.renew(self.n6 / "lease.json", n6_lease.Lease(**claim), 900.0, 1500.0))
+        self.clock = 1700.0  # past claim.json's own expires: settle reads the lease file's
+        self.assertEqual(lr.tick(self.root, self.claim_ports()), ["A-1: claim pending"])
+        self.assertEqual(self.state(), "started")
+        self.assertEqual(self.live(), frozenset({"A-1"}))
+        self.assertTrue((self.n6 / "claim.json").exists())
+
     def test_expired_claim_the_conveyor_already_has_stays(self):
         self.claimed()
         self.lanes({"A-1": {"status": "running"}})

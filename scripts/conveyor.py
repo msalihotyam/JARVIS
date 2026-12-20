@@ -5822,6 +5822,22 @@ class Conveyor:
         self.event("n6_claim", lane=sid, state=state, reason=reason)
 
     def n6_take(self, lanes, busy):
+        """N6PACEFAIR1 (P1): a claim whose only wait is the pace gate or a full cap keeps its turn:
+        after the claim lock is released, N6's own lease is renewed through n6_lease.renew (same
+        epoch/owner/slice, still live, never shortened), so N6 never hands it back by expiry."""
+        self.n6_keep = None
+        started = self._n6_take(lanes, busy)
+        if self.n6_keep is not None:
+            if str(ROOT) not in sys.path:  # lazy, as n6_manager
+                sys.path.append(str(ROOT))
+            from jarvis import n6_lease
+
+            path = self.root / "build" / "n6" / "lease.json"
+            if n6_lease.renew(path, n6_lease.Lease(*self.n6_keep), N6_CLAIM_KEEP_S, self.now()) is None:
+                self.event("n6_claim_keep_failed", slice=self.n6_keep[1])  # stale/expired/busy: as before
+        return started
+
+    def _n6_take(self, lanes, busy):
         """N6-WIRE2FIX2 (O77 B): start N6's claim (build/n6/claim.json, a lease-held T1 pick)
         through start(), the one launcher, and answer it once in claim_result.json. A claim
         it cannot honour is refused with a reason (N6 hands the slice back to pending).
@@ -5832,7 +5848,7 @@ class Conveyor:
             if self.pager_flag("n6_claim_held"):
                 self.pager_flag("n6_claim_held", False)
             return False
-        if self.breaker or self.cap_full(lanes):
+        if self.breaker:
             return False  # wait; an unanswered claim expires with its lease and N6 hands it back
         with self.n6_claim(answer=True) as ok:
             if not ok:
@@ -5897,13 +5913,22 @@ class Conveyor:
             if reason is not None:
                 self.n6_answer(epoch, sid, "refused", reason)
                 return False
-            if self.cap_full(lanes, "claude"):
+            own, exp = lease.get("owner"), lease.get("expires")  # N6PACEFAIR1: validated above (epoch/slice/live)
+            keep = (own, sid, epoch, exp) if type(own) is str and type(exp) in (int, float) else None
+            if self.cap_full(lanes) or self.cap_full(lanes, "claude"):
+                self.n6_keep = keep  # P1: a full cap only delays it; n6_take renews N6's lease
                 return False
             # PACERAMP1FIX2: a claim is a new Claude start (INT and other routes were refused above)
             wait = self.pace_gate(lanes, s["model"])
             if wait:
-                self.n6_wait = wait  # dispatch shows it as this pass's reason
-                return False  # wait like cap_full; an unanswered claim expires with its lease
+                self.n6_wait = f"{wait}; N6 claim {sid} waiting"  # P3: dispatch shows it as this pass's reason
+                self.n6_keep = keep  # P1: the claim keeps its turn instead of expiring
+                return False
+            # N6PACEFAIR1 (P2): after an N6 start, the next free start is the conveyor backlog's if it
+            # has a ready slice; a refusal (not a deferral: under a claim lease nothing of ours starts)
+            if self.pager_flag("n6_turn_used") and self.pick_slice(slices, lanes, busy, {sid})[0] is not None:
+                self.n6_answer(epoch, sid, "refused", "conveyor turn")
+                return False
             trial = {k: s[k] for k in ("advisor", "subagent_model") if k in s}
             try:
                 text, base = self.slice_text(s, lanes)  # BASEAUTO1: the base slice_hold accepted
@@ -5929,6 +5954,7 @@ class Conveyor:
         self.event("dispatch", lane=sid, id=lane_id, model=s["model"], effort=s["effort"],
                    file=dest.name, backlog=True, tier=s["tier"], n6=True, **trial)
         self.n6_answer(epoch, sid, "started")
+        self.pager_flag("n6_turn_used", self.now())  # N6PACEFAIR1 (P2): cleared by a backlog start
         return True
 
     def n6_skip(self, sid):
@@ -6294,6 +6320,8 @@ class Conveyor:
                 self.save_lanes(lanes)
             busy.add(name)
             started = True
+            if self.pager_flag("n6_turn_used"):  # N6PACEFAIR1 (P2): the backlog had its turn
+                self.pager_flag("n6_turn_used", False)
             if old not in ("main", base):  # BASEAUTO1: a stale base of an unstarted slice followed main
                 self.event("base_refreshed", slice=name, old=old, new=base, prompt_rewritten=rewritten)
             model, effort = s["model"], s["effort"]
@@ -9648,6 +9676,7 @@ LEASE_OWNER = "conveyor"  # N6LEASECONV1: the conveyor's own manager name on bui
 LEASE_TTL_S = 300.0  # renewed every round; after a restart a take waits out the old live lease
 N6_LIMITED_OWNER = "n6-limited"  # N6LEASECONV1FIX: n6_limited_run.OWNER (that file is read only here)
 LEASE_CLAIM = "lease_n6_claim"  # N6 LIMITED holds its slice lease: answer its matching claim only
+N6_CLAIM_KEEP_S = 900.0  # N6PACEFAIR1: a paced/cap-waiting claim's lease is renewed to now + this, every pass
 
 
 def n6_manager(path, owner):

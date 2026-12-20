@@ -13535,7 +13535,7 @@ class TestPaceRamp(Base):
     def test_n6_claim_waits_on_the_ramp(self):  # PACERAMP1FIX2 F1
         self.assertEqual(self.claim(self.ramp_full()), [])
         self.assertTrue(self.no_answer())  # waits like cap_full; not refused
-        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk")
+        self.assertEqual(self.c.pager_flag("pace_gate"), "paced: ramp 1/15 dk; N6 claim A waiting")  # N6PACEFAIR1 P3
 
     def test_n6_claim_waits_on_the_projection(self):  # PACERAMP1FIX2 F1
         self.paced_at(10, max_lanes=8)
@@ -15192,6 +15192,144 @@ class TestApprovalLink(Base):
             with self.lstat_as(f, self.reparse),                     mock.patch.object(conveyor.os, "open", side_effect=AssertionError("opened")):
                 self.assertEqual(conveyor.key1_refusal(f), "approval is a link")
         adversarial.each(self, adversarial.HOSTILE_TEXT, check)
+
+
+class TestN6PaceFair(Base):
+    """N6PACEFAIR1: a claim waiting only on the pace gate keeps its lease turn; N6 and the backlog alternate."""
+    lease, n6_claim, n6_result = TestN6Lease.lease, TestN6Lease.n6_claim, TestN6Lease.n6_result
+    PACED = "paced: ramp 2/15 dk"
+
+    def setUp(self):
+        super().setUp()
+        self.gate = self.PACED
+        self.c.pace_gate = lambda lanes, model: self.gate
+
+    def expires(self):
+        return json.loads((self.root / "build" / "n6" / "lease.json").read_text(encoding="utf-8"))["expires"]
+
+    def answered(self):
+        return (self.root / "build" / "n6" / "claim_result.json").exists()
+
+    def test_neg_stale_epoch_still_refused_while_paced(self):
+        self.backlog({"id": "A", "tier": "T1"})
+        self.n6_claim("A", epoch=3)
+        p = self.root / "build" / "n6" / "lease.json"
+        p.write_text(json.dumps({**json.loads(p.read_text(encoding="utf-8")), "epoch": 4}), encoding="utf-8")
+        before = p.read_bytes()
+        self.assertFalse(self.c.n6_take({}, set()))
+        self.assertEqual(self.n6_result(), {"epoch": 3, "slice_id": "A", "state": "refused", "reason": "lease lost"})
+        self.assertEqual(p.read_bytes(), before)  # never renewed
+        # N6 re-acquires (a new epoch) between the conveyor's check and its renew: the stale keep is refused
+        (self.root / "build" / "n6" / "claim_result.json").unlink()
+        self.n6_claim("A", epoch=5)
+
+        def paced_then_stolen(lanes, model):
+            p.write_text(json.dumps({**json.loads(p.read_text(encoding="utf-8")), "epoch": 6}), encoding="utf-8")
+            return self.PACED
+        self.c.pace_gate = paced_then_stolen
+        self.assertFalse(self.c.n6_take({}, set()))
+        self.assertEqual(self.expires(), self.t + 600)
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["epoch"], 6)
+        self.assertEqual([e["slice"] for e in self.events() if e["event"] == "n6_claim_keep_failed"], ["A"])
+        self.assertFalse(self.answered())
+        self.assertEqual(self.fake.bg_calls(), [])
+
+    def test_neg_non_pace_refusal_unchanged(self):
+        self.backlog({"id": "A", "tier": "T1"}, {"id": "B", "tier": "T2"})
+        cases = [("switch off", dict(sid="A", on=False), {}),
+                 ("int", dict(sid="A", is_int=True), {}),
+                 ("not started", dict(sid="A", state="pending"), {}),
+                 ("lease lost", dict(sid="A", lease_sid="B"), {}),
+                 ("not T1", dict(sid="B"), {}),
+                 ("already running", dict(sid="A"), {"A": {}})]
+        for n, (reason, kw, lanes) in enumerate(cases):
+            with self.subTest(reason=reason):
+                self.n6_claim(epoch=10 + n, **kw)
+                self.assertFalse(self.c.n6_take(lanes, set()))
+                self.assertEqual(self.n6_result(), {"epoch": 10 + n, "slice_id": kw["sid"], "state": "refused",
+                                                    "reason": reason})
+                self.assertEqual(self.expires(), self.t + 600)  # not kept: N6 hands it back as today
+        with self.subTest(reason="slice_hold"):  # an existing report holds the slice
+            self.c.reports.mkdir(parents=True, exist_ok=True)
+            (self.c.reports / "A.md").write_text("STATUS: PASS\n", encoding="utf-8")
+            self.n6_claim("A", epoch=20)
+            self.assertFalse(self.c.n6_take({}, set()))
+            self.assertEqual(self.n6_result()["reason"], "PASS")
+            self.assertEqual(self.expires(), self.t + 600)
+            (self.c.reports / "A.md").unlink()
+        with self.subTest(reason="breaker"):  # no answer and no keep: the claim expires as today
+            self.n6_claim("A", epoch=21)
+            self.c.breaker = {"reason": "test", "since": self.t}
+            self.assertFalse(self.c.n6_take({}, set()))
+            self.c.breaker = None
+            self.assertNotEqual(self.n6_result()["epoch"], 21)
+            self.assertEqual(self.expires(), self.t + 600)
+        with self.subTest(reason="start_error"):  # the gate open: a raising start is refused as today
+            self.gate = None
+            self.n6_claim("A", epoch=22)
+            with mock.patch.object(self.c, "start", side_effect=RuntimeError("boom")):
+                self.assertFalse(self.c.n6_take({}, set()))
+            self.assertEqual(self.n6_result()["reason"], "start_error: RuntimeError")
+            self.assertEqual(self.expires(), self.t + 600)
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertEqual([e for e in self.events() if e["event"] == "n6_claim_keep_failed"], [])
+
+    def test_paced_claim_survives_past_ttl(self):
+        self.backlog({"id": "A", "tier": "T1"})
+        self.n6_claim("A")
+        t0 = self.t
+        self.c.pass_once()
+        self.assertFalse(self.answered())
+        self.assertEqual(self.expires(), t0 + 900)  # renewed under the lease lock
+        self.t = t0 + 700  # past the claim's first expiry (t0 + 600)
+        self.c.pass_once()
+        self.assertFalse(self.answered())
+        self.assertEqual(self.expires(), self.t + 900)
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.gate = None  # the gate opens: the kept claim starts
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual(self.n6_result()["state"], "started")
+        self.assertEqual(self.fake.bg_names(), ["A"])
+
+    def test_gate_open_starts_n6_claim_before_own_backlog(self):
+        self.backlog({"id": "B"}, {"id": "A", "tier": "T1", "n6": True})  # B is first in the backlog
+        self.n6_claim("A")
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_calls(), [])  # paced: neither starts
+        self.gate = None
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A", "B"])  # same pass: N6's claim first, then the backlog
+        self.assertEqual(self.n6_result()["state"], "started")
+
+    def test_alternation_after_n6_start(self):
+        self.gate = None
+        self.c.max_lanes = 9
+        self.backlog(*({"id": x, "tier": "T1", "n6": True} for x in "ACD"), {"id": "B"})
+        self.n6_claim("A", epoch=2)
+        self.assertTrue(self.c.n6_take({}, set()))
+        self.assertTrue(self.c.pager_flag("n6_turn_used"))
+        self.n6_claim("C", epoch=3)  # B is ready: this free start is the backlog's
+        self.assertFalse(self.c.n6_take(self.lanes(), set()))
+        self.assertEqual(self.n6_result(), {"epoch": 3, "slice_id": "C", "state": "refused",
+                                            "reason": "conveyor turn"})
+        self.assertEqual(self.expires(), self.t + 600)  # not kept: N6 hands it back
+        lanes = self.lanes()
+        self.assertTrue(self.c.dispatch_backlog(lanes, set(lanes)))
+        self.assertEqual(self.fake.bg_names(), ["A", "B"])
+        self.assertFalse(self.c.pager_flag("n6_turn_used"))  # the backlog had its turn
+        self.n6_claim("C", epoch=4)
+        self.assertTrue(self.c.n6_take(self.lanes(), set()))
+        self.n6_claim("D", epoch=5)  # no ready backlog slice: N6 goes again
+        self.assertTrue(self.c.n6_take(self.lanes(), set()))
+        self.assertEqual(self.fake.bg_names(), ["A", "B", "C", "D"])
+
+    def test_status_shows_n6_claim_waiting(self):
+        self.backlog({"id": "A", "tier": "T1", "n6": True})
+        self.n6_claim("A")
+        self.c.pass_once()
+        self.assertEqual(self.status()["pace"]["gate"], f"{self.PACED}; N6 claim A waiting")
 
 
 if __name__ == "__main__":
