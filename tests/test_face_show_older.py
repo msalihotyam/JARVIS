@@ -967,6 +967,19 @@ class TurnKeyedHostTests(HostCase):
         return face
 
     def test_k69_both_slots_on_both_paths_read_only_their_own_reply_once(self):
+        from tests.test_speak_canary import Bridge
+
+        # HostCase has view_wait=0. Allow one GET per transition so the poller
+        # cannot spin during seeding or contend with command POSTs on Bridge.lock.
+        poll = threading.Semaphore(1)  # initial view
+
+        class SteppedBridge(Bridge):
+            def open(self, r, timeout=None):
+                if r.get_method() == "GET" and r.selector.startswith("/view"):
+                    if not poll.acquire(timeout=60):
+                        raise TimeoutError("K69 view poll was not released")
+                return super().open(r, timeout)
+
         n = 150
         run = self.boot(n)
         svc = run.svc
@@ -975,7 +988,9 @@ class TurnKeyedHostTests(HostCase):
         local = window(svc)[0]
         local.setConnection("local", "")
         local.refresh()
-        remote = self.remote_face(run)
+        bridge = SteppedBridge(NS(ask=lambda raw, peer=None: run.ask(raw)), self)
+        self.addCleanup(poll.release)  # after RemoteService.close, before Bridge.close
+        remote = self.remote_face(run, bridge)
         svc._speaker = FakeSpeaker(svc._said)  # FACECILA4E T2: the host accepts a read, no engine needed
         said = ([], [])
         for i, face in enumerate((local, remote)):  # record each read and what the host answered
@@ -983,25 +998,32 @@ class TurnKeyedHostTests(HostCase):
         # FACECILA4EC: the long history goes into the talk log the core reads, so every model the worker
         # publishes carries it (a direct _publish is replaced by the worker's next step); older than any send
         raw = svc._core.p.log._raw
-        for k in range(n):
-            for key, kind in ((f"in:pc:k69h-{k}", "text"), (f"reply:k69h-{k}", "reply")):
-                self.assertEqual("ok", raw.append(key, {"key": key, "kind": kind, "text": f"h{k}", "time": k}))
+        with svc._writer.lock:  # Core.step must see the whole seed, never a partial turn
+            for k in range(n):
+                for key, kind in ((f"in:pc:k69h-{k}", "text"), (f"reply:k69h-{k}", "reply")):
+                    self.assertEqual("ok", raw.append(key, {"key": key, "kind": kind, "text": f"h{k}", "time": k}))
         svc._wake.set()
         # TURNLANE1FIX2: boot()'s seed already holds n turns (t0..); wait for the worker's log model by id
         self.assertTrue(until(lambda: [t.get("id") for t in svc._model.get("turns", [])[-1:]] == [f"k69h-{n - 1}"]))
+        poll.release()
         self.assertTrue(until(lambda: seeded((local, remote), n)))
         for size in ("small", "large"):
             with self.subTest(size=size):
                 self.assertIs(type(svc.send({"name": "resize", "size": size})), port.Command)
+                poll.release()
                 full = port.WINDOW_ROWS[size]
                 for face in (local, remote):  # both slots on both paths: a page older, then back to the newest
                     # CDX F3: a click on a snapshot older than the seeded log sends nothing; wait for a full page
                     self.assertTrue(until(lambda f=face: (f.refresh(), getattr(f._vm, "window", None) == size
                                                           and f.newer == 0 and len(f._vm.rows) >= full)[1]))
                     self.assertIsNone(face.showOlder())
+                    if face is remote:
+                        poll.release()
                     self.assertTrue(until(lambda f=face: (f.refresh(), f.newer > 0)[1]),
                                     (face is local, face._link, face._folded, face.newer))
                     self.assertIsNone(face.showNewest())
+                    if face is remote:
+                        poll.release()
                     self.assertTrue(until(lambda f=face: (f.refresh(), f.newer == 0)[1]))
                 self.assertEqual(([], []), said)  # paging reads nothing
                 for face in (local, remote):  # FACECILA4E T2: each device really sends its turn (K74)
@@ -1011,6 +1033,8 @@ class TurnKeyedHostTests(HostCase):
                                 sent)
                 replies = ["reply:" + t[6:] for t in sent]
                 for face in (local, remote):  # CDX F6: both replies are on both faces before any read is judged
+                    if face is remote:
+                        poll.release()  # the local view has confirmed both replies were published
                     self.assertTrue(until(lambda f=face: (f.refresh(), all(r in ids(f._vm) for r in replies))[1]))
                 for i, face in enumerate((local, remote)):  # each reads only its own reply, once
                     self.assertTrue(until(lambda f=face, r=replies[i]: (f.refresh(), f.answerId == r)[1]))
