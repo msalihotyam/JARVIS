@@ -4723,13 +4723,14 @@ class Conveyor:
         left = 100 - self.usage
         return ("codex" if left < h else "claude"), f"claude headroom {left:g} {'<' if left < h else '>='} codex {h}"
 
-    def start_codex(self, name, base, text):
+    def start_codex(self, name, base, text, row=None):
         """`codex exec` one lane in a worktree the conveyor creates; returns its session id
         or None. Admission refused (unknown/stale reading, not the ChatGPT route, limit
-        reached, credits, low headroom) holds the lane (fail closed, never credits)."""
+        reached, credits, low headroom, a bad row/pace effort) holds the lane (fail closed,
+        never credits). `row` is the backlog row: its codex_effort picks the effort (CODEXEFFORT1)."""
         if self.not_owner(name):
             return None
-        h, why = self.codex.admit()
+        h, why = self.codex.admit(row)
         if why:
             self.event("codex_hold", lane=name, headroom=h, reason=why)
             return None
@@ -6322,7 +6323,7 @@ class Conveyor:
                 if worker == "jules":
                     sid = self.start_jules(name, base, text, s.get("files", []))
                 else:
-                    sid = self.start_codex(name, base, text) if codex else \
+                    sid = self.start_codex(name, base, text, row=s) if codex else \
                         self.start(name, s["model"], s["effort"], text, **trial, rules=s.get("rules"))
                 if not sid:
                     slices = [x for x in slices if x is not s]  # retry next pass

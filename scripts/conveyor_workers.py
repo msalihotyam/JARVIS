@@ -46,6 +46,7 @@ GITHUB_RE = re.compile(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 SHA40_RE = re.compile(r"[0-9a-f]{40}")
 CODEX_MIN_HEADROOM = 10  # % left in the tighter window; less (or unknown) = no dispatch
 CODEX_STATE_MAX_AGE_S = 60  # an account/limits reading older than this is stale = refused
+PACE_MAX_BYTES = 64 * 1024  # CODEXEFFORT1 (CK09): a bigger pace.json refuses before any parse
 CODEX_LOG_DIR = "build/conveyor/codex"
 SANDBOXES = ("read-only", "workspace-write")  # never danger-full-access
 FORCED_LOGIN = "forced_login_method=chatgpt"  # jarvis/codex.py's route bar
@@ -350,25 +351,37 @@ class CodexWorker:
         self.offsets = {}  # lane -> byte offset of this run's first unread event
         self.model, self.effort = CODEX_MODEL_DEFAULT, CODEX_EFFORT_DEFAULT  # admit() re-reads pace.json
 
-    def pace(self, catalogue):
+    def pace(self, catalogue, row=None):
         """(model, effort) from pace.json codex_model / codex_effort (absent key = default),
         or raise ValueError: unreadable file, wrong type, bad shape, a model not in the
-        account's `catalogue` or an effort it does not offer (fail closed)."""
+        account's `catalogue` or an effort it does not offer (fail closed). `row` None is a
+        CDX review (codex_effort only); a dict is an implementation lane (CODEXEFFORT1): its
+        backlog codex_effort, else pace codex_impl_effort, else codex_effort."""
         path = self.root / PACE_FILE
-        pace = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        pace = {}
+        if path.exists():
+            with open(path, "rb") as f:  # CODEXEFFORT1 (CK09): bounded read before any parse
+                raw = f.read(PACE_MAX_BYTES + 1)
+            if len(raw) > PACE_MAX_BYTES:
+                raise ValueError(f"pace.json over {PACE_MAX_BYTES} bytes")
+            pace = json.loads(raw.decode("utf-8"))  # UnicodeDecodeError is a ValueError
         if not isinstance(pace, dict):
             raise ValueError("pace.json is not an object")
         model = pace.get("codex_model", CODEX_MODEL_DEFAULT)
-        effort = pace.get("codex_effort", CODEX_EFFORT_DEFAULT)
+        efforts = {"codex_effort": pace.get("codex_effort", CODEX_EFFORT_DEFAULT)}
+        if row is not None:  # CODEXEFFORT1: every effort the lane could read is checked; the last one wins
+            efforts.update({"codex_impl_effort": pace["codex_impl_effort"]} if "codex_impl_effort" in pace else {})
+            efforts.update({"row codex_effort": row["codex_effort"]} if "codex_effort" in row else {})
         if not isinstance(model, str) or not _jarvis_codex().CODEX_MODEL_PATTERN.match(model):
             raise ValueError(f"codex_model malformed: {str(model)[:64]!r}")
-        if effort not in CODEX_EFFORTS:
-            raise ValueError(f"codex_effort not in {CODEX_EFFORTS}: {str(effort)[:16]!r}")
+        for key, effort in efforts.items():
+            if effort not in CODEX_EFFORTS:
+                raise ValueError(f"{key} not in {CODEX_EFFORTS}: {str(effort)[:16]!r}")
         offered = {m.get("id"): m for m in catalogue if isinstance(m, dict)} if isinstance(catalogue, list) else {}
         if model not in offered:
             raise ValueError(f"codex_model not in the catalogue: {model}")
         if effort not in (offered[model].get("efforts") or ()):
-            raise ValueError(f"codex_effort {effort} not offered for {model}")
+            raise ValueError(f"{key} {effort} not offered for {model}")
         return model, effort
 
     def argv(self, worktree):
@@ -380,10 +393,11 @@ class CodexWorker:
                            "-C", str(worktree), "--sandbox",
                            "workspace-write", "-"], worktree=worktree)  # prompt on stdin
 
-    def admit(self):
+    def admit(self, row=None):
         """(headroom, None) when a FRESH account reading shows the ChatGPT subscription
         route, the limit not reached, no credits and enough headroom; otherwise
-        (headroom or None, reason). Unknown, failed or stale = refused (fail closed)."""
+        (headroom or None, reason). Unknown, failed or stale = refused (fail closed).
+        Always an implementation lane: `row` is its backlog row for pace(), if known."""
         try:
             state = self.reader()
         except Exception:  # nosec B110 - a failed reading is a refusal, never a start
@@ -409,7 +423,7 @@ class CodexWorker:
         if h < CODEX_MIN_HEADROOM:
             return h, "low"
         try:  # CODEXMODEL1: a bad pace.json model/effort holds the lane (one codex_hold event)
-            self.model, self.effort = self.pace(state.get("models"))
+            self.model, self.effort = self.pace(state.get("models"), row if isinstance(row, dict) else {})
         except (OSError, ValueError) as e:  # JSONDecodeError is a ValueError
             self.model, self.effort = None, None  # argv() refuses None: start() cannot run stale
             return h, f"pace: {e}"[:120]

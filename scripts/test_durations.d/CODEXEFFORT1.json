@@ -1,0 +1,7 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_conveyor_workers.CodexEffortTest": 0.5,
+  "tests.test_conveyor_workers.ConveyorCodexEffortTest": 0.5
+ }
+}

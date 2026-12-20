@@ -2562,7 +2562,7 @@ class TestConvCap(Base):
 
     def setUp(self):
         super().setUp()
-        for attr, fn in (("start_codex", lambda n, b, t: "cx-" + n),
+        for attr, fn in (("start_codex", lambda n, b, t, row=None: "cx-" + n),
                          ("start_jules", lambda n, b, t, f: "jl-" + n)):
             p = mock.patch.object(self.c, attr, side_effect=fn)
             p.start()
@@ -9021,7 +9021,7 @@ class TestAdvisorTrial(Base):  # CONVADVISOR
     def test_auto_slice_routed_to_codex_applies_and_records_neither(self):
         self.backlog({"id": "A", "worker": "auto", **self.FIELDS})
         with (mock.patch.object(self.c, "route", lambda s: ("codex", "test")),
-              mock.patch.object(self.c, "start_codex", lambda n, b, t: "cx-" + n),
+              mock.patch.object(self.c, "start_codex", lambda n, b, t, row=None: "cx-" + n),
               mock.patch.object(self.c, "start", side_effect=AssertionError)):
             self.c.pass_once()
         (ev,) = self.dispatches()
@@ -9032,7 +9032,7 @@ class TestAdvisorTrial(Base):  # CONVADVISOR
     def codex_dispatch(self, info):  # CODEXMODEL1FIX: one auto slice routed to codex, its dispatch event
         self.backlog({"id": "A", "worker": "auto", "model": "opus", "effort": "max"})
 
-        def start_codex(n, b, t):
+        def start_codex(n, b, t, row=None):
             if info is not None:
                 self.c.codex.info["cx-" + n] = info
             return "cx-" + n
@@ -13391,7 +13391,7 @@ class TestPaceRamp(Base):
 
     def setUp(self):
         super().setUp()
-        p = mock.patch.object(self.c, "start_codex", side_effect=lambda n, b, t: "cx-" + n)
+        p = mock.patch.object(self.c, "start_codex", side_effect=lambda n, b, t, row=None: "cx-" + n)
         p.start()
         self.addCleanup(p.stop)
 

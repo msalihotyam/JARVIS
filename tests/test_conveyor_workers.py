@@ -687,7 +687,8 @@ class FakeCodex:
             self.state = "running"
         return self.attach_result
 
-    def admit(self):
+    def admit(self, row=None):
+        self.admit_rows = getattr(self, "admit_rows", []) + [row]
         return self.headroom, self.why
 
     def violation(self, name):
@@ -1715,6 +1716,120 @@ class NoWindowTest(unittest.TestCase):
                 mock.patch.object(workers.subprocess, "run", fake_run):
             self.assertEqual(workers._git(["git", "status"]), (0, "ok"))
         self.assertEqual(calls[0]["creationflags"], 0x08000000)
+
+
+class CodexEffortTest(unittest.TestCase):
+    """CODEXEFFORT1: a codex implementation lane takes the row codex_effort, else pace
+    codex_impl_effort, else codex_effort; a CDX review (pace() without a row) codex_effort only."""
+    setUp, popen, pace = CodexWorkerTest.setUp, CodexWorkerTest.popen, CodexWorkerTest.pace
+    fresh = CodexWorkerTest.__dict__["fresh"]
+    ROW = {"id": "CDXA", "worker": "codex"}
+
+    def admitted(self, row):  # the effort argv() carries after a passing admit(row)
+        self.assertEqual(self.w.admit(row), (70, None))
+        argv = self.w.argv(self.wt)
+        self.assertEqual(argv.count("-m"), 1)
+        return [a.split("=", 1)[1] for a in argv if a.startswith("model_reasoning_effort=")]
+
+    def refused(self, row, reason):
+        h, why = self.w.admit(row)
+        self.assertEqual(h, 70)
+        self.assertTrue(why.startswith("pace: " + reason), why)
+        with self.assertRaises(ValueError):  # model/effort reset: a start without a fresh admit cannot run
+            self.w.argv(self.wt)
+
+    def test_neg_cdx_review_ignores_impl_effort(self):
+        models = self.state["models"]
+        self.pace(codex_effort="high", codex_impl_effort="low")
+        self.assertEqual(self.w.pace(models), ("gpt-6.2-sol", "high"))
+        self.assertEqual(self.admitted(self.ROW), ["low"])  # the lane does take it
+        for bad in ("xhigh", None, "LOW", 3):  # a bad impl key never holds a review
+            with self.subTest(bad=bad):
+                self.pace(codex_effort="high", codex_impl_effort=bad)
+                self.assertEqual(self.w.pace(models), ("gpt-6.2-sol", "high"))
+        self.pace(codex_effort="xhigh", codex_impl_effort="low")  # nor rescues a bad review effort
+        with self.assertRaisesRegex(ValueError, "^codex_effort not in"):
+            self.w.pace(models)
+        self.assertEqual(self.procs, [])
+
+    def test_neg_bad_pace_impl_effort_refused(self):
+        for bad in ("xhigh", "HIGH", None, "", ["high"]):
+            for row in (self.ROW, dict(self.ROW, codex_effort="high"), None):  # a good row never hides it
+                with self.subTest(bad=bad, row=row):
+                    self.pace(codex_effort="medium", codex_impl_effort=bad)
+                    self.refused(row, "codex_impl_effort not in")
+        self.state["models"][0]["efforts"] = ["medium", "high"]
+        self.pace(codex_effort="medium", codex_impl_effort="low")  # allowed, but not offered
+        self.refused(self.ROW, "codex_impl_effort low not offered")
+        self.pace(codex_effort="xhigh", codex_impl_effort="high")  # a bad codex_effort still holds a lane
+        self.refused(self.ROW, "codex_effort not in")
+        self.assertEqual(self.procs, [])
+
+    def test_row_effort_used_for_codex_lane(self):
+        self.pace(codex_effort="medium", codex_impl_effort="medium")
+        for effort in workers.CODEX_EFFORTS:
+            with self.subTest(effort=effort):
+                self.assertEqual(self.admitted(dict(self.ROW, codex_effort=effort)), [effort])
+        sid = self.w.start("CDXA", self.wt, "go")
+        self.assertIn("model_reasoning_effort=high", self.procs[-1].argv)
+        self.assertEqual(self.w.info[sid]["effort"], "high")
+        self.assertEqual(self.w.pace(self.state["models"]), ("gpt-6.2-sol", "medium"))  # the review keeps its own
+
+    def test_pace_impl_effort_default(self):
+        self.pace(codex_effort="medium", codex_impl_effort="high")
+        self.assertEqual(self.admitted(self.ROW), ["high"])
+        self.assertEqual(self.admitted(None), ["high"])  # admit() is only ever an implementation lane
+        self.assertEqual(self.w.pace(self.state["models"]), ("gpt-6.2-sol", "medium"))
+
+    def test_absent_keys_keep_codex_effort(self):
+        self.assertEqual(self.admitted(self.ROW), [workers.CODEX_EFFORT_DEFAULT])  # no pace.json
+        self.pace(codex_effort="high")
+        self.assertEqual(self.admitted(self.ROW), ["high"])
+        self.assertEqual(self.admitted(None), ["high"])
+        self.assertEqual(self.w.pace(self.state["models"]), ("gpt-6.2-sol", "high"))
+
+    def test_oversized_pace_is_refused_before_parse(self):  # CK09
+        (self.root / workers.PACE_FILE).write_bytes(b" " * workers.PACE_MAX_BYTES + b"{}")
+        self.refused(self.ROW, "pace.json over")
+        (self.root / workers.PACE_FILE).write_bytes(b'{"codex_effort": "h\xffigh"}')
+        self.refused(self.ROW, "")
+
+
+class ConveyorCodexEffortTest(Base):
+    """CODEXEFFORT1: the backlog row reaches admit(); a bad effort holds the start with codex_hold."""
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        self.c.event = lambda kind, **kw: self.events.append((kind, kw))
+        self.git.fail[("git", "worktree", "add")] = (0, "")
+        self.procs = []
+        self.state = CodexWorkerTest.fresh()
+        self.c.codex = CodexWorker(self.root, exe="fake-codex.exe", popen=lambda *a, **kw: self.procs.append(a),
+                                   now=lambda: T0, reader=lambda: self.state, environ={"PATH": "C:/bin"},
+                                   run=lambda *a, **kw: None, proc_start=lambda pid: None)
+
+    def test_neg_bad_row_effort_refused_with_event(self):
+        self.state["models"][0]["efforts"] = ["medium", "high"]
+        cases = (("xhigh", "row codex_effort not in"), ("HIGH", "row codex_effort not in"),
+                 (None, "row codex_effort not in"), ("", "row codex_effort not in"),
+                 (3, "row codex_effort not in"), ("low", "row codex_effort low not offered"))
+        for bad, reason in cases:
+            with self.subTest(bad=bad):
+                row = {"id": "CDXA", "worker": "codex", "codex_effort": bad}
+                self.assertIsNone(self.c.start_codex("CDXA", "1234567", HDR.format("CDXA"), row=row))
+                kind, ev = self.events[-1]
+                self.assertEqual((kind, ev["lane"], ev["headroom"]), ("codex_hold", "CDXA", 70))
+                self.assertTrue(ev["reason"].startswith("pace: " + reason), ev["reason"])
+        self.assertEqual(self.c.codex.effort, None)
+        self.assertFalse(any(c[:3] == ["git", "worktree", "add"] for c in self.git.calls))
+        self.assertEqual((self.procs, self.fake.bg_calls()), ([], []))
+
+    def test_dispatch_hands_the_backlog_row_to_admit(self):
+        self.c.codex = FakeCodex(50)
+        self.backlog({"id": "RTA", "worker": "codex", "codex_effort": "high", "files": ["docs/rta.md"]})
+        self.c.dispatch_backlog({}, set())
+        self.assertEqual([n for n, *_ in self.c.codex.started], ["RTA"])
+        self.assertEqual([r.get("codex_effort") for r in self.c.codex.admit_rows], ["high"])
 
 
 if __name__ == "__main__":
