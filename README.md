@@ -28,7 +28,7 @@ JARVIS, Windows 11 üzerinde yerel çalışan, modelden bağımsız kişisel ça
 - `jarvis/memory.py`: SQLite oturum, task, onay, checkpoint, karar ve maliyet defteri.
 - `jarvis/registry.py`: priority/suitability/availability/cost tabanlı connector seçimi.
 - `jarvis/connectors/`: ortak connector, güvenli Claude Code plan connector'ı ve tek boğaz noktalı containment üzerine kurulu yerel okuma/yazma connector'ları.
-- Eski `Agent Core`, `Config`, `Connectors`, `Memory`, `Tools` dosyaları uyumluluk sarmalayıcıları olarak korunur.
+- Eski v1 iskeletinin `Config`, `Connectors`, `Memory`, `Tools` ve kök `contracts.py` dosyaları artık `archive/v1-skeleton/` altında hatıra olarak durur; hiçbir kod onları içe aktarmaz. `Agent Core/` şimdilik kökte kalır.
 
 ## Proje hafızası (Memory V2 temeli)
 

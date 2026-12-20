@@ -231,7 +231,7 @@ class NoAutoPromotionPinTest(unittest.TestCase):
 
     def test_no_caller_of_promote_store_promote_outside_tests(self):
         seen, hits, tops = 0, [], set()
-        # every tracked .py of the checkout (root, Agent Core, Config, ...), not a folder list; links are never followed
+        # every tracked .py of the checkout (root, Agent Core, archive/v1-skeleton, ...), not a folder list; links are never followed
         listed = subprocess.run(["git", "ls-files", "-z", "--", "*.py"], cwd=ROOT, capture_output=True, check=True).stdout
         for rel in listed.decode("utf-8").split("\0"):
             path = ROOT / rel
@@ -245,10 +245,12 @@ class NoAutoPromotionPinTest(unittest.TestCase):
                 for n in ast.walk(tree))
             seen += 1
             tops.add(rel.split("/")[0])
+            if rel.startswith("archive/v1-skeleton/"):  # ARCHV1: the v1 skeleton's new home, still scanned
+                tops.add(rel.split("/", 2)[2].split("/")[0])
             if uses_store and rel not in ("jarvis/promote_store.py", "jarvis/promote_card.py"):
                 hits += [f"{rel}:{x}" for x in _calls_promote(tree)]
         self.assertGreater(seen, 50)
-        self.assertLessEqual({"jarvis", "scripts", "dev", "contracts.py", "Agent Core", "Config"}, tops)
+        self.assertLessEqual({"jarvis", "scripts", "dev", "archive", "contracts.py", "Agent Core", "Config"}, tops)
         self.assertEqual(hits, [])
         store = ast.parse((ROOT / "jarvis" / "promote_store.py").read_text(encoding="utf-8"))
         self.assertEqual([c for c in _calls_promote(store)], [])
