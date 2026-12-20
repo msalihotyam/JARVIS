@@ -5928,6 +5928,7 @@ class Conveyor:
             # has a ready slice; a refusal (not a deferral: under a claim lease nothing of ours starts)
             if self.pager_flag("n6_turn_used") and self.pick_slice(slices, lanes, busy, {sid})[0] is not None:
                 self.n6_answer(epoch, sid, "refused", "conveyor turn")
+                self.pager_flag("n6_yielded", self.now())  # N6PACEFAIR1FIX F1: the next backlog pass ends the turn
                 return False
             trial = {k: s[k] for k in ("advisor", "subagent_model") if k in s}
             try:
@@ -5955,6 +5956,8 @@ class Conveyor:
                    file=dest.name, backlog=True, tier=s["tier"], n6=True, **trial)
         self.n6_answer(epoch, sid, "started")
         self.pager_flag("n6_turn_used", self.now())  # N6PACEFAIR1 (P2): cleared by a backlog start
+        if self.pager_flag("n6_yielded"):  # N6PACEFAIR1FIX F1: an old yield must not end this new turn
+            self.pager_flag("n6_yielded", False)
         return True
 
     def n6_skip(self, sid):
@@ -6260,6 +6263,9 @@ class Conveyor:
                                                    if v.startswith("held: ")])
             if s is None:
                 self.pace_note(gate_why)
+                if self.pager_flag("n6_yielded"):  # N6PACEFAIR1FIX F1: started or not (cap, pace, header,
+                    self.pager_flag("n6_turn_used", False)  # start failure), the turn N6 yielded is spent
+                    self.pager_flag("n6_yielded", False)
                 return self.api_launch(lanes, slices, view, busy) or started  # APILANE2: overflow, after normal lanes
             name = s["id"]
             try:
@@ -6322,6 +6328,8 @@ class Conveyor:
             started = True
             if self.pager_flag("n6_turn_used"):  # N6PACEFAIR1 (P2): the backlog had its turn
                 self.pager_flag("n6_turn_used", False)
+            if self.pager_flag("n6_yielded"):  # N6PACEFAIR1FIX F1: a started turn leaves no stale marker
+                self.pager_flag("n6_yielded", False)
             if old not in ("main", base):  # BASEAUTO1: a stale base of an unstarted slice followed main
                 self.event("base_refreshed", slice=name, old=old, new=base, prompt_rewritten=rewritten)
             model, effort = s["model"], s["effort"]

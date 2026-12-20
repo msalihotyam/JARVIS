@@ -15332,5 +15332,83 @@ class TestN6PaceFair(Base):
         self.assertEqual(self.status()["pace"]["gate"], f"{self.PACED}; N6 claim A waiting")
 
 
+class TestN6PaceFairTurnBound(Base):
+    """N6PACEFAIR1FIX F1: the turn N6 yields ends at the backlog's next dispatch pass, started or not."""
+    lease, n6_claim, n6_result = TestN6Lease.lease, TestN6Lease.n6_claim, TestN6Lease.n6_result
+    PACED = TestN6PaceFair.PACED
+
+    def setUp(self):
+        super().setUp()
+        self.c.max_lanes = 9
+        self.c.pace_gate = lambda lanes, model: None
+
+    def yield_then_blocked(self, b, patch=None):
+        """N6 starts A; claim C is refused for B's turn; B cannot start; the next claim must start."""
+        self.backlog(*({"id": x, "tier": "T1", "n6": True} for x in "AC"), {"id": "B", **b})
+        self.n6_claim("A", epoch=2)
+        self.assertTrue(self.c.n6_take({}, set()))
+        self.n6_claim("C", epoch=3)
+        self.assertFalse(self.c.n6_take(self.lanes(), set()))
+        self.assertEqual(self.n6_result()["reason"], "conveyor turn")
+        lanes = self.lanes()
+        if patch:
+            with patch:
+                self.c.dispatch_backlog(lanes, set(lanes))
+        else:
+            self.c.dispatch_backlog(lanes, set(lanes))
+        self.assertEqual(self.fake.bg_names(), ["A"])  # B did not start
+        self.assertFalse(self.c.pager_flag("n6_turn_used"))  # the yielded turn is spent anyway
+        self.n6_claim("C", epoch=4)
+        self.assertTrue(self.c.n6_take(self.lanes(), set()))  # not starved
+        self.assertEqual(self.n6_result(), {"epoch": 4, "slice_id": "C", "state": "started", "reason": None})
+        self.assertEqual(self.fake.bg_names(), ["A", "C"])
+
+    def test_neg_codex_cap_full(self):
+        self.c.codex_max = 0
+        self.yield_then_blocked({"worker": "codex"})
+
+    def test_neg_model_paced(self):
+        self.c.pace_gate = lambda lanes, model: self.PACED if model == "opus" else None
+        self.yield_then_blocked({"model": "opus"})
+
+    def test_neg_header_model_mismatch(self):
+        self.yield_then_blocked({}, mock.patch.object(conveyor, "check_header",
+                                                      lambda text, *a: ({"model": "haiku"}, None)))
+
+    def test_neg_start_fails(self):
+        self.yield_then_blocked({}, mock.patch.object(self.c, "start", return_value=None))
+
+    def test_ramp_closed_for_all_keeps_the_turn(self):
+        self.backlog(*({"id": x, "tier": "T1", "n6": True} for x in "AC"), {"id": "B"})
+        self.n6_claim("A", epoch=2)
+        self.assertTrue(self.c.n6_take({}, set()))
+        self.c.pace_gate = lambda lanes, model: self.PACED  # closed for every model: C is kept, not refused
+        self.n6_claim("C", epoch=3)
+        for _ in range(2):
+            self.t += 60
+            self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertTrue(self.c.pager_flag("n6_turn_used"))  # no yield happened: the turn is still owed
+        self.c.pace_gate = lambda lanes, model: None
+        self.t += 60
+        self.c.pass_once()
+        self.assertEqual(self.n6_result()["reason"], "conveyor turn")
+        self.assertEqual(self.fake.bg_names(), ["A", "B"])  # the backlog gets its turn before C
+
+    def test_neg_old_yield_does_not_end_a_new_turn(self):
+        self.backlog(*({"id": x, "tier": "T1", "n6": True} for x in "AC"), {"id": "B"})
+        self.n6_claim("A", epoch=2)
+        self.assertTrue(self.c.n6_take({}, set()))
+        self.n6_claim("C", epoch=3)
+        self.assertFalse(self.c.n6_take(self.lanes(), set()))  # yields to B
+        self.backlog(*({"id": x, "tier": "T1", "n6": True} for x in "AC"))  # B leaves before any backlog pass
+        self.n6_claim("C", epoch=4)
+        self.assertTrue(self.c.n6_take(self.lanes(), set()))  # nothing ready: C starts, a new turn
+        self.assertFalse(self.c.pager_flag("n6_yielded"))
+        lanes = self.lanes()
+        self.c.dispatch_backlog(lanes, set(lanes))  # an empty backlog pass
+        self.assertTrue(self.c.pager_flag("n6_turn_used"))  # the new turn is still owed to the backlog
+
+
 if __name__ == "__main__":
     unittest.main()
