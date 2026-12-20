@@ -31,6 +31,7 @@ import threading
 import time
 import unittest
 from ctypes import wintypes
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -99,6 +100,11 @@ if _IS_WINDOWS:  # pragma: no branch - this file is about Windows lifetimes
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SYNCHRONIZE = 0x00100000
 _STILL_ACTIVE = 259
+_WAIT_OBJECT_0 = 0x0
+_WAIT_TIMEOUT = 0x102
+_WAIT_FAILED = 0xFFFFFFFF
+_ERROR_ACCESS_DENIED = 5
+_ERROR_INVALID_PARAMETER = 87  # OpenProcess on a pid that no longer exists
 
 #: A child that only idles. real wait: it is the stand-in's own lifetime, not a
 #: test wait; the 600 s bound ends a leaked process on its own.
@@ -119,16 +125,29 @@ def process_alive(pid: int) -> bool:
         _kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 
-def wait_exit(pid: int, timeout: float = REAPED_TIMEOUT) -> None:
+def wait_exit(pid: int, timeout: float = REAPED_TIMEOUT) -> bool:
     """Block until ``pid`` exits or ``timeout`` passes: a kernel wait on the
-    process object, so it returns the moment the exit happens - no poll."""
+    process object, so it returns the moment the exit happens - no poll.
+
+    True: the process has exited. False: WAIT_TIMEOUT, it was still running
+    for the whole window. A wait that could not be performed raises - a
+    failed wait never passes for either outcome."""
     handle = _kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
     if not handle:
-        return  # already gone; the caller's assert asks the OS again
+        error = ctypes.get_last_error()
+        # Gone only on ERROR_INVALID_PARAMETER: access denied also hides a live pid from process_alive.
+        if error == _ERROR_INVALID_PARAMETER and not process_alive(pid):
+            return True
+        raise OSError(error, f"cannot wait on pid {pid}: OpenProcess(SYNCHRONIZE) failed")
     try:
-        _kernel32.WaitForSingleObject(wintypes.HANDLE(handle), int(timeout * 1000))
+        result = _kernel32.WaitForSingleObject(wintypes.HANDLE(handle), int(timeout * 1000))
     finally:
         _kernel32.CloseHandle(wintypes.HANDLE(handle))
+    if result == _WAIT_OBJECT_0:
+        return True
+    if result == _WAIT_TIMEOUT:
+        return False
+    raise OSError(ctypes.get_last_error(), f"WaitForSingleObject on pid {pid} returned {result:#x}")
 
 
 def kill_pid(pid: int) -> None:
@@ -219,6 +238,14 @@ class ProcessLifetimeCase(unittest.TestCase):
             time.sleep(0.05)  # bounded poll: the pids arrive in a file another process writes
         self.fail("the browser stand-in never reported its process tree")
 
+    def assert_clean_exit(self, parent: subprocess.Popen) -> None:
+        """A parent meant to exit on its own must exit 0: a crash also closes
+        the job, which would otherwise pass for the orderly exit under test."""
+        _, stderr = parent.communicate(timeout=30)
+        if parent.returncode != 0:
+            tail = (stderr or b"").decode(errors="replace")[-300:]
+            self.fail(f"the parent exited {parent.returncode}, not 0: {tail}")
+
     def assert_reaped(self, pid: int, what: str) -> None:
         wait_exit(pid)
         if not process_alive(pid):
@@ -237,7 +264,11 @@ class ControlTests(ProcessLifetimeCase):
         parent.wait(timeout=30)
         # Watched, not glanced at: still there well after the owner is gone.
         # real wait: survival is a claim over a window; returns early only if the child dies.
-        wait_exit(child, timeout=SURVIVED_SECONDS)
+        # Only WAIT_TIMEOUT (False) proves the window was observed.
+        self.assertFalse(
+            wait_exit(child, timeout=SURVIVED_SECONDS),
+            "the control case did not reproduce: the unowned child exited inside the window",
+        )
         self.assertTrue(
             process_alive(child),
             "the control case did not reproduce: the unowned child died anyway",
@@ -291,9 +322,83 @@ class OwnedLifetimeTests(ProcessLifetimeCase):
         )
         self.started.append(parent.pid)
         child, grandchild = self.tree()
-        parent.wait(timeout=30)
+        self.assert_clean_exit(parent)
         self.assert_reaped(child, "the owned browser stand-in")
         self.assert_reaped(grandchild, "a descendant of the owned browser")
+
+
+class _FaultyKernel32:
+    """The real kernel32, with OpenProcess / WaitForSingleObject failing on demand."""
+
+    def __init__(self, *, open_fail: str | None = None, wait_result: int | None = None) -> None:
+        # open_fail: "sync-denied" (SYNCHRONIZE only), "denied" (every access) or "gone".
+        self.open_fail, self.wait_result = open_fail, wait_result
+        self.real = _kernel32  # bound now: while patched, the global name is this fake
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+    def OpenProcess(self, access, inherit, pid):  # noqa: N802 - the Win32 spelling
+        if self.open_fail in ("gone", "denied") or (self.open_fail == "sync-denied" and access == _SYNCHRONIZE):
+            ctypes.set_last_error(_ERROR_INVALID_PARAMETER if self.open_fail == "gone" else _ERROR_ACCESS_DENIED)
+            return None
+        return self.real.OpenProcess(access, inherit, pid)
+
+    def WaitForSingleObject(self, handle, milliseconds):  # noqa: N802
+        if self.wait_result is None:
+            return self.real.WaitForSingleObject(handle, milliseconds)
+        return self.wait_result
+
+
+class WaitOutcomeTests(ProcessLifetimeCase):
+    """BROWSERSLEEP1FIX: every wait asserts its outcome; a failed wait never
+    passes for "exited" or "survived". The live pid is this test process."""
+
+    def faulty(self, **kwargs):
+        return mock.patch.dict(globals(), {"_kernel32": _FaultyKernel32(**kwargs)})
+
+    def test_a_live_process_that_cannot_be_opened_for_waiting_raises(self) -> None:
+        with self.faulty(open_fail="sync-denied"), self.assertRaises(OSError):
+            wait_exit(os.getpid(), timeout=0)
+
+    def test_a_live_process_denied_to_every_open_raises(self) -> None:
+        # process_alive also reads False here, so only the error code tells it from "gone".
+        with self.faulty(open_fail="denied"), self.assertRaises(OSError):
+            wait_exit(os.getpid(), timeout=0)
+
+    def test_a_process_that_is_gone_counts_as_exited(self) -> None:
+        with self.faulty(open_fail="gone"):
+            self.assertIs(True, wait_exit(os.getpid(), timeout=0))
+
+    def test_wait_failed_raises(self) -> None:
+        with self.faulty(wait_result=_WAIT_FAILED), self.assertRaises(OSError):
+            wait_exit(os.getpid(), timeout=0)
+
+    def test_an_unexpected_wait_result_raises(self) -> None:
+        with self.faulty(wait_result=0x80), self.assertRaises(OSError):  # WAIT_ABANDONED
+            wait_exit(os.getpid(), timeout=0)
+
+    def test_timeout_and_exit_are_told_apart(self) -> None:
+        self.assertIs(False, wait_exit(os.getpid(), timeout=0))  # real WAIT_TIMEOUT
+        with self.faulty(wait_result=_WAIT_OBJECT_0):
+            self.assertIs(True, wait_exit(os.getpid(), timeout=0))
+
+    def test_a_parent_that_exits_nonzero_fails_the_clean_exit_check(self) -> None:
+        failing = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(3)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(failing.kill)  # no-op once reaped: no pid-reuse taskkill
+        with self.assertRaises(self.failureException) as raised:
+            self.assert_clean_exit(failing)
+        self.assertIn("exited 3", str(raised.exception))
+        self.assertIn("boom", str(raised.exception))
+
+    def test_a_parent_that_exits_zero_passes_the_clean_exit_check(self) -> None:
+        clean = subprocess.Popen([sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(clean.kill)
+        self.assert_clean_exit(clean)
 
 
 @unittest.skipUnless(_IS_WINDOWS, "process lifetime is bound with a Windows job object")
