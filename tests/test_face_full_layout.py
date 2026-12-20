@@ -11,7 +11,8 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import Property, QObject, QtMsgType, Signal, Slot, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    Property, QCoreApplication, QDeadlineTimer, QEvent, QObject, QtMsgType, Signal, Slot, qInstallMessageHandler)
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
@@ -33,6 +34,29 @@ def _audit(event: str, args: tuple) -> None:
 
 
 sys.addaudithook(_audit)
+
+
+def _flush() -> None:
+    """Deliver posted events and deleteLater()s now - what a short qWait did, without the clock."""
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+def _settle(win) -> None:
+    """Flush, then grab one frame: grabWindow polishes every layout synchronously (no frame timer)."""
+    _flush()
+    assert not win.grabWindow().isNull(), "grabWindow returned a null image"
+    _flush()
+
+
+def _wait_for(condition, ceiling_ms: int = 5000) -> bool:
+    """Turn the loop until condition() holds; the ceiling is only a bound (a pass returns at once)."""
+    deadline = QDeadlineTimer(ceiling_ms)
+    while not condition():
+        if deadline.hasExpired():
+            return bool(condition())
+        _flush()
+    return True
 
 
 class FullFace(view.FaceView):
@@ -103,15 +127,12 @@ class FullLayoutTests(unittest.TestCase):
             win.setProperty("quitting", True)
             win.close()
             engine.deleteLater()
-            QTest.qWait(10)
+            _flush()
         self.addCleanup(close)
         win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(win))
-        for _ in range(250):
-            if not win.property("animating"):
-                break
-            QTest.qWait(20)
-        QTest.qWait(50)
+        self.assertTrue(_wait_for(lambda: not win.property("animating")), "window still animating")
+        _settle(win)
         self.assertEqual("full", win.property("shellState"))
         return win, face
 
@@ -206,7 +227,7 @@ class FullLayoutTests(unittest.TestCase):
         win, face = self.open(1920, 1080, True)
         self.assertIsNotNone(win.findChild(QObject, "remainingTab"))
         face.put(pane={"tab": "konveyor"})
-        QTest.qWait(20)
+        _settle(win)
         self.assertIsNone(win.findChild(QObject, "remainingTab"))
         self.assertTrue(win.findChild(QObject, "paneBodyKonveyor").property("active"))
         self.assertIsNotNone(win.findChild(QObject, "paneBodyKonveyor").property("item"))
@@ -215,19 +236,20 @@ class FullLayoutTests(unittest.TestCase):
         win, face = self.open(1920, 1080, True)
         for tab in ("konveyor", "kalanlar"):                                               # warm-up
             face.paneTab(tab)
-            QTest.qWait(5)
+            _settle(win)
         before = len(win.findChildren(QObject))
         for i in range(1000):
             face.paneTab("konveyor" if i % 2 == 0 else "kalanlar")
             if i % 50 == 0:
-                QTest.qWait(1)
-        QTest.qWait(50)
+                _flush()
+        _settle(win)
         self.assertEqual(before, len(win.findChildren(QObject)))
 
     def test_reader_unchanged(self) -> None:                                                 # acc 4
         win, _face = self.open(1920, 1080, True)
         self.assertTrue(win.go("reader"))
-        QTest.qWait(50)
+        self.assertTrue(_wait_for(lambda: win.width() == 768), win.width())  # the resize lands as a queued geometry event
+        _settle(win)
         self.assertEqual("reader", win.property("shellState"))
         self.assertEqual(768, win.width())  # ASTRAFIX5 card on 1920x1080 (was 760)
         for name in ("railSlot", "paneSlot"):
