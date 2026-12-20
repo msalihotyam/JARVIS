@@ -1,7 +1,11 @@
 """N6TOKENFILL1: the one-off NULL-only token backfill (scripts/n6_token_backfill.py).
 
 Every case runs on a TemporaryDirectory build/n6/kpi.db + build/ledger/usage.json fixture; the
-real build/n6/kpi.db and the real ledger are never opened. No wall clock: fixed epoch stamps."""
+real build/n6/kpi.db and the real ledger are never opened. No wall clock: fixed epoch stamps.
+Spec NAMED TESTS: negatives test_neg_dry_run_default_writes_nothing, test_neg_never_overwrites_non_null,
+test_neg_no_exact_source_leaves_null_and_lists_it, test_neg_unreadable_source_exits_nonzero_writes_nothing,
+test_neg_db_flag_required (+ test_neg_fill_error_rolls_back_every_fill); acceptance
+test_apply_fills_null_once_and_second_apply_changes_nothing, test_apply_value_equals_the_new_slice_recording_path."""
 
 from __future__ import annotations
 
