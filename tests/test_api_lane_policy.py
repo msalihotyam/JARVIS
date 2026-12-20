@@ -102,7 +102,7 @@ def purity_violations(source):
     return out
 
 
-def late_state(**kw):  # K28 window: a December 2026 lot expiring in 3 days (OPUS_DAYS) with 50 > cap left
+def late_state(**kw):  # month-end window: a December 2026 lot expiring in 3 days with 50 > cap left (opus: APIOPEN1)
     kw.setdefault("today", date(2026, 12, 24))
     kw.setdefault("credits", [{"remaining_usd": 50.0, "expires": date(2026, 12, 27)}])
     return state(**kw)
@@ -407,7 +407,7 @@ class K28DateTests(unittest.TestCase):  # APILANE1B A2, N2
             with self.subTest(day=day):
                 d = pol.decide(state(subscription_blocked="no", today=date(2026, 12, day), credits=DEC31,
                                      ready_slices=[{**SLICE, "model": "opus"}]))
-                self.assertEqual(d, pol.Decision("OPEN", "", "sonnet", "high", "X1"))  # 31st is > 3 days out
+                self.assertEqual(d, pol.Decision("OPEN", "", "opus", "high", "X1"))  # APIOPEN1 A2: no OPUS_DAYS
 
     def test_window_inert_from_the_27th_and_needs_a_usable_december_credit(self):
         for today in (date(2026, 12, 27), date(2026, 12, 28), date(2027, 1, 2), date(2027, 12, 10)):
@@ -468,18 +468,7 @@ class K28OpusTests(unittest.TestCase):  # APILANE1B A5, N3
         self.assertEqual(d.kind, "OPEN")
         return d.model
 
-    def test_opus_only_within_three_days_of_expiry(self):
-        self.assertEqual(pol.OPUS_DAYS, 3)
-        max_exp, ultra_exp = date(2026, 12, 18), date(2026, 12, 27)  # assumed expiry dates of the two credits
-        self.assertEqual(self.opus(date(2026, 12, 14), max_exp), "sonnet")  # 4 days out
-        for day in (15, 16, 17, 18):
-            with self.subTest(day=day):
-                self.assertEqual(self.opus(date(2026, 12, day), max_exp), "opus")
-                self.assertEqual(self.opus(date(2026, 12, day), max_exp, model="sonnet"), "sonnet")
-        self.assertEqual(self.opus(date(2026, 12, 23), ultra_exp), "sonnet")
-        for day in (24, 25, 26):
-            with self.subTest(day=day):
-                self.assertEqual(self.opus(date(2026, 12, day), ultra_exp), "opus")
+    # test_opus_only_within_three_days_of_expiry: replaced by ApiOpenTests (APIOPEN1 A2)
 
     def test_left_at_or_below_cap_never_enables_opus(self):
         for left in (20.0, 20, 19.99):
@@ -832,7 +821,7 @@ class ParallelLanesTests(unittest.TestCase):  # APIPAR1: up to max_lanes (1..4) 
                          lambda v: self.assertIn(pol.decide(v).kind, ("CLOSED", "STOP")))
 
 
-class ApiGuardTests(unittest.TestCase):  # APIGUARD1 (ÖN K250-2, K219): api_ok exactly True; no face/QML owner
+class ApiGuardTests(unittest.TestCase):  # APIGUARD1 (ÖN K250-2, K219): api_ok exactly True (face rule: APIOPEN1)
     T1 = {"id": "G1", "tier": "T1", "class": "B", "files": ["jarvis/x.py", "tests/test_x.py"]}
     T2 = {"id": "G2", "tier": "T2", "files": ["jarvis/x.py", "tests/test_x.py"]}
 
@@ -870,31 +859,6 @@ class ApiGuardTests(unittest.TestCase):  # APIGUARD1 (ÖN K250-2, K219): api_ok 
         hostile = (*[v for v in adversarial.HOSTILE_NUMBERS if v is not True], *adversarial.HOSTILE_TEXT)
         adversarial.each(self, hostile, self.refused_api_ok)
 
-    def test_face_backslash_refused(self):
-        self.refused_files(["jarvis\\face\\x.py"])
-
-    def test_face_dot_slash_refused(self):
-        self.refused_files(["./jarvis/face/x.py"])
-
-    def test_face_mixed_case_refused(self):
-        self.refused_files(["JARVIS/Face/x.py"])
-
-    def test_face_dotdot_refused(self):
-        self.refused_files(["jarvis/face/../face/x.py"])
-
-    def test_face_plain_refused(self):
-        self.refused_files(["jarvis/face/x.py"])
-
-    def test_face_with_clean_files_and_bookkeeping_refused(self):
-        self.refused_files(["jarvis/x.py", "jarvis/face/x.py", "scripts/test_durations.d/G1.json"])
-
-    def test_qml_under_jarvis_refused(self):
-        adversarial.each(self, ["jarvis/x.qml", "jarvis/ui/Main.qml", "jarvis/a/b/c.QML"],
-                         lambda f: self.refused_files([f]))
-
-    def test_js_under_jarvis_refused(self):
-        adversarial.each(self, ["jarvis/x.js", "jarvis/ui/util.JS"], lambda f: self.refused_files([f]))
-
     def test_non_face_t2_api_ok_true_eligible(self):
         s = {**self.T2, "api_ok": True}
         self.assertTrue(pol.eligible(s))
@@ -904,6 +868,83 @@ class ApiGuardTests(unittest.TestCase):  # APIGUARD1 (ÖN K250-2, K219): api_ok 
         s = {**self.T1, "api_ok": True}
         self.assertTrue(pol.eligible(s))
         self.assertEqual(pol.decide(state(ready_slices=[s])).kind, "OPEN")
+
+
+class ApiOpenTests(unittest.TestCase):  # APIOPEN1 A1 (window work, Salih 20:13) and A2 (opus, Salih 20:18)
+    T1 = ApiGuardTests.T1
+    T2 = ApiGuardTests.T2
+    FACE = ["jarvis/face/x.py", "tests/test_x.py"]
+
+    def admitted(self, files):
+        for base in (self.T1, self.T2):
+            s = {**base, "files": files, "api_ok": True}
+            self.assertTrue(pol.eligible(s))
+            self.assertEqual(pol.decide(state(ready_slices=[s])).kind, "OPEN")
+
+    def model(self, today, credits, **extra):
+        d = pol.decide(state(subscription_blocked="no", today=today, ready_slices=[{**SLICE, **extra}],
+                             credits=credits))
+        self.assertEqual(d.kind, "OPEN")
+        return d.model
+
+    def test_neg_face_slice_without_api_ok_not_eligible(self):
+        for base in (self.T1, self.T2):
+            for extra in ({}, {"api_ok": False}, {"api_ok": "true"}, {"api_ok": 1}):
+                with self.subTest(tier=base["tier"], extra=extra):
+                    s = {**base, "files": self.FACE, **extra}
+                    self.assertFalse(pol.eligible(s))
+                    self.assertEqual(pol.decide(state(ready_slices=[s])), pol.closed("no eligible slice"))
+
+    def test_neg_face_slice_touching_scripts_not_eligible(self):
+        for extra in ("scripts/x.py", "scripts/conveyor.py", "build/x.md"):
+            for base in (self.T1, self.T2):
+                with self.subTest(extra=extra, tier=base["tier"]):
+                    self.assertFalse(pol.eligible({**base, "files": [*self.FACE, extra], "api_ok": True}))
+
+    def test_neg_strict_file_still_not_eligible(self):
+        for extra in ("jarvis/brain_port.py", "jarvis/n6_gate.py", "jarvis/workers/w.py", "jarvis/face/api_key.qml"):
+            for base in (self.T1, self.T2):
+                with self.subTest(extra=extra, tier=base["tier"]):
+                    self.assertFalse(pol.eligible({**base, "files": [*self.FACE, extra], "api_ok": True}))
+
+    def test_neg_opus_refused_when_credit_at_margin(self):
+        for left in (20.0, 20, 19.99):  # per_slice_cap_usd 20.0 is the margin opus_ok is given
+            with self.subTest(left=left):
+                credits = [{"remaining_usd": left, "expires": date(2026, 12, 26)},
+                           {"remaining_usd": 50.0, "expires": date(2027, 3, 1)}]
+                d = pol.decide(state(today=date(2026, 12, 5), ready_slices=[{**SLICE, "model": "opus"}],
+                                     credits=credits))
+                self.assertEqual((d.kind, d.model), ("OPEN", "sonnet"))
+
+    def test_face_slice_with_api_ok_eligible(self):
+        self.admitted(self.FACE)
+        self.admitted(["jarvis/face/x.py", "jarvis/face/x.qml", "jarvis/face/ui/Panel.js"])
+
+    def test_qml_under_jarvis_with_api_ok_eligible(self):
+        for f in ("jarvis/x.qml", "jarvis/ui/Main.qml", "jarvis/a/b/c.QML", "jarvis/x.js", "jarvis/ui/util.JS"):
+            with self.subTest(f=f):
+                self.admitted([f])
+
+    def test_opus_granted_early_in_december_credit(self):
+        credits = [{"remaining_usd": 129.6, "expires": date(2026, 12, 26)}]
+        for day in (3, 5, 14, 20, 26):  # K28 OPUS_DAYS gave sonnet before 12-23 for this lot
+            with self.subTest(day=day):
+                self.assertEqual(self.model(date(2026, 12, day), credits, model="opus"), "opus")
+                self.assertEqual(self.model(date(2026, 12, day), credits, model="sonnet"), "sonnet")
+        lots = [{"remaining_usd": 129.6, "expires": date(2026, 12, 4)},
+                {"remaining_usd": 50.0, "expires": date(2026, 12, 26)}]
+        self.assertEqual(self.model(date(2026, 12, 5), lots, model="opus"), "opus")  # the expired lot is ignored
+        self.assertFalse(pol.opus_ok([(129.6, date(2026, 12, 4))], date(2026, 12, 5), 20.0))  # expired: no opus
+        self.assertFalse(pol.opus_ok([(129.6, date(2027, 1, 31))], date(2026, 12, 5), 20.0))  # not December 2026
+
+    def test_sonnet_default_when_slice_asks_nothing(self):
+        credits = [{"remaining_usd": 129.6, "expires": date(2026, 12, 26)}]
+        s = {k: v for k, v in SLICE.items() if k != "model"}
+        for day in (5, 24):
+            with self.subTest(day=day):
+                d = pol.decide(state(subscription_blocked="no", today=date(2026, 12, day), ready_slices=[s],
+                                     credits=credits))
+                self.assertEqual((d.kind, d.model), ("OPEN", "sonnet"))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,8 @@ decide(state) -> Decision OPEN(model, effort, slice) | CLOSED(reason) | STOP(rea
 eligible(slice) -> True only for a tier T1 (class B/C) or T2 slice whose files touch no protected
 or STRICT path. Pure: no I/O, no clock (today and the reading age are injected), no
 network, no subprocess, no credential access. Models are an allowlist by construction:
-only MODEL_SONNET, and MODEL_OPUS within OPUS_DAYS of a December 2026 credit's expiry.
+only MODEL_SONNET, and MODEL_OPUS (when the slice asks for it) while an unexpired December 2026 credit
+has more than the margin left (APIOPEN1 A2, Salih 2026-12-19 20:18; replaces K28's OPUS_DAYS window).
 K28 (Salih, 2026-12-03): from EARLY_FROM the lane may open while the subscription runs, under the
 broker's daily target; a running lane stops at 2x that target.
 """
@@ -24,7 +25,6 @@ MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: mirror of conveyor_api.
 MONTH_END_DAYS = 5  # the pre-EARLY_FROM month-end rule only
 MONTH_END_LAST_DAY = date(2026, 12, 27)  # from this day the month-end/K28 open rule is inert
 EARLY_FROM = date(2026, 12, 3)  # K28 (Salih, 2026-12-03): the month-end rule pulled forward
-OPUS_DAYS = 3  # K28: opus only within 3 days of a December 2026 credit's expiry
 KEYS = frozenset({"subscription_blocked", "ready_slices", "envelope_remaining_usd", "per_slice_cap_usd",
                   "lanes_open", "running_cost_usd", "credits", "ledger_ok", "snapshot_age_s", "today",
                   "today_spent_usd", "daily_target_usd", "max_lanes"})
@@ -154,9 +154,10 @@ def eligible(s):
     other file is still required.
     APILANET2: tier T2 too, with no class mark needed (absent or A/B/C; anything else closes), unless the id
     is not a conveyor id (ID_RE) or is a review/integration id (REVIEW_ID_RE, refused at launch). Any tier: no non-bookkeeping file in STRICT.
-    APIGUARD1 (K219 routing rule, ÖN K250-2): fail closed - (1) "api_ok" must be exactly True (absent, None,
-    "true", 1, ... = not eligible); (2) no non-bookkeeping file under jarvis/face/ and no .qml or .js file under
-    jarvis/ (case-insensitive, backslashes unified, normpath'd as strict() does), even with api_ok True."""
+    APIGUARD1 (K219 routing rule, ÖN K250-2): fail closed - "api_ok" must be exactly True (absent, None,
+    "true", 1, ... = not eligible).
+    APIOPEN1 A1 (Salih 2026-12-19 20:13, "pencere işlerini de verebilirsin. Ben onaylıyorum"): window-layer
+    files (jarvis/face/**, .qml/.js under jarvis/) are no longer excluded; protected() and strict() still are."""
     if type(s) is not dict or type(s.get("tier")) is not str or s["tier"] not in ("T1", "T2"):
         return False
     if s.get("api_ok") is not True:  # APIGUARD1 (K219/K250): absent no longer admits
@@ -179,15 +180,7 @@ def eligible(s):
     # APIELIGIBLE1FIX: an id whose report name the codex veto refuses (CON, NUL, CLAUDE, AGENTS, ...) exempts nothing
     own = (f"scripts/test_durations.d/{sid}.json", rep) if rep and not codex_veto(rep) else ()
     rest = [f for f in files if not (type(f) is str and f in own)]  # exact str: no __eq__ spoofing
-    return bool(rest) and not any(protected(f) or strict(f) or _face_owner(f) for f in rest)
-
-
-def _face_owner(p):
-    """APIGUARD1 (K219): a window-layer file (under jarvis/face/, or .qml/.js under jarvis/); non-str = True."""
-    if type(p) is not str:
-        return True
-    q = posixpath.normpath(p.replace("\\", "/")).lower()
-    return q.startswith("jarvis/face/") or (q.startswith("jarvis/") and q.endswith((".qml", ".js")))
+    return bool(rest) and not any(protected(f) or strict(f) for f in rest)
 
 
 EPOCH = date(2026, 11, 26)  # the rule was approved on this day; an earlier "today" means the clock went back
@@ -234,9 +227,9 @@ def early_window(credits, today, margin):
 
 
 def opus_ok(credits, today, margin):
-    """K28: a December 2026 credit expiring within OPUS_DAYS with more than the margin left."""
-    return any(exp.year == 2026 and exp.month == 12 and 0 <= (exp - today).days <= OPUS_DAYS and left > margin
-               for left, exp in credits)
+    """APIOPEN1 A2 (Salih 2026-12-19 20:18, "Sonnet pencere işleri için yeterli olmayabilir. Opus yapabiliriz";
+    replaces K28's OPUS_DAYS window): any unexpired December 2026 credit with more than the margin left."""
+    return any(exp.year == 2026 and exp.month == 12 and exp >= today and left > margin for left, exp in credits)
 
 
 HOLD = "overflow lane already open"
