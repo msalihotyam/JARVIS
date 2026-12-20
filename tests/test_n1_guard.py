@@ -19,6 +19,7 @@ closure's sites are pinned (none today) by LazyAgentCoreTests.test_string_import
 """
 
 import ast
+import contextlib
 import hashlib
 import io
 import os
@@ -471,38 +472,95 @@ class LazyAgentCoreTests(unittest.TestCase):
 _TRANSIENT = re.compile(rb"\?\? tests/fixtures/tmp[a-z0-9_]{8}/[^\0]*")
 
 
-def _entries(raw):
-    """`git status --porcelain=v1 -z` bytes -> entries, without another module's transient tmp folder."""
-    return [e.decode("utf-8", "replace") for e in raw.split(b"\0") if e and not _TRANSIENT.fullmatch(e)]
+def _entries(raw, *, shared=True):
+    """Only a shared checkout can contain another module's transient fixture folder."""
+    return [e.decode("utf-8", "replace") for e in raw.split(b"\0")
+            if e and not (shared and _TRANSIENT.fullmatch(e))]
 
 
-def _git_status():
-    out = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                         capture_output=True, check=True, timeout=60).stdout
-    entries = _entries(out)
+def _git(root, *args):
+    # An inherited GIT_DIR or GIT_WORK_TREE overrides -C, even inside a fresh repo.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return subprocess.run(["git", "-C", str(root), *args], env=env,
+                          capture_output=True, check=True, timeout=60).stdout
+
+
+def _git_status(root=None):
+    shared = root is None  # test_brain_canary_out uses the no-argument checkout snapshot
+    if shared:
+        root = ROOT
+    out = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    entries = _entries(out, shared=shared)
 
     def digest(entry):  # a rewrite of an already dirty or untracked file keeps its status line; its bytes change
-        path = ROOT / entry[3:]
+        path = root / entry[3:]
         return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
     return sorted((e, digest(e)) for e in entries)
 
 
+@contextlib.contextmanager
+def _checked_repo(case):
+    """Run the module's source scans, child imports and relative writes in the same private repo."""
+    module = sys.modules[type(case).__module__]
+    source = module.ROOT
+    test_file = pathlib.Path(module.__file__).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp).resolve()
+        _git(root, "init", "--quiet", "--template=")
+        # Untracked sources have digests, so even a rewrite with unchanged porcelain is visible.
+        for path in [test_file, *(source / "jarvis").rglob("*.py")]:
+            target = root / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(path.read_bytes())
+        before = _git_status(root)
+        with contextlib.chdir(root), mock.patch.object(module, "ROOT", root), \
+                mock.patch.object(module, "__file__", str(root / test_file.relative_to(source))):
+            yield root
+        after = _git_status(root)
+        case.assertEqual([e for e in after if e not in before], [])  # nothing new: tracked or untracked
+        case.assertEqual([e for e in before if e not in after], [])  # nothing deleted or reverted
+
+
+def _check_module_flows(case, min_classes):
+    module = sys.modules[type(case).__module__]
+    classes = [c for c in vars(module).values() if isinstance(c, type) and issubclass(c, unittest.TestCase)
+               and c is not type(case)]
+    case.assertGreaterEqual(len(classes), min_classes)  # a later class joins by itself
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in classes)
+    with _checked_repo(case):
+        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
+        case.assertTrue(result.wasSuccessful(), (result.failures + result.errors)[:1])
+        case.assertGreater(result.testsRun, 0)
+        case.assertEqual(result.skipped, [])  # a skipped flow would prove nothing
+
+
 class GitStatusTests(unittest.TestCase):
-    """Negative 1: running every flow of this module leaves `git status --short` exactly as it was."""
+    """Negative 1: running every flow of this module leaves the private repository unchanged."""
 
     def test_module_flows_leave_git_status_unchanged(self):
-        before = _git_status()
-        classes = [c for c in globals().values() if isinstance(c, type) and issubclass(c, unittest.TestCase)
-                   and c is not GitStatusTests]
-        self.assertGreaterEqual(len(classes), 3)  # a later class joins by itself; this only guards the scan
-        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in classes)
-        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
-        self.assertTrue(result.wasSuccessful(), (result.failures + result.errors)[:1])
-        self.assertGreater(result.testsRun, 0)
-        self.assertEqual(result.skipped, [])  # a skipped flow would prove nothing
-        after = _git_status()
-        self.assertEqual([e for e in after if e not in before], [])  # nothing new: tracked or untracked
-        self.assertEqual([e for e in before if e not in after], [])  # nothing deleted or reverted
+        _check_module_flows(self, min_classes=7)
+
+    def test_git_status_check_uses_temp_repo(self):
+        checkout = ROOT
+        with _checked_repo(self) as root:
+            self.assertNotEqual(root, checkout)
+            self.assertEqual(ROOT, pathlib.Path.cwd())
+            self.assertEqual(ROOT, root)
+            self.assertTrue((root / ".git").is_dir())
+            self.assertIn("?? tests/test_n1_guard.py", dict(_git_status(root)))
+        self.assertEqual(ROOT, checkout)
+        self.assertFalse(root.exists())
+
+    def test_neg_dirty_temp_repo_detected(self):
+        checkout = ROOT
+        with self.assertRaisesRegex(AssertionError, r"test_n1_guard\.py"):
+            with _checked_repo(self) as root:
+                self.assertNotEqual(root, checkout)
+                (root / "tests/test_n1_guard.py").write_bytes(b"# changed\n")
+        with self.assertRaisesRegex(AssertionError, "leaked"):
+            with _checked_repo(self) as root:
+                _write(root, {"tests/fixtures/tmpabcdefgh/leaked": "unexpected"})
 
     def test_filter_drops_only_another_modules_tmp_folder(self):  # parser rows: fed text, no git call
         def whole(raw):  # the unfiltered parse: nothing dropped
