@@ -4,12 +4,14 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import Q_ARG, QMetaObject, QObject, QPointF, QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import (Q_ARG, QCoreApplication, QEvent, QMetaObject, QObject, QPointF, QtMsgType,  # noqa: E402
+                            qInstallMessageHandler)
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
@@ -47,6 +49,32 @@ def _audit(event: str, args: tuple) -> None:
 
 
 sys.addaudithook(_audit)
+
+
+def drain() -> None:
+    """Posted events and deferred deletes (engine.deleteLater), with no wall clock."""
+    _APP.processEvents()
+    _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    _APP.sendPostedEvents()
+
+
+def settle(win, face, rounds: int = 50) -> None:
+    """Instead of a fixed wait: run posted calls (Qt.callLater follow) and one forced frame (polish, layout) per
+    round until WindowCase.dump is a fixed point; bounded by rounds, not time."""
+    deadline = time.monotonic() + 5.0               # the old loop's 250 x 20 ms bound
+    while win.property("animating") and time.monotonic() < deadline:
+        # real wait: shell.build's go(start) runs the window animation (windowMs) before the test sets reducedMotion
+        drain()
+        time.sleep(0.005)
+    before = None
+    for _ in range(rounds):
+        drain()
+        QCoreApplication.sendEvent(win, QEvent(QEvent.Type.UpdateRequest))
+        drain()
+        now = WindowCase.dump(win, face)
+        if now == before:
+            return
+        before = now                                 # past the bound the test's own asserts decide, as after a fixed wait
 
 
 class FakeMic:
@@ -199,16 +227,12 @@ class WindowCase(unittest.TestCase):
             win.setProperty("quitting", True)
             win.close()
             engine.deleteLater()
-            QTest.qWait(10)
+            drain()
         self.addCleanup(close)
         face.setDictation(FakeMic, True)
         win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(win))
-        for _ in range(250):
-            if not win.property("animating"):
-                break
-            QTest.qWait(20)
-        QTest.qWait(50)
+        settle(win, face)
         return win, face, svc
 
     @staticmethod
@@ -231,7 +255,7 @@ class WindowCase(unittest.TestCase):
         }
 
     def problems(self, win, face, label: str, ids=IDS) -> tuple:
-        QTest.qWait(40)                              # the view's deferred follow runs
+        settle(win, face)                            # the view's deferred follow runs
         d = self.dump(win, face)
         out = []
         rx, ry, rw, rh = d["reading"]
@@ -259,19 +283,19 @@ class WindowCase(unittest.TestCase):
         if d["flow"][0] != "failed" and active:
             out.append("banner without a failure")
         if ids is not IDS:
-            out.extend(self.scrolls(win))           # F4: the long conversation scrolls in this state
+            out.extend(self.scrolls(win, face))     # F4: the long conversation scrolls in this state
         return (label, out, d)
 
     @staticmethod
-    def scrolls(win) -> list:
+    def scrolls(win, face) -> list:
         reading, lst = win.findChild(QObject, "readingView"), win.findChild(QObject, "readingList")
         out = [] if win.findChild(QObject, "readingScroll").isVisible() else ["no scroll bar"]
         before = lst.property("contentY")
         QMetaObject.invokeMethod(reading, "scrollBy", Q_ARG("QVariant", -300))
-        QTest.qWait(20)
+        settle(win, face)
         moved = before - lst.property("contentY")
         QMetaObject.invokeMethod(reading, "scrollBy", Q_ARG("QVariant", 300))   # back to the latest row
-        QTest.qWait(20)
+        settle(win, face)
         if abs(moved - 300) > 3:
             out.append("scrolled %r, not 300" % moved)
         return out
@@ -345,27 +369,19 @@ class DictationKeepsRowsTests(WindowCase):
                 win, face, seen = self.walk(port.Refusal("no_engine"), start, "failed")
                 self.assertTrue(win.findChild(QObject, "dictNotice").property("active"))
                 win.close()                          # quitting stays False: the user's close, not the teardown
-                for _ in range(250):
-                    if not win.property("animating"):
-                        break
-                    QTest.qWait(20)
-                QTest.qWait(40)
+                settle(win, face)
                 self.assertEqual(("idle", False, "ring", 0),
                                  (face._dict._flow.state, win.findChild(QObject, "dictNotice").property("active"),
                                   win.property("shellState"), face.notice_action_calls))
                 win.close()                          # a second close with no failure sends nothing
-                QTest.qWait(20)
+                settle(win, face)                    # absence: drains every posted call; reducedMotion starts no timer
                 self.assertEqual((0, "idle"), (face.notice_action_calls, face._dict._flow.state))
                 self.assertEqual([], [s[:2] for s in seen if s[1]], seen)
 
     def test_window_close_keeps_a_held_recording_and_its_retry(self) -> None:          # F5 negative (review D1)
         win, face, seen = self.walk(port.Refusal("busy"), "reader", "failed")
         win.close()
-        for _ in range(250):
-            if not win.property("animating"):
-                break
-            QTest.qWait(20)
-        QTest.qWait(40)
+        settle(win, face)
         labels = [t.property("text") for t in win.findChildren(QObject, "noticeActionLabel")]
         self.assertEqual(("failed", True, True, 0, "ring"),
                          (face._dict._flow.state, face._dict._flow.has_audio,
@@ -440,7 +456,7 @@ class ConnectionTraceTests(WindowCase):
             win.setProperty("quitting", True)
             win.close()
             engine.deleteLater()
-            QTest.qWait(10)
+            drain()
         self.addCleanup(close)
         face.setConnection(choice.mode, choice.address)
         gate = choice.mode in ("local", "remote") and callable(getattr(choice.service, "upload", None))
@@ -448,7 +464,7 @@ class ConnectionTraceTests(WindowCase):
         face.setDictation(FakeMic, gate)
         win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(win))
-        QTest.qWait(50)
+        settle(win, face)
         seen, views = [], []
 
         def snap(label):
