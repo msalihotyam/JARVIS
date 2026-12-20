@@ -5528,6 +5528,7 @@ class Conveyor:
             self.event("priority", lane=name, presence=want, pids=len(pids), failed=failed[:5])
 
     def dispatch(self, lanes, agents):
+        self.claim_paced = False  # N6LEASEFAIR1: set below only for this pass's N6 pace wait
         if not self.owner():  # LEASEGATE1FIX F2: not a start failure; no inbox_stuck, no N6 refusal
             self.event("dispatch_pass_not_owner")
             return
@@ -5555,7 +5556,10 @@ class Conveyor:
         self.n6_wait = None  # PACERAMP1FIX2: set by n6_take when N6's claim waits on pace_gate
         started, held = self.n6_take(lanes, busy), set()  # N6-WIRE2FIX2: N6's claim first
         inbox_why = self.n6_wait
-        if self.lease_hold:  # N6LEASECONV1FIX: claim mode answers N6 only; no lane of our own
+        # N6LEASEFAIR1: N6's claim waiting only on the pace gate does not stop our own lanes; they
+        # pass the same gate, and n6_take runs first every pass, so the claim takes the first opening
+        self.claim_paced = self.lease_hold == LEASE_CLAIM and bool(self.n6_wait)
+        if self.lease_hold and not self.claim_paced:  # N6LEASECONV1FIX: claim mode answers N6 only
             self.pace_note(inbox_why)
             return
         files = sorted(self.inbox.glob("*.md"), key=mtime_or_0)
@@ -5600,7 +5604,7 @@ class Conveyor:
                 inbox_why = inbox_why or wait
                 held.add(f)
                 continue
-            with self.n6_claim() as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
+            with self.n6_claim(paced=self.claim_paced) as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
                 if not ok or self.n6_fresh(name):  # N6-08FIX F4: a lease taken earlier in this pass
                     held.add(f)
                     continue
@@ -5780,18 +5784,22 @@ class Conveyor:
         return False
 
     @contextlib.contextmanager
-    def n6_claim(self, answer=False):
+    def n6_claim(self, answer=False, paced=False):
         """N6-WIRE2FIX F5: hold the N6 lease's OS lock from the fresh check until the started
         file exists, so an N6 tick can neither acquire nor mark in between. False = N6 holds
         the lock now: do not start. No build/n6 dir: True and nothing is created.
         N6LEASECONV1: the manager-lease fence runs first, before the OS lock is held;
-        FIX F1b: answering N6's own live claim needs N6's lease, not ours (n6_take checks it)."""
-        if not (answer and self.lease_hold == LEASE_CLAIM) and not self.lease_fence():
+        FIX F1b: answering N6's own live claim needs N6's lease, not ours (n6_take checks it).
+        N6LEASEFAIR1: paced = our own start while N6's claim waits on pace; N6 still holds the
+        lease, so it is re-read under the OS lock and must still be that claim's (epoch/slice)."""
+        under_claim = self.lease_hold == LEASE_CLAIM and (answer or paced)
+        if not under_claim and not self.lease_fence():
             yield False
             return
+        recheck = under_claim and not answer  # our own lane under N6's lease: no fence of ours ran
         n6 = self.root / "build" / "n6"
         if not n6.is_dir():
-            yield True
+            yield not recheck
             return
         try:
             fd = os.open(n6 / "lease.json.lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -5805,7 +5813,7 @@ class Conveyor:
                 yield False
                 return
             try:
-                yield True
+                yield not recheck or self.lease_holder(self.now()) == LEASE_CLAIM
             finally:
                 with contextlib.suppress(OSError):
                     real_instance_lock(fd, unlock=True)
@@ -5922,6 +5930,7 @@ class Conveyor:
             wait = self.pace_gate(lanes, s["model"])
             if wait:
                 self.n6_wait = f"{wait}; N6 claim {sid} waiting"  # P3: dispatch shows it as this pass's reason
+                self.claim_files = set(s.get("files", []))  # N6LEASEFAIR1: kept free for the claim
                 self.n6_keep = keep  # P1: the claim keeps its turn instead of expiring
                 return False
             # N6PACEFAIR1 (P2): after an N6 start, the next free start is the conveyor backlog's if it
@@ -6289,6 +6298,9 @@ class Conveyor:
                 gate_why = gate_why or wait
                 capped.add(name)
                 continue
+            if getattr(self, "claim_paced", False) and set(s.get("files", [])) & self.claim_files:
+                capped.add(name)  # N6LEASEFAIR1: never take the waiting N6 claim's files from it
+                continue
             if worker not in ("codex", "jules"):  # APILANEMODEL1: a claude lane runs the header's model or nothing
                 hm = (check_header(text)[0] or {}).get("model")
                 if hm != s["model"]:
@@ -6296,7 +6308,7 @@ class Conveyor:
                                header=str(hm)[:20], model=str(s["model"])[:20])
                     slices = [x for x in slices if x is not s]  # stays ready; fail closed
                     continue
-            with self.n6_claim() as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
+            with self.n6_claim(paced=getattr(self, "claim_paced", False)) as ok:  # N6-WIRE2FIX F5: N6 cannot acquire until the started file exists
                 if not ok or self.n6_fresh(name):  # N6-08FIX F4: a lease taken earlier in this pass
                     slices = [x for x in slices if x is not s]
                     continue

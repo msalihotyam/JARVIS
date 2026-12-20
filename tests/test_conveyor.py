@@ -15410,5 +15410,88 @@ class TestN6PaceFairTurnBound(Base):
         self.assertTrue(self.c.pager_flag("n6_turn_used"))  # the new turn is still owed to the backlog
 
 
+class TestN6LeaseFair(Base):
+    """N6LEASEFAIR1: under N6's claim lease, a claim waiting only on the pace gate no longer stops
+    the conveyor's own slices; they pass the same gate and the claim keeps the first opening."""
+    put, holds, under_n6 = TestN6ManagerLease.put, TestN6ManagerLease.holds, TestN6ManagerLease.under_n6
+    PACED = "paced: ramp 2/15 dk"
+
+    def setUp(self):
+        super().setUp()
+        self.c.lease = conveyor.n6_manager
+        self.path = self.root / "build" / "n6" / "lease.json"
+        self.paced = {"opus"}  # the gate holds back opus starts only
+        self.c.pace_gate = lambda lanes, model: self.PACED if model in self.paced else None
+
+    def owner(self):
+        cur = json.loads(self.path.read_text(encoding="utf-8"))
+        return cur["owner"], cur["epoch"], cur["slice_id"]
+
+    def test_neg_stale_epoch_still_refused(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus"}, {"id": "B", "tier": "T1"})
+        result = self.under_n6(claim_epoch=3)  # a claim from another generation
+        with mock.patch.object(self.c, "dispatch_backlog") as db:
+            self.c.pass_once()
+        db.assert_not_called()
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertFalse(result.exists())
+        self.assertEqual(self.holds(), ["lease_held"])
+        # a pass that still believes the claim live re-reads the lease under the OS lock: refused
+        self.c.lease_hold = conveyor.LEASE_CLAIM
+        with self.c.n6_claim(paced=True) as ok:
+            self.assertFalse(ok)
+        self.assertEqual(self.owner(), ("n6-limited", 2, "A"))
+
+    def test_neg_non_pace_claim_wait_keeps_hold(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus"}, {"id": "B", "tier": "T1"})
+        result = self.under_n6()
+        self.paced = set()
+        self.c.cap_full = lambda lanes, worker=None: True  # the claim waits on a full cap, not on pace
+        with mock.patch.object(self.c, "dispatch_backlog") as db:
+            self.c.pass_once()
+        db.assert_not_called()
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.assertFalse(result.exists())
+        self.assertEqual(self.holds(), ["lease_n6_claim"])
+        self.assertFalse(self.c.claim_paced)
+
+    def test_backlog_dispatches_while_claim_waits_on_pace(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus"}, {"id": "B", "tier": "T1"})
+        result = self.under_n6()
+        with mock.patch.object(self.c, "autopilot") as ap:
+            self.c.pass_once()
+        ap.assert_not_called()  # lease_fence still refuses everything else under N6's lease
+        self.assertEqual(self.fake.bg_names(), ["B"])
+        self.assertFalse(result.exists())  # A keeps waiting, unanswered
+        self.assertEqual(self.holds(), ["lease_n6_claim"])
+        self.assertEqual(self.owner(), ("n6-limited", 2, "A"))  # never taken over
+
+    def test_claim_still_first_when_gate_opens(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus"}, {"id": "B", "tier": "T1"},
+                     {"id": "C", "tier": "T1"})
+        result = self.under_n6()
+        self.paced = {"opus", "sonnet"}
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_calls(), [])
+        self.paced = set()  # the gate opens: N6's claim takes it before B and C
+        self.t += 10
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["A"])
+        self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["state"], "started")
+
+    def test_no_double_start_same_files(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus", "files": ["x.py"]},
+                     {"id": "C", "tier": "T1", "files": ["x.py"]},
+                     {"id": "D", "tier": "T1", "files": ["y.py"]})
+        result = self.under_n6()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["D"])  # A is N6's; C would take A's file
+        self.paced = set()
+        self.t += 10
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["D", "A"])  # A once, C never beside it
+        self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["state"], "started")
+
+
 if __name__ == "__main__":
     unittest.main()
