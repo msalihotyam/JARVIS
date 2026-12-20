@@ -18,10 +18,11 @@ from types import SimpleNamespace as NS
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QObject, QPointF, Qt, QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import (QCoreApplication, QDeadlineTimer, QEvent, QObject, QPointF, Qt, QtMsgType,  # noqa: E402
+                            qInstallMessageHandler)
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine, QQmlEngine, QQmlExpression  # noqa: E402
-from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from jarvis import job_sources, talk_stt  # noqa: E402
@@ -293,21 +294,36 @@ class WindowFlagTests(Audited):
                                 sample=True, start=start)
         win.setProperty("reducedMotion", True)
 
+        gone = []
+        engine.destroyed.connect(lambda *_a: gone.append(True))
+
         def close():
             win.setProperty("quitting", True)
             win.close()
             engine.deleteLater()
-            QTest.qWait(10)
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)  # runs the delete now, no timed wait
+            self.assertEqual([True], gone, "engine not deleted")
         self.addCleanup(close)
         face.setDictation(Mic, True)
         win.show()
         self.assertTrue(QTest.qWaitForWindowExposed(win))
-        for _ in range(250):
-            if not win.property("animating"):
-                break
-            QTest.qWait(20)
-        QTest.qWait(50)
+        self.wait_until(lambda: not win.property("animating"), "window still animating")
+        frame = QSignalSpy(win.frameSwapped)  # one rendered frame: QQuickWindow polishes and lays out before it
+        win.update()
+        self.assertTrue(frame.wait(5000), "no frame rendered")
         return win, face, svc
+
+    def wait_until(self, condition, what):
+        """Pump Qt events until condition() holds; the 5 s bound fails the test, never returns silently."""
+        deadline = QDeadlineTimer(5000)
+        while not condition():
+            self.assertFalse(deadline.hasExpired(), what)
+            QTest.qWait(10)
+
+    @staticmethod
+    def drain():
+        """Deliver queued Qt events; every call under test is synchronous, so no time needs to pass."""
+        QCoreApplication.processEvents()
 
     @staticmethod
     def item(win, name):
@@ -324,7 +340,7 @@ class WindowFlagTests(Audited):
     def click(self, win, item):
         p = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
         QTest.mouseClick(win, Qt.LeftButton, Qt.NoModifier, p)
-        QTest.qWait(30)
+        self.drain()
 
     def started(self):
         return sum(m.calls.count("start") for m in Mic.made)
@@ -345,7 +361,7 @@ class WindowFlagTests(Audited):
                 self.click(win, button)
                 for source in ("button", "ring", "hotkey"):
                     face.talkToggle(source)
-                QTest.qWait(30)
+                self.drain()
                 self.assertEqual((0, []), (self.started(), svc.uploads))
 
     def test_absent_keeps_todays_konus(self) -> None:                               # acceptance 3, field absent
@@ -364,7 +380,7 @@ class WindowFlagTests(Audited):
         win, face, svc = self.open(vm(**OFF), "reader")
         svc.views = [vm()]
         face.refresh()
-        QTest.qWait(30)
+        self.drain()
         self.assertEqual((True, ""), (self.item(win, "talkButton").property("enabled"), face.talkHint))
         face.talkToggle("button")
         self.assertEqual(1, self.started())
@@ -376,7 +392,7 @@ class WindowFlagTests(Audited):
         svc.views = [vm(**OFF)]
         face.refresh()
         face.talkToggle("button")                            # the stop press arrives after the flip
-        QTest.qWait(30)
+        self.drain()
         self.assertEqual([], svc.uploads)
         self.assertIn("cancel", Mic.made[0].calls)
         self.assertEqual("idle", face._dict._flow.state)
