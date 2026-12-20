@@ -553,7 +553,9 @@ class LoadSensitiveTests(Temp):
             return tp.load_sensitive(), out.getvalue()
 
     def test_count_and_source_are_printed(self):
-        ids, out = self.run_with("- Load-sensitive list: test_a.K.test_x, test_b.K.test_y\n")
+        # LOADSENS2: entries that name no real test add a WARNING line, so these name real ones
+        ids, out = self.run_with("- Load-sensitive list: test_test_parallel_infra.LoadSensitiveTests"
+                                 ".test_count_and_source_are_printed, test_test_parallel_infra.SkipTests\n")
         self.assertEqual(len(ids), 2)
         self.assertIn("load-sensitive list: 2 ids from", out)
         self.assertNotIn("WARNING", out)

@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import os
 import re
 import subprocess
 import sys
@@ -28,7 +29,8 @@ Notes mention `test_ui.Elsewhere.test_before_the_list` here.
 - Load-sensitive list (RUNBOOK rule D; only the orchestrator edits):
   `test_ui.RailSwitchTests.test_switching_cards_closes_a_then_opens_b`,
   `test_dfreply.LongMarkdownTests.test_a_50000_character_markdown_reply_renders_whole`
-  (reason), `test_bg_run_6g` (whole module; `test_t4_alone` named in the reason).
+  (reason), `test_bg_run_6g` (whole module; `test_t4_alone` named in the reason),
+  `test_ui.PrePolishTests` (whole class); `scripts/test_parallel.py` reruns them.
 - Next bullet names `test_dfwin.Other.test_after_the_list` and is not listed.
 
 ## Next
@@ -53,9 +55,11 @@ class LoadSensitiveTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_only_full_ids_inside_the_list_item_count_for_any_module(self):
+    def test_only_entries_inside_the_list_item_count_for_any_module(self):
+        # LOADSENS2: module and class entries count too; a path such as scripts/test_parallel.py does not
         self.assertEqual({"test_ui.RailSwitchTests.test_switching_cards_closes_a_then_opens_b",
-                          "test_dfreply.LongMarkdownTests.test_a_50000_character_markdown_reply_renders_whole"},
+                          "test_dfreply.LongMarkdownTests.test_a_50000_character_markdown_reply_renders_whole",
+                          "test_bg_run_6g", "test_t4_alone", "test_ui.PrePolishTests"},
                          tp.load_sensitive())
 
     def test_no_list_item_or_no_file_lists_nothing(self):
@@ -95,6 +99,64 @@ class LoadSensitiveTests(unittest.TestCase):
                 self.assertFalse(green)
                 run.assert_not_called()
                 self.assertEqual([], rule_d)
+
+
+    def test_module_entry_excuses_its_tests(self):
+        test_id = "test_bg_run_6g.BackgroundRunTests.test_any_name"
+        green, run, rule_d = self.report(test_id)
+        self.assertTrue(green)
+        self.assertEqual(["py", "-m", "unittest", f"tests.{test_id}"], run.call_args.args[0])
+        self.assertEqual([{"test": test_id, "alone": "PASS"}], rule_d)
+        self.assertFalse(self.report(test_id, returncode=1)[0])   # one solo rerun, it fails: red
+
+    def test_class_entry_excuses_its_tests(self):
+        test_id = "test_ui.PrePolishTests.test_any_name"
+        green, run, rule_d = self.report(test_id)
+        self.assertTrue(green)
+        self.assertEqual(1, run.call_count)
+        self.assertEqual([{"test": test_id, "alone": "PASS"}], rule_d)
+        self.assertFalse(self.report(test_id, returncode=1)[0])
+
+    def test_neg_unlisted_module_not_excused(self):
+        for test_id in ("test_bg_run_6gx.BackgroundRunTests.test_x",      # module name prefix only
+                        "test_dfwin.BackgroundRunTests.test_x",           # listed class name, other module
+                        "test_ui.PrePolishTestsX.test_x",                 # class name prefix only
+                        "test_ui.OtherTests.test_x",                      # module of class entries only
+                        "test_parallel.Any.test_x"):                      # only inside a path
+            with self.subTest(test_id=test_id):
+                green, run, rule_d = self.report(test_id)
+                self.assertFalse(green)
+                run.assert_not_called()
+                self.assertEqual([], rule_d)
+
+    def load_printed(self, text: str):
+        self.state.write_text(text, encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return tp.load_sensitive(), out.getvalue()
+
+    def test_neg_unknown_entry_warns(self):
+        listed, out = self.load_printed(STATE)
+        self.assertIn("test_t4_alone", listed)
+        self.assertIn("WARNING: load-sensitive entry matches no test: test_t4_alone\n", out)
+        for real in ("test_bg_run_6g", "test_ui.PrePolishTests", "test_ui.RailSwitchTests"):
+            self.assertNotIn(f"matches no test: {real}", out)
+        for unknown in ("test_nosuchmodule.K.test_x", "test_ui.NoSuchClass", "test_ui.RailSwitchTests.test_no_such_test"):
+            with self.subTest(entry=unknown):
+                listed, out = self.load_printed(f"- Load-sensitive list: `{unknown}`\n")
+                self.assertEqual({unknown}, listed)
+                self.assertIn(f"WARNING: load-sensitive entry matches no test: {unknown}\n", out)
+
+    def test_neg_an_oversized_or_non_utf8_state_file_lists_nothing(self):
+        self.state.write_bytes(b"- Load-sensitive list: `test_bg_run_6g` \xff\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(set(), tp.load_sensitive())
+        self.assertIn("WARNING: load-sensitive list:", out.getvalue())
+        self.state.write_text(STATE, encoding="utf-8")
+        os.truncate(self.state, tp.STATE_CAP + 1)   # sparse, never a real large write
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(set(), tp.load_sensitive())
 
 
 class RealStateListTests(unittest.TestCase):

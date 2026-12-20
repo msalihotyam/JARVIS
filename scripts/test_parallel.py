@@ -163,19 +163,46 @@ def ui_modules(names: list[str]) -> set[str]:
     return ui & set(names)
 
 
+STATE_CAP = 1 << 20   # the state file is ~6 KB; anything this big is not the file we expect
+
+
 def load_sensitive() -> set[str]:
-    """Test ids (``module.Class.test_name``) the orchestrator listed as load-sensitive: only the
-    "Load-sensitive list" item of the state file counts, never an id mentioned elsewhere in it."""
+    """Entries the orchestrator listed as load-sensitive: ``module`` (every test in it),
+    ``module.Class`` or ``module.Class.test_name``. Only the "Load-sensitive list" item of the state
+    file counts, never an id mentioned elsewhere in it. An entry that names no test under tests/ is
+    kept but printed as a WARNING line."""
     try:
-        text = STATE.read_text(encoding="utf-8")
-    except OSError:
-        print(f"WARNING: load-sensitive list: {STATE} not readable; 0 ids", flush=True)
+        raw = STATE.read_bytes()
+        if len(raw) > STATE_CAP:
+            raise ValueError(f"{len(raw)} bytes, over {STATE_CAP}")
+        text = raw.decode("utf-8")
+    except (OSError, ValueError) as exc:   # UnicodeDecodeError is a ValueError
+        print(f"WARNING: load-sensitive list: {STATE} not readable ({exc}); 0 ids", flush=True)
         return set()
     section = re.search(r"^- Load-sensitive list.*?(?=^- |^#|\Z)", text, re.MULTILINE | re.DOTALL)
     flat = re.sub(r"\s+", " ", section.group(0)) if section else ""
-    ids = set(re.findall(r"\b(test_\w+\.\w+\.test_\w+)", flat))
+    # a path such as scripts/test_parallel.py is not an entry: no word, '/', '\' or '.' around it
+    ids = set(re.findall(r"(?<![\w/\\.])(test_\w+(?:\.\w+){0,2})(?![\w/\\.])", flat))
     print(f"{'' if ids else 'WARNING: '}load-sensitive list: {len(ids)} ids from {STATE}", flush=True)
+    for entry in sorted(ids):
+        if not _names_a_test(entry):
+            print(f"WARNING: load-sensitive entry matches no test: {entry}", flush=True)
     return ids
+
+
+def _names_a_test(entry: str) -> bool:
+    module, *rest = entry.split(".")
+    path = TESTS / f"{module}.py"
+    if not path.is_file():
+        return False
+    source = path.read_text(encoding="utf-8", errors="replace")
+    return all(re.search(rf"^\s*{kind} {re.escape(name)}\b", source, re.MULTILINE)
+               for kind, name in zip(("class", "def"), rest))
+
+
+def _listed(allowed: set[str], module: str, key: str) -> bool:
+    """``key`` is ``Class.test_name``: a module, class or test entry excuses it."""
+    return bool({module, f"{module}.{key.split('.')[0]}", f"{module}.{key}"} & allowed)
 
 
 # -- discovery (in its own process) ---------------------------------------------
@@ -1146,7 +1173,7 @@ def _report_failures(broken: list[Result], args, bases: list[Path], rule_d: list
     allowed = load_sensitive()
     named = [test for r in broken for test in r.failed]
     only_known = (not args.no_rerun and bool(named) and all(r.parsed and r.accounted for r in broken)
-                  and all(f"{module}.{key}" in allowed for key, module in named)
+                  and all(_listed(allowed, module, key) for key, module in named)
                   and sum(len(r.failed) for r in broken) == sum(r.failures + r.errors for r in broken))
     for result in broken:
         print(f"\n===== FAILED: {result.label} (exit {result.returncode}) {' '.join(result.command[2:])}")
