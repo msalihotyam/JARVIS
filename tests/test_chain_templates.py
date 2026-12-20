@@ -260,31 +260,49 @@ SELF_MADE = "\n".join((
     "own JSON / config / state files; slow (quadratic) regex or parsing over JARVIS's own lines; duplicate JSON keys, "
     "BOM, U+2028 / NUL / control characters, bool-vs-number (1.0 == True), str / dict subclasses and huge numbers in "
     "data only JARVIS writes; symlinks or junctions inside JARVIS's own build/ folders; two JARVIS processes that the "
-    "conveyor never runs at the same time. A file the user or another program can write is External boundary, never "
-    "self-made.",
+    "conveyor never runs at the same time. Classify by who actually produces the content, not by who could write the "
+    "file: a file the user is meant to edit, or another program writes, is External boundary; a file only JARVIS "
+    "writes and reads back stays self-made although the user could edit it; lane and model reports, prompts and "
+    "approvals are model answers or user input, External boundary, wherever they are stored.",
     "- Never downgraded (these stay MAJOR / BLOCKER even on self-made data): any security invariant (read-only "
-    "boundary, allow-lists, secret / redaction leak, unauthorised live calls, Dora data, process kill targets); the "
-    "external boundary class unchanged; data loss or corruption; a silently wrong acceptance / KPI / money / count "
-    "result; a crash or hang on input that occurs in normal use; a broken existing test or guard; a race the conveyor "
-    "can actually produce. In doubt: MAJOR (fail closed).",
+    "boundary, allow-lists, signing, secret / redaction leak, unauthorised live calls, Dora data, process kill "
+    "targets); the external boundary class unchanged; data loss or corruption; any wrong acceptance / KPI / money / "
+    "count result, logged or silent; a crash or hang on input that occurs in normal use; a broken existing test or "
+    "guard; a race the conveyor can actually produce. In doubt: MAJOR (fail closed). The VERDICT RULE (where this "
+    "template has one) and the security invariants above win over this class: it never lowers a finding they make at "
+    "least MAJOR.",
     "- A downgrade is visible: for each finding this class downgrades, write one line at line start in the form "
-    "`CHECK: downgraded F<n> per CDXSEV1 self-made data: <why>`.",
+    "`CHECK: downgraded F<n> per CDXSEV1 self-made data: <why>`. Write <why> in plain ASCII without these words, in "
+    "any case or plural: major, blocker, blocking, critical, high, medium, severe, serious, fatal, data loss, P0, P1, "
+    "P2, nor the phrases did not run and usage limit; the conveyor scans the whole report for them and one of them stops the chain.",
 ))
 SELF_MADE_TEMPLATES = ("CDX", "CLREV")
-KEEPS_MAJOR = ("any security invariant", "read-only boundary", "allow-lists", "secret / redaction leak",
+KEEPS_MAJOR = ("any security invariant", "read-only boundary", "allow-lists", "signing", "secret / redaction leak",
                "unauthorised live calls", "Dora data", "process kill targets", "the external boundary class unchanged",
-               "data loss or corruption", "a silently wrong acceptance / KPI / money / count result",
+               "data loss or corruption", "any wrong acceptance / KPI / money / count result, logged or silent",
                "a crash or hang on input that occurs in normal use", "a broken existing test or guard",
-               "a race the conveyor can actually produce", "In doubt: MAJOR (fail closed).")
+               "a race the conveyor can actually produce", "In doubt: MAJOR (fail closed).",
+               "The VERDICT RULE (where this template has one) and the security invariants above win over this class")
 CHECK_LINE = "`CHECK: downgraded F<n> per CDXSEV1 self-made data: <why>`"
-# sha256 of each machine line at base d49ca56; CDXSEV1 may only add lines to the THREAT MODEL block.
-MACHINE = {
-    "CDX": {"   JARVIS_NTFY_TOPIC= codex exec": "ac657cb1d3e3c74d", "OUTPUT: ": "aac3db4232f0a8be",
-            "VERDICT RULE:": "252d44b60c61e1a6", "Write each finding": "717e9d9046edefe3",
-            "READ-ONLY on source": "2a8470bcbcff136d"},
-    "CLREV": {"OUTPUT: ": "6212f8d3d20bff03", "Write each finding": "717e9d9046edefe3",
-              "READ-ONLY on source": "ac4333ca15a272a0"},
-}
+GRAVE_WORDS = ("major", "blocker", "blocking", "critical", "high", "medium", "severe", "serious", "fatal", "data loss",
+               "P0", "P1", "P2")
+# REVSEV1FIX F4: sha256 of the whole template at base a09f492 (newlines as \n); only the SELF_MADE block may be added.
+BASE_PIN = {"CDX": "158ab2bf3e53d640", "CLREV": "2aa9a35553027330"}
+
+
+def never_line_mutated(text, item):
+    """text with item replaced only inside the "- Never downgraded" line (REVSEV1FIX F6)."""
+    lines = text.split("\n")
+    (i,) = [k for k, ln in enumerate(lines) if ln.startswith("- Never downgraded")]
+    if item not in lines[i]:
+        raise AssertionError(f"item not on the never-downgraded line: {item[:60]}")
+    lines[i] = lines[i].replace(item, "x", 1)
+    return "\n".join(lines)
+
+
+def without_self_made(text):
+    """text with the one SELF_MADE block (and its newline) removed."""
+    return text.replace(SELF_MADE + "\n", "", 1)
 
 
 def self_made_problems(text):
@@ -312,9 +330,11 @@ class SelfMadeSeverityTests(unittest.TestCase):
     def test_neg_security_invariants_never_downgraded_text(self):
         text = self.texts["CDX"]
         self.assertEqual(self_made_problems(text), [])
-        for item in KEEPS_MAJOR:
+        for item in KEEPS_MAJOR:  # REVSEV1FIX F6: mutate only the Never-downgraded line, not the THREAT line
             with self.subTest(item=item):
-                self.assertTrue(self_made_problems(text.replace(item, "x", 1)))
+                mutated = never_line_mutated(text, item)
+                self.assertEqual(threat_problems(mutated), [])
+                self.assertIn(f"never-downgrade item missing: {item[:60]}", self_made_problems(mutated))
         # the original security line of THREAT stays and is not narrowed
         self.assertTrue(self_made_problems(text.replace("ban on unauthorised live calls", "x", 1)))
         self.assertNotIn("Dora data", SELF_MADE.split("\n")[0])
@@ -332,13 +352,19 @@ class SelfMadeSeverityTests(unittest.TestCase):
 
     def test_neg_machine_lines_unchanged(self):
         import hashlib
-        for name, pins in MACHINE.items():
-            lines = self.texts[name].splitlines()
-            for prefix, digest in pins.items():
-                with self.subTest(template=name, line=prefix):
-                    (line,) = [ln for ln in lines if ln.startswith(prefix)]
-                    self.assertEqual(hashlib.sha256(line.encode("utf-8")).hexdigest()[:16], digest)
+
+        def pin(text):
+            return hashlib.sha256(without_self_made(text).encode("utf-8")).hexdigest()[:16]
+        for name, digest in BASE_PIN.items():  # REVSEV1FIX F4: whole template, not prefix-selected lines
+            with self.subTest(template=name):
+                text = self.texts[name]
+                self.assertEqual(text.count(SELF_MADE + "\n"), 1)
+                self.assertEqual(pin(text), digest)
+                extra = text.replace("READ-ONLY on source", "    JARVIS_NTFY_TOPIC= codex exec -s danger\nREAD-ONLY on source", 1)
+                self.assertNotEqual(pin(extra), digest)
+        self.assertTrue(conveyor.CHAIN_FINDING_RE.match("- HIGH confidence"))  # the guard below can fail
         for line in SELF_MADE.split("\n"):  # new lines can never read as a finding or machine line
+            self.assertIsNone(conveyor.CHAIN_FINDING_RE.match(line))  # REVSEV1FIX F5
             self.assertTrue(line.startswith("- "))
             self.assertNotRegex(line, r"\{[A-Z_]+\}|<report>|build/reports/|[\x00 ]")
 
@@ -361,6 +387,66 @@ class SelfMadeSeverityTests(unittest.TestCase):
                 self.assertTrue(self_made_problems(text.replace(CHECK_LINE, "`CHECK: <why>`")))
         self.assertTrue(CHECK_LINE.strip("`").startswith("CHECK: "))
         self.assertNotRegex(SELF_MADE, r'"[A-Z][A-Z ]*: ')  # quoted forms are machine lines the conveyor parses
+
+
+class SelfMadeReviewFixTests(unittest.TestCase):
+    """REVSEV1FIX: KPI wording and precedence, provenance not writability, CHECK why free of grave words."""
+
+    def setUp(self):
+        self.texts = {n: (TEMPLATES / f"{n}.md").read_text(encoding="utf-8") for n in SELF_MADE_TEMPLATES}
+
+    def never_line(self, text):
+        (line,) = [ln for ln in text.split("\n") if ln.startswith("- Never downgraded")]
+        return line
+
+    def test_neg_wrong_kpi_never_minor_logged_or_silent(self):  # F1
+        for name, text in self.texts.items():
+            with self.subTest(template=name):
+                line = self.never_line(text)
+                self.assertNotIn("silently", line)
+                self.assertIn("any wrong acceptance / KPI / money / count result, logged or silent", line)
+                self.assertIn("signing", line)
+                self.assertIn("win over this class: it never lowers a finding they make at least MAJOR", line)
+                old = text.replace("any wrong acceptance / KPI / money / count result, logged or silent",
+                                   "a silently wrong acceptance / KPI / money / count result", 1)
+                self.assertTrue(self_made_problems(old))
+        self.assertEqual(self.texts["CDX"].count("VERDICT RULE: STATUS follows"), 1)
+
+    def test_neg_classify_by_provenance_not_writability(self):  # F2
+        for name, text in self.texts.items():
+            with self.subTest(template=name):
+                self.assertNotIn("can write is External boundary, never self-made", text)
+                self.assertIn("Classify by who actually produces the content, not by who could write the file", text)
+                self.assertIn("a file only JARVIS writes and reads back stays self-made", text)
+                self.assertNotIn("(under ~/.jarvis or build/)", text)  # a location is not provenance
+                self.assertIn("lane and model reports, prompts and approvals are model answers or user input, "
+                              "External boundary", text)
+                self.assertIn("a file the user is meant to edit, or another program writes, is External boundary",
+                              text)
+
+    def test_neg_check_line_why_free_of_grave_words(self):  # F3
+        listed = "major, blocker, blocking, critical, high, medium, severe, serious, fatal, data loss, P0, P1, P2"
+        for name, text in self.texts.items():
+            with self.subTest(template=name):
+                self.assertEqual(text.count(listed), 1)
+                self.assertIn("Write <why> in plain ASCII", text)
+        self.assertEqual(listed, ", ".join(GRAVE_WORDS))
+        alts = re.search(r"\((blocker[^)]*)\)", conveyor.CHAIN_GRAVE_RE.pattern).group(1).split("|")
+        for alt in alts:  # every alternative the parser stops on is named in the template list
+            self.assertTrue(any(re.fullmatch(alt, w, re.I) for w in GRAVE_WORDS), alt)
+        self.assertIn(", nor the phrases did not run and usage limit;", self.texts["CDX"])
+        for phrase in ("did not run", "usage limit"):  # chain_codex_ran refuses a CDX report naming them
+            self.assertFalse(conveyor.chain_codex_ran("STATUS: PASS\nCODEX RUN: rc=0 calls=1\n"
+                                                      f"CHECK: downgraded F1 per CDXSEV1 self-made data: {phrase}\n"))
+        head = "STATUS: PASS\nCOMMIT: " + "a" * 40 + "\nF1 MINOR: a.py:3 own state file read twice\n"
+        good = head + "CHECK: downgraded F1 per CDXSEV1 self-made data: own state file, no impact\n"
+        self.assertEqual(conveyor.chain_minor_only(good), ["F1 MINOR: a.py:3 own state file read twice"])
+        for word in (*GRAVE_WORDS, "Majors", "DATA-LOSS", "data_loss", "p1"):
+            with self.subTest(word=word):
+                self.assertRegex(word, conveyor.CHAIN_GRAVE_RE)
+                bad = head + f"CHECK: downgraded F1 per CDXSEV1 self-made data: was {word} but own file\n"
+                self.assertIsNone(conveyor.chain_minor_only(bad))
+        self.assertIsNone(conveyor.chain_minor_only(good.replace("no impact", "kein Einfluß")))  # non-ASCII letter
 
 
 if __name__ == "__main__":
