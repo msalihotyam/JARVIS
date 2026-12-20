@@ -53,7 +53,10 @@ _LEAK_RE = re.compile(
 )
 # Text and card_id only (a stored file path like "voice.ogg" is not shown): forms Telegram
 # clients auto-link or resolve. Scheme runs are checked in code: a letter before the colon.
-_SCHEME_RUN_RE = re.compile(r"(?<![\w+.-])([\w+.-]+):(?=\S)")  # mailto:x, http:\\x, host:8080
+# mailto:x, http:\\x, host:8080, javascript:*x*. Not a scheme (TGLINKMD1): the colon is
+# followed by whitespace/end, or by a markdown emphasis run (* _ ` | ) ]) that itself ends
+# at whitespace/end, as in "**Toplam:** 5". Possessive: one linear scan per colon.
+_SCHEME_RUN_RE = re.compile(r"(?<![\w+.-])([\w+.-]+):(?![*_`|)\]]*+(?:\s|\Z))")
 _BARE_LINK_RE = re.compile(
     r"\w[.\u3002\uff0e\uff61][^\W\d_]{2}"  # t.me/x, evil.com, IDN, ideographic/fullwidth dots
     r"|\d{1,3}(?:\.\d{1,3}){3}"  # bare IPv4

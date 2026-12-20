@@ -380,7 +380,7 @@ class NegativeTest(unittest.TestCase):
             self.assertNotIn(banned, source.lower())
 
 
-TABLE = "| **Ad:** | Salih |\n| **Yaş:** | 3 |"  # Salih 20 Dec 23:29: the guard refuses "**Ad:**"
+TABLE = "| **Ad:** | Salih |\n| **Bağlantı:** | javascript:alert(1) |"  # TGLINKMD1: "**Ad:**" passes, the scheme run is refused
 LONG = "uzun " * 1000 + "\n" + TABLE  # two chunks; only the last one is refused
 
 

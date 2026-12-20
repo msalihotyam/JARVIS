@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import re
+import unicodedata
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -418,6 +419,73 @@ class TelegramOutTests(unittest.TestCase):
             print(" ".join(stripped))
         out.flush()
         self.assertIn(b"refused: chat_id_mismatch", raw.getvalue())
+
+
+class MarkdownLabelTests(unittest.TestCase):
+    """TGLINKMD1: a markdown bold label colon is not a scheme; every link form still is."""
+
+    def refused(self, text):
+        self.assertEqual(build_request(text_action(text=text), CHAT),
+                         Refusal("token_or_url_in_output"))
+
+    def passes(self, text):
+        req = build_request(text_action(text=text), CHAT)
+        self.assertIsInstance(req, Request, text)
+        self.assertEqual(req.body["text"], text)
+
+    def test_neg_mailto_still_refused(self):
+        for text in ("mailto:x", "**mailto:x**", "go mailto:x@y"):
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_neg_scheme_then_bold_star_still_refused_when_followed_by_text(self):
+        # Decision: an emphasis run after the colon passes only when it ends at whitespace/end.
+        for text in ("javascript:*x*", "tel:_+1_", "javascript:`x`", "tg:|resolve",
+                     "javascript:)x", "javascript:]x", "host:**8080", "mailto:**x@y",
+                     "**javascript:**alert(1)", "javascript:**x** ok"):
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_neg_http_backslash_still_refused(self):
+        for text in ("http:\\\\x", "https:\\x", "**http:\\\\x**"):
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_neg_host_port_still_refused(self):
+        for text in ("host:8080", "localhost:8080", "| host:8080 |"):
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_neg_fullwidth_colon_variants_still_refused(self):
+        for colon in ("：", "﹕", "︓"):
+            self.assertEqual(unicodedata.normalize("NFKC", colon), ":")
+            for text in (f"mailto{colon}x", f"javascript{colon}＊x＊",
+                         f"host{colon}8080", f"**tel{colon}**+1"):
+                with self.subTest(text=text):
+                    self.refused(text)
+
+    def test_neg_bare_domain_still_refused(self):
+        for text in ("**Site:** evil.com", "**Link:** http://x", "| **Ad:** | t.me/x |",
+                     "**Toplam:** www.x", "evil.com", "**IP:** 1.2.3.4"):
+            with self.subTest(text=text):
+                self.refused(text)
+
+    def test_bold_label_passes(self):
+        for text in ("**Toplam:** 5", "**Toplam:**", "**Toplam:**\n5", "__Toplam:__ 5",
+                     "*Not:* tamam", "`Ad:` x", "(Not:) x", "[Not:] x",
+                     "**Toplam：** 5"):
+            with self.subTest(text=text):
+                self.passes(text)
+
+    def test_bold_label_in_table_passes(self):
+        for text in ("| **Ad:** | x |", "| Ad: | x |", "| **Ad:** | x |\n| **Soyad:** | y |"):
+            with self.subTest(text=text):
+                self.passes(text)
+
+    def test_label_colon_space_passes(self):
+        for text in ("Not: tamam", "Not:", "Saat 15:00", "Not:\ttamam"):
+            with self.subTest(text=text):
+                self.passes(text)
 
 
 if __name__ == "__main__":
