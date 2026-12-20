@@ -7,16 +7,18 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import (Property, QCoreApplication, QEvent, QMetaObject, QObject, QPointF, Qt,  # noqa: E402
-                            QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler)
+from PySide6.QtCore import (Property, QCoreApplication, QDeadlineTimer, QEvent, QMetaObject, QObject,  # noqa: E402
+                            QPointF, Qt, QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler)
 from PySide6.QtGui import QFont, QGuiApplication  # noqa: E402
 from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
 import PySide6.QtQuick  # noqa: E402,F401  -- side effect: comp.create() must return a QQuickWindow (contentItem)
-from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
+import shiboken6  # noqa: E402
 
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
 
@@ -122,14 +124,54 @@ def open_host(slots: bool = True, **values):
     comp = QQmlComponent(engine, engine)
     names = {"slot": "kal", "slot2": "kon"} if slots else {"slot": "null", "slot2": "null"}
     comp.setData((HOST % names).encode(), QUrl.fromLocalFile(str(QML / "PaneHost.qml")))
-    win = comp.create()
-    if win is None:
-        raise AssertionError(comp.errorString())
-    QTest.qWaitForWindowExposed(win)
-    win.requestActivate()
-    QTest.qWaitForWindowActive(win)
-    QTest.qWait(50)
+    win = None
+    try:
+        win = comp.create()
+        if win is None:
+            raise AssertionError(comp.errorString())
+        QTest.qWaitForWindowExposed(win)
+        win.requestActivate()
+        QTest.qWaitForWindowActive(win)
+        settle(win)
+    except BaseException:
+        close_host(win, engine)         # WAITPANE1FIX: the caller never gets win, so close it here
+        raise
     return face, engine, win
+
+
+def close_host(win, engine) -> None:
+    if win is not None:
+        win.close()
+        win.deleteLater()
+        drain()
+    engine.deleteLater()
+    drain()
+
+
+def drain() -> None:
+    """What QTest.qWait does per turn, without the sleep: posted events, then deferred deletes."""
+    QCoreApplication.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def settle(win) -> None:
+    """WAITPANE1: wait for one rendered frame (polish, layout and hover done), bounded at 5 s; no fixed sleep."""
+    drain()
+    frame = QSignalSpy(win.frameSwapped)
+    win.update()
+    if frame.count() == 0 and not frame.wait(5000):
+        raise AssertionError("no frame within 5 s")
+    drain()
+
+
+def wait_for(condition) -> bool:
+    """Poll events until condition() holds or a 5 s upper bound (as tests/test_face_astra1e_qml.py)."""
+    deadline = QDeadlineTimer(5000)
+    while not condition():
+        if deadline.hasExpired():
+            return False
+        QTest.qWait(10)                 # poll step of a condition wait, not a fixed wait
+    return True
 
 
 def hexname(colour) -> str:
@@ -144,16 +186,20 @@ class Rig(unittest.TestCase):
         _MESSAGES.clear()
         _SEEN.clear()
         _RECORD[0] = True
+        self.win = self.engine = None
+        self.addCleanup(self.release)   # WAITPANE1FIX: a raise in setUp skips tearDown, cleanups still run
         self.face, self.engine, self.win = open_host(self.slots, **self.start)
         self.pane = self.item("rightPane")
 
-    def tearDown(self) -> None:
-        self.win.close()
-        self.win.deleteLater()
-        QTest.qWait(1)
-        self.engine.deleteLater()
-        QTest.qWait(1)
+    def release(self) -> None:
+        """Close the host once (tearDown, or this cleanup after a setUp raise) and stop recording."""
+        if self.win is not None:
+            win, engine, self.win, self.engine = self.win, self.engine, None, None
+            close_host(win, engine)
         _RECORD[0] = False
+
+    def tearDown(self) -> None:
+        self.release()
         self.assertEqual(_MESSAGES, [], "QML warnings")
         self.assertEqual(_SEEN, [], "file, network or database access")
 
@@ -179,11 +225,11 @@ class Rig(unittest.TestCase):
 
     def click(self, name: str) -> None:
         QTest.mouseClick(self.win, Qt.LeftButton, Qt.NoModifier, self.point(name))
-        QTest.qWait(5)
+        settle(self.win)
 
     def set(self, **kw) -> None:
         self.face.set(**kw)
-        QTest.qWait(20)
+        settle(self.win)
 
     def color(self, name: str) -> str:
         return hexname(self.item(name).property("color"))
@@ -229,6 +275,93 @@ class StaticContract(unittest.TestCase):
         self.assertRegex(self.src, r"radius:\s*t\.space_10\s*// radius 10 per locked design")
 
 
+class Hygiene(unittest.TestCase):
+    """WAITPANE1FIX: one duration shard per class (F1); a setUp raise leaves no window or recording behind (F2)."""
+
+    def test_each_duration_record_in_one_shard(self) -> None:
+        shards = Path(__file__).resolve().parents[1] / "scripts" / "test_durations.d"
+        owners: dict[str, list[str]] = {}
+        for file in sorted(shards.glob("*.json")):
+            data = json.loads(file.read_text(encoding="utf-8-sig"))
+            for name in ("classes", "tests"):
+                for key in data.get(name, {}):
+                    if key.startswith(("tests.test_face_pane_qml.", "tests.test_face_astra1e_qml.")):
+                        owners.setdefault(name + " " + key, []).append(file.name)
+        self.assertIn("classes tests.test_face_pane_qml.Frame", owners)
+        self.assertEqual({k: v for k, v in owners.items() if len(v) > 1}, {}, "duplicate duration records")
+
+    def run_inner(self, rig: type) -> unittest.TestResult:
+        result = unittest.TestResult()
+        rig("test_nothing").run(result)
+        return result
+
+    def test_frame_timeout_in_open_host(self) -> None:
+        made = []
+
+        def no_frame(win) -> None:
+            made.append(win)
+            raise AssertionError("no frame within 5 s")
+
+        class Inner(Rig):
+            def test_nothing(self) -> None:
+                pass
+
+        with mock.patch(__name__ + ".settle", no_frame):
+            result = self.run_inner(Inner)
+        self.assertEqual(len(result.errors) + len(result.failures), 1)
+        self.assertIn("no frame within 5 s", (result.errors + result.failures)[0][1])
+        self.assertEqual(len(made), 1)
+        self.assertFalse(shiboken6.isValid(made[0]), "window left open")
+        self.assertFalse(_RECORD[0], "recording left on")
+
+    def test_raise_after_open_host(self) -> None:
+        made = []
+
+        class Inner(Rig):
+            def setUp(self) -> None:
+                super().setUp()
+                made.append((self.win, self.engine))
+                raise AssertionError("late setUp failure")
+
+            def test_nothing(self) -> None:
+                pass
+
+        result = self.run_inner(Inner)
+        self.assertIn("late setUp failure", (result.errors + result.failures)[0][1])
+        self.assertEqual(len(made), 1)
+        self.assertFalse(shiboken6.isValid(made[0][0]), "window left open")
+        self.assertFalse(shiboken6.isValid(made[0][1]), "engine left alive")
+        self.assertFalse(_RECORD[0], "recording left on")
+
+    def test_qml_error_in_open_host(self) -> None:
+        engines, real = [], QQmlEngine
+
+        def engine() -> QQmlEngine:
+            engines.append(real())
+            return engines[-1]
+
+        class Inner(Rig):
+            def test_nothing(self) -> None:
+                pass
+
+        with mock.patch(__name__ + ".HOST", "import QtQuick\nItem {"), mock.patch(__name__ + ".QQmlEngine", engine):
+            result = self.run_inner(Inner)
+        _MESSAGES.clear()
+        self.assertEqual(len(result.errors) + len(result.failures), 1)
+        self.assertEqual(len(engines), 1)
+        self.assertFalse(shiboken6.isValid(engines[0]), "engine left alive")
+        self.assertFalse(_RECORD[0], "recording left on")
+
+    def test_clean_run_releases_once(self) -> None:
+        class Inner(Rig):
+            def test_nothing(self) -> None:
+                pass
+
+        result = self.run_inner(Inner)
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertFalse(_RECORD[0])
+
+
 class Frame(Rig):
     """Acceptance 1-2: the pane box, the header and the tabs."""
 
@@ -269,11 +402,11 @@ class Frame(Rig):
 
     def test_hover_shows_surface2_only(self) -> None:
         QTest.mouseMove(self.win, self.point("paneTabKonveyor"))
-        QTest.qWait(20)
+        settle(self.win)
         self.assertTrue(self.item("paneTabKonveyorFill").isVisible())
         self.assertEqual(self.color("paneTabKonveyorLabel"), T["color_text2"])
         QTest.mouseMove(self.win, self.point("paneBody"))
-        QTest.qWait(20)
+        settle(self.win)
         self.assertFalse(self.item("paneTabKonveyorFill").isVisible())
 
 
@@ -291,10 +424,9 @@ class TabSource(Rig):
     def test_face_pane_switches(self) -> None:
         self.set(pane={"tab": "konveyor"})
         self.assertEqual(self.pane.property("active"), "konveyor")
-        for _ in range(100):        # FACECILA11 (F50): the tab label fades over motion_medium; wait for its end, bounded
-            if (self.color("paneTabKonveyorLabel"), self.color("paneTabKalanlarLabel")) == (T["color_text1"], T["color_text2"]):
-                break
-            QTest.qWait(10)
+        # FACECILA11 (F50): the tab label fades over motion_medium; wait for its end, bounded
+        wait_for(lambda: (self.color("paneTabKonveyorLabel"), self.color("paneTabKalanlarLabel"))
+                 == (T["color_text1"], T["color_text2"]))
         self.assertEqual(self.color("paneTabKonveyorLabel"), T["color_text1"])
         self.assertEqual(self.color("paneTabKalanlarLabel"), T["color_text2"])
         self.assertEqual(self.face.calls, [])
@@ -430,7 +562,7 @@ class Access(Rig):
         self.assertEqual(kal.nextItemInFocusChain(True).objectName(), "paneTabKonveyor")
         kal.forceActiveFocus()
         QTest.keyClick(self.win, Qt.Key_Space)
-        QTest.qWait(5)
+        settle(self.win)
         self.assertEqual(self.face.calls, [("paneTab", "kalanlar")])
         self.assertEqual(self.pane.property("active"), "kalanlar")
 
@@ -460,7 +592,7 @@ class Negatives(Rig):
         before = self.count()
         for i in range(1000):
             self.face.set(pane={"tab": ("konveyor", "kalanlar")[i % 2]})
-        QTest.qWait(20)
+        settle(self.win)
         self.assertEqual(self.pane.property("active"), "kalanlar")
         self.assertEqual(self.count(), before)
 
