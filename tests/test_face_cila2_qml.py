@@ -11,6 +11,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 
 from tests import qml_contract
 from tests import test_face_full_layout as full  # module alias: its TestCase is not collected twice
+from tests.helpers import CHECK_FLOOR_MS, wait_until
 
 QML = Path(__file__).resolve().parents[1] / "jarvis" / "face" / "qml"
 NAMES = {"fullButton": ("Pencereye dön", "Tam ekran"), "shrinkButton": ("Halkaya küçült", "Halkaya küçült"),
@@ -54,11 +55,16 @@ class Cila2Tests(unittest.TestCase):
         return item.mapToScene(QPointF(0, 0)).x()
 
     def settle(self, win) -> None:
-        QTest.qWait(50)
-        for _ in range(250):
-            if not win.property("animating"):
-                return
-            QTest.qWait(20)
+        # WAITCILA2: settled = no animation and the scene already has the target rect's size (the
+        # native resize lands a pump later than go()); a window that never settles fails the test.
+        def settled() -> bool:
+            if win.property("animating"):
+                return False
+            target = win.property("target")
+            target = target.toVariant() if hasattr(target, "toVariant") else target
+            item = win.contentItem()
+            return (item.width(), item.height()) == (target["width"], target["height"])
+        self.assertTrue(wait_until(settled, CHECK_FLOOR_MS), "the window did not settle")
 
     def states(self):
         for state in ("full", "reader"):
@@ -109,18 +115,16 @@ class Cila2Tests(unittest.TestCase):
     def test_hover_shows_the_tooltip_and_the_ghost_fill(self) -> None:               # acc 1 tooltip, F49
         win, _face = self.open(1920, 1080, True)
         button = self.find(win, "fullButton")
+        def tips():
+            return [it for it in walk(win.contentItem())
+                    if it.isVisible() and it.property("text") == "Pencereye dön" and kind(it) == "QQuickText"]
         QTest.mouseMove(win, self.centre(button))
-        QTest.qWait(100)
+        self.assertTrue(wait_until(lambda: button.property("color").alpha() > 0 and tips(), CHECK_FLOOR_MS))
         self.assertGreater(button.property("color").alpha(), 0)
-        tips = [it for it in walk(win.contentItem())
-                if it.isVisible() and it.property("text") == "Pencereye dön" and kind(it) == "QQuickText"]
-        self.assertEqual(1, len(tips))
+        self.assertEqual(1, len(tips()))
         QTest.mouseMove(win, self.centre(self.find(win, "header")))
-        QTest.qWait(100)
-        for _ in range(100):        # FACECILA11 (F50): the ghost fill fades over motion_fast; wait for its end, bounded
-            if button.property("color").alpha() == 0:
-                break
-            QTest.qWait(10)
+        # FACECILA11 (F50): the ghost fill fades over motion_fast; wait for its end, bounded
+        self.assertTrue(wait_until(lambda: button.property("color").alpha() == 0, CHECK_FLOOR_MS))
         self.assertEqual(0, button.property("color").alpha())
 
     def test_no_topic_or_search_button_is_drawn(self) -> None:                        # acc 2, acc 3 (K41)
@@ -147,10 +151,11 @@ class Cila2Tests(unittest.TestCase):
         for name in ("nope", "", "constructor", "x" * 10_000):
             with self.subTest(name=name[:12]):
                 button.setProperty("icon", name)
-                QTest.qWait(20)
+                self.assertTrue(wait_until(lambda: (icon.property("path"), shape.isVisible()) == ("", False),
+                                           CHECK_FLOOR_MS))
                 self.assertEqual(("", False), (icon.property("path"), shape.isVisible()))
         button.setProperty("icon", "ring")
-        QTest.qWait(20)
+        self.assertTrue(wait_until(shape.isVisible, CHECK_FLOOR_MS))
         self.assertTrue(shape.isVisible())
 
     def test_canvas_gaps_and_paddings(self) -> None:                                  # F3
@@ -181,8 +186,7 @@ class Cila2Tests(unittest.TestCase):
 
     def put_status(self, face, status) -> None:
         face._status = status
-        face.statusChanged.emit()
-        QTest.qWait(10)
+        face.statusChanged.emit()           # WAITCILA2: the dot/word bindings re-evaluate on the emit, no wait
 
     def assert_dot(self, win, token) -> None:
         t = self.find(win, "header").property("t")
