@@ -75,15 +75,33 @@ class AC2AcceptanceTest(unittest.TestCase):
         self.sources = job_sources.make(self.state, clock=ticks())
         self.assertIsInstance(self.sources, job_sources.Sources)
         self.children = {}  # run id -> FakeChild
+        self.before, self.runs = set(threading.enumerate()), []
+        self.addCleanup(self.stop_watchers)  # runs before tmp.cleanup: the watchers end first
 
         def launch(argv):
             child = FakeChild()
             self.children[argv[argv.index("--run") + 1]] = child
             return child
-        self.work = job_sources.WorkRuns(self.sources, self.root, self.state, BOOT, launch=launch,
-                                         available=lambda: True, poll=0.01)
-        self.addCleanup(self.work.close_all)  # runs before tmp.cleanup: the watchers stop first
+        self.work = self.work_runs(launch, True)
         self.ids = {}  # run id -> job id
+
+    def work_runs(self, launch, available):
+        work = job_sources.WorkRuns(self.sources, self.root, self.state, BOOT, launch=launch,
+                                    available=lambda: available, poll=0.01)
+        self.runs.append(work)
+        return work
+
+    def watchers(self):
+        """The WorkRuns watcher threads this test started (Thread names carry the target: "(_watch)")."""
+        return [t for t in set(threading.enumerate()) - self.before if t.name.endswith("(_watch)")]
+
+    def stop_watchers(self):
+        """close_all every WorkRuns of this test, then join its watchers; none may outlive the test."""
+        for work in self.runs:
+            work.close_all()
+        for thread in self.watchers():
+            thread.join(TRIES * 0.01)  # liveness bound only
+        self.assertEqual([t.name for t in self.watchers() if t.is_alive()], [])
 
     def status(self):
         """The status query the window runs: the jobs pane over the registry view."""
@@ -121,6 +139,10 @@ class AC2AcceptanceTest(unittest.TestCase):
         turn = [item for item in during["running"] if item["kind"] == "brain_turn"]
         self.assertEqual(len(turn), 1)
         self.assertEqual(len(during["running"]), 4)  # the live turn beside the three jobs
+        work = sorted((i["id"], i["kind"], i["title"], i["state"]) for i in during["running"]
+                      if i["kind"] != "brain_turn")
+        self.assertEqual(work, sorted((self.ids[r], "work_run", r, "sürüyor") for r in RUNS))
+        self.assertEqual(turn[0]["state"], "sürüyor")
         after = self.status()
         self.assertEqual(self.running(after), {self.ids[r]: "sürüyor" for r in RUNS})
         self.assertEqual([(i["id"], i["state"]) for i in after["done"]], [(turn[0]["id"], "bitti")])
@@ -141,6 +163,7 @@ class AC2AcceptanceTest(unittest.TestCase):
         self.start("r4")
         pane = self.status()
         by_id = {item["id"]: item for item in pane["running"]}
+        self.assertEqual(len(pane["running"]), 4)  # no duplicate row hides behind by_id
         self.assertEqual(set(by_id), set(self.ids.values()))  # all four, nothing else shown running
         for run_id, job_id in self.ids.items():
             item = by_id[job_id]
@@ -161,21 +184,36 @@ class AC2AcceptanceTest(unittest.TestCase):
         before = self.sources.jobs()
         again = self.work.start("r1")  # a run that cannot start now is refused, never listed as running
         self.assertEqual(getattr(again, "reason", None), "busy")
-        offline = job_sources.WorkRuns(self.sources, self.root, self.state, BOOT, launch=self.fail,
-                                       available=lambda: False, poll=0.01)
-        self.addCleanup(offline.close_all)
+        offline = self.work_runs(self.fail_launch, False)
         self.assertEqual(getattr(offline.start("r5"), "reason", None), "not_available")
         self.assertEqual(self.sources.jobs(), before)  # neither refusal added a row
-        broken = job_sources.WorkRuns(self.sources, self.root, self.state, BOOT, launch=self.fail,
-                                      available=lambda: True, poll=0.01)
-        self.addCleanup(broken.close_all)
+        broken = self.work_runs(self.fail_launch, True)
         self.assertEqual(getattr(broken.start("r6"), "reason", None), "spawn_failed")
         pane = self.status()
         self.assertEqual(self.running(pane), {self.ids[r]: "sürüyor" for r in RUNS})
         self.assertEqual([(i["title"], i["state"]) for i in pane["done"]], [("r6", "başarısız")])
 
-    def fail(self, argv):
+    def fail_launch(self, argv):
         raise OSError("no child in this test")
+
+    def test_assert_mismatch_is_assertion_error(self):
+        """F6: no helper shadows TestCase.fail, so a dict/list mismatch stays an AssertionError."""
+        with self.assertRaises(AssertionError):
+            self.assertDictEqual({"r1": "sürüyor"}, {"r1": "bitti"})
+        with self.assertRaises(AssertionError):
+            self.assertSequenceEqual(["r1"], ["r2"])
+
+    def test_close_joins_watchers(self):
+        """F1: the cleanup closes every child and joins every watcher, so no job is left running."""
+        self.three()
+        self.assertEqual(len(self.watchers()), 3)
+        self.stop_watchers()
+        self.assertEqual([t.name for t in self.watchers() if t.is_alive()], [])
+        self.assertTrue(all(c.closed for c in self.children.values()))
+        pane = self.status()
+        self.assertEqual(pane["running"], [])  # each joined watcher already ended its job
+        self.assertEqual(sorted((i["id"], i["state"]) for i in pane["done"]),
+                         sorted((job_id, "başarısız") for job_id in self.ids.values()))
 
     def test_ac2_crash_isolated(self):
         self.three()
@@ -191,7 +229,11 @@ class AC2AcceptanceTest(unittest.TestCase):
         self.assertTrue(all(item["stoppable"] for item in pane["running"]))
         self.assertEqual({r for r, c in self.children.items() if c.closed}, {"r2"})  # only its child was closed
         self.assertTrue(all(self.children[r].alive() for r in others))
-        self.assertEqual(getattr(self.work.start("r5"), "reason", "started"), "started")  # still takes work
+        job5 = self.start("r5")  # still takes work: a new id, its own live child and a running row
+        self.assertNotIn(job5, (crashed, *others.values()))
+        self.assertTrue(self.children["r5"].alive() and not self.children["r5"].closed)
+        self.assertEqual(self.running(self.status()),
+                         {job_id: "sürüyor" for job_id in (*others.values(), job5)})
         # Today's other rule: unknown_outcome only from start-up recovery after a service crash.
         fresh = job_sources.make(os.path.join(self.state, "next-boot"), clock=ticks())
         self.assertEqual(fresh.recovered_work(["r3"]), 1)
