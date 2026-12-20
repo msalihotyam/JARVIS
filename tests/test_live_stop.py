@@ -1235,11 +1235,9 @@ class AuthorityBarrierTests(LiveStopTestCase):
 
         # Now the read completes, answering True, long after the fact.
         release.set()
-        # The watcher is given every chance to act on it.
-        for _ in range(50):
-            if connector.cancel_calls:
-                break
-            time.sleep(0.01)
+        # The watcher is given every chance to act on it: its thread runs to the end.
+        watcher._thread.join(timeout=10)
+        self.assertFalse(watcher.is_alive(), "the late read never finished")
         self.assertEqual(
             connector.cancel_calls, [], "a late read signalled after revocation"
         )
@@ -1296,10 +1294,18 @@ class AuthorityBarrierTests(LiveStopTestCase):
         self.assertFalse(watcher.is_alive(), "the watcher thread was started")
 
         returned = threading.Event()
-        threading.Thread(target=lambda: (watcher.stop(), returned.set())).start()
-        # The owner is at the barrier. It must NOT be past it.
+        finished_at_return: list[bool] = []
+
+        def owner() -> None:
+            watcher.stop()
+            finished_at_return.append(finished.is_set())
+            returned.set()
+
+        threading.Thread(target=owner).start()
+        # The owner is at the barrier (stop has begun). It must NOT be past it.
+        self.assertTrue(watcher._stop.wait(timeout=10), "the owner never reached the barrier")
         self.assertFalse(
-            returned.wait(timeout=1.0),
+            returned.is_set(),
             "the owner crossed the barrier while cancel was still running",
         )
         self.assertFalse(finished.is_set())
@@ -1307,6 +1313,10 @@ class AuthorityBarrierTests(LiveStopTestCase):
         release.set()
         self.assertTrue(returned.wait(timeout=15), "the barrier never released")
         # The external call had finished before the barrier let the owner past.
+        self.assertEqual(
+            finished_at_return, [True],
+            "the owner crossed the barrier while cancel was still running",
+        )
         self.assertTrue(finished.is_set())
         self.assertTrue(watcher.revoked)
 
@@ -1316,22 +1326,38 @@ class AuthorityBarrierTests(LiveStopTestCase):
         """End to end: no conclusion, no UNKNOWN, no terminal task write."""
         entered = threading.Event()
         release = threading.Event()
+        cancel_done = threading.Event()
+        at_barrier = threading.Event()
+        done_at_return: list[bool] = []
         connector = self.connector
         real_cancel = connector.cancel
+        real_stop = _LiveStopWatcher.stop
 
         def slow_cancel(task_id: str) -> bool:
             entered.set()
             release.wait(timeout=20)
-            return real_cancel(task_id)
+            try:
+                return real_cancel(task_id)
+            finally:
+                cancel_done.set()
+
+        def traced_stop(watcher) -> None:
+            at_barrier.set()
+            real_stop(watcher)
+            done_at_return.append(cancel_done.is_set())
 
         connector.cancel = slow_cancel  # type: ignore[method-assign]
+        patcher = mock.patch.object(_LiveStopWatcher, "stop", traced_stop)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         thread, runs = self.run_until_executing()
         task_id = self.running_task_id()
         self.request_cancel(task_id)
         self.assertTrue(entered.wait(timeout=10), "cancel never entered")
         # Let execute be ready to return; the barrier still holds the owner.
         connector.release.set()
-        time.sleep(0.5)
+        # Wait for the owner to reach the barrier, not for a guessed time.
+        self.assertTrue(at_barrier.wait(timeout=10), "the owner never reached the barrier")
         # Pre-execution loop events legitimately exist; what must NOT exist is
         # any post-execute conclusion while the stop call is still running.
         for concluded in (
@@ -1348,6 +1374,7 @@ class AuthorityBarrierTests(LiveStopTestCase):
         # Only now may the owner proceed.
         release.set()
         run = self.finish(thread, runs)
+        self.assertEqual(done_at_return, [True], "the barrier released before the cancel finished")
         self.assertIs(run.status, RunStatus.CANCELLED)
         self.assertIn("execution_cancelled", self.events(task_id))
 
@@ -1463,10 +1490,8 @@ class AuthorityBarrierTests(LiveStopTestCase):
         )
         self.memory.mark_execution_unknown(attempt_id)
         release.set()
-        for _ in range(50):
-            if connector.cancel_calls:
-                break
-            time.sleep(0.01)
+        watcher._thread.join(timeout=10)
+        self.assertFalse(watcher.is_alive(), "the released read never finished")
         self.assertEqual(connector.cancel_calls, [])
         attempt = self.memory.latest_execution_attempt(task.id)
         assert attempt is not None
@@ -1519,10 +1544,19 @@ class AuthorityBarrierTests(LiveStopTestCase):
         watcher.start()
         self.assertTrue(entered.wait(timeout=10))
         returned = threading.Event()
-        threading.Thread(target=lambda: (watcher.stop(), returned.set())).start()
-        self.assertFalse(returned.wait(timeout=1.0), "the owner did not wait")
+        left_at_return: list[bool] = []
+
+        def owner() -> None:
+            watcher.stop()
+            left_at_return.append(left.is_set())
+            returned.set()
+
+        threading.Thread(target=owner).start()
+        self.assertTrue(watcher._stop.wait(timeout=10), "the owner never reached the barrier")
+        self.assertFalse(returned.is_set(), "the owner did not wait")
         release.set()
         self.assertTrue(returned.wait(timeout=15))
+        self.assertEqual(left_at_return, [True], "the barrier released before the raise")
         self.assertTrue(left.is_set(), "the barrier released before the raise")
         self.assertEqual(len(connector.cancel_calls), 1)
         self.assertIsInstance(watcher.last_stop_error, RuntimeError)

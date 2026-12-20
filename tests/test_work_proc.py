@@ -32,6 +32,11 @@ BOOT, BOOT_B = "0123456789abcdef", "fedcba9876543210"
 CHILD = (f"import sys;sys.path.insert(0,{str(REPO)!r});"
          "from tests.test_work_proc import child_main;sys.exit(child_main(sys.argv[1:]))")
 OWNED = owned_process.ownership_is_available()
+try:
+    import _winapi
+except ImportError:  # not Windows: ChildProcessTest is skipped there
+    _winapi = None
+SYNCHRONIZE = 0x00100000  # the process access right WaitForSingleObject needs
 
 
 def seed(db, run_id="r"):
@@ -176,14 +181,30 @@ def ended(sources, job_id):
 class ChildProcessTest(Tmp):
     def setUp(self):
         super().setUp()
+        self.children = []
         seed(self.db)
 
     def runs(self, boot=BOOT, state=None):
         state = state or self.state
         sources = job_sources.make(state)
-        work = job_sources.WorkRuns(sources, self.root, state, boot, code=CHILD)
+        work = job_sources.WorkRuns(sources, self.root, state, boot, code=CHILD, launch=self.launch)
         self.addCleanup(work.close_all)
         return sources, work
+
+    def launch(self, argv):
+        """The real launch, plus our own wait handle on the child so a test can wait for its exit."""
+        proc = owned_process.launch_owned(argv)
+        handle = _winapi.OpenProcess(SYNCHRONIZE, False, proc.pid)
+        self.addCleanup(_winapi.CloseHandle, handle)
+        self.children.append(handle)
+        return proc
+
+    def all_children_exited(self):
+        """Wait (bounded) until every child launched so far has really exited; a live one fails the test."""
+        self.assertTrue(self.children, "no child was launched")
+        for handle in self.children:
+            self.assertEqual(_winapi.WaitForSingleObject(handle, 30_000), _winapi.WAIT_OBJECT_0,
+                             "a child outlived its closed job object")
 
     def steps(self, state=None):
         try:
@@ -227,8 +248,8 @@ class ChildProcessTest(Tmp):
         self.assertTrue(wait_for(lambda: self.steps() == 1))
         work.close_all()
         self.assertEqual(ended(sources, job_id), "failed")
+        self.all_children_exited()  # with no child left, opening the gate cannot add a step
         self.gate()
-        time.sleep(1.0)
         self.assertEqual(self.steps(), 1)  # a live child would have run step two and released the lease
         self.assertIsNone(self.other_lease())  # a killed driver's lease stands until its TTL
         self.assertEqual(work.start("r").reason, "closed")
@@ -243,8 +264,8 @@ class ChildProcessTest(Tmp):
         self.assertIs(run_state(self.db), RunState.INTERRUPTED)
         self.assertIn(("work_run", "unknown_outcome"), {(j.kind, j.state) for j in sources.jobs()})
         self.assertEqual(ended(sources, second.start("r")), "failed")  # never retried, never a second driver
+        self.all_children_exited()  # with no child left, opening the gate cannot add a step
         self.gate()
-        time.sleep(1.0)
         self.assertEqual(self.steps(), 1)
 
 

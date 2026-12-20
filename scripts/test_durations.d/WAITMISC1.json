@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_live_stop.AuthorityBarrierTests": 6.0,
+  "tests.test_work_proc.ChildProcessTest": 20.0,
+  "tests.test_model_catalog.CatalogTests": 0.5
+ }
+}

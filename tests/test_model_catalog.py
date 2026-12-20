@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -38,6 +37,7 @@ class CatalogTests(unittest.TestCase):
         self.clock = Clock()
         self.lines = dict(GOOD)
         self.calls: list[str] = []
+        self.threads_before = set(threading.enumerate())  # join only the refreshes this test starts
 
     def probe(self, pid: str) -> dict:
         self.calls.append(pid)
@@ -83,24 +83,34 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual([], catalog.refresh())
             self.assertEqual([], catalog.refresh(force=True))
         gate.set()
-        deadline = time.monotonic() + 5
-        while catalog.busy() and time.monotonic() < deadline:
-            time.sleep(0.01)
+        self.join_refreshes()
         self.assertFalse(catalog.busy())
         self.assertEqual({"claude": 1, "codex": 1, "google": 1}, catalog.probes_started)
         self.assertEqual(3, len(self.calls))
 
+    def join_refreshes(self) -> None:
+        """Wait for every background refresh thread this test started to end; a hang fails the test."""
+        for thread in [t for t in threading.enumerate()
+                       if t.name.startswith("jarvis-catalog-") and t not in self.threads_before]:
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive(), f"{thread.name} never finished")
+
     def test_claude_and_codex_are_checked_at_the_same_time(self) -> None:
+        # Every provider probe must be inside its probe at the same time to cross the barrier;
+        # a serial refresh leaves the first one alone at it until the timeout breaks it.
+        together = threading.Barrier(3, timeout=10)
+        broken: list[str] = []
+
         def slow(pid):
-            time.sleep(0.5)
+            try:
+                together.wait()
+            except threading.BrokenBarrierError:
+                broken.append(pid)
             return self.probe(pid)
         catalog = self.catalog(probe=slow, sync=False)
-        started = time.monotonic()
         catalog.refresh(force=True)
-        while catalog.busy():
-            time.sleep(0.01)
-        elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.9, "the provider chains ran one after another")        # serial would be >= 1.5 s
+        self.join_refreshes()
+        self.assertEqual([], broken, "the provider chains ran one after another")
         self.assertEqual(["claude", "codex", "google"], [line["id"] for line in catalog.snapshot()])
 
     def test_a_failed_provider_keeps_its_last_good_line_and_never_touches_another(self) -> None:
