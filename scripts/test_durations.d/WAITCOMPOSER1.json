@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_face_composer_qml.AstraFix2Negative": 1.016,
+    "tests.test_face_composer_qml.Behaviour": 3.557,
+    "tests.test_face_composer_qml.FrameMatrix": 2.703,
+    "tests.test_face_composer_qml.Look": 0.848,
+    "tests.test_face_composer_qml.StaticContract": 0.071
+  }
+}

@@ -23,13 +23,13 @@ os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 if "--shots" in sys.argv:
     os.environ["QT_QUICK_BACKEND"] = "software"           # offscreen grabs need the software scene graph
 
-from PySide6.QtCore import (Property, Q_ARG, QEvent, QMetaObject, QObject, QPointF, Qt, QtMsgType,  # noqa: E402
-                            QUrl, Signal, Slot, qInstallMessageHandler)
+from PySide6.QtCore import (Property, Q_ARG, QDeadlineTimer, QEvent, QMetaObject, QObject, QPointF,  # noqa: E402
+                            Qt, QtMsgType, QUrl, Signal, Slot, qInstallMessageHandler)
 from PySide6.QtGui import (QColor, QGuiApplication, QImage, QInputMethodEvent, QKeyEvent,  # noqa: E402
                            QPainter)
-from PySide6.QtQml import QQmlComponent, QQmlEngine  # noqa: E402
+from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty  # noqa: E402
 from PySide6.QtQuick import QQuickItem  # noqa: E402,F401 - items come back as QQuickItem
-from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 
 from jarvis.face import view  # noqa: E402,F401 - ASTRA1BRFIX: registers the JarvisFace Theme singleton
 from jarvis.face.tokens import as_qml_dict  # noqa: E402
@@ -271,6 +271,23 @@ Window {
 """
 
 
+def _next_frame(win) -> None:
+    """Let Qt Quick polish layouts and positioners before inspecting or hitting items."""
+    frame = QSignalSpy(win.frameSwapped)
+    win.update()
+    if not frame.count() and not frame.wait(5000):
+        raise AssertionError("Composer did not render a frame")
+
+
+def _wait_until(signal, ready, description: str) -> None:
+    """Wait for a property to settle, including when it changed synchronously."""
+    changes = QSignalSpy(signal)
+    deadline = QDeadlineTimer(5000)
+    while not ready():
+        if deadline.hasExpired() or not changes.wait(deadline.remainingTime()):
+            raise AssertionError(f"Timed out waiting for {description}")
+
+
 def open_host(key: str = "window", reduced: bool = False, **values):
     """Composer at one width in a host window, against a fresh FakeFace; returns (face, engine, window)."""
     face = FakeFace(reduced, **values)
@@ -283,10 +300,12 @@ def open_host(key: str = "window", reduced: bool = False, **values):
     win = comp.create()
     if win is None:
         raise AssertionError(comp.errorString())
-    QTest.qWaitForWindowExposed(win)
+    if not QTest.qWaitForWindowExposed(win, 5000):
+        raise AssertionError("Composer window was not exposed")
     win.requestActivate()
-    QTest.qWaitForWindowActive(win)
-    QTest.qWait(50)
+    if not QTest.qWaitForWindowActive(win, 5000):
+        raise AssertionError("Composer window did not become active")
+    _next_frame(win)
     return face, engine, win
 
 
@@ -322,15 +341,15 @@ class Rig(unittest.TestCase):
         for _face, _engine, win in self.opened:
             win.close()
             win.deleteLater()
-        QTest.qWait(1)
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         for _face, engine, _win in self.opened:
             engine.deleteLater()
-        QTest.qWait(1)
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.opened.clear()
 
     def set(self, **kw) -> None:
         self.face.set(**kw)
-        QTest.qWait(50)                                   # let layouts and positioners polish
+        _next_frame(self.win)
 
     def item(self, name: str):
         return find(self.win, name)
@@ -339,7 +358,7 @@ class Rig(unittest.TestCase):
         it = self.item(name)
         pt = it.mapToScene(QPointF(it.width() / 2, it.height() / 2)).toPoint()
         (QTest.mouseDClick if double else QTest.mouseClick)(self.win, Qt.LeftButton, Qt.NoModifier, pt)
-        QTest.qWait(5)
+        _next_frame(self.win)
 
     def rows(self) -> list:
         QMetaObject.invokeMethod(self.win, "audit")
@@ -354,6 +373,11 @@ class Rig(unittest.TestCase):
 
     def check_frame(self, width: int, composer: dict, link: str = "ok") -> list:
         """Plain text everywhere, accent only where allowed, every control named, 44 x 44, inside the bar."""
+        # Check both enabling and disabling after the send colours finish fading.
+        for name in ("sendFillMotion", "sendBorderMotion", "sendGlyphMotion"):
+            motion = self.win.findChild(QObject, name)
+            if motion is not None:  # QML defers creating a Behavior's animation until the first change.
+                _wait_until(motion.runningChanged, lambda: not motion.property("running"), name)
         rows = self.rows()
         allowed = ({"talkHalo", "talkFace", "talkGlyph", "composerBody", "waveBars"} if composer.get("state") == "listening" else set()) | \
             ({"sendButton", "sendGlyph", "sendFace"} if composer.get("canSend") is True and link != "unreachable" else set()) | \
@@ -557,11 +581,6 @@ class Look(Rig):
         self.assertEqual(self.row("sendButton", rows)["color"], colour("surface2"))
         self.assertEqual(self.row("sendGlyph", rows)["color"], colour("disabled_glyph"))
         self.set(composer=VIEW["typing"])
-        for _ in range(100):        # FACECILA11 (F50): send-enable fades over motion_fast; wait for its end, bounded
-            rows = self.rows()
-            if (self.row("sendButton", rows)["color"], self.row("sendGlyph", rows)["color"]) == (colour("accent"), colour("accent_ink")):
-                break
-            QTest.qWait(10)
         rows = self.check_frame(WIDTHS["window"], VIEW["typing"])
         self.assertEqual(self.row("sendButton", rows)["color"], colour("accent"))
         self.assertEqual(self.row("sendGlyph", rows)["color"], colour("accent_ink"))
@@ -578,6 +597,8 @@ class Look(Rig):
     def test_a3_states(self) -> None:
         width = WIDTHS["window"]
         self.open_bar()
+        # Keep the displayed time at the model's sample even if rendering stalls.
+        QQmlProperty.write(self.win.findChild(QObject, "talkTimer"), "running", False)
         self.set(composer=VIEW["listening"], levels=LEVELS)
         rows = self.check_frame(width, VIEW["listening"])
         found = bars(rows)
@@ -617,7 +638,7 @@ class Behaviour(Rig):
 
     def press(self, key, modifier=Qt.NoModifier) -> None:
         QTest.keyClick(self.win, key, modifier)
-        QTest.qWait(5)
+        _APP.processEvents()
 
     def sends(self) -> int:
         return self.face.calls.count(("send",))
@@ -633,7 +654,7 @@ class Behaviour(Rig):
         ev = QInputMethodEvent()                                            # an input-method commit, not a key
         ev.setCommitString(text)
         QGuiApplication.sendEvent(self.win, ev)
-        QTest.qWait(5)
+        _APP.processEvents()
 
     def test_a4_clicks_call_only_face_slots(self) -> None:
         self.open_bar(composer=VIEW["listening"], levels=LEVELS)
@@ -706,13 +727,15 @@ class Behaviour(Rig):
         self.set(composer=VIEW["transcribing"])
         line, runner = self.item("transcribingLine"), self.item("transcribingRunner")
         start = runner.x()
-        QTest.qWait(200)
+        moves = QSignalSpy(runner.xChanged)
+        _next_frame(self.win)
+        self.assertEqual(moves.count(), 0)
         self.assertEqual((line.property("moving"), runner.x(), runner.width()), (False, start, line.width()))
         self.close_all()
         self.open_bar(composer=VIEW["transcribing"])
         runner = self.item("transcribingRunner")
         start = runner.x()
-        QTest.qWait(250)
+        _wait_until(runner.xChanged, lambda: runner.x() != start, "runner movement")
         self.assertTrue(self.item("transcribingLine").property("moving"))
         self.assertNotEqual(runner.x(), start)
 
@@ -733,14 +756,14 @@ class Behaviour(Rig):
         self.near(field.height(), self.item("composer").property("draftMax"))
         self.assertGreater(edit.height(), field.height() + line)
         edit.setProperty("cursorPosition", len(text))
-        QTest.qWait(20)
+        _wait_until(field.contentYChanged, lambda: field.property("contentY") > 0, "cursor scroll")
         self.assertGreater(field.property("contentY"), 0)                   # scrolls inside, following the cursor
         self.set(composer=make_composer())
         self.face.calls.clear()
         payload = (("Merhaba ğüşİıöç dünya. " * 4 + "\n") * 12000)[:1_000_000]
         began = time.perf_counter()                                         # monotonic, not a wall-clock read
         QMetaObject.invokeMethod(edit, "insert", Q_ARG(int, 0), Q_ARG(str, payload))
-        QTest.qWait(20)
+        _next_frame(self.win)
         self.assertLess(time.perf_counter() - began, 20)
         self.assertEqual(len(self.face.calls), 1)
         self.assertTrue(self.face.calls[0] == ("textEdited", payload), "the paste reaches textEdited unchanged")
@@ -796,7 +819,7 @@ class Behaviour(Rig):
 
     def key(self, key, modifier=Qt.NoModifier, repeat=False, kind=QEvent.Type.KeyPress) -> None:
         QGuiApplication.sendEvent(self.win, QKeyEvent(kind, key.value, modifier, "\r", repeat))
-        QTest.qWait(5)
+        _APP.processEvents()
 
     def test_n6_hidden_text_takes_no_input(self) -> None:
         typed = VIEW["typing"]["text"]
@@ -826,7 +849,7 @@ class Behaviour(Rig):
                     self.assertEqual(self.face.calls, [("send",)])
                 self.face.calls.clear()
                 self.item("composerBody").setVisible(False)                 # hidden by an ancestor, not by state
-                QTest.qWait(5)
+                _next_frame(self.win)
                 edit.forceActiveFocus()
                 self.press(Qt.Key_X)
                 self.press(Qt.Key_Return)
@@ -858,14 +881,16 @@ class Behaviour(Rig):
     def test_n8_stopped_runner_starts_at_zero(self) -> None:
         self.open_bar(composer=VIEW["transcribing"])
         line, runner = self.item("transcribingLine"), self.item("transcribingRunner")
-        QTest.qWait(250)
+        start = runner.x()
+        _wait_until(runner.xChanged, lambda: runner.x() not in (start, 0), "runner away from zero")
         self.assertTrue(line.property("moving"))
         self.set(tokens=make_tokens(reduced=True))                          # reduced motion switched on mid-run
         self.assertEqual((line.property("moving"), runner.x(), runner.width()), (False, 0, line.width()))
         self.close_all()
         self.open_bar(composer=VIEW["transcribing"])
         line, runner = self.item("transcribingLine"), self.item("transcribingRunner")
-        QTest.qWait(250)
+        start = runner.x()
+        _wait_until(runner.xChanged, lambda: runner.x() not in (start, 0), "runner away from zero")
         self.set(composer=VIEW["typing"])
         self.set(tokens=make_tokens(reduced=True))
         self.set(composer=VIEW["transcribing"])                             # a still transcribe after an animated one
@@ -892,7 +917,7 @@ def shots() -> None:
     images = []
     for key, label, reduced, values in plan:
         _face, engine, win = open_host(key, reduced, **values)
-        QTest.qWait(100)
+        # open_host already waited for a rendered frame; grabWindow renders synchronously.
         top = max(0, int(find(win, "composer").mapToScene(QPointF(0, 0)).y()) - 8)
         image = win.grabWindow()
         image = image.copy(0, top, image.width(), image.height() - top)
@@ -900,8 +925,9 @@ def shots() -> None:
         images.append(image)
         win.close()
         win.deleteLater()
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         engine.deleteLater()
-        QTest.qWait(1)
+        _APP.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     sheet = QImage(max(i.width() for i in images) + 16, sum(i.height() + 8 for i in images) + 8,
                    QImage.Format.Format_RGB32)
     sheet.fill(QColor(COLORS["line1"]))
