@@ -10,15 +10,16 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 
-from PySide6.QtCore import QRect  # noqa: E402
+import shiboken6  # noqa: E402
+from PySide6.QtCore import QCoreApplication, QEvent, QRect  # noqa: E402
 from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtQml import QQmlApplicationEngine  # noqa: E402
-from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from dev.face_qa import run_shots  # noqa: E402
 from jarvis.face import geometry as g, shell  # noqa: E402
 from jarvis.face.shot_samples import samples  # noqa: E402
+from tests.helpers import CHECK_FLOOR_MS, wait_until  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
 FACE = Path(__file__).resolve().parents[1] / "jarvis" / "face"
@@ -82,16 +83,28 @@ class ShellRecomputeTests(unittest.TestCase):
             win.setProperty("quitting", True)
             win.close()
             engine.deleteLater()
-            QTest.qWait(10)
-        self.addCleanup(close)
-        for _ in range(250):
-            if not win.property("animating"):
-                break
-            QTest.qWait(20)
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)                 # the deleteLater, now
+            self.assertFalse(shiboken6.isValid(engine), "engine not deleted")
+        self.addCleanup(close)                                                              # before any wait
+        # card() reads QWindow geometry, not rendered pixels: the opening animation's end is the state relied on
+        self.assertTrue(wait_until(lambda: not win.property("animating"), CHECK_FLOOR_MS), "still animating")
         return win, hits
 
     def card(self, win):
         return (win.x(), win.y(), win.width(), win.height())
+
+    def drained(self, win, hits) -> None:
+        """No loop: shell's recompute path has no timer, so a second write could only come through posted
+        events; turn them until ``hits`` holds still 3 rounds (at most 50) instead of a fixed 100 ms."""
+        self.assertFalse(win.property("animating"))
+        seen = []
+        for _ in range(50):
+            QCoreApplication.processEvents()
+            QCoreApplication.sendPostedEvents()
+            seen.append(len(hits))
+            if len(seen) >= 3 and seen[-1] == seen[-2] == seen[-3]:
+                return
+        self.fail(f"rectsChanged still firing: {seen}")
 
     def test_16_9_to_16_10_recomputes_once_no_loop(self) -> None:                          # acc 2, negative 3
         win, hits = self.open(work_areas=[(0, 0, 1920, 1032)], scale=1.0)
@@ -101,7 +114,7 @@ class ShellRecomputeTests(unittest.TestCase):
         self.assertFalse(win._replace([(0, 0, 1920, 1152)], 1.0))                          # same area: no write
         self.assertTrue(win._replace([(0, 0, 1920, 1032)], 1.0))
         self.assertFalse(win._replace([(0, 0, 10, 10)], 1.0))                              # refused: rects kept
-        QTest.qWait(100)
+        self.drained(win, hits)
         self.assertEqual((2, (576, 92, 768, 848)), (len(hits), self.card(win)))
 
     def test_live_screen_and_work_area_signals_recompute(self) -> None:                     # acc 2
@@ -116,7 +129,7 @@ class ShellRecomputeTests(unittest.TestCase):
             self.assertEqual((1, (592, 136, 736, 880)), (len(hits), self.card(win)))
             areas.append(([(0, 0, 1920, 1032)], 1.0))
             win.screenChanged.emit(screen)
-            QTest.qWait(100)
+            self.drained(win, hits)
             self.assertEqual((2, (576, 92, 768, 848)), (len(hits), self.card(win)))
 
 

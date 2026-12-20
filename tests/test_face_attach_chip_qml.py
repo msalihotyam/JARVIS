@@ -9,12 +9,14 @@ import json
 import re
 import unittest
 
-from PySide6.QtCore import QPointF, Qt, QUrl
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QPointF, Qt, QUrl
 from PySide6.QtQml import QQmlComponent, QQmlEngine, QQmlProperty
 from PySide6.QtTest import QTest
 
 from tests import qml_contract
 from tests import test_face_composer_qml as base
+from tests.helpers import CHECK_FLOOR_MS, wait_until
 
 QML = base.QML
 CHIPS = [{"attachmentId": f"a{i}", "name": f"ek{i}.png", "size": "12 KB", "kind": "image",
@@ -34,8 +36,8 @@ def named(root, name: str) -> list:
 
 def press(win, it) -> None:
     pt = it.mapToScene(QPointF(it.width() / 2, it.height() / 2))
-    QTest.mouseClick(win, Qt.LeftButton, Qt.NoModifier, pt.toPoint())
-    QTest.qWait(5)
+    QTest.mouseClick(win, Qt.LeftButton, Qt.NoModifier, pt.toPoint())   # delivered synchronously
+    QCoreApplication.processEvents()                                     # anything the handler posted
 
 
 def right_edge(it, chip) -> float:
@@ -152,10 +154,10 @@ class ChipRow(unittest.TestCase):
     def tearDown(self) -> None:
         for win, engine, _face in self.opened:
             win.close()
-            win.deleteLater()
-            QTest.qWait(1)
-            engine.deleteLater()
-            QTest.qWait(1)
+            for obj in (win, engine):                                    # window first, then its engine
+                obj.deleteLater()
+                QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)   # the deleteLater, now
+                self.assertFalse(shiboken6.isValid(obj), "not deleted")
         self.assertEqual(base._MESSAGES, [], "QML warnings")
 
     def open(self, item: dict, draft: bool = False, face: bool = True, **values):
@@ -169,8 +171,12 @@ class ChipRow(unittest.TestCase):
                      QUrl.fromLocalFile(str(QML / "AttachChipHost.qml")))
         win = comp.create()
         self.assertIsNotNone(win, comp.errorString())
-        self.opened.append((win, engine, self.face))
-        QTest.qWait(5)
+        self.opened.append((win, engine, self.face))                     # tearDown cleans up before any wait
+        self.assertTrue(QTest.qWaitForWindowExposed(win), "host window not exposed")
+        frames: list = []
+        win.frameSwapped.connect(lambda: frames.append(1))
+        win.update()                                                     # the first frame may be gone already
+        self.assertTrue(wait_until(lambda: frames, CHECK_FLOOR_MS), "no frame rendered")   # polished + laid out
         self.win = win
         return named(win.contentItem(), "attachChip")[0]
 
