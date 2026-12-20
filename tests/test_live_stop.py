@@ -17,6 +17,7 @@ object receives it, how many times, and what the answer is allowed to mean.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import inspect
 import sqlite3
@@ -1595,6 +1596,58 @@ class S2BBoundaryTests(unittest.TestCase):
         for forbidden in ("self.registry", "_LiveStopWatcher", "selected_connector"):
             with self.subTest(symbol=forbidden):
                 self.assertNotIn(forbidden, source)
+
+
+def _unused_imports(source: str) -> list[str]:
+    """Names bound by an import (any depth) that no Name node ever reads."""
+    tree = ast.parse(source)
+    bound: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            bound += [(a.asname or a.name.split(".")[0]) for a in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            bound += [(a.asname or a.name) for a in node.names if a.name != "*"]
+    # shortcut: no scope analysis, so a same-named parameter read counts as a use; ruff F401 remains the full check.
+    used = {
+        n.id for n in ast.walk(tree)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+    }
+    return [name for name in bound if name not in used]
+
+
+class WaitMiscUnusedImportTests(unittest.TestCase):
+    """CLREV-WAITMISC1 F1: WAITMISC1 dropped the last time.sleep but kept the import."""
+
+    FILES = ("test_live_stop.py", "test_work_proc.py", "test_model_catalog.py")
+
+    def test_waitmisc1_files_have_no_unused_imports(self) -> None:
+        here = Path(__file__).resolve().parent
+        for name in self.FILES:
+            with self.subTest(file=name):
+                source = (here / name).read_text(encoding="utf-8")
+                self.assertEqual([], _unused_imports(source))
+
+    def test_checker_flags_every_import_form(self) -> None:
+        cases = {
+            "import time\n": ["time"],
+            "import time as t\n": ["t"],
+            "import os.path\n": ["os"],
+            "from time import sleep\n": ["sleep"],
+            "from time import sleep as nap\n": ["nap"],
+            "def f():\n    import time\n": ["time"],
+            "import os, time\nos.getcwd()\n": ["time"],
+            "import time\ntime.sleep(0)\n": [],
+            "import os.path\nos.path.join('a')\n": [],
+            "from __future__ import annotations\n": [],
+            "import time\ntime = 1\n": ["time"],
+            "import time\ndel time\n": ["time"],
+            "import time\nfor time in []:\n    pass\n": ["time"],
+            "try:\n    import json\nexcept ImportError:\n    json = None\n": ["json"],
+            "from os import *\n": [],
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expected, _unused_imports(source))
 
 
 if __name__ == "__main__":  # pragma: no cover

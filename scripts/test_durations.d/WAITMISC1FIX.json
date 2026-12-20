@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_live_stop.WaitMiscUnusedImportTests": 0.2
+ }
+}
