@@ -12,11 +12,12 @@ def ent(kind, offset, length):
 
 
 class _Sliced(str):
-    """Counts the characters read out of the top-level text by indexing/slicing."""
+    """Counts the characters read out of the text by indexing/slicing, slices of slices included."""
 
     def __getitem__(self, key):
-        part = str.__getitem__(self, key)
-        self.copied = getattr(self, "copied", 0) + len(part)
+        part = _Sliced(str.__getitem__(self, key))
+        part.tally = self.tally
+        self.tally[0] += len(part)
         return part
 
 
@@ -32,12 +33,13 @@ def work(text):
         return tracer
 
     s, old = _Sliced(text), sys.gettrace()
+    s.tally = [0]
     sys.settrace(tracer)
     try:
         to_entities(s)
     finally:
         sys.settrace(old)
-    return lines[0] + getattr(s, "copied", 0)
+    return lines[0] + s.tally[0]
 
 
 class TgFormatTests(unittest.TestCase):
@@ -112,6 +114,27 @@ class TgFormatTests(unittest.TestCase):
         self.assertEqual(to_entities("_a" * 3000), ("_a" * 3000, []))
         self.assertEqual(to_entities("_a" * 3000 + " *b*"), ("_a" * 3000 + " b", [ent("italic", 6001, 1)]))
         self.assertEqual(to_entities(" _a" * 3000 + " _b_"), (" " + "a _a" + " _a" * 2998 + " _b", [ent("italic", 1, 9001)]))
+
+    def test_neg_far_closer_rejected_openers_linear(self):
+        # a rejected opener used to copy up to its far closer before the cheap checks (quadratic,
+        # ~15x here); 4x text must cost < 6x work, nested inner text included
+        builds = (lambda k: "x" + "_a" * k + "_ ",            # alnum before every opener
+                  lambda k: "ş" + "_ş" * k + "_ ",  # unicode letter before
+                  lambda k: "1" + "_1" * k + "_",
+                  lambda k: "*b* " * 100 + " _a" * k + "_ ",  # entity cap used up
+                  lambda k: " _a" * k + " _",                 # whitespace before the closer
+                  lambda k: " _a" * k + " _",
+                  lambda k: "**x" + "_a" * k + "_ y**")       # inside an accepted bold
+        for build in builds:
+            self.assertLess(work(build(4000)), 6 * work(build(1000)), repr(build(2)))
+        # outputs are unchanged: rejected openers stay literal, accepted ones still format
+        for text in ("x_a_a_a_ ", " _a _a _", " _a _", "1_1_1_"):
+            self.assertEqual(to_entities(text), (text, []), text)
+        plain, ents = to_entities("*b* " * 100 + " _a_a_ ")
+        self.assertEqual(plain, "b " * 100 + " _a_a_ ")
+        self.assertEqual(len(ents), 100)
+        self.assertEqual(to_entities("**x_a_a_ y**"), ("x_a_a_ y", [ent("bold", 0, 8)]))
+        self.assertEqual(to_entities("a _b c_ d"), ("a b c d", [ent("italic", 2, 3)]))
 
     def test_neg_lone_surrogate_never_raises(self):
         self.assertEqual(to_entities("x\ud800y"), ("x\ud800y", []))

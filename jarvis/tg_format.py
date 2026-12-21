@@ -131,14 +131,15 @@ def _parse(s, room, nested):
                 continue
             after = i + len(mark)
             close = _find_close(s, after, mark, memo[mark])
-            inner = s[after:close] if close != -1 else ""
-            ok = (close != -1 and inner and not inner[0].isspace()
-                  and not inner[-1].isspace() and room[0] > 0
+            # every check by index first: a rejected opener must not copy up to a far closer
+            ok = (close > after and not s[after].isspace()
+                  and not s[close - 1].isspace() and room[0] > 0
                   and (mark != "_" or i == 0 or not s[i - 1].isalnum()))
             if not ok:
                 emit(mark)
                 i = after
                 continue
+            inner = s[after:close]
             room[0] -= 1
             sub_plain, sub_ents = _parse(inner, room, True)
             kind = "bold" if mark == "**" else "italic"
