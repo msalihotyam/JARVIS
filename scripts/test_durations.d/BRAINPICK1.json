@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_brain_choice.ChooseTest": 1.0,
+    "tests.test_brain_choice.StoreTest": 3.0,
+    "tests.test_brain_runtime.PickArgvTest": 1.0,
+    "tests.test_cap_card.BrainPickGuardTests": 1.0,
+    "tests.test_face_service_host.PickRaceTest": 1.0
+  }
+}

@@ -5,7 +5,7 @@ import unicodedata
 import unittest
 from dataclasses import FrozenInstanceError
 
-from jarvis import cap_card
+from jarvis import brain_override, cap_card
 from jarvis.brain_override import MODEL_ALLOWLIST, Effective
 from jarvis.cap_card import CLASSES, CapCardRequest, NotNeeded, Refused, propose
 from tests.adversarial import HOSTILE_NUMBERS, HOSTILE_TEXT, each
@@ -178,6 +178,20 @@ class SourceHygieneTests(unittest.TestCase):
         for word in ("brain" + "_fs", "talk" + "_card", "project" + "_folders", "def " + "heartbeat", "open(", "hashlib", "datetime", "time."):
             self.assertNotIn(word, SOURCE)
         self.assertEqual([c for c in SOURCE if ord(c) > 127 and not c.isalpha()], [])  # no literal invisibles
+
+
+class BrainPickGuardTests(unittest.TestCase):
+    """BRAINPICK1: the brain pick has its own allowlist; the _check cap_card imports admits exactly what it did."""
+
+    def test_neg_cap_card_check_unchanged(self):
+        self.assertIs(cap_card._check, brain_override._check)
+        self.assertEqual(MODEL_ALLOWLIST, ("claude-fable-5-2",))
+        self.assertIsNone(brain_override._check("claude-fable-5-2", "high", 1.0, 10.0))
+        for model in brain_override.FAMILIES + ("claude-opus-4", "gpt", "default"):
+            with self.subTest(model=model):
+                self.assertEqual(brain_override._check(model, "high", 1.0, 10.0),
+                                 brain_override.Refused("unknown_model"))
+                self.assertEqual(propose(5, Effective(model, "high", 10.0), "override", ""), Refused("unknown_model"))
 
 
 if __name__ == "__main__":

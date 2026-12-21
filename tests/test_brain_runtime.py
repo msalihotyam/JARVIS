@@ -19,7 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from jarvis import brain_fs, brain_port, brain_record, brain_tools
+from jarvis import brain_choice, brain_fs, brain_port, brain_record, brain_tools
 from jarvis import brain_runtime as br
 from jarvis import brain_session as bs
 from jarvis.connectors.claude_code import PROHIBITED_BILLING_ENV_VARS
@@ -491,6 +491,55 @@ class ArgvTest(Base):
         record.write_text("{}\n", encoding="utf-8")
         refused = brain_fs.resolve(self.home, "talk/state/brain_records/x.jsonl")
         self.assertIs(type(refused), brain_fs.Refusal, refused)
+
+
+class PickArgvTest(Base):
+    """BRAINPICK1: the injected pick reaches --model / --effort; a missing, odd or raising pick keeps the config's."""
+
+    def argv(self, choice, config=None):
+        call_id = SimpleNamespace(hex="0123456789abcdef0123456789abcdef")
+        with mock.patch.object(br.uuid, "uuid4", return_value=call_id):
+            _runner, argv_for, _env = br.adapter(config or self.config(), str(self.home), choice=choice)
+            return argv_for(None, None)
+
+    def flags(self, choice):
+        argv = self.argv(choice)
+        return argv[argv.index("--model") + 1], argv[argv.index("--effort") + 1] if "--effort" in argv else None
+
+    def test_alias_reaches_argv(self):
+        self.assertEqual(self.flags(None), (br.MODEL, br.EFFORT))
+        for pick in [(family, effort) for family in brain_choice.brain_override.FAMILIES
+                     for effort in ("low", "max", None)]:
+            with self.subTest(pick=pick):
+                self.assertEqual(self.flags(lambda pick=pick: pick), pick)
+        default = self.argv(None)
+        picked = self.argv(lambda: ("opus", "max"))
+        self.assertEqual(len(picked), len(default))  # only the two values differ, every other flag stays
+        self.assertEqual([a for a, b in zip(default, picked) if a != b], [br.MODEL, br.EFFORT])
+
+        def boom():
+            raise RuntimeError("boom")
+
+        def check(choice):
+            self.assertEqual(self.argv(choice), default)
+        each(self, [lambda: None, boom, lambda: "opus", lambda: ("opus",), lambda: ("opus", "max", "x"),
+                    lambda: (5, "max"), lambda: ("opus", 5), lambda: ["opus", "max"]], check)
+
+    def test_the_saved_file_reaches_argv_and_a_bad_one_keeps_the_default(self):
+        root = Path(self.home, "svc")
+        default = self.argv(None)
+        pick = lambda: brain_choice.load(root)  # noqa: E731 - what service_host injects
+        self.assertEqual(self.argv(pick), default)  # no file: byte-identical to today's argv
+        brain_choice.save(root, "sonnet", "low")
+        self.assertEqual(self.flags(pick), ("sonnet", "low"))
+        brain_choice.path(root).write_bytes(b'{"family": "gpt", "effort": "high"}')
+        self.assertEqual(self.argv(pick), default)
+
+    def test_build_port_forwards_the_pick(self):
+        pick = lambda: ("haiku", None)  # noqa: E731
+        with mock.patch.object(br, "adapter", wraps=br.adapter) as spy:
+            self.assertIs(type(br.build_port(self.config(), str(self.home), choice=pick)), brain_port.BrainPort)
+        self.assertIs(spy.call_args.args[4], pick)
 
 
 class BuildPortTest(Base):

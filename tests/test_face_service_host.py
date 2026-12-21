@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 
 from unittest import mock
 
-from jarvis import brain_port, brain_standby, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
+from jarvis import brain_choice, brain_port, brain_standby, job_sources, run_registry, talk_tg_wire, talk_tts, tts_engine
 from jarvis.face import dictation, local_service, port, service_config, service_host, wire
 from tests.adversarial import each, narrow_stdout
 
@@ -473,6 +473,42 @@ class RemoteServeTest(unittest.TestCase):
                     "::1", "::ffff:100.64.0.1", "host.ts.net", "0.0.0.0"], check)  # nosec B104
 
 
+class PickRaceTest(unittest.TestCase):
+    """BRAINPICK1 (CK10): one _Pick is reached from both port setups; begin() and current() race a writer."""
+
+    def test_readers_see_only_whole_picks(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        picks = (("opus", "max"), ("haiku", "low"))
+        brain_choice.save(root, *picks[0])
+        pick, seen, stop = service_host._Pick(root), [], threading.Event()
+        start = threading.Barrier(3)
+
+        def writer():
+            start.wait()
+            for i in range(200):
+                try:
+                    brain_choice.save(root, *picks[i % 2])
+                except PermissionError:  # Windows: a reader holds the file open; the old pick stays
+                    pass
+            stop.set()
+
+        def reader(read):
+            start.wait()
+            while not stop.is_set():
+                seen.append(read())
+        threads = [threading.Thread(target=writer), threading.Thread(target=reader, args=(pick.begin,)),
+                   threading.Thread(target=reader, args=(pick.current,))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertTrue(seen)
+        self.assertLessEqual(set(seen), {None, *picks})  # None: a read lost to the replace keeps the default
+
+
 class BrainWireTest(unittest.TestCase):
     """BRAINWIRE1C: make_brain behind brain_live, off by default; brain_runtime is always a fake here."""
 
@@ -523,6 +559,32 @@ class BrainWireTest(unittest.TestCase):
         self.assertEqual([c[0] for c in self.calls], ["production_config", "build_port", "build_port"])
         self.assertEqual(self.calls[0][1:], ({}, self.root))  # no brain_root ever reaches the runtime
         self.assertEqual(self.ran, [])  # built, never asked: no session
+
+    def test_choice_change_drops_standby(self):
+        """BRAINPICK1: the primary reads the pick at each turn boundary; the standby answers with that turn's pick."""
+        choices = []
+
+        def build_port(_cfg, _root):
+            choices.append(self.kw["choice"])
+            return next(self.ports, self.standby)
+        self.fake(lambda settings, root: NS(model="fake"), build_port)
+        self.ports = iter((self.port,))
+        brain, state = service_host.make_brain(self.root, self.settings('{"brain_live": true}'))
+        self.assertEqual((type(brain), state), (brain_standby.BrainStandby, "on"))
+        primary, standby = choices
+        self.assertEqual((primary(), standby()), (None, None))  # no file: the config's Fable / high stay
+        self.assertEqual(brain_choice.save(self.root, "opus", "max"), ("opus", "max"))
+        self.assertIsNone(standby())  # no new turn yet: the old pick holds
+        self.assertEqual(primary(), ("opus", "max"))  # the next turn boundary reads the file
+        self.assertEqual(standby(), ("opus", "max"))  # a standby answer in that turn: never the stale pick
+        brain_choice.save(self.root, "haiku", None)
+        self.assertEqual(standby(), ("opus", "max"))  # a change mid-turn waits for the next boundary
+        self.assertEqual(primary(), ("haiku", None))
+        brain_choice.path(self.root).write_bytes(b"{garbage")
+        self.assertEqual((primary(), standby()), (None, None))  # a bad file: back to the default, not the last pick
+        with mock.patch.object(service_host.brain_choice, "load", side_effect=RuntimeError("boom")):
+            self.assertIsNone(primary())
+        self.assertEqual(self.ran, [])  # nothing asked, no session
 
     def test_a_failed_second_build_leaves_the_bare_primary(self):  # BRAINSTANDBY1: no standby, never no brain
         def second_fails(_config, _root):
@@ -928,7 +990,7 @@ class StaticTest(unittest.TestCase):
                 used[node.module] = used.get(node.module, set()) | {a.name for a in node.names}
         self.assertEqual(set(used), {"__future__", "argparse", "signal", "sys", "threading", "time",
                                      "dataclasses", "pathlib", "jarvis", "jarvis.face"})
-        self.assertEqual(used["jarvis"], {"brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry",
+        self.assertEqual(used["jarvis"], {"brain_choice", "brain_runtime", "brain_standby", "conv_job_source", "conv_request", "day_summary", "dora_screen", "job_sources", "run_registry",
                                           "talk_attach_index", "talk_boundary", "talk_tg_in", "talk_tg_out", "talk_tg_wire", "talk_tts", "tts_engine",
                                           "voice_decode"})
         self.assertEqual(used["jarvis.face"], {"devices", "dictation", "file_blobs", "keystore", "local_pair",

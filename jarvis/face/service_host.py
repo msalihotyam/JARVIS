@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from jarvis import (brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
+from jarvis import (brain_choice, brain_runtime, brain_standby, conv_job_source, conv_request, day_summary, dora_screen, job_sources, run_registry, talk_attach_index, talk_boundary, talk_tg_in, talk_tg_out, talk_tg_wire,
                     talk_tts, tts_engine, voice_decode)
 from jarvis.face import devices, dictation, file_blobs, keystore, local_pair, local_service, net_server, service_config
 
@@ -59,6 +59,29 @@ class _NoBrain:
         return None
 
 
+class _Pick:
+    """BRAINPICK1: the brain pick at the turn boundary; never raises.
+
+    Every turn reaches the primary first (BrainStandby), so begin() on the primary's argv reads the file and
+    snapshots it; the standby's current() reuses that snapshot, so a pick changed mid-turn waits for the next
+    turn. No standby rebuild: brain_honey.prepare only writes the bait and the argv is built per ask.
+    shortcut: a rotation retry inside the primary's ask re-reads the file; pin per ask if that ever matters."""
+
+    def __init__(self, root):
+        self._root, self._turn = root, None
+
+    def begin(self):
+        try:
+            got = brain_choice.load(self._root)
+        except Exception:  # noqa: BLE001 - no pick, the config's defaults stay
+            got = None
+        self._turn = got  # one assignment: a reader sees the old pick or the new one, never a half
+        return got
+
+    def current(self):
+        return self._turn
+
+
 def make_brain(root, settings, attachments=None):
     """(brain, state): state is "on", "off", "config" or "unavailable"; never raises, starts no session.
 
@@ -71,8 +94,14 @@ def make_brain(root, settings, attachments=None):
         code = getattr(config, "code", None)
         if code is not None:
             return _NoBrain(), "unavailable" if code == "unavailable" else "config"
-        port = brain_standby.pair(lambda **own: brain_runtime.build_port(  # BRAINSTANDBY1: a warm second port, no ask
-            config, root, attachments=attachments, out_root=job_sources.out_root, **own))
+        pick = _Pick(root)
+        roles = iter((pick.begin,))  # BRAINPICK1: the primary (built first) reads the pick, the standby reuses it
+
+        def build(**own):  # BRAINSTANDBY1: a warm second port, no ask
+            own["choice"] = next(roles, pick.current)
+            return (brain_runtime.build_port(
+                config, root, attachments=attachments, out_root=job_sources.out_root, **own))
+        port = brain_standby.pair(build)
         if getattr(port, "code", None) is not None or not callable(getattr(port, "ask", None)):
             return _NoBrain(), "config"
         return port, "on"

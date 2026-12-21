@@ -115,9 +115,24 @@ def _long_name(text):
         return text
 
 
-def adapter(config, service_root, attachments=None, out_root=None):
+def _picked(config, choice):
+    """BRAINPICK1: config with the injected pick's (alias, effort); a None, raising or malformed pick keeps config's.
+
+    The alias goes to --model as is (the CLI resolves it); brain_session still validates both values."""
+    try:
+        pick = choice() if choice is not None else None
+    except Exception:  # noqa: BLE001 - a broken pick is no pick
+        return config
+    if (type(pick) is not tuple or len(pick) != 2 or type(pick[0]) is not str
+            or (pick[1] is not None and type(pick[1]) is not str)):
+        return config
+    return config._replace(model=pick[0], effort=pick[1])
+
+
+def adapter(config, service_root, attachments=None, out_root=None, choice=None):
     """(runner, argv_for, env) for BrainPort, or a brain_session.Refused. env is the one scrubbed mapping both
-    sides share. attachments: the injected source with for_entry(entry_id), or None (no images)."""
+    sides share. attachments: the injected source with for_entry(entry_id), or None (no images). choice: a
+    getter read on each argv_for, returning (alias, effort) or None (BRAINPICK1)."""
     refused = _refusal(config, service_root)
     if refused is not None:
         return refused
@@ -139,7 +154,7 @@ def adapter(config, service_root, attachments=None, out_root=None):
         view = ("--turn", turns[0], "--att-root", turns[1]) if images else ()
         args = ("-I", "-c", SERVE_CODE, "--root", str(config.root), "--home", str(service_root),
                 "--record", str(record), *view, *_out_args(out_root, config.root, service_root))
-        command = brain_session.build(config._replace(tool_server_args=args))
+        command = brain_session.build(_picked(config, choice)._replace(tool_server_args=args))
         if type(command) is not brain_session.BrainCommand:
             brain_turn_manifest.clear(service_root, quiet=not images)
             raise ValueError("brain command refused: " + str(getattr(command, "code", "unknown")))
@@ -536,9 +551,10 @@ def _stopped(record):
 
 
 def build_port(config, service_root, *, clock=time.monotonic, limit_seconds=None,
-               context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None, bait=brain_honey.prepare):
+               context_limit=CONTEXT_LIMIT_CHARS, attachments=None, out_root=None, bait=brain_honey.prepare,
+               choice=None):
     """A BrainPort over the brain CLI, or a brain_session.Refused; nothing runs until ask()."""
-    made = adapter(config, service_root, attachments, out_root)
+    made = adapter(config, service_root, attachments, out_root, choice)
     if type(made) is brain_session.Refused:
         return made
     runner, argv_for, env = made
