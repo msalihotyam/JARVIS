@@ -5448,9 +5448,13 @@ class Conveyor:
             self.presence_pending = (raw, self.now())
         if self.now() - self.presence_pending[1] < PRESENCE_HOLD_S:
             return False
+        since = self.presence_pending[1]
         was, self.presence, self.presence_pending = self.presence, raw, None
+        # N6P4INBOX4: the exact numbers this decision used, for the R10 shadow judge (numbers only)
         self.event("presence", state=raw, was=was,
-                   idle_s=self.idle_s if self.idle_s is None else round(self.idle_s))
+                   idle_s=self.idle_s if self.idle_s is None else round(self.idle_s),
+                   n6={"idle_s": self.idle_s, "away_after_min": away_after_min,
+                       "pending_since": since, "now": self.now()})
         return True
 
     def power_switch(self, p):

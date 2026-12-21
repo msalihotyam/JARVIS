@@ -2804,6 +2804,18 @@ class TestPresence(Base):
         self.assertEqual([e["state"] for e in self.events() if e["event"] == "presence"],
                          ["away", "present"])
 
+    def test_presence_event_carries_judge_numbers(self):
+        # N6P4INBOX4: the numbers the R10 shadow judge re-runs the decision with, and nothing else
+        self.pace(away_after_min=5)
+        start = self.t
+        self.idle = 300.4
+        self.passes(3)
+        (e,) = [e for e in self.events() if e["event"] == "presence"]
+        self.assertEqual((e["state"], e["was"], e["idle_s"]), ("away", "present", 300))
+        self.assertEqual(e["n6"], {"idle_s": 300.4, "away_after_min": 5,
+                                   "pending_since": start, "now": start + 120})
+        self.assertTrue(all(type(v) in (int, float) for v in e["n6"].values()))
+
     def test_away_after_min_from_pace_json(self):
         self.pace(away_after_min=5)
         self.idle = 300

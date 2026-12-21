@@ -48,7 +48,7 @@ from jarvis.n6_shadow import SNAP_MAX_BYTES, chain_index, snap_id_ok  # noqa: E4
 from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
-from jarvis.n6_presence import AWAY, PRESENT, read_pace, sense, shadow_compare, state_from_events  # noqa: E402
+from jarvis.n6_presence import AWAY, PRESENT, State, read_pace, sense, shadow_compare, state_from_events  # noqa: E402
 
 JUDGED = ("agree", "disagree", "false_pass")
 
@@ -506,6 +506,8 @@ def _presence(i: dict[str, Any]) -> Judged:
     state = state_from_events(i["prior"])
     if state is None:
         return None
+    if "pending_since" in i:  # N6P4INBOX4: the conveyor's hold start; sense's _valid refuses a bad one (unknown)
+        state = State(state.presence, AWAY if state.presence == PRESENT else PRESENT, i["pending_since"])
     signal, _ = sense(state, i["idle_s"], read_pace(i["pace"]), i["now"])
     events = i["events"]
     # shadow_compare agrees on unknown vs presence_unknown (and no-change vs only presence_unknown):
@@ -840,6 +842,45 @@ def intseq_inbox(root: Path) -> int:
             continue
         if len(line) <= INTSEQ_EVENT_MAX_BYTES:  # over the cap is skipped, never cut
             out.append((eid, line))
+    return _append_locked(root, out)
+
+
+def _finite(value: Any) -> bool:
+    try:  # a 400-digit JSON int overflows isfinite: refused, never raised
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def presence_inbox(root: Path) -> int:
+    """N6P4INBOX4: presence (R10) inbox events built only from the conveyor's ``presence`` rows in
+    build/conveyor/events.jsonl (byte-read, tail-capped); returns events appended. A row needs a
+    present/away switch and its ``n6`` numbers (idle_s, away_after_min, pending_since, now); a row
+    without them (written before this) writes nothing. Only those numbers are copied, never another
+    field. The seed is the row's own ``was``. Shadow only: the judge's verdict changes nothing."""
+    if not _paths(root)[0].is_file():
+        return 0
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    out: list[tuple[str, bytes]] = []
+    for row in rows or []:
+        state, was, n6 = row.get("state"), row.get("was"), row.get("n6")
+        if row.get("event") != "presence" or {state, was} != {PRESENT, AWAY} or not isinstance(n6, dict):
+            continue
+        nums = {k: n6.get(k) for k in ("idle_s", "away_after_min", "pending_since", "now")}
+        if not all(_finite(v) for v in nums.values()):
+            continue
+        prior = [] if was == PRESENT else [{"event": "presence", "state": AWAY, "was": PRESENT}]
+        eid = f"presence:{nums['now']!r}:{state}"
+        event = {"event_id": eid, "origin": "live", "inputs": {"presence": {
+            "prior": prior, "idle_s": nums["idle_s"], "pace": {"away_after_min": nums["away_after_min"]},
+            "pending_since": nums["pending_since"], "now": nums["now"],
+            "events": [{"event": "presence", "state": state, "was": was}]}}}
+        out.append((eid, (json.dumps(event, sort_keys=True) + "\n").encode("ascii")))
+    return _append_locked(root, out)
+
+
+def _append_locked(root: Path, out: list[tuple[str, bytes]]) -> int:
+    """intseq/presence: append ``out`` under the inbox lock; the ci_watch re-emit is ci_inbox's alone."""
     if not out:
         return 0
     inbox = root / "build" / "n6" / PHASE4_INBOX
@@ -854,7 +895,7 @@ def intseq_inbox(root: Path) -> int:
         except OSError:
             return 0
         try:
-            return _append_new(inbox, out, [], reemit=False)  # the ci_watch re-emit is ci_inbox's alone
+            return _append_new(inbox, out, [], reemit=False)
         finally:
             _inbox_lock(lock, unlock=True)
     finally:
@@ -964,6 +1005,10 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
             pass
         try:  # N6P4INBOX3: the R31 producer, the same rule
             intseq_inbox(root)
+        except Exception:  # noqa: BLE001
+            pass
+        try:  # N6P4INBOX4: the R10 producer, the same rule
+            presence_inbox(root)
         except Exception:  # noqa: BLE001
             pass
         try:

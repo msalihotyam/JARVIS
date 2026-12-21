@@ -1155,6 +1155,81 @@ class Phase4IntseqTest(unittest.TestCase):
         self.assertEqual(row["origin"], "live")
 
 
+class Phase4PresenceTest(unittest.TestCase):
+    """N6P4INBOX4: a conveyor presence switch with its numbers reaches the R10 judge, origin live."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "build/n6").mkdir(parents=True)
+        (self.root / "build/n6/SHADOW_ON").write_text("", encoding="utf-8")
+        (self.root / "build/conveyor").mkdir(parents=True)
+        self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
+
+    @staticmethod
+    def switch(state: str = "away", idle: object = 600.4, now: object = 1000.0, **n6) -> dict:
+        nums = {"idle_s": idle, "away_after_min": 10, "pending_since": 880.0, "now": now, **n6}
+        return {"ts": "2026-12-21T10:00:00Z", "event": "presence", "state": state,
+                "was": "present" if state == "away" else "away", "idle_s": 600,
+                "n6": {k: v for k, v in nums.items() if v is not None}}
+
+    def ledger(self, *rows: dict) -> None:
+        (self.root / "build/conveyor/events.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def events(self) -> list:
+        return [json.loads(x) for x in self.inbox.read_text("utf-8").splitlines()]
+
+    def test_neg_no_window_titles_or_names(self) -> None:
+        row = self.switch(title="Secret.docx - Word", process="WINWORD.EXE")
+        row.update(title="Inbox - Mail", process="outlook.exe", window="x")
+        self.ledger(row)
+        self.assertEqual(run.presence_inbox(self.root), 1)
+        text = self.inbox.read_text("utf-8")
+        for word in ("Secret", "WINWORD", "Inbox", "outlook", "title", "process", "window"):
+            self.assertNotIn(word, text)
+        given = self.events()[0]["inputs"]["presence"]
+        self.assertEqual(set(given), {"prior", "idle_s", "pace", "pending_since", "now", "events"})
+        self.assertEqual(given["pace"], {"away_after_min": 10})
+
+    def test_neg_numbers_only(self) -> None:
+        self.ledger(self.switch(idle=True), self.switch(idle="600"), self.switch(now=float("nan")),
+                    self.switch(idle=-1.0), self.switch(pending_since=None), self.switch(away_after_min=[10]),
+                    self.switch(now=10 ** 400), {**self.switch(), "n6": "600"},
+                    {k: v for k, v in self.switch().items() if k != "n6"},  # a row from before this slice
+                    {**self.switch(), "was": "away"}, {**self.switch(), "state": "unknown"})
+        self.assertEqual(run.presence_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.ledger(self.switch())
+        self.assertEqual(run.presence_inbox(self.root), 0)  # switch off: nothing written
+        self.assertFalse(self.inbox.exists())
+
+    def test_presence_event_reaches_judge(self) -> None:
+        self.ledger(self.switch("away", idle=600.4, now=1000.0),
+                    self.switch("present", idle=59.7, now=2000.5, pending_since=1880.0))
+        self.assertEqual(run.presence_inbox(self.root), 2)
+        self.assertEqual(run.presence_inbox(self.root), 0)  # deduped by event id
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 2)
+        rows = run.shadow_rows(self.root)
+        self.assertEqual([(r["group"], r["port"]) for r in rows], [("R10", "presence")] * 2)
+        for r in rows:
+            self.assertEqual(r["n6_decision"], r["conveyor_decision"])
+        # the same switch inside the hold, or N6 reading the idle the other way, disagrees
+        early = {**self.events()[0]["inputs"]["presence"], "pending_since": 950.0}
+        self.assertEqual(run._presence(early)[0], "disagree")
+        self.assertIsNone(run._presence({**early, "pending_since": True}))  # a bad seed is not judged
+
+    def test_origin_is_live(self) -> None:
+        self.ledger(self.switch())
+        self.assertEqual(run.presence_inbox(self.root), 1)
+        (event,) = self.events()
+        self.assertEqual(event["origin"], "live")
+        run.feed(self.root, self.events(), clock=lambda: T0)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual(row["origin"], "live")
+
+
 class RunnerFailureTest(unittest.TestCase):
     """DETOX-N6SHADOWDIAG1: the conveyor spawns main() with stderr=DEVNULL, so an escaped
     exception was a bare "exit 1"; main now keeps a capped tail in build/n6/runner_errors.log."""
