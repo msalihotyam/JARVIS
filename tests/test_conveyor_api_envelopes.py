@@ -24,7 +24,7 @@ api = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(api)
 
 KEY = "sk-ant-api03-TESTONLY_secret-0123456789"
-HAIKU, SONNET = "claude-haiku-5-5", "claude-sonnet-5-5"
+HAIKU, SONNET = "claude-haiku-5-5", "claude-sonnet-5-6"
 SECRET_TEXT = "REQUEST-TEXT-must-never-reach-the-ledger"
 MSG = [{"role": "user", "content": "hi"}]
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + b"\x00\x00\x00\x01" * 2 + b"\x08\x02\x00\x00\x00" + b"\x00" * 4
@@ -218,7 +218,7 @@ class PurposeSpoofTest(Base):
                 self.refused(lambda: self.send(model=m), "Fable")
                 self.refused(lambda: self.submit(requests=[{"custom_id": "a", "model": m, "messages": MSG,
                                                             "max_tokens": 10}]), "Fable")
-        for m in ("claude-opus-5-5", HAIKU + " ", "claude-haiku-4"):
+        for m in ("claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", HAIKU + " ", "claude-haiku-4"):
             with self.subTest(m=m):
                 self.refused(lambda: self.send(model=m), "no price row")
         self.assertEqual(self.rows(), [])

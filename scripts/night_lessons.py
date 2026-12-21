@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 PURPOSE = "night"
-MODEL = "claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-6"
 PRICE_IN, PRICE_OUT = 2.0, 10.0  # USD per Mtok, conveyor_api.PRICES[MODEL]
 BATCH_RATE = 0.5  # conveyor_api.BATCH_RATE
 MAX_TOKENS = 2000

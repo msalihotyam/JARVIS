@@ -27,7 +27,7 @@ lc = importlib.util.module_from_spec(_LC_SPEC)
 _LC_SPEC.loader.exec_module(lc)
 
 KEY = "sk-ant-api03-TESTONLY_secret-0123456789"
-HAIKU, SONNET, OPUS, FABLE = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"
+HAIKU, SONNET, OPUS, FABLE = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"
 MSG = [{"role": "user", "content": "hi"}]
 AT = "2026-12-01T00:00:00Z"
 TOTAL = 230.14

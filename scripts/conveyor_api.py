@@ -29,7 +29,7 @@ API_VERSION = "2023-06-01"
 TIMEOUT_S = 60
 CRED_TARGET = "konveyor-bekci"
 # USD per million tokens (input, output), from the API credit plan
-PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0)}
+PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-6": (2.0, 10.0)}
 MONTHLY_CAP_USD = 90.0  # hard cap, UTC calendar month
 CREDIT_END = datetime(2026, 12, 18, tzinfo=timezone.utc)  # credit expiry; refuse from then on
 # promotional credits: (grant USD, expiry UTC); with CREDITS_NAME present they replace the two above
@@ -37,7 +37,8 @@ CREDIT_GRANTS = {"max": (100.00, datetime(2026, 12, 18, tzinfo=timezone.utc)),
                  "ultra": (130.14, datetime(2026, 12, 27, tzinfo=timezone.utc))}
 CREDITS_NAME = "api_credits.json"
 MARGIN_SHARE, MARGIN_MIN_USD = 0.05, 2.00  # APICREDIT3: kept off the credit total before any comparison
-METER_PRICES = {**PRICES, "claude-opus-5-5": (4.0, 20.0)}  # the lane meter only; send/submit/call keep PRICES
+# the lane meter only; send/submit/call keep PRICES. The 5.5 rows price transcripts of older runs.
+METER_PRICES = {**PRICES, "claude-opus-5-6": (4.0, 20.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
 MAX_TOKENS_CAP = 8192
 PURPOSE_MAX = 80
 LEDGER_NAME = "api_ledger.jsonl"

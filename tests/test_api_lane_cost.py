@@ -21,7 +21,7 @@ _SPEC = importlib.util.spec_from_file_location("api_lane_cost", _PATH)
 lc = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(lc)
 PRICES = lc.ca.PRICES
-SONNET, HAIKU = "claude-sonnet-5-5", "claude-haiku-5-5"
+SONNET, HAIKU = "claude-sonnet-5-6", "claude-haiku-5-5"
 SECRET = "SECRET-PROMPT-TEXT-do-not-store"
 
 
@@ -95,6 +95,14 @@ class AcceptanceTests(unittest.TestCase):
             m.feed(msg(model=model, input_tokens=1_000_000, output_tokens=1_000_000))
             self.assertAlmostEqual(m.usd(), 2.0 + 10.0)
             self.assertIn("unknown_model", m.final().flags)
+
+    def test_old_transcript_still_priced(self):  # default rates: 5.5 rows stay for transcripts of older runs
+        for model, usd in (("claude-sonnet-5-5", 12.0), ("claude-opus-5-5", 24.0), ("claude-sonnet-5-6", 12.0), ("claude-opus-5-6", 24.0)):
+            with self.subTest(model=model):
+                m = lc.Meter(cap=1.0, clock=Clock())
+                m.feed(msg(model=model, input_tokens=1_000_000, output_tokens=1_000_000))
+                self.assertAlmostEqual(m.usd(), usd)
+                self.assertNotIn("unknown_model", m.final().flags)
 
     def test_killed_session_charged_with_measured(self):
         m = meter()

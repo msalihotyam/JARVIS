@@ -62,7 +62,7 @@ class FakeApi:
             raise Refused("envelope")
         for r in requests:
             assert BROKER_NEED <= set(r) <= BROKER_NEED | {"system"}, sorted(r)
-            assert r["model"] == "claude-sonnet-5-5" and "fable" not in r["model"].lower()
+            assert r["model"] == "claude-sonnet-5-6" and "fable" not in r["model"].lower()
         self.submits += 1
         self.requests = list(requests)
         self.spent += 0.0123
@@ -416,6 +416,24 @@ class TestFormat(Runner):
         self.api.reply = "NONE"
         self.run_main(FakeGit([self.commit(1, {"a.py": "+a"})]))
         self.assertIn(f"## {sha(1)} subject 1\n- none\n", self.review())
+
+    def test_neg_reply_off_schema_refused(self):  # a reply SYSTEM did not ask for is never a clean review
+        good, bad = "F1 MINOR: a.py:1 - nit", "- note: bad reply for part 1\n"
+        for reply, want in (("The diff looks fine.", bad), ("", bad), (" \n", bad), ('{"findings": []}', bad),
+                            ("F1 CRITICAL: a.py:1 - bug", bad), ("NONE\nNONE", bad), ("none", bad),
+                            (good + "\nand F2 is worse", f"- {good}\n"), (" NONE\n", "- none\n")):
+            with self.subTest(reply=reply):
+                path = self.out / "off_schema.md"
+                self.out.mkdir(parents=True, exist_ok=True)
+                runner._report(path, DATE, [{"sha": sha(1), "subject": "s", "ids": ["a"], "notes": []}], {"a": reply})
+                self.assertEqual(path.read_text(encoding="ascii"),
+                                 f"# Night review {DATE}\n\n## {sha(1)} s\n{want}")
+
+    def test_neg_off_schema_part_reaches_the_review_file(self):
+        body = "+x = 1\n" * 5800
+        self.api.reply = lambda r: "All good!" if r["custom_id"] == "c0p1" else "NONE"
+        self.run_main(FakeGit([self.commit(1, {"a.py": body, "b.py": body})]))
+        self.assertIn(f"## {sha(1)} subject 1\n- note: bad reply for part 2\n", self.review())
 
     def test_missing_part_reply_is_noted(self):
         body = "+x = 1\n" * 5800

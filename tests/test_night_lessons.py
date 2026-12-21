@@ -151,7 +151,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual([r["custom_id"] for r in reqs], ["r0", "r1", "r2"])
         for r in reqs:
             self.assertEqual((r["model"], r["temperature"], r["max_tokens"], r["system"]),
-                             ("claude-sonnet-5-5", 0, 2000, nl.SYSTEM))
+                             ("claude-sonnet-5-6", 0, 2000, nl.SYSTEM))
 
     def test_at_most_eight_requests(self):
         self.assertEqual(len(nl.build(findings("CLREV", 400))), 8)

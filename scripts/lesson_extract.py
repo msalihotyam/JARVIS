@@ -25,7 +25,7 @@ from jarvis.dora_screen import _screen, denied, screen  # noqa: E402,F401  (publ
 
 HERE = Path(__file__).resolve().parent
 DENY_PATH = HERE / "lesson_deny_patterns.json"
-MODEL = "claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-6"
 MAX_TOKENS = 2000
 CHUNK_LINES = 40
 MIN_QUOTE = 8
@@ -156,6 +156,8 @@ def parse_answer(ans: str) -> dict:
     d = json.loads(s)
     if not isinstance(d, dict):
         raise ValueError("answer is not an object")
+    if not isinstance(d.get("lessons"), list):  # no lessons is [], never a missing key
+        raise ValueError("lessons is not a list")
     return d
 
 
@@ -227,8 +229,7 @@ def run(root: Path, out: Path, ceiling: float, api, deny_path: Path = DENY_PATH)
             continue
         if c["rule"] is not None:
             cls[c["rule"]] = d.get("classification") if d.get("classification") in CLASSES else "unclassified"
-        lessons = d.get("lessons")
-        for lesson in lessons if isinstance(lessons, list) else []:
+        for lesson in d["lessons"]:
             if not _valid(lesson):
                 rep["invalid_dropped"] += 1
             elif len(lesson["alinti"].strip()) < MIN_QUOTE or lesson["alinti"] not in c["text"]:

@@ -423,7 +423,7 @@ from unittest import mock  # noqa: E402
 from tests import test_conveyor as _tc  # noqa: E402 - the gate fixture (temp dirs, faked credential/network/clock)
 from tests import test_conveyor_api_credits as _cred  # noqa: E402 - the broker fixture (temp root, fake post)
 
-HAIKU, SONNET, FABLE = "claude-haiku-5-5", "claude-sonnet-5-5", "claude-fable-5-2"
+HAIKU, SONNET, FABLE = "claude-haiku-5-5", "claude-sonnet-5-6", "claude-fable-5-2"
 NOT_T2 = ("T1", "T0", None, {}.get("tier"), "t2", " T2", "T2 ", "T2\n", "T2\x00", "Ｔ2", "", 2, 2.0, True,
           b"T2", ["T2"], ("T2",), {"T2": 1}, *adversarial.HOSTILE_TEXT, *adversarial.HOSTILE_NUMBERS)
 
@@ -458,6 +458,11 @@ class TierTest(unittest.TestCase):
         self.assertEqual(ps.model_for("T2"), SONNET)
         self.assertEqual(ps.MODEL_T2, SONNET)
 
+    def test_t2_prescreen_uses_sonnet_5_6(self):  # MODEL56: the id that reaches the broker, not only the constant
+        send = FakeSend()
+        ps.run("s", "r", "d", "p", send=send, ledger=FakeLedger(), model=ps.model_for("T2"))
+        self.assertEqual([r.model for r in send.calls], ["claude-sonnet-5-6"])
+
     def test_anything_else_selects_haiku(self):  # input contract: T1, missing, "t2", non-str -> Haiku
         adversarial.each(self, NOT_T2, lambda v: self.assertEqual(ps.model_for(v), HAIKU))
 
@@ -474,7 +479,7 @@ class TierTest(unittest.TestCase):
         api._text_args(req.system, list(req.messages), req.max_tokens)  # the broker's shape, unchanged
 
     def test_build_refuses_unknown_model(self):  # negative: Fable / unknown / non-str model never reaches send
-        bad = (FABLE, "claude-opus-5-5", "CLAUDE-HAIKU-5-5", "", None, 1, b"claude-haiku-5-5", [HAIKU],
+        bad = (FABLE, "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "CLAUDE-HAIKU-5-5", "", None, 1, b"claude-haiku-5-5", [HAIKU],
                *adversarial.HOSTILE_TEXT)
 
         def check(m):

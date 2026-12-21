@@ -92,6 +92,27 @@ class LessonExtractTests(unittest.TestCase):
         rep = L.run(self.root, self.tmp / out, 1.0, api)
         return api, rep, {n: (self.tmp / out / n).read_bytes() for n in OUTPUTS}
 
+    def test_neg_reply_off_schema_refused(self):
+        for ans in ("Ders yok.", "", "[]", "null", "{}", '{"lessons": null}', '{"lessons": "x"}',
+                    '{"lessons": {"olay": "x"}, "classification": "topic"}'):
+            with self.subTest(ans=ans):
+                _, rep, files = self.run_once(answer=lambda c, a=ans: a)
+                self.assertGreater(rep["sent"], 0)
+                self.assertEqual((rep["parse_errors"], rep["candidates"]), (rep["sent"], 0))
+                self.assertEqual(files["candidates.jsonl"], b"")
+                self.assertNotIn(b'"topic"', files["rules_classification.jsonl"])
+
+    def test_neg_off_schema_lesson_dropped(self):
+        def answer(content):
+            ok = json.loads(good_answer(content))["lessons"][0]
+            bad = [{k: v for k, v in ok.items() if k != "kural"}, dict(ok, kural=5), dict(ok, kural=" "), "x"]
+            return json.dumps({"lessons": bad, "classification": ["topic"]})
+        _, rep, files = self.run_once(answer=answer)
+        self.assertGreater(rep["sent"], 0)
+        self.assertEqual((rep["invalid_dropped"], rep["candidates"]), (4 * rep["sent"], 0))
+        self.assertEqual(files["candidates.jsonl"], b"")
+        self.assertNotIn(b'"topic"', files["rules_classification.jsonl"])
+
     def test_rules_one_chunk_per_rule_with_line_pointers(self):
         cs = L.chunk_rules(self.root / "ORCH_RULES.md", "ORCH_RULES.md")
         self.assertEqual([c["rule"] for c in cs], [1, 2, 3, 10, None])

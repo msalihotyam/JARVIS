@@ -73,15 +73,16 @@ def main() -> int:
     elif args.scene in ("settings", "nav"):
         QMetaObject.invokeMethod(window, {"settings":"toggleSettings", "nav":"toggleNav"}[args.scene])
     elif args.scene == "models":
-        # S5: the provider lines exactly as live discovery listed them (2026-09-30),
+        # S5: the provider lines exactly as live discovery listed them (2026-09-30;
+        # Opus and Sonnet moved to 5.6 on 2026-12-22),
         # filtered to the newest version per name; an older Claude model is selected
         # so the "New version" hint shows. Fixture store only, no CLI.
         if not args.fixture:
             parser.error("models scene requires --fixture")
         efforts = ["low", "medium", "high"]
-        claude = [{"id": "default", "name": "Default", "resolved": "claude-opus-5-5", "efforts": efforts},
-                  {"id": "opus", "name": "Opus", "resolved": "claude-opus-5-5", "efforts": efforts},
-                  {"id": "sonnet", "name": "Sonnet", "resolved": "claude-sonnet-5-5", "efforts": efforts},
+        claude = [{"id": "default", "name": "Default", "resolved": "claude-opus-5-6", "efforts": efforts},
+                  {"id": "opus", "name": "Opus", "resolved": "claude-opus-5-6", "efforts": efforts},
+                  {"id": "sonnet", "name": "Sonnet", "resolved": "claude-sonnet-5-6", "efforts": efforts},
                   {"id": "haiku", "name": "Haiku", "resolved": "claude-haiku-4-5-20251001", "efforts": []}]
         claude += [{"id": i, "name": i, "efforts": efforts} for i in (
             "claude-fable-5-1", "claude-sonnet-5", "claude-opus-5", "claude-fable-5", "claude-opus-4-8", "claude-opus-4-7",

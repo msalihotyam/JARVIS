@@ -21,7 +21,7 @@ api = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(api)
 
 KEY = "sk-ant-api03-TESTONLY_secret-0123456789"
-HAIKU, SONNET = "claude-haiku-5-5", "claude-sonnet-5-5"
+HAIKU, SONNET = "claude-haiku-5-5", "claude-sonnet-5-6"
 MSG = [{"role": "user", "content": "hi"}]
 
 
@@ -139,9 +139,17 @@ class ApiBrokerTest(unittest.TestCase):
             self.assertEqual(api.read_credential(), "")
 
     def test_neg_opus_or_unknown_model_refused(self):
-        for model in ("claude-opus-5-5", "claude-fable-5-1", "claude-haiku-5-5-x", "CLAUDE-HAIKU-5-5",
+        for model in ("claude-opus-5-5", "claude-opus-5-6", "claude-fable-5-1", "claude-haiku-5-5-x", "CLAUDE-HAIKU-5-5",
                       "claude-haiku", "", None):
             self.refused(lambda: self.call(model=model), "model")
+
+    def test_neg_sonnet_5_5_is_not_callable(self):
+        old, kw = "claude-sonnet-5-5", {"root": self.root, "clock": lambda: T0, "reader": lambda: KEY, "post": self.post}
+        self.refused(lambda: self.call(model=old), "model")
+        self.refused(lambda: api.send("prescreen", old, "sys", MSG, 100, **kw), "no price row")
+        self.refused(lambda: api.submit("night", [{"custom_id": "a", "model": old, "messages": MSG,
+                                                   "max_tokens": 100}], **kw), "no price row")
+        self.assertEqual(api.PRICES, {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-6": (2.0, 10.0)})
 
     def test_neg_text_only_arguments(self):
         blocks = [{"role": "user", "content": [{"type": "document", "source": {}}]}]

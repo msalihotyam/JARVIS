@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 MODEL = "claude-haiku-5-5"
-MODEL_T2 = "claude-sonnet-5-5"  # PRESCREENSONNET1: the API Sonnet id the api lane already uses; never a Fable id
+MODEL_T2 = "claude-sonnet-5-6"  # PRESCREENSONNET1: the API Sonnet id the api lane already uses; never a Fable id
 TEMPERATURE = 0
 MAX_TOKENS = 1200
 ENVELOPE = "prescreen"  # APIBROKER2's envelope name for the pre-review (scripts/conveyor_api.py)

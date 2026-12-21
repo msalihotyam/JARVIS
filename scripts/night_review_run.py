@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MODEL = "claude-sonnet-5-5"  # night_lessons.MODEL; never Fable over the API
+MODEL = "claude-sonnet-5-6"  # night_lessons.MODEL; never Fable over the API
 PURPOSE = "night"
 POLL_S = 60
 GIVE_UP_S = 6 * 3600
@@ -286,10 +286,14 @@ def _report(path, date, plan, results):
     for c in plan:
         replies = [results.get(i) for i in c["ids"]]
         found = _findings(replies)
+        # Neither NONE nor one well-formed finding: not a clean review, so say so.
+        bad = [k for k, r in enumerate(replies, 1)
+               if isinstance(r, str) and r.strip() != "NONE" and not _findings([r])]
         out.append(f"## {c['sha']} {_ascii(c['subject'], 200)}")
-        out += [f"- {f}" for f in found] or (["- none"] if c["ids"] else [])
+        out += [f"- {f}" for f in found] or (["- none"] if c["ids"] and not bad else [])
         out += [f"- note: {_ascii(n, 300)}" for n in c["notes"]]
         out += [f"- note: no reply for part {k}" for k, r in enumerate(replies, 1) if not isinstance(r, str)]
+        out += [f"- note: bad reply for part {k}" for k in bad]
         out.append("")
     _put(path, "\n".join(out).encode("ascii"))
 
