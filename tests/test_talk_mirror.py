@@ -145,3 +145,77 @@ class TalkMirrorTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         self.assertFalse(any(isinstance(node, (ast.Import, ast.ImportFrom))
                              for node in ast.walk(tree)))
+
+
+class FenceSplitTests(unittest.TestCase):
+    """TGFENCE1: a part boundary inside a fence closes it and reopens it in the next part."""
+
+    def parts(self, text, **overrides):
+        from jarvis.talk_mirror import plan_mirror
+
+        overrides = {"who": "jarvis", "delivered": {"pc": True}, **overrides}
+        texts = [a["text"] for a in plan_mirror(entry(text=text, **overrides))]
+        self.assertTrue(all(len(part) <= 4000 for part in texts))
+        for part in texts:  # every part carries whole fences only
+            self.assertEqual(sum(line.lstrip(" ").startswith(("```", "~~~"))
+                                 for line in part.split("\n")) % 2, 0, part[:80])
+        return texts
+
+    def test_neg_text_without_fence_splits_as_before(self):
+        head = "metin `kod` ``x`` ```satir ici```\n\n```py\nx = 1\n```\n\n" + "a" * 2500 + "\n\n"
+        tail = "b" * 1500
+        self.assertEqual(self.parts(head + tail), ["(1/2) " + head, "(2/2) " + tail])
+        word = "x" * 8000
+        self.assertEqual(self.parts(word),
+                         ["(1/3) " + word[:3994], "(2/3) " + word[3994:7988], "(3/3) " + word[7988:]])
+
+    def test_long_fence_two_closed_parts(self):
+        code = "".join(f"def f{i:03d}():\n    return {i}\n\n" for i in range(200))
+        text = "Kod:\n\n```python\n" + code + "```\n\nBitti."
+        first, second = self.parts(text)
+        first, second = first.removeprefix("(1/2) "), second.removeprefix("(2/2) ")
+        self.assertTrue(first.startswith("Kod:\n\n```python\n"))
+        self.assertTrue(first.endswith("\n```"))
+        self.assertTrue(second.startswith("\n```python\n"))
+        self.assertEqual(first[:-3] + second[len("\n```python\n"):], text)
+
+    def test_fence_closing_inside_the_part_moves_the_cut_past_it(self):
+        text = "a" * 3000 + "\n\n```py\nx\n\ny\n```\n" + "b" * 1000
+        self.assertEqual(self.parts(text), ["(1/2) " + text[:3017], "(2/2) " + "b" * 1000])
+
+    def test_neg_opener_line_over_100_chars_splits_as_plain_text(self):
+        from jarvis.talk_mirror import plan_mirror
+
+        text = "Not:\n```" + "i" * 120 + "\n" + "satir\n" * 900 + "```\n"
+        actions = plan_mirror(entry(text=text, who="jarvis", delivered={"pc": True}))
+        self.assertEqual([a["text"] for a in actions], ["(1/2) " + text[:3994], "(2/2) " + text[3994:]])
+
+    def test_long_fence_line_longer_than_a_part_is_cut_and_closed(self):
+        text = "Kod:\n\n```python\nx = '" + "y" * 6000 + "'\n```"
+        parts = self.parts(text)
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(parts[0], "(1/3) Kod:\n\n")
+        self.assertTrue(parts[1].startswith("(2/3) \n```python\nx = 'y") and parts[1].endswith("y\n```"))
+        self.assertTrue(parts[2].startswith("(3/3) \n```python\ny"))
+        self.assertEqual("".join(parts).replace("```python", "").count("y"), 6000)
+
+    def test_fence_info_string_reopened(self):
+        for opener, newline in (("```js linenums", "\n"), ("````md", "\n"), ("~~~ sh", "\n"), ("```py", "\r\n")):
+            with self.subTest(opener=opener, newline=newline):
+                marker = opener[:len(opener) - len(opener.lstrip(opener[0]))]
+                text = "Not:" + newline + opener + newline + ("satir" + newline) * 900 + marker + newline
+                first, second = self.parts(text)
+                first, second = first.removeprefix("(1/2) "), second.removeprefix("(2/2) ")
+                self.assertTrue(first.endswith(newline + marker))
+                reopen = "\n" + opener + newline
+                self.assertTrue(second.startswith(reopen + "satir"))
+                self.assertEqual(first[:-len(marker)] + second[len(reopen):], text)
+
+    def test_part_prefix_kept(self):
+        text = "```sh\n" + "echo hi\n" * 1500 + "```"
+        parts = self.parts(text, who="salih", delivered={})
+        self.assertEqual(len(parts), 4)
+        for index, part in enumerate(parts, 1):
+            self.assertTrue(part.startswith(f"Sen (PC): ({index}/4) \n```sh\necho hi\n"), part[:40])
+            self.assertTrue(part.endswith("echo hi\n```"))
+        self.assertEqual(sum(part.count("echo hi\n") for part in parts), 1500)
