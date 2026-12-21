@@ -4,6 +4,7 @@ inside the "prescreen" envelope. Sending is injected; this module has no network
 reads no environment. No public function raises; any fault is Refused / Skipped, never a gate.
 """
 
+import fnmatch
 import json
 import threading
 from collections import Counter
@@ -28,7 +29,7 @@ SYSTEM = """You are a mechanical pre-review of one software slice. You get four 
 Check only these five things:
 1. Each acceptance item in the spec has a named test in the report.
 2. Each negative test in the spec exists in the report.
-3. The spec's owned_files and the changed files in the diff stat match.
+3. Every changed file in the diff stat is in the spec's owned_files. An owned file marked "(impact)" and the lane's own build/reports/<id>.md may stay unchanged; any other owned file left unchanged needs a reason line in the report (e.g. "UNTOUCHED OWNED: <path> - <why>").
 4. A test durations file is present in the diff stat.
 5. The report's test counts are numbers, not words.
 Do not judge design, style, naming, readability or code quality. Do not suggest improvements.
@@ -80,6 +81,97 @@ def build(spec_text, report_text, diff_stat, precheck, model=MODEL):
         return Refused("bad_input")
     user = _TEMPLATE.format(**{k: _cut(t, CAPS[k]) for k, t in texts.items()})
     return Request(model, SYSTEM, ({"role": "user", "content": user},), MAX_TOKENS, TEMPERATURE)
+
+
+def _path(entry):
+    """The path an owned or diff-stat entry names: its first token, '\\' as '/', a trailing '.,;' dropped."""
+    tokens = entry.split()
+    return tokens[0].replace("\\", "/").rstrip(".,;") if tokens else ""
+
+
+# a slash-free token is a path only with one of these suffixes: "e.g.", "jarvis.memory", "tests.test_x" are prose
+_ROOT_SUFFIXES = {"md", "py", "json", "toml", "txt", "yml", "yaml", "ps1", "psm1", "qml", "qrc", "ts", "qm", "js",
+                  "mjs", "html", "css", "cfg", "ini", "sh", "bat", "cmd", "lock", "csv", "xml", "svg", "png"}
+
+
+def _owned_token(tok):
+    """A token of the owned text as a lower-case path pattern ('dir/' -> 'dir/*'), or "" when it is no path."""
+    p = tok.replace("\\", "/").lstrip("([{<\"'`«“‘").rstrip(".,;:)]}>\"'`»”’").lower()  # a leading '.' is kept: .claude/
+    while p.startswith("./"):
+        p = p[2:]
+    if p.endswith("/") and p.strip("/"):
+        return p + "*"
+    last = p.rsplit("/", 1)[-1]
+    suffix = last.rsplit(".", 1)[1] if "." in last.strip(".") else ""
+    if "/" in p and not p.startswith("/") and ("*" in last or suffix):
+        return p  # shortcut: a directory named without its trailing '/' is not owned; write it "dir/"
+    return p if "/" not in p and suffix in _ROOT_SUFFIXES else ""
+
+
+def _owned(spec_text):
+    """(required, optional) from the spec's "Owned files:" line (or the indented lines under it), or None when
+    there is no such list or it names no path. required is {pattern: marked "(impact)"}; every path-like token
+    counts (PRESCREENIMPACT1FIX: not only the first of a comma entry). Text after "stack-only grant" is optional
+    (may change, never required); text from "anything else" on is not owned."""
+    lines = spec_text.splitlines()
+    for i, line in enumerate(lines):
+        head, sep, rest = line.strip().partition(":")
+        if not sep or head.split("(")[0].strip().lower() != "owned files":
+            continue
+        parts = [rest] if rest.strip() else []
+        for nxt in [] if parts else lines[i + 1:]:
+            if not nxt.strip() or not nxt[:1].isspace():
+                break
+            parts.append(nxt)
+        text = " ".join(parts).lower().split("anything else")[0]
+        own, _, grant = text.partition("stack-only grant")
+        required, last = {}, None
+        for tok in own.split():
+            if "(impact)" in tok and last:
+                required[last] = True
+            p = _owned_token(tok)
+            if p:
+                required.setdefault(p, False)
+                last = p
+        optional = {p for p in map(_owned_token, grant.split()) if p}
+        return (required, optional) if required or optional else None
+    return None
+
+
+def _is_report(p):
+    return p.startswith("build/reports/") and p.endswith(".md")
+
+
+def _owned_match(path, pattern):
+    """A 'dir/*' entry owns everything below dir/; any other glob stays in its own directory ('*' never crosses '/')."""
+    if pattern.endswith("/*") and "*" not in pattern[:-2]:
+        return path.startswith(pattern[:-1])
+    return path.count("/") == pattern.count("/") and fnmatch.fnmatchcase(path, pattern)
+
+
+def owned_check(spec_text, report_text, diff_stat):
+    """Check 3 done deterministically (PRESCREENIMPACT1): a list of problems ([] when it holds), or None when
+    the spec has no owned list. A changed file outside the list is a problem; an unchanged owned file is one
+    unless it is marked "(impact)", is a build/reports/*.md or the report has an "UNTOUCHED OWNED:" line naming it.
+    The lane report the conveyor appends to the stat ("(lane report; ...)") is never a changed-not-owned file."""
+    parsed = _owned(spec_text)
+    if parsed is None:
+        return None
+    required, optional = parsed
+    # a git summary line (" 3 files changed, ...") starts with a number; a conveyor note " (...)" is dropped by _path
+    changed = {_path(x) for x in diff_stat.splitlines() if _path(x) and not _path(x).isdigit()
+               and not ("(lane report;" in x and _is_report(_path(x).lower()))}
+    reasons = [x.replace("\\", "/").lower() for x in report_text.splitlines() if "UNTOUCHED OWNED:" in x]
+    patterns = set(required) | optional
+    problems = [f"changed, not owned: {c}" for c in sorted(changed)
+                if not any(_owned_match(c.lower(), p) for p in patterns)]
+    for p, impact in required.items():
+        if impact or _is_report(p):
+            continue
+        if any(_owned_match(c.lower(), p) for c in changed) or any(p in x for x in reasons):
+            continue
+        problems.append(f"owned, unchanged, no UNTOUCHED OWNED line: {p}")
+    return problems
 
 
 def _pairs(pairs):
@@ -189,7 +281,13 @@ def run(spec_text, report_text, diff_stat, precheck, *, send, ledger, timeout=TI
     if failure:
         return _skip(failure)
     verdict = parse(reply)
-    return _skip("bad_reply") if isinstance(verdict, Refused) else verdict
+    if isinstance(verdict, Refused):
+        return _skip("bad_reply")
+    problems = owned_check(spec_text, report_text, diff_stat)
+    if problems:  # tighten only: the model may miss a file outside the owned list, it never passes one
+        item = ("3. owned_files (deterministic)", _cut("; ".join(problems), DETAIL_MAX))
+        return Verdict("fix", verdict.items[:MAX_ITEMS - 1] + (item,))
+    return verdict
 
 
 def run_tier(spec_text, report_text, diff_stat, precheck, *, tier, send, ledger, budget_error=()):

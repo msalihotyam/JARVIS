@@ -286,6 +286,132 @@ class RunTest(unittest.TestCase):
                         | {"skipped:" + r for r in ("input", "envelope", "send", "timeout", "bad_reply", "ledger")})
 
 
+OWNED_SPEC = ("GOAL: x\nOwned files:\n  scripts/a.py\n  tests/test_a.py\n  tests/test_b.py (impact)\n"
+              "  build/reports/X1.md (new)\nREPORT: build/reports/X1.md\n")
+OWNED_LINE = "Owned files: scripts/a.py, tests/test_a.py (new), build/reports/X1.md (new). Anything else -> STOP (C2).\n"
+LANE_NOTE = "build/reports/X1.md (lane report; gitignored, so git cannot list it)"  # the conveyor's stat line
+
+
+class OwnedCheckTest(unittest.TestCase):
+    """PRESCREENIMPACT1: check 3 lets (impact) owned files and the lane report stay unchanged; never loosens."""
+
+    def _run(self, spec, stat, report="rep", reply=PASS):
+        return ps.run(spec, report, stat, "chain_verify: ok", send=FakeSend(reply), ledger=FakeLedger())
+
+    def test_neg_changed_file_outside_owned_still_fails(self):
+        for spec in (OWNED_SPEC, OWNED_LINE):
+            got = self._run(spec, "scripts/a.py\ntests/test_a.py\nscripts/other.py\n" + LANE_NOTE)
+            self.assertEqual(got.status, "fix")
+            self.assertEqual(got.items, (("3. owned_files (deterministic)", "changed, not owned: scripts/other.py"),))
+
+    def test_neg_unchanged_noncode_owned_without_reason_fails(self):
+        spec = OWNED_SPEC.replace("  scripts/a.py\n", "  scripts/a.py\n  docs/notes.md\n")
+        got = self._run(spec, "scripts/a.py\n" + LANE_NOTE)
+        self.assertEqual(got.status, "fix")
+        self.assertEqual(got.items[-1][1], "owned, unchanged, no UNTOUCHED OWNED line: docs/notes.md; "
+                                           "owned, unchanged, no UNTOUCHED OWNED line: tests/test_a.py")
+        reason = "UNTOUCHED OWNED: docs/notes.md - nothing to say\nUNTOUCHED OWNED: tests\\test_a.py - covered"
+        self.assertEqual(self._run(spec, "scripts/a.py", report=reason), ps.Verdict("pass", ()))
+        # a reason line for another path does not clear it
+        self.assertEqual(self._run(spec, "scripts/a.py\ntests/test_a.py", report="UNTOUCHED OWNED: x.md").status, "fix")
+
+    def test_impact_owned_unchanged_passes(self):
+        self.assertEqual(self._run(OWNED_SPEC, "scripts/a.py\ntests/test_a.py\n" + LANE_NOTE), ps.Verdict("pass", ()))
+        self.assertEqual(self._run(OWNED_SPEC, "scripts\\a.py | 3 ++-\ntests\\test_a.py | 1 +\n 2 files changed"),
+                         ps.Verdict("pass", ()))
+        self.assertEqual(ps.owned_check(OWNED_SPEC, "", "scripts/a.py\ntests/test_a.py\ntests/test_b.py"), [])
+
+    def test_own_report_path_unchanged_passes(self):
+        for spec in (OWNED_SPEC, OWNED_LINE):
+            self.assertEqual(ps.owned_check(spec, "", "scripts/a.py\ntests/test_a.py"), [])
+            self.assertEqual(ps.owned_check(spec, "", "scripts/a.py\ntests/test_a.py\n" + LANE_NOTE), [])
+
+    def test_unknown_owned_list_changes_nothing(self):
+        for spec in ("spec", "Owned files: none.", "Owned files:\nscripts/a.py", SECRET):
+            self.assertIsNone(ps.owned_check(spec, "", "scripts/z.py"))
+            self.assertEqual(self._run(spec, "scripts/z.py", reply=FIX), ps.parse(FIX))
+
+    def test_model_items_kept_and_capped(self):
+        one = {"check": "c", "detail": "d"}
+        full = json.dumps({"status": "fix", "items": [one] * ps.MAX_ITEMS})
+        got = self._run(OWNED_SPEC, "scripts/a.py\ntests/test_a.py\nz.py", reply=full)
+        self.assertEqual(len(got.items), ps.MAX_ITEMS)
+        self.assertEqual(got.items[:-1], (("c", "d"),) * (ps.MAX_ITEMS - 1))
+        self.assertEqual(got.items[-1][0], "3. owned_files (deterministic)")
+        self.assertEqual(self._run(OWNED_SPEC, "scripts/a.py\ntests/test_a.py\nz.py", reply=FIX).items[0],
+                         ("owned_files", "tests/x.py not owned"))
+        long = "scripts/a.py\ntests/test_a.py\n" + "\n".join(f"scripts/extra_{i:03}.py" for i in range(40))
+        detail = self._run(OWNED_SPEC, long).items[-1][1]
+        self.assertTrue(len(detail) <= ps.DETAIL_MAX and detail.endswith(ps.CUT))
+
+
+# PRESCREENIMPACT1FIX: the Owned-files lines of two real fix prompts (CLREV-PRESCREENIMPACT1 F1)
+BROKER_FIX = ("Owned files: scripts/conveyor_api.py, tests/test_conveyor_api_envelopes.py (new), "
+              "scripts/test_durations.d/APIBROKER2.json (new) - they exist in your stack base 5d206f8; "
+              "build/reports/APIBROKER2FIX.md (new). Anything else -> STOP (C2). Do NOT edit scripts/test_durations.json.\n")
+REPLAY_FIX = ("Owned files: tests/test_n6_replay.py (new), build/reports/N6-REPLAY1FIX3.md (new). Stack-only grant "
+              "(do not edit): scripts/n6_replay.py (new), scripts/test_durations.json. Anything else -> STOP (C2).\n")
+
+
+class OwnedParseTest(unittest.TestCase):
+    """PRESCREENIMPACT1FIX: every path of an owned entry counts; prose and text after "Anything else" never do."""
+
+    def test_broker_fix_shape_passes(self):  # the report after a dash note is owned, not "changed, not owned"
+        stat = ("scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py\nscripts/test_durations.d/APIBROKER2.json\n"
+                "build/reports/APIBROKER2FIX.md (lane report; gitignored, so git cannot list it)")
+        self.assertEqual(ps.owned_check(BROKER_FIX, "", stat), [])
+        self.assertEqual(ps.owned_check(BROKER_FIX, "", stat.replace("(lane report;", "|")), [])
+
+    def test_replay_fix_shape_passes(self):  # stack-grant paths may change and are never required
+        stat = "tests/test_n6_replay.py\nscripts/n6_replay.py\nscripts/test_durations.json\n"
+        self.assertEqual(ps.owned_check(REPLAY_FIX, "", stat), [])
+        self.assertEqual(ps.owned_check(REPLAY_FIX, "", "tests/test_n6_replay.py"), [])
+
+    def test_neg_text_after_anything_else_not_owned(self):
+        got = ps.owned_check(BROKER_FIX, "", "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py\n"
+                             "scripts/test_durations.d/APIBROKER2.json\nscripts/test_durations.json")
+        self.assertEqual(got, ["changed, not owned: scripts/test_durations.json"])
+        got = ps.owned_check(REPLAY_FIX, "", "tests/test_n6_replay.py\nscripts/other.py")
+        self.assertEqual(got, ["changed, not owned: scripts/other.py"])
+
+    def test_neg_prose_tokens_not_owned(self):
+        spec = "Owned files: scripts/a.py (e.g. jarvis.memory and/or tests.test_x, see C1/C2; sha 5d206f8).\n"
+        self.assertEqual(ps._owned(spec), ({"scripts/a.py": False}, set()))
+        self.assertEqual(ps.owned_check(spec, "", "scripts/a.py"), [])
+        self.assertIsNone(ps._owned("Owned files: none - e.g. and/or (C2).\n"))
+
+    def test_impact_marks_its_own_path(self):
+        spec = "Owned files: scripts/a.py, tests/test_a.py (impact) - see docs/b.md (impact); CLAUDE.md.\n"
+        self.assertEqual(ps._owned(spec)[0], {"scripts/a.py": False, "tests/test_a.py": True,
+                                              "docs/b.md": True, "claude.md": False})
+        self.assertEqual(ps.owned_check(spec, "", "scripts\\A.py\nCLAUDE.md"), [])  # backslash and case
+
+    def test_directory_and_glob_entries(self):
+        spec = "Owned files: dev/face_pack/, tests/test_x*.py, `./scripts/a.py`, .claude/settings.json.\n"
+        self.assertEqual(ps.owned_check(spec, "", "dev/face_pack/build.py\ntests/test_x_y.py\nscripts/a.py\n"
+                                        ".claude/settings.json"), [])
+        # neg: a glob never crosses '/', a lane-report note is no pass for a non-report path, «» quotes are stripped
+        self.assertEqual(ps.owned_check(spec, "", "dev/face_pack/build.py\ntests/test_x/evil.py\nscripts/a.py\n"
+                                        ".claude/settings.json\nscripts/evil.py (lane report; x)"),
+                         ["changed, not owned: scripts/evil.py", "changed, not owned: tests/test_x/evil.py",
+                          "owned, unchanged, no UNTOUCHED OWNED line: tests/test_x*.py"])
+        self.assertEqual(ps.owned_check("Owned files: «scripts/a.py», “tests/b.py”", "", "scripts/a.py\ntests/b.py"), [])
+        self.assertEqual(ps.owned_check(spec, "", "dev/face_qa/x.py\ntests/test_x_y.py\nscripts/a.py\n.claude/settings.json"),
+                         ["changed, not owned: dev/face_qa/x.py", "owned, unchanged, no UNTOUCHED OWNED line: dev/face_pack/*"])
+
+    def test_neg_unchanged_second_path_still_required(self):  # the fix also tightens: a dropped path was never checked
+        got = ps.owned_check(BROKER_FIX, "", "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py")
+        self.assertEqual(got, ["owned, unchanged, no UNTOUCHED OWNED line: scripts/test_durations.d/apibroker2.json"])
+        reason = "UNTOUCHED OWNED: scripts/test_durations.d/APIBROKER2.json - in the stack base"
+        self.assertEqual(ps.owned_check(BROKER_FIX, reason, "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py"), [])
+
+    def test_run_gate_verdict_on_real_shapes(self):
+        run = OwnedCheckTest._run
+        stat = "scripts/conveyor_api.py\ntests/test_conveyor_api_envelopes.py\nscripts/test_durations.d/APIBROKER2.json"
+        self.assertEqual(run(self, BROKER_FIX, stat), ps.Verdict("pass", ()))
+        self.assertEqual(run(self, REPLAY_FIX, "tests/test_n6_replay.py\nscripts/n6_replay.py"), ps.Verdict("pass", ()))
+
+
 class StaticTest(unittest.TestCase):
     def test_no_network_subprocess_or_environment(self):
         tree = ast.parse(_SRC.read_text(encoding="utf-8"))
@@ -386,7 +512,8 @@ class TierTest(unittest.TestCase):
         import hashlib
         req = ps.build("spec", "rep", "stat", "pre")
         digest = hashlib.sha256(json.dumps(dataclasses.asdict(req)).encode()).hexdigest()
-        self.assertEqual(digest, "5e35b2cf123816d75a772c48149a60fe07abc2a0e9558451027c53c5c297e72e")  # base 01ce898
+        # PRESCREENIMPACT1: SYSTEM check 3 reworded (base 01ce898 was 5e35b2cf...97e72e)
+        self.assertEqual(digest, "e25e95c22c6c0ca82f93bb6786e058a6d6f8f48521ddef3446139fa4f13cc436")
         self.assertEqual(req, ps.build("spec", "rep", "stat", "pre", ps.MODEL))
         send = FakeSend()
         ps.run("spec", "rep", "stat", "pre", send=send, ledger=FakeLedger())
