@@ -521,11 +521,11 @@ class Phase4FeedTest(unittest.TestCase):
         return path
 
     def test_a1_one_pass_one_row_per_port_read_by_the_gate(self) -> None:
-        self.assertEqual(self.feed([self.event("e1")]), 5)
+        self.assertEqual(self.feed([self.event("e1")]), 6)
         rows = run.shadow_rows(self.root)
         self.assertEqual(sorted(r["port"] for r in rows), sorted(p for p, _, _ in run.PORTS))
         result = gate.check(rows, {}, [])
-        for group in ("R17R18", "R21", "R31", "R10"):
+        for group in ("R17R18", "R21", "R31", "R26", "R10"):
             self.assertIn("1 real shadow events, needs 5", result[group][1])
         self.assertIn("0 real shadow events, needs 5", result["R19R20"][1])  # rehearsal port
         self.assertFalse(any("unsafe" in r for _, rs in result.values() for r in rs))
@@ -540,7 +540,7 @@ class Phase4FeedTest(unittest.TestCase):
 
     def test_a2_repeated_pass_appends_nothing(self) -> None:
         events = [self.event("e1"), self.event("e2")]
-        self.assertEqual(self.feed(events), 10)
+        self.assertEqual(self.feed(events), 12)
         before = (self.root / "build/n6/phase4.jsonl").read_bytes()
         self.assertEqual(self.feed(events), 0)
         self.assertEqual((self.root / "build/n6/phase4.jsonl").read_bytes(), before)
@@ -549,7 +549,7 @@ class Phase4FeedTest(unittest.TestCase):
         def boom(_):
             raise RuntimeError("port broke")
         ports = tuple((p, g, boom if p == "cleanup" else a) for p, g, a in STUB_PORTS)
-        self.assertEqual(self.feed([self.event("e1")], ports), 4)
+        self.assertEqual(self.feed([self.event("e1")], ports), 5)
         self.assertNotIn("cleanup", {r["port"] for r in run.shadow_rows(self.root)})
         self.assertIn("cleanup 'e1': RuntimeError", (self.root / "build/n6/phase4_errors.log").read_text("utf-8"))
         self.assertEqual(self.feed([self.event("e1")]), 1)  # retried on the next pass
@@ -567,11 +567,10 @@ class Phase4FeedTest(unittest.TestCase):
         self.feed([self.event("f1", "fixture"), self.event("r1", "rehearsal"), self.event("x1", "")])
         run.feed(self.root, [self.event("s1")], clock=lambda: T0, ports=STUB_PORTS, origin="sweep")
         rows = run.shadow_rows(self.root)
-        self.assertEqual(len(rows), 20)
+        self.assertEqual(len(rows), 24)
         self.assertFalse(any(r["origin"] == "live" for r in rows))
         for group, (_, reasons) in gate.check(rows, {}, []).items():
-            if group != "R26":
-                self.assertIn("0 real shadow events, needs 5", reasons)
+            self.assertIn("0 real shadow events, needs 5", reasons)
 
     def test_disagree_and_unjudged(self) -> None:
         ports = (("ci_watch", "R17R18", _stub("disagree")), ("cleanup", "R21", _stub("unknown")),
@@ -606,7 +605,7 @@ class Phase4FeedTest(unittest.TestCase):
         self.assertEqual(rows[0]["n6_decision"], rows[0]["conveyor_decision"])  # agree: both removed
 
     def test_f2_a_non_dict_event_is_skipped_and_logged(self) -> None:
-        self.assertEqual(self.feed([None, "e0", [], 3, self.event("e1")]), 5)
+        self.assertEqual(self.feed([None, "e0", [], 3, self.event("e1")]), 6)
         log = (self.root / "build/n6/phase4_errors.log").read_text("utf-8")
         for name in ("NoneType", "str", "list", "int"):
             self.assertIn(f"event is not an object: {name}", log)
@@ -692,7 +691,7 @@ class Phase4FeedTest(unittest.TestCase):
         (self.root / "build/n6/phase4.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (
             {"group": ["R10"], "event_id": "e1"}, {"group": "R10", "event_id": {"x": 1}},
             {"group": "R10", "event_id": 7}, {"group": None, "event_id": None})), encoding="utf-8")
-        self.assertEqual(self.feed([self.event("e1")]), 5)
+        self.assertEqual(self.feed([self.event("e1")]), 6)
 
     def test_unreadable_files_never_raise_and_unreadable_history_skips_the_pass(self) -> None:
         inbox = self.root / "inbox.jsonl"
@@ -1228,6 +1227,86 @@ class Phase4PresenceTest(unittest.TestCase):
         run.feed(self.root, self.events(), clock=lambda: T0)
         (row,) = run.shadow_rows(self.root)
         self.assertEqual(row["origin"], "live")
+
+
+class Phase4ReaderTest(unittest.TestCase):
+    """N6P4R26: a conveyor reader_n6 row (words only) reaches the R26 judge, origin live."""
+
+    KEY = "sk-ant-SECRET-reader-key-42"
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "build/n6").mkdir(parents=True)
+        (self.root / "build/n6/SHADOW_ON").write_text("", encoding="utf-8")
+        (self.root / "build/conveyor").mkdir(parents=True)
+        self.inbox = self.root / "build/n6/phase4_inbox.jsonl"
+
+    @staticmethod
+    def reading(report: object = "S1", kind: object = "pass", status: object = "PASS",
+                ts: object = "2026-12-21T10:00:00", **extra) -> dict:
+        return {"ts": ts, "event": "reader_n6", "lane": "A",
+                "n6": {"report": report, "kind": kind, "status": status, **extra}}
+
+    def ledger(self, *rows: dict) -> None:
+        (self.root / "build/conveyor/events.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def events(self) -> list:
+        return [json.loads(x) for x in self.inbox.read_text("utf-8").splitlines()]
+
+    def test_neg_no_key_in_any_row(self) -> None:
+        row = self.reading(key=self.KEY, summary="secret text")
+        row.update(key=self.KEY, reading={"summary": "secret text", "next": self.KEY})
+        self.ledger(row, self.reading(report=self.KEY + " x"), self.reading(status="PASS " + self.KEY))
+        self.assertEqual(run.reader_inbox(self.root), 1)
+        self.assertEqual(self.events()[0]["inputs"], {"reader": {"report": "S1", "kind": "pass",
+                                                                 "status": "PASS"}})
+        run.feed(self.root, self.events(), clock=lambda: T0)
+        for path in (self.root / "build/n6").rglob("*"):
+            if path.is_file():
+                text = path.read_bytes().decode("utf-8", "replace")
+                self.assertNotIn(self.KEY, text, path)
+                self.assertNotIn("secret text", text, path)
+
+    def test_neg_reader_disabled_writes_no_row(self) -> None:
+        self.ledger({"ts": "2026-12-21T10:00:00", "event": "reader_disabled", "lane": "A", "reason": "no key"},
+                    {"ts": "2026-12-21T10:00:00", "event": "reader", "lane": "A",
+                     "reading": {"kind": "pass", "summary": "s", "next": "n"}},
+                    self.reading(kind="maybe"), self.reading(status=None), self.reading(report=7),
+                    self.reading(ts=None), self.reading(ts="x"), {**self.reading(), "n6": "S1 pass PASS"})
+        self.assertEqual(run.reader_inbox(self.root), 0)
+        self.assertFalse(self.inbox.exists())
+        (self.root / "build/n6/SHADOW_ON").unlink()
+        self.ledger(self.reading())
+        self.assertEqual(run.reader_inbox(self.root), 0)  # switch off: nothing written
+        self.assertFalse(self.inbox.exists())
+
+    def test_read_report_event_reaches_judge(self) -> None:
+        self.ledger(self.reading("S1", "pass", "PASS"), self.reading("S2", "needs_salih", "PASS"),
+                    self.reading("S3", "blocked", "STUCK"), self.reading("S4", "needs_orchestrator", "BLOCKED"),
+                    self.reading("S5", "pass", "FAIL"))  # a status N6 has no word for is not judged
+        self.assertEqual(run.reader_inbox(self.root), 5)
+        self.assertEqual(run.reader_inbox(self.root), 0)  # deduped by event id
+        self.assertEqual(run.feed(self.root, self.events(), clock=lambda: T0), 4)
+        rows = run.shadow_rows(self.root)
+        self.assertEqual([(r["group"], r["port"]) for r in rows], [("R26", "reader")] * 4)
+        self.assertEqual([(r["event_id"].split(":")[1], r["n6_decision"] == r["conveyor_decision"])
+                          for r in rows], [("S1", True), ("S2", False), ("S3", False), ("S4", True)])
+        self.assertTrue(all(r["origin"] == "live" for r in rows))
+        unsafe = gate.check(rows, {}, [])["R26"][1]
+        self.assertIn("4 real shadow events, needs 5", unsafe)
+        self.assertTrue(any("unsafe disagreement 2" in r for r in unsafe), unsafe)  # N6 pass vs a hold
+        self.assertIn(("reader", "R26", run._reader), run.PORTS)
+
+    def test_r26_row_origin_live(self) -> None:
+        self.ledger(self.reading())
+        self.assertEqual(run.reader_inbox(self.root), 1)
+        (event,) = self.events()
+        self.assertEqual(event["origin"], "live")
+        run.feed(self.root, self.events(), clock=lambda: T0)
+        (row,) = run.shadow_rows(self.root)
+        self.assertEqual((row["origin"], row["group"]), ("live", "R26"))
 
 
 class RunnerFailureTest(unittest.TestCase):

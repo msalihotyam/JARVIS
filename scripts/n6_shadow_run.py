@@ -49,6 +49,7 @@ from jarvis.n6_ci_watch import ci_verdict, compare_finish  # noqa: E402
 from jarvis.n6_cleanup import compare as cleanup_compare  # noqa: E402
 from jarvis.n6_intseq import compare_dispatch, sequence  # noqa: E402
 from jarvis.n6_presence import AWAY, PRESENT, State, read_pace, sense, shadow_compare, state_from_events  # noqa: E402
+from jarvis.n6_reader import compare as reader_compare, valid as reader_valid  # noqa: E402
 
 JUDGED = ("agree", "disagree", "false_pass")
 
@@ -537,9 +538,13 @@ def _ffrehearse(i: dict[str, Any]) -> Judged:
     return ("agree" if status == conveyor else "disagree"), status, conveyor
 
 
+def _reader(i: dict[str, Any]) -> Judged:
+    return reader_compare(i)  # N6P4R26: malformed / unknown status: None, no row
+
+
 PORTS: tuple[tuple[str, str, Callable[[dict[str, Any]], Judged]], ...] = (
     ("ci_watch", "R17R18", _ci_watch), ("cleanup", "R21", _cleanup), ("intseq", "R31", _intseq),
-    ("presence", "R10", _presence), ("ffrehearse", "R19R20", _ffrehearse))
+    ("presence", "R10", _presence), ("ffrehearse", "R19R20", _ffrehearse), ("reader", "R26", _reader))
 REHEARSAL_PORTS = frozenset({"ffrehearse"})  # never a real event, whatever the event says
 
 
@@ -879,8 +884,35 @@ def presence_inbox(root: Path) -> int:
     return _append_locked(root, out)
 
 
+def reader_inbox(root: Path) -> int:
+    """N6P4R26: reader (R26) inbox events built only from the conveyor's ``reader_n6`` rows in
+    build/conveyor/events.jsonl (byte-read, tail-capped); returns events appended. Only the row's
+    ``n6`` words are copied (slice id, reading word, lane status), never another field; a row whose
+    words are not bounded ASCII words in the vocabulary writes nothing. The conveyor writes the row
+    only after a valid reading, so a disabled reader (no key) gives no row. Shadow only."""
+    if not _paths(root)[0].is_file():
+        return 0
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    out: list[tuple[str, bytes]] = []
+    for row in rows or []:
+        n6, ts = row.get("n6"), row.get("ts")
+        if row.get("event") != "reader_n6" or not isinstance(n6, dict) or not isinstance(ts, str) \
+                or not _TS.fullmatch(ts):
+            continue
+        words = {k: n6.get(k) for k in ("report", "kind", "status")}
+        if not reader_valid(words):
+            continue
+        eid = f"reader:{words['report']}:{ts}"
+        event = {"event_id": eid, "origin": "live", "inputs": {"reader": words}}
+        out.append((eid, (json.dumps(event, sort_keys=True) + "\n").encode("ascii")))
+    return _append_locked(root, out)
+
+
+_TS = re.compile(r"[0-9T:.+Z-]{10,40}")  # the conveyor's ISO time stamp, ASCII and bounded
+
+
 def _append_locked(root: Path, out: list[tuple[str, bytes]]) -> int:
-    """intseq/presence: append ``out`` under the inbox lock; the ci_watch re-emit is ci_inbox's alone."""
+    """intseq/presence/reader: append ``out`` under the inbox lock; the ci_watch re-emit is ci_inbox's alone."""
     if not out:
         return 0
     inbox = root / "build" / "n6" / PHASE4_INBOX
@@ -1009,6 +1041,10 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
             pass
         try:  # N6P4INBOX4: the R10 producer, the same rule
             presence_inbox(root)
+        except Exception:  # noqa: BLE001
+            pass
+        try:  # N6P4R26: the R26 producer, the same rule
+            reader_inbox(root)
         except Exception:  # noqa: BLE001
             pass
         try:

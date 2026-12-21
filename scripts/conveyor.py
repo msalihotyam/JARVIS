@@ -3224,8 +3224,20 @@ class Conveyor:
                          "stop_reason": str(resp.get("stop_reason"))[:40]}
             ln["reading"] = {**r, "at": iso(self.now())}
             self.event("reader", lane=name, reading=r, **extra)
+            if not extra:  # N6P4R26: a valid reading only; the invalid-output fallback is no reading
+                self.reader_n6(name, ln, r["kind"])
         except Exception as e:  # advisory: the conveyor goes on
             self.event("reader_error", lane=name, status=type(e).__name__)
+
+    def reader_n6(self, name, ln, kind):
+        """N6P4R26: shadow-only R26 input: the slice id, the reading word and the lane status, words
+        only (never the report text, summary, next, raw reply or key). Never raises."""
+        try:
+            words = {"report": ln.get("id"), "kind": kind, "status": ln.get("status")}
+            self.event("reader_n6", lane=name,
+                       n6={k: v[:64] if isinstance(v, str) else None for k, v in words.items()})
+        except Exception:  # noqa: BLE001 - a shadow record never stops the reader
+            pass
 
     def reader_call(self, name, key, body):
         """One Messages API call. The reply dict with its cost on the ledger, or None after a

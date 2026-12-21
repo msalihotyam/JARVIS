@@ -3168,6 +3168,28 @@ class TestReader(Base):
         self.c.pass_once()
         self.assertEqual(len(self.posts), 1)  # one reading per finish
 
+    def test_neg_no_report_text_in_event(self):
+        """N6P4R26: the R26 shadow event carries the slice id, the reading word and the status only."""
+        self.reply = answer({"kind": "needs_salih", "summary": "gizli özet", "next": "gizli adım"})
+        self.finish_a(extra="REPORT-BODY-SECRET " + KEY)
+        (e,) = [e for e in self.events() if e["event"] == "reader_n6"]
+        self.assertEqual(set(e), {"ts", "event", "lane", "n6"})
+        self.assertEqual(e["n6"], {"report": self.lane_a()["id"], "kind": "needs_salih", "status": "PASS"})
+        text = json.dumps(e, ensure_ascii=False)
+        for word in ("REPORT-BODY-SECRET", KEY, "gizli", "summary", "next"):
+            self.assertNotIn(word, text)
+
+    def test_reader_n6_event_only_after_a_valid_reading(self):
+        self.reply = [answer("not json"), answer("not json")]  # invalid output: no reading, no event
+        self.finish_a()
+        self.assertEqual([e for e in self.events() if e["event"] == "reader_n6"], [])
+
+    def test_no_key_no_reader_n6_event(self):
+        self.key = ""
+        self.finish_a()
+        self.assertEqual([e for e in self.events() if e["event"] == "reader_n6"], [])
+        self.assertNotIn(KEY, "".join(self.all_files_text().values()))
+
     def test_request_has_no_prefill_and_low_effort(self):
         self.finish_a()
         (body,) = self.posts
