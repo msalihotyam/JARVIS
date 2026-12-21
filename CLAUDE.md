@@ -7,7 +7,8 @@ nedeniyle tutar; çelişkide runbook kazanır. Kurallar hook/deny ile de zorlan�
 ## Başlarken
 
 Konveyör lane'leri (istem `@jarvis lane=` ile başlar) yalnız ana checkout'taki
-`build/conveyor/notes/LANE_RULES.md`'yi ve istemini okur; runbook, durum,
+`build/conveyor/notes/lanes/<kind>.md`'yi (LANE_RULES.md'den üretilir) ve
+istemini okur; runbook, durum,
 roadmap ve `jarvis-*` skill'lerini yüklemez. Depo/git ve veri/şema kuralları
 her yerde geçerlidir. Neden: kota ve çelişkisiz tek kaynak (Salih, 2026-10-12;
 orkestratör denetimi, 2026-10-17).

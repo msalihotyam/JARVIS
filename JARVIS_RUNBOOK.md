@@ -1256,12 +1256,10 @@ that release, is a separate explicit decision.
 
 ## Dashboard
 
-**Retired (Salih 2026-10-06):** the old dashboard is unused; its WIP is
-parked in git stash "Salih dashboard WIP (2026-09-12), parked 2026-10-06".
-Dashboard retired: do not update or stage `dev/dashboard/*`, and no step
-in this runbook updates it. Live status is the "JARVIS Pano" artifact
-(`JARVIS_ACTIVE_STATE.md` links it); delivery is the conveyor (see
-"Konveyor").
+**Retired (Salih 2026-10-06):** do not update or stage `dev/dashboard/*`;
+its WIP is parked in git stash. Replaced by the conveyor for delivery
+(`scripts/conveyor.py`, `build/conveyor/`; see "Konveyor") and the pano
+("JARVIS Pano" artifact) for live status.
 
 ## Worktree lifecycle — HARD RULE
 

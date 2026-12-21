@@ -261,8 +261,8 @@ gelecekteki parasal harcamayı yetkilendirmez. Ayrıntılı sözleşme
   onay bekler; Preference, Q1 kararı gereği SECGUARD/SECSTORE/SECCAPTURE
   entegre olana dek onay bekler (otomatiğe geçiş: SECPREFAUTO).
 - Durum (2026-10-17): V2.1a `main`'de; sertleştirme dalgası açık — V21HARD1
-  (d07bc10) kabul, V21HARD2 (6cf3879, 5-7 → V21HARD2B) ve V21HARD3
-  (70a3580, → V21HARD3W) INT59'da birlikte; FGT bitmedi; sonra CDXINT56 ve
+  (d07bc10 (yok, 2026-12-19)) kabul, V21HARD2 (6cf3879 (yok, 2026-12-19), 5-7 → V21HARD2B) ve V21HARD3
+  (70a3580 (yok, 2026-12-19), → V21HARD3W) INT59'da birlikte; FGT bitmedi; sonra CDXINT56 ve
   INT56.
 - Açık: SessionEnd/PreCompact tetikleri ve sıkıştırma app'te kurulu ama
   UI'dan henüz çağrılmıyor (MEMTRIGWIRE, backlog); dalga E (sıkıştır/doctor
@@ -270,7 +270,7 @@ gelecekteki parasal harcamayı yetkilendirmez. Ayrıntılı sözleşme
   testi ve Salih'in elle kapısı
   (`ARCHITECTURE.md` §6.2). `memory_extract_model` ayarı ve çıkarım atlama
   politikası tanımlı, capture yoluna henüz bağlı değil. Q1-Q7 kararlandı
-  (2026-10-14): `build/v21/SEC_PLAN.md` "Q1-Q7 (orchestrator decisions,
+  (2026-10-14): `build/v21/SEC_PLAN.md` (yok, 2026-12-19) "Q1-Q7 (orchestrator decisions,
   binding for every SEC slice)".
 
 ## Beceriler (V2.2) durumu (2026-10-15)
@@ -282,7 +282,7 @@ gelecekteki parasal harcamayı yetkilendirmez. Ayrıntılı sözleşme
   bilinen sınırlamalar: `ARCHITECTURE.md` §6.3.
 - `settings.skills_enabled` varsayılan False; kapatma hemen, açma uygulama
   yeniden açılışında etkili. `create_app` tek `SkillStore`'u Core'a bağlar.
-- Kararlar: `build/v22/PLAN_V22.md` kanoniktir (D1-D19, INT45-R). Karar a2
+- Kararlar: `build/v22/PLAN_V22.md` (yok, 2026-12-19) kanoniktir (D1-D19, INT45-R). Karar a2
   (Salih, 2026-10-15): dersler ders başına onaysız; dış içerik okuyabilecek
   adımlı çalıştırma ders bırakmaz (izin listesi boş).
 - Kapı testi `tests/test_skill_e2e.py`; kayıt motoru V2.6'ya kalır.

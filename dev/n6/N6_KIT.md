@@ -6,7 +6,7 @@ at the latest (Salih). Base: 5ce9176f. This is a design document; it contains no
 Sources:
 
 - `dev/n6/N6_HANDOVER_MATRIX.md`: rows R01-R34, gaps G01-G29, rule mapping.
-- `build/orch/ORCH_LIVE_STATE.md`: gates B1-B4 and M1-M9, and "N6 TASARIM SARTLARI" (Salih, 2026-11-05).
+- `build/orch/hold/archive-2026-12/ORCH_LIVE_STATE.md`: gates B1-B4 and M1-M9, and "N6 TASARIM SARTLARI" (Salih, 2026-11-05).
 - `build/orch/ORCH_RULES.md`: texts of the nine decision rules.
 - `build/reports/LANECTX.md`: cost facts.
 

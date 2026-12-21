@@ -2623,7 +2623,7 @@ değişmez.
 ### 6.1 V2.1a tipli hafıza (uygulandı, INT43-INT46)
 
 Bu bölüm V2.1a hafızasını **kurulduğu haliyle** anlatır (plan:
-`build/v21/SLICES_V21.md`; güvenlik değişmezleri I1-I12 oradadır). Temel
+`build/v21/SLICES_V21.md` (yok, 2026-12-19); güvenlik değişmezleri I1-I12 oradadır). Temel
 ilke değişmez: **Core yetkidir, model yalnız önerir.** Model çıktısı hiçbir
 kaydın kökenini, durumunu, kapsamını veya aktörünü belirleyemez.
 
@@ -2841,7 +2841,7 @@ yanındadır; biri tutmazsa kapı kalır ve adım numarasıyla raporlanır.
 
 Beceri (skill) bir prosedürdür, yetki değildir: Core otoritedir, model yalnız
 önerir; beceride hiçbir şey onay vermez, ima etmez veya hatırlamaz. Karar
-kaynağı `build/v22/PLAN_V22.md` (D1-D11 orkestratörce 2026-10-14 01:00 Salih
+kaynağı `build/v22/PLAN_V22.md` (yok, 2026-12-19) (D1-D11 orkestratörce 2026-10-14 01:00 Salih
 yetkisiyle kabul, INT45-R, D12-D19). Değişmezler S1-S13: kayıtta onay/güven/
 risk/izin alanı yok (S1); her adım normal zincir adımı olarak politika + onay
 kapısından geçer, tier düşmez, ön-onay yok (S2); beceri/deneyim metni modele

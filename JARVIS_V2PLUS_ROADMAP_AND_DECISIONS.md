@@ -220,7 +220,7 @@ V1 Context Manager, Advanced Memory yerine sayılmaz.
 - Plan gereği V2.1'de gelenler: proje sayfasında Hafıza satırı (6G P3), sohbet menüsünde "Mark as unread" (F9 H3; 6G D1/D2 yalnız tamamlanma alt kümesidir).
 
 ### Gate 6G review leftovers (Salih 2026-10-11, Gate 6G kapanışı; ertelendi)
-Kaynak: build/6g/GATE6G_review.md; G6H3POL kalanları build/reports/G6H3POL.md OPEN ISSUES. Hepsi V2.1 temizlik listesidir, V2.0 kapsamı değil.
+Kaynak: build/6g/GATE6G_review.md (yok, 2026-12-19); G6H3POL kalanları build/reports/G6H3POL.md OPEN ISSUES. Hepsi V2.1 temizlik listesidir, V2.0 kapsamı değil.
 - **D-1:** yetim ModelSelector.qml / QuotaBar.qml.
 - **D-2:** QML çağıranı olmayan bridge API'si.
 - **D-3 / D-5:** yetim özellikler ve id'ler.
@@ -240,7 +240,7 @@ Kaynak: build/6g/GATE6G_review.md; G6H3POL kalanları build/reports/G6H3POL.md O
 
 ### Salih kararları (2026-10-12 10:13)
 
-Kaynak: `build/v21/PLAN_DRAFT_V21.md` (V2.1 plan taslağı, KARAR-1..5 soruları).
+Kaynak: `build/v21/PLAN_DRAFT_V21.md` (yok, 2026-12-19) (V2.1 plan taslağı, KARAR-1..5 soruları).
 
 - KARAR-1: ek tablolar, SCHEMA_VERSION 10'da kalır.
 - KARAR-2: önce yerel FTS5 + typed filtreler; embedding V2.1b'de ölçüme göre.
@@ -348,7 +348,7 @@ V2.2 kapsamındadır; V2.0 dondurulmuş kalır, buraya hiçbir şey öne çekilm
 10. Skill prosedürdür, otorite değildir: her adım yine Core politikasından ve onaydan geçer; skill hiçbir şeyi önceden onaylayamaz (V2.2 değişmezinin yinelenmesi).
 
 ### Salih kararları (2026-10-15 / 2026-10-17)
-Kaynaklar: `build/v22/RESEARCH_V22.md` (a)/(b) önerileri, `build/orch/ORCH_NOTEBOOK.md`.
+Kaynaklar: `build/v22/RESEARCH_V22.md` (yok, 2026-12-19) (a)/(b) önerileri, `build/orch/ORCH_NOTEBOOK.md`.
 
 - a2 (2026-10-15 01:42): ders başına onay yok; dış içerik okumadığı kesin bilinmeyen herhangi bir adımı olan çalıştırma ders bırakmaz (bilinmeyen = dış). Dış içerik derslere girmez.
 - b1-b8 (2026-10-15 01:42, "hepsi girsin"): V2.2 içinde, gate'i bekletmeden:
@@ -507,7 +507,7 @@ Ancak bütün handoff’lar Core sınırları içinde kalır.
 - Onaylar tek yerde toplanır; yalnız kullanıcı/Core onaylar (yukarıdaki KESİN authority kuralı değişmez).
 
 ### Salih kararları (2026-10-17)
-Kaynak: `build/orch/v24_research.md` "Salih'in vermesi gereken on bir karar"; ORCH_NOTEBOOK 2026-10-17 06:06.
+Kaynak: `build/orch/hold/archive-2026-12/v24_research.md` "Salih'in vermesi gereken on bir karar"; ORCH_NOTEBOOK 2026-10-17 06:06.
 
 - On bir kararın tümü raporun "Öneri" sütununu izler (Jev pilotunun harcama/veri çıkışı, çocuk model çağrısı onay biçimi, onay zaman aşımı → reddet + `needs_input`, yeniden başlatma/uyku → `interrupted` + açık devam, Rule of Two ayrımı, asgari isimli ajan profili, rol adları, bütçe → `blocked:budget` ve API'ye geçiş yok, komut yürütme yok, Adım 0'da "günlük kullanım" tanımı, Edge → Chrome ilanı açıkça).
 - Jev geliştirme pilotu ertelendi.
@@ -1132,7 +1132,7 @@ JARVIS deterministic Core authority/security modelinin yerine Hermes yaklaşım�
 - **Q5:** liste satırı ekleme/silme anlık kalır (satır animasyonu ve ListModel diff adaptörü yok).
 - **Q6:** Projects yeniden adlandırma alanı yalnız "Yeniden adlandır"a basılınca görünür.
 - **Q1–Q4 ve Q7–Q9:** preflight'ın önerdiği gibi kabul edildi (Q1 başlıksız sohbet adı için ayrı "New Chat" kaynağı; Q2 canlı dil değişiminde Bridge etiketlerinin yenilenmesi, ayrı commit C7; Q3 etkinlik notlarında çoğul düzeltmesi ve tr "mesaj"; Q4 6A–6D yüzeylerinde "sohbet"; Q7 klavye yolu; Q8 tr efor etiketleri; Q9 History arşiv bölümü kapalı başlamaz).
-- **Dilimler:** C1 metin/çoğul/katalog, C2 token ve ortak parçalar, C3 üst çubuk kapsam grubu, C4 diyaloglar, C5 History + Projects listeleri, C6 model paneli, C7 canlı dil yenileme. Plan: `build/6e/PREFLIGHT.txt` (COMMIT SLICING).
+- **Dilimler:** C1 metin/çoğul/katalog, C2 token ve ortak parçalar, C3 üst çubuk kapsam grubu, C4 diyaloglar, C5 History + Projects listeleri, C6 model paneli, C7 canlı dil yenileme. Plan: `build/6e/PREFLIGHT.txt` (yok, 2026-12-19) (COMMIT SLICING).
 
 ### Salih kararları — V2.0 Gate 6F sol kenar çubuğu (2026-10-04)
 - **L1:** üst çubuktaki kapsam grubu (proje seçici, sohbet değiştirici, "+ Yeni sohbet") kaldırılır. Üst çubukta logo + wordmark + slogan, çekirdek, model seçici, güç/dondur ve pencere düğmeleri kalır.
@@ -1141,11 +1141,11 @@ JARVIS deterministic Core authority/security modelinin yerine Hermes yaklaşım�
 - **L4:** davranış değişmez: proje seçmek 6B kuralını korur (en son arşivlenmemiş sohbeti, yoksa yeni sohbet); sohbet seçmek bugünkü değiştirici seçimidir; aynı bridge çağrıları ve diyaloglar; tek otorite Core; fare öncelikli (hiçbir özellik kısayola bağlı değil).
 - **L5:** değişmeyen yüzeyler: sağ sütun, History sayfası, Projects sayfası, diyaloglar, model paneli.
 - **Yerine geçtiği kararlar:** 6B/6D'nin üst çubuk yerleşimi (proje seçici + "+ Yeni sohbet" çekirdeğin solunda, 6D-a sohbet değiştirici) ve 6C'nin "giriş noktası yalnız üst çubuk seçici menüsü" kuralı; "Projeye bağla" girişi sohbet başlık satırına taşınır. 6B/6C/6D'nin davranış kuralları (seçimin sahibi değiştirmemesi, tek yönlü taşıma, önizleme + açık onay, arşiv/sil koşulları) aynen geçerlidir.
-- **Plan:** `build/6f/PREFLIGHT.txt` (açık sorular Salih'te; dilimler COMMIT SLICING).
+- **Plan:** `build/6f/PREFLIGHT.txt` (yok, 2026-12-19) (açık sorular Salih'te; dilimler COMMIT SLICING).
 
 ### Salih kararları — V2.0 Gate 6G / 6H planı (2026-10-05/06)
 
-Kaynak: Salih kararları 2026-10-05/06 (G0 ile buraya taşındı; çalışma notu `build/6g/PLAN_DRAFT.txt` gitignored). Yalnız SON hâl yazılır: bir revizyonun yerine geçtiği madde, kimliği ve tarihiyle, yalnız geçerli kuralıyla durur. Referans: Claude desktop ekran görüntüleri; uyarlanır, birebir kopyalanmaz. Fare öncelikli: hiçbir özellik kısayola bağlı olamaz.
+Kaynak: Salih kararları 2026-10-05/06 (G0 ile buraya taşındı; çalışma notu `build/6g/PLAN_DRAFT.txt` (yok, 2026-12-19) gitignored). Yalnız SON hâl yazılır: bir revizyonun yerine geçtiği madde, kimliği ve tarihiyle, yalnız geçerli kuralıyla durur. Referans: Claude desktop ekran görüntüleri; uyarlanır, birebir kopyalanmaz. Fare öncelikli: hiçbir özellik kısayola bağlı olamaz.
 
 - **Zamanlama ve sıra (Salih 2026-10-05):** 6G ve 6H V2.0 içindedir, dogfood'dan ÖNCE. F8 (arama) ve F9 (başlık/menü) 6G'ye katlanmıştır (aynı yüzeyler; kenar çubuğu ve başlık iki kez yapılmaz). Sıra: F7 → CI gate6f (yeşil, run 37425225354) → 6G dilimleri (ilk K1 simge seti, hemen ardından K2) → 6H (otorite incelemesi) → CI → kurulum → dogfood. Yukarıdaki "Kalan V2.0 sırası" (2026-09-30) bunun yerine geçmiştir.
 - **Mockup (Salih onayı 2026-10-05 18:10):** Design artifact v16 https://claude.ai/artifact/Nku1wTKQeX8SLRLcGM5UZ7 (panolar 1–13). Aynı mockup ile onaylananlar: Projects sayfası kenar çubuğundan açılır; proje sohbetinin sağ sütunu = "BU SOHBETTE" çalışma paneli üstte + kompakt Sistem durumu ("AKTİF İŞ AKIŞI" orada gizli); arama girişi kenar çubuğunun en üstünde.

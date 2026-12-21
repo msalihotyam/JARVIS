@@ -22,7 +22,7 @@ Evidence convention:
 - "(unverified)" marks a claim whose code body was not read: conveyor `track`, `attention`, `usage_ledger`,
   `grant_check`, `off_main`, and the bodies of `work_plan.validate`, `notify_sink`, `StageManager`, the store fencing
   methods, `scheduler_runner`, `owned_process`, `trusted_exec`, `workers/route`. Rule texts come from
-  `build/orch/ORCH_RULES.md` and gates from `build/orch/ORCH_LIVE_STATE.md`.
+  `build/orch/ORCH_RULES.md` and gates from `build/orch/hold/archive-2026-12/ORCH_LIVE_STATE.md`.
 
 Wiring fact that frames every row: no production module in `jarvis/*.py` imports `work_driver`, `work_ports` or
 `work_supervisor` (grep: only docstrings and the `work_plan` path list mention them). PM26A exists and is tested, but it
