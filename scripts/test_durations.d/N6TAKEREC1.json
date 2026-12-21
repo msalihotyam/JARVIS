@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_n6_takeover.ArgumentTest": 1.0,
+    "tests.test_n6_takeover.GateFileTest": 1.0,
+    "tests.test_n6_takeover.LinkTest": 1.0,
+    "tests.test_n6_takeover.OrderTest": 1.0,
+    "tests.test_n6_takeover.RecordTest": 1.0
+  }
+}
