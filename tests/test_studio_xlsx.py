@@ -8,6 +8,7 @@ same input (no skip decorator, no vacuous pass).
 
 import ast
 import builtins
+import collections
 import contextlib
 import datetime
 import importlib
@@ -87,6 +88,7 @@ class FakeCell:
 class FakeSheet:
     def __init__(self, title):
         self.title, self.cells = title, {}
+        self.column_dimensions = collections.defaultdict(types.SimpleNamespace)  # auto-creates, like openpyxl
 
     def cell(self, row, column):
         return self.cells.setdefault((row, column), FakeCell())
@@ -131,12 +133,22 @@ class Font:
         self.bold = bold
 
 
+def column_letter(index):  # like openpyxl.utils.get_column_letter: 1 -> "A", 27 -> "AA"
+    letters = ""
+    while index:
+        index, rest = divmod(index - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
 def fake_library(workbook=FakeWorkbook, register=None):
     fake = types.ModuleType("openpyxl")
     fake.Workbook = workbook
     styles = types.ModuleType("openpyxl.styles")
     styles.Font = Font
-    modules = {"openpyxl": fake, "openpyxl.styles": styles}
+    utils = types.ModuleType("openpyxl.utils")
+    utils.get_column_letter = column_letter
+    modules = {"openpyxl": fake, "openpyxl.styles": styles, "openpyxl.utils": utils}
     if register is not None:  # like openpyxl.worksheet._writer.ALL_TEMP_FILES
         writer = types.ModuleType("openpyxl.worksheet._writer")
         writer.ALL_TEMP_FILES = register
@@ -330,6 +342,33 @@ class MissingLibraryTests(unittest.TestCase):
     def test_import_error_after_a_present_probe_is_render_failed(self):
         with library({"openpyxl"}), mock.patch.dict(sys.modules, {"openpyxl": None}):
             self.assertEqual(render_xlsx(book()), Refused("render_failed"))
+
+
+class ColumnWidthTests(unittest.TestCase):  # TGXLSXW1: widths from the longest cell text
+    def widths(self, rows, header=True):
+        with library({"openpyxl"}), fake_library():
+            self.assertIsInstance(render_xlsx(book(rows=rows, header=header)), bytes)
+        dims = FakeWorkbook.last.sheets[0].column_dimensions
+        return {letter: dim.width for letter, dim in dims.items()}
+
+    def test_neg_empty_column_keeps_default(self):
+        # B holds only None and "" (no text), D has no cell at all: neither gets a width
+        widths = self.widths([["id", None, "x"], [7, "", None, None]])
+        self.assertEqual(widths, {"A": 4, "C": 3})
+        self.assertEqual(self.widths([]), {})
+        self.assertEqual(self.widths([[None, ""]], header=False), {})
+
+    def test_width_follows_longest_cell(self):
+        rows = [["name", "n", "flag", "a much longer header"],
+                ["Ada Lovelace", 1234567, True, "x"],
+                ["Al", -2.5, False, "line one\r\nthe longest line\rz"]]
+        self.assertEqual(self.widths(rows), {"A": 14, "B": 9, "C": 7, "D": 22})
+        self.assertEqual(self.widths(rows, header=False), {"A": 14, "B": 9, "C": 7, "D": 22})
+
+    def test_width_cap_60(self):
+        rows = [["h" * 57, "h" * 58, "h" * 59, "h"], [None, None, None, "v" * studio_xlsx.MAX_STR]]
+        self.assertEqual(self.widths(rows), {"A": 59, "B": 60, "C": 60, "D": 60})
+        self.assertEqual(studio_xlsx.MAX_WIDTH, 60)
 
 
 class FakeLibraryTests(unittest.TestCase):

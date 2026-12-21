@@ -75,6 +75,8 @@ MAX_STR = 32_767
 MAX_TOTAL_CELLS = 200_000
 MAX_TOTAL_CHARS = 2_000_000
 MAX_OUTPUT = 2 * 1024 * 1024
+MAX_WIDTH = 60  # column width cap, in characters
+WIDTH_MARGIN = 2
 MAX_INT = 2**53
 MAX_FLOAT = 9.99999999999999e307  # "%.16g" of anything larger may round up to inf
 MAX_INPUT = 10 * 1024 * 1024  # bytes handed to load_xlsx, checked before any parse
@@ -251,9 +253,23 @@ def _normalise(raw):
     return out.getvalue()
 
 
+def _widths(rows):
+    """{column: width} from the longest line of cell text (header included) plus WIDTH_MARGIN,
+    at most MAX_WIDTH; a column with no text keeps Excel's default width (not listed).
+    shortcut: counts characters, so wide (CJK) text gets a narrower column; weigh east-asian width if asked."""
+    longest = {}
+    for row in rows:
+        for c, value in enumerate(row, start=1):
+            if value is not None:
+                size = max(map(len, str(value).replace("\r", "\n").split("\n")))
+                longest[c] = max(longest.get(c, 0), size)
+    return {c: min(size + WIDTH_MARGIN, MAX_WIDTH) for c, size in longest.items() if size}
+
+
 def _build(snapshot):
     import openpyxl
     from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
 
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -273,6 +289,8 @@ def _build(snapshot):
                     cell.value = value
                 if first:
                     cell.font = bold
+        for c, width in sorted(_widths(rows).items()):
+            ws.column_dimensions[get_column_letter(c)].width = width
     props = wb.properties
     props.creator = "JARVIS"
     props.created = FIXED_TIME
