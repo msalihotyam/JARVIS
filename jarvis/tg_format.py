@@ -13,10 +13,12 @@ ALLOWED_TYPES = frozenset({"bold", "italic", "code", "pre"})
 MAX_ENTITIES = 100  # Telegram's per-message cap
 _KEYS = frozenset({"type", "offset", "length"})
 _LANG = re.compile(r"[A-Za-z0-9_+#.-]*")
+_TICKS = re.compile("`+")
 
 
 def _u16(text):
-    return len(text.encode("utf-16-le")) // 2
+    # surrogatepass: a lone surrogate counts as one unit instead of raising
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def _fence_end(s, i):
@@ -33,12 +35,21 @@ def _code_end(s, i):
     return j + 1
 
 
-def _find_close(s, start, mark):
-    """First usable closing `mark` at/after start, skipping code spans; -1 if none."""
-    j = start
+def _find_close(s, start, mark, memo):
+    """First usable closing `mark` at/after start, skipping code spans; -1 if none.
+
+    The answer depends only on the position, so every position walked is
+    memoised (memo: position -> answer for this s and mark); each position
+    is then scanned once per mark and a line of unclosed openers stays linear.
+    """
+    j, seen, res = start, [], -1
     while j < len(s):
+        if j in memo:
+            res = memo[j]
+            break
+        seen.append(j)
         if s[j] == "\n":
-            return -1  # emphasis never spans lines
+            break  # emphasis never spans lines
         if s.startswith("```", j):
             end = _fence_end(s, j)
             j = end if end != -1 else j + 3
@@ -50,20 +61,26 @@ def _find_close(s, start, mark):
         if mark == "**" and s.startswith("**", j):
             while s.startswith("***", j):  # "***x***": close on the last two stars
                 j += 1
-            return j
+                seen.append(j)
+            res = j
+            break
         if mark == "*" and s.startswith("**", j):
             j += 2
             continue
         if s.startswith(mark, j) and (mark != "_" or not s[j + 1:j + 2].isalnum()):
-            return j
+            res = j
+            break
         j += 1
-    return -1
+    for k in seen:
+        memo[k] = res
+    return res
 
 
 def _parse(s, room, nested):
     """Return (plain, entities) for s; room = [entities still allowed]."""
     out, ents, pos = [], [], 0
     i, n = 0, len(s)
+    memo = {"**": {}, "*": {}, "_": {}}
 
     def emit(text):
         nonlocal pos
@@ -73,7 +90,7 @@ def _parse(s, room, nested):
     while i < n:
         ch = s[i]
         if ch == "`":
-            run = len(s[i:]) - len(s[i:].lstrip("`"))
+            run = _TICKS.match(s, i).end() - i  # no copy of the tail: linear
             if nested:  # Telegram: bold/italic may not contain code or pre
                 emit(s[i:i + run])
                 i += run
@@ -113,7 +130,7 @@ def _parse(s, room, nested):
                 i += 2
                 continue
             after = i + len(mark)
-            close = _find_close(s, after, mark)
+            close = _find_close(s, after, mark, memo[mark])
             inner = s[after:close] if close != -1 else ""
             ok = (close != -1 and inner and not inner[0].isspace()
                   and not inner[-1].isspace() and room[0] > 0
@@ -152,12 +169,14 @@ def validate_entities(plain, entities):
         return "entities is not a list"
     if len(entities) > MAX_ENTITIES:
         return f"more than {MAX_ENTITIES} entities"
+    if not isinstance(plain, str):
+        return "text is not a string"
     size = _u16(plain)
     spans = []
     for e in entities:
         if not isinstance(e, dict) or set(e) != _KEYS:
             return "entity keys must be exactly type, offset, length"
-        if e["type"] not in ALLOWED_TYPES:
+        if not isinstance(e["type"], str) or e["type"] not in ALLOWED_TYPES:
             return f"entity type not allowed: {e['type']!r}"
         off, length = e["offset"], e["length"]
         if type(off) is not int or type(length) is not int:

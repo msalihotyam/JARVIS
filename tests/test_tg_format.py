@@ -1,5 +1,6 @@
 import ast
 import pathlib
+import sys
 import unittest
 
 from jarvis import tg_format
@@ -8,6 +9,35 @@ from jarvis.tg_format import to_entities, validate_entities
 
 def ent(kind, offset, length):
     return {"type": kind, "offset": offset, "length": length}
+
+
+class _Sliced(str):
+    """Counts the characters read out of the top-level text by indexing/slicing."""
+
+    def __getitem__(self, key):
+        part = str.__getitem__(self, key)
+        self.copied = getattr(self, "copied", 0) + len(part)
+        return part
+
+
+def work(text):
+    """Python lines run inside tg_format plus characters sliced out of text; no clock."""
+    lines = [0]
+
+    def tracer(frame, event, arg):
+        if frame.f_code.co_filename != tg_format.__file__:
+            return None
+        if event == "line":
+            lines[0] += 1
+        return tracer
+
+    s, old = _Sliced(text), sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        to_entities(s)
+    finally:
+        sys.settrace(old)
+    return lines[0] + getattr(s, "copied", 0)
 
 
 class TgFormatTests(unittest.TestCase):
@@ -28,8 +58,10 @@ class TgFormatTests(unittest.TestCase):
 
     def test_neg_validate_refuses_text_link(self):
         plain = "hello"
-        for kind in ("text_link", "url", "mention", "BOLD", None):
-            self.assertIn("type", validate_entities(plain, [ent(kind, 0, 5)]))
+        for kind in ("text_link", "url", "mention", "BOLD", None, ["bold"], {}, {"bold"}, 1, ("bold",)):
+            self.assertIn("type", validate_entities(plain, [ent(kind, 0, 5)]), kind)
+        for bad_plain in (None, b"hello", 5):
+            self.assertIn("not a string", validate_entities(bad_plain, [ent("bold", 0, 1)]))
         extra = dict(ent("pre", 0, 5), language="python")
         self.assertIn("keys", validate_entities(plain, [extra]))
         self.assertIn("keys", validate_entities(plain, ["bold"]))
@@ -66,6 +98,31 @@ class TgFormatTests(unittest.TestCase):
         self.assertTrue(plain.endswith("a *b* c"))
         too_many = [ent("bold", 0, 1)] * 101
         self.assertIn("more than 100", validate_entities("x", too_many))
+
+    def test_neg_unclosed_runs_scan_linear(self):
+        # every failed opener used to rescan to the end of the line (quadratic, ~16x here); 4x text
+        # must cost < 6x work; both sizes are past the 100-entity cap
+        units = ("_a", " _a", "(_a", "*a**", "* ", "*", "**a ", "`a", "``` _", '{"snake_key": "x_y", ',
+                 "**x " + "_a" * 40 + " x** ")
+        for unit in units:
+            short = unit * (2000 // len(unit) + 1)
+            long = unit * (8000 // len(unit) + 1)
+            self.assertLess(work(long), 6 * work(short), unit[:20])
+        # outputs are unchanged: a long unclosed run is still literal, a closed one still formats
+        self.assertEqual(to_entities("_a" * 3000), ("_a" * 3000, []))
+        self.assertEqual(to_entities("_a" * 3000 + " *b*"), ("_a" * 3000 + " b", [ent("italic", 6001, 1)]))
+        self.assertEqual(to_entities(" _a" * 3000 + " _b_"), (" " + "a _a" + " _a" * 2998 + " _b", [ent("italic", 1, 9001)]))
+
+    def test_neg_lone_surrogate_never_raises(self):
+        self.assertEqual(to_entities("x\ud800y"), ("x\ud800y", []))
+        self.assertEqual(to_entities("**\ud800**"), ("\ud800", [ent("bold", 0, 1)]))
+        plain, ents = to_entities("\udfff `c\ud800` *i* ```\n\ud83d\n```")
+        self.assertEqual(plain, "\udfff c\ud800 i \ud83d")
+        self.assertEqual(ents, [ent("code", 2, 2), ent("italic", 5, 1), ent("pre", 7, 1)])
+        self.assertIsNone(validate_entities(plain, ents))
+        self.assertIsNone(validate_entities("x\ud800", []))
+        self.assertIsNone(validate_entities("x\ud800", [ent("bold", 1, 1)]))
+        self.assertIn("outside", validate_entities("x\ud800", [ent("bold", 1, 2)]))
 
     def test_bold_italic_code(self):
         plain, ents = to_entities("say **hi** to *you* and _me_ run `ls -la` now")

@@ -1,6 +1,6 @@
 {
  "version": 1,
  "classes": {
-  "tests.test_tg_format.TgFormatTests": 0.1
+  "tests.test_tg_format.TgFormatTests": 1.5
  }
 }
