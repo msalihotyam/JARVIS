@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace as NS
 
 import tests.test_face_local_service as base
-from jarvis import brain_standby, job_sources
+from jarvis import brain_port, brain_standby, job_sources
 from jarvis.brain_port import FAILURES, Counters, Failure, Reply
 from jarvis.brain_standby import SWITCH_ON, BrainStandby
 from jarvis.face import local_service as ls
@@ -93,6 +93,31 @@ class SwitchTests(unittest.TestCase):
         primary, standby = FakePort(failure("exit")), FakePort(reply("s"))
         BrainStandby(primary, standby).ask("x")
         self.assertEqual((primary.asks, standby.asks), ([("x", "")], [("x", "")]))
+
+
+class LimitTests(unittest.TestCase):
+    """BRAINMAXTURN1: a deterministic CLI limit is never re-run on the standby; crashes and timeouts still switch."""
+
+    def never(self, code):
+        bad = failure(code)
+        primary, standby = FakePort(bad), FakePort(reply("never"))
+        self.assertIs(BrainStandby(primary, standby).ask("x"), bad)
+        self.assertEqual((len(primary.asks), standby.asks), (1, []))
+
+    def test_neg_max_turns_never_switches_to_standby(self):
+        self.never("limit_turns")
+
+    def test_neg_max_budget_never_switches_to_standby(self):
+        self.never("limit_budget")
+        self.assertFalse(SWITCH_ON & brain_port.LIMIT_CODES)
+        self.assertTrue(brain_port.LIMIT_CODES <= set(FAILURES))
+
+    def test_timeout_still_switches(self):
+        for code in ("timeout", "exit"):
+            with self.subTest(code=code):
+                primary, standby = FakePort(failure(code)), FakePort(reply("s"))
+                self.assertEqual(BrainStandby(primary, standby).ask("x").text, "s")
+                self.assertEqual(len(standby.asks), 1)
 
 
 class NoSwitchTests(unittest.TestCase):

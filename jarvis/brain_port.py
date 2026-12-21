@@ -137,7 +137,11 @@ FAILURES = {
     "dora": "The packet looked like Dora data; it was not sent to the brain.",
     "security_stop": "The brain reached a reserved file; the turn was stopped.",
     "cancelled": "Bu tur iptal edildi.",  # TURNCANCEL2: not a failure class, never counted in failures
+    # BRAINMAXTURN1: a deterministic CLI limit; a re-run hits the same limit, so these never switch or retry
+    "limit_turns": "The brain call stopped at its turn limit.",
+    "limit_budget": "The brain call stopped at its budget limit.",
 }
+LIMIT_CODES = frozenset({"limit_turns", "limit_budget"})
 
 
 class Cancelled:
@@ -150,6 +154,15 @@ class Cancelled:
 
 
 CANCELLED = Cancelled()  # the one cancel marker; the runtime returns this object, ask() maps it by identity
+
+
+class LimitStop(Exception):
+    """BRAINMAXTURN1: the runner's signal that the CLI stopped on a deterministic limit; code is a LIMIT_CODES
+    word (anything else is internal). ask() fails the turn with that code and never re-runs it."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -345,6 +358,9 @@ class BrainPort:
             result = self._runner(argv, stdin=stdin, timeout=remaining)
         except TimeoutError:
             raise _Bad("timeout") from None
+        except LimitStop as stop:  # before the resume retry and runner_failed: both would re-run the limit
+            code = stop.code
+            raise _Bad(code if type(code) is str and code in LIMIT_CODES else "internal") from None
         except Exception:  # noqa: BLE001 - a broken runner is a typed failure
             raise _Bad("runner_failed") from None
         if result is CANCELLED:  # the runtime's own cancel flag, before any exit-code or deadline reading

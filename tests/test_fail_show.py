@@ -441,7 +441,8 @@ class FailWordTest(unittest.TestCase):
         self.assertEqual({c: w for c, w in got.items() if w != "bilinmeyen hata"},
                          {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası",
                           "exit": "beyin hatası", "runner_failed": "beyin hatası", "dora": "Dora kapısı",
-                          "empty": "boş yanıt", "unreadable": "okunamadı"})
+                          "empty": "boş yanıt", "unreadable": "okunamadı",
+                          "limit_turns": "çok adım sürdü, sonuç çıkmadı", "limit_budget": "tur bütçesi doldu"})
         self.assertEqual(sorted(c for c, w in got.items() if w == "bilinmeyen hata"),
                          ["bad_limit", "bad_packet", "cancelled", "metered_env", "oversized", "security_stop"])
 

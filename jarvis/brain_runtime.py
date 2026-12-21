@@ -40,6 +40,7 @@ TRUSTED_ROOT = str(Path(__file__).resolve().parent.parent)
 SERVE_CODE = (f"import runpy,sys;sys.path.insert(0,{TRUSTED_ROOT!r});"
               f"runpy.run_module({SERVE_MODULE!r},run_name='__main__',alter_sys=True)")
 _FAILED = (1, b"", None, False, None)
+LIMITS = {"error_max_turns": "limit_turns", "error_max_budget_usd": "limit_budget"}  # BRAINMAXTURN1
 _TIMED_OUT = object()
 _MISSING = object()  # _wait's timeout marker: communicate itself may hand back stdout None
 PROPOSE = "propose"  # a name in brain_session.TOOL_NAMES (tested); its "ok" record means a proposal was stored
@@ -220,10 +221,11 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
         # BRAINDIAG1: usage and the why-not codes come from one parse; only ints and fixed words reach disk.
         payload = _last_result(out, command.max_output_bytes) if done else None
         rc = proc.returncode if done and type(proc.returncode) is int else -1
+        diag = (rc, *_diag(payload))
         brain_usage.save(service_root, _usage(payload), len(stdin.decode("utf-8")), text is not None,
                          timings=_timings(out if done else None, arrivals, t0, spawned, ended,
                                           command.max_output_bytes),
-                         diag=(rc, *_diag(payload)))
+                         diag=diag)
         if cancelled:
             return CANCELLED  # whatever the CLI printed is dropped: a cancelled turn is never an answer
         # The 5th item is the whole stdout, already bounded by _result: the canary reads a few fields from it.
@@ -233,6 +235,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
         if out is _TIMED_OUT:
             raise TimeoutError("brain call ran past its time limit")
         if text is None:
+            if diag[1] in LIMITS:  # BRAINMAXTURN1: a CLI limit fails as its own code; nothing re-runs it
+                raise brain_port.LimitStop(LIMITS[diag[1]])
             return _FAILED
         needs_you, names = _facts(record, runner.counts)
         return (0, text, None, needs_you, out, names) if names else (0, text, None, needs_you, out)

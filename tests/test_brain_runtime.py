@@ -1250,6 +1250,71 @@ def end_pid(pid):
     subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
 
 
+class LimitTest(Base):
+    """BRAINMAXTURN1: a CLI turn or budget limit fails as its own code, one process, never re-run."""
+    write = None  # as NeedsYouTest: f(path) run inside the fake CLI call
+
+    def fake_run(self, argv, **kwargs):
+        if self.write is not None:
+            self.write(Path(self.server_args(argv)[8]))
+        return super().fake_run(argv, **kwargs)
+
+    def limit(self, subtype):
+        return 1, result_line(is_error=True, subtype=subtype, num_turns=9)
+
+    def test_neg_a_resumed_limit_never_starts_a_fresh_session(self):
+        port = self.port()
+        self.assertEqual(port.ask(PACKET).text, "cevap")  # leaves session sess-1 to resume
+        self.outcome = self.limit("error_max_turns")
+        got = port.ask(PACKET)
+        self.assertEqual((type(got), got.code), (brain_port.Failure, "limit_turns"))
+        self.assertEqual(len(self.procs), 2)  # the resume only; no fresh retry of the same limit
+
+    def test_cli_limits_fail_as_their_own_code(self):
+        for subtype, code in (("error_max_turns", "limit_turns"), ("error_max_budget_usd", "limit_budget")):
+            with self.subTest(subtype=subtype):
+                self.outcome, self.procs = self.limit(subtype), []
+                got = self.port().ask(PACKET)
+                self.assertIs(type(got), brain_port.Failure, got)
+                self.assertEqual(got.code, code)
+                self.assertEqual(len(self.procs), 1)
+
+    def test_a_crash_or_other_error_is_still_exit(self):
+        for outcome in ((1, result_line(is_error=True, subtype="error_during_execution")), (1, result_line()), (2, b"")):
+            with self.subTest(outcome=repr(outcome)[:40]):
+                self.outcome = outcome
+                self.assertEqual(self.port().ask(PACKET).code, "exit")
+
+    def test_neg_security_stop_unchanged(self):
+        def write(path):
+            w = brain_record.Writer(str(path), clock=lambda: 1.5)
+            w.start()
+            w("read_file", "refused", "security_stop", "")
+            w.close()
+        self.write, self.outcome = write, self.limit("error_max_turns")
+        port = self.port()
+        got = port.ask(PACKET)
+        self.assertEqual((type(got), got.code), (brain_port.Failure, "security_stop"))
+        self.assertEqual(port._stop.__self__.stops, 1)
+
+    def test_neg_a_bad_limit_code_is_internal(self):
+        port = self.port()
+        for code in ("exit", "timeout", ("limit_turns",), None):
+            with self.subTest(code=code), mock.patch.object(port, "_runner", side_effect=brain_port.LimitStop(code)):
+                self.assertEqual(port.ask(PACKET).code, "internal")
+
+    def test_max_turns_failure_word_plain(self):
+        from jarvis.face import local_service as ls
+        self.assertEqual(ls.fail_word("limit_turns"), "çok adım sürdü, sonuç çıkmadı")
+        self.assertEqual(ls.fail_word("limit_budget"), "tur bütçesi doldu")
+        for code in sorted(brain_port.LIMIT_CODES):
+            with self.subTest(code=code):
+                word = ls.fail_word(code)
+                self.assertTrue(0 < len(word) <= 40)  # the phone's short-word cap
+                self.assertNotIn(ls.RETRY_HINT, ls.fail_text(code))  # a re-run hits the same limit
+                self.assertNotIn(code, ls.QUALITY_CODES)
+
+
 class GuardTest(unittest.TestCase):
     """ÖN K91: the brain_runtime.static and brain_fs.users guards are unchanged by BRAINJOB1."""
 

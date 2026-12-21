@@ -251,7 +251,8 @@ DORA_NOTE = "Dora verisi gibi görünüyor, beyne gönderilmedi"
 # FAILSHOW1: a failed turn's row (window and phone copy) is one short word for its kept FAILCODE1 code
 FAIL_WORDS = {"busy": "meşgul", "timeout": "zaman aşımı", "internal": "beyin hatası", "exit": "beyin hatası",
               "runner_failed": "beyin hatası", "dora": "Dora kapısı", "empty": "boş yanıt",
-              "unreadable": "okunamadı"}
+              "unreadable": "okunamadı", "limit_turns": "çok adım sürdü, sonuç çıkmadı",
+              "limit_budget": "tur bütçesi doldu"}
 UNKNOWN_FAIL_WORD = "bilinmeyen hata"
 # AUTOUP1BC (K231-4, option C): a quality failure shows one fixed retry line; nothing is re-run
 QUALITY_CODES = frozenset({"empty", "unreadable", "timeout"})
