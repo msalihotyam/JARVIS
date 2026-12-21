@@ -27,7 +27,7 @@ LINES = re.compile(rb'(\{"t":-?\d+,"in":-?\d+,"out":-?\d+,"cache_w":-?\d+,"cache
                    rb'"packet_chars":-?\d+,"spawn_ms":-?\d+,"init_ms":-?\d+,"tool_ms":-?\d+,'
                    rb'"first_out_ms":-?\d+,"total_ms":-?\d+,"ok":(?:true|false),"rc":-?\d+,'
                    rb'"sub":"(?:success|error_max_turns|error_max_budget_usd|error_during_execution|other|none)",'
-                   rb'"turns":-?\d+,"err":"(?:false|true|other|none)"\}\n)+')
+                   rb'"turns":-?\d+,"err":"(?:false|true|other|none)","gap_s":(?:null|\d+),"warm":(?:true|false)\}\n)+')
 # BRAINDIAG1: rt.result_line has no subtype and no num_turns; is_error is False and the fake exit code 0.
 DIAG_OK = {"rc": 0, "sub": "none", "turns": -1, "err": "false"}
 # BRAINWARM1: the fake proc has no stdout, so no event is timed; the scripted clock gives start and end only.
@@ -73,14 +73,14 @@ class AskLineTest(rt.Base):
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, "in": 12, "out": 34, "cache_w": 56,
                                                    "cache_r": 78, "packet_chars": self.packet_chars(), **TIMED,
-                                                   "ok": True, **DIAG_OK}])
+                                                   "ok": True, **DIAG_OK, "gap_s": None, "warm": False}])
 
     def test_usage_absent_gives_minus_one_and_same_reply(self):
         reply = self.ask()
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(read_lines(self.usage), [{"t": 1_700_000_000, **NONE,
                                                    "packet_chars": self.packet_chars(), **TIMED, "ok": True,
-                                                   **DIAG_OK}])
+                                                   **DIAG_OK, "gap_s": None, "warm": False}])
 
     def test_hostile_usage_values_give_minus_one(self):
         def check(value):
@@ -155,7 +155,7 @@ class DiagLineTest(rt.Base):
         self.assertEqual(self.diag(subtype=value)[1]["sub"], word)
 
     def test_usage_line_has_rc_sub_turns_err(self):
-        self.assertEqual(bu.KEYS[-5:], ("ok", "rc", "sub", "turns", "err"))
+        self.assertEqual(bu.KEYS[-7:], ("ok", "rc", "sub", "turns", "err", "gap_s", "warm"))
         reply, row = self.diag(subtype="success", num_turns=3)
         self.assertEqual(reply.text, "cevap")
         self.assertEqual(row, {"rc": 0, "sub": "success", "turns": 3, "err": "false", "ok": True})
@@ -435,6 +435,97 @@ class ReportTest(unittest.TestCase):
                 self.assert_refused("line 2: rc, sub, turns or err")
         self.put([{**new(True, 0, "success", 3, "false"), "extra": 1}])
         self.assert_refused("line 1: keys are not exactly")
+
+
+def diag_row(gap, i, r=0):
+    """A full WARMTTL1 line in KEYS order: t, in, cache_r and gap_s vary, the rest is a plain ok ask."""
+    return dict(zip(report.KEYS, (1_700_000_000, i, 0, 0, r, 5, -1, -1, -1, -1, -1, True, 0, "success", 1, "false",
+                                  gap, False)))
+
+
+class GapTest(unittest.TestCase):
+    """WARMTTL1: gap_s and warm on the line, old lines read as null, and the report's gap buckets."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.usage = self.root.joinpath(*bu.PATH)
+        self.path = self.root / "report.jsonl"
+
+    put = ReportTest.put
+    run_main = ReportTest.run_main
+    assert_refused = ReportTest.assert_refused
+
+    def save(self, now, total_ms, **kw):
+        """The line one save appends, with the clock injected and total_ms as the only known timing."""
+        size = self.usage.stat().st_size if self.usage.exists() else 0
+        self.assertTrue(bu.save(self.root, (1, 2, 3, 4), 9, True, clock=lambda: now,
+                                timings=(-1, -1, -1, -1, total_ms), **kw))
+        data = self.usage.read_bytes()[size:]
+        self.assertTrue(LINES.fullmatch(data), data)
+        return json.loads(data)
+
+    def test_neg_no_text_in_record(self):
+        self.usage.parent.mkdir(parents=True)
+        for prev in (b'{"t":"MARKER-T"}\n', b'{"t":1.5,"x":"MARKER"}\n', b'["MARKER"]\n', b'MARKER\n',
+                     b'{"t":"\xc3\xa7"}\n', b'{"t":5}', b'{"t":-5}\n', b'{"t":true}\n', b'\n'):
+            with self.subTest(prev=prev):
+                self.usage.write_bytes(prev)
+                row = self.save(1000, 0, warm="MARKER-WARM")
+                self.assertEqual(tuple(row), bu.KEYS)
+                self.assertEqual((row["gap_s"], row["warm"]), (None, False))
+                self.assertNotIn(b"MARKER", self.usage.read_bytes()[len(prev):])
+        for gap in ("MARKER", -1, 1.0, True, 2**63, None):
+            with self.subTest(gap=gap):
+                data = bu.line((1, 1, 1, 1), 1, True, NOW, gap_s=gap, warm="MARKER")
+                self.assertTrue(LINES.fullmatch(data))
+                self.assertEqual(json.loads(data)["gap_s"], None)
+        self.assertEqual(json.loads(bu.line((1, 1, 1, 1), 1, True, NOW, gap_s=0, warm=True))["warm"], True)
+
+    def test_neg_old_rows_without_gap_read(self):
+        old = dict(zip(report.OLD_KEYS, (1000, 1, 1, 0, 0, 5, True)))
+        warm = dict(zip(report.WARM_KEYS, (1000, 1, 1, 0, 0, 5, -1, -1, -1, -1, -1, True)))
+        diag = {**warm, "rc": 0, "sub": "success", "turns": 1, "err": "false"}
+        self.put([old, warm, diag])
+        rows, why = report.load(self.path)
+        self.assertIsNone(why)
+        self.assertEqual([(r["gap_s"], r["warm"]) for r in rows], [(None, None)] * 3)
+        self.assertEqual(report.by_gap(rows), [])  # no gap at all: no bucket lines
+        self.usage.parent.mkdir(parents=True)
+        self.usage.write_bytes(json.dumps(diag, separators=(",", ":")).encode() + b"\n")  # a BRAINDIAG1 line
+        self.assertEqual(self.save(1100.5, 500)["gap_s"], 100)  # start 1100.0, previous end 1000
+        for bad in ({"gap_s": -1}, {"gap_s": 1.0}, {"gap_s": True}, {"gap_s": "3"}, {"gap_s": 2**63},
+                    {"warm": 0}, {"warm": 1}, {"warm": "false"}):
+            with self.subTest(bad=bad):
+                self.put([{**diag, "gap_s": 5, "warm": False}, {**diag, "gap_s": None, "warm": None, **bad}])
+                self.assert_refused("line 2: gap_s")
+
+    def test_gap_first_turn_null(self):
+        first = self.save(1000.0, 2000)
+        self.assertEqual((first["t"], first["gap_s"], first["warm"]), (1000, None, False))
+        self.assertEqual(self.save(1100.5, 4000)["gap_s"], 96)  # start 1096.5, previous end 1000
+        self.assertIsNone(self.save(1200, -1)["gap_s"])  # total_ms unknown: no start, no gap
+        self.assertIsNone(self.save(1150, 0)["gap_s"])  # before the previous end (1200): negative, null
+        self.assertEqual(self.save(1150, 0)["gap_s"], 0)
+        self.assertTrue(bu.save(self.root, (1, 1, 1, 1), 1, True, clock=lambda: 1200, timings="x"))
+        self.assertEqual([r["gap_s"] for r in read_lines(self.usage)], [None, 96, None, None, 0, None])
+
+    def test_report_buckets(self):
+        self.put([diag_row(0, 100, 900), diag_row(59, 100, 900), diag_row(60, 1000), diag_row(179, 1000),
+                  diag_row(180, 500, 500), diag_row(299, 500, 500), diag_row(600, -1), diag_row(1799, 300),
+                  diag_row(1800, 200), diag_row(None, 400)])
+        code, text, err = self.run_main()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(text.splitlines()[1:], [
+            "gap <60s asks=2 cache_r_share=0.9 weight_median=190",
+            "gap 1-3min asks=2 cache_r_share=0 weight_median=1000",
+            "gap 3-5min asks=2 cache_r_share=0.5 weight_median=550",
+            "gap 5-10min asks=0 cache_r_share=- weight_median=-",
+            "gap 10-30min asks=2 cache_r_share=0 weight_median=300",
+            "gap >30min asks=1 cache_r_share=0 weight_median=200",
+            "gap none asks=1 cache_r_share=0 weight_median=400",
+            report.FORMULA])
 
 
 if __name__ == "__main__":
