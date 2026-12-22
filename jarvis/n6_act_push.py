@@ -52,7 +52,15 @@ _SHAPES = (
 )
 _PINS = tuple(x for pin in (
     "maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
-    "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false") for x in ("-c", pin))
+    "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false",
+    # The graph file can name other parents than the commits do, like a graft.
+    "core.commitGraph=false") for x in ("-c", pin))
+# The only config keys a repository may hold: what init and clone write, and keys that
+# move nothing. Any other key can name another remote, store or work tree to write to.
+_CONFIG_KEY = re.compile(
+    r"core\.(?:repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|symlinks|precomposeunicode)"
+    r"|remote\.[^/\\]+\.(?:url|fetch)|branch\..+\.(?:remote|merge)|user\.(?:name|email)|receive\.hiderefs"
+    r"|push\.(?:followtags|gpgsign|recursesubmodules)|log\.showsignature")
 
 
 class Act(NamedTuple):
@@ -106,19 +114,47 @@ def _spawn(root: Path, cwd: Path, args: tuple[str, ...]) -> tuple[int, str]:
     return rc, out.decode("utf-8", errors="replace").strip()
 
 
-def _check_place(root: Path, place: Path) -> None:
-    """Refuse a repository that is not wholly under ``root`` or that redirects a path."""
-    if not place.resolve().is_relative_to(root):
+def _refuse_links(found: Path) -> None:
+    """Refuse anything below ``found`` that git would write, or read history, through to another place."""
+    folders = [found]
+    for folder in folders:  # grows below
+        for path in folder.iterdir():  # raises on a folder that cannot be listed
+            shared = False
+            if path.is_dir():
+                folders.append(path)
+            # A local clone shares object files; git never writes into one that exists.
+            elif path.relative_to(found).parts[0] != "objects":
+                shared = path.lstat().st_nlink > 1
+            if shared or path.resolve().parts != path.parts:
+                raise GitUnavailable("repository holds a link")
+    if any((found / rel).exists() for rel in (".git", "info/grafts", "objects/info/alternates")):
+        raise GitUnavailable("repository names a second repository or history")
+
+
+def _git_dir(root: Path, place: Path) -> Path:
+    """The real git directory of the repository at ``place``, wholly under ``root``.
+
+    The caller gives git only this path. Given ``place`` itself, git would search
+    parent folders for a cwd and try ``<place>.git`` for a remote. Paths compare by
+    ``parts``: comparing Path objects folds case, and Windows can hold both names.
+    """
+    real = place.resolve(strict=True)
+    if real.parts[:len(root.parts)] != root.parts:
         raise GitUnavailable("path is outside the temp root")
-    # A .git file or a commondir file can point a folder under root at another repository.
-    rc, common = _spawn(root, place, ("rev-parse", "--path-format=absolute", "--git-common-dir"))
-    if rc != 0 or not Path(common).resolve().is_relative_to(root):
+    found = (real / ".git").resolve() if (real / ".git").exists() else real
+    if found.parts not in (real.parts, (real / ".git").parts):
+        raise GitUnavailable("the .git entry leads to another place")
+    # Also refuses a plain folder, a .git file and a commondir file: they name another directory.
+    at = f"--git-dir={found}"
+    rc, common = _spawn(root, found.parent, (at, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if rc != 0 or Path(common).resolve().parts != found.parts:
         raise GitUnavailable("repository is outside the temp root")
-    # url.<x>.insteadOf or a remote named like the path would send the push elsewhere.
-    rc, keys = _spawn(root, place, ("config", "--name-only", "-z", "--get-regexp", r"^(url|remote)\."))
-    if rc not in (0, 1) or any(k.startswith("url.") or "/" in k or "\\" in k
-                               for k in keys.split("\0")):
+    _refuse_links(found)
+    # --local lists the file's own keys, an include or a worktree config as the key that names it.
+    rc, keys = _spawn(root, found, (at, "config", "--local", "--name-only", "-z", "--list"))
+    if rc != 0 or any(k and not _CONFIG_KEY.fullmatch(k) for k in keys.split("\0")):
         raise GitUnavailable("repository config redirects a remote")
+    return found
 
 
 def temp_git(root: Path) -> Git:
@@ -136,10 +172,10 @@ def temp_git(root: Path) -> Git:
             base = Path(root).resolve(strict=True)
             if _RUNNING_REPO.is_relative_to(base) or base.is_relative_to(_RUNNING_REPO):
                 raise GitUnavailable("the temp root overlaps the running checkout")
-            _check_place(base, cwd)
+            local = _git_dir(base, cwd)
             if args[0] in ("fetch", "push"):
-                _check_place(base, Path(args[-2]))
-            return _spawn(base, cwd, args)
+                args = (*args[:-2], str(_git_dir(base, Path(args[-2]))), args[-1])
+            return _spawn(base, local, (f"--git-dir={local}", *args))
         except GitUnavailable:
             raise
         except Exception as exc:  # timeout, spawn refusal, missing path: one type for the caller

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import struct
 import sys
 import tempfile
 import threading
@@ -22,6 +24,15 @@ from jarvis.n6_takeover import Takeover, is_taken_over
 ROOT = Path(__file__).resolve().parents[1]
 HANG = 60.0  # hang guard only, never a measure
 SHA = "a" * 40
+
+
+def link_dir(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        import _winapi  # junction: no symlink privilege needed
+
+        _winapi.CreateJunction(str(target), str(link))  # type: ignore[attr-defined]
+    else:
+        os.symlink(target, link, target_is_directory=True)
 
 
 class Claims:
@@ -92,6 +103,21 @@ class RepoCase(unittest.TestCase):
 
     def bare(self, path: Path) -> None:
         self.git("init", "-q", "--bare", "-b", "main", str(path), cwd=self.root)
+
+    def seeded(self, path: Path) -> Path:
+        """A bare repository a push of the candidate would really land in."""
+        self.bare(path)
+        self.git("push", "-q", str(path), f"{self.base}:refs/heads/main")
+        return path
+
+    def refused_everywhere(self, place: Path, reason: str) -> None:
+        """The runner refuses ``place`` as the remote of both transfers and as the local repository."""
+        run, spec = temp_git(self.root), f"{self.sha}:refs/heads/main"
+        for cwd, args in ((self.work, ("fetch", "--no-tags", str(place), "refs/heads/main")),
+                          (self.work, ("push", str(place), spec)), (place, ("push", str(self.remote), spec))):
+            with self.subTest(place=place.name, args=args), self.assertRaisesRegex(GitUnavailable, reason):
+                run(cwd, *args)
+        self.assertEqual(self.remote_main(), self.base)
 
     def commit(self, rel: str, text: str) -> str:
         (self.work / rel).write_text(text, encoding="utf-8", newline="\n")
@@ -248,7 +274,9 @@ class NegativeTests(RepoCase):
         self.bare(other)
         for key, value in (("url.evil.insteadOf", str(self.remote)),
                            (f"remote.{self.remote.as_posix()}.url", str(other)),
-                           (f"remote.{self.remote}.url", str(other))):
+                           (f"remote.{self.remote}.url", str(other)),
+                           ("url.evil.pushInsteadOf", str(self.remote)),
+                           ("core.worktree", str(self.outside))):
             with self.subTest(key=key):
                 self.git("config", key, value)
                 self.claims = Claims()
@@ -257,9 +285,142 @@ class NegativeTests(RepoCase):
                 self.refused_and_free(self.act(), "gate error: GitUnavailable")
                 self.git("config", "--unset", key)
 
+    def test_neg_plain_folder_beside_a_git_junction_to_outside(self) -> None:
+        other = self.seeded(self.outside / "r.git")
+        plain = self.work / "plain"  # inside a repository, so an upward search finds that one
+        plain.mkdir()
+        self.refused_everywhere(plain, "^repository is outside the temp root")  # no sibling yet
+        link_dir(self.work / "plain.git", other)  # git tries <path>.git when <path> is no repository
+        self.refused_everywhere(plain, "^repository is outside the temp root")
+        self.refused_and_free(self.act(remote=plain), "gate error: GitUnavailable")
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=other), self.base)
+
+    def test_neg_folder_that_names_another_repository_under_the_root(self) -> None:
+        other = self.seeded(self.root / "other.git")
+        gitfile, common = self.root / "gitfile", self.seeded(self.root / "common.git")
+        gitfile.mkdir()
+        (gitfile / ".git").write_text(f"gitdir: {other.as_posix()}\n", encoding="utf-8")
+        (common / "commondir").write_text(f"{other.as_posix()}\n", encoding="utf-8")
+        for place in (gitfile, common):
+            self.refused_everywhere(place, "^repository is outside the temp root")
+
+    def test_neg_second_git_entry_inside_the_git_directory(self) -> None:
+        other, place = self.seeded(self.outside / "r.git"), self.root / "nested"
+        place.mkdir()
+        self.seeded(place / ".git")
+        (place / ".git" / ".git").write_text(f"gitdir: {other.as_posix()}\n", encoding="utf-8")
+        self.refused_everywhere(place, "^repository names a second repository or history")
+        self.refused_everywhere(place / ".git", "^repository is outside the temp root")
+
+    def test_neg_link_anywhere_in_the_git_directory(self) -> None:
+        linked = self.root / "linked"
+        linked.mkdir()
+        link_dir(linked / ".git", self.seeded(self.outside / "r.git"))
+        self.refused_everywhere(linked, "^the .git entry leads to another place")
+        for i, rel in enumerate(("refs", "refs/heads", "objects", "objects/pack", "objects/ab")):
+            place, target = self.seeded(self.root / f"l{i}.git"), self.outside / f"t{i}"
+            if (place / rel).exists():
+                (place / rel).rename(target)
+            else:
+                target.mkdir()
+            link_dir(place / rel, target)
+            self.refused_everywhere(place, "^repository holds a link$")
+
+    def test_neg_hard_link_shares_a_file_git_writes(self) -> None:
+        for rel in ("FETCH_HEAD", "logs/refs/heads/main"):
+            place, target = self.seeded(self.root / f"{rel[:4]}.git"), self.outside / rel[:4]
+            target.write_text("", encoding="utf-8")
+            (place / rel).parent.mkdir(parents=True, exist_ok=True)
+            os.link(target, place / rel)
+            self.refused_everywhere(place, "^repository holds a link$")
+
+    def test_neg_folder_that_cannot_be_listed(self) -> None:
+        place, real = self.seeded(self.root / "u.git"), Path.iterdir
+
+        def denied(path: Path) -> Any:
+            if path == place / "objects" / "info":
+                raise PermissionError("denied")
+            return real(path)
+
+        with mock.patch.object(Path, "iterdir", denied):
+            self.refused_everywhere(place, "^PermissionError")
+
+    def test_neg_name_that_is_equal_only_without_case(self) -> None:
+        root, twin = self.tmp / "kk", self.tmp / "\u212ak"  # Kelvin sign: lower() is k, but another folder
+        root.mkdir()
+        twin.mkdir()
+        self.bare(twin / "r.git")
+        with self.assertRaisesRegex(GitUnavailable, "^path is outside the temp root"):
+            m._git_dir(root, twin / "r.git")
+
+    def test_neg_objects_or_history_from_another_place(self) -> None:
+        for i, rel in enumerate(("objects/info/alternates", "info/grafts")):
+            place = self.seeded(self.root / f"h{i}.git")
+            (place / rel).parent.mkdir(parents=True, exist_ok=True)
+            (place / rel).write_text("", encoding="utf-8")
+            self.refused_everywhere(place, "^repository names a second repository or history")
+
+    def test_neg_graft_does_not_fake_a_fast_forward(self) -> None:
+        self.git("checkout", "-q", "main")
+        self.base = self.commit("c.txt", "c\n")
+        self.git("push", "-q", str(self.remote), "main:refs/heads/main")
+        grafts = self.work / ".git" / "info" / "grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{self.sha} {self.base}\n", encoding="utf-8", newline="\n")
+        self.refused_and_free(self.act(), "gate error: GitUnavailable")
+
+    def test_neg_forged_commit_graph_does_not_fake_a_fast_forward(self) -> None:
+        self.git("checkout", "-q", "main")
+        self.base = self.commit("c.txt", "c\n")
+        self.git("push", "-q", str(self.remote), "main:refs/heads/main")
+        self.git("-c", "commitGraph.generationVersion=1", "commit-graph", "write", "--reachable")
+        graph = self.work / ".git" / "objects" / "info" / "commit-graph"
+        data = bytearray(graph.read_bytes())
+        chunks = {bytes(data[i:i + 4]): struct.unpack_from(">Q", data, i + 4)[0]
+                  for i in range(8, 8 + 12 * data[6], 12)}
+        ids = [data[i:i + 20].hex() for i in range(chunks[b"OIDL"], chunks[b"CDAT"], 20)]
+        row = chunks[b"CDAT"] + 36 * ids.index(self.sha) + 20
+        struct.pack_into(">I", data, row, ids.index(self.base))  # first parent
+        struct.pack_into(">I", data, row + 8, 3 << 2 | data[row + 11] & 3)  # one generation above it
+        graph.chmod(0o666)
+        graph.write_bytes(data)
+        self.git("merge-base", "--is-ancestor", self.base, self.sha)  # plain git believes the graph
+        self.refused_and_free(self.act(), "not a fast-forward of remote main")
+
+    def test_neg_config_key_outside_the_closed_list(self) -> None:
+        for i, (key, value) in enumerate((
+                ("receive.denyCurrentBranch", "updateInstead"), ("fetch.bundleURI", str(self.outside / "b")),
+                ("remote.origin.promisor", "true"), ("extensions.partialClone", "origin"),
+                ("include.path", str(self.outside / "c")), ("extensions.worktreeConfig", "true"),
+                ("core.hooksPath", str(self.outside)), ("remote.a/b.fetch", "x"), ("remote.origin.pushurl", "x"))):
+            place = self.seeded(self.root / f"c{i}.git")
+            self.git("config", key, value, cwd=place)
+            self.refused_everywhere(place, "^repository config redirects a remote")
+
+    def test_neg_remote_does_not_write_a_linked_work_tree_outside(self) -> None:
+        tree = self.outside / "tree"
+        self.git("worktree", "add", "-q", str(tree), "main", cwd=self.remote)
+        self.git("config", "receive.denyCurrentBranch", "updateInstead", cwd=self.remote)
+        self.refused_and_free(self.act(), "gate error: GitUnavailable")
+        self.assertFalse((tree / "b.txt").exists())
+
+    def test_neg_ref_storage_that_names_another_place(self) -> None:
+        store, place = self.outside / "store", self.seeded(self.root / "s.git")
+        store.mkdir()
+        (place / "refs").rename(store / "refs")
+        (place / "refs").mkdir()
+        with (place / "config").open("a", encoding="utf-8") as config:
+            config.write("[core]\n\trepositoryformatversion = 1\n"
+                         f"[extensions]\n\trefStorage = files://{store.as_posix()}\n")
+        self.refused_everywhere(place, "^repository config redirects a remote")
+
+    def test_neg_subfolder_is_not_the_repository(self) -> None:
+        with self.assertRaisesRegex(GitUnavailable, "^repository is outside the temp root"):
+            temp_git(self.root)(self.work / "jarvis", "ls-tree", "-r", "-z", self.sha)
+
     def test_neg_failed_probe_is_not_an_answer(self) -> None:
-        good = (0, str(self.root))
-        for answers, reason in (([(128, str(self.root))], "repository is outside"),
+        good = (0, str(self.work / ".git"))
+        for answers, reason in (([(128, good[1])], "repository is outside"),
                                 ([good, (2, "")], "config redirects a remote")):
             with self.subTest(reason=reason), mock.patch.object(m, "_spawn", side_effect=[*answers, good]), \
                     self.assertRaisesRegex(GitUnavailable, reason):
@@ -396,6 +557,49 @@ class AcceptanceTests(RepoCase):
         self.assertEqual(self.act(approval=None).reason, "key 1 missing")
         self.assertEqual(self.act().outcome, "pushed")
 
+    def test_real_repositories_of_each_form_still_get_the_push(self) -> None:
+        plain, inside = self.root / "plain", self.work / "inside.git"
+        self.git("init", "-q", "-b", "other", str(plain), cwd=self.root)
+        self.git("push", "-q", str(plain), "main:refs/heads/main")
+        for remote in (plain, plain / ".git", self.seeded(inside)):
+            with self.subTest(remote=remote):
+                self.git("update-ref", "refs/heads/main", self.base, cwd=remote)
+                self.claims, self.remote = Claims(), remote
+                self.assertEqual(self.act().outcome, "pushed")
+                self.assertEqual(self.remote_main(), self.sha)
+
+    def test_plain_local_clone_as_the_repository_still_pushes(self) -> None:
+        clone = self.root / "clone"
+        self.git("clone", "-q", "--branch", "cand", str(self.work), str(clone), cwd=self.root)
+        self.assertEqual(self.act(repo=clone).outcome, "pushed")
+        self.assertEqual(self.remote_main(), self.sha)
+
+    def test_git_gets_only_the_checked_directories(self) -> None:
+        seen: list[tuple[list[str], dict[str, str]]] = []
+        real = m._spawn_owned
+
+        def spy(argv: list[str], env: dict[str, str], cwd: Path) -> Any:
+            seen.append((argv, env))
+            return real(argv, env, cwd)
+
+        elsewhere = str(self.seeded(self.outside / "r.git"))
+        plain = self.root / "plain"
+        self.git("init", "-q", "-b", "other", str(plain), cwd=self.root)
+        self.git("push", "-q", str(plain), "main:refs/heads/main")
+        poison = {"GIT_DIR": elsewhere, "GIT_COMMON_DIR": elsewhere, "GIT_WORK_TREE": elsewhere,
+                  "GIT_OBJECT_DIRECTORY": elsewhere, "GIT_ALTERNATE_OBJECT_DIRECTORIES": elsewhere,
+                  "GIT_REFERENCE_BACKEND": "files://" + elsewhere, "GIT_CONFIG_COUNT": "1",
+                  "GIT_CONFIG_KEY_0": "url.x.insteadOf", "GIT_CONFIG_VALUE_0": str(plain)}
+        run, spec = temp_git(self.root), f"{self.sha}:refs/heads/main"
+        with mock.patch.dict(os.environ, poison), mock.patch.object(m, "_spawn_owned", spy):
+            self.assertEqual(run(self.work, "push", str(plain), spec)[0], 0)
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=plain), self.sha)
+        argv = seen[-1][0]
+        self.assertEqual(argv[-4:], [f"--git-dir={self.work / '.git'}", "push", str(plain / ".git"), spec])
+        self.assertEqual({k for _argv, env in seen for k in env if k.startswith("GIT_")},
+                         {"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT",
+                          "GIT_CEILING_DIRECTORIES", "GIT_NO_REPLACE_OBJECTS", "GIT_ALLOW_PROTOCOL"})
+
     def test_repository_config_and_hooks_do_not_change_the_push(self) -> None:
         envs: list[dict[str, str]] = []
         argvs: list[list[str]] = []
@@ -423,7 +627,7 @@ class AcceptanceTests(RepoCase):
                          {("file", "1", "/dev/null", "0", str(self.root))})
         pins = ("maintenance.auto=false", "log.showSignature=false", "push.followTags=false",
                 "push.gpgSign=false", "push.recurseSubmodules=no", "fetch.recurseSubmodules=false",
-                f"core.hooksPath={self.root / 'no-hooks'}")
+                "core.commitGraph=false", f"core.hooksPath={self.root / 'no-hooks'}")
         want = ["--no-pager", *(x for pin in pins for x in ("-c", pin))]
         self.assertEqual([a[1:len(want) + 1] for a in argvs], [want] * len(argvs))
 
