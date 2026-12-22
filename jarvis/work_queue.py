@@ -11,7 +11,7 @@ import re
 import threading
 from typing import NamedTuple
 
-from jarvis.work_supervisor import Decision, E6State, Refused
+from jarvis.work_supervisor import _LINE_STATES, Decision, E6State, Refused
 
 MAX_RUNNING = 3
 MAX_WAITING = 20
@@ -34,6 +34,12 @@ def _ask(check):
 def _text(value, fallback):
     """value when it is a non-empty str. A reason of None would otherwise read as "go"."""
     return value if type(value) is str and value else fallback
+
+
+def _known(gate):
+    """A known state and two percentages (NaN is none). The reserve limit stays e6_gate's own check."""
+    return (type(gate.state) is str and gate.state in _LINE_STATES.values()
+            and all(type(pct) is float and 0 <= pct <= 100 for pct in (gate.usage_pct, gate.line_pct)))
 
 
 class WorkQueue:
@@ -70,6 +76,8 @@ class WorkQueue:
             if type(run_id) is not str or run_id not in self._waiting:
                 return Refused("not_waiting")
             self._waiting.remove(run_id)
+            if not self._waiting:
+                self._reason = None  # the next item was never checked against it
         return None
 
     def waiting(self):
@@ -105,15 +113,17 @@ class WorkQueue:
         gate = _ask(self._gate)
         if type(gate) is not E6State:
             return _text(gate.reason if type(gate) is Refused else None, "usage_unknown")
+        if not _known(gate):
+            return "usage_unknown"
         memory = _ask(self._memory)
-        if type(memory) is not Decision:
+        if type(memory) is not Decision or type(memory.action) is not str:
             return "mem.unknown"
         if memory.action != "dispatch":
             return _text(memory.rule_id, "mem.unknown")
         return None
 
     def _launch(self, run_id):
-        """The job id, or Refused. WorkRuns.start refuses with job_stop's own Refused type."""
+        """The job id, or Refused. The runner refuses with job_stop's own Refused type."""
         try:
             got = self._start(run_id)
             if type(got) is str and got:

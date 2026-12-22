@@ -1,0 +1,6 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_work_queue.LockTests": 0.1
+ }
+}
