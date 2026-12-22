@@ -7,13 +7,13 @@ of the recorded contract there and moves the run on:
 - a check fails or a human rejects an example: NEEDS_INPUT with its name;
 - examples only a human can check are left: the run waits in ACCEPTING.
 
-NEEDS_INPUT ends the run. The work stays on the run branch, and a correction is a new
-run with a new approval. The approval is checked on every call, before anything else
-moves. The ledger has no INTEGRATING -> NEEDS_INPUT, so a run whose approval ends in
-INTEGRATING goes to FAILED with the reason.
+NEEDS_INPUT ends the run, also after a restart or a resume. The work stays on the run
+branch, and a correction is a new run with a new approval. The approval is checked on
+every call, before anything else moves. The ledger has no INTEGRATING -> NEEDS_INPUT,
+so a run whose approval ends in INTEGRATING goes to FAILED with the reason.
 
-A delivery happens once per run and commit: it is claimed in the ledger first, and the
-claim is given back only when the delivery says that it did not happen.
+An attempt to deliver is claimed in the ledger first, once per run and attempt number.
+The next attempt starts only after the delivery says that this one did not happen.
 
 Not wired yet. The approval check, the delivery and the notices are injected.
 """
@@ -33,12 +33,14 @@ from jarvis import stage_git
 from jarvis.clarify import ProjectBrief, brief_hash
 from jarvis.work_checks import CheckRefused, run_check
 from jarvis.work_contract import Contract, ContractItem, contract, uncovered
-from jarvis.work_ledger import EventKind, RunState, WorkEvent, WorkRun, event_payload_json
+from jarvis.work_ledger import (
+    EventKind, RunState, WorkEvent, WorkLedgerError, WorkRun, event_payload_json)
 from jarvis.work_plan import Plan, Refusal
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
+_MARK_TRIES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +91,9 @@ def finish_run(
     """Take one run as far towards its end as it may go; never raises.
 
     A Refusal means that this call could not decide: the run did not end, and the
-    same call may be made again. ``scratch`` is an existing folder for the export.
+    same call may be made again. Once the result is accepted (INTEGRATING), a call with
+    an ``answer`` is refused; call without one to go on.
+    ``scratch`` is an existing folder for the export.
     ``approval`` returns None only for a valid approval, else the reason.
     ``deliver`` returns a Refusal only when nothing was delivered; ``delivered``
     looks up an earlier delivery and starts none. ``notify`` drops a repeated key.
@@ -132,6 +136,12 @@ class _Call:
             return Refusal("wrong_state", f"the run is {run.state.value}")
 
         payloads = self._payloads()
+        # A restart or a resume keeps only the phase, so the end is read from the moves.
+        if any(p.get("from") == RunState.ACCEPTING.value and p.get("to") == RunState.NEEDS_INPUT.value
+               for p in payloads):
+            return Refusal("wrong_state", "the acceptance of this run ended in needs_input")
+        if state is RunState.INTEGRATING and self.answer is not None:
+            return Refusal("already_accepted", "the result is accepted; an answer changes nothing now")
         bound = next((p for p in reversed(payloads) if "plan" in p), {})
         plan = Plan.from_dict(bound["plan"])
         if plan.plan_hash != bound["plan_hash"]:
@@ -228,14 +238,24 @@ class _Call:
             except Exception as exc:  # nobody knows if it happened: the claim stays
                 return Refusal("delivery_unknown", f"the delivery stopped: {type(exc).__name__}")
             if type(receipt) is Refusal:
-                last = self.core.memory.work_events(self.run_id)[-1].seq
-                self._mark(run, last + 1, "not_delivered", commit, attempt)
+                self._give_back(run, commit, attempt)
                 return Refusal("not_delivered", receipt.detail)
         if type(receipt) is not Delivered or receipt.commit != commit or type(receipt.place) is not str:
             return Refusal("delivery_unknown", "the delivery gave no receipt for this result")
         run = self._move(run, RunState.DONE, delivered_to=receipt.place)
         self._tell("done", "done")
         return Finished(run.state, commit=commit)
+
+    def _give_back(self, run: WorkRun, commit: str, attempt: int) -> None:
+        """Mark the attempt as not delivered; another event may take the number first."""
+        for left in reversed(range(_MARK_TRIES)):
+            last = self.core.memory.work_events(self.run_id)[-1].seq
+            try:
+                self._mark(run, last + 1, "not_delivered", commit, attempt)
+                return
+            except WorkLedgerError:
+                if not left:
+                    raise
 
     def _mark(self, run: WorkRun, seq: int, mark: str, commit: str, attempt: int) -> bool:
         """Write one delivery mark; the ledger holds each key once, over all callers."""

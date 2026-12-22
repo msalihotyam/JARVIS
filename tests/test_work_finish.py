@@ -24,7 +24,7 @@ from jarvis.notify import NotificationCore
 from jarvis.registry import ToolRegistry
 from jarvis.work_checks import CheckRefused
 from jarvis.work_finish import Answer, Delivered, Finished, finish_run
-from jarvis.work_ledger import EventKind, RunSize, RunState, WorkRun
+from jarvis.work_ledger import EventKind, RunSize, RunState, WorkEvent, WorkRun
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 
 NOW = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
@@ -247,6 +247,37 @@ class RefusalTests(FinishCase):
         self.now = NOW + 25 * HOUR
         self.assert_ended("expired", self.finish())
 
+    def end(self, ending):
+        """Take a new run to NEEDS_INPUT in one of the ways a run can end there."""
+        if ending == "no contract":
+            self.ready(MANUAL, brief_hash=None)
+            return self.finish(approval=lambda *_: None)
+        self.ready(MANUAL)
+        if ending == "failed check":
+            self.checks.return_value = ran(1)
+        elif ending == "expired":
+            self.now = NOW + 25 * HOUR
+        return self.finish(answer=self.answer(rejected=(2,)) if ending == "rejected" else None)
+
+    def test_run_that_ended_stays_ended_after_a_restart(self):
+        restart, resume = RunState.INTERRUPTED, RunState.ACCEPTING
+        for ending in ("failed check", "rejected", "no contract", "expired"):
+            for way in ((restart,), (RunState.PAUSED, restart), (restart, resume), (resume,), (resume, restart)):
+                with self.subTest(ending=ending, way=way):
+                    self.setUp()
+                    self.assertIs(RunState.NEEDS_INPUT, self.end(ending).state)
+                    for step in way:
+                        self.now += HOUR
+                        if step is restart:
+                            self.assertEqual(["r"], self.core.recover_project_runs("next", now=self.now))
+                        else:
+                            self.core.advance_project_run("r", step, boot_id="new", at=self.now)
+                    self.checks.return_value = ran()
+                    for answer in (None, self.answer(accepted=(2,))):
+                        got = self.finish(answer=answer, approval=lambda *_: None)
+                        self.assert_refused("wrong_state", got, way[-1])
+                    self.assertEqual([], self.deliveries)
+
     def test_approval_check_without_a_verdict_moves_nothing(self):
         self.ready()
         for verdict in (True, False, 0, {}):
@@ -390,6 +421,48 @@ class DeliveryTests(FinishCase):
         self.outcome = None  # it said that nothing happened, so it may be tried again
         self.assertIs(RunState.DONE, self.finish().state)
         self.assertEqual(3, len(self.deliveries))
+
+    def test_answer_while_integrating_is_refused(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.setUp()
+                self.ready(MANUAL)
+                self.outcome = Refusal("full", "no space")
+                accept = self.answer(accepted=(2,))
+                self.assert_refused("not_delivered", self.finish(answer=accept), RunState.INTEGRATING)
+                if restarted:
+                    self.interrupt()
+                self.outcome = None
+                state = self.state()
+                for told in (self.answer(rejected=(2,)), self.answer(commit="0" * 40), self.answer(), accept):
+                    self.assert_refused("already_accepted", self.finish(answer=told), state)
+                self.assertEqual(1, len(self.deliveries))
+                self.assertIs(RunState.DONE, self.finish().state)
+                self.assertEqual(2, len(self.deliveries))
+
+    def test_event_before_the_not_delivered_mark_does_not_keep_the_claim(self):
+        for taken, code in ((1, "not_delivered"), (4, "not_delivered"), (5, "unavailable")):
+            with self.subTest(taken=taken):
+                self.setUp()
+                self.ready(to=RunState.INTEGRATING)
+                self.outcome = Refusal("full", "no space")
+                real = self.memory.append_work_event
+                left = [None] * taken
+
+                def append(event, **given):
+                    if left and "not_delivered" in event.payload_json:
+                        left.pop()
+                        real(WorkEvent("r", event.seq, EventKind.PROGRESS, event.at, None, "{}"))
+                    return real(event, **given)
+                with mock.patch.object(self.memory, "append_work_event", side_effect=append):
+                    self.assert_refused(code, self.finish(), RunState.INTEGRATING)
+                self.assertEqual([], left)
+                self.outcome = None
+                got = self.finish()
+                if code == "not_delivered":
+                    self.assertIs(RunState.DONE, got.state)
+                else:  # the claim stays, so nothing is delivered a second time
+                    self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
 
     def test_delivery_that_raises_is_never_repeated(self):
         self.ready()
