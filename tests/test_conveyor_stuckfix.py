@@ -105,7 +105,8 @@ class StackOrderRebaseTests(rg.TestRebaseGate):
         self.assertNotIn("SRCRBRB", self.backlog_ids())
         self.assertEqual([e["id"] for e in self.kinds("rebase_queued")], ["SRCRB"])
         self.assertEqual(len(self.kinds("rebase_bounce")), 1)
-        self.assertTrue(any("SRC is stale again" in p for p in self.pending()))
+        self.assertTrue(any("SRC is stale again" in p for p in self.orch()))
+        self.assertFalse(any("SRC is stale again" in p for p in self.pending()))  # PAGESPLIT1: never the phone
         self.assertEqual(self.git.pushes(), [])
 
     def test_stack_order_rebase_failure_stays_todays_refusal(self):

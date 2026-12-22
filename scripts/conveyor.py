@@ -277,6 +277,8 @@ CI_PAGE_S = 7200  # a CI wait unresolved this long pages once
 CI_STACK_S = 86400  # ponytail: stacking checks look at pending/success handoff lanes this young only (failed: until acked)
 API_HOST = "api.anthropic.com"  # the network probe: a TCP connect to 443, nothing is sent
 PAGE_GAP_S = 600
+ORCH_INBOX_LINES, ORCH_LINE_MAX = 500, 1000  # PAGESPLIT1: orch_inbox.jsonl keeps its last 500 lines
+ORCH_INBOX_MAX_BYTES = 4 * 1024 * 1024  # CK09: only this tail of the inbox is read (500 x 1000 chars fits)
 ATTENTION_PAGE_S = 1800  # an attention item unacked this long pages Salih (orchestrator did not react)
 DRY_ID = "backlog-dry"  # attention id (and ack file) of the "backlog ran dry" episode
 BACKLOG_BAD_ID = "backlog-invalid"  # attention id of invalid backlog entries (one per error text)
@@ -334,8 +336,10 @@ INTSEQ_FIELDS = ("id", "picks", "files", "key", "protected", "patch_ids", "age_s
 INTSEQ_MAX_CANDIDATES = 24
 INTSEQ_SNAPSHOT_MAX_BYTES = 32 * 1024  # integration lanes (INT7, int-x): one at a time
 API_SWITCH_MAX = 64 * 1024  # APIPAR1 (CK09): api_lane.json is a few lines; anything bigger is refused
+API_ONLY_PAUSE = "paused (API lane only)"  # APIPAUSE1: status.json band line while run_while_paused applies
 TRAIN_RE = re.compile(r"(?i)^INT-TRAIN\d+$")  # TRAIN1: a train INT (several ready chain slices in one)
 TRAIN_MAX = 6  # TRAIN1: slices per train (architecture v2.3 11.2)
+TRAIN_GATHER_N, TRAIN_GATHER_S = 3, 1200  # TRAINBATCH1: a short train waits <= 20 min for one on its way
 # TRAINGUARD1A: static guards that scan all of jarvis/; every train runs them locally whatever its members touch
 # (INT-TRAIN397 added an unpinned offset writer that only the writers guard sees). A constant: no member
 # entry can add to or drop from it. TRAINGUARD1A-FIX1: names come from guard_tests.GUARDS, the one table
@@ -841,6 +845,9 @@ Report build/reports/{ID}.md (C7) with "PARENT: {PARENT}".
 REBASE_READ_MAX = 256 * 1024  # the prompt/report a Run line is read from: other processes' output
 REBASE_LOG_N = 5  # main commits named per stale verdict (git log -n)
 REBASE_MOD_RE = re.compile(r"\btests(?:\.[A-Za-z_][A-Za-z0-9_]*)+")
+# STACKAUTO1: before an RB lane, a model-free replay of the picks onto origin/main in a temporary worktree
+REBASE_AUTO_TEST_S = 600  # its Run-line modules (test_parallel's flat no-record unit timeout)
+REBASE_AUTO_SKIP_RE = re.compile(r"(?i)^(int|clrev|cdx)(?![a-z])")  # review/integration rows never replay
 REBASE_TPL = """@jarvis lane={ID} model={MODEL} effort={EFFORT} base={OM}
 LANE RULES: build/conveyor/notes/LANE_RULES.md (CORE + FIX). SMALL (<= 35 tool calls).
 {CHAIN}{TIER}. REBASE of {SRC}: origin/main moved under it. BASE AT the base on line 1; after EnterWorktree: git switch -c {BRANCH} <that base>; git log -1 must equal it.
@@ -1731,11 +1738,11 @@ def _tekinc_path(p):
 
 
 def tekinc_scope(s, files):
-    """TEKINC1: a T1 product slice whose every granted and changed file is in the trial; FIX, -PS and redo
-    slices, stacks and any other chain keep today's double review."""
+    """TEKINC1/TEKINC2: a T1 or T2 product slice whose every granted and changed file is in the trial; FIX, -PS
+    and redo slices, stacks, T3/untiered slices and any other chain keep today's double review."""
     try:
         paths = [*s.get("files", []), *files]
-        return (s.get("tier") == "T1" and s.get("chain") == ["CLREV", "CDX", "INT"] and not s.get("stack")
+        return (s.get("tier") in ("T1", "T2") and s.get("chain") == ["CLREV", "CDX", "INT"] and not s.get("stack")
                 and isinstance(s.get("id"), str) and not TEKINC_FIX_RE.search(s["id"])
                 and not CHAIN_SUFFIX_RE.search(s["id"]) and bool(paths)
                 and all(isinstance(p, str) and not any(protected_path(q) or codex_veto(q) or a18_refused(q)
@@ -2468,10 +2475,53 @@ class Conveyor:
         ok = self.write_atomic(self.pager_file, json.dumps(p, ensure_ascii=False))
         self.pager_unsaved = None if ok else p
 
-    def page(self, text):
+    def page(self, text, to="salih"):
+        """PAGESPLIT1: to="orch" -> one line in orch_inbox.jsonl, never the phone; any other `to`
+        (unknown included) is today's phone path: fail toward telling Salih, never silence."""
+        if to == "orch":
+            return self.orch_note(text)
         p = self.load_pager()
         p.setdefault("pending", []).append(text)
         self.save_pager(p)
+
+    def orch_note(self, text):
+        """PAGESPLIT1: append {"ts","text"} to orch_inbox.jsonl (tmp + replace), the line <= ORCH_LINE_MAX
+        chars, the file kept to its last ORCH_INBOX_LINES lines. CK09: the read is a capped byte tail,
+        decoded with replace; a line that is not a JSON object is dropped. PAGESPLIT1FIX: lines split on
+        "\\r?\\n" only (U+2028/U+2029/\\x85 stay raw inside a line), a lone surrogate becomes "?", and a failed
+        write (any OSError) logs orch_inbox_fail - never raises. PAGESPLIT1FIX2: only FileNotFoundError is
+        "no inbox"; any other read OSError skips the rewrite and logs orch_inbox_fail."""
+        t = str(text).encode("utf-8", "replace").decode("utf-8")  # a lone surrogate cannot be written
+        line = ""
+        while True:
+            line = json.dumps({"ts": iso(self.now()), "text": t}, ensure_ascii=False)
+            if len(line) <= ORCH_LINE_MAX:
+                break
+            t = t[:max(0, len(t) - max(len(line) - ORCH_LINE_MAX, 16))]
+        f, keep = self.base / "orch_inbox.jsonl", []
+        try:
+            with open(f, "rb") as fh:
+                fh.seek(max(0, fh.seek(0, os.SEEK_END) - ORCH_INBOX_MAX_BYTES))
+                raw = fh.read(ORCH_INBOX_MAX_BYTES)
+            for ln in re.split(r"\r?\n", raw.decode("utf-8", "replace")):  # text-mode write is CRLF; not splitlines()
+                try:
+                    d = json.loads(ln) if len(ln) <= ORCH_LINE_MAX else None
+                    if isinstance(d, dict) and set(d) == {"ts", "text"} and all(isinstance(v, str) for v in d.values()):
+                        keep.append(ln)
+                except (ValueError, RecursionError):  # RecursionError: a deeply nested hand-edited line
+                    pass  # a cut first line of the tail or a hand-edit: dropped
+        except FileNotFoundError:
+            pass  # no inbox yet
+        except OSError:  # PAGESPLIT1FIX2: an unread inbox is never rewritten (would drop the kept pages)
+            self.event("orch_inbox_fail", text=t[:200])
+            return
+        keep = keep[-(ORCH_INBOX_LINES - 1):] + [line]
+        try:
+            ok = self.write_atomic(f, "\n".join(keep) + "\n")
+        except OSError:  # write_atomic retries only PermissionError
+            ok = False
+        if not ok:
+            self.event("orch_inbox_fail", text=t[:200])
 
     def flush_pages(self):
         """Send pending pages as one push, at most one push per PAGE_GAP_S."""
@@ -3345,7 +3395,8 @@ class Conveyor:
         try:
             with open(self.base / "api_lane.json", "rb") as f:
                 raw = f.read(API_SWITCH_MAX + 1)
-            sw = json.loads(raw.decode("utf-8")) if len(raw) <= API_SWITCH_MAX else None
+            sw = (json.loads(raw.decode("utf-8"), object_pairs_hook=_tekinc_pairs)  # APIPAUSE1FIX F1: no last-wins key
+                  if len(raw) <= API_SWITCH_MAX else None)
         except (OSError, ValueError, RecursionError):  # ValueError: UnicodeDecodeError/JSONDecodeError; RecursionError: a nesting bomb
             sw = None
         return sw if type(sw) is dict else None
@@ -3541,6 +3592,8 @@ class Conveyor:
         sw = self.api_switch()
         if sw is None or sw.get("enabled") is not True:
             return False
+        if (self.base / "PAUSE").exists() and sw.get("run_while_paused") is not True:
+            return False  # APIPAUSE1FIX F2: this read decides; a switch turned off since api_only_pause() wins
         live = {n for n in self.running(lanes) if lanes[n].get("worker") == "api"} | set(self.api_proc)
         if len(live) >= api_lane_policy.max_lanes(sw.get("max_lanes")):
             return False  # APIPAR1: at most max_lanes overflow lanes (absent or bad -> 1)
@@ -4371,7 +4424,7 @@ class Conveyor:
             return True
         ln.update(finished=True, status="STUCK", finished_ts=now)
         self.event("finish", lane=name, id=ln["id"], status="STUCK", reason="idle, no report after a nudge")
-        self.page(f"{name}: {IDLE_NO_REPORT_S // 60} dk boşta, rapor yok (dürtüldü): STUCK")
+        self.page(f"{name}: {IDLE_NO_REPORT_S // 60} dk boşta, rapor yok (dürtüldü): STUCK", to="orch")
         self.read_report(name, ln, None)
         return True
 
@@ -5053,7 +5106,7 @@ class Conveyor:
             if self.now() - held <= PRUNE_TIMEOUT_S:
                 return  # alive and not killed: still held
             self.event("uv_prune_failed", reason="held", pid=pid, image=image)
-            self.page("uv cache prune durmadı (pid %d); dispatch 30 dk ek beklemeden sonra serbest" % pid)
+            self.page("uv cache prune durmadı (pid %d); dispatch 30 dk ek beklemeden sonra serbest" % pid, to="orch")
             return self.uv_prune_done()
         if proc is not None:  # the open handle pins the pid: only a known non-uv image is spared
             image = self.pid_image(pid)
@@ -5232,13 +5285,28 @@ class Conveyor:
         """PAUSE flag, usage guard, low disk, low memory or Claude Code version, an API outage
         hold, or within MEM_RELEASE_S of a memory hold a start in the last MEM_GAP_S: nothing
         new starts."""
+        return (self.base / "PAUSE").exists() or self.other_hold()
+
+    def other_hold(self):
+        """APIPAUSE1: every hold() reason except the PAUSE file."""
         # ponytail: the one-per-10-min throttle runs for MEM_RELEASE_S after a release, not adaptive
         throttled = self.mem_released is not None and self.now() - self.mem_released < MEM_RELEASE_S \
             and self.now() - self.last_start < MEM_GAP_S
-        return (self.base / "PAUSE").exists() or self.disk_hold() or self.usage_hold \
+        return self.disk_hold() or self.usage_hold \
             or self.mem_hold or throttled or bool(self.pager_flag("outage")) or bool(self.pager_flag("auth")) \
             or self.cc_hold() or conveyor_api.cut_set() \
             or bool(self.pager_flag("uv_prune_run"))  # uv prune: nothing starts while it runs
+
+    def api_only_pause(self):
+        """APIPAUSE1 (Salih, 19 Dec): api_lane.json "run_while_paused" exactly true and PAUSE the ONLY
+        hold -> the api lane may still start; claude lanes, chains, N6 claims, pushes and key1 stay
+        paused. Absent / not exactly true, or any other hold (breaker, lease claim mode, n6 lease held too): PAUSE
+        as before."""
+        if not (self.base / "PAUSE").exists() or self.breaker or self.lease_hold or self.pager_flag("n6_lease_held"):
+            return False
+        sw = self.api_switch()  # byte-capped, strict UTF-8 JSON
+        return (sw is not None and sw.get("enabled") is True  # APIPAUSE1FIX F5: the pair api_launch requires
+                and sw.get("run_while_paused") is True and not self.other_hold())
 
     def cc_version(self):
         """Installed Claude Code version ("2.1.123") or None when unreadable (rc, timeout, text)."""
@@ -5564,6 +5632,7 @@ class Conveyor:
 
     def dispatch(self, lanes, agents):
         self.claim_paced = False  # N6LEASEFAIR1: set below only for this pass's N6 pace wait
+        self.claim_seen = None  # N6LEASEFAIR2: (epoch, slice_id) of the claim n6_take saw waiting this pass
         if not self.owner():  # LEASEGATE1FIX F2: not a start failure; no inbox_stuck, no N6 refusal
             self.event("dispatch_pass_not_owner")
             return
@@ -5586,6 +5655,10 @@ class Conveyor:
         self.n6_skipped = getattr(self, "n6_skipped", set()) & live
         if self.hold():
             self.pace_note(None)  # PACERAMP1FIX F4: a hold is not a pace wait; no stale reason
+            if self.api_only_pause():  # APIPAUSE1: only the api lane; no N6 claim, inbox or claude lane
+                slices, _ = self.load_backlog()
+                busy = self.busy_names(lanes, agents)
+                self.api_launch(lanes, slices, self.pick_slice(slices, lanes, busy)[1], busy)
             return
         busy = self.busy_names(lanes, agents)
         self.n6_wait = None  # PACERAMP1FIX2: set by n6_take when N6's claim waits on pace_gate
@@ -5728,10 +5801,11 @@ class Conveyor:
         self.lease_live = reason is None
         self.lease_set(reason)
 
-    def lease_holder(self, now):
+    def lease_holder(self, now, seen=None):
         """N6LEASECONV1FIX: who holds the live lease. Our own pre-restart lease ->
         "lease_self_wait" (F3); N6 LIMITED's slice lease matching claim.json's epoch and
-        slice_id -> LEASE_CLAIM (answer that claim only, F1b); anything else "lease_held"."""
+        slice_id -> LEASE_CLAIM (answer that claim only, F1b); anything else "lease_held".
+        N6LEASEFAIR2: seen = (epoch, slice_id): LEASE_CLAIM only while the lease is still that claim."""
         try:
             n6 = self.root / "build" / "n6"
             cur = json.loads((n6 / "lease.json").read_text(encoding="utf-8"))
@@ -5741,7 +5815,8 @@ class Conveyor:
                 return "lease_self_wait"
             claim = json.loads((n6 / "claim.json").read_text(encoding="utf-8"))
             if (cur["owner"] == N6_LIMITED_OWNER and claim["epoch"] == cur["epoch"]
-                    and claim["slice_id"] == cur["slice_id"]):
+                    and claim["slice_id"] == cur["slice_id"]
+                    and (seen is None or (type(cur["epoch"]) is int and (cur["epoch"], cur["slice_id"]) == seen))):
                 return LEASE_CLAIM
         except Exception:
             pass
@@ -5828,7 +5903,8 @@ class Conveyor:
         N6LEASECONV1: the manager-lease fence runs first, before the OS lock is held;
         FIX F1b: answering N6's own live claim needs N6's lease, not ours (n6_take checks it).
         N6LEASEFAIR1: paced = our own start while N6's claim waits on pace; N6 still holds the
-        lease, so it is re-read under the OS lock and must still be that claim's (epoch/slice)."""
+        lease, so it is re-read under the OS lock and must still be that claim's (epoch/slice).
+        N6LEASEFAIR2: and still the claim n6_take saw this pass (claim_seen); a swapped claim -> False."""
         under_claim = self.lease_hold == LEASE_CLAIM and (answer or paced)
         if not under_claim and not self.lease_fence():
             yield False
@@ -5850,7 +5926,8 @@ class Conveyor:
                 yield False
                 return
             try:
-                yield not recheck or self.lease_holder(self.now()) == LEASE_CLAIM
+                yield not recheck or (getattr(self, "claim_seen", None) is not None and self.lease_holder(
+                    self.now(), seen=self.claim_seen) == LEASE_CLAIM)
             finally:
                 with contextlib.suppress(OSError):
                     real_instance_lock(fd, unlock=True)
@@ -5967,7 +6044,8 @@ class Conveyor:
             wait = self.pace_gate(lanes, s["model"])
             if wait:
                 self.n6_wait = f"{wait}; N6 claim {sid} waiting"  # P3: dispatch shows it as this pass's reason
-                self.claim_files = set(s.get("files", []))  # N6LEASEFAIR1: kept free for the claim
+                self.claim_files = list(s.get("files", []))  # N6LEASEFAIR1: kept free for the claim
+                self.claim_seen = (epoch, sid)  # N6LEASEFAIR2: n6_claim(paced) re-checks this claim under the lock
                 self.n6_keep = keep  # P1: the claim keeps its turn instead of expiring
                 return False
             # N6PACEFAIR1 (P2): after an N6 start, the next free start is the conveyor backlog's if it
@@ -6178,7 +6256,7 @@ class Conveyor:
                     view[sid] = "n6_refused"  # T2/INT stay with the conveyor: never started, paged once
                     if not self.pager_flag(f"n6_refused:{sid}"):
                         self.pager_flag(f"n6_refused:{sid}", self.now())
-                        self.page(f"N6: {sid} is n6-marked but {s.get('tier')}/INT: refused, not started")
+                        self.page(f"N6: {sid} is n6-marked but {s.get('tier')}/INT: refused, not started", to="orch")
             else:
                 view[sid] = "ready"
                 if sid not in skip and not self.api_reserved(s):  # APIFIRST1: api_first waits for the API lane
@@ -6335,7 +6413,8 @@ class Conveyor:
                 gate_why = gate_why or wait
                 capped.add(name)
                 continue
-            if getattr(self, "claim_paced", False) and set(s.get("files", [])) & self.claim_files:
+            # N6LEASEFAIR2: slice_hold's case-insensitive glob-prefix rule, not a literal intersection
+            if getattr(self, "claim_paced", False) and files_overlap(s.get("files", []), self.claim_files):
                 capped.add(name)  # N6LEASEFAIR1: never take the waiting N6 claim's files from it
                 continue
             if worker not in ("codex", "jules"):  # APILANEMODEL1: a claude lane runs the header's model or nothing
@@ -6618,7 +6697,7 @@ class Conveyor:
                           if "preserved" in ln],
             "backlog": self.backlog_view,
             "breaker": "open" if self.breaker else "closed",
-            "band": self.band,
+            "band": self.band + [API_ONLY_PAUSE] * self.api_only_pause(),  # APIPAUSE1: no new status key
             "attention": [{"id": i, "reason": why, "since": iso(since)} for i, why, since in items],
         }
         ok = self.write_atomic(self.base / "status.json", json.dumps(status, indent=2, ensure_ascii=False))
@@ -6646,7 +6725,7 @@ class Conveyor:
         n = 0 if ok else (self.pager_flag("crashes") or 0) + 1
         self.pager_flag("crashes", n)
         if n == CRASH_PAGE:
-            self.page(f"Konveyor: {n} geçiş üst üste hata verdi ({self.last_error})")
+            self.page(f"Konveyor: {n} geçiş üst üste hata verdi ({self.last_error})", to="orch")
 
     def usage_ledger(self, force=False):
         """The usage ledger (read-only transcript parse into build/ledger/usage.json:
@@ -7046,6 +7125,12 @@ class Conveyor:
         last = ap.get("last_auto")
         self.band = (["breaker: open"] if self.breaker else []) + \
             ([f"auto-approved {last[0][:7]}"] if last and self.now() - last[1] < AUTO_LINE_S else [])
+        g = ap.get("train_gather")  # TRAINBATCH1: set by chain_train only while P1 holds
+        if (isinstance(g, dict) and isinstance(g.get("keys"), list) and isinstance(g.get("until"), (int, float))
+                and abs(g["until"]) < 1e18  # TRAINBATCH1FIX: a huge int overflows the float subtraction
+                and 0 < g["until"] - self.now() <= TRAIN_GATHER_S):  # bounded before localtime (NaN/inf fail)
+            self.band.append(f"tren toplanıyor: {len(g['keys'])} iş, en geç "
+                             f"{time.strftime('%H:%M', time.localtime(g['until']))}")
         pending, self.chain_pending = self.chain_pending, []
         try:
             saved = self.write_atomic(self.auto_file, json.dumps(ap, indent=2))
@@ -7168,15 +7253,85 @@ class Conveyor:
         rc, out = self.cmd([*GIT_PIN, "log", "--format=%H", "-n", str(REBASE_LOG_N), f"{parts[1]}..{om}", "--", *paths])
         return [x for x in out.split()[:REBASE_LOG_N] if SHA_RE.fullmatch(x)] if rc == 0 else []
 
-    def rebase_member(self, m, om, since, run, lanes, ap):
+    def rebase_auto(self, m, om, mods, ap):
+        """STACKAUTO1: replay a stale member's picks onto origin/main in a temporary detached worktree,
+        model-free. Every pick applies, each replayed commit keeps its pick's patch-id (train_patch_id, the
+        one the train manifest records) and the Run line's modules pass there under REBASE_AUTO_TEST_S ->
+        the replayed commits replace m["picks"] (key, sha and reviews stay), "rebase_auto", True. Anything
+        else -> "rebase_auto_skipped" with the reason, False (today's path). One try per key per main sha;
+        never an INT/CLREV/CDX row; the worktree it added is always removed; never pushes. Never raises."""
+        src, key, picks = str(m.get("src")), str(m.get("key")), m.get("picks")
+        tried = ap.get("rebase_auto")
+        if not isinstance(tried, dict):
+            tried = ap["rebase_auto"] = {}
+        why, new, summary, wt, added = None, [], "", None, False
+        if REBASE_AUTO_SKIP_RE.match(src) or not LANE_RE.fullmatch(src):
+            why = "not a source row"
+        elif not mods:
+            why = "no Run line"
+        elif not (isinstance(om, str) and SHA_RE.fullmatch(om) and isinstance(picks, list) and picks
+                  and all(isinstance(p, str) and SHA_RE.fullmatch(p) for p in picks)):
+            why = "bad sha"
+        elif tried.get(key) == om:
+            why = "already tried on this main"
+        else:
+            tried[key] = om  # before the try: a crash mid-replay does not loop on the same main
+            wt = self.root / ".claude" / "worktrees" / f"{src}-auto"
+            try:
+                rc, out = self.cmd([*GIT_PIN, "worktree", "add", "--detach", str(wt), om])
+                added = rc == 0
+                if not added:
+                    why = f"worktree add rc={rc}"
+                if not why:
+                    rc, out = self.cmd([*GIT_PIN, "-C", str(wt), "cherry-pick", *picks])
+                    if rc != 0:
+                        why = f"cherry-pick conflict rc={rc}"
+                if not why:
+                    rc, out = self.cmd([*GIT_PIN, "-C", str(wt), "rev-list", "--reverse", f"{om}..HEAD"])
+                    new = out.split() if rc == 0 else []
+                    if len(new) != len(picks) or not all(SHA_RE.fullmatch(x) for x in new):
+                        why = f"replayed range unreadable rc={rc}"
+                if not why and [self.train_patch_id([p]) for p in picks] != [self.train_patch_id([x]) for x in new]:
+                    why = "patch-id changed"
+                if not why:
+                    rc, out = self.cmd([sys.executable, str(wt / "scripts" / "test_parallel.py"),
+                                        *(p[:-3].replace("/", ".") for p in mods)], timeout=REBASE_AUTO_TEST_S)
+                    summary = next((x.strip() for x in reversed(str(out).splitlines())
+                                    if TEST_SUMMARY_RE.search(x)), "")[:200]
+                    if rc != 0:
+                        why = f"tests red rc={rc}"
+                if not why:  # the replayed commits stay reachable after the detached worktree goes
+                    # shortcut: rebase-auto/* branches are never deleted, prune them once the train lands
+                    rc, out = self.cmd(["git", "branch", f"rebase-auto/{src}-{om[:12]}", new[-1]])
+                    if rc != 0:
+                        why = f"git branch rc={rc}"
+            except Exception as e:  # a timeout, git or disk error: today's path
+                why = f"{type(e).__name__}: {e}"
+            finally:
+                if added:
+                    try:
+                        rc, out = self.cmd(["git", "worktree", "remove", "--force", str(wt)])  # ours, at main
+                    except Exception as e:
+                        rc, out = 1, f"{type(e).__name__}: {e}"
+                    if rc != 0:
+                        self.page(f"rebase auto: temporary worktree {wt.name} not removed: {str(out)[:120]}")
+        if why:
+            self.event("rebase_auto_skipped", src=src, key=key, sha=m.get("sha"), main=om, why=str(why)[:300])
+            return False
+        old, m["picks"] = list(picks), new
+        self.event("rebase_auto", src=src, key=key, sha=m.get("sha"), main=om, old=old, new=new, tests=summary)
+        return True
+
+    def rebase_member(self, m, om, since, run, lanes, ap, mods=None):
         """REBASEGATE1: queue ONE "<SRC>RB" lane for a stale ready member (same tier and model, its picks
         replayed onto origin/main as one commit, its Run line rerun); a second stale bounce of the same
-        member pages the orchestrator instead. Returns the event kind. Never raises."""
+        member pages the orchestrator instead. STACKAUTO1: with `mods` (a train member) a clean model-free
+        replay (rebase_auto) comes first and returns "rebase_auto". Returns the event kind. Never raises."""
         src, recs = str(m.get("src")), ap.setdefault("rebase", {})
         root = next((k for k, r in recs.items() if isinstance(r, dict) and r.get("id") == src), src)
         if root in recs:
             self.event("rebase_bounce", src=src, root=root, sha=m.get("sha"), main=om, since=since)
-            self.page(f"rebase: {src} is stale again after {recs[root].get('id')}; no third lane, orchestrator")
+            self.page(f"rebase: {src} is stale again after {recs[root].get('id')}; no third lane, orchestrator", to="orch")
             return "rebase_bounce"
         nid, slices = f"{root}RB", self.load_backlog()[0]
         s = next((x for x in slices if isinstance(x, dict) and x.get("id") == src), None)
@@ -7184,6 +7339,8 @@ class Conveyor:
         if nid in lanes or any(isinstance(x, dict) and x.get("id") == nid for x in slices) or (self.root / prompt).exists():
             recs[root] = {"id": nid, "key": m.get("key"), "at": self.now()}  # queued by a pass whose save failed
             return "rebase_exists"
+        if mods is not None and self.rebase_auto(m, om, mods, ap):
+            return "rebase_auto"
         why = None
         if not s or not run:
             why = "no source slice" if not s else "no Run line"
@@ -7221,7 +7378,7 @@ class Conveyor:
                     why = "write failed"
         if why:  # fail closed: the stale member still stays off the train; the orchestrator decides
             self.event("rebase_refused", src=src, sha=m.get("sha"), main=om, why=str(why)[:300])
-            self.page(f"rebase: {src} is stale but no {nid} lane: {str(why)[:120]}")
+            self.page(f"rebase: {src} is stale but no {nid} lane: {str(why)[:120]}", to="orch")
             return "rebase_refused"
         recs[root] = {"id": nid, "key": m.get("key"), "at": self.now()}
         self.event("rebase_queued", src=src, id=nid, sha=m.get("sha"), main=om, since=since,
@@ -7239,6 +7396,7 @@ class Conveyor:
                                                    and isinstance(m.get("picks"), list) for m in ready)
                 or not isinstance(open_, (dict, type(None))) or not isinstance(failed, list)):
             raise ValueError("malformed train state in autopilot.json")
+        gather = ap.pop("train_gather", None)  # TRAINBATCH1: put back below only while P1 still holds
         boarded = (open_ or {}).get("members") or []
         for m in [m for m in ready if isinstance(m, dict) and isinstance(m.get("pins"), list)
                   and m.get("key") not in boarded and not self.pins_ok(m["pins"])]:
@@ -7262,9 +7420,9 @@ class Conveyor:
             st = ln.get("status") if ln and ln.get("finished") else None
             cand = (ln or {}).get("ci") or {}
             if cand.get("cand") and SHA_RE.fullmatch(str(cand.get("sha"))) and self.is_ancestor(cand["sha"], om):
-                ap["train_ready"] = [m for m in ready if m["key"] not in keys]
+                ap["train_ready"] = [m for m in ready if m.get("key") not in keys]
                 if not any(k in f.get("members", []) for f in failed for k in
-                           (m["key"] for m in ap["train_ready"])):
+                           (m.get("key") for m in ap["train_ready"])):
                     ap.pop("train_cap", None)  # the failed combination is drained: full trains again
                 kind = "TRAIN-LANDED"
                 for k in keys:  # TEKINC1: a sampled slice gets its second review only after its train landed
@@ -7273,6 +7431,7 @@ class Conveyor:
                         tr["tekinc"]["landed"] = om
             elif om != open_["start"]:
                 kind = "TRAIN-INVALID"  # CAS lost: rebuilt from the same ready set, nothing blamed
+                ap["train_rebuild"] = keys  # TRAINBATCH1: the rebuild never waits to gather
             elif st is None or st in ("GREEN", CI_PENDING):
                 return  # running, or waiting for key 1 / the push gate
             else:
@@ -7280,7 +7439,7 @@ class Conveyor:
                 ap["train_cap"] = max(1, len(keys) // 2)
                 kind = "TRAIN-RED"
                 if len(keys) == 1:  # isolated: parked for the orchestrator, never retried by the train
-                    ap["train_ready"] = [m for m in ready if m["key"] not in keys]
+                    ap["train_ready"] = [m for m in ready if m.get("key") not in keys]
                     kind = "TRAIN-PARKED"
             ap["train_open"] = None
             self.chain_pending.append(dict(src=",".join(k.split("@")[0] for k in keys), step=kind, id=tid,
@@ -7289,6 +7448,11 @@ class Conveyor:
         if any(INT_RE.match(n) and (not x.get("finished") or x.get("status") == CI_PENDING)
                for n, x in lanes.items()):
             return  # one INT at a time on main
+        bad = [m for m in ready if not (isinstance(m.get("key"), str) and m.get("tier") in ("T0", "T1", "T2")
+                                        and all(isinstance(p, str) for p in m["files"] + m["picks"]))]
+        if bad:  # TRAINBATCH1FIX2: a member no train can key, hash or tier leaves train_ready once, with an event
+            self.event("train_bad_member", keys=[repr(m.get("key"))[:80] for m in bad])
+            ready = [m for m in ready if not any(m is b for b in bad)]
         # TRAINHOLD1 (K237-1): the standing HOLD RULE pair; a held member waits in train_ready untouched
         # (not removed, rebased or blamed) instead of boarding a train key 1 can never open
         orig, hold = ready, [m for m in ready if m.get("held") is True
@@ -7305,14 +7469,16 @@ class Conveyor:
                                 f"build/reports/{m.get('src')}.md") if isinstance(p, str)]
             mods, run = self.run_modules(srcs)
             since = self.train_stale(m, om, mods)
-            if since:
-                self.rebase_member(m, om, since, run, lanes, ap)
-            else:
-                fresh.append(m)
+            if not since or self.rebase_member(m, om, since, run, lanes, ap, mods) == "rebase_auto":
+                fresh.append(m)  # STACKAUTO1: a clean auto replay boards on its replayed picks
         ready = fresh
         ap["train_ready"] = [m for m in orig if any(m is x for x in hold + fresh)]
+        def ready_at(m):  # TRAINBATCH1FIX: a persisted at that is no finite number (str, list, bool, NaN, inf, huge) = 0, open now
+            v = m.get("at")
+            return v if type(v) in (int, float) and abs(v) < 1e18 else 0
+
         picked, used = [], set()
-        for m in sorted(ready, key=lambda m: m.get("at") or 0):
+        for m in sorted(ready, key=ready_at):
             if len(picked) >= min(TRAIN_MAX, int(ap.get("train_cap") or TRAIN_MAX)):
                 break
             if used.isdisjoint(m["files"]):  # T3: a slice that would overlap waits for the next train
@@ -7320,8 +7486,29 @@ class Conveyor:
                 used.update(m["files"])
         if not picked:
             return
-        n = 1 + len(ap.get("train_failed", [])) + sum(1 for x in ap.get("chain_slices", [])
-                                                      if TRAIN_RE.match(str(x.get("id", ""))))
+        # TRAINBATCH1: fewer than TRAIN_GATHER_N, the oldest ready < TRAIN_GATHER_S ago and a chain slice
+        # still on its way (its CODE/CLREV/CDX lane running, or a ready member kept out by file overlap): wait
+        cs = ap.get("chain_slices")  # TRAINBATCH1FIX2: type-tolerant like chain_int_ids (only str ids, dict lanes)
+        cs = cs if isinstance(cs, list) else []
+        chained = {i for i, s in slices.items() if isinstance(i, str) and s.get("chain")} | {
+            x["id"] for x in cs if isinstance(x, dict) and isinstance(x.get("id"), str)}  # a running INT returned above
+        coming = len(ready) > len(picked) or any(n in chained and isinstance(x, dict) and not x.get("finished")
+                                                 for n, x in lanes.items())
+        oldest = min(ready_at(m) for m in picked)
+        until = oldest + TRAIN_GATHER_S
+        keys = [m["key"] for m in picked]
+        rebuild = ap.get("train_rebuild")
+        rebuild = {k for k in rebuild if isinstance(k, str)} if isinstance(rebuild, list) else set()
+        if (len(picked) < TRAIN_GATHER_N and coming and oldest  # a hostile at (0 fallback) never waits
+                and 0 < until - self.now() <= TRAIN_GATHER_S  # a future/NaN at: no wait
+                and not ap.get("train_cap") and not set(keys) & rebuild):
+            if (gather if isinstance(gather, dict) else {}).get("keys") != keys:  # TRAINBATCH1FIX: a non-dict state
+                self.event("train_gather", keys=keys, left=int(until - self.now()))
+            ap["train_gather"] = {"keys": keys, "until": until}
+            return
+        ap.pop("train_rebuild", None)
+        n = 1 + len(ap.get("train_failed", [])) + sum(1 for x in cs if isinstance(x, dict)
+                                                      and TRAIN_RE.match(str(x.get("id", ""))))
         while any(f"INT-TRAIN{n}".upper() in {str(x).upper() for x in c} for c in (lanes, ids, chain_int_ids(ap))) or (
                 self.root / "build/conveyor/prompts" / f"INT-TRAIN{n}.md").exists() or (
                 self.base / "trains" / f"INT-TRAIN{n}.json").exists():
@@ -7372,7 +7559,7 @@ class Conveyor:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if not (self.write_atomic(mf, json.dumps(manifest, indent=2)) and self.write_atomic(dest, text)):
             raise OSError(f"{tid} manifest or prompt not written")
-        ap["chain_slices"] = ap.get("chain_slices", []) + [new]
+        ap["chain_slices"] = cs + [new]
         ap["train_open"] = {"id": tid, "start": om, "members": [m["key"] for m in picked],
                             "manifest": f"build/conveyor/trains/{tid}.json"}
         self.chain_pending.append(dict(src=",".join(m["src"] for m in picked), step="TRAIN", id=tid, sha=om))
@@ -7790,12 +7977,14 @@ class Conveyor:
         if tk:  # TEKINC1: a sample keeps its finished steps and records its second review
             record = dict(rec, tekinc=dict(tk, second=nid)) if post else dict(record, tekinc=tk)
         event = dict(src=src, step=step, id=nid, sha=sha)
+        t2 = "" if s.get("tier") == "T1" else f" ({s.get('tier')})"  # TEKINC2: a T2 trial slice names its tier
         if tk:
-            event["tekinc"] = f"TEKINC1 sample: second review {step} after the train" if post else tk["reviewer"]
+            event["tekinc"] = (f"TEKINC1 sample: second review {step} after the train" if post
+                               else tk["reviewer"]) + t2
         if polish:  # U1RULE2B: the event names the tier whose MINOR/NIT lines went to POLISH.md
             event["polish"] = f"{s['tier']}: {len(polish)} MINOR/NIT line(s) to build/orch/POLISH.md"
         if step == "INT" and tk:
-            record["g3"] = event["g3"] = f"low-risk exception: single {tk['reviewer']} review (TEKINC1 trial)"
+            record["g3"] = event["g3"] = f"low-risk exception: single {tk['reviewer']} review (TEKINC1 trial){t2}"
         elif step == "INT" and "CDX" not in s["chain"]:  # non-T2 only (validate_slice)
             record["g3"] = event["g3"] = ("low-risk exception: separate-session review" if "CLREV" in s["chain"]
                                           else "low-risk exception: no review")
@@ -7972,7 +8161,7 @@ class Conveyor:
         except (OSError, ValueError, TypeError):
             pass
         try:
-            self.page(f"series parked: {series}")
+            self.page(f"series parked: {series}", to="orch")
         except (OSError, ValueError, TypeError, AttributeError):  # AttributeError: a non-object pager file
             pass
 
@@ -8482,7 +8671,10 @@ class Conveyor:
         except OSError as e:
             return self.ci_slow(name, ln, f"report append: {e}", error=True)
         ci.update(state="success" if state == "success" else "failed", url=url, conclusion=state)
-        self.event("ci_result", lane=name, sha=ci["sha"], result=state, url=url)
+        # N6P4CHECKS1: success = ci_runs saw every required workflow completed success on this sha, so those
+        # names are known (no extra gh call); a red row records none and stays as before
+        self.event("ci_result", lane=name, sha=ci["sha"], result=state, url=url,
+                   **({"check_names": list(REQUIRED_WORKFLOWS)} if state == "success" else {}))
         if state == "success":
             self.train_verified_ci(name, url)
             return self.ci_done(name, ln, "GREEN", None)
@@ -8514,7 +8706,7 @@ class Conveyor:
             self.error(f"CI wait {name}: {why}", lane=name)
         if now - ci.get("since", now) >= CI_PAGE_S and "paged" not in ci:
             ci["paged"] = now
-            self.page(f"{name}: CI {CI_PAGE_S // 3600} saattir sonuçsuz ({why})")
+            self.page(f"{name}: CI {CI_PAGE_S // 3600} saattir sonuçsuz ({why})", to="orch")
 
     def is_ancestor(self, a, b):
         """`git merge-base --is-ancestor`; RuntimeError on any rc but 0/1 (fail closed)."""
@@ -9309,7 +9501,7 @@ class Conveyor:
         paged = self.pager_flag("cleanup_registry_paged")
         if not isinstance(paged, (int, float)) or self.now() - paged >= REGISTRY_PAGE_S:
             self.page("claude rm blocked by an unreadable session record or worktree dir; "
-                      "check ~/.claude/jobs/*/state.json")
+                      "check ~/.claude/jobs/*/state.json", to="orch")
             self.pager_flag("cleanup_registry_paged", self.now())
         return True
 

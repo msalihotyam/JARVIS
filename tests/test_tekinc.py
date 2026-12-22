@@ -79,7 +79,7 @@ class TestTekinc(tc.TestChain):
     def test_scope_refuses_other_tiers_chains_stacks_and_bad_input(self):
         s = {"id": "S", "tier": "T1", "files": ["jarvis/x.py"], "chain": list(FULL)}
         self.assertTrue(conveyor.tekinc_scope(s, ["jarvis/x.py"]))
-        for bad in ({"tier": "T2"}, {"chain": ["CLREV", "INT"]}, {"stack": "X"}, {"files": [7]},
+        for bad in ({"tier": "T3"}, {"tier": "T0"}, {"tier": None}, {"chain": ["CLREV", "INT"]}, {"stack": "X"}, {"files": [7]},
                     {"files": []}, {"id": None}, {"files": None}):
             with self.subTest(bad):
                 self.assertFalse(conveyor.tekinc_scope({**s, **bad}, [] if "files" in bad else ["jarvis/x.py"]))

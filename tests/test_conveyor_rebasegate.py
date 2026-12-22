@@ -72,6 +72,9 @@ class TestRebaseGate(tt.TestTrain):
     def pending(self):
         return self.c.load_pager().get("pending", [])
 
+    def orch(self):  # PAGESPLIT1: rebase pages are orchestrator-only (orch_inbox.jsonl), never the phone
+        return tc.orch_pages(self.base)
+
     def assert_queued(self, ap, src, rb):
         self.assertIn(rb, self.backlog_ids())
         self.assertNotIn(src, [m["src"] for m in ap["train_ready"]])
@@ -130,7 +133,8 @@ class TestRebaseGate(tt.TestTrain):
         self.assertEqual(ap["train_ready"], [])
         self.assertNotIn("ARBRB", self.backlog_ids())
         self.assertEqual([(e["src"], e["root"]) for e in self.kinds("rebase_bounce")], [("ARB", "A")])
-        self.assertTrue(any("ARB is stale again" in p for p in self.pending()))
+        self.assertTrue(any("ARB is stale again" in p for p in self.orch()))
+        self.assertFalse(any("ARB is stale again" in p for p in self.pending()))
         ap["train_ready"] = [self.mem("A", "4" * 40, ["scripts/a.py"], 3)]  # the source itself bounces again
         self.train(ap)
         self.assertEqual(len(self.kinds("rebase_bounce")), 2)
@@ -161,7 +165,8 @@ class TestRebaseGate(tt.TestTrain):
         self.assertEqual((ap["train_ready"], ap.get("train_open")), ([], None))
         self.assertNotIn("ARB", self.backlog_ids())
         self.assertEqual([e["why"] for e in self.kinds("rebase_refused")], ["no Run line"])
-        self.assertTrue(any("no ARB lane" in p for p in self.pending()))
+        self.assertTrue(any("no ARB lane" in p for p in self.orch()))
+        self.assertFalse(any("no ARB lane" in p for p in self.pending()))
 
     def test_run_line_file_hostile_bytes_never_raise(self):
         p = self.base / "prompts" / "H.md"
@@ -260,9 +265,172 @@ class TestRebaseGate(tt.TestTrain):
         self.assertEqual([p for p in touched if not Path(p).resolve().is_relative_to(root)], [])
 
 
+NEW = "9" * 40  # the replayed commit
+OLD = "1" * 40  # the member's reviewed pick
+
+
+class TestRebaseAuto(TestRebaseGate):
+    """STACKAUTO1: before an RB lane, a model-free replay of the picks onto origin/main in a temp worktree."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = str(self.c.root / ".claude" / "worktrees" / "A-auto")
+        self.pick_rc, self.test_rc, self.test_raise, self.new, self.diffs, self.calls = 0, 0, None, [NEW], {}, []
+        inner = self.c.cmd
+
+        def cmd(args, *x, **k):  # the replay's git and test runs; everything else as TestRebaseGate fakes it
+            a = list(args)
+            self.calls.append(a)
+            if "worktree" in a and ("add" in a or "remove" in a):
+                return 0, ""
+            if self.wt in a and "cherry-pick" in a:  # self.wt follows the source stale() set up
+                return self.pick_rc, "CONFLICT (content)" if self.pick_rc else ""
+            if self.wt in a and "rev-list" in a:
+                return 0, "".join(s + "\n" for s in self.new)
+            if "diff-tree" in a:
+                return 0, self.diffs.get(a[-1], "diff --git a/x b/x\n+x\n")
+            if a[0] == sys.executable:
+                self.test_timeout = k.get("timeout")
+                if self.test_raise:
+                    raise self.test_raise
+                return self.test_rc, "FAILED (failures=1)\n" if self.test_rc else "Ran 4 tests in 0.1s\n\nOK\n"
+            if a[:2] == ["git", "branch"]:
+                return 0, ""
+            return inner(args, *x, **k)
+        self.c.cmd = cmd
+
+    def stale(self, run=RUN, src="A"):
+        self.backlog(self.source(src, ["scripts/a.py"], run=run))
+        self.wt = str(self.c.root / ".claude" / "worktrees" / f"{src}-auto")
+        self.touched = {"scripts/a.py"}
+        return {"train_ready": [self.mem(src, OLD, ["scripts/a.py"], 1)]}
+
+    def assert_skipped(self, ap, why):
+        self.assert_queued(ap, "A", "ARB")
+        self.assertEqual([e["why"] for e in self.kinds("rebase_auto_skipped")], [why])
+        self.assertEqual(self.kinds("rebase_auto"), [])
+
+    def removes(self):
+        return [a for a in self.calls if "worktree" in a and "remove" in a]
+
+    def test_neg_conflict_falls_back_to_rb_lane(self):
+        self.pick_rc = 1
+        ap = self.train(self.stale())
+        self.assert_skipped(ap, "cherry-pick conflict rc=1")
+        self.assertFalse([a for a in self.calls if a[0] == sys.executable])  # no test run after a conflict
+
+    def test_neg_patch_id_change_falls_back(self):
+        self.diffs[NEW] = "diff --git a/x b/x\n+y\n"  # the replay changed the pick's content
+        ap = self.train(self.stale())
+        self.assert_skipped(ap, "patch-id changed")
+        self.assertFalse([a for a in self.calls if a[0] == sys.executable])
+
+    def test_neg_red_tests_fall_back(self):
+        self.test_rc = 1
+        ap = self.train(self.stale())
+        self.assert_skipped(ap, "tests red rc=1")
+        self.assertFalse([a for a in self.calls if a[:2] == ["git", "branch"]])
+        run = next(a for a in self.calls if a[0] == sys.executable)
+        self.assertEqual(run[1:], [str(Path(self.wt) / "scripts" / "test_parallel.py"),
+                                   "tests.test_mod_a", "tests.test_mod_b"])  # the Run line's modules, in the worktree
+        self.assertEqual(self.test_timeout, conveyor.REBASE_AUTO_TEST_S)
+
+    def test_replayed_member_gathers_then_boards_with_its_replayed_pick(self):
+        """CONVPACK1: STACKAUTO1 and TRAINBATCH1 in one chain_train: the replay runs once, the replayed
+        member keeps its new pick through the gather wait and boards with it when the window closes."""
+        inner = self.c.cmd
+
+        def cmd(args, *x, **k):  # the replayed pick sits on origin/main, so nothing landed after its parent
+            a = list(args)
+            if "--parents" in a and a[-1] == NEW:
+                return 0, f"{NEW} {ORIGIN}\n"
+            if "log" in a and any(str(p).startswith(ORIGIN + "..") for p in a):
+                return 0, ""
+            return inner(args, *x, **k)
+        self.c.cmd = cmd
+        ap = self.stale()
+        ap["train_ready"][0]["at"] = self.t
+        ap["chain_slices"] = [{"id": "CLREV-X"}]
+        lanes = {"CLREV-X": {"status": None}}  # a chain review still running: a train of one waits
+        self.c.chain_pending = []
+        for _ in range(2):  # the second pass must not replay it again
+            self.c.chain_train(dict(lanes), ap, set())
+            self.assertFalse(ap.get("train_open"))
+            self.assertEqual([(m["key"], m["picks"]) for m in ap["train_ready"]], [("A@" + OLD, [NEW])])
+        self.assertEqual([e["keys"] for e in self.kinds("train_gather")][:1], [["A@" + OLD]])
+        self.t += conveyor.TRAIN_GATHER_S + 1
+        self.c.chain_train(dict(lanes), ap, set())
+        self.assertEqual(ap["train_open"]["members"], ["A@" + OLD])
+        self.assertIn(NEW, (self.root / "build/conveyor/prompts" / f"{ap['train_open']['id']}.md").read_text("utf-8"))
+        self.assertEqual(len(self.kinds("rebase_auto")), 1)
+        self.assertEqual(self.kinds("rebase_auto_skipped"), [])
+
+    def test_neg_no_run_line_falls_back(self):
+        ap = self.train(self.stale(run="no run here"))
+        self.assertEqual((ap["train_ready"], ap.get("train_open")), ([], None))
+        self.assertEqual([e["why"] for e in self.kinds("rebase_refused")], ["no Run line"])
+        self.assertEqual([e["why"] for e in self.kinds("rebase_auto_skipped")], ["no Run line"])
+        self.assertFalse([a for a in self.calls if "worktree" in a])  # no worktree without a Run line
+
+    def test_neg_worktree_removed_on_every_path(self):
+        import subprocess
+        cases = (("pick_rc", 1), ("diffs", {NEW: "diff --git a/x b/x\n+y\n"}), ("test_rc", 1),
+                 ("test_raise", subprocess.TimeoutExpired("python", 600)), ("new", []), (None, None))
+        for i, (attr, value) in enumerate(cases):  # a new source each: its own key and worktree
+            with self.subTest(attr=attr):
+                self.pick_rc, self.test_rc, self.test_raise, self.new, self.diffs, self.calls = \
+                    0, 0, None, [NEW], {}, []
+                if attr:
+                    setattr(self, attr, value)
+                self.train(self.stale(src="ABCDEF"[i]))
+                adds = [a for a in self.calls if "worktree" in a and "add" in a]
+                self.assertEqual(len(adds), 1)
+                self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
+                self.assertEqual(len(self.kinds("rebase_auto") + self.kinds("rebase_auto_skipped")), i + 1)
+        self.assertEqual(len(self.kinds("rebase_auto")), 1)  # the last case is the clean one
+        self.assertEqual([e["why"].split(" ")[0] for e in self.kinds("rebase_auto_skipped")],
+                         ["cherry-pick", "patch-id", "tests", "TimeoutExpired:", "replayed"])
+        self.assertEqual(self.git.pushes(), [])
+
+    def test_neg_one_try_per_main_sha(self):
+        self.pick_rc = 1
+        ap = self.train(self.stale())
+        self.assertEqual(ap["rebase_auto"], {"A@" + OLD: ORIGIN})
+        self.stale()  # the RB row and its bounce record gone, so the gate reaches the auto try again
+        ap.pop("rebase")
+        (self.base / "prompts" / "ARB.md").unlink()
+        ap["train_ready"] = [self.mem("A", OLD, ["scripts/a.py"], 2)]  # the same member, still the same main
+        self.train(ap)
+        self.assertEqual([e["why"] for e in self.kinds("rebase_auto_skipped")],
+                         ["cherry-pick conflict rc=1", "already tried on this main"])
+        self.assertEqual(len([a for a in self.calls if "worktree" in a and "add" in a]), 1)
+        for src in ("INT-TRAIN1", "CLREV-A", "CDX-A"):  # review/integration rows never replay
+            self.assertFalse(self.c.rebase_auto({"src": src, "key": src + "@" + OLD, "picks": [OLD]},
+                                                ORIGIN, ["tests/test_mod_a.py"], {}))
+        self.assertEqual(self.kinds("rebase_auto_skipped")[-1]["why"], "not a source row")
+        self.assertEqual(len([a for a in self.calls if "worktree" in a and "add" in a]), 1)
+
+    def test_clean_replay_replaces_picks_and_keeps_key(self):
+        ap = self.train(self.stale())
+        self.assertEqual(ap["train_open"]["members"], ["A@" + OLD])  # same key: reviews carry over
+        m = next(m for m in ap["train_ready"] if m["src"] == "A")
+        self.assertEqual((m["key"], m["sha"], m["picks"]), ("A@" + OLD, OLD, [NEW]))
+        ev = self.kinds("rebase_auto")
+        self.assertEqual([(e["key"], e["old"], e["new"], e["main"], e["tests"]) for e in ev],
+                         [("A@" + OLD, [OLD], [NEW], ORIGIN, "Ran 4 tests in 0.1s")])
+        self.assertNotIn("ARB", self.backlog_ids())
+        self.assertEqual(self.kinds("rebase_queued") + self.kinds("rebase_auto_skipped"), [])
+        self.assertIn(["git", "branch", f"rebase-auto/A-{ORIGIN[:12]}", NEW], self.calls)
+        self.assertEqual(self.removes(), [["git", "worktree", "remove", "--force", self.wt]])
+        self.assertEqual(self.git.pushes(), [])
+
+
 for _n in dir(tt.TestTrain):  # only the rebase-gate tests run here
     if _n.startswith("test_"):
         setattr(TestRebaseGate, _n, None)
+for _n in dir(TestRebaseGate):  # only the auto-replay tests run in TestRebaseAuto
+    if _n.startswith("test_") and _n not in TestRebaseAuto.__dict__:
+        setattr(TestRebaseAuto, _n, None)
 
 if __name__ == "__main__":
     unittest.main()

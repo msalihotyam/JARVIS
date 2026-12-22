@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 import traceback
@@ -542,9 +543,22 @@ def _reader(i: dict[str, Any]) -> Judged:
     return reader_compare(i)  # N6P4R26: malformed / unknown status: None, no row
 
 
+# N6P4FF1FIX: a pushgate receipt names a real gate decision (not a sandbox refusal), so both count;
+# the conveyor side of a real push row is always "pass"
+FFPUSH_DECISIONS = frozenset({"pass", "refused"})
+
+
+def _ffpush(i: dict[str, Any]) -> Judged:
+    status, conveyor = i.get("status"), i.get("conveyor")
+    if not (isinstance(status, str) and status in FFPUSH_DECISIONS and conveyor == "pass"):
+        return None  # no independent N6 decision: no row
+    return ("agree" if status == conveyor else "disagree"), status, conveyor
+
+
 PORTS: tuple[tuple[str, str, Callable[[dict[str, Any]], Judged]], ...] = (
     ("ci_watch", "R17R18", _ci_watch), ("cleanup", "R21", _cleanup), ("intseq", "R31", _intseq),
-    ("presence", "R10", _presence), ("ffrehearse", "R19R20", _ffrehearse), ("reader", "R26", _reader))
+    ("presence", "R10", _presence), ("ffrehearse", "R19R20", _ffrehearse), ("reader", "R26", _reader),
+    ("ffpush", "R19R20", _ffpush))  # N6P4FF1: real push/fast_forward rows (ff_inbox) vs an N6 receipt
 REHEARSAL_PORTS = frozenset({"ffrehearse"})  # never a real event, whatever the event says
 
 
@@ -744,6 +758,21 @@ def _object_lines(path: Path, cap: int, *, tail: bool) -> list[dict[str, Any]] |
     return rows
 
 
+CHECK_NAMES_MAX = 32  # N6P4CHECKS1: the conveyor records len(REQUIRED_WORKFLOWS) names
+CHECK_NAME_MAX_CHARS = 100
+
+
+def _check_names(row: dict[str, Any]) -> list[str] | None:
+    """N6P4CHECKS1: the check names a success ci_result row recorded, or None (red row, no names,
+    or a malformed list: not a list, empty, over the cap, a non-str/empty/overlong or repeated name)."""
+    names = row.get("check_names")
+    if row.get("result") != "success" or type(names) is not list or not 0 < len(names) <= CHECK_NAMES_MAX:
+        return None
+    if not all(type(n) is str and 0 < len(n) <= CHECK_NAME_MAX_CHARS and n.strip() for n in names):
+        return None
+    return names if len(set(names)) == len(names) else None
+
+
 def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> int:
     """N6P4INBOX1: ci_watch inbox events built only from build/conveyor/events.jsonl rows; returns
     events appended to phase4_inbox.jsonl. One event per distinct (lane, 40-hex sha) ci_result with
@@ -787,6 +816,10 @@ def ci_inbox(root: Path, *, clock: Callable[[], datetime] = lambda: datetime.now
             for want, eid in waiting.pop(lane).items():
                 bound = mine[(lane, want)] + ([last[lane]] if last[lane].get("sha") != want else [])
                 given: dict[str, Any] = {"sha": want, "finish": row, "required": list(required)}
+                checks = _check_names(next(r for r in reversed(mine[(lane, want)]) if r.get("event") == "ci_result"))
+                if checks:  # N6P4CHECKS1: a green row's names as a check-runs document; else no checks, as before
+                    given["checks"] = json.dumps({"total_count": len(checks), "check_runs": [
+                        {"name": n, "head_sha": want, "status": "completed", "conclusion": "success"} for n in checks]})
                 try:  # F7: one row that cannot be encoded is skipped alone
                     given["events"] = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in bound)
                     event = {"event_id": eid, "origin": "live", "inputs": {"ci_watch": given}}
@@ -911,8 +944,81 @@ def reader_inbox(root: Path) -> int:
 _TS = re.compile(r"[0-9T:.+Z-]{10,40}")  # the conveyor's ISO time stamp, ASCII and bounded
 
 
+FF_RECEIPT_DIR = "ffpush"  # build/n6/ffpush/<sha>.json, written by N6 only, never by the conveyor
+FF_RECEIPT_MAX_BYTES = 1024
+
+
+def _ff_receipt(root: Path, sha: str) -> str | None:
+    """N6P4FF1FIX: N6's own decision for ``sha`` from build/n6/ffpush/<sha>.json, or None. The file
+    must be a regular non-link file of at most FF_RECEIPT_MAX_BYTES ASCII bytes holding one JSON
+    object whose "sha" is ``sha`` and whose "status" is in FFPUSH_DECISIONS. Never raises."""
+    if not isinstance(sha, str) or not _SHA40.fullmatch(sha):
+        return None
+    path = root / "build" / "n6" / FF_RECEIPT_DIR / f"{sha}.json"
+    reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT  # a junction is no S_IFLNK on nt and O_NOFOLLOW is absent there
+    try:
+        for d in (root / "build", root / "build" / "n6", path.parent):  # no link or junction on the way in
+            st = os.lstat(d)
+            if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_file_attributes", 0) & reparse:
+                return None
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & reparse \
+                or before.st_nlink != 1 or before.st_size > FF_RECEIPT_MAX_BYTES:
+            return None  # a hardlink shares its bytes with a file outside build/n6
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino) \
+                    or not stat.S_ISREG(opened.st_mode):
+                return None  # swapped between the check and the open
+            data = os.read(fd, FF_RECEIPT_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > FF_RECEIPT_MAX_BYTES:
+            return None
+        receipt = json.loads(data.decode("ascii"))
+    except (OSError, ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    status = cast(dict[str, Any], receipt).get("status")
+    if cast(dict[str, Any], receipt).get("sha") != sha or not isinstance(status, str) \
+            or status not in FFPUSH_DECISIONS:
+        return None
+    return status
+
+
+def ff_inbox(root: Path) -> int:
+    """N6P4FF1: read-only R19R20 inbox events from the conveyor's real ledger rows; returns events
+    appended. One ``ffpush:<sha>:<ts>`` event per push whose 40-hex sha an earlier fast_forward row
+    in the window moved main to: the conveyor pushed ("pass") and the N6 side is N6's own receipt
+    for that sha (_ff_receipt), never a ledger value. Only sha and ts are copied; the approval and
+    ci_run fields never leave the ledger. A push without that fast_forward or without a valid N6
+    receipt writes nothing (N6P4FF1FIX: no N6 decision is invented). Never git/network."""
+    switch, _, _ = _paths(root)
+    if not switch.is_file():
+        return 0
+    rows = _object_lines(root / "build" / "conveyor" / "events.jsonl", CI_LEDGER_TAIL_BYTES, tail=True)
+    forwarded: set[str] = set()
+    out: list[tuple[str, bytes]] = []
+    for row in rows or []:
+        kind, sha, ts = row.get("event"), row.get("sha"), row.get("ts")
+        if kind not in ("fast_forward", "push") or not isinstance(sha, str) or not _SHA40.fullmatch(sha):
+            continue
+        if kind == "fast_forward":
+            forwarded.add(sha)
+        elif sha in forwarded and isinstance(ts, str) and ts and (n6 := _ff_receipt(root, sha)):
+            eid = f"ffpush:{sha}:{ts}"
+            event = {"event_id": eid, "origin": "live",
+                     "inputs": {"ffpush": {"sha": sha, "status": n6, "conveyor": "pass"}}}
+            line = (json.dumps(event, sort_keys=True) + "\n").encode("ascii")  # ASCII: a lone surrogate is escaped
+            if len(line) <= CI_EVENT_MAX_BYTES:  # a hostile ts is skipped, never cut
+                out.append((eid, line))
+    return _append_locked(root, out)
+
+
 def _append_locked(root: Path, out: list[tuple[str, bytes]]) -> int:
-    """intseq/presence/reader: append ``out`` under the inbox lock; the ci_watch re-emit is ci_inbox's alone."""
+    """intseq/presence/reader/ff: append ``out`` under the inbox lock; the ci_watch re-emit is ci_inbox's alone."""
     if not out:
         return 0
     inbox = root / "build" / "n6" / PHASE4_INBOX
@@ -1046,6 +1152,10 @@ def main(argv: list[str] | None = None, *, sleep: Callable[[float], None] | None
         try:  # N6P4R26: the R26 producer, the same rule
             reader_inbox(root)
         except Exception:  # noqa: BLE001
+            pass
+        try:  # N6P4FF1: its own call, so an unreadable REQUIRED_WORKFLOWS never stops R19R20
+            ff_inbox(root)
+        except Exception:  # noqa: BLE001 - the producer never stops a pass
             pass
         try:
             judge(root, clock=lambda: datetime.now(timezone.utc), origin=cast(str, args.origin),

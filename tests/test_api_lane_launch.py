@@ -1149,3 +1149,145 @@ class ParallelLaunchTests(ApiLane):  # APIPAR1: up to max_lanes overflow childre
         self.assertFalse(self.launch(self.slice_("S1")))
         self.assertEqual(self.c.api_last, ("CLOSED", conveyor.settings_refusal(self.root)))  # refused there, not earlier
         self.assertEqual(self.spawned, [])
+
+
+class ApiPauseTests(ApiLane):  # APIPAUSE1: run_while_paused lets only the api lane start under PAUSE
+    def setUp(self):
+        super().setUp()
+        self.c.free_gb = 100.0  # a pass reads the disk first; dispatch is called directly here
+        (self.base / "PAUSE").touch()
+        self.n6_take = mock.patch.object(self.c, "n6_take", return_value=False).start()
+        self.backlog = mock.patch.object(self.c, "dispatch_backlog", return_value=False).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def on(self, value=True):
+        self.switch({"enabled": True, "per_slice_cap_usd": 5.0, "run_while_paused": value})
+
+    def run_dispatch(self, *slices):  # one dispatch pass over this backlog; decide() OPEN for the first slice
+        slices = list(slices) or [self.slice_()]
+        d = pol.Decision("OPEN", "test", "sonnet", "high", slices[0]["id"])
+        with mock.patch.object(pol, "decide", return_value=d), \
+                mock.patch.object(self.c, "load_backlog", return_value=(slices, [])):
+            self.c.dispatch(self.lanes, [])
+        return len(self.spawned)
+
+    def band(self):
+        self.c.write_status(self.lanes, [])
+        return self.status()["band"]
+
+    def test_neg_pause_blocks_api_by_default(self):
+        for sw in ({"enabled": True, "per_slice_cap_usd": 5.0}, {"enabled": True, "run_while_paused": False}):
+            with self.subTest(sw=sw):
+                self.switch(sw)
+                self.assertEqual(self.run_dispatch(), 0)
+                self.assertFalse(self.c.api_only_pause())
+        self.assertEqual((self.n6_take.call_count, self.backlog.call_count), (0, 0))  # APIPAUSE1FIX F6
+
+    def test_neg_switch_truthy_string_ignored(self):
+        for v in ("true", "True", 1, 1.0, "yes", [True], {"on": True}, None):
+            with self.subTest(v=v):
+                self.on(v)
+                self.assertEqual(self.run_dispatch(), 0)
+                self.assertFalse(self.c.api_only_pause())
+        self.assertEqual((self.n6_take.call_count, self.backlog.call_count), (0, 0))  # APIPAUSE1FIX F6
+
+    def test_neg_duplicate_key_refused(self):  # APIPAUSE1FIX F1: json last-wins never decides the switch
+        head = '{"enabled": true, "per_slice_cap_usd": 5.0, '
+        for text in (head + '"run_while_paused": false, "run_while_paused": true}',
+                     head + '"run_while_paused": true, "run_while_paused": true}',  # same value twice: still refused
+                     head + '"run_while_paused": true, "run_while_pause\\u0064": true}',  # escaped spelling of the key
+                     '{"enabled": false, "enabled": true, "per_slice_cap_usd": 5.0, "run_while_paused": true}',
+                     head + '"run_while_paused": true, "x": {"a": 1, "a": 2}}'):  # nested duplicate
+            with self.subTest(text=text[-40:]):
+                self.switch(text)
+                self.assertIsNone(self.c.api_switch())
+                self.assertFalse(self.c.api_only_pause())
+                self.assertEqual(self.run_dispatch(), 0)
+                self.assertNotIn(conveyor.API_ONLY_PAUSE, self.band())
+        self.on()
+        self.assertEqual(self.run_dispatch(), 1)  # the same fixture without a duplicate launches
+
+    def test_neg_switch_turned_off_mid_pass(self):  # APIPAUSE1FIX F2: api_launch re-reads the pair itself
+        real, seen = self.c.api_only_pause, []
+
+        def flip():
+            seen.append(real())
+            self.on(False)  # the operator turns run_while_paused off after the check, enabled stays true
+            return seen[-1]
+        self.on()
+        with mock.patch.object(self.c, "api_only_pause", side_effect=flip):
+            self.assertEqual(self.run_dispatch(), 0)
+        self.assertEqual(seen, [True])
+        self.on()
+        self.assertEqual(self.run_dispatch(), 1)  # the same pass with the switch left on launches
+
+    def test_neg_enabled_false_no_api_only_band(self):  # APIPAUSE1FIX F5: band only when api_launch could start
+        for sw in ({"run_while_paused": True}, {"enabled": False, "run_while_paused": True},
+                   {"enabled": "true", "run_while_paused": True}, {"enabled": 1, "run_while_paused": True}):
+            with self.subTest(sw=sw), mock.patch.object(self.c, "other_hold", return_value=False) as other:
+                self.switch(sw)
+                self.assertFalse(self.c.api_only_pause())
+                self.assertNotIn(conveyor.API_ONLY_PAUSE, self.band())
+                self.assertEqual(other.call_count, 0)  # no cc_hold `claude --version` from write_status
+                self.assertEqual(self.run_dispatch(), 0)
+
+    def test_neg_other_hold_still_blocks_api(self):
+        lease = self.root / "build" / "n6" / "lease.json"
+        lease.parent.mkdir(parents=True, exist_ok=True)
+        cut = mock.patch.object(conveyor.conveyor_api, "cut_set", return_value=True)
+        holds = {
+            "breaker": (lambda: setattr(self.c, "breaker", {"reason": "x", "since": NOW}),
+                        lambda: setattr(self.c, "breaker", None)),
+            "disk": (lambda: setattr(self.c, "free_gb", 0.5), lambda: setattr(self.c, "free_gb", 100.0)),
+            "usage": (lambda: setattr(self.c, "usage_hold", True), lambda: setattr(self.c, "usage_hold", False)),
+            "memory": (lambda: setattr(self.c, "mem_hold", True), lambda: setattr(self.c, "mem_hold", False)),
+            "outage": (lambda: self.c.pager_flag("outage", {"since": NOW}), lambda: self.c.pager_flag("outage", False)),
+            "auth": (lambda: self.c.pager_flag("auth", {"since": NOW}), lambda: self.c.pager_flag("auth", False)),
+            "lease claim": (lambda: setattr(self.c, "lease_hold", "lease_held"),
+                            lambda: setattr(self.c, "lease_hold", None)),
+            "n6 lease held": (lambda: lease.write_text("{not json"), lambda: lease.unlink()),
+            # APIPAUSE1FIX F7: the rest of other_hold()
+            "cc version": (lambda: setattr(self.c, "cc_hold", lambda: True), lambda: delattr(self.c, "cc_hold")),
+            "api cut": (cut.start, cut.stop),
+            "uv prune": (lambda: self.c.pager_flag("uv_prune_run", {"since": NOW}),
+                         lambda: self.c.pager_flag("uv_prune_run", False)),
+            "post-release throttle": (lambda: (setattr(self.c, "mem_released", NOW), setattr(self.c, "last_start", NOW)),
+                                      lambda: (setattr(self.c, "mem_released", None), setattr(self.c, "last_start", 0))),
+        }
+        self.on()
+        for name, (apply, undo) in holds.items():
+            with self.subTest(hold=name):
+                apply()
+                try:
+                    self.assertEqual(self.run_dispatch(), 0)
+                    self.assertNotIn(conveyor.API_ONLY_PAUSE, self.band())
+                finally:
+                    undo()
+        self.assertEqual(self.run_dispatch(), 1)  # the same fixture launches once every other hold is gone
+
+    def test_neg_pause_still_blocks_claude_lanes_and_chains(self):
+        self.on()
+        (self.base / "inbox").mkdir(parents=True, exist_ok=True)
+        prompt = self.drop("L1.md", "@jarvis lane=L1 model=sonnet effort=high base=main\nDo it.\n")
+        for sid in ("CLREV-S1", "CDX-S1", "INT2"):
+            with self.subTest(sid=sid):
+                self.assertEqual(self.run_dispatch(self.slice_(sid)), 0)  # no chain step, even with decide() OPEN
+        self.assertEqual(self.run_dispatch(), 1)  # the api lane alone
+        self.assertEqual((self.n6_take.call_count, self.backlog.call_count), (0, 0))  # no N6 claim, no claude backlog
+        self.assertTrue(prompt.exists())  # the inbox is not read: no claude lane started from it
+        self.assertEqual((self.c.hold(), self.pushes), (True, []))  # PAUSE itself is unchanged
+
+    def test_switch_true_runs_api_lane_under_pause(self):
+        self.on()
+        self.assertTrue(self.c.api_only_pause())
+        self.assertEqual(self.run_dispatch(), 1)
+        self.assertEqual(self.lanes["S1"]["worker"], "api")
+        (self.base / "PAUSE").unlink()
+        self.assertFalse(self.c.api_only_pause())  # without PAUSE the mode never applies (normal dispatch)
+
+    def test_status_shows_api_only_pause(self):
+        self.assertNotIn(conveyor.API_ONLY_PAUSE, self.band())  # switch without the key
+        self.on()
+        self.assertIn(conveyor.API_ONLY_PAUSE, self.band())
+        (self.base / "PAUSE").unlink()
+        self.assertNotIn(conveyor.API_ONLY_PAUSE, self.band())

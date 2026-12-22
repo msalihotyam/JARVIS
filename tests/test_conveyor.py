@@ -199,6 +199,12 @@ def key1(d, sha, ci, by="conveyor", lane="INT1"):
     return conveyor.write_key1(Path(d), sha, ci, lane, by, ("approval-for",))
 
 
+def orch_pages(base):
+    """PAGESPLIT1: the texts of the orchestrator-only pages (build/conveyor/orch_inbox.jsonl), never the phone."""
+    f = Path(base) / "orch_inbox.jsonl"
+    return [json.loads(x)["text"] for x in f.read_text(encoding="utf-8").split("\n") if x] if f.exists() else []
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1701,11 +1707,13 @@ class TestPager(Base):
             self.c.loop(once=True)
             self.t += 60
         self.assertEqual(self.pushes, [])
+        self.assertEqual(orch_pages(self.base), [])  # PAGESPLIT1FIX: no page before the 3rd crash
         self.c.loop(once=True)
         self.t += 600
         self.c.loop(once=True)
-        self.assertEqual(len(self.pushes), 1)
-        self.assertIn("3", self.pushes[0])
+        self.assertEqual(self.pushes, [])  # PAGESPLIT1: an orchestrator page, never the phone
+        self.assertEqual(len(orch_pages(self.base)), 1)
+        self.assertIn("3", orch_pages(self.base)[0])
 
     def test_failing_page_flush_is_logged_once_per_error_and_the_loop_goes_on(self):
         (self.base / "PAUSE").write_text("")
@@ -3070,6 +3078,36 @@ class TestOneIntegrationLane(Base):
         self.assertEqual(sorted(self.fake.bg_names()), ["INT1", "S"])
         self.assertEqual(self.view()["INT-2"], "int_busy")
 
+    def test_int_dispatch_writes_snapshot_real_path(self):
+        """N6INBOXTEST1: both real INT dispatch sites (inbox, backlog) write the R31 snapshot just
+        before their dispatch event; a non-INT dispatch writes none."""
+        (self.base / "pace.json").write_text(json.dumps({"max_lanes": 6}), encoding="utf-8")
+
+        def snaps_then_dispatch():
+            ev = [e for e in self.events() if e["event"] in ("intseq_snapshot", "dispatch")]
+            return [(e["event"], e.get("chosen", e.get("lane"))) for e in ev]
+
+        self.drop("i.md", HDR.format("INT1") + "x")
+        self.drop("b.md", HDR.format("B") + "x")
+        self.c.pass_once()
+        ev = snaps_then_dispatch()
+        self.assertIn(("dispatch", "B"), ev)
+        self.assertIn(("intseq_snapshot", "INT1"), ev)
+        self.assertEqual(ev[ev.index(("intseq_snapshot", "INT1")) + 1], ("dispatch", "INT1"))
+        self.assertNotIn(("intseq_snapshot", "B"), ev)
+        (snap,) = [e for e in self.events() if e["event"] == "intseq_snapshot"]
+        self.assertEqual((snap["main_sha"], [c["id"] for c in snap["candidates"]]), (MAIN, ["INT1"]))
+        self.report("INT1", "PASS")
+        self.t += 60
+        self.c.pass_once()
+        self.backlog({"id": "INT-2"}, {"id": "INT-3"})
+        self.c.pass_once()
+        ev = snaps_then_dispatch()
+        self.assertEqual(ev[ev.index(("intseq_snapshot", "INT-2")) + 1], ("dispatch", "INT-2"))
+        snap = [e for e in self.events() if e["event"] == "intseq_snapshot"][-1]
+        self.assertEqual((snap["chosen"], snap["main_sha"]), ("INT-2", MAIN))
+        self.assertEqual([c["id"] for c in snap["candidates"]], ["INT-2", "INT-3"])
+
 
 class TestIntseqSnapshot(unittest.TestCase):
     """N6P4INBOX3: the R31 snapshot is bounded and never stops a dispatch."""
@@ -3087,6 +3125,26 @@ class TestIntseqSnapshot(unittest.TestCase):
         self.assertEqual((kind, kw), ("intseq_snapshot", {"chosen": "INT1", "main_sha": "a" * 40, "truncated": True}))
         ((_, kw),) = self.snap(rows[:2])
         self.assertEqual(kw["candidates"], [{"id": "INT0", "base": "b" * 40}, {"id": "INT1", "base": "b" * 40}])
+
+    def test_snapshot_byte_cap(self):
+        """N6INBOXTEST1: a record whose ASCII JSON is exactly the cap is kept whole; one byte over is the
+        truncated record with no candidates (never a cut list), whatever the candidate count."""
+        cap = conveyor.INTSEQ_SNAPSHOT_MAX_BYTES
+        self.assertEqual(cap, 32 * 1024)
+        empty = len(json.dumps({"chosen": "INT1", "main_sha": "a" * 40,
+                                "candidates": [{"id": "INT0", "files": [""]}]}, ensure_ascii=True))
+        for n, extra in ((cap - empty, 0), (cap - empty + 1, 1)):
+            rows = [{"id": "INT0", "files": ["x" * n], "notes": "y" * cap}]  # notes: not a field, not counted
+            ((kind, kw),) = self.snap(rows)
+            self.assertEqual(kind, "intseq_snapshot")
+            if extra:
+                self.assertEqual(kw, {"chosen": "INT1", "main_sha": "a" * 40, "truncated": True})
+            else:
+                self.assertEqual(len(json.dumps(kw, ensure_ascii=True)), cap)
+                self.assertEqual(kw["candidates"], [{"id": "INT0", "files": ["x" * n]}])
+        # ensure_ascii: one non-ASCII char counts as its 6-byte escape, so this is over the cap too
+        ((_, kw),) = self.snap([{"id": "INT0", "files": ["x" * (cap - empty - 5) + "ş"]}])
+        self.assertTrue(kw.get("truncated"))
 
     def test_neg_snapshot_error_never_raises(self):
         def boom():
@@ -4458,7 +4516,8 @@ class TestN6LimitedHook(Base):
         self.c.pass_once()
         self.c.pass_once()
         self.assertEqual(self.fake.bg_names(), [])
-        refused = [p for p in self.pushes if "refused, not started" in p]
+        self.assertFalse([p for p in self.pushes if "refused, not started" in p])  # PAGESPLIT1: orch only
+        refused = [p for p in orch_pages(self.base) if "refused, not started" in p]
         # ponytail: T2 is held by an earlier planner branch before the n6 check, so only INT pages here
         self.assertEqual([p.split()[1] for p in refused], ["INT9"], self.pushes)
 
@@ -5398,8 +5457,9 @@ class TestPreserved(Base):
         self.assertEqual(self.cleanup_ids(), ["cleanup:A"])  # still on the board
 
     def registry_pages(self):
-        text = "\n".join(self.pushes + self.c.load_pager().get("pending", []))
-        return text.count("unreadable session record")
+        phone = "\n".join(self.pushes + self.c.load_pager().get("pending", []))
+        self.assertNotIn("unreadable session record", phone)  # PAGESPLIT1: an orchestrator page, never the phone
+        return "\n".join(orch_pages(self.base)).count("unreadable session record")
 
     def test_rm_unreadable_record_is_one_global_item_paged_once_a_day(self):
         """RMREADALERT: the unreadable-record refusal is one cleanup-registry item, paged once per
@@ -7410,6 +7470,7 @@ class TestCIHandoff(AutopilotBase):
         self.assertIn("STATUS: CI_PENDING\n", self.text("INT1"))  # the lane's lines are untouched
         (ev,) = self.ev("ci_result")
         self.assertEqual((ev["lane"], ev["sha"], ev["result"]), ("INT1", SHA_A, "success"))
+        self.assertEqual(ev["check_names"], ["tests"])  # N6P4CHECKS1: the verified required workflows
         (ev,) = self.ev("auto_approve")
         self.assertEqual(ev["approval"], f"push-{SHA_A}-int1")
         self.assertEqual(self.approvals(), [f"done/push-{SHA_A}-int1"])
@@ -7434,6 +7495,7 @@ class TestCIHandoff(AutopilotBase):
                 self.c.pass_once()
                 self.assertEqual(self.lanes()["INT1"]["status"], "BLOCKED")
                 self.assertEqual(len(self.ev("ci_rerun")), 1)
+                self.assertNotIn("check_names", self.ev("ci_result")[-1])  # N6P4CHECKS1: a red row records none
                 line = f"CI: https://github.com/x/y/actions/runs/10 {conclusion}"
                 self.assertTrue(self.text("INT1").endswith(f"\n{line}\n"))
                 self.assertEqual((self.approvals(), self.git.pushes()), ([], []))
@@ -7642,9 +7704,11 @@ class TestCIHandoff(AutopilotBase):
             self.assertEqual(self.git.pushes(), [])
             if at == 7199:
                 self.assertEqual(self.pushes, [])  # no page before 2 h
+                self.assertEqual(orch_pages(self.base), [])  # PAGESPLIT1FIX: the orch page waits 2 h too
         errors = [e for e in self.events() if e["event"] == "error" and e["message"].startswith("CI wait INT1")]
         self.assertEqual(len(errors), 3)  # at 0, 1 h and 2 h
-        self.assertEqual(self.pushes, ["INT1: CI 2 saattir sonuçsuz (gh run list ci/int1 rc=1)"])
+        self.assertEqual(self.pushes, [])  # PAGESPLIT1: an orchestrator page, never the phone
+        self.assertEqual(orch_pages(self.base), ["INT1: CI 2 saattir sonuçsuz (gh run list ci/int1 rc=1)"])
         self.git.fail.clear()
         self.git.ci(SHA_A)
         self.t += 60
@@ -7842,7 +7906,8 @@ class TestIdleWatchdog(Base):
         self.assertEqual((ln["finished"], ln["status"]), (True, "STUCK"))
         self.assertEqual(len(self.resumes()), 1)
         self.assertIn("A", self.attn())
-        self.assertTrue(any("STUCK" in p for p in self.pushes))
+        self.assertTrue(any("STUCK" in p for p in orch_pages(self.base)))
+        self.assertFalse(any("STUCK" in p for p in self.pushes))  # PAGESPLIT1: never the phone
 
     def test_busy_session_never_nudged(self):
         for _ in range(8):
@@ -9405,7 +9470,8 @@ class TestDiskHousekeeping(Base):
         kill.assert_not_called()
         self.assertFalse(self.c.pager_flag("uv_prune_run"))
         self.assertEqual([e["reason"] for e in self.kinds("uv_prune_failed")], ["timeout", "held"])
-        self.assertEqual(len([p for p in self.c.load_pager().get("pending", []) if "uv cache prune" in p]), 1)
+        self.assertEqual(len([p for p in orch_pages(self.base) if "uv cache prune" in p]), 1)
+        self.assertFalse([p for p in self.c.load_pager().get("pending", []) if "uv cache prune" in p])  # PAGESPLIT1
 
     def test_prune_with_a_stale_pid_is_finished(self):
         self.c.pager_flag("uv_prune_run", {"pid": "x", "start": self.t})
@@ -15548,6 +15614,399 @@ class TestN6LeaseFair(Base):
         self.c.pass_once()
         self.assertEqual(self.fake.bg_names(), ["D", "A"])  # A once, C never beside it
         self.assertEqual(json.loads(result.read_text(encoding="utf-8"))["state"], "started")
+
+    # N6LEASEFAIR2 (CDX-N6LEASEFAIR1 F1): the paced start re-checks the very claim n6_take saw
+    def test_neg_swapped_claim_no_paced_start(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus"}, {"id": "B", "tier": "T1"})
+        result = self.under_n6()
+        n6, take = self.path.parent, self.c.n6_take
+
+        def swap(*a, **k):  # between n6_take and the start, N6 replaces its claim with another one
+            got = take(*a, **k)
+            self.path.write_text(json.dumps({"epoch": 3, "owner": "n6-limited", "slice_id": "E",
+                                             "expires": self.t + 900, "applied": []}), encoding="utf-8")
+            (n6 / "claim.json").write_text(json.dumps({"epoch": 3, "slice_id": "E"}), encoding="utf-8")
+            return got
+        self.c.n6_take = swap
+        self.c.pass_once()
+        self.assertEqual(self.c.claim_seen, (2, "A"))
+        self.assertEqual(self.fake.bg_calls(), [])  # the claim the pass saw is gone: no paced start
+        self.assertFalse(result.exists())
+        self.assertEqual(self.owner(), ("n6-limited", 3, "E"))  # never taken over
+
+    # N6LEASEFAIR2 (CDX-N6LEASEFAIR1 F2): the claim's files are held with slice_hold's overlap rule
+    def test_neg_glob_overlap_slice_held(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus", "files": ["jarvis/*.py"]},
+                     {"id": "C", "tier": "T1", "files": ["jarvis/x.py"]},
+                     {"id": "D", "tier": "T1", "files": ["y.py"]})
+        self.under_n6()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["D"])  # C falls under A's glob
+
+    def test_neg_case_variant_overlap_slice_held(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus", "files": ["Jarvis/X.PY"]},
+                     {"id": "C", "tier": "T1", "files": ["jarvis/x.py"]},
+                     {"id": "D", "tier": "T1", "files": ["y.py"]})
+        self.under_n6()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["D"])  # same file, other case
+
+    def test_same_claim_paced_start_still_works(self):
+        self.backlog({"id": "A", "tier": "T1", "model": "opus"}, {"id": "B", "tier": "T1"})
+        result = self.under_n6()
+        self.c.pass_once()
+        self.assertEqual(self.fake.bg_names(), ["B"])
+        self.assertEqual(self.c.claim_seen, (2, "A"))
+        with self.c.n6_claim(paced=True) as ok:  # the claim is unchanged: still allowed under the lock
+            self.assertTrue(ok)
+        self.assertFalse(result.exists())
+        self.assertEqual(self.owner(), ("n6-limited", 2, "A"))
+
+
+class TestTrainGather(TestChain):
+    """TRAINBATCH1 (DERIN 2026-12-20 item 3): a train of fewer than TRAIN_GATHER_N waits at most
+    TRAIN_GATHER_S after its oldest member became ready while a chain slice is still on its way."""
+    mem = staticmethod(TestTrainHold.mem)
+    RUN = {"CLREV-X": {"status": None}}  # a review lane of the chain, not finished
+
+    def setUp(self):
+        super().setUp()
+        self.git.fail[("git", "diff-tree")] = (0, "diff --git a/x b/x\n+x\n")
+        self.c.chain_pending = []
+
+    def go(self, ap, lanes=None):
+        ap.setdefault("chain_slices", [{"id": "CLREV-X"}])
+        self.c.chain_train(dict(self.RUN if lanes is None else lanes), ap, set())
+        return ap
+
+    def gathers(self):
+        return [(e["keys"], e["left"]) for e in self.events() if e["event"] == "train_gather"]
+
+    def opened(self, ap):
+        return [k.split("@")[0] for k in (ap.get("train_open") or {}).get("members", [])]
+
+    def test_neg_no_wait_when_nothing_on_the_way(self):
+        for lanes in ({}, {"CLREV-X": {"finished": True, "status": "PASS"}}, {"INT-Y": {"finished": True}}):
+            self.c.chain_pending = []
+            ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], self.t)]}, lanes)
+            self.assertEqual(self.opened(ap), ["A"])
+            self.assertNotIn("train_gather", ap)
+            for f in (self.base / "trains").glob("INT-TRAIN*"):
+                f.unlink()
+            for f in (self.root / "build/conveyor/prompts").glob("INT-TRAIN*"):
+                f.unlink()
+        self.assertEqual(self.gathers(), [])
+
+    def test_neg_no_wait_after_train_red_cap(self):
+        ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], self.t)], "train_cap": 1})
+        self.assertEqual(self.opened(ap), ["A"])
+        # a TRAIN-INVALID rebuild: the same set boards at once, the lane still running
+        a = self.mem("B", 2, ["scripts/b.py"], self.t)
+        ap = {"train_ready": [a], "train_open": {"id": "INT-TRAIN9", "start": "0" * 40, "members": [a["key"]]}}
+        self.go(ap)
+        self.assertEqual((ap["train_open"], ap["train_rebuild"]), (None, [a["key"]]))
+        self.go(ap)
+        self.assertEqual(self.opened(ap), ["B"])
+        self.assertNotIn("train_rebuild", ap)
+        self.assertEqual(self.gathers(), [])
+
+    def test_neg_no_wait_past_window(self):
+        ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], self.t - conveyor.TRAIN_GATHER_S + 1)]})
+        self.assertNotIn("train_open", ap)  # one second inside the window: waits
+        self.t += 1
+        self.go(ap)
+        self.assertEqual(self.opened(ap), ["A"])
+        self.assertNotIn("train_gather", ap)
+        for at in (self.t + 1, float("nan"), float("inf")):  # a future or hostile at never waits
+            self.c.chain_pending = []
+            ap = self.go({"train_ready": [self.mem("B", 2, ["scripts/b.py"], at)]})
+            self.assertTrue(self.opened(ap), at)
+            self.assertNotIn("train_gather", ap)
+
+    def test_neg_hostile_at_opens(self):
+        """TRAINBATCH1FIX: a persisted at that is no finite number counts as 0 (open now), alone or mixed."""
+        bad = ("2026-12-20T10:00", "", [self.t], {"t": self.t}, True, False, None, 10 ** 400, -10 ** 400,
+               float("-inf"), str(self.t))
+        for at in bad:  # alone: the min() in the window test
+            self.c.chain_pending = []
+            ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], at)]})
+            self.assertEqual(self.opened(ap), ["A"], repr(at)[:40])
+            self.assertNotIn("train_gather", ap)
+        for at in bad:  # mixed with a number: the sort and the min()
+            self.c.chain_pending = []
+            ms = [self.mem("B", 2, ["scripts/b.py"], self.t), self.mem("C", 3, ["scripts/c.py"], at)]
+            ap = self.go({"train_ready": ms})
+            self.assertEqual(sorted(self.opened(ap)), ["B", "C"], repr(at)[:40])
+            self.assertNotIn("train_gather", ap)
+        self.assertEqual(self.gathers(), [])
+        # a valid number still waits inside the window
+        self.c.chain_pending = []
+        ap = self.go({"train_ready": [self.mem("D", 4, ["scripts/d.py"], self.t)]})
+        self.assertNotIn("train_open", ap)
+        self.assertIn("train_gather", ap)
+
+    def test_neg_train_max_and_disjoint_unchanged(self):
+        ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABCDEFG", 1)]
+        ap = self.go({"train_ready": list(ms)})
+        self.assertEqual(self.opened(ap), list("ABCDEF"))  # TRAIN_MAX 6, no wait at >= 3
+        self.assertEqual(ap["train_ready"], ms)
+        self.c.chain_pending = []
+        # B overlaps A (T3): it is on its way, so A+C wait; past the window A+C board and B stays
+        ms = [self.mem("A", 1, ["scripts/a.py"], self.t), self.mem("B", 2, ["scripts/a.py"], self.t),
+              self.mem("C", 3, ["scripts/c.py"], self.t)]
+        ap = self.go({"train_ready": list(ms)}, {})
+        self.assertNotIn("train_open", ap)
+        self.assertEqual(ap["train_gather"]["keys"], [ms[0]["key"], ms[2]["key"]])
+        self.t += conveyor.TRAIN_GATHER_S
+        self.go(ap, {})
+        self.assertEqual(self.opened(ap), ["A", "C"])
+        self.assertEqual(ap["train_ready"], ms)
+
+    def test_gather_waits_for_running_lane(self):
+        a = self.mem("A", 1, ["scripts/a.py"], self.t)
+        ap = self.go({"train_ready": [a]})
+        self.assertNotIn("train_open", ap)
+        self.assertEqual(ap["train_gather"], {"keys": [a["key"]], "until": self.t + 1200})
+        self.assertEqual((ap["train_ready"], self.c.chain_pending), ([a], []))
+        self.assertFalse((self.base / "trains").exists())
+        self.t += 100
+        self.go(ap)  # the same wait: no second event
+        self.assertEqual(self.gathers(), [([a["key"]], 1200)])
+        s = {"id": "SRC2", "files": ["scripts/z.py"], "chain": ["CLREV", "INT"]}  # a CODE lane of a chain
+        self.src_prompt(s)
+        self.backlog(s)
+        self.go(ap, {"SRC2": {"status": None}})
+        self.assertNotIn("train_open", ap)
+        self.go(ap, {"CLREV-X": {"finished": True, "status": "PASS"}, "SRC2": {"finished": True}})
+        self.assertEqual(self.opened(ap), ["A"])
+        self.assertNotIn("train_gather", ap)
+
+    def test_gather_opens_at_three(self):
+        ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABC", 1)]
+        ap = self.go({"train_ready": ms[:2]})
+        self.assertNotIn("train_open", ap)
+        self.t += 60
+        ap["train_ready"].append(ms[2])
+        self.go(ap)
+        self.assertEqual(self.opened(ap), ["A", "B", "C"])
+        self.assertNotIn("train_gather", ap)
+        self.assertEqual(self.gathers(), [([ms[0]["key"], ms[1]["key"]], 1200)])
+
+    def test_status_shows_gather(self):
+        a = self.mem("A", 1, ["scripts/a.py"], self.t)
+        self.c.pass_once()  # a valid autopilot.json first
+        st = {**self.state(), "train_ready": [a]}
+        (self.base / "autopilot.json").write_text(json.dumps(st), encoding="utf-8")
+        with mock.patch.object(self.c, "chain_walk", lambda lanes, ap: self.go(ap)):
+            self.c.pass_once()
+        until = time.strftime("%H:%M", time.localtime(self.t + 1200))
+        self.assertIn(f"tren toplanıyor: 1 iş, en geç {until}", self.status()["band"])
+        with mock.patch.object(self.c, "chain_walk", lambda lanes, ap: self.go(ap, {})):
+            self.c.pass_once()
+        self.assertFalse(any(b.startswith("tren") for b in self.status()["band"]))
+
+    def test_neg_hostile_gather_state(self):
+        """TRAINBATCH1FIX: a persisted train_gather with a huge until or of no dict type never raises."""
+        a = self.mem("A", 1, ["scripts/a.py"], self.t)
+        self.c.pass_once()
+        for until in (10 ** 400, -10 ** 400):  # kept when chain_walk does not reach chain_train (breaker/PAUSE)
+            st = {**self.state(), "train_gather": {"keys": [a["key"]], "until": until}}
+            (self.base / "autopilot.json").write_text(json.dumps(st), encoding="utf-8")
+            with mock.patch.object(self.c, "chain_walk", lambda lanes, ap: None):
+                self.c.pass_once()
+            self.assertFalse(any(b.startswith("tren") for b in self.status()["band"]), until)
+        for g in (["x"], "x", 1):  # a non-dict gather: the wait still starts and emits its event
+            ap = self.go({"train_ready": [a], "train_gather": g})
+            self.assertEqual(ap["train_gather"], {"keys": [a["key"]], "until": self.t + 1200})
+        self.assertEqual(len(self.gathers()), 3)
+
+    def test_neg_hostile_chain_slices(self):
+        """TRAINBATCH1FIX2 F1: a chain_slices id of no str type (or a non-list/non-dict record) never raises."""
+        for cs in ([{"id": []}], [{"id": {}}], [{"id": 1}], [{"id": None}], [{}], ["CLREV-X"], [None], [[]],
+                   1, "CLREV-X", {"id": "CLREV-X"}, None):
+            self.c.chain_pending = []
+            ms = [self.mem(c, i, [f"scripts/{c}.py"], self.t) for i, c in enumerate("ABC", 1)]
+            ap = self.go({"train_ready": ms, "chain_slices": cs})
+            self.assertEqual(self.opened(ap), ["A", "B", "C"], repr(cs))
+            self.assertTrue(ap["chain_slices"][-1]["id"].startswith("INT-TRAIN"), repr(cs))
+            self.c.chain_pending = []  # one member: the hostile id is no chain slice on its way, so A opens
+            ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], self.t)], "chain_slices": cs})
+            self.assertEqual(self.opened(ap), ["A"], repr(cs))
+        self.assertEqual(self.gathers(), [])
+
+    def test_neg_hostile_train_rebuild(self):
+        """TRAINBATCH1FIX2 F2: a train_rebuild of no list-of-str type never raises; only str keys count."""
+        a = self.mem("A", 1, ["scripts/a.py"], self.t)
+        for rb in ([{}], [[]], [1, None], 1, 1.5, "x", {"k": 1}, True, None, [a["key"][:-1]]):
+            self.c.chain_pending = []
+            ap = self.go({"train_ready": [a], "train_rebuild": rb})
+            self.assertNotIn("train_open", ap, repr(rb))  # no rebuild of this set: the gather wait holds
+            self.assertEqual(ap["train_gather"]["keys"], [a["key"]], repr(rb))
+        ap = self.go({"train_ready": [a], "train_rebuild": [{}, a["key"]]})  # a str key among junk still boards
+        self.assertEqual(self.opened(ap), ["A"])
+        self.assertNotIn("train_rebuild", ap)
+
+    def test_neg_hostile_lane_record(self):
+        """TRAINBATCH1FIX2 F3: a lane record of no dict type is no chain slice on its way and never raises."""
+        for rec in (None, [], ["x"], "x", 1, True):
+            self.c.chain_pending = []
+            ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], self.t)]}, {"CLREV-X": rec})
+            self.assertEqual(self.opened(ap), ["A"], repr(rec))
+            self.assertNotIn("train_gather", ap)
+        self.assertEqual(self.gathers(), [])
+
+    def test_neg_hostile_member(self):
+        """TRAINBATCH1FIX2 F4: a ready member with no str key, a non-str file or pick, or an unknown tier
+        leaves train_ready once with a train_bad_member event; the valid member still opens."""
+        def spoil(m, **kw):
+            m = {**m, **kw}
+            return {k: v for k, v in m.items() if v is not self}  # self = drop the field
+        for i, kw in enumerate(({"key": []}, {"key": {}}, {"key": 1}, {"key": None}, {"key": self},
+                                {"files": [1]}, {"files": [None]}, {"picks": [["x"]]}, {"tier": "T3"},
+                                {"tier": None}, {"tier": self})):
+            self.c.chain_pending = []
+            a = self.mem("A", 1, ["scripts/a.py"], self.t)
+            z = spoil(self.mem("Z", 9, ["scripts/z.py"], self.t), **kw)
+            ap = self.go({"train_ready": [z, a]}, {})
+            self.assertEqual(self.opened(ap), ["A"], repr(kw))
+            self.assertFalse(any(m is z for m in ap["train_ready"]), repr(kw))
+            self.assertEqual(sum(e["event"] == "train_bad_member" for e in self.events()), i + 1, repr(kw))
+        self.c.chain_pending = []  # alone: nothing to pick, no raise, no train
+        ap = self.go({"train_ready": [spoil(self.mem("Z", 9, ["scripts/z.py"], self.t), key=self)]}, {})
+        self.assertEqual((ap.get("train_open"), ap["train_ready"]), (None, []))
+
+    def test_neg_hostile_at_tiny_clock(self):
+        """TRAINBATCH1FIX2 F6: a hostile at (the 0 fallback) never waits, even on a clock below the window."""
+        self.t = 100
+        for at in ("bad", None, float("nan")):
+            self.c.chain_pending = []
+            ap = self.go({"train_ready": [self.mem("A", 1, ["scripts/a.py"], at)]})
+            self.assertEqual(self.opened(ap), ["A"], repr(at))
+            self.assertNotIn("train_gather", ap)
+        self.c.chain_pending = []  # a real at on the same clock still waits
+        ap = self.go({"train_ready": [self.mem("B", 2, ["scripts/b.py"], 50)]})
+        self.assertEqual(ap["train_gather"], {"keys": [ap["train_ready"][0]["key"]], "until": 1250})
+
+
+class TestTekinc2(TestChain):
+    """TEKINC2: the TEKINC1 single opposite review, sample and auto-stop extended from T1 to T2."""
+    FULL = ["CLREV", "CDX", "INT"]
+    LANDED = "d" * 40
+
+    def setUp(self):
+        super().setUp()
+        (self.base / "pace.json").write_text(json.dumps({"prescreen": False, "train": False}), encoding="utf-8")
+        self.orch = self.root / "build" / "orch"
+        self.orch.mkdir(parents=True, exist_ok=True)
+
+    def run_step(self, ap, sid="SRC", files=("jarvis/x.py",), worker=None, lanes=None, **kw):
+        s = {"id": sid, "tier": "T2", "files": list(files), "chain": list(self.FULL), **kw}
+        self.commit(tuple(files))
+        self.git.fail.setdefault(self.PIN + ("rev-list",), (0, f"{self.SHA} {self.git.main}\n"))
+        self.src_prompt(s)
+        self.c.chain_pending = []
+        ln = self.src_ln()
+        if worker:
+            ln["worker"] = worker
+        return self.c.chain_step(s, ln, lanes or {}, ap, set())
+
+    def made(self, ap):
+        return [x["id"] for x in ap.get("chain_slices", [])]
+
+    def rec(self, ap, sid="SRC"):
+        return ap["chain"][f"{sid}@{self.SHA}"]
+
+    def double(self, ap, sid="SRC", **kw):
+        self.assertIsNone(self.run_step(ap, sid, **kw))
+        self.assertEqual(self.made(ap)[-1], f"CLREV-{sid}")
+        self.assertNotIn("tekinc", self.rec(ap, sid))
+        self.assertNotIn("tekinc", self.c.chain_pending[-1])
+
+    def test_neg_t2_deny_path_keeps_double_review(self):
+        bad = ["jarvis/face/wire.py", "jarvis/keystore.py", "jarvis/brain_zz.py", "jarvis/talk_tg_bot.py",
+               "jarvis/talk_redact.py", "jarvis/approvals.py", "scripts/a.py", "tests/adversarial.py",
+               "data/x.py", "./scripts/x.py", "jarvis//face//wire.py"]
+        for i, f in enumerate(bad):
+            with self.subTest(f):
+                self.double({}, f"S{i}", files=("jarvis/x.py", f))
+                self.assertFalse(conveyor.tekinc_scope({"id": "S", "tier": "T2", "chain": self.FULL,
+                                                        "files": ["jarvis/x.py"]}, [f]))
+
+    def test_neg_t2_fix_slice_keeps_double_review(self):
+        for sid in ("SRCFIX", "SRC-PS", "SRCREDO"):
+            with self.subTest(sid):
+                self.double({}, sid)
+        self.assertFalse(conveyor.tekinc_scope({"id": "STK", "tier": "T2", "chain": self.FULL, "stack": "X",
+                                                "files": ["jarvis/x.py"]}, ["jarvis/x.py"]))  # a stack keeps it
+
+    def test_neg_t3_out_of_trial(self):
+        s = {"id": "S", "tier": "T2", "files": ["jarvis/x.py"], "chain": self.FULL}
+        self.assertTrue(conveyor.tekinc_scope(s, ["jarvis/x.py"]))
+        for bad in ({"tier": "T3"}, {"tier": None}, {"tier": "t2"}, {"tier": "T2 "}, {"tier": ["T2"]}):
+            with self.subTest(bad):
+                self.assertFalse(conveyor.tekinc_scope({**s, **bad}, ["jarvis/x.py"]))
+        untiered = dict(s)
+        del untiered["tier"]
+        self.assertFalse(conveyor.tekinc_scope(untiered, ["jarvis/x.py"]))
+
+    def test_neg_tekinc_off_covers_t2(self):
+        (self.orch / "tekinc_off").write_text("", encoding="utf-8")
+        self.double({}, "S1")
+        self.double({}, "S2", worker="codex")
+        (self.orch / "tekinc_off").unlink()
+        ap = {}
+        self.assertIsNone(self.run_step(ap, "S3"))
+        self.assertEqual(self.made(ap), ["CDX-S3"])
+
+    def test_t2_product_slice_single_opposite_review(self):
+        ap = {}
+        self.assertIsNone(self.run_step(ap))
+        self.assertEqual(self.made(ap), ["CDX-SRC"])
+        tk = self.rec(ap)["tekinc"]
+        self.assertEqual((tk["reviewer"], tk["n"], tk["sample"], ap["tekinc_count"]), ("CDX", 1, False, 1))
+        self.assertEqual(self.c.chain_pending[-1]["tekinc"], "CDX (T2)")  # P3: the event names the review
+        self.report("CDX-SRC", "PASS", extra=self.REVPICK + "CODEX RUN: rc=0 calls=1\n")
+        ln = {"finished": True, "status": "PASS", "base": self.git.main,
+              "report": str(self.root / ".claude/worktrees/wt/build/reports/CDX-SRC.md")}
+        self.assertIsNone(self.run_step(ap, lanes={"CDX-SRC": ln}))
+        self.assertEqual(self.made(ap), ["CDX-SRC", "INT-SRC"])
+        r = self.rec(ap)
+        self.assertEqual(r["steps"], ["CDX-SRC", "INT-SRC"])
+        self.assertEqual(r["g3"], "low-risk exception: single CDX review (TEKINC1 trial) (T2)")
+        self.assertEqual((self.c.chain_pending[-1]["tekinc"], self.c.chain_pending[-1]["g3"]), ("CDX (T2)", r["g3"]))
+        ap2 = {}
+        self.assertIsNone(self.run_step(ap2, "S2", worker="codex"))
+        self.assertEqual((self.made(ap2), self.rec(ap2, "S2")["tekinc"]["reviewer"]), (["CLREV-S2"], "CLREV"))
+
+    def test_t2_sample_second_review_after_landing(self):
+        ap = {"tekinc_count": 2}  # P2: T1 and T2 share one counter, so a T2 slice can be the 4th
+        for i in (3, 4):
+            self.assertIsNone(self.run_step(ap, f"S{i}"))
+        self.assertEqual([self.rec(ap, f"S{i}")["tekinc"]["sample"] for i in (3, 4)], [False, True])
+        (self.base / "pace.json").write_text(json.dumps({"prescreen": False, "train": True}), encoding="utf-8")
+        tk = {"reviewer": "CDX", "n": 4, "sample": True, "files": ["jarvis/x.py"]}
+        ap = {"chain": {f"SRC@{self.SHA}": {"steps": ["CDX-SRC", "INT-SRC"], "at": 1, "tekinc": dict(tk)}}}
+        self.assertIsNone(self.run_step(ap))  # not landed yet: nothing
+        self.assertEqual(self.made(ap), [])
+        self.assertFalse((self.orch / "tekinc.jsonl").exists())
+        ap["chain"][f"SRC@{self.SHA}"]["tekinc"]["landed"] = self.LANDED
+        self.assertIsNone(self.run_step(ap))
+        self.assertEqual(self.made(ap), ["CLREV-SRC"])
+        self.assertEqual(self.rec(ap)["tekinc"]["second"], "CLREV-SRC")
+        self.assertEqual(self.c.chain_pending[-1]["tekinc"],
+                         "TEKINC1 sample: second review CLREV after the train (T2)")
+        row = json.loads((self.orch / "tekinc.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual((row["slice"], row["reviewer"], row["second"]), ("SRC", "CDX", "CLREV"))
+        self.assertEqual(conveyor.tekinc_state(self.root), (True, "1 sampled rows"))
+        (self.orch / "tekinc.jsonl").write_text(json.dumps(dict(row, missed_blocker=1)) + "\n", encoding="utf-8")
+        on, why = conveyor.tekinc_state(self.root)  # P2: a T2 miss counts in the same auto-stop sums
+        self.assertEqual((on, why.split(" in ")[0]), (False, "auto-stop: missed_blocker=1 missed_major=0"))
+        self.double({}, "S5")
+
+
+for _n in dir(TestChain):  # run only the TEKINC2 rows here; TestChain runs on its own
+    if _n.startswith("test") and _n not in vars(TestTekinc2):
+        setattr(TestTekinc2, _n, None)
 
 
 if __name__ == "__main__":
