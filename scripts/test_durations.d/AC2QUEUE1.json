@@ -1,0 +1,10 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_work_queue.CancelTests": 0.1,
+  "tests.test_work_queue.FailedStartTests": 0.1,
+  "tests.test_work_queue.HoldTests": 0.1,
+  "tests.test_work_queue.SlotTests": 0.1,
+  "tests.test_work_queue.SubmitTests": 0.1
+ }
+}
