@@ -792,5 +792,63 @@ class ChainIndexOracleTests(unittest.TestCase):
         self.assertEqual(seen, {"pass", "block", "excluded", "unknown"})
 
 
+class TrainReadyTests(unittest.TestCase):
+    """N6SHADOWREADY1: a TRAIN-READY event marks a queue place, so its id is no child to wait for."""
+
+    SHA = "a" * 40
+    PASS: dict[str, object] = {"finished": True, "status": "PASS"}
+
+    def judge(self, *events: dict[str, object], **children: dict[str, object]) -> tuple[str, object, object]:
+        """(compare verdict, conveyor pair, n6 pair) of the finished PASS lane L."""
+        row_ = {"ts": "2026-12-20T19:02:47", "event": "chain", "src": "L", "sha": self.SHA}  # the ledger's shape
+        snap = n6_shadow.Snapshot({"L": self.PASS, **children}, tuple({**row_, **e} for e in events),
+                                  {"L": f"STATUS: PASS\nCOMMIT: {self.SHA}\n", **dict.fromkeys(children)})
+        read = mock.Mock(side_effect=AssertionError("read"))
+        result = n6_shadow.compare("unused", clock=clock, read=read, head=lambda _l: self.SHA, snap=snap)
+        row = next(r for r in result["records"] if r["lane"] == "L")
+        conveyor, n6 = ((row[k]["verdict"], row[k]["reason"]) for k in ("conveyor", "n6"))
+        # the callers without a prebuilt index must answer the same
+        self.assertEqual(n6_shadow.conveyor_verdict(snap, "L"), conveyor)
+        self.assertEqual(n6_shadow.n6_verdict(snap, "L", lambda _l: self.SHA), n6)
+        return row["verdict"], conveyor, n6
+
+    def assert_pending(self, got: tuple[str, object, object], child: str) -> None:
+        reason = f"chained check {child} pending"
+        self.assertEqual(got, ("excluded", ("excluded", reason), ("unknown", reason)))
+
+    CLREV: dict[str, object] = {"step": "CLREV", "id": "CLREV_L"}
+    CDX: dict[str, object] = {"step": "CDX", "id": "CDX_L"}
+    READY: dict[str, object] = {"step": "TRAIN-READY", "id": "INT-L"}
+
+    def test_train_ready_with_absent_int_agrees(self) -> None:
+        got = self.judge(self.CLREV, self.CDX, self.READY, CLREV_L=self.PASS, CDX_L=self.PASS)
+        self.assertEqual(got, ("agree", ("pass", "lane finished PASS"),
+                               ("pass", "report, lane state and git head agree")))
+
+    def test_neg_train_ready_with_unfinished_cdx_stays_pending(self) -> None:
+        for name, cdx in (("unfinished", {"CDX_L": {"finished": False}}), ("absent", {})):
+            with self.subTest(name):
+                got = self.judge(self.CLREV, self.CDX, self.READY, CLREV_L=self.PASS, **cdx)
+                self.assert_pending(got, "CDX_L")
+
+    def test_neg_train_ready_with_blocked_cdx_never_passes(self) -> None:
+        got = self.judge(self.CLREV, self.CDX, self.READY, CLREV_L=self.PASS,
+                         CDX_L={"finished": True, "status": "BLOCKED"})
+        block = ("block", "chained check CDX_L BLOCKED")
+        self.assertEqual(got, ("agree", block, block))
+
+    def test_neg_int_step_with_absent_child_stays_pending(self) -> None:
+        got = self.judge(self.CLREV, {"step": "INT", "id": "INT-L"}, CLREV_L=self.PASS)
+        self.assert_pending(got, "INT-L")
+
+    def test_neg_train_step_with_unfinished_child_stays_pending(self) -> None:
+        got = self.judge(self.CLREV, {"step": "TRAIN", "id": "TRAIN_1"}, CLREV_L=self.PASS,
+                         TRAIN_1={"finished": False})
+        self.assert_pending(got, "TRAIN_1")
+
+    def test_neg_event_without_step_stays_pending(self) -> None:
+        self.assert_pending(self.judge(self.CLREV, {"id": "INT-L"}, CLREV_L=self.PASS), "INT-L")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -165,6 +165,8 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     index: dict[str, list[str]] = {}
     for event in snap.events:
         src = event.get("src")
+        if event.get("step") == "TRAIN-READY":
+            continue  # a queue place, not a child: its INT id never becomes a lane
         if event.get("event") == "chain" and isinstance(src, str):
             index.setdefault(src, []).append(str(event.get("id")))
     return index
