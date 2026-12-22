@@ -4,6 +4,11 @@ The work child, which owns the ledger, calls ``build_row`` and ``write_snapshot`
 ``read_snapshot`` and never opens the ledger. Text safety is ``job_status.build_card`` with an injected redactor
 plus the local-path marker of ``contracts``; on top, a word with a slash stays only as an https link or "3/5".
 Nothing here raises on bad input, and no path has a default. Not wired yet.
+
+Only whole colour codes are taken out of a text; any other control character except tab and line breaks holds all
+of it. Known limits: a token cut on purpose with characters that do not belong to it is not seen, nor one cut both by
+a real colour code and by a code made of its own characters; and once the codes are out a token right after a letter
+or digit is seen only as far as the redactor sees it there.
 """
 
 from __future__ import annotations
@@ -44,14 +49,9 @@ SNAPSHOT_CAP = 16 * 1024
 # Windows refuses a replace while a reader holds the file, so it is tried again after these waits.
 REPLACE_WAITS = (0.01, 0.02, 0.05, 0.1, 0.2)
 
-# CSI and OSC sequences whole (an OSC without its end runs to the next ESC), then the short escapes such as "ESC ( B".
-_ANSI = re.compile(
-    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
-    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c|(?=[\x1b\x9d])|\Z)"
-    r"|\x1b(?:[ -/]+[0-~]|[0-Z\\^-~])"
-)
-_ESCAPES = "\x07\x1b\x9b\x9c\x9d"
-_CUT_CODE = re.compile(r"[\x1b\x9b\x9d][^A-Za-z]*")  # a code that lost its final letter
+# The one colour code our tools write. Any other code is never repaired: what is left of it holds the whole text.
+_COLOUR = re.compile(r"\x1b\[([0-9;]{0,16})m")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _LOOK_ALIKES = "⁄∕∖⧵⧸⧹╱╲⟋⟍"  # of a slash; NFKC keeps them
 _SLASH = re.compile(rf"[\\/{_LOOK_ALIKES}]")
 _COUNT = re.compile(r"[0-9]+[/⁄][0-9]+")
@@ -87,14 +87,17 @@ def _clean(name, text, redact):
 
     if len(text) > INPUT_LIMIT or len(folded := unicodedata.normalize("NFKC", text)) > INPUT_LIMIT:
         return SECRET_LINE
-    # A sequence, whole or broken, can hide the start of a secret, so the text is also decided raw and spaced.
-    forms = {text, _ANSI.sub(" ", folded)}
-    if any(c in folded for c in _ESCAPES):
-        bare = "".join(c for c in folded if c in _ESCAPES or unicodedata.category(c) not in ("Cc", "Cf"))
-        forms |= {_ANSI.sub(" ", bare), _CUT_CODE.sub(" ", bare)}
-    if any(card(redact_local_paths(form)) == SECRET_LINE for form in forms):
+    codeless = _COLOUR.sub("", folded)
+    if _CONTROL.search(codeless):
         return SECRET_LINE
-    plain = unicodedata.normalize("NFKC", _canon(_ANSI.sub("", folded)))
+    # A code can stand inside a token, part it from a word, or be made of its own digits and "m" (then only the
+    # opener goes). NFKC can put letters in front of a token, so the text as given is decided too. Paths are still in
+    # these forms: the path marker can take the first part of a token with it and leave the rest unseen.
+    ways = ("", " ", lambda code: code[1].replace(";", "") + "m")
+    forms = {_COLOUR.sub(way, base) for base in (text, folded) for way in ways}
+    if any(card(form) == SECRET_LINE for form in forms):
+        return SECRET_LINE
+    plain = unicodedata.normalize("NFKC", _canon(codeless))
     return card(re.sub(r"\S+", _word, redact_local_paths(plain)))
 
 

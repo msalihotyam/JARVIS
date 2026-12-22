@@ -283,6 +283,17 @@ class RowTest(Case):
         each(self, HOSTILE_NUMBERS, lambda value: self.assertIsInstance(build(at=value), Refused))
 
 
+# Fake tokens, one of each kind; the telegram one has exactly the 35 characters after ":" that its pattern needs.
+TOKENS = {
+    "aws": "AKIA" + "Q7ZP2XK9" * 2,
+    "github": "ghp_" + "a1B2c3D4e5F6" * 3,
+    "telegram": "123456789:" + "AAb-12m" + "C4d_" * 7,
+    "anthropic": SECRET,
+    "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0" + "." + "d0zjgNryP4J3jVmN" * 2,
+}
+RED, RESET = "\x1b[31m", "\x1b[0m"
+
+
 class PathTest(Case):
     def shows(self, cases):
         """Each text gives the wanted line at build; planted as it is in the file it is refused at read."""
@@ -300,14 +311,10 @@ class PathTest(Case):
         path = "C:\\Users\\dora\\proj\\a.py"
         self.shows({
             f"\x1b[36m{path}\x1b[0m:12 failed": "[PATH]",
-            f"\x9b36m{path}\x9b0m failed": "[PATH]",
-            f"\x1b]0;title\x07{path}": "[PATH]",
-            f"\x1b]8;;https://a.b/c\x1b\\{path}": "[PATH]",
-            f"\x1b(B{path}": "[PATH]",
             "\x1b[1m/c/Users/dora/x": "[PATH]",
             "C:\x1b[0m\\Users\\dora": "[PATH]",
             "\x1b[31mfailed\x1b[0m": "failed",
-            "\x1b]0;title\x07done": "done",
+            "\x1b[mfailed\x1b[0;38;2;255;10;10m": "failed",  # no characters and 16 between "[" and "m"
         })
 
     def test_a_path_glued_to_a_word_is_redacted(self):
@@ -347,13 +354,60 @@ class PathTest(Case):
             shown = build(blocked=text)["blocked"]  # job_status may put its "not clickable" mark in front
             self.assertTrue(shown.endswith(" ".join(text.split())), shown)
 
-    def test_a_secret_next_to_a_colour_code_is_held(self):
-        whole = (f"word\x1b[0m{SECRET}", SECRET[:20] + "\x1b[0m" + SECRET[20:], f"\x1b]0;{SECRET}\x07done")
-        broken = ("\x1b[31", "\x1b[0\x00m", "\x1b[0\u200bm", "\x1b[0\nm", "\x1b#8", "\x1b%G", "\x1b F")
-        for text in (*whole, *(code + SECRET for code in broken)):
-            with self.subTest(text=ascii(text)[:40]):
-                self.assertEqual(build(blocked=text)["blocked"], SECRET_LINE)
-        self.assertEqual(build(blocked="\x1b]0;a" + SECRET)["blocked"], "")  # no end: all of it is the sequence
+    def test_a_token_next_to_any_code_is_held(self):
+        for kind, token in TOKENS.items():
+            half = len(token) // 2
+            for code in ("\x1b[", "\x1b]", "\x1b", "\x9b", RED):
+                for text in (code + token, token[:half] + code + token[half:], token + code):
+                    with self.subTest(kind=kind, text=ascii(text)[:60]):
+                        row = build(blocked=text, preview=text)
+                        shown = row["blocked"] + row["preview"]
+                        self.assertFalse([n for n in range(len(token) - 7) if token[n:n + 8] in shown])
+                        self.assertEqual((row["blocked"], row["preview"]), (SECRET_LINE, SECRET_LINE))
+
+    def test_each_form_of_a_text_is_searched(self):
+        aws, bot = TOKENS["aws"], TOKENS["telegram"]
+        wide = "".join(chr(ord(c) + 0xFEE0) for c in aws)
+        own = bot.index("12m")
+        self.shows(dict.fromkeys((
+            f"{RED}{bot[:20]}{RESET}{bot[20:]}",
+            f"word{RESET}{SECRET}",
+            f"word{RESET}{aws}",  # only with a space for the code
+            f"word\u200b{aws[:8]}{RESET}{aws[8:]}",  # only without the code
+            f"{bot[:own]}\x1b[{bot[own:]}",  # only without the opener: "12m" is the token's own
+            f"{bot[:own]}\x1b[{bot[own:30]}\x1b[0;31m{bot[30:]}",  # the same next to a real code
+            f"\u2122{aws}",  # only as given: NFKC makes it "TM" and the token
+            f"word{RESET}{wide}",
+            f"word\x1b\uff3b0m{aws}",  # only folded: the "[" is full-width
+        ), SECRET_LINE))
+
+    def test_a_path_in_front_does_not_hide_a_token(self):
+        aws, bot, jwt = TOKENS["aws"], TOKENS["telegram"], TOKENS["jwt"]
+        own = bot.index("12m")
+        opened = f"{bot[:own]}\x1b[{bot[own:]}"
+        dot = jwt.index(".") + 1
+        self.shows(dict.fromkeys((
+            f"cat /a/b {TOKENS['github'][:10]}\t{TOKENS['github'][10:]}",
+            f"cat /a/b {SECRET[:20]}\r\n{SECRET[20:]}",
+            f"cat /a/b {jwt[:dot]}\n{jwt[dot:]}",
+            f"cat /a/b {aws[:8]}\n{aws[8:]}",
+            f"\u2122/b/c \u2122{aws}",
+            f"x\u200b/a/b {opened}",
+            f"\x1b[m:\\ {opened}",
+        ), SECRET_LINE))
+
+    def test_any_other_control_character_holds_the_whole_text(self):
+        controls = [chr(n) for n in (*range(0x20), *range(0x7F, 0xA0)) if chr(n) not in "\t\n\r"]
+        codes = (
+            "\x9b0m", "\x1b]0;title\x07", "\x1b]8;;https://a.b/c\x1b\\", "\x1b(B", "\x1b[2K", "\x1b[31", "\x1b[0\x00m",
+            "\x1b[0\u200bm", "\x1b[0\nm", "\x1b[0:1m", "\x1b\x1b[0m[0m", "\x1b[" + "0" * 17 + "m",
+        )
+        with mock.patch.object(work_card, "build_card", side_effect=AssertionError):  # nothing in it is searched
+            for text in (*(f"all {c}done" for c in controls), *(f"all {c}done" for c in codes)):
+                with self.subTest(text=ascii(text)):
+                    self.assertEqual(work_card._clean("preview", text, talk_redact.redact), SECRET_LINE)
+        self.shows({"\x1b]0;title\x07done": SECRET_LINE, "all \x0bdone": SECRET_LINE})
+        self.assertTrue(build(blocked="a\r\nb\tc")["blocked"].endswith("a b c"))
 
     def test_text_that_folds_past_the_input_limit_is_held(self):
         with mock.patch.object(work_card, "build_card", side_effect=AssertionError):
