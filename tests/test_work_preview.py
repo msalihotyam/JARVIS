@@ -77,6 +77,11 @@ class _RepoTest(unittest.TestCase):
             return self.git(*args)
         return git, calls
 
+    def asked(self, calls, path, commit=REF):
+        """What git was asked about the content of one file: its size (-s), its text (blob)."""
+        oid = self.git("rev-parse", f"{commit}:{path}").decode().strip()
+        return [call[1] for call in calls if call[0] == "cat-file" and call[2] == oid]
+
     def damaged(self, command, change):
         """The real runner, but change() gets the answer of one kind of call."""
         return lambda *args: change(self.git(*args)) if command in args else self.git(*args)
@@ -144,11 +149,15 @@ class WorkPreviewTest(_RepoTest):
         def spy(text):
             seen.append(text)
             return show_all(text)
-        self.preview({}, {"a.py": "x" * 700 + "\n", "b.py": "LATE\n"}, spy)
+        git, calls = self.recorder()
+        self.preview({}, {"a.py": "x" * 700 + "\n", "b.py": "LATE\n"}, spy, git)
         self.assertFalse([text for text in seen if "LATE" in text])
+        self.assertEqual((self.asked(calls, "a.py"), self.asked(calls, "b.py")), (["-s", "blob"], []))
         seen.clear()
-        self.preview({}, {f"{n:03}.py": "x\n" for n in range(300)}, spy)
+        calls.clear()
+        self.preview({}, {f"{n:03}.py": "x\n" for n in range(300)}, spy, git)
         self.assertNotIn("200.py", seen)
+        self.assertEqual([call for call in calls if call[0] == "cat-file"], [])
 
     def test_missing_checkpoint_gives_no_preview(self):
         git, calls = self.recorder()
@@ -313,11 +322,14 @@ class WholeFileRedactionTest(_RepoTest):
     def test_file_over_the_cap_is_hidden_unread(self):
         at = "x\n" * (MAX_BLOB_BYTES // 2)
         self.assertIn("\nf:\n+y", self.preview({"f": at[2:]}, {"f": "y\n" + at[2:]}, show_all))
-        for old, new in ((at, "y\n" + at), ("y\n" + at, at)):
+        # The side over the cap is only asked for its size; the one at the cap is read.
+        for old, new, asked in ((at, "y\n" + at, (["-s", "blob"], ["-s"])), ("y\n" + at, at, (["-s"], []))):
             seen = []
-            text = self.preview({"f": old}, {"f": new}, lambda t: seen.append(len(t)) or show_all(t))
+            git, calls = self.recorder()
+            text = self.preview({"f": old}, {"f": new}, lambda t: seen.append(len(t)) or show_all(t), git)
             self.assertTrue(text.endswith(f"\nf:\n{SECRET_LINE}"), text)
             self.assertLessEqual(max(seen), MAX_BLOB_BYTES)
+            self.assertEqual((self.asked(calls, "f", REF + "^"), self.asked(calls, "f")), asked)
 
     def test_unreadable_file_is_hidden_and_the_next_one_shown(self):
         self.commit({}, {"a": "CONTENT\n", "b": "y\n"})
@@ -424,6 +436,40 @@ class ClosedCommitTest(_RepoTest):
         self.preview({}, {".netrc": "CONTENT\n", name: "CONTENT\n"}, show_all, git)
         self.assertEqual({call[0] for call in calls}, {"rev-parse", "diff-tree"})
 
+    def test_open_commit_reads_nothing_without_room_for_an_excerpt_character(self):  # CDX F10, F11
+        names = len("2 dosya, +2 -0\na +1 -0\n +1 -0\n")
+        # size: what the name lines take, each with its line break. "a:", a break and "+" need four more
+        # places, and the last place of a cut preview is the ellipsis.
+        for size, end in ((595, "\na:\n+x"), (596, "\na:\n\u2026"), (600, "n +1 -0\u2026"), (601, "n +1 -0")):
+            with self.subTest(size=size):
+                git, calls = self.recorder()
+                long = "n" * (size - names)
+                text = self.preview({}, {"a": "x\n", long: "y\n"}, show_all, git)
+                self.assertEqual((len(text), text[-len(end):]), (600, end))
+                self.assertEqual(self.asked(calls, long), [])
+                if size == 595:
+                    self.assertEqual(self.asked(calls, "a"), ["-s", "blob"])
+                else:
+                    self.assertEqual({call[0] for call in calls}, {"rev-parse", "diff-tree"})
+
+    def test_first_file_without_room_ends_the_reading(self):
+        # The short name after it would have room, but its excerpt is past the cut.
+        for length, read in ((283, True), (284, False)):
+            with self.subTest(length=length):
+                git, calls = self.recorder()
+                text = self.preview({}, {"n" * length: "x\n", "z": "y\n"}, show_all, git)
+                self.assertEqual((len(text), text.endswith(":\n+x")), (600, read))
+                self.assertEqual({call[0] for call in calls} - {"rev-parse", "diff-tree"},
+                                 {"ls-tree", "cat-file"} if read else set())
+
+    def test_copy_behind_a_mode_change_without_room_is_hidden(self):
+        # The long name has no excerpt, so z decides whether the parent's tree is read.
+        long, same = "m" * 284, {".netrc": self.BODY}
+        git, calls = self.recorder()
+        text = self.preview({**same, long: "k\n"}, {**same, long: (PROGRAM, "k\n"), "z": self.BODY}, git=git)
+        self.assertEqual({call[0] for call in calls}, {"rev-parse", "diff-tree", "ls-tree"})
+        self.assertEqual(text, f"2 dosya, +3 -0\n{long} +0 -0\nz +3 -0\n{long}:\n{SECRET_LINE}"[:599] + "\u2026")
+
     def merge(self, old, other, new):
         """The id of a merge with the tree new and the parents old and other, and the id of other."""
         self.commit(other)
@@ -494,6 +540,31 @@ class ClosedCommitTest(_RepoTest):
                 ("at the cap", padded(MAX_DIFF_BYTES), shown), ("over the cap", padded(MAX_DIFF_BYTES + 1), closed)):
             with self.subTest(case):
                 self.assertEqual(build_preview(REF, self.damaged("ls-tree", change), show_all), expected)
+
+
+class NameFormTest(_RepoTest):
+    """AC3PREVIEW1FIX3: a name is protected when any of its forms is."""
+
+    LINES, BODY, check = ClosedCommitTest.LINES, ClosedCommitTest.BODY, ClosedCommitTest.check
+    NAMES = ("id_rsa\u0301", ".env\u0303",  # a mark after the protected prefix
+             ".netrc\u0301", ".ne\u0301trc", "data\u0301/x", "x.pe\u0301m", ".netrc\ufe0f",  # a mark in or after the word
+             ".n\u00e9trc", ".jarv\u0130s/x",  # composed
+             "\uff0e\uff4e\uff45\uff54\uff52\uff43", "\uff0e\uff4e\uff45\u0301trc",  # fullwidth, with a mark too
+             ".n\u00e9trc. ", ".netrc\u0301:s",  # as Windows would open it
+             "build/conveyor/a\uff0fb.jsonl")  # protected as written and in NFC: NFKC makes a folder of a
+
+    def test_content_of_a_protected_form_is_hidden(self):  # CDX F3
+        for name in self.NAMES:
+            with self.subTest(name=ascii(name)):
+                same = {name: self.BODY}
+                self.check({}, same, [name])
+                self.check(same, {"x.txt": self.BODY + "more\n"}, sorted([name, "x.txt"]))
+                self.check(same, {**same, "x.txt": self.BODY}, ["x.txt"], trees=1)
+
+    def test_harmless_names_with_marks_show_their_excerpts(self):
+        for name in ("g\u00fcnl\u00fck.txt", "\u00f6zet_\u015f.md", "gu\u0308nlu\u0308k.txt"):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(self.preview({}, {name: "x = 1\n"}), f"1 dosya, +1 -0\n{name} +1 -0\n{name}:\n+x = 1")
 
 
 if __name__ == "__main__":

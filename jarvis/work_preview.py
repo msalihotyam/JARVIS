@@ -26,6 +26,7 @@ The preview compares the commit with its first parent.
 
 Accepted limit: text that somebody copied by hand from a protected file the commit does
 not touch, and then changed. Only the redaction can judge that.
+Accepted limit: git's answer is in memory before its size is checked; it is then refused and not shown.
 """
 
 import re
@@ -169,11 +170,15 @@ def _name(path, redact):
 
 
 def _is_protected(name):
-    """Judged as written and as the name Windows would open (no stream, no trailing dot or space)."""
-    text = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).upper().casefold())
-    segs = re.split(r"[\\/]", text)
-    opened = [seg.split(":")[0].rstrip(". ") for seg in segs]
-    return any(_protected(path) or _ALSO_PROTECTED.search(path) for path in ("/".join(segs), "/".join(opened)))
+    """True when any form of the name is protected: as written, NFC, NFKC or without its marks, each
+    as it is and as the name Windows would open (no stream, no trailing dot or space)."""
+    bare = "".join(c for c in unicodedata.normalize("NFKD", name) if unicodedata.category(c)[0] != "M")
+    for form in (name, unicodedata.normalize("NFC", name), unicodedata.normalize("NFKC", name), bare):
+        segs = re.split(r"[\\/]", form.upper().casefold())
+        opened = [seg.split(":")[0].rstrip(". ") for seg in segs]
+        if any(_protected(path) or _ALSO_PROTECTED.search(path) for path in ("/".join(segs), "/".join(opened))):
+            return True
+    return False
 
 
 def _closes(name):
@@ -232,6 +237,12 @@ def _excerpt(file, git, redact):
     return [_clean(line.decode("utf-8", "replace")) for line in file.changed]
 
 
+def _room(size, name):
+    """True when the first character of the excerpt under ``name:`` comes before the last place, where a cut puts
+    the ellipsis. A lone blank line that would end exactly on the last place is given up too: nothing is read for it."""
+    return size + len(name + ":\n+") < PREVIEW_LIMIT
+
+
 def build_preview(ref, git, redact):
     """The preview of one checkpoint, or a Refusal. Never raises."""
     if type(ref) is not str or not _REF.fullmatch(ref):
@@ -266,13 +277,16 @@ def build_preview(ref, git, redact):
         lines.append(name if f.binary else f"{name} +{f.added} -{f.removed}")
         size += len(lines[-1]) + 1
     # With room for an excerpt the loop above ran to its end, so every name is in shown.
-    closed = size <= PREVIEW_LIMIT and (any(_closes(name) for name, _ in shown) or _parents_close(git, old, new, files, redact))
+    # Without room under the first file that has one, nothing is read: no excerpt can follow it.
+    first = next((name for name, f in shown if f.changed or f.binary), shown[0][0])
+    closed = any(_closes(name) for name, _ in shown) or (
+        _room(size, first) and _parents_close(git, old, new, files, redact))
     for name, f in shown:
         if size > PREVIEW_LIMIT:
             break
         if not (closed or f.changed or f.binary):
             continue
-        part = [name + ":"] + ([SECRET_LINE] if closed else _excerpt(f, git, redact))
+        part = [name + ":"] + (_excerpt(f, git, redact) if not closed and _room(size, name) else [SECRET_LINE])
         lines += part
         size += sum(len(line) + 1 for line in part)
     text = "\n".join(lines)
