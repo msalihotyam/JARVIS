@@ -1,4 +1,4 @@
-"""N6ROWG24: two-key main push gate (G24 / R19) against a temp bare remote only."""
+"""N6ROWG24, N6PUSHREMOTE1: two-key main push gate (G24 / R19) against a temp bare remote only."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from jarvis.n6_ffrehearse import GitUnavailable, sandbox_git
 from tests import adversarial
 
 REVIEWER, AUTHOR = "REVIEW1", "AUTHOR1"
+URL = "https://github.com/msalihotyam/JARVIS.git"  # a literal: a changed constant must fail here
+OTHER = "https://github.com/someone-else/JARVIS.git"
 
 
 class Rec:
@@ -27,7 +29,9 @@ class Rec:
         return self.git(cwd, *args)
 
 
-class GateTest(unittest.TestCase):
+class GateFixture(unittest.TestCase):
+    """The temp repository, its temp bare remote and the helpers; no test of its own."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -89,6 +93,8 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("push", [c[0] for c in self.rec.calls if c])
         self.assertEqual(self.remote_main(), self.base)
 
+
+class GateTest(GateFixture):
     # acceptance: both keys hold -> exactly the approved sha lands on the temp remote main
     def test_pushes_when_both_keys_hold(self):
         verdict = self.run_gate()
@@ -183,7 +189,7 @@ class GateTest(unittest.TestCase):
             self.assert_not_pushed(self.run_gate(now=lambda: value), "blocked", "clock")
         adversarial.each(self, (True, float("nan"), float("inf"), "1", None), check)
 
-    # temp remote only: never a named, relative or network remote
+    # never a named, relative or network remote; the one accepted URL is in PinnedRemoteTests
     def test_named_or_network_remote_refused(self):
         for remote in ("origin", Path("origin"), Path("//server/share/r.git"), str(self.remote)):
             with self.subTest(remote=str(remote)):
@@ -288,6 +294,168 @@ class GateTest(unittest.TestCase):
         for word in ("subprocess", "import os", "os.environ", "getenv", "socket", "jarvis.face",
                      "open(", "def heartbeat", "project_folders", "--force"):
             self.assertNotIn(word, source.replace("never ``--force``", ""))
+
+
+class PinnedRemoteTests(GateFixture):
+    """The one accepted URL. Config is real git config; fetch and push always go to the temp remote."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.repo / ".git" / "config"
+        self.plain = self.config.read_text(encoding="utf-8")
+        self.set_config()
+        self.rec = Rec(self.offline)
+
+    def offline(self, cwd, *args):
+        if args[0] in ("fetch", "push"):  # whatever target was asked for: no test can reach a network
+            args = (*args[:-2], str(self.remote), args[-1])
+        return self.g(cwd, *args)
+
+    def set_config(self, extra="", *, origin=f"url = {URL}\n"):
+        text = self.plain + (f'[remote "origin"]\n{origin}' if origin else "") + extra
+        self.config.write_text(text, encoding="utf-8", newline="\n")
+
+    def run_gate(self, **kw):
+        return super().run_gate(**{"remote": URL, **kw})
+
+    def assert_config_refused(self, text, status="refused"):
+        self.assert_not_pushed(self.run_gate(), status, text)
+        self.assertNotIn("fetch", [c[0] for c in self.rec.calls])
+
+    def test_neg_any_other_remote_refused(self):
+        class Str(str):
+            pass
+        others = (OTHER, URL.replace("JARVIS", "OTHER"), URL.replace("https", "http"),
+                  URL.replace("https", "ssh"), "git@github.com:msalihotyam/JARVIS.git",
+                  URL.replace("//", "//user@"), URL.replace(".com", ".com:443"),
+                  URL.replace(".com", ".com.example"), Path(URL), URL.encode(), Str(URL), [URL],
+                  str(self.remote), self.remote.as_uri(), Path("//github.com/msalihotyam/JARVIS.git"))
+        for remote in others:
+            with self.subTest(remote=repr(remote)):
+                self.assert_not_pushed(self.run_gate(remote=remote), "refused", "remote")
+        self.assertEqual(self.rec.calls, [])
+
+    def test_neg_remote_name_origin_refused(self):
+        for remote in ("origin", Path("origin"), "remotes/origin", "."):
+            with self.subTest(remote=repr(remote)):
+                self.assert_not_pushed(self.run_gate(remote=remote), "refused", "named remote")
+        self.assertEqual(self.rec.calls, [])
+
+    def test_neg_same_url_other_case_or_suffix_refused(self):
+        for remote in (URL.lower(), URL.upper(), URL.replace("github", "GitHub"), URL + "/",
+                       URL.removesuffix(".git"), URL + " ", " " + URL, URL + "\n", URL + "\0",
+                       URL + "#x", URL + "?x", URL.replace(".com/", ".com//"), URL.replace("J", "%4A")):
+            with self.subTest(remote=repr(remote)):
+                self.assert_not_pushed(self.run_gate(remote=remote), "refused", "named remote")
+        self.assertEqual(self.rec.calls, [])
+
+    def test_neg_changed_origin_url_refused(self):
+        for origin, text in ((f"url = {OTHER}\n", "fetch URL"), (f"url = {URL}/\n", "fetch URL"),
+                             (f"url = {URL.lower()}\n", "fetch URL"), ("url\n", "fetch URL"),
+                             ("fetch = +refs/heads/*:refs/remotes/origin/*\n", "fetch URL"),
+                             (f"url = {URL}\npushurl = {OTHER}\n", "push URL"),
+                             (f"url = {URL}\npushurl =\n", "push URL")):
+            with self.subTest(origin):
+                self.set_config(origin=origin)
+                self.assert_config_refused(text)
+
+    def test_neg_no_origin_or_unreadable_config_blocked(self):
+        self.set_config(origin="")
+        self.assert_config_refused("git config failed", "blocked")
+
+        def failing(cwd, *args):  # a full answer with a failing exit code is no answer
+            rc, out = self.offline(cwd, *args)
+            return (1 if args[0] == "config" else rc), out
+        self.set_config()
+        self.rec = Rec(failing)
+        self.assert_config_refused("git config failed", "blocked")
+
+    def test_neg_insteadof_rewrite_refused(self):
+        for var in ("insteadOf", "pushInsteadOf", "INSTEADOF"):
+            for value in (URL, "https://github.com/", "https://"):
+                with self.subTest(var=var, value=value):
+                    self.set_config(f'[url "{OTHER}"]\n{var} = {value}\n')
+                    self.assert_config_refused("rewrites URLs")
+
+    def test_neg_insteadof_in_global_or_included_config_refused(self):
+        rewrite = f'[url "{OTHER}"]\ninsteadOf = {URL}\n'
+        extra = self.repo.parent / "extra-config"
+        extra.write_text(rewrite, encoding="utf-8")
+        self.set_config(f'[include]\npath = "{extra.as_posix()}"\n')
+        self.assert_config_refused("rewrites URLs")
+        self.set_config()
+        (self.repo.parent / "empty-config").write_text(rewrite, encoding="utf-8")  # the sandbox's global file
+        self.assert_config_refused("rewrites URLs")
+
+    # git looks a URL up as a remote name first, so this section would redirect the push
+    def test_neg_remote_named_like_the_url_refused(self):
+        for line in (f"url = {OTHER}", f"pushurl = {OTHER}", "mirror = true"):
+            with self.subTest(line):
+                self.set_config(f'[remote "{URL}"]\n{line}\n')
+                self.assert_config_refused("named like the pinned URL")
+
+    def test_neg_follow_tags_refused(self):
+        self.set_config("[push]\nfollowTags = true\n")
+        self.assert_config_refused("more than main")
+
+    def test_neg_second_push_url_refused(self):
+        for origin, text in ((f"url = {URL}\npushurl = {URL}\npushurl = {OTHER}\n", "push URL"),
+                             (f"url = {URL}\npushurl = {OTHER}\npushurl = {URL}\n", "push URL"),
+                             (f"url = {URL}\npushurl = {URL}\npushurl = {URL}\n", "push URL"),
+                             (f"url = {URL}\nurl = {OTHER}\n", "fetch URL"),
+                             (f"url = {URL}\nurl = {URL}\n", "fetch URL")):
+            with self.subTest(origin):
+                self.set_config(origin=origin)
+                self.assert_config_refused(text)
+
+    # race: the config changes after the first check, before the push
+    def test_neg_config_changed_before_push_refused(self):
+        def hook(rec, args):
+            if args[0] == "ls-tree":
+                self.set_config(f'[url "{OTHER}"]\npushInsteadOf = {URL}\n')
+        self.rec = Rec(self.offline, hook)
+        self.assert_not_pushed(self.run_gate(), "refused", "rewrites URLs")
+        self.assertIn("fetch", [c[0] for c in self.rec.calls])
+
+    def test_neg_one_key_refused(self):
+        self.assert_not_pushed(self.run_gate(approval=None), "refused", "key 1 missing")
+        self.assert_not_pushed(self.run_gate(author_lane=REVIEWER), "refused", "own commit")
+        self.assertEqual(self.rec.calls, [])
+        self.assert_not_pushed(self.run_gate(ci_state=lambda sha, ci: "pending"), "blocked", "CI is not success")
+        sha = self.commit(".claude/settings.json", "{}\n")
+        name, record = self.key(sha)
+        self.assert_not_pushed(self.run_gate(approval_name=name, approval=record), "refused", "manual key 1")
+
+    def test_neg_non_ff_refused(self):
+        self.ok(self.repo, "checkout", "-q", "main")
+        moved = self.commit("m.txt", "m\n")
+        self.ok(self.repo, "push", "-q", str(self.remote), "main:refs/heads/main")
+        self.ok(self.repo, "checkout", "-q", "cand")
+        verdict = self.run_gate()
+        self.assertEqual((verdict.status, verdict.reason), ("blocked", "not a fast-forward of remote main"))
+        self.assertEqual(self.remote_main(), moved)
+        self.assertNotIn("push", [c[0] for c in self.rec.calls])
+
+    def test_pinned_remote_accepted_with_two_keys(self):
+        self.assertEqual(m.PINNED_REMOTE, URL)
+        self.assertEqual(self.run_gate(), m.Verdict("pushed", "key 1 and key 2 held", self.sha))
+        self.assertEqual(self.remote_main(), self.sha)
+        calls = self.rec.calls
+        self.assertEqual(calls[-1], ("push", URL, self.sha + ":refs/heads/main"))
+        self.assertEqual(calls[-2][0], "config")
+        self.assertIn(("fetch", "--no-tags", URL, "refs/heads/main"), calls)
+        self.assertEqual([c[0] for c in calls].count("push"), 1)
+        self.assertFalse(any("--force" in a or a.startswith("+") for c in calls for a in c))
+
+    def test_pinned_remote_accepted_when_the_push_url_is_the_same(self):
+        self.set_config('[remote "backup"]\nurl = ' + OTHER + "\n[push]\ndefault = simple\n",
+                        origin=f"url = {URL}\npushurl = {URL}\n")
+        self.assertEqual(self.run_gate().status, "pushed")
+
+    # the temp rehearsal runner allows no config call, so a local remote must not make one
+    def test_local_remote_makes_no_config_call(self):
+        self.assertEqual(self.run_gate(remote=self.remote).status, "pushed")
+        self.assertNotIn("config", [c[0] for c in self.rec.calls])
 
 
 if __name__ == "__main__":

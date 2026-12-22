@@ -1,4 +1,4 @@
-"""N6ROWG24: two-key main push gate (G24 / R19), rehearsed against a temp remote only.
+"""N6ROWG24: two-key main push gate (G24 / R19): a local remote or the one pinned URL.
 
 Key 1 is the approval record (a ``KEY1 v1`` header, the format of
 ``scripts/conveyor.py`` ``key1_validated``); key 2 is the deterministic
@@ -8,12 +8,15 @@ that sha, no ``uv.lock`` in the diff, ``SCHEMA_VERSION = 10`` at both
 revisions, and the path decision of ``jarvis.n6_pushpaths``. Guard, deny,
 hook and policy paths need Salih's manual key 1 (``by=manual|hands``).
 
-The push is the last git call: ``push <absolute remote path> <sha>:refs/heads/main``,
+The push is the last git call: ``push <remote> <sha>:refs/heads/main``,
 never ``--force``, never a ``+`` refspec, never a named remote such as
-origin. Every failure, exception included, is a refusal or a block and
-nothing is pushed. Git runs through an injected runner; this module starts
-no process and reads no file or environment. It has no caller: the conveyor
-gate stays the only live main push path (R19 rollback clause).
+origin. ``<remote>`` is an absolute local path or exactly ``PINNED_REMOTE``
+(N6PUSHREMOTE1); for that URL the git config, read before the fetch and again
+right before the push, must leave it the one address origin has and git uses.
+Every failure, exception included, is a refusal or a block and nothing is
+pushed. Git runs through an injected runner; this module starts no process
+and reads no file or environment. Nothing calls it with the pinned URL yet:
+the conveyor gate stays the only live main push path (R19 rollback clause).
 """
 # pyright: strict
 
@@ -34,6 +37,8 @@ from jarvis.n6_ffrehearse import Git
 Status = Literal["pushed", "refused", "blocked"]
 
 SCHEMA_LINE = "SCHEMA_VERSION = 10"  # jarvis/memory.py; rollback targets read schema 10
+# origin of this repository, copied by hand: compared byte for byte, never read from git at run time
+PINNED_REMOTE = "https://github.com/msalihotyam/JARVIS.git"
 MAX_KEY1_BYTES = 1024
 NEVER = ("uv.lock",)
 # conveyor PROTECTED_DIRS/FILES, its skip/allow/load-sensitive lists and the state doc, at any depth
@@ -106,9 +111,11 @@ def push_main(git: Git, repo: object, remote: object, candidate: object, approva
               now: Callable[[], object]) -> Verdict:
     """Push ``candidate`` to ``remote`` main only when key 1 and key 2 both hold. Never raises.
 
-    ``remote`` is an absolute local path (the temp rehearsal remote), never a
-    named remote or URL. ``ci_state(sha, ci_branch)`` must return exactly
-    ``"success"``; ``now()`` is the clock in epoch seconds.
+    ``remote`` is an absolute local ``Path`` (the temp rehearsal remote) or the
+    exact string ``PINNED_REMOTE``, never a named remote or another URL. For the
+    pinned URL ``git`` must read the same config for ``config``, ``fetch`` and
+    ``push``. ``ci_state(sha, ci_branch)`` must return exactly ``"success"``;
+    ``now()`` is the clock in epoch seconds.
     """
     try:
         sha = _push_main(git, repo, remote, candidate, approval_name, approval, author_lane, ci_state, now)
@@ -159,11 +166,33 @@ def _schema_ok(git: Git, repo: Path, rev: str) -> bool:
     return rc == 0 and lines == [SCHEMA_LINE]
 
 
+def _check_pinned(git: Git, repo: Path) -> None:
+    """Refuse unless git, given ``PINNED_REMOTE``, uses that address, and origin is that address too."""
+    urls: dict[str, list[str]] = {"url": [], "pushurl": []}
+    for entry in _ok(git, repo, "config", "--includes", "-z", "--get-regexp", r"^(remote|url|push)\.").split("\0"):
+        key, _, value = entry.partition("\n")  # git prints section and variable in lower case
+        section, _, rest = key.partition(".")
+        name, _, var = rest.rpartition(".")
+        if section == "url":
+            raise _refuse("git config rewrites URLs (url.*.insteadOf or pushInsteadOf)")
+        if section == "remote" and name == PINNED_REMOTE:  # git reads a URL as a remote name first
+            raise _refuse("git config has a remote named like the pinned URL")
+        if key == "push.followtags":
+            raise _refuse("git config push.followTags could push more than main")
+        if section == "remote" and name == "origin" and var in urls:
+            urls[var].append(value)
+    if urls["url"] != [PINNED_REMOTE]:
+        raise _refuse("origin fetch URL is not exactly the pinned remote")
+    if urls["pushurl"] not in ([], [PINNED_REMOTE]):
+        raise _refuse("origin push URL is not exactly the pinned remote")
+
+
 def _push_main(git: Git, repo: object, remote: object, candidate: object, approval_name: object,
                approval: object, author_lane: object, ci_state: Callable[[str, str], object],
                now: Callable[[], object]) -> str:
-    if not isinstance(repo, Path) or not isinstance(remote, Path) \
-            or not repo.is_absolute() or not remote.is_absolute():
+    pinned = type(remote) is str and remote == PINNED_REMOTE
+    if not isinstance(repo, Path) or not repo.is_absolute() \
+            or not (pinned or (isinstance(remote, Path) and remote.is_absolute())):
         raise _refuse("repo and remote must be absolute local paths; a named remote is refused")
     if str(remote).replace("\\", "/").startswith("//"):
         raise _refuse("network remote refused")
@@ -193,6 +222,8 @@ def _push_main(git: Git, repo: object, remote: object, candidate: object, approv
     if at < int(ct):
         raise _refuse("key 1 is stale: written before the commit")
     # key 2: deterministic checks on the exact commit
+    if pinned:
+        _check_pinned(git, repo)
     if _run(git, repo, "fetch", "--no-tags", str(remote), "refs/heads/main")[0] != 0:
         raise _block("fetch of remote main failed")
     om = _rev(git, repo, "FETCH_HEAD")
@@ -216,6 +247,8 @@ def _push_main(git: Git, repo: object, remote: object, candidate: object, approv
         raise _block("not exactly one " + SCHEMA_LINE + " line in jarvis/memory.py")
     if _rev(git, repo, candidate) != sha:  # race: the ref moved after the checks
         raise _refuse("candidate changed after the checks")
+    if pinned:  # race: the config changed after the checks
+        _check_pinned(git, repo)
     try:
         rc = _run(git, repo, "push", str(remote), sha + ":refs/heads/main")[0]
     except Exception as exc:  # noqa: BLE001 - the outcome is unknown, never reported as pushed
