@@ -30,7 +30,7 @@ ROWS = (
     _row("DT06", "any", "any",
          "more than one claimant or epoch for the slice in claim.json, lease.json or claim_result.json, "
          "a begin epoch included", "any", "doubled", "K260-2e F2 F8"),
-    _row("DT07", "any",
+    _row("DT07", "drilled, or in the begin baseline",
          "a started marker since begin gives the slice 2 or more starts, a begin lane counting as one",
          "any", "any", "doubled",
          "43739dd:553"),
@@ -64,15 +64,15 @@ ROWS = (
 
 
 def overall(outcomes) -> str:
-    """NOT_YET if any row is NOT_YET (or none counted), else FAIL on any lost or doubled, else PASS."""
+    """FAIL on any lost or doubled (a proven fact wins), else NOT_YET if any row is NOT_YET (or none), else PASS."""
     outcomes = tuple(outcomes)
     for o in outcomes:
         if not isinstance(o, str) or o not in OUTCOMES:
             raise ValueError(f"unknown outcome {o!r}")
-    if not outcomes or "NOT_YET" in outcomes:
-        return "NOT_YET"
     if "lost" in outcomes or "doubled" in outcomes:
         return "FAIL"
+    if not outcomes or "NOT_YET" in outcomes:
+        return "NOT_YET"
     return "PASS"
 
 
@@ -190,14 +190,16 @@ def _dt01(rec) -> bool:
 @_pred("DT02")
 def _dt02(rec) -> bool:
     dep = _dep(rec["end"], rec["sid"])
-    return _open(rec) and _fresh(rec) and (
-        dep == "blocked" or (_done_lane(_lane(rec["end"], rec["sid"]), "bad") and dep != "done"))
+    return _open(rec) and _fresh(rec) and (dep == "blocked" or (
+        rec["end"]["deps"] is not None and _done_lane(_lane(rec["end"], rec["sid"]), "bad") and dep != "done"))
 
 
 @_pred("DT03")
 def _dt03(rec) -> bool:
-    dep = _dep(rec["end"], rec["sid"])
-    return (_open(rec) and _lane(rec["end"], rec["sid"]) is None and dep != "done"
+    end, dep = rec["end"], _dep(rec["end"], rec["sid"])
+    if end["deps"] is None or end["lanes"] is None or end["lanes_differ"]:  # an unread or torn record proves no absence
+        return False
+    return (_open(rec) and _lane(end, rec["sid"]) is None and dep != "done"
             and (dep is None or rec["drilled"]))
 
 
@@ -225,7 +227,8 @@ def _dt06(rec) -> bool:
 def _dt07(rec) -> bool:
     new = _starts(_new(rec), rec["sid"])
     ran = rec["drilled"] or _lane(rec["begin"], rec["sid"]) is not None  # a begin lane is one start, marker or not
-    return new > 0 and max(_starts(rec["begin"]["markers"], rec["sid"]), int(ran)) + new >= 2
+    counted = rec["drilled"] or _dep(rec["begin"], rec["sid"]) is not None  # outside the baseline a start is DT09
+    return counted and new > 0 and max(_starts(rec["begin"]["markers"], rec["sid"]), int(ran)) + new >= 2
 
 
 @_pred("DT08")

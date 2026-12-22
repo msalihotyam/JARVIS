@@ -1,5 +1,5 @@
 """N6DRILLTABLE1 (K260-2): dev/n6/DRILL_TABLE.md and scripts/n6_drill_table.ROWS say the same thing, the
-last row is the NOT_YET catch-all, every K260-2 bullet has its row, and overall() ranks NOT_YET > FAIL > PASS."""
+last row is the NOT_YET catch-all, every K260-2 bullet has its row, and overall() ranks FAIL > NOT_YET > PASS."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ if "n6_drill_table" not in sys.modules:
     sys.modules["n6_drill_table"] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules["n6_drill_table"])
 table = sys.modules["n6_drill_table"]
-RULE = ("1) any row NOT_YET -> NOT_YET","2) else lost > 0 or doubled > 0 -> FAIL", "3) else PASS")
+RULE = ("1) lost > 0 or doubled > 0 -> FAIL", "2) else any row NOT_YET -> NOT_YET", "3) else PASS")
 HEADER = "| id | begin state | end state | claim sources | lane state | outcome | source |"
 SEPARATOR = "|----|-------------|-----------|---------------|------------|---------|--------|"
 DT21_LINE = "| DT21 | any state not in the table | any state not in the table | any | any | NOT_YET | K260-2k |"
@@ -139,12 +139,13 @@ class DrillTableTests(unittest.TestCase):
         for letter in "abcdefghijklmn":
             self.assertRegex(legend, rf"[:,] {letter} \w", letter)
 
-    def test_neg_overall_not_yet_beats_lost_and_doubled(self):
-        for outcomes in (["lost", "NOT_YET"], ["doubled", "NOT_YET"], ["NOT_YET", "lost", "doubled", "ok"],
-                         ["NOT_YET"], []):
+    def test_neg_overall_fail_beats_not_yet(self):
+        for outcomes, verdict in ((["lost", "NOT_YET"], "FAIL"), (["doubled", "NOT_YET"], "FAIL"),
+                                  (["NOT_YET", "lost", "doubled", "ok"], "FAIL"),
+                                  (["NOT_YET"], "NOT_YET"), (["ok", "NOT_YET"], "NOT_YET"), ([], "NOT_YET")):
             with self.subTest(outcomes=outcomes):
-                self.assertEqual(table.overall(outcomes), "NOT_YET")
-        self.assertEqual(table.overall(iter(["ok", "lost", "NOT_YET"])), "NOT_YET")
+                self.assertEqual(table.overall(outcomes), verdict)
+        self.assertEqual(table.overall(iter(["ok", "lost", "NOT_YET"])), "FAIL")
 
     def test_overall_fail_on_lost_or_doubled(self):
         for outcomes in (["lost"], ["doubled"], ["ok", "lost"], ["doubled", "ok", "ok"], ["lost", "doubled"]):

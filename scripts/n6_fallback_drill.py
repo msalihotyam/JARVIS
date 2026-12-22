@@ -449,7 +449,8 @@ def read_json(path: Path) -> tuple:
     if not stat.S_ISREG(st.st_mode):
         return None, "unreadable"
     try:
-        cap = CONVEYOR_CAP if path.parent.name == "conveyor" and path.name in ("backlog.json", "lanes.json") else CAP
+        big = path.parent.name == "conveyor" and path.name in ("backlog.json", "lanes.json", "autopilot.json")
+        cap = CONVEYOR_CAP if big else CAP
         with open(path, "rb") as f:
             raw = f.read(cap + 1)
         if len(raw) > cap or raw.startswith(b"\xef\xbb\xbf"):
@@ -467,7 +468,8 @@ def _inside(root: Path, p: Path) -> bool:
 
 def _deps(raw) -> dict | None:
     """deps.json as {id: state}; None when it is not the store's shape (bad entry, duplicate id)."""
-    if not (isinstance(raw, dict) and raw.get("version") == 1 and isinstance(raw.get("backlog"), list)):
+    if not (isinstance(raw, dict) and type(raw.get("version")) is int and raw["version"] == 1
+            and isinstance(raw.get("backlog"), list)):
         return None
     out = {}
     for e in raw["backlog"]:
@@ -543,7 +545,7 @@ def live_snap(root: Path) -> tuple:
     try:
         with os.scandir(started) as it:
             entries = sorted((e.name, e.is_file(follow_symlinks=False)) for e in it)
-        markers = [name for name, _ in entries]
+        markers = [name for name, plain in entries if plain]  # a directory proves no start
         if not all(plain for _, plain in entries):  # the conveyor writes files only
             bad.append("inbox/started")
     except FileNotFoundError:  # missing or dangling: an anomaly, never "no markers"
@@ -590,6 +592,36 @@ def live_preflight(backlog, lanes) -> dict:
         if hit:
             raise DrillRefused(f"{sid}: a protected-range lane is in flight ({hit[0]})")
     return by_id
+
+
+AUTO_UNREAD = "build/conveyor/autopilot.json is unreadable, so no id is known to stand in backlog.json alone"
+
+
+def _auto_ids(root: Path) -> set | None:
+    """The slice ids in the autopilot state; None when it is there but unreadable. Absent is a fresh autopilot."""
+    auto, err = read_json(root / "build" / "conveyor" / "autopilot.json")
+    if auto is None and not err:
+        return set()
+    lists = [auto.get(k, []) for k in ("slices", "chain_slices")] if isinstance(auto, dict) else [None]
+    if not all(isinstance(rows, list) and all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in rows)
+               for rows in lists):
+        return None
+    return {r["id"] for rows in lists for r in rows}
+
+
+def _row_clash(sid: str, snap: dict, backlog: dict, auto_ids: set) -> str:
+    """Why the backlog.json row judged here may not be the row that runs, or "". The conveyor runs the first valid row
+    of an id, autopilot rows first: so the drilled id stands exactly once in backlog.json, and no id the drill relies on
+    (an open baseline slice, a lane in flight) has a second row anywhere."""
+    relied = {sid, *(s for s, v in (snap["deps"] or {}).items() if v in ("pending", "started")),
+              *(s for s, ln in (snap["lanes"] or {}).items() if ln["fin"] != "true")}
+    ids = [r.get("id") for r in backlog["slices"] if isinstance(r, dict)]
+    for s in sorted(relied):
+        n = ids.count(s)
+        if n > 1 or s in auto_ids or (s == sid and n != 1):
+            return (f"{s} stands {n} times in build/conveyor/backlog.json and {'also' if s in auto_ids else 'not'} in "
+                    f"autopilot.json (slices, chain_slices): the row judged here may not be the row that runs")
+    return ""
 
 
 def _off_starts() -> bool:
@@ -681,17 +713,29 @@ def _locked(root: Path):
         _unlock(lock, mine)
 
 
+def _records(out: Path, sid: str) -> list:
+    """The names one begin record has in its life: begin, judging (reserved by an end), judged (PASS or FAIL)."""
+    return [out / f"{sid}.{k}.json" for k in ("begin", "judging", "judged")]
+
+
+def _flat(v: object, left: int = 20) -> bool:
+    """Nested no deeper than any drill record is: a deeper one can still be read, but not always written again."""
+    kids = v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()
+    return left > 0 and all(_flat(k, left - 1) for k in kids)
+
+
 def _publish(root: Path, sid: str, path: Path, obj: dict, new: bool = False) -> None:
-    """Write one drill record; drill_live is checked again right before the write. new: never replace a record."""
-    # shortcut: a swap between the last check and the write still redirects it; closing that needs no-follow handles
+    """Write one drill record; drill_live is checked again right before the write. new: never replace a record.
+    Accepted limit: somebody with write access to build/n6 who swaps a folder in the same moment still redirects it."""
     _out(root, sid).mkdir(parents=True, exist_ok=True)
     _out(root, sid)
-    if not new:
-        lr._put(path, obj)
-        return
     try:
-        _link_new(path, obj)
+        (_link_new if new else lr._put)(path, obj)
+    except RecursionError:
+        raise DrillRefused(f"{path.name} is nested too deep to be written") from None
     except FileExistsError:
+        if not new:
+            raise
         raise DrillRefused(f"{path.name} exists: a drill of {sid} already began") from None
 
 
@@ -704,8 +748,9 @@ def live_begin(root: Path | str, sid: str) -> dict:
 
 
 def _begin(root: Path, sid: str, path: Path) -> dict:
-    if os.path.lexists(path):
-        raise DrillRefused(f"{path.name} exists: a drill of {sid} already began")
+    for p in _records(path.parent, sid):
+        if os.path.lexists(p):
+            raise DrillRefused(f"{p.name} exists: a drill of {sid} already began")
     before, backlog, lanes = live_snap(root)
     rows = live_preflight(backlog, lanes)
     if os.path.lexists(root / "build" / "conveyor" / "PAUSE"):
@@ -717,6 +762,10 @@ def _begin(root: Path, sid: str, path: Path) -> dict:
     stuck = _never_counted(rows, before)
     if stuck:
         raise DrillRefused(f"release or settle these N6 slices first, the end could never count them: {', '.join(stuck)}")
+    auto_ids = _auto_ids(root)
+    clash = AUTO_UNREAD if auto_ids is None else _row_clash(sid, before, backlog, auto_ids)
+    if clash:
+        raise DrillRefused(clash)
     rec = {"kind": "live_begin", "slice_id": sid, "root": str(root), "before": before}
     size = len(json.dumps(rec))  # what lr._put writes: ASCII, one byte a character
     if size > CAP:
@@ -726,10 +775,11 @@ def _begin(root: Path, sid: str, path: Path) -> dict:
 
 
 def live_end(root: Path | str, sid: str) -> dict:
-    """K260-3 end: classify every begin-baseline slice and the drilled one, combine by overall. The receipt
-    build/n6/fallback_drill.json is created only on PASS; the newest judged end wins. An older receipt is moved to
-    drill_live/<sid>.superseded.json before the judging: a FAIL then takes its place, NOT_YET puts it back. Anything
-    but PASS is kept under drill_live."""
+    """K260-3 end: classify every begin-baseline slice and the drilled one, combine by overall. One begin, one
+    verdict: the begin record is reserved (<sid>.judging.json) before anything is read. NOT_YET gives it its name
+    back; PASS or FAIL makes it <sid>.judged.json, and every later end refuses. The receipt
+    build/n6/fallback_drill.json is written after that, only on PASS. An older receipt is moved to
+    drill_live/<sid>.superseded.json before the judging: a FAIL takes its place, NOT_YET puts it back."""
     root = _real(root)
     out = _out(root, sid)
     with _locked(root):
@@ -762,50 +812,92 @@ def _retire(root: Path, sid: str, receipt: Path, old: Path) -> bool:
 
 
 def _end(root: Path, sid: str, out: Path) -> dict:
-    rec, err = read_json(out / f"{sid}.begin.json")
+    begin, judging, judged = _records(out, sid)
+    if os.path.lexists(judged):
+        rec, _ = read_json(judged)
+        verdict = rec.get("verdict") if isinstance(rec, dict) else None
+        raise DrillRefused(f"{sid}: already judged {verdict if verdict in ('PASS', 'FAIL') else '(unreadable record)'}; "
+                           f"run a new drill")
+    if os.path.lexists(judging):
+        raise DrillRefused(f"{sid} was being judged; run a new drill")
+    rec, err = read_json(begin)
     if err or not isinstance(rec, dict) or rec.get("kind") != "live_begin" or rec.get("slice_id") != sid \
             or rec.get("root") != str(root):
         raise DrillRefused(f"no usable begin record for {sid} ({err or 'missing or foreign'})")
-    before, after = rec.get("before"), live_snap(root)[0]
+    if not _flat(rec):
+        raise DrillRefused(f"no usable begin record for {sid} (nested too deep)")
+    before = rec.get("before")
     receipt, old_receipt = root / "build" / "n6" / "fallback_drill.json", out / f"{sid}.superseded.json"
-    # a crash from here on leaves no receipt, which is the safe side; only this run's own NOT_YET puts it back
-    retired = _retire(root, sid, receipt, old_receipt)
+    retired = False
+
+    def undo(reopen: bool = True) -> list:
+        """Give the older receipt its name back, and with reopen the begin record too; each is tried."""
+        moves = [(old_receipt, receipt, f"there is no receipt now: {old_receipt} could not be put back as {receipt}, "
+                  f"rename it by hand before the next --end, not after it")] if retired else []
+        if reopen:
+            moves.append((judging, begin, f"{judging} could not be put back as {begin.name}: this drill is over, run a "
+                                          f"new drill"))
+        failed = []
+        for src, dst, what in moves:
+            try:
+                _out(root, sid)
+                _move(src, dst)
+            except (OSError, DrillRefused) as e:
+                failed.append(f"{what}: {e}")
+        return failed
+
+    try:  # one begin, one verdict: reserved before anything is looked at, so no state is judged twice
+        _out(root, sid)
+        _move(begin, judging)
+    except OSError as e:
+        raise DrillRefused(f"{begin} cannot be reserved as {judging.name}, nothing was judged: {e}") from None
+    # a crash from here on leaves the judging name, and after the next step no receipt: the safe side
+    try:
+        retired = _retire(root, sid, receipt, old_receipt)
+    except DrillRefused as e:
+        raise DrillRefused("; ".join([str(e), *undo()])) from None
+    after, backlog, _ = live_snap(root)
+    _out(root, sid)
+    known = table._snap_ok(before)  # a malformed one is DT21 for any slice
     ids = {sid}
-    if table._snap_ok(before):  # a malformed one is DT21 for any slice
+    if known:
         base, old = before["deps"] or {}, before["lanes"] or {}
         ids |= {*base, *(after["deps"] or {}), *_named(before), *_named(after)}
         ids |= {k for k, ln in (after["lanes"] or {}).items() if k not in old or (k not in base and ln["id"] != old[k]["id"])}
     rows = {s: table.classify({"sid": s, "drilled": s == sid, "begin": before, "end": after}) for s in sorted(ids)}
     found = [table.outcomes(ids) for ids in rows.values()]
     verdict = table.overall(o for f in found for o in f)
+    if verdict != "FAIL" and backlog is not None and "backlog.json" not in after["unreadable"]:
+        auto_ids = _auto_ids(root)
+        if auto_ids is None:  # proves nothing: this begin record can be judged later
+            raise DrillRefused("; ".join([f"nothing was judged: {AUTO_UNREAD}", *undo()]))
+        clash = _row_clash(sid, before if known else {"deps": None, "lanes": None}, backlog, auto_ids)
+        if clash:  # a second row can go away again, so the begin record stays reserved
+            raise DrillRefused("; ".join([f"nothing was judged, and this drill is over, run a new drill: {clash}",
+                                          *undo(reopen=False)]))
     counted = verdict in ("PASS", "FAIL")  # NOT_YET proves nothing: no count
     lost, doubled = (sum(k in f for f in found) if counted else None for k in ("lost", "doubled"))
     body = {"kind": "live", "root": str(root), "slice_id": sid, "lost": lost, "doubled": doubled, "rows": rows,
             "before": before, "after": after,
             "receipt_id": before["lanes"][sid]["id"] if verdict == "PASS" else None}
-    if verdict == "PASS":
+    ended = {**body, "kind": "live_failed" if verdict == "FAIL" else "live_not_yet", "verdict": verdict}
+    close = {"kind": "live_judged", "verdict": verdict,
+             **{k: body[k] for k in ("root", "slice_id", "lost", "doubled", "rows")}}
+    writes = {"PASS": [(judged, close), (receipt, body)],
+              "FAIL": [(judged, close), *([(receipt, ended)] if retired else []), (out / f"{sid}.failed.json", ended)],
+              "NOT_YET": [(out / f"{sid}.not_yet.json", ended)]}[verdict]
+    failures = undo() if verdict == "NOT_YET" else []
+    for path, obj in writes:  # the judged record first; a FAIL's other writes are tried whatever happens to one
         try:
-            _publish(root, sid, receipt, body)
+            _publish(root, sid, path, obj)
         except (OSError, DrillRefused) as e:
-            raise DrillRefused(f"judged PASS, but {receipt} could not be written, so there is no receipt; run --end "
-                               f"again{f' (the older one is {old_receipt})' if retired else ''}: {e}") from None
-        return {**body, "verdict": verdict}
-    kind = "failed" if verdict == "FAIL" else "not_yet"
-    ended = {**body, "kind": f"live_{kind}", "verdict": verdict}
-    failures = []
-    if retired and verdict == "NOT_YET":
-        try:
-            _out(root, sid)
-            _move(old_receipt, receipt)
-        except (OSError, DrillRefused) as e:
-            failures.append(f"there is no receipt now: {old_receipt} could not be put back as {receipt}, rename it by "
-                            f"hand before the next --end, not after it: {e}")
-    # each write is tried whatever happens to the other: the verdict stands and stdout has the record
-    for path in ([receipt] if retired and verdict == "FAIL" else []) + [out / f"{sid}.{kind}.json"]:
-        try:
-            _publish(root, sid, path, ended)
-        except (OSError, DrillRefused) as e:
+            if verdict == "PASS":
+                raise DrillRefused(f"judged PASS, but {path} could not be written, so there is no receipt; run a new "
+                                   f"drill{f' (the older one is {old_receipt})' if retired else ''}: {e}") from None
             failures.append(f"judged {verdict}, but {path} could not be written: {e}")
+    if os.path.lexists(judged):  # either name closes the drill, so a leftover costs nothing
+        with contextlib.suppress(OSError):
+            os.unlink(judging)
     for line in failures:  # printed last: a closed stderr raises, and must not cost a write
         print(line, file=sys.stderr)
     return {**body, "verdict": verdict}

@@ -15,7 +15,7 @@ is the old observer in scripts/n6_fallback_drill.py, cited by line.
 | DT04 | pending | pending | any | no verdict yet | NOT_YET | K260-2d K260-1 F7 |
 | DT05 | started | started or pending, no finished lane | any | running or absent | NOT_YET | K260-2n K260-1 43739dd:572 |
 | DT06 | any | any | more than one claimant or epoch for the slice in claim.json, lease.json or claim_result.json, a begin epoch included | any | doubled | K260-2e F2 F8 |
-| DT07 | any | a started marker since begin gives the slice 2 or more starts, a begin lane counting as one | any | any | doubled | 43739dd:553 |
+| DT07 | drilled, or in the begin baseline | a started marker since begin gives the slice 2 or more starts, a begin lane counting as one | any | any | doubled | 43739dd:553 |
 | DT08 | drilled lane with id L | drilled lane with another id or no id | any | id changed | doubled | 43739dd:554-556 |
 | DT09 | any | any | a started marker name not YYYYMMDD-HHMMSS, dash, lane name, .md, or a marker new since begin for a slice not in the begin baseline, or no new marker for a slice not drilled whose lane id changed, was never set on a lane open at begin, or is new at end on a slice done or blocked at begin or with no begin marker | any | NOT_YET | K260-2f F3 |
 | DT10 | any | any | claim_result with an empty slice_id or an empty state | any | NOT_YET | K260-2g F4 |
@@ -33,8 +33,8 @@ is the old observer in scripts/n6_fallback_drill.py, cited by line.
 
 Overall rule, in this order:
 
-1) any row NOT_YET -> NOT_YET
-2) else lost > 0 or doubled > 0 -> FAIL
+1) lost > 0 or doubled > 0 -> FAIL
+2) else any row NOT_YET -> NOT_YET
 3) else PASS
 
 empty outcomes -> NOT_YET (F9)
@@ -45,6 +45,14 @@ K260-2n name the K260-2 bullets: a end done, b end FAIL or BLOCKED, c absent at
 end, d pending stays pending, e more than one claimant or epoch, f started
 marker name, g empty claim_result, h contradiction, i JSON, j finished before
 begin, k catch-all, l begin baseline, m finished type, n started stays started.
+
+A FAIL fact wins over a NOT_YET fact in the same snapshot, a contradiction
+(DT11) included: NOT_YET would let a later end judge again, after the traces of
+the FAIL are gone. An absence is a fact only in a record that was read: DT03
+does not match with deps.json or lanes.json unreadable, or lanes.json torn. DT02
+counts deps blocked without lanes.json, and a bad finish seen in lanes.json (the
+first of its two reads) only when deps.json was read. A directory in
+inbox/started is no start.
 
 DT01: N6 is not ticked after the flip (43739dd:546-548), so the drilled slice
 stays deps started; its done record is its lane finished true with a GOOD
@@ -70,7 +78,8 @@ parsed with an object_pairs_hook that refuses a duplicate key (F6).
 
 DT09: a well-formed started marker for a slice outside the begin baseline is
 uncounted work, so it is NOT_YET (fail closed); the drill window must start
-nothing outside the baseline. A begin marker that is gone at end is NOT_YET too:
+nothing outside the baseline. A restart of such a slice is DT09 too, never DT07.
+A begin marker that is gone at end is NOT_YET too:
 the conveyor deletes no marker, so the end list is not the whole list.
 
 DT13: a slice finished before begin is not counted; it adds neither lost nor
@@ -83,27 +92,49 @@ A begin lane whose finished is neither true nor false counts as finished here.
 DT14, DT15: an empty baseline hides every loss (F9); finished "true" or 1 is
 not True (F11).
 
-## Receipt build/n6/fallback_drill.json (the newest judged end wins)
+## Receipt build/n6/fallback_drill.json (one begin, one verdict)
 
-end moves an older receipt to build/n6/drill_live/<slice>.superseded.json, then
-judges, then publishes, so a judged FAIL never stands beside an older PASS. When
-the move cannot be done (another program holds the file) end refuses: no
-verdict, nothing changed.
+A begin record is judged once. Its name in build/n6/drill_live says where it is:
+<slice>.begin.json (open), <slice>.judging.json (an end has reserved it),
+<slice>.judged.json (closed: verdict, counts and rows).
 
-- end PASS: the receipt is written.
-- end FAIL: when there was an older receipt, a PASS too, the FAIL record (kind
-  live_failed) takes its place, so n6_phase_exit.drill no longer reads PASS.
-  Without an older receipt nothing is created there. The FAIL is also kept as
-  build/n6/drill_live/<slice>.failed.json.
-- end NOT_YET: proves nothing in either direction; the older receipt is put back
-  as it was. When that rename fails, the message names the file: rename it by
-  hand before the next --end, never after one, which may have judged FAIL.
+end works in this order, under the lock:
+
+1. It renames begin to judging before it reads any live state. When that cannot
+   be done, end refuses: no verdict, nothing changed.
+2. It moves an older receipt to <slice>.superseded.json, so a judged FAIL never
+   stands beside an older PASS. When that cannot be done, end refuses: no
+   verdict, and the begin record gets its name back.
+3. It takes the snapshot, judges and publishes:
+
+- end PASS: the judged record, then the receipt.
+- end FAIL: the judged record first. When there was an older receipt, a PASS
+  too, the FAIL record (kind live_failed) then takes its place, so
+  n6_phase_exit.drill no longer reads PASS. Without an older receipt nothing is
+  created there. The FAIL is also kept as <slice>.failed.json.
+- end NOT_YET: proves nothing in either direction; the older receipt and the
+  begin record get their names back, and end may run again as often as needed.
+  The last one is kept as <slice>.not_yet.json. When the receipt's rename fails,
+  the message names the file: rename it by hand before the next --end, never
+  after one, which may have judged FAIL.
+
+A later end of the same slice refuses "already judged <verdict>", or "was being
+judged; run a new drill" after a run that died, or whose rename back failed.
+Only the names decide that; no other record is read for it. A new drill needs
+another slice, because begin refuses a slice that has any of the three records.
+
+end repeats the id check of begin (below), unless the verdict is FAIL, which
+stands whatever the rows say. A second row of an id refuses and closes the
+drill, because that row can go away again; the older receipt is put back. An
+unreadable autopilot.json only refuses: both names are put back.
 
 A write that fails is named on stderr and the others are still tried: the exit
-code is 1 for a FAIL or NOT_YET, and 2 for a PASS without its receipt (run --end
-again). A run that died after the move leaves no receipt, which is the safe
-side. No later run puts that superseded file back, because the dead run may have
-judged FAIL: run --end again.
+code is 1 for a FAIL or NOT_YET, and 2 for a PASS without its receipt (run a new
+drill). A begin record nested deeper than any that begin writes (20 levels) is
+refused before anything changes, exit code 2. A run that died leaves the judging
+or the judged name and no new receipt, which is the safe side: an older receipt is
+still in place or in `<slice>.superseded.json`, and no later run puts that file
+back.
 
 ## What begin refuses beyond the table
 
@@ -117,20 +148,26 @@ written (only the lock file of the run comes and goes):
   needs no start path); named by lease.json but not in deps.json;
 - a deps/lane contradiction that is already there (DT11);
 - build/conveyor/PAUSE: N6 does nothing under it;
-- a begin record over the 1 MiB that --end reads.
+- a begin record over the 1 MiB that --end reads;
+- an id whose judged row may not be the row that runs, because the conveyor
+  takes the first valid row and autopilot rows first: the drilled id does not
+  stand exactly once in backlog.json, or it, an open slice of the baseline or a
+  lane in flight stands there more than once or also in autopilot.json (slices,
+  chain_slices); an autopilot.json that is unreadable (absent is a fresh one).
 
 DT16: the switch is build/n6/LIMITED_ON alone, and only a LIMITED_ON confirmed
 absent is the flip. One that is still there with a refused or unreadable gate
 reads as "unknown" and proves nothing. A PAUSE is not a flip.
 DT19: compares what the table judges (lane id, finished, verdict). A poll that
 only rewrites updated_at between the two reads is no difference.
-Size caps: 64 MiB for backlog.json and lanes.json, 1 MiB for every other record.
+Size caps: 64 MiB for backlog.json, lanes.json and autopilot.json, 1 MiB for
+every other record.
 
 ## One snapshot, one run at a time
 
 The live state that is judged, and that the begin checks read, comes from one
-snapshot, taken once. PAUSE, N6_OFF_STARTS and the begin record are read beside
-it under the same lock.
+snapshot, taken once. PAUSE, N6_OFF_STARTS, autopilot.json and the begin record
+are read beside it under the same lock.
 begin and end each hold build/n6/fallback_drill.lock (pid and time inside) over
 snapshot, judge and publish; a second run is refused and names the holder. A
 stale lock is never removed by itself: check that the pid is gone, then delete
@@ -152,7 +189,7 @@ claim.json | end: settled, normal; begin refuses (DT17) | DT12; begin refuses | 
 lease.json | DT12; begin refuses | DT12; begin refuses | own row as claim.json (the conveyor's own manager lease is no slice); begin refuses
 claim_result.json | DT18 unless deps.json says done or blocked; begin refuses (DT17) | DT12; begin refuses | own row, DT21; begin refuses (DT17)
 started markers | DT20; begin refuses | DT09 (malformed name, a begin marker gone), DT12 (an entry that is not a file); begin refuses | DT09
-begin record | end refuses | end refuses; a malformed baseline inside it is DT21 | end refuses (another drill's record)
+begin record | end refuses, also when it is already judged or being judged | end refuses, also when it is nested too deep; a malformed baseline inside it is DT21 | end refuses (another drill's record)
 
 ## Keeping foreign starts out of the window
 
