@@ -527,11 +527,15 @@ class RealFfmpegTest(unittest.TestCase):
         self.assertEqual((self.stt.audio, sorted(p.name for p in work_dir.iterdir())), ([], []))
 
 
+BASE_PROCESS_USERS = {"brain_runtime", "brain_session", "codex", "connectors/claude_code", "desktop_win32", "engine_proc",
+                      "face/launch", "github_cli", "gmail_cli", "intent", "n6_ffrehearse", "owned_process", "stage_git",
+                      "trusted_exec", "ui/i18n", "work_checks", "write_stage", "voice_decode", "cmd_run"}
+PROCESS_USERS = BASE_PROCESS_USERS | {"face/tg_render"}  # TGRENDER1RL: the one new row (Salih, 22 Dec 2026)
+
+
 class StaticTest(unittest.TestCase):
     def test_only_the_decoder_adds_subprocess_and_names_ffmpeg(self):
-        allowed = {"brain_runtime", "brain_session", "codex", "connectors/claude_code", "desktop_win32", "engine_proc",
-                   "face/launch", "github_cli", "gmail_cli", "intent", "n6_ffrehearse", "owned_process", "stage_git",
-                   "trusted_exec", "ui/i18n", "work_checks", "write_stage", "voice_decode", "cmd_run"}
+        allowed = PROCESS_USERS
         users, named = set(), []
         for path in sorted((ROOT / "jarvis").rglob("*.py")):
             rel = path.relative_to(ROOT / "jarvis").with_suffix("").as_posix()
@@ -545,6 +549,22 @@ class StaticTest(unittest.TestCase):
                 named.append(rel)
         self.assertEqual(users, allowed)
         self.assertEqual(named, [])
+
+    def test_neg_process_list_gained_exactly_one_row(self):
+        self.assertEqual(len(BASE_PROCESS_USERS), 19)
+        self.assertEqual(PROCESS_USERS - BASE_PROCESS_USERS, {"face/tg_render"})
+        self.assertEqual(BASE_PROCESS_USERS - PROCESS_USERS, set())
+        # The row is path-only, so the one call it was given for is pinned here: this module as its own child.
+        tree = ast.parse((ROOT / "jarvis" / "face" / "tg_render.py").read_text(encoding="utf-8"))
+        used = [n.attr for n in ast.walk(tree)
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "subprocess"]
+        self.assertEqual(used.count("Popen"), 1)
+        self.assertLessEqual(set(used), {"Popen", "DEVNULL", "TimeoutExpired"})
+        call, = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "subprocess.Popen"]
+        self.assertEqual([ast.unparse(a) for a in call.args], ["list(_CHILD)"])
+        self.assertNotIn("shell", {k.arg for k in call.keywords})
+        child, = [n.value for n in tree.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "_CHILD"]
+        self.assertEqual(ast.unparse(child), "(sys.executable, '-B', '-m', 'jarvis.face.tg_render')")
 
 
 if __name__ == "__main__":
