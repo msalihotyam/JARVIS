@@ -19,8 +19,16 @@ def picture(app, path):
     return style.standardIcon(style.StandardPixmap.SP_ComputerIcon), False
 
 
+class _Icon(QSystemTrayIcon):
+    """Also the shell's clock: it starts the timer, each tick calls on_tick."""
+    on_tick = None
+
+    def timerEvent(self, _event):
+        self.on_tick()
+
+
 def make(app, icon, on_show, on_quit) -> QSystemTrayIcon:
-    tray = QSystemTrayIcon(icon, app)
+    tray = _Icon(icon, app)
     tray.setToolTip("JARVIS")
     menu = QMenu()
     menu.addAction(OPEN).triggered.connect(on_show)

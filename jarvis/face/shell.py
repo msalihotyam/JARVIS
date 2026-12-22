@@ -424,6 +424,19 @@ def export_file(path, text, root=ROOT, home=None):
 _REAL_APP = QApplication  # WINTRAY2: tests patch QApplication with a stub; the gate needs the real class
 
 
+def _got(lock):
+    """True when lock is now ours. A crash's leftover (empty, half-written) goes first: Windows deletes no open file."""
+    if lock.tryLock(0):
+        return True
+    if lock.error() != QLockFile.LockError.LockFailedError:
+        return False
+    try:
+        Path(lock.fileName()).unlink()
+    except OSError:
+        return False
+    return lock.tryLock(0)
+
+
 def instance_lock(root):
     """WINTRAY2: one shell per root; a crashed holder's lock is stale (QLockFile) and never blocks a start.
 
@@ -432,114 +445,104 @@ def instance_lock(root):
     path = Path(root) / "talk" / "state" / "face-shell.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(path))
-    if lock.tryLock(0):
+    if _got(lock):
         return lock
-    if lock.error() == QLockFile.LockError.LockFailedError:
-        try:
-            path.unlink()            # Windows deletes no open file: this works only on a crash's leftover (empty, half-written)
-        except OSError:
-            return None
-        if lock.tryLock(0):
-            return lock
     if lock.error() != QLockFile.LockError.LockFailedError:
         raise OSError(f"{path}: {lock.error().name}")
     return None
 
 
-PIPE_FILE_MAX = 64   # a valid one is exactly 32 bytes
+NOTE_MAX = 64          # bytes; a note is the word "show"
+NOTE_TICK_MS = 250     # how often the running shell looks for one
+START_WAIT_S = 15.0    # shortcut: a first shell slower than this from lock to window still gives BUSY; raise it if seen
 
 
-def pipe_file(root):
-    """Where the running shell publishes its pipe name: one file beside its lock."""
-    return Path(root) / "talk" / "state" / "face-shell.lock.pipe"
+def note_file(root):
+    """What a second start leaves for the running shell: one file beside its lock."""
+    return Path(root) / "talk" / "state" / "face-shell.show"
 
 
-def _held(lock):
-    """A live shell's lock lets nobody write; a dead one's can lie there too, while a reader blocks its delete."""
-    try:
-        lock.open("r+b").close()
-    except PermissionError:
-        return True
-    return False
+def take_note(root):
+    """True when a note lay there and this call deleted it: deleted first, so one note never shows the window twice.
 
-
-def _twice(step):
-    """Once more after a moment: a second start or a scanner may have the file open."""
-    try:
-        step()
-    except OSError:
-        time.sleep(0.2)
-        step()
-
-
-def published(root):
-    """The pipe name the running shell published, or None: no file, a link, a dead shell's leftover, not 32 hex characters.
-
-    A leftover is older than the running shell's lock, or its own lock has no holder: it is not asked, also when a
-    delete failed.
-    ACCEPTED LIMIT: another Windows account that may WRITE talk/state can point the file somewhere else; it can
-    already change every JARVIS file there.
+    A link, a folder and a large file are no note; a note that cannot be deleted now is looked at again later.
+    ACCEPTED LIMIT: a program that may write talk/state can delete the note (the second start then ends without a
+    window) or write one (the window comes to the front), and another Windows account that may write there can point
+    the file somewhere else. Each can already change every JARVIS file there.
     """
-    path = pipe_file(root)
-    lock = path.with_name("face-shell.lock")
+    path = note_file(root)
     try:
         st = path.lstat()
-        if not _plain(st) or st.st_mtime_ns < lock.lstat().st_mtime_ns or not _held(lock):
-            return None
-        with path.open("rb") as f:
-            name = f.read(PIPE_FILE_MAX)
+        if not _plain(st) or st.st_size > NOTE_MAX:
+            return False
+        path.unlink()
     except OSError:
-        return None
-    return name.decode("ascii") if len(name) == 32 and set(name) <= set(b"0123456789abcdef") else None
-
-
-def unpublish(root):
-    """True once no published name is left; False, said on stderr, when the file cannot be deleted."""
-    path = pipe_file(root)
-    try:
-        _twice(lambda: path.unlink(missing_ok=True))
-    except OSError as error:
-        print(f"single_instance: {error}", file=sys.stderr)
         return False
     return True
 
 
-def publish(root, name):
-    """The open pipe's name for the next start; a failure is said on stderr and that start gets BUSY."""
-    path = pipe_file(root)
+def leave_note(root):
+    """True once the note lies there whole; False: not written, the caller tries again."""
+    path = note_file(root)
     tmp = path.with_name(path.name + ".tmp")
     try:
         tmp.unlink(missing_ok=True)
         with tmp.open("x", encoding="ascii") as f:
-            f.write(name)
-        _twice(lambda: tmp.replace(path))
-    except OSError as error:
-        print(f"single_instance: {error}", file=sys.stderr)
+            f.write("show")
+        tmp.replace(path)
+    except OSError:
+        _gone(tmp.unlink)
+        return False
+    return True
 
 
-START_WAIT_S = 15.0  # shortcut: a first shell slower than this from lock to pipe still gives BUSY; raise it if seen
+def _gone(step):
+    """True only when the file is not there; any other error says nothing about that."""
+    try:
+        step()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
-def lock_or_show(root, ask, now, sleep):
-    """The lock (this start is the shell), True (the running shell showed itself) or None (no answer in time).
+def lock_or_show(root, now, sleep):
+    """The lock (this start is the shell), True (the running shell took this start's note) or None (not in time).
 
-    A starting shell holds the lock while it builds its service and window, before its pipe opens: ask again until
-    it answers, or take the lock when it ended without ever answering. OSError when the lock cannot be made.
+    A starting shell holds the lock while it builds its service and window and looks for a note only then: wait for
+    it, or take the lock when it ended. The lock is tried before the note is looked at, so a shell that took the note
+    and ended is no answer. Starts that wait together are answered one after the other, so of very many the last ones
+    can end with None. OSError when the lock cannot be made.
     """
-    until = now() + START_WAIT_S
-    while True:
-        try:
-            lock = instance_lock(root)
-        except OSError:              # Windows gives a rare permission error while another start takes or frees the lock
+    note, until = note_file(root), now() + START_WAIT_S
+    turn = QLockFile(f"{note}.lock")   # one note out at a time: a start that gives up would take away another's note
+    left = refused = False
+    try:
+        while True:
+            try:
+                lock = instance_lock(root)
+            except OSError:            # Windows gives a rare permission error while another start takes or frees the lock
+                if refused:
+                    raise
+                refused = True
+            else:
+                refused = False
+                if lock is not None:
+                    if turn.isLocked() or _got(turn):   # else a start still waits: its note is answered later
+                        take_note(root)
+                    return lock
+                if left and _gone(note.lstat):
+                    return True
+            if now() >= until:         # before every wait
+                return True if left and _gone(note.unlink) else None
+            if not (left or refused) and (turn.isLocked() or _got(turn)):
+                left = leave_note(root)
             sleep(0.2)
-            lock = instance_lock(root)
-        if lock is not None:
-            return lock
-        if ask():
-            return True
-        if now() >= until:
-            return None
-        sleep(0.2)
+    finally:
+        if left:
+            _gone(note.unlink)
+        turn.unlock()
 
 
 ICON = Path(__file__).resolve().parents[1] / "ui" / "qml" / "assets" / "app.ico"  # the desktop shortcut's picture
@@ -594,18 +597,12 @@ def main(argv=None) -> int:
             return 1
         return 0
     instance = None
-    if isinstance(app, _REAL_APP):   # WINTRAY2: a stubbed app (tests) owns no lock, pipe or tray
+    root = ROOT
+    if isinstance(app, _REAL_APP):   # WINTRAY2: a stubbed app (tests) owns no lock, note or tray
         try:
-            import jarvis.face.single_instance as single_instance  # lazy: the client-only pack may lack it
-            import jarvis.face.tray as tray
-            import jarvis.run_registry as run_registry
-            pipe = run_registry.random_id()    # this launch's own name, published only once its pipe is open
-
-            def _ask():
-                name = published(ROOT)         # read again at every round: the running shell may publish it meanwhile
-                return name is not None and single_instance.ask(name)
-            instance = lock_or_show(ROOT, _ask, time.monotonic, time.sleep)
-        except (ImportError, OSError) as error:   # no modules or no lock: a plain window, where X quits
+            import jarvis.face.tray as tray  # lazy: the client-only pack may lack it
+            instance = lock_or_show(root, time.monotonic, time.sleep)
+        except (ImportError, OSError) as error:   # no tray module or no lock: a plain window, where X quits
             print(f"single_instance: off, {error}", file=sys.stderr)
         else:
             if instance is True:          # a shell already runs for this root and showed itself: never open a second
@@ -613,7 +610,6 @@ def main(argv=None) -> int:
             if instance is None:
                 print(BUSY, file=sys.stderr)
                 return 3
-            clean = unpublish(ROOT)       # a dead shell's leftover goes before the window loads and before listen
 
     def local_factory():
         try:
@@ -701,13 +697,15 @@ def main(argv=None) -> int:
     engine.quit.connect(app.quit)
     if instance is not None:
         _show, icon = stow(app, win, tray)
-        server = single_instance.listen(pipe, _show)
-        if type(server) is single_instance.Refused:
-            print(f"single_instance: {server.reason}", file=sys.stderr)
-        elif clean:
-            publish(ROOT, pipe)                       # only now: a name nobody listens on yet could be taken
+
+        def look():
+            if win.property("quitting") is not True and take_note(root):   # a window on its way out answers nobody
+                _show()
+        icon.on_tick = look
         icon.show()
     win.show()
+    if instance is not None:
+        tick = icon.startTimer(NOTE_TICK_MS)
     if _face is not None and hotkey_bind is not None:
         available = False
 
@@ -734,10 +732,8 @@ def main(argv=None) -> int:
         sync_hotkey()
     code = app.exec()
     if instance is not None:
+        icon.killTimer(tick)                            # a start from here on waits for the lock
         icon.hide()
-        unpublish(ROOT)                                 # before the locks, like the pipe
-        if type(server) is not single_instance.Refused:
-            server.close()                              # before the locks: a start that finds them free finds no old pipe
     if _face is not None and hotkey_bind is not None:
         _face.dictChanged.disconnect(sync_hotkey)
     if binding is not None and binding.state != "off":  # The binder normally detaches on aboutToQuit; retry if refused.

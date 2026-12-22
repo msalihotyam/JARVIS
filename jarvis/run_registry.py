@@ -24,14 +24,6 @@ FILETIME_MAX = 0xFFFFFFFFFFFFFFFF
 BOM = b"\xef\xbb\xbf"
 
 
-def random_id() -> str:
-    """32 hex characters, new at every call.
-
-    Its one purpose is a name nobody can guess (the face window's pipe, WINTRAY2); it is no way round an import guard.
-    """
-    return uuid.uuid4().hex
-
-
 @dataclass(frozen=True)
 class Refused:
     reason: str

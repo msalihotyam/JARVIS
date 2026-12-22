@@ -186,7 +186,6 @@ SHELL_PY_IMPORTS = {"__future__": {"annotations"}, "json": {"json"}, "sys": {"sy
                     "jarvis.face.shot_attach": {"jarvis.face.shot_attach"},  # SHOTWIRE1: the paired window's shooter
                     "jarvis.face.launch": {"jarvis.face.launch"},
                     "jarvis.face.tray": {"jarvis.face.tray"},  # WINTRAY2: lazy, real-app gate only
-                    "jarvis.face.single_instance": {"jarvis.face.single_instance"},
                     "jarvis.run_registry": {"jarvis.run_registry"}}  # WINCLOSE2: the shell identity record (lazy)
 # FACESHELL2FIX2: local_service only lazily in main() under try/ImportError (placement: test_face_shell2, face_pack)
 SHELL_PY_LAZY = ("jarvis.face", {"local_service"})
@@ -199,10 +198,9 @@ HOTKEY_BIND_IMPORTS = {"__future__": {"annotations"}, "logging": {"logging"}, "s
 SHOT_ATTACH_IMPORTS = {"__future__": {"annotations"}, "dataclasses": {"dataclass"},
                        "PySide6.QtCore": {"QBuffer", "QEventLoop", "QIODevice", "Qt", "QTimer"},
                        "PySide6.QtGui": {"QImage"}}
-# WINTRAY2 (Salih 21 Dec 10:48 option A): QtWidgets only in tray.py, the local pipe only in single_instance.py.
+# WINTRAY2 (Salih 21 Dec 10:48 option A): QtWidgets only in tray.py.
 # WINTRAY2B-PSFIX (Salih 22 Dec 03:27, K222): QIcon, only in tray.py, for JARVIS's own picture; no other QtGui name.
 TRAY_IMPORTS = {"PySide6.QtGui": {"QIcon"}, "PySide6.QtWidgets": {"QMenu", "QSystemTrayIcon"}}
-SINGLE_INSTANCE_IMPORTS = {"dataclasses": {"dataclass"}, "PySide6.QtNetwork": {"QLocalServer", "QLocalSocket"}}
 # SVCLAUNCH1 launcher: exactly what launch.py imports (loopback probe, own-module process start, the config loader).
 LAUNCH_IMPORTS = {"__future__": {"annotations"}, "socket": {"socket"}, "subprocess": {"subprocess"},
                   "sys": {"sys"}, "time": {"time"}, "dataclasses": {"dataclass"}, "pathlib": {"Path"},
@@ -222,8 +220,6 @@ def _import_ok(file_name: str, module, names: set) -> bool:
         return SHELL_PY_IMPORTS.get(module) == names or (module, names) == SHELL_PY_LAZY
     if file_name == "tray.py":  # WINTRAY2: the exact import line, nothing else
         return TRAY_IMPORTS.get(module) == names
-    if file_name == "single_instance.py":  # WINTRAY2: the exact import lines, nothing else
-        return SINGLE_INSTANCE_IMPORTS.get(module) == names
     if file_name == "view.py":  # FACEVIEW1 gap-only
         return module in VIEW_IMPORTS or (module == "jarvis.face" and names <= VIEW_FACE_NAMES)
     if file_name == "service_host.py":  # FACEHOST1 gap-only: the exact import lines, nothing else
@@ -1042,7 +1038,9 @@ class StaticTests(unittest.TestCase):
                               ("PySide6.QtWidgets", {"QApplication", "QWidget"}),
                               ("PySide6.QtGui", {"QGuiApplication"}), ("PySide6.QtWidgets", {"QSystemTrayIcon"}),
                               ("PySide6.QtNetwork", {"QLocalServer"}), ("jarvis.face", {"tray"}),
-                              ("jarvis.face", {"single_instance"})):
+                              ("jarvis.face", {"single_instance"}),
+                              # WINTRAY2CFIX4: the module is gone, and with it the only QtNetwork permission
+                              ("jarvis.face.single_instance", {"jarvis.face.single_instance"})):
             self.assertFalse(_import_ok("shell.py", module, names), (module, names))
 
 

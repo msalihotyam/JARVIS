@@ -7,14 +7,14 @@ QGuiApplication here, the cases that build a QMenu (needs_widgets) each run in a
 import ast
 import contextlib
 import gc
-import getpass
-import hashlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -30,12 +30,9 @@ APP = QApplication.instance() or QApplication([])
 
 from PySide6.QtCore import SIGNAL, QLockFile, Qt  # noqa: E402
 from PySide6.QtGui import QIcon, QImage  # noqa: E402
-from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtTest import QSignalSpy, QTest  # noqa: E402
 
-import jarvis.face.single_instance as single_instance  # noqa: E402
 import jarvis.face.tray as tray  # noqa: E402
-from jarvis import run_registry as R  # noqa: E402
 from jarvis.face import shell  # noqa: E402
 from tests import test_face_shell2 as shell2  # noqa: E402  module alias: its TestCase is not collected twice
 from tests import test_winclose2 as W  # noqa: E402
@@ -48,12 +45,11 @@ NET_BANNED = ("QTcpServer", "QTcpSocket", "QUdpSocket", "QNetworkAccessManager")
 NET_EXEMPT = {"pair_form.py", "wire.py", "board_view.py"}   # CK07: their own pairing/wire words, not QtNetwork
 
 
-def child(code, root, stdin=None):
+def child(code, root):
     """A second python on the same temp root; it speaks only on stdout."""
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONPATH=str(REPO))
-    proc = subprocess.Popen([sys.executable, "-c", textwrap.dedent(code), str(root)], cwd=str(REPO), env=env,
-                            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    return proc
+    return subprocess.Popen([sys.executable, "-c", textwrap.dedent(code), str(root)], cwd=str(REPO), env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
 
 def alone(*args):
@@ -84,31 +80,54 @@ def needs_widgets(cls):
                                                      **{name: run_alone for name in names}})
 
 
+def line(proc, seconds=60):
+    """The child's next line; a child that stays silent is ended, so the read ends too."""
+    watch = threading.Timer(seconds, proc.kill)
+    watch.start()
+    try:
+        return proc.stdout.readline().strip()
+    finally:
+        watch.cancel()
+
+
+def tell(proc):
+    """One line to the child, its answer back."""
+    proc.stdin.write("\n")
+    proc.stdin.flush()
+    return line(proc)
+
+
+NOTE = "face-shell.show"
+
+# a first shell without a window: it holds the lock and looks for a note when told; the parent ends it
 HOLDER = """
     import sys
     from pathlib import Path
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QApplication
-    app = QApplication([])
-    from jarvis.face import shell, single_instance
-    from jarvis.run_registry import random_id
+    from jarvis.face import shell
     root = Path(sys.argv[1])
-    pipe = random_id()
     lock = shell.instance_lock(root)
-    def shown():
-        print("shown", flush=True)
-        QTimer.singleShot(0, app.quit)
-    server = single_instance.listen(pipe, shown)
-    if type(server) is not single_instance.Refused:
-        shell.publish(root, pipe)
-    print("ready" if lock is not None and type(server) is not single_instance.Refused else "refused", flush=True)
-    QTimer.singleShot(20000, app.quit)  # bounded: never outlives the test
-    app.exec()
-    lock.unlock()
+    print("refused" if lock is None else "ready", flush=True)
+    for _line in sys.stdin:
+        print("shown" if shell.take_note(root) else "nothing", flush=True)
 """
 
-# the first shell between its lock and its pipe: it listens only once a line comes in
-LATE_HOLDER = HOLDER.replace("    server =", "    print('locked', flush=True)\n    sys.stdin.readline()\n    server =")
+# one of two starts that try the lock at the same moment; it keeps what it got until the parent ends it
+RACER = """
+    import sys
+    import time
+    from pathlib import Path
+    from jarvis.face import shell
+    print("here", flush=True)
+    sys.stdin.readline()
+    for _try in range(50):
+        try:
+            lock = shell.instance_lock(Path(sys.argv[1]))
+            break
+        except OSError:  # Windows: the other one takes it right now
+            time.sleep(0.1)
+    print("none" if lock is None else "lock", flush=True)
+    sys.stdin.readline()
+"""
 
 SECOND = """
     import sys
@@ -156,6 +175,11 @@ class _Shell(unittest.TestCase):
         self.assertFalse(self.win.property("quitting"))
         self.assertEqual((0, 0), (self.quits.count(), self.asked.count()))
 
+    def press(self, name):
+        """click() without its frame wait: this click hides the window, and a hidden window renders no frame."""
+        self.assertTrue(self.item(name).isVisible(), name)
+        QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at(name))
+
 
 class HideTests(_Shell):
     __test__ = True
@@ -163,11 +187,6 @@ class HideTests(_Shell):
     def setUp(self):
         super().setUp()
         self.win.setProperty("stowable", True)
-
-    def press(self, name):
-        """click() without its frame wait: this click hides the window, and a hidden window renders no frame."""
-        self.assertTrue(self.item(name).isVisible(), name)
-        QTest.mouseClick(self.win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.at(name))
 
     def test_neg_close_button_hides_never_quits(self):
         for state in ("reader", "full"):
@@ -290,38 +309,108 @@ class TrayTests(_Shell):
         kapat.trigger()
         self.assertEqual(2, self.asked.count())
 
-    def test_neg_no_system_tray_never_hides_the_window(self):
+    def test_neg_no_system_tray_close_quits_never_hides(self):
         self.tray_there.return_value = False
         self.win.setProperty("stowable", False)
         APP.setQuitOnLastWindowClosed(True)
         self.stow()
         self.assertFalse(self.win.property("stowable"))                       # nothing could bring it back
         self.assertTrue(APP.quitOnLastWindowClosed())
+        self.win.show()
+        self.go("reader")
+        self.press("closeButton")
+        self.assertTrue(self.win.property("quitting"))
+        self.assertEqual((1, 1), (self.quits.count(), self.asked.count()))
+
+    def test_timer_of_the_icon_takes_a_note_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            note, shown = shell.note_file(tmp), []
+            note.parent.mkdir(parents=True)
+            self.icon.on_tick = lambda: shell.take_note(tmp) and shown.append(note.exists())
+            timer = self.icon.startTimer(1)
+            self.assertTrue(shell.leave_note(tmp))
+            wait_until(lambda: shown, CHECK_FLOOR_MS)
+            self.icon.killTimer(timer)
+        self.assertEqual([False], shown)                                      # gone before the window shows
 
 
 class InstanceTests(unittest.TestCase):
     setUp, main = W.ShellTests.setUp, W.ShellTests.main
 
-    def test_neg_second_start_creates_no_second_window(self):
-        proc = child(HOLDER, self.tmp)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        self.assertEqual("ready", proc.stdout.readline().strip())
-        with mock.patch.object(shell, "_REAL_APP", object):
-            code, build, err = self.main([], reached=False)
-        self.assertEqual((0, 0), (code, build.call_count))                    # no second window
-        self.register.assert_not_called()                                     # no second shell record
-        self.assertEqual("shown", proc.stdout.readline().strip())             # the first one showed itself
-        self.assertEqual(0, proc.wait(timeout=30))
+    def start(self, code):
+        """A child on this root; the test ends it, whatever it does."""
+        proc = child(code, self.tmp)
 
-    def running(self, loop):
-        """shell.main to its end: fake window and icon, the real lock and pipe, loop(win, icon) as the event loop."""
+        def end():
+            proc.kill()
+            with proc:                                                        # closes its pipes and waits
+                pass
+        self.addCleanup(end)
+        return proc
+
+    def holder(self):
+        proc = self.start(HOLDER)
+        self.assertEqual("ready", line(proc))
+        return proc
+
+    def left(self):
+        """What lies there of a note: the note and its temporary file."""
+        return sorted(p.name for p in shell.note_file(self.tmp).parent.glob(NOTE + "*") if p.suffix != ".lock")
+
+    def leave(self):
+        shell.note_file(self.tmp).parent.mkdir(parents=True, exist_ok=True)
+        self.assertTrue(shell.leave_note(self.tmp))
+
+    def held(self):
+        """The running shell's lock, held by this process."""
+        lock = shell.instance_lock(self.tmp)
+        self.assertIsNotNone(lock)
+        self.addCleanup(lock.unlock)
+        return lock
+
+    def wait_alone(self, sleep=lambda: None):
+        """lock_or_show on a clock that only its own sleep moves: (its answer, the seconds it waited)."""
+        now = [0.0]
+
+        def slept(s):
+            now[0] += s
+            sleep()
+        return shell.lock_or_show(self.tmp, lambda: now[0], slept), now[0]
+
+    def second_start(self, sleep, reached=False):
+        """This process as the second start; sleep is its hook between two looks, so nothing waits on the clock."""
+        with mock.patch.object(shell, "_REAL_APP", object), \
+                mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock(side_effect=sleep))) as clock:
+            return (*self.main([], reached=reached), clock)
+
+    def busy(self):
+        """One second start that has no time: BUSY before any wait, and nothing opens."""
+        with mock.patch.object(shell, "START_WAIT_S", 0):
+            code, build, err, clock = self.second_start(lambda _s: None)
+        self.assertEqual((3, 0), (code, build.call_count))
+        self.assertIn(shell.BUSY, err)
+        clock.sleep.assert_not_called()
+
+    def unlink_that(self, *errors):
+        """Path.unlink on the note raises these first, then it is real."""
+        left, real = list(errors), Path.unlink
+
+        def unlink(path, missing_ok=False):
+            if path.name == NOTE and left:
+                raise left.pop(0)
+            real(path, missing_ok=missing_ok)
+        return mock.patch.object(Path, "unlink", unlink)
+
+    def running(self, loop, built=lambda: None):
+        """shell.main to its end: fake window and icon, the real lock and note, loop(win, icon) as the event loop."""
         win, icon, err = mock.MagicMock(), mock.Mock(), io.StringIO()
+        win.property.return_value = False
         self.addCleanup(APP.setQuitOnLastWindowClosed, APP.quitOnLastWindowClosed())
         self.addCleanup(APP.setWindowIcon, APP.windowIcon())
         APP.setQuitOnLastWindowClosed(True)                                   # Qt's default: main must turn it off
         with mock.patch.object(APP, "exec", lambda: loop(win, icon) or 0), \
                 mock.patch.object(tray, "make", return_value=icon) as self.made, \
-                mock.patch.object(shell, "build", return_value=(win, None)), \
+                mock.patch.object(shell, "build", side_effect=lambda *_a, **_k: (built(), (win, None))[1]), \
                 mock.patch.object(W.local_service.LocalService, "default",
                                   return_value=W.view.port.Refusal("unavailable")), \
                 mock.patch.object(shell, "_REAL_APP", object), \
@@ -329,20 +418,31 @@ class InstanceTests(unittest.TestCase):
             code = shell.main([])
         return code, win, icon, err.getvalue()
 
+    def answer(self, icon, *procs):
+        """Tick the running shell until these starts have ended."""
+        wait_until(lambda: icon.on_tick() or all(p.poll() is not None for p in procs), 60000)
+
+    def test_neg_second_start_creates_no_second_window(self):
+        proc, said = self.holder(), []
+        code, build, err, _clock = self.second_start(lambda _s: said.append(tell(proc)))
+        self.assertEqual((0, 0, ["shown"]), (code, build.call_count, said))   # no second window; the first showed itself
+        self.register.assert_not_called()                                     # no second shell record
+        self.assertNotIn(shell.BUSY, err)
+        self.assertEqual(("nothing", []), (tell(proc), self.left()))
+
     def test_running_shell_keeps_a_tray_icon_and_answers_a_second_start(self):
         def loop(win, icon):
             win.show.assert_called_once_with()
             icon.show.assert_called_once_with()
             icon.hide.assert_not_called()
             win.raise_.assert_not_called()
+            icon.startTimer.assert_called_once_with(shell.NOTE_TICK_MS)
             self.assertFalse(APP.quitOnLastWindowClosed())                    # a hidden window ends nothing
             self.assertIsNone(shell.instance_lock(self.tmp))                  # held while it runs
-            proc = child(SECOND, self.tmp)
-            self.addCleanup(proc.stdout.close)
-            self.addCleanup(lambda: proc.poll() is None and proc.kill())
-            wait_until(lambda: proc.poll() is not None, 30000)
+            proc = self.start(SECOND)
+            self.answer(icon, proc)
             self.assertEqual(0, proc.returncode)                              # 9: it went past the gate
-            win.raise_.assert_called_once_with()                              # asked over the pipe
+            win.raise_.assert_called_once_with()
             win.requestActivate.assert_called_once_with()
             ran.append(True)
         ran = []
@@ -350,44 +450,39 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(([True], 0), (ran, code))
         self.assertNotIn("single_instance", err)
         self.assertFalse(self.made.call_args.args[1].isNull())                # the picture the real start hands over
+        icon.killTimer.assert_called_once_with(icon.startTimer.return_value)
         icon.hide.assert_called_once_with()
         again = shell.instance_lock(self.tmp)                                 # freed: the next start opens
         self.assertIsNotNone(again)
         again.unlock()
 
-    def second_start(self, sleep, reached=False):
-        """This process as the second start; sleep is its hook between two asks, so nothing waits on the clock."""
-        with mock.patch.object(shell, "_REAL_APP", object), \
-                mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock(side_effect=sleep))) as clock:
-            return (*self.main([], reached=reached), clock)
+    def test_race_two_second_starts_at_once_both_end_0(self):
+        def loop(win, icon):
+            two = [self.start(SECOND), self.start(SECOND)]
+            self.answer(icon, *two)
+            ran.append(([p.returncode for p in two], win.raise_.call_count in (1, 2), self.left()))
+            self.assertFalse(shell.note_file(self.tmp).with_name(NOTE + ".lock").exists())
+        ran = []
+        self.assertEqual(0, self.running(loop)[0])
+        self.assertEqual([([0, 0], True, [])], ran)
 
-    def test_neg_second_start_before_the_pipe_opens_still_shows_the_first(self):
-        proc = child(LATE_HOLDER, self.tmp, stdin=subprocess.PIPE)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        self.assertEqual("locked", proc.stdout.readline().strip())            # the lock is held, no pipe yet
-
-        def opens(_s):
-            if proc.stdin.closed:
-                return
-            proc.stdin.close()
-            self.assertEqual("ready", proc.stdout.readline().strip())
-        code, build, err, clock = self.second_start(opens)
-        self.assertEqual((0, 0), (code, build.call_count))
-        clock.sleep.assert_called()                                           # the first ask found no pipe
-        self.assertNotIn(shell.BUSY, err)
-        self.register.assert_not_called()
-        self.assertEqual("shown", proc.stdout.readline().strip())
-        self.assertEqual(0, proc.wait(timeout=30))
+    def test_neg_start_during_the_build_is_answered_after_it(self):
+        def loop(win, icon):
+            win.raise_.assert_not_called()
+            self.assertEqual([NOTE], self.left())
+            icon.on_tick()
+            icon.on_tick()
+            win.raise_.assert_called_once_with()
+            self.assertEqual([], self.left())
+        self.assertEqual(0, self.running(loop, built=self.leave)[0])
 
     def test_neg_first_that_never_answers_is_busy_after_a_bound(self):
-        held = shell.instance_lock(self.tmp)
-        self.addCleanup(held.unlock)
-        now = [0.0]
-        ask = mock.Mock(return_value=False)
-        got = shell.lock_or_show(self.tmp, ask, lambda: now[0], lambda s: now.__setitem__(0, now[0] + s))
+        self.held()
+        got, waited = self.wait_alone()
         self.assertIsNone(got)
-        self.assertGreater(ask.call_count, 1)
-        self.assertTrue(shell.START_WAIT_S <= now[0] < shell.START_WAIT_S + 1, now)
+        self.assertTrue(shell.START_WAIT_S <= waited < shell.START_WAIT_S + 1, waited)
+        self.assertEqual([], self.left())
+        self.busy()
 
     def test_neg_busy_start_ends_without_a_window(self):
         with mock.patch.object(shell, "_REAL_APP", object), \
@@ -396,58 +491,135 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual((3, 0, 1), (code, build.call_count, err.count(shell.BUSY)))
         self.register.assert_not_called()
 
-    def test_first_that_ends_before_its_pipe_hands_the_window_over(self):
-        held = shell.instance_lock(self.tmp)
-        _code, build, err, clock = self.second_start(lambda _s: held.unlock(), reached=True)
-        build.assert_called_once()                                            # this start opens the window
-        clock.sleep.assert_called_once()
+    def test_first_that_ends_while_a_start_waits_hands_the_window_over(self):
+        held = self.held()
+        code, build, err, clock = self.second_start(lambda _s: held.unlock(), reached=True)
+        self.assertEqual((None, 1, 1), (code, build.call_count, clock.sleep.call_count))
         self.assertNotIn(shell.BUSY, err)
+        self.assertEqual([], self.left())
 
-    def test_neg_refused_pipe_still_opens_the_window_and_says_so(self):
+    def test_neg_first_that_took_the_note_and_ended_is_no_answer(self):
+        held = self.held()
+
+        def ends(_s):
+            self.assertTrue(shell.take_note(self.tmp))
+            held.unlock()
+        code, build, err, clock = self.second_start(ends, reached=True)
+        self.assertEqual((None, 1, 1), (code, build.call_count, clock.sleep.call_count))
+        self.assertNotIn(shell.BUSY, err)
+        self.assertEqual([], self.left())
+
+    def test_race_a_start_that_gives_up_leaves_the_others_note(self):
+        self.held()
+        said = []
+
+        def other():
+            if not said:
+                said.append(self.wait_alone()[0])
+                self.assertEqual([NOTE], self.left())
+        self.assertEqual((None, [None]), (self.wait_alone(other)[0], said))
+        self.assertEqual([], self.left())
+
+    def test_neg_new_shell_keeps_the_note_of_a_start_that_still_waits(self):
+        self.leave()
+        turn = QLockFile(f"{shell.note_file(self.tmp)}.lock")
+        self.assertTrue(turn.tryLock(0))
+        self.addCleanup(turn.unlock)
+        for note in ([NOTE], []):
+            lock, waited = self.wait_alone()
+            self.assertEqual((QLockFile, 0.0, note), (type(lock), waited, self.left()))
+            lock.unlock()
+            turn.unlock()
+
+    def test_neg_a_crashed_starts_empty_turn_file_holds_nobody_up(self):
+        held, turn = self.held(), shell.note_file(self.tmp).with_name(NOTE + ".lock")
+        turn.touch()
+        self.assertEqual((True, 0.2), self.wait_alone(lambda: self.assertTrue(shell.take_note(self.tmp))))
+        held.unlock()
+        turn.touch()
+        self.leave()                                                          # that crash left its note as well
+        lock, waited = self.wait_alone()
+        lock.unlock()
+        self.assertEqual((0, [], False), (waited, self.left(), turn.exists()))
+
+    def test_note_taken_at_the_very_withdrawal_counts_as_shown(self):
+        self.held()
+        for error, want in ((FileNotFoundError(), True), (PermissionError(), None)):
+            with self.subTest(error=type(error).__name__), self.unlink_that(error):
+                self.assertIs(want, self.wait_alone()[0])
+                self.assertEqual([], self.left())
+
+    def test_neg_what_is_no_plain_small_note_shows_nothing(self):
+        note, real = shell.note_file(self.tmp), Path.lstat
+
+        def link(path):
+            st = real(path)
+            if path != note:
+                return st
+            return SimpleNamespace(st_mode=st.st_mode, st_size=st.st_size,
+                                   st_file_attributes=getattr(st, "st_file_attributes", 0) | 0x400)
+
+        def loop(win, icon):
+            note.mkdir()
+            icon.on_tick()
+            self.assertTrue(note.is_dir())
+            note.rmdir()
+            if os.name == "nt":
+                there = Path(self.tmp) / "there"
+                there.mkdir()
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(note), str(there)], check=True, capture_output=True)
+                icon.on_tick()
+                self.assertTrue(note.is_junction())
+                note.rmdir()
+            note.write_bytes(b"x" * (shell.NOTE_MAX + 1))
+            icon.on_tick()
+            self.assertEqual(shell.NOTE_MAX + 1, note.stat().st_size)
+            note.write_bytes(b"x" * shell.NOTE_MAX)
+            with mock.patch.object(Path, "lstat", link):
+                icon.on_tick()
+            self.assertTrue(note.exists())
+            win.raise_.assert_not_called()
+            icon.on_tick()                                                    # the same file, no link: a note
+            win.raise_.assert_called_once_with()
+            self.assertEqual([], self.left())
+        self.assertEqual(0, self.running(loop)[0])
+
+    def test_neg_note_that_cannot_be_deleted_yet_shows_nothing_yet(self):
+        def loop(win, icon):
+            self.leave()
+            with self.unlink_that(PermissionError(), PermissionError()):
+                for _tick in range(4):
+                    icon.on_tick()
+                    shown.append(win.raise_.call_count)
+        shown = []
+        self.assertEqual(0, self.running(loop)[0])
+        self.assertEqual(([0, 0, 1, 1], []), (shown, self.left()))
+
+    def test_leftover_note_goes_before_the_window_loads(self):
+        def loop(win, icon):
+            icon.on_tick()
+            win.raise_.assert_not_called()
         seen = []
-        with mock.patch.object(single_instance, "listen", return_value=single_instance.Refused("listen")):
-            code, win, icon, err = self.running(lambda _win, _icon: seen.append(shell.pipe_file(self.tmp).exists()))
-        self.assertEqual((0, [False]), (code, seen))                          # no pipe: no name is published
-        self.assertFalse(shell.pipe_file(self.tmp).exists())
-        self.assertIn("single_instance: listen", err)
-        win.show.assert_called_once_with()
-        icon.show.assert_called_once_with()
+        self.leave()
+        self.assertEqual(0, self.running(loop, built=lambda: seen.append(self.left()))[0])
+        self.assertEqual([[]], seen)
 
-    def test_neg_reply_that_beats_the_read_wait_is_not_lost(self):
-        sock = mock.Mock()
-        sock.waitForReadyRead.return_value = False                            # Qt: nothing new after the buffered "ok"
-        sock.read.return_value.data.return_value = single_instance.OK
-        with mock.patch.object(single_instance, "QLocalSocket", return_value=sock):
-            self.assertTrue(single_instance.ask("pipe"))
-            sock.read.return_value.data.return_value = b""
-            self.assertFalse(single_instance.ask("pipe"))                     # silence is still a no
-
-    def test_neg_pipe_that_never_ends_its_line_cannot_hold_a_start(self):
-        for chunk in (b"x", b"o", b"junk"):
-            with self.subTest(chunk=chunk):
-                sock = mock.Mock()
-                sock.waitForReadyRead.side_effect = [True] * 10               # an 11th wait is the endless read
-                sock.read.return_value.data.return_value = chunk
-                with mock.patch.object(single_instance, "QLocalSocket", return_value=sock):
-                    self.assertFalse(single_instance.ask("pipe"))
+    def test_neg_closing_window_answers_nobody(self):
+        def loop(win, icon):
+            win.property.side_effect = lambda name: name == "quitting"
+            self.leave()
+            icon.on_tick()
+            win.raise_.assert_not_called()
+            self.assertEqual([NOTE], self.left())
+        self.assertEqual(0, self.running(loop)[0])
 
     def test_neg_stale_single_instance_lock_does_not_block_start(self):
-        proc = child(HOLDER, self.tmp)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        self.assertEqual("ready", proc.stdout.readline().strip())
-        proc.kill()                                                           # dies holding both
-        proc.wait(timeout=30)
-        lock = shell.instance_lock(self.tmp)
-        self.assertIsNotNone(lock)
-        self.addCleanup(lock.unlock)
-        self.assertTrue(shell.pipe_file(self.tmp).exists())                   # its name outlived it
-        self.assertTrue(shell.unpublish(self.tmp))
-        name = R.random_id()
-        server = single_instance.listen(name, lambda: None)
-        self.assertIsNot(type(server), single_instance.Refused)
-        self.addCleanup(server.close)
-        shell.publish(self.tmp, name)
-        self.assertEqual(name, shell.published(self.tmp))
+        proc = self.holder()
+        proc.kill()
+        proc.wait(timeout=60)
+        lock, waited = self.wait_alone()
+        self.assertEqual((QLockFile, 0.0), (type(lock), waited))
+        lock.unlock()
 
     def test_neg_lock_file_nobody_holds_never_blocks_a_start(self):
         path = self.tmp / "talk" / "state" / "face-shell.lock"
@@ -467,295 +639,50 @@ class InstanceTests(unittest.TestCase):
             self.assertIsNone(shell.instance_lock(self.tmp))
             self.assertTrue(path.exists())
 
-    def test_neg_ask_bounds_all_three_waits(self):
-        for args, wait_ms in (((), 3000), ((1234,), 1234)):
-            with self.subTest(args=args):
-                sock = mock.Mock()
-                sock.waitForReadyRead.return_value = False
-                sock.read.return_value.data.return_value = b""
-                with mock.patch.object(single_instance, "QLocalSocket", return_value=sock):
-                    self.assertFalse(single_instance.ask("pipe", *args))
-                for wait in (sock.waitForConnected, sock.waitForBytesWritten, sock.waitForReadyRead):
-                    wait.assert_called_once_with(wait_ms)
-
-    def test_neg_listen_refuses_a_pipe_it_cannot_make(self):
-        refused = single_instance.listen("", lambda: None)                     # no name: the one listen fails
-        self.assertIs(type(refused), single_instance.Refused)
-        self.assertEqual("listen", refused.reason)
-
     def test_instance_lock_race_has_one_winner(self):
-        first = shell.instance_lock(self.tmp)
-        self.assertIsNotNone(first)
-        self.assertIsNone(shell.instance_lock(self.tmp))                     # same root, same moment: one wins
-        first.unlock()
-        again = shell.instance_lock(self.tmp)
-        self.assertIsNotNone(again)
-        self.addCleanup(again.unlock)
-        other = Path(tempfile.mkdtemp(dir=self.tmp))
-        beside = shell.instance_lock(other)
+        two = [self.start(RACER), self.start(RACER)]
+        self.assertEqual(["here", "here"], [line(p) for p in two])
+        for proc in two:
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+        self.assertEqual(["lock", "none"], sorted(line(p) for p in two))
+        beside = shell.instance_lock(Path(tempfile.mkdtemp(dir=self.tmp)))    # a root never meets another
         self.assertIsNotNone(beside)
-        self.addCleanup(beside.unlock)
-        name = R.random_id()
-        shell.publish(self.tmp, name)
-        self.assertEqual((name, None), (shell.published(self.tmp), shell.published(other)))    # a root never meets another
+        beside.unlock()
 
-    def test_server_closes_before_the_lock(self):
-        servers, order, names, listen = [], [], [], single_instance.listen
-
-        def listening(pipe, on_show):
-            servers.append(listen(pipe, on_show))
-            names.append(pipe)
-            self.assertTrue(servers[0].isListening())
-            return servers[0]
-        pipe_file = shell.pipe_file(self.tmp)
+    def test_timer_and_icon_stop_before_the_locks(self):
+        order = []
 
         class Lock(QLockFile):
             def unlock(self):
-                order.append((Path(self.fileName()).name, servers[0].isListening(), pipe_file.exists()))
+                if self.isLocked():
+                    order.append(Path(self.fileName()).name)
                 super().unlock()
-        with mock.patch.object(single_instance, "listen", listening), mock.patch.object(shell, "QLockFile", Lock):
-            code, *_rest = self.running(lambda _win, _icon: names.append(shell.published(self.tmp)))
-        self.assertEqual(0, code)
-        self.assertEqual(names[0], names[1])
-        self.assertEqual([("face-sample.lock", False, False), ("face-shell.lock", False, False)], order)
 
-    def old_name(self):
-        """The predictable name of WINTRAY2C: whoever knows the user and the root could take it first."""
-        key = f"{getpass.getuser()}|{str(self.tmp).lower()}".encode()
-        return "jarvis-face-" + hashlib.sha256(key).hexdigest()[:16]
+        def loop(_win, icon):
+            order.clear()
+            icon.killTimer.side_effect = lambda _timer: order.append("killTimer")
+            icon.hide.side_effect = lambda: order.append("hide")
+        with mock.patch.object(shell, "QLockFile", Lock):
+            self.assertEqual(0, self.running(loop)[0])
+        self.assertEqual(["killTimer", "hide", "face-sample.lock", "face-shell.lock"], order)
 
-    def squat(self, pipe):
-        """Somebody else listens on pipe; returns the list that grows each time they are asked."""
-        asked = []
-        server = single_instance.listen(pipe, lambda: asked.append(pipe))
-        self.assertIsNot(type(server), single_instance.Refused)
-        self.addCleanup(server.close)
-        return asked
-
-    def leftover(self):
-        """A dead shell's published name that somebody else listens on: (its file, the times they were asked)."""
-        name, path = R.random_id(), shell.pipe_file(self.tmp)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shell.publish(self.tmp, name)
-        os.utime(path, (1, 1))
-        return path, self.squat(name)
-
-    def held(self):
-        """The running shell's lock, held by this process."""
-        lock = shell.instance_lock(self.tmp)
-        self.assertIsNotNone(lock)
-        self.addCleanup(lock.unlock)
-        return lock
-
-    def busy(self):
-        """One second start that waits no time: it must give BUSY and open nothing."""
-        with mock.patch.object(shell, "START_WAIT_S", 0):
-            code, build, err, _clock = self.second_start(lambda _s: None)
-        self.assertEqual((3, 0), (code, build.call_count))
-        self.assertIn(shell.BUSY, err)
-
-    def second_child(self, code):
-        """The exit code of a second start of its own, while this process keeps answering."""
-        proc = child(code, self.tmp)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        self.assertTrue(wait_until(lambda: proc.poll() is not None, 60000))
-        return proc.returncode
-
-    @contextlib.contextmanager
-    def stuck(self, times):
-        """The first deletes of the published name fail, as under a reader's open handle; sleep is a mock."""
-        real, path, left = Path.unlink, shell.pipe_file(self.tmp), [None] * times
-
-        def unlink(this, missing_ok=False):
-            if this == path and left:
-                left.pop()
-                raise PermissionError(13, "in use", str(this))
-            real(this, missing_ok=missing_ok)
-        with mock.patch.object(Path, "unlink", unlink), \
-                mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock())) as clock:
-            yield clock.sleep
-
-    def test_neg_squatter_on_the_old_name_is_never_asked(self):
-        asked = self.squat(self.old_name())
-        codes = []
-        code, win, _icon, _err = self.running(lambda _win, _icon: codes.append(self.second_child(SECOND)))
-        self.assertEqual((0, [0]), (code, codes))
-        win.raise_.assert_called_once_with()                                  # the real window came, not "ok" from a stranger
-        self.assertEqual([], asked)
-
-    def test_two_launches_publish_two_names_and_leave_no_file(self):
-        seen, path = [], shell.pipe_file(self.tmp)
-        for _launch in range(2):
-            code, *_rest = self.running(lambda _win, _icon: seen.append(shell.published(self.tmp)))
-            self.assertEqual(0, code)
-            self.assertEqual([], [p.name for p in path.parent.iterdir() if p.name.startswith(path.name)])
-        for name in seen:
-            self.assertRegex(name, r"\A[0-9a-f]{32}\Z")
-        self.assertEqual(2, len(set(seen)))
-
-    def test_neg_no_usable_name_is_busy_and_asks_nobody(self):
-        self.held()
-        path, good = shell.pipe_file(self.tmp), R.random_id().encode()
-        with mock.patch.object(single_instance, "ask", return_value=True) as ask:
-            for left in (None, b"", good[:31], good + b"0", good + b"0" * 8, good * 2, good * 2 + b"0", good * 64,
-                         b"A" * 32, good + b"\n", b" " + good[1:], b"g" * 32, b"\xff" * 32, b"\0" * 32,
-                         self.old_name().encode()):
-                with self.subTest(left=left):
-                    if left is not None:
-                        path.write_bytes(left)
-                    self.busy()
-            ask.assert_not_called()
-            path.write_bytes(good)                                            # the same file with a good name is asked
-            code, *_rest = self.second_start(lambda _s: None)
-            self.assertEqual(0, code)
-            ask.assert_called_once_with(good.decode())
-
-    def test_neg_name_file_that_is_a_link_or_a_folder_is_busy(self):
-        self.held()
-        shell.publish(self.tmp, R.random_id())
-        self.assertIsNotNone(shell.published(self.tmp))
-        path, real = shell.pipe_file(self.tmp), Path.lstat
-
-        def lstat(this):                                                      # a real link needs a right tests lack
-            st = real(this)
-            if this != path:
-                return st
-            fields = {key: getattr(st, key) for key in dir(st) if key.startswith("st_")}
-            return SimpleNamespace(**fields | {"st_file_attributes": st.st_file_attributes | 0x400})
-        with mock.patch.object(single_instance, "ask", return_value=True) as ask:
-            with mock.patch.object(Path, "lstat", lstat):
-                self.busy()
-            path.unlink()
-            path.mkdir()
+    def test_neg_dead_shells_lock_a_reader_keeps_open_is_busy_never_shown(self):
+        proc, path = self.holder(), self.tmp / "talk" / "state" / "face-shell.lock"
+        with path.open("rb"):
+            proc.kill()
+            proc.wait(timeout=60)
+            self.assertTrue(path.exists())
             self.busy()
-        ask.assert_not_called()
-
-    def test_neg_dead_shells_lock_that_cannot_be_deleted_is_busy_and_asks_nobody(self):
-        lock, path = self.held(), shell.pipe_file(self.tmp)
-        shell.publish(self.tmp, R.random_id())                                # newer than the lock, as its shell left it
-        with path.with_name("face-shell.lock").open("rb") as reader, \
-                mock.patch.object(single_instance, "ask", return_value=True) as ask:
-            code, *_rest = self.second_start(lambda _s: None)
-            self.assertEqual((0, 1), (code, ask.call_count))                  # a live shell is asked, reader or not
-            lock.unlock()
-            self.assertTrue(Path(reader.name).exists())                       # the reader kept the dead shell's lock there
-            self.busy()
-            ask.assert_called_once()
-
-    def test_neg_dead_shells_name_with_a_squatter_is_never_asked(self):
-        path, _asked = self.leftover()
-        old, names = path.read_bytes().decode("ascii"), []
-        spy = mock.patch.object(single_instance, "ask", side_effect=lambda pipe, real=single_instance.ask:
-                                names.append(pipe) or real(pipe))             # the squatter shares this process: it cannot say
-        spy.start()
-        self.addCleanup(spy.stop)
-        proc = child(LATE_HOLDER, self.tmp, stdin=subprocess.PIPE)
-        self.addCleanup(lambda: proc.poll() is None and proc.kill())
-        self.assertEqual("locked", proc.stdout.readline().strip())            # it has the lock; the old file still lies there
-        self.assertTrue(path.exists())
-        self.busy()
-
-        def opens(_s):
-            if not proc.stdin.closed:
-                proc.stdin.close()
-                self.assertEqual("ready", proc.stdout.readline().strip())
-        code, build, err, _clock = self.second_start(opens)
-        self.assertEqual((0, 0), (code, build.call_count))                    # the new name was read in a later round
-        self.assertNotIn(shell.BUSY, err)
-        self.assertEqual("shown", proc.stdout.readline().strip())
-        self.assertTrue(names)
-        self.assertNotIn(old, names)
-
-    def test_leftover_goes_first_and_the_name_comes_after_the_pipe(self):
-        path, _asked = self.leftover()
-        seen, pipes, listen = [], [], single_instance.listen
-        self.register.side_effect = lambda *_a, **_k: seen.append(path.exists()) or mock.DEFAULT
-
-        def listening(pipe, on_show):
-            seen.append(path.exists())
-            server = listen(pipe, on_show)
-            seen.append(path.exists())
-            pipes.append(pipe)
-            return server
-        with mock.patch.object(single_instance, "listen", listening):
-            code, *_rest = self.running(lambda _win, _icon: pipes.append(path.read_bytes().decode("ascii")))
-        self.assertEqual(0, code)
-        self.assertGreaterEqual(len(seen), 3)                                 # registered, before listen, after listen
-        self.assertNotIn(True, seen)
-        self.assertEqual(pipes[0], pipes[1])
-
-    def test_neg_leftover_that_cannot_be_deleted_opens_the_window_without_a_name(self):
-        path, asked = self.leftover()
-        old, seen = path.read_bytes(), []
-
-        def loop(_win, _icon):
-            seen.extend([path.read_bytes(), shell.published(self.tmp)])
-            seen.append(self.second_child(SECOND.replace("    sys.exit(shell", "    shell.START_WAIT_S = 0\n    sys.exit(shell")))
-        with self.stuck(99):
-            code, win, _icon, err = self.running(loop)
-        self.assertEqual((0, [old, None, 3]), (code, seen))                   # nothing published, the second start is BUSY
-        win.show.assert_called_once_with()
-        self.assertIn("single_instance: ", err)
-        self.assertEqual([], asked)
-
-    def test_delete_that_fails_once_is_tried_again(self):
-        path, _asked = self.leftover()
-        old, seen = path.read_bytes().decode("ascii"), []
-        with self.stuck(1) as sleep:
-            code, _win, _icon, err = self.running(lambda _win, _icon: seen.append(shell.published(self.tmp)))
-        self.assertEqual((0, ""), (code, err))
-        sleep.assert_called_once_with(0.2)
-        self.assertNotIn(seen[0], (None, old))
-
-    def test_neg_name_that_cannot_be_published_still_opens_the_window(self):
-        real, seen = Path.replace, []
-
-        def replace(this, target):
-            if this.name.endswith(".pipe.tmp"):
-                raise PermissionError(13, "in use", str(this))
-            return real(this, target)
-        with mock.patch.object(Path, "replace", replace), self.stuck(0) as sleep:
-            code, win, icon, err = self.running(lambda _win, _icon: seen.append(shell.published(self.tmp)))
-        sleep.assert_called_once_with(0.2)
-        self.assertEqual((0, [None]), (code, seen))
-        win.show.assert_called_once_with()
-        icon.show.assert_called_once_with()
-        self.assertIn("single_instance: ", err)
-
-    def test_race_first_shell_ends_while_it_is_asked(self):
-        held, old, seen = self.held(), R.random_id(), []
-        shell.publish(self.tmp, old)
-
-        def ask(_name):
-            shell.unpublish(self.tmp)
-            held.unlock()
-            return False
-        with mock.patch.object(single_instance, "ask", side_effect=ask) as asked, \
-                mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock())):
-            code, win, _icon, err = self.running(lambda _win, _icon: seen.append(shell.published(self.tmp)))
-        self.assertEqual(0, code)
-        asked.assert_called_once_with(old)
-        win.show.assert_called_once_with()                                    # this start is the shell now, no BUSY
-        self.assertNotIn(shell.BUSY, err)
-        self.assertNotIn(seen[0], (None, old))
-
-    def test_race_first_shell_starts_again_between_read_and_ask(self):
-        self.held()
-        names = [R.random_id(), R.random_id()]
-        shell.publish(self.tmp, names[0])
-
-        def ask(name):
-            shell.publish(self.tmp, names[1])
-            return name == names[1]
-        with mock.patch.object(single_instance, "ask", side_effect=ask) as asked:
-            code, build, err, _clock = self.second_start(lambda _s: None)
-        self.assertEqual((0, 0), (code, build.call_count))
-        self.assertEqual([mock.call(name) for name in names], asked.mock_calls)
-        self.assertNotIn(shell.BUSY, err)
+            self.assertIsNone(self.wait_alone()[0])
+            self.assertEqual([], self.left())
+        lock = self.wait_alone()[0]
+        self.assertIs(QLockFile, type(lock))
+        lock.unlock()
 
     @contextlib.contextmanager
     def lock_errors(self, *errors):
-        """The one-shell lock fails with these errors first, then it is real; sleep is a mock, ask never answers."""
+        """The one-shell lock fails with these errors first, then it is real; yields the sleep mock."""
         left = list(errors)
 
         class Lock(QLockFile):
@@ -768,294 +695,100 @@ class InstanceTests(unittest.TestCase):
             def error(self):
                 return super().error() if self.failed is None else self.failed
         with mock.patch.object(shell, "QLockFile", Lock), \
-                mock.patch.object(shell, "published", return_value="a" * 32), \
-                mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock())) as clock, \
-                mock.patch.object(single_instance, "ask", return_value=False) as ask:
-            yield clock.sleep, ask
+                mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock())) as clock:
+            yield clock.sleep
 
     def plain_window(self, why):
-        """main opens the window without tray, pipe or one-shell lock: X quits, and stderr says so once."""
-        with mock.patch.object(single_instance, "listen") as listen:
-            code, win, _icon, err = self.running(lambda _win, _icon: None)
+        """main opens the window without tray, note or one-shell lock: X quits, and stderr says so once."""
+        code, win, _icon, err = self.running(lambda _win, _icon: None)
         self.assertEqual(0, code, err)
         win.show.assert_called_once_with()
-        self.assertEqual((0, 0), (self.made.call_count, listen.call_count))
+        self.assertEqual((0, []), (self.made.call_count, self.left()))
         self.assertNotIn(mock.call("stowable", True), win.setProperty.call_args_list)
         self.assertTrue(APP.quitOnLastWindowClosed())
-        said = [line for line in err.splitlines() if "single_instance" in line]
+        said = [row for row in err.splitlines() if "single_instance" in row]
         self.assertEqual(1, len(said), err)
         self.assertRegex(said[0], f"^single_instance: off, .*{why}")
         self.assertNotIn(shell.BUSY, err)
 
-    def test_neg_lock_folder_error_still_opens_the_window(self):
+    def test_neg_one_shell_lock_folder_error_still_opens_the_window(self):
+        """Only the one-shell lock's folder: the window lock (SAMPLE_LOCK) lies elsewhere in this test."""
         (self.tmp / "talk").write_text("a file where the folder belongs", encoding="utf-8")
-        with mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock())), \
-                mock.patch.object(shell, "published", return_value="a" * 32), \
-                mock.patch.object(single_instance, "ask") as ask:
+        with mock.patch.object(shell, "time", mock.Mock(wraps=time, sleep=mock.Mock())):
             self.plain_window("talk")
-        ask.assert_not_called()
 
     def test_neg_lock_error_is_never_read_as_another_shell(self):
+        path = shell.note_file(self.tmp).with_name("face-shell.lock")
+        path.parent.mkdir(parents=True)
         for error in (QLockFile.LockError.PermissionError, QLockFile.LockError.UnknownError):
-            with self.subTest(error=error.name), self.lock_errors(error, error) as (sleep, ask):
+            with self.subTest(error=error.name), self.lock_errors(error, error) as sleep:
+                seen = []
+                sleep.side_effect = lambda _s, seen=seen: seen.append((self.left(), path.exists()))
+                path.touch()
                 self.plain_window(error.name)
                 sleep.assert_called_once_with(0.2)
-                ask.assert_not_called()                                       # nobody holds it: nobody to ask
+                self.assertEqual([([], True)], seen)                          # nobody holds it: a note for nobody
 
     def test_neg_one_passing_lock_error_keeps_the_feature(self):
-        with self.lock_errors(QLockFile.LockError.PermissionError) as (sleep, ask):
+        with self.lock_errors(QLockFile.LockError.PermissionError) as sleep:
             code, _win, icon, err = self.running(lambda _win, _icon: None)
             sleep.assert_called_once_with(0.2)
-            ask.assert_not_called()
         self.assertEqual(0, code)
         icon.show.assert_called_once_with()
         self.assertNotIn("single_instance", err)
 
+    def test_neg_lock_errors_count_only_in_a_row(self):
+        shell.note_file(self.tmp).parent.mkdir(parents=True, exist_ok=True)
+        lock, error = QLockFile(str(self.tmp / "any.lock")), OSError("lock")
+        with mock.patch.object(shell, "instance_lock", side_effect=[error, None, error, None, lock]):
+            self.assertIs(lock, self.wait_alone()[0])
+        with mock.patch.object(shell, "instance_lock", side_effect=[None, error, error]), self.assertRaises(OSError):
+            self.wait_alone()
+        self.assertEqual([], self.left())
+
     def test_neg_missing_module_is_said_once_and_opens_the_window(self):
-        for name in ("jarvis.face.single_instance", "jarvis.face.tray", "jarvis.run_registry"):
-            # by hand: patch.dict would also throw out every module main imports meanwhile
-            kept, sys.modules[name] = sys.modules[name], None
-            try:
-                with self.subTest(name=name):
-                    self.plain_window(name)
-            finally:
-                sys.modules[name] = kept
+        name = "jarvis.face.tray"
+        # by hand: patch.dict would also throw out every module main imports meanwhile
+        kept, sys.modules[name] = sys.modules[name], None
+        try:
+            self.plain_window(name)
+        finally:
+            sys.modules[name] = kept
 
 
-class ServerTests(unittest.TestCase):
-    """The pipe itself: a random name, the clients are real QLocalSockets of this process."""
-
-    def setUp(self):
-        self.pipe = R.random_id()
-        self.shown = mock.Mock()
-
-    def serve(self, deadline=600000):
-        """Listening; the deadline is out of reach unless the test is about it."""
-        patcher = mock.patch.object(single_instance, "DEADLINE_MS", deadline)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        server = single_instance.listen(self.pipe, self.shown)
-        self.assertIsNot(type(server), single_instance.Refused)
-        self.addCleanup(server.close)
-        return server
-
-    def client(self, data=b""):
-        sock = QLocalSocket()
-        self.addCleanup(sock.abort)
-        sock.connectToServer(self.pipe)
-        self.assertTrue(sock.waitForConnected(CHECK_FLOOR_MS))
-        self.send(sock, data)
-        return sock
-
-    def send(self, sock, data):
-        sock.write(data)
-        sock.flush()
-
-    def until(self, condition):
-        self.assertTrue(wait_until(condition, CHECK_FLOOR_MS))
-
-    def reply(self, sock):
-        """What the server said before it closed the connection."""
-        self.until(lambda: sock.state() == QLocalSocket.LocalSocketState.UnconnectedState)
-        return bytes(sock.readAll().data())
-
-    def test_neg_pipe_without_user_access_option_fails(self):
-        at_listen, listen = [], QLocalServer.listen
-
-        def listening(server, pipe):
-            at_listen.append(server.socketOptions())                          # later is too late: the pipe exists
-            return listen(server, pipe)
-        with mock.patch.object(single_instance._Server, "listen", listening):
-            server = self.serve()
-        only_this_user = QLocalServer.SocketOption.UserAccessOption
-        self.assertEqual(([only_this_user], only_this_user), (at_listen, server.socketOptions()))
-
-    def test_neg_fifth_connection_is_closed(self):
-        server = self.serve()
-        held = [self.client() for _ in range(4)]
-        self.until(lambda: len(server._open) == 4)
-        self.assertEqual(b"", self.reply(self.client(single_instance.SHOW)))  # the fifth, even with the right line
-        self.shown.assert_not_called()
-        self.assertEqual(4, len(server._open))
-        self.assertEqual({QLocalSocket.LocalSocketState.ConnectedState}, {sock.state() for sock in held})
-        held.pop().abort()                                                    # one goes: its place is free again
-        self.until(lambda: len(server._open) == 3)
-        for sock in (self.client(), *held):
-            self.send(sock, single_instance.SHOW)
-            self.assertEqual(single_instance.OK, self.reply(sock))
-        self.assertEqual(4, self.shown.call_count)
-        self.until(lambda: not server._open)
-
-    def test_neg_silent_client_is_dropped_after_the_deadline(self):
-        self.assertEqual(2000, single_instance.DEADLINE_MS)
-        server = self.serve(deadline=50)
-        for data in (b"", b"sh"):
-            with self.subTest(data=data):
-                self.assertEqual(b"", self.reply(self.client(data)))
-                self.until(lambda: not server._open)
-        self.shown.assert_not_called()
-
-    def test_show_line_in_two_pieces_counts(self):
-        server = self.serve()
-        sock = self.client(b"sh")
-        self.until(lambda: [got for _conn, got in server._open.values()] == [b"sh"])
-        self.shown.assert_not_called()
-        self.send(sock, b"ow\n")
-        self.assertEqual(single_instance.OK, self.reply(sock))
-        self.shown.assert_called_once_with()
-
-    def test_neg_other_bytes_never_show_the_window(self):
-        server = self.serve()
-        for data in (b"xshow\n", b"show\nx", b"show\nshow\n", b"SHOW\n", b"\n", b"show \n", b"x" * 200):
-            with self.subTest(data=data[:12]):
-                self.assertEqual(b"", self.reply(self.client(data)))
-        self.shown.assert_not_called()
-        self.until(lambda: not server._open)
-
-    def test_neg_client_that_leaves_at_once_costs_nothing(self):
-        server = self.serve()
-        with contextlib.redirect_stderr(io.StringIO()) as err:               # an error in a slot is only printed
-            for data in (b"", b"sh", b"junk"):
-                self.client(data).abort()
-            self.assertEqual(single_instance.OK, self.reply(self.client(single_instance.SHOW)))
-            self.until(lambda: not server._open)
-        self.shown.assert_called_once_with()
-        self.assertEqual("", err.getvalue())
-
-    def test_neg_close_ends_the_open_connections(self):
-        server = self.serve()
-        socks = [self.client(), self.client(b"sh")]
-        self.until(lambda: len(server._open) == 2)
-        self.assertEqual([], server.findChildren(QLocalSocket))               # else a server that goes right after a close crashes
-        server.close()                                                        # the window ends before the deadline
-        self.assertEqual({}, server._open)
-        for sock in socks:
-            self.assertEqual(b"", self.reply(sock))
-        self.shown.assert_not_called()
-
-    def test_neg_a_read_is_bounded(self):
-        server, conn = self.serve(), mock.Mock()
-        conn.read.return_value.data.return_value = b"x" * 64
-        server._open[-1] = [conn, b""]
-        self.addCleanup(server._open.pop, -1, None)
-        server._read(-1)
-        conn.read.assert_called_once_with(64)
-        conn.readAll.assert_not_called()
-        conn.disconnectFromServer.assert_called_once_with()
-        sock = mock.Mock()
-        sock.waitForReadyRead.side_effect = [True, True]
-        sock.read.return_value.data.return_value = b"o"
-        with mock.patch.object(single_instance, "QLocalSocket", return_value=sock):
-            self.assertFalse(single_instance.ask("pipe"))
-        self.assertEqual([mock.call(64)] * 3, sock.read.call_args_list)
-        sock.readAll.assert_not_called()
-
-    def test_neg_a_client_cannot_fill_the_memory_before_a_read(self):
-        server = self.serve()
-        self.client()
-        self.until(lambda: len(server._open) == 1)
-        [(conn, _got)] = server._open.values()
-        self.assertEqual(64, conn.readBufferSize())
-
-    def test_neg_connection_that_ended_during_the_show_is_left_alone(self):
-        server, conn = self.serve(), mock.Mock()
-        conn.read.return_value.data.return_value = single_instance.SHOW
-        server._open[-1] = [conn, b""]
-        self.shown.side_effect = lambda: server._drop(-1)                     # its deadline came in a nested event loop
-        with mock.patch.object(server, "killTimer"):
-            server._read(-1)
-        self.shown.assert_called_once_with()
-        conn.write.assert_not_called()
-        conn.disconnectFromServer.assert_not_called()
-
-    def test_neg_a_closed_connection_leaves_no_timer(self):
-        server, conn = self.serve(), mock.Mock()
-        server._open[-1] = [conn, b""]
-        with mock.patch.object(server, "killTimer") as kill:
-            server._drop(-1)
-        kill.assert_called_once_with(-1)
-        conn.deleteLater.assert_called_once_with()
-        self.assertEqual({}, server._open)
-
-    def test_neg_stale_pipe_is_removed_before_the_second_try(self):
-        calls = mock.Mock()
-        calls.listen.side_effect = [False, True]
-        with mock.patch.object(single_instance._Server, "listen", calls.listen), \
-                mock.patch.object(single_instance._Server, "removeServer", calls.remove):
-            server = single_instance.listen("p", self.shown)
-        self.assertIs(type(server), single_instance.Refused)                  # never taken over, never a second try
-        self.assertEqual("listen", server.reason)
-        self.assertEqual([mock.call.listen("p")], calls.mock_calls)
-
-    def test_neg_ask_without_a_pipe_or_an_ok_is_no(self):
-        for connected, said in ((False, single_instance.OK), (True, b"no\n"), (True, b"xok\n")):
-            with self.subTest(connected=connected, said=said):
-                sock = mock.Mock()
-                sock.waitForConnected.return_value = connected
-                sock.read.return_value.data.return_value = said
-                with mock.patch.object(single_instance, "QLocalSocket", return_value=sock):
-                    self.assertFalse(single_instance.ask("pipe"))
-                self.assertEqual(connected, sock.write.called)
-
-
-class PublishTests(unittest.TestCase):
-    """The published name on disk alone: no window, no pipe; ages are set, never waited for."""
+class NoteTests(unittest.TestCase):
+    """The note's two ends, on a root of their own."""
 
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(folder.cleanup)
-        self.root, self.name = Path(folder.name), R.random_id()
-        self.path = shell.pipe_file(self.root)
-        self.lock = self.path.with_name("face-shell.lock")
-        self.path.parent.mkdir(parents=True)
-        self.holder = QLockFile(str(self.lock))
-        self.assertTrue(self.holder.tryLock(0))
-        self.addCleanup(self.holder.unlock)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.note = shell.note_file(self.root)
+        self.note.parent.mkdir(parents=True)
 
-    def test_publish_writes_exactly_the_name_beside_the_lock(self):
-        self.path.with_name(self.path.name + ".tmp").write_bytes(b"half")     # a crash between write and rename
-        shell.publish(self.root, self.name)
-        self.assertEqual(self.name.encode(), self.path.read_bytes())
-        self.assertEqual(["face-shell.lock", "face-shell.lock.pipe"], sorted(p.name for p in self.path.parent.iterdir()))
+    def lies(self):
+        return sorted(p.name for p in self.note.parent.iterdir())
 
-    def test_neg_name_older_than_the_lock_is_a_dead_shells(self):
-        shell.publish(self.root, self.name)
-        os.utime(self.lock, ns=(10**18, 10**18))
-        for age, want in ((-10**6, None), (0, self.name), (10**6, self.name)):
-            with self.subTest(age=age):
-                os.utime(self.path, ns=(10**18 + age, 10**18 + age))
-                self.assertEqual(want, shell.published(self.root))
-        self.holder.unlock()
-        self.assertIsNone(shell.published(self.root))                         # no lock: nobody runs
-        self.lock.write_bytes(b"")
-        os.utime(self.lock, ns=(10**18, 10**18))
-        self.assertIsNone(shell.published(self.root))                         # a lock without a holder: nobody runs
+    def test_note_is_one_small_file_that_is_taken_once(self):
+        for _again in range(2):                                               # also over an older one
+            self.assertIs(True, shell.leave_note(self.root))
+        self.assertEqual(([NOTE], b"show"), (self.lies(), self.note.read_bytes()))
+        self.assertEqual([True, False], [shell.take_note(self.root) for _again in range(2)])
+        self.assertEqual([], self.lies())
 
-    def test_publish_that_fails_once_is_tried_again(self):
-        real, left = Path.replace, [PermissionError(13, "in use")]
+    def test_neg_note_that_cannot_be_placed_leaves_no_file(self):
+        with mock.patch.object(Path, "replace", side_effect=PermissionError):
+            self.assertIs(False, shell.leave_note(self.root))
+        self.assertEqual([], self.lies())
 
-        def replace(this, target):
-            if left:
-                raise left.pop()
-            return real(this, target)
-        with mock.patch.object(Path, "replace", replace), mock.patch.object(shell, "time") as clock:
-            shell.publish(self.root, self.name)
-        clock.sleep.assert_called_once_with(0.2)
-        self.assertEqual(self.name, shell.published(self.root))
-
-    def test_neg_read_is_bounded(self):
-        shell.publish(self.root, self.name)
-        real, reader = Path.open, mock.MagicMock()
-        reader.__enter__.return_value.read.return_value = b"0" * 32
-        with mock.patch.object(Path, "open", lambda this, *a, **k: reader if this == self.path else real(this, *a, **k)):
-            self.assertEqual("0" * 32, shell.published(self.root))
-        reader.__enter__.return_value.read.assert_called_once_with(64)
-
-    def test_unpublish_removes_the_name_and_a_missing_one_is_fine(self):
-        shell.publish(self.root, self.name)
-        for _again in range(2):
-            self.assertIs(True, shell.unpublish(self.root))
-            self.assertFalse(self.path.exists())
+    def test_neg_folder_in_the_way_is_no_note(self):
+        for name in (NOTE, NOTE + ".tmp"):
+            with self.subTest(name=name):
+                folder = self.note.with_name(name)
+                folder.mkdir()
+                self.assertEqual((False, False), (shell.leave_note(self.root), shell.take_note(self.root)))
+                self.assertEqual([name], self.lies())
+                folder.rmdir()
 
 
 class OrderTests(unittest.TestCase):
@@ -1087,18 +820,20 @@ def imports(path):
 
 
 class GuardTests(unittest.TestCase):
-    def test_neg_pipe_name_needs_no_new_import(self):
-        for module in ("getpass", "hashlib", "os", "secrets", "uuid"):
-            self.assertFalse(_import_ok("single_instance.py", module, {module}), module)
-        for module in ("os", "secrets", "uuid"):
-            self.assertFalse(_import_ok("shell.py", module, {module}), module)
+    def test_neg_note_needs_no_new_import(self):
+        for module in ("os", "secrets", "uuid", "tempfile", "PySide6.QtNetwork", "jarvis.face.single_instance"):
+            for file_name in ("shell.py", "tray.py"):
+                self.assertFalse(_import_ok(file_name, module, {module}), (file_name, module))
+
+    def test_neg_no_socket_pipe_or_qtnetwork_name_in_face(self):
+        named = {p.name for p in FACE.rglob("*.py")
+                 if re.search(r"(?i)socket|\bpipe|QtNetwork|QLocal", p.read_text(encoding="utf-8"))}
+        self.assertEqual({"launch.py", "net_server.py", "wire.py"}, named)    # their loopback and tailnet words
 
     def test_neg_face_refuses_qtnetwork_tcp_udp_http(self):
         for file_name in ("shell.py", "tray.py", "single_instance.py", "view.py"):
-            for name in NET_BANNED:
+            for name in (*NET_BANNED, "QLocalServer", "QLocalSocket"):
                 self.assertFalse(_import_ok(file_name, "PySide6.QtNetwork", {name}), (file_name, name))
-        self.assertFalse(_import_ok("single_instance.py", "PySide6.QtNetwork",
-                                    {"QLocalServer", "QLocalSocket", "QTcpServer"}))
         for path in FACE.rglob("*.py"):
             if path.name in NET_EXEMPT:
                 continue
@@ -1112,7 +847,7 @@ class GuardTests(unittest.TestCase):
         for names in ({"QPixmap"}, {"QImage"}, {"QPainter"}, {"QDesktopServices"}, {"QIcon", "QPixmap"}, {"*"}, set()):
             self.assertFalse(_import_ok("tray.py", "PySide6.QtGui", names), names)
         self.assertFalse(_import_ok("tray.py", "PySide6.QtGui", {"PySide6.QtGui"}))    # the whole module
-        for file_name in ("shell.py", "single_instance.py", "view.py"):
+        for file_name in ("shell.py", "view.py"):
             self.assertFalse(_import_ok(file_name, "PySide6.QtGui", {"QIcon"}), file_name)
         # _import_ok lets some face files import any QtGui name, so what every file really imports is pinned here
         self.assertEqual({("tray.py", "QIcon"), ("capture.py", "QGuiApplication"), ("shot_attach.py", "QImage")},
@@ -1129,8 +864,7 @@ class GuardTests(unittest.TestCase):
                 if module.startswith(("PySide6.QtWidgets", "PySide6.QtNetwork")):
                     found[(path.name, module)] = names
         self.assertEqual({("tray.py", "PySide6.QtWidgets"): {"QMenu", "QSystemTrayIcon"},
-                          ("shell.py", "PySide6.QtWidgets"): {"QApplication"},
-                          ("single_instance.py", "PySide6.QtNetwork"): {"QLocalServer", "QLocalSocket"}}, found)
+                          ("shell.py", "PySide6.QtWidgets"): {"QApplication"}}, found)
         self.assertFalse(_import_ok("tray.py", "PySide6.QtWidgets", {"QMenu", "QSystemTrayIcon", "QWidget"}))
         self.assertFalse(_import_ok("view.py", "PySide6.QtWidgets", {"QMenu"}))
         self.assertFalse(_import_ok("tray.py", "PySide6.QtNetwork", {"QLocalSocket"}))

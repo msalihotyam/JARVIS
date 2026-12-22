@@ -596,7 +596,7 @@ class BusyTests(unittest.TestCase):
                         mock.patch.object(shell.connect.keystore, "default", return_value=self.store()),
                         # WINCLOSE2: never the real build/run/shell.json
                         mock.patch.object(run_registry, "register", return_value=run_registry.Ok("")),
-                        # WINTRAY2B: the single-instance gate (ROOT/talk lock, pipe, tray) stays off here; its own
+                        # WINTRAY2B: the single-instance gate (ROOT/talk lock, note, tray) stays off here; its own
                         # tests are test_wintray2.InstanceTests and test_winclose2 on a temp root
                         mock.patch.object(shell, "_REAL_APP", type("NoApp", (), {}))):
             patcher.start()

@@ -7,6 +7,7 @@ import contextlib
 import io
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -161,21 +162,23 @@ class ShellTests(unittest.TestCase):
             self.register.assert_called_once_with(self.tmp, "shell")
 
     def test_shell_already_running_shows_it_and_registers_nothing(self):
-        import jarvis.face.single_instance as single_instance
         running = shell.instance_lock(self.tmp)                 # WINTRAY2: the first shell's one-shell lock
         self.assertIsNotNone(running)
         self.addCleanup(running.unlock)
-        name = R.random_id()
-        shell.publish(self.tmp, name)                           # after the lock: an older one is a dead shell's
+        now = [0.0]
         for answered, want in ((True, 0), (False, 3)):
+            def sleep(s, answered=answered):
+                now[0] += s
+                if answered:
+                    self.assertTrue(shell.take_note(self.tmp))  # as the running shell's timer does
+            clock = mock.Mock(wraps=time, monotonic=lambda: now[0], sleep=sleep)
             with self.subTest(answered=answered), mock.patch.object(shell, "_REAL_APP", object), \
-                    mock.patch.object(shell, "START_WAIT_S", 0), \
-                    mock.patch.object(single_instance, "ask", return_value=answered) as ask:
+                    mock.patch.object(shell, "time", clock):
                 code, build, err = self.main([], reached=False)
                 self.assertEqual((code, build.call_count), (want, 0))
-                ask.assert_called_once_with(name)
                 self.assertEqual(shell.BUSY in err, not answered)
                 self.register.assert_not_called()
+                self.assertFalse(shell.note_file(self.tmp).exists())
 
     def test_shell_register_refused_still_opens(self):
         self.register.return_value = R.Refused("io", None)
