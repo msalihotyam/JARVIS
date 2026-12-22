@@ -301,6 +301,14 @@ def _py_index(text, units):
     return len(text)
 
 
+def _detail_map(vm):
+    """AC3UI1: job id -> the four texts its row shows; a job_detail the port would not send counts as none."""
+    rows = getattr(vm, "job_detail", ())
+    if not port.is_canonical_job_detail(rows, getattr(vm, "jobs", None)):
+        return {}
+    return {row["id"]: {key: row[key] for key in ("step", "next", "blocked", "preview")} for row in rows}
+
+
 class FaceView(QObject):
     """The context object `face`. Every public method returns; failures land in last_refusal."""
 
@@ -342,6 +350,7 @@ class FaceView(QObject):
     _answer_id = ""  # FACECILA4D K74: the reply row bound to the turn this device last sent
     shotBusyChanged = Signal()
     jobsChanged = Signal()  # FACEJOBS1
+    jobDetailChanged = Signal()  # AC3UI1
     speechChanged = Signal()  # FACESPEAKBIND1A2
     speakingChanged = Signal()
     _shoot = Signal()  # queued to _take: one later call on the UI thread
@@ -362,6 +371,7 @@ class FaceView(QObject):
         self._status = {}
         self._pane, self._board, self._remaining, self._topics = {"tab": "kalanlar"}, {}, {}, {}
         self._jobs = {}  # FACEJOBS1: JOBVIEW1 output; {} draws no job section
+        self._job_detail = {}  # AC3UI1: job id -> what its row shows; {} draws every row as before
         self._proposals, self._remaining_notice = [], ""  # REMAININGADD1Q: [] draws no strip, "" no notice
         self.unavailable = {"topicOpen": 0, "recap": 0}  # flag-off slot calls: counted, no Refusal
         self._flags = {"topic_switch": False, "recap": False}  # the last good ViewModel's two flags
@@ -579,6 +589,7 @@ class FaceView(QObject):
                                       ids=getattr(vm, "remaining_ids", None))),
                     ("_topics", self.topicsChanged, topics_view.to_face(getattr(vm, "topics", None), now)),
                     ("_jobs", self.jobsChanged, dict(getattr(vm, "jobs", None) or {})),
+                    ("_job_detail", self.jobDetailChanged, _detail_map(vm)),
                     ("_proposals", self.proposalsChanged, remaining.proposals_view(getattr(vm, "proposals", None))),
                     ("_conveyor", self.conveyorChanged,
                      board_view.controls(getattr(vm, "board", None), now if wall is None else wall,
@@ -1742,6 +1753,8 @@ class FaceView(QObject):
     conveyor = Property("QVariantMap", lambda self: dict(self._conveyor), notify=conveyorChanged)  # FACECONVCTL1
     remaining = Property("QVariantMap", lambda self: dict(self._remaining), notify=remainingChanged)
     jobs = Property("QVariantMap", lambda self: dict(self._jobs), notify=jobsChanged)  # FACEJOBS1
+    jobDetail = Property("QVariantMap", lambda self: {k: dict(v) for k, v in self._job_detail.items()},
+                         notify=jobDetailChanged)  # AC3UI1
     proposals = Property("QVariantList", lambda self: [dict(p) for p in self._proposals],
                          notify=proposalsChanged)  # REMAININGADD1Q
     remainingNotice = Property(str, lambda self: self._remaining_notice, notify=remainingNoticeChanged)  # REMAININGADD1Q

@@ -3,6 +3,7 @@ import QtQuick
 // FACEKALAN1B: canvas frame 4, the Kalanlar tab. A read-only three-column list drawn from face.remaining.
 // FACEJOBS1: below it the Sürüyor and Bitti job sections from face.jobs (no Zamanlanmış); an empty one is not drawn.
 // Clickable: Durdur (jobStop): face.stopJob(id), only on a running or stop-failed stoppable job.
+// AC3UI1: under a job's row its step, next step, blocker and preview from face.jobDetail; no detail, no change.
 // REMAININGADD1Q: Kalanlara ekle (proposalAdd) on an Öneriler line: face.addRemaining(id); Çıkar (remainingRemove)
 // only on a Kalanlar row the host gave an item id: face.removeRemaining(itemId). Neither is optimistic.
 // Colours, type and spacing come from face.tokens.
@@ -21,6 +22,7 @@ Item {
         + (rows.some(row => row.itemId !== "") ? stopWidth : 0)
     readonly property real workWidth: stacked ? body.width : body.width - columns
     readonly property var jobSrc: tab.read(face.jobs)       // JOBVIEW1's pane as is; read once like src
+    readonly property var details: tab.read(face.jobDetail)     // AC3UI1: by job id, apart from jobSrc so a new preview keeps the rows
     readonly property var running: tab.jobs(jobSrc.running)
     readonly property var done: tab.jobs(jobSrc.done)
     readonly property real stopWidth: tk.size_control_min * 2
@@ -451,7 +453,15 @@ Item {
                             objectName: "jobRow"
                             width: section.width
                             readonly property real titleHeight: Math.max(jobTitle.height, tab.tk.size_control_min)
-                            height: 1 + (tab.stackJobs ? titleHeight + jobState.height : Math.max(titleHeight, jobState.height))
+                            readonly property real baseHeight: 1 + (tab.stackJobs ? titleHeight + jobState.height : Math.max(titleHeight, jobState.height))
+                            readonly property var detail: tab.read(tab.details[modelData.id])
+                            readonly property var detailLines: [
+                                { key: "jobStep", label: qsTr("Adım"), value: tab.text(detail.step) },
+                                { key: "jobNext", label: qsTr("Sonraki adım"), value: tab.text(detail.next) },
+                                { key: "jobBlocked", label: qsTr("Engel"), value: tab.text(detail.blocked) },
+                                { key: "jobPreview", label: qsTr("Önizleme"), value: tab.text(detail.preview) }
+                            ].filter(line => line.value !== "")
+                            height: baseHeight + detailBlock.height
 
                             Rectangle {
                                 objectName: "jobRule"
@@ -527,6 +537,29 @@ Item {
                                     font.weight: Font.Medium
                                     lineHeight: tab.tk.type_control_line
                                     lineHeightMode: Text.FixedHeight
+                                }
+                            }
+                            Column {                // AC3UI1: below title, state and Durdur, so its length moves none of them
+                                id: detailBlock
+                                objectName: "jobDetail"
+                                y: jobRow.baseHeight
+                                width: jobRow.width
+                                Repeater {
+                                    model: jobRow.detailLines
+                                    delegate: Text {
+                                        required property var modelData
+                                        objectName: modelData.key
+                                        width: jobRow.width
+                                        bottomPadding: tab.tk.space_4
+                                        rightPadding: tab.tk.space_12
+                                        text: modelData.label + ": " + modelData.value
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        color: tab.tk.color_text_soft
+                                        font.pixelSize: tab.tk.type_meta_size
+                                        lineHeight: tab.tk.type_meta_line
+                                        lineHeightMode: Text.FixedHeight
+                                    }
                                 }
                             }
                         }
