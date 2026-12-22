@@ -6,10 +6,13 @@ import os
 import tempfile
 import unittest
 from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from jarvis import n6_act_clean as m
+from jarvis import n6_cleanup
 
 H = "a" * 40
 C1 = "b" * 40
@@ -37,6 +40,15 @@ class _Raising(Mapping[str, Any]):
         return 1
 
 
+class _Str(str):
+    """Not an exact str: its compare and format could say anything."""
+
+
+class _RaisingList(list[Any]):
+    def __iter__(self) -> Iterator[Any]:
+        raise ValueError("no items")
+
+
 class ActCleanTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -46,7 +58,8 @@ class ActCleanTests(unittest.TestCase):
         self.base.mkdir()
         self.log: list[tuple[str, str]] = []
         self.state: dict[str, dict[str, Any]] = {}
-        self.failing: dict[str, Any] = {}
+        self.failing: dict[str, Any] = {}  # lane -> what remove answers or raises (default True)
+        self.stays: set[str] = set()  # lanes whose folder remove does not delete
 
     def lane(self, name: str = "L1", **over: Any) -> dict[str, Any]:
         (self.base / name).mkdir(exist_ok=True)
@@ -63,6 +76,8 @@ class ActCleanTests(unittest.TestCase):
 
     def remove(self, worktree: str, branch: str) -> Any:
         self.log.append(("remove", f"{Path(worktree).name} {branch}"))
+        if Path(worktree).name not in self.stays:
+            os.rmdir(worktree)
         answer = self.failing.get(Path(worktree).name, True)
         if isinstance(answer, Exception):
             raise answer
@@ -205,12 +220,14 @@ class ActCleanTests(unittest.TestCase):
             raise OSError("git hung")
         res = m.act([self.lane()], lambda g: g == "R21", boom, self.remove, worktrees=str(self.base))
         self.assertEqual(res.outcomes["L1"], m.Outcome("kept", "probe raised OSError"))
-        for bad in ({"extra": 1}, {"clean": "yes"}, {"running": 0}, {"head": "x"}, {"branch": None}):
+        for bad in ({"extra": 1}, {"clean": "yes"}, {"running": 0}, {"head": "x"}, {"branch": None},
+                    {"branch": _Str("worktree-L1")}):
             self.state["L1"] = bad
             self.assertKept(self.lane(), "kept", "probe unreadable")
         self.assertEqual(self.log, [])
 
     def test_neg_malformed_input_refused(self) -> None:
+        self.assertKept(self.lane(worktree=5), "refused", "malformed entry: lane")
         for plan in ({"L1": self.lane()}, "L1", None):
             self.assertFalse(self.act(plan).acted)
         self.assertFalse(self.act([self.lane()], worktrees=None).acted)
@@ -221,18 +238,118 @@ class ActCleanTests(unittest.TestCase):
         self.assertKept(self.lane(branch=None), "refused", "malformed entry")
         self.assertEqual(self.log, [])
 
-    def test_neg_remove_failure_stops_that_entry_only(self) -> None:
-        self.failing = {"L1": OSError("locked"), "L2": False}
-        res = self.act([self.lane("L1"), self.lane("L2"), self.lane("L3")])
-        self.assertEqual(res.outcomes["L1"], m.Outcome("kept", "remove failed: raised OSError"))
-        self.assertEqual(res.outcomes["L2"], m.Outcome("kept", "remove failed: returned False"))
-        self.assertEqual(res.outcomes["L3"].action, "removed")
+    def test_neg_entry_shape_is_exact(self) -> None:
+        self.assertKept(self.lane(extra=1), "refused", "malformed entry: not a mapping")
+        for field in ("lane", "verdict", "worktree", "branch", "head"):
+            with self.subTest(field=field):
+                entry = self.lane()
+                entry[field] = _Str(entry[field])
+                res = self.act([entry])
+                self.assertEqual(res.outcomes, {"#0" if field == "lane" else "L1": m.Outcome(
+                    "refused", "malformed entry: lane, verdict, worktree, branch, head types")})
+        self.assertEqual(self.log, [])
 
-    def test_neg_only_true_counts_as_removed(self) -> None:
-        for answer in (1, "error", None, [True], 0):
-            self.failing = {"L1": answer}
-            res = self.act([self.lane("L1")])
-            self.assertEqual(res.outcomes["L1"], m.Outcome("kept", f"remove failed: returned {answer!r}"))
+    def test_neg_only_the_exact_remove_verdict_acts(self) -> None:
+        for verdict in ("unknown", "", "Remove", "remove "):
+            with self.subTest(verdict=verdict):
+                self.assertKept(self.lane(verdict=verdict), "kept", f"plan says {verdict}")
+
+    def test_neg_proof_covers_the_tip_and_every_commit(self) -> None:
+        for commits, on_main, why in (
+                ([H, C1], [H, C1], "does not end at the head"),
+                ([C1, OTHER, H], [C1, H], "not on main: cccc"),
+                ({H: 1}, [H], "does not end at the head"),
+                (["zz", H], ["zz", H], "does not end at the head"),
+                ([H], {H: 1}, "not on main: aaaa"),
+                (None, {H: 1}, "head not proven"),
+                (None, [H, "zz"], "head not proven")):
+            with self.subTest(commits=commits, on_main=on_main):
+                self.assertKept(self.lane(commits=commits, on_main=on_main), "kept", why)
+
+    def test_neg_callbacks_of_the_wrong_kind_keep_the_worktree(self) -> None:
+        def pairs(_w: str, branch: str) -> Any:
+            return [("clean", True), ("running", False), ("branch", branch), ("head", H)]
+        self.stays = {"L1"}
+        for probe, remove, why in ((None, self.remove, "probe raised TypeError"),
+                                   (pairs, self.remove, "probe unreadable: not a mapping"),
+                                   (self.probe, None, "folder still there: remove raised TypeError")):
+            with self.subTest(why=why):
+                res = m.act([self.lane()], lambda g: g == "R21", probe, remove,  # type: ignore[arg-type]
+                            worktrees=str(self.base))
+                self.assertEqual(res.outcomes["L1"].action, "kept")
+                self.assertIn(why, res.outcomes["L1"].reason)
+        self.assertEqual(self.log, [("probe", "L1")])
+
+    def test_neg_input_that_raises_is_a_refusal(self) -> None:
+        res = self.act(_RaisingList([self.lane()]))
+        self.assertEqual(res, m.Result(False, "input raised ValueError", {}))
+        self.assertEqual(self.log, [])
+
+    def test_neg_worktrees_folder_by_the_planner_root_rule(self) -> None:
+        base = str(self.base)
+        forms: list[Any] = [self.base, f"{self.tmp}{os.sep}x{os.sep}..{os.sep}wts", f"{base}{os.sep}.",
+                            f" {base}", f"{base} ", "", f"{base}\u0131"]
+        if os.name == "nt":
+            forms += ["\\\\?\\" + base, "\\\\.\\" + base, "\\\\localhost\\" + base.replace(":", "$"),
+                      base[2:], base[:2] + "wts"]
+        for root in forms:
+            with self.subTest(root=root):
+                res = self.act([self.lane(worktree=f"{root}{os.sep}L1")], worktrees=root)
+                self.assertEqual(res, m.Result(False, "worktrees is not an absolute folder", {}))
+        self.assertEqual(self.log, [])
+
+    def test_neg_worktree_spelled_another_way_refused(self) -> None:
+        # "l1" is another folder where per-directory case sensitivity is on
+        for spelled in ("l1", f".{os.sep}L1", f"x{os.sep}..{os.sep}L1", "L1 ", f"L1{os.sep}L1"):
+            with self.subTest(spelled=spelled):
+                self.assertKept(self.lane(worktree=f"{self.base}{os.sep}{spelled}"), "refused",
+                                "not <worktrees>/L1")
+
+    def test_neg_deleted_folder_is_never_recorded_as_kept(self) -> None:
+        for answer, branch, said in (
+                (True, "deleted", "returned True"), (False, "kept", "returned False"),
+                (None, "unclear", "returned NoneType"), (1, "unclear", "returned int"),
+                (10 ** 5000, "unclear", "returned int"), ([True], "unclear", "returned list"),
+                (OSError("branch -d refused"), "unclear", "raised OSError")):
+            with self.subTest(branch=branch, said=said):
+                self.failing = {"L1": answer}
+                res = self.act([self.lane("L1"), self.lane("L2")])
+                self.assertFalse((self.base / "L1").exists())
+                self.assertEqual(res.outcomes["L1"], m.Outcome(
+                    "removed", f"folder gone, branch {branch}: remove {said}"))
+                self.assertEqual(res.outcomes["L2"].action, "removed")
+
+    def test_neg_folder_still_there_is_kept_whatever_remove_answers(self) -> None:
+        self.stays = {"L1"}
+        for answer, said in ((True, "returned True"), (False, "returned False"), (0, "returned int"),
+                             ("error", "returned str"), (OSError("locked"), "raised OSError")):
+            with self.subTest(said=said):
+                self.failing = {"L1": answer}
+                res = self.act([self.lane("L1"), self.lane("L2")])
+                self.assertTrue((self.base / "L1").is_dir())
+                self.assertEqual(res.outcomes["L1"], m.Outcome("kept", f"folder still there: remove {said}"))
+                self.assertEqual(res.outcomes["L2"].action, "removed")
+
+    def test_neg_unreadable_folder_after_a_remove_is_unclear(self) -> None:
+        real = os.lstat
+        for error in (PermissionError, NotADirectoryError, OSError, RuntimeError):
+            def lstat(path: Any, error: type[Exception] = error) -> os.stat_result:
+                if Path(path).name == "L1" and ("remove", "L1 worktree-L1") in self.log:
+                    raise error("no answer")
+                return real(path)
+            for answer in (True, False, OSError("locked")):
+                with self.subTest(error=error.__name__, answer=answer):
+                    self.log.clear()
+                    self.failing = {"L1": answer}
+                    plan = [self.lane("L1"), self.lane("L2")]
+                    with mock.patch.object(os, "lstat", lstat):
+                        res = self.act(plan)
+                    self.assertEqual(res.outcomes["L1"].action, "unclear")
+                    said = "raised OSError" if isinstance(answer, Exception) else f"returned {answer}"
+                    self.assertEqual(res.outcomes["L1"].reason, (
+                        f"folder unreadable ({error.__name__}): remove {said}" if issubclass(error, OSError)
+                        else f"check raised {error.__name__}"))
+                    self.assertEqual(res.outcomes["L2"].action, "removed")
 
     def test_neg_raising_entry_keeps_the_record_of_the_others(self) -> None:
         res = self.act([self.lane("L1"), _Raising(), self.lane("L2")])
@@ -250,10 +367,89 @@ class ActCleanTests(unittest.TestCase):
         self.assertEqual(self.log, [("probe", "L1"), ("remove", "L1 worktree-L1"),
                                     ("probe", "L2"), ("remove", "L2 worktree-L2")])
 
-    def test_duplicate_lane_keeps_both_outcomes(self) -> None:
-        res = self.act([self.lane("L1"), self.lane("L1", verdict="preserve")])
-        self.assertEqual(res.outcomes, {"L1": m.Outcome("removed", "re-checked and removed"),
-                                        "#1": m.Outcome("kept", "plan says preserve")})
+        self.assertEqual([p.name for p in self.base.iterdir()], ["L3"])
+
+    def test_neg_target_named_twice_refuses_the_whole_plan(self) -> None:
+        one = self.lane("L1")
+        for kind, other in (
+                ("lane", self.lane("L1", verdict="preserve")),
+                ("lane", {**one, "lane": "l1", "worktree": str(self.base / "l1"), "branch": "x"}),
+                ("lane", {"lane": "L1"}),
+                ("lane", {**self.lane("L2"), "lane": _Str("L1")}),
+                ("worktree", self.lane("L2", verdict="preserve", worktree=one["worktree"])),
+                ("worktree", {"worktree": one["worktree"].upper() + os.sep}),
+                ("branch", self.lane("L2", branch="refs/heads/worktree-L1")),
+                ("branch", self.lane("L2", verdict="unknown", branch="WORKTREE-l1"))):
+            for plan in ([one, other], [other, one], [self.lane("L3"), other, one]):
+                with self.subTest(kind=kind, plan=plan):
+                    res = self.act(plan)
+                    self.assertFalse(res.acted)
+                    self.assertIn(f"{kind} named by two entries", res.reason)
+                    self.assertEqual((res.outcomes, self.log), ({}, []))
+
+    def test_neg_empty_names_are_not_one_target(self) -> None:
+        res = self.act([self.lane("L1"), self.lane("L2", branch=""), self.lane("L3", branch="")])
+        self.assertEqual([o.action for o in res.outcomes.values()], ["removed", "refused", "refused"])
+
+    def test_neg_folder_that_holds_another_entrys_worktree_refused(self) -> None:
+        # git status hides an ignored inner worktree and git worktree remove deletes both
+        inner = os.path.join(str(self.base), "L1", ".claude", "worktrees", "N1")
+        for worktree in (inner, inner.upper(), os.path.join(str(self.base), "x", "..", "L1", "N1")):
+            for over in ({}, {"verdict": "preserve"}, {"verdict": "unknown"}, {"head": None}):
+                nested = {**self.lane("L1"), "lane": "N1", "branch": "worktree-N1",
+                          "worktree": worktree, **over}
+                for turn in (1, -1):
+                    with self.subTest(worktree=worktree, over=over, turn=turn):
+                        self.log.clear()
+                        res = self.act([self.lane("L1"), self.lane("L10"), nested][::turn])
+                        self.assertEqual(res.outcomes["L1"], m.Outcome(
+                            "refused", "another entry's worktree is inside it"))
+                        self.assertEqual(res.outcomes["L10"].action, "removed")
+                        self.assertEqual(self.log, [("probe", "L10"), ("remove", "L10 worktree-L10")])
+
+    def test_neg_nul_in_the_worktrees_folder_refused(self) -> None:
+        base = f"{self.base}\0"
+        res = self.act([self.lane(worktree=os.path.join(base, "L1"))], worktrees=base)
+        self.assertEqual(res.outcomes["L1"], m.Outcome("refused", "path unreadable: ValueError"))
+        self.assertEqual(self.log, [])
+
+    def test_neg_callback_cannot_change_a_later_entry(self) -> None:
+        plan = [self.lane("L1"), self.lane("L2", commits=[C1, H], on_main=[H]),
+                self.lane("L3", verdict="preserve"), self.lane("L4")]
+
+        def probe(worktree: str, branch: str) -> Any:
+            plan[1]["on_main"].append(C1)
+            plan[2]["verdict"] = "remove"
+            plan[3].update(worktree=str(self.base / "L3"), branch="main")
+            return self.probe(worktree, branch)
+        res = m.act(plan, lambda g: g == "R21", probe, self.remove, worktrees=str(self.base))
+        self.assertEqual([o.action for o in res.outcomes.values()], ["removed", "kept", "kept", "removed"])
+        self.assertIn("not on main: bbbb", res.outcomes["L2"].reason)
+        self.assertEqual(res.outcomes["L3"].reason, "plan says preserve")
+        self.assertEqual([what for kind, what in self.log if kind == "remove"],
+                         ["L1 worktree-L1", "L4 worktree-L4"])
+
+    def test_entry_of_the_real_planner_is_removed(self) -> None:
+        self.base = self.tmp / ".claude" / "worktrees"
+        self.base.mkdir(parents=True)
+        now = datetime(2026, 12, 22, tzinfo=UTC)
+        entries = [self.lane("L1", commits=[C1, H], on_main=[C1, H]), self.lane("L2", on_main=[])]
+        ends = {"status": min(n6_cleanup.DONE), "finished_ts": (now - timedelta(days=9)).isoformat()}
+        proof = {"report": True, "receipt": "x", "merged": True}
+        planned = n6_cleanup.plan(
+            [{**entries[0], **ends}, {**entries[1], **ends, "head": OTHER}], frozenset({C1, H}),
+            {"L1": proof, "L2": proof}, clock=lambda: now, timeout=timedelta(days=1), root=str(self.tmp))
+        for entry in entries:
+            entry["verdict"] = planned[entry["lane"]].verdict
+        res = self.act(entries)
+        self.assertEqual([o.action for o in res.outcomes.values()], ["removed", "kept"], planned)
+        self.assertEqual(res.outcomes["L2"].reason, "plan says preserve")
+        self.assertEqual([p.name for p in self.base.iterdir()], ["L2"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths ignore case")
+    def test_parent_folder_in_another_case_is_the_same_folder(self) -> None:
+        res = self.act([self.lane(worktree=f"{str(self.base).upper()}{os.sep}L1")])
+        self.assertEqual(res.outcomes["L1"].action, "removed", res.outcomes["L1"].reason)
 
     def test_module_is_not_wired(self) -> None:
         root = Path(m.__file__).resolve().parents[1]
