@@ -6,11 +6,14 @@ its own report (artifact ci-os-shadow, never matching the gate's ci-shard-*); th
 beside the Windows shard reports of the same runs.
 
   scan [--write]       static check (CIDIAG1 D4 markers); --write regenerates the list file
-  check                refuse a list with duplicates, path-like/non-module entries or flagged modules
+  check                refuse a list with duplicates or path-like/non-module entries
   modules              the checked list, space separated (the shadow job's argv)
   compare RUN_DIR...   per module same / differs / skipped / missing and the time ratio, oldest run first
                        (consecutive = the order given); safe to move = same and passing in each
                        of the last N runs (--runs-needed, default 10); then the modelled gate time
+
+A listed module that is flagged or no longer exists is left out by check, modules and compare and
+named on stderr: never run on Linux, never safe to move.
 
 A run dir holds that run's downloaded artifacts: any shard-report.json (+ shard-summary.txt beside
 it) is the Windows side, os-shadow-report.json (+ os-shadow-summary.txt) the Linux side. Fail
@@ -82,11 +85,12 @@ def scan(tests: Path = TESTS) -> tuple[list[str], dict[str, list[str]]]:
 
 
 def read_list(path: Path = LIST, tests: Path = TESTS) -> list[str]:
-    """The checked module list; Refused on a duplicate, a path-like or non-module entry, a missing
-    module or one the static check flags."""
+    """The checked module list; Refused on a duplicate, a path-like or non-module entry, or when no
+    module is left. A missing module or one the static check flags is left out and named on stderr:
+    the slice that adds a Windows-only test cannot know this list, so it must not turn the gate red."""
     if not path.is_file():
         raise Refused(f"{path}: no list file")
-    modules, problems = [], []
+    modules, problems, seen = [], [], set()
     ui = _ui_modules(sorted(p.stem for p in tests.glob("test_*.py"))) if tests == TESTS else set()
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
@@ -94,20 +98,24 @@ def read_list(path: Path = LIST, tests: Path = TESTS) -> list[str]:
             continue
         if not _MODULE.fullmatch(line):
             problems.append(f"line {number}: {line!r} is not a tests.test_* module name")
-        elif line in modules:
+        elif line in seen:
             problems.append(f"line {number}: {line} is a duplicate")
-        elif not (tests / f"{line[len('tests.'):]}.py").is_file():
-            problems.append(f"line {number}: {line} does not exist")
         else:
-            reasons = flags((tests / f"{line[len('tests.'):]}.py").read_text(encoding="utf-8", errors="replace"))
-            reasons += ["ui_transitive"] if line[len("tests."):] in ui else []
-            if reasons:
-                problems.append(f"line {number}: {line} is flagged ({', '.join(reasons)})")
-            modules.append(line)
+            seen.add(line)
+            try:
+                reasons = flags((tests / f"{line[len('tests.'):]}.py").read_text(encoding="utf-8", errors="replace"))
+                reasons += ["ui_transitive"] if line[len("tests."):] in ui else []
+                why = f"is flagged ({', '.join(reasons)})" if reasons else ""
+            except FileNotFoundError:
+                why = "does not exist"
+            if why:
+                print(f"left out: line {number}: {line} {why}", file=sys.stderr)
+            else:
+                modules.append(line)
     if problems:
         raise Refused("; ".join(problems))
     if not modules:
-        raise Refused(f"{path}: the list is empty")
+        raise Refused(f"{path}: " + ("every listed module is left out" if seen else "the list is empty"))
     return modules
 
 

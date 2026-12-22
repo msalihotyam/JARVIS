@@ -271,15 +271,23 @@ class StaticCheckTests(unittest.TestCase):
         self.assertEqual(sorted(flagged), sorted(f"tests.test_marked_{i}" for i in range(len(self.MARKED))))
         for i in range(len(self.MARKED)):
             with self.subTest(marker=self.MARKED[i]):
-                with self.assertRaisesRegex(shadow.Refused, "flagged"):
-                    shadow.read_list(self.write_list("tests.test_plain", f"tests.test_marked_{i}"), self.tests)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    left = shadow.read_list(self.write_list("tests.test_plain", f"tests.test_marked_{i}"), self.tests)
+                self.assertEqual(left, ["tests.test_plain"])
+                self.assertRegex(err.getvalue(), rf"left out: line 3: tests\.test_marked_{i} is flagged \(\w+")
 
     def test_negative_5_duplicate_path_like_and_non_module_entries_refused(self):
         for bad, reason in (("tests.test_plain", "duplicate"), ("tests/test_plain.py", "not a tests.test_"),
                             ("tests\\test_plain", "not a tests.test_"), ("tests.test_plain.Class", "not a tests.test_"),
-                            ("jarvis.config", "not a tests.test_"), ("tests.test_nope", "does not exist")):
+                            ("jarvis.config", "not a tests.test_")):
             with self.subTest(bad=bad), self.assertRaisesRegex(shadow.Refused, reason):
                 shadow.read_list(self.write_list("tests.test_plain", bad), self.tests)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            left = shadow.read_list(self.write_list("tests.test_plain", "tests.test_nope"), self.tests)
+        self.assertEqual(left, ["tests.test_plain"])
+        self.assertIn("left out: line 3: tests.test_nope does not exist", err.getvalue())
         with self.assertRaisesRegex(shadow.Refused, "empty"):
             shadow.read_list(self.write_list(), self.tests)
         self.assertEqual(shadow.read_list(self.write_list("tests.test_plain"), self.tests), ["tests.test_plain"])
@@ -288,6 +296,59 @@ class StaticCheckTests(unittest.TestCase):
         modules = shadow.read_list()
         self.assertGreater(len(modules), 0)
         self.assertNotIn("tests.test_ci_os_shadow", modules)  # it reads the workflow text, which names pwsh
+
+
+class LeftOutTests(unittest.TestCase):
+    """OSLIST1: a listed module that became Windows-only or was removed is left out, never a red gate."""
+    WHY = {"tests.test_b": "tests.test_b is flagged (winapi, platform_gate)",
+           "tests.test_gone": "tests.test_gone does not exist"}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="oslist1-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        (self.tmp / "test_a.py").write_text("import json\n", encoding="utf-8")
+        (self.tmp / "test_b.py").write_text("import winreg\nif sys.platform == 'win32': pass\n", encoding="utf-8")
+
+    def main(self, listed, *argv):
+        """(exit code, stdout, stderr) of the real main and read_list on a temp list and tests dir."""
+        path, real = self.tmp / "list.txt", shadow.read_list
+        path.write_text("".join(f"{m}\n" for m in listed), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(shadow, "read_list", lambda: real(path, self.tmp)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = shadow.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_neg_flagged_module_is_never_in_the_modules_output(self):
+        code, out, _err = self.main(["tests.test_b", "tests.test_a", "tests.test_gone"], "modules")
+        self.assertEqual((code, out), (0, "tests.test_a\n"))
+
+    def test_left_out_module_is_named_on_stderr_not_stdout(self):
+        run = str(write_run(self.tmp, "run", windows=GREEN_W, linux=GREEN_L))  # test_b passes on both sides
+        for argv in (["check"], ["modules"], ["compare", run, "--runs-needed", "1"]):
+            with self.subTest(argv[0]):
+                code, out, err = self.main(["tests.test_a", *self.WHY], *argv)
+                self.assertEqual(code, 0)
+                for module, why in self.WHY.items():
+                    self.assertIn(why, err)
+                    self.assertNotIn(module, out)
+        self.assertIn("safe to move: 1 of 1 ", out)
+
+    def test_neg_only_flagged_modules_left_is_refused(self):
+        for listed in (["tests.test_b"], ["tests.test_gone"], list(self.WHY)):
+            with self.subTest(listed):
+                code, out, err = self.main(listed, "modules")
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("every listed module is left out", err)
+                for module in listed:
+                    self.assertIn(self.WHY[module], err)
+
+    def test_neg_a_left_out_module_listed_twice_is_still_a_duplicate(self):
+        for module in self.WHY:
+            with self.subTest(module):
+                code, out, err = self.main(["tests.test_a", module, module], "modules")
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn(f"line 3: {module} is a duplicate", err)
 
 
 class GateIsolationTests(unittest.TestCase):
