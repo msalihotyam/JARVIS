@@ -2,7 +2,7 @@
 
 The work child, which owns the ledger, calls ``build_row`` and ``write_snapshot``; the service only calls
 ``read_snapshot`` and never opens the ledger. Text safety is ``job_status.build_card`` with an injected redactor
-plus the local-path marker of ``contracts``; this module only adds the counts, the caps and the file.
+plus the local-path marker of ``contracts``; on top, a word with a slash stays only as an https link or "3/5".
 Nothing here raises on bad input, and no path has a default. Not wired yet.
 """
 
@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import stat
+import tempfile
+import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
 from jarvis import job_registry as jr
-from jarvis.contracts import redact_local_paths
-from jarvis.job_status import ELLIPSIS, INPUT_LIMIT, SECRET_LINE, Refused, build_card
+from jarvis.contracts import REDACTED_PATH, redact_local_paths
+from jarvis.job_status import ELLIPSIS, FIELD_LIMIT, INPUT_LIMIT, SECRET_LINE, Refused, _canon, build_card
 from jarvis.work_ledger import (
     TERMINAL_RUN_STATES,
     TERMINAL_STEP_STATES,
@@ -37,6 +41,22 @@ ROW_KEYS = frozenset(TEXTS) | {"id", "done", "total", "at", "openable"}
 MAX_STEPS = 999
 # A row at every cap in \uXXXX form is about 12 KB, so a valid row always fits.
 SNAPSHOT_CAP = 16 * 1024
+# Windows refuses a replace while a reader holds the file, so it is tried again after these waits.
+REPLACE_WAITS = (0.01, 0.02, 0.05, 0.1, 0.2)
+
+# CSI and OSC sequences whole (an OSC without its end runs to the next ESC), then the short escapes such as "ESC ( B".
+_ANSI = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c|(?=[\x1b\x9d])|\Z)"
+    r"|\x1b(?:[ -/]+[0-~]|[0-Z\\^-~])"
+)
+_ESCAPES = "\x07\x1b\x9b\x9c\x9d"
+_CUT_CODE = re.compile(r"[\x1b\x9b\x9d][^A-Za-z]*")  # a code that lost its final letter
+_LOOK_ALIKES = "⁄∕∖⧵⧸⧹╱╲⟋⟍"  # of a slash; NFKC keeps them
+_SLASH = re.compile(rf"[\\/{_LOOK_ALIKES}]")
+_COUNT = re.compile(r"[0-9]+[/⁄][0-9]+")
+_HTTPS = re.compile(rf"https://[\w.-]+(?::[0-9]+)?(?:[/?#][^\s\\:{_LOOK_ALIKES}]*)?")
+_DRIVE = re.compile(r"\W*[a-z]:.", re.IGNORECASE)
 
 
 def _stamp(at):
@@ -46,23 +66,62 @@ def _stamp(at):
     return at.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def _word(match):
+    """The word itself when it cannot name a local path, else REDACTED_PATH for all of it."""
+    word = match[0]
+    if REDACTED_PATH in word:
+        stays = False
+    elif _SLASH.search(word):
+        stays = _COUNT.fullmatch(word) or _HTTPS.fullmatch(word)
+    else:
+        stays = not _DRIVE.match(word)
+    return word if stays else REDACTED_PATH
+
+
+def _clean(name, text, redact):
+    """The card-safe form of one text, cut only by build_card; SECRET_LINE when any form of it reads as a secret."""
+    field = TEXTS[name][1]
+
+    def card(form):
+        return getattr(build_card({field: form}, redact=redact), field) or ""
+
+    if len(text) > INPUT_LIMIT or len(folded := unicodedata.normalize("NFKC", text)) > INPUT_LIMIT:
+        return SECRET_LINE
+    # A sequence, whole or broken, can hide the start of a secret, so the text is also decided raw and spaced.
+    forms = {text, _ANSI.sub(" ", folded)}
+    if any(c in folded for c in _ESCAPES):
+        bare = "".join(c for c in folded if c in _ESCAPES or unicodedata.category(c) not in ("Cc", "Cf"))
+        forms |= {_ANSI.sub(" ", bare), _CUT_CODE.sub(" ", bare)}
+    if any(card(redact_local_paths(form)) == SECRET_LINE for form in forms):
+        return SECRET_LINE
+    plain = unicodedata.normalize("NFKC", _canon(_ANSI.sub("", folded)))
+    return card(re.sub(r"\S+", _word, redact_local_paths(plain)))
+
+
+def _limit(name):
+    return min(TEXTS[name][0], FIELD_LIMIT)
+
+
+def _stands(name, shown, redact):
+    """True when ``shown`` passes ``_clean`` unchanged; our cut mark counts only at the exact limit."""
+    cut = len(shown) == _limit(name) and shown.endswith(ELLIPSIS)
+    body = shown[:-1].rstrip() if cut else shown
+    return _clean(name, body, redact) == body
+
+
 def _safe(texts, redact):
-    """Card-safe, capped texts. Each full text is redacted before any cut; what stays doubtful is SECRET_LINE."""
-    # An oversize text goes in raw: build_card holds it whole without scanning it.
-    marked = {TEXTS[n][1]: t if len(t) > INPUT_LIMIT else redact_local_paths(t) for n, t in texts.items()}
-    card = build_card(marked, redact=redact)
+    """Card-safe, capped texts. Each full text is decided before any cut; what stays doubtful is SECRET_LINE."""
     out = {}
-    for name in texts:
-        cap, field = TEXTS[name]
-        text = getattr(card, field) or ""
-        if len(text) > cap:
-            cut = text[: cap - 1].rstrip()
-            # A cut can make a new link or secret shape, so the cut text must pass unchanged too.
-            same = getattr(build_card({field: cut}, redact=redact), field) == cut
-            text = cut + ELLIPSIS if same else SECRET_LINE
-        # build_card drops invisible characters, which can join a split path back together.
-        folded = unicodedata.normalize("NFKC", text)
-        out[name] = text if redact_local_paths(folded) == folded else SECRET_LINE
+    for name, text in texts.items():
+        shown = _clean(name, text, redact)
+        if len(shown) > _limit(name):
+            body = shown[: _limit(name) - 1]
+            shown = body + ELLIPSIS
+            head, _, last = body.rpartition(" ")
+            if _SLASH.search(last) and not _stands(name, shown, redact):  # a link or count cut in two goes
+                shown = head + "..."
+        # A cut can make a new link or secret shape, so the shown text must pass unchanged too.
+        out[name] = shown if _stands(name, shown, redact) else SECRET_LINE
     return out
 
 
@@ -92,6 +151,7 @@ def build_row(run, steps, *, job_id, at, redact, blocked="", preview="", openabl
     try:
         if type(run) is not WorkRun or type(steps) not in (list, tuple):
             return Refused("bad_ledger_rows")
+        steps = tuple(steps)  # the caller's list may change while it is checked
         if any(type(s) is not WorkStep or s.run_id != run.run_id for s in steps):
             return Refused("bad_ledger_rows")
         if len({s.key for s in steps}) != len(steps):
@@ -122,30 +182,62 @@ def build_row(run, steps, *, job_id, at, redact, blocked="", preview="", openabl
         return Refused("build_failed")
 
 
+def _replace(temp, target):
+    for wait in REPLACE_WAITS:
+        try:
+            return os.replace(temp, target)
+        except PermissionError:
+            time.sleep(wait)
+    return os.replace(temp, target)
+
+
 def write_snapshot(path, run_id, row):
     """Replace the snapshot at ``path`` with a ``build_row`` row; True or Refused. The old file survives a failure."""
+    row = dict(row) if type(row) is dict else None  # the caller's row may change while it is checked
     if not jr._id_ok(run_id) or not _row_ok(row):
         return Refused("bad_argument")
     try:
         target = Path(path)
+        if not target.name:
+            return Refused("snapshot_not_written")
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_bytes((json.dumps({"run": run_id, "row": row}) + "\n").encode("ascii"))
-        os.replace(tmp, target)
+        fd, temp = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write((json.dumps({"run": run_id, "row": row}) + "\n").encode("ascii"))
+            _replace(temp, target)
+        finally:
+            Path(temp).unlink(missing_ok=True)
         return True
     except Exception:
         return Refused("snapshot_not_written")
 
 
+def _regular(st):
+    """A regular file that is no link and no other Windows reparse point."""
+    reparse = getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISREG(st.st_mode) and not reparse
+
+
+def _no_dupes(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate key")
+    return data
+
+
 def read_snapshot(path, *, run_id, job_id, now, max_age_s, redact):
-    """The row of exactly this run and job, at most ``max_age_s`` old, made safe again; otherwise Refused."""
+    """The row of exactly this run and job, at most ``max_age_s`` old, checked again; otherwise Refused."""
     try:
         if not jr._id_ok(run_id) or not jr._id_ok(job_id) or _stamp(now) is None:
             return Refused("bad_argument")
         if type(max_age_s) is not int or max_age_s <= 0:
             return Refused("bad_argument")
         try:
-            with open(Path(path), "rb") as handle:
+            path = Path(path)
+            if not _regular(os.lstat(path)):
+                return Refused("snapshot_unreadable")
+            with open(path, "rb") as handle:
                 raw = handle.read(SNAPSHOT_CAP + 1)
         except FileNotFoundError:
             return Refused("no_snapshot")
@@ -153,7 +245,7 @@ def read_snapshot(path, *, run_id, job_id, now, max_age_s, redact):
             return Refused("snapshot_unreadable")
         if len(raw) > SNAPSHOT_CAP:
             return Refused("snapshot_too_large")
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dupes)
         if set(data) != {"run", "row"} or not _row_ok(data["row"]):
             return Refused("snapshot_broken")
         row = data["row"]
@@ -163,9 +255,7 @@ def read_snapshot(path, *, run_id, job_id, now, max_age_s, redact):
         age = (now - datetime.fromisoformat(row["at"])).total_seconds()
         if age < 0 or age > max_age_s:
             return Refused("snapshot_stale")
-        # The file is not trusted: decide its texts again, but keep our own cut mark.
-        bodies = {n: row[n].removesuffix(ELLIPSIS) for n in TEXTS}
-        safe = _safe(bodies, redact)
-        return {**row, **{n: row[n] if safe[n] == bodies[n].rstrip(" ") else safe[n] for n in TEXTS}}
+        # The file is not trusted: a text that build_row would not have shown is refused, not repaired.
+        return row if all(_stands(n, row[n], redact) for n in TEXTS) else Refused("snapshot_broken")
     except Exception:
         return Refused("snapshot_broken")

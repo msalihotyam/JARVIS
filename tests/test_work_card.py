@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from jarvis import talk_redact, work_card
-from jarvis.job_status import ELLIPSIS, INPUT_LIMIT, SECRET_LINE, Refused
+from jarvis.job_status import ELLIPSIS, INPUT_LIMIT, NOT_CLICKABLE, SECRET_LINE, Refused
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.work_ledger import MAX_REVISIONS, WAIT_RUN_STATES, RunState, StepState, WorkRun, WorkStep, step_key
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_PATH_PARTS, HOSTILE_TEXT, each
@@ -94,6 +94,7 @@ class SnapshotTest(Case):
         self.assertEqual(self.read(), build())
 
     def test_no_more_than_the_cap_is_read_into_memory(self):
+        self.put(build())
         with mock.patch.object(work_card, "open", mock.mock_open(read_data=b"x"), create=True) as opened:
             self.read()
         opened().read.assert_called_once_with(work_card.SNAPSHOT_CAP + 1)
@@ -148,7 +149,8 @@ class SnapshotTest(Case):
 
     def test_failed_write_is_refused_and_keeps_the_old_snapshot(self):
         self.assertIs(work_card.write_snapshot(self.path, "r1", build()), True)
-        with mock.patch.object(work_card.os, "replace", side_effect=PermissionError):
+        with mock.patch.object(work_card.os, "replace", side_effect=PermissionError), \
+                mock.patch("time.sleep"):
             self.refused(work_card.write_snapshot(self.path, "r1", build(blocked="new")), "snapshot_not_written")
         self.assertEqual(self.read(), build())
         self.refused(work_card.write_snapshot(self.path / "x.json", "r1", build()), "snapshot_not_written")
@@ -169,13 +171,16 @@ class SnapshotTest(Case):
         row = {**build(), **wide, "id": "j" * 64, "done": 999, "total": 999}
         self.assertIs(work_card.write_snapshot(self.path, "r" * 64, row), True)
         self.assertLessEqual(self.path.stat().st_size, work_card.SNAPSHOT_CAP)
+        self.put({**row, "preview": "\U0001f600" * 280}, run="r" * 64)  # the longest preview build_row shows
         self.assertEqual(self.read(run_id="r" * 64, job_id="j" * 64)["total"], 999)
 
-    def test_text_planted_in_the_file_is_made_safe_again(self):
-        self.put({**build(), "blocked": SECRET, "preview": r"C:\Users\x\a.txt", "next": "a\ud800b"})
-        row = self.read()
-        self.assertEqual((row["blocked"], row["preview"], row["next"]), (SECRET_LINE, "[PATH]", "ab"))
-        self.assertEqual(self.read(redact=None)["step"], SECRET_LINE)
+    def test_text_planted_in_the_file_is_refused(self):
+        for change in ({"blocked": SECRET}, {"preview": r"C:\Users\x\a.txt"}, {"next": "a\ud800b"}, {"step": "a\nb"}):
+            with self.subTest(change=str(change)[:30]):
+                self.put({**build(), **change})
+                self.refused(self.read(), "snapshot_broken")
+        self.put(build())
+        self.refused(self.read(redact=None), "snapshot_broken")
 
     def test_hostile_files_never_raise(self):
         def check(value):
@@ -192,7 +197,8 @@ class RowTest(Case):
             f"key {SECRET}": SECRET_LINE,
             r"open C:\Users\someone\notes.txt": "open [PATH]",
             r"\\host\share\a": "[PATH]",
-            "C:\u200b\\Users\\someone": SECRET_LINE,  # joined again once the zero-width is gone
+            "C:\u200b\\Users\\someone": "[PATH]",  # joined again once the zero-width is gone
+            "C:\uff3cUsers\uff3csomeone": "[PATH]",  # fullwidth backslashes
             "C:\\x" + "a" * INPUT_LIMIT: SECRET_LINE,  # oversize: held whole, not shown as a path
         }
         for text, want in shown.items():
@@ -275,6 +281,200 @@ class RowTest(Case):
 
         each(self, HOSTILE_TEXT + HOSTILE_PATH_PARTS, text)
         each(self, HOSTILE_NUMBERS, lambda value: self.assertIsInstance(build(at=value), Refused))
+
+
+class PathTest(Case):
+    def shows(self, cases):
+        """Each text gives the wanted line at build; planted as it is in the file it is refused at read."""
+        for text, want in cases.items():
+            with self.subTest(text=ascii(text)[:60]):
+                row = build(blocked=text, preview=text)
+                self.assertEqual((row["blocked"], row["preview"]), (want, want))
+                for name in ("blocked", "preview"):
+                    self.put({**build(), name: text})
+                    self.refused(self.read(), "snapshot_broken")
+                self.put(row)
+                self.assertEqual(self.read(), row)
+
+    def test_a_path_glued_to_a_colour_code_is_redacted(self):
+        path = "C:\\Users\\dora\\proj\\a.py"
+        self.shows({
+            f"\x1b[36m{path}\x1b[0m:12 failed": "[PATH]",
+            f"\x9b36m{path}\x9b0m failed": "[PATH]",
+            f"\x1b]0;title\x07{path}": "[PATH]",
+            f"\x1b]8;;https://a.b/c\x1b\\{path}": "[PATH]",
+            f"\x1b(B{path}": "[PATH]",
+            "\x1b[1m/c/Users/dora/x": "[PATH]",
+            "C:\x1b[0m\\Users\\dora": "[PATH]",
+            "\x1b[31mfailed\x1b[0m": "failed",
+            "\x1b]0;title\x07done": "done",
+        })
+
+    def test_a_path_glued_to_a_word_is_redacted(self):
+        self.shows(dict.fromkeys((
+            "cwd:/c/Users/dora/proj", "path:/home/someone/private.txt", "file:///home/someone/a",
+            r"dirC:\Users\someone\private.txt", r"v2C:\Users\someone\private.txt", "(C:/Users/someone/a)",
+            "https://h/aC:/Users/someone", "https://h/a?p=/home/someone", "http://h/home/someone",
+        ), "[PATH]"))
+
+    def test_rooted_and_drive_relative_paths_are_redacted(self):
+        self.shows(dict.fromkeys((
+            r"\Users\someone\private.txt", r"C:private\notes.txt", "C:private.txt", '"C:private.txt"', "a/b.txt",
+        ), "[PATH]"))
+
+    def test_an_apostrophe_leaves_no_tail(self):
+        self.shows({
+            r"C:\Users\O'Brien\private.txt": "[PATH]",
+            "/home/O'Brien/private.txt": "[PATH]",
+            "/home/O'Brien": "[PATH]",
+        })
+
+    def test_a_path_in_look_alike_characters_is_redacted(self):
+        wide = "C:\\Users\\someone\\a.txt".replace("\\", "\uff3c")
+        self.shows(dict.fromkeys((
+            wide, wide.replace("C:", "\uff23\uff1a"), "C:\u200b\\Users\\someone", "C\u200b:a.txt",
+            *(f"x{c}home{c}someone" for c in "\u2044\u2215\u2216\u29f5\u29f8\u29f9\u2571\u2572\u27cb\u27cd"),
+            *(f"https://h/a?p={c}home{c}someone" for c in "\u2215\u2216\u29f5"),
+        ), "[PATH]"))
+
+    def test_links_counts_and_plain_words_stay(self):
+        for text in ("https://example.com/a/b?c=1#d", "https://example.com:8443/a"):
+            row = build(preview="see " + text)
+            self.assertTrue(row["preview"].endswith("see " + text), row["preview"])
+            self.put(row)
+            self.assertEqual(self.read(), row)
+        for text in ("3/5 done", "error:foo", "at 12:30", "a\nb", "a\tb"):
+            shown = build(blocked=text)["blocked"]  # job_status may put its "not clickable" mark in front
+            self.assertTrue(shown.endswith(" ".join(text.split())), shown)
+
+    def test_a_secret_next_to_a_colour_code_is_held(self):
+        whole = (f"word\x1b[0m{SECRET}", SECRET[:20] + "\x1b[0m" + SECRET[20:], f"\x1b]0;{SECRET}\x07done")
+        broken = ("\x1b[31", "\x1b[0\x00m", "\x1b[0\u200bm", "\x1b[0\nm", "\x1b#8", "\x1b%G", "\x1b F")
+        for text in (*whole, *(code + SECRET for code in broken)):
+            with self.subTest(text=ascii(text)[:40]):
+                self.assertEqual(build(blocked=text)["blocked"], SECRET_LINE)
+        self.assertEqual(build(blocked="\x1b]0;a" + SECRET)["blocked"], "")  # no end: all of it is the sequence
+
+    def test_text_that_folds_past_the_input_limit_is_held(self):
+        with mock.patch.object(work_card, "build_card", side_effect=AssertionError):
+            for text in ("\ufdfa" * (INPUT_LIMIT // 4), "x" * (INPUT_LIMIT + 1)):
+                self.assertEqual(work_card._clean("preview", text, talk_redact.redact), SECRET_LINE)
+
+    def test_a_cut_after_a_space_reads_back(self):
+        row = build(blocked="x" * 118 + " yz", preview="x" * 278 + " yz")
+        self.assertEqual((row["blocked"], row["preview"]), ("x" * 118 + " " + ELLIPSIS, "x" * 278 + " " + ELLIPSIS))
+        self.put(row)
+        self.assertEqual(self.read(), row)
+
+    def test_a_link_or_count_cut_in_two_is_dropped(self):
+        for word, room in (("https://example.com/page", 98), ("3/5", 103)):  # cut to "https:/" and to "3/"
+            row = build(blocked="x" * room + " " + word + " and more words after it")
+            self.assertEqual(row["blocked"], NOT_CLICKABLE + "x" * room + "...")
+            self.put(row)
+            self.assertEqual(self.read(), row)
+
+    def test_an_ellipsis_counts_only_at_the_cap(self):
+        for name, limit in (("blocked", 120), ("preview", 280)):
+            for size, ok in ((limit - 1, True), (limit - 2, False), (5, False)):
+                with self.subTest(name=name, size=size):
+                    row = {**build(), name: "x" * size + ELLIPSIS}
+                    self.put(row)
+                    self.assertEqual(self.read(), row if ok else Refused("snapshot_broken"))
+        self.put({**build(), "preview": "x" * 281})  # longer than build_row ever shows
+        self.refused(self.read(), "snapshot_broken")
+
+
+class FileTest(Case):
+    def names(self):
+        return [p.name for p in self.folder.iterdir()]
+
+    def test_a_planted_temp_name_is_not_written_through(self):
+        victim = self.folder / "victim"
+        victim.write_bytes(b"keep")
+        work_card.os.link(victim, self.folder / "card.json.tmp")
+        self.assertIs(work_card.write_snapshot(self.path, "r1", build()), True)
+        self.assertEqual(victim.read_bytes(), b"keep")
+
+    def test_two_writers_do_not_share_a_temp_file(self):
+        real, inner = work_card.os.replace, []
+
+        def replace(temp, target):
+            if not inner:
+                inner.append(None)
+                inner[0] = work_card.write_snapshot(self.path, "r1", build(blocked="second"))
+            return real(temp, target)
+
+        with mock.patch.object(work_card.os, "replace", replace):
+            outer = work_card.write_snapshot(self.path, "r1", build(blocked="first"))
+        self.assertEqual((inner, outer), ([True], True))
+        self.assertEqual((self.read()["blocked"], self.names()), ("first", ["card.json"]))
+
+    def test_a_busy_target_is_tried_again(self):
+        real, calls, waits = work_card.os.replace, [], []
+
+        def replace(temp, target):
+            calls.append(temp)
+            if len(calls) <= busy:
+                raise PermissionError
+            return real(temp, target)
+
+        most = len(work_card.REPLACE_WAITS)
+        with mock.patch.object(work_card.os, "replace", replace), mock.patch.object(work_card.time, "sleep", waits.append):
+            for busy in (1, most):
+                calls.clear()
+                self.assertIs(work_card.write_snapshot(self.path, "r1", build()), True)
+                self.assertEqual(len(calls), busy + 1)
+            calls.clear(), waits.clear()
+            busy = 99
+            self.refused(work_card.write_snapshot(self.path, "r1", build(blocked="new")), "snapshot_not_written")
+        self.assertEqual((len(calls), tuple(waits)), (most + 1, work_card.REPLACE_WAITS))
+        self.assertLess(sum(waits), 1)
+        self.assertEqual((self.read(), self.names()), (build(), ["card.json"]))
+
+    def test_a_path_without_a_file_name_makes_no_temp_file(self):
+        with mock.patch.object(work_card.tempfile, "mkstemp", side_effect=AssertionError) as made:
+            self.refused(work_card.write_snapshot("", "r1", build()), "snapshot_not_written")
+        made.assert_not_called()
+
+    def test_a_link_is_never_opened(self):
+        self.put(build())
+        reparse = work_card.stat.FILE_ATTRIBUTE_REPARSE_POINT
+        for mode, attributes in ((0o120777, 0), (0o100666, reparse), (0o020666, 0)):
+            found = mock.Mock(st_mode=mode, st_file_attributes=attributes)
+            with self.subTest(mode=oct(mode)), mock.patch.object(work_card.os, "lstat", return_value=found), \
+                    mock.patch.object(work_card, "open", create=True) as opened:
+                self.refused(self.read(), "snapshot_unreadable")
+                opened.assert_not_called()
+
+    def test_a_duplicate_key_is_refused(self):
+        good = json.dumps({"run": "r1", "row": build()})
+        for old, new in (('{"run": "r1"', '{"run": "r2", "run": "r1"'), ('"done": 1', '"done": 0, "done": 1')):
+            with self.subTest(new=new):
+                self.assertIn(old, good)
+                self.path.write_text(good.replace(old, new), encoding="utf-8")
+                self.refused(self.read(), "snapshot_broken")
+
+    def test_steps_changed_during_the_check_do_not_count(self):
+        steps = list(STEPS)
+
+        def late(rows, **more):
+            steps.append(step(4, S.PENDING, run_id="r2"))
+            return sorted(rows, **more)
+
+        with mock.patch.object(work_card, "sorted", late, create=True):
+            self.assertEqual(build(steps=steps)["total"], 3)
+
+    def test_a_row_changed_after_the_check_is_not_written(self):
+        row, real = build(), work_card._row_ok
+
+        def check(seen):
+            result = real(seen)
+            row["preview"] = SECRET
+            return result
+
+        with mock.patch.object(work_card, "_row_ok", check):
+            self.assertIs(work_card.write_snapshot(self.path, "r1", row), True)
+        self.assertNotIn(SECRET, self.path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
