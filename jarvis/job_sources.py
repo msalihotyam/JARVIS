@@ -24,12 +24,13 @@ import sys
 import threading
 import time
 import unicodedata
+from datetime import datetime, timezone
 from pathlib import Path
 
 from jarvis import brain_out, brain_port, owned_process
 from jarvis import job_registry as jr
 from jarvis import job_stop as js
-from jarvis import turn_jobs
+from jarvis import turn_jobs, work_card, work_inbox
 
 ELLIPSIS = "…"
 NO_CANCEL_KINDS = ("dictation",)
@@ -519,6 +520,8 @@ WORK_ENDS = ("done", "interrupted", "busy", "failed", "unknown_run", "no_db", "b
 WORK_WAIT = 60.0
 REPORT_CAP = 4096
 RUNS_CAP = 64
+DETAIL_CAP = 8  # job_detail rows in one view
+DETAIL_AGE = 3600  # seconds; the child writes only at a checkpoint and one step may be long
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _BOOT = re.compile(r"[0-9a-f]{16}")
 
@@ -558,13 +561,36 @@ def _close(proc):
         return False
 
 
+def _alive(proc):
+    try:
+        return proc.alive() is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def snapshot_path(reports, job_id):
+    """AC3RUNS1: where the child of job_id writes its snapshot, next to its report <job_id>.json."""
+    try:
+        return Path(reports) / f"{job_id}.snap.json" if _RUN_ID.fullmatch(job_id) else Refused("bad job id")
+    except TypeError:
+        return Refused("bad argument")
+
+
 class WorkRuns:
     """JOBPROC1: start, watch, stop and recover work-runs, each in its own job-object child.
 
-    Only the child's exit and its one report line come back; no child text reaches a window."""
+    The child's exit and its one report line come back. AC3RUNS1: child text reaches a window only
+    as a detail() row, which the injected redactor has passed; correct() leaves data for the child's
+    next task in <state>/work_runs, approves nothing and never opens the ledger."""
 
     def __init__(self, sources, root, state, boot, *, code=WORK_CODE, launch=None, available=None,
-                 clock=time.monotonic, wait=WORK_WAIT, poll=0.05):
+                 clock=time.monotonic, wait=WORK_WAIT, poll=0.05, redact=None, now=_utcnow,
+                 detail_age=DETAIL_AGE):
+        self._redact, self._now, self._detail_age = redact, now, detail_age
         self._sources, self._code, self._launch, self._available = sources, code, launch, available
         self._clock, self._wait, self._poll, self._boot = clock, wait, poll, boot
         self._lock, self._halt, self._live, self._closed, self._bad = threading.Lock(), threading.Event(), {}, False, None
@@ -645,7 +671,56 @@ class WorkRuns:
         got = _take(report)
         with self._lock:
             self._live.pop(run_id, None)
+        try:
+            snapshot_path(self._reports, job_id).unlink(missing_ok=True)
+        except OSError:
+            pass
         self._sources.end(job_id, got is not None and got["end"] == "done")
+
+    def detail(self):
+        """At most DETAIL_CAP job_detail rows, newest run first, or a typed refusal.
+
+        A live run without a good, fresh snapshot of its own simply has no row."""
+        if self._bad is not None:
+            return Refused(self._bad)
+        if not callable(self._redact):
+            return Refused("no_redactor")
+        try:
+            now = self._now()
+        except Exception:  # noqa: BLE001
+            return Refused("clock_error")
+        rows = []
+        with self._lock:
+            for run_id, (job_id, proc) in reversed(self._live.items()):
+                if len(rows) >= DETAIL_CAP:
+                    break
+                if not _alive(proc):
+                    continue
+                row = work_card.read_snapshot(snapshot_path(self._reports, job_id), run_id=run_id, job_id=job_id,
+                                              now=now, max_age_s=self._detail_age, redact=self._redact)
+                if type(row) is dict:
+                    rows.append(row)
+        return rows
+
+    def correct(self, job_id, correction_id, text):
+        """Leave text for the next task of the live run behind job_id: None once stored, or a typed refusal.
+
+        After "io" retry with the same id and text (work_inbox)."""
+        if self._bad is not None:
+            return Refused(self._bad)
+        if type(job_id) is not str:
+            return Refused("bad job id")
+        with self._lock:  # held over the write: _watch cannot end the run in between
+            if self._closed:
+                return Refused("closed")
+            run_id, proc = next(((r, p) for r, (j, p) in self._live.items() if j == job_id), (None, None))
+            if run_id is None:
+                return Refused("not_owned")
+            state = next((j.state for j in self._sources.jobs() if j.id == job_id), None)
+            if state != "running" or not _alive(proc):  # the same rule as correction_target
+                return Refused("not_running")
+            got = work_inbox.append(self._reports, run_id, correction_id, text)
+        return None if got is None else Refused(got.reason)
 
     def recover(self):
         """Once at start: a child runs recover_project_runs. The interrupted run ids, or a typed refusal."""

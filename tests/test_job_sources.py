@@ -1,14 +1,21 @@
 """JOBSRC1: real job sources and stoppers (temp dirs and fakes only)."""
 
+import json
+import os
 import pathlib
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from jarvis import job_registry as jr
 from jarvis import job_sources as src
 from jarvis import turn_jobs as tj
+from jarvis import talk_redact, work_card, work_inbox
+from jarvis.work_ledger import RunState, StepState, WorkRun, WorkStep, step_key
 from tests.adversarial import HOSTILE_JSON, HOSTILE_NUMBERS, HOSTILE_TEXT, each
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -575,3 +582,206 @@ class PhoneMediaKindTest(Base):
         each(self, [[], {}, 7, ["voice"], {"voice": 1}, b"voice", *HOSTILE_NUMBERS, *HOSTILE_TEXT, *HOSTILE_JSON],
              check)
         self.assertEqual(self.sources.jobs(), [])
+
+
+class Child:
+    """Fake owned child: alive until close() or until the test ends it."""
+
+    def __init__(self):
+        self.live = True
+
+    def alive(self):
+        if self.live is None:
+            raise OSError("gone")
+        return self.live
+
+    def close(self):
+        self.live = False
+
+
+class WorkDetailTest(Base):
+    """AC3RUNS1: detail rows from the child's snapshot, and corrections for an owned live run."""
+
+    AT = datetime(2026, 12, 23, 9, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        self.children = []
+        self.runs = self.make()
+        self.reports = self.dir / "state" / "work_runs"
+
+    def make(self, sources=None, **more):
+        def launch(_argv):
+            self.children.append(Child())
+            return self.children[-1]
+        # poll=60: the watcher does not look again before close_all, so no test here depends on its timing
+        args = {"launch": launch, "available": lambda: True, "poll": 60, "redact": talk_redact.redact,
+                "now": lambda: self.AT + timedelta(seconds=5), **more}
+        runs = src.WorkRuns(sources or self.sources, self.dir, self.dir / "state", "0123456789abcdef", **args)
+        self.addCleanup(runs.close_all)
+        return runs
+
+    def row(self, run_id, job_id, **more):
+        step = WorkStep(run_id, step_key(run_id, 1, "write"), 1, "write", StepState.RUNNING, self.AT)
+        row = work_card.build_row(WorkRun(run_id, RunState.BUILDING, self.AT, self.AT), (step,),
+                                  job_id=job_id, at=self.AT, redact=talk_redact.redact, **more)
+        self.assertIs(type(row), dict)
+        return row
+
+    def snap(self, run_id, job_id, **more):
+        row = self.row(run_id, job_id, **more)
+        self.assertIs(work_card.write_snapshot(src.snapshot_path(self.reports, job_id), run_id, row), True)
+        return row
+
+    def started(self, run_id="r1", runs=None):
+        job_id = (runs or self.runs).start(run_id)
+        self.assertIs(type(job_id), str)
+        return job_id
+
+    def stored(self, run_id="r1"):
+        return [(c.id, c.text) for c in work_inbox.read(self.reports, run_id)]
+
+    def refused(self, job_id, reason, text="daha kısa yaz"):
+        self.assertEqual(self.runs.correct(job_id, "c1", text), src.Refused(reason))
+
+    def test_detail_never_opens_the_work_db(self):
+        db = self.dir / "data" / "jarvis.db"
+        db.parent.mkdir()
+        db.write_bytes(b"not a database")
+        row, seen = self.snap("r1", self.started()), []
+
+        def spy(real):
+            def call(path, *a, **k):
+                seen.append(str(path))
+                return real(path, *a, **k)
+            return call
+        with mock.patch("builtins.open", spy(open)), mock.patch("os.open", spy(os.open)), \
+                mock.patch.object(sqlite3, "connect", side_effect=AssertionError("ledger opened")):
+            self.assertEqual(self.runs.detail(), [row])
+            self.assertIsNone(self.runs.correct(row["id"], "c1", "kısa"))
+        self.assertTrue(seen)
+        self.assertEqual([p for p in seen if pathlib.Path(p).parent != self.reports], [])
+        self.assertEqual(db.read_bytes(), b"not a database")
+
+    def test_correction_for_an_unowned_or_ended_run_is_refused(self):
+        self.refused("nope", "not_owned")
+        foreign = self.sources.begin("work_run", "r9", stoppable=True)  # a job record, but no child of ours
+        self.refused(foreign, "not_owned")
+        runs = self.runs = self.make(poll=0.01)
+        job_id = self.started(runs=runs)
+        self.snap("r1", job_id)
+        self.children[-1].live = False
+        limit = time.monotonic() + 30
+        while self.record(job_id).state == "running" and time.monotonic() < limit:
+            time.sleep(0.01)
+        self.assertEqual(self.record(job_id).state, "failed")  # no report line
+        self.refused(job_id, "not_owned")
+        self.assertEqual(self.runs.detail(), [])
+        self.assertFalse(src.snapshot_path(self.reports, job_id).exists())
+        self.assertEqual(self.stored(), [])
+
+    def test_correction_for_a_dead_child_is_refused_before_the_watcher_sees_it(self):
+        job_id = self.started()
+        self.snap("r1", job_id)
+        for state in (False, None, 1):  # exited, alive() raises, not a real True
+            with self.subTest(state=state):
+                self.children[-1].live = state
+                self.refused(job_id, "not_running")
+                self.assertEqual(self.runs.detail(), [])
+        self.assertEqual(self.stored(), [])
+
+    def test_correction_for_a_stopping_run_is_refused(self):
+        job_id = self.started()
+        self.sources.stop(job_id)
+        self.assertEqual(self.record(job_id).state, "stopping")
+        self.refused(job_id, "not_running")
+        self.assertEqual(self.stored(), [])
+
+    def test_correction_after_close_is_refused(self):
+        job_id = self.started()
+        self.runs._closed = True  # close_all has marked it but the child is not dead yet
+        self.refused(job_id, "closed")
+        self.assertEqual(self.stored(), [])
+
+    def test_child_free_text_reaches_the_window_only_redacted(self):
+        secret, job_id = "password: hunter2hunter2", self.started()
+        clean = {"blocked": "onay bekliyor", "preview": "taslak hazır"}
+        self.assertEqual(self.snap("r1", job_id, **clean)["preview"], "taslak hazır")
+        self.assertEqual(self.runs.detail()[0]["preview"], "taslak hazır")  # control: harmless text is shown
+        self.snap("r1", job_id, **{**clean, "preview": secret})
+        shown = self.runs.detail()[0]["preview"]
+        self.assertTrue(shown)
+        self.assertNotIn("hunter2", shown)
+        raw = self.row("r1", job_id, **clean)
+        for name in ("step", "next", "blocked", "preview"):  # a child that skipped the redactor
+            with self.subTest(name=name):
+                src.snapshot_path(self.reports, job_id).write_text(
+                    json.dumps({"run": "r1", "row": {**raw, name: secret}}), "utf-8")
+                self.assertEqual(self.runs.detail(), [])
+
+    def test_no_redactor_gives_no_detail(self):
+        for bad in (None, "x"):
+            runs = self.make(src.make(self.dir / f"other{bad}", clock=Clock()), redact=bad)
+            self.assertEqual(runs.detail(), src.Refused("no_redactor"))
+
+    def test_no_snapshot_gives_no_detail_row(self):
+        self.assertEqual(self.runs.detail(), [])
+        first, second = self.started("r1"), self.started("r2")
+        self.assertEqual(self.runs.detail(), [])
+        row = self.snap("r2", second)
+        self.assertEqual(self.runs.detail(), [row])
+        self.snap("r2", first)  # the snapshot of another run under r1's name
+        self.assertEqual(self.runs.detail(), [row])
+
+    def test_old_or_undated_snapshot_gives_no_row(self):
+        self.snap("r1", self.started())
+        for now in (self.AT + timedelta(seconds=src.DETAIL_AGE + 1), self.AT - timedelta(seconds=1),
+                    self.AT.replace(tzinfo=None), None):
+            with self.subTest(now=now):
+                self.runs._now = lambda now=now: now
+                self.assertEqual(self.runs.detail(), [])
+        self.runs._now = lambda: self.AT + timedelta(seconds=src.DETAIL_AGE)
+        self.assertEqual(len(self.runs.detail()), 1)
+
+    def test_broken_wall_clock_refuses(self):
+        self.runs._now = mock.Mock(side_effect=OSError("clock"))
+        self.assertEqual(self.runs.detail(), src.Refused("clock_error"))
+
+    def test_detail_is_capped_newest_first(self):
+        ids = [self.started(f"r{n}") for n in range(src.DETAIL_CAP + 2)]
+        for n, job_id in enumerate(ids):
+            self.snap(f"r{n}", job_id)
+        self.assertEqual([r["id"] for r in self.runs.detail()], ids[::-1][:src.DETAIL_CAP])
+
+    def test_bad_setup_and_bad_input_are_typed_refusals(self):
+        bad = src.WorkRuns(self.sources, None, None, "0123456789abcdef", redact=talk_redact.redact)
+        self.assertEqual(bad.detail(), src.Refused("bad argument"))
+        self.assertEqual(bad.correct("j", "c1", "x"), src.Refused("bad argument"))
+        job_id = self.started()
+
+        class Same:
+            def __eq__(self, other):
+                return True
+            __hash__ = None
+        numbers = [v for v in HOSTILE_NUMBERS if type(v) is not str]
+        each(self, [Same(), None, b"x", [], {}, *numbers], lambda v: self.refused(v, "bad job id"))
+        each(self, [None, b"x", "", *numbers], lambda v: self.refused(job_id, "bad text", v))
+        self.assertEqual(self.runs.correct(job_id, "../x", "kısa"), src.Refused("bad id"))
+        self.assertEqual(self.stored(), [])
+
+    def test_snapshot_path_refuses_a_bad_job_id(self):
+        self.assertEqual(src.snapshot_path(self.reports, "../x"), src.Refused("bad job id"))
+        self.assertEqual(src.snapshot_path(self.reports, "a\n"), src.Refused("bad job id"))
+        self.assertEqual(src.snapshot_path(self.reports, None), src.Refused("bad argument"))
+        self.assertEqual(src.snapshot_path(None, "a"), src.Refused("bad argument"))
+
+    def test_detail_and_correct_round_trip(self):
+        one, two = self.started("r1"), self.started("r2")
+        rows = [self.snap("r2", two, preview="taslak"), self.snap("r1", one, blocked="onay bekliyor")]
+        self.assertEqual(self.runs.detail(), rows)
+        self.assertEqual(set(rows[0]), {"id", "step", "next", "blocked", "done", "total", "preview", "at", "openable"})
+        self.assertIsNone(self.runs.correct(one, "c1", "daha kısa yaz"))
+        self.assertIsNone(self.runs.correct(one, "c1", "daha kısa yaz"))  # a retry stores nothing twice
+        self.assertEqual(self.runs.correct(one, "c1", "başka"), src.Refused("id taken"))
+        self.assertEqual((self.stored("r1"), self.stored("r2")), ([("c1", "daha kısa yaz")], []))
+        self.assertEqual(self.record(one).state, "running")
