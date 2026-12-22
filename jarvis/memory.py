@@ -11866,6 +11866,47 @@ class SQLiteMemoryStore:
             )
             return seq
 
+    def append_work_run_at(
+        self, run: WorkRun, *, version: int, event_kind: EventKind, event_payload: Mapping[str, Any]
+    ) -> int:
+        """Append a run snapshot and its event only if the run is still at ``version``.
+
+        The version of a run is the seq of its last event (0 = none). It only grows,
+        so a run that was moved away and back is not taken for the one that was read.
+        Compare and append are ONE transaction; a mismatch raises and writes nothing.
+        Returns the seq of the new event, which is the new version."""
+        if not isinstance(run, WorkRun):
+            raise WorkLedgerError("run must be a WorkRun")
+        if type(version) is not int:
+            raise WorkLedgerError("version must be an integer")
+        event = WorkEvent(run_id=run.run_id, seq=version + 1, kind=event_kind, at=run.updated_at,
+                          payload_json=event_payload_json(event_payload))
+        with self._work_write() as connection:
+            last = connection.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM work_event WHERE run_id = ?", (run.run_id,)
+            ).fetchone()[0]
+            if last != version:
+                raise WorkLedgerError("run changed concurrently")
+            connection.execute(
+                """
+                INSERT INTO work_run (run_id, state, size, resume_state, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run.run_id,
+                    run.state.value,
+                    run.size.value if run.size is not None else None,
+                    run.resume_state.value if run.resume_state is not None else None,
+                    run.created_at.isoformat(),
+                    run.updated_at.isoformat(),
+                ),
+            )
+            connection.execute(
+                "INSERT INTO work_event (run_id, seq, kind, payload_json, at) VALUES (?, ?, ?, ?, ?)",
+                (event.run_id, event.seq, event.kind.value, event.payload_json, event.at.isoformat()),
+            )
+            return event.seq
+
     def latest_work_run(self, run_id: str) -> WorkRun | None:
         with self._connection() as connection:
             row = connection.execute(

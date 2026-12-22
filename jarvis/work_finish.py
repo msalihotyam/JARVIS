@@ -40,13 +40,17 @@ from jarvis.work_plan import Plan, Refusal
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
-_MARK_TRIES = 5
+_HELD = (RunState.PAUSED.value, RunState.BLOCKED_BUDGET.value, RunState.INTERRUPTED.value)
 _CHANGED = Refusal("wrong_state", "the run changed since it was read")
 
 
 @dataclass(frozen=True, slots=True)
 class Answer:
-    """What a human said about the manual examples of one exact result."""
+    """What a human said about the manual examples of one exact result.
+
+    One cumulative answer: ``accepted`` is the full set of accepted numbers, not only
+    the new ones, because nothing is kept from an earlier call.
+    """
 
     run_id: str
     plan_hash: str
@@ -66,7 +70,7 @@ class Delivered:
 
 @dataclass(frozen=True, slots=True)
 class Finished:
-    """Where the run is now. ``waiting`` holds the examples a human must still check."""
+    """Where the run is now. ``waiting`` holds every example missing in the answer."""
 
     state: RunState
     reason: str = ""
@@ -94,6 +98,11 @@ def finish_run(
     A Refusal means that this call could not decide: the run did not end, and the
     same call may be made again. Once the result is accepted (INTEGRATING), a call with
     an ``answer`` is refused; call without one to go on.
+    ``answer.accepted`` is the full set of accepted numbers with every call: a call
+    that ends in ``waiting`` stores nothing, and ``waiting`` names every number that
+    this one answer left out.
+    An event that anyone else writes for the run during a call makes that call refuse.
+    A run that was paused or out of budget before a restart is not resumed here.
     ``scratch`` is an existing folder for the export.
     ``approval`` returns None only for a valid approval, else the reason.
     ``deliver`` returns a Refusal only when nothing was delivered; ``delivered``
@@ -121,16 +130,20 @@ class _Call:
     delivered: Callable[[str, str], Delivered | None]
     notify: Callable[[str, str, str | None], object]
     answer: Answer | None
-    moves: int = 0  # how many moves of the run this call has read or made
+    version: int = 0  # the seq of the last event of the run that this call has read or written
 
     def finish(self) -> Finished | Refusal:
         if type(self.run_id) is not str or not _RUN_ID.fullmatch(self.run_id):
             return Refusal("input", "invalid run id")
         if self.answer is not None and not _well_formed(self.answer):
             return Refusal("input", "malformed answer")
+        for name in ("clock", "approval", "deliver", "delivered", "notify"):
+            if not callable(getattr(self, name)):  # found out later, it would leave a claim behind
+                return Refusal("input", f"{name} is not callable")
         if self.core.execution_gate() is not True:
             return Refusal("policy", "execution is frozen")
-        self.moves = _moves(self.core.memory.work_events(self.run_id))  # before the run is read
+        events = self.core.memory.work_events(self.run_id)  # before the run is read
+        self.version = _version(events)
         run = self.core.memory.latest_work_run(self.run_id)
         if run is None:
             return Refusal("unknown_run", "no such run")
@@ -138,7 +151,7 @@ class _Call:
         if state not in _HERE:
             return Refusal("wrong_state", f"the run is {run.state.value}")
 
-        payloads = self._payloads()
+        payloads = [json.loads(event.payload_json) for event in events]
         # A restart or a resume keeps only the phase, so the end is read from the moves.
         if any(p.get("from") == RunState.ACCEPTING.value and p.get("to") == RunState.NEEDS_INPUT.value
                for p in payloads):
@@ -149,7 +162,12 @@ class _Call:
         plan = Plan.from_dict(bound["plan"])
         if plan.plan_hash != bound["plan_hash"]:
             return Refusal("plan", "the recorded plan does not match its hash")
-        if _path(self.repo) != _path(bound["project_root"]):
+        if run.state is RunState.INTERRUPTED:
+            before = next((p.get("from") for p in reversed(payloads)
+                           if p.get("to") == RunState.INTERRUPTED.value), None)
+            if before != state.value:  # a held run goes on only by a resume
+                return Refusal("wrong_state", f"the run was {before} before the restart; resume it first")
+        if not _same_folder(self.repo, bound["project_root"]):
             return Refusal("repo", "the repository is not the project of this run")
         read = contract(self.brief)
         if type(read) is Refusal and read.code != "no_examples":
@@ -175,7 +193,10 @@ class _Call:
         if refused is not None or problem:
             return self._stop(run, refused if refused is not None else problem)
         if run.state is RunState.INTEGRATING:
-            commit = next((p["result_commit"] for p in reversed(payloads) if "result_commit" in p), None)
+            # Only the move that entered this INTEGRATING counts; coming back from a hold is no entry.
+            entry = next((p for p in reversed(payloads) if p.get("to") == RunState.INTEGRATING.value
+                          and p.get("from") not in _HELD), {})
+            commit = entry.get("result_commit")
             if type(commit) is not str or not _OID.fullmatch(commit):
                 return Refusal("no_result", "the run has no recorded accepted result")
             return self._deliver(run, commit)
@@ -223,7 +244,7 @@ class _Call:
             return self._stop(run, refused, commit)
         waiting = tuple(item for number, item in manual.items() if number not in accepted)
         if waiting:
-            if _moves(self.core.memory.work_events(self.run_id)) != self.moves:
+            if _version(self.core.memory.work_events(self.run_id)) != self.version:
                 return _CHANGED
             self._tell("awaiting_acceptance", "acceptance")
             return Finished(run.state, commit=commit, waiting=waiting)
@@ -232,8 +253,8 @@ class _Call:
 
     def _deliver(self, run: WorkRun, commit: str) -> Finished | Refusal:
         events = self.core.memory.work_events(self.run_id)
-        # The claim below takes the next number after these events, so a later move makes it fail.
-        if _moves(events) != self.moves:
+        # The claim below takes the next number after this version, so a later move makes it fail.
+        if _version(events) != self.version:
             return _CHANGED
         marks = [mark for mark in (json.loads(event.payload_json).get("delivery") for event in events)
                  if mark is not None]
@@ -241,8 +262,9 @@ class _Call:
         if marks.count("claimed") > attempt:
             receipt = self.delivered(self.run_id, commit)
         else:
-            if not self._mark(run, events[-1].seq + 1, "claimed", commit, attempt):
+            if not self._mark(run, self.version + 1, "claimed", commit, attempt):
                 return Refusal("busy", "another caller is delivering this result")
+            self.version += 1
             try:
                 receipt = self.deliver(self.run_id, commit)
             except Exception as exc:  # nobody knows if it happened: the claim stays
@@ -258,14 +280,14 @@ class _Call:
 
     def _give_back(self, run: WorkRun, commit: str, attempt: int) -> None:
         """Mark the attempt as not delivered; another event may take the number first."""
-        for left in reversed(range(_MARK_TRIES)):
-            last = self.core.memory.work_events(self.run_id)[-1].seq
+        while True:
+            last = _version(self.core.memory.work_events(self.run_id))
             try:
                 self._mark(run, last + 1, "not_delivered", commit, attempt)
                 return
             except WorkLedgerError:
-                if not left:
-                    raise
+                if _version(self.core.memory.work_events(self.run_id)) == last:
+                    raise  # the number is still free, so the store failed for another reason
 
     def _mark(self, run: WorkRun, seq: int, mark: str, commit: str, attempt: int) -> bool:
         """Write one delivery mark; the ledger holds each key once, over all callers."""
@@ -273,9 +295,6 @@ class _Call:
                           event_payload_json({"delivery": mark, "commit": commit, "attempt": attempt}))
         return self.core.memory.append_work_event(
             event, idempotency_key=f"finish:{self.run_id}:{attempt}:{mark}") is True
-
-    def _payloads(self) -> list[dict]:
-        return [json.loads(event.payload_json) for event in self.core.memory.work_events(self.run_id)]
 
     def _now(self, run: WorkRun) -> datetime:
         # In UTC, because a local time in a repeated hour is not equal to the stored one.
@@ -293,17 +312,13 @@ class _Call:
     def _move(self, run: WorkRun, to: RunState, **extra: object) -> WorkRun:
         """Move exactly the run this call has read; raises if anyone moved it since.
 
-        The store compares it in one transaction, so one of two callers gets through.
+        The store compares the version in one transaction, so one of two callers gets through.
         Core's own move reads the run again and would take over what another caller did.
         """
         moved = advance_run(run, to, at=self._now(run))
-        # A run that was moved away and back can equal the one read, so the moves count too.
-        if _moves(self.core.memory.work_events(self.run_id)) != self.moves:
-            raise WorkLedgerError(_CHANGED.detail)
-        self.core.memory.append_work_run(
-            moved, event_kind=EventKind.RUN_STATE, prior=run, event_payload={
+        self.version = self.core.memory.append_work_run_at(
+            moved, version=self.version, event_kind=EventKind.RUN_STATE, event_payload={
                 **extra, "from": run.state.value, "to": to.value, "boot_id": self.boot_id})
-        self.moves += 1
         return moved
 
     def _stop(self, run: WorkRun, reason: str, commit: str = "") -> Finished:
@@ -336,13 +351,16 @@ def _well_formed(answer: object) -> bool:
                     for numbers in (answer.accepted, answer.rejected)))
 
 
-def _moves(events: list[WorkEvent]) -> int:
-    return sum(event.kind in (EventKind.RUN_STATE, EventKind.INTERRUPTED) for event in events)
+def _version(events: list[WorkEvent]) -> int:
+    return events[-1].seq if events else 0
 
 
 def _name(item: ContractItem) -> str:
     return f"example {item.number} {item.text!r}"
 
 
-def _path(value: str | os.PathLike[str]) -> str:
-    return os.path.normcase(os.path.abspath(os.fspath(value)))
+def _same_folder(one: str | os.PathLike[str], other: str | os.PathLike[str]) -> bool:
+    try:
+        return os.path.samefile(one, other)  # two names that differ only in case can be two folders
+    except (OSError, ValueError, TypeError):
+        return False

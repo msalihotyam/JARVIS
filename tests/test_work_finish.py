@@ -24,7 +24,7 @@ from jarvis.notify import NotificationCore
 from jarvis.registry import ToolRegistry
 from jarvis.work_checks import CheckRefused
 from jarvis.work_finish import Answer, Delivered, Finished, finish_run
-from jarvis.work_ledger import EventKind, RunSize, RunState, WorkEvent, WorkRun
+from jarvis.work_ledger import EventKind, RunSize, RunState, WorkEvent, WorkLedgerError, WorkRun
 from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
 
 NOW = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
@@ -314,10 +314,10 @@ class RefusalTests(FinishCase):
                     self.setUp()
                     self.ready(MANUAL, **({"brief_hash": None} if ending == "no contract" else {}))
                     self.interrupt()
-
-                    def act():
-                        self.assertIs(RunState.NEEDS_INPUT, self.second(ending).state)
-                    got = self.during_approval(act, answer=self.answer(accepted=(2,)) if accepts else None)
+                    seen = []
+                    got = self.during_approval(lambda: seen.append(self.second(ending).state),
+                                               answer=self.answer(accepted=(2,)) if accepts else None)
+                    self.assertEqual([RunState.NEEDS_INPUT], seen)
                     self.assert_refused("wrong_state", got, RunState.NEEDS_INPUT)
                     self.assertEqual([], self.deliveries)
                     self.assertEqual("needs_input", self.payloads()[-2]["to"])  # the notice is last
@@ -329,12 +329,14 @@ class RefusalTests(FinishCase):
                 self.ready(MANUAL)
                 self.interrupt()
                 before = self.memory.latest_work_run("r")
+                seen = []
 
                 def act():
-                    self.assertIs(RunState.NEEDS_INPUT, self.second("rejected").state)
+                    seen.append(self.second("rejected").state)
                     self.core.recover_project_runs("third", now=before.updated_at + later)
-                    self.assertEqual(not later, before == self.memory.latest_work_run("r"))
+                    seen.append(before == self.memory.latest_work_run("r"))
                 got = self.during_approval(act, answer=self.answer(accepted=(2,)))
+                self.assertEqual([RunState.NEEDS_INPUT, not later], seen)
                 self.assert_refused("wrong_state", got, RunState.INTERRUPTED)
                 self.assertEqual([], self.deliveries)
 
@@ -345,16 +347,18 @@ class RefusalTests(FinishCase):
                 self.ready()
                 before = self.memory.latest_work_run("r")
                 self.now = before.updated_at
+                seen = []
 
                 def act(*_, **__):
                     self.checks.side_effect = None
-                    self.assertIs(RunState.NEEDS_INPUT, self.second("expired").state)
+                    seen.append(self.second("expired").state)
                     self.core.advance_project_run(
                         "r", RunState.ACCEPTING, boot_id="new", at=before.updated_at + later)
-                    self.assertEqual(not later, before == self.memory.latest_work_run("r"))
+                    seen.append(before == self.memory.latest_work_run("r"))
                     return ran()
                 self.checks.side_effect = act
                 self.assert_refused("unavailable", self.finish())
+                self.assertEqual([RunState.NEEDS_INPUT, not later], seen)
                 self.assertEqual([], self.deliveries)
 
     def test_interrupted_run_moved_on_by_a_second_caller_is_not_resumed(self):
@@ -365,8 +369,10 @@ class RefusalTests(FinishCase):
                 self.setUp()
                 self.ready(brief, to=state)
                 self.interrupt()
-                got = self.during_approval(lambda: self.assertIs(
-                    end, self.second("expired" if end is RunState.FAILED else "").state))
+                seen = []
+                got = self.during_approval(lambda: seen.append(
+                    self.second("expired" if end is RunState.FAILED else "").state))
+                self.assertEqual([end], seen)
                 self.assertEqual("wrong_state", got.code)
                 self.assertIs(end, self.state())
                 self.assertEqual(sent, len(self.deliveries))
@@ -381,14 +387,16 @@ class RefusalTests(FinishCase):
         self.ready()
         before = self.memory.latest_work_run("r")
         self.now = before.updated_at
+        seen = []
 
         def act(*_, **__):
             self.checks.side_effect = None
             self.move(RunState.BUILDING, RunState.ACCEPTING)
-            self.assertEqual(before, self.memory.latest_work_run("r"))
+            seen.append(self.memory.latest_work_run("r"))
             return ran()
         self.checks.side_effect = act
         self.assert_refused("unavailable", self.finish())
+        self.assertEqual([before], seen)
         self.assertEqual([], self.deliveries)
 
     def test_accepted_run_moved_by_another_caller_is_not_delivered(self):
@@ -400,14 +408,14 @@ class RefusalTests(FinishCase):
                     if when == "approval":
                         got = self.during_approval(lambda: self.move(state))
                     elif when == "accepted":
-                        real = self.memory.append_work_run
+                        real = self.memory.append_work_run_at
 
                         def append(run, **given):
                             seq = real(run, **given)
                             if run.state is RunState.INTEGRATING:
                                 self.move(state)
                             return seq
-                        with mock.patch.object(self.memory, "append_work_run", append):
+                        with mock.patch.object(self.memory, "append_work_run_at", append):
                             got = self.finish()
                     else:
                         ticks = iter((lambda: None, lambda: self.move(state)))  # approval, then the claim
@@ -421,14 +429,120 @@ class RefusalTests(FinishCase):
 
     def test_run_ended_during_the_checks_does_not_wait_for_a_human(self):
         self.ready(MANUAL)
+        seen = []
 
         def act(*_, **__):
             self.checks.side_effect = None
-            self.assertIs(RunState.NEEDS_INPUT, self.second("rejected").state)
+            seen.append(self.second("rejected").state)
             return ran()
         self.checks.side_effect = act
         self.assert_refused("wrong_state", self.finish(), RunState.NEEDS_INPUT)
+        self.assertEqual([RunState.NEEDS_INPUT], seen)
         self.assertEqual(["needs_input"], self.points())
+
+    def before_the_first_move(self, act, **changes):
+        """The first caller; ``act`` is what others do just before its first move is stored."""
+        real, todo = self.memory.append_work_run_at, [act]
+
+        def append(run, **given):
+            if todo:
+                todo.pop()()
+            return real(run, **given)
+        with mock.patch.object(self.memory, "append_work_run_at", append):
+            got = self.finish(**changes)
+        self.assertEqual([], todo)
+        return got
+
+    def test_run_ended_just_before_the_move_is_stored_stays_ended(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                self.setUp()
+                self.ready(MANUAL)
+                if interrupted:
+                    self.interrupt()
+                seen = []
+                got = self.before_the_first_move(lambda: seen.append(self.second("rejected").state),
+                                                 answer=self.answer(accepted=(2,)))
+                self.assertEqual([RunState.NEEDS_INPUT], seen)
+                self.assert_refused("wrong_state" if interrupted else "unavailable", got, RunState.NEEDS_INPUT)
+                self.assertEqual([], self.deliveries)
+
+    def test_run_rebuilt_just_before_the_move_is_stored_is_not_delivered(self):
+        self.ready()
+        before = self.memory.latest_work_run("r")
+        self.now = before.updated_at
+        got = self.before_the_first_move(lambda: self.move(RunState.BUILDING, RunState.ACCEPTING))
+        self.assertEqual(before, self.memory.latest_work_run("r"))  # only the version tells them apart
+        self.assert_refused("unavailable", got)
+        self.assertEqual([], self.deliveries)
+
+    def test_run_moved_between_the_first_reads_is_not_delivered(self):
+        self.ready()
+        todo = [lambda: self.move(RunState.PAUSED)]
+
+        def then_move(real):
+            def read(run_id):
+                found = real(run_id)
+                if todo:
+                    todo.pop()()
+                return found
+            return read
+        with (mock.patch.object(self.memory, "work_events", then_move(self.memory.work_events)),
+              mock.patch.object(self.memory, "latest_work_run", then_move(self.memory.latest_work_run))):
+            got = self.finish(approval=lambda *_: None)
+        self.assert_refused("wrong_state", got, RunState.PAUSED)
+        self.assertEqual([], self.deliveries)
+
+    def test_store_appends_a_move_only_at_the_version_that_was_read(self):
+        self.ready()
+        run, events = self.memory.latest_work_run("r"), self.memory.work_events("r")
+        moved, version = replace(run, state=RunState.BUILDING), events[-1].seq
+        good = {"run": moved, "version": version, "event_kind": EventKind.RUN_STATE, "event_payload": {}}
+        for bad in ({"version": version - 1}, {"version": version + 1}, {"version": 0}, {"version": -1},
+                    {"version": None}, {"version": str(version)}, {"version": float(version)},
+                    {"version": True}, {"run": None}, {"event_kind": "run_state"}):
+            with self.subTest(bad=bad):
+                given = {**good, **bad}
+                with self.assertRaises(WorkLedgerError):
+                    self.memory.append_work_run_at(given.pop("run"), **given)
+                self.assertEqual((run, events), (self.memory.latest_work_run("r"), self.memory.work_events("r")))
+        given = dict(good)
+        self.assertEqual(version + 1, self.memory.append_work_run_at(given.pop("run"), **given))
+        self.assertEqual(moved, self.memory.latest_work_run("r"))
+        self.assertEqual(version + 1, self.memory.work_events("r")[-1].seq)
+
+    def test_run_held_before_a_restart_is_not_resumed(self):
+        for hold in (RunState.PAUSED, RunState.BLOCKED_BUDGET):
+            for state in (RunState.ACCEPTING, RunState.INTEGRATING):
+                with self.subTest(hold=hold, state=state):
+                    self.setUp()
+                    self.ready(to=state)
+                    self.move(hold)
+                    self.interrupt()
+                    got = self.finish()
+                    self.assert_refused("wrong_state", got, RunState.INTERRUPTED)
+                    self.assertIn(hold.value, got.detail)
+                    self.assertEqual([], self.deliveries)
+                    self.move(state)  # a resume lets it go on
+                    self.assertIs(RunState.DONE, self.finish().state)
+
+    def test_result_of_an_earlier_acceptance_is_not_delivered(self):
+        self.ready(to=RunState.INTEGRATING)
+        self.move(RunState.BUILDING, RunState.ACCEPTING, RunState.INTEGRATING)
+        self.assert_refused("no_result", self.finish(), RunState.INTEGRATING)
+        self.move(RunState.PAUSED, RunState.INTEGRATING)
+        self.assert_refused("no_result", self.finish(), RunState.INTEGRATING)
+        self.assertEqual([], self.deliveries)
+
+    def test_folder_is_compared_by_identity(self):
+        self.ready()
+        twin = str(self.repo).swapcase()  # another folder where names are case-sensitive
+        with mock.patch("os.path.samefile", lambda one, other: str(one) == str(other)):
+            self.assert_refused("repo", self.finish(repo=twin))
+        for bad in (None, "", "a\0b", self.scratch / "missing"):
+            with self.subTest(bad=bad):
+                self.assert_refused("repo", self.finish(repo=bad))
+        self.assertIs(RunState.DONE, self.finish(repo=self.repo / ".." / "repo").state)
 
     def test_clock_in_a_repeated_hour_finishes_in_one_call(self):
         for fold in (0, 1):
@@ -560,13 +674,13 @@ class RefusalTests(FinishCase):
 class DeliveryTests(FinishCase):
     def test_crash_after_delivery_delivers_once(self):
         self.ready()
-        real = self.memory.append_work_run
+        real = self.memory.append_work_run_at
 
         def crash(run, **given):
             if run.state is RunState.DONE:
                 raise OSError("disk")
             return real(run, **given)
-        with mock.patch.object(self.memory, "append_work_run", side_effect=crash):
+        with mock.patch.object(self.memory, "append_work_run_at", side_effect=crash):
             self.assertEqual("unavailable", self.finish().code)
         self.assertIs(RunState.INTEGRATING, self.state())
         self.interrupt()
@@ -602,7 +716,7 @@ class DeliveryTests(FinishCase):
                 self.assertEqual(2, len(self.deliveries))
 
     def test_event_before_the_not_delivered_mark_does_not_keep_the_claim(self):
-        for taken, code in ((1, "not_delivered"), (4, "not_delivered"), (5, "unavailable")):
+        for taken in (1, 5, 20):
             with self.subTest(taken=taken):
                 self.setUp()
                 self.ready(to=RunState.INTEGRATING)
@@ -616,14 +730,53 @@ class DeliveryTests(FinishCase):
                         real(WorkEvent("r", event.seq, EventKind.PROGRESS, event.at, None, "{}"))
                     return real(event, **given)
                 with mock.patch.object(self.memory, "append_work_event", side_effect=append):
-                    self.assert_refused(code, self.finish(), RunState.INTEGRATING)
+                    self.assert_refused("not_delivered", self.finish(), RunState.INTEGRATING)
                 self.assertEqual([], left)
                 self.outcome = None
-                got = self.finish()
-                if code == "not_delivered":
-                    self.assertIs(RunState.DONE, got.state)
-                else:  # the claim stays, so nothing is delivered a second time
-                    self.assert_refused("delivery_unknown", got, RunState.INTEGRATING)
+                self.assertIs(RunState.DONE, self.finish().state)
+
+    def test_store_that_refuses_the_not_delivered_mark_ends_the_call(self):
+        self.ready(to=RunState.INTEGRATING)
+        self.outcome = Refusal("full", "no space")
+        real, tries = self.memory.append_work_event, []
+
+        def append(event, **given):
+            if "not_delivered" not in event.payload_json:
+                return real(event, **given)
+            tries.append(event.seq)
+            raise (WorkLedgerError if len(tries) < 9 else OSError)("broken")  # OSError: no endless test
+        with mock.patch.object(self.memory, "append_work_event", side_effect=append):
+            self.assert_refused("unavailable", self.finish(), RunState.INTEGRATING)
+        self.assertEqual(1, len(tries))
+        self.outcome = None  # the claim stays, so nothing is delivered a second time
+        self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+        self.assertEqual(1, len(self.deliveries))
+
+    def test_part_that_is_not_callable_is_refused_before_the_claim(self):
+        for part in ("clock", "approval", "deliver", "delivered", "notify"):
+            with self.subTest(part=part):
+                self.setUp()
+                self.ready(to=RunState.INTEGRATING)
+                before = self.payloads()
+                self.assert_refused("input", self.finish(**{part: None}), RunState.INTEGRATING)
+                self.assertEqual(before, self.payloads())
+                self.assertIs(RunState.DONE, self.finish().state)
+                self.assertEqual(1, len(self.deliveries))
+
+    def test_result_of_this_acceptance_is_delivered(self):
+        for held in (False, True):
+            with self.subTest(held=held):
+                self.setUp()
+                self.ready(to=RunState.INTEGRATING)
+                for state in (RunState.BUILDING, RunState.ACCEPTING):
+                    self.core.advance_project_run("r", state, boot_id="new", at=NOW)
+                self.core.advance_project_run("r", RunState.INTEGRATING, boot_id="new", at=NOW,
+                                              extra={"result_commit": "b" * 40})
+                if held:
+                    for state in (RunState.PAUSED, RunState.INTEGRATING):
+                        self.core.advance_project_run("r", state, boot_id="new", at=NOW)
+                self.assertIs(RunState.DONE, self.finish().state)
+                self.assertEqual([("r", "b" * 40)], self.deliveries)
 
     def test_delivery_that_raises_is_never_repeated(self):
         self.ready()
@@ -701,6 +854,16 @@ class ProgressTests(FinishCase):
         got = self.finish(answer=self.answer(accepted=(2,)))
         self.assertEqual([1], [item.number for item in got.waiting])
         self.assertIs(RunState.ACCEPTING, self.state())
+
+    def test_accepted_numbers_are_one_cumulative_answer(self):
+        self.ready(ProjectBrief(goal="g", acceptance_examples=(LOOK, LOOK, LOOK)))
+        for accepted, missing in (((2,), [1, 3]), ((3,), [1, 2]), ((), [1, 2, 3]), ((2, 3), [1])):
+            with self.subTest(accepted=accepted):
+                got = self.finish(answer=self.answer(accepted=accepted))
+                self.assertIs(RunState.ACCEPTING, got.state)
+                self.assertEqual(missing, [item.number for item in got.waiting])
+        self.assertEqual([], self.deliveries)
+        self.assertIs(RunState.DONE, self.finish(answer=self.answer(accepted=(1, 2, 3))).state)
 
     def test_accept_does_not_replace_a_failed_check(self):
         self.ready(MANUAL)
