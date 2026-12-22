@@ -35,6 +35,10 @@ writes build/n6/stop.json {"id", ...}; a raising or unknown verdict hands it
 back. While stop.json exists every tick is refused until build/n6/stop_rootcause.md
 names its id AND build/n6/stop_go holds exactly that id; an unreadable record
 counts as a STOP.
+
+N6DEPDONE1: each tick settles the pending deps.json rows the conveyor finished on
+its own or the operator withdrew (``_settle_pending``), and notes why rows are
+held whenever that changed (``_held_notes``, last set in build/n6/held.json).
 """
 
 from __future__ import annotations
@@ -255,24 +259,93 @@ def _takes(ports: Ports, sid: str, ints: set[str]) -> bool:
         return False
 
 
-def _backlog(root: Path | str) -> list[dict[str, object]]:
-    """The conveyor backlog's slices; [] when there is no backlog. Raises when unreadable."""
+_JSON_MAX = 32 * 1024 * 1024  # far above the real backlog.json / lanes.json
+
+
+def _capped_json(path: Path) -> object:
+    """JSON of a file another process writes (CK09): size-capped, strict UTF-8. Raises
+    FileNotFoundError when absent, another OSError/ValueError/RecursionError when unreadable."""
+    with path.open("rb") as handle:
+        raw = handle.read(_JSON_MAX + 1)
+    if len(raw) > _JSON_MAX:
+        raise ValueError(f"{path.name} oversize")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _backlog(root: Path | str) -> list[object]:
+    """The conveyor backlog's raw slices; [] when there is no backlog. Raises when unreadable."""
     try:
-        data = json.loads((Path(root) / "build" / "conveyor" / "backlog.json").read_text(encoding="utf-8"))
+        data = _capped_json(Path(root) / "build" / "conveyor" / "backlog.json")
     except FileNotFoundError:
         return []
     slices = data.get("slices") if isinstance(data, dict) else data
     if not isinstance(slices, list):
         raise ValueError("backlog shape")
-    return [s for s in slices if isinstance(s, dict)]
+    return slices
 
 
-def sync_backlog(root: Path | str, deps: Path) -> list[str]:
-    """N6-LIMIT1: enqueue the backlog's n6-marked T1 non-INT slices deps.json lacks.
+# Finished in lanes.json, but the conveyor still changes the verdict itself: an INT lane whose CI
+# runs, and a lost session whose late report still finishes it (conveyor refresh). deps.json's
+# final states cannot be taken back, so such a row waits, with its reason in the held note.
+_NOT_FINAL = frozenset({"CI_PENDING", "DEAD", "MISSING"})
+
+
+def _lane_outcome(lane: object) -> str | None:
+    """"done"/"blocked" for a finished lanes.json entry; None = running or not readable."""
+    if not isinstance(lane, dict) or lane.get("finished") is not True:
+        return None
+    status = lane.get("status")
+    word = status.strip().upper() if isinstance(status, str) else ""
+    if not word or word in _NOT_FINAL:
+        return None
+    return "done" if word in ("PASS", "GREEN") else "blocked"
+
+
+def _settle_pending(root: Path | str, deps: Path, slices: list[object], now: float) -> list[str]:
+    """N6DEPDONE1: record the pending non-INT rows N6 will never run itself: the conveyor
+    finished the lane, or the id is in neither the backlog nor lanes.json (withdrawn).
+
+    deps.json's other writes run under the slice lease or, with no lease left, under the
+    lease's OS lock (_settle). So this holds the lock and wants no live lease; without either
+    it settles nothing and the next tick tries again. Empty or unreadable inputs settle nothing."""
+    ids = {s["id"] for s in slices if isinstance(s, dict) and isinstance(s.get("id"), str)}
+    if not ids:
+        return []
+    # a row without a readable id could be any slice: nothing counts as withdrawn then
+    whole = all(isinstance(s, dict) and isinstance(s.get("id"), str) for s in slices)
+    notes: list[str] = []
+    lease_path = deps.parent / "lease.json"
+    with n6_lease._locked(lease_path) as got:  # pyright: ignore[reportPrivateUsage]
+        if not got or n6_lease.live_slices(lease_path, now) != frozenset():
+            return []
+        try:
+            lanes = _capped_json(Path(root) / "build" / "conveyor" / "lanes.json")
+        except (OSError, ValueError, RecursionError):
+            return []
+        if not isinstance(lanes, dict) or not lanes:
+            return []
+        for row in n6_deps._read(deps):  # pyright: ignore[reportPrivateUsage]
+            sid = str(row["id"])
+            if row["state"] != "pending" or row["int"] is True or INT_RE.match(sid):
+                continue  # an INT row needs its pushed sha: never settled here
+            if sid in lanes:
+                outcome, why = _lane_outcome(lanes[sid]), "finished by the conveyor"
+            else:
+                outcome, why = "blocked" if whole and sid not in ids else None, "withdrawn"
+            if outcome is not None:
+                n6_deps.record(deps, sid, outcome)
+                notes.append(f"{sid}: {outcome} ({why})")
+    return notes
+
+
+def sync_backlog(root: Path | str, deps: Path, now: float | None = None) -> list[str]:
+    """N6-LIMIT1: enqueue the backlog's n6-marked T1 non-INT slices deps.json lacks, then
+    settle the pending rows that are over (N6DEPDONE1). ``now`` judges the lease.
 
     Only dependencies on other n6-marked slices are copied; the rest are the
     conveyor's: its n6_take runs the full slice_hold (depends_on included)."""
-    marked = [s for s in _backlog(root) if s.get("n6") is True]
+    slices = _backlog(root)
+    marked = [s for s in slices if isinstance(s, dict) and s.get("n6") is True]
     ids = {s.get("id") for s in marked}
     have = {e["id"] for e in n6_deps._read(deps)}  # pyright: ignore[reportPrivateUsage]
     new = [s for s in marked if isinstance(s.get("id"), str) and s["id"] not in have
@@ -281,16 +354,35 @@ def sync_backlog(root: Path | str, deps: Path) -> list[str]:
              for s in new]
     if items:
         n6_deps.enqueue(deps, items)
-    return [f"{i.slice_id}: queued for N6" for i in items]
+    return [*(f"{i.slice_id}: queued for N6" for i in items),
+            *_settle_pending(root, deps, slices, time.time() if now is None else now)]
+
+
+def _held_notes(n6: Path, held: tuple[tuple[str, str], ...]) -> list[str]:
+    """One "<id>: held (<reason>)" line per held row when the set differs from the last one
+    written (build/n6/held.json), else []. An unreadable last set means "write it"; a failed
+    store never hides the lines or stops the tick."""
+    path, lines = n6 / "held.json", [f"{sid}: held ({reason})" for sid, reason in held]
+    try:
+        last = _capped_json(path)
+    except FileNotFoundError:
+        last = []  # nothing written yet
+    except (OSError, ValueError, RecursionError):
+        last = None
+    if last == sorted(lines):
+        return []
+    with contextlib.suppress(OSError):
+        _put(path, sorted(lines))
+    return lines
 
 
 def _step(root: Path | str, n6: Path, ports: Ports) -> list[str]:
     lease_path, deps = n6 / "lease.json", n6 / "deps.json"
     held = "n6 held: clock or ttl_s not finite and positive"  # a NaN lease poisons all
-    sync_backlog(root, deps)  # raises on an unreadable backlog/deps: tick notes it, no pick
     t0 = ports.now()
     if _expires(t0, ports.ttl_s) is None:
         return [held]
+    sync_backlog(root, deps, t0)  # raises on an unreadable backlog/deps: tick notes it, no pick
     refused = _stopped(n6)
     if refused:
         return [refused]
@@ -298,6 +390,8 @@ def _step(root: Path | str, n6: Path, ports: Ports) -> list[str]:
         return ["lease held: nothing started"]
     pick = n6_deps.pick(deps, ports.verify)  # read-only: nothing is marked before the lease
     notes = list(pick.attention)
+    if not pick.held_all:  # an unreadable deps.json says nothing about its rows
+        notes += _held_notes(n6, pick.held)
     if not pick.start:
         return notes
     ints = {str(e["id"]) for e in n6_deps._read(deps) if e["int"] is True}  # pyright: ignore[reportPrivateUsage]

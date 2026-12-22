@@ -1125,5 +1125,278 @@ class N6Cutoff(unittest.TestCase):
             self.assertIsNone(lr._opened_at(self.root))
 
 
+class DepsSettled(unittest.TestCase):
+    """N6DEPDONE1: pending rows the conveyor finished or the operator withdrew are settled in
+    sync_backlog, and the reason a row is held is noted when it changes. Temp root only."""
+
+    setUp, on, backlog, ports, live, run_port, state, lanes = (
+        LimitedRun.setUp, LimitedRun.on, LimitedRun.backlog, LimitedRun.ports, LimitedRun.live,
+        LimitedRun.run_port, ClaimFlow.state, ClaimFlow.lanes)
+
+    def slices(self, *rows):
+        """backlog.json: a str is a plain conveyor row (not n6-marked)."""
+        conv = self.root / "build" / "conveyor"
+        conv.mkdir(parents=True, exist_ok=True)
+        (conv / "backlog.json").write_text(json.dumps({"slices": [
+            {"id": r, "tier": "T1"} if isinstance(r, str) else r for r in rows]}), encoding="utf-8")
+
+    def pair(self):
+        """C-4 waits for A-1; the switch is on again."""
+        self.on()
+        self.backlog(n6_deps.Item("A-1"), n6_deps.Item("C-4", ("A-1",)))
+        self.slices("A-1", "C-4")
+
+    def sync(self):
+        return lr.sync_backlog(self.root, self.n6 / "deps.json", self.clock)
+
+    def tick(self, **kw):
+        return lr.tick(self.root, self.ports(**kw))
+
+    def row(self, lane, item=None):
+        """The state of one pending row X after a sync with ``lane`` as its lanes.json entry."""
+        self.setUp()
+        self.backlog(item or n6_deps.Item("X"))
+        self.slices(item.slice_id if item else "X")
+        self.lanes({"other": {}, (item.slice_id if item else "X"): lane})
+        self.sync()
+        return self.state(item.slice_id if item else "X")
+
+    def test_conveyor_pass_while_off_is_done_and_the_dependent_starts(self):
+        self.pair()
+        self.lanes({"A-1": {"finished": True, "status": "PASS"}})
+        (self.n6 / "LIMITED_ON").unlink()
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.state(), "pending")  # OFF: zero N6 actions
+        self.on()
+        self.tick()
+        self.assertEqual(self.state(), "done")
+        self.assertEqual(self.ran, ["C-4"])  # A-1 itself never ran in N6
+
+    def test_conveyor_blocked_is_blocked_and_the_dependent_is_held(self):
+        self.pair()
+        self.lanes({"A-1": {"finished": True, "status": "BLOCKED"}})
+        self.assertIn("C-4: held (dependency A-1 is blocked)", self.tick())
+        self.assertEqual((self.state(), self.state("C-4")), ("blocked", "pending"))
+        self.assertEqual(self.ran, [])
+
+    def test_final_statuses(self):
+        for status, want in (("PASS", "done"), ("GREEN", "done"), (" pass ", "done"),
+                             ("BLOCKED", "blocked"), ("STUCK", "blocked"), ("DROPPED", "blocked"),
+                             ("FAIL", "blocked"), ("COMPLETE", "blocked"), ("PASSED", "blocked")):
+            with self.subTest(status=status):
+                self.assertEqual(self.row({"finished": True, "status": status}), want)
+
+    def test_running_lane_is_untouched(self):
+        for lane in ({}, {"status": "PASS"}, {"finished": False, "status": "BLOCKED"},
+                     {"finished": 1, "status": "PASS"}, {"finished": "true", "status": "PASS"}):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.row(lane), "pending")
+
+    def test_a_lane_without_a_readable_status_is_untouched(self):
+        for lane in ({"finished": True}, {"finished": True, "status": None}, [], "PASS", None,
+                     {"finished": True, "status": " "}, {"finished": True, "status": ["PASS"]}):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.row(lane), "pending")
+
+    def test_a_status_the_conveyor_still_changes_is_untouched(self):
+        for status in ("CI_PENDING", "DEAD", "MISSING"):
+            with self.subTest(status=status):
+                self.assertEqual(self.row({"finished": True, "status": status}), "pending")
+
+    def test_withdrawn_row_is_blocked(self):
+        self.backlog(n6_deps.Item("GONE"), n6_deps.Item("KEPT"), n6_deps.Item("LANE"))
+        self.slices("KEPT")  # not n6-marked: still in the backlog
+        self.lanes({"LANE": {}})
+        self.assertEqual(self.sync(), ["GONE: blocked (withdrawn)"])
+        self.assertEqual([self.state(s) for s in ("GONE", "KEPT", "LANE")],
+                         ["blocked", "pending", "pending"])
+
+    def test_a_backlog_row_without_an_id_withdraws_nothing(self):
+        for odd in ("not a row", {"tier": "T1"}, {"id": 7}):
+            with self.subTest(odd=odd):
+                self.setUp()
+                self.backlog(n6_deps.Item("GONE"), n6_deps.Item("X"))
+                self.slices("X")
+                path = self.root / "build" / "conveyor" / "backlog.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                path.write_text(json.dumps({"slices": [*data["slices"], odd]}), encoding="utf-8")
+                self.lanes({"X": {"finished": True, "status": "PASS"}})
+                self.sync()
+                self.assertEqual((self.state("GONE"), self.state("X")), ("pending", "done"))
+
+    def test_empty_or_unreadable_lanes_settle_nothing(self):
+        done = b'{"X": {"finished": true, "status": "PASS"}'
+        for raw in (None, b"", b"{}", b"[]", b'["X"]', b"null", done, done + b', "\xff": 1}',
+                    b"[" * 200_000):
+            with self.subTest(raw=raw and raw[:60]):
+                self.setUp()
+                self.backlog(n6_deps.Item("X"), n6_deps.Item("GONE"))
+                self.slices("X")
+                if raw is not None:
+                    (self.root / "build" / "conveyor" / "lanes.json").write_bytes(raw)
+                self.assertEqual(self.sync(), [])
+                self.assertEqual((self.state("X"), self.state("GONE")), ("pending", "pending"))
+
+    def test_empty_or_unreadable_backlog_settles_nothing(self):
+        for raw in (None, b"", b"{}", b'{"slices": []}', b"[]", b"[7]", b'{"slices": [',
+                    b'[{"id": "\xff"}]'):
+            with self.subTest(raw=raw):
+                self.setUp()
+                self.on()
+                self.backlog(n6_deps.Item("A-1"), n6_deps.Item("GONE"))
+                self.lanes({"A-1": {"finished": True, "status": "PASS"}})
+                if raw is not None:
+                    (self.root / "build" / "conveyor" / "backlog.json").write_bytes(raw)
+                with contextlib.suppress(ValueError):  # unreadable: the tick notes it, no pick
+                    self.sync()
+                self.assertEqual((self.state(), self.state("GONE")), ("pending", "pending"))
+
+    def test_an_oversize_file_is_unreadable(self):
+        self.backlog(n6_deps.Item("X"))
+        self.slices("X")
+        self.lanes({"X": {"finished": True, "status": "PASS"}})
+        conv = self.root / "build" / "conveyor"
+        size = (conv / "lanes.json").stat().st_size
+        self.assertGreater(size, (conv / "backlog.json").stat().st_size)
+        with mock.patch.object(lr, "_JSON_MAX", size - 1):
+            self.assertEqual(self.sync(), [])
+        self.assertEqual(self.state("X"), "pending")
+        with mock.patch.object(lr, "_JSON_MAX", 5), self.assertRaisesRegex(ValueError, "oversize"):
+            self.sync()
+        with mock.patch.object(lr, "_JSON_MAX", size):  # exactly the cap is fine
+            self.assertEqual(self.sync(), ["X: done (finished by the conveyor)"])
+
+    def test_int_row_is_untouched(self):
+        for item in (n6_deps.Item("X", is_int=True), n6_deps.Item("INT-3"), n6_deps.Item("int9")):
+            for status in ("PASS", "GREEN", "BLOCKED"):
+                with self.subTest(item=item.slice_id, status=status):
+                    self.assertEqual(self.row({"finished": True, "status": status}, item), "pending")
+        self.setUp()  # withdrawn: the same
+        self.backlog(n6_deps.Item("X", is_int=True), n6_deps.Item("INT-3"))
+        self.slices("other")
+        self.lanes({"other": {}})
+        self.assertEqual(self.sync(), [])
+
+    def test_started_done_and_blocked_rows_are_untouched(self):
+        deps = self.n6 / "deps.json"
+        self.backlog(*(n6_deps.Item(s) for s in ("S", "D", "B", "S2")))
+        for sid in ("S", "S2"):
+            n6_deps.mark_started(deps, sid, lambda sha: True)
+        n6_deps.record(deps, "D", "done")
+        n6_deps.record(deps, "B", "blocked")
+        self.slices("S", "D", "B")  # S2 is withdrawn
+        self.lanes({"S": {"finished": True, "status": "PASS"}, "B": {"finished": True, "status": "PASS"},
+                    "D": {"finished": True, "status": "BLOCKED"}})
+        before = deps.read_bytes()
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(deps.read_bytes(), before)
+
+    def test_a_held_lock_or_lease_settles_nothing(self):
+        self.backlog(n6_deps.Item("X"))
+        self.slices("X")
+        self.lanes({"X": {"finished": True, "status": "PASS"}})
+        lease = self.n6 / "lease.json"
+        with n6_lease._locked(lease) as got:
+            self.assertTrue(got)
+            self.assertEqual(self.sync(), [])
+        self.assertIsNotNone(n6_lease.acquire(lease, "t", "Z", 600.0, self.clock))
+        self.assertEqual(self.sync(), [])
+        self.assertEqual(self.state("X"), "pending")
+        self.clock += 601.0  # the lease ran out
+        self.assertEqual(self.sync(), ["X: done (finished by the conveyor)"])
+        self.backlog(n6_deps.Item("GONE"))
+        lease.write_text("{", encoding="utf-8")
+        self.assertEqual(self.sync(), [])
+
+    def test_the_settle_writes_under_the_lease_lock(self):
+        self.backlog(n6_deps.Item("X"))
+        self.slices("X")
+        self.lanes({"X": {"finished": True, "status": "PASS"}})
+        free, real = [], n6_deps.record
+
+        def record(*args, **kw):
+            with n6_lease._locked(self.n6 / "lease.json") as got:  # a second writer
+                free.append(got)
+            return real(*args, **kw)
+        with mock.patch.object(n6_deps, "record", record):
+            self.sync()
+        self.assertEqual((free, self.state("X")), ([False], "done"))
+
+    def test_real_size_lanes_file(self):
+        """300 lanes with the conveyor's own fields; one bad entry does not stop the rest."""
+        entry = {"finished": True, "status": "PASS", "report": "build/reports/L.md", "pid": 4242,
+                 "started": 1766400000.5, "tier": "T1", "model": "opus", "files": ["a.py"] * 20,
+                 "prompt": "satır\n" * 1500, "events": [{"t": 1.5, "kind": "turn"}] * 20}
+        self.backlog(n6_deps.Item("BAD"), n6_deps.Item("L7"), n6_deps.Item("L8"))
+        self.slices("BAD", *(f"L{i}" for i in range(300)))
+        self.lanes({"BAD": 5, **{f"L{i}": {**entry, "status": "GREEN" if i == 8 else "PASS"}
+                                 for i in range(300)}})
+        self.assertEqual(self.sync(), ["L7: done (finished by the conveyor)",
+                                       "L8: done (finished by the conveyor)"])
+        self.assertEqual(self.state("BAD"), "pending")
+
+    def held(self, notes):
+        return [n for n in notes if ": held (" in n]
+
+    def test_held_note_is_written_once_and_again_when_the_reason_changes(self):
+        self.pair()
+        self.lanes({"A-1": {}})
+        n6_deps.mark_started(self.n6 / "deps.json", "A-1", lambda sha: True)
+        first = ["C-4: held (dependency A-1 is started)"]
+        self.assertEqual(self.held(self.tick()), first)
+        self.assertEqual(self.held(self.tick()), [])
+        self.assertEqual(self.held(self.tick()), [])
+        n6_deps.record(self.n6 / "deps.json", "A-1", "blocked")
+        self.assertEqual(self.held(self.tick()), ["C-4: held (dependency A-1 is blocked)"])
+        self.assertEqual(self.held(self.tick()), [])
+
+    def test_unknown_dependency_still_holds(self):
+        self.on()
+        self.backlog(n6_deps.Item("C-4", ("NOWHERE",)))
+        self.slices("C-4", "NOWHERE")
+        self.lanes({"NOWHERE": {"finished": True, "status": "PASS"}})  # known to the conveyor only
+        self.assertEqual(self.tick(), ["C-4: held (dependency NOWHERE is unknown)"])
+        self.assertEqual(self.tick(), [])
+        self.assertEqual((self.state("C-4"), self.ran), ("pending", []))
+
+    def test_a_set_that_emptied_is_noted_again(self):
+        held = (("C-4", "r"), ("B-2", "r"))
+        lines = ["C-4: held (r)", "B-2: held (r)"]
+        self.assertEqual(lr._held_notes(self.n6, ()), [])
+        self.assertFalse((self.n6 / "held.json").exists())  # nothing held: no file
+        self.assertEqual(lr._held_notes(self.n6, held), lines)
+        self.assertEqual(lr._held_notes(self.n6, held), [])  # the row order is no news
+        self.assertEqual(lr._held_notes(self.n6, held[::-1]), [])  # the same set
+        self.assertEqual(lr._held_notes(self.n6, ()), [])
+        self.assertEqual(lr._held_notes(self.n6, held), lines)
+
+    def test_unreadable_last_set_means_write_it(self):
+        held, lines = (("C-4", "r"),), ["C-4: held (r)"]
+        for raw in (b"", b"{", b"{}", b"null", b"[7]", b"\xff", b"[" * 200_000, b'"C-4: held (r)"'):
+            with self.subTest(raw=raw[:20]):
+                (self.n6 / "held.json").write_bytes(raw)
+                self.assertEqual(lr._held_notes(self.n6, held), lines)
+                self.assertEqual(lr._held_notes(self.n6, held), [])
+        with mock.patch.object(lr, "_JSON_MAX", 5):
+            self.assertEqual(lr._held_notes(self.n6, held), lines)
+
+    def test_a_failed_store_never_hides_the_note(self):
+        self.on()
+        self.backlog(n6_deps.Item("C-4", ("NOWHERE",)), n6_deps.Item("A-1"))
+        (self.n6 / "held.json").mkdir()  # cannot be read or replaced
+        for _ in range(2):
+            self.assertIn("C-4: held (dependency NOWHERE is unknown)", self.tick())
+        self.assertEqual(self.ran, ["A-1"])  # and the tick went on
+
+    def test_unreadable_deps_keep_the_last_set(self):
+        self.on()
+        (self.n6 / "held.json").write_text('["C-4: held (r)"]', encoding="utf-8")
+        self.backlog(n6_deps.Item("A-1"))
+        with mock.patch.object(n6_deps, "pick", return_value=n6_deps.Pick((), (), ("x",), True)):
+            self.assertEqual(self.tick(), ["x"])
+        self.assertEqual(json.loads((self.n6 / "held.json").read_text(encoding="utf-8")),
+                         ["C-4: held (r)"])
+
+
 if __name__ == "__main__":
     unittest.main()
