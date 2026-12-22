@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -106,7 +107,20 @@ class _Case(unittest.TestCase):
 
 
 class _Bytes(bytes):
-    """The path check reads any bytes, so the U+FFFD check must too."""
+    """decide() takes a subclass of bytes; the judge must not."""
+
+
+class _LyingBytes(bytes):
+    def decode(self, *_: object, **__: object) -> str:
+        return "jarvis/a.py"
+
+
+class _Same(str):
+    """Never unequal to anything."""
+    __hash__ = str.__hash__
+
+    def __ne__(self, other: object) -> bool:
+        return False
 
 
 class JudgeRefusalTests(_Case):
@@ -174,10 +188,7 @@ class JudgeRefusalTests(_Case):
                 self.recorded("CI row malformed", replace(self.candidate, ci_row=row))
 
     def test_neg_ci_success_of_another_branch_not_pass(self) -> None:
-        class Same(str):
-            def __ne__(self, other: object) -> bool:
-                return False
-        for branch in ("ci/other", CI, "ci/" + CI + " ", "CI/" + CI, "", None, 1, ["ci/" + CI], Same("ci/other")):
+        for branch in ("ci/other", CI, "ci/" + CI + " ", "CI/" + CI, "", None, 1, ["ci/" + CI], _Same("ci/other")):
             with self.subTest(branch=branch):
                 self.recorded("CI ran on another branch than key 1 approves",
                               replace(self.candidate, ci_pending={**self.pending, "branch": branch}))
@@ -217,7 +228,7 @@ class JudgeRefusalTests(_Case):
                 with self.subTest(raw=raw, diff=diff is bad_diff, tree=tree is bad_tree):
                     self.recorded("path check: a path is not valid UTF-8 or holds U+FFFD",
                                   replace(self.candidate, diff=diff, tree=tree))
-                    self.recorded("path check: a path is not valid UTF-8 or holds U+FFFD",
+                    self.recorded("path check: input is not bytes",
                                   replace(self.candidate, diff=_Bytes(diff), tree=_Bytes(tree)))
 
     def test_neg_oversized_paths_refused_before_they_are_decoded(self) -> None:
@@ -563,7 +574,7 @@ class ReceiptTests(_Case):
     def test_neg_no_receipt_where_a_rename_replaces(self) -> None:
         self.receipts.mkdir()
         with mock.patch.object(m.os, "name", "posix"), self.assertRaisesRegex(m._Stop, "Windows rename"):
-            m._publish(self.root, self.receipts, SHA, "pass")
+            m._publish(self.root, self.receipts, SHA, "pass", [False])
         self.assertEqual(os.listdir(self.receipts), [])
 
     def test_neg_receipts_folder_swapped_while_judging_refused(self) -> None:
@@ -665,6 +676,9 @@ class ReceiptTests(_Case):
             "pathlib", "typing", "jarvis", "jarvis.n6_ci_watch", "jarvis.n6_ffrehearse", "jarvis.n6_pushgate"})
         self.assertFalse(names & {"push_main", "_push_main", "_run", "Git", "trusted_git", "subprocess", "socket",
                                   "system", "popen", "startfile", "environ", "getenv", "__import__", "eval"})
+        # an attribute looked up by name would hide any of the above from this list
+        self.assertFalse(names & {"getattr", "__getattribute__", "attrgetter", "methodcaller", "vars", "globals",
+                                  "locals", "__dict__", "__builtins__", "import_module", "modules"})
         # os.spawn*, os.exec* (and the builtin exec), os.posix_spawn*, os.fork*
         self.assertEqual([n for n in names if n.startswith(("spawn", "exec", "posix_spawn", "fork"))], [])
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("process started")):
@@ -683,6 +697,85 @@ class ReceiptTests(_Case):
         self.key1_path.unlink()
         self.judge()
         self.assertEqual(ff_receipt(self.root, SHA), "refused")
+
+
+class HardeningTests(_Case):
+    """N6AMEND1: the lost improvement of N6PUSHREC1FIX and the notes of its last review."""
+
+    def test_neg_str_subclass_in_the_ci_row_not_pass(self) -> None:
+        for changed in ({"sha": _Same(OTHER)}, {"event": _Same("push")}):
+            with self.subTest(result=changed):
+                self.recorded("CI row is not a result for this sha",
+                              replace(self.candidate, ci_row={**self.row, **changed}))
+        self.recorded("CI pending row is not the one this result answers",
+                      replace(self.candidate, ci_row={**self.row, "lane": _Same("otherlane")}))
+        for changed in ({"lane": _Same("otherlane")}, {"sha": _Same(OTHER)}, {"event": _Same("ci_result")}):
+            with self.subTest(pending=changed):
+                self.recorded("CI pending row is not the one this result answers",
+                              replace(self.candidate, ci_pending={**self.pending, **changed}))
+
+    def test_neg_bytes_subclass_with_its_own_decode_not_pass(self) -> None:
+        good_diff, good_tree = self.candidate.diff, self.candidate.tree
+        bad_diff, bad_tree = (b.replace(b"a.py", b"\xff.py") for b in (good_diff, good_tree))
+        for cls in (_Bytes, _LyingBytes):
+            for diff, tree in ((cls(bad_diff), good_tree), (good_diff, cls(bad_tree)),
+                               (cls(good_diff), good_tree), (good_diff, cls(good_tree))):
+                with self.subTest(cls=cls.__name__, diff=diff, tree=tree):
+                    self.recorded("path check: input is not bytes", replace(self.candidate, diff=diff, tree=tree))
+
+    def test_neg_oversized_input_refused_by_the_path_check_and_not_decoded(self) -> None:
+        limit = 400
+        for field in ("diff", "tree"):
+            raw = getattr(self.candidate, field)
+            for size, decoded in ((limit, True), (limit + 1, False)):  # at the cap: the probe does see a decode
+                full, seen = raw + b"\xff" * (size - len(raw)), []
+
+                def probe(_frame: object, event: str, arg: object, full: bytes = full, seen: list = seen) -> None:
+                    if event == "c_call" and getattr(arg, "__self__", None) is full:
+                        seen.append(arg.__name__)
+                with self.subTest(field=field, size=size), \
+                        mock.patch.object(m.n6_pushpaths, "MAX_INPUT_BYTES", limit):
+                    before = sys.getprofile()
+                    sys.setprofile(probe)
+                    try:
+                        out = self.judge(replace(self.candidate, **{field: full}))
+                    finally:
+                        sys.setprofile(before)
+                    self.assertEqual("decode" in seen, decoded)
+                    self.assertEqual((out.status, out.written), ("refused", True))
+                    self.assertRegex(out.reason, "U\\+FFFD$" if decoded else "^path check: .*input too large")
+                    (self.receipts / f"{SHA}.json").unlink()
+
+    def test_neg_folder_name_ending_in_a_space_or_a_dot_refused(self) -> None:
+        n6 = self.receipts.parent
+        for end in (" ", ".", " .", ". "):
+            root = self.top / ("root" + end)
+            for folders in ({"inbox": self.root / ("keys" + end)},
+                            {"inbox": self.root / ("keys" + end) / "keys"},
+                            {"receipts": n6 / ("ffpush" + end)},
+                            {"receipts": n6.with_name("n6" + end) / "ffpush"},
+                            {"root": root, "inbox": root / "keys", "receipts": root / "build" / "n6" / "ffpush"}):
+                with self.subTest(end=end, folders=folders):
+                    self.unrecorded("folder name ends in a space or a dot", **folders)
+        self.assertEqual(sorted(os.listdir(n6)), ["ffpush"])  # made for the first check, and nothing beside it
+        self.assertEqual(os.listdir(self.receipts), [])
+
+    def test_neg_empty_stop_message_not_pass(self) -> None:
+        def now() -> float:
+            raise m._Stop("")
+        self.recorded("", now=now)
+
+    def test_neg_memory_error_between_rename_and_record_is_not_reported_as_nothing_written(self) -> None:
+        rename, receipt = os.rename, self.receipts / f"{SHA}.json"
+        for renamed in (True, False):
+            def fail(src: Path, dst: Path, renamed: bool = renamed) -> None:
+                if renamed:
+                    rename(src, dst)
+                raise MemoryError
+            with self.subTest(renamed=renamed), mock.patch.object(m.os, "rename", fail):
+                self.assertEqual(self.judge(), m.Outcome("refused", "receipt failed: MemoryError", None))
+                self.assertEqual(os.listdir(self.receipts), [receipt.name] if renamed else [])
+                receipt.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

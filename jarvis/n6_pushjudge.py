@@ -74,8 +74,9 @@ class Outcome:
     """``pass`` always means the receipt was written; ``written`` tells a recorded refusal from an unrecorded one.
 
     ``written`` is ``None`` when the receipt was published but could not be read back, or read
-    back changed. What is then on disk stays as it is, may even say ``pass``, and makes every
-    later call for the sha refuse. ``False`` means this call published nothing.
+    back changed, and when the call failed around the rename, so that it may be published. What is
+    then on disk stays as it is, may even say ``pass``, and makes every later call for the sha
+    refuse. ``False`` means this call published nothing.
     """
     status: Literal["pass", "refused"]
     reason: str
@@ -94,7 +95,7 @@ def judge_push(root: Path, inbox: Path, receipts: Path, candidate: Candidate,
     ``KEY2_KEYS``); both folders lie under the absolute ``root``. A second call for a sha
     never changes its receipt, so call this once, right before the push.
     """
-    written: bool | None = False
+    written: list[bool | None] = [False]  # a list, so that _publish can change it and still raise
     try:
         sha = candidate.sha
         if type(sha) is not str or not _SHA_RE.fullmatch(sha):
@@ -107,18 +108,17 @@ def judge_push(root: Path, inbox: Path, receipts: Path, candidate: Candidate,
             pass
         _check_folder(root, receipts)
         why = _refusal(inbox, candidate, sha, now)
-        status = "refused" if why else "pass"
-        final, text = _publish(root, receipts, sha, status)
-        written = None  # published: from here on a failure leaves a receipt nobody verified
+        status = "pass" if why is None else "refused"  # not its truth value: an empty reason still refuses
+        final, text = _publish(root, receipts, sha, status, written)
         # shortcut: a temp file swapped before the rename is seen here, when a reader may already have the
         # swapped receipt (Windows cannot rename a file Python holds open); upgrade with _check_folder's limit
         if _read(final, "receipt") != text:
             raise _Stop("receipt was changed while it was published")
-        return Outcome(status, why or "key 1 and key 2 held", True)
+        return Outcome(status, "key 1 and key 2 held" if why is None else why, True)
     except _Stop as stop:
-        return Outcome("refused", str(stop), written)
+        return Outcome("refused", str(stop), written[0])
     except Exception as exc:  # noqa: BLE001 - fail closed: no verified receipt, no pass
-        return Outcome("refused", "receipt failed: " + type(exc).__name__, written)
+        return Outcome("refused", "receipt failed: " + type(exc).__name__, written[0])
 
 
 def _check_folder(root: Path, folder: Path) -> None:
@@ -134,6 +134,9 @@ def _check_folder(root: Path, folder: Path) -> None:
     # compared as spelled, below the root too: a Windows path comparison would take "Keys" and "keys" for one
     if ".." in folder.parts or folder.parts[:len(root.parts)] != root.parts:
         raise _Stop("folder is outside the root")
+    # Windows drops these when it opens the name, so the folder checked and the folder used could differ
+    if any(part.endswith((" ", ".")) for part in folder.parts):
+        raise _Stop("folder name ends in a space or a dot")
     for part in (*reversed(folder.parents), folder):  # top down, so no lstat goes through an unchecked link
         if not stat.S_ISDIR(os.lstat(part).st_mode) or _linked(part):
             raise _Stop("folder is a link or not a directory")
@@ -237,21 +240,24 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
         raise _Stop("not a fast-forward of remote main")
     if result is None:
         raise _Stop("CI row malformed")
-    if result["event"] != "ci_result" or result["sha"] != sha:
+    # exact types: a subclass of str can answer a comparison as it likes
+    if type(result["event"]) is not str or type(result["sha"]) is not str \
+            or result["event"] != "ci_result" or result["sha"] != sha:
         raise _Stop("CI row is not a result for this sha")
     if type(result["result"]) is not str or result["result"] != "success":
         raise _Stop("CI is not success for this sha")
     if pending is None:
         raise _Stop("CI pending row malformed")
-    if pending["event"] != "ci_pending" or pending["sha"] != sha \
-            or type(result["lane"]) is not str or pending["lane"] != result["lane"]:
+    if any(type(x) is not str for x in (pending["event"], pending["sha"], pending["lane"], result["lane"])) \
+            or pending["event"] != "ci_pending" or pending["sha"] != sha or pending["lane"] != result["lane"]:
         raise _Stop("CI pending row is not the one this result answers")
     if type(pending["branch"]) is not str or pending["branch"] != "ci/" + ci:
         raise _Stop("CI ran on another branch than key 1 approves")
     for raw in (candidate.diff, candidate.tree):  # the gate decodes both this way and blocks U+FFFD
+        if type(raw) is not bytes:  # a subclass can answer len() and decode() as it likes
+            raise _Stop("path check: input is not bytes")
         # an oversized input is not decoded: decide() below refuses it
-        if isinstance(raw, bytes) and len(raw) <= n6_pushpaths.MAX_INPUT_BYTES \
-                and "\ufffd" in raw.decode("utf-8", "replace"):
+        if len(raw) <= n6_pushpaths.MAX_INPUT_BYTES and "\ufffd" in raw.decode("utf-8", "replace"):
             raise _Stop("path check: a path is not valid UTF-8 or holds U+FFFD")
     paths = n6_pushpaths.decide(candidate.diff, candidate.tree, NEVER, MANUAL_KEY)
     if paths.verdict == n6_pushpaths.NEEDS_MANUAL_KEY:
@@ -263,8 +269,11 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
         raise _Stop("not exactly one " + SCHEMA_LINE + " line in jarvis/memory.py")
 
 
-def _publish(root: Path, receipts: Path, sha: str, status: str) -> tuple[Path, str]:
-    """Write the receipt whole or not at all, under a name that is never replaced; returns its path and text."""
+def _publish(root: Path, receipts: Path, sha: str, status: str, written: list[bool | None]) -> tuple[Path, str]:
+    """Write the receipt whole or not at all, under a name that is never replaced; returns its path and text.
+
+    ``written[0]`` is ``None`` from just before the rename, and ``False`` again when the rename says no.
+    """
     if os.name != "nt":  # elsewhere a rename replaces the file that is there
         raise _Stop("receipts need the Windows rename, which never replaces a file")
     _check_folder(root, receipts)  # again: the judging, and the caller's now(), ran since the first check
@@ -276,10 +285,14 @@ def _publish(root: Path, receipts: Path, sha: str, status: str) -> tuple[Path, s
             f.write(text.encode("ascii"))
             f.flush()
             os.fsync(f.fileno())
+        written[0] = None
         try:
             os.rename(tmp, final)  # one step, so no crash or failed cleanup leaves a half-published receipt
-        except FileExistsError as exc:
-            raise _Stop("receipt already exists for this sha") from exc
+        except OSError as exc:
+            written[0] = False
+            if isinstance(exc, FileExistsError):
+                raise _Stop("receipt already exists for this sha") from exc
+            raise
     except BaseException:
         try:
             tmp.unlink()
