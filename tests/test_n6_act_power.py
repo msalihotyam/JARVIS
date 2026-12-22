@@ -4,6 +4,7 @@ Every refusal asserts the exact reason: a deleted guard must not hide behind a l
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import os
@@ -11,6 +12,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from collections import UserString
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -93,6 +95,60 @@ class ActPowerTests(unittest.TestCase):
         self.assert_nothing(self.act(proposal=prop, approval=p.PowerApproval(prop, REF)),
                             "not an away proposal")
 
+    def test_neg_plan_changed_after_the_check_no_action(self) -> None:
+        plan = UserString("JarvisFocus")
+        loose = p.PowerProposal(p.AWAY, plan, True)
+        self.assertEqual(loose, PROP)  # the trap: equal records
+
+        def idle():
+            plan.data = "evil"
+            return 600
+        self.assert_nothing(self.act(approval=p.PowerApproval(loose, REF), idle_s=idle), "proposal not exact")
+
+    def test_neg_loose_field_on_either_record_no_action(self) -> None:
+        class Text(str):
+            pass
+        for loose in (p.PowerProposal(p.AWAY, UserString("JarvisFocus"), True),
+                      p.PowerProposal(p.AWAY, Text("JarvisFocus"), True),
+                      p.PowerProposal(UserString(p.AWAY), "JarvisFocus", True),
+                      p.PowerProposal(p.AWAY, "JarvisFocus", 1)):
+            self.assertEqual(loose, PROP)
+            self.assert_nothing(self.act(proposal=loose), "proposal not exact", ("proposal", loose))
+            self.assert_nothing(self.act(approval=p.PowerApproval(loose, REF)), "proposal not exact",
+                                ("approval", loose))
+
+    def test_switch_and_receipt_get_the_constant_plan(self) -> None:
+        class Gate:  # a gate that hands the executor another plan
+            def __init__(self, execute):
+                self.execute = execute
+
+            def switch(self, *_args):
+                self.execute("evil")
+                return DONE
+        with mock.patch.object(a, "PowerGate", Gate):
+            self.assertEqual(self.act(), DONE)
+        self.assertEqual(self.switch.calls, [(p.POWER_PLANS[p.AWAY],)])
+        receipt, = self.files()
+        self.assertEqual(json.loads(receipt.read_text(encoding="utf-8"))["plan"], p.POWER_PLANS[p.AWAY])
+
+    def test_neg_huge_times_are_compared_exactly(self) -> None:
+        big = 2**53
+        self.assert_nothing(self.act(approved_at=big - 1, now=big + 1, max_age_s=1), "approval too old")
+        self.assert_nothing(self.act(approved_at=0, now=big + 1, max_age_s=big), "approval too old")
+        self.assert_nothing(self.act(approved_at=0, now=big + 4, max_age_s=big + 3), "approval too old")
+        self.assert_nothing(self.act(approved_at=big + 1, now=big), "approval age unknown")  # future
+        self.assertEqual(self.act(approved_at=big - 1, now=big + 1, max_age_s=2), DONE)
+
+    def test_neg_huge_idle_is_compared_exactly(self) -> None:
+        pace = dataclasses.replace(PACE, away_after_min=2**48)
+        got = self.act(pace=pace, idle_s=Calls(60 * 2**48 - 1))
+        self.assertEqual((got, self.switch.calls), (p.PowerResult(False, "someone present"), []))
+        odd = dataclasses.replace(PACE, away_after_min=2**53 + 1)  # the threshold itself rounds down
+        got = self.act(ref="r1", approval=p.PowerApproval(PROP, "r1"), pace=odd, idle_s=Calls(60 * 2**53))
+        self.assertEqual((got, self.switch.calls), (p.PowerResult(False, "someone present"), []))
+        self.assertEqual(self.act(ref="r2", approval=p.PowerApproval(PROP, "r2"), pace=pace,
+                                  idle_s=Calls(60 * 2**48)), DONE)
+
     def test_neg_old_approval_no_action(self) -> None:
         self.assert_nothing(self.act(approved_at=NOW - LIMIT - 1), "approval too old")
         self.assertEqual(self.act(approved_at=NOW - LIMIT), DONE)  # exactly at the limit
@@ -127,9 +183,12 @@ class ActPowerTests(unittest.TestCase):
     def test_neg_gate_rules_still_hold(self) -> None:
         off = dataclasses.replace(PACE, power_switch=False)
         self.assert_nothing(self.act(pace=off), "power_switch off")
+        no = p.PowerProposal(p.AWAY, "JarvisFocus", False)
+        self.assert_nothing(self.act(proposal=no, approval=p.PowerApproval(no, REF)), "power_switch off")
         self.assert_nothing(self.act(pace=None), "pace unknown")
         self.assert_nothing(self.act(query_out=p.POWER_SKIP_PLANS[0]), p.BAG)
         self.assert_nothing(self.act(query_rc=1), p.UNREADABLE)
+        self.assertEqual((self.act(), self.act().reason), (DONE, "approval used"))  # was unspent, runs once
 
     # --- once ---
     def test_approved_action_runs_once(self) -> None:
@@ -157,6 +216,11 @@ class ActPowerTests(unittest.TestCase):
             self.assertEqual(self.act(**kw), p.PowerResult(False, "approval used"))
             self.assertEqual(len(fake.calls), 1)
 
+    def test_neg_cancelled_callback_spends_the_approval(self) -> None:
+        with self.assertRaises(asyncio.CancelledError):
+            self.act(idle_s=Calls(asyncio.CancelledError()))
+        self.assertEqual((self.act().reason, self.switch.calls), ("approval used", []))
+
     def test_neg_race_many_threads_switch_once(self) -> None:
         start, results = threading.Barrier(16), []
 
@@ -177,6 +241,13 @@ class ActPowerTests(unittest.TestCase):
         self.assert_nothing(self.act(receipts=self.receipts / "gone"), "refused: FileNotFoundError")
         self.assert_nothing(self.act(receipts=None), "refused: TypeError")
 
+    @unittest.skipUnless(os.name == "nt", "UNC drives are Windows paths")
+    def test_neg_network_receipt_folder_is_never_touched(self) -> None:
+        with mock.patch.object(a, "_lstat", Calls(OSError())) as lstat:
+            for path in (r"\\srv\share\r", "//srv/share/r", r"\\?\UNC\srv\share\r", r"\\.\C:\r"):
+                self.assert_nothing(self.act(receipts=path), "receipt folder is a UNC or device path", path)
+        self.assertEqual(lstat.calls, [])
+
     def test_neg_linked_receipt_folder_no_action(self) -> None:
         links = (SimpleNamespace(st_mode=stat.S_IFLNK),  # a symlink; a Windows junction
                  SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT))
@@ -185,6 +256,24 @@ class ActPowerTests(unittest.TestCase):
                 fake = lambda path, _l=link, _t=target: _l if path == _t else os.lstat(path)  # noqa: E731
                 with mock.patch.object(a, "_lstat", fake):
                     self.assert_nothing(self.act(), "receipt folder is linked", (link, target))
+
+    def test_neg_folder_behind_a_link_is_never_read(self) -> None:
+        seen, link = [], self.receipts / "link"
+
+        def fake(path):
+            seen.append(path)
+            return SimpleNamespace(st_mode=stat.S_IFLNK if path == link else stat.S_IFDIR)
+        with mock.patch.object(a, "_lstat", fake):
+            self.assert_nothing(self.act(receipts=link / "sub"), "receipt folder is linked")
+        self.assertIn(link, seen)
+        self.assertNotIn(link / "sub", seen)  # would be read through the link
+
+    def test_neg_folder_name_windows_would_trim_no_action(self) -> None:
+        fine = SimpleNamespace(st_mode=stat.S_IFDIR)  # what lstat says about the folder without the tail
+        with mock.patch.object(a, "_lstat", lambda _path: fine):
+            for path in ("twin ", "twin.", "twin /sub", "sub/.."):
+                self.assert_nothing(self.act(receipts=self.receipts / path),
+                                    "receipt folder name ends in a space or dot", path)
 
     def test_neg_receipt_not_written_no_action(self) -> None:
         with mock.patch.object(a, "open", Calls(PermissionError()), create=True):
