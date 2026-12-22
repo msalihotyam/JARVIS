@@ -76,26 +76,31 @@ jobs:
 
       # This shard of the plan: UI units over K processes, the rest over N
       # workers; it applies the load-sensitive rerun rule (RUNBOOK rule D) and
-      # checks that it ran exactly the tests it dispatched.
+      # checks that it ran exactly the tests it dispatched. Its files grow while
+      # the tests run, so they lie in build/, which test_engine_canary skips.
       - name: Run this shard
         shell: pwsh
         run: |
-          Set-Content -Encoding utf8 run-id.txt "${{ github.run_id }}"
-          python scripts/test_parallel.py --shard ${{ matrix.shard }}/16 --durations 30 --report shard-report.json *> shard-summary.txt
+          New-Item -ItemType Directory -Force build/ci | Out-Null
+          Set-Content -Encoding utf8 build/ci/run-id.txt "${{ github.run_id }}"
+          python scripts/test_parallel.py --shard ${{ matrix.shard }}/16 --durations 30 --report build/ci/shard-report.json *> build/ci/shard-summary.txt
           $code = $LASTEXITCODE
-          Get-Content shard-summary.txt
+          Get-Content build/ci/shard-summary.txt
           exit $code
 
-      # v7.0.1
+      # v7.0.1. The files stay at the top of the artifact: its README says "If
+      # multiple paths are provided as input, the least common ancestor of all the
+      # search paths will be used as the root directory of the artifact." So keep
+      # all three in one directory.
       - name: Upload this shard's summary and report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ci-shard-${{ matrix.shard }}-a${{ github.run_attempt }}
           path: |
-            shard-summary.txt
-            shard-report.json
-            run-id.txt
+            build/ci/shard-summary.txt
+            build/ci/shard-report.json
+            build/ci/run-id.txt
           if-no-files-found: warn
 
   aggregate:
