@@ -13,10 +13,12 @@ caller persists the result through the N6 notes sink (``N6.note``), never under 
 The conveyor's FINAL verdict (kit: "the conveyor's final accept/block verdict") is chain-aware:
 a lane that finished PASS is a block when a chained check it started (ledger ``chain`` event,
 src == lane) finished blocked, as CDX-N6-01 overrode N6-01. N6 applies the same chain rule.
-The first ``chain`` event comes seconds after the finish, so until then a finished PASS lane waits
-when its slice declares a chain, or when its declared chain is not known; a chain the conveyor
-refused waits until the work lands. A block row says "blocked at its first finish": it stays as
-written, although the conveyor's heal() may turn that lane to PASS later.
+A row is final, so a finished PASS lane whose slice declares a chain passes only when that whole
+chain is through: with INT in it, when its newest landing step has landed; without INT, when the
+newest lane of every declared step finished PASS. In every other moment it waits, unless a chained
+check already blocks it. A lane with no chain event and no known declared chain waits too; a chain
+the conveyor refused waits until the work lands. A block row says "blocked at its first finish":
+it stays as written, although the conveyor's heal() may turn that lane to PASS later.
 
 B2+: N6 says PASS only when the report's first line is ``STATUS: PASS``, the lane state is
 finished PASS, the report has exactly one 40-hex COMMIT and that sha equals the injected git
@@ -248,12 +250,14 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
     A lane's newest landing step decides alone, also when its REBASE lane or INT took that step.
     While the step is not final the child is "<step> <id>": a lane id has no space, so that child
     stays pending and no KPI row is written, for a row is written once and never corrected. A
-    refused chain (its checks may be only half done) waits the same way until a landing step."""
+    refused chain (its checks may be only half done) waits the same way until a landing step, and
+    so does a finished PASS lane until its whole declared chain is through ("declared chain")."""
     index: dict[str, list[str]] = {}
     newest: dict[str, tuple[str, str]] = {}  # lane -> its newest landing step and that step's id
     carried: dict[str, list[str]] = {}  # REBASE lane or INT -> the lanes whose work it carries
     pushed: set[str] = set()
     refused: dict[str, None] = {}
+    checks: dict[tuple[str, str], str] = {}  # (lane, review step) -> its newest child
     for event in snap.events:
         src, step, child_id = event.get("src"), event.get("step"), str(event.get("id"))
         if event.get("event") == "push":
@@ -263,6 +267,7 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
         if event.get("event") != "chain" or not isinstance(src, str):
             continue
         if step not in _LANDING_STEPS:
+            checks[src, str(step)] = child_id
             if newest.get(src, ("",))[0] != "TRAIN-LANDED":  # a sample review after it undoes nothing
                 index.setdefault(src, []).append(child_id)
             continue
@@ -279,7 +284,23 @@ def chain_index(snap: Snapshot) -> dict[str, list[str]]:
         if (lane not in newest and snap.lanes.get(lane, {}).get("status") not in tuple(BLOCK)
                 and not _blocked_child(snap, lane, index)):
             index.setdefault(lane, []).append("refused chain")
+    for lane, steps in snap.declared.items():
+        if not steps or lane.startswith(_CHILD) or not _passed(snap, lane) or _blocked_child(snap, lane, index):
+            continue
+        step, child_id = newest.get(lane, ("", ""))
+        if "INT" in steps:  # GREEN by name: an INT may end neither GREEN nor blocked; not pushed waits above
+            through = step == "TRAIN-LANDED" or (
+                step in ("INT", "INT-RERUN") and snap.lanes.get(child_id, {}).get("status") == "GREEN")
+        else:
+            through = all(_passed(snap, checks.get((lane, name), "")) for name in steps)
+        if not through:
+            index.setdefault(lane, []).append("declared chain")
     return index
+
+
+def _passed(snap: Snapshot, lane: str) -> bool:
+    state = snap.lanes.get(lane, {})
+    return state.get("finished") is True and state.get("status") == "PASS"
 
 
 def _children(snap: Snapshot, lane: str, chains: dict[str, list[str]] | None) -> list[str]:
@@ -305,7 +326,7 @@ def _pending_child(snap: Snapshot, lane: str,
     """A chain child absent from lanes.json, unfinished, waiting for its CI (the conveyor sets
     finished on CI_PENDING before the CI result) or still without a report or a readable status
     (_LATE; for a train its own landing step decides that): the final verdict does not exist yet.
-    So it is for a finished PASS lane with no chain event while its slice declares a chain."""
+    So it is for a finished PASS lane with no chain event whose declared chain is not known."""
     children = _children(snap, lane, chains)
     for cid in children:
         child = snap.lanes.get(cid)
@@ -314,13 +335,9 @@ def _pending_child(snap: Snapshot, lane: str,
         status = child.get("status")
         if (type(status) is not str or status in _LATE) and not _TRAIN.fullmatch(cid):
             return cid
-    state = snap.lanes.get(lane, {})
-    if children or state.get("finished") is not True or state.get("status") != "PASS":
+    if children or lane.startswith(_CHILD) or not _passed(snap, lane):
         return None
-    chain = () if lane.startswith(_CHILD) else snap.declared.get(lane)
-    if chain is None:
-        return "chain unknown"
-    return f"declared {chain[0]}" if chain else None
+    return "chain unknown" if snap.declared.get(lane) is None else None
 
 
 def conveyor_verdict(snap: Snapshot, lane: str, *,

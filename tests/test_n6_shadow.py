@@ -806,13 +806,14 @@ class TrainReadyTests(unittest.TestCase):
 
     SHA = "a" * 40
     PASS: dict[str, object] = {"finished": True, "status": "PASS"}
+    declared: tuple[str, ...] = ()
 
     def judge(self, *events: dict[str, object], **children: dict[str, object]) -> tuple[str, object, object]:
-        """(compare verdict, conveyor pair, n6 pair) of the finished PASS lane L, which declares no chain."""
+        """(compare verdict, conveyor pair, n6 pair) of the finished PASS lane L, which declares `declared`."""
         row_ = {"ts": "2026-12-20T19:02:47", "event": "chain", "src": "L", "sha": self.SHA}  # the ledger's shape
         snap = n6_shadow.Snapshot({"L": self.PASS, **children}, tuple({**row_, **e} for e in events),
                                   {"L": f"STATUS: PASS\nCOMMIT: {self.SHA}\n", **dict.fromkeys(children)},
-                                  declared={"L": ()})
+                                  declared={"L": self.declared})
         read = mock.Mock(side_effect=AssertionError("read"))
         result = n6_shadow.compare("unused", clock=clock, read=read, head=lambda _l: self.SHA, snap=snap)
         row = next(r for r in result["records"] if r["lane"] == "L")
@@ -1108,9 +1109,9 @@ class DeclaredChainTests(unittest.TestCase):
         self.assertEqual(got, TrainReadyTests.AGREE)
 
     def test_neg_states_17_and_18_differ(self) -> None:
-        for step, chain in (("CLREV", self.FULL), ("CLREV", ["CLREV"]), ("INT", ["INT"])):
+        for chain in (self.FULL, ["CLREV"], ["INT"]):
             with self.subTest(chain=chain):  # state 17: the declared next step has no event yet
-                self.assert_pending(self.judge(self.slices(chain)), f"declared {step}")
+                self.assert_pending(self.judge(self.slices(chain)), "declared chain")
         for row in ({"id": "L"}, {"id": "L", "chain": []}):
             with self.subTest(row=row):  # state 18: no chain at all
                 self.assert_passes(self.judge({"slices": [row]}))
@@ -1127,7 +1128,7 @@ class DeclaredChainTests(unittest.TestCase):
         fix, empty = {"id": "LFIX1", "chain": list(self.FULL)}, {"slices": [{"id": "L"}]}
         for key in ("chain_slices", "slices"):
             with self.subTest(key):
-                self.assert_pending(self.judge(empty, {key: [fix]}, lane="LFIX1"), "declared CLREV")
+                self.assert_pending(self.judge(empty, {key: [fix]}, lane="LFIX1"), "declared chain")
                 self.assert_passes(self.judge(empty, {key: [{"id": "LFIX1"}]}, lane="LFIX1"))
 
     def test_neg_two_different_chains_are_no_answer(self) -> None:
@@ -1137,7 +1138,7 @@ class DeclaredChainTests(unittest.TestCase):
                                    (None, {"slices": bare, "chain_slices": self.slices(full)["slices"]})):
             with self.subTest(backlog=backlog, autopilot=autopilot):
                 self.assert_pending(self.judge(backlog, autopilot), "chain unknown")
-        self.assert_pending(self.judge(self.slices(full, full), self.slices(full)), "declared CLREV")
+        self.assert_pending(self.judge(self.slices(full, full), self.slices(full)), "declared chain")
         self.assert_passes(self.judge([{"id": "L"}], {"slices": bare}))  # a backlog may be a bare list
 
     def test_neg_a_chain_that_is_no_list_of_names_makes_only_its_id_unknown(self) -> None:
@@ -1149,7 +1150,7 @@ class DeclaredChainTests(unittest.TestCase):
                 self.assert_passes(self.judge(backlog, lane="M"))
 
     def test_neg_a_row_archived_between_two_passes_never_passes(self) -> None:
-        self.assert_pending(self.judge(self.slices(self.FULL)), "declared CLREV")
+        self.assert_pending(self.judge(self.slices(self.FULL)), "declared chain")
         self.assert_pending(self.judge({"slices": []}), "chain unknown")
 
     def test_neg_a_torn_file_leaves_the_pass_out(self) -> None:
@@ -1218,6 +1219,95 @@ class DeclaredChainTests(unittest.TestCase):
         self.assert_passes(self.judge(declared, events=(refused, landed), lanes={"INT-TRAIN1": TrainReadyTests.GREEN}))
         got = self.judge(declared, events=(refused,), lanes={"L": self.RED})
         self.assertEqual((got[0], got[1][0], got[2][0]), ("agree", "block", "block"))
+
+
+class WholeChainTests(unittest.TestCase):
+    """N6SHADOWREADY1FIX4: a row is final, so a finished PASS lane with a declared chain passes only
+    when the whole chain is through. A moment is an event (dict) or a lane's new state (tuple)."""
+
+    SHA, PASS, RED, GREEN = (getattr(TrainReadyTests, name) for name in ("SHA", "PASS", "RED", "GREEN"))
+    judge, declared = TrainReadyTests.judge, TrainReadyTests.declared
+    assert_pending = TrainReadyTests.assert_pending
+    RUNS: dict[str, object] = {"finished": False, "status": "RUNNING"}
+
+    @staticmethod
+    def ended(status: str, sha: str = "") -> dict[str, object]:
+        return {"finished": True, "status": status, "ci": {"sha": sha}}
+
+    @staticmethod
+    def step(step: str, child: str, src: str = "L") -> dict[str, object]:
+        return {"step": step, "id": child, "src": src}
+
+    def review(self, step: str, child: str = "") -> tuple[object, ...]:
+        child = child or f"{step}-L"
+        states = (self.RUNS, self.ended("DEAD"), self.ended("COMPLETE"), self.RUNS, self.PASS)
+        return (self.step(step, child), *((child, state) for state in states))
+
+    def landings(self) -> dict[str, tuple[object, ...]]:
+        """Every way to main, from the first landing event up to the one that lands."""
+        ready, push, b = self.step("TRAIN-READY", "INT-L"), {"event": "push"}, "b" * 40
+        own = (self.step("INT", "INT-L"), ("INT-L", self.RUNS), ("INT-L", self.ended("CI_PENDING")),
+               ("INT-L", self.PASS), ("INT-L", self.ended("GREEN", self.SHA)))
+        return {
+            "train": (ready, self.step("TRAIN", "INT-TRAIN1", "M,L"), ("INT-TRAIN1", self.RUNS), ("INT-TRAIN1", self.RED),
+                      self.step("TRAIN-RED", "INT-TRAIN1", "M,L"), ready, self.step("TRAIN", "INT-TRAIN2", "L,M"),
+                      ("INT-TRAIN2", self.GREEN), self.step("TRAIN-LANDED", "INT-TRAIN2", "L,M")),
+            "own INT": (*own, push),
+            "rerun": (*own, self.step("INT-RERUN", "INT-L-2"), ("INT-L-2", self.PASS),
+                      ("INT-L-2", self.ended("GREEN", b)), {**push, "sha": b}),
+            "rebase": (self.step("REBASE", "R"), ("R", self.PASS), self.step("INT", "INT-R", "R"),
+                       ("INT-R", self.ended("GREEN", self.SHA)), push)}
+
+    def walk(self, chain: tuple[str, ...], *moments: object, end: str = "pass") -> None:
+        """Judge L after every single moment: it waits, refused or not, and only the last one gives `end`."""
+        self.declared = chain
+        events: list[dict[str, object]] = []
+        lanes: dict[str, dict[str, object]] = {}
+        for count, moment in enumerate((None, *moments)):
+            if isinstance(moment, dict):
+                events.append(moment)
+            elif isinstance(moment, tuple):
+                lanes[moment[0]] = moment[1]
+            with self.subTest(chain=chain, count=count, moment=moment):
+                if count == len(moments):
+                    got = self.judge(*events, **lanes)
+                    self.assertEqual((got[0], got[1][0], got[2][0]), ("agree", end, end), got)
+                    continue
+                for refusal in ((), ({"event": "chain_refused"},)):
+                    got = self.judge(*events, *refusal, **lanes)
+                    self.assertEqual((got[0], got[1][0], got[2][0]), ("excluded", "excluded", "unknown"), got)
+
+    def test_neg_a_chain_with_a_landing_passes_only_when_it_landed(self) -> None:
+        clrev, cdx = self.review("CLREV"), self.review("CDX")
+        for name, landing in self.landings().items():
+            with self.subTest(name):
+                self.walk(("CLREV", "CDX", "INT"), *clrev, *cdx, *landing)
+                self.walk(("CLREV", "INT"), *clrev, *landing)
+                self.walk(("CLREV", "INT"), *cdx, *landing)  # the sampled reviewer is not the declared one
+                self.walk(("INT",), *landing)
+
+    def test_neg_a_chain_without_a_landing_passes_only_when_every_step_passed(self) -> None:
+        clrev, cdx, again = self.review("CLREV"), self.review("CDX"), self.review("CLREV", "CLREV-L-2")
+        self.walk(("CLREV",), *clrev)
+        self.walk(("CLREV", "CDX"), *clrev, *cdx)
+        self.walk(("CLREV", "CDX"), *cdx, *clrev)
+        self.walk(("CLREV", "CDX"), *clrev, *again[:-1], *cdx, again[-1])  # the newest run of a step decides
+        self.walk(("CLREV", "CDX"), *clrev, *cdx[:-1], ("CLREV-L", self.RUNS), cdx[-1], clrev[-1])
+
+    def test_an_empty_chain_is_judged_as_today(self) -> None:
+        self.walk(())
+        clrev = self.review("CLREV")
+        self.assert_pending(self.judge(clrev[0], **{"CLREV-L": self.RUNS}), "CLREV-L")
+        self.assertEqual(self.judge(clrev[0], **{"CLREV-L": self.PASS}), TrainReadyTests.AGREE)
+
+    def test_neg_a_block_after_a_passed_review_never_passes_before(self) -> None:
+        clrev, cdx = self.review("CLREV"), self.review("CDX")
+        parked = (*self.landings()["train"][:4], self.step("TRAIN-PARKED", "INT-TRAIN1", "M,L"))
+        for chain in (("CLREV", "CDX", "INT"), ("CLREV", "CDX")):
+            self.walk(chain, *clrev, *cdx[:-1], ("CDX-L", self.RED), end="block")
+            self.walk(chain, *clrev, cdx[0], ("CDX-L", self.RED), end="block")
+        self.walk(("CLREV", "CDX", "INT"), *clrev, *cdx, *parked, end="block")
+        self.walk(("CLREV", "CDX", "INT"), *clrev, *cdx, self.step("INT", "INT-L"), ("INT-L", self.RED), end="block")
 
 
 if __name__ == "__main__":

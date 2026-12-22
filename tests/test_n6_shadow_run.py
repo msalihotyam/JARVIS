@@ -344,6 +344,30 @@ class ShadowRunTest(unittest.TestCase):
         self.assertEqual(of_a(), only)
         self.assertEqual((self.judge(), of_a()), (0, only))
 
+    def test_neg_a_check_that_blocks_after_a_passed_one_is_the_only_row(self) -> None:
+        self.on()
+        self.write("build/conveyor/backlog.json", json.dumps(
+            {"slices": [{"id": "A", "chain": ["CLREV", "CDX", "INT"]}, {"id": "B"}]}))
+        self.write("build/ledger/usage.json", json.dumps(
+            {"by_lane": {lane: {"total_tokens": 1000} for lane in ("A", "B", "CLREV-A", "CDX-A")}}))
+
+        def after(step: str, status: str) -> list[tuple[str, bool]]:
+            """A's rows after a pass on the step's chain event and a pass on its finish."""
+            with (self.root / "build/conveyor/events.jsonl").open("a", encoding="utf-8") as ledger:
+                ledger.write(json.dumps({"event": "chain", "src": "A", "step": step, "id": f"{step}-A", "sha": SHA}) + "\n")
+            self.assertEqual(self.judge(), 0, step)
+            self.lanes[f"{step}-A"] = {"finished": True, "status": status, "started_ts": "300", "finished_ts": "330"}
+            self.write("build/conveyor/lanes.json", json.dumps(self.lanes))
+            self.write(f"build/reports/{step}-A.md", f"STATUS: {status}\n")
+            self.judge()
+            return sorted((r.source, r.passed) for r in rows(self.db) if r.slice_id == "A")
+        self.assertEqual(self.judge(), 2)  # B only
+        self.assertEqual(after("CLREV", "PASS"), [])  # the CDX has no event yet
+        only = [("conveyor", False), ("n6", False)]
+        self.assertEqual(after("CDX", "BLOCKED"), only)
+        self.assertEqual((self.judge(), sorted((r.source, r.passed) for r in rows(self.db) if r.slice_id == "A")),
+                         (0, only))
+
     def test_live_builds_the_chain_index_once_per_snapshot(self) -> None:
         self.on()
         self.judge()
