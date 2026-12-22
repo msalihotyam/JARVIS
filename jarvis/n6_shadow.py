@@ -235,7 +235,7 @@ def _step_is_final(snap: Snapshot, step: str, child_id: str, pushed: set[str]) -
     """Whether the lanes a landing step carries can no longer get another result."""
     child = snap.lanes.get(child_id, {})
     status, ci = child.get("status"), child.get("ci")
-    sha = ci.get("sha") if isinstance(ci, dict) else None
+    sha = cast(dict[str, object], ci).get("sha") if isinstance(ci, dict) else None
     if step == "TRAIN-LANDED":
         return True
     if step == "TRAIN-PARKED":  # a parked train that reads GREEN is a contradiction: wait
