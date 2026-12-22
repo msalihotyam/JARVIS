@@ -1,0 +1,527 @@
+"""AC7FINAL1: the contract runs on the whole result, and only a pass reaches DONE.
+
+The ledger, git and the notices are real and live under TEMP. The check process is
+faked except in RealResultTests; the approval check there and here is Core's own.
+"""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from jarvis import work_finish
+from jarvis.clarify import AcceptanceExample, ProjectBrief, brief_hash
+from jarvis.core import AgentCore
+from jarvis.memory import SQLiteMemoryStore
+from jarvis.notify import NotificationCore
+from jarvis.registry import ToolRegistry
+from jarvis.work_checks import CheckRefused
+from jarvis.work_finish import Answer, Delivered, Finished, finish_run
+from jarvis.work_ledger import EventKind, RunSize, RunState, WorkRun
+from jarvis.work_plan import Plan, PlanBudget, PlanCheck, PlanSlice, Refusal
+
+NOW = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+HOUR = timedelta(hours=1)
+ADD = AcceptanceExample("adding 5 TL shows 5 TL", check="unit test")
+LOOK = AcceptanceExample("the window looks tidy", manual=True)
+LIST = AcceptanceExample("the list shows every expense", check="list test")
+BRIEF = ProjectBrief(goal="track expenses", acceptance_examples=(ADD, LIST))
+MANUAL = ProjectBrief(goal="track expenses", acceptance_examples=(ADD, LOOK))
+FILES = {
+    "tests/__init__.py": "",
+    "tests/test_good.py": "import os, unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n"
+                          "        self.assertFalse(os.path.exists('.git'))\n",
+    "tests/test_bad.py": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n"
+                         "        self.fail('no')\n",
+}
+
+
+def ran(exit_code=0, timed_out=False, truncated=False):
+    return SimpleNamespace(exit_code=exit_code, timed_out=timed_out, truncated=truncated)
+
+
+def git(repo, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="t",
+               GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run([shutil.which("git"), "-C", str(repo), *args], env=env,
+                          capture_output=True, check=True, text=True).stdout.strip()
+
+
+class FinishCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(temp.cleanup)
+        cls.repo = Path(temp.name).resolve() / "repo"
+        cls.repo.mkdir()
+        git(cls.repo, "init", "-q")
+        for name, text in FILES.items():
+            (cls.repo / name).parent.mkdir(exist_ok=True)
+            (cls.repo / name).write_text(text, encoding="utf-8")
+        git(cls.repo, "add", "-A")
+        git(cls.repo, "commit", "-q", "-m", "one")
+        cls.commit = git(cls.repo, "rev-parse", "HEAD")
+        git(cls.repo, "update-ref", "refs/heads/jarvis/r/main", cls.commit)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(temp.cleanup)
+        self.scratch = Path(temp.name).resolve()
+        self.memory = SQLiteMemoryStore(self.scratch / "finish.sqlite")
+        self.core = AgentCore(ToolRegistry(), self.memory)
+        self.now = NOW + HOUR
+        self.deliveries = []
+        self.sent = {}
+        self.outcome = None  # what the delivery returns or raises; None: it succeeds
+        self.checks = self.fake_checks()
+
+    def fake_checks(self):
+        patcher = mock.patch.object(work_finish, "run_check", return_value=ran())
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def plan(self, checks=("contract-1", "contract-3", "contract-2"), names=("good",) * 3):
+        return Plan(
+            goal="repair source", project_root=str(self.repo),
+            slices=(PlanSlice("s1", "repair a", ("src/a.py",), tuple(checks)),),
+            targets=("src/a.py",), connector_classes=(), operation_classes=(),
+            checks=tuple(PlanCheck(check, ("python", "-m", "unittest", f"tests.test_{name}"), 60, 4096, ())
+                         for check, name in zip(checks, names)),
+            budgets=PlanBudget(10, 5, 3, 7200, 50), child_count=1, expires_at=4102444800, new_dependencies=())
+
+    def ready(self, brief=BRIEF, plan=None, to=RunState.ACCEPTING, run_id="r", **changes):
+        """A run in the form the clarify step records, moved on by Core."""
+        self.brief, self.bound = brief, plan or self.plan()
+        planning = WorkRun(run_id=run_id, state=RunState.PLANNING, created_at=NOW, updated_at=NOW,
+                           size=RunSize.SMALL)
+        payload = {
+            "plan": self.bound.to_dict(), "plan_hash": self.bound.plan_hash, "size": "small",
+            "project_root": str(self.repo), "jarvis_repo": False, "brief_hash": brief_hash(brief),
+            "approval": {"run_id": run_id, "plan_hash": self.bound.plan_hash, "approver": "readback",
+                         "brief_hash": brief_hash(brief), "approved_at": int(NOW.timestamp()),
+                         "expires_at": int((NOW + 24 * HOUR).timestamp())},
+            "to": "planning", "boot_id": "old"}
+        payload.update(changes)
+        self.memory.append_work_run(planning, event_kind=EventKind.RUN_STATE, event_payload={
+            key: value for key, value in payload.items() if value is not None}, prior=None)
+        if "brief_hash" in changes:  # Core would not approve it; the ledger alone can hold it
+            run = self.memory.latest_work_run(run_id)
+            for state in (RunState.BUILDING, RunState.ACCEPTING):
+                moved = replace(run, state=state)
+                self.memory.append_work_run(moved, event_kind=EventKind.RUN_STATE, event_payload={}, prior=run)
+                run = moved
+            return
+        extra = {RunState.INTEGRATING: {"result_commit": self.commit}}
+        for state in (RunState.BUILDING, RunState.ACCEPTING, RunState.INTEGRATING):
+            self.core.advance_project_run(run_id, state, boot_id="old", at=NOW, extra=extra.get(state))
+            if state is to:
+                return
+
+    def interrupt(self):
+        self.assertEqual(["r"], self.core.recover_project_runs("next", now=NOW + 2 * HOUR))
+
+    def approval(self, run_id, now):
+        return self.core._approval_gate(self.memory.latest_work_run(run_id), now)
+
+    def deliver(self, run_id, commit):
+        self.deliveries.append((run_id, commit))
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        if self.outcome is not None:
+            return self.outcome
+        self.sent[run_id, commit] = Delivered(commit, "the place")
+        return self.sent[run_id, commit]
+
+    def notify(self, point, key, step_key):
+        NotificationCore(self.memory.append_work_event, self.memory.work_events).notify(
+            "r", point, key, seq=self.memory.work_events("r")[-1].seq + 1, at=self.now, step_key=step_key)
+
+    def finish(self, run_id="r", **changes):
+        given = {"brief": self.brief, "repo": self.repo, "scratch": self.scratch, "boot_id": "new",
+                 "clock": lambda: self.now, "approval": self.approval, "deliver": self.deliver,
+                 "delivered": lambda *key: self.sent.get(key), "notify": self.notify}
+        return finish_run(self.core, run_id, **{**given, **changes})
+
+    def answer(self, **changes):
+        return replace(Answer("r", self.bound.plan_hash, brief_hash(self.brief), self.commit), **changes)
+
+    def payloads(self):
+        return [json.loads(event.payload_json) for event in self.memory.work_events("r")]
+
+    def points(self):
+        return [payload["point"] for payload in self.payloads() if "point" in payload]
+
+    def state(self, run_id="r"):
+        return self.memory.latest_work_run(run_id).state
+
+    def assert_refused(self, code, got, state=RunState.ACCEPTING):
+        """A refusal that left the run where it was and delivered nothing."""
+        self.assertIsInstance(got, Refusal, got)
+        self.assertEqual(code, got.code, got)
+        self.assertIs(state, self.state())
+        self.assertEqual({}, self.sent)
+
+    def assert_ended(self, reason, got, state=RunState.NEEDS_INPUT):
+        """The run ended with a reason, one notice and no delivery."""
+        self.assertIsInstance(got, Finished, got)
+        self.assertIn(reason, got.reason)
+        self.assertIs(state, got.state)
+        self.assertIs(state, self.state())
+        self.assertIn(got.reason, [payload.get("reason") for payload in self.payloads()])
+        self.assertEqual("needs_input", self.points()[-1])
+        self.assertEqual([], self.deliveries)
+        self.assertNotIn("done", [payload.get("to") for payload in self.payloads()])
+        self.assertEqual("wrong_state", self.finish().code)  # the end of this run
+        self.assertEqual([], self.deliveries)
+
+
+class RefusalTests(FinishCase):
+    def test_failed_example_never_reaches_done(self):
+        for result, why in ((ran(1), "exit code 1"), (ran(None), "exit code None"),
+                            (ran(0, timed_out=True), "timed out"), (ran(0, truncated=True), "too much output")):
+            with self.subTest(why=why):
+                self.setUp()
+                self.ready()
+                self.checks.side_effect = [ran(), result]
+                self.assert_ended(f"failed: example 2 'the list shows every expense' ({why})", self.finish())
+
+    def test_rejected_example_never_reaches_done(self):
+        self.ready(MANUAL)
+        got = self.finish(answer=self.answer(accepted=(2,), rejected=(2,)))
+        self.assert_ended("rejected: example 2 'the window looks tidy'", got)
+
+    def test_late_accept_after_expiry_is_refused(self):
+        self.ready(MANUAL)
+        self.assertIs(RunState.ACCEPTING, self.finish().state)
+        self.now = NOW + 25 * HOUR
+        self.assert_ended("expired", self.finish(answer=self.answer(accepted=(2,))))
+
+    def test_missing_contract_is_refused(self):
+        self.ready(brief_hash=None)
+        self.assert_ended("no recorded brief", self.finish(approval=lambda *_: None))
+
+    def test_brief_without_example_is_refused(self):
+        self.ready(ProjectBrief(goal="track expenses"))
+        self.assert_ended("no acceptance example", self.finish())
+
+    def test_example_without_check_is_refused(self):
+        self.ready(plan=self.plan(("contract-1",)))
+        self.assert_ended("no check in the plan for example 2 'the list shows every expense'", self.finish())
+        self.checks.assert_not_called()
+
+    def test_plan_with_one_check_id_twice_is_refused(self):
+        self.ready(plan=self.plan(("contract-1", "contract-2", "contract-2")))
+        self.assert_ended("a check id more than once", self.finish())
+
+    def test_expired_approval_is_refused(self):
+        self.ready()
+        self.now = NOW + 25 * HOUR
+        self.assert_ended("approval refused: the approval is expired", self.finish())
+        self.checks.assert_not_called()
+
+    def test_approval_that_expires_during_the_checks_is_refused(self):
+        self.ready()
+
+        def slow(*_, **__):
+            self.now = NOW + 25 * HOUR
+            return ran()
+        self.checks.side_effect = slow
+        self.assert_ended("expired", self.finish())
+
+    def test_expired_approval_while_integrating_fails_the_run(self):
+        self.ready(to=RunState.INTEGRATING)
+        self.now = NOW + 25 * HOUR
+        self.assert_ended("expired", self.finish(), RunState.FAILED)
+
+    def test_interrupted_accepting_run_rechecks_approval(self):
+        self.ready()
+        self.interrupt()
+        self.now = NOW + 25 * HOUR
+        self.assert_ended("expired", self.finish())
+
+    def test_approval_check_without_a_verdict_moves_nothing(self):
+        self.ready()
+        for verdict in (True, False, 0, {}):
+            with self.subTest(verdict=verdict):
+                self.assert_refused("unavailable", self.finish(approval=lambda *_: verdict))
+        self.assert_ended("approval refused: ", self.finish(approval=lambda *_: ""))
+
+    def test_bad_run_id_is_refused(self):
+        self.ready()
+        for run_id in (None, 7, "", "../r", "r/x", "a" * 65, "r\n"):
+            with self.subTest(run_id=run_id):
+                self.assertEqual(Refusal("input", "invalid run id"), self.finish(run_id))
+
+    def test_malformed_answer_is_refused(self):
+        self.ready(MANUAL)
+        good = self.answer()
+        for bad in ("yes", {"accepted": (2,)}, replace(good, accepted=[2]), replace(good, accepted=(True,)),
+                    replace(good, rejected=("2",)), replace(good, rejected=None)):
+            with self.subTest(bad=bad):
+                self.assertEqual("malformed answer", self.finish(answer=bad).detail)
+        self.assertIs(RunState.ACCEPTING, self.state())
+
+    def test_answer_for_another_result_is_refused(self):
+        self.ready(MANUAL)
+        for field in ("run_id", "plan_hash", "brief_hash", "commit"):
+            with self.subTest(field=field):
+                told = self.answer(accepted=(2,), **{field: "0" * 40})
+                self.assert_refused("stale_answer", self.finish(answer=told))
+
+    def test_answer_about_a_checked_example_is_refused(self):
+        self.ready(MANUAL)
+        for told in (self.answer(accepted=(1, 2)), self.answer(rejected=(3,))):
+            with self.subTest(told=told):
+                self.assert_refused("input", self.finish(answer=told))
+
+    def test_frozen_execution_is_refused(self):
+        self.ready()
+        with mock.patch.object(self.core, "execution_gate", return_value=False):
+            self.assert_refused("policy", self.finish())
+
+    def test_unknown_run_is_refused(self):
+        self.ready()
+        self.assertEqual("unknown_run", self.finish("other").code)
+
+    def test_other_states_are_refused(self):
+        self.ready(to=RunState.BUILDING)
+        self.assert_refused("wrong_state", self.finish(), RunState.BUILDING)
+        self.interrupt()
+        self.assert_refused("wrong_state", self.finish(), RunState.INTERRUPTED)
+
+    def test_plan_that_does_not_match_its_hash_is_refused(self):
+        self.ready()
+        run = self.memory.latest_work_run("r")
+        other = self.plan(("contract-1",)).to_dict()
+        self.memory.append_work_run(
+            replace(run, state=RunState.BUILDING), event_kind=EventKind.RUN_STATE, prior=run,
+            event_payload={"plan": other, "plan_hash": self.bound.plan_hash, "project_root": str(self.repo),
+                           "brief_hash": brief_hash(BRIEF)})
+        self.core.recover_project_runs("new", now=NOW)
+        run = self.memory.latest_work_run("r")
+        self.memory.append_work_run(replace(run, resume_state=RunState.ACCEPTING), prior=run,
+                                    event_kind=EventKind.RUN_STATE, event_payload={})
+        self.assert_refused("plan", self.finish(approval=lambda *_: None), RunState.INTERRUPTED)
+
+    def test_other_repository_is_refused(self):
+        self.ready()
+        self.assert_refused("repo", self.finish(repo=self.scratch))
+
+    def test_other_brief_is_refused(self):
+        self.ready()
+        for other in (MANUAL, ProjectBrief(goal="track expenses")):
+            with self.subTest(other=other):
+                self.assert_refused("brief", self.finish(brief=other))
+        self.assert_refused("input", self.finish(brief=None))
+
+    def test_missing_branch_is_refused(self):
+        self.ready(run_id="nobranch")
+        self.ready()
+        self.assertEqual("no_result", self.finish("nobranch").code)
+        self.assertIs(RunState.ACCEPTING, self.state("nobranch"))
+
+    def test_longer_branch_name_is_not_the_run_branch(self):
+        self.ready(run_id="longer")
+        git(self.repo, "update-ref", "refs/heads/jarvis/longer/main/x", self.commit)
+        self.assertEqual("no_result", self.finish("longer").code)
+
+    def test_branch_that_points_to_another_branch_is_refused(self):
+        self.ready(run_id="linked")
+        git(self.repo, "symbolic-ref", "refs/heads/jarvis/linked/main", "refs/heads/jarvis/r/main")
+        self.assertEqual("no_result", self.finish("linked").code)
+
+    def test_integrating_run_without_a_result_is_refused(self):
+        for value in (None, 7, "main", "a" * 39):
+            with self.subTest(value=value):
+                self.setUp()
+                self.ready()
+                self.core.advance_project_run("r", RunState.INTEGRATING, boot_id="old", at=NOW,
+                                              extra={"result_commit": value})
+                self.assert_refused("no_result", self.finish(), RunState.INTEGRATING)
+
+    def test_check_that_did_not_run_decides_nothing(self):
+        self.ready()
+        self.checks.side_effect = CheckRefused("tool_missing")
+        got = self.finish()
+        self.assert_refused("check_not_run", got)
+        self.assertIn("tool_missing", got.detail)
+
+    def test_injected_parts_that_raise_do_not_escape(self):
+        self.ready()
+        broken = mock.Mock(side_effect=OSError("secret"))
+        for part in ("clock", "approval"):
+            with self.subTest(part=part):
+                got = self.finish(**{part: broken})
+                self.assert_refused("unavailable", got)
+                self.assertNotIn("secret", got.detail)
+        self.assert_refused("unavailable", self.finish(scratch=self.scratch / "missing"))
+
+
+class DeliveryTests(FinishCase):
+    def test_crash_after_delivery_delivers_once(self):
+        self.ready()
+        real = self.memory.append_work_run
+
+        def crash(run, **given):
+            if run.state is RunState.DONE:
+                raise OSError("disk")
+            return real(run, **given)
+        with mock.patch.object(self.memory, "append_work_run", side_effect=crash):
+            self.assertEqual("unavailable", self.finish().code)
+        self.assertIs(RunState.INTEGRATING, self.state())
+        self.interrupt()
+        self.assertIs(RunState.DONE, self.finish().state)
+        self.assertEqual([("r", self.commit)], self.deliveries)
+
+    def test_failed_delivery_is_not_done(self):
+        self.ready()
+        self.outcome = Refusal("full", "no space")
+        self.assert_refused("not_delivered", self.finish(), RunState.INTEGRATING)
+        self.assert_refused("not_delivered", self.finish(), RunState.INTEGRATING)
+        self.assertNotIn("done", self.points())
+        self.outcome = None  # it said that nothing happened, so it may be tried again
+        self.assertIs(RunState.DONE, self.finish().state)
+        self.assertEqual(3, len(self.deliveries))
+
+    def test_delivery_that_raises_is_never_repeated(self):
+        self.ready()
+        self.outcome = OSError("gone")
+        self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+        self.outcome = None
+        self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+        self.assertEqual(1, len(self.deliveries))
+
+    def test_delivery_without_a_receipt_for_the_result_is_not_done(self):
+        for receipt in (True, Delivered("0" * 40, "x"), Delivered(self.commit, None)):
+            with self.subTest(receipt=receipt):
+                self.setUp()
+                self.ready()
+                self.outcome = receipt
+                self.assert_refused("delivery_unknown", self.finish(), RunState.INTEGRATING)
+                self.assert_refused("delivery_unknown", self.finish(delivered=lambda *_: receipt),
+                                    RunState.INTEGRATING)
+                self.assertEqual(1, len(self.deliveries))
+
+    def before_the_claim(self, act):
+        """Run act once between the read of the marks and the claim."""
+        real = self.memory.append_work_event
+        waiting = [act]
+
+        def append(event, **given):
+            if waiting and "claimed" in event.payload_json:
+                waiting.pop()(event, given)
+            return real(event, **given)
+        return mock.patch.object(self.memory, "append_work_event", side_effect=append)
+
+    def test_second_caller_before_the_claim_delivers_once(self):
+        self.ready(to=RunState.INTEGRATING)
+        inner = []
+        with self.before_the_claim(lambda *_: inner.append(self.finish())):
+            outer = self.finish()
+        self.assertIs(RunState.DONE, inner[0].state)
+        self.assertIsInstance(outer, Refusal)
+        self.assertEqual(1, len(self.deliveries))
+
+    def test_equal_claim_of_a_second_caller_is_refused(self):
+        self.ready(to=RunState.INTEGRATING)
+        real = self.memory.append_work_event
+        with self.before_the_claim(lambda event, given: real(event, **given)):
+            self.assert_refused("busy", self.finish(), RunState.INTEGRATING)
+        self.assertEqual([], self.deliveries)
+
+    def test_second_caller_during_the_delivery_delivers_once(self):
+        self.ready()
+        inner = []
+
+        def deliver(run_id, commit):
+            inner.append(self.finish())
+            return self.deliver(run_id, commit)
+        self.assertIs(RunState.DONE, self.finish(deliver=deliver).state)
+        self.assertEqual("delivery_unknown", inner[0].code)
+        self.assertEqual(1, len(self.deliveries))
+
+
+class ProgressTests(FinishCase):
+    def test_manual_example_waits_for_salih(self):
+        self.ready(MANUAL)
+        for _ in range(2):
+            got = self.finish()
+            self.assertIs(RunState.ACCEPTING, got.state)
+            self.assertEqual([2], [item.number for item in got.waiting])
+            self.assertEqual(self.commit, got.commit)
+        self.assertEqual(["awaiting_acceptance"], self.points())
+        self.assertEqual([], self.deliveries)
+        self.assertIs(RunState.DONE, self.finish(answer=self.answer(accepted=(2,))).state)
+        self.assertEqual(["awaiting_acceptance", "done"], self.points())
+
+    def test_accepting_one_of_two_manual_examples_still_waits(self):
+        self.ready(ProjectBrief(goal="g", acceptance_examples=(LOOK, LOOK)))
+        got = self.finish(answer=self.answer(accepted=(2,)))
+        self.assertEqual([1], [item.number for item in got.waiting])
+        self.assertIs(RunState.ACCEPTING, self.state())
+
+    def test_accept_does_not_replace_a_failed_check(self):
+        self.ready(MANUAL)
+        self.checks.return_value = ran(1)
+        self.assert_ended("failed: example 1", self.finish(answer=self.answer(accepted=(2,))))
+
+    def test_all_passed_reaches_done(self):
+        self.ready()
+        self.assertEqual(Finished(RunState.DONE, commit=self.commit), self.finish())
+        self.assertEqual(["accepting", "integrating", "done"],
+                         [payload["to"] for payload in self.payloads() if "to" in payload][-3:])
+        self.assertEqual([("r", self.commit)], self.deliveries)
+        self.assertEqual(["done"], self.points())
+        self.assertEqual(2, self.checks.call_count)
+        for call in self.checks.call_args_list:
+            self.assertEqual((60, 4096, False), (call.kwargs["timeout_s"], call.kwargs["output_cap"],
+                                                 call.kwargs["jarvis_repo"]))
+        self.assertEqual([], list(self.scratch.glob("jarvis-finish-*")))
+
+    def test_interrupted_run_goes_on_where_it_was(self):
+        for state, checks in ((RunState.ACCEPTING, 2), (RunState.INTEGRATING, 0)):
+            with self.subTest(state=state):
+                self.setUp()
+                self.ready(to=state)
+                self.interrupt()
+                self.assertIs(RunState.DONE, self.finish().state)
+                self.assertEqual(checks, self.checks.call_count)
+
+    def test_lost_notice_does_not_hide_the_state(self):
+        self.ready()
+        self.assertIs(RunState.DONE, self.finish(notify=mock.Mock(side_effect=OSError)).state)
+
+    def test_clock_behind_the_ledger_does_not_stop_the_run(self):
+        self.ready()
+        self.now = NOW - HOUR
+        self.assertIs(RunState.DONE, self.finish().state)
+
+
+class RealResultTests(FinishCase):
+    """The real check runs on the real export of the run branch."""
+
+    def fake_checks(self):
+        return None
+
+    def test_result_that_passes_without_git_reaches_done(self):
+        self.ready()
+        self.assertEqual(Finished(RunState.DONE, commit=self.commit), self.finish())
+
+    def test_result_that_fails_is_stopped(self):
+        self.ready(plan=self.plan(("contract-1", "contract-2"), ("good", "bad")))
+        self.assert_ended("failed: example 2 'the list shows every expense' (exit code 1)", self.finish())
+
+
+del FinishCase  # a base only: the loader must not collect it
+
+
+if __name__ == "__main__":
+    unittest.main()

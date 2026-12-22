@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "classes": {
+    "tests.test_work_finish.DeliveryTests": 4.5,
+    "tests.test_work_finish.ProgressTests": 3.5,
+    "tests.test_work_finish.RealResultTests": 1.5,
+    "tests.test_work_finish.RefusalTests": 7.0
+  }
+}

@@ -1,0 +1,301 @@
+"""Final acceptance: run the contract on the whole result and end the run (AC7FINAL1).
+
+finish_run exports the run branch to an empty folder without .git, runs every check
+of the recorded contract there and moves the run on:
+
+- all pass and nothing is left for a human: INTEGRATING, one delivery, DONE;
+- a check fails or a human rejects an example: NEEDS_INPUT with its name;
+- examples only a human can check are left: the run waits in ACCEPTING.
+
+NEEDS_INPUT ends the run. The work stays on the run branch, and a correction is a new
+run with a new approval. The approval is checked on every call, before anything else
+moves. The ledger has no INTEGRATING -> NEEDS_INPUT, so a run whose approval ends in
+INTEGRATING goes to FAILED with the reason.
+
+A delivery happens once per run and commit: it is claimed in the ledger first, and the
+claim is given back only when the delivery says that it did not happen.
+
+Not wired yet. The approval check, the delivery and the notices are injected.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+import json
+import os
+import re
+import tempfile
+from typing import Any
+
+from jarvis import stage_git
+from jarvis.clarify import ProjectBrief, brief_hash
+from jarvis.work_checks import CheckRefused, run_check
+from jarvis.work_contract import Contract, ContractItem, contract, uncovered
+from jarvis.work_ledger import EventKind, RunState, WorkEvent, WorkRun, event_payload_json
+from jarvis.work_plan import Plan, Refusal
+
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_HERE = (RunState.ACCEPTING, RunState.INTEGRATING)
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    """What a human said about the manual examples of one exact result."""
+
+    run_id: str
+    plan_hash: str
+    brief_hash: str
+    commit: str
+    accepted: tuple[int, ...] = ()  # ContractItem.number
+    rejected: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Delivered:
+    """The receipt of a delivery that happened."""
+
+    commit: str
+    place: str
+
+
+@dataclass(frozen=True, slots=True)
+class Finished:
+    """Where the run is now. ``waiting`` holds the examples a human must still check."""
+
+    state: RunState
+    reason: str = ""
+    commit: str = ""
+    waiting: tuple[ContractItem, ...] = ()
+
+
+def finish_run(
+    core: Any,
+    run_id: str,
+    *,
+    brief: ProjectBrief,
+    repo: str | os.PathLike[str],
+    scratch: str | os.PathLike[str],
+    boot_id: str,
+    clock: Callable[[], datetime],
+    approval: Callable[[str, datetime], str | None],
+    deliver: Callable[[str, str], Delivered | Refusal],
+    delivered: Callable[[str, str], Delivered | None],
+    notify: Callable[[str, str, str | None], object],
+    answer: Answer | None = None,
+) -> Finished | Refusal:
+    """Take one run as far towards its end as it may go; never raises.
+
+    A Refusal means that this call could not decide: the run did not end, and the
+    same call may be made again. ``scratch`` is an existing folder for the export.
+    ``approval`` returns None only for a valid approval, else the reason.
+    ``deliver`` returns a Refusal only when nothing was delivered; ``delivered``
+    looks up an earlier delivery and starts none. ``notify`` drops a repeated key.
+    """
+    try:
+        call = _Call(core, run_id, brief, repo, scratch, boot_id, clock, approval,
+                     deliver, delivered, notify, answer)
+        return call.finish()
+    except Exception as exc:  # an injected part or the store failed: nothing is known to be done
+        return Refusal("unavailable", f"the finish step stopped: {type(exc).__name__}")
+
+
+@dataclass(slots=True)
+class _Call:
+    core: Any
+    run_id: str
+    brief: ProjectBrief
+    repo: Any
+    scratch: Any
+    boot_id: str
+    clock: Callable[[], datetime]
+    approval: Callable[[str, datetime], str | None]
+    deliver: Callable[[str, str], Delivered | Refusal]
+    delivered: Callable[[str, str], Delivered | None]
+    notify: Callable[[str, str, str | None], object]
+    answer: Answer | None
+
+    def finish(self) -> Finished | Refusal:
+        if type(self.run_id) is not str or not _RUN_ID.fullmatch(self.run_id):
+            return Refusal("input", "invalid run id")
+        if self.answer is not None and not _well_formed(self.answer):
+            return Refusal("input", "malformed answer")
+        if self.core.execution_gate() is not True:
+            return Refusal("policy", "execution is frozen")
+        run = self.core.memory.latest_work_run(self.run_id)
+        if run is None:
+            return Refusal("unknown_run", "no such run")
+        state = run.resume_state if run.state is RunState.INTERRUPTED else run.state
+        if state not in _HERE:
+            return Refusal("wrong_state", f"the run is {run.state.value}")
+
+        payloads = self._payloads()
+        bound = next((p for p in reversed(payloads) if "plan" in p), {})
+        plan = Plan.from_dict(bound["plan"])
+        if plan.plan_hash != bound["plan_hash"]:
+            return Refusal("plan", "the recorded plan does not match its hash")
+        if _path(self.repo) != _path(bound["project_root"]):
+            return Refusal("repo", "the repository is not the project of this run")
+        read = contract(self.brief)
+        if type(read) is Refusal and read.code != "no_examples":
+            return read
+        problem = ""
+        if "brief_hash" not in bound:
+            problem = "the run has no recorded brief, so it has no acceptance contract"
+        elif brief_hash(self.brief) != bound["brief_hash"]:
+            return Refusal("brief", "this is not the brief of the run")
+        else:
+            missing = uncovered(self.brief, plan)
+            if type(missing) is Refusal:
+                problem = missing.detail
+            elif missing:
+                problem = "no check in the plan for " + ", ".join(map(_name, missing))
+
+        refused = self._approval(run)
+        if run.state is RunState.INTERRUPTED:
+            run = self._move(run, state)
+        if refused is not None or problem:
+            return self._stop(run, refused if refused is not None else problem)
+        if run.state is RunState.INTEGRATING:
+            commit = next((p["result_commit"] for p in reversed(payloads) if "result_commit" in p), None)
+            if type(commit) is not str or not _OID.fullmatch(commit):
+                return Refusal("no_result", "the run has no recorded accepted result")
+            return self._deliver(run, commit)
+        return self._accept(run, plan, read, bound)
+
+    def _accept(self, run: WorkRun, plan: Plan, read: Contract, bound: dict) -> Finished | Refusal:
+        commit = self._branch_commit()
+        if commit is None:
+            return Refusal("no_result", "the run branch does not exist")
+        manual = {item.number: item for item in read.items if item.manual}
+        accepted: tuple[int, ...] = ()
+        if self.answer is not None:
+            told = self.answer
+            if (told.run_id, told.plan_hash, told.brief_hash, told.commit) != (
+                    self.run_id, plan.plan_hash, read.digest, commit):
+                return Refusal("stale_answer", "the answer is for another result")
+            if not manual.keys() >= {*told.accepted, *told.rejected}:
+                return Refusal("input", "the answer names an example that is not manual")
+            if told.rejected:
+                names = ", ".join(_name(manual[number]) for number in sorted(set(told.rejected)))
+                return self._stop(run, f"rejected: {names}", commit)
+            accepted = told.accepted
+
+        with tempfile.TemporaryDirectory(
+                prefix="jarvis-finish-", dir=os.fspath(self.scratch), ignore_cleanup_errors=True) as folder:
+            stage = stage_git.export_commit(self.repo, commit, folder)
+            checks = {check.check_id: check for check in plan.checks}
+            for item in read.items:
+                if item.manual:
+                    continue
+                check = checks[item.check_id]
+                try:
+                    result = run_check(
+                        check.argv, stage=stage, timeout_s=check.timeout_seconds,
+                        output_cap=check.output_cap_bytes, jarvis_repo=bound.get("jarvis_repo") is True)
+                except CheckRefused as exc:
+                    return Refusal("check_not_run", f"{_name(item)}: {exc.code}")
+                if result.timed_out or result.truncated or result.exit_code != 0:
+                    why = ("timed out" if result.timed_out else "too much output" if result.truncated
+                           else f"exit code {result.exit_code}")
+                    return self._stop(run, f"failed: {_name(item)} ({why})", commit)
+
+        refused = self._approval(run)  # the checks took time
+        if refused is not None:
+            return self._stop(run, refused, commit)
+        waiting = tuple(item for number, item in manual.items() if number not in accepted)
+        if waiting:
+            self._tell("awaiting_acceptance", "acceptance")
+            return Finished(run.state, commit=commit, waiting=waiting)
+        # Compared with the stored state in one transaction, so one of two callers gets through.
+        run = self._move(run, RunState.INTEGRATING, result_commit=commit, accepted=sorted(set(accepted)))
+        return self._deliver(run, commit)
+
+    def _deliver(self, run: WorkRun, commit: str) -> Finished | Refusal:
+        events = self.core.memory.work_events(self.run_id)
+        marks = [mark for mark in (json.loads(event.payload_json).get("delivery") for event in events)
+                 if mark is not None]
+        attempt = marks.count("not_delivered")
+        if marks.count("claimed") > attempt:
+            receipt = self.delivered(self.run_id, commit)
+        else:
+            if not self._mark(run, events[-1].seq + 1, "claimed", commit, attempt):
+                return Refusal("busy", "another caller is delivering this result")
+            try:
+                receipt = self.deliver(self.run_id, commit)
+            except Exception as exc:  # nobody knows if it happened: the claim stays
+                return Refusal("delivery_unknown", f"the delivery stopped: {type(exc).__name__}")
+            if type(receipt) is Refusal:
+                last = self.core.memory.work_events(self.run_id)[-1].seq
+                self._mark(run, last + 1, "not_delivered", commit, attempt)
+                return Refusal("not_delivered", receipt.detail)
+        if type(receipt) is not Delivered or receipt.commit != commit or type(receipt.place) is not str:
+            return Refusal("delivery_unknown", "the delivery gave no receipt for this result")
+        run = self._move(run, RunState.DONE, delivered_to=receipt.place)
+        self._tell("done", "done")
+        return Finished(run.state, commit=commit)
+
+    def _mark(self, run: WorkRun, seq: int, mark: str, commit: str, attempt: int) -> bool:
+        """Write one delivery mark; the ledger holds each key once, over all callers."""
+        event = WorkEvent(self.run_id, seq, EventKind.PROGRESS, self._now(run), None,
+                          event_payload_json({"delivery": mark, "commit": commit, "attempt": attempt}))
+        return self.core.memory.append_work_event(
+            event, idempotency_key=f"finish:{self.run_id}:{attempt}:{mark}") is True
+
+    def _payloads(self) -> list[dict]:
+        return [json.loads(event.payload_json) for event in self.core.memory.work_events(self.run_id)]
+
+    def _now(self, run: WorkRun) -> datetime:
+        return max(self.clock(), run.updated_at)
+
+    def _approval(self, run: WorkRun) -> str | None:
+        """None for a valid approval, else the reason; any other answer raises."""
+        verdict = self.approval(self.run_id, self._now(run))
+        if verdict is None:
+            return None
+        if type(verdict) is not str:
+            raise TypeError("the approval check gave no verdict")
+        return f"approval refused: {verdict}"
+
+    def _move(self, run: WorkRun, to: RunState, **extra: object) -> WorkRun:
+        return self.core.advance_project_run(
+            self.run_id, to, boot_id=self.boot_id, at=self._now(run), extra=extra)
+
+    def _stop(self, run: WorkRun, reason: str, commit: str = "") -> Finished:
+        to = RunState.NEEDS_INPUT if run.state is RunState.ACCEPTING else RunState.FAILED
+        run = self._move(run, to, reason=reason)
+        self._tell("needs_input", "acceptance:stopped")
+        return Finished(run.state, reason, commit)
+
+    def _tell(self, point: str, key: str) -> None:
+        try:
+            self.notify(point, key, None)
+        except Exception:  # the state is already in the ledger; a lost notice must not hide it
+            return
+
+    def _branch_commit(self) -> str | None:
+        ref = f"refs/heads/jarvis/{self.run_id}/main"
+        # for-each-ref takes the full name only; rev-parse would also guess a tag of that name.
+        listed = stage_git.run(
+            self.repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref)
+        for line in listed.decode("utf-8", "replace").splitlines():
+            name, oid, symref = line.split(" ", 2)
+            if name == ref and not symref:
+                return oid
+        return None
+
+
+def _well_formed(answer: object) -> bool:
+    return (type(answer) is Answer
+            and all(type(numbers) is tuple and all(type(number) is int for number in numbers)
+                    for numbers in (answer.accepted, answer.rejected)))
+
+
+def _name(item: ContractItem) -> str:
+    return f"example {item.number} {item.text!r}"
+
+
+def _path(value: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(value)))
