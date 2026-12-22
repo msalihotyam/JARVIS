@@ -5,10 +5,8 @@ The work child, which owns the ledger, calls ``build_row`` and ``write_snapshot`
 plus the local-path marker of ``contracts``; on top, a word with a slash stays only as an https link or "3/5".
 Nothing here raises on bad input, and no path has a default. Not wired yet.
 
-Only whole colour codes are taken out of a text; any other control character except tab and line breaks holds all
-of it. Known limits: a token cut on purpose with characters that do not belong to it is not seen, nor one cut both by
-a real colour code and by a code made of its own characters; and once the codes are out a token right after a letter
-or digit is seen only as far as the redactor sees it there.
+A text with any control character except tab and line breaks is not shown, so a coloured text is hidden whole. Known
+limit: a token cut on purpose with characters that do not belong to it is not seen.
 """
 
 from __future__ import annotations
@@ -49,8 +47,7 @@ SNAPSHOT_CAP = 16 * 1024
 # Windows refuses a replace while a reader holds the file, so it is tried again after these waits.
 REPLACE_WAITS = (0.01, 0.02, 0.05, 0.1, 0.2)
 
-# The one colour code our tools write. Any other code is never repaired: what is left of it holds the whole text.
-_COLOUR = re.compile(r"\x1b\[([0-9;]{0,16})m")
+# Never taken out: nobody can know what the text looked like with it, so one of these holds the whole text.
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _LOOK_ALIKES = "⁄∕∖⧵⧸⧹╱╲⟋⟍"  # of a slash; NFKC keeps them
 _SLASH = re.compile(rf"[\\/{_LOOK_ALIKES}]")
@@ -79,7 +76,7 @@ def _word(match):
 
 
 def _clean(name, text, redact):
-    """The card-safe form of one text, cut only by build_card; SECRET_LINE when any form of it reads as a secret."""
+    """The card-safe form of one text, cut only by build_card; SECRET_LINE for a control character or a secret."""
     field = TEXTS[name][1]
 
     def card(form):
@@ -87,17 +84,13 @@ def _clean(name, text, redact):
 
     if len(text) > INPUT_LIMIT or len(folded := unicodedata.normalize("NFKC", text)) > INPUT_LIMIT:
         return SECRET_LINE
-    codeless = _COLOUR.sub("", folded)
-    if _CONTROL.search(codeless):
+    if _CONTROL.search(text + folded):
         return SECRET_LINE
-    # A code can stand inside a token, part it from a word, or be made of its own digits and "m" (then only the
-    # opener goes). NFKC can put letters in front of a token, so the text as given is decided too. Paths are still in
-    # these forms: the path marker can take the first part of a token with it and leave the rest unseen.
-    ways = ("", " ", lambda code: code[1].replace(";", "") + "m")
-    forms = {_COLOUR.sub(way, base) for base in (text, folded) for way in ways}
-    if any(card(form) == SECRET_LINE for form in forms):
+    # NFKC can put letters in front of a token, so the text as given is decided too. Paths are still in both forms:
+    # the path marker can take the first part of a token with it and leave the rest unseen.
+    if any(card(form) == SECRET_LINE for form in (text, folded)):
         return SECRET_LINE
-    plain = unicodedata.normalize("NFKC", _canon(codeless))
+    plain = unicodedata.normalize("NFKC", _canon(folded))
     return card(re.sub(r"\S+", _word, redact_local_paths(plain)))
 
 
@@ -108,8 +101,8 @@ def _limit(name):
 def _stands(name, shown, redact):
     """True when ``shown`` passes ``_clean`` unchanged; our cut mark counts only at the exact limit."""
     cut = len(shown) == _limit(name) and shown.endswith(ELLIPSIS)
-    body = shown[:-1].rstrip() if cut else shown
-    return _clean(name, body, redact) == body
+    body = shown[:-1].rstrip() if cut else shown  # rstrip takes some control characters too: check before it
+    return not _CONTROL.search(shown) and _clean(name, body, redact) == body
 
 
 def _safe(texts, redact):

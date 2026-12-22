@@ -307,15 +307,15 @@ class PathTest(Case):
                 self.put(row)
                 self.assertEqual(self.read(), row)
 
-    def test_a_path_glued_to_a_colour_code_is_redacted(self):
+    def test_a_text_with_a_colour_code_is_held(self):
         path = "C:\\Users\\dora\\proj\\a.py"
-        self.shows({
-            f"\x1b[36m{path}\x1b[0m:12 failed": "[PATH]",
-            "\x1b[1m/c/Users/dora/x": "[PATH]",
-            "C:\x1b[0m\\Users\\dora": "[PATH]",
-            "\x1b[31mfailed\x1b[0m": "failed",
-            "\x1b[mfailed\x1b[0;38;2;255;10;10m": "failed",  # no characters and 16 between "[" and "m"
-        })
+        self.shows(dict.fromkeys((
+            f"{RED}failed{RESET}",
+            f"\x1b[36m{path}\x1b[0m:12 failed", "\x1b[1m/c/Users/dora/x", "C:\x1b[0m\\Users\\dora",  # first review
+            *(token[:3] + "\x1b[" + token[3:] for token in TOKENS.values()),  # second review
+            *("\x1b[" + token[:9] + RESET + token[9:] for token in TOKENS.values()),
+            "\x1b[1mpassword\x1b[0m hunter2" + "Zq9x", "password\x1b[0m hunter2" + "Zq9x",  # third review
+        ), SECRET_LINE))
 
     def test_a_path_glued_to_a_word_is_redacted(self):
         self.shows(dict.fromkeys((
@@ -366,25 +366,15 @@ class PathTest(Case):
                         self.assertEqual((row["blocked"], row["preview"]), (SECRET_LINE, SECRET_LINE))
 
     def test_each_form_of_a_text_is_searched(self):
-        aws, bot = TOKENS["aws"], TOKENS["telegram"]
+        aws = TOKENS["aws"]
         wide = "".join(chr(ord(c) + 0xFEE0) for c in aws)
-        own = bot.index("12m")
         self.shows(dict.fromkeys((
-            f"{RED}{bot[:20]}{RESET}{bot[20:]}",
-            f"word{RESET}{SECRET}",
-            f"word{RESET}{aws}",  # only with a space for the code
-            f"word\u200b{aws[:8]}{RESET}{aws[8:]}",  # only without the code
-            f"{bot[:own]}\x1b[{bot[own:]}",  # only without the opener: "12m" is the token's own
-            f"{bot[:own]}\x1b[{bot[own:30]}\x1b[0;31m{bot[30:]}",  # the same next to a real code
             f"\u2122{aws}",  # only as given: NFKC makes it "TM" and the token
-            f"word{RESET}{wide}",
-            f"word\x1b\uff3b0m{aws}",  # only folded: the "[" is full-width
+            f"cat /a/b {wide[:8]}\n{wide[8:]}",  # the path marker alone would take the first half
         ), SECRET_LINE))
 
     def test_a_path_in_front_does_not_hide_a_token(self):
-        aws, bot, jwt = TOKENS["aws"], TOKENS["telegram"], TOKENS["jwt"]
-        own = bot.index("12m")
-        opened = f"{bot[:own]}\x1b[{bot[own:]}"
+        aws, jwt = TOKENS["aws"], TOKENS["jwt"]
         dot = jwt.index(".") + 1
         self.shows(dict.fromkeys((
             f"cat /a/b {TOKENS['github'][:10]}\t{TOKENS['github'][10:]}",
@@ -392,22 +382,25 @@ class PathTest(Case):
             f"cat /a/b {jwt[:dot]}\n{jwt[dot:]}",
             f"cat /a/b {aws[:8]}\n{aws[8:]}",
             f"\u2122/b/c \u2122{aws}",
-            f"x\u200b/a/b {opened}",
-            f"\x1b[m:\\ {opened}",
         ), SECRET_LINE))
 
-    def test_any_other_control_character_holds_the_whole_text(self):
+    def test_any_control_character_holds_the_whole_text(self):
         controls = [chr(n) for n in (*range(0x20), *range(0x7F, 0xA0)) if chr(n) not in "\t\n\r"]
-        codes = (
-            "\x9b0m", "\x1b]0;title\x07", "\x1b]8;;https://a.b/c\x1b\\", "\x1b(B", "\x1b[2K", "\x1b[31", "\x1b[0\x00m",
-            "\x1b[0\u200bm", "\x1b[0\nm", "\x1b[0:1m", "\x1b\x1b[0m[0m", "\x1b[" + "0" * 17 + "m",
-        )
+        texts = [text for c in controls for text in (f"{c}done", f"do{c}ne", f"done{c}")]
+        self.assertEqual(len(texts), 62 * 3)
         with mock.patch.object(work_card, "build_card", side_effect=AssertionError):  # nothing in it is searched
-            for text in (*(f"all {c}done" for c in controls), *(f"all {c}done" for c in codes)):
+            for text in texts:
                 with self.subTest(text=ascii(text)):
                     self.assertEqual(work_card._clean("preview", text, talk_redact.redact), SECRET_LINE)
-        self.shows({"\x1b]0;title\x07done": SECRET_LINE, "all \x0bdone": SECRET_LINE})
-        self.assertTrue(build(blocked="a\r\nb\tc")["blocked"].endswith("a b c"))
+        self.shows(dict.fromkeys(texts, SECRET_LINE))
+        for text in ("a\r\nb\tc", "\ta b c\r\n"):
+            self.assertEqual(build(blocked=text)["blocked"], "a b c")
+
+    def test_a_control_character_in_front_of_the_cut_mark_is_refused(self):
+        for c in "\x0b\x0c\x1c\x1d\x1e\x1f\x85":  # str.rstrip takes these off with the spaces
+            with self.subTest(c=ascii(c)):
+                self.put({**build(), "blocked": "x" * 118 + c + ELLIPSIS})
+                self.refused(self.read(), "snapshot_broken")
 
     def test_text_that_folds_past_the_input_limit_is_held(self):
         with mock.patch.object(work_card, "build_card", side_effect=AssertionError):
