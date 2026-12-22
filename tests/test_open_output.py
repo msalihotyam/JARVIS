@@ -1,6 +1,7 @@
 """AC3OPEN1: open a job's output, allowlisted types only. The opener is a list's append: no app ever starts."""
 
 import contextlib
+import ctypes
 import os
 import shutil
 import stat
@@ -20,6 +21,10 @@ def _link_dir(target, link):
         _winapi.CreateJunction(target, link)
     else:
         os.symlink(target, link, target_is_directory=True)
+
+
+CLASS_ID = "{645FF040-5081-101B-9F08-00AA002F954E}"
+READ_ONLY, SYSTEM, NORMAL = 1, 4, 128
 
 
 class OpenOutputTest(unittest.TestCase):
@@ -68,6 +73,15 @@ class OpenOutputTest(unittest.TestCase):
             yield
         finally:
             _winapi.CloseHandle(handle)
+
+    def mark(self, path, marks):
+        """Give `path` these Windows attributes; NORMAL takes them away."""
+        self.assertTrue(ctypes.windll.kernel32.SetFileAttributesW(path, marks), path)
+
+    def opens(self, path):
+        self.assertIsNone(open_output(self.root, path, self.opened.append), path)
+        self.assertEqual(self.opened, [path])
+        self.opened.clear()
 
     def swap(self, folder):
         """Turn `folder` into a link to a folder outside the job that has the same file names."""
@@ -159,10 +173,102 @@ class OpenOutputTest(unittest.TestCase):
         with mock.patch.object(oo.os, "fstat", return_value=pipe):
             self.refused("type not allowed", path)
 
-    def test_folder_named_as_a_shell_object_is_refused(self):
-        path = os.path.join(self.root, "x.{645FF040-5081-101B-9F08-00AA002F954E}")
-        self.make("job", os.path.basename(path), "a.txt")
-        self.refused("type not allowed", path)
+    def test_folder_is_never_opened(self):
+        for name in ("sub", "sub.pdf", "x." + CLASS_ID, "notes.{draft}"):
+            self.make("job", name, "a.txt")
+            self.refused("type not allowed", os.path.join(self.root, name))
+        self.refused("type not allowed", self.root)
+        self.refused("type not allowed", self.root, self.root + "\\")
+        self.refused("not a plain path", os.path.join(self.root, "sub") + "\\")
+
+    def test_folder_set_up_as_a_shortcut_is_refused(self):
+        path = self.make("job", "sub", "deep", "a.txt")
+        deep = os.path.dirname(path)
+        for folder in (deep, os.path.dirname(deep), self.root):  # the job folder, one on the way and the file's own
+            ini, target = os.path.join(folder, "desktop.ini"), os.path.join(folder, "target.lnk")
+            with open(ini, "w", encoding="ascii") as f:
+                f.write("[.ShellClassInfo]\nCLSID2={0AFACED1-E828-11D1-9187-B532F1E9575D}\nFlags=2\n")
+            open(target, "wb").close()
+            self.mark(folder, READ_ONLY)
+            self.refused("not a plain path", path)
+            self.mark(folder, NORMAL)
+            os.remove(ini)
+            os.remove(target)
+            self.opens(path)
+
+    def test_folder_with_a_read_only_or_system_mark_is_refused(self):
+        path = self.make("job", "sub", "deep", "a.txt")
+        deep = os.path.dirname(path)
+        for folder in (deep, os.path.dirname(deep), self.root):
+            for marks in (READ_ONLY, SYSTEM, READ_ONLY | SYSTEM):
+                self.mark(folder, marks)
+                self.refused("not a plain path", path)
+                self.mark(folder, NORMAL)
+        self.opens(path)
+        self.mark(path, READ_ONLY)  # the rule is for folders: a read-only file opens
+        self.opens(path)
+        self.mark(path, NORMAL)
+
+    def test_folder_with_a_desktop_ini_is_refused(self):
+        path = self.make("job", "sub", "a.txt")
+        for folder in (os.path.dirname(path), self.root):
+            for name in ("desktop.ini", "DESKTOP.INI", "Desktop.Ini"):
+                ini = os.path.join(folder, name)
+                open(ini, "wb").close()
+                self.mark(ini, 2 | SYSTEM)  # hidden, as Windows itself writes it
+                self.refused("not a plain path", path)
+                self.mark(ini, NORMAL)
+                os.remove(ini)
+        self.make("job", "sub", "desktop.ini.txt")
+        self.make("job", "sub", "my desktop.ini")
+        self.opens(path)
+        self.make("job", "sub", "desktop.ini")  # by a mock: a listing does not show that "b.txt" has this short name
+        with mock.patch.object(oo.os, "listdir", return_value=["a.txt", "b.txt"]):
+            self.refused("not a plain path", path)
+
+    def cased_folder(self, *parts):
+        """An empty folder in which "a" and "A" are two names."""
+        path = os.path.join(self.base, *parts)
+        os.mkdir(path)
+        if subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", path, "enable"], capture_output=True).returncode:
+            self.skipTest("this Windows has no case-sensitive folders")
+        return path
+
+    def test_desktop_ini_in_any_letter_case_is_refused_in_a_case_sensitive_folder(self):
+        self.cased_folder("job", "sub")
+        path = self.make("job", "sub", "a.txt")
+        self.opens(path)
+        self.make("job", "sub", "Desktop.INI")  # only the listing shows it, "desktop.ini" is another name here
+        self.refused("not a plain path", path)
+
+    def test_folder_that_is_a_reparse_point_of_another_kind_is_refused(self):
+        # by a mock of the answer: Windows opens such a folder only when a driver for it is installed
+        path, real = self.make("job", "sub", "a.txt"), os.lstat
+        for folder in (os.path.dirname(path), self.root):
+            odd = types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_file_attributes=0x410)
+            with mock.patch.object(oo.os, "lstat", side_effect=lambda p, **kw: (
+                    odd if p == "\\\\?\\" + folder else real(p, **kw))):
+                self.refused("not a plain path", path)
+
+    def test_folder_name_ending_in_a_class_id_is_refused(self):
+        for name in ("x." + CLASS_ID, "x." + CLASS_ID.lower(), "." + CLASS_ID, "x.y." + CLASS_ID):
+            self.refused("not a plain path", self.make("job", name, "a.txt"))
+            self.refused("not a plain path", self.make("job", name, "deep", "a.txt"))
+            path = self.make(name, "a.txt")
+            self.refused("not a plain path", path, os.path.dirname(path))
+        for name in ("notes.{draft}", CLASS_ID, "x " + CLASS_ID, "x." + CLASS_ID + ".old", "x." + CLASS_ID[:-1]):
+            self.opens(self.make("job", name, "a.txt"))
+
+    def test_folder_name_ending_in_a_blank_or_dot_is_refused(self):
+        self.make("other", "a.txt")
+        _link_dir(os.path.join(self.base, "other"), os.path.join(self.root, "sub"))
+        for name in ("sub ", "sub  ", "sub..", "sub...", "sub. ", "sub ..", "x." + CLASS_ID + " "):
+            self.odd_folder("job", name)  # the shell reads "sub \\a.txt" as the file behind the link "sub"
+            self.refused("not a plain path", os.path.join(self.root, name, "a.txt"))
+            self.odd_folder("job", name, "deep")
+            self.refused("not a plain path", os.path.join(self.root, name, "deep", "a.txt"))
+        for name in ("sub x", " sub", ".sub", "v1.2"):
+            self.opens(self.make("job", name, "a.txt"))
 
     def test_missing_file_says_so_and_opens_nothing(self):
         self.refused("missing", os.path.join(self.root, "a.txt"))
@@ -175,6 +281,8 @@ class OpenOutputTest(unittest.TestCase):
         with mock.patch.object(oo.os, "lstat", side_effect=PermissionError(5, "x")):
             self.refused("io", path)
         with mock.patch.object(oo, "_hold", side_effect=PermissionError(5, "x")):
+            self.refused("io", path)
+        with mock.patch.object(oo.os, "listdir", side_effect=PermissionError(5, "x")):
             self.refused("io", path)
         with self.locked(path):
             self.refused("io", path)
@@ -197,17 +305,32 @@ class OpenOutputTest(unittest.TestCase):
         self.assertEqual(open_output(self.root, path, mock.Mock(side_effect=OSError("x"))), Refused("not opened"))
         self.assertEqual(open_output(self.root, path, lambda _: False), Refused("not opened"))
 
-    def test_allowed_document_and_folder_open_once(self):
+    def test_error_while_closing_changes_nothing(self):
+        path, close = self.make("job", "a.txt"), os.close
+
+        def closed_badly(fd):
+            close(fd)
+            raise OSError(9, "x")
+
+        mapped = types.SimpleNamespace(close=mock.Mock(side_effect=BufferError("x")))
+        stopped = mock.Mock(side_effect=KeyboardInterrupt)
+        for held, name, bad in ((oo.os, "close", {"side_effect": closed_badly}),
+                                (oo.mmap, "mmap", {"return_value": mapped})):
+            with mock.patch.object(held, name, **bad) as broken:
+                self.opens(path)
+                self.assertEqual(open_output(self.root, path, lambda _: False), Refused("not opened"))
+                self.assertEqual(open_output(self.root, path, mock.Mock(side_effect=OSError("x"))),
+                                 Refused("not opened"))
+                self.assertRaises(KeyboardInterrupt, open_output, self.root, path, stopped)
+            self.assertTrue(broken.called)
+            os.rename(self.root, self.root + ".2")  # and the other holds were released
+            os.rename(self.root + ".2", self.root)
+        with mock.patch.object(oo.os, "close", side_effect=closed_badly):
+            self.refused("type not allowed", self.make("job", "a.exe"))
+
+    def test_allowed_document_opens_once(self):
         for name in ("a.pdf", "b.DOCX", "c.png", "sub\\ç ş.txt"):
-            path = self.make("job", *name.split("\\"))
-            self.assertIsNone(open_output(self.root, path, self.opened.append), name)
-            self.assertEqual(self.opened, [path])
-            self.opened.clear()
-        self.make("job", "sub.exe")  # must not be what the folder "sub" opens
-        for path in (os.path.join(self.root, "sub"), self.root):
-            self.assertIsNone(open_output(self.root, path, self.opened.append))
-            self.assertEqual(self.opened, [path + os.sep])
-            self.opened.clear()
+            self.opens(self.make("job", *name.split("\\")))
 
     def test_file_and_folders_above_it_stay_put_until_the_opener_returns(self):
         path, other = self.make("job", "sub", "a.txt"), self.make("other", "a.txt")
@@ -231,22 +354,6 @@ class OpenOutputTest(unittest.TestCase):
         self.swap(sub)  # released: the same swap works once the opener returned
         self.refused("not a plain path", path)
 
-    def test_folder_stays_put_and_filled_until_the_opener_returns(self):
-        only = self.make("job", "sub", "a.txt")
-        sub = os.path.dirname(only)
-        self.make("other", "a.txt")
-        self.blocked_while_open({
-            "rename the folder": lambda: self.swap(sub),
-            "rename the job folder": lambda: self.swap(self.root),
-            "empty the folder": lambda: os.remove(only),  # an empty folder can become a link in place
-            "move its entry out": lambda: os.rename(only, os.path.join(self.root, "a.txt")),
-        }, sub)
-        os.remove(only)
-        link = os.path.join(sub, "link")
-        _link_dir(os.path.join(self.base, "other"), link)
-        self.blocked_while_open({"remove the only entry, a link": lambda: os.rmdir(link)}, sub)
-        os.rmdir(link)
-
     def test_nothing_stays_held_after_a_refusal_or_a_failing_opener(self):
         path = self.make("job", "sub", "a.txt")
         self.assertEqual(open_output(self.root, path, mock.Mock(side_effect=OSError("x"))), Refused("not opened"))
@@ -268,10 +375,9 @@ class OpenOutputTest(unittest.TestCase):
             self.swap_back(sub)
             return fd
 
-        for target in (path, sub):
-            with mock.patch.object(oo, "_hold", side_effect=swapped_first):
-                self.refused("not a plain path", target)
-            self.swap_back(sub)
+        with mock.patch.object(oo, "_hold", side_effect=swapped_first):
+            self.refused("not a plain path", path)
+        self.swap_back(sub)
         with mock.patch.object(oo, "_hold", side_effect=swapped_and_back):
             self.refused("not a plain path", path)
 
@@ -280,17 +386,11 @@ class OpenOutputTest(unittest.TestCase):
         link = types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o600)
         with mock.patch.object(oo.os, "lstat", side_effect=lambda p, **kw: link if p == path else real(p, **kw)):
             self.refused("not a plain path", path)
-        root = "\\\\?\\" + self.root
-        elsewhere = [root, root, "\\\\?\\" + os.path.join(self.base, "other", "a.txt")]
-        with mock.patch.object(oo, "_held_path", side_effect=elsewhere):  # the held entry is not in the folder
-            self.refused("io", self.root)
 
-    def test_empty_file_or_folder_is_refused(self):
-        path = self.make("job", "sub", "a.txt")
+    def test_empty_file_is_refused(self):
+        path = self.make("job", "a.txt")
         open(path, "wb").close()
         self.refused("empty", path)
-        os.remove(path)
-        self.refused("empty", os.path.dirname(path))
 
     def odd_folder(self, *parts):
         """A folder whose name only the long path form can spell, with a file in it."""
@@ -306,14 +406,10 @@ class OpenOutputTest(unittest.TestCase):
         self.refused("outside the job folder", self.root + " \\a.txt", self.root + " ")
 
     def test_folder_that_differs_from_the_root_by_letter_case_only_is_refused(self):
-        cased = os.path.join(self.base, "cased")
-        os.mkdir(cased)
-        if subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", cased, "enable"], capture_output=True).returncode:
-            self.skipTest("this Windows has no case-sensitive folders")
+        cased = self.cased_folder("cased")
         path, root = self.make("cased", "JOB", "a.txt"), os.path.join(cased, "job")
         self.make("cased", "job", "a.txt")
-        for target in (path, os.path.dirname(path)):
-            self.refused("outside the job folder", target, root)
+        self.refused("outside the job folder", path, root)
         self.assertIsNone(open_output(os.path.dirname(path), path, self.opened.append))
         self.opened.clear()
         shutil.rmtree(root)
@@ -325,30 +421,14 @@ class OpenOutputTest(unittest.TestCase):
         self.assertIsNone(open_output(self.root, path, self.opened.append))
         self.assertEqual(self.opened, [path])
 
-    def test_folder_with_only_an_oddly_named_entry_opens(self):
-        self.odd_folder("job", "notes.")
-        self.assertIsNone(open_output(self.root, self.root, self.opened.append))
-        self.assertEqual(self.opened, [self.root + os.sep])
-
-    def test_folder_with_a_locked_entry_opens_by_another_one(self):
-        with self.locked(self.make("job", "a.txt")):
-            self.refused("io", self.root)
-            self.make("job", "b.txt")
-            self.assertIsNone(open_output(self.root, self.root, self.opened.append))
-        self.assertEqual(self.opened, [self.root + os.sep])
-
     def test_root_with_a_trailing_separator_keeps_its_children(self):
         path, beside = self.make("job", "a.txt"), self.make("job2", "a.txt")
-        drive = path[:3]
-        for root in (self.root + "\\", self.root + "/", drive, drive[:2] + "/"):
+        for root in (self.root + "\\", self.root + "/"):
             self.assertIsNone(open_output(root, path, self.opened.append), root)
             self.assertEqual(self.opened, [path], root)
             self.opened.clear()
         self.refused("outside the job folder", beside, self.root + "\\")
         self.refused("outside the job folder", self.base, self.root + "\\")
-        self.assertIsNone(open_output(self.root + "\\", self.root, self.opened.append))
-        self.assertIsNone(open_output(drive, drive, self.opened.append))
-        self.assertEqual(self.opened, [self.root + "\\", drive])
 
 
 if __name__ == "__main__":
