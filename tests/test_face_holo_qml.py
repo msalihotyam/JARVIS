@@ -106,6 +106,10 @@ class HoloStaticTests(unittest.TestCase):
             self.assertIsNone(re.search(banned, self.code), banned)
         self.assertEqual(re.findall(r"\bsource\s*:\s*(.*)", self.code), ["root.imageUrl"])
 
+    def test_every_text_is_plain(self):
+        texts = re.findall(r"\bText \{", self.code)
+        self.assertEqual((len(texts), self.code.count("textFormat: Text.PlainText")), (5, 5))
+
     def test_tokens_exist_and_no_bare_number(self):
         used = set(re.findall(r"\bt\.(\w+)", self.code))
         self.assertEqual(used - set(TK), set())
@@ -259,7 +263,7 @@ class HoloCardTests(unittest.TestCase):
         self.assertAlmostEqual(table.height(), sum(r.height() for r in self.items("holoRow")), delta=0.5)
         self.put({**TABLE, "rows": [["a"], ["b", "c", 5], [], ["d"]]})        # ragged: the widest row counts
         self.assertEqual([i.property("text") for i in self.items("holoCell")], ["a", "b", "c", "", "d"])
-        self.assertAlmostEqual(self.items("holoCell")[0].width(), table.width() / 3, delta=0.5)
+        self.assertAlmostEqual(self.items("holoCell")[0].width(), self.one("holoTable").width() / 3, delta=0.5)
 
     def test_wide_and_long_table_scrolls_inside_the_card(self):
         self.put({**TABLE, "rows": [["x"] * 40] * 5000})
@@ -308,6 +312,65 @@ class HoloCardTests(unittest.TestCase):
         self.put(view)
         image = self.one("holoImage")
         self.assertAlmostEqual(image.property("paintedWidth"), image.property("paintedHeight"), delta=1)
+
+    def test_picture_replaced_while_the_card_is_up_is_read_again(self):
+        view = self.svg(40, 20)
+        path = Path(QUrl(view["imageUrl"]).toLocalFile())
+        for title, width, height in (("Yeni", 20, 20), ("Yeni", 40, 20), ("", 20, 20)):      # also under the same title
+            with self.subTest(title=title, width=width):
+                self.put(view)
+                path.write_text(SVG.format(width, height), encoding="utf-8")
+                view = {**view, "title": title}
+                self.put(view)
+                image = self.one("holoImage")
+                self.assertAlmostEqual(image.property("paintedWidth") / image.property("paintedHeight"),
+                                       width / height, delta=0.05)
+                self.assertEqual(self.one("holoTitle").property("text"), title)
+
+    def test_same_view_sent_again_reads_the_picture_again(self):
+        view = self.svg(40, 20)
+        self.put(view)
+        Path(QUrl(view["imageUrl"]).toLocalFile()).write_text(SVG.format(20, 20), encoding="utf-8")
+        self.put(dict(view))
+        image = self.one("holoImage")
+        self.assertAlmostEqual(image.property("paintedWidth"), image.property("paintedHeight"), delta=1)
+
+    def test_new_view_starts_at_the_top_left(self):
+        long_text = {**TEXT, "text": "satır\n" * 50}
+        wide = {**TABLE, "rows": [["x"] * 40] * 100}
+        for name, old, new in (("holoText", long_text, {**long_text, "text": "yeni\n" * 50}),
+                               ("holoTable", wide, {**wide, "rows": [["y"] * 40] * 100})):
+            with self.subTest(name=name):
+                self.put(old)
+                box = self.one(name)
+                start = box.property("contentX"), box.property("contentY")
+                box.setProperty("contentX", 250)
+                box.setProperty("contentY", 200)
+                pump()
+                self.assertEqual((box.property("contentX"), box.property("contentY")), (250, 200))
+                self.put(new)
+                box = self.one(name)
+                self.assertEqual((box.property("contentX"), box.property("contentY")), start)
+
+    def test_new_view_of_the_same_kind_keeps_the_focus_where_it_is(self):
+        for view in (TEXT, TABLE, self.svg(10, 10)):
+            with self.subTest(kind=view["kind"]):
+                self.put(view)
+                self.one("holoClose").forceActiveFocus()
+                self.put({**view, "title": "Yeni"})
+                self.assertTrue(self.one("holoClose").hasActiveFocus())
+
+    def test_neg_markup_in_title_text_and_cell_loads_nothing(self):
+        red = SVG.format(40, 40).replace("<rect", '<rect fill="#ff0000"')
+        mark = '<img src="{}"> <b>x</b>'.format(self.svg(40, 40, body=red)["imageUrl"])
+        for name, view in (("holoTitle", {**TEXT, "title": mark}), ("holoWords", {**TEXT, "text": mark}),
+                           ("holoCell", {**TABLE, "rows": [[mark]]})):
+            with self.subTest(name=name):
+                self.put(view)
+                self.assertEqual(self.one(name).property("text"), mark)
+                shot = self.view.grabWindow()
+                self.assertFalse(any(shot.pixelColor(x, y).name() == "#ff0000"
+                                     for x in range(0, shot.width(), 8) for y in range(0, shot.height(), 8)))
 
     def test_broken_image_says_so(self):
         self.put(self.svg(1, 1, body="not a picture"))

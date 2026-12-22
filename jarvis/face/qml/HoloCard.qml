@@ -4,7 +4,9 @@ import QtQuick
 // E2WIRE1 fills and wires both. holoView = {kind, title, text | rows | imageUrl}:
 //   kind "text"  -> text: string
 //   kind "table" -> rows: list of lists of strings, the first row is the header
-//   kind "image" -> imageUrl: file:///X:/... .svg on a local drive, nothing else is ever loaded
+//   kind "image" -> imageUrl: file:///X:/... .svg on a local drive, no other address is loaded.
+//     Only the address is checked: Qt also draws a local file that the SVG itself names in <image href>, so the
+//     producer (E2CORE1) must refuse an SVG that refers outside itself.
 // Anything missing, empty or of another type draws nothing. The card never hides itself.
 // shortcut: text is laid out in full, E2WIRE1 must cap the size of what it reads.
 Item {
@@ -81,6 +83,8 @@ Item {
                 }
                 Loader {
                     id: body
+                    readonly property var view: root.v      // every new view gets a new body: picture read again, scroll at the start
+                    onViewChanged: { active = false; active = true }
                     width: parent.width
                     sourceComponent: root.text !== "" ? textBody : root.imageUrl !== "" ? imageBody : tableBody
                 }
