@@ -74,7 +74,9 @@ class _Case(unittest.TestCase):
         self.row = {"ts": "2025-12-18T00:01:00Z", "event": "ci_result", "lane": "INT9", "sha": SHA,
                     "result": "success", "url": None}
         diff, tree = git_bytes("jarvis/a.py")
-        self.candidate = m.Candidate(SHA, MAIN, CI, self.row, diff, tree)
+        self.pending = {"ts": "2025-12-18T00:00:30Z", "event": "ci_pending", "lane": "INT9", "sha": SHA,
+                        "branch": "ci/" + CI}
+        self.candidate = m.Candidate(SHA, MAIN, CI, self.row, self.pending, diff, tree)
         self.key1_path = self.inbox / f"push-{SHA}-{CI}"
         self.key2_path = self.inbox / f"key2-{SHA}.json"
         self.key1()
@@ -101,6 +103,10 @@ class _Case(unittest.TestCase):
     def unrecorded(self, reason: str, candidate: object = None, **folders: Path) -> None:
         self.assertEqual(self.judge(candidate, **folders), m.Outcome("refused", reason, False))
         self.assertEqual([p for p in self.top.rglob("*.json") if p != self.key2_path], [])
+
+
+class _Bytes(bytes):
+    """The path check reads any bytes, so the U+FFFD check must too."""
 
 
 class JudgeRefusalTests(_Case):
@@ -167,6 +173,53 @@ class JudgeRefusalTests(_Case):
             with self.subTest(row=row):
                 self.recorded("CI row malformed", replace(self.candidate, ci_row=row))
 
+    def test_neg_ci_success_of_another_branch_not_pass(self) -> None:
+        class Same(str):
+            def __ne__(self, other: object) -> bool:
+                return False
+        for branch in ("ci/other", CI, "ci/" + CI + " ", "CI/" + CI, "", None, 1, ["ci/" + CI], Same("ci/other")):
+            with self.subTest(branch=branch):
+                self.recorded("CI ran on another branch than key 1 approves",
+                              replace(self.candidate, ci_pending={**self.pending, "branch": branch}))
+
+    def test_neg_ci_pending_of_another_run_not_pass(self) -> None:
+        for changed in ({"lane": "otherlane"}, {"lane": None}, {"sha": OTHER}, {"sha": None}, {"event": "ci_result"}):
+            with self.subTest(changed=changed):
+                self.recorded("CI pending row is not the one this result answers",
+                              replace(self.candidate, ci_pending={**self.pending, **changed}))
+        for lane in ("otherlane", None, ["INT9"]):  # the last two are alike in both rows, yet no lane name
+            with self.subTest(lane=lane):
+                pending = self.pending if lane == "otherlane" else {**self.pending, "lane": lane}
+                self.recorded("CI pending row is not the one this result answers",
+                              replace(self.candidate, ci_row={**self.row, "lane": lane}, ci_pending=pending))
+
+    def test_neg_ci_pending_shape_not_pass(self) -> None:
+        short = {k: v for k, v in self.pending.items() if k != "branch"}
+        for row in (None, [], "ci/" + CI, {}, short, {**self.pending, "extra": 1}, self.row, list(self.pending)):
+            with self.subTest(row=row):
+                self.recorded("CI pending row malformed", replace(self.candidate, ci_pending=row))
+
+    def test_neg_ci_row_changed_while_judging_not_pass(self) -> None:
+        for field, reason, bad in (
+                ("ci_row", "CI is not success for this sha", {**self.row, "result": "failure"}),
+                ("ci_pending", "CI ran on another branch than key 1 approves", {**self.pending, "branch": "ci/other"})):
+            def now(field: str = field, bad: dict = bad) -> float:
+                bad.update(self.row if field == "ci_row" else self.pending)  # good again before it is judged
+                return NOW
+            with self.subTest(field=field):
+                self.recorded(reason, replace(self.candidate, **{field: bad}), now)
+
+    def test_neg_replacement_character_path_not_pass(self) -> None:
+        good_diff, good_tree = git_bytes("jarvis/a.py")
+        for raw in ("\ufffd".encode("utf-8"), b"\xff"):  # the character itself, and a byte that decodes to it
+            bad_diff, bad_tree = (b.replace(b"a.py", raw + b".py") for b in (good_diff, good_tree))
+            for diff, tree in ((bad_diff, good_tree), (good_diff, bad_tree), (bad_diff, bad_tree)):
+                with self.subTest(raw=raw, diff=diff is bad_diff, tree=tree is bad_tree):
+                    self.recorded("path check: a path is not valid UTF-8 or holds U+FFFD",
+                                  replace(self.candidate, diff=diff, tree=tree))
+                    self.recorded("path check: a path is not valid UTF-8 or holds U+FFFD",
+                                  replace(self.candidate, diff=_Bytes(diff), tree=_Bytes(tree)))
+
     def test_neg_ci_name_not_pass(self) -> None:
         for ci in (*HOSTILE_TEXT, "a/b", "../x", "x\n", "", "x" * 201, None, 3):
             with self.subTest(ci=repr(ci)[:40]):
@@ -217,7 +270,9 @@ class Key2Tests(_Case):
         def check(value: object) -> None:
             self.key2(commit_time=value)
             self.recorded("commit time unreadable")
-        each(self, [v for v in HOSTILE_NUMBERS if v != 10**400] + [-1, 1.5], check)
+        each(self, [*HOSTILE_NUMBERS, 10**12, -1, 1.5], check)
+        self.key2(commit_time=10**12 - 1)  # twelve digits are still read
+        self.recorded("key 1 is stale: written before the commit")
 
     def test_neg_key2_not_fast_forward_not_pass(self) -> None:
         for value in (False, None, 1, "true"):
@@ -316,6 +371,17 @@ class KeyFileTests(_Case):
             with self.assertRaisesRegex(m._Stop, "^key 2 changed while it was opened$"):
                 m._read(self.key2_path, "key 2")
 
+    def test_neg_key_file_linked_while_opened_not_pass(self) -> None:
+        for path, what in self.both():
+            def link_then_open(name: Path, mode: str) -> object:
+                if name == path and not (self.top / "second").exists():
+                    os.link(name, self.top / "second")
+                return open(name, mode)
+            with mock.patch.object(m, "open", link_then_open, create=True):
+                with self.assertRaisesRegex(m._Stop, f"^{what} changed while it was opened$"):
+                    m._read(path, what)
+            (self.top / "second").unlink()
+
 
 class ReceiptTests(_Case):
     def test_neg_bad_sha_refused(self) -> None:
@@ -359,10 +425,82 @@ class ReceiptTests(_Case):
         self.assertEqual(ff_receipt(self.root, SHA), "pass")
 
     def test_neg_failed_write_leaves_nothing(self) -> None:
-        for name in ("fsync", "link"):
+        for name in ("fsync", "rename"):
             with self.subTest(name=name), mock.patch.object(m.os, name, side_effect=OSError):
                 self.assertEqual(self.judge(), m.Outcome("refused", "receipt failed: OSError", False))
                 self.assertEqual(os.listdir(self.receipts), [])
+                with mock.patch.object(Path, "unlink", side_effect=PermissionError):  # the first error is the reason
+                    self.assertEqual(self.judge(), m.Outcome("refused", "receipt failed: OSError", False))
+                self.assertFalse((self.receipts / f"{SHA}.json").exists())
+                for left in self.receipts.iterdir():
+                    left.unlink()
+
+    def test_neg_receipt_needs_no_cleanup_to_be_readable(self) -> None:
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+            self.assertEqual(self.judge(), m.Outcome("pass", "key 1 and key 2 held", True))
+        self.assertEqual(os.lstat(self.receipts / f"{SHA}.json").st_nlink, 1)
+        self.assertEqual(os.listdir(self.receipts), [f"{SHA}.json"])
+        self.assertEqual(ff_receipt(self.root, SHA), "pass")
+
+    def test_neg_temp_name_of_another_writer_is_kept(self) -> None:
+        self.receipts.mkdir()
+        other = self.receipts / f".{SHA}.00.tmp"
+        other.write_bytes(b"other writer")
+        with mock.patch.object(m.secrets, "token_hex", return_value="00"):
+            self.assertEqual(self.judge(), m.Outcome("refused", "receipt failed: FileExistsError", False))
+        self.assertEqual(other.read_bytes(), b"other writer")
+        self.assertEqual(os.listdir(self.receipts), [other.name])
+
+    def test_neg_receipt_changed_before_the_rename_not_pass(self) -> None:
+        rename, receipt = os.rename, self.receipts / f"{SHA}.json"
+        changed = "receipt was changed while it was published"
+
+        def swapped(src: Path, dst: Path) -> None:
+            Path(src).write_bytes(b'{"sha": "%s", "status": "refused"}' % SHA.encode())
+            rename(src, dst)
+
+        def removed(src: Path, dst: Path) -> None:
+            os.unlink(src)
+
+        def linked(src: Path, dst: Path) -> None:
+            os.link(src, self.top / "second")
+            rename(src, dst)
+        for act, reason, left in ((swapped, changed, True), (removed, changed, False),
+                                  (linked, "receipt is a link or not a plain file", True)):
+            with self.subTest(act=act.__name__), mock.patch.object(m.os, "rename", act):
+                self.assertEqual(self.judge(), m.Outcome("refused", reason, False))
+                self.assertEqual(receipt.exists(), left)
+                receipt.unlink(missing_ok=True)
+
+    def test_neg_no_receipt_where_a_rename_replaces(self) -> None:
+        self.receipts.mkdir()
+        with mock.patch.object(m.os, "name", "posix"), self.assertRaisesRegex(m._Stop, "Windows rename"):
+            m._publish(self.root, self.receipts, SHA, "pass")
+        self.assertEqual(os.listdir(self.receipts), [])
+
+    def test_neg_receipts_folder_swapped_while_judging_refused(self) -> None:
+        outside = self.top / "outside"
+        outside.mkdir()
+
+        def now() -> float:
+            self.receipts.rmdir()
+            _junction(outside, self.receipts)
+            return NOW
+        self.assertEqual(self.judge(now=now), m.Outcome("refused", "folder is a link or not a directory", False))
+        self.assertEqual(os.listdir(outside), [])
+        os.rmdir(self.receipts) if os.name == "nt" else self.receipts.unlink()
+
+    def test_neg_link_above_the_root_refused(self) -> None:
+        link = self.top / "up"
+        _junction(self.top, link)
+        root = link / "root"
+        out = self.judge(root=root, inbox=root / "keys", receipts=root / "build" / "n6" / "ffpush")
+        self.assertEqual(out, m.Outcome("refused", "folder is a link or not a directory", False))
+        self.assertFalse(self.receipts.exists())
+        os.rmdir(link) if os.name == "nt" else link.unlink()
+
+    def test_neg_root_in_another_spelling_refused(self) -> None:
+        self.unrecorded("folder is outside the root", root=self.top / "ROOT")
 
     def test_neg_linked_folder_refused(self) -> None:
         target = self.top / "target"
@@ -371,6 +509,7 @@ class ReceiptTests(_Case):
                 (self.root / "build2", {"receipts": self.root / "build2" / "ffpush"}),
                 (self.root / "keys2", {"inbox": self.root / "keys2"}),
                 (self.root / "keys3", {"inbox": self.root / "keys3" / "keys"}),  # a link above the folder
+                (self.root / "keys4", {"inbox": self.root / "keys4" / "absent"}),  # the link is named, not its content
                 (self.top / "root2", {"root": self.top / "root2", "inbox": self.top / "root2" / "keys",
                                       "receipts": self.top / "root2" / "ffpush"})):
             with self.subTest(link=link.name):
@@ -427,7 +566,9 @@ class ReceiptTests(_Case):
             "__future__", "json", "math", "os", "re", "secrets", "stat", "collections.abc", "dataclasses",
             "pathlib", "typing", "jarvis", "jarvis.n6_ci_watch", "jarvis.n6_ffrehearse", "jarvis.n6_pushgate"})
         self.assertFalse(names & {"push_main", "_push_main", "_run", "Git", "trusted_git", "subprocess", "socket",
-                                  "system", "popen", "startfile", "environ", "getenv", "__import__", "eval", "exec"})
+                                  "system", "popen", "startfile", "environ", "getenv", "__import__", "eval"})
+        # os.spawn*, os.exec* (and the builtin exec), os.posix_spawn*, os.fork*
+        self.assertEqual([n for n in names if n.startswith(("spawn", "exec", "posix_spawn", "fork"))], [])
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("process started")):
             self.assertEqual(self.judge().status, "pass")
 

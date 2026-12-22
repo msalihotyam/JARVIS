@@ -41,8 +41,11 @@ MAX_KEY_FILE_BYTES = 64 * 1024  # key 1 may carry a body after its header line
 KEY2_KEYS = frozenset({"sha", "main", "author_lane", "commit_time", "fast_forward",
                        "schema_main", "schema_candidate"})
 CI_ROW_KEYS = frozenset({"ts", "event", "lane", "sha", "result", "url"})
+CI_PENDING_KEYS = frozenset({"ts", "event", "lane", "sha", "branch"})
 
-_CI_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")  # the key 1 file name then fits every file system
+# The gate has no length limit; 200 is stricter on purpose: with the 46 characters of
+# "push-<sha>-" the key 1 file name stays under the 255 a file system allows.
+_CI_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
 
 
 @dataclass(frozen=True)
@@ -50,20 +53,28 @@ class Candidate:
     """One push candidate; every field is untrusted until judged.
 
     ``ci`` is the part after ``ci/``; ``ci_row`` the conveyor's ``ci_result`` event;
-    ``diff`` and ``tree`` the raw bytes of ``git diff-tree -r -z --raw --no-renames main sha``
-    and ``git ls-tree -r -z sha``.
+    ``ci_pending`` the ``ci_pending`` event that result answers, because only that one
+    names the branch. The rows are matched by lane and sha, not by time: the caller must
+    pass the last ``ci_pending`` before the result; ``diff`` and ``tree`` the raw bytes of
+    ``git diff-tree -r -z --raw --no-renames main sha`` and ``git ls-tree -r -z sha``.
     """
     sha: object
     main: object
     ci: object
     ci_row: object
+    ci_pending: object
     diff: object
     tree: object
 
 
 @dataclass(frozen=True)
 class Outcome:
-    """``pass`` always means the receipt was written; ``written`` tells a recorded refusal from an unrecorded one."""
+    """``pass`` always means the receipt was written; ``written`` tells a recorded refusal from an unrecorded one.
+
+    One ``written=False`` can leave a receipt file, even a whole one that says ``pass``: when
+    it cannot be read back, or reads back changed, right after it was published. That file is
+    kept as it is, and every later call for the sha refuses.
+    """
     status: Literal["pass", "refused"]
     reason: str
     written: bool
@@ -75,7 +86,7 @@ class _Stop(Exception):
 
 def judge_push(root: Path, inbox: Path, receipts: Path, candidate: Candidate,
                now: Callable[[], object]) -> Outcome:
-    """Judge ``candidate`` and write its receipt into ``receipts``, once per sha. Never raises.
+    """Judge ``candidate`` and write its receipt into ``receipts``, once per sha. Never raises an ``Exception``.
 
     ``inbox`` holds key 1 (``push-<sha>-<ci>``) and key 2 (``key2-<sha>.json``, exactly
     ``KEY2_KEYS``); both folders lie under the absolute ``root``. A second call for a sha
@@ -91,7 +102,7 @@ def judge_push(root: Path, inbox: Path, receipts: Path, candidate: Candidate,
         _check_folder(root, receipts)
         why = _refusal(inbox, candidate, sha, now)
         status = "refused" if why else "pass"
-        _publish(receipts, sha, status)
+        _publish(root, receipts, sha, status)
         return Outcome(status, why or "key 1 and key 2 held", True)
     except _Stop as stop:
         return Outcome("refused", str(stop), False)
@@ -100,20 +111,19 @@ def judge_push(root: Path, inbox: Path, receipts: Path, candidate: Candidate,
 
 
 def _check_folder(root: Path, folder: Path) -> None:
-    """Refuse unless every directory from ``root`` down to ``folder`` is real and not a link.
+    """Refuse unless every directory from the drive down to ``folder`` is real and not a link.
 
-    shortcut: check-then-act, a same-user writer can still swap a folder between this
-    check and the use; upgrade to handle-relative opens if that writer is ever untrusted.
+    shortcut: check-then-act, a same-user writer can still swap a folder in the moment between
+    this check and the use; upgrade to handle-relative opens if that writer is ever untrusted.
     """
     if not root.is_absolute() or str(root).replace("\\", "/").startswith("//"):
         raise _Stop("root is not an absolute local path")
-    if ".." in folder.parts or not folder.is_relative_to(root):
+    # compared as spelled, below the root too: a Windows path comparison would take "Keys" and "keys" for one
+    if ".." in folder.parts or folder.parts[:len(root.parts)] != root.parts:
         raise _Stop("folder is outside the root")
-    for part in (folder, *folder.parents):
+    for part in (*reversed(folder.parents), folder):  # top down, so no lstat goes through an unchecked link
         if not stat.S_ISDIR(os.lstat(part).st_mode) or _linked(part):
             raise _Stop("folder is a link or not a directory")
-        if part == root:
-            break
 
 
 def _read(path: Path, what: str) -> str | None:
@@ -123,7 +133,8 @@ def _read(path: Path, what: str) -> str | None:
         if not stat.S_ISREG(before.st_mode) or _linked(path):
             raise _Stop(what + " is a link or not a plain file")
         with open(path, "rb") as f:
-            if not os.path.samestat(before, os.fstat(f.fileno())):
+            opened = os.fstat(f.fileno())
+            if not os.path.samestat(before, opened) or opened.st_nlink != 1:
                 raise _Stop(what + " changed while it was opened")
             data = f.read(MAX_KEY_FILE_BYTES + 1)
         if len(data) > MAX_KEY_FILE_BYTES:
@@ -148,6 +159,14 @@ def _key2(inbox: Path, sha: str) -> dict[str, Any]:
     return cast(dict[str, Any], facts)
 
 
+def _row(row: object, keys: frozenset[str]) -> dict[str, Any] | None:
+    """A copy of one conveyor event, ``None`` unless it is a plain dict with exactly ``keys``."""
+    if type(row) is not dict:
+        return None
+    copy = dict(cast(dict[str, Any], row))
+    return copy if copy.keys() == keys else None
+
+
 def _refusal(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object]) -> str | None:
     """Why the candidate may not be pushed, ``None`` when both keys hold."""
     try:
@@ -161,11 +180,13 @@ def _refusal(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], obje
 
 def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object]) -> None:
     """The gate's rules in the gate's order; raises ``_Stop`` on the first that does not hold."""
-    ci, row = candidate.ci, candidate.ci_row
+    ci, main = candidate.ci, candidate.main
+    # copied before now() runs: the caller's dicts may change while they are judged
+    result, pending = _row(candidate.ci_row, CI_ROW_KEYS), _row(candidate.ci_pending, CI_PENDING_KEYS)
     if type(ci) is not str or not _CI_RE.fullmatch(ci):  # before it becomes part of a file name
         raise _Stop("ci name malformed")
     facts = _key2(inbox, sha)
-    if facts["sha"] != sha or facts["main"] != candidate.main:
+    if facts["sha"] != sha or facts["main"] != main:
         raise _Stop("key 2 is for another commit or main")
     author = facts["author_lane"]
     if type(author) is not str or not _LANE_RE.fullmatch(author):
@@ -186,25 +207,33 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
     if at > clock:
         raise _Stop("key 1 at= is in the future")
     committed = facts["commit_time"]
-    if type(committed) is not int or committed < 0:
+    if type(committed) is not int or not 0 <= committed <= 999_999_999_999:  # the gate reads twelve digits
         raise _Stop("commit time unreadable")
     if at < committed:
         raise _Stop("key 1 is stale: written before the commit")
     # key 2: the deterministic checks on the exact commit
-    main = candidate.main
     if type(main) is not str or not _SHA_RE.fullmatch(main):
         raise _Stop("main sha malformed")
     if main == sha:
         raise _Stop("candidate is already remote main")
     if facts["fast_forward"] is not True:
         raise _Stop("not a fast-forward of remote main")
-    if type(row) is not dict or cast(dict[str, Any], row).keys() != CI_ROW_KEYS:
+    if result is None:
         raise _Stop("CI row malformed")
-    result = cast(dict[str, Any], row)
     if result["event"] != "ci_result" or result["sha"] != sha:
         raise _Stop("CI row is not a result for this sha")
     if type(result["result"]) is not str or result["result"] != "success":
         raise _Stop("CI is not success for this sha")
+    if pending is None:
+        raise _Stop("CI pending row malformed")
+    if pending["event"] != "ci_pending" or pending["sha"] != sha \
+            or type(result["lane"]) is not str or pending["lane"] != result["lane"]:
+        raise _Stop("CI pending row is not the one this result answers")
+    if type(pending["branch"]) is not str or pending["branch"] != "ci/" + ci:
+        raise _Stop("CI ran on another branch than key 1 approves")
+    for raw in (candidate.diff, candidate.tree):  # the gate decodes both this way and blocks U+FFFD
+        if isinstance(raw, bytes) and "\ufffd" in raw.decode("utf-8", "replace"):
+            raise _Stop("path check: a path is not valid UTF-8 or holds U+FFFD")
     paths = n6_pushpaths.decide(candidate.diff, candidate.tree, NEVER, MANUAL_KEY)
     if paths.verdict == n6_pushpaths.NEEDS_MANUAL_KEY:
         if not h["manual"]:
@@ -215,16 +244,28 @@ def _judge(inbox: Path, candidate: Candidate, sha: str, now: Callable[[], object
         raise _Stop("not exactly one " + SCHEMA_LINE + " line in jarvis/memory.py")
 
 
-def _publish(receipts: Path, sha: str, status: str) -> None:
-    """Write the receipt whole or not at all; a hard link never replaces an existing name."""
-    tmp = receipts / f".{sha}.{secrets.token_hex(8)}.tmp"
+def _publish(root: Path, receipts: Path, sha: str, status: str) -> None:
+    """Write the receipt whole or not at all, under a name that is never replaced, then read it back."""
+    if os.name != "nt":  # elsewhere a rename replaces the file that is there
+        raise _Stop("receipts need the Windows rename, which never replaces a file")
+    _check_folder(root, receipts)  # again: the judging, and the caller's now(), ran since the first check
+    final, tmp = receipts / f"{sha}.json", receipts / f".{sha}.{secrets.token_hex(8)}.tmp"
+    text = json.dumps({"sha": sha, "status": status})
+    f = open(tmp, "xb")  # before the try: a file that already had this name is not ours to remove
     try:
-        with open(tmp, "xb") as f:
-            f.write(json.dumps({"sha": sha, "status": status}).encode("ascii"))
+        with f:
+            f.write(text.encode("ascii"))
             f.flush()
             os.fsync(f.fileno())
-        os.link(tmp, receipts / f"{sha}.json")
-    except FileExistsError as exc:
-        raise _Stop("receipt already exists for this sha") from exc
-    finally:
-        tmp.unlink(missing_ok=True)  # the reader refuses a receipt that still has a second link
+        try:
+            os.rename(tmp, final)  # one step, so no crash or failed cleanup leaves a half-published receipt
+        except FileExistsError as exc:
+            raise _Stop("receipt already exists for this sha") from exc
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:  # a leftover temp name is never read; the first error is the reason
+            pass
+        raise
+    if _read(final, "receipt") != text:  # the closed temp file could be changed before the rename
+        raise _Stop("receipt was changed while it was published")
