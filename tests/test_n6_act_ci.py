@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,7 @@ from jarvis.n6_ci_watch import VERDICTS, CiVerdict
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = "a" * 40
+SHA2 = "b" * 40
 ID = "tests.test_alpha.AlphaTests.test_one"
 CAND = {"event": "int_candidate", "int": "INT94", "sha": SHA}
 REC = {"event": "fix_proposed", "int": "INT94", "sha": SHA, "failing": [ID], "chain": 1}
@@ -28,30 +32,63 @@ def decided(state: str = "red", *rows: dict[str, object]) -> n6_cifix.Result:
 
 
 def proposed(**over: object) -> n6_cifix.Result:
-    good = decided()
-    return good._replace(proposal={**(good.proposal or {}), **over})
+    """A decision whose record matches its (changed) proposal, so only the proposal can be wrong."""
+    proposal: dict[str, Any] = {**(decided().proposal or {}), **over}
+    record = {"event": "fix_proposed", **{k: proposal[k] for k in ("int", "sha", "failing", "chain")}}
+    return decided()._replace(proposal=proposal, record=record)
 
 
-class BrokenStore:
-    """Set-like store whose read or write fails."""
+class Claims:
+    """In-memory claim store with the contract's one-step claim."""
 
-    def __init__(self, broken: str) -> None:
-        self.broken = broken
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.held: set[str] = set()
+        self.released: list[str] = []
 
-    def __contains__(self, sha: object) -> bool:
-        if self.broken == "read":
-            raise OSError("store")
-        return False
+    def claim(self, sha: str) -> object:
+        with self.lock:
+            if sha in self.held:
+                return False
+            self.held.add(sha)
+            return True
 
-    def add(self, sha: str) -> None:
+    def release(self, sha: str) -> None:
+        with self.lock:
+            self.released.append(sha)
+            self.held.remove(sha)
+
+
+class BadClaim(Claims):
+    """Takes the sha, then raises or gives an unclear answer."""
+
+    def __init__(self, answer: object) -> None:
+        super().__init__()
+        self.answer = answer
+
+    def claim(self, sha: str) -> object:
+        self.held.add(sha)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+class BadRelease(Claims):
+    def release(self, sha: str) -> None:
         raise OSError("store")
+
+
+def own_sources(root: Path) -> list[Path]:
+    """The .py files of jarvis/ and scripts/, without any reached through a link or junction."""
+    root = root.resolve()
+    return [p for top in ("jarvis", "scripts") for p in (root / top).rglob("*.py") if p.resolve() == p]
 
 
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
         self.asked: list[str] = []
         self.queued: list[dict[str, Any]] = []
-        self.seen: Any = set()
+        self.seen: Any = Claims()
         self.answer: object = True
 
     def yes(self, group: str) -> object:
@@ -67,7 +104,7 @@ class _Base(unittest.TestCase):
 
     def none_queued(self, got: Act, outcome: str, reason: str, sha: str = "") -> None:
         self.assertEqual(got, Act(outcome, reason, sha))
-        self.assertEqual((self.queued, self.seen), ([], set()))
+        self.assertEqual((self.queued, self.seen.held), ([], set()))
 
 
 class NegativeTests(_Base):
@@ -88,8 +125,44 @@ class NegativeTests(_Base):
 
     def test_neg_second_fix_for_same_sha_refused(self) -> None:
         self.assertEqual(self.go(decided()).outcome, "queued")
-        self.assertEqual(self.go(decided()), Act("refused", "already_queued", SHA))
-        self.assertEqual(len(self.queued), 1)
+        self.assertEqual(self.go(decided()), Act("refused", "already_claimed", SHA))
+        self.assertEqual(self.go(proposed(sha=SHA2)), Act("queued", "queued", SHA2))
+        for sha in (SHA, SHA2):
+            self.assertEqual(self.go(proposed(sha=sha)), Act("refused", "already_claimed", sha))
+        self.assertEqual([p["sha"] for p in self.queued], [SHA, SHA2])
+        self.assertEqual((self.seen.held, self.seen.released), ({SHA, SHA2}, []))
+
+    def test_neg_reentry_between_claim_and_queue_gets_no_second_lane(self) -> None:
+        inner: list[Act] = []
+
+        def queue(proposal: dict[str, Any]) -> object:
+            self.queued.append(proposal)
+            inner.append(act(decided(), self.yes, self.queue, self.seen))
+            return True
+
+        self.assertEqual(act(decided(), self.yes, queue, self.seen), Act("queued", "queued", SHA))
+        self.assertEqual((inner, len(self.queued)), ([Act("refused", "already_claimed", SHA)], 1))
+
+    def test_neg_parallel_callers_get_one_lane(self) -> None:
+        inside, leave = threading.Event(), threading.Event()
+        first: list[Act] = []
+
+        def slow(proposal: dict[str, Any]) -> object:
+            self.queued.append(proposal)
+            inside.set()
+            leave.wait(60)  # a hang guard, not a measure
+            return True
+
+        worker = threading.Thread(
+            target=lambda: first.append(act(decided(), self.yes, slow, self.seen)), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(inside.wait(60))
+            self.assertEqual(self.go(decided()), Act("refused", "already_claimed", SHA))
+        finally:
+            leave.set()
+            worker.join(60)
+        self.assertEqual((first, len(self.queued)), ([Act("queued", "queued", SHA)], 1))
 
     def test_neg_unknown_ci_does_nothing(self) -> None:
         for state in ("unknown", "RED", ""):
@@ -98,18 +171,47 @@ class NegativeTests(_Base):
         self.none_queued(self.go(decided("unknown")), "nothing", "not_proposed")
 
     def test_neg_queue_failure_is_not_marked_seen(self) -> None:
-        def broken(_proposal: object) -> bool:
-            raise OSError("queue")
-
-        self.none_queued(act(decided(), self.yes, broken, self.seen),
-                         "refused", "queue_failed", SHA)
-        for answer in (False, None, 1, "queued"):
-            with self.subTest(answer=answer):
-                self.answer = answer
-                self.assertEqual(self.go(decided()), Act("refused", "queue_failed", SHA))
-                self.assertEqual(self.seen, set())
+        self.answer = False
+        for _ in range(2):  # an exact False gives the claim back every time
+            self.assertEqual(self.go(decided()), Act("refused", "queue_failed", SHA))
+            self.assertEqual(self.seen.held, set())
+        self.assertEqual(self.seen.released, [SHA, SHA])
         self.answer = True  # a later tick may retry
         self.assertEqual(self.go(decided()), Act("queued", "queued", SHA))
+        self.assertEqual(self.seen.held, {SHA})
+
+    def test_neg_unclear_queue_answer_keeps_the_claim(self) -> None:
+        for answer in (OSError("after the lane was written"), None, 0, 1, "", "INT94F1"):
+            with self.subTest(answer=repr(answer)):
+                self.seen, lanes = Claims(), []
+
+                def queue(proposal: dict[str, Any], a: object = answer, to: list[Any] = lanes) -> object:
+                    to.append(proposal)
+                    if isinstance(a, Exception):
+                        raise a
+                    return a
+
+                self.assertEqual(act(decided(), self.yes, queue, self.seen),
+                                 Act("refused", "queue_unknown", SHA))
+                self.assertEqual((self.seen.held, self.seen.released), ({SHA}, []))
+                self.assertEqual(act(decided(), self.yes, queue, self.seen),
+                                 Act("refused", "already_claimed", SHA))
+                self.assertEqual(len(lanes), 1)
+
+    def test_neg_release_failure_is_reported_and_stays_claimed(self) -> None:
+        self.seen, self.answer = BadRelease(), False
+        self.assertEqual(self.go(decided()), Act("refused", "release_failed", SHA))
+        self.assertEqual(self.go(decided()), Act("refused", "already_claimed", SHA))
+        self.assertEqual(len(self.queued), 1)
+
+    def test_neg_release_is_for_the_claimed_sha_only(self) -> None:
+        def swap(proposal: dict[str, Any]) -> object:
+            proposal["sha"] = SHA2
+            return False
+
+        self.seen.held.add(SHA2)
+        self.assertEqual(act(decided(), self.yes, swap, self.seen), Act("refused", "queue_failed", SHA))
+        self.assertEqual((self.seen.held, self.seen.released), ({SHA2}, [SHA]))
 
     def test_neg_green_and_pending_do_nothing(self) -> None:
         cases = {"green": "ci_green", "pending": "ci_pending", "rerun-pending": "ci_pending",
@@ -146,10 +248,18 @@ class NegativeTests(_Base):
             "none": decided()._replace(proposal=None),
             "extra_key": proposed(key1="yes"),
             "int_type": proposed(int=94), "int_form": proposed(int="../INT94"),
+            "int_other": proposed(int="OTHER"), "int_look_alike": proposed(int="\u0131NT94"),
+            "int_long": proposed(int="INT" + "9" * 61),
             "sha_type": proposed(sha=None), "sha_form": proposed(sha="A" * 40),
-            "failing_type": proposed(failing=(ID,)), "failing_empty": proposed(failing=[]),
-            "failing_many": proposed(failing=[ID] * (n6_act_ci.MAX_IDS + 1)),
-            "id_type": proposed(failing=[ID, 1]), "id_form": proposed(failing=[ID, "a; b"]),
+            "sha_short": proposed(sha="abc"), "sha_tail": proposed(sha="a" * 40 + "\n"),
+            "failing_type": proposed(failing=(ID,)), "failing_none": proposed(failing=None),
+            "failing_empty": proposed(failing=[]),
+            "failing_many": proposed(failing=[f"{ID}_{i:03}" for i in range(n6_act_ci.MAX_IDS + 1)]),
+            "id_type": proposed(failing=[ID, 1]), "id_form": proposed(failing=["a; b", ID]),
+            "id_tail": proposed(failing=[ID + "; x"]),
+            "id_db": proposed(failing=["tests.test_alpha.AlphaTests.Db"]),
+            "id_protected_tail": proposed(failing=["tests.test_alpha.Db"]),
+            "id_twice": proposed(failing=[ID, ID]), "id_order": proposed(failing=[ID + "b", ID + "a"]),
             "chain_type": proposed(chain=True), "chain_two": proposed(chain=2),
             "note": proposed(note="key1"),
         }
@@ -157,15 +267,34 @@ class NegativeTests(_Base):
             with self.subTest(case=name):
                 self.none_queued(self.go(decision), "refused", "bad_proposal")
 
+    def test_neg_record_of_another_proposal_refused(self) -> None:
+        for name, record in {
+            "event": {**REC, "event": "fix_lane"}, "int": {**REC, "int": "INT95"},
+            "sha": {**REC, "sha": SHA2}, "failing": {**REC, "failing": [ID + "b"]},
+            "chain": {**REC, "chain": 2}, "chain_type": {**REC, "chain": True},
+            "extra": {**REC, "note": "x"}, "missing": {k: v for k, v in REC.items() if k != "sha"},
+            "empty": {}, "type": [REC], "false": False,
+        }.items():
+            with self.subTest(case=name):
+                self.none_queued(self.go(decided()._replace(record=record)),  # type: ignore[arg-type]
+                                 "refused", "bad_record")
+
     def test_neg_unreadable_seen_store_is_not_unseen(self) -> None:
-        for store in (BrokenStore("read"), None):
-            with self.subTest(store=type(store).__name__):
-                self.seen = store
-                self.assertEqual(self.go(decided()), Act("refused", "seen_unreadable", SHA))
-                self.assertEqual(self.queued, [])
+        for answer in (OSError("store"), None, 1, 0, "yes"):
+            with self.subTest(answer=repr(answer)):
+                self.seen = BadClaim(answer)
+                self.assertEqual(self.go(decided()), Act("refused", "claim_failed", SHA))
+                # not released: the claim may be another caller's
+                self.assertEqual((self.queued, self.seen.released), ([], []))
 
     def test_neg_store_that_cannot_mark_refused_before_queueing(self) -> None:
-        for store in (frozenset(), [], {}):
+        class ClaimOnly:
+            claim = Claims().claim
+
+        class ReleaseOnly:
+            release = Claims().release
+
+        for store in (None, set(), frozenset(), [], {}, ClaimOnly(), ReleaseOnly()):
             with self.subTest(store=type(store).__name__):
                 self.seen = store
                 self.assertEqual(self.go(decided()), Act("refused", "seen_not_writable", SHA))
@@ -178,18 +307,28 @@ class AcceptanceTests(_Base):
         self.assertEqual(self.go(decision), Act("queued", "queued", SHA))
         self.assertEqual(self.queued, [{"int": "INT94", "sha": SHA, "failing": [ID], "chain": 1,
                                         "note": "no key1, cannot start a chain"}])
-        self.assertEqual((self.seen, self.asked), ({SHA}, ["R17R18"]))
+        self.assertEqual((self.seen.held, self.asked), ({SHA}, ["R17R18"]))
         self.queued[0]["failing"].append("x")  # the queue gets its own copy
         self.assertEqual(decision, decided())
 
     def test_largest_decision_is_accepted(self) -> None:
-        full = [f"{ID}_{i}" for i in range(n6_cifix.MAX_IDS)]
+        full = [f"{ID}_{i:03}" for i in range(n6_cifix.MAX_IDS)]
         self.assertEqual(self.go(proposed(failing=full)).outcome, "queued")
 
-    def test_queued_but_not_remembered_is_reported(self) -> None:
-        self.seen = BrokenStore("write")
-        self.assertEqual(self.go(decided()), Act("queued", "queued_not_remembered", SHA))
-        self.assertEqual(len(self.queued), 1)
+    def test_restart_without_a_record_queues(self) -> None:
+        decision = decided("red", REC)  # the row is already in the ledger
+        self.assertIsNone(decision.record)
+        self.assertEqual(self.go(decision), Act("queued", "queued", SHA))
+
+    def test_forms_match_the_decision_module(self) -> None:
+        self.assertEqual((n6_act_ci._TEST_ID.pattern, n6_act_ci._PROTECTED_TAIL),
+                         (n6_cifix._TEST_ID.pattern, n6_cifix._PROTECTED_TAIL))
+        for name in ("INT94", "int94", "Int_a-b", "INT" + "9" * 60, "INT", "OTHER", "INT94 ", "INT94.", "INT94\n",
+                     "INT.4", "\u0131NT94", "\u0130NT94", "INT\u0661", "INT\u212a", ""):
+            with self.subTest(name=ascii(name)):
+                self.assertEqual(n6_act_ci._INT.fullmatch(name) is not None,
+                                 # a proposal carries the name already stripped
+                                 n6_cifix.int_key(name) is not None and name == name.strip().rstrip(" ."))
 
     def test_limits_match_the_decision_module(self) -> None:
         self.assertEqual((n6_act_ci.MAX_IDS, n6_act_ci.CHAIN, n6_act_ci.NOTE),
@@ -198,11 +337,30 @@ class AcceptanceTests(_Base):
 
 class NotWiredTests(unittest.TestCase):
     def test_nothing_in_the_app_or_scripts_names_the_module(self) -> None:
-        own = Path(n6_act_ci.__file__).resolve()
-        hits = [str(p.relative_to(ROOT)) for top in ("jarvis", "scripts")
-                for p in (ROOT / top).rglob("*.py")
-                if p.resolve() != own and "n6_act_ci" in p.read_text(encoding="utf-8", errors="replace")]
+        own, files = Path(n6_act_ci.__file__).resolve(), own_sources(ROOT)
+        self.assertIn(own, files)
+        self.assertTrue(any(p.parent.name == "scripts" for p in files))
+        hits = [str(p.relative_to(ROOT)) for p in files
+                if p != own and "n6_act_ci" in p.read_text(encoding="utf-8", errors="replace")]
         self.assertEqual(hits, [])
+
+    def test_scan_skips_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("jarvis", "scripts", "outside"):
+                (root / name).mkdir()
+                (root / name / "m.py").write_text("", encoding="utf-8")
+            target, link = str(root / "outside"), str(root / "scripts" / "linked")
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(target, link)
+            else:
+                os.symlink(target, link, target_is_directory=True)
+            try:
+                self.assertTrue(Path(link, "m.py").is_file())
+                self.assertEqual(own_sources(root), [root / "jarvis" / "m.py", root / "scripts" / "m.py"])
+            finally:
+                (os.rmdir if os.name == "nt" else os.unlink)(link)
 
     def test_module_imports_only_these(self) -> None:
         source = Path(n6_act_ci.__file__).read_text(encoding="utf-8")
