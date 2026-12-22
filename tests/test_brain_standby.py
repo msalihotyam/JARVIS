@@ -18,6 +18,7 @@ from tests.test_face_net_server import TAIL, FakeConn, req
 ZERO = Counters(0, 0.0, 0, 0)
 NO_SWITCH = ("dora", "security_stop", "cancelled", "busy", "unknown_outcome", "bad_packet", "oversized", "metered_env",
              "bad_limit")
+EXIT, FRESH = (1, b"", None, False), ("brain", ports.TOOLS)
 
 
 def failure(code):
@@ -65,6 +66,13 @@ class SwitchTests(unittest.TestCase):
         second = both.ask("two")
         self.assertEqual(second.text, "from-primary")
         self.assertEqual((len(primary.asks), len(standby.asks)), (2, 1))  # primary first again; standby not asked
+
+    def test_the_entry_reaches_both_real_ports(self):
+        primary, standby, seen = ports.make(EXIT)[0], ports.make(ports.ok())[0], []
+        for one in (primary, standby):
+            one._argv_for = lambda sid, tools, entry="", build=one._argv_for: seen.append(entry) or build(sid, tools)
+        self.assertEqual(type(BrainStandby(primary, standby).ask("one", entry="e1")), Reply)
+        self.assertEqual(seen, ["e1", "e1"])
 
     def test_every_switch_code_switches(self):
         for code in sorted(SWITCH_ON):
@@ -262,44 +270,101 @@ class DropTests(unittest.TestCase):
         self.assertEqual(runner.calls[1][0], ("brain", ports.TOOLS))
         self.assertFalse(both._lock.locked())
 
-    def test_race_a_turn_that_ends_inside_the_drop_calls_is_dropped_too(self):
-        exit_ = (1, b"", None, False)
-        inside, ended = threading.Event(), threading.Event()  # the timeouts only bound a hang
+    def test_race_a_drop_around_the_turn_lock_drops_the_standby_session_of_that_turn(self):
+        for after in (False, True):
+            with self.subTest(after_acquire=after):
+                primary, _, _ = ports.make(EXIT, EXIT)
+                standby, runner, _ = ports.make(ports.ok(b"old", session="s-1"), ports.ok())
+                both = BrainStandby(primary, standby)
+                dropper = ports.Dropper(both)
+                both._lock = ports.Gate(both._lock, dropper.run, after)
+                self.assertEqual(both.ask("old topic").text, "old")
+                self.assertTrue(dropper.ok())
+                both.ask("new topic")
+                self.assertEqual(runner.calls[1][0], FRESH)
 
-        def fail_during_drop():
-            dropper.start()
-            inside.wait(30)
-            return exit_
+    def test_race_a_turn_that_starts_while_the_drop_runs_resumes_nothing_old(self):
+        begun, running, done = (threading.Event() for _ in range(3))  # the timeouts only bound a hang
+        waits = []
 
-        primary, _, _ = ports.make(fail_during_drop, exit_)
-        standby, runner, _ = ports.make(ports.ok(b"old", session="s-1"), ports.ok())
-        real = standby.drop_session
+        def fail():
+            running.set()
+            waits.append(done.wait(30))
+            return EXIT
 
-        def slow():
-            real()
-            if not inside.is_set():  # only the dropper's own call: both ports are dropped, the turn still runs
-                inside.set()
-                ended.wait(30)
-            return True
-
-        standby.drop_session = slow
+        primary, runner, _ = ports.make(ports.ok(session="p-1"), fail, EXIT, EXIT)
+        standby, _, _ = ports.make(ports.ok(session="s-1"), ports.ok())
         both = BrainStandby(primary, standby)
-        dropper = threading.Thread(target=both.drop_session, daemon=True)
         both.ask("old topic")
-        ended.set()
-        dropper.join(30)
-        both.ask("new topic")
-        self.assertEqual(runner.calls[1][0], ("brain", ports.TOOLS))
+        real = primary.drop_session
 
-    def test_a_port_that_cannot_drop_is_false_and_never_keeps_the_other(self):
-        for bad_first in (True, False):
-            for bad in (lambda: 1 / 0, lambda: None):
-                with self.subTest(bad_first=bad_first):
-                    hit, broken, good = [], FakePort(), FakePort()
-                    broken.drop_session, good.drop_session = bad, lambda: hit.append(1) or True
-                    both = BrainStandby(*((broken, good) if bad_first else (good, broken)))
-                    self.assertIs(both.drop_session(), False)
-                    self.assertEqual(hit, [1])
+        def slow():  # only a drop that is more than one step comes here: its first step is done, the turn starts
+            begun.set()
+            waits.append(running.wait(30))
+            return real()
+        primary.drop_session = slow
+
+        def drop():
+            both.drop_session()
+            begun.set()
+            done.set()
+        dropper = threading.Thread(target=drop, daemon=True)
+        dropper.start()
+        waits.append(begun.wait(30))
+        both.ask("new topic")
+        dropper.join(30)
+        self.assertEqual((set(waits), dropper.is_alive()), ({True}, False))
+        self.assertEqual(runner.calls[1][0], FRESH)
+
+    def test_race_a_drop_while_the_primary_runs_and_the_standby_is_asked_afterwards(self):
+        primary, _, _ = ports.make(EXIT, lambda: dropper.run() or EXIT, EXIT, EXIT)
+        standby, runner, _ = ports.make(*(ports.ok(session=f"s-{n}") for n in range(4)))
+        both = BrainStandby(primary, standby)
+        dropper = ports.Dropper(both)
+        for packet in ("old", "old, dropped in the middle", "new", "same new"):
+            self.assertEqual(type(both.ask(packet)), Reply)
+        self.assertTrue(dropper.ok())
+        self.assertEqual([c[0] for c in runner.calls], [FRESH, FRESH, FRESH, ("brain", "--resume", "s-2", ports.TOOLS)])
+
+    def test_two_drops_in_one_turn_one_in_each_port(self):
+        primary, _, _ = ports.make(lambda: both.drop_session() and EXIT, EXIT, EXIT)
+        standby, runner, _ = ports.make(lambda: both.drop_session() and ports.ok(session="s-1"),
+                                        ports.ok(session="s-2"), ports.ok())
+        both = BrainStandby(primary, standby)
+        for packet in ("old topic", "new topic", "same new topic"):
+            both.ask(packet)
+        self.assertEqual([c[0] for c in runner.calls], [FRESH, FRESH, ("brain", "--resume", "s-2", ports.TOOLS)])
+
+    def test_race_a_late_turn_of_the_old_topic_keeps_the_newer_standby_session(self):
+        primary, _, _ = ports.make(EXIT, EXIT, EXIT)
+        standby, runner, _ = ports.make(ports.ok(session="s-2"), ports.ok(session="s-1"), ports.ok())
+        both = BrainStandby(primary, standby)
+        both._lock = ports.Gate(both._lock, lambda: both.drop_session() and both.ask("new topic"))
+        both.ask("old topic")
+        both.ask("same new topic")
+        self.assertEqual([c[0] for c in runner.calls], [FRESH, FRESH, ("brain", "--resume", "s-2", ports.TOOLS)])
+
+    def test_three_turns_with_no_drop_resume_their_ids_on_both_ports(self):
+        want = [FRESH] + [("brain", "--resume", f"x-{n}", ports.TOOLS) for n in range(2)]
+        for name, fails in (("primary", 0), ("standby", 3)):
+            with self.subTest(port=name):
+                answers = [ports.ok(session=f"x-{n}") for n in range(3)]
+                primary, first, _ = ports.make(*([EXIT] * fails or answers))
+                standby, second, _ = ports.make(*answers)
+                both = BrainStandby(primary, standby)
+                for packet in ("one", "two", "three"):
+                    self.assertEqual(type(both.ask(packet)), Reply)
+                self.assertEqual([c[0] for c in (second if fails else first).calls], want)
+
+    def test_a_foreign_port_makes_the_drop_false_and_never_keeps_the_other(self):
+        for real_first in (True, False):
+            with self.subTest(real_first=real_first):
+                real, runner, _ = ports.make(ports.ok(session="s-1"), ports.ok())
+                both = BrainStandby(*((real, FakePort()) if real_first else (FakePort(), real)))
+                real.ask("old topic")
+                self.assertIs(both.drop_session(), False)
+                real.ask("new topic")
+                self.assertEqual(runner.calls[1][0], FRESH)
 
 
 class SurfaceTests(unittest.TestCase):

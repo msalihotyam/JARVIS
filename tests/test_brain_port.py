@@ -1,6 +1,7 @@
 import ast
 import math
 import sys
+import threading
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -182,6 +183,44 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(runner.calls[1][0], ("brain", TOOLS), bad)
 
 
+class Gate:
+    """A turn lock that runs a step once around its first acquire: ask() has begun, the packet is not yet in work."""
+
+    def __init__(self, lock, step, after=False):
+        self.lock, self.step, self.after = lock, step, after
+
+    def acquire(self, blocking=True):
+        step, self.step = self.step, None
+        if step and not self.after:
+            step()
+        got = self.lock.acquire(blocking=blocking)
+        if step and self.after:
+            step()
+        return got
+
+    def release(self):
+        self.lock.release()
+
+    def locked(self):
+        return self.lock.locked()
+
+
+class Dropper:
+    """drop_session() on a second thread; run() returns when it is over, and ok() says that nothing timed out."""
+
+    def __init__(self, port):
+        self.done, self.waits = threading.Event(), []
+        self.thread = threading.Thread(target=lambda: port.drop_session() is True and self.done.set(), daemon=True)
+
+    def run(self):
+        self.thread.start()
+        self.waits.append(self.done.wait(30))  # the timeout only bounds a hang
+
+    def ok(self):
+        self.thread.join(30)
+        return self.waits == [True] and not self.thread.is_alive()
+
+
 class DropTests(unittest.TestCase):
     """BRAINTOPIC1: after drop_session() no ask resumes a session from before the drop."""
 
@@ -237,6 +276,61 @@ class DropTests(unittest.TestCase):
         reply = port.ask("c")
         self.assertEqual(runner.calls[2][0], ("brain", "--resume", "s-2", TOOLS))
         self.assertEqual(reply.counters.rotations, 0)
+
+    def test_race_a_drop_around_the_turn_lock_drops_the_session_of_that_turn(self):
+        for after in (False, True):
+            with self.subTest(after_acquire=after):
+                port, runner, _ = make(ok(b"old", session="s-1"), ok())
+                dropper = Dropper(port)
+                port._lock = Gate(port._lock, dropper.run, after)
+                self.assertEqual(port.ask("old topic").text, "old")
+                self.assertTrue(dropper.ok())
+                port.ask("new topic")
+                self.assertEqual(runner.calls[1][0], self.FRESH)
+
+    def test_race_a_late_turn_of_the_old_topic_keeps_the_newer_session(self):
+        for late in (ok(b"old", session="s-1"), (1, b"", None, False)):
+            with self.subTest(late=late):
+                port, runner, _ = make(ok(session="s-2"), late, ok())
+
+                def newer():
+                    port.drop_session()
+                    port.ask("new topic")
+                port._lock = Gate(port._lock, newer)
+                port.ask("old topic")
+                port.ask("same new topic")
+                self.assertEqual([c[0] for c in runner.calls],
+                                 [self.FRESH, self.FRESH, ("brain", "--resume", "s-2", TOOLS)])
+
+    def test_race_a_late_turn_of_the_old_topic_does_not_rotate_the_newer_session(self):
+        port, _, _ = make(ok(b"x" * 900, session="s-2"), ok(session="s-1"), ok(), context_limit=1000)
+
+        def newer():
+            port.drop_session()
+            port.ask("new topic")
+        port._lock = Gate(port._lock, newer)
+        self.assertEqual(port.ask("old topic").counters.rotations, 0)
+        self.assertEqual(port.ask("same new topic").counters.rotations, 1)  # the turn the rule is for
+
+    def test_two_drops_in_one_turn_and_then_the_new_topic_resumes(self):
+        port, runner, _ = make(lambda: port.drop_session() and port.drop_session() and ok(session="s-1"),
+                               ok(session="s-2"), ok())
+        for packet in ("old topic", "new topic", "same new topic"):
+            port.ask(packet)
+        self.assertEqual([c[0] for c in runner.calls], [self.FRESH, self.FRESH, ("brain", "--resume", "s-2", TOOLS)])
+
+    def test_a_shared_topic_starts_with_no_session_and_drops_every_port(self):
+        port, runner, _ = make(ok(session="s-1"), ok(session="s-2"), ok(session="s-3"), ok())
+        port.drop_session()
+        port.ask("own topic")  # kept with number 1 of the port's own counter, newer than the shared 0
+        shared = brain_port.Topic()
+        port.share_topic(shared)
+        port.ask("a")
+        port.ask("b")
+        shared.drop()
+        port.ask("c")
+        self.assertEqual([c[0] for c in runner.calls],
+                         [self.FRESH, self.FRESH, ("brain", "--resume", "s-2", TOOLS), self.FRESH])
 
 
 class OutputTests(unittest.TestCase):

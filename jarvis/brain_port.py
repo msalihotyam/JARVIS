@@ -214,6 +214,18 @@ def _tripped(stop, text, cli):
         return True
 
 
+class Topic:
+    """BRAINTOPIC1: the number of the current topic. One port has its own; BrainStandby shares one with its ports."""
+
+    def __init__(self):
+        self.now = 0
+        self._lock = threading.Lock()
+
+    def drop(self):
+        with self._lock:  # two drops at once must count as two: a turn may start between them
+            self.now += 1
+
+
 class BrainPort:
     def __init__(self, runner, argv_for, tool_server, env, clock, limit_seconds, context_limit, *, stop=None):
         self._runner = runner
@@ -229,7 +241,7 @@ class BrainPort:
         self._lock = threading.Lock()
         self._session = None
         self._used = 0  # characters sent and received in the current session
-        self._topic = self._kept = object()  # current topic, and the topic the stored session belongs to
+        self._topic, self._kept = Topic(), 0  # _kept: the topic number of the turn that stored the session
         self._turns = self._rotations = self._failures = 0
         self._seconds = 0.0
         self._deny = _UNLOADED  # loaded on the first gated ask, under the ask lock
@@ -241,11 +253,15 @@ class BrainPort:
 
     def ask(self, packet, entry=""):
         """entry: the turn's view entry id, handed to argv_for for the same call; never in stdin or argv."""
+        return self.ask_in(self._topic.now, packet, entry)  # read once, before the lock
+
+    def ask_in(self, topic, packet, entry=""):
+        """ask() for a turn that began in topic number `topic`; BrainStandby hands its own number to both ports."""
         if not self._lock.acquire(blocking=False):
             return Failure("busy", FAILURES["busy"], self.counters())
         try:
             try:
-                return self._ask(packet, entry)
+                return self._ask(packet, entry, topic)
             except _Bad as bad:
                 code = _failure_code(bad)
             except Exception:  # noqa: BLE001 - nothing may escape ask()
@@ -259,10 +275,13 @@ class BrainPort:
     def drop_session(self):
         """BRAINTOPIC1: the next ask starts a fresh session; always True. Safe from any thread, never waits for a turn.
 
-        A turn already running finishes, but its session is not resumed: only the turn thread writes the session,
-        so this one assignment cannot be undone by it."""
-        self._topic = object()
+        A turn that began before finishes, but its session is not resumed: it is stored with that turn's number."""
+        self._topic.drop()
         return True
+
+    def share_topic(self, topic):
+        """Use this Topic from now on, with no session kept; only for a port that has no turn running."""
+        self._topic, self._session, self._used, self._kept = topic, None, 0, 0
 
     def screen(self, text):
         """N5DORAGATE1FIX: True only when the Dora screen passes text (always while DORA_GATE is off); never raises.
@@ -280,8 +299,7 @@ class BrainPort:
         except Exception:  # noqa: BLE001 - _Bad("dora"), an unencodable text or any failure: fail closed
             return False
 
-    def _ask(self, packet, entry):
-        topic = self._topic  # first: a drop at any later point of this turn also drops this turn's session
+    def _ask(self, packet, entry, topic):
         if type(packet) is not str or not packet.strip():
             raise _Bad("bad_packet")
         try:
@@ -297,9 +315,10 @@ class BrainPort:
         # Finite, above zero, not bool; "not 0 < x" refuses NaN; an int past float range is refused too.
         if type(limit) not in (int, float) or not 0 < limit <= sys.float_info.max:
             raise _Bad("bad_limit")
-        if self._kept is not topic:  # dropped since it was stored; before the rotation rule, so not a rotation
+        late = self._kept > topic  # a newer topic has a session here: this turn neither resumes nor replaces it
+        if not late and not self._kept == topic == self._topic.now:  # dropped; before the rotation rule, no rotation
             self._session, self._used = None, 0
-        if self._session is not None:
+        if not late and self._session is not None:
             verdict = talk_rotate.decide(self._used, self._context_limit)
             # A refusal from the rotation rule rotates too: fail closed.
             if type(verdict) is not talk_rotate.Decision or verdict.verdict == talk_rotate.ROTATE:
@@ -307,9 +326,9 @@ class BrainPort:
                 self._rotations += 1
         start = self._clock()
         deadline = start + limit
-        resumed, used = self._session, self._used
-        # Any failed turn leaves no session behind, so the next ask starts fresh.
-        self._session, self._used = None, 0
+        resumed, used = None, 0
+        if not late:  # any failed turn leaves no session behind, so the next ask starts fresh
+            resumed, used, self._session, self._used = self._session, self._used, None, 0
         try:
             result = self._once(stdin, resumed, deadline, limit, entry)
             if result is None and resumed is not None:
@@ -322,7 +341,7 @@ class BrainPort:
             self._turns += 1
             self._seconds += max(0.0, self._clock() - start)
         text, needs_you, session_id, cli, outputs = result
-        if type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
+        if not late and type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
             self._session, self._used, self._kept = session_id, used + len(packet) + len(text), topic
         return Reply(text, needs_you, self.counters(), cli, outputs)
