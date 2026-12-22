@@ -1,0 +1,14 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_n6_group_drill.CommandLineTests": 0.2,
+  "tests.test_n6_group_drill.DoubtfulInboxTests": 1.6,
+  "tests.test_n6_group_drill.FolderAndReceiptTests": 0.5,
+  "tests.test_n6_group_drill.InboxTests": 0.6,
+  "tests.test_n6_group_drill.LockTests": 0.1,
+  "tests.test_n6_group_drill.NamedTests": 4.9,
+  "tests.test_n6_group_drill.PortsAndReaderTests": 0.6,
+  "tests.test_n6_group_drill.RetractionTests": 0.4,
+  "tests.test_n6_group_drill.ReviewFindingTests": 1.4
+ }
+}
