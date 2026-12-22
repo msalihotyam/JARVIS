@@ -2,8 +2,9 @@
 
 import dataclasses
 import json
+import sqlite3
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from jarvis.contracts import WorkApproval
@@ -11,7 +12,7 @@ from jarvis.core import _BINDING_KEYS, AgentCore, ResumeRefused
 from jarvis.memory import SQLiteMemoryStore
 from jarvis.registry import ToolRegistry
 from jarvis.work_controls import Budget, Usage
-from jarvis.work_ledger import EventKind, RunSize, RunState, WorkLedgerError, advance_run
+from jarvis.work_ledger import EventKind, RunSize, RunState, WorkLedgerError, WorkRun, advance_run
 from jarvis.work_plan import Plan, PlanSlice
 from tests import test_work_planner as planner_tests
 from tests.test_work_resume import GRANTED, LEASE, T0, WorkResumeTests
@@ -335,6 +336,171 @@ class ChatApprovalTests(unittest.TestCase):
             at=T0 + timedelta(hours=1), expires_at=T0 + timedelta(hours=2),
         )
         self.assertIs(run.state, RunState.BUILDING)
+
+
+class LargeApprovalBriefTests(unittest.TestCase):
+    """AC7CORE1: a large approval binds the brief the planner recorded."""
+
+    setUp = planner_tests.PlannerTests.setUp
+    plan = planner_tests.PlannerTests.plan
+    say = planner_tests.PlannerTests.say
+    confirm = planner_tests.PlannerTests.confirm
+    last_payload = planner_tests.PlannerTests.last_payload
+    START, END = T0 + timedelta(hours=1), T0 + timedelta(hours=2)
+    NO_BRIEF = "the approval does not bind this brief"
+
+    def large(self):
+        """A run the real planner path left waiting; returns its binding too."""
+        text = json.dumps({**json.loads(self.plan()), "connector_classes": ["local"]})
+        run_id, _ = self.confirm(planner_tests.FakePlanner(text))
+        self.assertIs(self.memory.latest_work_run(run_id).state, RunState.AWAITING_APPROVAL)
+        bound = self.last_payload(run_id)
+        self.assertTrue(bound["brief_hash"])
+        return run_id, bound
+
+    def approve(self, run_id, bound):
+        return self.core.approve_project_plan(
+            run_id, bound["plan_hash"], approver="operator", boot_id="boot-1", at=self.START, expires_at=self.END)
+
+    def record(self, run_id, bound, **changes):
+        """An operator record as it was written before this slice."""
+        return {"run_id": run_id, "plan_hash": bound["plan_hash"], "approver": "operator",
+                "approved_at": int(self.START.timestamp()), "expires_at": int(self.END.timestamp()), **changes}
+
+    def log(self, run_id, **payload):
+        """Store-level rows, past the public API; the run waits again after them."""
+        run = self.memory.latest_work_run(run_id)
+        down = advance_run(run, RunState.INTERRUPTED, at=self.START)
+        self.memory.append_work_run(down, event_kind=EventKind.INTERRUPTED, event_payload=payload, prior=run)
+        self.core.advance_project_run(run_id, RunState.AWAITING_APPROVAL, boot_id="boot-1", at=self.START)
+
+    def assertRefused(self, run_id, reason):
+        self.assertEqual(self.core.project_approval_refusal(run_id, at=self.START), reason)
+        with self.assertRaisesRegex(WorkLedgerError, f"approval refused: {reason}"):
+            self.core.advance_project_run(run_id, RunState.BUILDING, boot_id="boot-1", at=self.START)
+        self.assertIs(self.memory.latest_work_run(run_id).state, RunState.AWAITING_APPROVAL)
+
+    def test_large_approval_without_brief_hash_is_refused(self):
+        run_id, bound = self.large()
+        self.log(run_id, approval=self.record(run_id, bound))
+        self.assertRefused(run_id, self.NO_BRIEF)
+        # The operator gives it again.
+        self.assertIs(self.approve(run_id, bound).state, RunState.BUILDING)
+        self.assertIsNone(self.core.project_approval_refusal(run_id, at=self.START))
+
+    def test_large_approval_for_another_brief_is_refused(self):
+        run_id, bound = self.large()
+        self.log(run_id, approval=self.record(run_id, bound, brief_hash="0" * 64))
+        self.assertRefused(run_id, self.NO_BRIEF)
+
+    def test_same_plan_bound_to_a_new_brief_needs_a_new_approval(self):
+        run_id, bound = self.large()
+        self.approve(run_id, bound)
+        run = self.memory.latest_work_run(run_id)
+        self.memory.append_work_run(
+            advance_run(run, RunState.INTERRUPTED, at=self.START), event_kind=EventKind.INTERRUPTED,
+            event_payload={**{key: bound[key] for key in ("plan", "plan_hash")}, "brief_hash": "0" * 64}, prior=run)
+        self.assertEqual(self.core.project_approval_refusal(run_id, at=self.START), self.NO_BRIEF)
+
+    def test_an_unusable_brief_never_matches_itself(self):
+        run_id, bound = self.large()
+        plan = {key: bound[key] for key in ("plan", "plan_hash")}
+        for brief in ("", None, 5, True, ["a"]):
+            with self.subTest(brief=brief):
+                self.log(run_id, **plan, brief_hash=brief, approval=self.record(run_id, bound, brief_hash=brief))
+                self.assertRefused(run_id, self.NO_BRIEF)
+                with self.assertRaisesRegex(WorkLedgerError, self.NO_BRIEF):
+                    self.approve(run_id, bound)
+
+    def test_a_brief_in_the_record_only_is_refused(self):
+        run_id, bound = self.large()
+        plan = {key: bound[key] for key in ("plan", "plan_hash")}
+        for brief in (bound["brief_hash"], None):
+            with self.subTest(brief=brief):
+                self.log(run_id, **plan, approval=self.record(run_id, bound, brief_hash=brief))
+                self.assertRefused(run_id, self.NO_BRIEF)
+
+    def test_an_approver_that_is_not_text_is_refused(self):
+        run_id, bound = self.large()
+        for approver in (["operator"], {"operator": 1}, None):
+            with self.subTest(approver=approver):
+                self.log(run_id, approval=self.record(
+                    run_id, bound, approver=approver, brief_hash=bound["brief_hash"]))
+                self.assertRefused(run_id, "approver not allowed")
+
+    READBACK = "the read-back does not bind this plan"
+
+    def test_a_readback_record_cannot_approve_a_large_run(self):
+        run_id, bound = self.large()
+        self.log(run_id, approval=self.record(run_id, bound, approver="readback", brief_hash=bound["brief_hash"]))
+        self.assertRefused(run_id, self.READBACK)
+
+    def test_a_readback_record_for_another_brief_is_refused(self):
+        small, _ = self.confirm(planner_tests.FakePlanner(self.plan()))
+        record = self.last_payload(small)["approval"]
+        at = datetime.fromtimestamp(record["approved_at"], timezone.utc)
+        self.assertIsNone(self.core.project_approval_refusal(small, at=at))
+        run = self.memory.latest_work_run(small)
+        self.memory.append_work_run(
+            advance_run(run, RunState.INTERRUPTED, at=at), event_kind=EventKind.INTERRUPTED,
+            event_payload={"approval": {**record, "brief_hash": "0" * 64}}, prior=run)
+        self.assertEqual(self.core.project_approval_refusal(small, at=at), self.READBACK)
+
+    def test_a_run_without_a_plan_binding_is_refused(self):
+        run = WorkRun(run_id="bare", state=RunState.AWAITING_APPROVAL, created_at=T0, updated_at=T0, size=RunSize.LARGE)
+        self.memory.append_work_run(run, event_kind=EventKind.RUN_STATE, event_payload={"boot_id": "boot-1"}, prior=None)
+        with self.assertRaisesRegex(WorkLedgerError, "approval refused: no plan"):
+            self.approve("bare", {"plan_hash": "0" * 64})
+        self.assertEqual(self.core.project_approval_refusal("bare", at=self.START), "no plan")
+
+    def test_public_check_reports_expiry(self):
+        run_id, bound = self.large()
+        self.assertEqual(self.core.project_approval_refusal(run_id, at=self.START), "no approval")
+        self.approve(run_id, bound)
+        lapsed = "the approval is expired or not yet valid"
+        second = timedelta(seconds=1)
+        for at, reason in ((self.START - second, lapsed), (self.START, None),
+                           (self.END - second, None), (self.END, lapsed)):
+            with self.subTest(at=at):
+                self.assertEqual(self.core.project_approval_refusal(run_id, at=at), reason)
+
+    def test_public_check_refuses_bad_input(self):
+        run_id, bound = self.large()
+        self.approve(run_id, bound)
+        for bad in (["r"], None, 5, b"r", "", "missing"):
+            with self.subTest(run_id=bad):
+                self.assertEqual(self.core.project_approval_refusal(bad, at=self.START), "unknown project run")
+        for bad in (None, 5, "2026-01-01", self.START.replace(tzinfo=None)):
+            with self.subTest(at=bad):
+                self.assertEqual(self.core.project_approval_refusal(run_id, at=bad),
+                                 "the check time is not an aware datetime")
+
+    def test_public_check_refuses_an_unreadable_record(self):
+        run_id, bound = self.large()
+        self.approve(run_id, bound)
+        unreadable = "the run record is unreadable"
+        self.assertEqual(self.core.project_approval_refusal("\ud800", at=self.START), unreadable)
+        for payload in ("{", "5", "null"):  # not JSON, then not an object
+            with self.subTest(payload=payload):
+                with sqlite3.connect(self.db) as connection:
+                    connection.execute("UPDATE work_event SET payload_json = ? WHERE run_id = ?", (payload, run_id))
+                connection.close()
+                self.assertEqual(self.core.project_approval_refusal(run_id, at=self.START), unreadable)
+
+    def test_public_check_writes_nothing(self):
+        run_id, bound = self.large()
+        self.approve(run_id, bound)
+        before = self.memory.latest_work_run(run_id), self.memory.work_events(run_id)
+        for at in (self.START, self.END):
+            self.core.project_approval_refusal(run_id, at=at)
+        self.assertEqual((self.memory.latest_work_run(run_id), self.memory.work_events(run_id)), before)
+
+    def test_large_approval_with_matching_brief_passes(self):
+        run_id, bound = self.large()
+        self.assertIs(self.approve(run_id, bound).state, RunState.BUILDING)
+        self.assertEqual(self.last_payload(run_id)["approval"],
+                         self.record(run_id, bound, brief_hash=bound["brief_hash"]))
+        self.assertIsNone(self.core.project_approval_refusal(run_id, at=self.START))
 
 
 if __name__ == "__main__":
