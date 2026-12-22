@@ -1,0 +1,9 @@
+{
+ "version": 1,
+ "classes": {
+  "tests.test_attn_plan.TestNeverDoes": 0.1,
+  "tests.test_attn_plan.TestLadder": 0.1,
+  "tests.test_attn_plan.TestRefusals": 0.1,
+  "tests.test_attn_plan.TestContract": 0.1
+ }
+}
