@@ -194,6 +194,15 @@ class ContractTests(unittest.TestCase):
             with self.subTest(sheet=sheet):
                 self.check({"sheets": [sheet]}, "sheet")
 
+    def test_xlsx_string_over_limit_in_utf16_refused(self):
+        wide = "\U0001F600"
+        # 32767 UTF-16 units is the Excel cell limit; one astral character counts two
+        for value in (wide * 16_384, wide * 16_383 + "ab", "\r\n" + wide * 16_384):
+            with self.subTest(units=len(value)):
+                self.check(book([[value]]), "cell")
+        with library(set()):
+            self.assertEqual(render_xlsx(book([[wide * 16_383 + "a"]])), MISSING)
+
     def test_header_must_be_bool(self):
         for header in (1, 0, "true", [], 1.0):
             with self.subTest(header=header):

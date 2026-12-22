@@ -11,6 +11,7 @@ import pathlib
 import random
 import sys
 import tempfile
+import tracemalloc
 import types
 import unittest
 import zipfile
@@ -100,6 +101,18 @@ class ContractTests(unittest.TestCase):
         self.check(doc(title=StrSub("x")), bad("title"))
         self.check(doc(title="x\n"), bad("title"))
         self.check(doc(title="\r x"), bad("title"))
+
+    def test_docx_long_list_copies_at_most_limit_plus_one(self):
+        huge = [para()] * 2_000_000
+        for value, field in (({"title": "x", "blocks": huge}, "blocks"), (doc(table(huge)), "rows"),
+                             (doc(table([huge])), "rows")):
+            tracemalloc.start()
+            try:
+                self.check(value, bad(field))
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 1_000_000, field)
 
     def test_raw_title_bounded_before_strip(self):
         self.check(doc(title=" " * 400 + "x" * 200 + " " * 400), MISSING)

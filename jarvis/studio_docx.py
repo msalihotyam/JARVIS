@@ -69,7 +69,7 @@ def _list(value, field, low, high):
     """A snapshot of an exact list of low..high items: a second thread cannot change what was checked."""
     if type(value) is not list:
         raise _Bad(field)  # not an exact list
-    value = value[:]
+    value = value[:high + 1]  # one past the limit is enough to refuse
     if not low <= len(value) <= high:
         raise _Bad(field)  # too few or too many items
     return value

@@ -16,6 +16,7 @@ from jarvis.studio_deps import Refused
 
 MAX_BYTES = 2 * 1024 * 1024  # K107 per-file cap
 MAX_TITLE = 200
+MAX_TITLE_RAW = 1_000  # bound on the unstripped title
 MAX_SUBTITLE = 300
 MAX_SLIDES = 100
 MAX_BULLETS = 12
@@ -36,6 +37,8 @@ TITLE_LAYOUT = 0  # Title Slide: title + subtitle
 BULLETS_LAYOUT = 1  # Title and Content
 TABLE_LAYOUT = 5  # Title Only
 EMU_PER_INCH = 914400
+TABLE_TOP = EMU_PER_INCH * 3 // 2
+ROW_HEIGHT = EMU_PER_INCH * 2 // 5
 
 # characters XML 1.0 cannot carry (tab, LF and CR stay allowed)
 _XML_INVALID = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ud800-\\udfff\\ufffe\\uffff]")
@@ -62,7 +65,8 @@ class _Budget:
         self.chars += len(value)
         if self.chars > MAX_TOTAL_CHARS:
             raise _Bad("too_much")
-        if _XML_INVALID.search(value):
+        # a CR reaches the slide XML as a literal _x000D_
+        if _XML_INVALID.search(value) or "\r" in value:
             raise _Bad(field)
         return value
 
@@ -72,7 +76,7 @@ def _title(deck, budget):
         raise _Bad("title")
     title = deck["title"]
     # control characters are checked before strip(), which would eat \x0b \x0c \x1c-\x1f at the ends
-    if type(title) is not str or "\n" in title or "\r" in title or _XML_INVALID.search(title):
+    if type(title) is not str or len(title) > MAX_TITLE_RAW or "\n" in title or "\r" in title or _XML_INVALID.search(title):
         raise _Bad("title")
     return budget.text(title.strip(), "title", 1, MAX_TITLE)
 
@@ -129,11 +133,21 @@ def _validate(deck):
     return title, subtitle, [_slide(slide, budget) for slide in slides]
 
 
-def _table(prs, slide, rows, header):
-    width = max(len(row) for row in rows)
+def _pages(prs, rows, header):
+    """Rows cut into one list per slide, the header row repeated on each.
+
+    shortcut: counts 0.4 inch per row; wrapped cell text can still grow a row, measure text if that bites.
+    """
+    fit = (prs.slide_height - TABLE_TOP - EMU_PER_INCH // 2) // ROW_HEIGHT
+    head = rows[:1] if header else []
+    body, step = rows[len(head):], fit - len(head)
+    return [head + body[i:i + step] for i in range(0, len(body) or 1, step)]
+
+
+def _table(prs, slide, rows, width, header):
     margin = EMU_PER_INCH // 2
     frame = slide.shapes.add_table(
-        len(rows), width, margin, 3 * margin, prs.slide_width - 2 * margin, len(rows) * EMU_PER_INCH * 2 // 5
+        len(rows), width, margin, TABLE_TOP, prs.slide_width - 2 * margin, len(rows) * ROW_HEIGHT
     )
     table = frame.table
     table.first_row = header  # python-pptx turns the header style on by default
@@ -168,9 +182,11 @@ def _build(title, subtitle, slides):
                 paragraph.level = level
         else:
             _, slide_title, rows, header = parsed
-            slide = prs.slides.add_slide(prs.slide_layouts[TABLE_LAYOUT])
-            slide.shapes.title.text = slide_title
-            _table(prs, slide, rows, header)
+            width = max(len(row) for row in rows)
+            for page in _pages(prs, rows, header):
+                slide = prs.slides.add_slide(prs.slide_layouts[TABLE_LAYOUT])
+                slide.shapes.title.text = slide_title
+                _table(prs, slide, page, width, header)
     stream = io.BytesIO()
     prs.save(stream)
     return stream.getvalue()

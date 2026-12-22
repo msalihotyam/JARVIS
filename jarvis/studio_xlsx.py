@@ -173,7 +173,7 @@ def _cell_ok(value):
         return math.isfinite(value) and abs(value) <= MAX_FLOAT
     if kind is str:
         return (len(value) <= MAX_STR and not _XML_INVALID.search(value)
-                and len(_text(value)) <= MAX_STR)
+                and len(_text(value).encode("utf-16-le")) // 2 <= MAX_STR)  # Excel counts UTF-16 units
     return False
 
 

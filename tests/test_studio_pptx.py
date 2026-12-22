@@ -240,7 +240,21 @@ class HostileInputTests(unittest.TestCase):
 
     def test_tab_newline_carriage_return_allowed_in_text(self):
         with lib_missing():
-            self.assertEqual(render(deck(bullets([bul("a\tb\nc\rd")]), table([["a\nb"]]))), MISSING)
+            self.assertEqual(render(deck(bullets([bul("a\tb\nc")]), table([["a\nb"]]))), MISSING)
+
+    def test_cr_in_body_and_cell_refused(self):
+        for value in ("c\rd", "c\r\nd", "\r"):
+            with self.subTest(value=value):
+                self.refused(deck(bullets([bul(value)])), "text")
+                self.refused(deck(table([[value]])), "cell")
+                self.refused(deck(subtitle=value), "subtitle")
+                self.refused(deck(bullets(title=value)), "slide_title")
+
+    def test_title_over_limit_before_strip_refused(self):
+        with lib_missing():
+            self.assertEqual(render(deck(title=" " * 999 + "x")), MISSING)
+        self.refused(deck(title=" " * 1000 + "x"), "title")
+        self.refused(deck(title="x" + " " * 10**6), "title")
 
 
 class MissingLibraryTests(unittest.TestCase):
@@ -334,7 +348,7 @@ class _Slide:
 class _Presentation:
     """Stand-in for python-pptx: records the calls and saves them as a zip."""
 
-    slide_width = 9144000
+    slide_width, slide_height = 9144000, 6858000
 
     def __init__(self):
         self.core_properties = types.SimpleNamespace()
@@ -406,6 +420,41 @@ class FakeLibraryRenderTests(unittest.TestCase):
                 self.assertIsInstance(render(deck(table([["a", "b"], ["c", "d"]]))), bytes)
         frame = prs[0].slides.items[1].shapes.tables[0]
         self.assertEqual(frame.geometry, [457200, 1371600, 9144000 - 914400, 2 * 914400 * 2 // 5])
+
+    def tables(self, rows, header):
+        """Render one table slide and return [(slide title, table)] for the slides after the title slide."""
+        prs = []
+        with present(), fake_library():
+            with mock.patch.object(sys.modules["pptx"], "Presentation", lambda: prs.append(_Presentation()) or prs[0]):
+                self.assertIsInstance(render(deck(table(rows, title="Uzun", header=header))), bytes)
+        slides = prs[0].slides.items[1:]
+        for s in slides:
+            self.assertEqual(len(s.shapes.tables), 1)
+            _, top, _, height = s.shapes.tables[0].geometry
+            self.assertLessEqual(top + height, _Presentation.slide_height)
+        return [(s.shapes.title.text, s.shapes.tables[0]) for s in slides]
+
+    def test_50_row_table_continues_on_next_slide(self):
+        rows = [[str(n)] for n in range(50)]
+        out = self.tables(rows, False)
+        self.assertEqual([len(t.cells) for _, t in out], [13, 13, 13, 11])
+        self.assertEqual([title for title, _ in out], ["Uzun"] * 4)
+        self.assertEqual([r[0].text for _, t in out for r in t.cells], [str(n) for n in range(50)])
+
+    def test_continued_table_repeats_the_header_row(self):
+        out = self.tables([["Ad"]] + [[str(n)] for n in range(49)], True)
+        self.assertEqual([len(t.cells) for _, t in out], [13, 13, 13, 13, 2])
+        self.assertEqual([t.cells[0][0].text for _, t in out], ["Ad"] * 5)
+        self.assertEqual([t.first_row for _, t in out], [True] * 5)
+        self.assertEqual([r[0].text for _, t in out for r in t.cells[1:]], [str(n) for n in range(49)])
+
+    def test_table_splits_only_past_the_slide_and_keeps_one_width(self):
+        for header in (False, True):
+            self.assertEqual(len(self.tables([["a"]] * 13, header)), 1)
+            self.assertEqual(len(self.tables([["a"]] * 14, header)), 2)
+        self.assertEqual(len(self.tables([["a"]], True)), 1)
+        out = self.tables([["a"]] * 13 + [["b", "c", "d"]], False)
+        self.assertEqual([len(t.cells[0]) for _, t in out], [3, 3])
 
     def test_two_renders_byte_identical_across_clock(self):
         with mock.patch("time.time", return_value=1_000_000_000.0):
