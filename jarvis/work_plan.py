@@ -467,8 +467,10 @@ _SELF_FILES = ("jarvis/memory.py", "jarvis/contracts.py", "jarvis/memory_filter.
                "jarvis/__main__.py", "jarvis/cli.py", "jarvis/ui/backend.py",
                "jarvis/ui/bridge.py",
                "jarvis/work_contract.py")  # AC7PROTECT1
-#: AC7PROTECT1: authority modules that land in other slices. Refused by name
-#: from now on; not in _SELF_FILES, where a missing file refuses every target.
+#: AC7PROTECT1: authority modules that land in other slices, each as a single
+#: .py file. Refused by name from now on, landed or not; not in _SELF_FILES,
+#: where a missing file refuses every target. These names move to _SELF_FILES
+#: together, in slice AC7PROTECT2, when all six are on main.
 _SELF_COMING = ("jarvis/work_plan_model.py", "jarvis/contract_dialog.py",
                 "jarvis/work_finish.py", "jarvis/accept_card.py",
                 "jarvis/work_deliver.py", "jarvis/new_project.py")

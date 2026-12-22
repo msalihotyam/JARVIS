@@ -95,6 +95,11 @@ def tree(root, extra=None):
 
 
 class ImportClosureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # the tests leave temporary roots in the cache
+        cls.addClassCleanup(work_plan._closure.cache_clear)
+
     # PM31FIX F6: hard-coded, not derived from SELF_DENY or the closure
     INVENTORY = (
         "scripts/conveyor.py", "scripts/test_parallel.py", "scripts/ci.ps1",
@@ -179,6 +184,11 @@ class Ac7ModulesTest(unittest.TestCase):
     MODULES = ("work_contract", "work_plan_model", "contract_dialog", "work_finish",
                "accept_card", "work_deliver", "new_project")
 
+    @classmethod
+    def setUpClass(cls):
+        # the tests leave temporary roots in the cache
+        cls.addClassCleanup(work_plan._closure.cache_clear)
+
     def test_each_ac7_module_is_refused_as_a_target(self):
         for name in self.MODULES:
             for target in (f"jarvis/{name}.py", f"JARVIS/jarvis/{name.upper()}.PY",
@@ -190,6 +200,18 @@ class Ac7ModulesTest(unittest.TestCase):
             self.assertTrue(work_plan._named(f"jarvis/{name}.py"), name)
             # a longer name is another module
             self.assertFalse(work_plan._named(f"jarvis/{name}x.py"), name)
+        # the same in a tree without the later modules and in one with all of them
+        landed = {f"jarvis/{name}.py": "" for name in self.MODULES}
+        for extra in ({}, landed):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tree(root, {"jarvis/free.py": "", **extra})
+                with mock.patch.object(work_plan, "_ROOT", root):
+                    for name in self.MODULES:
+                        self.assertEqual({"self_target"}, codes(f"jarvis/{name}.py"),
+                                         (name, bool(extra)))
+                    # the tree itself is readable: not everything is refused
+                    self.assertEqual(set(), codes("jarvis/free.py"))
 
     def test_a_module_that_has_not_landed_does_not_close_the_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
