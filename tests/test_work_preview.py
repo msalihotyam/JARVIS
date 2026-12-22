@@ -1,101 +1,142 @@
-"""AC3PREVIEW1: checkpoint ref to a short redacted preview (jarvis/work_preview.py)."""
+"""AC3PREVIEW1: checkpoint ref to a short redacted preview (jarvis/work_preview.py).
 
+Every diff comes from a real commit in a temporary repository, read by the
+production Git runner; a broken answer is a real one that is then damaged.
+"""
+
+import os
+import subprocess
+import tempfile
 import unittest
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
-from jarvis import work_preview
-from jarvis.job_status import INPUT_LIMIT, SECRET_LINE
+from jarvis import stage_git, work_preview
+from jarvis.job_status import SECRET_LINE
 from jarvis.talk_redact import redact as real_redact
-from jarvis.work_preview import MAX_DIFF_BYTES, PREVIEW_LIMIT, Preview, Refusal, build_preview
+from jarvis.work_preview import (HIDDEN_NAME, MAX_BLOB_BYTES, MAX_DIFF_BYTES, PREVIEW_LIMIT, Preview, Refusal,
+                                 build_preview)
 
 REF = "refs/jarvis/checkpoints/run-1/2"
 # Built at run time, so no secret-looking literal sits in the tree.
-SECRET = "pass" + "word = " + "hunter2" + "Xq9"
+VALUE = "hunter2" + "Xq9"
+WORD = "pass" + "word"
+SECRET = f"{WORD} = {VALUE}"
+LINK, SUBMODULE, PROGRAM = "120000", "160000", "100755"
 
 
-def show_all(_text):
-    return SimpleNamespace(flagged=False)
+def show_all(text):
+    return SimpleNamespace(flagged=False, text=text)
 
 
-def diff(path, *lines, hunk="@@ -1,2 +1,2 @@"):
-    """One text file in the form of git diff-tree -p --binary --full-index."""
-    return "\n".join((f"diff --git a/{path} b/{path}", f"index {'1' * 40}..{'2' * 40} 100644",
-                      f"--- a/{path}", f"+++ b/{path}", hunk) + lines) + "\n"
+class _RepoTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="work-preview-")
+        cls.addClassCleanup(temp.cleanup)
+        cls.repo = Path(temp.name)
+        cls.plumb("init", "-q")
+        cls.git = staticmethod(partial(stage_git.run, cls.repo))
+
+    @classmethod
+    def plumb(cls, *args, data=b""):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        # protectNTFS off: a name Windows refuses can still sit in a commit.
+        return subprocess.run(["git", "-c", "core.protectNTFS=false", *args], cwd=cls.repo, env=env, input=data,
+                              check=True, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+
+    def commit(self, *trees):
+        """One commit per {name: content or (mode, content)}, each on the one before; REF is the last."""
+        out = []
+        for tree in trees:
+            out.append(f"commit {REF}\ncommitter t <t@t> 0 +0000\ndata 0\n\ndeleteall\n".encode())
+            for name, content in tree.items():
+                mode, data = content if type(content) is tuple else ("100644", content)
+                data = data.encode() if type(data) is str else data
+                name = "".join(f"\\{byte:03o}" for byte in (name.encode() if type(name) is str else name))
+                out.append(f'M {mode} {data.decode()} "{name}"\n'.encode() if mode == SUBMODULE else
+                           f'M {mode} inline "{name}"\ndata {len(data)}\n'.encode() + data + b"\n")
+        self.plumb("fast-import", "--quiet", "--force", data=b"".join(out))
+
+    def result(self, old, new, redact=real_redact, git=None):
+        self.commit(old, new)
+        return build_preview(REF, git or self.git, redact)
+
+    def preview(self, old, new, redact=real_redact, git=None):
+        result = self.result(old, new, redact, git)
+        self.assertIs(type(result), Preview, result)
+        return result.text
+
+    def recorder(self):
+        calls = []
+
+        def git(*args):
+            calls.append(args)
+            return self.git(*args)
+        return git, calls
+
+    def damaged(self, command, change):
+        """The real runner, but change() gets the answer of one kind of call."""
+        return lambda *args: change(self.git(*args)) if command in args else self.git(*args)
 
 
-def preview(text, redact=show_all):
-    result = build_preview(REF, lambda _ref: text.encode("utf-8"), redact)
-    assert type(result) is Preview, result
-    return result.text
-
-
-class WorkPreviewTest(unittest.TestCase):
+class WorkPreviewTest(_RepoTest):
     def test_protected_path_content_is_never_in_the_preview(self):
         # The redactor lets everything through, so only the path rule can hide the content.
-        # src/data and the full-width name: first list only; .ssh, .jarvis: second list only.
+        # src/data and the full-width name: _ALSO_PROTECTED only; .ssh, .jarvis: work_plan's list only.
+        # The last two rows: spelled as Windows would still open them; ab:c.pem is caught as written.
         for path in ("data/x.txt", "src/data/x.txt", "\uff44ata/x.txt", "app/.env.local", "certs/server.pem",
-                     ".ssh/config", "home/.jarvis/x.txt", ".SSH/config"):
+                     ".ssh/config", "home/.jarvis/x.txt", ".SSH/config", "x/\u00e7.db",
+                     ".ssh\\config", ".ssh /config", "home/.jarvis::$DATA/x", "CLAUDE.md.",
+                     ".\u017f\u017fh/config", "\uff0emcp.json", "ab:c.pem"):
             with self.subTest(path=path):
-                self.assertEqual(preview(diff(path, "-old CONTENT", "+new CONTENT", "+more CONTENT")),
-                                 f"1 dosya, +2 -1\n{path} +2 -1")
+                git, calls = self.recorder()
+                text = self.preview({path: "old CONTENT\n"}, {path: "new CONTENT\nmore CONTENT\n"}, show_all, git)
+                self.assertEqual(text, f"1 dosya, +2 -1\n{path} +2 -1")
+                self.assertFalse([call for call in calls if call[0] == "cat-file"])
 
-    def test_quoted_protected_name_is_still_protected(self):
-        quoted = ('diff --git "a/x/\\303\\247.db" "b/x/\\303\\247.db"\n--- "a/x/\\303\\247.db"\n'
-                  '+++ "b/x/\\303\\247.db"\n@@ -0,0 +1 @@\n+CONTENT\n')
-        self.assertEqual(preview(quoted), "1 dosya, +1 -0\nx/\u00e7.db +1 -0")
+    def test_every_protected_name_rule_counts(self):
+        for name in ("src/data", ".netrc", "a/.pypirc", "talk/state/x", "build/conveyor/a.json", "build/conveyor/a.jsonl",
+                     "x.sqlite2", "x-wal", "x-shm", "x-journal", ".jarv\u0131s/x", "x.db. ", "x.pem:s"):
+            with self.subTest(name):
+                self.assertTrue(work_preview._is_protected(name))
+        for name in ("src/database.py", "metadata/x.py", "talk/states.py", "build/conveyor/notes/a.md", "journal.py"):
+            with self.subTest(name):
+                self.assertFalse(work_preview._is_protected(name))
 
     def test_secret_line_is_redacted(self):
-        text = preview(diff("a.py", "+x = 1", "+" + SECRET) + diff("b.py", "+y = 2"), real_redact)
+        text = self.preview({"c": ""}, {"c": "", "a.py": f"x = 1\n{SECRET}\n", "b.py": "y = 2\n"})
         self.assertEqual(text, f"2 dosya, +3 -0\na.py +2 -0\nb.py +1 -0\na.py:\n{SECRET_LINE}\nb.py:\n+y = 2")
-
-    def test_secret_in_a_context_line_holds_the_excerpt(self):
-        text = preview(diff("a.py", " " + SECRET, "+x = 1"), real_redact)
-        self.assertEqual(text, f"1 dosya, +1 -0\na.py +1 -0\na.py:\n{SECRET_LINE}")
-
-    def test_secret_file_name_holds_the_whole_preview(self):
-        self.assertEqual(preview(diff(SECRET + ".txt", "+x"), real_redact), SECRET_LINE)
 
     def test_missing_or_odd_redactor_shows_no_content(self):
         def boom(_text):
             raise RuntimeError("x")
-        for redact in (None, boom, lambda _t: None, lambda _t: SimpleNamespace(flagged=0)):
+        self.commit({}, {"a.py": "x\n"})
+        for redact in (None, boom, lambda _t: None, lambda t: SimpleNamespace(flagged=0, text=t),
+                       lambda _t: SimpleNamespace(flagged=False), lambda _t: SimpleNamespace(flagged=False, text="")):
             with self.subTest(redact=redact):
-                self.assertEqual(preview(diff("a.py", "+x"), redact), SECRET_LINE)
-
-    def test_body_over_the_input_limit_is_held_unread(self):
-        seen = []
-
-        def spy(text):
-            seen.append(len(text))
-            return show_all(text)
-        # The whole body is one line; its closing newline adds the last character.
-        at, over = (diff("a.py", "+" + "x" * n) for n in (INPUT_LIMIT - 1, INPUT_LIMIT))
-        self.assertIn("\n+xxx", preview(at, spy))
-        self.assertIn(INPUT_LIMIT, seen)
-        seen.clear()
-        self.assertTrue(preview(over, spy).endswith("a.py:\n" + SECRET_LINE))
-        self.assertLess(max(seen), 200)
+                self.assertEqual(build_preview(REF, self.git, redact), Preview(SECRET_LINE))
 
     def test_binary_file_shows_name_only(self):
-        raw = (f"diff --git a/img.png b/img.png\nnew file mode 100644\nindex {'0' * 40}..{'3' * 40}\n"
-               "GIT binary patch\nliteral 12\nTcmZQzU|?imU|?ckU|;|M00IC2\n\nliteral 0\nHcmV?d00001\n\n")
-        self.assertEqual(preview(raw + diff("a.py", "+x")), "2 dosya, +1 -0\nimg.png\na.py +1 -0\na.py:\n+x")
-        self.assertEqual(preview("diff --git a/i.png b/i.png\nBinary files a/i.png and b/i.png differ\n"),
-                         "1 dosya, +0 -0\ni.png")
+        text = self.preview({"i.png": b"\0\1"}, {"i.png": b"\0\2", "img.png": b"\0CONTENT", "z.py": "x\n"}, show_all)
+        self.assertEqual(text, "3 dosya, +1 -0\ni.png\nimg.png\nz.py +1 -0\n"
+                               f"i.png:\n{SECRET_LINE}\nimg.png:\n{SECRET_LINE}\nz.py:\n+x")
 
     def test_preview_is_cut_to_600_chars(self):
         self.assertEqual(PREVIEW_LIMIT, 600)
-        room = 600 - len(preview(diff("a.py", "+")))
-        exact, over = (preview(diff("a.py", "+" + "x" * n)) for n in (room, room + 1))
+        room = 600 - len(self.preview({}, {"a.py": "\n"}, show_all))
+        exact, over = (self.preview({}, {"a.py": "x" * n + "\n"}, show_all) for n in (room, room + 1))
         self.assertEqual((len(exact), exact[-1]), (600, "x"))
         self.assertEqual((len(over), over[-2:]), (600, "x\u2026"))
-        many = preview("".join(diff(f"f{n}.py", "+x") for n in range(300)))
+        many = self.preview({}, {f"f{n}.py": "x\n" for n in range(300)}, show_all)
         self.assertEqual((len(many), many[:16]), (600, "300 dosya, +300 "))
 
     def test_secret_across_the_cut_is_judged_before_the_cut(self):
         def only_whole(text):  # flags the final text only when the token is complete
-            return SimpleNamespace(flagged="a.py" in text and "TOKEN-END" in text)
-        self.assertEqual(preview(diff("a.py", "+" + "x" * 560 + "TOKEN-END"), only_whole), SECRET_LINE)
+            return SimpleNamespace(flagged="a.py" in text and "TOKEN-END" in text, text=text)
+        self.assertEqual(self.preview({}, {"a.py": "x" * 560 + "TOKEN-END\n"}, only_whole), SECRET_LINE)
 
     def test_files_past_the_cut_are_not_read(self):
         seen = []
@@ -103,67 +144,205 @@ class WorkPreviewTest(unittest.TestCase):
         def spy(text):
             seen.append(text)
             return show_all(text)
-        preview(diff("a.py", "+" + "x" * 700) + diff("b.py", "+LATE"), spy)
+        self.preview({}, {"a.py": "x" * 700 + "\n", "b.py": "LATE\n"}, spy)
         self.assertFalse([text for text in seen if "LATE" in text])
+        seen.clear()
+        self.preview({}, {f"{n:03}.py": "x\n" for n in range(300)}, spy)
+        self.assertNotIn("200.py", seen)
 
     def test_missing_checkpoint_gives_no_preview(self):
-        calls = []
+        git, calls = self.recorder()
         for ref in (None, "", 7, b"a" * 40, "HEAD", "--output=x", "a" * 39, REF + "\n", REF + "/..",
                     "refs/heads/main"):
             with self.subTest(ref=ref):
-                self.assertEqual(build_preview(ref, calls.append, show_all), Refusal("no_checkpoint"))
+                self.assertEqual(build_preview(ref, git, show_all), Refusal("no_checkpoint"))
         self.assertEqual(calls, [])
-
-        def gone(_ref):
-            raise OSError("no such ref")
-        for reader in (gone, None, lambda _ref: None, lambda _ref: diff("a.py", "+x")):
+        self.commit({}, {"a.py": "x\n"})
+        for ref in ("refs/jarvis/checkpoints/gone/1", "a" * 40, "0" * 64):
+            self.assertEqual(build_preview(ref, git, show_all), Refusal("diff_unavailable"))
+        for reader in (None, lambda *_a: None, lambda *_a: b"", lambda *_a: "a" * 40,
+                       self.damaged("--raw", lambda raw: raw.decode()), self.damaged("-p", lambda raw: raw.decode()),
+                       self.damaged("rev-parse", lambda oid: b"-" + oid)):
             with self.subTest(reader=reader):
                 self.assertEqual(build_preview(REF, reader, show_all), Refusal("diff_unavailable"))
 
-    def test_checkpoint_ref_and_commit_ids_reach_the_reader(self):
-        for ref in (REF, "a" * 40, "0" * 64):
-            seen = []
-            result = build_preview(ref, lambda r: seen.append(r) or diff("a.py", "+x").encode(), show_all)
-            self.assertEqual((type(result), seen), (Preview, [ref]))
+    def test_first_commit_is_refused(self):
+        self.commit({"a.py": "x\n"})
+        self.assertEqual(build_preview(REF, self.git, show_all), Refusal("diff_unavailable"))
+
+    def test_ref_and_commit_id_give_the_same_preview_and_the_ref_is_read_once(self):
+        self.commit({"a.py": (PROGRAM, "x\n")}, {"a.py": (PROGRAM, "y\n")})
+        git, calls = self.recorder()
+        by_ref = build_preview(REF, git, show_all)
+        self.assertEqual(by_ref, Preview("1 dosya, +1 -1\na.py +1 -1\na.py:\n-x\n+y"))
+        self.assertEqual(len([call for call in calls if REF in " ".join(call)]), 1)
+        oid = self.git("rev-parse", REF).decode().strip()
+        self.assertEqual(build_preview(oid, self.git, show_all), by_ref)
 
     def test_diff_over_the_cap_is_refused(self):
-        raw = diff("a.py", "+x").encode()
-        full = raw + b" " * (MAX_DIFF_BYTES - len(raw))
-        self.assertIs(type(build_preview(REF, lambda _r: full, show_all)), Preview)
-        self.assertEqual(build_preview(REF, lambda _r: full + b" ", show_all), Refusal("diff_too_big"))
+        self.commit({}, {"a.py": "x\n"})
+        for command in ("--raw", "-p"):
+            size = len(self.git("diff-tree", "-r", command, "--no-abbrev", REF + "^", REF))
+            if command == "-p":
+                full = self.damaged(command, lambda raw: raw.ljust(MAX_DIFF_BYTES))
+                self.assertIs(type(build_preview(REF, full, show_all)), Preview, size)
+            over = self.damaged(command, lambda raw: raw.ljust(MAX_DIFF_BYTES + 1))
+            self.assertEqual(build_preview(REF, over, show_all), Refusal("diff_too_big"))
 
     def test_header_that_is_not_understood_is_refused(self):
-        for pair in ("a/x b/y", "c/x b/x", "x x", "a/x  b/x", "a/ b/", "", '"a/\\q" "b/\\q"', '"a/\\777" "b/\\777"',
-                     "a/x_b/x"):
+        self.commit({}, {"ok.py": "x\n", "z": "CONTENT\n"})
+        for pair in ("a/x b/y", "c/z b/z", "z z", "a/z  b/z", "a/ b/", "", '"a/\\q" "b/\\q"', '"a/\\777" "b/\\777"',
+                     "a/z_b/z", "a/other b/other", "a/z b/y"):
             with self.subTest(pair=pair):
-                raw = (diff("ok.py", "+x") + f"diff --git {pair}\n@@ -1 +1 @@\n+CONTENT\n").encode()
-                self.assertEqual(build_preview(REF, lambda _r: raw, show_all), Refusal("bad_diff"))
+                git = self.damaged("-p", lambda raw: raw.replace(b"a/z b/z", pair.encode()))
+                self.assertEqual(build_preview(REF, git, show_all), Refusal("bad_diff"))
+        unlisted = self.damaged("-p", lambda raw: raw + b"diff --git a/new b/new\n@@ -0,0 +1 @@\n+x\n")
+        self.assertEqual(build_preview(REF, unlisted, show_all), Refusal("bad_diff"))
+        early = self.damaged("-p", lambda raw: b"Binary files a and b differ\n" + raw)
+        self.assertEqual(build_preview(REF, early, show_all), build_preview(REF, self.git, show_all))
 
-    def test_diff_without_files_is_refused(self):
-        for raw in (b"", b"\n", b"@@ -1 +1 @@\n+x\n"):
-            self.assertEqual(build_preview(REF, lambda _r: raw, show_all), Refusal("no_files"))
+    def test_list_that_is_not_understood_is_refused(self):
+        self.commit({}, {"a.py": "x\n", "b.py": "y\n"})
+        for change in (lambda raw: raw[:-1], lambda raw: raw + raw, lambda raw: raw + b"x\0", lambda raw: b"",
+                       lambda raw: raw.replace(b" A", b" X"), lambda raw: raw.replace(b"b.py", b""),
+                       lambda raw: raw + raw.replace(b".py", b".txt")):
+            with self.subTest(raw=change(b":x A\0b.py\0")):
+                self.assertEqual(build_preview(REF, self.damaged("--raw", change), show_all), Refusal("bad_diff"))
+
+    def test_commit_without_changes_is_refused(self):
+        self.assertEqual(self.result({"a": "x\n"}, {"a": "x\n"}), Refusal("no_files"))
 
     def test_file_list_and_counts_match_the_diff(self):
-        raw = (diff("src/a.py", " keep", "--- x", "+++ y", "+z", "\\ No newline at end of file")
-               + "diff --git a/dir b/c.txt b/dir b/c.txt\ndeleted file mode 100644\n"
-                 "--- a/dir b/c.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-one\n-two\n"
-               + "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n")
-        self.assertEqual(preview(raw, real_redact),
-                         "3 dosya, +2 -3\nsrc/a.py +2 -1\ndir b/c.txt +0 -2\nrun.sh +0 -0\n"
-                         "src/a.py:\n--- x\n+++ y\n+z\ndir b/c.txt:\n-one\n-two")
+        old = {"dir b/c.txt": "one\ntwo\n", "run.sh": "x\n", "src/a.py": "keep\n-- x\n"}
+        new = {"run.sh": (PROGRAM, "x\n"), "src/a.py": "keep\n++ y\nz"}
+        self.assertEqual(self.preview(old, new),
+                         "3 dosya, +2 -3\ndir b/c.txt +0 -2\nrun.sh +0 -0\nsrc/a.py +2 -1\n"
+                         "dir b/c.txt:\n-one\n-two\nsrc/a.py:\n--- x\n+++ y\n+z")
 
     def test_control_and_hidden_characters_become_spaces(self):
-        self.assertTrue(preview(diff("a.py", "+a\x1b[1m\u202eb\tc\r")).endswith("\n+a [1m b c "))
-        # git quotes such a name; a line break in it must not fake a line of the list
-        name = 'diff --git "a/x\\ny" "b/x\\ny"\n'
-        self.assertEqual(preview(name + "@@ -0,0 +1 @@\n+k\n"), "1 dosya, +1 -0\nx y +1 -0\nx y:\n+k")
-        self.assertEqual(preview(name + "Binary files differ\n"), "1 dosya, +0 -0\nx y")
+        text = self.preview({}, {"a.py": "a\x1b[1m\u202eb\tc\r\n"}, show_all)
+        self.assertTrue(text.endswith("\n+a [1m b c "), text)
 
     def test_module_opens_nothing_itself(self):
         with open(work_preview.__file__, encoding="utf-8") as file:
             source = file.read()
         for word in ("import os", "subprocess", "open(", "pathlib", "socket", "urllib"):
             self.assertNotIn(word, source)
+
+
+class WholeFileRedactionTest(_RepoTest):
+    """AC3PREVIEW1FIX: the redactor judges whole files and raw names, never a cut-out."""
+
+    def assert_held(self, old, new, *values):
+        text = self.preview({"f": old}, {"f": new})
+        for value in (VALUE, *values):
+            self.assertNotIn(value, text)
+        self.assertTrue(text.endswith(f"\nf:\n{SECRET_LINE}"), text)
+
+    def test_secret_far_below_its_key_line_is_hidden(self):  # CLREV F1
+        keys = [f"k{n:02}" + "Zx9" * 7 for n in range(11)]
+        old = "".join(["import os\n", "API_KEYS = [\n", *(f'    "{key}",\n' for key in keys[:10]), "]\n"])
+        self.assert_held(old, old.replace(keys[7], keys[10]), keys[7], keys[10])
+        block = f"{WORD}: |\n" + "".join(f"  part{n}\n" for n in range(12))
+        self.assert_held(block, block.replace("part8", VALUE), "part8")
+
+    def test_old_and_new_side_are_judged_apart(self):  # CDX F2
+        self.assert_held("Bearer\n<unset>\n", f"Bearer\n{VALUE}\n")
+        self.assert_held(f"Bearer\n{VALUE}\n", "Bearer\n<unset>\n")
+
+    def test_secret_under_an_open_bracket_and_comments_is_hidden(self):  # CDX F3
+        head = f"{WORD} = (\n    # one\n    # two\n    # three\n    # four\n"
+        self.assert_held(f'{head}    "{VALUE}"\n)\n', f'{head}    "{VALUE}Z"\n)\n')
+
+    def test_secret_in_an_unchanged_line_hides_the_excerpt(self):
+        far = "line\n" * 40
+        self.assert_held(f"{SECRET}\n{far}x = 1\n", f"{SECRET}\n{far}x = 2\n", "x = ")
+
+    def test_file_that_is_not_utf8_is_hidden(self):  # CDX F9
+        for line in ("\u015fifre=", "\u015eifre: "):
+            for encoding in ("cp1254", "utf-8"):
+                with self.subTest(line=line, encoding=encoding):
+                    self.assert_held("x\n", f"x\n{line}{VALUE}\n".encode(encoding))
+        self.assert_held("caf\u00e9\nx\n".encode("cp1254"), "x\n", "caf")
+
+    def test_name_is_judged_raw_and_shown_whole_or_not_at_all(self):  # CDX F1
+        names = [f"pass{c}word={VALUE}" for c in ("\u200b", "\u00ad", "\t", "")]
+        names += ["x\ny", "x\u202ey", b"x\xff", b"\xfeifre=" + VALUE.encode()]
+        for name in names:
+            with self.subTest(name=name):
+                git, calls = self.recorder()
+                self.assertEqual(self.preview({}, {name: "k\n"}, git=git),
+                                 f"1 dosya, +1 -0\n{HIDDEN_NAME} +1 -0\n{HIDDEN_NAME}:\n{SECRET_LINE}")
+                self.assertFalse([call for call in calls if call[0] == "cat-file"])
+        self.assertEqual(self.preview({}, {"x\ny": b"\0"}), f"1 dosya, +0 -0\n{HIDDEN_NAME}\n{HIDDEN_NAME}:\n{SECRET_LINE}")
+        self.assertIn("\n\u00e7 d.py:\n+k", self.preview({}, {"\u00e7 d.py": "k\n"}))
+
+    def test_name_flagged_only_as_it_is_shown_hides_that_file_only(self):
+        old, new = {"c": ""}, {"c": "", "a.py": "print(1)\n", "bin/token": "hello\n"}
+        expected = f"2 dosya, +2 -0\na.py +1 -0\n{HIDDEN_NAME} +1 -0\na.py:\n+print(1)\n{HIDDEN_NAME}:\n{SECRET_LINE}"
+        self.assertEqual(self.preview(old, new), expected)
+        for form in ("bin/token +0 -0", "bin/token:"):
+            with self.subTest(form=form):
+                self.assertEqual(self.preview(old, new, lambda t, form=form: SimpleNamespace(flagged=t == form, text=t)),
+                                 expected)
+
+    def test_two_names_that_are_not_utf8_stay_two_files(self):
+        self.assertTrue(self.preview({}, {b"\xfe": "a\n", b"\xff": "b\n"}).startswith("2 dosya, +2 -0\n"))
+
+    def test_type_change_is_one_file(self):  # CDX F6
+        for old, new in (("one\ntwo\n", (LINK, "target")), ((LINK, "target"), "one\ntwo\n"),
+                         ((LINK, "target"), (LINK, "other"))):
+            with self.subTest(old=old, new=new):
+                text = self.preview({"x": old}, {"x": new}, show_all)
+                added, removed, _ = self.git("diff-tree", "-r", "--numstat", REF + "^", REF).decode().split()
+                self.assertEqual(text, f"1 dosya, +{added} -{removed}\nx +{added} -{removed}\nx:\n{SECRET_LINE}")
+
+    def test_files_are_the_ones_of_name_status(self):
+        old = {"gone": "x\n", "keep": "k\n", "moved": "same\n" * 9, "type": "x\n", "mode": "x\n", "\u00e7": "x\n"}
+        new = {"keep": "k\n", "renamed": "same\n" * 9, "type": (LINK, "x"), "mode": (PROGRAM, "x\n"), "\u00e7": "y\n"}
+        lines = self.preview(old, new).split("\n")
+        parts = self.git("diff-tree", "-r", "--name-status", "-z", REF + "^", REF).decode().split("\0")
+        self.assertEqual("".join(parts[:-1:2]), "DMDATM")
+        self.assertEqual(lines[0].split()[0], "6")
+        self.assertEqual([line.rsplit(" ", 2)[0] for line in lines[1:7]], parts[1::2])
+
+    def test_submodule_is_hidden(self):
+        text = self.preview({"s": (SUBMODULE, "1" * 40)}, {"s": (SUBMODULE, "2" * 40)}, show_all)
+        self.assertEqual(text, f"1 dosya, +1 -1\ns +1 -1\ns:\n{SECRET_LINE}")
+
+    def test_file_over_the_cap_is_hidden_unread(self):
+        at = "x\n" * (MAX_BLOB_BYTES // 2)
+        self.assertIn("\nf:\n+y", self.preview({"f": at[2:]}, {"f": "y\n" + at[2:]}, show_all))
+        for old, new in ((at, "y\n" + at), ("y\n" + at, at)):
+            seen = []
+            text = self.preview({"f": old}, {"f": new}, lambda t: seen.append(len(t)) or show_all(t))
+            self.assertTrue(text.endswith(f"\nf:\n{SECRET_LINE}"), text)
+            self.assertLessEqual(max(seen), MAX_BLOB_BYTES)
+
+    def test_unreadable_file_is_hidden_and_the_next_one_shown(self):
+        self.commit({}, {"a": "CONTENT\n", "b": "y\n"})
+        first = self.git("rev-parse", REF + ":a").decode().strip()
+
+        def broken(answer):
+            def git(*args):
+                if first in args and args[1] == at:
+                    return answer()
+                return self.git(*args)
+            return git
+
+        def gone():
+            raise OSError("gone")
+        for at, answers in (("-s", (gone, lambda: None, lambda: b"", lambda: b"x")), ("blob", (gone, lambda: None))):
+            for answer in answers:
+                with self.subTest(at=at):
+                    self.assertTrue(build_preview(REF, broken(answer), show_all).text
+                                    .endswith(f"\na:\n{SECRET_LINE}\nb:\n+y"))
+
+    def test_text_the_redactor_changes_without_a_flag_is_hidden(self):
+        def silent(text):
+            return SimpleNamespace(flagged=False, text=text.replace("CONTENT", "***"))
+        self.assertEqual(self.preview({}, {"a": "CONTENT\n", "b": "y\n"}, silent),
+                         f"2 dosya, +2 -0\na +1 -0\nb +1 -0\na:\n{SECRET_LINE}\nb:\n+y")
 
 
 if __name__ == "__main__":
