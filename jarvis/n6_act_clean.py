@@ -11,6 +11,8 @@ here; the only filesystem touch is ``os.lstat`` on the path components (link che
 Plan entry (exact keys): ``lane``, ``verdict`` (only ``remove`` acts), ``worktree``, ``branch``,
 ``head`` (40 hex), ``commits`` (None, or the branch commits oldest first ending at ``head``)
 and ``on_main`` (the shas the plan proved on main, picks already resolved by the planner).
+Each entry is copied when its turn comes, so its own probe cannot change what was checked; a
+lane id that ``n6_cleanup._LANE`` does not fully match is refused and recorded as ``#<index>``.
 Each ``remove`` entry, one at a time and just before its removal, must still hold: branch not
 protected and well formed; worktree directly under the absolute ``worktrees`` folder and named
 after the lane; an existing directory with no link or reparse point in any path component;
@@ -26,7 +28,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple, cast
 
-from jarvis.n6_cleanup import _bad_branch, _protected, _sha  # pyright: ignore[reportPrivateUsage]
+from jarvis.n6_cleanup import _LANE, _bad_branch, _protected, _sha  # pyright: ignore[reportPrivateUsage]
 
 GROUP = "R21"
 ACTIONS = ("removed", "kept", "refused")
@@ -108,6 +110,8 @@ def _one(entry: object, base: Path, probe: object, remove: object) -> Outcome:
     if not all(type(v) is str for v in (lane, verdict, worktree, branch)) or not _sha(rec["head"]):
         return Outcome("refused", "malformed entry: lane, verdict, worktree, branch, head types")
     lane, worktree, branch = cast(str, lane), cast(str, worktree), cast(str, branch)
+    if not _LANE.fullmatch(lane):  # "..", "L1." or "L1::$DATA" name another folder than they spell
+        return Outcome("refused", f"lane id not allowed: {lane!r:.80}")
     if verdict != "remove":
         return Outcome("kept", f"plan says {verdict}")
     if _protected(branch) or _bad_branch(branch):
@@ -129,6 +133,8 @@ def _one(entry: object, base: Path, probe: object, remove: object) -> Outcome:
         return Outcome("kept", "a running lane uses it")
     if found["branch"] != branch or found["head"] != rec["head"]:
         return Outcome("kept", "state changed since the plan: branch or head moved")
+    if why := _linked(path):  # again: the probe takes time, the folder may have been swapped
+        return Outcome("refused", why)
     try:
         done = cast("object", remove(worktree, branch)) if callable(remove) else None
     except Exception as exc:  # noqa: BLE001 - a failed removal stops this entry only
@@ -160,10 +166,14 @@ def _act(plan: object, taken_over: object, probe: object, remove: object, *,
     if type(worktrees) is not str or not Path(worktrees).is_absolute():
         return _refused("worktrees is not an absolute folder")
     base, out = Path(worktrees), dict[str, Outcome]()
-    for index, entry in enumerate(cast("list[object]", plan)):
-        lane = cast("Mapping[str, object]", entry).get("lane") if isinstance(entry, Mapping) else None
-        key = lane if type(lane) is str and lane and lane not in out else f"#{index}"
+    for index, entry in enumerate(list(cast("list[object]", plan))):
+        key = f"#{index}"  # never a lane id: _LANE has no "#"
         try:
+            if isinstance(entry, Mapping):
+                entry = dict(cast("Mapping[object, object]", entry))
+                lane = entry.get("lane")
+                if type(lane) is str and _LANE.fullmatch(lane) and lane not in out:
+                    key = lane
             out[key] = _one(entry, base, probe, remove)
         except Exception as exc:  # noqa: BLE001 - one hostile entry never erases the record of the others
             out[key] = Outcome("kept", f"check raised {type(exc).__name__}")

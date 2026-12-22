@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,19 @@ def _junction(target: Path, link: Path) -> None:
         _winapi.CreateJunction(str(target), str(link))
     except ImportError:
         os.symlink(target, link, target_is_directory=True)
+
+
+class _Raising(Mapping[str, Any]):
+    """An entry that raises on the read of its values."""
+
+    def __getitem__(self, key: str) -> Any:
+        raise ValueError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(("lane",))
+
+    def __len__(self) -> int:
+        return 1
 
 
 class ActCleanTests(unittest.TestCase):
@@ -49,10 +63,10 @@ class ActCleanTests(unittest.TestCase):
 
     def remove(self, worktree: str, branch: str) -> Any:
         self.log.append(("remove", f"{Path(worktree).name} {branch}"))
-        fail = self.failing.get(Path(worktree).name)
-        if isinstance(fail, Exception):
-            raise fail
-        return True if fail is None else fail
+        answer = self.failing.get(Path(worktree).name, True)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     def act(self, plan: Any, taken: Any = None, **kw: Any) -> m.Result:
         kw.setdefault("worktrees", str(self.base))
@@ -109,6 +123,56 @@ class ActCleanTests(unittest.TestCase):
         for branch in ("main", "refs/heads/ci/x", "-x", "a..b"):
             self.assertKept(self.lane(branch=branch), "refused", "protected or malformed branch")
 
+    def test_neg_lane_id_not_a_plain_name_refused(self) -> None:
+        # each of these names another folder than it spells, or is no lane id at all
+        for lane in ("..", "...", ".. ", ".", "L1.", "L1 ", " L1", "L1::$INDEX_ALLOCATION", "L1:x",
+                     "L1\n", "L\x00x", "", "..\\wts", "a/L1", "LONGNA~1", "-x", "L\u0131", "\u212a1",
+                     "L" * 65):
+            for verdict in ("remove", "preserve"):
+                with self.subTest(lane=lane, verdict=verdict):
+                    entry = {**self.lane("L1"), "lane": lane, "verdict": verdict,
+                             "worktree": f"{self.base}{os.sep}{lane}"}
+                    res = self.act([entry])
+                    self.assertEqual(list(res.outcomes), ["#0"])
+                    self.assertEqual(res.outcomes["#0"].action, "refused")
+                    self.assertIn("lane id not allowed", res.outcomes["#0"].reason)
+                    self.assertEqual(self.log, [])
+
+    def test_neg_index_like_lane_never_loses_an_outcome(self) -> None:
+        res = self.act([{**self.lane("#1"), "lane": "#1"}, "junk", self.lane("L1")])
+        self.assertEqual(list(res.outcomes), ["#0", "#1", "L1"])
+        self.assertIn("lane id not allowed", res.outcomes["#0"].reason)
+        self.assertIn("malformed entry", res.outcomes["#1"].reason)
+        self.assertEqual(self.log, [("probe", "L1"), ("remove", "L1 worktree-L1")])
+
+    def test_neg_entry_changed_by_the_probe_is_not_followed(self) -> None:
+        entry = self.lane()
+
+        def probe(_w: str, branch: str) -> Any:
+            entry["head"] = OTHER  # never proven on main
+            return {"clean": True, "running": False, "branch": branch, "head": OTHER}
+        res = m.act([entry], lambda g: g == "R21", probe, self.remove, worktrees=str(self.base))
+        self.assertEqual(res.outcomes["L1"].action, "kept")
+        self.assertIn("state changed", res.outcomes["L1"].reason)
+        self.assertEqual(self.log, [])
+
+    def test_neg_folder_swapped_during_the_probe_refused(self) -> None:
+        real = self.tmp / "real"
+        real.mkdir()
+        for swap, why in ((False, "path unreadable"), (True, "link in path")):
+            with self.subTest(why=why):
+                entry = self.lane()
+
+                def probe(worktree: str, branch: str, swap: bool = swap) -> Any:
+                    os.rmdir(worktree)
+                    if swap:
+                        _junction(real, Path(worktree))
+                    return {"clean": True, "running": False, "branch": branch, "head": H}
+                res = m.act([entry], lambda g: g == "R21", probe, self.remove, worktrees=str(self.base))
+                self.assertEqual(res.outcomes["L1"].action, "refused")
+                self.assertIn(why, res.outcomes["L1"].reason)
+                self.assertEqual(self.log, [])
+
     def test_neg_relative_worktrees_refused(self) -> None:
         self.lane()
         cwd = os.getcwd()
@@ -164,12 +228,16 @@ class ActCleanTests(unittest.TestCase):
         self.assertEqual(res.outcomes["L2"], m.Outcome("kept", "remove failed: returned False"))
         self.assertEqual(res.outcomes["L3"].action, "removed")
 
+    def test_neg_only_true_counts_as_removed(self) -> None:
+        for answer in (1, "error", None, [True], 0):
+            self.failing = {"L1": answer}
+            res = self.act([self.lane("L1")])
+            self.assertEqual(res.outcomes["L1"], m.Outcome("kept", f"remove failed: returned {answer!r}"))
+
     def test_neg_raising_entry_keeps_the_record_of_the_others(self) -> None:
-        # a NUL in the path makes lstat raise ValueError, not OSError
-        hostile = {**self.lane("L1"), "lane": "L\x00x", "worktree": str(self.base / "L\x00x")}
-        res = self.act([self.lane("L1"), hostile, self.lane("L2")])
+        res = self.act([self.lane("L1"), _Raising(), self.lane("L2")])
         self.assertTrue(res.acted)
-        self.assertEqual(res.outcomes["L\x00x"], m.Outcome("kept", "check raised ValueError"))
+        self.assertEqual(res.outcomes["#1"], m.Outcome("kept", "check raised ValueError"))
         self.assertEqual([res.outcomes[k].action for k in ("L1", "L2")], ["removed", "removed"])
 
     def test_planned_lane_removed(self) -> None:
