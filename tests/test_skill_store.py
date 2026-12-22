@@ -12,8 +12,9 @@ import unittest
 from pathlib import Path
 
 from jarvis.memory import SCHEMA_VERSION, SKILL_SCHEMA_OBJECTS
+from jarvis.skill_filter import check_fields
 from jarvis.skill_lifecycle import SkillEvent, next_version
-from jarvis.skill_store import BODY_FORMAT, SkillStore, SkillStoreError
+from jarvis.skill_store import BODY_FORMAT, SkillStore, SkillStoreError, _text_fields
 from jarvis.skill_types import (
     Experience,
     ExperienceKind,
@@ -252,6 +253,56 @@ class SkillStoreTests(unittest.TestCase):
                 self.store.set_suppression(key, True)
         self.store.set_suppression("global", True)
         self.assertTrue(self.store.is_suppressed("global"))
+
+
+# SKRUNID5: the two uuid5 skill-runner session ids of the red train shards; S7
+# reads digits of the first as a card number and of the second as a phone.
+CARD_LIKE_UUID5 = "a8b4ef48-db9e-54d1-9845-43046324c294"
+PHONE_LIKE_UUID5 = "babd5f4e-1342-59d7-901f-8d5209336884"
+
+
+class MintedUuid5RunIdTests(unittest.TestCase):
+    def assertRefused(self, data: dict, field: str) -> None:
+        """The value reaches the filter under ``field`` and is refused there."""
+        verdict = check_fields(_text_fields(data))
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.field, field)
+
+    def test_the_two_logged_uuid5_run_ids_pass(self) -> None:
+        for run_id, category in ((CARD_LIKE_UUID5, "payment_card"), (PHONE_LIKE_UUID5, "phone")):
+            with self.subTest(run_id=run_id):
+                # The filter itself is unchanged: it still refuses the bare digits.
+                self.assertEqual(check_fields([("run_id", run_id)]).category, category)
+                self.assertEqual(_text_fields({"run_id": run_id}), [])
+
+    def test_a_phone_like_run_id_not_in_the_minted_form_is_still_refused(self) -> None:
+        u = PHONE_LIKE_UUID5
+        variants = {
+            "not a uuid": "run-8d5209336884",
+            "a phone number": "+90 532 123 45 67",
+            "no hyphens": u.replace("-", ""),
+            **{f"version {v}": u[:14] + v + u[15:] for v in "01236789abcdef"},
+            **{f"variant {v}": u[:19] + v + u[20:] for v in "01234567cdef"},
+            "upper case": u.upper(),
+            "one upper case letter": "B" + u[1:],
+            "text before": "run " + u,
+            "text after": u + " x",
+            "trailing newline": u + "\n",
+            "urn prefix": "urn:uuid:" + u,
+        }
+        for label, value in variants.items():
+            with self.subTest(variant=label):
+                self.assertRefused({"run_id": value}, "run_id")
+
+    def test_a_minted_uuid5_in_any_other_field_is_still_refused(self) -> None:
+        for u in (CARD_LIKE_UUID5, PHONE_LIKE_UUID5):
+            with self.subTest(run_id=u):
+                self.assertRefused({"run_id": u, "task_text": u}, "task_text")
+                self.assertRefused({"run_id": u, "task_text": f"Kaydi {u} yaz"}, "task_text")
+                self.assertRefused({"run_id": u, "user_correction": u}, "user_correction")
+                self.assertRefused({"steps": [{"action": u}]}, "steps-1-action")
+                self.assertRefused({"steps": [{"run_id": u}]}, "steps-1-run_id")
+                self.assertRefused({"source": {"run_id": u}}, "source-run_id")
 
 
 if __name__ == "__main__":

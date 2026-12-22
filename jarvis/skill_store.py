@@ -79,10 +79,11 @@ _NOT_TEXT = frozenset(
         "target_skill_id", "project_id", "created_at", "kind", "origin",
     }
 )
-#: A run id as contracts mints it (str(uuid4())): random hex the filter can
-#: misread as a phone or card number. Only this exact form is not text.
+#: A run id as contracts (str(uuid4())) or core's skill runner (str(uuid5()))
+#: mints it: random hex the filter can misread as a phone or card number. Only
+#: this exact form is not text.
 _MINTED_RUN_ID = re.compile(
-    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
 
 _Columns = tuple[tuple[str, Callable[[Any], Any]], ...]
@@ -159,7 +160,7 @@ def _renormalized(data: Any) -> Any:
 
 
 def _minted_run_id(key: str, value: Any, name: str) -> bool:
-    """A record's own top-level run id in the minted uuid4 form: a system id,
+    """A record's own top-level run id in the minted uuid4/5 form: a system id,
     not user text. Any other value of it stays scanned (fail closed)."""
     return (
         not name

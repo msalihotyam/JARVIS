@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from uuid import UUID
 
 import jarvis.core as core_module
 from jarvis import intent
@@ -270,6 +271,30 @@ class SkillLearnTests(unittest.TestCase):
         self.assertEqual(made.provenance.parent_version, 1)
         self.assertEqual(self.store.approve_draft(made.draft_id, project_id=None).version, 2)
         self.assertEqual([v.version for v in self.store.history(skill_id, None).versions], [1, 2])
+
+    def test_a_corrected_skill_run_with_a_card_or_phone_like_uuid5_gives_one_draft(self) -> None:
+        # SKRUNID5: the runner session ids of the red train shards.
+        for run_id in (
+            "a8b4ef48-db9e-54d1-9845-43046324c294",
+            "babd5f4e-1342-59d7-901f-8d5209336884",
+        ):
+            with self.subTest(run_id=run_id):
+                self.setUp()  # a fresh isolated store per id
+                skill_id = self.save_skill()
+                core = self.core(DummyConnector())
+                with mock.patch.object(core_module, "uuid5", return_value=UUID(run_id)):
+                    run = core.run(skill_task())
+                    self.assertEqual(run.session.id, run_id)
+                    anchor_id = run.session.objective.removeprefix("skill-run:")
+                    learned = core.correct_run(
+                        self.store.task_session_id(anchor_id), anchor_id,
+                        "Once yedek dosyayi kontrol et",
+                    )
+                [made] = self.store.pending_drafts(None)
+                self.assertEqual(learned["draft_ids"], [made.draft_id])
+                self.assertEqual(made.target_skill_id, skill_id)
+                self.assertEqual(made.provenance.source_run_id, run_id)
+                self.assertNotIn(run_id, made.reason)
 
     def test_a_global_skill_corrected_in_a_project_keeps_the_words_out_of_the_draft(self) -> None:
         skill_id = self.save_skill()
