@@ -220,8 +220,22 @@ class JudgeRefusalTests(_Case):
                     self.recorded("path check: a path is not valid UTF-8 or holds U+FFFD",
                                   replace(self.candidate, diff=_Bytes(diff), tree=_Bytes(tree)))
 
+    def test_neg_oversized_paths_refused_before_they_are_decoded(self) -> None:
+        limit = 400
+        with mock.patch.object(m.n6_pushpaths, "MAX_INPUT_BYTES", limit):
+            for field in ("diff", "tree"):
+                raw = getattr(self.candidate, field)
+                full = raw + b"\xff" * (limit - len(raw))
+                with self.subTest(field=field):
+                    self.recorded("path check: a path is not valid UTF-8 or holds U+FFFD",
+                                  replace(self.candidate, **{field: full}))
+                    out = self.judge(replace(self.candidate, **{field: full + b"\xff"}))
+                    self.assertEqual((out.status, out.written), ("refused", True))
+                    self.assertRegex(out.reason, "^path check: .*input too large")
+                    (self.receipts / f"{SHA}.json").unlink()
+
     def test_neg_ci_name_not_pass(self) -> None:
-        for ci in (*HOSTILE_TEXT, "a/b", "../x", "x\n", "", "x" * 201, None, 3):
+        for ci in (*HOSTILE_TEXT, "a/b", "../x", "x\n", "", "x" * 201, "n6-x.", "n6-x..", ".", None, 3):
             with self.subTest(ci=repr(ci)[:40]):
                 self.recorded("ci name malformed", replace(self.candidate, ci=ci))
 
@@ -359,6 +373,62 @@ class KeyFileTests(_Case):
                 f.write(b"\xff")
             self.recorded(what + " unreadable")
 
+    def test_neg_key1_spelled_differently_on_disk_not_pass(self) -> None:
+        for on_disk, ci in ((f"push-{SHA}-N6-X", CI), (f"push-{SHA.upper()}-{CI}", CI), (f"PUSH-{SHA}-{CI}", CI),
+                            (f"push-{SHA}-{CI}", CI.upper())):
+            with self.subTest(on_disk=on_disk, ci=ci):  # all but the name in the listing is right for this ci
+                self.key1()
+                record = self.key1_path.read_bytes().replace(b"ci=ci/n6-x ", f"ci=ci/{ci} ".encode())
+                self.key1_path.unlink()
+                (self.inbox / on_disk).write_bytes(record)
+                self.assertIn(on_disk, os.listdir(self.inbox))
+                self.assertIsNone(m.key1_refusal(f"push-{SHA}-{ci}", record)[0])
+                self.assertIsNotNone(m.key1_refusal(on_disk, record)[0])  # what the gate says to the same file
+                self.recorded("key 1 is spelled differently on disk",
+                              replace(self.candidate, ci=ci, ci_pending={**self.pending, "branch": "ci/" + ci}))
+                (self.inbox / on_disk).unlink()
+
+    def test_neg_key1_dotted_twin_does_not_hide_the_opened_file(self) -> None:
+        self.key1_path.write_bytes(self.key1_path.read_bytes().replace(b"ci=ci/n6-x ", b"ci=ci/n6-x. "))
+        twin = "\\\\?\\" + str(self.key1_path) + "."  # only this path form keeps the dot
+        with open(twin, "wb") as f:
+            f.write(b"junk")
+        self.addCleanup(os.unlink, twin)
+        self.assertIn(self.key1_path.name + ".", os.listdir(self.inbox))
+        self.recorded("ci name malformed",
+                      replace(self.candidate, ci=CI + ".", ci_pending={**self.pending, "branch": f"ci/{CI}."}))
+
+    def test_neg_key1_look_alike_name_not_pass(self) -> None:
+        ci = "kii"
+        for name in ("k\u0131i", "k\u0130i", "\u212aii", "\uff4bii", "ki\u0069\u0307"):
+            with self.subTest(name=ascii(name)):
+                path = self.inbox / f"push-{SHA}-{name}"
+                path.write_bytes(self.key1_path.read_bytes().replace(b"ci=ci/n6-x ", b"ci=ci/kii "))
+                self.recorded("key 1 missing",
+                              replace(self.candidate, ci=ci, ci_pending={**self.pending, "branch": "ci/" + ci}))
+                path.unlink()
+
+    def test_neg_key2_spelled_differently_on_disk_not_pass(self) -> None:
+        for on_disk in (f"KEY2-{SHA}.json", f"key2-{SHA}.JSON", f"key2-{SHA.upper()}.json"):
+            with self.subTest(on_disk=on_disk):
+                self.key2_path.unlink()
+                (self.inbox / on_disk).write_text(json.dumps(self.facts), encoding="utf-8")
+                self.recorded("key 2 is spelled differently on disk")
+                (self.inbox / on_disk).unlink()
+                self.key2()
+
+    def test_key_file_cannot_be_renamed_while_its_name_is_checked(self) -> None:
+        listdir, tried = os.listdir, []
+
+        def rename_then_list(folder: Path) -> list[str]:
+            with self.assertRaises(PermissionError):
+                os.rename(self.key1_path, self.inbox / "other")
+            tried.append(folder)
+            return listdir(folder)
+        with mock.patch.object(m.os, "listdir", rename_then_list):
+            self.assertIsNotNone(m._read(self.key1_path, "key 1"))
+        self.assertEqual(tried, [self.inbox])
+
     def test_neg_key_file_os_error_not_pass(self) -> None:
         with mock.patch.object(m, "open", side_effect=PermissionError, create=True):
             with self.assertRaisesRegex(m._Stop, "^key 1 unreadable$"):
@@ -465,12 +535,30 @@ class ReceiptTests(_Case):
         def linked(src: Path, dst: Path) -> None:
             os.link(src, self.top / "second")
             rename(src, dst)
+
+        def respelled(src: Path, dst: Path) -> None:
+            rename(src, Path(dst).with_suffix(".JSON"))
         for act, reason, left in ((swapped, changed, True), (removed, changed, False),
-                                  (linked, "receipt is a link or not a plain file", True)):
+                                  (linked, "receipt is a link or not a plain file", True),
+                                  (respelled, "receipt is spelled differently on disk", True)):
             with self.subTest(act=act.__name__), mock.patch.object(m.os, "rename", act):
-                self.assertEqual(self.judge(), m.Outcome("refused", reason, False))
+                self.assertEqual(self.judge(), m.Outcome("refused", reason, None))
                 self.assertEqual(receipt.exists(), left)
                 receipt.unlink(missing_ok=True)
+
+    def test_neg_receipt_that_cannot_be_read_back_is_published_but_unverified(self) -> None:
+        receipt = self.receipts / f"{SHA}.json"
+        for error, reason in ((PermissionError, "receipt unreadable"), (MemoryError, "receipt failed: MemoryError")):
+            def fail(name: Path, mode: str, error: type[Exception] = error) -> object:
+                if name == receipt:
+                    raise error
+                return open(name, mode)
+            with self.subTest(error=error.__name__):
+                with mock.patch.object(m, "open", fail, create=True):
+                    self.assertEqual(self.judge(), m.Outcome("refused", reason, None))
+                self.assertEqual(ff_receipt(self.root, SHA), "pass")  # why it is not reported as "nothing written"
+                self.assertEqual(self.judge(), m.Outcome("refused", "receipt already exists for this sha", False))
+                receipt.unlink()
 
     def test_neg_no_receipt_where_a_rename_replaces(self) -> None:
         self.receipts.mkdir()
@@ -522,6 +610,16 @@ class ReceiptTests(_Case):
                 (target / "keys").rmdir()
                 target.rmdir()
 
+    def test_neg_receipts_link_is_not_followed(self) -> None:
+        target = self.top / "target"
+        target.mkdir()
+        _junction(target, self.receipts)
+        with mock.patch.object(Path, "is_dir", side_effect=AssertionError("followed")):
+            self.unrecorded("folder is a link or not a directory")
+        os.rmdir(self.receipts) if os.name == "nt" else self.receipts.unlink()
+        self.receipts.write_bytes(b"")
+        self.unrecorded("folder is a link or not a directory")
+
     def test_neg_folder_that_is_a_file_refused(self) -> None:
         plain = self.root / "plain"
         plain.write_bytes(b"")
@@ -540,7 +638,7 @@ class ReceiptTests(_Case):
         with mock.patch.object(m.os, "lstat", side_effect=AssertionError("touched")):
             for root in (Path("rel"), Path("//server/share"), Path("//?/C:/x")):
                 with self.subTest(root=str(root)):
-                    self.unrecorded("root is not an absolute local path", root=root, inbox=root / "i",
+                    self.unrecorded("root is not absolute or is a UNC path", root=root, inbox=root / "i",
                                     receipts=root / "a" / "r")
 
     def test_neg_missing_folder_or_wrong_type_never_raises(self) -> None:
