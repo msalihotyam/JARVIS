@@ -10,7 +10,7 @@ from unittest import mock
 from jarvis import brain_port, dora_screen
 from jarvis.brain_port import BrainPort, Failure, Reply
 from jarvis.connectors import claude_code
-from tests.adversarial import HOSTILE_TEXT
+from tests.adversarial import HOSTILE_TEXT, each
 from tests.test_brain_tools import BANNED_CALLS, BANNED_MODULES
 
 SOURCE = Path(__file__).resolve().parents[1] / "jarvis" / "brain_port.py"
@@ -606,6 +606,71 @@ class TestCliJson(unittest.TestCase):  # BRAINCLIJSON1 K27: the 5th runner item 
                        (0, b"text", None, False, None, None), (0, b"text", None)):
             with self.subTest(result=result):
                 self.assertEqual(self.ask(result).code, "runner_failed")
+
+
+class OutputStateTests(unittest.TestCase):  # XLSXSTATE1: the 7th runner item, one record reason per written name
+    HEAD = (0, b"text", None, False, None)
+
+    def ask(self, *tail):
+        return make(self.HEAD + tail)[0].ask("packet")
+
+    def states(self, *tail):
+        reply = self.ask(*tail)
+        self.assertIs(type(reply), Reply, reply)
+        return reply.outputs, reply.output_states
+
+    def test_bad_names_or_length_with_a_seventh_item_is_runner_failed(self):
+        for tail in ((None, ()), (["a.md"], ("verified",)), ("a.md", ("verified",)), (("a.md",), ("verified",), None)):
+            with self.subTest(tail=tail):
+                self.assertEqual(self.ask(*tail).code, "runner_failed")
+
+    def test_only_the_two_exact_words_are_a_state(self):
+        class Liar:
+            def __eq__(self, other):
+                return True
+
+            __hash__ = None
+
+        class Word(str):
+            pass
+
+        def check(reason):
+            self.assertEqual(self.states(("a.md",), (reason,)), (("a.md",), ("unknown",)))
+
+        each(self, (*HOSTILE_TEXT, "", "Verified", "VERIFIED", "verified ", " unverified", "verified\n", "unknown", "ok",
+                    None, True, 1, b"verified", ["verified"], ("verified",), {}, Liar(), Word("verified")), check)
+
+    def test_reasons_that_do_not_pair_with_the_names_say_nothing(self):
+        class Row(tuple):
+            pass
+
+        names = ("a.md", "b.csv")
+        for reasons in ((), ("verified",), ("verified",) * 3, ["verified"] * 2, "ab", None, 5, Row(("verified",) * 2)):
+            with self.subTest(reasons=reasons):
+                self.assertEqual(self.states(names, reasons), (names, ("unknown", "unknown")))
+
+    def test_names_without_a_seventh_item_are_unknown_and_no_names_have_no_state(self):
+        self.assertEqual(self.states(("a.md", "b.csv")), (("a.md", "b.csv"), ("unknown", "unknown")))
+        self.assertEqual(self.states(), ((), ()))
+        self.assertEqual(self.states((), ()), ((), ()))
+        self.assertEqual(Reply("x", False, None).output_states, ())
+
+    def test_dropped_name_drops_its_state_too(self):
+        names = ("../x.md", "a.xlsx", "a.exe", 5, "b.csv")
+        self.assertEqual(self.states(names, ("verified", "unverified", "verified", "verified", "verified")),
+                         (("a.xlsx", "b.csv"), ("unverified", "verified")))
+
+    def test_states_stop_at_the_same_cap_as_the_names(self):
+        names = ("../x.md", *(f"n{i}.md" for i in range(12)))
+        got = self.states(names, ("unverified", *("verified",) * 9, "unverified", "verified", "verified"))
+        self.assertEqual(got, (names[1:11], (*("verified",) * 9, "unverified")))
+
+    def test_states_are_out_of_repr_equality_and_hash(self):
+        reply = self.ask(("a.xlsx",), ("unverified",))
+        plain = Reply(reply.text, reply.needs_you, reply.counters)
+        self.assertEqual(reply.output_states, ("unverified",))
+        self.assertNotIn("unverified", repr(reply) + str(reply))
+        self.assertEqual((reply, hash(reply)), (plain, hash(plain)))
 
 
 class DoraGateTests(unittest.TestCase):  # N5DORAGATE1: the port contract this file owns

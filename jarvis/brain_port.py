@@ -19,6 +19,8 @@ exact tuple (exit_code: int, stdout: bytes, session_id: str | None,
 needs_you: bool), or the same plus a 5th item cli_stdout: bytes | None, and
 raises TimeoutError after ending the run itself. cli_stdout rides on
 Reply.cli_json in memory only: it is out of repr, equality and hash.
+A 6th item is the tuple of written names (BRAINOUTCHIP1), a 7th the tuple of
+their record reasons, one per name (XLSXSTATE1).
 """
 
 from __future__ import annotations
@@ -143,6 +145,9 @@ FAILURES = {
 }
 LIMIT_CODES = frozenset({"limit_turns", "limit_budget"})
 
+# XLSXSTATE1: what is known of a written file. Only the first two travel, as the record's reason on an "ok" write.
+VERIFIED, UNVERIFIED, UNKNOWN = "verified", "unverified", "unknown"
+
 
 class Cancelled:
     """The runner's result for a call ended by runner.cancel(): not a reply, not a timeout, not an error."""
@@ -182,6 +187,8 @@ class Reply:
     cli_json: bytes | None = field(default=None, repr=False, compare=False, hash=False)
     # BRAINOUTCHIP1: the file names this turn's write_output landed (names only); never shown, compared or hashed.
     outputs: tuple = field(default=(), repr=False, compare=False, hash=False)
+    # XLSXSTATE1: VERIFIED, UNVERIFIED or UNKNOWN per entry of outputs, same order; () when none were given.
+    output_states: tuple = field(default=(), repr=False, compare=False, hash=False)
 
 
 @dataclass(frozen=True)
@@ -340,11 +347,11 @@ class BrainPort:
         finally:
             self._turns += 1
             self._seconds += max(0.0, self._clock() - start)
-        text, needs_you, session_id, cli, outputs = result
+        text, needs_you, session_id, cli, outputs, states = result
         if not late and type(session_id) is str and re.fullmatch(SESSION_ID, session_id, re.ASCII) is not None:
             # A resumed turn keeps its count even if the id changes, so rotation still fires.
             self._session, self._used, self._kept = session_id, used + len(packet) + len(text), topic
-        return Reply(text, needs_you, self.counters(), cli, outputs)
+        return Reply(text, needs_you, self.counters(), cli, outputs, states)
 
     def _screen(self, packet):
         """Raises _Bad("dora") unless the screen passes the whole packet; outside any except, so no chain."""
@@ -399,11 +406,11 @@ class BrainPort:
         # Subtract, never add: deadline + slack overflows an int clock past float range.
         if not self._clock() - deadline <= CLOCK_SLACK_SECONDS:
             raise _Bad("timeout")  # nothing partial is returned
-        if type(result) is not tuple or len(result) not in (4, 5, 6) or (len(result) == 6 and type(result[5]) is not tuple):
+        if type(result) is not tuple or len(result) not in (4, 5, 6, 7) or (len(result) >= 6 and type(result[5]) is not tuple):
             raise _Bad("runner_failed")
         code, out, session_id, needs_you = result[:4]
         cli = result[4] if len(result) >= 5 else None
-        names = _outputs(result[5]) if len(result) == 6 else ()
+        names, states = _landed(result[5], result[6] if len(result) == 7 else ()) if len(result) >= 6 else ((), ())
         if type(code) is not int or type(out) is not bytes or (cli is not None and type(cli) is not bytes):
             raise _Bad("runner_failed")
         if code != 0:
@@ -421,24 +428,37 @@ class BrainPort:
         if self._stop is not None and _tripped(self._stop, text, cli):
             raise _Bad("security_stop")
         # Output is text only: tool-call or control structures in it are never acted on.
-        return text, needs_you is True, session_id, cli, names
+        return text, needs_you is True, session_id, cli, names, states
 
 
 def _outputs(names):
     """BRAINOUTCHIP1: the valid written names, in order, at most brain_out.MAX_WRITES; never raises."""
+    return _landed(names, ())[0]
+
+
+def _state(reason):
+    """XLSXSTATE1: the state a record reason names; anything but the two exact words is UNKNOWN."""
+    return reason if type(reason) is str and reason in (VERIFIED, UNVERIFIED) else UNKNOWN
+
+
+def _landed(names, reasons):
+    """(names, states): the valid names as _outputs gives them, each with its state; a dropped name drops its state.
+    Reasons that do not pair up one to one say nothing: every state is UNKNOWN. Never raises."""
     try:
         if type(names) not in (tuple, list):
-            return ()
+            return (), ()
+        if type(reasons) is not tuple or len(reasons) != len(names):
+            reasons = (None,) * len(names)
         out = []
-        for name in names:
+        for name, reason in zip(names, reasons):
             kind = next((k for k in brain_out.KINDS if type(name) is str and name.lower().endswith(k)), None)
             if kind is not None and len(name) <= brain_out.MAX_NAME and brain_out.name_refusal(_asked(name, kind), kind) is None:
-                out.append(name)
+                out.append((name, _state(reason)))
                 if len(out) == brain_out.MAX_WRITES:
                     break
-        return tuple(out)
+        return tuple(name for name, _ in out), tuple(state for _, state in out)
     except Exception:  # noqa: BLE001 - a bad name list only drops the chips
-        return ()
+        return (), ()
 
 
 _SUFFIX = r"(.+) \(([1-9][0-9]?)\)"  # brain_out.write's collision suffix " (n)", no leading zero

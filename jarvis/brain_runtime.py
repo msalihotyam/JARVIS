@@ -238,8 +238,8 @@ def adapter(config, service_root, attachments=None, out_root=None, choice=None):
             if diag[1] in LIMITS:  # BRAINMAXTURN1: a CLI limit fails as its own code; nothing re-runs it
                 raise brain_port.LimitStop(LIMITS[diag[1]])
             return _FAILED
-        needs_you, names = _facts(record, runner.counts)
-        return (0, text, None, needs_you, out, names) if names else (0, text, None, needs_you, out)
+        needs_you, names, reasons = _facts(record, runner.counts)
+        return (0, text, None, needs_you, out, names, reasons) if names else (0, text, None, needs_you, out)
 
     live = {"proc": None, "cancelled": False}  # the running call's process; BrainPort runs one call at a time
     guard = threading.Lock()
@@ -395,14 +395,16 @@ def _end_tree(proc):
 
 
 def _facts(record, counts):
-    """(needs_you, written names) from this call's record: the "ok" write_output names in order (BRAINOUTCHIP1;
-    brain_port keeps the valid ones). Reads only the record; it is kept, and the written files are never opened."""
+    """(needs_you, written names, their reasons) from this call's record: the "ok" write_output lines in order
+    (BRAINOUTCHIP1, XLSXSTATE1; brain_port keeps the valid names and turns each reason into a state). Reads only
+    the record; it is kept, and the written files are never opened."""
     records = brain_record.read(record)  # never raises; size-capped and strict
     if type(records) is not brain_record.Records:
         counts["record_unread"] += 1
-        return False, ()
-    names = tuple(r["target"] for r in records if r["tool"] == "write_output" and r["outcome"] == "ok")
-    return any(r["tool"] == PROPOSE and r["outcome"] == "ok" for r in records), names
+        return False, (), ()
+    landed = [r for r in records if r["tool"] == "write_output" and r["outcome"] == "ok"]
+    return (any(r["tool"] == PROPOSE and r["outcome"] == "ok" for r in records),
+            tuple(r["target"] for r in landed), tuple(r["reason"] for r in landed))
 
 
 def _out_args(out_root, root, home):

@@ -714,6 +714,64 @@ class NeedsYouTest(Base):
         self.assertEqual(second.counts, {"record_unread": 0})
 
 
+class OutputStateTest(Base):
+    """XLSXSTATE1: the reason of an "ok" write_output line reaches the reply as that file's state."""
+
+    def setUp(self):
+        super().setUp()
+        self.write = None
+
+    def fake_run(self, argv, **kwargs):
+        if self.write is not None:
+            self.write(Path(self.server_args(argv)[8]))
+        return super().fake_run(argv, **kwargs)
+
+    def ask(self, write):
+        self.write = write
+        reply = self.port().ask(PACKET)
+        self.assertIs(type(reply), brain_port.Reply, reply)
+        self.assertEqual(reply.text, "cevap")
+        return reply.outputs, reply.output_states
+
+    @staticmethod
+    def wrote(*calls):
+        def write(path):
+            w = brain_record.Writer(str(path), clock=lambda: 1.5)
+            w.start()
+            for tool, outcome, reason, target in calls:
+                w(tool, outcome, reason, target)
+            w.close()
+        return write
+
+    def test_refused_write_has_no_state(self):
+        self.assertEqual(self.ask(self.wrote(("write_output", "refused", "verified", "a.xlsx"),
+                                             ("write_output", "error", "unverified", "b.xlsx"))), ((), ()))
+        self.assertEqual(self.ask(self.wrote(("write_output", "refused", "verified", "a.xlsx"),
+                                             ("read_file", "ok", "verified", "c.xlsx"),
+                                             ("write_output", "ok", "unverified", "b.xlsx"))),
+                         (("b.xlsx",), ("unverified",)))
+
+    def test_old_record_state_is_unknown(self):
+        self.assertEqual(self.ask(self.wrote(("write_output", "ok", "", "a.xlsx"))), (("a.xlsx",), ("unknown",)))
+        old = {"v": 1, "seq": 1, "t": 1.5, "tool": "write_output", "outcome": "ok", "reason": "", "target": "a.xlsx"}
+        lines = (brain_record.START_V1, json.dumps(old, separators=(",", ":")).encode("ascii"),
+                 brain_record.end_line(1, 0, version=1))
+        got = self.ask(lambda path: path.write_bytes(b"".join(line.rstrip(b"\n") + b"\n" for line in lines)))
+        self.assertEqual(got, (("a.xlsx",), ("unknown",)))
+
+    def test_unrecognised_reason_is_unknown(self):
+        def check(reason):
+            self.assertEqual(self.ask(self.wrote(("write_output", "ok", reason, "a.xlsx"))), (("a.xlsx",), ("unknown",)))
+
+        each(self, (*HOSTILE_TEXT, "Verified", "VERIFIED", "verified.", "not_verified", "unknown", "ok", None, 1), check)
+
+    def test_verified_and_unverified_reach_the_reply(self):
+        got = self.ask(self.wrote(("write_output", "ok", "verified", "a.xlsx"), ("propose", "ok", "verified", "p"),
+                                  ("write_output", "ok", "verified", "../x.md"),
+                                  ("write_output", "ok", "unverified", "b.xlsx"), ("write_output", "ok", "", "c.md")))
+        self.assertEqual(got, (("a.xlsx", "b.xlsx", "c.md"), ("verified", "unverified", "unknown")))
+
+
 # The harmless child: starts a sleeping grandchild, writes "child grandchild" pids, then sleeps.
 CHILD = """import os, subprocess, sys, time
 g = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(60)'],
