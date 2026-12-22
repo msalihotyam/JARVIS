@@ -31,7 +31,8 @@ def gate_output(i: int) -> bytes:
     ready = GROUPS[:i + 1]
     shadow = [{"group": g, "event_id": f"{g}-{n}", "n6_decision": "go", "conveyor_decision": "go",
                "safe": True, "origin": "live"} for g in ready for n in range(n6_group_gate.MIN_EVENTS)]
-    result = n6_group_gate.check(shadow, {g: {"slices": n6_group_gate.E8_WINDOW, "worse": []} for g in ready},
+    result = n6_group_gate.check(shadow, {g: {"slices": n6_group_gate.E8_WINDOW, "worse": [],
+                                              "false_pass": [], "security": 0} for g in ready},
                                  [{"group": g, "passed": True} for g in ready], GROUPS[:i])
     return n6_group_gate.render(result).encode()
 

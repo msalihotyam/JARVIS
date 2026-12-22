@@ -531,8 +531,13 @@ class Phase4FeedTest(unittest.TestCase):
             self.assertIn("1 real shadow events, needs 5", result[group][1])
         self.assertIn("0 real shadow events, needs 5", result["R19R20"][1])  # rehearsal port
         self.assertFalse(any("unsafe" in r for _, rs in result.values() for r in rs))
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(gate.main(["--input", str(self.gate_input())]), 0)
+        live = self.root / "live"  # stands in for the checkout's build/n6/kpi.db: torn, must never be read here
+        (live / "build" / "n6").mkdir(parents=True)
+        (live / "build" / "n6" / "kpi.db").write_bytes(b"not sqlite")
+        (live / "build" / "n6" / "kpi.db-journal").write_bytes(b"")
+        kpi_db = self.root / "build" / "n6" / "kpi.db"
+        with contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(gate, "ROOT", live):
+            self.assertEqual(gate.main(["--input", str(self.gate_input()), "--kpi-db", str(kpi_db)]), 0)
         self.assertNotIn("REFUSED", out.getvalue())
 
     def test_a1_five_events_reach_the_gate_minimum(self) -> None:

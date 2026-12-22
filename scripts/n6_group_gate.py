@@ -8,26 +8,55 @@ in ``GROUPS`` order. A group is READY only when all of these hold:
 - zero unsafe disagreements (n6 and conveyor decisions differ and ``safe`` is not True), counted
   over every row of the group whatever its origin;
 - an E8 reading over at least ``E8_WINDOW`` slices with no measure worse than the conveyor;
+- zero n6 security incidents and zero n6 false PASS rows (passed, with a post-accept defect), counted
+  over every n6 KPI row whatever its origin, pairing or age;
 - a passing R34 fallback drill receipt for the group;
 - every earlier group has already taken over (R19R20 is last).
 
-Input shapes (the shadow helpers n6_ci_watch / n6_cleanup / n6_intseq are not on main, so they
-are defined here): a shadow row is {group, event_id, n6_decision, conveyor_decision, safe, origin};
-an E8 reading is {"slices": int, "worse": [measure, ...]} per group; a drill receipt is
-{group, passed}. An unknown group id anywhere raises ``GateError``; so does a malformed row or
-a later group marked taken over before an earlier one; shadow, drills and taken_over must be lists
-(of objects / of group ids), e8 an object, and both decisions non-empty strings. Read-only: stdlib only, no DB, no network,
-nothing acts on the conveyor. CLI exit: 0 printed, 2 refused.
+Input shapes: a shadow row is {group, event_id, n6_decision, conveyor_decision, safe, origin}
+(as n6_shadow_run writes them); an E8 reading is {"slices": int, "worse": [measure, ...],
+"false_pass": [slice_id, ...], "security": int} per group, every key required; a drill receipt is
+{group, passed}. An unknown group id anywhere raises ``GateError``; so does a malformed row or a
+later group marked taken over before an earlier one; shadow, drills and taken_over must be lists (of
+objects / of group ids), e8 an object, and both decisions non-empty strings.
+
+N6E8GROUP1: the CLI never takes E8 from --input (an "e8" key there is refused); ``e8_readings``
+computes it from the n6_kpi_row data of --kpi-db (build/n6/kpi.db), read through
+``jarvis.n6_kpi.rows`` from a temp copy, which SQLite itself hands over under its shared lock
+(``_image``) and ``_prove`` has checked first: each table that has the name
+of a jarvis/n6_kpi.py table is the one that module creates, PRAGMA integrity_check is ok, every cell of
+the two tables read here is in the form ``record`` writes, and every origin row has its KPI row. One bad
+row refuses the whole file, and the refusal names the table or column, never the value. The range has a
+top, ``MAX_COUNT`` and ``MAX_SECONDS``, far above anything real. The measures are compared as exact
+fractions (``_exact``), so n6 worse by any amount counts. KPI rows carry no group, so every group gets the same reading: the paired slices whose n6 row
+is live, every n6_e8_report.MEASURES measure worse in any rolling ``E8_WINDOW``-slice window, and the
+security incidents and false PASSes of every n6 row. Read-only: nothing is written but that temp
+copy (one exception by SQLite: ``read_kpi``), no network, nothing acts on the conveyor. CLI exit: 0 printed, 2 refused.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
+import sqlite3
+import stat
 import sys
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import closing
+from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))  # CLI: make ``jarvis`` importable
+sys.path.append(str(ROOT / "scripts"))  # sibling n6_e8_report when loaded by path; appended so it shadows nothing
+from jarvis.n6_kpi import KpiRow, ensure_slice_end_table, ensure_table, rows as read_rows  # noqa: E402
+from jarvis.n6_kpi import _LIMITED_SQL  # noqa: E402  # pyright: ignore[reportPrivateUsage]
+from n6_e8_report import MEASURES  # noqa: E402
 
 GROUPS = ("R17R18", "R21", "R31", "R26", "R10", "R19R20")  # takeover order; R19R20 last
 MIN_EVENTS = 5
@@ -36,6 +65,15 @@ REAL_ORIGIN = "live"
 READY = "READY"
 NOT_READY = "NOT_READY"
 _ROW_KEYS = ("group", "event_id", "n6_decision", "conveyor_decision", "safe")
+MAX_DB_BYTES = 64 * 1024 * 1024  # CK09: other processes write kpi.db; same cap as n6_phase_exit
+_SQLITE = b"SQLite format 3\x00"
+_SIDE_FILES = ("-wal", "-shm", "-journal")  # a WAL db or a writer mid-transaction: never read
+_LOCK_WAIT_S = 1.0  # a commit takes milliseconds; a database busy for longer is refused
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_COUNTS = ("post_accept_defects", "salih_interventions", "quota_tokens", "security_incidents")
+MAX_COUNT = 2**40  # far above anything real; a larger cell is refused
+MAX_SECONDS = 10**9
+_SELECT = {"n6_kpi_row": "SELECT * FROM n6_kpi_row", "n6_kpi_origin": "SELECT * FROM n6_kpi_origin"}
 
 
 class GateError(ValueError):
@@ -54,13 +92,20 @@ def _e8_reasons(reading: object) -> list[str]:
     if not isinstance(reading, Mapping):
         return ["E8 reading is malformed"]
     slices, worse = reading.get("slices"), reading.get("worse")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    false_pass, security = reading.get("false_pass"), reading.get("security")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     if type(slices) is not int or not isinstance(worse, (list, tuple)):
+        return ["E8 reading is malformed"]
+    if type(security) is not int or not isinstance(false_pass, (list, tuple)):
         return ["E8 reading is malformed"]
     reasons: list[str] = []
     if slices < E8_WINDOW:
         reasons.append(f"E8 window has {slices} slices, needs {E8_WINDOW}")
     if worse:
         reasons.append(f"E8 worse than conveyor: {' '.join(str(w) for w in worse)}")  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if false_pass:
+        reasons.append(f"n6 false PASS {len(false_pass)}: {' '.join(str(s) for s in false_pass)}")  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    if security:
+        reasons.append(f"n6 security incidents {security}")
     return reasons
 
 
@@ -126,6 +171,199 @@ def check(shadow: Sequence[Mapping[str, Any]], e8: Mapping[str, Any],
     return result
 
 
+def _text(raw: bytes) -> str | bytes:
+    # sqlite3's own decode error quotes the cell; bytes fail the type check, which names the column
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return raw
+
+
+def _schema(connection: sqlite3.Connection, table: str) -> list[tuple[str, str, str, str]]:
+    """Every sqlite_master entry that is ``table`` or hangs on it (its indexes, triggers, a view of that name)."""
+    # only SQLite's own white space is folded: \s would also fold U+00A0, which is part of a name there
+    return sorted((str(kind), str(name), str(owner), re.sub("[ \t\n\f\r]+", " ", str(sql)))
+                  for kind, name, owner, sql in connection.execute("SELECT type, name, tbl_name, sql FROM sqlite_master")
+                  if table in (str(name).lower(), str(owner).lower()))
+
+
+def _cell_ok(column: str, value: object) -> bool:
+    if column in _COUNTS:
+        return type(value) is int and 0 <= value <= MAX_COUNT
+    if column == "passed":
+        return type(value) is int and value in (0, 1)
+    if column == "finish_seconds":
+        return value is None or (type(value) in (int, float) and 0 <= value <= MAX_SECONDS)  # pyright: ignore[reportOperatorIssue, reportUnknownVariableType]
+    if type(value) is not str:
+        return False
+    if column == "recorded_at":  # fromisoformat cuts digits finer than a microsecond, which moves the window order
+        try:
+            at = datetime.fromisoformat(value)
+        except ValueError:
+            return False
+        return at.tzinfo is not None and at.isoformat() == value
+    return True
+
+
+def _prove_cells(connection: sqlite3.Connection, table: str) -> set[tuple[Any, ...]]:
+    """The (slice_id, source) keys of ``table``, every cell checked."""
+    seen: set[tuple[Any, ...]] = set()
+    with closing(connection.execute(_SELECT[table])) as cursor:  # left open, it would lock the temp copy on Windows
+        columns = [str(d[0]) for d in cursor.description]
+        for row in cursor:
+            for column, value in zip(columns, row):
+                if not _cell_ok(column, value):
+                    raise GateError(f"{table}.{column}: a value of the wrong type or range")
+            if row[:2] in seen:
+                raise GateError(f"{table}: two rows for one (slice_id, source)")
+            seen.add(row[:2])
+    return seen
+
+
+def _prove(copy: Path, db: Path) -> None:
+    """Refuse ``copy`` unless jarvis/n6_kpi.py's own code could have written what is read from it (``db`` is only
+    named). Not checked, because never read: tables of other names, and the cells of n6_limited_event and n6_slice_end."""
+    with closing(sqlite3.connect(":memory:")) as ours, closing(sqlite3.connect(copy)) as connection:
+        connection.text_factory = _text
+        ensure_table(ours)
+        ours.execute(_LIMITED_SQL)
+        ensure_slice_end_table(ours)
+        present = [table for table in _SELECT if _schema(connection, table)]
+        # n6_kpi.py leaves n6_kpi_row out only of a file that so far holds its other records
+        others = any(_schema(connection, t) == _schema(ours, t) for t in ("n6_limited_event", "n6_slice_end"))
+        if "n6_kpi_row" not in present and (present or not others):
+            raise GateError("n6_kpi_row: no such table")
+        for table in (*_SELECT, "n6_limited_event", "n6_slice_end"):
+            found = _schema(connection, table)
+            if found and found != _schema(ours, table):
+                raise GateError(f"{table}: not the table jarvis/n6_kpi.py creates")
+        # also finds a damaged index, which hides rows from the read; its own text can quote the file
+        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise GateError(f"kpi db {db}: damaged, PRAGMA integrity_check is not ok")
+        keys = {table: _prove_cells(connection, table) for table in present}
+        # record() writes both rows in one transaction; a file from before the origin table has KPI rows alone
+        if not keys.get("n6_kpi_origin", set()) <= keys.get("n6_kpi_row", set()):
+            raise GateError("n6_kpi_origin: a row without its n6_kpi_row")
+
+
+def _image(db: Path) -> bytes:
+    """``db`` as SQLite hands it over under its shared lock: the committed pages, nothing half-written."""
+    try:
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=_LOCK_WAIT_S,
+                                     isolation_level=None)) as connection:
+            connection.execute("BEGIN")
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()  # shared lock: no writer can commit
+            pages, = connection.execute("PRAGMA page_count").fetchone()
+            size, = connection.execute("PRAGMA page_size").fetchone()
+            if pages * size > MAX_DB_BYTES:  # it can have grown since read_kpi looked
+                raise GateError(f"kpi db {db}: over the {MAX_DB_BYTES} byte cap")
+            return connection.serialize()
+    except GateError:
+        raise
+    except (ValueError, sqlite3.Error) as error:  # hot journal, busy writer; its text can quote a cell
+        name = getattr(error, "sqlite_errorname", type(error).__name__)
+        raise GateError(f"kpi db {db}: SQLite does not hand it over ({name})") from None
+
+
+def _refuse_wal(db: Path, header: bytes) -> None:
+    if header[18:20] != b"\x01\x01":
+        raise GateError(f"kpi db {db}: not a rollback-journal database (WAL?); no writer of ours makes one")
+
+
+def read_kpi(db: Path) -> tuple[KpiRow, ...]:
+    """KPI rows of ``db``, read from a copy that ``_prove`` accepted; () when ``db`` is absent.
+
+    When a writer switches the file to WAL in that moment the read is refused, and SQLite may leave -shm and -wal beside it.
+    """
+    plain = os.path.abspath(db)  # one spelling: a writer's side files lie beside the name that writer opened
+    if plain.startswith(("\\\\", "//")):  # before any file call: a UNC name would reach the network
+        raise GateError(f"kpi db {db}: a UNC, extended-length or device path; not read")
+    if os.path.realpath(plain) != plain:  # letter case counts: KPI.DB can be a link to kpi.db
+        raise GateError(f"kpi db {db}: named through a link, a short name or a trailing dot; not read")
+    db = Path(plain)
+    try:
+        mode = db.stat().st_mode
+    except FileNotFoundError:
+        return ()
+    if not stat.S_ISREG(mode):
+        raise GateError(f"kpi db {db}: not a regular file")
+    for suffix in _SIDE_FILES:
+        if Path(f"{db}{suffix}").exists():
+            raise GateError(f"kpi db {db}: a {suffix} file lies beside it; not read")
+    with db.open("rb") as handle:
+        info, header = os.fstat(handle.fileno()), handle.read(20)
+    if info.st_nlink > 1:
+        raise GateError(f"kpi db {db}: {info.st_nlink} hard links; a -wal beside another name would go unseen")
+    if info.st_size > MAX_DB_BYTES:
+        raise GateError(f"kpi db {db}: over the {MAX_DB_BYTES} byte cap")
+    if not header:
+        raise GateError(f"kpi db {db}: empty file")
+    if not header.startswith(_SQLITE):
+        raise GateError(f"kpi db {db}: not an SQLite database")
+    _refuse_wal(db, header)
+    data = _image(db)
+    _refuse_wal(db, data)  # it can have been switched since the first look
+    # From here on only the copy: the rows read are the rows checked, and SQLite leaves no -wal/-shm beside the original.
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "kpi.db"
+        copy.write_bytes(data)
+        try:
+            _prove(copy, db)
+            return read_rows(copy)
+        except GateError:
+            raise
+        except (ValueError, TypeError, OverflowError, sqlite3.Error) as error:  # their text can quote a cell
+            raise GateError(f"n6_kpi_row: cannot be read ({type(error).__name__})") from None
+
+
+def _exact(side: Sequence[KpiRow]) -> dict[str, Fraction | None]:
+    """n6_e8_report's measures without its floats, which drop a small difference between large sums.
+    None: no accepted slice, so quota per accepted slice is unbounded."""
+
+    def total(cells: Iterable[float]) -> Fraction:
+        return sum((Fraction(c) for c in cells), Fraction())
+
+    accepted = sum(1 for r in side if r.passed)
+    return {
+        "pass_rate": Fraction(accepted, len(side)),
+        "post_accept_defects": total(r.post_accept_defects for r in side),
+        "salih_interventions": total(r.salih_interventions for r in side),
+        "quota_tokens_per_accepted": total(r.quota_tokens for r in side) / accepted if accepted else None,
+        "finish_seconds": total(r.finish_seconds for r in side),
+    }
+
+
+def e8_readings(kpi_rows: Iterable[KpiRow]) -> dict[str, dict[str, Any]]:
+    """{group: {"slices": n, "worse": [measure, ...], "false_pass": [slice_id, ...], "security": n}},
+    the same reading for every group (KPI rows carry no group). slices: those holding a conveyor row
+    and a live n6 row, in recorded order; worse: each measure worse in any rolling E8_WINDOW window
+    (fewer slices: the whole set); false_pass and security: over every n6 row."""
+    by_slice: dict[str, dict[str, KpiRow]] = {}
+    false_pass: list[str] = []
+    security = 0
+    for row in kpi_rows:
+        by_slice.setdefault(row.slice_id, {})[row.source] = row
+        if row.source == "n6":  # unpaired and non-live rows too: one such row fails the phase (N6_KIT.md)
+            security += row.security_incidents
+            if row.passed and row.post_accept_defects > 0:
+                false_pass.append(row.slice_id)
+    # By the instant: two datetimes of one zone compare by wall time, which a repeated DST hour turns round.
+    paired = sorted((s for s in by_slice.values()
+                     if "conveyor" in s and "n6" in s and s["n6"].origin == REAL_ORIGIN),
+                    key=lambda s: (s["n6"].recorded_at - _EPOCH, s["n6"].slice_id))
+    worse: set[str] = set()
+    for start in range(max(1, len(paired) - E8_WINDOW + 1) if paired else 0):
+        window = paired[start:start + E8_WINDOW]
+        ours, base = _exact([s["n6"] for s in window]), _exact([s["conveyor"] for s in window])
+        for name, better in MEASURES.items():
+            n6, conveyor = ours[name], base[name]
+            # n6 with no accepted slice never ties; a conveyor with none is never the better one
+            if n6 is None or (conveyor is not None and (n6 < conveyor if better == "higher" else n6 > conveyor)):
+                worse.add(name)
+    return {g: {"slices": len(paired), "worse": [m for m in MEASURES if m in worse],
+                "false_pass": list(false_pass), "security": security} for g in GROUPS}
+
+
 def render(result: Mapping[str, tuple[str, list[str]]]) -> str:
     lines: list[str] = []
     for g, (verdict, reasons) in result.items():
@@ -137,15 +375,19 @@ def render(result: Mapping[str, tuple[str, list[str]]]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Phase 4 readiness per behaviour group (read-only)")
     parser.add_argument("--input", required=True, type=Path,
-                        help='JSON {"shadow": [...], "e8": {...}, "drills": [...], "taken_over": [...]}')
+                        help='JSON {"shadow": [...], "drills": [...], "taken_over": [...]} (no "e8")')
+    parser.add_argument("--kpi-db", type=Path, default=ROOT / "build" / "n6" / "kpi.db",
+                        help="database holding n6_kpi_row; the E8 readings are computed from it")
     args = parser.parse_args(argv)
     try:
         data = json.loads(args.input.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise GateError("input is not a JSON object")
-        result = check(data.get("shadow", []), data.get("e8", {}),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
+        if "e8" in data:
+            raise GateError("input holds a hand-built e8; E8 is read from --kpi-db")
+        result = check(data.get("shadow", []), e8_readings(read_kpi(args.kpi_db)),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
                        data.get("drills", []), data.get("taken_over", []))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
-    except (OSError, ValueError, AttributeError, TypeError, RecursionError) as error:
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError, sqlite3.Error) as error:
         print(_ascii(_escape(f"REFUSED: {error}")))
         return 2
     print(_ascii(render(result)), end="")
