@@ -3,6 +3,9 @@
 Pure: no clock, file or thread of its own. Every stamp is an int from time.monotonic_ns() of the window process;
 stamps of two processes or devices are never mixed. The turn id is known only after the send was accepted, so the
 caller stamps the press first and hands it over with sent(). Call it from one thread. Rows hold numbers only.
+
+The clock of a turn is the latest time any stamp of it has shown, accepted or refused; a later stamp below it gives
+clock_went_back and the turn yields no number. A stamp with a bad time shows no time, one with a bad turn id has no turn.
 """
 from dataclasses import dataclass
 
@@ -37,20 +40,37 @@ def _bad(turn, at):
     return None
 
 
+def _put(kept, turn, value):
+    kept.pop(turn, None)
+    kept[turn] = value
+    if len(kept) > KEEP:
+        del kept[next(iter(kept))]
+
+
 class FirstAnswer:
     def __init__(self):
         self._turns = {}  # turn id -> _Turn, oldest first
+        # shortcut: the last KEEP such ids only, raise KEEP if older ones can still get stamps
+        self._idle = {}  # id of a turn not running -> its clock; None: it went back, no number any more
 
     def sent(self, turn, at):
         """Start the clock of an accepted send. None, or Refused."""
         bad = _bad(turn, at)
         if bad is not None:
             return bad
-        if turn in self._turns:
+        t = self._turns.get(turn)
+        if t is not None:
+            if at < t.last:
+                return self._went_back(turn)
+            t.last = at
             return Refused("already_sent")
+        last = self._idle.get(turn, at)
+        if last is None or at < last:
+            return self._went_back(turn)
+        self._idle.pop(turn, None)
+        if len(self._turns) == KEEP:
+            self.cancel(next(iter(self._turns)))  # pushed out, but its clock stays
         self._turns[turn] = _Turn(at)
-        if len(self._turns) > KEEP:
-            del self._turns[next(iter(self._turns))]
         return None
 
     def text_shown(self, turn, at):
@@ -66,13 +86,20 @@ class FirstAnswer:
         bad = _bad(turn, 0)
         if bad is not None:
             return bad
-        if self._turns.pop(turn, None) is None:
+        t = self._turns.pop(turn, None)
+        if t is None:
             return Refused("unknown_turn")
+        _put(self._idle, turn, t.last)
         return None
 
     def rows(self):
         """The kept turns as numbers, oldest first."""
         return tuple(Row(t.text_ms, t.sound_ms) for t in self._turns.values())
+
+    def _went_back(self, turn):
+        self._turns.pop(turn, None)
+        _put(self._idle, turn, None)
+        return Refused("clock_went_back")
 
     def _stop(self, turn, at, field):
         bad = _bad(turn, at)
@@ -80,13 +107,14 @@ class FirstAnswer:
             return bad
         t = self._turns.get(turn)
         if t is None:
+            last = self._idle.get(turn, at)
+            _put(self._idle, turn, None if last is None or at < last else at)
             return Refused("unknown_turn")
-        if at < t.last:  # no number of this turn can be trusted any more
-            del self._turns[turn]
-            return Refused("clock_went_back")
+        if at < t.last:
+            return self._went_back(turn)
+        t.last = at
         if getattr(t, field) is not None:
             return Refused("already_stamped")
-        t.last = at
         ms = (at - t.start) // _NS_PER_MS
         setattr(t, field, ms)
         return ms

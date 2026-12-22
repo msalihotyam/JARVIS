@@ -82,6 +82,108 @@ class FirstAnswerTests(unittest.TestCase):
         self.assertEqual(self.clock.sound_started("a", T0 + 30 * MS), Refused("already_stamped"))
         self.assertEqual(self.clock.rows(), (Row(0, 20),))
 
+    def assert_went_back(self, result):
+        self.assertEqual(result, Refused("clock_went_back"))
+        self.assertEqual(self.clock.rows(), ())
+
+    def test_refused_duplicate_text_moves_the_clock(self):
+        self.clock.sent("a", T0)
+        self.assertEqual(self.clock.text_shown("a", T0 + 10 * MS), 10)
+        self.assertEqual(self.clock.text_shown("a", T0 + 30 * MS), Refused("already_stamped"))
+        self.assert_went_back(self.clock.sound_started("a", T0 + 20 * MS))
+
+    def test_refused_duplicate_sound_moves_the_clock(self):
+        self.clock.sent("a", T0)
+        self.assertEqual(self.clock.sound_started("a", T0 + 10 * MS), 10)
+        self.assertEqual(self.clock.sound_started("a", T0 + 30 * MS), Refused("already_stamped"))
+        self.assert_went_back(self.clock.text_shown("a", T0 + 20 * MS))
+
+    def test_refused_second_send_moves_the_clock(self):
+        self.clock.sent("a", T0)
+        self.assertEqual(self.clock.sent("a", T0 + 40 * MS), Refused("already_sent"))
+        self.assert_went_back(self.clock.text_shown("a", T0 + 30 * MS))
+
+    def test_second_send_below_the_clock_drops_the_turn(self):
+        self.clock.sent("a", T0)
+        self.clock.text_shown("a", T0 + 10 * MS)
+        self.assert_went_back(self.clock.sent("a", T0 + 5 * MS))
+
+    def test_unknown_stamp_moves_the_clock_of_its_turn(self):
+        for stamp in ("text_shown", "sound_started"):
+            with self.subTest(stamp=stamp):
+                self.clock = FirstAnswer()
+                self.assertEqual(getattr(self.clock, stamp)("a", T0 + 30 * MS), Refused("unknown_turn"))
+                self.assert_went_back(self.clock.sent("a", T0 + 20 * MS))
+
+    def test_unknown_stamps_going_back_leave_no_number(self):
+        self.clock.text_shown("a", T0 + 30 * MS)
+        self.assertEqual(self.clock.text_shown("a", T0 + 20 * MS), Refused("unknown_turn"))
+        self.assert_went_back(self.clock.sent("a", T0 + 40 * MS))
+
+    def test_turn_whose_clock_went_back_cannot_be_sent_again(self):
+        self.clock.sent("a", T0)
+        self.assert_went_back(self.clock.text_shown("a", T0 - 1))
+        self.assertEqual(self.clock.text_shown("a", T0 + 10 * MS), Refused("unknown_turn"))
+        for ms in (40, 5, 50):
+            self.assert_went_back(self.clock.sent("a", T0 + ms * MS))
+
+    def test_cancelled_turn_keeps_its_clock(self):
+        for ms, result in ((20, Refused("clock_went_back")), (30, None)):
+            with self.subTest(ms=ms):
+                self.clock = FirstAnswer()
+                self.clock.sent("a", T0)
+                self.clock.text_shown("a", T0 + 30 * MS)
+                self.clock.cancel("a")
+                self.assertEqual(self.clock.sent("a", T0 + ms * MS), result)
+
+    def test_bad_time_or_bad_turn_does_not_move_the_clock(self):
+        self.clock.sent("a", T0)
+        self.clock.text_shown("a", T0 + 10 * MS)
+        for at in (float(T0 + 90 * MS), str(T0 + 90 * MS), None):
+            self.assertEqual(self.clock.text_shown("a", at), Refused("bad_time"))
+            self.assertEqual(self.clock.sent("a", at), Refused("bad_time"))
+        self.assertEqual(self.clock.text_shown(None, T0 + 90 * MS), Refused("bad_turn"))
+        self.assertEqual(self.clock.sound_started("a", T0 + 20 * MS), 20)
+
+    def test_stamp_equal_to_the_clock_counts(self):
+        self.clock.text_shown("a", T0)
+        self.assertIsNone(self.clock.sent("a", T0))
+        self.clock.text_shown("a", T0 + 10 * MS)
+        self.clock.text_shown("a", T0 + 30 * MS)
+        self.assertEqual(self.clock.sound_started("a", T0 + 30 * MS), 30)
+
+    def test_refused_stamp_does_not_move_another_turns_clock(self):
+        self.clock.sent("a", T0)
+        self.clock.text_shown("a", T0 + 10 * MS)
+        self.clock.text_shown("a", T0 + 100 * MS)
+        self.assertIsNone(self.clock.sent("b", T0 + 40 * MS))
+        self.assertEqual(self.clock.text_shown("b", T0 + 90 * MS), 50)
+
+    def test_unknown_stamps_stay_capped_and_push_out_no_turn(self):
+        self.clock.sent("a", T0)
+        for n in range(51):
+            self.clock.text_shown(f"u{n}", T0 + 30 * MS)
+        self.assertIsNone(self.clock.sent("u0", T0))  # the oldest of 51 is forgotten
+        self.assertEqual(self.clock.sent("u1", T0), Refused("clock_went_back"))
+        self.assertEqual(self.clock.text_shown("a", T0 + 40 * MS), 40)
+
+    def test_turn_pushed_out_by_newer_ones_keeps_its_clock(self):
+        self.clock.sent("a", T0)
+        self.clock.text_shown("a", T0 + 30 * MS)
+        for n in range(50):
+            self.clock.sent(f"n{n}", T0 + 40 * MS)
+        self.assertEqual(len(self.clock.rows()), 50)
+        self.assertEqual(self.clock.sent("a", T0 + 20 * MS), Refused("clock_went_back"))
+        self.assertEqual(len(self.clock.rows()), 50)
+
+    def test_new_stamp_of_an_unknown_turn_keeps_it_among_the_last_ids(self):
+        for n in range(50):
+            self.clock.text_shown(f"u{n}", T0 + 30 * MS)
+        self.clock.text_shown("u0", T0 + 30 * MS)
+        self.clock.text_shown("u50", T0 + 30 * MS)  # pushes out u1, not u0
+        self.assertEqual(self.clock.sent("u0", T0), Refused("clock_went_back"))
+        self.assertIsNone(self.clock.sent("u1", T0))
+
     def test_text_and_sound_times_in_ms(self):
         self.clock.sent("a", T0 + 1)
         self.assertEqual(self.clock.text_shown("a", T0 + 1 + 812 * MS + 999_999), 812)
