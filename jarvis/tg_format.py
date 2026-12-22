@@ -3,7 +3,8 @@
 to_entities turns **bold**, *italic* / _italic_, `code` and ``` fenced ``` blocks
 into plain text plus entity dicts {"type", "offset", "length"} whose offsets and
 lengths count UTF-16 code units, as Telegram expects. Anything it does not
-recognise, or cannot close, stays in the text unchanged. validate_entities lets
+recognise, or cannot close, stays in the text unchanged. A small markdown table
+becomes one "pre" entity of aligned text (table_to_pre). validate_entities lets
 a sender re-check a list before it goes out. No I/O; stdlib only.
 """
 
@@ -14,6 +15,31 @@ MAX_ENTITIES = 100  # Telegram's per-message cap
 _KEYS = frozenset({"type", "offset", "length"})
 _LANG = re.compile(r"[A-Za-z0-9_+#.-]*")
 _TICKS = re.compile("`+")
+
+MAX_TABLE_COLS = 4
+MAX_TABLE_ROWS = 15  # body rows
+MAX_TABLE_WIDTH = 32  # display columns of a padded row on a portrait phone
+_GAP = "  "
+_RULE_CELL = re.compile(r":?-+:?")
+_PIPE = re.compile(r"(?<!\\)\|")  # a cell writes a literal pipe as \|
+# East Asian wide/fullwidth blocks plus emoji (also those Unicode calls narrow, such as U+26A0)
+_WIDE = re.compile(
+    "[\u1100-\u115f\u231a\u231b\u2329\u232a\u23cf\u23e9-\u23f3\u23f8-\u23fa\u25fd\u25fe"
+    "\u2600-\u2604\u260e\u2611\u2614\u2615\u2618\u261d\u2620\u2622\u2623\u2626\u262a\u262e\u262f"
+    "\u2638-\u263a\u2640\u2642\u2648-\u2653\u265f\u2660\u2663\u2665\u2666\u2668\u267b\u267e\u267f"
+    "\u2692-\u2697\u2699\u269b\u269c\u26a0\u26a1\u26a7\u26aa\u26ab\u26b0\u26b1\u26bd\u26be\u26c4\u26c5"
+    "\u26c8\u26ce\u26cf\u26d1\u26d3\u26d4\u26e9\u26ea\u26f0-\u26f5\u26f7-\u26fa\u26fd\u2702\u2705"
+    "\u2708-\u270d\u270f\u2712\u2714\u2716\u271d\u2721\u2728\u2733\u2734\u2744\u2747\u274c\u274e"
+    "\u2753-\u2755\u2757\u2763\u2764\u2795-\u2797\u27a1\u27b0\u27bf\u2b1b\u2b1c\u2b50\u2b55"
+    "\u2e80-\u303e\u3041-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f"
+    "\uff01-\uff60\uffe0-\uffe6\U00016fe0-\U00018dff\U0001aff0-\U0001b2ff\U0001f004\U0001f0cf"
+    "\U0001f170\U0001f171\U0001f17e\U0001f17f\U0001f18e\U0001f191-\U0001f19a\U0001f200-\U0001f265"
+    "\U0001f300-\U0001faff\U00020000-\U0003fffd]")
+_TONE = re.compile("[\U0001f3fb-\U0001f3ff]")  # skin tone, drawn on the emoji before it
+_SPACE = re.compile("[\u00a0\u2000-\u200a\u202f\u205f]")  # not "printable" for Python, one column here
+_ENCLOSING = re.compile("[\u0488\u0489\u1abe\u20dd-\u20e0\u20e2-\u20e4\ua670-\ua672]")
+# legal inside an identifier like a combining mark, but a visible character
+_NOT_MARK = frozenset("_\u00b7\u0387\u203f\u2040\u2054\u2118\u212e\u30fb\ufe33\ufe34\ufe4d\ufe4e\ufe4f\uff3f\uff65")
 
 
 def _u16(text):
@@ -76,8 +102,95 @@ def _find_close(s, start, mark, memo):
     return res
 
 
-def _parse(s, room, nested):
-    """Return (plain, entities) for s; room = [entities still allowed]."""
+def _is_mark(ch):
+    """True for a combining mark (Unicode category M), told by Python's identifier rules."""
+    if _ENCLOSING.match(ch):
+        return True
+    return (ch.isprintable() and not ch.isalnum() and ch not in _NOT_MARK
+            and ("a" + ch).isidentifier())
+
+
+def _width(text):
+    """Display columns of text, or None when a control or format character makes that unknown."""
+    total = last = 0  # last = width of the latest character that is not a mark
+    for ch in text:
+        if ch == "\ufe0f":  # emoji presentation: a narrow base is drawn two columns wide
+            total += last == 1
+            last = 2 if last else 0
+        elif _is_mark(ch):
+            continue
+        elif _TONE.match(ch) and last == 2:
+            continue
+        elif _WIDE.match(ch):
+            total, last = total + 2, 2
+        elif ch.isprintable() or _SPACE.match(ch):
+            total, last = total + 1, 1
+        else:
+            return None
+    return total
+
+
+def _cells(line):
+    """Raw cells of one table line; the outer pipes are optional."""
+    line = line.strip(" \t\r")
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    return [c.strip(" \t") for c in _PIPE.split(line)]
+
+
+def _is_rule(line):
+    return all(_RULE_CELL.fullmatch(c) for c in _cells(line))
+
+
+def table_to_pre(lines):
+    """Aligned text for a small markdown table (header, separator, body rows), else None.
+
+    None means not a well-formed table, or over MAX_TABLE_COLS / MAX_TABLE_ROWS /
+    MAX_TABLE_WIDTH. Inline markup inside a cell is dropped: a pre block shows it raw.
+    """
+    if not 3 <= len(lines) <= MAX_TABLE_ROWS + 2 or not _is_rule(lines[1]):
+        return None
+    if any("|" not in line or "```" in line for line in lines):
+        return None  # a fence marker belongs to the code block, not to a table
+    rows = [_cells(line) for line in lines]
+    cols = len(rows[0])
+    if cols > MAX_TABLE_COLS or any(len(row) != cols for row in rows):
+        return None
+    del rows[1]
+    rows = [[_parse(c.replace("\\|", "|"), [MAX_ENTITIES], False)[0] for c in row] for row in rows]
+    sizes = [[_width(c) for c in row] for row in rows]
+    if any(w is None for row in sizes for w in row):
+        return None
+    widths = [max(1, *column) for column in zip(*sizes)]
+    if sum(widths) + len(_GAP) * (cols - 1) > MAX_TABLE_WIDTH:
+        return None
+    out = [_GAP.join(c + " " * (w - size) for c, size, w in zip(row, row_sizes, widths)).rstrip(" ")
+           for row, row_sizes in zip(rows, sizes)]
+    out.insert(1, _GAP.join("-" * w for w in widths))
+    return "\n".join(out)
+
+
+def _tables(s):
+    """{start index: (end index, pre text)} of every table in s that table_to_pre accepts."""
+    lines, found = s.split("\n"), {}
+    k = pos = 0
+    while k < len(lines):
+        last = k + 1
+        if last < len(lines) and _is_rule(lines[last]):
+            while last < len(lines) and "|" in lines[last]:
+                last += 1
+        end = pos + sum(map(len, lines[k:last])) + last - k - 1
+        body = table_to_pre(lines[k:last])
+        if body is not None:
+            found[pos] = (end, body)
+        k, pos = last, end + 1  # a refused table is skipped whole, no part of it is retried
+    return found
+
+
+def _parse(s, room, nested, tables=()):
+    """Return (plain, entities) for s; room = [entities still allowed]; tables from _tables(s)."""
     out, ents, pos = [], [], 0
     i, n = 0, len(s)
     memo = {"**": {}, "*": {}, "_": {}}
@@ -88,6 +201,12 @@ def _parse(s, room, nested):
         pos += _u16(text)
 
     while i < n:
+        if i in tables and room[0] > 0:
+            room[0] -= 1
+            i, body = tables[i]
+            ents.append({"type": "pre", "offset": pos, "length": _u16(body)})
+            emit(body)
+            continue
         ch = s[i]
         if ch == "`":
             run = _TICKS.match(s, i).end() - i  # no copy of the tail: linear
@@ -152,7 +271,7 @@ def _parse(s, room, nested):
             i = close + len(mark)
             continue
         j = i + 1
-        while j < n and s[j] not in "`*_":
+        while j < n and s[j] not in "`*_" and j not in tables:
             j += 1
         emit(s[i:j])
         i = j
@@ -161,7 +280,7 @@ def _parse(s, room, nested):
 
 def to_entities(text):
     """Return (plain, entities); unknown or unmatched markup stays as plain text."""
-    plain, ents = _parse(text, [MAX_ENTITIES], False)
+    plain, ents = _parse(text, [MAX_ENTITIES], False, _tables(text))
     ents.sort(key=lambda e: (e["offset"], -e["length"]))
     return plain, ents
 

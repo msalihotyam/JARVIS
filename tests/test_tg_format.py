@@ -4,7 +4,7 @@ import sys
 import unittest
 
 from jarvis import tg_format
-from jarvis.tg_format import to_entities, validate_entities
+from jarvis.tg_format import table_to_pre, to_entities, validate_entities
 
 
 def ent(kind, offset, length):
@@ -200,6 +200,118 @@ class TgFormatTests(unittest.TestCase):
         names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         self.assertEqual(names, {"re"})
+
+
+def table(*rows):
+    """Markdown lines of a table: header, separator, body."""
+    lines = ["| " + " | ".join(r) + " |" for r in rows]
+    return lines[:1] + ["|" + "---|" * len(rows[0])] + lines[1:]
+
+
+class TgTableTests(unittest.TestCase):
+    def refused(self, lines):
+        """table_to_pre says no, and to_entities leaves the text as it was."""
+        text = "\n".join(lines)
+        self.assertIsNone(table_to_pre(lines), text[:80])
+        self.assertEqual(to_entities(text), (text, []), text[:80])
+
+    # negatives first
+
+    def test_neg_table_too_wide_none(self):
+        self.assertIsNotNone(table_to_pre(table(["a", "b"], ["x" * 15, "y" * 15])))  # 15 + 2 + 15 = 32
+        self.refused(table(["a", "b"], ["x" * 15, "y" * 16]))
+        # the widest cells may sit in different rows, or be the header
+        self.refused(table(["a", "b"], ["x" * 15, "y"], ["x", "y" * 16]))
+        self.refused(table(["h" * 33], ["x"]))
+        self.assertIsNotNone(table_to_pre(table(["a"], ["漢" * 16])))
+        self.refused(table(["a"], ["漢" * 16 + "x"]))
+
+    def test_neg_table_too_many_rows_none(self):
+        self.assertIsNotNone(table_to_pre(table(["a"], *[["x"]] * 15)))
+        self.refused(table(["a"], *[["x"]] * 16))
+
+    def test_neg_five_columns_none(self):
+        self.assertIsNotNone(table_to_pre(table(list("abcd"), list("1234"))))
+        self.refused(table(list("abcde"), list("12345")))
+
+    def test_neg_malformed_table_plain(self):
+        for lines in (
+                ["| a | b |"], ["| a | b |", "|---|---|"], ["|---|---|", "| 1 | 2 |"],  # no separator or body
+                ["| a | b |", "| 1 | 2 |", "| 3 | 4 |"],
+                ["| a | b |", "|---|", "| 1 | 2 |"], ["| a |", "|---|---|", "| 1 | 2 |"],
+                ["| a | b |", "|---|---|", "| 1 |"], ["| a | b |", "|---|---|", "| 1 | 2 | 3 |"],
+                ["| a | b |", "|---|-x-|", "| 1 | 2 |"], ["| a | b |", "|---||", "| 1 | 2 |"],
+                ["| a | b |", "|---|:|", "| 1 | 2 |"], ["| a | b |", "", "|---|---|", "| 1 | 2 |"],
+                ["a", "---", "b"], ["a | b", "---", "1 | 2"]):
+            self.refused(lines)
+        self.assertIsNone(table_to_pre([]))
+        self.assertIsNone(table_to_pre(["| a |", "|---|", "x"]))  # a body line without a pipe
+        self.assertIsNone(table_to_pre(["a", "|---|", "| x |"]))
+        # part of a refused table is never picked out as a table of its own
+        self.refused(["| a | b |", "|---|---|", "| 1 |", "|---|", "| 2 |"])
+
+    def test_neg_unknown_width_character_plain(self):
+        for odd in ("a\tb", "a\x00b", "a\u200bb", "a\u200db", "a\u202eb", "a\u2028b", "\ud800", "a\rb"):
+            self.refused(table(["h"], [odd]))
+
+    def test_neg_fence_wins_over_table(self):
+        rows = table(["a", "b"], ["1", "2"])
+        body = "\n".join(rows)
+        self.assertEqual(to_entities("```\n" + body + "\n```"), (body, [ent("pre", 0, len(body))]))
+        text = "``` a | b\n---|---\n1 | 2\n```"
+        self.assertIsNone(table_to_pre(text.split("\n")[:3]))
+        self.assertEqual(to_entities(text)[0], " a | b\n---|---\n1 | 2")
+
+    def test_neg_table_respects_entity_cap(self):
+        text = "\n".join(table(["a"], ["1"]))
+        plain, ents = to_entities("*w* " * 100 + "\n" + text)
+        self.assertEqual((len(ents), plain), (100, "w " * 100 + "\n" + text))
+        plain, ents = to_entities("*w* " * 99 + "\n" + text + "\n*x*")
+        self.assertEqual((len(ents), plain), (100, "w " * 99 + "\na\n-\n1\n*x*"))
+
+    def test_neg_table_scan_linear(self):
+        for unit in ("| a | b |\n", "|---|---|\n", "| a |\n|---|\n", "| a |\n|---|\n| 1 |\n\n", "|", "-|", "\n"):
+            short, long = (unit * (size // len(unit)) for size in (2000, 8000))
+            self.assertLess(work(long), 6 * work(short), unit)
+
+    def test_table_fits_padded(self):
+        want = "Name   Qty\n-----  ---\napple  3\nfig    120"
+        self.assertEqual(table_to_pre(table(["Name", "Qty"], ["apple", "3"], ["fig", "120"])), want)
+        # no outer pipes, alignment colons, indent and CRLF give the same block
+        self.assertEqual(table_to_pre(["Name | Qty\r", ":-- | --:\r", "  apple|3\r", "fig |120 |"]), want)
+        # empty cells, an escaped pipe, cell markup dropped
+        self.assertEqual(table_to_pre(["| | x |", "|-|-|", "| **k** | `a\\|b` |", "| my_var_x | |"]),
+                         "          x\n--------  ---\nk         a|b\nmy_var_x")
+        # an escaped pipe at the end of a line is cell text; an all-empty column keeps its rule
+        self.assertEqual(table_to_pre(["h | k", "-|-", "a | b\\|"]), "h  k\n-  --\na  b|")
+        self.assertEqual(table_to_pre(["| a | |", "|-|-|", "| 1 | |"]), "a\n-  -\n1")
+
+    def test_turkish_chars_width_one(self):
+        self.assertEqual(table_to_pre(table(["Şehir", "ığüşöçİ"], ["Iğdır", "x"], ["Muş", "y"])),
+                         "Şehir  ığüşöçİ\n-----  -------\nIğdır  x\nMuş    y")
+        self.assertIsNotNone(table_to_pre(table(["a"], ["ğ" * 32])))
+        self.assertIsNone(table_to_pre(table(["a"], ["ğ" * 33])))
+
+    def test_display_width_marks_wide_emoji(self):
+        for cell, width in (("s\u0327", 1), ("a\u20dd", 1), ("\u0e01\u0e34", 1), ("漢字", 4), ("ＡＢ", 4),
+                            ("한", 2), ("か\u3099", 2), ("✅", 2), ("😀", 2), ("⚠", 2), ("⚠\ufe0f", 2),
+                            ("1\ufe0f\u20e3", 2), ("©\ufe0f", 2), ("👍🏽", 2), ("a🏽", 3), ("\ufe0f🏽", 2),
+                            ("🇹🇷", 2), ("1\u00a0000", 5),
+                            ("1\u202f0", 3), ("a_b·c", 5), ("–…│€₺", 5)):
+            self.assertEqual(table_to_pre(table(["h"], [cell])), "h\n" + "-" * width + "\n" + cell, ascii(cell))
+
+    def test_table_becomes_pre_entity(self):
+        text = "\n".join(["**Özet** 😀"] + table(["Ad", "Not"], ["Ali", "✅"], ["Ece", "*5*"]) + ["", "_son_"])
+        plain, ents = to_entities(text)
+        body = "Ad   Not\n---  ---\nAli  ✅\nEce  5"
+        self.assertEqual(plain, "Özet 😀\n" + body + "\n\nson")
+        self.assertEqual(ents, [ent("bold", 0, 4), ent("pre", 8, len(body)), ent("italic", 10 + len(body), 3)])
+        self.assertIsNone(validate_entities(plain, ents))
+        # two tables, text directly before and after
+        one = "\n".join(table(["a"], ["1"]))
+        plain, ents = to_entities("x\n" + one + "\ny\n" + one)
+        self.assertEqual(plain, "x\na\n-\n1\ny\na\n-\n1")
+        self.assertEqual(ents, [ent("pre", 2, 5), ent("pre", 10, 5)])
 
 
 if __name__ == "__main__":
