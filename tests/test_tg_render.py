@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import struct
 import subprocess
 import sys
@@ -228,6 +230,156 @@ class TgRenderTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(json.loads(tg_render._num(value)), value)
                 self.assertLessEqual(len(tg_render._num(value)), len(repr(value)))
+
+    def test_neg_file_errors_are_refused_not_raised(self) -> None:
+        real = tg_render.TemporaryDirectory
+        proc = mock.Mock(returncode=0)
+
+        class NotRemoved(real):
+            def __exit__(self, *exc):
+                super().__exit__(*exc)
+                raise PermissionError("in use")
+
+        cases = {"make the temp dir": mock.patch.object(tg_render, "TemporaryDirectory", side_effect=PermissionError("no")),
+                 "remove the temp dir": mock.patch.object(tg_render, "TemporaryDirectory", NotRemoved),
+                 "write the spec": mock.patch.object(tg_render.Path, "write_bytes", side_effect=OSError("full")),
+                 "read the PNG": mock.patch.object(tg_render.Path, "read_bytes", side_effect=PermissionError("locked"))}
+        for name, patch in cases.items():
+            with self.subTest(case=name), patch, mock.patch.object(tg_render.subprocess, "Popen", return_value=proc):
+                self.assertEqual(tg_render.render(_table(2, 2)), Refused("render_failed"))
+
+    def test_neg_child_that_cannot_be_reaped_is_refused(self) -> None:
+        proc = mock.Mock()
+        proc.wait.side_effect = subprocess.TimeoutExpired("child", 1)
+        proc.poll.return_value = None
+        with mock.patch.object(tg_render.subprocess, "Popen", return_value=proc):
+            self.assertEqual(tg_render.render(_table(2, 2)), Refused("render_failed"))
+        proc.kill.assert_called_once_with()
+
+
+# Runs _draw in a child with a QPainter that notes each text (box, measured width) and each filled box.
+_RECORD = """
+import json, sys
+from PySide6 import QtGui
+from jarvis.face import tg_render
+class Painter(QtGui.QPainter):
+    def drawText(self, box, flags, text):
+        texts.append([text, box.x(), box.y(), box.width(), self.fontMetrics().horizontalAdvance(text)])
+        super().drawText(box, flags, text)
+    def fillRect(self, box, color):
+        fills.append([box.x(), box.y(), box.width(), box.height()])
+        super().fillRect(box, color)
+QtGui.QPainter = Painter
+out = []
+for spec in json.load(sys.stdin):
+    texts, fills = [], []
+    tg_render._draw(spec)
+    out.append([texts, fills])
+print(json.dumps(out))
+"""
+# The window's own fmt and ticks, cut from Blocks.qml and run in a JS engine.
+_WINDOW = """
+import json, sys
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtQml import QJSEngine
+app = QCoreApplication([])
+code, calls = json.load(sys.stdin)
+engine = QJSEngine()  # kept: a value dies with its engine
+out = engine.evaluate(code + ";JSON.stringify(" + json.dumps(calls) + ".map(function (c) { return this[c[0]].apply(null, c[1]) }, this))")
+assert not out.isError(), out.toString()
+print(json.dumps(json.loads(out.toString())))
+"""
+
+
+def _child(code: str, data) -> list:
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": str(tg_render.ROOT)}
+    done = subprocess.run([sys.executable, "-B", "-c", code], input=json.dumps(data), capture_output=True, text=True,
+                          env=env, timeout=120, check=True, creationflags=tg_render.NO_CONSOLE_WINDOW)
+    return json.loads(done.stdout)
+
+
+def _body(values, labels=None, kind="bar", name="A", **more) -> str:
+    labels = [f"l{i}" for i in range(len(values))] if labels is None else labels
+    return json.dumps({"type": kind, "title": "T", "labels": labels, "series": [{"name": name, "values": values}], **more})
+
+
+def _drawn(*bodies: str) -> list:
+    return _child(_RECORD, [tg_render._payload(_chart(body)) for body in bodies])
+
+
+class TgRenderTextTests(unittest.TestCase):
+    """TGRENDER1RLFIX2: the numbers and labels as they reach the painter."""
+
+    def test_neg_headline_and_delta_are_never_shortened(self) -> None:
+        cases = [({"headline": 1234567, "unit": "TL"}, "₺1.234.567,00"),
+                 ({"headline": 1000001, "unit": "count"}, "1.000.001"),
+                 ({"headline": 123456.78, "unit": "USD"}, "$123.456,78"),
+                 ({"delta": 34567.89, "unit": "TL"}, "+₺34.567,89"),
+                 ({"delta": -1234567.5}, "-1.234.567,5"),
+                 ({"headline": 0, "delta": 0, "unit": "%"}, "0,0% 0,0%"),
+                 ({"headline": 12.5, "delta": -3, "range_label": "Q1", "unit": "ms"}, "12,5 ms -3 ms Q1")]
+        for (extra, want), (texts, _) in zip(cases, _drawn(*(_body([1], **extra) for extra, _ in cases)), strict=True):
+            with self.subTest(want=want):
+                self.assertEqual(texts[1][0], want)
+
+    def test_neg_every_text_fits_its_box_on_the_image(self) -> None:
+        wide = "W" * 40
+        bodies = [_body([1234567.0, 2.0], unit="TL"), _body([-9.9e20, 9.9e20], unit="USD"), _body([-1.7e308, 1.7e308]),
+                  _body([0.001, 0.0002], kind="line"), _body([1.0] * 50, labels=[wide] * 50, name=wide, range_label=wide,
+                                                           headline=-9.9e20, delta=-9.9e20, unit="TL"),
+                  _body([5.0] * 11, labels=[wide] * 11)]
+        for body, (texts, _) in zip(bodies, _drawn(*bodies), strict=True):
+            for text, x, _y, width, advance in texts:
+                with self.subTest(body=body[:60], text=text):
+                    self.assertLessEqual(advance, width)
+                    self.assertGreaterEqual(x, 0)
+                    self.assertLessEqual(x + width, tg_render.WIDTH)
+
+    def test_neg_axis_numbers_are_in_full(self) -> None:
+        (money, _), (count, _) = _drawn(_body([1234567.0], unit="TL"), _body([1], unit="count"))
+        self.assertEqual([t[0] for t in money[2:6]], ["₺0,00", "₺500.000,00", "₺1.000.000,00", "₺1.500.000,00"])
+        self.assertEqual([t[0] for t in count[2:6]], ["0", "1", "2", "3"])
+
+    def test_neg_huge_and_tiny_ranges_still_draw_bars_inside_the_plot(self) -> None:
+        top = 1.7976931348623157e308
+        ranges = ([-1e308, 1e308], [-top, top], [top, 1.0], [-top, -1.0], [1e-300, 2e-300])
+        for values, (texts, fills) in zip(ranges, _drawn(*map(_body, ranges)), strict=True):
+            with self.subTest(values=values):
+                self.assertGreater(max(h for _, _, _, h in fills[:2]), 100)
+                self.assertTrue(all(139 <= y and y + h <= 581 for _, y, _, h in fills[:2]))
+                self.assertGreaterEqual(len([t for t in texts if t[1] == 0]), 4)
+        (_, zero), = _drawn(_body([5e-324, 0]))
+        self.assertTrue(all(h < 1 for _, _, _, h in zero[:2]))
+
+    def test_neg_cut_labels_end_in_an_ellipsis(self) -> None:
+        label, wide = "Subat ayi toplam ciro", "W" * 40
+        few, many, top = (texts for texts, _ in _drawn(
+            _body([1, 2], labels=[label, "b"]), _body([1.0] * 20, labels=[label] * 20), _body([1], headline=1, range_label=wide)))
+        self.assertIn(label, [t[0] for t in few])  # there is room: nothing is cut
+        cut = [t[0] for t in many if t[0].startswith("Su")]
+        self.assertEqual(len(cut), 10)
+        for text in [*cut, top[1][0]]:
+            self.assertTrue(text.endswith("…"), text)
+
+    def test_numbers_and_ticks_match_the_window(self) -> None:
+        qml = (Path(tg_render.__file__).parent / "qml" / "Blocks.qml").read_text(encoding="utf-8")
+        code = qml[qml.index("function fmt(v"):qml.index("function steps(g)")]
+        for name in ("niceSteps", "decade", "maxIntervals", "minIntervals", "safeUnits", "groupDigits"):
+            value = re.search(rf"readonly property \w+ {name}: (.*?)(?: +//.*)?$", qml, re.M).group(1)
+            code = f"var {name} = {value};\n" + code
+        numbers = [0.0, -0.0, 0.004, -0.004, 0.125, 2.5, 999.995, 1234567.0, -123456.78, 1e15, 9.9e20, 1e21, -1.5e300]
+        fmts = [(v, unit, places) for v in numbers for unit in ("", *md_blocks.CHART_UNITS) for places in (0, 2, 5)]
+        ranges = [(lo, hi, least) for lo in (0.0, -0.3, -7.0, -1e6, -1e308) for hi in (0.0, 1e-9, 0.6, 1.0, 1000.0, 1234567.0, 1e308)
+                  for least in (0.0, 1.0)]
+        theirs = _child(_WINDOW, [code, [["fmt", c] for c in fmts] + [["ticks", c] for c in ranges]])
+        ours = [tg_render._fmt(*c) for c in fmts] + [list(tg_render._grid(*c)) for c in ranges]
+        for call, mine, want in zip(fmts + ranges, ours, theirs, strict=True):
+            with self.subTest(call=call):
+                if isinstance(want, str):
+                    self.assertEqual(mine, want)
+                else:
+                    self.assertEqual(mine[:2], want[:2])
+                    self.assertAlmostEqual(mine[2] / want[2], 1.0, places=12)
 
 
 if __name__ == "__main__":
