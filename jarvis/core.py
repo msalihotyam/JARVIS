@@ -1638,14 +1638,16 @@ class AgentCore:
             return "no approval"
         if record.get("run_id") != run.run_id or record.get("plan_hash") != plan.plan_hash:
             return "the approval is for another run or plan"
-        approver = record.get("approver")
+        approver, brief = record.get("approver"), bound.get("brief_hash")
+        same_brief = type(brief) is str and brief != "" and record.get("brief_hash") == brief
         if approver == "readback":
-            brief = bound.get("brief_hash")
-            if run.size not in (RunSize.SMALL, RunSize.MEDIUM) or not isinstance(brief, str) \
-                    or not brief or record.get("brief_hash") != brief:
+            if run.size not in (RunSize.SMALL, RunSize.MEDIUM) or not same_brief:
                 return "the read-back does not bind this plan"
-        elif approver not in _PLAN_APPROVERS:
+        elif type(approver) is not str or approver not in _PLAN_APPROVERS:
             return "approver not allowed"
+        # Only a create_project_run binding has no brief; then the record has none either.
+        elif ("brief_hash" in bound or "brief_hash" in record) and not same_brief:
+            return "the approval does not bind this brief"
         try:
             approval = WorkApproval(
                 plan.plan_hash, plan.grant_envelope(), approver,
@@ -1669,6 +1671,20 @@ class AgentCore:
         record = next((payload["approval"] for payload in reversed(events) if "approval" in payload), None)
         return self._approval_refusal(run, record, bound, now)
 
+    def project_approval_refusal(self, run_id: str, *, at: datetime) -> str | None:
+        """Read-only: why the recorded approval does not cover the run's bound
+        plan and brief at ``at``, or None. It judges the approval, not the run
+        state. Bad input is a reason too; only a storage failure raises."""
+        if type(run_id) is not str:
+            return "unknown project run"
+        if not isinstance(at, datetime) or at.utcoffset() is None:
+            return "the check time is not an aware datetime"
+        try:
+            run = self.memory.latest_work_run(run_id)
+            return "unknown project run" if run is None else self._approval_gate(run, at)
+        except ValueError:
+            return "the run record is unreadable"
+
     def approve_project_plan(
         self,
         run_id: str,
@@ -1682,7 +1698,8 @@ class AgentCore:
         """PM12: the explicit approval of a large run's plan (the PM29 card
         calls this). ``plan_hash`` is the plan the approver saw; a mismatch,
         an unknown approver or a lapsed time raises and the run stays
-        awaiting approval. On success the run moves to building."""
+        awaiting approval. The record also takes the bound plan's brief. On
+        success the run moves to building."""
         run = self.memory.latest_work_run(run_id)
         if run is None or run.state is not RunState.AWAITING_APPROVAL:
             raise WorkLedgerError("only a run awaiting approval can be approved")
@@ -1694,6 +1711,8 @@ class AgentCore:
         }
         events = [json.loads(event.payload_json) for event in self.memory.work_events(run_id)]
         bound = next((payload for payload in reversed(events) if "plan" in payload), None)
+        if bound is not None and "brief_hash" in bound:
+            record["brief_hash"] = bound["brief_hash"]
         reason = self._approval_refusal(run, record, bound, at)
         if reason is not None:
             raise WorkLedgerError(f"approval refused: {reason}")
